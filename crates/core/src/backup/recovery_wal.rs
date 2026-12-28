@@ -106,113 +106,147 @@ fn cell_style_is_json_finite(style: &CellStyle) -> bool {
             .is_none_or(|(_, tint)| tint.is_finite())
 }
 
+/// Serialize into the final frame, including its header. The style JSON
+/// serializer uses the same byte limit as the fixed fields and strings.
+struct Frame {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Frame {
+    fn put(&mut self, data: &[u8]) -> Option<()> {
+        let n = crate::capacity::checked_total(self.bytes.len(), data.len(), 1, self.limit)?;
+        if n > self.bytes.capacity() {
+            let grow = (2 * self.bytes.capacity()).max(n).min(self.limit);
+            self.bytes.try_reserve_exact(grow - self.bytes.len()).ok()?;
+        }
+        self.bytes.extend_from_slice(data);
+        #[cfg(test)]
+        {
+            crate::capacity::expansion_cost::peak("wal.live", n);
+            crate::capacity::expansion_cost::peak("wal.capacity", self.bytes.capacity());
+        }
+        Some(())
+    }
+
+    fn field(&mut self, text: &str, trailing_bytes: usize) -> Option<()> {
+        self.put(&u32::try_from(text.len()).ok()?.to_le_bytes())?;
+        crate::capacity::checked_total(self.bytes.len(), text.len(), 1, self.limit.checked_sub(trailing_bytes)?)?;
+        self.put(text.as_bytes())?;
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("wal.fields", text.len());
+        Some(())
+    }
+}
+
+impl std::io::Write for Frame {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.put(buf).ok_or_else(|| std::io::Error::other("WAL limit"))?;
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("wal.fields", buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn encode_wal_frame(
     wal_epoch: u64,
     saved_unix_secs: u64,
     base_sha256: [u8; 32],
     ops: &[WalOp],
 ) -> Option<Vec<u8>> {
-    let mut payload = Vec::with_capacity(4 + ops.len() * 24);
-    payload.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+    encode_wal_frame_bounded(wal_epoch, saved_unix_secs, base_sha256, ops, MAX_WAL_BYTES)
+}
+
+/// A frame that does not fit the remaining journal must be replaced by a full checkpoint.
+pub fn encode_wal_frame_bounded(
+    wal_epoch: u64,
+    saved_unix_secs: u64,
+    base_sha256: [u8; 32],
+    ops: &[WalOp],
+    remaining: u64,
+) -> Option<Vec<u8>> {
+    if ops.len() > MAX_WAL_DELTA_OPS {
+        return None;
+    }
+    let limit = remaining.min(MAX_WAL_BYTES) as usize;
+    #[cfg(test)]
+    let limit = crate::capacity::expansion_cost::limit("wal.frame", limit);
+    let minimum = crate::capacity::checked_total(WAL_HEADER_LEN + 4, ops.len(), 13, limit)?;
+    let mut frame = Frame { bytes: Vec::with_capacity(minimum), limit };
+    frame.put(WAL_MAGIC)?;
+    frame.put(&WAL_VERSION.to_le_bytes())?;
+    frame.put(&wal_epoch.to_le_bytes())?;
+    frame.put(&saved_unix_secs.to_le_bytes())?;
+    frame.put(&base_sha256)?;
+    let size_at = frame.bytes.len();
+    frame.put(&[0; 4 + 32])?;
+    debug_assert_eq!(frame.bytes.len(), WAL_HEADER_LEN);
+    frame.put(&(ops.len() as u32).to_le_bytes())?;
     for op in ops {
+        let (tag, sheet_idx, row, col) = match op {
+            WalOp::SetCell { sheet_idx, row, col, .. } => (1, sheet_idx, row, col),
+            WalOp::ClearCell { sheet_idx, row, col } => (2, sheet_idx, row, col),
+            WalOp::SetCellStyle { sheet_idx, row, col, .. } => (3, sheet_idx, row, col),
+        };
+        frame.put(&[tag])?;
+        frame.put(&sheet_idx.to_le_bytes())?;
+        frame.put(&row.to_le_bytes())?;
+        frame.put(&col.to_le_bytes())?;
         match op {
-            WalOp::SetCell {
-                sheet_idx,
-                row,
-                col,
-                cell,
-            } => {
-                payload.push(1);
-                payload.extend_from_slice(&sheet_idx.to_le_bytes());
-                payload.extend_from_slice(&row.to_le_bytes());
-                payload.extend_from_slice(&col.to_le_bytes());
+            WalOp::SetCell { cell, .. } => {
                 match &cell.value {
-                    Value::Empty => payload.push(0),
+                    Value::Empty => frame.put(&[0])?,
                     Value::Number(n) => {
-                        payload.push(1);
-                        payload.extend_from_slice(&n.to_bits().to_le_bytes());
+                        frame.put(&[1])?;
+                        frame.put(&n.to_bits().to_le_bytes())?;
                     }
                     Value::Text(t) => {
-                        let bytes = t.as_bytes();
-                        payload.push(2);
-                        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                        payload.extend_from_slice(bytes);
+                        frame.put(&[2])?;
+                        frame.field(t, 1)?;
                     }
-                    Value::Bool(b) => {
-                        payload.push(3);
-                        payload.push(u8::from(*b));
-                    }
-                    Value::Error(e) => {
-                        payload.push(4);
-                        payload.push(err_kind_to_u8(*e));
-                    }
+                    Value::Bool(b) => frame.put(&[3, u8::from(*b)])?,
+                    Value::Error(e) => frame.put(&[4, err_kind_to_u8(*e)])?,
                 }
                 if let Some(formula) = cell.formula.as_deref() {
-                    let bytes = formula.as_bytes();
-                    payload.push(1);
-                    payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(bytes);
+                    frame.put(&[1])?;
+                    frame.field(formula, 0)?;
                 } else {
-                    payload.push(0);
+                    frame.put(&[0])?;
                 }
             }
-            WalOp::ClearCell {
-                sheet_idx,
-                row,
-                col,
-            } => {
-                payload.push(2);
-                payload.extend_from_slice(&sheet_idx.to_le_bytes());
-                payload.extend_from_slice(&row.to_le_bytes());
-                payload.extend_from_slice(&col.to_le_bytes());
-            }
-            WalOp::SetCellStyle {
-                sheet_idx,
-                row,
-                col,
-                style,
-            } => {
-                payload.push(3);
-                payload.extend_from_slice(&sheet_idx.to_le_bytes());
-                payload.extend_from_slice(&row.to_le_bytes());
-                payload.extend_from_slice(&col.to_le_bytes());
+            WalOp::ClearCell { .. } => {}
+            WalOp::SetCellStyle { style, .. } => {
                 if let Some((cell_style, quote)) = style {
                     if !cell_style_is_json_finite(cell_style.as_ref()) {
                         return None;
                     }
-                    let json = serde_json::to_vec(cell_style.as_ref()).ok()?;
-                    if json.is_empty() {
+                    frame.put(&[1, u8::from(*quote)])?;
+                    let at = frame.bytes.len();
+                    frame.put(&[0; 4])?;
+                    serde_json::to_writer(&mut frame, cell_style.as_ref()).ok()?;
+                    let size = frame.bytes.len() - at - 4;
+                    if size == 0 {
                         return None;
                     }
-                    payload.push(1);
-                    payload.push(u8::from(*quote));
-                    payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
-                    payload.extend_from_slice(&json);
+                    frame.bytes[at..at + 4].copy_from_slice(&(size as u32).to_le_bytes());
                 } else {
-                    payload.push(0);
+                    frame.put(&[0])?;
                 }
             }
         }
     }
-    let mut header = Vec::with_capacity(WAL_HEADER_LEN);
-    header.extend_from_slice(WAL_MAGIC);
-    header.extend_from_slice(&WAL_VERSION.to_le_bytes());
-    header.extend_from_slice(&wal_epoch.to_le_bytes());
-    header.extend_from_slice(&saved_unix_secs.to_le_bytes());
-    header.extend_from_slice(&base_sha256);
-    header.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    debug_assert_eq!(header.len(), 64);
-
+    let mut bytes = frame.bytes;
+    let size = bytes.len() - WAL_HEADER_LEN;
+    bytes[size_at..size_at + 4].copy_from_slice(&(size as u32).to_le_bytes());
     let mut hasher = Sha256::new();
-    hasher.update(&header);
-    hasher.update(&payload);
-    let digest: [u8; 32] = hasher.finalize().into();
-
-    let mut frame = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&header);
-    frame.extend_from_slice(&digest);
-    frame.extend_from_slice(&payload);
-    Some(frame)
+    hasher.update(&bytes[..size_at + 4]);
+    hasher.update(&bytes[WAL_HEADER_LEN..]);
+    bytes[size_at + 4..WAL_HEADER_LEN].copy_from_slice(&hasher.finalize());
+    Some(bytes)
 }
 
 fn decode_wal_payload(payload: &[u8]) -> Option<Vec<WalOp>> {
@@ -1027,5 +1061,110 @@ mod tests {
         prev.encryption = Some(crate::crypto::EncryptionSettings::new("CopyPass#1"));
         assert!(prev.password_protected());
         assert!(!prev.lacks_local_open_password());
+    }
+}
+
+#[cfg(test)]
+mod frame_cost_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+
+    #[test]
+    fn wal_frame_refuses_one_byte_short_before_copying_the_unaffordable_field() {
+        let mut ops = vec![
+            WalOp::SetCell {
+                sheet_idx: 0,
+                row: 0,
+                col: 0,
+                cell: Cell { value: Value::Number(21.0), formula: Some("=7*3".into()) },
+            },
+            WalOp::SetCellStyle {
+                sheet_idx: 0,
+                row: 0,
+                col: 0,
+                style: Some((Box::new(crate::style::CellStyle { bold: true, ..Default::default() }), false)),
+            },
+        ];
+        let text = "月结🙂".repeat(100);
+        for row in 1..=6 {
+            ops.push(WalOp::SetCell {
+                sheet_idx: 0,
+                row,
+                col: 0,
+                cell: Cell { value: Value::Text(text.clone().into()), formula: None },
+            });
+        }
+        let encode = || encode_wal_frame(7, 123, [0; 32], &ops);
+        let full = encode().unwrap();
+        let budget = full.len();
+        let parsed = parse_wal_frame_at(&full, 0).unwrap();
+        assert_eq!(budget, WAL_HEADER_LEN + parsed.payload.len());
+        let decoded = decode_wal_payload(parsed.payload).unwrap();
+        assert_eq!(decoded.len(), 8);
+        assert_eq!(encode_wal_frame(7, 123, [0; 32], &decoded).unwrap(), full);
+        let (exact, accepted) = observe(Some(("wal.frame", budget)), encode);
+        let (short, failed) = observe(Some(("wal.frame", budget - 1)), encode);
+        let (tiny, none) = observe(Some(("wal.frame", WAL_HEADER_LEN + 3)), encode);
+        eprintln!(
+            "bytes={budget} text={} fields_copied={}/{}/{} live_lengths={}/{}/{}",
+            text.len(),
+            accepted.get("wal.fields"),
+            failed.get("wal.fields"),
+            none.get("wal.fields"),
+            accepted.get("wal.live"),
+            failed.get("wal.live"),
+            none.get("wal.live")
+        );
+        eprintln!(
+            "separate_frame_capacity={}/{}/{}",
+            accepted.get("wal.capacity"),
+            failed.get("wal.capacity"),
+            none.get("wal.capacity")
+        );
+        assert_eq!(exact.unwrap(), full);
+        assert!(accepted.get("wal.fields") >= 6 * text.len());
+        assert!(short.is_none() && tiny.is_none());
+        assert!(failed.get("wal.fields") + text.len() <= accepted.get("wal.fields"));
+        assert_eq!(none.get("wal.fields"), 0);
+        // 分开记录单帧实际长度和预留容量，不用它们代替进程内存。
+        assert_eq!(accepted.get("wal.live"), budget);
+        assert!(accepted.get("wal.capacity") <= budget);
+        for n in 1..=2 {
+            let fit = encode_wal_frame(7, 123, [0; 32], &ops[..n]).unwrap();
+            let short = fit.len() - 1;
+            let (result, reads) =
+                observe(None, || encode_wal_frame_bounded(7, 123, [0; 32], &ops[..n], short as u64));
+            assert!(result.is_none());
+            assert!(reads.get("wal.live") <= short && reads.get("wal.capacity") <= short);
+        }
+        // 与真实阈值对照。复用文本，避免在本测试先构建一份完整的未裁剪帧。
+        let value = Value::text("月".repeat(30_000));
+        let long: Vec<_> = (0..128)
+            .map(|row| WalOp::SetCell {
+                sheet_idx: 0,
+                row,
+                col: 0,
+                cell: Cell { value: value.clone(), formula: None },
+            })
+            .collect();
+        for count in [32, 64, 128] {
+            let (frame, stats) = observe(None, || encode_wal_frame(7, 123, [0; 32], &long[..count]));
+            let size = frame.as_ref().map(Vec::len);
+            eprintln!(
+                "ops={count} frame={size:?} live={} capacity={}",
+                stats.get("wal.live"),
+                stats.get("wal.capacity")
+            );
+            assert_eq!(size, (count == 32).then_some(2_880_708));
+            assert!(stats.get("wal.live") <= MAX_WAL_BYTES as usize);
+            assert!(stats.get("wal.capacity") <= MAX_WAL_BYTES as usize);
+            // 一条文本含 90,000 字节，4 MiB 放不下第 47 份。
+            assert_eq!(stats.get("wal.fields"), count.min(46) * 90_000);
+        }
+        let op = WalOp::ClearCell { sheet_idx: 0, row: 2, col: 0 };
+        let mut many = vec![op.clone(); MAX_WAL_DELTA_OPS];
+        assert!(encode_wal_frame(7, 123, [0; 32], &many).is_some());
+        many.push(op);
+        assert!(encode_wal_frame(7, 123, [0; 32], &many).is_none());
     }
 }

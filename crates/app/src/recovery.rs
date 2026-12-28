@@ -581,6 +581,10 @@ fn write_recovery_checkpoint_owned(
         entry.ext = "xls".into();
     }
     let wal = entry.wal_path();
+    #[cfg(test)]
+    let max_frame_bytes = wal_boundary_tests::frame_budget();
+    #[cfg(not(test))]
+    let max_frame_bytes = MAX_WAL_BYTES;
     let (wb, draft_key) = seal_draft_with_local_key(&entry, wb)?;
     if draft_key.is_some() {
         journals.remove(&entry.token);
@@ -594,7 +598,7 @@ fn write_recovery_checkpoint_owned(
         && state.title == entry.title
         && state.original_path == entry.original_path
         && state.wal_frames < MAX_WAL_FRAMES
-        && state.wal_bytes < MAX_WAL_BYTES
+        && state.wal_bytes < max_frame_bytes
     {
         match recovery_wal::compute_wal_delta(&state.baseline, &wb) {
             DeltaOutcome::NoChange => {
@@ -603,12 +607,13 @@ fn write_recovery_checkpoint_owned(
                 return Ok(());
             }
             DeltaOutcome::Delta(ops) => {
-                if let Some(frame) = recovery_wal::encode_wal_frame(
+                if let Some(frame) = recovery_wal::encode_wal_frame_bounded(
                     state.wal_epoch,
                     entry.saved_unix_secs,
                     state.base_sha256,
                     &ops,
-                ) && state.wal_bytes.saturating_add(frame.len() as u64) <= MAX_WAL_BYTES
+                    max_frame_bytes - state.wal_bytes,
+                )
                 {
                     let fresh = state.wal_frames == 0;
                     match append_wal_frame_checked(&wal, &frame, fresh) {
@@ -2101,5 +2106,70 @@ mod tests {
         assert_eq!(replayed.sheet(0).value(2, 0), Value::Number(999.5));
         assert_eq!(replayed.sheets[0].tab_color, Some([0xAA, 0xBB, 0xCC]));
         remove_entry(&meta_entry);
+    }
+}
+
+#[cfg(test)]
+mod wal_boundary_tests {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use sheetcore::model::{Cell, Value};
+
+    thread_local! {
+        static CAP: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_WAL_BYTES) };
+    }
+
+    pub(super) fn frame_budget() -> u64 {
+        CAP.get().min(MAX_WAL_BYTES)
+    }
+
+    #[test]
+    fn checkpoint_uses_remaining_bytes_and_compacts_without_losing_the_edit() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAP.set(MAX_WAL_BYTES);
+            }
+        }
+        let _env = TestEnv::new("m1-wal-bytes");
+        let _reset = Reset;
+        for (i, prior, short) in [(0, false, false), (1, false, true), (2, true, false), (3, true, true)] {
+            CAP.set(MAX_WAL_BYTES);
+            let entry = build_entry(96_700 + i, "月结", None, false);
+            let mut w = Workbook::new_blank();
+            let mut seq = 0;
+            let mut journals = HashMap::new();
+            w.sheets[0].set(0, 0, Cell { value: Value::Number(15.0), formula: None });
+            write_recovery_checkpoint_owned(&entry, w.clone(), &mut journals, &mut seq).unwrap();
+            let first_base = std::fs::read(entry.snapshot_path()).unwrap();
+            if prior {
+                w.sheets[0].set(0, 0, Cell { value: Value::Number(17.0), formula: None });
+                write_recovery_checkpoint_owned(&entry, w.clone(), &mut journals, &mut seq).unwrap();
+            }
+            let old = std::fs::metadata(entry.wal_path()).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(old > 0, prior);
+            let text = Value::Text("会计月结".repeat(48).into());
+            let mut next = w.clone();
+            next.sheets[0].set(1, 0, Cell { value: text.clone(), formula: None });
+            let DeltaOutcome::Delta(ops) = recovery_wal::compute_wal_delta(&w, &next) else {
+                panic!("此编辑必须走单格增量");
+            };
+            let delta = recovery_wal::encode_wal_frame(1, 1, [0; 32], &ops).unwrap().len() as u64;
+            CAP.set(old + delta - u64::from(short));
+            write_recovery_checkpoint_owned(&entry, next, &mut journals, &mut seq).unwrap();
+            let new = std::fs::metadata(entry.wal_path()).map(|m| m.len()).unwrap_or(0);
+            let base_changed = first_base != std::fs::read(entry.snapshot_path()).unwrap();
+            eprintln!(
+                "prior={prior} short={short} limit={} old={old} delta={delta} after={new} base_changed={base_changed}",
+                frame_budget()
+            );
+            assert_eq!(base_changed, short);
+            assert_eq!(new, if short { 0 } else { old + delta });
+            let LoadRecoveryOutcome::Ready(after) = load_recovery_workbook(&entry, None).unwrap() else {
+                panic!("需能直接重开合成恢复稿");
+            };
+            assert_eq!(after.sheets[0].value(0, 0), w.sheets[0].value(0, 0));
+            assert_eq!(after.sheets[0].value(1, 0), text);
+        }
     }
 }
