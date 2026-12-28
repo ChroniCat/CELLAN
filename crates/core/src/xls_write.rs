@@ -2961,7 +2961,7 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
 }
 
 fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
-    let trimmed=crate::xls_layout::within_xls_columns(wb);
+    let trimmed=crate::xls_layout::within_xls_columns(wb)?;
     let wb=trimmed.as_ref().unwrap_or(wb);
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
     if has_modern_protection_for_xls(wb) {

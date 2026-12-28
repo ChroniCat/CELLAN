@@ -4306,7 +4306,7 @@ fn project_column_outlines(
 }
 
 pub(super) fn stage(source: &Path, staged: &Path, wb: &Workbook) -> Result<([u8; 32], u64)> {
-    let trimmed = crate::xls_layout::within_xls_columns(wb);
+    let trimmed = crate::xls_layout::within_xls_columns(wb)?;
     let wb = trimmed.as_ref().unwrap_or(wb);
     ensure!(
         !wb.sheets.iter().any(crate::xls_layout::layout_exceeds_iv),

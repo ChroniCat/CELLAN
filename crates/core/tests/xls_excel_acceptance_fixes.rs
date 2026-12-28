@@ -2002,6 +2002,131 @@ mod final_record_bounds {
     }
 
     #[test]
+    fn xls_never_projects_a_new_range_just_because_it_crosses_iv() {
+        let temp = dir("xls-range-limits");
+        let mut accepted = Vec::new();
+        for original in [false, true] {
+            for kind in ["print", "merge", "filter"] {
+                for last in [255, 256] {
+                    let path = temp.0.join(format!("{original}-{kind}-{last}.xls"));
+                    let mut seed = Workbook::new_blank();
+                    seed.sheet_mut(0).set(0, 0, num(5.));
+                    xls_write::write(&path, &seed).unwrap();
+                    if original {
+                        keep_original(&path);
+                    }
+                    let before = std::fs::read(&path).unwrap();
+                    let mut w = xlsx::load(&path).unwrap();
+                    assert_eq!(w.biff8_source.is_some(), original);
+                    let s = w.sheet_mut(0);
+                    let rect = (2, 252, 4, last);
+                    match kind {
+                        "print" => {
+                            s.page.print_area = Some(rect);
+                            s.page_dirty = true;
+                        }
+                        "merge" => s.merge_ranges([rect]),
+                        "filter" => {
+                            s.filter = Some(sheetcore::sort_filter::Filter::new(2, 252, 4, last));
+                            s.filter_dirty = true;
+                        }
+                        _ => unreachable!(),
+                    }
+                    w.dirty = true;
+                    let result = xlsx::save_atomic(&path, &w);
+                    if original && kind == "print" && last == 255 {
+                        // This writer cannot add a print-area name to a preserved stream.
+                        let err = result.unwrap_err();
+                        assert!(format!("{err:#}").contains("打印区域"), "{err:#}");
+                        assert_eq!(std::fs::read(&path).unwrap(), before);
+                        continue;
+                    }
+                    if last > 255 && result.is_err() {
+                        assert_eq!(std::fs::read(&path).unwrap(), before);
+                        assert!(w.dirty);
+                        continue;
+                    }
+                    result.unwrap_or_else(|e| panic!("{kind} {original} {last} {e:#}"));
+                    let copy = xlsx::load(&path).unwrap();
+                    let sheet = copy.sheet(0);
+                    let saved = match kind {
+                        "print" => sheet.page.print_area,
+                        "merge" => sheet.merges.at(2, 252),
+                        _ => sheet.filter.as_ref().map(|f| f.range),
+                    };
+                    assert_eq!(sheet.value(0, 0), Value::Number(5.));
+                    if last == 255 {
+                        assert_eq!(saved, Some(rect), "{original} {kind}");
+                    } else {
+                        accepted.push((original, kind, saved));
+                    }
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "unsupported ranges were accepted as {accepted:?}");
+    }
+
+    #[test]
+    fn xls_filter_projection_survives_adoption_but_not_a_new_header_or_condition() {
+        let temp = dir("xls-shifted-filter");
+        for original in [false, true] {
+            let path = temp.0.join(format!("original-{original}.xls"));
+            let mut seed = Workbook::new_blank();
+            seed.sheet_mut(0).set(0, 0, num(5.));
+            seed.sheet_mut(0).filter = Some(sheetcore::sort_filter::Filter::new(2, 0, 4, 255));
+            seed.sheet_mut(0).filter_dirty = true;
+            xls_write::write(&path, &seed).unwrap();
+            if original {
+                keep_original(&path);
+            }
+            let mut w = xlsx::load(&path).unwrap();
+            assert_eq!(w.biff8_source.is_some(), original);
+            apply_structural_wb(&mut w, 0, &Structural::InsertCols { at: 1, n: 2 });
+            let filter = |w: &Workbook| w.sheet(0).filter.as_ref().unwrap().range;
+            for value in [7., 9.] {
+                w.sheet_mut(0).set(0, 0, num(value));
+                w.dirty = true;
+                recalc_all_force(&mut w);
+                assert_eq!(filter(&w), (2, 0, 4, 257));
+                if !original {
+                    // Simple BIFF preflight already refuses an out-of-range filter.
+                    let before = std::fs::read(&path).unwrap();
+                    assert!(xlsx::save_atomic_with_receipt(&path, &w).is_err());
+                    assert!(w.dirty);
+                    assert_eq!(std::fs::read(&path).unwrap(), before);
+                    break;
+                }
+                let receipt = xlsx::save_atomic_with_receipt(&path, &w).unwrap();
+                receipt.adopt_document(&mut w, &path, true);
+                assert_eq!(filter(&w), (2, 0, 4, 257));
+                let reopened = xlsx::load(&path).unwrap();
+                assert_eq!(filter(&reopened), (2, 0, 4, 255));
+                assert_eq!(reopened.sheet(0).value(0, 0), Value::Number(value));
+            }
+            if !original {
+                continue;
+            }
+            let before = std::fs::read(&path).unwrap();
+            for case in ["header", "condition", "extend"] {
+                let mut edit = w.clone();
+                let s = edit.sheet_mut(0);
+                let f = s.filter.as_mut().unwrap();
+                match case {
+                    "header" => f.range.0 = 1,
+                    "condition" => { f.allows.insert(256, ["X".to_owned()].into_iter().collect()); }
+                    "extend" => f.range.3 += 1,
+                    _ => unreachable!(),
+                }
+                s.filter_dirty = true;
+                edit.dirty = true;
+                assert!(xlsx::save_atomic(&path, &edit).is_err(), "accepted {original} {case}");
+                assert!(edit.dirty);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
     fn xls_preserves_a_uniform_shift_but_refuses_new_tail_layout_even_beside_iv() {
         let temp = dir("xls-tail-budget");
         for original in [false, true] {

@@ -1,0 +1,3 @@
+# Compare new XLS range edits with the shift log and original sheet.
+core-test:core_biff8 xls_excel_acceptance_fixes::final_record_bounds::xls_never_projects_a_new_range_just_because_it_crosses_iv
+core-test:core_biff8 xls_excel_acceptance_fixes::final_record_bounds::xls_filter_projection_survives_adoption_but_not_a_new_header_or_condition

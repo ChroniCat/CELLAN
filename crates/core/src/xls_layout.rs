@@ -589,8 +589,8 @@ pub(crate) fn scl_percent(body: &[u8]) -> Option<u16> {
 
 const IV: u32 = u8::MAX as u32;
 
-/// Retained only for an XLS with layout at IV. Axis spans and cell style pages
-/// share their underlying storage. No input cells or workbook snapshots here.
+/// Retained only for an XLS with layout at IV. Axis spans, merged ranges and
+/// style pages share storage. No inputs, filter values or workbook snapshots.
 #[derive(Debug)]
 pub(crate) struct ColumnOrigins {
     digest: [u8; 32],
@@ -604,6 +604,9 @@ struct EndColumns {
     hidden: crate::layout::HiddenIndices,
     styles: crate::layout::AxisStyles,
     cells: Option<crate::store::CellStyles>,
+    merges: crate::merges::Merges,
+    filter: Option<crate::merges::MergeRect>,
+    print_area: Option<crate::merges::MergeRect>,
 }
 
 impl ColumnOrigins {
@@ -615,7 +618,7 @@ impl ColumnOrigins {
 
     pub(crate) fn loaded(wb: &crate::model::Workbook) -> Option<std::sync::Arc<Self>> {
         let digest = Self::source_digest(wb)?;
-        if wb.sheets.iter().any(layout_exceeds_iv) { return None; }
+        if wb.sheets.iter().any(|s| layout_exceeds_iv(s) || range_exceeds_iv(s)) { return None; }
         Self::capture(wb, digest, false)
     }
 
@@ -626,8 +629,12 @@ impl ColumnOrigins {
     ) -> Option<std::sync::Arc<Self>> {
         let sheets: std::collections::HashMap<_, _> = wb.sheets.iter().filter_map(|sh| {
             let styled = sh.styles.has_any_in_col_range(0, u16::MAX as u32, IV);
+            let filter = sh.filter.as_ref().map(|f| f.range);
+            let print_area = sh.page.print_area;
             if !styled && sh.cols.custom_size_at(IV).is_none()
                 && !sh.hidden_cols.contains(&IV) && !sh.col_styles.contains_key(&IV)
+                && filter.is_none_or(|r| r.3 < IV) && print_area.is_none_or(|r| r.3 < IV)
+                && sh.merges.max_col().is_none_or(|c| c < IV)
             {
                 return None;
             }
@@ -636,6 +643,9 @@ impl ColumnOrigins {
                 hidden: sh.hidden_cols.clone(),
                 styles: sh.col_styles.clone(),
                 cells: styled.then(|| sh.styles.clone()),
+                merges: sh.merges.clone(),
+                filter,
+                print_area,
             }))
         }).collect();
         (!sheets.is_empty()).then(|| std::sync::Arc::new(Self {
@@ -657,26 +667,72 @@ impl ColumnOrigins {
         crate::model::rebase_pivot_shifts(&mut moves, &self.committed.under_live_names(wb));
         for sh in &mut wb.sheets {
             let Some(source) = self.sheets.get(&sh.identity) else { continue };
-            if !layout_exceeds_iv(sh) { continue; }
+            if !layout_exceeds_iv(sh) && !range_exceeds_iv(sh) { continue; }
             // The same shift journal covers ordinary sheets without pivot tables.
             // A newly inserted column has no source, nor does an unshifted IW.
-            let inverse: Vec<_> = moves.iter().rev()
-                .filter(|(name, axis, ..)| *name == sh.name && *axis == 1)
+            let inverse = |axis| moves.iter().rev()
+                .filter(|(name, kind, ..)| *name == sh.name && *kind == axis)
                 .map(|(_, _, at, n, delete)| crate::transform::CoordTransform::AxisShift {
                     sheet_idx: 0,
-                    axis: crate::refs::Axis::Col,
+                    axis: if axis == 1 { crate::refs::Axis::Col } else { crate::refs::Axis::Row },
                     at: *at,
                     n: *n,
                     delete: !*delete,
                     band: None,
-                }).collect();
-            let same_rows = !moves.iter().any(|(name, axis, ..)| *name == sh.name && *axis == 0);
-            source.trim_copies(sh, &inverse, same_rows);
+                }).collect::<Vec<_>>();
+            let (cols, rows) = (inverse(1), inverse(0));
+            source.trim_ranges(sh, &cols, &rows);
+            source.trim_copies(sh, &cols, rows.is_empty());
         }
     }
 }
 
 impl EndColumns {
+    fn trim_ranges(
+        &self,
+        sh: &mut crate::model::Sheet,
+        cols: &[crate::transform::CoordTransform],
+        rows: &[crate::transform::CoordTransform],
+    ) {
+        // Match the whole rectangle, including the header row. A user extending
+        // a range beyond IV must never look like an insertion in an old range.
+        let old_col = |c| cols.iter().try_fold(c, |v, shift| shift.map_index(v));
+        let old_row = |r| rows.iter().try_fold(r, |v, shift| shift.map_index(v));
+        let original = |(r, c, end_r, end_c): crate::merges::MergeRect| {
+            if c > IV || end_c <= IV || end_c >= crate::sync::MAX_COLS {
+                return None;
+            }
+            let old_end = old_col(end_c)?;
+            // Later receipts retain the live, untrimmed rectangle.
+            (old_end >= IV).then_some((old_row(r)?, old_col(c)?, old_row(end_r)?, old_end))
+        };
+        if let Some(filter) = &mut sh.filter
+            && let Some(old) = original(filter.range)
+            && self.filter == Some(old)
+            && (!filter.has_any_active() || !(IV + 1..=filter.range.3).any(|c| filter.has_active_on(c)))
+        {
+            filter.range.3 = IV;
+        }
+        if let Some(area) = &mut sh.page.print_area
+            && let Some(old) = original(*area)
+            && self.print_area == Some(old)
+        {
+            area.3 = IV;
+        }
+        if sh.merges.max_col().is_some_and(|c| c > IV) {
+            sh.merges = sh.merges.iter().map(|&rect| {
+                if let Some(old) = original(rect)
+                    && self.merges.at(old.0, old.1) == Some(old)
+                    && (rect.1 < IV || rect.0 != rect.2)
+                {
+                    (rect.0, rect.1, rect.2, IV)
+                } else {
+                    rect
+                }
+            }).collect();
+        }
+    }
+
     fn trim_copies(&self, sh: &mut crate::model::Sheet, inverse: &[crate::transform::CoordTransform], same_rows: bool) {
         let last_style = sh.styles.max_coords().map_or(0, |(_, c)| c);
         let last = last_style
@@ -736,53 +792,27 @@ pub(crate) fn layout_exceeds_iv(sh: &crate::model::Sheet) -> bool {
         || sh.cols.spans().last().is_some_and(|s| s.end >= 256)
 }
 
-/// Ranges spanning the original end of an XLS can still end at IV on save.
-pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> Option<crate::model::Workbook> {
-    use crate::model::Sheet;
-    const LIMIT: u32 = 256;
-    // Only a workbook read from an .xls: its columns ended at IV when it was opened.
-    let from_xls = wb.path.as_deref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("xls"));
-    if wb.biff8_source.is_none() && !from_xls {
-        return None;
+fn range_exceeds_iv(sh: &crate::model::Sheet) -> bool {
+    sh.merges.max_col().is_some_and(|c| c > IV)
+        || sh.filter.as_ref().is_some_and(|f| f.range.3 > IV)
+        || sh.page.print_area.is_some_and(|a| a.3 > IV)
+}
+
+/// Project only the parts of an old XLS proved to be shifted layouts.
+pub(crate) fn within_xls_columns(wb: &crate::model::Workbook) -> anyhow::Result<Option<crate::model::Workbook>> {
+    if !wb.sheets.iter().any(|s| layout_exceeds_iv(s) || range_exceeds_iv(s)) {
+        return Ok(None);
     }
-    // Outlines need the original BIFF8 levels and column operations. Only
-    // the native writer has the verified source to check them.
-    let over = |s: &Sheet| {
-        layout_exceeds_iv(s)
-            || s.merges.max_col().is_some_and(|c| c >= LIMIT)
-            || s.filter.as_ref().is_some_and(|f| f.range.3 >= LIMIT)
-            || s.page.print_area.is_some_and(|a| a.3 >= LIMIT)
-    };
-    if !wb.sheets.iter().any(over) {
-        return None;
-    }
-    let proof = wb.package_revision.xls_columns.clone();
-    let mut wb = wb.clone();
-    if let Some(proof) = proof {
-        proof.project(&mut wb);
-    }
-    for s in wb.sheets.iter_mut().filter(|s| over(s)) {
-        // Ranges end at column IV, unless that would lose a condition.
-        if let Some(filter) = &mut s.filter
-            && filter.range.1 < LIMIT
-            && !(LIMIT..=filter.range.3).any(|c| filter.has_active_on(c))
-        {
-            filter.range.3 = filter.range.3.min(LIMIT - 1);
-        }
-        if let Some(area) = &mut s.page.print_area
-            && area.1 < LIMIT
-        {
-            area.3 = area.3.min(LIMIT - 1);
-        }
-        if s.merges.max_col().is_some_and(|c| c >= LIMIT) {
-            s.merges = s
-                .merges
-                .iter()
-                .map(|&(r1, c1, r2, c2)| (r1, c1, r2, if c1 < LIMIT { c2.min(LIMIT - 1) } else { c2 }))
-                .collect();
-        }
-    }
-    Some(wb)
+    let projected = wb.package_revision.xls_columns.as_ref().map(|proof| {
+        let mut copy = wb.clone();
+        proof.project(&mut copy);
+        copy
+    });
+    anyhow::ensure!(
+        !projected.as_ref().unwrap_or(wb).sheets.iter().any(range_exceeds_iv),
+        "合并单元格、筛选或打印区域超出旧版 .xls 的最后一列（IV），请另存为 .xlsx"
+    );
+    Ok(projected)
 }
 
 /// The width Excel stores for a column of default width which needs a COLINFO for its format.
