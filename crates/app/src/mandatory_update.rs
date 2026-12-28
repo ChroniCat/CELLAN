@@ -92,6 +92,7 @@ impl UpdateUiState {
 
     pub(crate) fn can_cancel_download(&self) -> bool {
         self.downloading && self.installed_ready_version.is_none() && !self.installing
+            && self.download_attempt.as_ref().is_none_or(update::DownloadAttempt::pending)
     }
 
     /// Cancels an active download (either P2P or HTTP/SharedDir) so the user is never trapped
@@ -100,9 +101,12 @@ impl UpdateUiState {
         &mut self,
         switch_source: bool,
     ) -> (Option<(u64, Option<u64>)>, bool) {
-        if !self.can_cancel_download() {
+        if !self.can_cancel_download()
+            || self.download_attempt.as_ref().is_some_and(|attempt| !attempt.try_cancel())
+        {
             return (None, false);
         }
+        self.download_attempt = None;
         let cancelled_peer = self
             .peer_transfer
             .take()
@@ -124,6 +128,7 @@ impl UpdateUiState {
     }
 
     pub(crate) fn fail_download(&mut self, error: String) {
+        self.download_attempt = None;
         self.downloading = false;
         self.installing = false;
         self.peer_transfer = None;

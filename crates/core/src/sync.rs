@@ -2893,6 +2893,37 @@ impl MediaErrorCode {
     }
 }
 
+/// Per-pull reply mode for the existing Gen 12/13 update transfer.
+/// An older receiver omits this field, and an older host drops it when
+/// reserializing a forwarded pull. Neither route gets tagged compact bytes.
+/// A receiver can accept untagged data only on the first pull for this
+/// (connection, source, version); subsequent pulls require an exact echo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateSliceMode {
+    #[default]
+    Legacy,
+    PreferId,
+    RequireId,
+}
+
+impl UpdateSliceMode {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+
+    pub fn reply_id(self, req_id: u64) -> u64 {
+        if self == Self::Legacy { 0 } else { req_id }
+    }
+
+    pub fn accepts(self, req_id: u64, reply_id: u64) -> bool {
+        if reply_id == 0 {
+            self != Self::RequireId
+        } else {
+            self != Self::Legacy && req_id == reply_id
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum Msg {
@@ -3238,6 +3269,8 @@ pub enum Msg {
         from_site: u32,
         to_site: u32,
         version: String,
+        #[serde(default, skip_serializing_if = "UpdateSliceMode::is_legacy")]
+        slice_mode: UpdateSliceMode,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         req_id: u64,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -3266,6 +3299,8 @@ pub enum Msg {
         from_site: u32,
         to_site: u32,
         version: String,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        req_id: u64,
         offset: u64,
         total: u64,
         #[serde(default)]
@@ -4197,8 +4232,11 @@ impl Msg {
             Msg::UpdatePull {
                 version,
                 window_bytes,
+                req_id,
+                slice_mode,
                 ..
-            } => !version.is_empty() && version.len() <= 32 && *window_bytes <= 32 * 1024 * 1024,
+            } => !version.is_empty() && version.len() <= 32 && *window_bytes <= 32 * 1024 * 1024
+                && (slice_mode.is_legacy() || *req_id != 0),
             Msg::UpdateCancel { version, .. } => !version.is_empty() && version.len() <= 32,
             Msg::UpdateCredit {
                 version,
@@ -5294,20 +5332,74 @@ pub fn encode_update_slice_compact(
     raw: &[u8],
     done: bool,
 ) -> Vec<u8> {
+    encode_update_slice_for_request(from_site, to_site, version, offset, total, raw, done, 0)
+}
+
+// The original version is at most 32 bytes. Bit 7 of its length marks
+// the additional request id, and is clear for every legacy frame.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_update_slice_for_request(
+    from_site: u32, to_site: u32, version: &str, offset: u64, total: u64,
+    raw: &[u8], done: bool, req_id: u64,
+) -> Vec<u8> {
     let vb = version.as_bytes();
-    let vlen = vb.len().min(255);
-    let mut out = Vec::with_capacity(1 + 4 + 4 + 8 + 8 + 1 + 1 + vlen + 4 + raw.len());
+    let vlen = vb.len().min(127);
+    let tagged = req_id != 0;
+    let mut out = Vec::with_capacity(31 + vlen + raw.len() + usize::from(tagged) * 8);
     out.push(COMPACT_TAG_UPDATE_SLICE);
     out.extend_from_slice(&from_site.to_le_bytes());
     out.extend_from_slice(&to_site.to_le_bytes());
     out.extend_from_slice(&offset.to_le_bytes());
     out.extend_from_slice(&total.to_le_bytes());
     out.push(u8::from(done));
-    out.push(vlen as u8);
+    out.push(vlen as u8 | if tagged { 0x80 } else { 0 });
     out.extend_from_slice(&vb[..vlen]);
+    if tagged {
+        out.extend_from_slice(&req_id.to_le_bytes());
+    }
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out.extend_from_slice(raw);
     out
+}
+
+/// Parsed once by both the host relay and the owning receiver.
+pub struct UpdateSliceRef<'a> {
+    pub from_site: u32,
+    pub to_site: u32,
+    pub version: &'a str,
+    pub req_id: u64,
+    pub done: bool,
+    offset: u64,
+    total: u64,
+    raw: &'a [u8],
+}
+
+pub fn compact_update_slice(bytes: &[u8]) -> Option<UpdateSliceRef<'_>> {
+    let mut cur = bytes.strip_prefix(&[COMPACT_TAG_UPDATE_SLICE])?;
+    let from_site = read_u32(&mut cur)?;
+    let to_site = read_u32(&mut cur)?;
+    let offset = read_u64(&mut cur)?;
+    let total = read_u64(&mut cur)?;
+    let done = read_u8(&mut cur)? != 0;
+    let width = read_u8(&mut cur)?;
+    let vlen = (width & 0x7f) as usize;
+    if !(1..=32).contains(&vlen) || cur.len() < vlen + 4 {
+        return None;
+    }
+    let (vb, rest) = cur.split_at(vlen);
+    cur = rest;
+    let version = std::str::from_utf8(vb).ok()?;
+    let req_id = if width & 0x80 != 0 {
+        let id = read_u64(&mut cur)?;
+        if id == 0 { return None; }
+        id
+    } else {
+        0
+    };
+    let raw = read_bytes(&mut cur, 384 * 1024)?;
+    cur.is_empty().then_some(UpdateSliceRef {
+        from_site, to_site, version, req_id, done, offset, total, raw,
+    })
 }
 
 /// 宿主零拷贝快速窥探紧凑二进制 `UpdateSlice` 的 `(from_site, to_site)`，免整包反序列化直接路由！
@@ -5571,6 +5663,7 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
             from_site,
             to_site,
             version,
+            req_id,
             offset,
             total,
             data_b64,
@@ -5578,7 +5671,7 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
             done,
         } => {
             if !raw_data.is_empty() || data_b64.is_empty() {
-                *out = encode_update_slice_compact(
+                *out = encode_update_slice_for_request(
                     *from_site,
                     *to_site,
                     version,
@@ -5586,6 +5679,7 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
                     *total,
                     raw_data,
                     *done,
+                    *req_id,
                 );
             } else if let Ok(decoded) =
                 <base64::engine::GeneralPurpose as base64::Engine>::decode(
@@ -5593,7 +5687,7 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
                     data_b64.as_bytes(),
                 )
             {
-                *out = encode_update_slice_compact(
+                *out = encode_update_slice_for_request(
                     *from_site,
                     *to_site,
                     version,
@@ -5601,6 +5695,7 @@ pub fn encode_msg_compact_for_gen_into(msg: &Msg, allow_v8: bool, out: &mut Vec<
                     *total,
                     &decoded,
                     *done,
+                    *req_id,
                 );
             } else {
                 out.push(COMPACT_TAG_JSON);
@@ -6074,31 +6169,17 @@ pub fn decode_msg_compact(bytes: &[u8]) -> Option<Msg> {
             })
         }
         COMPACT_TAG_UPDATE_SLICE => {
-            let from_site = read_u32(&mut cur)?;
-            let to_site = read_u32(&mut cur)?;
-            let offset = read_u64(&mut cur)?;
-            let total = read_u64(&mut cur)?;
-            let done = read_u8(&mut cur)? != 0;
-            let vlen = read_u8(&mut cur)? as usize;
-            if cur.len() < vlen + 4 {
-                return None;
-            }
-            let (vb, rest) = cur.split_at(vlen);
-            cur = rest;
-            let version = std::str::from_utf8(vb).ok()?.to_string();
-            let raw_bytes = read_bytes(&mut cur, 384 * 1024)?;
-            if !cur.is_empty() {
-                return None;
-            }
+            let slice = compact_update_slice(bytes)?;
             Some(Msg::UpdateSlice {
-                from_site,
-                to_site,
-                version,
-                offset,
-                total,
+                from_site: slice.from_site,
+                to_site: slice.to_site,
+                version: slice.version.to_owned(),
+                req_id: slice.req_id,
+                offset: slice.offset,
+                total: slice.total,
                 data_b64: String::new(),
-                raw_data: raw_bytes.to_vec(),
-                done,
+                raw_data: slice.raw.to_vec(),
+                done: slice.done,
             })
         }
         COMPACT_TAG_OVERLAY_PART => {
@@ -10753,7 +10834,8 @@ mod tests {
         let decoded_slice = decode_msg_compact(&bin_slice).expect("decode binary UpdateSlice");
         assert!(decoded_slice.is_within_limits());
         match decoded_slice {
-            Msg::UpdateSlice { from_site, to_site, version, offset, total, data_b64, raw_data, done } => {
+            Msg::UpdateSlice { from_site, to_site, version, offset, total, data_b64, raw_data, done, req_id } => {
+                assert_eq!(req_id, 0);
                 assert_eq!((from_site, to_site, version.as_str(), offset, total, done), (2, 5, "1.77", 196_608, 600_000, false));
                 assert!(data_b64.is_empty());
                 assert_eq!(raw_data, vec![0xAB, 0xCD, 0xEF]);
@@ -13868,6 +13950,50 @@ mod tests {
     }
 
     #[test]
+    fn update_attempt_roundtrips_only_when_the_pull_opts_in() {
+        let old = Msg::UpdatePull {
+            from_site: 2, to_site: 3, version: "2.1".into(), req_id: 41,
+            window_bytes: 64_000, slice_mode: UpdateSliceMode::Legacy,
+        };
+        assert!(!serde_json::to_string(&old).unwrap().contains("slice_mode"));
+        for mode in [UpdateSliceMode::PreferId, UpdateSliceMode::RequireId] {
+            let mut pull = old.clone();
+            if let Msg::UpdatePull { slice_mode, .. } = &mut pull { *slice_mode = mode; }
+            let mut fields = serde_json::to_value(&pull).unwrap();
+            assert!(matches!(serde_json::from_value::<Msg>(fields.clone()).unwrap(),
+                Msg::UpdatePull { slice_mode, req_id: 41, .. } if slice_mode == mode));
+            // A relay reconstructing just the old fields keeps the old reply format.
+            fields.as_object_mut().unwrap().remove("slice_mode");
+            let Msg::UpdatePull { req_id, slice_mode, .. } = serde_json::from_value(fields).unwrap()
+                else { panic!("missing pull") };
+            assert_eq!(slice_mode.reply_id(req_id), 0);
+            assert_eq!(mode.accepts(req_id, 0), mode == UpdateSliceMode::PreferId);
+            assert!(!mode.accepts(req_id, req_id + 1));
+        }
+        for id in [0, 41] {
+            for (total, raw, done) in [(0, &[][..], true), (8, &[1, 2][..], false), (2, &[1, 2][..], true)] {
+                let bytes = encode_update_slice_for_request(3, 2, "2.1", 0, total, raw, done, id);
+                assert_eq!(peek_compact_update_slice_target(&bytes), Some((3, 2)));
+                let slice = compact_update_slice(&bytes).unwrap();
+                assert_eq!((slice.version, slice.req_id, slice.done), ("2.1", id, done));
+                assert_eq!(slice.raw, raw);
+                let msg = decode_msg_compact(&bytes).unwrap();
+                assert!(msg.is_within_limits());
+                assert_eq!(encode_msg_compact(&msg), bytes);
+                let json = serde_json::to_string(&msg).unwrap();
+                assert_eq!(json.contains("req_id"), id != 0);
+                assert!(matches!(serde_json::from_str::<Msg>(&json).unwrap(),
+                    Msg::UpdateSlice { req_id, raw_data, .. } if req_id == id && raw_data == raw));
+                if id == 0 {
+                    assert_eq!(bytes[26], 3);
+                    assert_eq!(&bytes[27..30], b"2.1");
+                    assert_eq!(&bytes[34..], raw);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wire_compat_write_deny_style_denied_and_update_pull_cancel_credit() {
         // 1) WriteDeny style_denied defaults false on legacy JSON, omitted when false, preserved when true.
         let legacy_deny: Msg = serde_json::from_str(
@@ -13910,6 +14036,7 @@ mod tests {
             from_site: 2,
             to_site: 1,
             version: "2.18".into(),
+            slice_mode: UpdateSliceMode::Legacy,
             req_id: 7,
             window_bytes: 2 * 1024 * 1024,
         };
@@ -13918,6 +14045,7 @@ mod tests {
             from_site: 2,
             to_site: 1,
             version: "2.18".into(),
+            slice_mode: UpdateSliceMode::Legacy,
             req_id: 7,
             window_bytes: 64 * 1024 * 1024,
         };

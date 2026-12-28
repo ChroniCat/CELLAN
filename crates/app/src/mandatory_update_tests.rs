@@ -582,13 +582,16 @@ fn an_unread_commit_notice_must_not_lose_the_pending_result_on_cancel() {
         let (tx, rx) = std::sync::mpsc::channel();
         ui.downloading = true;
         ui.rx = Some(rx);
+        let worker = update::DownloadAttempt::new();
+        ui.download_attempt = Some(worker.clone());
         if stage == "before" {
             assert_eq!(ui.cancel_download(false), (None, true));
             assert!(ui.rx.is_none());
             assert!(tx.send(UpdateWorkerMsg::Installing).is_err());
             continue;
         }
-        // 模拟工作任务已准入、Installing 已发出。没有下载或安装操作。
+        // Queue the notice only after the real worker claim. No file or network I/O.
+        assert!(worker.try_install());
         tx.send(UpdateWorkerMsg::Installing).unwrap();
         if stage == "received" {
             assert!(matches!(
@@ -597,7 +600,6 @@ fn an_unread_commit_notice_must_not_lose_the_pending_result_on_cancel() {
             ));
             ui.installing = true;
         }
-        // 若实际提交点早于发消息，集成时须在上面调用真实阶段切换方法，再测 queued。
         assert_eq!(ui.cancel_download(false), (None, false), "{stage}");
         assert!(ui.downloading && ui.rx.is_some());
         tx.send(UpdateWorkerMsg::Failed("test terminal message".into()))
@@ -607,5 +609,61 @@ fn an_unread_commit_notice_must_not_lose_the_pending_result_on_cancel() {
             assert!(matches!(rx.try_recv(), Ok(UpdateWorkerMsg::Installing)));
         }
         assert!(matches!(rx.try_recv(), Ok(UpdateWorkerMsg::Failed(_))));
+    }
+}
+
+#[test]
+fn cancellation_and_install_admission_compete_for_the_same_attempt() {
+    let env = TestEnv::new("update-stage-claim");
+    let offer = peer(&env);
+    for switch_source in [false, true] {
+        for stage in ["queued", "checking", "ready", "admitted"] {
+            let mut ui = UpdateUiState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            ui.downloading = true;
+            ui.rx = Some(rx);
+            let worker = update::DownloadAttempt::new();
+            ui.download_attempt = Some(worker.clone());
+            let started = stage != "queued";
+            if started {
+                assert!(worker.pending());
+            }
+            if matches!(stage, "ready" | "admitted") {
+                tx.send(UpdateWorkerMsg::Progress { received: 8, total: 8 }).unwrap();
+            }
+            let admitted = stage == "admitted";
+            if admitted {
+                assert!(worker.try_install());
+            }
+            // In the final case even the Installing notice is still pending.
+            assert_eq!(ui.cancel_download(switch_source), (None, !admitted), "{stage}");
+            assert_eq!(ui.rx.is_some(), admitted);
+            assert_eq!(ui.downloading, admitted);
+            assert!(!worker.try_install(), "claim must not repeat for {stage}");
+            if admitted {
+                assert!(ui.error.is_none());
+                tx.send(UpdateWorkerMsg::Installing).unwrap();
+                tx.send(UpdateWorkerMsg::Failed("test outcome".into())).unwrap();
+                let rx = ui.rx.as_ref().unwrap();
+                assert!(matches!(rx.try_recv(), Ok(UpdateWorkerMsg::Progress { .. })));
+                assert!(matches!(rx.try_recv(), Ok(UpdateWorkerMsg::Installing)));
+                assert!(matches!(rx.try_recv(), Ok(UpdateWorkerMsg::Failed(_))));
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(!worker.pending());
+                if stage == "queued" {
+                    // Cancellation before the worker even starts must be visible
+                    // at the production entry before it looks at this test offer.
+                    let result = update::download_for_attempt(&offer, &worker, |_, _| {
+                        panic!("a cancelled request cannot emit download progress")
+                    });
+                    assert_eq!(result.unwrap_err(), "已取消更新下载");
+                }
+                assert!(tx.send(UpdateWorkerMsg::Installing).is_err());
+                let next = update::DownloadAttempt::new();
+                assert!(next.try_install());
+                assert!(!worker.try_install());
+            }
+        }
     }
 }

@@ -63,6 +63,35 @@ fn is_http_download_cancelled(start_gen: u64) -> bool {
     HTTP_DOWNLOAD_CANCEL_GEN.load(Ordering::Acquire) != start_gen
 }
 
+/// The UI creates this handle before dispatch. Cancellation and installation
+/// compete for a single claim; queueing a notification is not that claim.
+#[derive(Clone)]
+pub(crate) struct DownloadAttempt {
+    generation: u64,
+    open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DownloadAttempt {
+    pub(crate) fn new() -> Self {
+        Self {
+            generation: HTTP_DOWNLOAD_CANCEL_GEN.load(Ordering::Acquire),
+            open: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_cancel(&self) -> bool {
+        self.open.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn try_install(&self) -> bool {
+        !is_http_download_cancelled(self.generation) && self.open.swap(false, Ordering::AcqRel)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Remote {
     pub version: String,
@@ -1889,9 +1918,20 @@ pub fn staging_file_path(version: &str, suffix: &str) -> std::io::Result<PathBuf
 /// 从内网 HTTP 源或签名共享目录流式拉取新版，完成验签与完整性核验后返回已就绪文件路径
 pub fn download_and_verify(
     avail: &AvailableUpdate,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    download_for_attempt(avail, &DownloadAttempt::new(), on_progress)
+}
+
+pub(crate) fn download_for_attempt(
+    avail: &AvailableUpdate,
+    attempt: &DownloadAttempt,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    let cancel_gen = HTTP_DOWNLOAD_CANCEL_GEN.load(Ordering::Acquire);
+    let cancel_gen = attempt.generation;
+    if !attempt.pending() || is_http_download_cancelled(cancel_gen) {
+        return Err("已取消更新下载".into());
+    }
     if !is_newer(&avail.manifest.version, VERSION) {
         return Err(format!(
             "更新包版本（v{}）不高于当前版本（v{}），已拒绝安装",

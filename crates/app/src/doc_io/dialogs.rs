@@ -1668,6 +1668,12 @@ pub(crate) fn update_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
         let was_http_or_shared = {
             let (c, a) = host.io_mut();
             let (cancelled_peer, was_http_or_shared) = a.update_ui.cancel_download(do_switch_source);
+            if cancelled_peer.is_none() && !was_http_or_shared {
+                // Installation won between rendering and handling the click.
+                // Do not report a cancellation or replace the result receiver.
+                ctx.request_repaint();
+                return;
+            }
             if let Some((attempt, owner)) = cancelled_peer {
                 let peer_net = if owner == Some(*c.doc_uid) {
                     c.net.as_ref()

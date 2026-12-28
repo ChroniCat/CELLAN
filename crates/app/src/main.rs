@@ -1440,6 +1440,7 @@ enum UpdateWorkerMsg {
 #[derive(Default)]
 pub(crate) struct UpdateUiState {
     rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
+    download_attempt: Option<update::DownloadAttempt>,
     checking: bool,
     downloading: bool,
     progress: Option<(u64, u64)>,

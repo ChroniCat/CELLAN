@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use sheetcore::sync::{Msg, encode_update_slice_compact};
+use sheetcore::sync::{Msg, UpdateSliceMode, encode_update_slice_for_request};
 use sheetcore::wire::{PreparedPayload, b64_encode, prepare_compact_payload, prepare_payload};
 
 use crate::recalc_sched::CollectThreadHeapGuard;
@@ -153,10 +153,11 @@ pub(crate) fn make_update_slice_payload(
     chunk: &[u8],
     done: bool,
     compact_bin: bool,
+    req_id: u64,
 ) -> Arc<PreparedPayload> {
     if compact_bin {
-        let raw = encode_update_slice_compact(
-            from_site, to_site, version, offset, total, chunk, done,
+        let raw = encode_update_slice_for_request(
+            from_site, to_site, version, offset, total, chunk, done, req_id,
         );
         prepare_compact_payload(raw, false)
     } else {
@@ -164,6 +165,7 @@ pub(crate) fn make_update_slice_payload(
             from_site,
             to_site,
             version: version.to_string(),
+            req_id,
             offset,
             total,
             data_b64: b64_encode(chunk),
@@ -183,6 +185,7 @@ pub(crate) struct UpdateSeedJob {
     /// Monotonic pull attempt identifier (`0` for legacy Gen 12 receivers).
     /// Non-zero `req_id` enables clean preemption of an older active/pending job for the same `to_site`.
     pub req_id: u64,
+    pub slice_mode: UpdateSliceMode,
     /// End-to-end flow-control window advertised by the receiver (`0` for legacy receivers).
     pub window_bytes: u64,
     pub seed_override: SharedUpdateSeed,
@@ -394,6 +397,7 @@ impl UpdateSeederQueue {
                 &[],
                 true,
                 compact,
+                job.slice_mode.reply_id(job.req_id),
             );
             drop(g);
             // Strictly non-blocking best-effort busy reject so the caller never stalls.
@@ -660,6 +664,7 @@ fn send_cancel_sentinel(job: &UpdateSeedJob, version: &str) {
         &[],
         true,
         compact,
+        job.slice_mode.reply_id(job.req_id),
     );
     let _ = (job.send_cancel)(cancel);
 }
@@ -774,6 +779,7 @@ fn run_single_seed_job(
             &buf[..n],
             done,
             compact,
+            job.slice_mode.reply_id(job.req_id),
         );
         let slice_timeout = config.stall_timeout.min(remaining_job);
         let slice_deadline = Instant::now() + slice_timeout;
@@ -1542,6 +1548,7 @@ mod tests {
             let cancels = Arc::clone(&stalled_cancels);
             assert!(seeder.enqueue(UpdateSeedJob {
                 my_site: 1,
+                slice_mode: UpdateSliceMode::Legacy,
                 to_site,
                 req_version: "99.7".into(),
                 req_id: 0,
@@ -1593,6 +1600,7 @@ mod tests {
             let sink = Arc::clone(&healthy_buffers[idx]);
             assert!(seeder.enqueue(UpdateSeedJob {
                 my_site: 1,
+                slice_mode: UpdateSliceMode::Legacy,
                 to_site,
                 req_version: "99.7".into(),
                 req_id: 0,
@@ -1656,6 +1664,7 @@ mod tests {
         let dl_cancel_cb = Arc::clone(&dl_cancel);
         assert!(dl_seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 9,
             req_version: "99.7".into(),
             req_id: 0,
@@ -1715,6 +1724,7 @@ mod tests {
         let gate_cb = Arc::clone(&gate);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 2,
             req_version: "99.8".into(),
             req_id: 0,
@@ -1751,6 +1761,7 @@ mod tests {
         assert!(
             !seeder.enqueue(UpdateSeedJob {
                 my_site: 1,
+                slice_mode: UpdateSliceMode::Legacy,
                 to_site: 2,
                 req_version: "99.8".into(),
                 req_id: 0,
@@ -1768,6 +1779,7 @@ mod tests {
         let pending_ran_cb = Arc::clone(&pending_ran);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 3,
             req_version: "99.8".into(),
             req_id: 0,
@@ -1784,6 +1796,7 @@ mod tests {
         assert!(
             !seeder.enqueue(UpdateSeedJob {
                 my_site: 1,
+                slice_mode: UpdateSliceMode::Legacy,
                 to_site: 3,
                 req_version: "99.8".into(),
                 req_id: 0,
@@ -1803,6 +1816,7 @@ mod tests {
         assert_eq!(seeder.pending_job_count(), 0);
         assert!(!seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 4,
             req_version: "99.8".into(),
             req_id: 0,
@@ -1859,8 +1873,8 @@ mod tests {
         ));
         {
             let mut g = bounded_q.0.lock().unwrap();
-            g.push_back(make_update_slice_payload(1, 7, "99.71", 0, 100, b"a", false, true));
-            g.push_back(make_update_slice_payload(1, 7, "99.71", 1, 100, b"b", false, true));
+            g.push_back(make_update_slice_payload(1, 7, "99.71", 0, 100, b"a", false, true, 0));
+            g.push_back(make_update_slice_payload(1, 7, "99.71", 1, 100, b"b", false, true, 0));
         }
         let q_for_slice = Arc::clone(&bounded_q);
         let q_for_cancel = Arc::clone(&bounded_q);
@@ -1872,6 +1886,7 @@ mod tests {
         });
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 7,
             req_version: "99.71".into(),
             req_id: 1,
@@ -1946,6 +1961,7 @@ mod tests {
         let gate_cb = Arc::clone(&gate);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 2,
             req_version: "99.80".into(),
             req_id: 1,
@@ -1972,6 +1988,7 @@ mod tests {
             assert!(
                 !seeder.enqueue(UpdateSeedJob {
                     my_site: 1,
+                    slice_mode: UpdateSliceMode::Legacy,
                     to_site: 99,
                     req_version: format!("99.{}", 100 + i),
                     req_id: i as u64 + 1,
@@ -1991,6 +2008,7 @@ mod tests {
         for req_id in 1..=10u64 {
             assert!(seeder.enqueue(UpdateSeedJob {
                 my_site: 1,
+                slice_mode: UpdateSliceMode::Legacy,
                 to_site: 99,
                 req_version: "99.80".into(),
                 req_id,
@@ -2009,6 +2027,7 @@ mod tests {
         let got_legit_cb = Arc::clone(&got_legit);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 3,
             req_version: "99.80".into(),
             req_id: 1,
@@ -2072,6 +2091,7 @@ mod tests {
         let a1_can = Arc::clone(&attempt1_cancels);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 5,
             req_version: "99.81".into(),
             req_id: 1,
@@ -2108,6 +2128,7 @@ mod tests {
         let seeder_credit = seeder.clone();
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 5,
             req_version: "99.81".into(),
             req_id: 2,
@@ -2156,6 +2177,7 @@ mod tests {
         let a3_can = Arc::clone(&a3_cancels);
         assert!(seeder.enqueue(UpdateSeedJob {
             my_site: 1,
+            slice_mode: UpdateSliceMode::Legacy,
             to_site: 6,
             req_version: "99.81".into(),
             req_id: 3,
@@ -2203,6 +2225,7 @@ mod tests {
                 &[seq as u8; 16],
                 false,
                 true,
+                0,
             )
         };
 
@@ -2373,6 +2396,7 @@ mod tests {
                 &[seq as u8; 8],
                 false,
                 true,
+                0,
             )
         };
 
