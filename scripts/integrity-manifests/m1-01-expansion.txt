@@ -1,0 +1,3 @@
+# M1-01. Bind each observation to the run, host and content actually checked.
+core-test:core_biff8 biff8_m4_release_matrix::m4_02_requires_character_underline_and_measured_host_version
+core-test:core_biff8 biff8_m4_release_matrix::m4_offline_assert_host_clean_open_enforces_version_and_repair_mode

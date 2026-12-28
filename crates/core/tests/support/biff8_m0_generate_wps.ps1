@@ -3,6 +3,7 @@
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\..\..\..\scripts\office-session.ps1')
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'fixtures\xls-m0'
@@ -10,110 +11,6 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
-# Isolated WPS COM launcher (never binds or kills an existing interactive WPS process)
-Add-Type -TypeDefinition @"
-using System;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-
-public static class M0OfficeJob
-{
-    [DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool SetInformationJobObject(IntPtr job, int infoClass,
-        ref ExtendedLimits limits, int size);
-
-    [DllImport("kernel32.dll")]
-    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-
-    [DllImport("kernel32.dll")]
-    static extern bool CloseHandle(IntPtr handle);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct BasicLimits
-    {
-        public long processTime, jobTime;
-        public uint flags;
-        public UIntPtr minimumWorkingSet, maximumWorkingSet;
-        public uint activeProcessLimit;
-        public UIntPtr affinity;
-        public uint priorityClass, schedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct IoCounters
-    {
-        public ulong readOps, writeOps, otherOps;
-        public ulong readBytes, writeBytes, otherBytes;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct ExtendedLimits
-    {
-        public BasicLimits basic;
-        public IoCounters io;
-        public UIntPtr processMemory, jobMemory, peakProcessMemory, peakJobMemory;
-    }
-
-    public static int Pid(long window)
-    {
-        uint id;
-        GetWindowThreadProcessId(new IntPtr(window), out id);
-        return (int)id;
-    }
-
-    public static IntPtr Bind(Process process)
-    {
-        var job = CreateJobObject(IntPtr.Zero, null);
-        var limits = new ExtendedLimits();
-        limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if (job == IntPtr.Zero)
-            throw new InvalidOperationException("JobObject unavailable");
-        if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))) ||
-            !AssignProcessToJobObject(job, process.Handle))
-        {
-            CloseHandle(job);
-            throw new InvalidOperationException("AssignProcessToJobObject failed");
-        }
-        return job;
-    }
-
-    public static void Close(IntPtr job)
-    {
-        if (job != IntPtr.Zero) CloseHandle(job);
-    }
-}
-"@
-
-function Start-IsolatedWps {
-    $prior = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object Id)
-    $started = [DateTime]::UtcNow
-    $app = New-Object -ComObject 'KET.Application'
-    $pidVal = [M0OfficeJob]::Pid([long]$app.Hwnd)
-    if ($pidVal -le 0 -or $prior -contains $pidVal) {
-        throw "Refusing to attach to pre-existing WPS process (PID=$pidVal)"
-    }
-    $proc = Get-Process -Id $pidVal
-    if ($proc.StartTime.ToUniversalTime() -lt $started.AddSeconds(-3)) {
-        throw "WPS process timestamp mismatch (PID=$pidVal)"
-    }
-    $job = [M0OfficeJob]::Bind($proc)
-    $app.Visible = $false
-    $app.DisplayAlerts = $false
-    try { $app.ScreenUpdating = $false } catch {}
-    return @{ App = $app; Job = $job; Pid = $pidVal }
-}
-
-function Stop-IsolatedWps($ctx) {
-    try { if ($null -ne $ctx.App) { $ctx.App.Quit() } } catch {}
-    try { if ($null -ne $ctx.App) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($ctx.App) } } catch {}
-    try { if ($ctx.Job -ne [IntPtr]::Zero) { [M0OfficeJob]::Close($ctx.Job) } } catch {}
-}
 
 function New-TempSealPng {
     Add-Type -AssemblyName System.Drawing
@@ -126,7 +23,7 @@ function New-TempSealPng {
     $font = New-Object System.Drawing.Font('Arial', 11, [System.Drawing.FontStyle]::Bold)
     $g.DrawString('SEAL', $font, $brush, 22, 14)
     $g.Dispose(); $pen.Dispose(); $brush.Dispose(); $font.Dispose()
-    $p = Join-Path $env:TEMP ("cellan_m0_seal_" + $PID + ".png")
+    $p = Join-Path $env:TEMP ("cellan_m0_seal_" + [Guid]::NewGuid().ToString("N") + ".png")
     $bmp.Save($p, [System.Drawing.Imaging.ImageFormat]::Png)
     $bmp.Dispose()
     return $p
@@ -155,11 +52,16 @@ function Set-RangeBorders($rng, [int]$colorRgb) {
 }
 
 $sealPng = New-TempSealPng
-$ctx = Start-IsolatedWps
-$wps = $ctx.App
-Write-Host "[M0] Started isolated WPS $($wps.Version) (PID=$($ctx.Pid))"
-
+$ctx = $null
+$wb1 = $wb1Final = $wb2 = $null
+$tmp1a = $tmp1b = $null
 try {
+    $ctx = New-CellanOfficeSession 'KET.Application' -WithJob
+    $wps = $ctx.App
+    $wps.Visible = $false
+    $wps.DisplayAlerts = $false
+    try { $wps.ScreenUpdating = $false } catch {}
+    Write-Host "[M0] Started isolated WPS $($wps.Version) (PID=$($ctx.Process.Id))"
     # =========================================================================
     # Template 1: wps_invoice_ledger.xls
     # Multi-sheet finance invoice ledger with:
@@ -444,22 +346,21 @@ try {
     $s1.Activate()
     $wb1.Application.CalculateFull()
     $out1 = Join-Path $OutDir 'wps_invoice_ledger.xls'
-    $tmp1a = Join-Path $env:TEMP ("cellan_m0_t1_a_" + $PID + ".xls")
-    $tmp1b = Join-Path $env:TEMP ("cellan_m0_t1_b_" + $PID + ".xls")
-    foreach ($p in @($out1, $tmp1a, $tmp1b)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+    # Keep the old fixture in place if Excel declines the COM activation.
+    $runTag = [Guid]::NewGuid().ToString("N")
+    $tmp1a = Join-Path $env:TEMP "$runTag-a.xls"
+    $tmp1b = Join-Path $env:TEMP "$runTag-b.xls"
     $wb1.SaveAs($tmp1a, 56) # xlExcel8
     $wb1.Close($false)
+    $wb1 = $null
 
     # Seed standard BIFF8 PivotTable via isolated Excel so BOTH WPS 12.0 and Excel 16.0
     # open & refresh it with zero repair mode, then re-open and final-save in WPS 12.0
     # so the checked-in fixture has genuine WPS BIFF8 + /ETExtData binary layout.
-    $xlPrior = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object Id)
-    $xlApp = New-Object -ComObject 'Excel.Application'
-    $xlPid = [M0OfficeJob]::Pid([long]$xlApp.Hwnd)
-    $xlJob = [IntPtr]::Zero
+    $xlSession = New-CellanOfficeSession 'Excel.Application' -WithJob
+    $xwb = $null
     try {
-        if ($xlPid -le 0 -or $xlPrior -contains $xlPid) { throw "Refusing pre-existing Excel PID=$xlPid" }
-        $xlJob = [M0OfficeJob]::Bind((Get-Process -Id $xlPid))
+        $xlApp = $xlSession.App
         $xlApp.Visible = $false; $xlApp.DisplayAlerts = $false
         $xwb = $xlApp.Workbooks.Open($tmp1a)
         $xs1 = $xwb.Worksheets.Item('发票明细')
@@ -472,11 +373,11 @@ try {
         $xwb.Application.CalculateFull()
         $xwb.SaveAs($tmp1b, 56)
         $xwb.Close($false)
+        $xwb = $null
         Write-Host "[M0] Template 1 BIFF8 PivotTable seeded cleanly"
     } finally {
-        try { $xlApp.Quit() } catch {}
-        try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xlApp) } catch {}
-        try { if ($xlJob -ne [IntPtr]::Zero) { [M0OfficeJob]::Close($xlJob) } } catch {}
+        if ($null -ne $xwb) { try { $xwb.Close($false) } catch {} }
+        Close-CellanOfficeSession $xlSession
     }
 
     # Final save via WPS 12.0 so Template 1 is natively WPS-authored (ETExtData + WPS INDEX)
@@ -484,7 +385,7 @@ try {
     $wb1Final.Application.CalculateFull()
     $wb1Final.SaveAs($out1, 56)
     $wb1Final.Close($false)
-    foreach ($p in @($tmp1a, $tmp1b)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } }
+    $wb1Final = $null
     Write-Host "[M0] Saved $out1"
 
     # =========================================================================
@@ -718,11 +619,17 @@ try {
     $t1.Activate()
     $wb2.Application.CalculateFull()
     $out2 = Join-Path $OutDir 'wps_recon_attendance.xls'
-    if (Test-Path -LiteralPath $out2) { Remove-Item -LiteralPath $out2 -Force }
     $wb2.SaveAs($out2, 56) # xlExcel8
     $wb2.Close($false)
+    $wb2 = $null
     Write-Host "[M0] Saved $out2"
 } finally {
-    Stop-IsolatedWps $ctx
+    foreach ($book in @($wb1, $wb1Final, $wb2)) {
+        if ($null -ne $book) { try { $book.Close($false) } catch {} }
+    }
+    Close-CellanOfficeSession $ctx
+    foreach ($path in @($tmp1a, $tmp1b)) {
+        if ($path -and (Test-Path -LiteralPath $path)) { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue }
+    }
     if (Test-Path -LiteralPath $sealPng) { Remove-Item -LiteralPath $sealPng -Force -ErrorAction SilentlyContinue }
 }

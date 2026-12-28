@@ -29,6 +29,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\office-session.ps1')
 
 if (-not ('CellanCorpusUtil' -as [type])) {
     Add-Type -ReferencedAssemblies ([System.Management.Automation.PSObject].Assembly.Location) -TypeDefinition @'
@@ -36,21 +37,10 @@ using System;
 using System.Collections;
 using System.Globalization;
 using System.Management.Automation;
-using System.Runtime.InteropServices;
 using System.Text;
 
 public static class CellanCorpusUtil
 {
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    public static int GetPidFromHwnd(long hwnd)
-    {
-        uint pid = 0;
-        GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
-        return (int)pid;
-    }
-
     public static string ToJson(object obj)
     {
         var sb = new StringBuilder(256);
@@ -191,30 +181,27 @@ function Run-CorpusVerifyEngine {
     $metaPath  = Join-Path $OutDirectory ("corpus_${EngineName}.meta.json")
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $meta = [ordered]@{
+        inputs = $inputHashes
         engine = $EngineName; available = $false; engine_version = $null; workbook = [System.IO.Path]::GetFileName($WorkbookPath)
+        calculated = $false; calc_method = $null; read_count = 0
         target_count = $TargetList.Count; pid = $null; new_private_instance = $false; duration_ms = 0; error = $null
     }
 
     $progIds = if ($EngineName -eq 'excel') { @('Excel.Application') } else { @('KET.Application', 'ket.Application', 'ET.Application') }
-    $procNames = if ($EngineName -eq 'excel') { @('EXCEL') } else { @('et', 'wps') }
-    $beforePids = New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($pn in $procNames) { Get-Process -Name $pn -ErrorAction SilentlyContinue | ForEach-Object { [void]$beforePids.Add($_.Id) } }
 
-    $app = $null; $workbooks = $null; $wb = $null; $owned = $false; $ownedPid = 0; $tmpCopy = $null
+    $session = $null
+    $app = $null; $workbooks = $null; $wb = $null; $tmpCopy = $null
     try {
-        foreach ($pidName in $progIds) {
-            try { $app = New-Object -ComObject $pidName; break } catch { }
-        }
-        if ($null -eq $app) {
-            $meta.error = 'COM unavailable'
+        try {
+            $session = New-CellanOfficeSession $progIds
+        } catch {
+            $meta.error = $_.Exception.Message
             [System.IO.File]::WriteAllText($jsonlPath, '', [System.Text.UTF8Encoding]::new($false))
-            [System.IO.File]::WriteAllText($metaPath, [CellanCorpusUtil]::ToJson($meta) + "`n", [System.Text.UTF8Encoding]::new($false))
             return $meta
         }
-        try { $hwnd = [long]$app.Hwnd; if ($hwnd -ne 0) { $ownedPid = [CellanCorpusUtil]::GetPidFromHwnd($hwnd); $meta.pid = $ownedPid } } catch { }
-        $wbBefore = 0; try { $wbBefore = [int]$app.Workbooks.Count } catch { }
-        if ($ownedPid -gt 0 -and (-not $beforePids.Contains($ownedPid)) -and $wbBefore -eq 0) { $owned = $true }
-        $meta.new_private_instance = $owned
+        $app = $session.App
+        $meta.pid = $session.Process.Id
+        $meta.new_private_instance = $true
 
         try { $app.Visible = $false } catch { }
         try { $app.DisplayAlerts = $false } catch { }
@@ -239,21 +226,8 @@ function Run-CorpusVerifyEngine {
         try { $wb.ForceFullCalculation = $false } catch { }
         try { $app.Calculation = -4105 } catch { }
 
-        # Trigger full rebuild with sticky xlPending protection
-        try { $app.CalculateFullRebuild() } catch { try { $app.CalculateFull() } catch { try { $app.Calculate() } catch { } } }
-        $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
-        $pendingSince = $null
-        try {
-            while ([int]$app.CalculationState -ne 0) {
-                $st = [int]$app.CalculationState
-                if ([DateTime]::UtcNow -gt $deadline) { break }
-                if ($st -eq 2) {
-                    if ($null -eq $pendingSince) { $pendingSince = [DateTime]::UtcNow }
-                    elseif (([DateTime]::UtcNow - $pendingSince).TotalMilliseconds -ge 500) { break }
-                } else { $pendingSince = $null }
-                Start-Sleep -Milliseconds 80
-            }
-        } catch { }
+        $meta.calc_method = Invoke-CellanOfficeRecalc -App $app -TimeoutSec $TimeoutSeconds
+        $meta.calculated = $true
 
         # Group targets by sheet to minimize sheet lookups
         $bySheet = @{}
@@ -282,6 +256,7 @@ function Run-CorpusVerifyEngine {
                                 status = 'ok'; result = $val; error_msg = $null
                             }
                             $writer.WriteLine([CellanCorpusUtil]::ToJson($rec))
+                            $meta.read_count++
                         } catch {
                             $rec = [ordered]@{
                                 id = $t.id; engine = $EngineName; engine_version = $meta.engine_version
@@ -295,26 +270,18 @@ function Run-CorpusVerifyEngine {
                 } finally { Release-ComObj $ws }
             }
         } finally { $writer.Dispose() }
+        $meta.read_errors = $TargetList.Count - $meta.read_count
     } catch {
         $meta.error = $_.Exception.Message
+        if (!$meta.calculated) {
+            [IO.File]::WriteAllText($jsonlPath, '', [Text.UTF8Encoding]::new($false))
+        }
     } finally {
         if ($null -ne $wb) { try { $wb.Close($false) } catch { }; FinalRelease-ComObj $wb }
         FinalRelease-ComObj $workbooks
-        if ($null -ne $app) { if ($owned) { try { $app.Quit() } catch { } }; FinalRelease-ComObj $app }
+        Close-CellanOfficeSession $session
         $wb = $null; $workbooks = $null; $app = $null
         [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-        if ($owned -and $ownedPid -gt 0) {
-            Start-Sleep -Milliseconds 250
-            $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
-            if ($null -ne $proc) {
-                try { [void]$proc.WaitForExit(1500) } catch { }
-                $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
-                if ($null -ne $proc) {
-                    try { Stop-Process -Id $ownedPid -Force -ErrorAction SilentlyContinue } catch { }
-                    try { [void]$proc.WaitForExit(3000) } catch { }
-                }
-            }
-        }
         if ($tmpCopy -and (Test-Path -LiteralPath $tmpCopy)) {
             for ($tryDel = 0; $tryDel -lt 8; $tryDel++) {
                 try {
@@ -337,6 +304,10 @@ $tAbs  = (Resolve-Path -LiteralPath $Targets).Path
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $outAbs = (Resolve-Path -LiteralPath $OutDir).Path
 
+$inputHashes = [ordered]@{
+    targets = if ($tAbs) { Get-CellanOfficeInputHash $tAbs } else { $null }
+    workbook = if ($wbAbs) { Get-CellanOfficeInputHash $wbAbs } else { $null }
+}
 $targetList = New-Object System.Collections.ArrayList
 Get-Content -LiteralPath $tAbs -Encoding UTF8 | ForEach-Object {
     $l = $_.Trim()
@@ -344,7 +315,10 @@ Get-Content -LiteralPath $tAbs -Encoding UTF8 | ForEach-Object {
 }
 
 $engines = if ($Engine -eq 'both') { @('excel', 'wps') } else { @($Engine) }
+$failed = $false
 foreach ($eng in $engines) {
     $m = Run-CorpusVerifyEngine -EngineName $eng -WorkbookPath $wbAbs -TargetList $targetList -OutDirectory $outAbs
+    if ($m.error -or !$m.calculated -or $m.read_errors) { $failed = $true }
     Write-Output "[verify_corpus_com] ${eng} on $($m.workbook): avail=$($m.available) targets=$($m.target_count) ms=$($m.duration_ms) err=$($m.error)"
 }
+if ($failed) { throw "One or more corpus measurements failed. See engine metadata." }

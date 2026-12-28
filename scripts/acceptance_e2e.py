@@ -4,7 +4,7 @@
 完整闭环：
   1. 将外置目录的全部 .xlsx 以纯字节只读复制到独立演练区（默认 D:\\CELLAN-build\\acceptance-run\\stage），
      保持原目录绝对只读，不携带 NTFS Zone.Identifier，且保留 01/02/03 跨工作簿外链关系；
-  2. 编译并调用 `sheetcore --example acceptance_probe`（编译缓存强制落在 D 盘或 CARGO_TARGET_DIR），
+  2. 编译并调用 `sheetcore --example acceptance_probe`（编译缓存位于本工作树的 target），
      逐本执行：打开诊断 → 全量重算 → 检查点校验 → 交互改动传播 → 透视表日期筛选格式化与计算 →
      自动筛选日期格式化 → 落盘保存 → 二次重开校验；
   3. 驱动本机桌面 Office COM（`--host auto|excel|wps|both|none`，DispatchEx 独立进程，不碰用户当前打开窗口）：
@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import shutil
@@ -53,7 +54,35 @@ def cargo_bin() -> str:
     return "cargo"
 
 
-def build_probe(target_dir: Path, temp_dir: Path, release: bool) -> Path:
+def candidate_source() -> dict[str, Any]:
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    try:
+        return {"commit": git("rev-parse", "--verify", "HEAD"),
+                "dirty": bool(git("status", "--porcelain"))}
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("无法确认验收候选的 Git 版本") from exc
+
+
+def local_target(override: str | None) -> Path:
+    local = ROOT / "target"
+    if local.resolve() != local:
+        raise ValueError("本工作树 target 指向其他目录")
+    requested = (ROOT / override).resolve() if override else local
+    if not requested.is_relative_to(local):
+        raise ValueError(f"验收编译目录须在当前工作树的 target 内 {requested}")
+    return requested
+
+
+def probe_version(exe: Path):
+    version = FileOutputs([exe], []).inputs[exe]
+    if version.digest is None:
+        raise FileNotFoundError(exe)
+    return version
+
+
+def build_probe(target_dir: Path, temp_dir: Path, release: bool):
     env = dict(os.environ)
     cargo = cargo_bin()
     env["PATH"] = str(Path(cargo).parent) + os.pathsep + env.get("PATH", "")
@@ -61,7 +90,7 @@ def build_probe(target_dir: Path, temp_dir: Path, release: bool) -> Path:
     env["TEMP"] = str(temp_dir)
     env["TMP"] = str(temp_dir)
     temp_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [cargo, "build", "--offline", "-p", "sheetcore", "--example", "acceptance_probe"]
+    cmd = [cargo, "build", "--locked", "--offline", "-p", "sheetcore", "--example", "acceptance_probe"]
     if release:
         cmd.append("--release")
     print(f"[build] {' '.join(cmd)} (CARGO_TARGET_DIR={target_dir})")
@@ -74,11 +103,55 @@ def build_probe(target_dir: Path, temp_dir: Path, release: bool) -> Path:
         exe = target_dir / profile / "examples" / "acceptance_probe"
     if not exe.exists():
         raise FileNotFoundError(f"未找到编译产物：{exe}")
-    return exe
+    if not exe.resolve().is_relative_to(target_dir):
+        raise ValueError("编译产物指向其他目录")
+    return probe_version(exe)
+
+
+@contextmanager
+def office_activation(provider: str):
+    # Shared with scripts/office-session.ps1. Two simultaneous DispatchEx calls
+    # can otherwise both see a newly created, empty server as their own.
+    import win32api
+    import win32event
+
+    handle = win32event.CreateMutex(None, False, "Local\\CELLAN.NativeOffice." + provider)
+    try:
+        status = win32event.WaitForSingleObject(handle, 60_000)
+        if status not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+            raise RuntimeError("Office 实例启动超时")
+        try:
+            yield
+        finally:
+            win32event.ReleaseMutex(handle)
+    finally:
+        win32api.CloseHandle(handle)
+
+
+def running_office_pids() -> set[int]:
+    import win32process
+
+    pids = set(win32process.EnumProcesses())
+    if not pids:
+        raise RuntimeError("无法确认已有进程")
+    return pids
+
+
+def office_pid_from_hwnd(window: int) -> int:
+    import win32process
+
+    return win32process.GetWindowThreadProcessId(window)[1] if window else 0
+
+
+def idle_office(app: Any, pid: int) -> bool:
+    count = app.Workbooks.Count
+    visible = app.Visible
+    return (type(count) is int and count == 0 and type(visible) in (bool, int) and not visible
+            and office_pid_from_hwnd(app.Hwnd) == pid)
 
 
 def prog_id_for(host: str) -> str:
-    return "Excel.Application" if host == "excel" else "ket.Application"
+    return "Excel.Application" if host == "excel" else "KET.Application"
 
 
 def office_snapshot(host: str, path: Path) -> dict[str, Any]:
@@ -86,9 +159,17 @@ def office_snapshot(host: str, path: Path) -> dict[str, Any]:
 
     app = None
     book = None
+    owned_pid = None
     t0 = time.perf_counter()
     try:
-        app = win32com.client.DispatchEx(prog_id_for(host))
+        provider = prog_id_for(host)
+        with office_activation(provider):
+            before = running_office_pids()
+            app = win32com.client.DispatchEx(provider)
+            pid = office_pid_from_hwnd(app.Hwnd)
+            if pid <= 0 or pid in before or not idle_office(app, pid):
+                raise RuntimeError(f"拒绝使用已有、忙碌或归属不明的 {host} 实例")
+            owned_pid = pid
         app.Visible = False
         _safe(lambda: setattr(app, "DisplayAlerts", False))
         _safe(lambda: setattr(app, "AskToUpdateLinks", False))
@@ -139,7 +220,7 @@ def office_snapshot(host: str, path: Path) -> dict[str, Any]:
             if sname == "检查点":
                 h5 = str(_safe(lambda: sh.Cells(5, 6).Text, "") or "")
                 schema_a = ("状态" in h5) or ("判定" in h5)
-                for r in range(6, 80):
+                for r in range(6, 202):
                     cid = str(_safe(lambda: sh.Cells(r, 1).Text, "") or "").strip()
                     if not cid:
                         continue
@@ -188,7 +269,7 @@ def office_snapshot(host: str, path: Path) -> dict[str, Any]:
     finally:
         if book is not None:
             _safe(lambda: book.Close(False))
-        if app is not None:
+        if owned_pid is not None and _safe(lambda: idle_office(app, owned_pid)):
             _safe(lambda: app.Quit())
 
 
@@ -259,7 +340,7 @@ def run_office_verification(mode: str, staged: Path, saved: Path) -> tuple[str, 
             return f"Excel {base.get('version', '')}".strip(), runs, diffs
         # 若本机 Excel COM 受策略/受保护视图限制连原文件都打不开，自动降级 WPS 验证并如实标注
         excel_err = base.get("error", "unknown")
-        notes.append(f"Excel COM 未能打开原文件（环境策略/受保护视图限制），已自动切换 WPS 复核：{excel_err}")
+        notes.append(f"Excel COM 未能打开原文件，已自动切换 WPS 复核。{excel_err}")
         wbase = office_snapshot("wps", staged)
         wout = office_snapshot("wps", saved)
         wdiffs = diff_office(wbase, wout)
@@ -278,6 +359,74 @@ def run_office_verification(mode: str, staged: Path, saved: Path) -> tuple[str, 
     return " + ".join(labels), runs, all_diffs
 
 
+REGISTERED_POINTS = {
+    "01_formula_engine.xlsx": {f"CHK-{n:03}" for n in range(1, 11)},
+    "02_rendering_layout.xlsx": {"V02", "V03", "V04", "V05", "V15"},
+    "03_data_pivots.xlsx": ({f"D{n:03}" for n in range(1, 17)}
+                            | {f"R{n}" for n in range(1, 9)} | {f"M{n}" for n in range(1, 13)}),
+}
+
+
+def checkpoint_issues(probe: dict[str, Any], sample: str) -> list[str]:
+    issues = []
+    required = REGISTERED_POINTS.get(sample)
+    points, reloaded = probe["checkpoints"], probe["reload_checkpoints"]
+    for label, cp in [("重算", points), ("保存重开", reloaded)]:
+        ids = cp["ids"]
+        if cp["failed"] or len(ids) != len(set(ids)):
+            issues.append(f"{label}检查点失败或编号重复，已通过 {cp['passed']}/{cp['total']}")
+        if required is not None and (not cp["present"] or set(ids) != required):
+            issues.append(f"{label}检查点编号与清单不符，应有 {len(required)} 项，实有 {len(set(ids))} 项")
+    if points["present"] != reloaded["present"] or set(points["ids"]) != set(reloaded["ids"]):
+        issues.append("保存重开后检查点清单已改变")
+    if sample == "01_formula_engine.xlsx" and not any(
+            item["name"] == "deep_chain_B14_plus_1_and_restore" and item["passed"] is True
+            for item in probe["mutations"]):
+        issues.append("缺少 B14 到 C10 的深度依赖链改动与还原验证")
+    if sample == "03_data_pivots.xlsx" and (probe["pivots"] != 4 or len(probe["pivot_checks"]) != 4):
+        issues.append("透视样本须完整核对 4 张透视表")
+    if sample == "02_rendering_layout.xlsx" and (probe["charts"], probe["tables"], probe["notes"]) != (45, 14, 48):
+        issues.append("版式样本须包含 45 张图表、14 张表和 48 条批注")
+    return issues
+
+
+def office_issues(sample: str, base: dict[str, Any], saved: dict[str, Any]) -> list[str]:
+    issues = []
+    required = REGISTERED_POINTS.get(sample)
+    before, after = base["checkpoints"], saved["checkpoints"]
+    for label, items in (("原件", before), ("保存副本", after)):
+        ids = {item["id"] for item in items}
+        if len(items) != len(ids) or (required is not None and ids != required):
+            issues.append(f"{label}检查点编号缺失、重复或与固定样本不符")
+        for item in items:
+            if "status" in item and item["status"].strip().upper() != "PASS":
+                issues.append(f"{label}检查点 {item['id']} 未通过")
+    if {x["id"]: x for x in before} != {x["id"]: x for x in after}:
+        issues.append("保存副本的检查点、结果或基准值改变")
+
+    orig = {s["name"]: s for s in base["sheets"]}
+    copy = {s["name"]: s for s in saved["sheets"]}
+    if (base["sheet_count"] != saved["sheet_count"] or orig.keys() != copy.keys()
+            or len(orig) != base["sheet_count"] or len(copy) != saved["sheet_count"]):
+        issues.append("工作表数量或名称改变")
+    if sample == "02_rendering_layout.xlsx":
+        dimensions = ("charts", "tables", "comments", "cf")
+        if tuple(sum(s[k] for s in orig.values()) for k in dimensions) != (45, 14, 48, 267):
+            issues.append("版式样本原件的图表、表格、批注或条件格式缺少实测证据")
+        for name in orig.keys() & copy.keys():
+            for key in (*dimensions, "page"):
+                if (orig[name][key] != copy[name][key]
+                        or (key == "page" and not all(orig[name][key].values()))):
+                    issues.append(f"版式样本 {name} 的 {key} 发生变化或未读取")
+    if sample == "03_data_pivots.xlsx":
+        if sum(len(s["pivots"]) for s in orig.values()) != 4:
+            issues.append("原件未读到全部透视表")
+        for name in orig.keys() & copy.keys():
+            if any(orig[name][key] != copy[name][key] for key in ("pivots", "tables", "visible")):
+                issues.append(f"透视样本 {name} 的透视字段、表格或可见性改变")
+    return issues
+
+
 def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str, Any]]) -> tuple[bool, list[str]]:
     hard_issues: list[str] = []
     if probe.get("load_fatal"):
@@ -288,11 +437,8 @@ def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str,
         hard_issues.append(f"重开后工作表数量变化：{probe.get('sheets')} -> {probe.get('reload_sheets')}")
     if probe.get("pivots") != probe.get("reload_pivots"):
         hard_issues.append(f"重开后透视表数量变化：{probe.get('pivots')} -> {probe.get('reload_pivots')}")
-    cp = probe.get("checkpoints", {})
-    if cp.get("present") and cp.get("failed", 0) > 0:
-        hard_issues.append(
-            f"核心检查点未全部通过：{cp.get('passed', 0)}/{cp.get('total', 0)} PASS（{cp.get('failed', 0)} 项失败）"
-        )
+    sample = Path(probe["input"]).name.casefold()
+    hard_issues.extend(checkpoint_issues(probe, sample))
     for m in probe.get("mutations", []):
         if not m.get("passed"):
             hard_issues.append(f"交互改动传播失败：{m.get('name')} ({m.get('detail')})")
@@ -314,9 +460,10 @@ def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str,
             hard_issues.append(f"{run['host'].upper()} 打开原文件失败：{run['base'].get('error')}")
         elif not run["saved"].get("ok"):
             hard_issues.append(f"{run['host'].upper()} 打开保存副本失败：{run['saved'].get('error')}")
-        for d in run.get("diffs", []):
-            if "缺少工作表" in d or "工作表数量不一致" in d:
-                hard_issues.append(f"{run['host'].upper()} 结构阻断：{d}")
+        else:
+            blockers = office_issues(sample, run["base"], run["saved"])
+            run["blockers"] = blockers
+            hard_issues.extend(f"{run['host'].upper()} {problem}" for problem in blockers)
     return len(hard_issues) == 0, hard_issues
 
 
@@ -327,19 +474,23 @@ def read_probe_result(staged: Path, saved: Path, report: Path, saved_digest: byt
             or data.get("output_sha256") != saved_digest.hex()):
         raise ValueError(f"探针报告与本轮输入、保存副本不匹配：{staged.name}")
     counts = ("load_ms", "save_ms", "recalc_ms", "sheets", "reload_sheets", "formulas", "charts",
-              "pivots", "reload_pivots", "load_problem_count", "reload_problem_count")
+              "pivots", "reload_pivots", "tables", "notes", "load_problem_count", "reload_problem_count")
     lists = ("load_problems_sample", "mutations", "pivot_checks", "filter_date_checks")
-    cp = data.get("checkpoints")
     if (any(type(data.get(k)) is not int or data[k] < 0 for k in counts)
             or any(not isinstance(data.get(k), list) for k in lists)
             or any(not isinstance(data.get(k), bool) for k in ("load_fatal", "reload_fatal"))
-            or not isinstance(cp, dict) or not isinstance(cp.get("present"), bool)
-            or not isinstance(cp.get("failures"), list)
-            or any(type(cp.get(k)) is not int or cp[k] < 0 for k in ("total", "passed", "failed"))
-            or cp["total"] != cp["passed"] + cp["failed"] or cp["failed"] != len(cp["failures"])
-            or (not cp["present"] and cp["total"] != 0)
             or data["pivots"] != len(data["pivot_checks"])):
         raise ValueError(f"探针报告缺少有效验收结果：{staged.name}")
+    for section in ("checkpoints", "reload_checkpoints"):
+        cp = data.get(section)
+        if (not isinstance(cp, dict) or not isinstance(cp.get("present"), bool)
+                or not isinstance(cp.get("failures"), list)
+                or not isinstance(cp.get("ids"), list)
+                or not all(isinstance(item, str) and item.strip() for item in cp["ids"])
+                or any(type(cp.get(k)) is not int or cp[k] < 0 for k in ("total", "passed", "failed"))
+                or cp["total"] != len(cp["ids"]) or cp["total"] != cp["passed"] + cp["failed"]
+                or cp["failed"] != len(cp["failures"]) or (not cp["present"] and cp["total"] != 0)):
+            raise ValueError(f"探针报告缺少有效的 {section} 检查点 {staged.name}")
     check_workbook(saved)
     return data
 
@@ -349,6 +500,9 @@ def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: d
         "# CELLAN 端到端工作簿验收报告",
         "",
         f"- **运行时间**：{meta['timestamp']}",
+        f"- 候选 {meta['candidate']['commit']}，工作树含改动 {meta['candidate']['dirty']}",
+        f"- 探针 {meta['probe']['path']}，SHA-256 {meta['probe']['sha256']}",
+        f"- 选择 {meta['selected_count']} 份，归档 {meta['archived_count']} 份，探针失败 {len(meta['probe_failures'])} 份",
         f"- **只读样本源**：`{meta['acceptance_dir']}`",
         f"- **演练输出目录**：`{meta['work_dir']}`",
         f"- **Office COM 模式**：`{meta['host_mode']}`",
@@ -405,6 +559,9 @@ def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: d
         if p["mutations"]:
             for m in p["mutations"]:
                 lines.append(f"- 交互改动探针 `{m['name']}`：**{'PASS' if m['passed'] else 'FAIL'}**（{m['detail']}）")
+        reopened = p["reload_checkpoints"]
+        if reopened["present"]:
+            lines.append(f"- 保存重开通过 {reopened['passed']}/{reopened['total']} 项检查点")
         if p["checkpoints"]["failures"]:
             lines.append(f"- 核心检查点未通过项（{len(p['checkpoints']['failures'])}）：")
             for f in p["checkpoints"]["failures"][:10]:
@@ -454,8 +611,8 @@ def main() -> int:
     ap.add_argument("--work-dir", default=r"D:\CELLAN-build\acceptance-run", help="演练与报告输出目录（默认 D 盘）")
     ap.add_argument(
         "--target-dir",
-        default=os.environ.get("CARGO_TARGET_DIR", r"D:\CELLAN-build\target-acceptance"),
-        help="Cargo 编译产物目录（默认 D 盘）",
+        default=None,
+        help="默认使用当前工作树 target，可指定其子目录，相对路径从工作树根目录起算",
     )
     ap.add_argument("--only", help="只跑指定文件名子串（逗号分隔），未命中时停止")
     ap.add_argument(
@@ -480,20 +637,22 @@ def main() -> int:
         return 2
 
     work_dir = Path(args.work_dir).absolute()
-    target_dir = Path(args.target_dir).absolute()
     selected = src_files
     if args.only is not None:
         tokens = [t.strip() for t in args.only.split(",") if t.strip()]
         selected = [p for p in src_files if any(tok in p.name for tok in tokens)]
-        if not selected:
-            print(f"[error] --only 未匹配任何样本：{args.only!r}", file=sys.stderr)
+        if not selected or any(not any(tok in p.name for p in selected) for tok in tokens):
+            print(f"[error] --only 有条件未匹配任何样本 {args.only!r}", file=sys.stderr)
             return 2
 
     try:
         # 先确认四个工作子树、编译位置及报告均与样本分离，含目录联接和文件硬链接。
         dirs = [work_dir / name for name in ("stage", "saved", "json", "temp")]
         reports = [work_dir / "report.json", work_dir / "report.md"]
+        target_dir = local_target(args.target_dir)
         profile = target_dir / ("release" if args.release else "debug")
+        if profile.resolve() != profile or (profile / "examples").resolve() != profile / "examples":
+            raise ValueError("验收构建路径含指向其他目录的联接")
         check_paths([acc_dir, *src_files], [*dirs, *reports, profile])
         for directory in dirs:
             if directory.resolve() != work_dir.resolve() / directory.name:
@@ -509,7 +668,7 @@ def main() -> int:
         # 只清理由本次调用独占的临时目录，绝不递归删除调用方已有的目录。
         with tempfile.TemporaryDirectory(dir=work_dir, prefix=".cellan-run-") as session:
             return run_session(args, acc_dir, work_dir, target_dir, Path(session), src_files, selected, outputs)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
 
@@ -528,7 +687,10 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
             shutil.copyfileobj(original, copy)
         outputs.record(work_dir / "stage" / p.name, staged, source=p, allow_empty=True)
 
-    probe_exe = build_probe(target_dir, temp_dir, args.release)
+    source_version = candidate_source()
+    probe = build_probe(target_dir, temp_dir, args.release)
+    probe.verify()
+    outputs.protect_input(probe.path)
 
     results = []
     probe_failures = {}
@@ -541,11 +703,13 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
         final_xlsx, final_json = work_dir / "saved" / out_xlsx.name, work_dir / "json" / out_json.name
         if out_xlsx.exists() or out_json.exists():
             raise ValueError(f"本轮探针启动前已有结果：{staged.name}")
-        cmd = [str(probe_exe), str(staged), str(out_xlsx), "--json", str(out_json)]
+        cmd = [str(probe.path), str(staged), str(out_xlsx), "--json", str(out_json)]
         if args.refresh_pivots:
             cmd.append("--refresh-pivots")
         print(f"[probe] {staged.name} ...")
+        probe.verify()
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        probe.verify()
         if proc.returncode != 0:
             print(f"[fail] {staged.name} probe 失败：\n{proc.stderr or proc.stdout}", file=sys.stderr)
             probe_failures[staged.name] = proc.returncode
@@ -578,7 +742,16 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
             f"office={office_host}, diffs={len(office_diffs)})"
         )
 
+    if candidate_source() != source_version:
+        raise ValueError("验收期间候选提交或工作树状态已变化")
+    if len(selected) != len(results) + len(probe_failures):
+        raise ValueError("验收记录未覆盖全部所选样本")
     meta = {
+        "selected_count": len(selected),
+        "archived_count": len(results),
+        "candidate": source_version,
+        "probe": {"target": str(target_dir), "path": str(probe.path),
+                  "sha256": probe.digest.hex(), "profile": "release" if args.release else "debug"},
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "acceptance_dir": str(acc_dir),
         "work_dir": str(work_dir),

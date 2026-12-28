@@ -44,9 +44,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\office-session.ps1')
 
 # ---------------------------------------------------------------------------
-# Inline C# helper: fast exact-G17 JSON serializer + Win32 PID/codepage P/Invoke
+# Inline C# helper: fast exact-G17 JSON serializer + Win32 codepage P/Invoke
 # ---------------------------------------------------------------------------
 if (-not ('CellanOracleUtil' -as [type])) {
     Add-Type -ReferencedAssemblies ([System.Management.Automation.PSObject].Assembly.Location) -TypeDefinition @'
@@ -60,21 +61,11 @@ using System.Text;
 
 public static class CellanOracleUtil
 {
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
     [DllImport("kernel32.dll")]
     public static extern uint GetACP();
 
     [DllImport("kernel32.dll")]
     public static extern uint GetOEMCP();
-
-    public static int GetPidFromHwnd(long hwnd)
-    {
-        uint pid = 0;
-        GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
-        return (int)pid;
-    }
 
     public static string ToJson(object obj)
     {
@@ -553,6 +544,7 @@ function Invoke-EngineRun {
     $swTotal   = [System.Diagnostics.Stopwatch]::StartNew()
 
     $meta = [ordered]@{
+        inputs = $inputHashes
         engine = $EngineName
         available = $false
         progid = $null
@@ -583,55 +575,28 @@ function Invoke-EngineRun {
     } else {
         @('KET.Application', 'ket.Application', 'ET.Application')
     }
-    $procNames = if ($EngineName -eq 'excel') { @('EXCEL') } else { @('et', 'wps') }
 
-    $beforePids = New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($pn in $procNames) {
-        Get-Process -Name $pn -ErrorAction SilentlyContinue | ForEach-Object { [void]$beforePids.Add($_.Id) }
-    }
-
+    $session = $null
     $app = $null
     $workbooks = $null
     $wb = $null
     $wsScalar = $null
     $wsArray = $null
-    $owned = $false
-    $ownedPid = 0
     $tempFixture = $null
     $resultsById = @{}
 
     try {
-        $launchErr = $null
-        foreach ($pidName in $progIds) {
-            try {
-                $app = New-Object -ComObject $pidName
-                $meta.progid = $pidName
-                break
-            } catch {
-                $launchErr = $_.Exception.Message
-            }
-        }
-        if ($null -eq $app) {
-            $meta.error = "COM ProgID unavailable: $launchErr"
+        try {
+            $session = New-CellanOfficeSession $progIds
+        } catch {
+            $meta.error = $_.Exception.Message
             [System.IO.File]::WriteAllText($jsonlPath, '', [System.Text.UTF8Encoding]::new($false))
-            [System.IO.File]::WriteAllText($metaPath, [CellanOracleUtil]::ToJson($meta) + "`n", [System.Text.UTF8Encoding]::new($false))
             return $meta
         }
-
-        try {
-            $hwnd = [long]$app.Hwnd
-            if ($hwnd -ne 0) {
-                $ownedPid = [CellanOracleUtil]::GetPidFromHwnd($hwnd)
-                $meta.pid = $ownedPid
-            }
-        } catch { }
-
-        $wbCountBefore = 0
-        try { $wbCountBefore = [int]$app.Workbooks.Count } catch { }
-        if ($ownedPid -gt 0 -and (-not $beforePids.Contains($ownedPid)) -and $wbCountBefore -eq 0) {
-            $owned = $true
-        }
-        $meta.new_private_instance = $owned
+        $app = $session.App
+        $meta.progid = $session.ProgId
+        $meta.pid = $session.Process.Id
+        $meta.new_private_instance = $true
 
         # Configure COM app safely
         try { $app.Visible = $false } catch { }
@@ -1313,32 +1278,12 @@ function Invoke-EngineRun {
             FinalRelease-ComObj $wb
         }
         FinalRelease-ComObj $workbooks
-        if ($null -ne $app) {
-            if ($owned) {
-                try { $app.Quit() } catch { }
-            }
-            FinalRelease-ComObj $app
-        }
+        Close-CellanOfficeSession $session
         $wsScalar = $null; $wsArray = $null; $wb = $null; $workbooks = $null; $app = $null
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
-
-        # If our private owned instance is still lingering after Quit+GC, stop ONLY that exact PID
-        # and wait for full exit so file handles on _tmp_fixture_*.xlsx are cleanly released.
-        if ($owned -and $ownedPid -gt 0) {
-            Start-Sleep -Milliseconds 250
-            $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
-            if ($null -ne $proc) {
-                try { [void]$proc.WaitForExit(1500) } catch { }
-                $proc = Get-Process -Id $ownedPid -ErrorAction SilentlyContinue
-                if ($null -ne $proc) {
-                    try { Stop-Process -Id $ownedPid -Force -ErrorAction SilentlyContinue } catch { }
-                    try { [void]$proc.WaitForExit(3000) } catch { }
-                }
-            }
-        }
 
         if ($tempFixture -and (Test-Path -LiteralPath $tempFixture)) {
             for ($tryDel = 0; $tryDel -lt 8; $tryDel++) {
@@ -1369,6 +1314,10 @@ if (-not (Test-Path -LiteralPath $OutDir)) {
 }
 $outAbs = (Resolve-Path -LiteralPath $OutDir).Path
 
+$inputHashes = [ordered]@{
+    cases = if ($casesPath) { Get-CellanOfficeInputHash $casesPath } else { $null }
+    fixture = if ($fixtureAbs) { Get-CellanOfficeInputHash $fixtureAbs } else { $null }
+}
 $allCases = New-Object System.Collections.ArrayList
 $reader = New-Object System.IO.StreamReader($casesPath, [System.Text.Encoding]::UTF8)
 try {

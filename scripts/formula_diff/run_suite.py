@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import csv
 import json
 import os
 import re
@@ -24,9 +23,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from diff_engine import classify_case_3way, run_batch_diff, run_stateful_diff
+from output_paths import staged_files
+from reference_runs import (
+    batch_report, corpus_observations, frozen_cases, frozen_results, host_report,
+    new_trial, pinned_inputs, requested_engines,
+)
 from schema import (
     VOLATILE_FUNCTIONS,
     extract_functions,
@@ -86,7 +90,7 @@ def ensure_formula_diff_exe(repo_root: Path, exe_override: Optional[Path], skip_
         cargo_bin = str(Path.home() / ".cargo" / "bin")
         env["PATH"] = f"{cargo_bin};{env.get('PATH', '')}"
         run_cmd(
-            ["cargo", "build", "--offline", "--release", "-p", "sheetcore", "--example", "formula_diff"],
+            ["cargo", "build", "--offline", "--locked", "--release", "-p", "sheetcore", "--example", "formula_diff"],
             cwd=repo_root,
             env=env,
             label="Build release sheetcore --example formula_diff",
@@ -104,8 +108,7 @@ def run_pipeline_a_baseline(
     acceptance_dir: Path,
     work_dir: Path,
 ) -> Dict[str, Any]:
-    out = work_dir / "baseline"
-    out.mkdir(parents=True, exist_ok=True)
+    out = new_trial(work_dir, "baseline")
 
     bdir = acceptance_dir / DEFAULT_BASELINE_SUBDIR
     src_xlsx = bdir / "04_CELLAN_formula_diagnostics_6c645ee.xlsx"
@@ -115,90 +118,80 @@ def run_pipeline_a_baseline(
     compare_py = bdir / "compare_recalculated.py"
     core_ids_path = bdir / "core_case_ids.txt"
 
-    if not src_xlsx.exists():
-        return {"status": "skipped", "reason": f"Missing baseline workbook: {src_xlsx}"}
-
-    recalc_xlsx = out / "CELLAN_recalc.xlsx"
-    run_cmd(
-        [
-            str(formula_diff_exe),
-            "recalc-workbook",
-            "--input",
-            str(src_xlsx),
-            "--output",
-            str(recalc_xlsx),
-        ],
-        label="Pipeline (a): recalc-workbook on 17,579 baseline",
-    )
-
-    vs_excel_dir = out / "vs_excel"
-    run_cmd(
-        [
-            sys.executable,
-            str(compare_py),
-            str(recalc_xlsx),
-            "--manifest",
-            str(manifest),
-            "--reference",
-            str(excel_ref),
-            "--output",
-            str(vs_excel_dir),
-            "--include-passes",
-        ],
-        label="Pipeline (a): compare_recalculated.py vs Excel_reference.xlsx",
-    )
-    excel_summary = read_json(vs_excel_dir / "summary.json")
-
-    wps_summary = None
-    vs_wps_dir = out / "vs_wps"
+    required = [src_xlsx, excel_ref, manifest, compare_py, core_ids_path]
     if wps_ref.exists():
-        # WPS_saved.xlsx contains an isolated UTF-16 surrogate (\ud83d from UNICHAR/LEFT).
-        # Run the exact original read-only compare_recalculated.py with errors='backslashreplace'
-        # applied strictly when encoding differences.csv (matching historical compare_wps_utf8.py).
-        vs_wps_dir.mkdir(parents=True, exist_ok=True)
-        helper_code = (
-            "from pathlib import Path\n"
-            "from unittest.mock import patch\n"
-            "import runpy, sys\n"
-            "cmp_path, wb, mf, ref, outdir = sys.argv[1:6]\n"
-            "csv_target = Path(outdir) / 'differences.csv'\n"
-            "orig_open = Path.open\n"
-            "def safe_open(self, mode='r', *a, **kw):\n"
-            "    if self == csv_target and mode == 'w': kw['errors'] = 'backslashreplace'\n"
-            "    return orig_open(self, mode, *a, **kw)\n"
-            "sys.argv = [cmp_path, wb, '--manifest', mf, '--reference', ref, '--output', outdir, '--include-passes']\n"
-            "with patch.object(Path, 'open', safe_open): runpy.run_path(cmp_path, run_name='__main__')\n"
+        required.append(wps_ref)
+    with pinned_inputs(*required) as digests:
+        core_ids, universe = frozen_cases(bdir, digests)
+        recalc_xlsx = out / "CELLAN_recalc.xlsx"
+        run_cmd(
+            [
+                str(formula_diff_exe),
+                "recalc-workbook",
+                "--input",
+                str(src_xlsx),
+                "--output",
+                str(recalc_xlsx),
+            ],
+            label="Pipeline (a): recalc-workbook on 17,579 baseline",
         )
+
+        vs_excel_dir = out / "vs_excel"
         run_cmd(
             [
                 sys.executable,
-                "-c",
-                helper_code,
                 str(compare_py),
                 str(recalc_xlsx),
+                "--manifest",
                 str(manifest),
-                str(wps_ref),
-                str(vs_wps_dir),
+                "--reference",
+                str(excel_ref),
+                "--output",
+                str(vs_excel_dir),
+                "--include-passes",
             ],
-            label="Pipeline (a): compare_recalculated.py vs WPS_saved.xlsx (surrogate-safe)",
+            label="Pipeline (a): compare_recalculated.py vs Excel_reference.xlsx",
         )
-        wps_summary = read_json(vs_wps_dir / "summary.json")
+        excel_summary = read_json(vs_excel_dir / "summary.json")
 
-    # Apply strict 14,737 core_case_ids.txt gate (never trust exit code 0 alone!)
-    core_ids: Set[str] = set()
-    if core_ids_path.exists():
-        core_ids = {ln.strip() for ln in core_ids_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()}
+        wps_summary = None
+        vs_wps_dir = out / "vs_wps"
+        if wps_ref.exists():
+            # WPS_saved.xlsx contains an isolated UTF-16 surrogate (\ud83d from UNICHAR/LEFT).
+            # Run the exact original read-only compare_recalculated.py with errors='backslashreplace'
+            # applied strictly when encoding differences.csv (matching historical compare_wps_utf8.py).
+            vs_wps_dir.mkdir(parents=True, exist_ok=True)
+            helper_code = (
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "import runpy, sys\n"
+                "cmp_path, wb, mf, ref, outdir = sys.argv[1:6]\n"
+                "csv_target = Path(outdir) / 'differences.csv'\n"
+                "orig_open = Path.open\n"
+                "def safe_open(self, mode='r', *a, **kw):\n"
+                "    if self == csv_target and mode == 'w': kw['errors'] = 'backslashreplace'\n"
+                "    return orig_open(self, mode, *a, **kw)\n"
+                "sys.argv = [cmp_path, wb, '--manifest', mf, '--reference', ref, '--output', outdir, '--include-passes']\n"
+                "with patch.object(Path, 'open', safe_open): runpy.run_path(cmp_path, run_name='__main__')\n"
+            )
+            run_cmd(
+                [
+                    sys.executable,
+                    "-c",
+                    helper_code,
+                    str(compare_py),
+                    str(recalc_xlsx),
+                    str(manifest),
+                    str(wps_ref),
+                    str(vs_wps_dir),
+                ],
+                label="Pipeline (a): compare_recalculated.py vs WPS_saved.xlsx (surrogate-safe)",
+            )
+            wps_summary = read_json(vs_wps_dir / "summary.json")
 
-    excel_rows: Dict[str, Dict[str, str]] = {}
-    with (vs_excel_dir / "differences.csv").open("r", encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            excel_rows[row["id"]] = row
-
-    wps_rows: Dict[str, Dict[str, str]] = {}
-    if wps_summary and (vs_wps_dir / "differences.csv").exists():
-        with (vs_wps_dir / "differences.csv").open("r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                wps_rows[row["id"]] = row
+        excel_rows = frozen_results(vs_excel_dir, universe, excel_summary)
+        if wps_summary is not None:
+            frozen_results(vs_wps_dir, universe, wps_summary)
 
     core_status_counts = collections.Counter()
     core_ref_diff = 0
@@ -209,9 +202,9 @@ def run_pipeline_a_baseline(
             core_status_counts["MISSING"] += 1
             continue
         core_status_counts[r["status"]] += 1
-        if r.get("reference_match") == "False":
+        if r.get("reference_match") != "True":
             core_ref_diff += 1
-        if r["status"] != "PASS" or r.get("reference_match") == "False":
+        if r["status"] != "PASS" or r.get("reference_match") != "True":
             if len(core_non_pass_samples) < 20:
                 core_non_pass_samples.append(
                     {
@@ -239,6 +232,7 @@ def run_pipeline_a_baseline(
 
     result = {
         "status": "ok",
+        "output_dir": str(out),
         "gate_passed": gate_passed,
         "total_cases": excel_summary.get("cases", 0),
         "all_counts_vs_excel": counts,
@@ -248,6 +242,7 @@ def run_pipeline_a_baseline(
         "formula_changed": formula_changed,
         "no_cache": no_cache,
         "core_total": len(core_ids),
+        "inputs": {p.relative_to(bdir).as_posix(): v for p, v in digests.items()},
         "core_pass": core_pass,
         "core_ref_diff_vs_excel": core_ref_diff,
         "core_status_counts": dict(core_status_counts),
@@ -274,8 +269,7 @@ def run_pipeline_b_corpus(
     verify_limit_per_book: int = 80,
     corpus_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    out = work_dir / "corpus"
-    out.mkdir(parents=True, exist_ok=True)
+    out = new_trial(work_dir, "corpus")
     verify_ps1 = scripts_dir / "verify_corpus_com.ps1"
 
     book_reports: List[Dict[str, Any]] = []
@@ -291,17 +285,18 @@ def run_pipeline_b_corpus(
         book_dir = out / f"book_{idx:02d}"
         book_dir.mkdir(parents=True, exist_ok=True)
 
-        run_cmd(
-            [
-                str(formula_diff_exe),
-                "scan-corpus",
-                "--input",
-                str(wb_path),
-                "--output",
-                str(book_dir),
-            ],
-            label=f"Pipeline (b): scan-corpus {wb_name}",
-        )
+        with pinned_inputs(wb_path) as observed:
+            run_cmd(
+                [
+                    str(formula_diff_exe),
+                    "scan-corpus",
+                    "--input",
+                    str(wb_path),
+                    "--output",
+                    str(book_dir),
+                ],
+                label=f"Pipeline (b): scan-corpus {wb_name}",
+            )
 
         scan_summary = read_json(book_dir / "summary.json") if (book_dir / "summary.json").exists() else {}
         cells_path = book_dir / "cells.jsonl"
@@ -309,80 +304,103 @@ def run_pipeline_b_corpus(
 
         # Partition non-matches: external links vs internal diffs; pick diverse sample per cluster for COM verification
         ext_link_diffs = 0
-        internal_diffs: List[Dict[str, Any]] = []
+        internal_diffs = 0
         status_counts = collections.Counter()
         per_cluster_taken = collections.Counter()
         verify_targets: List[Dict[str, Any]] = []
 
-        if cells_path.exists():
-            with cells_path.open("r", encoding="utf-8-sig") as f:
-                for line in f:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    row = json.loads(s)
-                    st = row.get("status", "unknown")
-                    status_counts[st] += 1
-                    totals[st] += 1
-                    if st not in diff_statuses:
-                        continue
-                    fm = str(row.get("formula") or "")
-                    if row.get("has_external_link") or _EXT_LINK_RE.search(fm):
-                        ext_link_diffs += 1
-                        continue
-                    internal_diffs.append(row)
-                    ckey = str(row.get("cluster_key") or f"{row.get('function')}:{row.get('diff_pattern')}")
-                    if per_cluster_taken[ckey] < 5 and len(verify_targets) < verify_limit_per_book:
-                        per_cluster_taken[ckey] += 1
-                        cid = f"CORP-{idx:02d}-{len(verify_targets)+1:04d}"
-                        verify_targets.append(
-                            {
-                                "id": cid,
-                                "workbook": wb_name,
-                                "sheet": row["sheet"],
-                                "cell": row["cell"],
-                                "formula": fm,
-                                "function": row.get("function") or (extract_functions(fm)[0] if extract_functions(fm) else "EXPR"),
-                                "volatile": bool(row.get("volatile", False)),
-                                "cached": normalize_value(row.get("cached")),
-                                "recalculated": normalize_value(row.get("recalculated")),
-                                "cluster_key": ckey,
-                                "tol_class": tol_class_for_functions(extract_functions(fm)),
-                            }
-                        )
+        if not cells_path.exists() or not scan_summary:
+            raise ValueError(f"Missing scan results for {wb_name}")
+        with cells_path.open("r", encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                row = json.loads(s)
+                st = row.get("status", "unknown")
+                status_counts[st] += 1
+                totals[st] += 1
+                if st not in diff_statuses:
+                    continue
+                fm = str(row.get("formula") or "")
+                if row.get("has_external_link") or _EXT_LINK_RE.search(fm):
+                    ext_link_diffs += 1
+                    continue
+                internal_diffs += 1
+                ckey = str(row.get("cluster_key") or f"{row.get('function')}:{row.get('diff_pattern')}")
+                if per_cluster_taken[ckey] < 5 and len(verify_targets) < verify_limit_per_book:
+                    per_cluster_taken[ckey] += 1
+                    cid = f"CORP-{idx:02d}-{len(verify_targets)+1:04d}"
+                    verify_targets.append(
+                        {
+                            "id": cid,
+                            "workbook": wb_name,
+                            "sheet": row["sheet"],
+                            "cell": row["cell"],
+                            "formula": fm,
+                            "function": row.get("function") or (extract_functions(fm)[0] if extract_functions(fm) else "EXPR"),
+                            "volatile": bool(row.get("volatile", False)),
+                            "cached": normalize_value(row.get("cached")),
+                            "recalculated": normalize_value(row.get("recalculated")),
+                            "cluster_key": ckey,
+                            "tol_class": tol_class_for_functions(extract_functions(fm)),
+                        }
+                    )
 
+        if scan_summary.get("formula_cells") != sum(status_counts.values()):
+            raise ValueError(f"Scan count mismatch for {wb_name}")
+
+        errors = []
+        verified_rows = []
         com_verdicts = collections.Counter()
         com_bug_samples: List[Dict[str, Any]] = []
         if verify_targets:
             targets_path = book_dir / "verify_targets.jsonl"
             write_jsonl(targets_path, verify_targets)
-            run_cmd(
-                [
-                    "powershell.exe",
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    str(verify_ps1),
-                    "-Engine",
-                    engine,
-                    "-Workbook",
-                    str(wb_path),
-                    "-Targets",
-                    str(targets_path),
-                    "-OutDir",
-                    str(book_dir),
-                ],
-                label=f"Pipeline (b): live COM verify {len(verify_targets)} diffs in {wb_name}",
-            )
-            e_map = {r["id"]: r for r in read_jsonl(book_dir / "corpus_excel.jsonl")} if (book_dir / "corpus_excel.jsonl").exists() else {}
-            w_map = {r["id"]: r for r in read_jsonl(book_dir / "corpus_wps.jsonl")} if (book_dir / "corpus_wps.jsonl").exists() else {}
-            e_meta_b = read_json(book_dir / "corpus_excel.meta.json") if (book_dir / "corpus_excel.meta.json").exists() else None
-            w_meta_b = read_json(book_dir / "corpus_wps.meta.json") if (book_dir / "corpus_wps.meta.json").exists() else None
+            with pinned_inputs(wb_path, targets_path) as hashes:
+                if hashes[wb_path] != observed[wb_path]:
+                    raise ValueError(f"Workbook changed after scan: {wb_name}")
+                inputs = {"targets": hashes[targets_path], "workbook": hashes[wb_path]}
+                try:
+                    run_cmd(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            str(verify_ps1),
+                            "-Engine",
+                            engine,
+                            "-Workbook",
+                            str(wb_path),
+                            "-Targets",
+                            str(targets_path),
+                            "-OutDir",
+                            str(book_dir),
+                        ],
+                        label=f"Pipeline (b): live COM verify {len(verify_targets)} diffs in {wb_name}",
+                    )
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+                measurements = {}
+                for host in requested_engines(engine):
+                    try:
+                        measurements[host] = corpus_observations(book_dir, host, verify_targets, inputs, wb_path.name)
+                    except (OSError, ValueError) as exc:
+                        errors.append(f"{host}: {exc}")
+                e_map, e_meta_b = measurements.get("excel", ({}, None))
+                w_map, w_meta_b = measurements.get("wps", ({}, None))
             e_unsup_b = unsupported_functions_for_engine("excel", e_meta_b)
             w_unsup_b = unsupported_functions_for_engine("wps", w_meta_b)
-            verified_rows = []
             for t in verify_targets:
+                missing = [name for name in requested_engines(engine)
+                           if t["id"] not in measurements.get(name, ({}, None))[0]]
+                if missing:
+                    errors.append(f"{t['id']} missing result from {', '.join(missing)}")
+                if t["id"] not in e_map and t["id"] not in w_map:
+                    continue
                 c_rec = {"id": t["id"], "status": "ok", "result": t["recalculated"]}
                 v = classify_case_3way(
                     t, c_rec, e_map.get(t["id"]), w_map.get(t["id"]),
@@ -404,8 +422,11 @@ def run_pipeline_b_corpus(
                 "formula_cells_scanned": sum(status_counts.values()),
                 "status_counts": dict(status_counts),
                 "external_link_diffs": ext_link_diffs,
-                "internal_diffs": len(internal_diffs),
-                "com_verified_sample": len(verify_targets),
+                "internal_diffs": internal_diffs,
+                "com_requested": len(verify_targets),
+                "com_verified_sample": len(verified_rows),
+                "com_errors": errors,
+                "input_sha256": observed[wb_path],
                 "com_verdict_counts": dict(com_verdicts),
                 "com_bug_samples": com_bug_samples,
                 "scan_summary_path": str(book_dir / "summary.json"),
@@ -414,6 +435,9 @@ def run_pipeline_b_corpus(
 
     result = {
         "status": "ok",
+        "output_dir": str(out),
+        "incomplete": not book_reports or any(b["status"] != "ok" or b.get("com_errors") for b in book_reports),
+        "total_com_requested": sum(b.get("com_requested", 0) for b in book_reports),
         "workbooks_scanned": sum(1 for b in book_reports if b.get("status") == "ok"),
         "total_formula_cells": sum(totals.values()),
         "total_status_counts": dict(totals),
@@ -423,6 +447,7 @@ def run_pipeline_b_corpus(
         "total_com_confirmed_cellan_bugs": sum(b.get("com_verdict_counts", {}).get("CELLAN_BUG", 0) for b in book_reports),
         "workbooks": book_reports,
     }
+    result["status"] = "incomplete" if result["incomplete"] else "ok"
     write_json(out / "corpus_dashboard.json", result)
     return result
 
@@ -430,6 +455,51 @@ def run_pipeline_b_corpus(
 # ---------------------------------------------------------------------------
 # Pipeline (c): 10,000+ Full Function Boundary Matrix 3-Way Diff
 # ---------------------------------------------------------------------------
+def compare_batch(scripts_dir: Path, formula_diff_exe: Path, out: Path, engine: str):
+    cases = out / "cases.jsonl"
+    fixture = out / "fixture.xlsx"
+    actual = out / "actual.jsonl"
+    with pinned_inputs(cases, fixture) as hashes:
+        run_cmd(
+            [
+                str(formula_diff_exe),
+                "eval-batch",
+                "--cases",
+                str(out / "cases.jsonl"),
+                "--fixture",
+                str(out / "fixture.xlsx"),
+                "--output",
+                str(out / "actual.jsonl"),
+            ],
+            label=f"Pipeline: CELLAN formula_diff eval-batch ({out.parent.name})",
+        )
+        run_cmd(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(scripts_dir / "oracle_com.ps1"),
+                "-Engine",
+                engine,
+                "-Cases",
+                str(out / "cases.jsonl"),
+                "-Fixture",
+                str(out / "fixture.xlsx"),
+                "-OutDir",
+                str(out),
+            ],
+            label=f"Pipeline: oracle_com.ps1 -{engine} ({out.parent.name})",
+        )
+        inputs = {"cases": hashes[cases], "fixture": hashes[fixture]}
+        paths = [actual] + [out / f"oracle_{e}.jsonl" for e in requested_engines(engine)]
+        with pinned_inputs(*paths, *(path.with_suffix(".meta.json") for path in paths)):
+            excel, wps = batch_report(out, engine, inputs)
+            return run_batch_diff(cases, actual, excel, wps, out)
+
+
 def run_pipeline_c_matrix(
     repo_root: Path,
     scripts_dir: Path,
@@ -437,47 +507,13 @@ def run_pipeline_c_matrix(
     work_dir: Path,
     engine: str,
 ) -> Dict[str, Any]:
-    out = work_dir / "matrix"
-    out.mkdir(parents=True, exist_ok=True)
+    out = new_trial(work_dir, "matrix")
     run_cmd(
         [sys.executable, str(scripts_dir / "gen_matrix.py"), "--repo-root", str(repo_root), "--out-dir", str(out)],
         label="Pipeline (c): gen_matrix.py (500 functions)",
     )
-    run_cmd(
-        [
-            str(formula_diff_exe),
-            "eval-batch",
-            "--cases",
-            str(out / "cases.jsonl"),
-            "--fixture",
-            str(out / "fixture.xlsx"),
-            "--output",
-            str(out / "actual.jsonl"),
-        ],
-        label="Pipeline (c): CELLAN formula_diff eval-batch (matrix)",
-    )
-    run_cmd(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(scripts_dir / "oracle_com.ps1"),
-            "-Engine",
-            engine,
-            "-Cases",
-            str(out / "cases.jsonl"),
-            "-Fixture",
-            str(out / "fixture.xlsx"),
-            "-OutDir",
-            str(out),
-        ],
-        label=f"Pipeline (c): oracle_com.ps1 -{engine} (matrix)",
-    )
-    e_path = out / "oracle_excel.jsonl"
-    w_path = out / "oracle_wps.jsonl"
-    summary = run_batch_diff(out / "cases.jsonl", out / "actual.jsonl", e_path if e_path.exists() else None, w_path if w_path.exists() else None, out)
+    summary = compare_batch(scripts_dir, formula_diff_exe, out, engine)
+    summary["output_dir"] = str(out)
     summary["matrix_stats"] = read_json(out / "matrix_stats.json")
     return summary
 
@@ -494,11 +530,8 @@ def run_pipeline_d_fuzz(
     seed: int,
     max_shrink: int,
 ) -> Dict[str, Any]:
-    out = work_dir / "fuzz"
-    out.mkdir(parents=True, exist_ok=True)
-    matrix_fixture = work_dir / "matrix" / "fixture.xlsx"
-    matrix_map = work_dir / "matrix" / "fixture_map.json"
-
+    out = new_trial(work_dir, "fuzz")
+    fixture_path = out / "fixture.xlsx"
     gen_cmd = [
         sys.executable,
         str(scripts_dir / "gen_fuzz.py"),
@@ -509,53 +542,15 @@ def run_pipeline_d_fuzz(
         "--seed",
         str(seed),
     ]
-    if matrix_fixture.exists() and matrix_map.exists():
-        gen_cmd += ["--fixture", str(matrix_fixture), "--fixture-map", str(matrix_map)]
-        fixture_path = matrix_fixture
-    else:
-        fixture_path = out / "fixture.xlsx"
     run_cmd(gen_cmd, label=f"Pipeline (d): gen_fuzz.py (count={fuzz_count}, seed={seed})")
 
-    run_cmd(
-        [
-            str(formula_diff_exe),
-            "eval-batch",
-            "--cases",
-            str(out / "cases.jsonl"),
-            "--fixture",
-            str(fixture_path),
-            "--output",
-            str(out / "actual.jsonl"),
-        ],
-        label="Pipeline (d): CELLAN formula_diff eval-batch (fuzz)",
-    )
-    run_cmd(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(scripts_dir / "oracle_com.ps1"),
-            "-Engine",
-            engine,
-            "-Cases",
-            str(out / "cases.jsonl"),
-            "-Fixture",
-            str(fixture_path),
-            "-OutDir",
-            str(out),
-        ],
-        label=f"Pipeline (d): oracle_com.ps1 -{engine} (fuzz)",
-    )
-    e_path = out / "oracle_excel.jsonl"
-    w_path = out / "oracle_wps.jsonl"
-    summary = run_batch_diff(out / "cases.jsonl", out / "actual.jsonl", e_path if e_path.exists() else None, w_path if w_path.exists() else None, out)
+    summary = compare_batch(scripts_dir, formula_diff_exe, out, engine)
+    summary["output_dir"] = str(out)
     summary["fuzz_stats"] = read_json(out / "fuzz_stats.json")
 
     # Auto-shrink top CELLAN_BUG buckets from fuzz (export JSONL compatible with formula_diff_regression.rs)
     shrink_dir = out / "shrink"
-    reg_export = work_dir / "minimized_regression.jsonl"
+    reg_export = out / "minimized_regression.jsonl"
     if summary.get("cellan_bug_total", 0) > 0 and max_shrink > 0:
         run_cmd(
             [
@@ -594,47 +589,61 @@ def run_pipeline_e_stateful(
     work_dir: Path,
     engine: str,
 ) -> Dict[str, Any]:
-    out = work_dir / "stateful"
-    out.mkdir(parents=True, exist_ok=True)
+    out = new_trial(work_dir, "stateful")
     plan_path = out / "plan.json"
     run_cmd([sys.executable, str(scripts_dir / "gen_stateful.py"), "--out", str(plan_path)], label="Pipeline (e): gen_stateful.py")
-    run_cmd(
-        [
-            str(formula_diff_exe),
-            "stateful-diff",
-            "--plan",
-            str(plan_path),
-            "--output",
-            str(out / "snapshots_cellan.jsonl"),
-        ],
-        label="Pipeline (e): CELLAN formula_diff stateful-diff",
-    )
-    run_cmd(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(scripts_dir / "stateful_oracle.ps1"),
-            "-Engine",
-            engine,
-            "-Plan",
-            str(plan_path),
-            "-OutDir",
-            str(out),
-        ],
-        label=f"Pipeline (e): stateful_oracle.ps1 -{engine}",
-    )
-    e_path = out / "snapshots_excel.jsonl"
-    w_path = out / "snapshots_wps.jsonl"
-    return run_stateful_diff(out / "snapshots_cellan.jsonl", e_path if e_path.exists() else None, w_path if w_path.exists() else None, out)
+    with pinned_inputs(plan_path) as hashes:
+        run_cmd(
+            [
+                str(formula_diff_exe),
+                "stateful-diff",
+                "--plan",
+                str(plan_path),
+                "--output",
+                str(out / "snapshots_cellan.jsonl"),
+            ],
+            label="Pipeline (e): CELLAN formula_diff stateful-diff",
+        )
+        errors = []
+        try:
+            run_cmd(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(scripts_dir / "stateful_oracle.ps1"),
+                    "-Engine",
+                    engine,
+                    "-Plan",
+                    str(plan_path),
+                    "-OutDir",
+                    str(out),
+                ],
+                label=f"Pipeline (e): stateful_oracle.ps1 -{engine}",
+            )
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        actual = out / "snapshots_cellan.jsonl"
+        hosts = {}
+        for name in requested_engines(engine):
+            try:
+                path, meta = host_report(out, "snapshots", name, {"plan": hashes[plan_path]})
+                if meta.get("snapshot_count") != len(read_jsonl(path)):
+                    raise ValueError(f"{name} snapshot count mismatch")
+                hosts[name] = path
+            except (OSError, ValueError) as exc:
+                errors.append(f"{name}: {exc}")
+        return run_stateful_diff(actual, hosts.get("excel"), hosts.get("wps"), out,
+                                 plan_path=plan_path, source_errors=errors)
 
 
 # ---------------------------------------------------------------------------
 # Master Report Generation
 # ---------------------------------------------------------------------------
-def write_master_report(work_dir: Path, dashboard: Dict[str, Any]) -> None:
+def write_master_report(report_path: Path, dashboard: Dict[str, Any]) -> None:
     lines = [
         "# CELLAN 3-Way Formula Differential Testing — Master Dashboard",
         "",
@@ -659,12 +668,12 @@ def write_master_report(work_dir: Path, dashboard: Dict[str, Any]) -> None:
         )
 
     p_b = dashboard["pipelines"].get("b_corpus")
-    if p_b and p_b.get("status") == "ok":
+    if p_b:
         wb_count = p_b.get("workbooks_scanned", len(p_b.get("workbooks") or []))
         lines.append(
             f"| **(b) Real Corpus ({wb_count} Workbooks)** | {p_b['total_formula_cells']:,} formula cells | "
             f"Internal diffs=`{p_b['total_internal_diffs']}`, Ext-link diffs=`{p_b['total_external_link_diffs']}`, "
-            f"COM verified=`{p_b['total_com_verified']}`, Confirmed CELLAN_BUG=`{p_b['total_com_confirmed_cellan_bugs']}` |"
+            f"COM verified=`{p_b['total_com_verified']}/{p_b['total_com_requested']}`, Status={p_b['status']}, Confirmed CELLAN_BUG=`{p_b['total_com_confirmed_cellan_bugs']}` |"
         )
 
     p_c = dashboard["pipelines"].get("c_matrix")
@@ -689,7 +698,7 @@ def write_master_report(work_dir: Path, dashboard: Dict[str, Any]) -> None:
     p_e = dashboard["pipelines"].get("e_stateful")
     if p_e:
         lines.append(
-            f"| **(e) Stateful Edit Sequences** | {p_e['total_snapshots']} snapshots / {p_e['total_cells_checked']} cells | "
+            f"| **(e) Stateful Edit Sequences** | {p_e['total_snapshots']} planned snapshots / {p_e['external_cells_checked']} external cells | {p_e['status']}, Internal steps={p_e['internal_steps_checked']}, "
             f"Inc!=Full=`{p_e['incremental_failures']}`, CELLAN_BUG cells=`{p_e['cellan_bug_cells']}`, "
             f"DIV cells=`{p_e['excel_wps_divergence_cells']}` |"
         )
@@ -730,7 +739,9 @@ def write_master_report(work_dir: Path, dashboard: Dict[str, Any]) -> None:
                 f"| `{m['orig_id']}` | `{m['function']}` | {m['orig_len']} -> {m['minimized_len']} | `{fm}` | `{m.get('cellan')}` | `{m.get('expected')}` |"
             )
 
-    (work_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    lines += ["", "## Run directories", ""]
+    lines.extend(f"- {name} {item['output_dir']}" for name, item in dashboard["pipelines"].items())
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -765,6 +776,8 @@ def main() -> None:
     exe = ensure_formula_diff_exe(repo_root, args.formula_diff_exe, args.skip_build)
 
     pipelines_out: Dict[str, Any] = {}
+    if not selected or not selected <= set("abcde"):
+        p.error("Choose one or more of a,b,c,d,e")
     if "a" in selected:
         pipelines_out["a_baseline"] = run_pipeline_a_baseline(exe, args.acceptance_dir, work_dir)
     if "b" in selected:
@@ -789,8 +802,14 @@ def main() -> None:
         "duration_sec": round(time.monotonic() - t_start, 2),
         "pipelines": pipelines_out,
     }
-    write_json(work_dir / "summary.json", dashboard)
-    write_master_report(work_dir, dashboard)
+    summary, report = work_dir / "summary.json", work_dir / "REPORT.md"
+    with staged_files([], [summary, report]) as files:
+        write_master_report(files.stages[report], dashboard)
+        files.record(report)
+        write_json(files.stages[summary], dashboard)
+        files.record(summary)
+    if any(p.get("incomplete") or p.get("gate_passed") is False for p in pipelines_out.values()):
+        raise SystemExit(f"Incomplete comparison or failed frozen gate: {work_dir / 'REPORT.md'}")
     print(f"[run_suite] ALL DONE in {dashboard['duration_sec']:.1f}s! Dashboard: {work_dir / 'REPORT.md'}")
 
 

@@ -4,6 +4,7 @@
     [ValidateSet('Snapshot', 'ReeditResave')][string]$Mode = 'Snapshot',
     [switch]$ForceRecalc,
     [switch]$RefreshPivots,
+    [string]$UnderlineProbe = "",
     [string]$ProbeCellsJson = "",
     [string]$ExternalEditSheet = "",
     [string]$ExternalEditCell = "",
@@ -20,84 +21,7 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch {}
 $WorkbookPath = (Resolve-Path -LiteralPath $WorkbookPath).Path
 
-Add-Type -TypeDefinition @"
-using System;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-
-public static class VerifyOfficeJob
-{
-    [DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool SetInformationJobObject(IntPtr job, int infoClass,
-        ref ExtendedLimits limits, int size);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool CloseHandle(IntPtr handle);
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct BasicLimits
-    {
-        public long processTime, jobTime;
-        public uint flags;
-        public UIntPtr minimumWorkingSet, maximumWorkingSet;
-        public uint activeProcessLimit;
-        public UIntPtr affinity;
-        public uint priorityClass, schedulingClass;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct IoCounters
-    {
-        public ulong readOps, writeOps, otherOps;
-        public ulong readBytes, writeBytes, otherBytes;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct ExtendedLimits
-    {
-        public BasicLimits basic;
-        public IoCounters io;
-        public UIntPtr processMemory, jobMemory, peakProcessMemory, peakJobMemory;
-    }
-
-    public static int Pid(long window)
-    {
-        uint id;
-        GetWindowThreadProcessId(new IntPtr(window), out id);
-        return (int)id;
-    }
-
-    public static IntPtr Bind(Process process)
-    {
-        var job = CreateJobObject(IntPtr.Zero, null);
-        var limits = new ExtendedLimits();
-        limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if (job == IntPtr.Zero)
-            throw new InvalidOperationException("JobObject unavailable");
-        if (!SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(ExtendedLimits))) ||
-            !AssignProcessToJobObject(job, process.Handle))
-        {
-            CloseHandle(job);
-            throw new InvalidOperationException("AssignProcessToJobObject failed");
-        }
-        return job;
-    }
-
-    public static void Close(IntPtr job)
-    {
-        if (job != IntPtr.Zero) CloseHandle(job);
-    }
-}
-"@
+. (Join-Path $PSScriptRoot '..\..\..\..\scripts\office-session.ps1')
 
 function Get-FileSha256([string]$p) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -147,25 +71,11 @@ try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(90)) } catch [Threading
 if (-not $acquired) { throw "Timed out acquiring host verification mutex for $Provider" }
 
 $beforeHash = Get-FileSha256 $WorkbookPath
-$prior = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object Id)
-$started = [DateTime]::UtcNow
-$app = $null
+$session = $null
 $wb = $null
-$job = [IntPtr]::Zero
-$ownsProcess = $false
-
 try {
-    $app = New-Object -ComObject $Provider
-    $pidVal = [VerifyOfficeJob]::Pid([long]$app.Hwnd)
-    if ($pidVal -le 0 -or $prior -contains $pidVal) {
-        throw "Refusing to attach to pre-existing $Provider process (PID=$pidVal)"
-    }
-    $proc = Get-Process -Id $pidVal
-    if ($proc.StartTime.ToUniversalTime() -lt $started.AddSeconds(-3)) {
-        throw "$Provider process timestamp mismatch (PID=$pidVal)"
-    }
-    $job = [VerifyOfficeJob]::Bind($proc)
-    $ownsProcess = $true
+    $session = New-CellanOfficeSession $Provider -WithJob
+    $app = $session.App
     $app.Visible = $false
     $app.DisplayAlerts = $false
     try { $app.AutomationSecurity = 3 } catch {}
@@ -223,8 +133,9 @@ try {
         $RefreshPivots = $true
     }
 
+    $recalculation = $null
     if ($ForceRecalc) {
-        try { $app.CalculateFull() } catch {}
+        $recalculation = Invoke-CellanOfficeRecalc -App $app -TimeoutSec 60 -Methods 'CalculateFull'
     }
 
     $probeMap = @{}
@@ -422,14 +333,12 @@ try {
                 if ([string]::IsNullOrEmpty($srcData)) {
                     try { $srcData = [string]$wb.PivotCaches().Item([int]$pt.CacheIndex).SourceData } catch {}
                 }
-                if ($RefreshPivots) {
+                $refresh = Invoke-CellanPivotRefresh $pt $RefreshPivots
+                if ($refresh.returned -eq $true) {
                     try {
-                        [void]$pt.RefreshTable()
-                        $refreshed = $true
                         $afterVal = $pt.DataBodyRange.Value2
-                    } catch {
-                        $afterVal = "REFRESH_ERR: $_"
-                    }
+                        $refreshed = $true
+                    } catch { $refresh.error = $_.Exception.Message }
                 }
                 $rngAddr = ""
                 try { $rngAddr = [string]$pt.TableRange2.Address($false, $false) } catch {}
@@ -438,6 +347,7 @@ try {
                     tableRange = $rngAddr
                     sourceData = $srcData
                     refreshed = $refreshed
+                    refresh = $refresh
                     dataBefore = if ($null -ne $beforeVal) { @($beforeVal) } else { @() }
                     dataAfter = if ($null -ne $afterVal) { @($afterVal) } else { @() }
                 }
@@ -559,8 +469,19 @@ try {
                             $fontUnderlineActive = ($u -ne -4142 -and $u -ne 0)
                         }
                     } catch {}
+                    $value = $rg.Value2
+                    $underlineRuns = $null
+                    if ($UnderlineProbe -and $addr -eq $UnderlineProbe -and $value -is [string]) {
+                        $underlineRuns = @(
+                            for ($ci = 1; $ci -le $value.Length; $ci++) {
+                                $line = $rg.Characters($ci, 1).Font.Underline
+                                if ($null -eq $line -or $line -is [DBNull]) { throw 'Missing character underline' }
+                                [int]$line
+                            }
+                        )
+                    }
                     $probes[[string]$addr] = [ordered]@{
-                        value = $rg.Value2
+                        value = $value
                         text = $dispText
                         formula = [string]$rg.Formula
                         numberFormat = [string]$rg.NumberFormat
@@ -568,6 +489,7 @@ try {
                         fontBold = $fontBold
                         fontUnderline = $fontUnderline
                         fontUnderlineActive = $fontUnderlineActive
+                        fontUnderlineByCharacter = $underlineRuns
                         dvType = $dvType
                         dvFormula1 = $dvF1
                         dvFormula2 = $dvF2
@@ -626,6 +548,7 @@ try {
 
     $report = [ordered]@{
         provider = $Provider
+        recalculation = $recalculation
         version = [string]$app.Version
         mode = $Mode
         workbook = $WorkbookPath
@@ -656,13 +579,12 @@ try {
     }
     Write-Output $json
 } finally {
-    if ($ownsProcess) {
-        try { if ($null -ne $wb) { $wb.Close($false) } } catch {}
-        try { if ($null -ne $app) { $app.Quit() } } catch {}
+    if ($null -ne $wb) {
+        try { $wb.Close($false) } catch {}
+        try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch {}
     }
-    try { if ($null -ne $wb) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } } catch {}
-    try { if ($null -ne $app) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($app) } } catch {}
-    try { if ($job -ne [IntPtr]::Zero) { [VerifyOfficeJob]::Close($job) } } catch {}
-    try { $mutex.ReleaseMutex() } catch {}
-    try { $mutex.Dispose() } catch {}
+    try { Close-CellanOfficeSession $session } finally {
+        try { $mutex.ReleaseMutex() } catch {}
+        $mutex.Dispose()
+    }
 }

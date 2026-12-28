@@ -113,10 +113,12 @@ fn render_summary_md(summary: &ScanSummary) -> String {
         .map(|r| format!("{r:.4}%"))
         .unwrap_or_else(|| "N/A".to_string());
     md.push_str(&format!(
-        "- **Match summary**: {} exact + {} tol = **{}** (local-only: **{}**) | **{} total diffs** (**{} local diffs**, {} external-link diffs)\n",
+        "- **Match summary**: {} exact + {} tol = **{}** (local-only: {}/{} **{}**) | **{} total diffs** (**{} local diffs**, {} external-link diffs)\n",
         summary.exact_match,
         summary.tol_match,
         rate_str,
+        summary.local_matched_cells,
+        summary.local_compared_cells,
         local_rate_str,
         summary.total_diffs,
         summary.local_diffs,
@@ -254,6 +256,8 @@ fn scan_workbooks(opts: &ScanOpts, files: &[PathBuf], staged: &[PathBuf]) -> Res
         error_diff: 0,
         nonfinite: 0,
         match_rate_pct: None,
+        local_compared_cells: 0,
+        local_matched_cells: 0,
         local_match_rate_pct: None,
         workbooks: Vec::with_capacity(files.len()),
         clusters: Vec::new(),
@@ -412,6 +416,12 @@ fn scan_workbooks(opts: &ScanOpts, files: &[PathBuf], staged: &[PathBuf]) -> Res
             } else {
                 wb_stats.compared_cells += 1;
                 let outcome = compare_values(&item.cached, &recalc_val, opts.abs_tol, opts.rel_tol);
+                if !has_external_link {
+                    summary.local_compared_cells += 1;
+                    if matches!(&outcome, CompareOutcome::ExactMatch | CompareOutcome::TolMatch) {
+                        summary.local_matched_cells += 1;
+                    }
+                }
                 match &outcome {
                     CompareOutcome::ExactMatch => {
                         wb_stats.exact_match += 1;
@@ -539,10 +549,9 @@ fn scan_workbooks(opts: &ScanOpts, files: &[PathBuf], staged: &[PathBuf]) -> Res
             (summary.exact_match + summary.tol_match) as f64 / summary.compared_cells as f64 * 100.0,
         );
     }
-    let local_compared = summary.compared_cells.saturating_sub(summary.external_link_diffs);
-    if local_compared > 0 {
+    if summary.local_compared_cells > 0 {
         summary.local_match_rate_pct = Some(
-            (summary.exact_match + summary.tol_match) as f64 / local_compared as f64 * 100.0,
+            summary.local_matched_cells as f64 / summary.local_compared_cells as f64 * 100.0,
         );
     }
 

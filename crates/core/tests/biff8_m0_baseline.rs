@@ -4,8 +4,7 @@ use sheetcore::model::{Cell, Value};
 use sheetcore::xlsx;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 const FIXTURE_INVOICE: &str = "tests/fixtures/xls-m0/wps_invoice_ledger.xls";
 const FIXTURE_RECON: &str = "tests/fixtures/xls-m0/wps_recon_attendance.xls";
@@ -544,39 +543,14 @@ fn run_host_verify(
     mode: &str,
     extra_args: &[&str],
 ) -> serde_json::Value {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("support")
-        .join("biff8_host_verify.ps1");
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        script.to_str().unwrap(),
-        "-WorkbookPath",
-        workbook.to_str().unwrap(),
-        "-Provider",
-        provider,
-        "-Mode",
-        mode,
-        "-ForceRecalc",
-        "-RefreshPivots",
-    ]);
-    cmd.args(extra_args);
-    let out = cmd.output().expect("launch biff8_host_verify.ps1");
-    assert!(
-        out.status.success(),
-        "host verify ({provider} {mode}) failed for {}:\nstdout:\n{}\nstderr:\n{}",
-        workbook.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    let start = text.find('{').expect("JSON start in host verify output");
-    serde_json::from_str(&text[start..]).expect("parse host verify JSON")
+    // M4 stages a private read-only copy and checks the host's actual repair
+    // signal. Some WPS builds have no RepairMode property. Keep that unknown
+    // explicit, and require xlNormalLoad on Excel when the property is absent.
+    let snap = super::biff8_m4_release_matrix::must_host_verify(workbook, provider, mode, extra_args);
+    super::biff8_m4_release_matrix::assert_host_clean_open(&snap, provider, "M0");
+    eprintln!("[M0] {provider} {} repairModeKnown={} repairMode={} xlCorruptLoad={}",
+        snap["version"], snap["repairModeKnown"], snap["repairMode"], snap["excelCorruptLoad"]);
+    snap
 }
 
 /// Live desktop WPS (primary) + Excel (auxiliary) M0 baseline matrix.
@@ -596,7 +570,7 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
     std::fs::copy(FIXTURE_INVOICE, &t1_work).unwrap();
     let probes_t1 = r#"{"发票明细":["E5","F5","F43","H43","I5"],"汇总分析":["B5","B9","B11","B36"]}"#;
 
-    let wps_orig = run_host_verify(Path::new(FIXTURE_INVOICE), "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_t1]);
+    let wps_orig = run_host_verify(&t1_work, "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_t1]);
     let orig_f43 = wps_orig["sheets"][0]["probes"]["F43"]["value"].as_f64().unwrap();
     let orig_b9 = wps_orig["sheets"][1]["probes"]["B9"]["value"].as_f64().unwrap();
     assert!((orig_f43 - orig_b9).abs() < 1e-6);
@@ -613,7 +587,6 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
     for provider in ["KET.Application", "Excel.Application"] {
         let snap = run_host_verify(&t1_work, provider, "Snapshot", &["-ProbeCellsJson", probes_t1]);
         assert_eq!(snap["fileFormat"].as_i64(), Some(56));
-        assert_eq!(snap["repairMode"].as_bool(), Some(false), "{provider} reported repairMode=true!");
         let e5 = snap["sheets"][0]["probes"]["E5"]["value"].as_f64().unwrap();
         let f5 = snap["sheets"][0]["probes"]["F5"]["value"].as_f64().unwrap();
         let f43 = snap["sheets"][0]["probes"]["F43"]["value"].as_f64().unwrap();
@@ -627,6 +600,8 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
         assert_eq!(snap["sheets"][1]["chartsCount"].as_u64(), Some(1));
         assert_eq!(snap["sheets"][1]["pivotTablesCount"].as_u64(), Some(1));
         assert_eq!(snap["sheets"][1]["pivots"][0]["refreshed"].as_bool(), Some(true));
+        assert_eq!(snap["sheets"][1]["pivots"][0]["refresh"]["returned"].as_bool(), Some(true));
+        assert_eq!(snap["recalculation"].as_str(), Some("CalculateFull"));
         let pt_vals = snap["sheets"][1]["pivots"][0]["dataAfter"].as_array().unwrap();
         let has_updated_total = pt_vals.iter().filter_map(|v| v.as_f64()).any(|v| (v - (orig_f43 + 300.0)).abs() < 1e-2);
         assert!(has_updated_total, "{provider} PivotTable after RefreshTable() missing updated total {}: {pt_vals:?}", orig_f43 + 300.0);
@@ -656,7 +631,7 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
     let t2_work = dir.path().join("wps_recon_attendance.xls");
     std::fs::copy(FIXTURE_RECON, &t2_work).unwrap();
     let probes_t2 = r#"{"对账单":["E5","E23","G5","H5"],"考勤表":["I4","I12"]}"#;
-    let t2_orig = run_host_verify(Path::new(FIXTURE_RECON), "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_t2]);
+    let t2_orig = run_host_verify(&t2_work, "KET.Application", "Snapshot", &["-ProbeCellsJson", probes_t2]);
     let orig_e23 = t2_orig["sheets"][0]["probes"]["E23"]["value"].as_f64().unwrap();
 
     let (mut wb2, _) = xlsx::load_diag(&t2_work).unwrap();
@@ -670,7 +645,6 @@ fn m0_host_baseline_wps_primary_and_excel_aux() {
     for provider in ["KET.Application", "Excel.Application"] {
         let snap = run_host_verify(&t2_work, provider, "Snapshot", &["-ProbeCellsJson", probes_t2]);
         assert_eq!(snap["fileFormat"].as_i64(), Some(56));
-        assert_eq!(snap["repairMode"].as_bool(), Some(false));
         let e5 = snap["sheets"][0]["probes"]["E5"]["value"].as_f64().unwrap();
         let e23 = snap["sheets"][0]["probes"]["E23"]["value"].as_f64().unwrap();
         assert!((e5 - 140.0).abs() < 1e-6);

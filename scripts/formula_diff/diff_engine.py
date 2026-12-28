@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from schema import (
     TOLERANCE_BY_CLASS,
     extract_functions,
+    col_to_letters,
+    parse_a1,
     normalize_value,
     priority_weight,
     read_json,
@@ -598,48 +600,110 @@ def _extract_cell_val(cell_entry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return normalize_value(raw)
 
 
+def planned_steps(plan_path):
+    # Range records are sparse. Explicit anchors, including blank ones, must
+    # be present even if both engines omit the same cell or the entire step.
+    expected = {}
+    for plan in read_json(plan_path) if plan_path else ():
+        pid = plan.get("plan_id") or plan["id"]
+        for step in [{"step": 0}, *plan["steps"]]:
+            key = (pid, step["step"])
+            if key in expected:
+                raise ValueError(f"Duplicate plan step {key}")
+            watch = step.get("watch", plan.get("watch", []))
+            anchors = set()
+            for item in watch:
+                row, col = parse_a1(item["cell"])
+                anchors.add(f"{item['sheet']}!{col_to_letters(col)}{row}")
+            expected[key] = anchors
+    return expected
+
+
+def indexed_steps(engine, path, expected, errors):
+    seen, index = set(), {}
+    for row in read_jsonl(path) if path.is_file() else ():
+        key = (row.get("plan_id") or row.get("id"), row.get("step"))
+        if not key[0] or type(key[1]) is not int or row.get("engine") != engine:
+            errors.append(f"{engine} invalid snapshot {key}")
+            continue
+        if key in seen:
+            index.pop(key, None)
+            errors.append(f"{engine} duplicate {key}")
+            continue
+        seen.add(key)
+        if expected and key not in expected:
+            errors.append(f"{engine} unplanned {key}")
+            continue
+        index[key] = row
+    return index
+
+
 def run_stateful_diff(
     cellan_path: Path,
     excel_path: Optional[Path],
     wps_path: Optional[Path],
     out_dir: Path,
+    *,
+    plan_path: Optional[Path] = None,
+    source_errors=(),
 ) -> Dict[str, Any]:
-    c_snaps = read_jsonl(cellan_path) if cellan_path.exists() else []
-    e_snaps = read_jsonl(excel_path) if (excel_path and excel_path.exists()) else []
-    w_snaps = read_jsonl(wps_path) if (wps_path and wps_path.exists()) else []
+    expected = planned_steps(plan_path)
+    errors = list(source_errors)
+    sources = {"cellan": cellan_path, "excel": excel_path, "wps": wps_path}
+    by_engine = {e: indexed_steps(e, path, expected, errors)
+                 for e, path in sources.items() if path is not None}
+    steps = set(expected).union(*by_engine.values())
+    hosts = [e for e in by_engine if e != "cellan"]
+    if not steps or not hosts or (plan_path and not expected):
+        errors.append("No paired stateful observations")
+    step_reports = []
+    total_cells_checked = total_cellan_bugs = total_inc_failures = total_divergences = 0
+    internal_steps = internal_cells = 0
+    checked_by_host = {e: 0 for e in hosts}
 
-    def key_of(s: Dict[str, Any]) -> Tuple[str, int]:
-        return (str(s.get("plan_id") or s.get("id")), int(s.get("step", 0)))
+    for k in sorted(steps):
+        rows = {e: data.get(k, {}) for e, data in by_engine.items()}
+        cs = rows["cellan"]
+        es, ws = rows.get("excel"), rows.get("wps")
+        inc_ok = cs.get("incremental_matches_full")
+        if type(inc_ok) is bool:
+            internal_steps += 1
+            internal_cells += len(cs.get("cells") or {})
+            if not inc_ok:
+                total_inc_failures += 1
+        else:
+            errors.append(f"Missing internal comparison at {k}")
 
-    e_map = {key_of(s): s for s in e_snaps}
-    w_map = {key_of(s): s for s in w_snaps}
-
-    step_reports: List[Dict[str, Any]] = []
-    total_cells_checked = 0
-    total_cellan_bugs = 0
-    total_inc_failures = 0
-    total_divergences = 0
-
-    for cs in c_snaps:
-        k = key_of(cs)
-        es = e_map.get(k)
-        ws = w_map.get(k)
-
-        inc_ok = cs.get("incremental_matches_full", True)
-        if inc_ok is False:
-            total_inc_failures += 1
-
-        c_cells = cs.get("cells") or {}
-        e_cells = (es.get("cells") or {}) if es else {}
-        w_cells = (ws.get("cells") or {}) if ws else {}
-        all_addrs = sorted(set(c_cells.keys()) | set(e_cells.keys()) | set(w_cells.keys()))
+        missing = {e: [] for e in rows}
+        for e, snap in rows.items():
+            if not snap:
+                errors.append(f"{e} missing step {k}")
+        cells = {e: snap.get("cells") or {} for e, snap in rows.items()}
+        all_addrs = sorted(expected.get(k, set()).union(*cells.values()))
+        if not all_addrs:
+            errors.append(f"No watched cells at {k}")
 
         diffs: List[Dict[str, Any]] = []
+        compared = 0
         for addr in all_addrs:
+            values = {}
+            for e, records in cells.items():
+                entry = records.get(addr)
+                if (not isinstance(entry, dict) or entry.get("status", "ok") != "ok"
+                        or entry.get("result", entry.get("value")) is None):
+                    missing[e].append(addr)
+                    continue
+                values[e] = _extract_cell_val(entry)
+            if "cellan" not in values:
+                continue
+            for e in hosts:
+                if e in values:
+                    checked_by_host[e] += 1
+            if not hosts or len(values) != len(rows):
+                continue
+            cv, ev, wv = values["cellan"], values.get("excel"), values.get("wps")
             total_cells_checked += 1
-            cv = _extract_cell_val(c_cells.get(addr))
-            ev = _extract_cell_val(e_cells.get(addr)) if es else None
-            wv = _extract_cell_val(w_cells.get(addr)) if ws else None
+            compared += 1
 
             if es and ws:
                 ew_out, ew_sig, _ = compare_values(ev, wv)
@@ -651,8 +715,8 @@ def run_stateful_diff(
                         diffs.append({
                             "cell": addr, "verdict": "CELLAN_BUG", "sig": ce_sig,
                             "cellan": cv, "excel": ev, "wps": wv,
-                            "cellan_formula": (c_cells.get(addr) or {}).get("formula"),
-                            "excel_formula": (e_cells.get(addr) or {}).get("formula"),
+                            "cellan_formula": cells["cellan"][addr].get("formula"),
+                            "excel_formula": cells["excel"][addr].get("formula"),
                         })
                 else:
                     if ce_out == "MATCH" or cw_out == "MATCH":
@@ -674,19 +738,32 @@ def run_stateful_diff(
                     total_cellan_bugs += 1
                     diffs.append({"cell": addr, "verdict": "CELLAN_BUG", "sig": sig, "cellan": cv, "excel": ev, "wps": wv})
 
+        for e, addrs in missing.items():
+            if addrs:
+                errors.append(f"{e} missing {len(addrs)} cells at {k}")
         step_reports.append({
             "plan_id": k[0],
             "step": k[1],
             "name": cs.get("name") or cs.get("label") or f"step_{k[1]}",
             "incremental_matches_full": inc_ok,
             "incremental_diffs": cs.get("incremental_diffs") or [],
-            "cells_checked": len(all_addrs),
+            "cells_checked": compared,
+            "watched_cells": len(all_addrs),
+            "missing_cells": missing,
             "diff_count": len(diffs),
             "diffs": diffs,
         })
 
     summary = {
         "mode": "stateful",
+        "output_dir": str(out_dir),
+        "status": "incomplete" if errors else "ok",
+        "incomplete": bool(errors),
+        "coverage_errors": errors,
+        "internal_steps_checked": internal_steps,
+        "internal_cells_observed": internal_cells,
+        "external_cells_checked": total_cells_checked,
+        "checked_by_host": checked_by_host,
         "total_snapshots": len(step_reports),
         "total_cells_checked": total_cells_checked,
         "incremental_failures": total_inc_failures,
@@ -700,6 +777,7 @@ def run_stateful_diff(
     md = [
         "# Stateful Dynamic Edit Sequence 3-Way Diff Report",
         "",
+        f"- **Coverage** {summary['status']}, {internal_steps} internal checks, {len(errors)} gaps",
         f"- **Snapshots**: `{summary['total_snapshots']}`",
         f"- **Cells Checked**: `{summary['total_cells_checked']}`",
         f"- **Incremental != Full Failures**: `{summary['incremental_failures']}`",
@@ -713,6 +791,7 @@ def run_stateful_diff(
         md.append(
             f"| `{sr['plan_id']}` | {sr['step']} | `{sr['name']}` | `{sr['incremental_matches_full']}` | {sr['cells_checked']} | {sr['diff_count']} |"
         )
+    md.extend(["", *[f"- {msg}" for msg in errors]])
     (out_dir / "STATEFUL_REPORT.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return summary
 
@@ -721,6 +800,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=["batch", "stateful"], default="batch")
     p.add_argument("--cases", type=Path, default=None)
+    p.add_argument("--plan", type=Path)
     p.add_argument("--cellan", type=Path, required=True)
     p.add_argument("--excel", type=Path, default=None)
     p.add_argument("--wps", type=Path, default=None)
@@ -739,11 +819,14 @@ def main() -> None:
             f"UNSUP={vc.get('VERSION_UNSUPPORTED',0)} VOL={vc.get('VOLATILE_SKIP',0)}"
         )
     else:
-        summary = run_stateful_diff(args.cellan, args.excel, args.wps, args.out_dir)
+        summary = run_stateful_diff(args.cellan, args.excel, args.wps, args.out_dir, plan_path=args.plan)
         print(
             f"[diff_engine] stateful snapshots={summary['total_snapshots']} cells={summary['total_cells_checked']} "
             f"inc_fail={summary['incremental_failures']} bugs={summary['cellan_bug_cells']} div={summary['excel_wps_divergence_cells']}"
         )
+
+        if summary["incomplete"]:
+            raise SystemExit("Incomplete stateful comparison")
 
 
 if __name__ == "__main__":

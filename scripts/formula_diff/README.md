@@ -2,6 +2,14 @@
 
 Industrial-grade, reproducible 3-Way formula differential testing suite comparing **CELLAN (`sheetcore`)**, **Microsoft Excel (COM)**, and **Kingsoft WPS Spreadsheets (COM)**.
 
+## Reading a run
+
+The suite uses a fresh subdirectory for each pipeline invocation. The dashboard lists the directories. A failed run may leave diagnostic files. Accept results only after a zero exit and a current summary. A failed comparison or incomplete coverage cannot stand in for a measured match.
+
+The frozen baseline checks the pinned manifest, reference files, comparison script, all result IDs and 14,737 registered core cases. The corpus report separates requested cells from successful observations. The stateful report counts local incremental checks, comparable cells, missing steps and missing anchors separately. A typed blank is a measured value. A missing record is a coverage gap.
+
+For deterministic offline checks run `python -I -B scripts/formula_diff/test_reference_runs.py` and `powershell.exe -NoProfile -File scripts/test-office-session.ps1`.
+
 ## Architecture & Components
 
 All scripts live in `scripts/formula_diff/` and write runtime artifacts exclusively under `work/formula_diff/` (ignored by `.gitignore`). Source acceptance files in the external `--acceptance-dir` (default `D:\CELLAN-acceptance`) are strictly **read-only**.
@@ -33,7 +41,7 @@ python scripts\formula_diff\run_suite.py --pipelines c,d,e --engine both --skip-
 # Run standalone components
 python scripts\formula_diff\gen_matrix.py --out-dir work\formula_diff\matrix
 python scripts\formula_diff\gen_fuzz.py --out-dir work\formula_diff\fuzz --count 2200 --seed 20261206
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\formula_diff\oracle_com.ps1 -Engine both -Cases work\formula_diff\fuzz\cases.jsonl -Fixture work\formula_diff\matrix\fixture.xlsx -OutDir work\formula_diff\fuzz
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\formula_diff\oracle_com.ps1 -Engine both -Cases work\formula_diff\fuzz\cases.jsonl -Fixture work\formula_diff\fuzz\fixture.xlsx -OutDir work\formula_diff\fuzz
 python scripts\formula_diff\gen_stateful.py --out work\formula_diff\stateful\plan.json
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\formula_diff\stateful_oracle.ps1 -Engine both -Plan work\formula_diff\stateful\plan.json -OutDir work\formula_diff\stateful
 python scripts\formula_diff\diff_engine.py --mode batch --cases work\formula_diff\fuzz\cases.jsonl --cellan work\formula_diff\fuzz\actual.jsonl --excel work\formula_diff\fuzz\oracle_excel.jsonl --wps work\formula_diff\fuzz\oracle_wps.jsonl --out-dir work\formula_diff\fuzz

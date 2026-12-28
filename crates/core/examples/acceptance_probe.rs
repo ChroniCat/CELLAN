@@ -36,6 +36,7 @@ struct CheckpointFailure {
 #[derive(Serialize, Default)]
 struct CheckpointSummary {
     present: bool,
+    ids: Vec<String>,
     total: usize,
     passed: usize,
     failed: usize,
@@ -102,6 +103,7 @@ struct ProbeReport {
     autofilter_sheets: usize,
     recalc_ms: u128,
     checkpoints: CheckpointSummary,
+    reload_checkpoints: CheckpointSummary,
     mutations: Vec<MutationCheck>,
     pivot_checks: Vec<PivotCheck>,
     filter_date_checks: Vec<FilterDateCheck>,
@@ -152,6 +154,7 @@ fn audit_checkpoints(wb: &Workbook) -> CheckpointSummary {
             if status.is_empty() {
                 continue;
             }
+            summary.ids.push(id.clone());
             summary.total += 1;
             if status.eq_ignore_ascii_case("PASS") {
                 summary.passed += 1;
@@ -172,6 +175,7 @@ fn audit_checkpoints(wb: &Workbook) -> CheckpointSummary {
             let actual_cell = sh.get(r, 4);
             // 只有存在实际公式列（E 列）且预期值为数字时做数值核对，其余记为说明型条目
             if let (Value::Number(exp), Some(ac)) = (expected_val, actual_cell) {
+                summary.ids.push(id.clone());
                 summary.total += 1;
                 match ac.value {
                     Value::Number(act) if (act - exp).abs() <= 0.02 => {
@@ -561,6 +565,7 @@ fn probe_workbook(
         autofilter_sheets,
         recalc_ms,
         checkpoints,
+        reload_checkpoints: audit_checkpoints(&reloaded),
         mutations,
         pivot_checks,
         filter_date_checks,

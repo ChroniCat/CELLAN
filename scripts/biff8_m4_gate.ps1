@@ -6,7 +6,7 @@
 .DESCRIPTION
     支持两种模式：
     - Offline（默认）：在禁用 Office COM 的纯 Rust 环境下运行全量 BIFF8/XLS 单元与集成回归（含 M0–M4、伪 .xls、加密与安全守卫）以及 crates/app .xls 相关测试。
-    - Full：先运行全部 Offline 门禁，再分别在独立进程中执行实机 WPS 12.0（主）+ Excel 16.0（辅）纯 CELLAN 发布矩阵与 Office COM 辅助边界测试，合并输出结构化 JSON 台账与 Markdown 门禁报告。
+    - Full：先运行全部 Offline 门禁，再分别在独立进程中执行实机 WPS（主）+ Excel（辅）纯 CELLAN 发布矩阵与 Office COM 辅助边界测试，合并输出结构化 JSON 台账与 Markdown 门禁报告。
 
     只要任一测试套件或台账条目出现 FAIL（或缺少预期用例、违反逐场景台账契约），脚本返回非零退出码。
 #>
@@ -634,7 +634,7 @@ function Build-MarkdownReport {
 
     if ($liveRunnerSuites.Count -gt 0 -or ($null -ne $LiveSummary -and $LiveRows.Count -gt 0)) {
         [void]$sb.AppendLine('')
-        [void]$sb.AppendLine('## 2. 实机宿主验证台账（WPS 12.0 主 / Excel 16.0 辅）')
+        [void]$sb.AppendLine('## 2. 实机宿主验证台账（WPS 主 / Excel 辅）')
         [void]$sb.AppendLine('')
         foreach ($ls in $liveRunnerSuites) {
             [void]$sb.AppendLine(("- 实机测试进程 ``{0}``：**{1}**（passed={2}, failed={3}, 耗时 {4}s）" -f `
@@ -643,11 +643,11 @@ function Build-MarkdownReport {
         if ($null -ne $LiveSummary -and $LiveRows.Count -gt 0) {
             [void]$sb.AppendLine(("- 3 类结果统计：``PURE_CELLAN_PASS`` = **{0}** | ``OFFICE_COM_ASSISTED_PASS`` = **{1}** | ``PROTECTED_REFUSE_PASS`` = **{2}** | ``FAIL`` = **{3}**（共 **{4}** 项）" -f `
                 $LiveSummary.PURE_CELLAN_PASS, $LiveSummary.OFFICE_COM_ASSISTED_PASS, $LiveSummary.PROTECTED_REFUSE_PASS, $LiveSummary.FAIL, $LiveSummary.total_rows))
-            [void]$sb.AppendLine(("- 宿主结论统计：WPS 12.0（PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}）；Excel 16.0（PASS={5}, LIMITATION={6}, SKIP={7}, NA={8}, FAIL={9}）" -f `
+            [void]$sb.AppendLine(("- 宿主结论统计：WPS（PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}）；Excel（PASS={5}, LIMITATION={6}, SKIP={7}, NA={8}, FAIL={9}）" -f `
                 $LiveSummary.wps12_pass, $LiveSummary.wps12_limitation, $LiveSummary.wps12_skip, $LiveSummary.wps12_na, $LiveSummary.wps12_fail, `
                 $LiveSummary.excel16_pass, $LiveSummary.excel16_limitation, $LiveSummary.excel16_skip, $LiveSummary.excel16_na, $LiveSummary.excel16_fail))
             [void]$sb.AppendLine('')
-            [void]$sb.AppendLine('| ID | 分类 | 样本 | 场景 | 纯 CELLAN | Office COM 辅助 | WPS 12.0 | Excel 16.0 | 外部重存回环 | 备注 |')
+            [void]$sb.AppendLine('| ID | 分类 | 样本 | 场景 | 纯 CELLAN | Office COM 辅助 | WPS | Excel | 外部重存回环 | 备注 |')
             [void]$sb.AppendLine('|---|---|---|---|---|---|---|---|---|---|')
             foreach ($r in $LiveRows) {
                 [void]$sb.AppendLine(("| {0} | ``{1}`` | ``{2}`` | {3} | ``{4}`` | ``{5}`` | ``{6}`` | ``{7}`` | ``{8}`` | {9} |" -f `
@@ -842,7 +842,7 @@ try {
         total_ignored = $offTotalIgnored
     }
 
-    # 3. Full Mode: Live WPS 12.0 (primary) + Excel 16.0 (auxiliary) host release matrix
+    # 3. Full Mode: Live WPS (primary) + Excel (auxiliary) host release matrix
     if ($Mode -eq 'Full') {
         if (-not $overallPass) {
             Write-Host '离线纯 Rust 门禁未通过，跳过实机 Office COM 矩阵执行。' -ForegroundColor Red
@@ -930,9 +930,9 @@ try {
                 $(if ($missingExpectedIds.Count -gt 0) { " (MISSING: $($missingExpectedIds -join ', '))" } else { '' })) -ForegroundColor $(if ($missingExpectedIds.Count -gt 0) { 'Red' } else { 'Green' })
             Write-Host ("Ledger Contracts         : {0}" -f `
                 $(if ($contractCheck.ok) { "PASS ($($contractCheck.expected_count)/$($contractCheck.expected_count))" } else { "FAIL ($($contractViolations.Count) violations across $($contractCheck.violated_ids.Count) IDs)" })) -ForegroundColor $(if ($contractCheck.ok) { 'Green' } else { 'Red' })
-            Write-Host ("WPS 12.0                 : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
+            Write-Host ("WPS                      : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
                 $liveSummary.wps12_pass, $liveSummary.wps12_limitation, $liveSummary.wps12_skip, $liveSummary.wps12_na, $liveSummary.wps12_fail)
-            Write-Host ("Excel 16.0               : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
+            Write-Host ("Excel                    : PASS={0}, LIMITATION={1}, SKIP={2}, NA={3}, FAIL={4}" -f `
                 $liveSummary.excel16_pass, $liveSummary.excel16_limitation, $liveSummary.excel16_skip, $liveSummary.excel16_na, $liveSummary.excel16_fail)
             Write-Host ''
             $liveRows | Format-Table -AutoSize id, category, fixture, pure_cellan, office_com, wps12, excel16, external_resave_cycle | Out-String | Write-Host

@@ -1062,6 +1062,7 @@ struct LedgerRow {
     scenario: String,
     pure_cellan: String,
     office_com: String,
+    // Stable v1 status keys. These are not measured version strings.
     wps12: String,
     excel16: String,
     external_resave_cycle: String,
@@ -1079,7 +1080,7 @@ fn write_ledger_if_requested(mode: &str, rows: &[LedgerRow]) {
     eprintln!("\n=== M4 RELEASE MATRIX LEDGER ({mode}, {} rows) ===", rows.len());
     for r in rows {
         eprintln!(
-            "| {} | {} | {} | pure={} | com={} | wps12={} | excel16={} | cycle={} | {} |",
+            "| {} | {} | {} | pure={} | com={} | WPS={} | Excel={} | cycle={} | {} |",
             r.id,
             r.category,
             r.fixture,
@@ -1261,7 +1262,7 @@ fn run_host_verify(
     run_host_verify_with_timeout(workbook, provider, mode, extra_args, Duration::from_secs(90))
 }
 
-fn must_host_verify(
+pub(super) fn must_host_verify(
     workbook: &Path,
     provider: &str,
     mode: &str,
@@ -1396,7 +1397,7 @@ fn is_expected_wps_long_password_limitation(err: &str) -> bool {
     false
 }
 
-fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
+pub(super) fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
     assert_eq!(
         snap["provider"].as_str(),
         Some(prov),
@@ -1442,6 +1443,61 @@ fn assert_host_clean_open(snap: &serde_json::Value, prov: &str, ctx: &str) {
             snap["repairMode"]
         );
     }
+}
+
+fn m4_02_evidence(snap: &serde_json::Value, provider: &str, sheet: &str) -> Result<String, String> {
+    assert_host_clean_open(snap, provider, "M4-02");
+    let s0 = sheet_by_name(snap, sheet);
+    let cells = &s0["probes"];
+    if !cells["A1"]["value"].as_f64().is_some_and(|n| (n - 43.0).abs() < 1e-6)
+        || cells["A2"]["value"].as_str() != Some("日本")
+        || cells["B3"]["dvType"].as_i64() != Some(3)
+        || s0["cfCount"].as_u64().unwrap_or(0) < 1
+    {
+        return Err(format!("{provider} M4-02 content, validation or conditional format mismatch: {s0}"));
+    }
+    // Rich text can have a null aggregate Font.Underline. Check both runs.
+    let lines = &cells["A2"]["fontUnderlineByCharacter"];
+    if lines != &serde_json::json!([-4142, -4119]) {
+        return Err(format!("{provider} M4-02 A2 expected none then double underline, got {lines}"));
+    }
+    Ok(snap["version"].as_str().unwrap().trim().to_owned())
+}
+
+#[test]
+fn m4_02_requires_character_underline_and_measured_host_version() {
+    use serde_json::json;
+    let excel = "Excel.Application";
+    let wps = "KET.Application";
+    let mut snap = json!({
+        "provider": excel, "version":"15.0", "repairModeKnown":true,
+        "repairMode":false,"excelCorruptLoad":0, "sheetCount":1,
+        "sheets":[{"name":"Sheet1","cfCount":1,"probes":{
+            "A1":{"value":43}, "A2":{"value":"日本","fontUnderlineActive":true,
+              "fontUnderlineByCharacter":[-4142, -4119]}, "B3":{"dvType":3}
+        }}]
+    });
+    assert_host_clean_open(&snap, excel, "M4-02");
+    assert_eq!(m4_02_evidence(&snap, excel, "Sheet1").unwrap(), "15.0");
+    // Keep the whole-cell flag true in every case. Neither single underline
+    // nor transposed runs may pass on the strength of the aggregate flag.
+    for bad in [
+        json!(null), json!([]), json!([-4142]), json!([-4142, null]),
+        json!([-4142, 2]), json!([-4119, -4142]), json!([-4142, -4142]),
+    ] {
+        let mut changed = snap.clone();
+        changed["sheets"][0]["probes"]["A2"]["fontUnderlineByCharacter"] = bad;
+        assert!(m4_02_evidence(&changed, excel, "Sheet1").is_err());
+    }
+    snap["version"] = json!("16.0");
+    assert_eq!(m4_02_evidence(&snap, excel, "Sheet1").unwrap(), "16.0");
+    snap["provider"] = json!(wps);
+    snap["version"] = json!("11.0");
+    assert_host_clean_open(&snap, wps, "M4-02");
+    assert_eq!(m4_02_evidence(&snap, wps, "Sheet1").unwrap(), "11.0");
+    // Both live hosts use xlUnderlineStyleNone and xlUnderlineStyleDouble.
+    snap["sheets"][0]["probes"]["A2"]["fontUnderlineByCharacter"] = json!(null);
+    assert!(m4_02_evidence(&snap, wps, "Sheet1").is_err());
 }
 
 /// Live Desktop Release Gate (Pure CELLAN — Office COM DISABLED) verified in BOTH
@@ -1585,15 +1641,14 @@ fn m4_live_wps_and_excel_release_matrix() {
         let r1 = xlsx::save_atomic_with_receipt(&p, &wb).unwrap();
         r1.apply_to(&mut wb);
         let probes = format!(r#"{{"{sh0_name}":["A1","A2","B3"]}}"#);
-        for prov in providers {
-            let snap = must_host_verify(&p, prov, "Snapshot", &["-ProbeCellsJson", &probes]);
-            assert_host_clean_open(&snap, prov, "M4-02");
-            let s0 = sheet_by_name(&snap, &sh0_name);
-            assert!((s0["probes"]["A1"]["value"].as_f64().unwrap() - 43.0).abs() < 1e-6);
-            assert_eq!(s0["probes"]["A2"]["value"].as_str(), Some("日本"));
-            assert_eq!(s0["probes"]["B3"]["dvType"].as_i64(), Some(3));
-            assert!(s0["cfCount"].as_u64().unwrap_or(0) >= 1, "{prov} lost CF");
-        }
+        let [wps, excel] = providers.map(|prov| {
+            let snap = must_host_verify(
+                &p, prov, "Snapshot", &["-ProbeCellsJson", &probes, "-UnderlineProbe", "A2"],
+            );
+            let version = m4_02_evidence(&snap, prov, &sh0_name).unwrap();
+            eprintln!("{prov} {version} M4-02 A2 character underline [-4142, -4119], DV + CF intact");
+            version
+        });
         rows.push(LedgerRow {
             id: "M4-02".into(),
             category: "gb2312".into(),
@@ -1604,7 +1659,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "NA".into(),
-            notes: "GB2312 double-underline + DV + CF intact in WPS 12.0 & Excel 16.0".into(),
+            notes: format!("GB2312 second character double underline + DV + CF verified in WPS {wps} & Excel {excel}"),
         });
     }
 
@@ -1733,7 +1788,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "NA".into(),
-            notes: "Table T1 name, CF12 ColorScale (type=3), and DV verified in WPS 12.0 & Excel 16.0; InsertRows on CF12 guarded in M4-12".into(),
+            notes: "Table T1 name, CF12 ColorScale (type=3), and DV verified in WPS & Excel; InsertRows on CF12 guarded in M4-12".into(),
         });
     }
 
@@ -1806,6 +1861,8 @@ fn m4_live_wps_and_excel_release_matrix() {
             assert!(!s1["charts"][0]["seriesFormulas"].as_array().unwrap().is_empty());
             assert_eq!(s1["pivotTablesCount"].as_u64(), Some(1));
             assert_eq!(s1["pivots"][0]["refreshed"].as_bool(), Some(true));
+            assert_eq!(s1["pivots"][0]["refresh"]["returned"].as_bool(), Some(true));
+            assert_eq!(snap["recalculation"].as_str(), Some("CalculateFull"));
             let pt_src = s1["pivots"][0]["sourceData"].as_str().unwrap_or("");
             assert!(pt_src.contains("43"), "{prov} expected Pivot sourceData row 43, got {pt_src}");
             let pt_vals = s1["pivots"][0]["dataAfter"].as_array().unwrap();
@@ -2079,7 +2136,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "hasVBProject=true in Excel 16.0; clean opens in WPS 12.0 & Excel 16.0; every /_VBA_PROJECT_CUR/* stream byte-identical".into(),
+            notes: "hasVBProject=true in Excel; clean opens in WPS & Excel; every /_VBA_PROJECT_CUR/* stream byte-identical".into(),
         });
     }
 
@@ -2140,7 +2197,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "WPS+CELLAN".into(),
-            notes: "All M2 objects, 3-rule + 4-rule split CF (CONDFMT ccf<=3), Table totalsRow, and 3D sheet-scoped NAMEs verified in WPS 12.0 & Excel 16.0".into(),
+            notes: "All M2 objects, 3-rule + 4-rule split CF (CONDFMT ccf<=3), Table totalsRow, and 3D sheet-scoped NAMEs verified in WPS & Excel".into(),
         });
     }
 
@@ -2196,7 +2253,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: "PASS".into(),
             excel16: "PASS".into(),
             external_resave_cycle: "NA".into(),
-            notes: "real.xls (RC4) & 15-char Unicode XOR->RC4 upgrade PASS in WPS 12.0 & Excel 16.0; legacy XOR xor.xls PASS in CELLAN & WPS 12.0 (Excel 16.0 blocks obsolete XOR [0,0])".into(),
+            notes: "real.xls (RC4) & 15-char Unicode XOR->RC4 upgrade PASS in WPS & Excel; legacy XOR xor.xls PASS in CELLAN & WPS (Excel blocks obsolete XOR [0,0])".into(),
         });
 
         // >15-char Unicode password (Excel 16.0 + CELLAN pass; WPS 12.0 hangs on invisible password prompt for >15-char .xls passwords -> bounded 20s timeout records LIMITATION)
@@ -2262,7 +2319,7 @@ fn m4_live_wps_and_excel_release_matrix() {
             wps12: wps_long_status.into(),
             excel16: "PASS".into(),
             external_resave_cycle: "NA".into(),
-            notes: "CELLAN + Excel 16.0 PASS; WPS 12.0 caps .xls open password length at 15 chars".into(),
+            notes: "CELLAN + Excel PASS; WPS caps .xls open password length at 15 chars".into(),
         });
     }
 

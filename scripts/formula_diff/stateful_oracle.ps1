@@ -29,6 +29,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\office-session.ps1')
 
 if (-not ('CellanStatefulUtil' -as [type])) {
     Add-Type -ReferencedAssemblies ([System.Management.Automation.PSObject].Assembly.Location) -TypeDefinition @'
@@ -36,21 +37,10 @@ using System;
 using System.Collections;
 using System.Globalization;
 using System.Management.Automation;
-using System.Runtime.InteropServices;
 using System.Text;
 
 public static class CellanStatefulUtil
 {
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    public static int GetPidFromHwnd(long hwnd)
-    {
-        uint pid = 0;
-        GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
-        return (int)pid;
-    }
-
     public static string ToJson(object obj)
     {
         var sb = new StringBuilder(256);
@@ -267,27 +257,7 @@ function Decode-ComScalar {
 function Invoke-AppRecalc {
     param([object]$App, [ref]$CalcMethod, [int]$TimeoutSec)
     $methods = if ($CalcMethod.Value) { @($CalcMethod.Value) } else { @('CalculateFullRebuild', 'CalculateFull', 'Calculate') }
-    foreach ($m in $methods) {
-        try {
-            $App.$m()
-            $CalcMethod.Value = $m
-            $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
-            $pendingSince = $null
-            $retried = $false
-            try {
-                while ($true) {
-                    $st = [int]$App.CalculationState
-                    if ($st -eq 0) { break }
-                    if ([DateTime]::UtcNow -gt $deadline) { throw "Calculation timeout" }
-                    if ($st -eq 1) { $pendingSince = $null; Start-Sleep -Milliseconds 50; continue }
-                    if (-not $retried) { $retried = $true; try { $App.Calculate() } catch { }; $pendingSince = [DateTime]::UtcNow; Start-Sleep -Milliseconds 50; continue }
-                    if ($null -ne $pendingSince -and ([DateTime]::UtcNow - $pendingSince).TotalMilliseconds -ge 250) { break }
-                    Start-Sleep -Milliseconds 50
-                }
-            } catch { if ($_.Exception.Message -like '*timeout*') { throw } }
-            return
-        } catch { if ($_.Exception.Message -like '*timeout*') { throw } }
-    }
+    $CalcMethod.Value = Invoke-CellanOfficeRecalc -App $App -TimeoutSec $TimeoutSec -Methods $methods
 }
 
 function Set-CellTyped {
@@ -471,6 +441,7 @@ function Capture-Snapshot {
         [object]$PlanObj,
         [string]$EngineName,
         [int]$StepNum,
+        [object]$Step = $null,
         [string]$StepName,
         [bool]$UseFormula2,
         [bool]$HasSpillSupported
@@ -478,7 +449,9 @@ function Capture-Snapshot {
     $cellsMap = [ordered]@{}
 
     # 1) Watch ranges (alias: watches)
-    $wRanges = if ($PlanObj.PSObject.Properties['watch_ranges'] -and $null -ne $PlanObj.watch_ranges) {
+    $wRanges = if ($Step -and $null -ne $Step.watch_ranges) {
+        $Step.watch_ranges
+    } elseif ($PlanObj.PSObject.Properties['watch_ranges'] -and $null -ne $PlanObj.watch_ranges) {
         $PlanObj.watch_ranges
     } elseif ($PlanObj.PSObject.Properties['watches'] -and $null -ne $PlanObj.watches) {
         $PlanObj.watches
@@ -533,8 +506,9 @@ function Capture-Snapshot {
     }
 
     # 2) Explicit anchor watches (including is_array spill matrices)
-    if ($PlanObj.PSObject.Properties['watch'] -and $null -ne $PlanObj.watch) {
-        foreach ($w in $PlanObj.watch) {
+    $anchors = if ($Step -and $null -ne $Step.watch) { $Step.watch } else { $PlanObj.watch }
+    if ($null -ne $anchors) {
+        foreach ($w in $anchors) {
             $sName = [string]$w.sheet
             $cAddr = [string]$w.cell
             $ws = $Workbook.Worksheets.Item($sName)
@@ -603,6 +577,7 @@ function Run-StatefulEngine {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     $meta = [ordered]@{
+        inputs = $inputHashes
         engine = $EngineName
         available = $false
         progid = $null
@@ -618,28 +593,23 @@ function Run-StatefulEngine {
     }
 
     $progIds = if ($EngineName -eq 'excel') { @('Excel.Application') } else { @('KET.Application', 'ket.Application', 'ET.Application') }
-    $procNames = if ($EngineName -eq 'excel') { @('EXCEL') } else { @('et', 'wps') }
-    $beforePids = New-Object 'System.Collections.Generic.HashSet[int]'
-    foreach ($pn in $procNames) { Get-Process -Name $pn -ErrorAction SilentlyContinue | ForEach-Object { [void]$beforePids.Add($_.Id) } }
 
-    $app = $null; $workbooks = $null; $owned = $false; $ownedPid = 0
+    $session = $null
+    $app = $null; $workbooks = $null
     $snapshots = New-Object System.Collections.ArrayList
 
     try {
-        foreach ($pidName in $progIds) {
-            try { $app = New-Object -ComObject $pidName; $meta.progid = $pidName; break } catch { }
-        }
-        if ($null -eq $app) {
-            $meta.error = "COM ProgID unavailable"
+        try {
+            $session = New-CellanOfficeSession $progIds
+        } catch {
+            $meta.error = $_.Exception.Message
             [System.IO.File]::WriteAllText($jsonlPath, '', [System.Text.UTF8Encoding]::new($false))
-            [System.IO.File]::WriteAllText($metaPath, [CellanStatefulUtil]::ToJson($meta) + "`n", [System.Text.UTF8Encoding]::new($false))
             return $meta
         }
-
-        try { $hwnd = [long]$app.Hwnd; if ($hwnd -ne 0) { $ownedPid = [CellanStatefulUtil]::GetPidFromHwnd($hwnd); $meta.pid = $ownedPid } } catch { }
-        $wbBefore = 0; try { $wbBefore = [int]$app.Workbooks.Count } catch { }
-        if ($ownedPid -gt 0 -and (-not $beforePids.Contains($ownedPid)) -and $wbBefore -eq 0) { $owned = $true }
-        $meta.new_private_instance = $owned
+        $app = $session.App
+        $meta.progid = $session.ProgId
+        $meta.pid = $session.Process.Id
+        $meta.new_private_instance = $true
 
         try { $app.Visible = $false } catch { }
         try { $app.DisplayAlerts = $false } catch { }
@@ -727,7 +697,7 @@ function Run-StatefulEngine {
                         Execute-StatefulOp -Workbook $wb -Op $st -UseFormula2 $useF2
                     }
                     Invoke-AppRecalc -App $app -CalcMethod ([ref]$calcMethod) -TimeoutSec $TimeoutSeconds
-                    [void]$snapshots.Add((Capture-Snapshot -Workbook $wb -PlanObj $planObj -EngineName $EngineName -StepNum $stNum -StepName $stName -UseFormula2 $useF2 -HasSpillSupported ([bool]$meta.has_spill_supported)))
+                    [void]$snapshots.Add((Capture-Snapshot -Workbook $wb -PlanObj $planObj -EngineName $EngineName -StepNum $stNum -Step $st -StepName $stName -UseFormula2 $useF2 -HasSpillSupported ([bool]$meta.has_spill_supported)))
                 }
             } finally {
                 if ($null -ne $wb) { try { $wb.Close($false) } catch { }; FinalRelease-ComObj $wb }
@@ -747,19 +717,9 @@ function Run-StatefulEngine {
         throw
     } finally {
         FinalRelease-ComObj $workbooks
-        if ($null -ne $app) {
-            if ($owned) { try { $app.Quit() } catch { } }
-            FinalRelease-ComObj $app
-        }
+        Close-CellanOfficeSession $session
         $workbooks = $null; $app = $null
         [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-        if ($owned -and $ownedPid -gt 0) {
-            Start-Sleep -Milliseconds 300
-            if (Get-Process -Id $ownedPid -ErrorAction SilentlyContinue) {
-                Start-Sleep -Milliseconds 1000
-                try { Stop-Process -Id $ownedPid -Force -ErrorAction SilentlyContinue } catch { }
-            }
-        }
         $sw.Stop()
         $meta.duration_ms = [int]$sw.ElapsedMilliseconds
         [System.IO.File]::WriteAllText($metaPath, [CellanStatefulUtil]::ToJson($meta) + "`n", [System.Text.UTF8Encoding]::new($false))
@@ -772,6 +732,9 @@ $planAbs = (Resolve-Path -LiteralPath $Plan).Path
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path $OutDir -Force | Out-Null }
 $outAbs = (Resolve-Path -LiteralPath $OutDir).Path
 
+$inputHashes = [ordered]@{
+    plan = if ($planAbs) { Get-CellanOfficeInputHash $planAbs } else { $null }
+}
 $rawJson = [System.IO.File]::ReadAllText($planAbs, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 $plans = if ($rawJson -is [System.Array]) { $rawJson } else { @($rawJson) }
 

@@ -6,13 +6,13 @@
 
 ---
 
-## 一、自动化门禁（必跑）
+## 一、分层验证与合入准入
 
-### 1. 代码级防返潮护栏
+### 1. 开发时按影响范围选用定向回归和 Fast
 ```powershell
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-$env:CARGO_TARGET_DIR = "D:\CELLAN-build\target-guard"
-cargo test --offline -p app --no-default-features --features glow --bin app -- arch_guard_tests:: ui_kit::state_tests::
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location).Path "target"
+cargo test --locked --offline -p app --no-default-features --features glow --bin app -- arch_guard_tests:: ui_kit::state_tests::
 ```
 核对全部通过：
 - `right_side_panels_must_use_ui_kit_side_panel_card`（禁止散写 `SidePanel::right`）
@@ -23,22 +23,24 @@ cargo test --offline -p app --no-default-features --features glow --bin app -- a
 - `legacy_scattered_focus_and_sidebar_fields_must_not_reappear`（画布焦点统一走 `CanvasFocusSlot`，非 AI 侧边栏统一走 `NonAiSidebarSlot`，禁止回流 `tb_sel`/`chart_sel`/`pic_sel`/`sidebar_open` 等分散字段）
 - `legacy_pivot_v1_v2_must_not_reappear`（旧 1/2 代透视代码禁止回流）
 
-### 2. 发版数据完整性门禁（`publish.ps1` 会自动复跑，或复用 `verify-main.ps1` 对同一提交已通过的 Gate）
+### 2. 每个合入候选统一准入
+
+在当前任务的独立工作树运行对应回归和 `scripts/arch-baseline.ps1 -Mode Fast`。跨模块变更在批次稳定后集中跑受影响的全量测试。推送候选后，在干净工作树执行一次下列命令，按提交核对 Metrics、Gate、数据完整性和适用的性能成绩单。等同一候选的 Windows Gate 成功后快进到 main。只有诊断故障时才单独复跑相应的门禁。
+
 ```powershell
-$env:CARGO_TARGET_DIR = "D:\CELLAN-build\target-guard"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-data-integrity.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish
 ```
 
 ### 3. 四份典型 `.xlsx` 端到端脚本验收（打开 → 重算/透视/筛选 → 保存 → Excel/WPS 重开）
 ```powershell
-python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --work-dir "D:\CELLAN-build\acceptance-run" --target-dir "D:\CELLAN-build\target-guard" --host auto
+python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --work-dir ".\target\acceptance-run" --host auto
 ```
 - `--host auto`（默认）优先使用本机 Microsoft Excel COM 复核；若环境策略/受保护视图阻断无界面 Excel 打开原文件，则自动降级至本机 WPS (`ket.Application`) 并在报告中如实标注。也支持显式 `--host excel` / `--host wps` / `--host both` / `--host none`。
 - 如需额外演练“原地刷新透视表并重写透视 XML → 重开”，追加 `--refresh-pivots`：
 ```powershell
-python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --work-dir "D:\CELLAN-build\acceptance-run-pivot-refresh" --target-dir "D:\CELLAN-build\target-guard" --refresh-pivots
+python .\scripts\acceptance_e2e.py --acceptance-dir "D:\CELLAN-acceptance" --work-dir ".\target\acceptance-run-pivot-refresh" --refresh-pivots
 ```
-验收报告自动输出至 `D:\CELLAN-build\acceptance-run\report.md`。
+脚本默认在当前工作树的 `target` 编译探针。显式传入 `--target-dir` 时也只允许本树 target 或其子目录，相对路径从工作树根目录起算。每次验收使用单独的演练目录。核对退出码、报告中的候选提交、工作树状态、探针摘要、选中数量和失败清单。重算和保存重开都按固定编号验证 10、5、36 项。Office 重开后缺号、重复、失败或结果漂移，版式样本图表、表格、批注、条件格式或页面设置异常，透视样本字段或结构变化都阻断验收。其他差异保留供复核。
 
 ### 4. 性能与可靠性复核
 

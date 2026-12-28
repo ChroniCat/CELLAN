@@ -1099,6 +1099,8 @@ pub struct ScanSummary {
     pub error_diff: usize,
     pub nonfinite: usize,
     pub match_rate_pct: Option<f64>,
+    pub local_compared_cells: usize,
+    pub local_matched_cells: usize,
     pub local_match_rate_pct: Option<f64>,
     pub workbooks: Vec<ScanWorkbookStats>,
     pub clusters: Vec<ScanCluster>,

@@ -478,50 +478,46 @@ def find_libreoffice() -> Path | None:
 def run_excel_trial(xlsx_path: Path, settle_secs: float = 3.0) -> dict:
     """Measure Microsoft Excel GUI launch+open, open-only, and settled memory via COM."""
     ps_script = r"""
-param([string]$FilePath, [double]$SettleSecs)
+param([string]$FilePath, [double]$SettleSecs, [string]$SessionScript)
 $ErrorActionPreference = 'Stop'
+. $SessionScript
 $swTotal = [System.Diagnostics.Stopwatch]::StartNew()
-$excel = New-Object -ComObject Excel.Application
-$excel.Visible = $true
-$excel.DisplayAlerts = $false
-$excel.ScreenUpdating = $true
+$session = New-CellanOfficeSession 'Excel.Application'
+$wb = $null
+try {
+    $excel = $session.App
+    $excelPid = $session.Process.Id
+    $excel.Visible = $true
+    $excel.DisplayAlerts = $false
+    $excel.ScreenUpdating = $true
+    $launchMs = $swTotal.Elapsed.TotalMilliseconds
 
-# Resolve exact EXCEL.EXE PID from its main window handle
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class ExcelPidHelper {
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-}
-"@
-[uint32]$excelPid = 0
-[void][ExcelPidHelper]::GetWindowThreadProcessId([IntPtr]$excel.Hwnd, [ref]$excelPid)
-$launchMs = $swTotal.Elapsed.TotalMilliseconds
+    $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
+    $wb = $excel.Workbooks.Open($FilePath, 0, $true)
+    $openMs = $swOpen.Elapsed.TotalMilliseconds
+    $totalMs = $swTotal.Elapsed.TotalMilliseconds
 
-$swOpen = [System.Diagnostics.Stopwatch]::StartNew()
-$wb = $excel.Workbooks.Open($FilePath, 0, $true)
-$openMs = $swOpen.Elapsed.TotalMilliseconds
-$totalMs = $swTotal.Elapsed.TotalMilliseconds
+    Start-Sleep -Milliseconds ([int]($SettleSecs * 1000))
 
-Start-Sleep -Milliseconds ([int]($SettleSecs * 1000))
+    $proc = $session.Process
+    $proc.Refresh()
+    if ($proc.HasExited) { throw 'Private Excel exited during sampling.' }
+    $wsMb = if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { 0 }
+    $privCommitMb = if ($proc) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { 0 }
+    $rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $excelPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
+    $privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
 
-$proc = Get-Process -Id $excelPid -ErrorAction SilentlyContinue
-$wsMb = if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { 0 }
-$privCommitMb = if ($proc) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { 0 }
-$rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $excelPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
-$privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
-
-$ver = $excel.Version
-$wb.Close($false)
-$excel.Quit()
-[System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) | Out-Null
-[System.Runtime.InteropServices.Marshal]::ReleaseComObject($excel) | Out-Null
-[GC]::Collect()
-[GC]::WaitForPendingFinalizers()
-Start-Sleep -Milliseconds 300
-if ($excelPid -gt 0) {
-    Stop-Process -Id $excelPid -Force -ErrorAction SilentlyContinue
+    if ($proc.HasExited) { throw 'Private Excel exited during sampling.' }
+    $ver = $excel.Version
+} finally {
+    try {
+        if ($null -ne $wb) {
+            $wb.Close($false)
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($wb)
+        }
+    } finally {
+        Close-CellanOfficeSession $session -AllowVisible
+    }
 }
 
 [pscustomobject]@{
@@ -549,6 +545,8 @@ if ($excelPid -gt 0) {
                 "Bypass",
                 "-File",
                 str(ps_file),
+                "-SessionScript",
+                str(Path(__file__).resolve().with_name("office-session.ps1")),
                 "-FilePath",
                 str(xlsx_path),
                 "-SettleSecs",
@@ -569,39 +567,87 @@ if ($excelPid -gt 0) {
 
 def run_libreoffice_trial(soffice: Path, xlsx_path: Path, profile_root: Path, settle_secs: float = 3.0) -> dict:
     """Measure LibreOffice Calc GUI launch+open and settled memory with isolated profile."""
-    lo_profile = profile_root / "lo_profile"
-    lo_profile.mkdir(parents=True, exist_ok=True)
+    profile_root.mkdir(parents=True, exist_ok=True)
+    lo_profile = Path(tempfile.mkdtemp(prefix="lo_profile_", dir=profile_root))
     uri = lo_profile.resolve().as_uri()
 
-    # Wait until a visible window containing the filename appears and CPU usage drops
+    # Never sample or close a process based only on a workbook title.
     ps_script = r"""
 param([string]$Soffice, [string]$ProfileUri, [string]$FilePath, [double]$SettleSecs)
 $ErrorActionPreference = 'Stop'
-$fname = [System.IO.Path]::GetFileName($FilePath)
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$p = Start-Process -FilePath $Soffice -ArgumentList @("--calc","--norestore","--nologo","-env:UserInstallation=$ProfileUri",$FilePath) -PassThru
-$targetPid = 0
-$deadline = [DateTime]::UtcNow.AddSeconds(90)
-while ([DateTime]::UtcNow -lt $deadline) {
-    $bins = Get-Process -Name soffice.bin -ErrorAction SilentlyContinue
-    foreach ($b in $bins) {
-        if ($b.MainWindowTitle -like "*$fname*") {
-            $targetPid = $b.Id
-            break
-        }
+function Select-OwnedLibreOfficeWindow {
+    param($Candidates, $Before, $Launcher, $ProfileUri, $FileName, $StartedAtUtc)
+    if (!$ProfileUri -or !$FileName -or !$Launcher.Id -or !$Launcher.StartTime -or
+        $Launcher.StartTime.ToUniversalTime() -lt $StartedAtUtc.AddSeconds(-1)) { return }
+    $profile = '(?:^|\s)"?-env:UserInstallation=' + [regex]::Escape($ProfileUri) + '"?(?:\s|$)'
+    $found = $null
+    foreach ($row in $Candidates) {
+        if ($row.Id -le 0 -or $row.Id -in $Before.Id -or $row.HasExited -or
+            $row.Name -ne 'soffice.bin' -or $row.ParentProcessId -ne $Launcher.Id -or
+            !$row.StartTime -or $row.StartTime -lt $Launcher.StartTime -or
+            $row.CommandLine -cnotmatch $profile -or
+            ([IO.Path]::GetDirectoryName($row.Path) -ne [IO.Path]::GetDirectoryName($Launcher.Path)) -or
+            $row.MainWindowTitle -notmatch ('^' + [regex]::Escape($FileName) + '(?: - |$)')) { continue }
+        if ($null -ne $found) { return }
+        $found = $row
     }
-    if ($targetPid -gt 0) { break }
+    return $found
+}
+
+function Find-CalcWindow {
+    $rows = foreach ($bin in Get-Process -Name soffice.bin -ErrorAction SilentlyContinue) {
+        if (!$bin.MainWindowHandle -or $bin.Id -in $before.Id) { continue }
+        try {
+            # Pin the identity before looking up the parent's PID or command line.
+            if ($bin.Handle -eq [IntPtr]::Zero) { continue }
+            $record = Get-CimInstance Win32_Process -Filter "ProcessId = $($bin.Id)"
+            if (!$record -or $bin.HasExited) { continue }
+            [pscustomobject]@{
+                Id=$bin.Id; Process=$bin; HasExited=$bin.HasExited; StartTime=$bin.StartTime
+                Name=$record.Name; Path=$bin.Path; MainWindowTitle=$bin.MainWindowTitle
+                ParentProcessId=$record.ParentProcessId; CommandLine=$record.CommandLine
+            }
+        } catch { continue }
+    }
+    Select-OwnedLibreOfficeWindow $rows $before $launcher $ProfileUri $fname $started
+}
+
+$fname = [IO.Path]::GetFileName($FilePath)
+$before = @(Get-Process -ErrorAction Stop | Select-Object Id)
+$started = [DateTime]::UtcNow
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$p = Start-Process -FilePath $Soffice -ArgumentList @('--calc','--norestore','--nologo',
+    "-env:UserInstallation=$ProfileUri",('"' + $FilePath + '"')) -WindowStyle Hidden -PassThru
+$launcher = [pscustomobject]@{ Id=$p.Id; Path=$Soffice; StartTime=$p.StartTime }
+$deadline = $started.AddSeconds(90)
+$owned = $null
+while ([DateTime]::UtcNow -lt $deadline) {
+    $owned = Find-CalcWindow
+    if ($owned) { break }
     Start-Sleep -Milliseconds 30
 }
+if (!$owned) { throw 'Cannot uniquely identify a new Calc window for this trial.' }
 $openMs = $sw.Elapsed.TotalMilliseconds
-Start-Sleep -Milliseconds ([int]($SettleSecs * 1000))
-$proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-$wsMb = if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { 0 }
-$privCommitMb = if ($proc) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { 0 }
-$rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $targetPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
-$privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
-if ($targetPid -gt 0) { Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }
-if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+$proc = $owned.Process
+$targetPid = $proc.Id
+try {
+    Start-Sleep -Milliseconds ([int]($SettleSecs * 1000))
+    $current = Find-CalcWindow
+    $proc.Refresh()
+    if ($proc.HasExited -or $current.Id -ne $targetPid -or $current.StartTime -ne $owned.StartTime) {
+        throw 'Calc process changed during sampling.'
+    }
+    $wsMb = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+    $privCommitMb = [math]::Round($proc.PrivateMemorySize64 / 1MB, 1)
+    $rawPrivWs = (Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "IDProcess = $targetPid" -ErrorAction SilentlyContinue).WorkingSetPrivate
+    $privWsMb = if ($rawPrivWs) { [math]::Round($rawPrivWs / 1MB, 1) } else { $wsMb }
+    if ($proc.HasExited) { throw 'Calc exited during sampling.' }
+} finally {
+    $last = Find-CalcWindow
+    if (!$proc.HasExited -and $last.Id -eq $targetPid -and $last.StartTime -eq $owned.StartTime) {
+        if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(5000)) { throw 'Calc did not exit cleanly.' }
+    } else { throw 'Calc ownership changed before close.' }
+}
 [pscustomobject]@{
     launch_and_open_ms = [math]::Round($openMs, 1)
     mem = @{
