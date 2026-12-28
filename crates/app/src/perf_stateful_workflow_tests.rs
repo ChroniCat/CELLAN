@@ -1623,7 +1623,7 @@ fn perf_stateful_chain_a_real_samples_multitab() {
         // For native BIFF8 .xls workbooks, copy original to drill_dir first and point wb.path
         // at the drill copy so we safely benchmark the real BIFF8 in-place delta patcher without
         // ever writing into the read-only CELLAN_ACCEPTANCE_DIR!
-        let mut save_mode = "ooxml_save_as";
+        let mut save_mode = if ext == "xls" { "biff8_save_as" } else { "ooxml_save_as" };
         if ext == "xls" && h.app.wb.biff8_source.is_some() {
             if let Some(orig_src) = h.app.wb.path.clone() {
                 std::fs::copy(&orig_src, &drill_dst)
@@ -1662,11 +1662,27 @@ fn perf_stateful_chain_a_real_samples_multitab() {
         let bg_total_ms = dur_ms(t_start.elapsed());
         let out_bytes = std::fs::metadata(&drill_dst).map(|m| m.len()).unwrap_or(0);
         assert!(
-            out_bytes > 0 && h.app.tasks.last_save_ms.is_some(),
+            out_bytes > 0 && h.app.tasks.last_save_ms.is_some() && h.app.tasks.saving.is_none(),
             "drill copy save failed for {anon_id} ({save_mode}): status={}",
             h.app.status
         );
+        // Reopen outside the timed window. A stale or wrongly encoded drill file
+        // must not turn a failed save into a timing result.
+        use std::io::Read as _;
+        let mut prefix = [0u8; 8];
+        std::fs::File::open(&drill_dst).unwrap().read_exact(&mut prefix).unwrap();
+        if ext == "xls" {
+            assert_eq!(prefix, [0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1], "expected BIFF8");
+        } else {
+            assert_eq!(&prefix[..4], b"PK\x03\x04", "expected OOXML");
+        }
+        let (saved, diag) = sheetcore::xlsx::load_diag(&drill_dst).expect("reopen drill copy");
+        assert!(!diag.has_fatal(), "invalid saved sample {anon_id}");
+        assert!(saved.sheets.iter().map(|s| &s.name).eq(h.app.wb.sheets.iter().map(|s| &s.name)),
+                "different sheets in saved sample {anon_id}");
         save_reports.push(serde_json::json!({
+            "reopened": true,
+            "doc_uid": installed[tab_idx],
             "sample": anon_id,
             "ext": ext,
             "save_mode": save_mode,
