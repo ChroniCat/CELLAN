@@ -1,7 +1,7 @@
 //! Core VLOOKUP & Recalc Before/After Performance Benchmark Suite.
 //!
 //! Run with:
-//!   cargo test --profile bench --offline -p sheetcore --test perf_vlookup_recalc_suite -- --nocapture --test-threads=1
+//!   cargo test --profile bench --locked --offline -p sheetcore --test core_formula -- perf_vlookup_recalc_suite:: --nocapture --test-threads=1
 
 use sheetcore::formula::deps::Deps;
 use sheetcore::formula::{self, FValue, set_formula};

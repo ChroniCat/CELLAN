@@ -76,9 +76,9 @@ function ConvertFrom-ExtendedPerformanceLog {
     foreach ($s in $specs) { $specByTest[$s.test] = $s }
 
     $seenTests = @()
-    $markerCounts = @{}
+    $observations = @{}
     $sampleCounts = @{}
-    foreach ($s in $specs) { $markerCounts[$s.test] = 0 }
+    foreach ($s in $specs) { $observations[$s.test] = [Collections.Generic.List[string]]::new() }
     $activeTest = ''
     $summaryOk = $false
 
@@ -86,10 +86,12 @@ function ConvertFrom-ExtendedPerformanceLog {
         if ([string]::IsNullOrWhiteSpace($raw)) { continue }
         $line = $raw.Trim()
         if ($line -cmatch '^test (\S+) \.\.\. ?(.*)$') {
+            $previous = $activeTest
             $activeTest = $Matches[1]
             if ($summaryOk -or $activeTest -cnotin $expectedTests -or $activeTest -cin $seenTests) {
                 throw "Unexpected or repeated extended performance test '$activeTest' in group '$Group'"
             }
+            if ($previous) { throw "Missing passing result for '$previous'" }
             $seenTests += $activeTest
             # With --nocapture the first println! can follow the title on this same line.
             $line = $Matches[2].Trim()
@@ -101,7 +103,7 @@ function ConvertFrom-ExtendedPerformanceLog {
             throw "Invalid extended performance test summary for '$Group': $line"
         }
         if ($line -cmatch '^test result:') {
-            if ($summaryOk -or $seenTests.Count -ne $expectedTests.Count -or
+            if ($activeTest -or $summaryOk -or $seenTests.Count -ne $expectedTests.Count -or
                 $line -cnotmatch "^test result: ok\. $($expectedTests.Count) passed; 0 failed; 0 ignored;") {
                 throw "Invalid extended performance test summary for '$Group': $line"
             }
@@ -109,7 +111,11 @@ function ConvertFrom-ExtendedPerformanceLog {
             $activeTest = ''
             continue
         }
-        if ($line -ceq 'ok') { $activeTest = ''; continue }
+        if ($line -ceq 'ok') {
+            if (!$activeTest) { throw "Invalid extended performance test summary for '$Group': unexpected ok" }
+            $activeTest = ''
+            continue
+        }
         if ($line -cnotmatch '^(?:PERF_EXTENDED_JSON:|AUDIT )') { continue }
         $spec = $specByTest[$activeTest]
         if (!$spec -or !$line.StartsWith($spec.marker, [StringComparison]::Ordinal)) {
@@ -126,6 +132,12 @@ function ConvertFrom-ExtendedPerformanceLog {
             if ($rec.case -cne $activeTest) {
                 throw "Unexpected extended performance case '$($rec.case)' for '$activeTest'"
             }
+            foreach ($field in 'workbooks','pivots','search_hits') {
+                $value = $rec.$field
+                if (($value -isnot [int] -and $value -isnot [long]) -or $value -le 0) {
+                    throw "Invalid corpus measurement: $field"
+                }
+            }
         } else {
             if ($line -cmatch ' ok=false(?: |$)') {
                 throw "Extended performance test did not pass: '$activeTest'"
@@ -139,9 +151,27 @@ function ConvertFrom-ExtendedPerformanceLog {
                 }
             }
             if (!$key) { throw "Unexpected measurement for '$activeTest': $line" }
+            $value = $payload.Substring($sample.Length + 1)
+            switch -CaseSensitive ($spec.name) {
+                'perf_v24_receive_ops' { $valid = $value -cmatch '^[0-9]+(?:\.[0-9]+)?$' }
+                'perf_v24_formula_commit' { $valid = $value -cmatch '^[0-9]+(?:\.[0-9]+)? ok=true pending=(true|false) tail=.+' }
+                'perf_v24_cse_commit' { $valid = $value -cmatch '^[0-9]+(?:\.[0-9]+)? ok=true arrays=[0-9]+ tail=.+' }
+                'perf_v24_live_preview' { $valid = ($value | ConvertFrom-Json -ErrorAction Stop).frames -eq 30 }
+                'perf_v24_smooth_target' {
+                    $valid = $value -cmatch '^start=\S+ current=\S+ remaining=.+ active=\d+ immediate=\d+ stats=(\{.+\})$' -and
+                        ($Matches[1] | ConvertFrom-Json -ErrorAction Stop).frames -eq 180
+                }
+                'perf_v24_scatter_hover' {
+                    $scatter = $value | ConvertFrom-Json -ErrorAction Stop
+                    $valid = $scatter.overlay.count -eq 30 -and $scatter.tess.count -eq 30
+                }
+                default { throw "Missing observation check for '$activeTest'" }
+            }
+            if (!$valid) { throw "Invalid measurement for '$key': $value" }
             $sampleCounts[$key] = 1 + [int]$sampleCounts[$key]
         }
-        $markerCounts[$activeTest]++
+        # Retain each synthetic observation, including the first one on the title line.
+        $observations[$activeTest].Add($line)
     }
 
     if (!$summaryOk) {
@@ -149,11 +179,11 @@ function ConvertFrom-ExtendedPerformanceLog {
     }
     $cases = @()
     foreach ($s in $specs) {
-        if ($markerCounts[$s.test] -lt 1) {
+        if ($observations[$s.test].Count -lt 1) {
             throw "Missing required output marker '$($s.marker)' for '$($s.test)'"
         }
         if ($Group -eq 'core') {
-            if ($markerCounts[$s.test] -ne 1) { throw "Invalid record count for '$($s.test)'" }
+            if ($observations[$s.test].Count -ne 1) { throw "Invalid record count for '$($s.test)'" }
         } else {
             foreach ($sample in $s.samples) {
                 $key = "$($s.test) $sample"
@@ -167,7 +197,8 @@ function ConvertFrom-ExtendedPerformanceLog {
             name = $s.name
             test = $s.test
             passed = $true
-            records = $markerCounts[$s.test]
+            records = $observations[$s.test].Count
+            observations = $observations[$s.test].ToArray()
         }
     }
     return [pscustomobject][ordered]@{

@@ -12,6 +12,7 @@ if ($SkipApp -and $SkipCore) { throw 'Select at least one extended performance s
 
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
 . (Join-Path $PSScriptRoot 'extended-performance-results.ps1')
+. (Join-Path $PSScriptRoot 'registered-tests.ps1')
 Ensure-CellanCargoPath
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -38,12 +39,25 @@ $results = [ordered]@{
 }
 
 try {
+    $specs = Get-CellanExtendedPerformanceCases
+    $common = @('--manifest-path', (Join-Path $repo 'Cargo.toml'), '--locked', '--offline')
+    if (-not $SkipCore) {
+        $coreTarget = $common + @('--release', '-p', 'sheetcore', '--test', 'perf_data_ops_regressions')
+        $coreNames = @($specs.core | ForEach-Object { $_.test })
+        Confirm-CellanTestRegistration -CargoTarget $coreTarget -Names $coreNames -Ignored
+    }
+    if (-not $SkipApp) {
+        $appTarget = $common + @('--profile', 'bench', '-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app')
+        $appNames = @($specs.app | ForEach-Object { $_.test })
+        Confirm-CellanTestRegistration -CargoTarget $appTarget -Names $appNames -Ignored
+    }
+
     if (-not $SkipCore) {
         Write-Host '[extended-perf] Running core synthetic data-ops corpus (bench_data_ops_corpus)...' -ForegroundColor Cyan
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $coreLines = @(& cargo test --release --locked --offline -p sheetcore --test perf_data_ops_regressions bench_data_ops_corpus -- --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $coreLines = @(& cargo.exe test @coreTarget -- --exact @coreNames --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
             $coreCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevPref
@@ -63,7 +77,7 @@ try {
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $appLines = @(& cargo test --profile bench --locked --offline -p app --no-default-features --features glow --bin app -- $appFilter --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+            $appLines = @(& cargo.exe test @appTarget -- --exact @appNames --ignored --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
             $appCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevPref

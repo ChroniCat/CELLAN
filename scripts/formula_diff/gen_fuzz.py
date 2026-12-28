@@ -15,11 +15,12 @@ Guarantees balanced valid syntax, controlled output sizes, and deterministic rep
 from __future__ import annotations
 
 import argparse
+import json
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Set, Tuple
 
-from fixture_builder import new_fixture
+from fixture_builder import stage_fixture
 from output_paths import staged_files
 from schema import (
     DYNAMIC_ARRAY_FUNCTIONS,
@@ -461,6 +462,8 @@ def main() -> None:
 
 
 def generate_files(args: argparse.Namespace) -> dict:
+    if args.count < 0:
+        raise ValueError("--count must be nonnegative")
     if args.fixture and (not args.fixture.is_file() or not args.fixture_map):
         raise ValueError("--fixture must be an existing workbook with a matching --fixture-map")
     out_dir = args.out_dir
@@ -471,25 +474,30 @@ def generate_files(args: argparse.Namespace) -> dict:
     create = not args.fixture_map and not fixture.exists() and not mapping.exists()
     if create:
         outputs = [fixture, mapping, *outputs]
-        wb, fmap = new_fixture(fixture)
     else:
         if not mapping.is_file() or (not args.fixture_map and not fixture.is_file()):
             raise ValueError(f"Existing fixtures require a paired workbook and --fixture-map ({mapping})")
-        fmap = read_json(mapping)
-        if not isinstance(fmap, dict):
-            raise ValueError(f"Expected an object in fixture map: {mapping}")
         inputs = [fixture, mapping]
-        # Map-only invocations can still name a workbook that aliases cases or stats.
-        if fmap.get("workbook"):
-            reference = Path(fmap["workbook"])
-            inputs.append(reference if reference.exists() else mapping.parent / reference)
 
-    with staged_files(inputs, outputs, create_only=(fixture, mapping) if create else ()) as stages:
+    with staged_files(inputs, outputs, create_only=(fixture, mapping) if create else ()) as files:
         if create:
-            wb.save(stages[fixture])
-            write_json(stages[mapping], fmap)
+            fmap = stage_fixture(files, fixture, mapping)
+        else:
+            fmap = read_json(mapping)
+            if not isinstance(fmap, dict):
+                raise ValueError(f"Expected an object in fixture map: {mapping}")
+            # Map-only invocations can still name a workbook that aliases cases or stats.
+            if fmap.get("workbook"):
+                reference = Path(fmap["workbook"])
+                files.protect_input(reference if reference.exists() else mapping.parent / reference)
         cases = FormulaFuzzer(fmap, seed=args.seed).generate(args.count)
-        write_jsonl(stages[cases_path], cases)
+        if len(cases) != args.count:
+            raise ValueError(f"Requested {args.count} cases but generated {len(cases)}")
+        write_jsonl(files.stages[cases_path], cases)
+        files.record(cases_path, allow_empty=args.count == 0)
+        with files.stages[cases_path].open(encoding="utf-8") as rows:
+            if any(json.loads(row) != case for row, case in zip(rows, cases, strict=True)):
+                raise ValueError(f"生成的用例与本轮内容不符：{cases_path}")
         unique_fns = sorted({fn for c in cases for fn in c["functions"]})
         stats = {
             "seed": args.seed,
@@ -499,7 +507,10 @@ def generate_files(args: argparse.Namespace) -> dict:
             "unique_functions_used": len(unique_fns),
             "functions_used": unique_fns,
         }
-        write_json(stages[stats_path], stats)
+        write_json(files.stages[stats_path], stats)
+        files.record(stats_path)
+        if read_json(files.stages[stats_path]) != stats:
+            raise ValueError(f"生成的报告与本轮用例不符：{stats_path}")
     return stats
 
 

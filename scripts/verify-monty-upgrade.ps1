@@ -22,6 +22,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'registered-tests.ps1')
 if (!$CandidateRoot) { $CandidateRoot = Split-Path -Parent $PSScriptRoot }
 $root = (Resolve-Path -LiteralPath $CandidateRoot).Path
 $run = Join-Path $root ('target\monty-' + [guid]::NewGuid().ToString('N'))
@@ -46,16 +47,17 @@ $required = @(
     'ai_sandbox::host_ops::image_batch_tests::embedded_batch_rejects_conflict_and_preserves_existing_assets'
     'ai_sandbox::host_ops::image_batch_tests::embedded_batch_room_sync_undo_redo_and_guest_rejection'
     'ai_agent::turn::python_run::tests::python_failed_retry_and_rejected_commit_restore_variables_and_exports'
-    'ai_agent::turn::python_run::tests::python_batches_resume_after_failure_and_do_not_replay_committed_steps'
-    'ai_agent::turn::schedule_tests::schedule_export_resume_checks_outputs_and_never_resends_history'
-    'ai_agent::turn::schedule_tests::schedule_recalculates_before_the_next_slice_reads_formulas'
-    'ai_agent::workflow_tests::ai_scheduled_slices_send_one_parent_result_and_no_intermediate_requests'
+    'ai_runtime::sandbox_backend::tests::monty_slices_retry_pressure_at_committed_cursor_without_replay'
+    'ai_runtime::sandbox_backend::tests::monty_slices_keep_failed_export_receipts_and_stop_on_file_mismatch'
+    'ai_agent::workflow_tests::monty_slices_recalculate_before_the_next_batch_reads_formulas'
+    'ai_agent::workflow_tests::codex_internalized_slice_batching_and_rollout_resume_e2e'
     'ai_agent::native_plan::tests::key_index_preserves_order_and_excludes_every_ambiguous_row'
-    'ai_agent::native_plan::tests::native_guidance_routes_business_steps_without_copying_user_text'
+    'ai_agent::workflow_tests::business_skills_separate_preview_and_export_without_copying_user_text'
     'ai_sandbox::preflight::tests::preflight_compiles_without_running_and_checks_literal_arguments'
     'ai_agent::turn::tests::python_preflight_refuses_invalid_script_before_confirmation'
     'ai_agent::turn::tests::match_keys_runs_in_real_worker_and_preserves_ambiguous_rows'
 )
+if ($required.Count -lt 18) { throw 'At least 18 Monty regressions are required.' }
 
 function Get-Checkout {
     $sha = git rev-parse HEAD
@@ -200,7 +202,7 @@ $priorEnv = @{}
 Push-Location -LiteralPath $root
 try {
     $report.revision = Get-Checkout
-    foreach ($key in 'PATH', 'TEMP', 'TMP', 'LOCALAPPDATA', 'CELLAN_AGENT_BUSINESS_BENCH') {
+    foreach ($key in 'PATH', 'TEMP', 'TMP', 'LOCALAPPDATA', 'CELLAN_AGENT_BUSINESS_BENCH', 'CARGO_TARGET_DIR') {
         $priorEnv[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
     }
     foreach ($key in 'TEMP', 'TMP', 'LOCALAPPDATA') {
@@ -209,6 +211,7 @@ try {
     }
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
     $env:CELLAN_AGENT_BUSINESS_BENCH = $null
+    $env:CARGO_TARGET_DIR = Join-Path $root 'target'
     $cargo = (Get-Command cargo.exe -CommandType Application).Source
     $package = @('--locked','--offline','-p','app','--no-default-features','--features','glow')
     $target = $package + @('--bin','app')
@@ -229,6 +232,9 @@ try {
     Write-Host "[monty] $($report.versions.monty) $($report.revision) $profile"
     & $cargo build @target
     if ($LASTEXITCODE) { throw 'App build failed.' }
+    $report.stage = 'registration'
+    $businessTests = @($expected.Keys | ForEach-Object { "ai_agent::business_bench::$_" })
+    Confirm-CellanTestRegistration -CargoTarget $target -Names ($required + $probe + $businessTests)
     $report.stage = 'capabilities'
     $lines = @(& $cargo test @target -- --exact --nocapture --test-threads=1 $probe)
     $rc = $LASTEXITCODE
@@ -236,6 +242,7 @@ try {
         if ($line -cmatch 'CELLAN_MONTY_JSON (\{.*\})') { $Matches[1] | ConvertFrom-Json }
     })
     if ($rc -or $found.Count -ne 1 -or $found[0].version -cne $report.versions.monty -or
+        @($lines -cmatch '^test result:').Count -ne 1 -or
         !($lines -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
         $lines | ForEach-Object { Write-Host $_ }
         throw 'Missing, failed or version-mismatched runtime probe.'
@@ -248,7 +255,8 @@ try {
 
     $report.stage = 'regressions'
     $lines = @(& $cargo test @target -- --exact --test-threads=1 @required)
-    if ($LASTEXITCODE -or !($lines -cmatch "^test result: ok\. $($required.Count) passed; 0 failed; 0 ignored;")) {
+    if ($LASTEXITCODE -or @($lines -cmatch '^test result:').Count -ne 1 -or
+        !($lines -cmatch "^test result: ok\. $($required.Count) passed; 0 failed; 0 ignored;")) {
         $lines | ForEach-Object { Write-Host $_ }
         throw 'Monty regression tests failed or were omitted.'
     }

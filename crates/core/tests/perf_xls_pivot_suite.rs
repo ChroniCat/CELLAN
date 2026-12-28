@@ -1,7 +1,7 @@
 //! BIFF8 advanced-object, snapshot and displayed-precision benchmarks.
 //!
 //! Correctness is asserted on every run. Timings are only meaningful in an optimized build:
-//!   cargo test --profile bench --offline -p sheetcore --test perf_xls_pivot_suite -- --ignored --nocapture --test-threads=1
+//!   cargo test --profile bench --locked --offline -p sheetcore --test core_biff8 -- perf_xls_pivot_suite:: --ignored --nocapture --test-threads=1
 
 use sheetcore::{
     formula::{self, deps::Deps},

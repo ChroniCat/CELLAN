@@ -139,6 +139,190 @@ fn verification_outputs_recheck_held_reports_before_any_publication() {
 }
 
 #[test]
+fn verification_outputs_check_all_target_versions_before_first_publish() {
+    use std::fs;
+
+    // Same-length edit, removal and competing creation of the last member.
+    for (before, after) in [
+        (Some("2025"), Some("2026")),
+        #[cfg(windows)]
+        (Some("2025"), Some("2025")),
+        (Some("2025"), None),
+        (None, Some("2026")),
+    ] {
+        let dir = verification_scratch();
+        let input = dir.path().join("source.jsonl");
+        let primary = dir.path().join("result.jsonl");
+        let report = dir.path().join("report.json");
+        fs::write(&input, b"source").unwrap();
+        fs::write(&primary, b"old").unwrap();
+        if let Some(value) = before {
+            fs::write(&report, value).unwrap();
+        }
+        let failure = output_paths::write_outputs([input.as_path()], &[&primary, &report], |paths| {
+            fs::write(&paths[0], b"new")?;
+            fs::write(&paths[1], b"report")?;
+            match after {
+                Some(value) if before == after => {
+                    let other = dir.path().join("other.json");
+                    fs::write(&other, value)?;
+                    fs::rename(other, &report)?;
+                }
+                Some(value) => fs::write(&report, value)?,
+                None => fs::remove_file(&report)?,
+            }
+            Ok(())
+        });
+        assert!(failure.unwrap_err().to_string().contains("输出目标"));
+        assert_eq!(fs::read(&input).unwrap(), b"source");
+        assert_eq!(fs::read(&primary).unwrap(), b"old");
+        assert_eq!(report.try_exists().unwrap(), after.is_some());
+        if let Some(value) = after {
+            assert_eq!(fs::read_to_string(&report).unwrap(), value);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2 + usize::from(after.is_some()));
+    }
+}
+
+#[test]
+fn verification_outputs_reject_changed_inputs_and_stale_receipts() {
+    use std::fs;
+
+    let dir = verification_scratch();
+    let input = dir.path().join("input.jsonl");
+    let result = dir.path().join("result.jsonl");
+    fs::write(&input, b"123").unwrap();
+    fs::write(&result, b"old").unwrap();
+    let failure = output_paths::write_outputs([input.as_path(); 2], &[&result], |paths| {
+        fs::write(&paths[0], fs::read(&input)?)?;
+        fs::write(&input, b"321")?;
+        Ok(())
+    });
+    assert!(failure.unwrap_err().to_string().contains("输入文件"));
+    assert_eq!(fs::read(&result).unwrap(), b"old");
+    assert_eq!(fs::read(&input).unwrap(), b"321");
+
+    // Exercise the final receipt comparison separately from the preflight.
+    let expected = output_paths::write_outputs([input.as_path()], &[&result], |paths| {
+        fs::write(&paths[0], b"321")?;
+        Ok(sheetcore::xlsx::SaveTarget::capture(&paths[0])?.expected_digest())
+    }).unwrap();
+    assert!(expected.is_some());
+    let check = || output_paths::verify_version(&result, expected, "已发布文件");
+    check().unwrap();
+    fs::write(&result, b"old").unwrap();
+    assert!(check().is_err());
+    fs::remove_file(&result).unwrap();
+    assert!(check().is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn verification_outputs_refuse_unwritten_missing_or_empty_members() {
+    use std::fs;
+
+    let dir = verification_scratch();
+    let input = dir.path().join("source");
+    let result = dir.path().join("actual");
+    let report = dir.path().join("report.json");
+    fs::write(&input, b"input").unwrap();
+    fs::write(&result, b"previous result").unwrap();
+    fs::write(&report, b"previous report").unwrap();
+    for (mode, log, rows) in [
+        ("skip report", "", 0),
+        ("remove report", "", 0),
+        ("empty report", "", 0),
+        ("skip empty log", "", 0),
+        ("lost row", "", 1),
+        ("two reduced to one", "{}\n", 2),
+        ("one duplicated", "{}\n{}\n", 1),
+        ("blank row", "{}\n \t\r\n", 2),
+        ("missing final LF", "{}\n{}", 2),
+        ("trailing spaces", "{}\n ", 1),
+    ] {
+        let failure = output_paths::write_outputs_with_jsonl(
+            [input.as_path()],
+            &[&result, &report],
+            |paths| {
+                if mode != "skip empty log" {
+                    fs::write(&paths[0], log)?;
+                }
+                match mode {
+                    "skip report" => {}
+                    "remove report" => fs::remove_file(&paths[1])?,
+                    "empty report" => fs::write(&paths[1], "")?,
+                    _ => fs::write(&paths[1], "{}")?,
+                }
+                Ok(())
+            },
+            |_| [rows],
+        );
+        assert!(failure.is_err(), "{mode}");
+        assert_eq!(fs::read(&input).unwrap(), b"input");
+        assert_eq!(fs::read(&result).unwrap(), b"previous result");
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    // A real zero-row file must replace stale data. A line break may also
+    // land in the next block, after the non-blank part of a record.
+    let split = format!("{{}}{}\n{{}}\n", " ".repeat(256 * 1024));
+    for (log, rows) in [("", 0), (split.as_str(), 2)] {
+        output_paths::write_outputs_with_jsonl(
+            [input.as_path()],
+            &[&result, &report],
+            |paths| {
+                fs::write(&paths[0], log)?;
+                fs::write(&paths[1], "{}")?;
+                Ok(())
+            },
+            |_| [rows],
+        ).unwrap();
+        assert_eq!(fs::read_to_string(&result).unwrap(), log);
+        assert_eq!(fs::read(&report).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn verification_scan_publishes_zero_diffs_and_replaces_stale_output() {
+    use std::fs;
+
+    let dir = verification_scratch();
+    let corpus = dir.path().join("corpus");
+    let output_dir = dir.path().join("output");
+    fs::create_dir(&corpus).unwrap();
+    fs::create_dir(&output_dir).unwrap();
+    let mut wb = Workbook::new_blank();
+    wb.sheets[0].set(0, 0, Cell {
+        value: Value::Number(3.0),
+        formula: Some("=1+2".into()),
+    });
+    let source = corpus.join("one.xlsx");
+    sheetcore::xlsx::save(&source, &wb).unwrap();
+    let original = fs::read(&source).unwrap();
+    fs::write(output_dir.join("diffs.jsonl"), b"stale diff\n").unwrap();
+    let summary = scan::run_scan_corpus(scan::ScanOpts {
+        input: corpus,
+        output_dir: output_dir.clone(),
+        abs_tol: 1e-12,
+        rel_tol: 1e-9,
+        recursive: true,
+    }).unwrap();
+    assert_eq!(summary.workbooks_loaded, 1);
+    assert_eq!(summary.exact_match, 1);
+    assert_eq!(summary.total_diffs, 0);
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(fs::read_to_string(output_dir.join("cells.jsonl")).unwrap().lines().count(), 1);
+    assert!(fs::read(output_dir.join("diffs.jsonl")).unwrap().is_empty());
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(output_dir.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(json["total_diffs"], 0);
+    assert!(fs::read_to_string(output_dir.join("summary.md")).unwrap().contains("No differences"));
+    assert_eq!(fs::read_dir(output_dir).unwrap().count(), 4);
+}
+
+#[test]
 fn verification_formula_diff_checks_implicit_metadata_and_every_plan_workbook() {
     let dir = verification_scratch();
     let cases = dir.path().join("actual.meta.json");

@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
-    from .formula_diff.output_paths import FileOutputs, check_paths
+    from .formula_diff.output_paths import FileOutputs, check_paths, check_workbook
 else:
-    from formula_diff.output_paths import FileOutputs, check_paths
+    from formula_diff.output_paths import FileOutputs, check_paths, check_workbook
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -320,6 +320,30 @@ def evaluate_workbook_verdict(probe: dict[str, Any], office_runs: list[dict[str,
     return len(hard_issues) == 0, hard_issues
 
 
+def read_probe_result(staged: Path, saved: Path, report: Path, saved_digest: bytes) -> dict[str, Any]:
+    data = json.loads(report.read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or data.get("input") != str(staged)
+            or data.get("output") != str(saved) or data.get("output_bytes") != saved.stat().st_size
+            or data.get("output_sha256") != saved_digest.hex()):
+        raise ValueError(f"探针报告与本轮输入、保存副本不匹配：{staged.name}")
+    counts = ("load_ms", "save_ms", "recalc_ms", "sheets", "reload_sheets", "formulas", "charts",
+              "pivots", "reload_pivots", "load_problem_count", "reload_problem_count")
+    lists = ("load_problems_sample", "mutations", "pivot_checks", "filter_date_checks")
+    cp = data.get("checkpoints")
+    if (any(type(data.get(k)) is not int or data[k] < 0 for k in counts)
+            or any(not isinstance(data.get(k), list) for k in lists)
+            or any(not isinstance(data.get(k), bool) for k in ("load_fatal", "reload_fatal"))
+            or not isinstance(cp, dict) or not isinstance(cp.get("present"), bool)
+            or not isinstance(cp.get("failures"), list)
+            or any(type(cp.get(k)) is not int or cp[k] < 0 for k in ("total", "passed", "failed"))
+            or cp["total"] != cp["passed"] + cp["failed"] or cp["failed"] != len(cp["failures"])
+            or (not cp["present"] and cp["total"] != 0)
+            or data["pivots"] != len(data["pivot_checks"])):
+        raise ValueError(f"探针报告缺少有效验收结果：{staged.name}")
+    check_workbook(saved)
+    return data
+
+
 def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: dict[str, Any]) -> None:
     lines = [
         "# CELLAN 端到端工作簿验收报告",
@@ -329,6 +353,10 @@ def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: d
         f"- **演练输出目录**：`{meta['work_dir']}`",
         f"- **Office COM 模式**：`{meta['host_mode']}`",
         f"- **透视表原地刷新写回**：{'已开启 (--refresh-pivots)' if meta['refresh_pivots'] else '仅内存计算验证（保真原 XML 往返）'}",
+        f"- **工作簿检查**：{'PASS' if meta['passed'] else 'FAIL'}",
+        f"- {meta['admission_rule']}",
+        *(f"- **FAIL** {name} 探针退出码 {code}，本轮未发布该工作簿的保存副本和单表报告。"
+          for name, code in meta["probe_failures"].items()),
         "",
         "## 汇总总览",
         "",
@@ -416,6 +444,10 @@ def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: d
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def workbook_inputs(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.glob("*.xlsx") if p.is_file() and not p.name.startswith("~$"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CELLAN 真实工作簿端到端验收工具")
     ap.add_argument("--acceptance-dir", default=r"D:\CELLAN-acceptance", help="只读样本目录（严禁入库）")
@@ -442,7 +474,7 @@ def main() -> int:
         print(f"[error] 样本目录不存在：{acc_dir}", file=sys.stderr)
         return 2
 
-    src_files = sorted(p for p in acc_dir.glob("*.xlsx") if p.is_file() and not p.name.startswith("~$"))
+    src_files = workbook_inputs(acc_dir)
     if not src_files:
         print(f"[error] 样本目录中没有 .xlsx 文件：{acc_dir}", file=sys.stderr)
         return 2
@@ -490,21 +522,25 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
         d.mkdir()
 
     # 以纯字节整组复制到演练区：不修改原文件、不携带 NTFS Zone.Identifier，且保留三表外链关系
-    generated = []
     for p in src_files:
         staged = stage_dir / p.name
         with p.open("rb") as original, staged.open("xb") as copy:
             shutil.copyfileobj(original, copy)
-        generated.append(staged)
+        outputs.record(work_dir / "stage" / p.name, staged, source=p, allow_empty=True)
 
     probe_exe = build_probe(target_dir, temp_dir, args.release)
 
     results = []
+    probe_failures = {}
+    skipped = []
     all_passed = True
     for source in selected:
         staged = stage_dir / source.name
         out_xlsx = saved_dir / staged.name
         out_json = json_dir / f"{staged.stem}.json"
+        final_xlsx, final_json = work_dir / "saved" / out_xlsx.name, work_dir / "json" / out_json.name
+        if out_xlsx.exists() or out_json.exists():
+            raise ValueError(f"本轮探针启动前已有结果：{staged.name}")
         cmd = [str(probe_exe), str(staged), str(out_xlsx), "--json", str(out_json)]
         if args.refresh_pivots:
             cmd.append("--refresh-pivots")
@@ -512,14 +548,17 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if proc.returncode != 0:
             print(f"[fail] {staged.name} probe 失败：\n{proc.stderr or proc.stdout}", file=sys.stderr)
+            probe_failures[staged.name] = proc.returncode
+            skipped.extend((final_xlsx, final_json))
             all_passed = False
             continue
-        probe_data = json.loads(out_json.read_text(encoding="utf-8"))
+        saved_digest = outputs.record(final_xlsx, out_xlsx)
+        probe_data = read_probe_result(staged, out_xlsx, out_json, saved_digest)
         # 报告应指向最终归档路径，临时演练区在退出时回收。
         probe_data["input"] = str(work_dir / "stage" / staged.name)
-        probe_data["output"] = str(work_dir / "saved" / staged.name)
+        probe_data["output"] = str(final_xlsx)
         out_json.write_text(json.dumps(probe_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        generated.extend([out_xlsx, out_json])
+        outputs.record(final_json, out_json)
 
         office_host, office_runs, office_diffs = run_office_verification(host_mode, staged, out_xlsx)
         passed, hard_issues = evaluate_workbook_verdict(probe_data, office_runs)
@@ -545,13 +584,19 @@ def run_session(args: argparse.Namespace, acc_dir: Path, work_dir: Path, target_
         "work_dir": str(work_dir),
         "host_mode": host_mode,
         "refresh_pivots": args.refresh_pivots,
+        "passed": all_passed,
+        "admission_rule": "仅当本轮整组文件发布核验通过且命令退出码为 0 时，结果才可用于准入。",
+        "probe_failures": probe_failures,
     }
     report_json = session / "report.json"
     report_md = session / "report.md"
     report_json.write_text(json.dumps({"meta": meta, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
+    outputs.record(work_dir / report_json.name, report_json)
     write_markdown_report(report_md, results, meta)
-    generated.extend([report_json, report_md])
-    outputs.publish({work_dir / p.relative_to(session): p for p in generated})
+    outputs.record(work_dir / report_md.name, report_md)
+    if workbook_inputs(acc_dir) != src_files:
+        raise ValueError("验收期间样本清单已改变，请重新运行")
+    outputs.publish(skipped=skipped, receipt=work_dir / report_json.name)
     print(f"\n[report] Markdown: {work_dir / report_md.name}")
     print(f"[report] JSON:     {work_dir / report_json.name}")
     return 0 if all_passed else 1

@@ -202,9 +202,20 @@ pub fn run_scan_corpus(opts: ScanOpts) -> Result<ScanSummary> {
         .map(|name| opts.output_dir.join(name));
     let paths = outputs.each_ref().map(PathBuf::as_path);
     let inputs = std::iter::once(opts.input.as_path()).chain(files.iter().map(PathBuf::as_path));
-    crate::output_paths::write_outputs(inputs, &paths, |staged| {
-        scan_workbooks(&opts, &files, staged)
-    })
+    crate::output_paths::write_outputs_with_jsonl(
+        inputs,
+        &paths,
+        |staged| {
+            let summary = scan_workbooks(&opts, &files, staged)?;
+            if opts.input.is_dir() {
+                let mut current = Vec::new();
+                collect_workbooks(&opts.input, opts.recursive, &mut current)?;
+                anyhow::ensure!(files == current, "扫描期间输入工作簿清单发生变化");
+            }
+            Ok(summary)
+        },
+        |summary| [summary.formula_cells, summary.total_diffs],
+    )
 }
 
 fn scan_workbooks(opts: &ScanOpts, files: &[PathBuf], staged: &[PathBuf]) -> Result<ScanSummary> {

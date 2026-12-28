@@ -220,9 +220,12 @@ fn evaluate_single_case(
 pub fn run_eval_batch(opts: EvalBatchOpts) -> Result<ActualMeta> {
     let meta = meta_path_for(&opts.output);
     let inputs = std::iter::once(opts.cases.as_path()).chain(opts.fixture.as_deref());
-    crate::output_paths::write_outputs(inputs, &[&opts.output, &meta], |staged| {
-        eval_batch(&opts, &staged[0], &staged[1])
-    })
+    crate::output_paths::write_outputs_with_jsonl(
+        inputs,
+        &[&opts.output, &meta],
+        |staged| eval_batch(&opts, &staged[0], &staged[1]),
+        |meta| [meta.total_cases],
+    )
 }
 
 fn eval_batch(opts: &EvalBatchOpts, output: &Path, metadata: &Path) -> Result<ActualMeta> {

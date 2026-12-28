@@ -2610,6 +2610,155 @@ mod tests {
     }
 
     #[test]
+    fn monty_slices_retry_pressure_at_committed_cursor_without_replay() {
+        let _env = TestEnv::new("monty-slice-retry");
+        let host = MockWorkbookHost::new_with_sample();
+        let backend = MontyBackend::new();
+        let cancel = CancelToken::new();
+        let req = base_req(
+            "for i in range(batch_start, batch_end):\n    wb_set_cell(i + 4, 1, i)\n[batch_start, batch_end]",
+        );
+        let spec = SliceSpec {
+            total: 8,
+            batch_size: 4,
+            mode: SliceMode::Workbook,
+            unit: Some("rows".to_owned()),
+            bytes_per_item: 0,
+        };
+        let mut attempts = Vec::new();
+        let mut session = None;
+        let outcome = InternalizedSliceRunner::execute(
+            &req,
+            &spec,
+            &host,
+            &cancel,
+            &mut |_| {},
+            |slice, start, end, progress| {
+                attempts.push((start, end, host.commits()));
+                assert_eq!(slice.expected_revision, Some(host.current_revision()?));
+                if (start, end) == (4, 8) {
+                    // Inject pressure only after one commit. No large allocation or restart.
+                    let snapshot = slice.capture_snapshot(&host, &cancel)?;
+                    return Ok(classify_monty_error(
+                        SandboxError::MemoryLimitExceeded {
+                            message: "simulated second-batch pressure".to_owned(),
+                            stdout: String::new(),
+                            stats: Default::default(),
+                        },
+                        bridge_from_snapshot(&snapshot, &[], None)?,
+                        snapshot.revision,
+                        true,
+                        Instant::now(),
+                    ));
+                }
+                let mut attempt = backend.execute_single_attempt(
+                    &slice, &host, &cancel, progress, false, None, Some(&mut session),
+                )?;
+                assert!(attempt.exec.ok, "{:?}", attempt.exec.error);
+                assert_eq!(attempt.exec.value, json!([start, end]));
+                assert!(attempt.exec.staged_patch.is_some());
+                assert_eq!(attempt.cells_written, end - start);
+                // Keep the adaptive policy neutral on successes, independent of machine load.
+                attempt.exec.elapsed_ms = 2_000;
+                attempt.peak_memory_bytes = 0;
+                Ok(attempt)
+            },
+        )
+        .unwrap();
+
+        assert!(outcome.ok, "{:?}", outcome.error);
+        assert_eq!(attempts, [(0, 4, 0), (4, 8, 1), (4, 6, 1), (6, 8, 2)]);
+        assert_eq!(host.commits(), 3);
+        let report = outcome.slice_report.unwrap();
+        assert_eq!(report["committed_undo_ids"], json!([100, 101, 102]));
+        assert_eq!(report["batches_completed"], 3);
+        assert_eq!(report["failed_attempts"], 1);
+        assert_eq!(report["adaptive_shrinks"], 1);
+        assert_eq!(report["completed"], 8);
+        assert_eq!(report["next_start"], 8);
+        assert_eq!(report["cells_written"], 8);
+    }
+
+    #[test]
+    fn monty_slices_keep_failed_export_receipts_and_stop_on_file_mismatch() {
+        let env = TestEnv::new("monty-slice-exports");
+        let input = env.path("input");
+        std::fs::create_dir(&input).unwrap();
+        std::fs::write(input.join("amount.txt"), "21").unwrap();
+        std::fs::write(input.join("other.txt"), "30").unwrap();
+        let host = MockWorkbookHost::new_with_sample();
+        for (dir, second_batch, error) in [
+            ("complete", "pass", None),
+            ("failed", "1 / 0", Some("script_error")),
+            (
+                "mismatch",
+                "verify_files([source, '/input/other.txt'], kind='reads')",
+                Some("file_mismatch"),
+            ),
+        ] {
+            let out = env.path(dir);
+            std::fs::create_dir(&out).unwrap();
+            // verify_files checks this script's input coverage. Reopen each output separately.
+            let mut req = base_req(&format!(
+                r#"source = '/input/amount.txt'
+amount = int(read_text(source))
+export_new_xlsx(str(batch_start) + '.xlsx', {{'Sales': [[amount, batch_end]]}})
+verify_files([source], kind='reads')
+if batch_start == 1:
+    {second_batch}"#
+            ));
+            req.mounts = vec![AttachmentRef {
+                host_path: input.clone(),
+                virtual_path: "/input".to_owned(),
+                is_dir: true,
+            }];
+            req.output_dir = Some(out.clone());
+            req.allow_workbook_writes = false;
+            req.allow_disk_exports = true;
+            req.slice = Some(SliceSpec {
+                total: 3,
+                batch_size: 1,
+                mode: SliceMode::Export,
+                unit: Some("files".to_owned()),
+                bytes_per_item: 0,
+            });
+            let outcome = MontyBackend::new()
+                .execute(req, &host, &CancelToken::new(), &mut |_| {})
+                .unwrap();
+            assert_eq!(outcome.error_code.as_deref(), error, "{dir}: {:?}", outcome.error);
+            assert_eq!(outcome.ok, error.is_none());
+            let mismatch = error == Some("file_mismatch");
+            let check = &outcome.extra_metadata["file_check"];
+            assert_eq!(check["matched"], !mismatch);
+            assert_eq!(check["reads"]["actual_count"], 1);
+            assert_eq!(check["reads"]["missing_count"], usize::from(mismatch));
+
+            let report = outcome.slice_report.unwrap();
+            let completed = if error.is_some() { 1 } else { 3 };
+            let files = if error.is_some() { 2 } else { 3 };
+            assert_eq!(report["completed"], completed);
+            assert_eq!(report["next_start"], completed);
+            assert_eq!(report["batches_completed"], completed);
+            assert_eq!(report["failed_attempts"], usize::from(error.is_some()));
+            assert_eq!(report["adaptive_shrinks"], 0);
+            assert_eq!(report["check_partial_effects"], error.is_some());
+            assert_eq!(report["uncertain_export"], error.is_some());
+            assert_eq!(report["files_exported"], files);
+            assert_eq!(host.commits(), 0);
+            assert_eq!(outcome.exported_files.len(), files);
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), files);
+            for (i, receipt) in outcome.exported_files.iter().enumerate() {
+                assert_eq!(receipt.display_name, format!("{i}.xlsx"));
+                let path = out.join(&receipt.display_name);
+                assert_eq!(receipt.bytes_written as u64, std::fs::metadata(&path).unwrap().len());
+                let wb = sheetcore::xlsx::load(&path).unwrap();
+                assert_eq!(wb.sheet(0).value(0, 0), Value::Number(21.0));
+                assert_eq!(wb.sheet(0).value(0, 1), Value::Number((i + 1) as f64));
+            }
+        }
+    }
+
+    #[test]
     fn sliced_workbook_execution_rejects_intervening_edits() {
         let _env = TestEnv::new("monty-slice-stale");
         let host = MockWorkbookHost::new_with_sample();

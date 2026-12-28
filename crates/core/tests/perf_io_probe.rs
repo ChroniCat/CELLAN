@@ -1,12 +1,10 @@
 //! Reproducible `--release` IO profiling harness for `.xlsx` (OOXML) and `.xls` (BIFF8).
 //!
-//! Run with D-drive artifacts/temp:
+//! Verify the three ignored registrations from this worktree before timing.
+//! The timing cases still use external inputs and a fixed output folder. Listing
+//! cannot validate those inputs or count as a performance measurement.
 //! ```powershell
-//! $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-//! $env:CARGO_TARGET_DIR = "D:\cellan-perf-work\target-io"
-//! $env:TEMP = "D:\cellan-perf-work\temp"
-//! $env:TMP = "D:\cellan-perf-work\temp"
-//! cargo test --release --offline -p sheetcore --test perf_io_probe -- --ignored --nocapture --test-threads=1
+//! cargo test --release --locked --offline -p sheetcore --test core_io -- perf_io_probe:: --ignored --list
 //! ```
 
 #[cfg(windows)]

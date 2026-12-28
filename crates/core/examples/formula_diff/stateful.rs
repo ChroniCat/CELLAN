@@ -35,9 +35,7 @@ pub struct StatefulSummary {
     pub incremental_mismatch_steps: usize,
 }
 
-fn load_plans(path: &Path) -> Result<Vec<StatefulPlan>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read stateful plan {}", path.display()))?;
+fn parse_plans(path: &Path, raw: &str) -> Result<Vec<StatefulPlan>> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     let val: serde_json::Value = serde_json::from_str(trimmed)
         .with_context(|| format!("failed to parse JSON in {}", path.display()))?;
@@ -495,7 +493,14 @@ fn verify_step_against_cold_full(wb: &Workbook, deps: &Deps) -> (bool, Vec<crate
 }
 
 pub fn run_stateful_diff(opts: StatefulOpts) -> Result<StatefulSummary> {
-    let plans = load_plans(&opts.plan)?;
+    // The plan is parsed before we know all inputs. Bind the actual bytes
+    // parsed here, then compare them once the common input guard is in place.
+    use sha2::{Digest, Sha256};
+    let raw = std::fs::read_to_string(&opts.plan)
+        .with_context(|| format!("failed to read stateful plan {}", opts.plan.display()))?;
+    let plan_digest = Sha256::digest(raw.as_bytes()).into();
+    let plans = parse_plans(&opts.plan, &raw)?;
+    drop(raw);
     let plan_dir = opts
         .plan
         .parent()
@@ -514,9 +519,15 @@ pub fn run_stateful_diff(opts: StatefulOpts) -> Result<StatefulSummary> {
         workbooks.push(path);
     }
     let inputs = std::iter::once(opts.plan.as_path()).chain(workbooks.iter().filter_map(Option::as_deref));
-    crate::output_paths::write_outputs(inputs, &[&opts.output], |staged| {
-        execute_plans(&opts, &plans, &workbooks, &staged[0])
-    })
+    crate::output_paths::write_outputs_with_jsonl(
+        inputs,
+        &[&opts.output],
+        |staged| {
+            crate::output_paths::verify_version(&opts.plan, Some(plan_digest), "输入计划")?;
+            execute_plans(&opts, &plans, &workbooks, &staged[0])
+        },
+        |summary| [summary.snapshots_emitted],
+    )
 }
 
 fn execute_plans(

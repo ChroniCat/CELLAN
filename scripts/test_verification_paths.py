@@ -17,10 +17,12 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import openpyxl
 
 import acceptance_e2e as acceptance
+from formula_diff.output_paths import staged_files
 
 SCRIPTS = Path(__file__).resolve().parent
 TARGET = SCRIPTS.parent / "target"
@@ -79,10 +81,110 @@ class SyntheticFiles(unittest.TestCase):
         return result
 
 
+def rewrite_same_metadata(path: Path, *, replace=False):
+    info = path.stat()
+    data = path.read_bytes()
+    if replace:
+        other = path.with_suffix(".replacement")
+        other.write_bytes(data)
+        other.replace(path)
+    else:
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
+class OutputVersions(SyntheticFiles):
+    def test_zero_records_require_an_explicit_write(self):
+        log, stats = self.root / "cases.jsonl", self.root / "stats.json"
+        log.write_bytes(b"old cases")
+        stats.write_bytes(b"old stats")
+        before = snapshot(log, stats)
+        with self.assertRaisesRegex(ValueError, "未写入"):
+            with staged_files([], [log, stats]) as files:
+                files.stages[stats].write_bytes(b"{}")
+                files.record(stats)
+                files.record(log, allow_empty=True)
+        self.assertEqual(snapshot(log, stats), before)
+        self.assertFalse(list(self.root.glob(".cellan-*")))
+        with staged_files([], [log, stats]) as files:
+            files.stages[log].write_bytes(b"")
+            files.record(log, allow_empty=True)
+            files.stages[stats].write_bytes(b"{}")
+            files.record(stats)
+        self.assertEqual((log.read_bytes(), stats.read_bytes()), (b"", b"{}"))
+
+    def test_whole_group_rejects_rewritten_or_replaced_members(self):
+        for member in ("input", "destination", "stage"):
+            for replace in (False, True):
+                with self.subTest(member=member, replace=replace):
+                    source, first, last, a, b = [self.root / f for f in ("src", "first", "last", "a", "b")]
+                    for path in (source, first, last, a, b):
+                        path.write_bytes(b"new" if path in (a, b) else b"old")
+                    files = acceptance.FileOutputs([source], [first, last])
+                    files.record(first, a)
+                    files.record(last, b)
+                    changed = {"input": source, "destination": last, "stage": b}[member]
+                    stamp = changed.stat()
+                    rewrite_same_metadata(changed, replace=replace)
+                    self.assertEqual(stamp.st_mtime_ns, changed.stat().st_mtime_ns)
+                    self.assertEqual(stamp.st_size, changed.stat().st_size)
+                    before = snapshot(source, first, last)
+                    with self.assertRaises(ValueError):
+                        files.publish()
+                    self.assertEqual(snapshot(source, first, last), before)
+
+    def test_missing_extra_empty_or_aliased_member_keeps_all_old_files(self):
+        first, last, a, b = [self.root / f for f in ("first", "last", "a", "b")]
+        for path in (first, last, a):
+            path.write_bytes(b"old" if path != a else b"new")
+        b.touch()
+        for stages in ({first: a}, {first: a, last: b}, {first: a, last: a},
+                       {first: a, last: first}, {first: a, b: last}):
+            with self.subTest(stages=stages):
+                files = acceptance.FileOutputs([], [first, last])
+                with self.assertRaises(ValueError):
+                    files.publish(stages)
+                self.assertEqual((first.read_bytes(), last.read_bytes()), (b"old", b"old"))
+
+    def test_publish_rechecks_later_destination_and_the_whole_result(self):
+        first, last, a, b = [self.root / f for f in ("first", "last", "a", "b")]
+        replace = Path.replace
+        for changed in (first, last, b):
+            with self.subTest(changed=changed):
+                first.write_bytes(b"old")
+                last.write_bytes(b"old")
+                a.write_bytes(b"new")
+                b.write_bytes(b"new")
+                files = acceptance.FileOutputs([], [first, last])
+
+                def interleave(path, dest):
+                    result = replace(path, dest)
+                    if dest == first:
+                        rewrite_same_metadata(changed)
+                    return result
+
+                with patch.object(Path, "replace", interleave), self.assertRaisesRegex(ValueError, "部分文件"):
+                    files.publish({first: a, last: b})
+                self.assertFalse(a.exists())
+                self.assertEqual(b.exists(), changed != first)
+                if changed == b:
+                    self.assertEqual(last.read_bytes(), b"old")
+                self.assertNotEqual(changed.read_bytes(), b"new")
+
+
 class FixturePaths(SyntheticFiles):
     def generate(self, out, *args, reject=False):
         self.command(sys.executable, "-B", SCRIPTS / "formula_diff/gen_fuzz.py",
                      "--out-dir", out, "--count", 2, *args, reject=reject)
+
+    def test_incomplete_requests_do_not_replace_previous_results(self):
+        out = self.root / "work"
+        self.generate(out)
+        paths = [out / name for name in ("fixture.xlsx", "fixture_map.json", "cases.jsonl", "fuzz_stats.json")]
+        before = snapshot(*paths)
+        self.generate(out, "--count", "-1", reject=True)
+        self.assertEqual(snapshot(*paths), before)
+        self.assertFalse(list(out.glob(".cellan-*")))
 
     def test_fixture_requires_paired_map(self):
         for mode in ("unspecified", "missing", "default"):
@@ -134,6 +236,16 @@ class FixturePaths(SyntheticFiles):
                      "--output", book, "--map", book, reject=True)
         self.assertEqual(snapshot(book), before)
 
+    def test_zero_cases_and_standalone_fixture_are_complete(self):
+        out = self.root / "empty"
+        self.generate(out, "--count", 0)
+        self.assertEqual((out / "cases.jsonl").read_bytes(), b"")
+        self.assertEqual(json.loads((out / "fuzz_stats.json").read_text("utf-8"))["total_cases"], 0)
+        book = self.root / "single.xlsx"
+        self.command(sys.executable, "-B", SCRIPTS / "formula_diff/fixture_builder.py", "--output", book)
+        with contextlib.closing(openpyxl.load_workbook(book, read_only=True)) as wb:
+            self.assertEqual(wb.sheetnames, ["Data", "HiddenRows", "Sheet2", "Eval"])
+
     @unittest.skipUnless(os.name == "nt", "Windows file sharing")
     def test_locked_stats_or_map_keeps_all_fixture_outputs(self):
         for mode in ("fuzz", "builder"):
@@ -172,14 +284,35 @@ class AcceptancePaths(SyntheticFiles):
                 return subprocess.CompletedProcess(cmd, 0)
             if failure == "concurrent":
                 (work / "saved/a.xlsx").write_bytes(b"new outside edit")
-            Path(cmd[2]).write_bytes(Path(cmd[1]).read_bytes())
-            Path(cmd[4]).write_text(json.dumps({
+            output = Path(cmd[2])
+            output.write_bytes(b"invalid" if failure == "invalid" else Path(cmd[1]).read_bytes())
+            data = {
+                "input": cmd[1], "output": cmd[2], "output_bytes": output.stat().st_size,
+                "output_sha256": snapshot(output)[0],
                 "load_ms": 1, "recalc_ms": 2, "save_ms": 3, "sheets": 1, "reload_sheets": 1,
                 "formulas": 0, "charts": 0, "pivots": 0, "reload_pivots": 0, "mutations": [],
                 "load_fatal": False, "reload_fatal": False, "load_problem_count": 0,
                 "reload_problem_count": 0, "load_problems_sample": [], "pivot_checks": [], "filter_date_checks": [],
-                "checkpoints": {"present": False, "failures": []},
-            }), encoding="utf-8")
+                "checkpoints": {"present": False, "total": 0, "passed": 0, "failed": 0, "failures": []},
+            }
+            if failure == "stale":
+                data["output"] = str(work / "saved" / output.name)
+            if failure == "size":
+                data["output_bytes"] += 1
+            if failure == "pivot_missing":
+                data.update(pivots=1, reload_pivots=1)
+            if failure == "wrong_total":
+                data["checkpoints"].update(present=True, total=2, passed=1)
+            if failure == "failure_missing":
+                data["checkpoints"].update(present=True, total=1, failed=1)
+            if failure == "no_digest":
+                data.pop("output_sha256")
+            if failure == "short":
+                data.pop("reload_fatal")
+            if failure != "no_json":
+                Path(cmd[4]).write_text(json.dumps(data), encoding="utf-8")
+            if failure == "partial" and output.name == "b.xlsx":
+                return subprocess.CompletedProcess(cmd, 7, stderr="simulated failure")
             if after_probe:
                 after_probe()
             return subprocess.CompletedProcess(cmd, 0)
@@ -275,6 +408,126 @@ class AcceptancePaths(SyntheticFiles):
         self.assertEqual(self.drive(source.parent, work, only="a.xlsx"), (0, 0, 1))
         self.assertEqual(snapshot(saved), before[:1])
 
+    def test_only_keeps_all_references_and_explicitly_fails_the_skipped_pair(self):
+        src, work = self.root / "src", self.root / "work"
+        books = [self.book(src / f"{name}.xlsx", i) for i, name in enumerate(("a", "b", "ref"))]
+        saved = self.book(work / "saved/b.xlsx", 2025)
+        old = work / "json/b.json"
+        old.parent.mkdir()
+        old.write_bytes(b"old")
+        before = snapshot(saved, old)
+        self.assertEqual(self.drive(src, work, only="a.xlsx,b.xlsx", failure="partial"), (1, 0, 1))
+        self.assertEqual(snapshot(saved, old), before)
+        self.assertEqual(snapshot(*(work / "stage" / b.name for b in books)), snapshot(*books))
+        self.assertEqual(snapshot(work / "saved/a.xlsx"), snapshot(books[0]))
+        self.assertFalse((work / "saved/ref.xlsx").exists())
+        report = json.loads((work / "report.json").read_text("utf-8"))
+        self.assertIs(report["meta"]["passed"], False)
+        self.assertEqual(report["meta"]["probe_failures"], {"b.xlsx": 7})
+        self.assertEqual([r["file"] for r in report["results"]], ["a.xlsx"])
+        self.assertIn("FAIL** b.xlsx", (work / "report.md").read_text("utf-8"))
+
+    def test_probe_success_requires_a_fresh_matching_pair(self):
+        source = self.book(self.root / "src/a.xlsx")
+        for mode in ("invalid", "no_json", "stale", "size", "no_digest", "short",
+                     "wrong_total", "failure_missing", "pivot_missing"):
+            with self.subTest(mode=mode):
+                work = self.root / mode
+                saved = self.book(work / "saved/a.xlsx", 2025)
+                old = work / "json/a.json"
+                old.parent.mkdir()
+                old.write_bytes(b"old")
+                summary = work / "report.json"
+                summary.write_bytes(b"old")
+                before = snapshot(saved, old, summary)
+                self.assertEqual(self.drive(source.parent, work, failure=mode), (2, 0, 1))
+                self.assertEqual(snapshot(saved, old, summary), before)
+                self.assertFalse((work / "stage/a.xlsx").exists())
+
+    def test_equal_length_workbook_swap_before_driver_records_probe_is_rejected(self):
+        source = self.book(self.root / "src/a.xlsx", 2025)
+        other = self.book(self.root / "other.xlsx", 2026)
+        # Both are valid workbooks. Pad only the ZIP comments to equal sizes.
+        size = max(source.stat().st_size, other.stat().st_size) + 8
+        for path in (source, other):
+            with ZipFile(path, "a") as archive:
+                archive.comment = b"x" * (size - path.stat().st_size)
+        self.assertEqual(source.stat().st_size, other.stat().st_size)
+        self.assertNotEqual(snapshot(source), snapshot(other))
+        work = self.root / "work"
+        saved = self.book(work / "saved/a.xlsx", 2000)
+        report = work / "report.json"
+        report.write_bytes(b"old")
+        before = snapshot(source, saved, report)
+
+        def swap():
+            staged, = work.glob(".cellan-run-*/saved/a.xlsx")
+            self.assertEqual(snapshot(staged), snapshot(source))
+            staged.write_bytes(other.read_bytes())
+
+        self.assertEqual(self.drive(source.parent, work, after_probe=swap), (2, 0, 1))
+        self.assertEqual(snapshot(source, saved, report), before)
+        self.assertFalse((work / "json/a.json").exists())
+
+    def test_sample_added_after_staging_refuses_old_subset(self):
+        source = self.book(self.root / "src/a.xlsx")
+        work = self.root / "work"
+        old = self.book(work / "saved/a.xlsx", 2025)
+        before = snapshot(source, old)
+        incoming = source.with_name("b.xlsx")
+        self.assertEqual(self.drive(source.parent, work, after_probe=lambda: self.book(incoming)), (2, 0, 1))
+        self.assertEqual(snapshot(source, old), before)
+        self.assertTrue(incoming.is_file())
+        self.assertFalse((work / "report.json").exists())
+
+    def test_summary_is_last_and_rechecks_previously_published_files(self):
+        source = self.book(self.root / "src/a.xlsx")
+        work = self.root / "work"
+        saved = self.book(work / "saved/a.xlsx", 2000)
+        report, markdown = work / "report.json", work / "report.md"
+        for path in (report, markdown):
+            path.write_bytes(b"old")
+        replace = Path.replace
+        published = []
+
+        def interleave(path, dest):
+            result = replace(path, dest)
+            published.append(dest)
+            if dest == markdown:
+                rewrite_same_metadata(saved)
+            return result
+
+        with patch.object(Path, "replace", interleave):
+            self.assertEqual(self.drive(source.parent, work), (2, 0, 1))
+        self.assertIn(markdown, published)
+        self.assertNotIn(report, published)
+        self.assertEqual(report.read_bytes(), b"old")
+        self.assertIn("退出码为 0", markdown.read_text("utf-8"))
+        self.assertEqual(self.drive(source.parent, work), (0, 0, 1))
+        meta = json.loads(report.read_text("utf-8"))["meta"]
+        self.assertIs(meta["passed"], True)
+        self.assertIn("退出码为 0", meta["admission_rule"])
+        self.assertEqual(snapshot(saved), snapshot(source))
+
+    def test_late_change_to_saved_copy_or_unselected_reference_rejects_run(self):
+        src = self.root / "src"
+        source = self.book(src / "a.xlsx")
+        reference = self.book(src / "ref.xlsx")
+        for slot in ("saved", "reference"):
+            with self.subTest(slot=slot):
+                work = self.root / slot
+                old = self.book(work / "saved/a.xlsx", 2025)
+                before = snapshot(source, reference, old)
+
+                def edit_after_probe(_mode, stage, output):
+                    rewrite_same_metadata(output if slot == "saved" else stage.parent / reference.name)
+                    return "none", [], []
+
+                with patch.object(acceptance, "run_office_verification", side_effect=edit_after_probe):
+                    self.assertEqual(self.drive(src, work, only="a.xlsx"), (2, 0, 1))
+                self.assertEqual(snapshot(source, reference, old), before)
+                self.assertFalse((work / "report.json").exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows file sharing")
     def test_held_summary_stops_before_build_and_again_before_publication(self):
         src, work = self.root / "input", self.root / "work"
@@ -326,6 +579,7 @@ class ExamplePaths(SyntheticFiles):
         data = json.loads((work / "json/new.json").read_text("utf-8"))
         self.assertEqual(data["input"], str(work / "stage/new.xlsx"))
         self.assertEqual(data["output"], str(saved))
+        self.assertEqual(data["output_sha256"], snapshot(saved)[0])
         self.assertEqual(json.loads((work / "report.json").read_text("utf-8"))["results"][0]["probe"], data)
         with contextlib.closing(openpyxl.load_workbook(saved, read_only=True)) as reloaded:
             self.assertEqual(reloaded["Keeper"]["A1"].value, 99112233)

@@ -2461,6 +2461,108 @@ fn codex_progressive_disclosure_table_combine_bad_mapping_recovery_e2e() {
 }
 
 #[test]
+fn business_skills_separate_preview_and_export_without_copying_user_text() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.enable_rollout = false;
+    let prompt = "样本 Case_Ledger_73X。先只预览多表合并，另说明清洗、配图、核销和分组导出步骤。";
+    chat.app.start_ai_prompt(prompt.into());
+    let (first, _, opening) = chat.request_no_auto_confirm();
+    // The model selects the skills. The application supplies the catalog and the playbooks.
+    let skills = [
+        ("table_combine", ["combine_tables", "report=None", "combine_check"]),
+        ("sheet_split_export", ["export_filtered_xlsx", "allow_disk_exports", "exported_files"]),
+        ("data_clean_dedup", ["match_keys", "deduplicate", "apply_workbook_patch"]),
+        ("image_batch_insert", ["match_keys", "wb_insert_images", "verify_files"]),
+        ("ledger_reconcile", ["analyze_tables", "reconcile_ledgers", "ledger_check"]),
+    ];
+    let catalog = opening["messages"].as_array().unwrap().iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| s.contains("load_skill") && s.contains("table_combine"))
+        .expect("skill catalog");
+    let calls: Vec<_> = skills.iter().enumerate().map(|(i, (id, _))| {
+        assert!(catalog.contains(*id), "{id}");
+        json!({
+            "index": i, "id": format!("call_{id}"), "type": "function",
+            "function": {"name": "load_skill", "arguments": json!({"skill_id": id}).to_string()}
+        })
+    }).collect();
+    respond(first, json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]}));
+    let (last, _, loaded) = chat.request_no_auto_confirm();
+    for request in [&opening, &loaded] {
+        assert!(request["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "user" && m["content"].as_str().is_some_and(|s| s.contains(prompt))
+        }));
+        // Count the original user message, including any second copy in generated context.
+        assert_eq!(request.to_string().to_ascii_lowercase().matches("case_ledger_73x").count(), 1);
+    }
+    for (id, terms) in skills {
+        let result = sheet_observation(&loaded, &format!("call_{id}"));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["skill"]["id"], id);
+        let instructions = result["skill"]["instructions"].as_str().unwrap();
+        for term in terms {
+            assert!(instructions.contains(term), "{id}: missing {term}");
+        }
+        if id == "table_combine" {
+            assert!(!instructions.contains("export_new_xlsx"));
+            assert!(!instructions.contains("export_filtered_xlsx"));
+        }
+    }
+    respond(last, json!({"choices":[{"delta":{"content":"已列出步骤。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    assert!(!chat.app.undo.can_undo());
+    assert!(chat.app.ai.messages.last().unwrap().exported_files.is_empty());
+}
+
+#[test]
+fn monty_slices_recalculate_before_the_next_batch_reads_formulas() {
+    let mut chat = Conversation::new();
+    chat.app.ai.cfg.enable_rollout = false;
+    chat.app.ai.cfg.code_backend = crate::ai_runtime::traits::SandboxBackendKind::Monty;
+    chat.app.start_ai_prompt("首批填入金额和倍数公式，下一批把公式结果复制为值。".into());
+    let (first, _, _) = chat.request_no_auto_confirm();
+    respond(
+        first,
+        tool_event(
+            "run_python",
+            json!({
+                "summary": "第二批读取第一批写入的公式",
+                "code": r#"for i in range(batch_start, batch_end):
+    if i == 0:
+        wb_set_cell(1, 1, 21)
+        wb_set_cell(1, 2, None, formula='=A1*2')
+    else:
+        value = wb_read_range('B1:B1')['values'][0][0]
+        assert value == 42, str(value)
+        wb_set_cell(1, 3, value)"#,
+                "slice": {"total": 2, "batch_size": 1, "mode": "workbook", "unit": "items"}
+            }),
+        ),
+    );
+    chat.poll_until(|app| app.ai.confirmation_label.is_some());
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Empty);
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (last, _, body) = chat.request_no_auto_confirm();
+    let result = sheet_observation(&body, "call_unit");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["slice_report"]["batches_completed"], 2);
+    assert_eq!(result["slice_report"]["cells_written"], 3);
+    let sheet = chat.app.wb.sheet(0);
+    assert_eq!(sheet.value(0, 0), Value::Number(21.0));
+    assert_eq!(sheet.get(0, 1).unwrap().formula.as_deref(), Some("A1*2"));
+    // A literal, captured inside the second batch, cannot be repaired by a later recalc.
+    assert_eq!(sheet.value(0, 2), Value::Number(42.0));
+    assert!(sheet.get(0, 2).unwrap().formula.is_none());
+    respond(last, json!({"choices":[{"delta":{"content":"两批已完成。"}}]}));
+    chat.poll_until(|app| !app.ai.busy);
+    assert_eq!(chat.app.ai.messages.last().unwrap().undo_ids.len(), 2);
+    chat.app.undo_last_ai_change();
+    for col in 0..3 {
+        assert!(chat.app.wb.sheet(0).get(0, col).is_none());
+    }
+}
+
+#[test]
 fn codex_internalized_slice_batching_and_rollout_resume_e2e() {
     let mut chat = Conversation::new();
     chat.app.ai.cfg.enable_rollout = true;

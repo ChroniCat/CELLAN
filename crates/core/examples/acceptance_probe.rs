@@ -107,6 +107,7 @@ struct ProbeReport {
     filter_date_checks: Vec<FilterDateCheck>,
     save_ms: u128,
     output_bytes: u64,
+    output_sha256: String,
     reload_ms: u128,
     reload_fatal: bool,
     reload_problem_count: usize,
@@ -521,6 +522,14 @@ fn probe_workbook(
     let t_reload = Instant::now();
     let (reloaded, reload_diag) = sheetcore::xlsx::load_diag(staged)?;
     let reload_ms = t_reload.elapsed().as_millis();
+    // Bind the receipt to the exact copy reopened above. Reuse its package
+    // revision when available. The only fallback read is the staged file.
+    let output_sha256 = sheetcore::xlsx::SaveTarget::for_workbook(&reloaded, staged)?
+        .expected_digest()
+        .ok_or_else(|| anyhow::anyhow!("保存副本已移走，无法生成验收回执"))?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
 
     Ok(ProbeReport {
         input: input.display().to_string(),
@@ -557,6 +566,7 @@ fn probe_workbook(
         filter_date_checks,
         save_ms,
         output_bytes,
+        output_sha256,
         reload_ms,
         reload_fatal: reload_diag.has_fatal(),
         reload_problem_count: reload_diag.problems.len(),

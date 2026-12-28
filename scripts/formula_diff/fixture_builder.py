@@ -19,8 +19,8 @@ from typing import Any, Dict
 
 import openpyxl
 
-from output_paths import staged_files
-from schema import write_json
+from output_paths import FileOutputs, check_workbook, staged_files
+from schema import read_json, write_json
 
 
 def new_fixture(output_xlsx: Path) -> tuple[openpyxl.Workbook, Dict[str, Any]]:
@@ -373,14 +373,23 @@ def new_fixture(output_xlsx: Path) -> tuple[openpyxl.Workbook, Dict[str, Any]]:
     return wb, fixture_map
 
 
+def stage_fixture(files: FileOutputs, output_xlsx: Path, map_json: Path | None) -> Dict[str, Any]:
+    wb, fixture_map = new_fixture(output_xlsx)
+    wb.save(files.stages[output_xlsx])
+    files.record(output_xlsx)
+    check_workbook(files.stages[output_xlsx])
+    if map_json is not None:
+        write_json(files.stages[map_json], fixture_map)
+        files.record(map_json)
+        if read_json(files.stages[map_json]) != fixture_map:
+            raise ValueError(f"生成的夹具映射与本轮工作簿不符：{map_json}")
+    return fixture_map
+
+
 def build_fixture(output_xlsx: Path, map_json: Path | None = None) -> Dict[str, Any]:
     outputs = [output_xlsx] if map_json is None else [output_xlsx, map_json]
-    with staged_files([], outputs) as stages:
-        wb, fixture_map = new_fixture(output_xlsx)
-        wb.save(stages[output_xlsx])
-        if map_json is not None:
-            write_json(stages[map_json], fixture_map)
-    return fixture_map
+    with staged_files([], outputs) as files:
+        return stage_fixture(files, output_xlsx, map_json)
 
 
 def main() -> None:

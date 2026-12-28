@@ -52,10 +52,13 @@
 
 各组存在重复用例，数字按执行范围分别列出。未做发版或桌面人工验收。
 
-在隔离的 Windows 工作树中运行以下命令。新增和强化的场景按测试全名登记在 [数据完整性清单](../scripts/test-data-integrity.ps1)，Gate 会运行这份清单。
+上表保留当时的实测数据。要在隔离的 Windows 工作树复核，使用当前聚合测试目标与模块名。新增和强化的场景按测试全名登记在 [数据完整性清单](../scripts/test-data-integrity.ps1)，Gate 会运行这份清单。
 
 ```powershell
-cargo test --locked --offline -p sheetcore --lib --test v181_review_fixes --test m4_cross_invariants --test perf_vlookup_recalc_suite
+cargo test --locked --offline -p sheetcore --lib
+cargo test --locked --offline -p sheetcore --test core_features -- v181_review_fixes::
+cargo test --locked --offline -p sheetcore --test core_tx_sync -- m4_cross_invariants::
+cargo test --locked --offline -p sheetcore --test core_formula -- perf_vlookup_recalc_suite::
 cargo build --locked --offline -p app --no-default-features --features glow --bin app
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Fast
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression
