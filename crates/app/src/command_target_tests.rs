@@ -2509,7 +2509,12 @@ mod input_command_gestures {
                 "down" | "grid-down" => press(&mut w, Key::D, CTRL),
                 "right" | "grid-right" => press(&mut w, Key::R, CTRL),
                 "cut" | "copy" => {
+                    crate::clipboard::set_test_clipboard("before");
                     let _ = w.frame(vec![if mode == "cut" { Event::Cut } else { Event::Copy }]);
+                    if mode == "cut" {
+                        assert_eq!(crate::clipboard::read_text().as_deref(), Some("before"));
+                        assert!(w.app.status.contains("不支持剪切"), "{}", w.app.status);
+                    }
                     assert!(!w.app.clipboard.clip.as_ref().is_some_and(|clip| clip.cut));
                     assert_eq!(w.app.clipboard.pic_clip_obj.is_some(), mode == "copy");
                     w.click(w.cell(0, 3), Primary);
@@ -2543,6 +2548,86 @@ mod input_command_gestures {
                     assert!(sh.pictures.iter().any(|pic| (pic.rect.0, pic.rect.1) == (0, 3)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mixed_object_commands_reject_cell_fallback_and_keep_group_delete() {
+        use crate::app_state::CanvasFocus;
+        let env = TestEnv::new("mixed-object-input");
+        let _session = UiSession::new();
+        let mut w = window(&env);
+        let sh = w.app.wb.sheet_mut(0);
+        sh.set(0, 1, number(8.));
+        sh.set(1, 0, number(19.));
+        sh.set(1, 1, forty_two());
+        add_picture(sh);
+        sh.textboxes.push(rectangle());
+        sh.textboxes_dirty = true;
+        load_fixture(&mut w, &env.path("mixed-object-input.xlsx"));
+        w.click(w.cell(1, 1), Primary);
+        w.app.set_canvas_focus(CanvasFocus::from_objects(vec![], vec![0], vec![0]));
+        crate::clipboard::set_test_clipboard("keep");
+        for k in [Key::D, Key::R] {
+            press(&mut w, k, CTRL);
+            assert!(w.app.canvas_focus().objects().is_some());
+        }
+        for action in ["Cut", "Copy", "FillDown", "FillRight"] {
+            w.app.ribbon_action(action, &w.ctx);
+            assert!(w.app.canvas_focus().objects().is_some());
+            assert_eq!(w.app.wb.sheet(0).formula_of(1, 1), Some("=6*7"));
+            assert_eq!(w.app.undo.depth(), (0, 0));
+            assert_eq!(crate::clipboard::read_text().as_deref(), Some("keep"));
+        }
+        press(&mut w, Key::Delete, Modifiers::NONE);
+        assert!(w.app.wb.sheet(0).pictures.is_empty());
+        assert!(w.app.wb.sheet(0).textboxes.is_empty());
+        assert_eq!(w.app.undo.depth(), (1, 0));
+        assert!(w.app.apply_undo(false));
+        assert_eq!(w.app.wb.sheet(0).pictures.len(), 1);
+        assert_eq!(w.app.wb.sheet(0).textboxes.len(), 1);
+        assert_eq!(w.app.wb.sheet(0).value(1, 1), Value::Number(42.));
+    }
+
+    #[test]
+    fn shape_ignores_same_frame_text_and_ime_before_enter_across_ctrl_save() {
+        let env = TestEnv::new("shape-reject-typed-cell");
+        let _session = UiSession::new();
+        for ime in [false, true] {
+            let path = env.path(&format!("typed-{ime}.xlsx"));
+            let mut w = window(&env);
+            let sh = w.app.wb.sheet_mut(0);
+            sh.set(0, 0, forty_two());
+            sh.textboxes.push(rectangle());
+            sh.textboxes_dirty = true;
+            load_fixture(&mut w, &path);
+            w.click(w.cell(1, 1), Primary);
+            let _ = w.frame(vec![Event::Text("71".into())]);
+            press(&mut w, Key::Enter, Modifiers::NONE);
+            assert_eq!(w.app.wb.sheet(0).value(1, 1), Value::Number(71.));
+            w.click(w.cell(0, 0), Primary);
+            w.click(w.cell(7, 4), Primary);
+            assert_eq!(w.app.interaction.selected_shape(), Some(0));
+            assert_eq!(w.app.sel, (0, 0));
+            if ime {
+                let _ = w.frame(vec![Event::Ime(egui::ImeEvent::Preedit("ni".into()))]);
+                assert!(w.app.editing.is_none());
+            }
+            let typed = if ime {
+                Event::Ime(egui::ImeEvent::Commit("你".into()))
+            } else {
+                Event::Text("q".into())
+            };
+            let _ = w.frame(vec![typed, key(Key::Enter, Modifiers::NONE, true)]);
+            let _ = w.frame(vec![key(Key::Enter, Modifiers::NONE, false)]);
+            w.settle();
+            assert!(w.app.editing.is_none() && w.app.interaction.tb_inline_edit.is_none());
+            assert_eq!(w.app.undo.depth(), (1, 0));
+            let disk = w.ctrl_s_and_reopen(&path);
+            assert_eq!(disk.sheet(0).value(0, 0), Value::Number(42.));
+            assert_eq!(disk.sheet(0).formula_of(0, 0), Some("=6*7"));
+            assert_eq!(disk.sheet(0).value(1, 1), Value::Number(71.));
+            assert_eq!(disk.sheet(0).textboxes[0].text, "原文");
         }
     }
 

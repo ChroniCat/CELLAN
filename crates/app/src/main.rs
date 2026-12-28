@@ -6486,6 +6486,13 @@ impl SheetApp {
     /// Ctrl+D / Ctrl+R：用选区首行（首列）填满整个选区，公式按位移调整（自动跳过筛选隐藏行）；
     /// 单行按 Ctrl+D 时从上方最近可见行复制到当前行，单列按 Ctrl+R 时从左侧一列复制到当前列（Excel 同款）。
     fn fill_cmd(&mut self, down: bool) {
+        if !self.canvas_focus().is_grid() {
+            self.set_status_warn(i18n::pick(
+                "请先选择要填充的单元格",
+                "Select the cells to fill first.",
+            ));
+            return;
+        }
         fill_ops::fill_cmd(self, down);
     }
     #[cfg(test)]
@@ -9669,6 +9676,7 @@ impl SheetApp {
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
         let grid_owns_idle_ime = self.editing.is_none()
+            && self.canvas_focus().is_grid()
             && !dispatch_ctx.wants_keyboard_input
             && !key_dispatch::is_modal_blocked(&dispatch_ctx)
             && !dispatch_ctx.ctx_menu_open
@@ -10387,51 +10395,9 @@ impl SheetApp {
             self.clip_paste(values_only, None);
             return;
         }
-        if matches!(post.intent, PostKeyTipsIntent::Copy | PostKeyTipsIntent::Cut)
-            && self.interaction.canvas_focus().objects().is_some()
-        {
-            // 混选对象只支持整体删除；不能让复制/剪切悄悄落到底下的单元格上。
-            self.set_status_warn(crate::i18n::pick(
-                "已选中多类对象，暂不支持一起复制或剪切；可按 Delete 删除，或单击某个对象单独操作",
-                "Copying or cutting several kinds of objects together is not supported; press Delete to remove them, or click one object",
-            ));
-            return;
-        }
         match post.intent {
-            PostKeyTipsIntent::Copy => {
-                if let Some(ci) = self.interaction.selected_chart()
-                    && self.copy_chart_at(ci, false)
-                {
-                    return;
-                }
-                if self.interaction.selected_shape().is_some() && self.tb_copy_selected(false) {
-                    return;
-                }
-                if let Some(pi) = self.interaction.selected_picture()
-                    && self.copy_picture_at(pi)
-                {
-                    return;
-                }
-                self.clipboard.pic_clip_obj = None;
-                self.clipboard.tb_clip_objs.clear();
-                self.clipboard.chart_clip_obj = None;
-                self.clip_copy(false, ctx);
-                return;
-            }
-            PostKeyTipsIntent::Cut => {
-                if let Some(ci) = self.interaction.selected_chart()
-                    && self.copy_chart_at(ci, true)
-                {
-                    return;
-                }
-                if self.interaction.selected_shape().is_some() {
-                    self.tb_copy_selected(true);
-                    return;
-                }
-                self.clipboard.pic_clip_obj = None;
-                self.clipboard.tb_clip_objs.clear();
-                self.clipboard.chart_clip_obj = None;
-                self.clip_copy(true, ctx);
+            PostKeyTipsIntent::Copy | PostKeyTipsIntent::Cut => {
+                self.clip_copy(matches!(post.intent, PostKeyTipsIntent::Cut), ctx);
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
@@ -10624,6 +10590,16 @@ impl SheetApp {
         }
 
         // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
+        // Text typed on an object must not reach an old cell or be carried
+        // backwards into a shape editor opened by a later Enter in this frame.
+        let (typed_before_motion, typed_cutoff) = if idle_ime_active {
+            (true, usize::MAX)
+        } else {
+            ctx.input(|i| key_dispatch::idle_typed_precedes_motion(&i.events))
+        };
+        if typed_before_motion && !self.canvas_focus().is_grid() {
+            return;
+        }
         if let Some(sel_i) = self.interaction.selected_shape() {
             let motion_tb = key_dispatch::classify_grid_motion(&snap);
             if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
@@ -10650,11 +10626,6 @@ impl SheetApp {
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
         // 若本帧处于空闲网格 IME 组字/上屏保护，或可键入字符先于移动/提交键到达，
         // 则先在当前选中格开启内联编辑，杜绝先跳格再写到下一格；反之先执行网格移动并消费已处理按键。
-        let (typed_before_motion, typed_cutoff) = if idle_ime_active {
-            (true, usize::MAX)
-        } else {
-            ctx.input(|i| key_dispatch::idle_typed_precedes_motion(&i.events))
-        };
         if !typed_before_motion {
             let motion = key_dispatch::classify_grid_motion(&snap);
             if (motion.del_clear || motion.bksp_edit) && self.interaction.canvas_focus().objects().is_some() {
@@ -10679,6 +10650,9 @@ impl SheetApp {
                 } else if let Some(i) = self.interaction.selected_picture() {
                     self.pic_delete(i);
                 } else if motion.bksp_edit {
+                    if !self.canvas_focus().is_grid() {
+                        return;
+                    }
                     ctx.input_mut(|i| {
                         i.events.retain(|ev| {
                             !matches!(
@@ -10804,7 +10778,7 @@ impl SheetApp {
                     });
                 }
             }
-            if motion.start_edit {
+            if motion.start_edit && self.canvas_focus().is_grid() {
                 ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, Key::F2);
                 });
@@ -10813,7 +10787,7 @@ impl SheetApp {
         }
         // 直接打字（含中文输入法拼音 Preedit / 候选词 Commit）零延迟开启内联编辑，
         // 并就地消费已吸收的字符事件，杜绝同一帧后续 TextEdit 重复插入或首字母丢失。
-        if self.editing.is_none() {
+        if self.editing.is_none() && self.canvas_focus().is_grid() {
             let (typed, has_ime_preedit) = ctx.input_mut(|i| {
                 let mut acc = String::new();
                 let mut preedit = false;
