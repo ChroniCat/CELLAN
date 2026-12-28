@@ -7313,6 +7313,8 @@ struct ScannedBaseSheet {
     root_qname: String,
     prefix: String,
     header_end: usize,
+    data_open_end: Option<usize>,
+    foreign_rows: Vec<(u32, std::ops::Range<usize>)>,
     footer_start: usize,
     root_was_empty: bool,
     orig_row_tags: BTreeMap<u32, String>,
@@ -7329,6 +7331,9 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
     let mut prefix = String::new();
     let mut root_was_empty = false;
     let mut data_start: Option<usize> = None;
+    let mut data_open_end = None;
+    let mut foreign_rows = Vec::new();
+    let mut grid = super::sheets::WorksheetGrid::default();
     let mut data_end: Option<usize> = None;
     let mut in_sheet_data = false;
     let mut cur_row: Option<u32> = None;
@@ -7354,6 +7359,7 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                         e.local_name().as_ref() == "worksheet",
                         "基准工作表根节点无效"
                     );
+                    grid.set_root(e)?;
                     root_qname = e.name().as_ref().to_owned();
                     prefix = root_qname
                         .split_once(':')
@@ -7371,8 +7377,10 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                         depth = 1;
                     }
                 } else if depth == 1 {
-                    if e.local_name().as_ref() == "sheetData" && data_start.is_none() {
+                    if e.local_name().as_ref() == "sheetData" && grid.open(e, empty)? {
+                        ensure!(data_start.is_none(), "重复的 sheetData");
                         data_start = Some(start);
+                        data_open_end = Some(end);
                         if empty {
                             data_end = Some(end);
                         } else {
@@ -7383,6 +7391,13 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                         depth = 2;
                     }
                 } else if in_sheet_data && depth == 2 && e.local_name().as_ref() == "row" {
+                    if !grid.native_row(&xml.as_bytes()[start..end], e.name().as_ref().len())? {
+                        if !empty {
+                            reader.read_to_end(e.name())?;
+                        }
+                        foreign_rows.push((next_row, start..reader.buffer_position() as usize));
+                        continue;
+                    }
                     let mut explicit_r: Option<u32> = None;
                     let mut row_s: Option<u16> = None;
                     let mut has_extra_attr = false;
@@ -7490,6 +7505,7 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
             quick_xml::events::Event::End(_) => {
                 depth = depth.checked_sub(1).context("基准工作表标签不匹配")?;
                 if in_sheet_data && depth == 1 {
+                    grid.close();
                     data_end = Some(end);
                     in_sheet_data = false;
                 } else if depth == 2 {
@@ -7518,6 +7534,8 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
         root_qname,
         prefix,
         header_end,
+        data_open_end,
+        foreign_rows,
         footer_start,
         root_was_empty,
         orig_row_tags,
@@ -8295,8 +8313,23 @@ fn write_rebuilt_sheet(
     const FLUSH_AT: usize = 128 * 1024;
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_AT + 16 * 1024);
     buf.extend_from_slice(header.as_bytes());
-    write!(buf, "<{prefix}sheetData>")?;
+    // The worksheet prefix is for the surrounding shell. Preserve sheetData's
+    // original bindings and use its own verified prefix for newly generated rows.
+    let prefix = if let Some(end) = scanned.data_open_end {
+        let raw = &base_xml[scanned.header_end..end];
+        if let Some(stem) = raw.strip_suffix("/>") {
+            buf.extend_from_slice(stem.as_bytes());
+            buf.push(b'>');
+        } else {
+            buf.extend_from_slice(raw.as_bytes());
+        }
+        crate::xml_scope::tag_prefix(raw)
+    } else {
+        write!(buf, "<{prefix}sheetData>")?;
+        prefix
+    };
 
+    let mut foreign = scanned.foreign_rows.into_iter().peekable();
     let mut orig_rows = scanned.orig_row_tags.into_iter().peekable();
     let mut style_rows = row_xf_map.iter().peekable();
     let mut layout_rows = layout_changes.rows.into_iter().peekable();
@@ -8309,6 +8342,11 @@ fn write_rebuilt_sheet(
         let orig_r = orig_rows.peek().map_or(u32::MAX, |&(r, _)| r);
         let layout_r = layout_rows.peek().map_or(u32::MAX, |&(r, _)| r);
         let r = cell_r.min(style_r).min(orig_r).min(layout_r);
+        while let Some((_, span)) = foreign.next_if(|(before, _)| *before <= r) {
+            out.write_all(&buf)?;
+            buf.clear();
+            out.write_all(&base_xml.as_bytes()[span])?;
+        }
         if r == u32::MAX {
             break;
         }
@@ -8402,6 +8440,9 @@ fn write_rebuilt_sheet(
         let row_mark = buf.len();
         buf.extend_from_slice(open_tag.as_bytes());
         let body_mark = buf.len();
+        // Local declarations may shadow both the root and the grid prefix.
+        let row_name = crate::xml_scope::tag_qname(&open_tag);
+        let cell_prefix = row_name.strip_suffix("row").context("工作表行标签无效")?;
 
         while let Some((key, cell, explicit)) = cell_iter.next_if(|(k, _, _)| k.row == r) {
             let row_styled = row_xf_map.contains_key(&r);
@@ -8448,7 +8489,7 @@ fn write_rebuilt_sheet(
                     }
                 }
                 write_value_buf(
-                    &mut buf, sheet, &arrays, sst, key, cell, xf, prefix, cm_index, shared_plan.as_ref(), &formula_names,
+                    &mut buf, sheet, &arrays, sst, key, cell, xf, cell_prefix, cm_index, shared_plan.as_ref(), &formula_names,
                     scanned.group_formulas.get(&key).map(String::as_str),
                 )?;
             } else if let Some(sid) = explicit {
@@ -8466,7 +8507,7 @@ fn write_rebuilt_sheet(
                                 written_non_canon.push((key, sid, xf));
                             }
                         }
-                        write_styled_blank_buf(&mut buf, key, xf, prefix);
+                        write_styled_blank_buf(&mut buf, key, xf, cell_prefix);
                     }
                 }
             }
@@ -8475,7 +8516,7 @@ fn write_rebuilt_sheet(
         if buf.len() == body_mark && row_xf.is_none() && !row_tag_has_non_r_attrs(&open_tag) {
             buf.truncate(row_mark);
         } else {
-            write!(buf, "</{}>", crate::xml_scope::tag_qname(&open_tag))?;
+            write!(buf, "</{row_name}>")?;
         }
         if buf.len() >= FLUSH_AT {
             out.write_all(&buf)?;

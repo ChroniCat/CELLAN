@@ -2422,6 +2422,7 @@ fn scan_worksheet_stream<R: Read>(
     let (mut opened, mut closed, mut in_data, mut saw_data) = (false, false, false, false);
     let mut root_raw: Vec<u8> = Vec::new();
     let mut data_raw: Vec<u8> = Vec::new();
+    let mut grid = super::WorksheetGrid::default();
     let mut next_row = 0u32;
     let mut chunk = Chunk::default();
 
@@ -2521,7 +2522,9 @@ fn scan_worksheet_stream<R: Read>(
             XmlSlice::CData { .. } => anyhow::bail!("工作表顶层含非法 CDATA"),
             XmlSlice::Start { end, name_start, name_end, empty } => {
                 // Fast zero-allocation branch for `<row>` / `<p:row>` inside `<sheetData>`.
-                if opened && !closed && in_data && local_tag_name(&sb.buf[name_start..name_end]) == b"row" {
+                if opened && !closed && in_data && local_tag_name(&sb.buf[name_start..name_end]) == b"row"
+                    && grid.native_row(&sb.buf[sb.pos..end], name_end - name_start)?
+                {
                     let rel_end = end - sb.pos;
                     let raw_len = name_end - name_start;
                     let prefix_len = raw_len - 3;
@@ -2576,6 +2579,9 @@ fn scan_worksheet_stream<R: Read>(
                 if !opened {
                     ensure!(local == b"worksheet", "工作表缺少 worksheet 根元素");
                     let s = std::str::from_utf8(&sb.buf[sb.pos..end])?.to_owned();
+                    grid.set_root(&BytesStart::from_content(
+                        &s[1..s.len() - 1 - usize::from(empty)], raw_name.len(),
+                    ))?;
                     opened = true;
                     closed = empty;
                     root_raw = raw_name;
@@ -2583,7 +2589,12 @@ fn scan_worksheet_stream<R: Read>(
                     sb.pos = end;
                 } else {
                     ensure!(!closed, "工作表存在多个根元素");
-                    if !in_data && local == b"sheetData" {
+                    if !in_data && local == b"sheetData"
+                        && grid.open(&BytesStart::from_content(
+                            std::str::from_utf8(&sb.buf[name_start..end - 1 - usize::from(empty)])?,
+                            raw_name.len(),
+                        ), empty)?
+                    {
                         ensure!(!saw_data, "重复的 sheetData");
                         let s = std::str::from_utf8(&sb.buf[sb.pos..end])?.to_owned();
                         saw_data = true;
@@ -2595,6 +2606,14 @@ fn scan_worksheet_stream<R: Read>(
                         let rel_end = end - sb.pos;
                         let rel_elem_end = if empty {
                             rel_end
+                        } else if local == b"sheetData" || (in_data && local == b"row") {
+                            let mut scan = RecordEnd::new(name_end - sb.pos, rel_end);
+                            loop {
+                                if let Some(n) = scan.find_matching_close(sb.rem())? {
+                                    break n;
+                                }
+                                ensure!(sb.fill_more()?, "工作表扩展未闭合");
+                            }
                         } else {
                             loop {
                                 if let Some(close_end) =
@@ -2629,6 +2648,7 @@ fn scan_worksheet_stream<R: Read>(
                 let raw_name = &sb.buf[name_start..name_end];
                 if in_data {
                     ensure!(raw_name == data_raw.as_slice(), "sheetData 结束标签不匹配");
+                    grid.close();
                     in_data = false;
                 } else {
                     ensure!(raw_name == root_raw.as_slice(), "worksheet 结束标签不匹配");

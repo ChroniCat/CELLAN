@@ -1075,6 +1075,115 @@ fn row_alias_and_local_height_survive_a_cell_edit() {
 }
 
 #[test]
+fn grid_local_alias_and_shadowed_row_keep_native_cell_uris_on_resave() {
+    let dir = tempfile::tempdir().unwrap();
+    for case in 0..3 {
+        let path = dir.path().join(format!("native-{case}.xlsx"));
+        drop(grid(&path, 128, ""));
+        let mut raw = xml(&path, PART);
+        let first = r#"<row r="1"><c r="A1"><v>1</v></c></row>"#;
+        match case {
+            0 => {
+                raw = raw
+                    .replacen("<sheetData>", &format!(r#"<sheetData xmlns:q="{NS}">"#), 1)
+                    .replacen(first, r#"<q:row r="1" ht="17" customHeight="1"><c r="A1"><v>1</v></c></q:row >"#, 1);
+            }
+            1 => {
+                raw = raw
+                    .replacen("<worksheet ", &format!(r#"<worksheet xmlns:q="{NS}" "#), 1)
+                    .replacen(first, r#"<q:row xmlns="urn:other" r="1" ht="17" customHeight="1"><q:c r="A1"><q:v>1</q:v></q:c></q:row >"#, 1);
+            }
+            _ => {
+                // Both the grid and its children need a non-default prefix.
+                // A newly added row must also use the grid's native namespace.
+                raw = raw
+                    .replacen("<sheetData>", &format!(r#"<q:sheetData xmlns:q="{NS}" xmlns="urn:other">"#), 1)
+                    .replacen("</sheetData>", "</q:sheetData>", 1)
+                    .replacen(first, r#"<row r="1" ht="17" customHeight="1"><c r="A1"><v>1</v></c></row>"#, 1)
+                    .replace("<row ", "<q:row ").replace("</row>", "</q:row>")
+                    .replace("<c ", "<q:c ").replace("</c>", "</q:c>")
+                    .replace("<v>", "<q:v>").replace("</v>", "</q:v>");
+            }
+        }
+        roxmltree::Document::parse(&raw).unwrap();
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        assert!(!book.load_incomplete);
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number(1.));
+        for (round, amount) in [500., 617.].into_iter().enumerate() {
+            book.sheets[0].set(0, 0, number(amount));
+            if round == 1 {
+                book.sheets[0].set(128, 0, number(129.));
+            }
+            save(&path, &mut book);
+            let data = xml(&path, PART);
+            let doc = roxmltree::Document::parse(&data).unwrap();
+            let native = doc.root_element().children()
+                .find(|n| n.has_tag_name((NS, "sheetData"))).unwrap();
+            let rows: Vec<_> = native.children().filter(|n| n.has_tag_name((NS, "row"))).collect();
+            assert_eq!(rows.len(), 128 + round);
+            assert_eq!(rows[0].attribute("ht").and_then(|x| x.parse::<f64>().ok()), Some(17.));
+            for (idx, row) in rows.iter().enumerate() {
+                let cell = row.children().find(|n| n.has_tag_name((NS, "c"))).unwrap();
+                assert_eq!(cell.attribute("r").unwrap(), format!("A{}", idx + 1));
+                let v = cell.children().find(|n| n.has_tag_name((NS, "v"))).unwrap();
+                let expected = if idx == 0 { amount } else { (idx + 1) as f64 };
+                assert_eq!(v.text().unwrap().parse::<f64>().unwrap(), expected);
+            }
+            let back = xlsx::load(&path).unwrap();
+            assert!(!back.load_incomplete);
+            assert_eq!(back.sheet(0).value(0, 0), Value::Number(amount));
+            assert_eq!(back.sheet(0).value(127 + round as u32, 0), Value::Number(128. + round as f64));
+        }
+    }
+}
+
+#[test]
+fn foreign_grid_and_row_remain_inert_across_buffered_and_streamed_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let alien = r#"<v:sheetData><v:row r="8"><v:c r="Y8"><v:v>908</v:v></v:c></v:row></v:sheetData>"#;
+    let other = r#"<row xmlns="urn:other" r="3"><c r="Y3"><v>903</v></c></row>"#;
+    for streamed in [false, true] {
+        let path = dir.path().join(format!("foreign-{streamed}.xlsx"));
+        drop(grid(&path, 128, ""));
+        let mut raw = xml(&path, PART)
+            .replacen("<worksheet ", r#"<worksheet xmlns:v="urn:other" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v" "#, 1)
+            .replacen("<sheetData>", &format!("{alien}<sheetData>"), 1)
+            .replacen("</row>", &format!("</row>{other}"), 1);
+        if streamed {
+            raw = raw.replacen("</worksheet>", &format!("<!--{}--></worksheet>", "p".repeat(1 << 20)), 1);
+        }
+        roxmltree::Document::parse(&raw).unwrap();
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let check = |book: &Workbook, amount: f64| {
+            assert!(!book.load_incomplete);
+            assert_eq!(book.sheet(0).len(), 128);
+            assert_eq!(book.sheet(0).value(2, 0), Value::Number(amount));
+            assert_eq!(book.sheet(0).value(2, 24), Value::Empty);
+            assert_eq!(book.sheet(0).value(7, 24), Value::Empty);
+        };
+        let mut book = xlsx::load(&path).unwrap();
+        check(&book, 3.);
+        book.sheets[0].set(2, 0, number(512.));
+        save(&path, &mut book);
+        let data = xml(&path, PART);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        let root = doc.root_element();
+        assert_eq!(root.children().filter(|n| n.has_tag_name((NS, "sheetData"))).count(), 1);
+        let native = root.children().find(|n| n.has_tag_name((NS, "sheetData"))).unwrap();
+        let decoy = root.children().find(|n| n.has_tag_name(("urn:other", "sheetData"))).unwrap();
+        assert_eq!(&data[decoy.range()], alien);
+        let row = native.children().find(|n| n.has_tag_name(("urn:other", "row"))).unwrap();
+        assert_eq!(&data[row.range()], other);
+        let r3 = native.children().find(|n| n.has_tag_name((NS, "row")) && n.attribute("r") == Some("3")).unwrap();
+        let a3 = r3.children().find(|n| n.has_tag_name((NS, "c")) && n.attribute("r") == Some("A3")).unwrap();
+        let value = a3.children().find(|n| n.has_tag_name((NS, "v"))).unwrap();
+        assert_eq!(value.text().unwrap().parse::<f64>().unwrap(), 512.);
+        check(&xlsx::load(&path).unwrap(), 512.);
+    }
+}
+
+#[test]
 fn validation_precedes_an_aliased_native_sparkline_container() {
     use sheetcore::sparkline::Sparkline;
     let dir = tempfile::tempdir().unwrap();

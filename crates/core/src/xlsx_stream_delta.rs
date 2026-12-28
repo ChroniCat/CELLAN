@@ -454,6 +454,9 @@ enum FastSheetOutcome<R> {
 
 #[inline]
 fn parse_row_r_attr(tag_inner: &[u8]) -> Option<u32> {
+    if tag_inner.contains(&b'x') && tag_inner.windows(5).any(|w| w == b"xmlns") {
+        return None; // general writer resolves local aliases and keeps foreign rows intact
+    }
     let mut i = 0usize;
     let len = tag_inner.len();
     while i < len {

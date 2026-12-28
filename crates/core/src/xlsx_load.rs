@@ -1815,6 +1815,46 @@ impl PartNamespace {
     }
 }
 
+#[derive(Default)]
+pub(super) struct WorksheetGrid {
+    part: PartNamespace,
+    row_name: String,
+}
+
+impl WorksheetGrid {
+    pub(super) fn set_root(&mut self, root: &BytesStart<'_>) -> Result<()> {
+        self.part.set_root(root)
+    }
+
+    pub(super) fn open(&mut self, tag: &BytesStart<'_>, empty: bool) -> Result<bool> {
+        if !self.part.enter(tag, !empty)? {
+            return Ok(false);
+        }
+        let name = tag.name();
+        let prefix = name.as_ref().strip_suffix("sheetData").context("工作表网格标签无效")?;
+        self.row_name = format!("{prefix}row");
+        Ok(true)
+    }
+
+    pub(super) fn close(&mut self) {
+        self.part.bindings.pop();
+    }
+
+    // The scanner already found the exact opening tag. The ordinary row uses
+    // the grid's prefix with no rebinding: no UTF-8 conversion or attribute pass.
+    pub(super) fn native_row(&mut self, raw: &[u8], name_len: usize) -> Result<bool> {
+        let start = &raw[1..raw.len() - 1];
+        if name_len == self.row_name.len() && start.starts_with(self.row_name.as_bytes()) {
+            let attrs = &start[name_len..];
+            if !attrs.contains(&b'x') || !attrs.windows(5).any(|w| w == b"xmlns") {
+                return Ok(true);
+            }
+        }
+        let body = start.strip_suffix(b"/").unwrap_or(start);
+        self.part.includes(&BytesStart::from_content(std::str::from_utf8(body)?, name_len))
+    }
+}
+
 fn string_item(
     r: &mut Reader<&[u8]>,
     item: &BytesStart<'_>,
@@ -2522,6 +2562,7 @@ fn parse_section(
     let initial_depth: usize = if fragment { 2 } else { 0 };
     let mut depth = initial_depth;
     let mut saw_data = fragment;
+    let mut grid = WorksheetGrid::default();
     let mut closed = false;
     let mut shell = String::new();
     let mut copied = 0;
@@ -2542,6 +2583,18 @@ fn parse_section(
                         "部件根元素应为 {expected_root}"
                     );
                     closed = empty;
+                    grid.set_root(e)?;
+                }
+                // Row chunks have already passed this check in scan_worksheet_stream.
+                if !fragment && ((level == 1 && tag.as_ref() == "sheetData" && !grid.open(e, empty)?)
+                    || (in_data && level == 2 && tag.as_ref() == "row"
+                        && !grid.native_row(&xml.as_bytes()[start..r.buffer_position() as usize], e.name().as_ref().len())?))
+                {
+                    // Keep the entire foreign subtree in the shell, including nested grid-like names.
+                    if !empty {
+                        r.read_to_end(e.name())?;
+                    }
+                    continue;
                 }
                 if !empty {
                     depth += 1;
@@ -2785,7 +2838,8 @@ fn parse_section(
                 if depth == 0 {
                     closed = true;
                 }
-                if depth == 1 && tag.as_ref() == "sheetData" {
+                if depth == 1 && in_data && tag.as_ref() == "sheetData" {
+                    grid.close();
                     in_data = false;
                 }
                 if depth == 2 && in_data && tag.as_ref() == "row" {
