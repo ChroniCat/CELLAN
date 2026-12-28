@@ -1,11 +1,10 @@
 //! Update the contents of existing legacy notes without touching their VML shapes.
 use super::{Note, find_comment_targets, parse_comments, resolve_comment_part};
-use crate::{CellRef, Sheet};
+use crate::{CellRef, Sheet, xml_scope::UnqualifiedAttrs};
 use anyhow::Result;
 use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
 use zip::ZipArchive;
 
@@ -107,7 +106,45 @@ fn edit_text(
 
 fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
+    edit_existing(doc.root_element(), xml, live)
+}
+
+/// The staged writer also reaches this point for shape or structural updates.
+/// A foreign author/attribute or extension may point to a physical slot. Keep
+/// it verbatim on a local edit; never silently renumber it on a rebuild.
+pub(super) fn preserve_source(
+    path: &std::path::Path,
+    part: &str,
+    live: Option<&HashMap<CellRef, Note>>,
+) -> Result<Option<String>> {
+    let Some(raw) = crate::fixups::read_part(path, part) else {
+        anyhow::ensure!(
+            !crate::patch::stage_has_part(path, part),
+            "无法完整读取既有批注部件"
+        );
+        return Ok(None);
+    };
+    let xml = crate::xlsx::patch_xml_text(&raw, part)?;
+    let doc = Document::parse(&xml)?;
     let root = doc.root_element();
+    if let Some(notes) = live
+        && let Some(text) = edit_existing(root, &xml, notes)
+    {
+        return Ok(Some(text));
+    }
+    let ns = root.tag_name().namespace();
+    anyhow::ensure!(
+        !root.descendants().filter(Node::is_element).any(|n| {
+            n.tag_name().namespace() != ns || n.has_tag_name("extLst")
+                || n.attributes().any(|a| a.namespace().is_some_and(|u|
+                    u != "http://www.w3.org/XML/1998/namespace" && u != crate::xml_scope::MC))
+        }),
+        "批注含有扩展数据，无法安全重建或删除批注部件"
+    );
+    Ok(None)
+}
+
+fn edit_existing(root: Node<'_, '_>, xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
     let ns = root.tag_name().namespace()?;
     if root.tag_name().name() != "comments"
         || !matches!(
@@ -121,13 +158,12 @@ fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
     let authors = child(root, "authors")?;
     let comments = child(root, "commentList")?;
     let mut author_ids = HashMap::new();
-    for (index, n) in authors.children().filter(Node::is_element).enumerate() {
-        if !n.has_tag_name((ns, "author")) {
-            return None;
-        }
+    let mut author_count = 0;
+    for n in authors.children().filter(|n| n.has_tag_name((ns, "author"))) {
         author_ids
-            .entry(n.text().unwrap_or("").to_owned())
-            .or_insert(index);
+            .entry(n.text().unwrap_or("").trim().to_owned())
+            .or_insert(author_count);
+        author_count += 1;
     }
     let old_notes: HashMap<_, _> = parse_comments(xml)
         .into_iter()
@@ -138,13 +174,9 @@ fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
     }
     let mut seen = HashSet::new();
     let mut new_authors = String::new();
-    let mut author_count = authors.children().filter(Node::is_element).count();
     let mut changes: Vec<(Range<usize>, String)> = Vec::new();
-    for comment in comments.children().filter(Node::is_element) {
-        if !comment.has_tag_name((ns, "comment")) {
-            return None;
-        }
-        let (r, c) = crate::a1::parse_cell_ignoring_dollar(comment.attribute("ref")?)?;
+    for comment in comments.children().filter(|n| n.has_tag_name((ns, "comment"))) {
+        let (r, c) = crate::a1::parse_cell_ignoring_dollar(comment.unqualified_attr("ref")?)?;
         let key = CellRef::new(r, c);
         if !seen.insert(key) {
             return None;
@@ -170,7 +202,7 @@ fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
                 id
             };
             changes.push((
-                comment.attribute_node("authorId")?.range_value(),
+                comment.unqualified_attr_node("authorId")?.range_value(),
                 id.to_string(),
             ));
         }
@@ -231,8 +263,10 @@ pub(crate) fn edited_parts(
     if zip.index_for_name(&path).is_none() {
         return Ok(None);
     }
-    let mut original = String::new();
-    zip.by_name(&path)?.read_to_string(&mut original)?;
+    let Some(bytes) = crate::fixups::read_zip_part_limited(zip, &path, crate::fixups::open_part_cap(&path)) else {
+        anyhow::bail!("无法完整读取批注部件");
+    };
+    let original = crate::xlsx::sheets::decode_xml_part(bytes, &path)?;
     let Some(next) = edited_comments(&original, &sheet.notes) else {
         return Ok(None);
     };

@@ -5089,8 +5089,12 @@ pub fn parse_chart_with_theme(
                     _ => {}
                 }
             }
-            Ok(Event::Text(t)) => {
-                buf.push_str(&crate::model::xml_unescape(&t));
+            // quick_xml emits references and CDATA separately. Join their
+            // logical text once, including in series formulas and titles.
+            Ok(Event::Text(t)) => buf.push_str(&t),
+            Ok(Event::CData(t)) => buf.push_str(t.as_ref()),
+            Ok(Event::GeneralRef(r)) => {
+                buf.push_str(&crate::model::resolve_entity(r.as_ref().as_ref()));
             }
             Ok(Event::End(e)) => {
                 let nm = e.name();
