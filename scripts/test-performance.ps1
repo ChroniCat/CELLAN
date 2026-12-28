@@ -92,10 +92,7 @@ function Invoke-PerformanceSample([int]$Index, [string[]]$Parts = @('wave','shar
 }
 
 # Keep the official Release profile unchanged outside this child process.
-$overrides = @{
-    CARGO_PROFILE_RELEASE_LTO='off'; CARGO_PROFILE_RELEASE_CODEGEN_UNITS='32'
-    CARGO_PROFILE_BENCH_LTO='off'; CARGO_PROFILE_BENCH_CODEGEN_UNITS='32'
-}
+$overrides = Get-CellanPerformanceOverrides
 $prior = @{}
 $phase = 'references'
 try {

@@ -17,6 +17,7 @@ function Assert-ReportFailure([scriptblock]$Action, [string]$Expected) {
     throw "Expected failure: $Expected"
 }
 foreach ($path in 'Cargo.toml','crates/app/src/main.rs','crates/core/src/model.rs','vendor/x','scripts/verify-main.ps1',
+    'scripts/pgo-profile.ps1','scripts/candidate-state.ps1','scripts/pgo_collect.ps1',
     'scripts/test-shared-performance.ps1','scripts/test-data-integrity.ps1','scripts/publish.ps1','scripts/update-service.ps1','scripts/integrity-manifests/app-arch-ui.txt','scripts/arch-baseline.ps1','docs/performance-calibration.json') {
     Assert-ReportTest (Test-CellanPerformanceImpact @('README.md',$path)) $path
 }
@@ -273,25 +274,88 @@ foreach ($message in 'main','candidate') {
 $candidate = & git -C $gitRepo rev-parse HEAD
 $mainTip = & git -C $gitRepo rev-parse HEAD~1
 $store = Join-Path $root 'admission-store'
-$admissionMachine = [pscustomobject][ordered]@{ cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test' }
+function Test-PublishBuildPlan {
+    function Ensure-CellanCargoPath {}
+    function Get-ItemProperty { [pscustomobject]@{ProcessorNameString='Test CPU'} }
+    function Get-CimInstance { [pscustomobject]@{TotalPhysicalMemory=16GB} }
+    function rustc { $global:LASTEXITCODE=0; 'rustc test' }
+    $original = Save-AndClearCargoBuildEnv
+    try {
+        $env:CARGO_PROFILE_RELEASE_OPT_LEVEL='1'
+        $expected = Get-CellanAdmissionEnvironment
+        [void](Save-AndClearCargoBuildEnv)
+        $overrides = Get-CellanPerformanceOverrides
+        Assert-ReportTest ($overrides.Count -eq 4) 'performance overrides'
+        foreach ($entry in $overrides.GetEnumerator()) {
+            [Environment]::SetEnvironmentVariable($entry.Key,$entry.Value,'Process')
+        }
+        $actual = Get-CellanPerformanceEnvironment
+        Assert-ReportTest ($actual.id -ceq $expected.id) 'publish projects the real scorecard settings'
+        $env:CARGO_PROFILE_RELEASE_OPT_LEVEL='1'
+        $other = Get-CellanPerformanceEnvironment
+        Assert-ReportTest ($other.id -cne $expected.id) 'measurements with inherited options are distinct'
+        return $expected.id
+    } finally { Restore-CargoBuildEnv $original }
+}
+$expectedBuild = Test-PublishBuildPlan
+$admissionMachine = [pscustomobject][ordered]@{ id=$expectedBuild; cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test' }
 function Write-TestGate([string]$Path, [string]$Commit, [string]$Base, [string]$FailedSuite = '') {
     $suites = @(
-        [ordered]@{ suite='sheetcore (compile gate tests)'; status='BUILD_OK'; passed=0; failed=0; ignored=0 }
-        [ordered]@{ suite='app::arch_guard_tests'; status='PASS'; passed=27; failed=0; ignored=0 }
-        [ordered]@{ suite='app::m6_'; status='PASS'; passed=21; failed=0; ignored=0 }
-        [ordered]@{ suite='scripts/test-data-integrity.ps1'; status='PASS'; passed=207; failed=0; ignored=0 }
+        [ordered]@{suite='sheetcore (compile gate tests)';status='BUILD_OK';passed=0;failed=0;ignored=0}
+        [ordered]@{suite='app::arch_guard_tests';status='PASS';passed=27;failed=0;ignored=0}
+        [ordered]@{suite='app::m6_';status='PASS';passed=21;failed=0;ignored=0}
+        [ordered]@{suite='scripts/test-data-integrity.ps1';status='PASS';passed=207;failed=0;ignored=0}
+        [ordered]@{suite='synthetic-a';status='PASS';passed=5;failed=0;ignored=0}
+        [ordered]@{suite='synthetic-b';status='PASS';passed=3;failed=0;ignored=0;reused=2}
+        [ordered]@{suite='app::find_navigation';status='PASS';passed=8;failed=0;ignored=1;
+                   ignored_names=@('find_navigation::tests::benchmark_large_replace_ui_commit')}
     )
+    for ($i=1; $i -le 24; $i++) {
+        $suites += [ordered]@{suite="synthetic-$i";status='PASS';passed=10;failed=0;ignored=0}
+    }
+    $totals = Get-CellanGateTotals $suites
+    Assert-ReportTest ($totals.total_suites_passed -eq 30 -and $totals.total_passed -eq 509 -and
+        $totals.total_ignored -eq 1) 'sum only executions and named ignores'
     if ($FailedSuite) { $suites += [ordered]@{ suite=$FailedSuite; status='FAIL'; passed=1; failed=1; ignored=0 } }
     $gate = [ordered]@{ schema_version=1; mode='Gate'; commit=$Commit; diff_base=$Base; gate=[ordered]@{
-        strict_ratchet=$true; total_suites_passed=30; total_passed=2035; total_ignored=4; suites=$suites } }
+        strict_ratchet=$true; total_suites_passed=30; total_passed=509; total_ignored=1; suites=$suites } }
     [IO.File]::WriteAllText($Path, ($gate | ConvertTo-Json -Depth 8))
 }
 $gatePath = Join-Path $root 'gate.json'
 Write-TestGate $gatePath $candidate $mainTip
+function Test-RejectedGate([scriptblock]$Change) {
+    $raw = [IO.File]::ReadAllText($gatePath) | ConvertFrom-Json
+    $g = $raw.gate
+    $rows = $g.suites
+    & $Change
+    $other = Join-Path $root 'inconsistent.json'
+    [IO.File]::WriteAllText($other,($raw | ConvertTo-Json -Depth 8))
+    Assert-ReportFailure { Assert-CellanGateReport $other $candidate $mainTip } ''
+}
+Test-RejectedGate { $rows[0].passed=1 }
+Test-RejectedGate { $rows[4] | Add-Member -NotePropertyName ignored_names -NotePropertyValue @('x') }
+Test-RejectedGate { $rows[5].reused=$null }
+Test-RejectedGate { $g.strict_ratchet='true' }
+Test-RejectedGate { $g.total_passed='509' }
+Test-RejectedGate { $g.total_passed=511 }
+Test-RejectedGate { $g.total_ignored=0 }
+Test-RejectedGate { $g.suites=$rows[0..3] }
+Test-RejectedGate { $rows[2].suite=$rows[1].suite }
+Test-RejectedGate { $rows[3].ignored=1; $g.total_ignored=2 }
+Test-RejectedGate { $rows[6].ignored_names='x' }
+Test-RejectedGate { $rows[4].failed=$false }
+Test-RejectedGate { $rows[4].passed=5.4 }
+Test-RejectedGate { $rows[5].reused=4; $g.total_passed=507 }
+Test-RejectedGate { $rows[5].reused=-1; $g.total_passed=512 }
+Test-RejectedGate { $rows[5].reused='2' }
+Test-RejectedGate { $rows[6].ignored_names=@('wrong') }
+Test-RejectedGate { $g.total_suites_passed=31 }
+Test-RejectedGate { $rows[2].passed=20; $g.total_passed=508 }
+
 $scorecard = Join-Path $root 'candidate-report.json'
 $roundtrip.commit = $candidate
 $roundtrip.environment = [pscustomobject][ordered]@{
-    id=('f' * 64); cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test'; build='test'
+    id=$expectedBuild; cpu='Test CPU'; processors=8; ram_gib=16; os='Test OS'; rustc='rustc test'; build='test'
 }
 $roundtrip.comparisons.stable.commit = $base.commit
 [IO.File]::WriteAllText($scorecard, ($roundtrip | ConvertTo-Json -Depth 10))
@@ -312,6 +376,16 @@ $reused = Find-TestAdmission
 Assert-ReportTest ($reused -and $reused.DiffBase -ceq $mainTip -and $reused.Gate.total_suites_passed -eq 30) 'reuse the recorded Gate'
 Assert-ReportTest ($reused.PerformanceReport -and $reused.PerformanceVerdict -ceq 'GO') 'reuse the recorded scorecard'
 Assert-ReportTest ((Find-TestAdmission -RequiredBase $mainTip).PerformanceReport) 'requested diff base matches'
+$otherBuild = $admissionMachine | Select-Object *
+$otherBuild.id='a'*64
+$buildMiss = Find-TestAdmission -Machine $otherBuild
+Assert-ReportTest ($buildMiss -and !$buildMiss.PerformanceReport) 'wrong performance settings remeasure performance only'
+$otherBuild.PSObject.Properties.Remove('id')
+$unknownBuild = Find-TestAdmission -Machine $otherBuild
+Assert-ReportTest ($unknownBuild -and !$unknownBuild.PerformanceReport) 'unknown performance settings'
+$unknownStable = Find-TestAdmission -Stable ''
+Assert-ReportTest ($unknownStable -and !$unknownStable.PerformanceReport) 'missing stable reference'
+
 Assert-ReportTest ($null -eq (Find-TestAdmission -RequiredBase ('c' * 40))) 'requested diff base differs'
 $newer = Find-TestAdmission -Stable ('d' * 40)
 Assert-ReportTest ($newer -and !$newer.PerformanceReport) 'remeasure after a newer stable release'
@@ -319,7 +393,8 @@ $otherToolchain = [pscustomobject][ordered]@{ cpu='Test CPU'; processors=8; ram_
 Assert-ReportTest ($null -eq (Find-TestAdmission -Machine $otherToolchain)) 'other Rust toolchain'
 $storedGate = Join-Path $recordDir 'gate.json'
 $intact = [IO.File]::ReadAllText($storedGate)
-[IO.File]::WriteAllText($storedGate, $intact.Replace('2035', '2036'))
+[IO.File]::WriteAllText($storedGate, $intact + ' ')
+Assert-ReportTest ([IO.File]::ReadAllText($storedGate) -cne $intact) 'hash fixture changed'
 Assert-ReportTest ($null -eq (Find-TestAdmission)) 'modified Gate report'
 [IO.File]::WriteAllText($storedGate, $intact)
 Assert-ReportTest ((Find-TestAdmission).PerformanceReport) 'restored Gate report'

@@ -1059,36 +1059,15 @@ function Run-GateSuites {
             })
 
             $swAll.Stop()
-            $totalSuitesPassed = 0
-            $totalPassed = 0
-            $totalIgnored = 0
-            # These pre-existing probes require separate environments or explicit benchmarks.
-            # Never let another test silently take a probe's place in the ignored count.
-            $optionalProbes = @{
-                'sheetcore::biff8_rich_source' = 'biff8_rich_source::enabling_office_still_opens_supported_character_formats_natively'
-                'sheetcore::biff8_validation' = 'biff8_validation::excel_structural_save_of_validation_workbook_preserves_real_ole_properties'
-                'app::find_navigation' = 'find_navigation::tests::benchmark_large_replace_ui_commit'
-                'app::ai_sandbox::tests' = 'ai_sandbox::tests::release_binary_real_subprocess_smoke_security_and_oom'
-            }
-            foreach ($s in $suites) {
-                if ($s.status -eq "PASS") {
-                    if ($s.ignored -gt 0 -and ($s.ignored -ne 1 -or $s.ignored_names.Count -ne 1 -or
-                        $s.ignored_names[0] -cne $optionalProbes[$s.suite])) {
-                        throw "Unexpected ignored tests in $($s.suite): $($s.ignored_names -join ', ')"
-                    }
-                    $totalSuitesPassed += 1
-                    $totalPassed += [int]$s.passed - [int]$s["reused"]
-                    $totalIgnored += [int]$s.ignored
-                }
-            }
             $suiteArray = $suites.ToArray()
+            $totals = Get-CellanGateTotals $suiteArray
             $m4Array = $m4Detections.ToArray()
             return [ordered]@{
                 strict_ratchet      = $true
                 total_seconds       = [Math]::Round($swAll.Elapsed.TotalSeconds, 2)
-                total_suites_passed = $totalSuitesPassed
-                total_passed        = $totalPassed
-                total_ignored       = $totalIgnored
+                total_suites_passed = $totals.total_suites_passed
+                total_passed        = $totals.total_passed
+                total_ignored       = $totals.total_ignored
                 m4_suites           = $m4Array
                 suites              = $suiteArray
             }

@@ -84,7 +84,14 @@ function Ensure-CellanCargoPath {
     [Environment]::SetEnvironmentVariable('PATH', $next, 'Process')
 }
 
-function Get-CellanPerformanceEnvironment {
+function Get-CellanPerformanceOverrides {
+    return @{
+        CARGO_PROFILE_RELEASE_LTO='off'; CARGO_PROFILE_RELEASE_CODEGEN_UNITS='32'
+        CARGO_PROFILE_BENCH_LTO='off'; CARGO_PROFILE_BENCH_CODEGEN_UNITS='32'
+    }
+}
+
+function Get-CellanPerformanceEnvironment([switch]$ReleasePlan) {
     Ensure-CellanCargoPath
     $cpu = (Get-ItemProperty -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString).ProcessorNameString.Trim()
     $memory = (Get-CimInstance -ClassName Win32_ComputerSystem -Property TotalPhysicalMemory -ErrorAction Stop).TotalPhysicalMemory
@@ -99,9 +106,15 @@ function Get-CellanPerformanceEnvironment {
         build = 'wave-release+shared-bench/glow/lto-off/codegen-32/v1'
     }
     # Compare build inputs without exporting paths, flags, host names or other environment variables.
-    $flags = @(Get-ChildItem Env: | Where-Object {
-        $_.Name -match '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
-    } | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value })
+    if ($ReleasePlan) {
+        # Release clears inherited overrides before the scorecard sets its own.
+        $plan = Get-CellanPerformanceOverrides
+        $flags = @($plan.Keys | Sort-Object | ForEach-Object { $_ + '=' + $plan[$_] })
+    } else {
+        $flags = @(Get-ChildItem Env: | Where-Object {
+            $_.Name -match '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
+        } | Sort-Object Name | ForEach-Object { $_.Name + '=' + $_.Value })
+    }
     $signature = (@($data.Values) + $flags) -join "`n"
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -299,23 +312,81 @@ function Assert-CellanMetricsReport([string]$MetricsPath, [string]$Commit) {
     if ((Get-CellanOptionalValue $snapshot 'commit') -cne $Commit) { throw "Metrics report belongs to another commit: $MetricsPath" }
 }
 
-# The strict Gate shape accepted by verify-main and publish. Missing, renamed, shrunk or failed suites are rejected.
+# The writer and all consumers count executions the same way. A suite can
+# also match tests already executed by an earlier filter in its shared batch.
+function Get-CellanGateTotals($Suites) {
+    Set-StrictMode -Version 3
+    if ($Suites -isnot [array]) { throw 'Missing admission suites' }
+    $optionalProbes = @{
+        'sheetcore::biff8_rich_source' = 'biff8_rich_source::enabling_office_still_opens_supported_character_formats_natively'
+        'sheetcore::biff8_validation' = 'biff8_validation::excel_structural_save_of_validation_workbook_preserves_real_ole_properties'
+        'app::find_navigation' = 'find_navigation::tests::benchmark_large_replace_ui_commit'
+        'app::ai_sandbox::tests' = 'ai_sandbox::tests::release_binary_real_subprocess_smoke_security_and_oom'
+    }
+    $seen = @{}
+    $passed = 0L
+    $ignored = 0L
+    $count = 0L
+    foreach ($row in $Suites) {
+        $name = $row.suite
+        if ($name -isnot [string] -or [string]::IsNullOrWhiteSpace($name) -or $seen.ContainsKey($name)) {
+            throw "Invalid or duplicate admission suite '$name'"
+        }
+        $seen[$name] = $true
+        $fields = if ($row -is [Collections.IDictionary]) { $row.Keys } else { $row.PSObject.Properties.Name }
+        $reused = 0
+        if ($fields -contains 'reused') { $reused = $row.reused }
+        foreach ($value in @($row.passed,$row.failed,$row.ignored,$reused)) {
+            if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or $value -gt [int]::MaxValue) {
+                throw "Invalid count for $name"
+            }
+        }
+        if ($row.status -isnot [string] -or $row.status -cnotin 'PASS','BUILD_OK' -or $row.failed -ne 0) {
+            throw "Admission report contains failed suites: $name"
+        }
+        if ($reused -gt $row.passed -or ($row.status -ceq 'PASS' -and !$row.passed) -or
+            ($row.status -ceq 'BUILD_OK' -and ($row.passed -or $row.ignored))) {
+            throw "Inconsistent suite counts: $name"
+        }
+        $probes = @()
+        if ($fields -contains 'ignored_names') { $probes = $row.ignored_names }
+        if ($probes -isnot [array] -or $probes.Count -ne $row.ignored -or
+            ($row.ignored -and ($row.ignored -ne 1 -or $optionalProbes.Keys -cnotcontains $name -or
+             $probes[0] -isnot [string] -or $probes[0] -cne $optionalProbes[$name]))) {
+            throw "Unexpected ignored tests in $name"
+        }
+        if ($row.status -ceq 'PASS') {
+            $count++
+            $passed += $row.passed - $reused
+            $ignored += $row.ignored
+        }
+    }
+    return [ordered]@{total_suites_passed=$count; total_passed=$passed; total_ignored=$ignored}
+}
+
+# The strict Gate shape accepted by verify-main and publish.
 function Assert-CellanGateReport([string]$GatePath, [string]$Commit, [string]$DiffBase) {
+    Set-StrictMode -Version 3
     $report = Get-Content -LiteralPath $GatePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    $g = Get-CellanOptionalValue $report 'gate'
-    if ((Get-CellanOptionalValue $report 'commit') -cne $Commit -or (Get-CellanOptionalValue $report 'diff_base') -cne $DiffBase -or
-        $null -eq $g -or (Get-CellanOptionalValue $g 'strict_ratchet') -ne $true -or
-        [int](Get-CellanOptionalValue $g 'total_suites_passed') -lt 30 -or [int](Get-CellanOptionalValue $g 'total_ignored') -gt 4) {
+    $g = $report.gate
+    if ($report.commit -cne $Commit -or $report.diff_base -cne $DiffBase -or $report.mode -cne 'Gate' -or
+        $report.schema_version -ne 1 -or $g.strict_ratchet -isnot [bool] -or !$g.strict_ratchet) {
         throw "Invalid or incomplete admission report $GatePath"
     }
-    $suites = @(Get-CellanOptionalValue $g 'suites')
-    if (@($suites | Where-Object { (Get-CellanOptionalValue $_ 'status') -cnotin 'PASS','BUILD_OK' -or [int](Get-CellanOptionalValue $_ 'failed') -ne 0 }).Count) {
-        throw "Admission report contains failed suites: $GatePath"
+    $totals = Get-CellanGateTotals $g.suites
+    foreach ($key in $totals.Keys) {
+        $value = $g.$key
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -ne $totals[$key]) {
+            throw "Mismatched admission total $key"
+        }
+    }
+    if ($totals.total_suites_passed -lt 30 -or $totals.total_ignored -gt 4) {
+        throw "Invalid or incomplete admission report $GatePath"
     }
     $required = @{ 'app::arch_guard_tests'=27; 'app::m6_'=21; 'scripts/test-data-integrity.ps1'=207 }
     foreach ($key in $required.Keys) {
-        $s = @($suites | Where-Object { (Get-CellanOptionalValue $_ 'suite') -ceq $key })
-        if ($s.Count -ne 1 -or $s[0].status -cne 'PASS' -or [int]$s[0].passed -lt $required[$key] -or [int]$s[0].failed -ne 0 -or [int]$s[0].ignored -ne 0) {
+        $s = @($g.suites | Where-Object { $_.suite -ceq $key })
+        if ($s.Count -ne 1 -or $s[0].status -cne 'PASS' -or $s[0].passed -lt $required[$key] -or $s[0].ignored) {
             throw "Missing or incomplete suite $key"
         }
     }
@@ -328,8 +399,9 @@ function Get-CellanAdmissionStore([string]$Repo) {
 }
 
 function Get-CellanAdmissionEnvironment {
-    $machine = Get-CellanPerformanceEnvironment
+    $machine = Get-CellanPerformanceEnvironment -ReleasePlan
     return [pscustomobject][ordered]@{
+        id = $machine.id
         cpu = $machine.cpu; processors = $machine.processors; ram_gib = $machine.ram_gib; os = $machine.os; rustc = $machine.rustc
     }
 }
@@ -383,10 +455,14 @@ function Save-CellanAdmissionRecord {
     try {
         $files = [ordered]@{}
         Copy-Item -LiteralPath $GatePath -Destination (Join-Path $staging 'gate.json')
-        $files['gate.json'] = Get-CellanFileSha256 (Join-Path $staging 'gate.json')
+        $stagedGate = Join-Path $staging 'gate.json'
+        $g = Assert-CellanGateReport $stagedGate $Commit $DiffBase
+        $files['gate.json'] = Get-CellanFileSha256 $stagedGate
         if ($performance) {
             Copy-Item -LiteralPath $PerformanceReport -Destination (Join-Path $staging 'performance.json')
-            $files['performance.json'] = Get-CellanFileSha256 (Join-Path $staging 'performance.json')
+            $stagedPerformance = Join-Path $staging 'performance.json'
+            [void](Assert-CellanPerformanceAdmissionReport $Commit $stagedPerformance)
+            $files['performance.json'] = Get-CellanFileSha256 $stagedPerformance
         }
         $record = [ordered]@{
             schema_version = 1; commit = $Commit; diff_base = $DiffBase; source = $Source
@@ -465,7 +541,11 @@ function Get-CellanReusableAdmission {
             $result = Assert-CellanPerformanceAdmissionReport $Commit $candidate
             if (!(Test-CellanAdmissionEnvironment $result.environment $Environment)) { throw 'measured on another machine or Rust toolchain' }
             $stableUsed = [string](Get-CellanOptionalValue (Get-CellanOptionalValue (Get-CellanOptionalValue $result 'comparisons') 'stable') 'commit')
-            if ($stableUsed -cne $StableCommit) { throw "compared with stable '$stableUsed', current stable is '$StableCommit'" }
+            $expected = Get-CellanOptionalValue $Environment 'id'
+            $actual = Get-CellanOptionalValue $result.environment 'id'
+            if ($expected -isnot [string] -or $expected -cnotmatch '^[a-f0-9]{64}$' -or
+                $actual -isnot [string] -or $actual -cne $expected) { throw 'different performance build configuration' }
+            if (!$StableCommit -or $stableUsed -cne $StableCommit) { throw "compared with stable '$stableUsed', current stable is '$StableCommit'" }
             $performancePath = $candidate
             $verdict = $result.verdict
         } catch {
