@@ -130,6 +130,7 @@ pub mod audit;
 pub mod audit_ops;
 pub mod xlinks;
 pub(crate) mod implicit_cells;
+pub(crate) mod xml_scope;
 mod xml_text;
 mod package_rels;
 pub(crate) mod xls_array;

@@ -75,9 +75,8 @@ impl Rel {
 /// The `<Relationship>` elements of a parsed part.
 pub(crate) fn elements<'a, 'i>(doc: &'a Document<'i>) -> Result<impl DoubleEndedIterator<Item = Node<'a, 'i>>> {
     let root = doc.root_element();
-    let name = root.tag_name().name();
-    ensure!(name == "Relationships", "关系部件的根元素应为 Relationships，实际为 {name}");
-    Ok(root.children().filter(|n| n.is_element() && n.tag_name().name() == "Relationship"))
+    ensure!(root.has_tag_name((NS, "Relationships")), "关系部件缺少包命名空间的 Relationships 根元素");
+    Ok(root.children().filter(|n| n.has_tag_name((NS, "Relationship"))))
 }
 
 pub(crate) fn parse(xml: &str) -> Result<Vec<Rel>> {
@@ -87,7 +86,28 @@ pub(crate) fn parse(xml: &str) -> Result<Vec<Rel>> {
 /// Like [`parse`], for readers. From a damaged part it takes what is still legible, so a bare `&`
 /// in one web address does not hide the comments and pictures of the sheet.
 pub(crate) fn list(xml: &str) -> Vec<Rel> {
-    parse(xml).unwrap_or_else(|_| scan(xml))
+    let Ok(doc) = Document::parse(xml) else { return scan(xml) };
+    let root = doc.root_element();
+    if !root.has_tag_name("Relationships") || root.tag_name().namespace().is_some_and(|uri| uri != NS) {
+        return Vec::new();
+    }
+    // 旧版本在带前缀的父节点下曾生成无命名空间的子节点。只在读取时兼容，
+    // 同一 Id 以包命名空间中的关系为准，不能回退到按工作表序号猜路径。
+    let mut native = Vec::new();
+    let mut legacy = Vec::new();
+    for node in root.children().filter(|n| n.has_tag_name("Relationship")) {
+        match node.tag_name().namespace() {
+            Some(NS) => native.push(Rel::read(node)),
+            None => legacy.push(Rel::read(node)),
+            _ => {}
+        }
+    }
+    if !legacy.is_empty() {
+        let ids: std::collections::HashSet<_> = native.iter().map(|rel| rel.id.as_str()).collect();
+        legacy.retain(|rel| !ids.contains(rel.id.as_str()));
+        native.extend(legacy);
+    }
+    native
 }
 
 fn scan(xml: &str) -> Vec<Rel> {
@@ -158,8 +178,12 @@ pub(crate) fn append(xml: &str, rels: &[Rel]) -> Result<String> {
     let doc = Document::parse(xml)?;
     let mut known: HashMap<String, Rel> = elements(&doc)?.map(Rel::read).map(|rel| (rel.id.clone(), rel)).collect();
     let root = doc.root_element();
-    let name = xml[root.range()][1..].split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or_default();
-    let prefix = name.strip_suffix("Relationships").unwrap_or_default();
+    // 兼容读取的旧关系仍占用 Id，不能以同 Id 的新关系遮盖。没有明确归属时也不改写旧节点。
+    for node in root.children().filter(|n| n.has_tag_name("Relationship") && n.tag_name().namespace().is_none()) {
+        let rel = Rel::read(node);
+        known.entry(rel.id.clone()).or_insert(rel);
+    }
+    let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]);
     let mut added = String::new();
     for rel in rels {
         if let Some(old) = known.get(&rel.id) {
@@ -173,7 +197,7 @@ pub(crate) fn append(xml: &str, rels: &[Rel]) -> Result<String> {
 }
 
 /// Drops the relationships that `unwanted` selects. `None` when there are none.
-pub(crate) fn remove(xml: &str, unwanted: impl Fn(&Rel) -> bool) -> Result<Option<String>> {
+pub(crate) fn remove(xml: &str, mut unwanted: impl FnMut(&Rel) -> bool) -> Result<Option<String>> {
     let doc = Document::parse(xml)?;
     let mut out = String::with_capacity(xml.len());
     let mut kept = 0;

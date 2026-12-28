@@ -3245,7 +3245,7 @@ pub(crate) fn parse_drawing_anchors_full(xml: &str) -> Vec<ParsedChartAnchor> {
     let rel_id_attr = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
         for a in e.attributes().flatten() {
             let k = a.key.as_ref();
-            if k == "r:id" || k.ends_with(":id") || k == "id" {
+            if !k.starts_with("xmlns:") && (k.ends_with(":id") || k == "id") {
                 return Some(crate::model::xml_unescape(&a.value.to_string()));
             }
         }

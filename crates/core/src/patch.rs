@@ -51,14 +51,16 @@ pub(crate) fn zip_options_for_part(
 }
 
 pub(crate) fn append_to_node(xml: &str, parent: roxmltree::Node<'_, '_>, markup: &str) -> Result<String> {
-    let bounds = parent.range();
+    append_to_range(xml, parent.range(), markup)
+}
+
+/// The complete range of a verified element, from a DOM node or the worksheet stream.
+fn append_to_range(xml: &str, bounds: std::ops::Range<usize>, markup: &str) -> Result<String> {
     let original = &xml[bounds.clone()];
     let mut result = xml.to_owned();
     if original.ends_with("/>") {
-        let name = original[1..]
-            .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
-            .next()
-            .unwrap_or("");
+        let name = crate::xml_scope::tag_qname(original);
+        anyhow::ensure!(!name.is_empty(), "无法确定 XML 元素的限定名");
         result.replace_range(bounds.end - 2..bounds.end, &format!(">{markup}</{name}>"));
     } else {
         let close = original.rfind("</").context("XML 元素缺少结束标记")?;
@@ -242,54 +244,14 @@ pub fn sheet_targets(path: &Path) -> Result<HashMap<String, String>> {
 
 pub(crate) fn sheet_targets_xml(wb_xml_opt: Option<&str>, rels_xml_opt: Option<&str>) -> HashMap<String, String> {
     let mut order: Vec<(String, String)> = Vec::new();
-    if let Some(xml) = wb_xml_opt {
-        let mut r = Reader::from_str(xml);
-        let mut in_sheets = false;
-        let mut sheets_depth: usize = 0;
-        let extract_sheet = |e: &quick_xml::events::BytesStart<'_>, order: &mut Vec<(String, String)>| {
-            let mut name = String::new();
-            let mut rid = String::new();
-            for a in e.attributes().flatten() {
-                let k = a.key.as_ref();
-                let v = crate::model::xml_unescape(&a.value.to_string());
-                if k == "name" {
-                    name = v;
-                } else if k == "r:id" || k.ends_with(":id") {
-                    rid = v;
-                }
-            }
-            if !name.is_empty() {
-                order.push((name, rid));
-            }
-        };
-        loop {
-            match r.read_event() {
-                Ok(Event::Start(e)) => {
-                    let local = e.local_name();
-                    if !in_sheets && local.as_ref() == "sheets" {
-                        in_sheets = true;
-                        sheets_depth = 1;
-                    } else if in_sheets {
-                        if sheets_depth == 1 && local.as_ref() == "sheet" {
-                            extract_sheet(&e, &mut order);
-                        }
-                        sheets_depth += 1;
-                    }
-                }
-                Ok(Event::Empty(e)) => {
-                    if in_sheets && sheets_depth == 1 && e.local_name().as_ref() == "sheet" {
-                        extract_sheet(&e, &mut order);
-                    }
-                }
-                Ok(Event::End(_)) if in_sheets => {
-                    sheets_depth -= 1;
-                    if sheets_depth == 0 {
-                        in_sheets = false;
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
+    if let Some(xml) = wb_xml_opt
+        && let Ok(doc) = roxmltree::Document::parse(xml)
+        && let Ok(parent) = crate::xml_scope::sheet_list(&doc)
+    {
+        for node in crate::xml_scope::sheet_nodes(parent) {
+            if let Some(name) = node.attribute("name").filter(|n| !n.is_empty()) {
+                let id = crate::xml_scope::sheet_rid(node).unwrap_or_default();
+                order.push((name.to_owned(), id.to_owned()));
             }
         }
     }
@@ -1209,17 +1171,13 @@ fn is_x14_dv_ext(item: &RootExtItem<'_>) -> bool {
     item.uri
         .as_deref()
         .is_some_and(|u| u.eq_ignore_ascii_case("{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"))
-        || item.child_locals.iter().any(|l| l == "dataValidations")
 }
 
 fn is_x14_cf_ext(item: &RootExtItem<'_>) -> bool {
     item.uri.as_deref().is_some_and(|u| {
         u.eq_ignore_ascii_case("{78C0D931-6437-407d-A8EE-F0AAD7539E65}")
             || u.eq_ignore_ascii_case("{78C0D931-6437-407d-A8EE-F3AAD75D9E67}")
-    }) || item
-        .child_locals
-        .iter()
-        .any(|l| l == "conditionalFormattings")
+    })
 }
 
 /// 判断数据验证公式是否引用了其他工作表（需要按 MS-XLSX 写入 `<x14:dataValidations>`）。
@@ -1419,19 +1377,26 @@ fn parse_dv_block_items(dv: &str, had_x14_dv: bool) -> Vec<ParsedDvItem> {
     items
 }
 
+/// 兼容只处理片段的调用者。写文件时须使用可报告失败的 try_insert_dv。
 pub fn insert_dv(xml: &str, dv: &str) -> String {
-    let pfx = worksheet_root_prefix(xml);
-    let had_x14_dv = find_root_extlst_span(xml, pfx).is_some_and(|span| {
-        parse_root_ext_items(&xml[span])
-            .iter()
-            .any(|(_, item)| is_x14_dv_ext(item))
-    });
+    let had_x14_dv = xml.contains("extLst") && worksheet_extensions(xml)
+        .is_ok_and(|exts| exts.items.iter().any(|(_, item)| is_x14_dv_ext(item)));
+    insert_dv_block(xml, dv, had_x14_dv).unwrap_or_else(|_| xml.to_owned())
+}
+
+pub fn try_insert_dv(xml: &str, dv: &str) -> Result<String> {
+    let had_x14_dv = xml.contains("extLst") && worksheet_extensions(xml)?
+        .items.iter().any(|(_, item)| is_x14_dv_ext(item));
+    insert_dv_block(xml, dv, had_x14_dv)
+}
+
+fn insert_dv_block(xml: &str, dv: &str, had_x14_dv: bool) -> Result<String> {
     let mut base = strip_dv(xml);
     if had_x14_dv {
-        base = upsert_root_ext(&base, is_x14_dv_ext, None);
+        base = try_upsert_root_ext(&base, is_x14_dv_ext, "dataValidations", None)?;
     }
     if dv.is_empty() {
-        return base;
+        return Ok(base);
     }
     let items = parse_dv_block_items(dv, had_x14_dv);
     let (main_items, x14_items): (Vec<&ParsedDvItem>, Vec<&ParsedDvItem>) =
@@ -1512,9 +1477,9 @@ pub fn insert_dv(xml: &str, dv: &str) -> String {
             x14.push_str("</x14:dataValidation>");
         }
         x14.push_str("</x14:dataValidations></ext>");
-        out = upsert_root_ext(&out, is_x14_dv_ext, Some(&x14));
+        out = try_upsert_root_ext(&out, is_x14_dv_ext, "dataValidations", Some(&x14))?;
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1541,6 +1506,58 @@ mod dv_tests {
         // 再插一次应替换而不是叠加
         let out2 = insert_dv(&out, &xml);
         assert_eq!(out2.matches("<dataValidations").count(), 1);
+    }
+
+    #[test]
+    fn x14_validation_comments_survive_and_mixed_payload_rejects_atomic_save() {
+        use crate::{fixups, model::{Sheet, Workbook}, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let mut wb = Workbook::new_blank();
+        wb.sheets.push(Sheet::new("Lists"));
+        for (column, formula) in [(0, "red,blue"), (1, "Lists!$A$1:$A$2")] {
+            wb.sheets[0].dv.push(DataValidation {
+                ranges: vec![(0, column, 0, column)],
+                kind: DvKind::List,
+                f1: formula.into(),
+                ..Default::default()
+            });
+        }
+        wb.sheets[0].dv_dirty = true;
+        for (file, marker, supported) in [
+            ("comment.xlsx", "<!-- source -->", true),
+            ("mixed.xlsx", "<v:custom xmlns:v='urn:extras'/>", false),
+        ] {
+            let path = dir.path().join(file);
+            xlsx::save_atomic(&path, &wb).unwrap();
+            let read = || String::from_utf8(fixups::read_part_file(&path, part).unwrap()).unwrap();
+            let xml = read().replacen("<x14:dataValidations", &format!("{marker}<x14:dataValidations"), 1);
+            assert!(xml.contains(marker));
+            append_entry(&path, part, xml.as_bytes()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let mut loaded = xlsx::load(&path).unwrap();
+            let sh = &mut loaded.sheets[0];
+            assert_eq!(sh.dv.len(), 2);
+            sh.dv.retain(|dv| dv.ranges == [(0, 1, 0, 1)]);
+            assert_eq!(sh.dv.len(), 1);
+            sh.dv_dirty = true;
+            let result = xlsx::save_atomic(&path, &loaded);
+            if supported {
+                result.unwrap();
+                let saved = read();
+                assert_eq!(saved.matches(marker).count(), 1);
+                let again = xlsx::load(&path).unwrap();
+                let list = &again.sheets[0].dv;
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].ranges, [(0, 1, 0, 1)]);
+                assert_eq!(list[0].f1, "Lists!$A$1:$A$2");
+            } else {
+                let err = result.unwrap_err();
+                assert!(format!("{err:#}").contains("dataValidations"), "{err:#}");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(loaded.sheets[0].dv_dirty);
+            }
+        }
     }
 
     #[test]
@@ -2786,6 +2803,19 @@ fn find_root_child_insert_pos(xml: &str, pfx: &str, anchors: &[&str], offset: us
     let mut reader = Reader::from_str(&xml[offset..]);
     reader.config_mut().allow_unmatched_ends = offset != 0;
     let mut depth = usize::from(offset != 0);
+    let mut scope = crate::xlsx::sheets::PartNamespace::default();
+    let bound = if anchors.is_empty() {
+        false
+    } else {
+        let mut head = Reader::from_str(xml.trim_start_matches('\u{feff}'));
+        loop {
+            match head.read_event().ok()? {
+                Event::Start(root) => break scope.set_root(&root).is_ok(),
+                Event::Empty(_) | Event::Eof => break false,
+                _ => {}
+            }
+        }
+    };
     loop {
         let at = offset + reader.buffer_position() as usize;
         let event = match reader.read_event() {
@@ -2794,10 +2824,16 @@ fn find_root_child_insert_pos(xml: &str, pfx: &str, anchors: &[&str], offset: us
         };
         match &event {
             Event::Start(tag) | Event::Empty(tag) => {
-                let name = tag.name();
-                let local = name.0.strip_prefix(pfx).unwrap_or(name.0);
-                if depth == 1 && anchors.contains(&local) {
-                    return Some(at);
+                if depth == 1 && !anchors.is_empty() {
+                    let matched = if bound {
+                        anchors.contains(&tag.local_name().as_ref()) && scope.includes(tag).unwrap_or(false)
+                    } else {
+                        let name = tag.name();
+                        anchors.contains(&name.0.strip_prefix(pfx).unwrap_or(name.0))
+                    };
+                    if matched {
+                        return Some(at);
+                    }
                 }
                 depth += usize::from(matches!(event, Event::Start(_)));
             }
@@ -2809,203 +2845,205 @@ fn find_root_child_insert_pos(xml: &str, pfx: &str, anchors: &[&str], offset: us
     None
 }
 
-/// 根 `<worksheet>` 直接子 `<extLst>` 内的单条 `<ext>` 条目视图。
+/// 只记录本表原生命名空间的直接扩展，区间相对于 extLst。
 pub(crate) struct RootExtItem<'a> {
     pub uri: Option<String>,
-    pub child_locals: Vec<String>,
-    #[allow(dead_code)]
-    pub raw: &'a str,
+    payload: Option<String>,
+    unknown: bool,
+    comments: String,
+    raw: &'a str,
 }
 
-/// 查找根 `<worksheet>` 直接子 `<extLst>` 的字节范围（忽略 `<cfRule><extLst>` 等深层嵌套块）。
-pub(crate) fn find_root_extlst_span(xml: &str, pfx: &str) -> Option<std::ops::Range<usize>> {
-    let offset = find_sheet_data_end(xml, pfx);
-    let mut reader = Reader::from_str(&xml[offset..]);
-    reader.config_mut().allow_unmatched_ends = offset != 0;
-    let mut depth = usize::from(offset != 0);
-    let mut extlst_start: Option<usize> = None;
-    loop {
-        let at = offset + reader.buffer_position() as usize;
-        let event = match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(event) => event,
-        };
-        let after = offset + reader.buffer_position() as usize;
-        match &event {
-            Event::Empty(tag) => {
-                let raw = tag.name().0;
-                let is_extlst = if pfx.is_empty() {
-                    raw == "extLst"
-                } else {
-                    raw.strip_prefix(pfx) == Some("extLst") || raw == "extLst"
-                };
-                if depth == 1 && is_extlst {
-                    return Some(at..after);
-                }
-            }
-            Event::Start(tag) => {
-                let raw = tag.name().0;
-                let is_extlst = if pfx.is_empty() {
-                    raw == "extLst"
-                } else {
-                    raw.strip_prefix(pfx) == Some("extLst") || raw == "extLst"
-                };
-                if depth == 1 && is_extlst {
-                    extlst_start = Some(at);
-                }
-                depth += 1;
-            }
-            Event::End(_) => {
-                if depth == 2 && let Some(start) = extlst_start {
-                    return Some(start..after);
-                }
-                if depth == 1 {
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    None
+struct WorksheetExtensions<'a> {
+    root: std::ops::Range<usize>,
+    namespace: String,
+    list: Option<std::ops::Range<usize>>,
+    items: Vec<(std::ops::Range<usize>, RootExtItem<'a>)>,
 }
 
-fn parse_root_ext_items(extlst_xml: &str) -> Vec<(std::ops::Range<usize>, RootExtItem<'_>)> {
-    let mut out = Vec::new();
-    let mut r = Reader::from_str(extlst_xml);
-    let mut depth = 0usize;
-    let mut cur_start: Option<usize> = None;
-    let mut cur_uri: Option<String> = None;
-    let mut cur_locals: Vec<String> = Vec::new();
-    loop {
-        let at = r.buffer_position() as usize;
-        let ev = match r.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(ev) => ev,
-        };
-        let after = r.buffer_position() as usize;
-        match ev {
-            Event::Start(e) => {
-                depth += 1;
-                if depth == 2 && e.local_name().as_ref() == "ext" {
-                    cur_start = Some(at);
-                    cur_uri = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == "uri")
-                        .map(|a| crate::model::xml_unescape(a.value.as_ref()));
-                    cur_locals.clear();
-                } else if depth == 3 && cur_start.is_some() {
-                    cur_locals.push(e.local_name().as_ref().to_string());
-                }
-            }
-            Event::Empty(e) => {
-                if depth == 1 && e.local_name().as_ref() == "ext" {
-                    let uri = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == "uri")
-                        .map(|a| crate::model::xml_unescape(a.value.as_ref()));
-                    out.push((
-                        at..after,
-                        RootExtItem {
-                            uri,
-                            child_locals: Vec::new(),
-                            raw: &extlst_xml[at..after],
-                        },
-                    ));
-                } else if depth == 2 && cur_start.is_some() {
-                    cur_locals.push(e.local_name().as_ref().to_string());
-                }
-            }
-            Event::End(_) => {
-                if depth == 2 && let Some(start) = cur_start.take() {
-                    out.push((
-                        start..after,
-                        RootExtItem {
-                            uri: cur_uri.take(),
-                            child_locals: std::mem::take(&mut cur_locals),
-                            raw: &extlst_xml[start..after],
-                        },
-                    ));
-                }
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    out
-}
+pub(crate) const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 
-/// 更新或删除根 `<worksheet>` 直接子 `<extLst>` 中匹配 `matches_old` 的 `<ext>` 块；
-/// 支持 `<x:worksheet>` 等命名空间前缀，绝不误匹配 `<cfRule><extLst>`，且 `<extLst>` 变空时自动清理外壳。
-pub(crate) fn upsert_root_ext<F>(xml: &str, matches_old: F, new_ext_raw: Option<&str>) -> String
-where
-    F: Fn(&RootExtItem<'_>) -> bool,
-{
-    let pfx = worksheet_root_prefix(xml);
-    if let Some(span) = find_root_extlst_span(xml, pfx) {
-        let extlst_slice = &xml[span.clone()];
-        let items = parse_root_ext_items(extlst_slice);
-        let remove_ranges: Vec<std::ops::Range<usize>> = items
-            .iter()
-            .filter(|(_, item)| matches_old(item))
-            .map(|(r, _)| r.clone())
-            .collect();
-        if remove_ranges.is_empty() && new_ext_raw.is_none() {
-            return xml.to_string();
-        }
-        let mut out = xml.to_string();
-        if remove_ranges.len() == items.len() && new_ext_raw.is_none() {
-            out.replace_range(span, "");
-            return out;
-        }
-        let mut extlst_mut = extlst_slice.to_string();
-        for r in remove_ranges.into_iter().rev() {
-            extlst_mut.replace_range(r, "");
-        }
-        if let Some(raw) = new_ext_raw {
-            let prefixed = apply_xml_prefix(raw, pfx);
-            if extlst_mut.trim_end().ends_with("/>") {
-                if let Some(slash) = extlst_mut.rfind("/>") {
-                    let close = format!(">{prefixed}</{pfx}extLst>");
-                    extlst_mut.replace_range(slash..slash + 2, &close);
-                }
-            } else if let Some(close_pos) = extlst_mut.rfind("</") {
-                extlst_mut.insert_str(close_pos, &prefixed);
-            }
-        }
-        out.replace_range(span, &extlst_mut);
-        return out;
-    }
+/// 保留工作表的命名空间栈，回调从已验证的 x14 直接子元素开始读取。
+/// 不将工作表转换为 DOM；大表只扫描网格两侧的元数据，并将区间还原到原文。
+fn scan_worksheet_extensions<'a>(
+    xml: &'a str,
+    mut visit: impl FnMut(&str, &str, &quick_xml::NsReader<&[u8]>) -> Result<()>,
+) -> Result<WorksheetExtensions<'a>> {
+    use quick_xml::{NsReader, name::ResolveResult};
 
-    let Some(raw) = new_ext_raw else {
-        return xml.to_string();
+    let grid = if xml.len() >= 64 * 1024 {
+        worksheet_grid(xml)?.map_or(0..0, |(body, _)| body)
+    } else {
+        0..0
     };
-    let prefixed = apply_xml_prefix(raw, pfx);
-    let block = format!("<{pfx}extLst>{prefixed}</{pfx}extLst>");
-    let close_ws = format!("</{pfx}worksheet>");
-    if let Some(at) = find_root_child_insert_pos(xml, pfx, &[], find_sheet_data_end(xml, pfx))
-        .or_else(|| xml.rfind(&close_ws))
-    {
-        let mut out = String::with_capacity(xml.len() + block.len());
-        out.push_str(&xml[..at]);
-        out.push_str(&block);
-        out.push_str(&xml[at..]);
-        return out;
+    let compact;
+    let view = if grid.is_empty() {
+        xml
+    } else {
+        compact = [&xml[..grid.start], &xml[grid.end..]].concat();
+        &compact
+    };
+    let input = view.strip_prefix('\u{feff}').unwrap_or(view);
+    let original = |position: u64| {
+        let at = position as usize + (view.len() - input.len());
+        if at > grid.start { at + grid.len() } else { at }
+    };
+    let mut reader = NsReader::from_str(input);
+    let mut root = None;
+    let mut namespace = String::new();
+    let mut list: Option<std::ops::Range<usize>> = None;
+    let mut in_list = false;
+    let mut items = Vec::new();
+    loop {
+        let at = original(reader.buffer_position());
+        let (ns, event) = reader.read_resolved_event()?;
+        let uri = match ns {
+            ResolveResult::Bound(n) => n.0,
+            ResolveResult::Unbound => "",
+            ResolveResult::Unknown(_) => anyhow::bail!("工作表扩展使用未声明的前缀"),
+        };
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(tag) | Event::Empty(tag) if root.is_none() => {
+                anyhow::ensure!(tag.local_name().as_ref() == "worksheet"
+                    && matches!(uri, "" | "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                        | "http://purl.oclc.org/ooxml/spreadsheetml/main"),
+                    "找不到原生 worksheet 根节点");
+                namespace = uri.to_owned();
+                let end = if empty { original(reader.buffer_position()) } else { at };
+                root = Some(at..end);
+            }
+            Event::Start(tag) | Event::Empty(tag) => {
+                anyhow::ensure!(root.as_ref().is_some_and(|r| r.is_empty()), "工作表有多个根元素");
+                let native = uri == namespace;
+                if !in_list && native && tag.local_name().as_ref() == "extLst" {
+                    anyhow::ensure!(list.is_none(), "工作表有多个直接 extLst，无法确定写入位置");
+                    list = Some(at..original(reader.buffer_position()));
+                    in_list = !empty;
+                } else if in_list && native && tag.local_name().as_ref() == "ext" {
+                    let uri = tag.try_get_attribute("uri")?
+                        .map(|attr| crate::model::xml_unescape(attr.value.as_ref()));
+                    let mut payload = None;
+                    let mut unknown = false;
+                    let mut comments = String::new();
+                    if !empty {
+                        loop {
+                            let start = original(reader.buffer_position());
+                            let (child_ns, child) = reader.read_resolved_event()?;
+                            let x14 = matches!(child_ns, ResolveResult::Bound(n) if n.0 == X14_NS);
+                            let paired = matches!(child, Event::Start(_));
+                            match child {
+                                Event::Start(t) | Event::Empty(t) => {
+                                    if x14 && payload.is_none() {
+                                        let local = t.local_name().as_ref().to_owned();
+                                        if paired {
+                                            visit(uri.as_deref().unwrap_or(""), &local, &reader)?;
+                                        }
+                                        payload = Some(local);
+                                    } else {
+                                        unknown = true;
+                                    }
+                                    if paired { reader.read_to_end(t.name())?; }
+                                }
+                                Event::End(_) => break,
+                                Event::Eof => anyhow::bail!("工作表 ext 未闭合"),
+                                Event::Comment(_) => comments.push_str(&xml[start..original(reader.buffer_position())]),
+                                Event::Text(t) if t.as_ref().trim().is_empty() => {}
+                                _ => unknown = true,
+                            }
+                        }
+                    }
+                    let end = original(reader.buffer_position());
+                    let from = list.as_ref().context("找不到 ext 的上级 extLst")?.start;
+                    items.push((at - from..end - from, RootExtItem { uri, payload, unknown, comments, raw: &xml[at..end] }));
+                } else if !empty {
+                    reader.read_to_end(tag.name())?;
+                }
+            }
+            Event::End(_) if in_list => {
+                list.as_mut().context("找不到 extLst")?.end = original(reader.buffer_position());
+                in_list = false;
+            }
+            Event::End(_) => {
+                root.as_mut().context("找不到 worksheet")?.end = original(reader.buffer_position());
+            }
+            Event::Eof => break,
+            _ => {}
+        }
     }
-    if let Some(ws_pos) = find_exact_open_tag(xml, &format!("<{pfx}worksheet"))
-        && let Some(gt) = open_tag_end(xml, ws_pos)
-        && xml[ws_pos..=gt].ends_with("/>")
-    {
-        let mut out = xml.to_string();
-        out.replace_range(gt - 1..=gt, &format!(">{block}{close_ws}"));
-        return out;
-    }
-    let mut out = String::with_capacity(xml.len() + block.len());
-    out.push_str(xml);
-    out.push_str(&block);
+    let root = root.context("工作表缺少 worksheet")?;
+    anyhow::ensure!(!root.is_empty() && !in_list, "工作表或扩展容器未闭合");
+    Ok(WorksheetExtensions { root, namespace, list, items })
+}
+
+fn worksheet_extensions(xml: &str) -> Result<WorksheetExtensions<'_>> {
+    scan_worksheet_extensions(xml, |_, _, _| Ok(()))
+}
+
+pub(crate) fn visit_x14_extension(
+    xml: &str,
+    extension_uri: &str,
+    payload: &str,
+    mut read: impl FnMut(quick_xml::NsReader<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    scan_worksheet_extensions(xml, |uri, name, reader| {
+        if uri.eq_ignore_ascii_case(extension_uri) && name == payload {
+            // 克隆的是元数据切片的游标和命名空间绑定，不复制表数据。
+            read(reader.clone())?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// 清理最后一条扩展时，只在确实没有未知子节点、注释等内容时删去外壳。
+fn replace_ext_list(xml: &str, span: std::ops::Range<usize>, updated: &str) -> String {
+    let empty = open_tag_end(updated, 0).zip(updated.rfind("</"))
+        .is_some_and(|(open, close)| open < close && updated[open + 1..close].trim().is_empty());
+    let mut out = xml.to_owned();
+    out.replace_range(span, if empty { "" } else { updated });
     out
+}
+
+pub(crate) fn try_upsert_root_ext(
+    xml: &str,
+    matches_old: impl Fn(&RootExtItem<'_>) -> bool,
+    payload: &str,
+    new_ext_raw: Option<&str>,
+) -> Result<String> {
+    let WorksheetExtensions { root, namespace, list, items } = worksheet_extensions(xml)?;
+    let parent = list.as_ref().unwrap_or(&root);
+    let pfx = crate::xml_scope::tag_prefix(&xml[parent.clone()]);
+    let next = new_ext_raw.map(|raw| {
+        // 现有 extLst 可能本身叫 x14:extLst。生成的 ext 会局部声明 x14，
+        // 此时用默认命名空间限定外层 ext，以免它跟随子节点切换到 x14。
+        if pfx == "x14:" && raw.starts_with("<ext ") {
+            raw.replacen("<ext ", &format!("<ext xmlns=\"{namespace}\" "), 1)
+        } else {
+            apply_xml_prefix(raw, pfx)
+        }
+    });
+    if let Some(span) = list {
+        let mut updated = xml[span.clone()].to_owned();
+        let mut changed = false;
+        for (range, item) in items.into_iter().rev() {
+            if matches_old(&item) {
+                anyhow::ensure!(!item.unknown && item.payload.as_deref().is_none_or(|name| name == payload),
+                    "工作表 {payload} 扩展含有无法识别的内容，已保留原件");
+                // 移除整个旧 ext 时让其直接注释留在原位置，不能误删旁边的其他扩展。
+                updated.replace_range(range, &item.comments);
+                changed = true;
+            }
+        }
+        if let Some(raw) = next {
+            updated = append_to_range(&updated, 0..updated.len(), &raw)?;
+        } else if !changed {
+            return Ok(xml.to_owned());
+        }
+        return Ok(replace_ext_list(xml, span, &updated));
+    }
+    let Some(raw) = next else { return Ok(xml.to_owned()) };
+    append_to_range(xml, root, &format!("<{pfx}extLst>{raw}</{pfx}extLst>"))
 }
 
 #[derive(Clone, Debug)]
@@ -3302,12 +3340,10 @@ fn sync_paired_x14_cf_guids(
     matched_sqrefs: &HashMap<String, String>,
     removed_guids: &std::collections::HashSet<String>,
 ) -> String {
-    let pfx = worksheet_root_prefix(xml);
-    let Some(span) = find_root_extlst_span(xml, pfx) else {
+    let Ok(WorksheetExtensions { list: Some(span), items, .. }) = worksheet_extensions(xml) else {
         return xml.to_string();
     };
     let extlst = &xml[span.clone()];
-    let items = parse_root_ext_items(extlst);
     let mut updated_exts: Vec<(std::ops::Range<usize>, Option<String>)> = Vec::new();
     for (range, item) in &items {
         if !is_x14_cf_ext(item) {
@@ -3329,23 +3365,10 @@ fn sync_paired_x14_cf_guids(
         return xml.to_string();
     }
     let mut extlst_mut = extlst.to_string();
-    let mut remaining = items.len();
     for (range, repl) in updated_exts.into_iter().rev() {
-        match repl {
-            Some(s) => extlst_mut.replace_range(range, &s),
-            None => {
-                extlst_mut.replace_range(range, "");
-                remaining = remaining.saturating_sub(1);
-            }
-        }
+        extlst_mut.replace_range(range, repl.as_deref().unwrap_or(""));
     }
-    let mut out = xml.to_string();
-    if remaining == 0 {
-        out.replace_range(span, "");
-    } else {
-        out.replace_range(span, &extlst_mut);
-    }
-    out
+    replace_ext_list(xml, span, &extlst_mut)
 }
 
 fn rewrite_x14_formula(
@@ -3855,7 +3878,7 @@ pub(crate) fn rewrite_worksheet_x14_extensions_xml(
         return xml.to_string();
     }
     let pfx = worksheet_root_prefix(xml);
-    let Some(span) = find_root_extlst_span(xml, pfx) else {
+    let Ok(WorksheetExtensions { list: Some(span), items, .. }) = worksheet_extensions(xml) else {
         return xml.to_string();
     };
     let paired_sqrefs: Option<HashMap<String, String>> = if has_cf && cf_rewritten {
@@ -3869,7 +3892,6 @@ pub(crate) fn rewrite_worksheet_x14_extensions_xml(
     };
 
     let extlst = &xml[span.clone()];
-    let items = parse_root_ext_items(extlst);
     let mut updated_exts: Vec<(std::ops::Range<usize>, Option<String>)> = Vec::new();
     for (range, item) in &items {
         if has_cf && is_x14_cf_ext(item) {
@@ -3895,23 +3917,10 @@ pub(crate) fn rewrite_worksheet_x14_extensions_xml(
         return xml.to_string();
     }
     let mut extlst_mut = extlst.to_string();
-    let mut remaining = items.len();
     for (range, repl) in updated_exts.into_iter().rev() {
-        match repl {
-            Some(s) => extlst_mut.replace_range(range, &s),
-            None => {
-                extlst_mut.replace_range(range, "");
-                remaining = remaining.saturating_sub(1);
-            }
-        }
+        extlst_mut.replace_range(range, repl.as_deref().unwrap_or(""));
     }
-    let mut out = xml.to_string();
-    if remaining == 0 {
-        out.replace_range(span, "");
-    } else {
-        out.replace_range(span, &extlst_mut);
-    }
-    out
+    replace_ext_list(xml, span, &extlst_mut)
 }
 
 /// 增量保存收尾：将工作表重命名/删除与行列结构位移同步至各工作表根 `<extLst>` 内的
@@ -5304,51 +5313,9 @@ pub(crate) fn take_stage_for_commit(path: &Path, take_raw_copies: bool) -> Taken
     }
 }
 
-/// 阶段感知版 `prune_content_types`：复用已打开的 `STAGE_ZIP`（支持虚拟 `read_base`），
-/// 无悬空 Override 时零写入、零额外打开磁盘包。
+/// 与清除批注共用暂存清单，避免不同保存分支对成对标签作不同处理。
 pub(crate) fn prune_content_types_staged(path: &Path) -> Result<usize> {
-    let names: std::collections::HashSet<String> = stage_entries(path)
-        .into_iter()
-        .map(|n| n.trim_start_matches('/').to_string())
-        .collect();
-    let Some(ct_bytes) = stage_read_part(path, "[Content_Types].xml") else {
-        return Ok(0);
-    };
-    let Ok(ct) = crate::xlsx::patch_xml_text(&ct_bytes, "[Content_Types].xml") else {
-        return Ok(0);
-    };
-    let mut out = String::with_capacity(ct.len());
-    let mut rest = ct.as_ref();
-    let mut removed = 0usize;
-    while let Some(i) = find_exact_open_tag(rest, "<Override") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let Some(end) = xml_element_end(tail, 0, "</Override>") else {
-            out.push_str(tail);
-            rest = "";
-            break;
-        };
-        let tag = &tail[..end];
-        let gone = tag
-            .find("PartName=\"")
-            .map(|p| {
-                let after = &tag[p + 10..];
-                let name = after.split('"').next().unwrap_or("");
-                !names.contains(name.trim_start_matches('/'))
-            })
-            .unwrap_or(false);
-        if gone {
-            removed += 1;
-        } else {
-            out.push_str(tag);
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    if removed > 0 {
-        append_entry(path, "[Content_Types].xml", out.as_bytes())?;
-    }
-    Ok(removed)
+    crate::fixups::prune_content_types(path)
 }
 
 /// 阶段感知版 `normalise_workbook_ct`：复用已打开的 `STAGE_ZIP`（支持虚拟 `read_base`），
@@ -8411,7 +8378,7 @@ mod scmh2_tests {
 
         // Also inject a standalone <x14:conditionalFormattings> referencing Lists!$A$1 into sheet1.xml.
         let x14_cf_ext = r#"<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="1"><xm:f>Lists!$A$1&lt;&gt;""</xm:f></x14:cfRule><xm:sqref>C2:C5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>"#;
-        let s1_with_cf = upsert_root_ext(&s1_xml, is_x14_cf_ext, Some(x14_cf_ext));
+        let s1_with_cf = try_upsert_root_ext(&s1_xml, is_x14_cf_ext, "conditionalFormattings", Some(x14_cf_ext)).unwrap();
         append_entry(&path, "xl/worksheets/sheet1.xml", s1_with_cf.as_bytes()).unwrap();
 
         // Load -> parse_validations loads <x14:dataValidation> -> insert rows on Main & Lists -> rename Lists -> incremental save.
@@ -8457,7 +8424,8 @@ mod scmh2_tests {
         let part = "xl/worksheets/sheet1.xml";
         let read = || String::from_utf8(crate::fixups::read_part(&path, part).unwrap()).unwrap();
         let rule = r#"<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="1"><xm:f>$C$2&gt;0</xm:f></x14:cfRule><xm:sqref>C2:C5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>"#;
-        append_entry(&path, part, upsert_root_ext(&read(), is_x14_cf_ext, Some(rule)).as_bytes()).unwrap();
+        let with_cf = try_upsert_root_ext(&read(), is_x14_cf_ext, "conditionalFormattings", Some(rule)).unwrap();
+        append_entry(&path, part, with_cf.as_bytes()).unwrap();
 
         let mut wb = crate::xlsx::load(&path).unwrap();
         let save = |wb: &mut crate::model::Workbook| {

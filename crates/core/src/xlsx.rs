@@ -4433,16 +4433,32 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
         check_single_root(part,&body)?;
         critical.insert(part,body);
     }
-    let types = roxmltree::Document::parse(&critical["[Content_Types].xml"])?;
-    let mut worksheets: std::collections::HashSet<String> = types.root_element().children()
-        .filter(|entry| entry.tag_name().name()=="Override" && entry.attribute("ContentType")
-            ==Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))
-        .filter_map(|entry| entry.attribute("PartName").map(|p| p.trim_start_matches('/').to_owned())).collect();
-    let links = roxmltree::Document::parse(&critical["xl/_rels/workbook.xml.rels"])?;
-    for entry in links.root_element().children().filter(|e| e.tag_name().name()=="Relationship"
-        && e.attribute("Type").is_some_and(|t| t.ends_with("/worksheet")) && e.attribute("TargetMode") != Some("External")) {
-        if let Some(target) = entry.attribute("Target").and_then(|t| resolve_part("xl",t)) {
-            worksheets.insert(target);
+    use crate::fixups::TYPES_NS;
+    let types = crate::fixups::types_document(&critical["[Content_Types].xml"])?;
+    let declarations = types.root_element();
+    let mut worksheets = std::collections::HashSet::new();
+    let mut declared_sheets = std::collections::HashSet::new();
+    let mut folded = None;
+    for entry in declarations.children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
+        let part = entry.attribute("PartName").and_then(|p| p.strip_prefix('/'))
+            .filter(|p| !p.is_empty()).context("工作簿部件声明缺少有效 PartName")?;
+        // 普通工作簿只查 ZIP 自带索引。大小写或 URI 转义不同才建立兼容索引。
+        if zip.index_for_name(part).is_none() {
+            let names = folded.get_or_insert_with(|| (0..zip.len())
+                .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.trim_start_matches('/').to_ascii_lowercase()))
+                .collect());
+            anyhow::ensure!(crate::fixups::contains_declared_part(names, part),
+                "[Content_Types].xml 声明了不存在的部件 /{part}");
+        }
+        if entry.attribute("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml") {
+            worksheets.insert(part.to_owned());
+            declared_sheets.insert(part.to_ascii_lowercase());
+        }
+    }
+    let links = crate::package_rels::parse(&critical["xl/_rels/workbook.xml.rels"])?;
+    for rel in &links {
+        if rel.is("worksheet") && let Some(part) = rel.part(crate::package_rels::WORKBOOK) {
+            worksheets.insert(part);
         }
     }
     let mut seen_critical = std::collections::HashSet::new();
@@ -4582,26 +4598,31 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
     }
     // 必需结构：Content-Types 至少要有 workbook 与 worksheet 的类型；
     // workbook.xml 至少要有一个 <sheet> 且带 name/r:id —— 空 XML、多根、只有壳子都要拦。
-    let types = &critical["[Content_Types].xml"];
-    // 工作簿主部件的类型随格式不同：xlsx 是 sheet.main+xml，xlsm 是 macroEnabled.main+xml，
-    // xltx/xltm 又是 template.main+xml。按 ECMA-376 OPC §10.1.2.2：先看 `/xl/workbook.xml` 的
-    // Override，若未显式覆写则回落到 `<Default Extension="xml" ContentType="..."/>`。
-    if !override_is_workbook_main(types) {
-        anyhow::bail!("[Content_Types].xml 里没有工作簿主部件（/xl/workbook.xml）的类型声明");
-    }
-    let wb_xml = &critical["xl/workbook.xml"];
-    let sheets = count_elements(wb_xml, "sheet");
-    if sheets == 0 {
-        anyhow::bail!("workbook.xml 里没有任何 <sheet>");
-    }
-    for part in override_part_names(types) {
-        let want = part.trim_start_matches('/');
-        if zip.index_for_name(want).is_none() {
-            anyhow::bail!("[Content_Types].xml 声明了不存在的部件 {part}");
+    anyhow::ensure!(workbook_main_declared(declarations),
+        "[Content_Types].xml 里没有工作簿主部件（/xl/workbook.xml）的类型声明");
+    let book = roxmltree::Document::parse(&critical["xl/workbook.xml"])?;
+    let parent = crate::xml_scope::sheet_list(&book)?;
+    let by_id: std::collections::HashMap<_, _> = links.iter().map(|rel| (rel.id.as_str(), rel)).collect();
+    let default_sheet = declarations.children().any(|n| n.has_tag_name((TYPES_NS, "Default"))
+        && n.attribute("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        && n.attribute("ContentType") == Some("application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"));
+    let mut sheets = 0;
+    for node in crate::xml_scope::sheet_nodes(parent) {
+        let name = node.attribute("name").filter(|s| !s.is_empty()).context("工作表缺少名称")?;
+        let rel = crate::xml_scope::sheet_rid(node).and_then(|id| by_id.get(id))
+            .filter(|r| !r.external).with_context(|| format!("工作表 {name} 缺少有效的内部关系 id"))?;
+        if rel.is("worksheet") {
+            let part = rel.part(crate::package_rels::WORKBOOK).context("工作表关系缺少部件目标")?;
+            anyhow::ensure!(default_sheet || crate::fixups::contains_declared_part(&declared_sheets, &part),
+                "工作表 {name} 的部件 {part} 缺少工作表类型声明");
+        } else {
+            anyhow::ensure!(["chartsheet", "dialogsheet", "macrosheet", "intlmacrosheet", "xlMacrosheet", "xlIntlMacrosheet"]
+                .iter().any(|kind| rel.is(kind)), "工作表 {name} 的关系指向非工作表部件");
         }
+        sheets += 1;
     }
-    let rels = &critical["xl/_rels/workbook.xml.rels"];
-    for target in crate::package_rels::list(rels).into_iter().filter(|rel| !rel.external).map(|rel| rel.target) {
+    anyhow::ensure!(sheets != 0, "workbook.xml 里没有任何 <sheet>");
+    for target in links.into_iter().filter(|rel| !rel.external).map(|rel| rel.target) {
         if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
             continue;
         }
@@ -4954,24 +4975,6 @@ fn check_xml_reader(part: &str, input: impl std::io::BufRead, expected: Option<&
     Ok(())
 }
 
-/// 数某个本地名元素出现的次数（Start 或自闭合）
-fn count_elements(xml: &str, local: &str) -> usize {
-    let mut n = 0;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                if e.local_name().as_ref() == local {
-                    n += 1;
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
-    n
-}
-
 #[cfg(test)]
 mod gate_tests {
     use super::check_single_root;
@@ -5157,83 +5160,19 @@ pub(crate) fn read_zip_text<R: std::io::Read + std::io::Seek>(
     sheets::xml_part(zip, name).with_context(|| format!("读取 {name} 失败"))
 }
 
+fn workbook_main_declared(root: roxmltree::Node<'_, '_>) -> bool {
+    use crate::fixups::TYPES_NS;
+    let explicit = root.children().find(|n| n.has_tag_name((TYPES_NS, "Override"))
+        && n.attribute("PartName").is_some_and(|p| p.eq_ignore_ascii_case("/xl/workbook.xml")));
+    let declaration = explicit.or_else(|| root.children().find(|n| n.has_tag_name((TYPES_NS, "Default"))
+        && n.attribute("Extension").is_some_and(|e| e.eq_ignore_ascii_case("xml"))));
+    declaration.and_then(|n| n.attribute("ContentType")).is_some_and(|ct| ct.ends_with("main+xml"))
+}
+
+#[cfg(test)]
 fn override_is_workbook_main(xml: &str) -> bool {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    let mut override_ct: Option<String> = None;
-    let mut default_xml_ct: Option<String> = None;
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                match e.local_name().as_ref() {
-                    "Override" => {
-                        let mut part = None;
-                        let mut ctype = None;
-                        for a in e.attributes().flatten() {
-                            match a.key.as_ref() {
-                                "PartName" => part = Some(a.value.to_string()),
-                                "ContentType" => ctype = Some(a.value.to_string()),
-                                _ => {}
-                            }
-                        }
-                        if part
-                            .as_deref()
-                            .is_some_and(|p| p.eq_ignore_ascii_case("/xl/workbook.xml"))
-                        {
-                            override_ct = ctype;
-                        }
-                    }
-                    "Default" => {
-                        let mut ext = None;
-                        let mut ctype = None;
-                        for a in e.attributes().flatten() {
-                            match a.key.as_ref() {
-                                "Extension" => ext = Some(a.value.to_string()),
-                                "ContentType" => ctype = Some(a.value.to_string()),
-                                _ => {}
-                            }
-                        }
-                        if ext
-                            .as_deref()
-                            .is_some_and(|x| x.eq_ignore_ascii_case("xml"))
-                        {
-                            default_xml_ct = ctype;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            Ok(_) => {}
-        }
-    }
-    override_ct
-        .as_deref()
-        .or(default_xml_ct.as_deref())
-        .is_some_and(|c| c.ends_with("main+xml"))
+    crate::fixups::types_document(xml).is_ok_and(|doc| workbook_main_declared(doc.root_element()))
 }
-
-fn override_part_names(xml: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(xml);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) | Ok(quick_xml::events::Event::Empty(e)) => {
-                if e.local_name().as_ref() == "Override" {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == "PartName" {
-                            out.push(a.value.to_string());
-                        }
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::Eof) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    out
-}
-
 
 /// 验收专用故障注入：`SC_CORRUPT_TMP=truncate|drop-part|drop-sheet|corrupt-xml`
 /// 让「写步骤成功但产物已损坏」可复现；未设置时完全不改变行为。
@@ -11116,7 +11055,7 @@ fn apply_cf_patch(
                         x = crate::patch::insert_cf(&x, cf_xml);
                     }
                     if let Some(dv_xml) = dv {
-                        x = crate::patch::insert_dv(&x, dv_xml);
+                        x = crate::patch::try_insert_dv(&x, dv_xml)?;
                     }
                     if do_freeze && *freeze_dirty {
                         x = crate::patch::set_freeze_xml(&x, *freeze);

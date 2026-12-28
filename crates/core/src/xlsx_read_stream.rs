@@ -1,12 +1,15 @@
 //! Shared strings and worksheet rows are sliced directly on raw UTF-8 bytes
 //! without a pre-pass XML lexer, and decoded by a persistent worker pool.
 use super::{
-    Formulas, Loaded, MasterSpec, ParsedCell, RowLayout, SharedMasters, Strings, StyleLookup,
+    Formulas, Loaded, MasterSpec, ParsedCell, PartNamespace, RowLayout, SharedMasters, Strings, StyleLookup,
     expand_shared, formula_range, office_cell_text, parse_section, string_item,
 };
 use crate::store::{LoadedPage, LoadedPagesBuilder, LoadedStylePage, LoadedStylesBuilder};
 use anyhow::{Context, Result, ensure};
-use quick_xml::{Reader, events::Event};
+use quick_xml::{
+    Reader,
+    events::{BytesStart, Event},
+};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -323,36 +326,44 @@ fn parse_lt_at(buf: &[u8], at: usize) -> Result<Option<XmlSlice>> {
             }
             let name_end = at + i;
             ensure!(name_end > at + 1, "无效起始标签");
-            let mut quote: u8 = 0;
-            while i < rest.len() {
-                if quote != 0 {
-                    let Some(rel) = simd_memchr(quote, &rest[i..]) else {
-                        return Ok(None);
-                    };
-                    i += rel + 1;
-                    quote = 0;
-                } else {
-                    let Some(rel) = simd_memchr3(b'>', b'"', b'\'', &rest[i..]) else {
-                        return Ok(None);
-                    };
-                    i += rel;
-                    let b = rest[i];
-                    if b == b'>' {
-                        let empty = i >= 2 && rest[i - 1] == b'/';
-                        return Ok(Some(XmlSlice::Start {
-                            end: at + i + 1,
-                            name_start: at + 1,
-                            name_end,
-                            empty,
-                        }));
-                    }
-                    quote = b;
-                    i += 1;
-                }
+            let mut quote = 0;
+            if !advance_open_tag(rest, &mut i, &mut quote) {
+                return Ok(None);
             }
-            Ok(None)
+            Ok(Some(XmlSlice::Start {
+                end: at + i,
+                name_start: at + 1,
+                name_end,
+                empty: rest[i - 2] == b'/',
+            }))
         }
     }
+}
+
+/// Advance past an unquoted '>'. Carry the active quote across refills.
+#[inline]
+fn advance_open_tag(buf: &[u8], next: &mut usize, quote: &mut u8) -> bool {
+    while *next < buf.len() {
+        let tail = &buf[*next..];
+        let marker = if *quote == 0 {
+            simd_memchr3(b'>', b'"', b'\'', tail)
+        } else {
+            simd_memchr(*quote, tail)
+        };
+        let Some(rel) = marker else {
+            *next = buf.len();
+            return false;
+        };
+        *next += rel + 1;
+        if *quote != 0 {
+            *quote = 0;
+        } else if tail[rel] == b'>' {
+            return true;
+        } else {
+            *quote = tail[rel];
+        }
+    }
+    false
 }
 
 #[inline]
@@ -376,110 +387,124 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Fast scan to the end of a non-nested element (`row` or `si`, with or without namespace prefix)
-/// starting after its opening `<tag...>`. Skips over `<c>`, `<v>`, `<f>`, `<t>`, etc. in a single
-/// SIMD sweep without parsing attributes, while still respecting XML comments and CDATA.
-fn find_matching_close(buf: &[u8], mut cursor: usize, raw_target: &[u8]) -> Result<Option<usize>> {
-    let local_target = local_tag_name(raw_target);
-    if !raw_target.is_empty() && raw_target.len() <= 29 {
-        let last = raw_target[raw_target.len() - 1];
-        if last != b'!' {
-            let mut close_buf = [0u8; 32];
-            close_buf[0] = b'<';
-            close_buf[1] = b'/';
-            close_buf[2..2 + raw_target.len()].copy_from_slice(raw_target);
-            close_buf[2 + raw_target.len()] = b'>';
-            let close_len = raw_target.len() + 3;
-            let close_tag = &close_buf[..close_len];
-            let back = close_len - 2;
-            let mut search = cursor;
-            while let Some(rel) = simd_memchr2(last, b'!', &buf[search..]) {
-                let idx = search + rel;
-                if buf[idx] == b'!' {
-                    if idx > cursor && buf[idx - 1] == b'<' {
-                        break;
-                    }
-                } else if idx >= cursor + back
-                    && idx + 1 < buf.len()
-                    && &buf[idx - back..idx + 2] == close_tag
-                {
-                    return Ok(Some(idx + 2));
+/// The buffered record always starts at its opening '<', even when the window
+/// moves. Offsets therefore survive refills without retaining a buffer pointer.
+/// XML text and attributes cannot contain a literal '<'. Only comments, CDATA
+/// and processing instructions can hide an apparent end tag inside a record.
+pub(in crate::xlsx) struct RecordEnd {
+    next: usize,
+    name_end: usize,
+    depth: usize,
+    state: ScanState,
+}
+
+#[derive(Clone, Copy)]
+enum ScanState {
+    Content,
+    Through(&'static [u8]),
+    NestedStart(u8),
+    EndTag,
+}
+
+impl RecordEnd {
+    pub(in crate::xlsx) fn new(name_end: usize, open_end: usize) -> Self {
+        debug_assert!(name_end > 1 && open_end > name_end);
+        Self { next: open_end, name_end, depth: 1, state: ScanState::Content }
+    }
+
+    /// Return the exclusive end of this row or shared string. On None, append
+    /// more bytes to the *same* record and resume with this cursor.
+    pub(in crate::xlsx) fn find_matching_close(&mut self, buf: &[u8]) -> Result<Option<usize>> {
+        let name = &buf[1..self.name_end];
+        let last = buf[self.name_end - 1];
+        loop {
+            match self.state {
+                ScanState::Through(marker) => {
+                    let Some(rel) = find_subslice(&buf[self.next..], marker) else {
+                        // Only the marker itself can straddle the next read.
+                        self.next = self.next.max(buf.len().saturating_sub(marker.len() - 1));
+                        return Ok(None);
+                    };
+                    self.next += rel + marker.len();
+                    self.state = ScanState::Content;
                 }
-                search = idx + 1;
+                ScanState::NestedStart(mut quote) => {
+                    if !advance_open_tag(buf, &mut self.next, &mut quote) {
+                        self.state = ScanState::NestedStart(quote);
+                        return Ok(None);
+                    }
+                    if buf[self.next - 2] != b'/' {
+                        self.depth += 1;
+                    }
+                    self.state = ScanState::Content;
+                }
+                ScanState::EndTag => {
+                    while self.next < buf.len() && is_xml_ws(buf[self.next]) {
+                        self.next += 1;
+                    }
+                    if self.next == buf.len() {
+                        return Ok(None);
+                    }
+                    ensure!(buf[self.next] == b'>', "无效结束标签");
+                    self.next += 1;
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        return Ok(Some(self.next));
+                    }
+                    self.state = ScanState::Content;
+                }
+                ScanState::Content => {}
+            }
+
+            // Skip ordinary cell tags with one SIMD search per compact row.
+            let Some(rel) = simd_memchr3(last, b'!', b'?', &buf[self.next..]) else {
+                self.next = buf.len();
+                return Ok(None);
+            };
+            let at = self.next + rel;
+            self.next = at + 1;
+            if buf[at] != last {
+                if buf[at - 1] != b'<' {
+                    continue;
+                }
+                let start = &buf[at - 1..];
+                if buf[at] == b'?' {
+                    self.state = ScanState::Through(b"?>");
+                } else if start.starts_with(b"<!--") {
+                    self.next += 2;
+                    self.state = ScanState::Through(b"-->");
+                } else if start.starts_with(b"<![CDATA[") {
+                    self.next += 7;
+                    self.state = ScanState::Through(b"]]>");
+                } else if b"<!--".starts_with(start) || b"<![CDATA[".starts_with(start) {
+                    self.next = at;
+                    return Ok(None);
+                } else {
+                    anyhow::bail!("记录内存在无效 XML 声明");
+                }
+                continue;
+            }
+
+            let Some(before) = buf[..self.next].strip_suffix(name) else { continue };
+            let Some(&sep) = buf.get(self.next) else {
+                self.next = at;
+                return Ok(None);
+            };
+            if sep != b'>' && !is_xml_ws(sep) && sep != b'/' {
+                continue;
+            }
+            if before.ends_with(b"</") {
+                if sep == b'>' && self.depth == 1 {
+                    return Ok(Some(self.next + 1));
+                }
+                self.state = ScanState::EndTag;
+            } else if before.ends_with(b"<") {
+                // An extension can locally rebind the same name. Never cut
+                // the enclosing record at its child's closing tag.
+                self.state = ScanState::NestedStart(0);
             }
         }
     }
-    while cursor < buf.len() {
-        let Some(rel) = simd_memchr(b'<', &buf[cursor..]) else {
-            return Ok(None);
-        };
-        let at = cursor + rel;
-        let rest = &buf[at..];
-        if rest.len() < 2 {
-            return Ok(None);
-        }
-        match rest[1] {
-            b'/' => {
-                let Some(XmlSlice::End { end, name_start, name_end }) = parse_lt_at(buf, at)? else {
-                    return Ok(None);
-                };
-                if local_tag_name(&buf[name_start..name_end]) == local_target {
-                    return Ok(Some(end));
-                }
-                cursor = end;
-            }
-            b'!' => {
-                let Some(tok) = parse_lt_at(buf, at)? else {
-                    return Ok(None);
-                };
-                cursor = match tok {
-                    XmlSlice::Comment { end }
-                    | XmlSlice::CData { end }
-                    | XmlSlice::DeclOrPi { end } => end,
-                    _ => at + 2,
-                };
-            }
-            b'?' => {
-                let Some(XmlSlice::DeclOrPi { end }) = parse_lt_at(buf, at)? else {
-                    return Ok(None);
-                };
-                cursor = end;
-            }
-            _ => {
-                // Ordinary inner start tag (<c>, <v>, <f>, <t>, <r>, ...).
-                // Ensure we don't skip past an unclosed quote at buffer tail.
-                let mut i = 1;
-                let mut quote = 0u8;
-                let mut closed_tag = None;
-                while i < rest.len() {
-                    if quote != 0 {
-                        let Some(qrel) = simd_memchr(quote, &rest[i..]) else {
-                            break;
-                        };
-                        i += qrel + 1;
-                        quote = 0;
-                    } else {
-                        let Some(trel) = simd_memchr3(b'>', b'"', b'\'', &rest[i..]) else {
-                            break;
-                        };
-                        i += trel;
-                        let b = rest[i];
-                        if b == b'>' {
-                            closed_tag = Some(at + i + 1);
-                            break;
-                        }
-                        quote = b;
-                        i += 1;
-                    }
-                }
-                let Some(end) = closed_tag else {
-                    return Ok(None);
-                };
-                cursor = end;
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Scan to the matching close tag of an arbitrary nested element (e.g. `<sheetViews>...</sheetViews>`).
@@ -736,6 +761,7 @@ fn try_fast_si_arc(
 fn decode_si_slice(
     si_bytes: &[u8],
     empty_arc: &std::sync::Arc<str>,
+    scope: &mut PartNamespace,
 ) -> Result<(crate::model::CellText, Vec<crate::richtext::RichRun>)> {
     if let Some(arc) = try_fast_si_arc(si_bytes, empty_arc)? {
         return Ok((arc, Vec::new()));
@@ -743,10 +769,11 @@ fn decode_si_slice(
     let xml = std::str::from_utf8(si_bytes)?;
     let mut one = Reader::from_str(xml);
     let (text, runs) = match one.read_event()? {
-        Event::Start(_) => string_item(&mut one)?,
+        Event::Start(e) => string_item(&mut one, &e, scope)?,
         Event::Empty(_) => (std::sync::Arc::clone(empty_arc).into(), Vec::new()),
         _ => anyhow::bail!("无效共享字符串条目"),
     };
+    ensure!(one.buffer_position() as usize == si_bytes.len(), "共享字符串条目边界不一致");
     let arc = if text.is_empty() {
         std::sync::Arc::clone(empty_arc).into()
     } else {
@@ -760,6 +787,7 @@ fn flush_si_batch(
     si_ranges: &mut Vec<(usize, usize)>,
     table: &mut Strings,
     empty_arc: &std::sync::Arc<str>,
+    scope: &mut PartNamespace,
 ) -> Result<()> {
     if si_ranges.is_empty() {
         return Ok(());
@@ -776,7 +804,7 @@ fn flush_si_batch(
     if workers <= 1 {
         table.text.reserve(count);
         for &(start, end) in si_ranges.iter() {
-            let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc)?;
+            let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc, scope)?;
             if !runs.is_empty() {
                 table.rich.insert(table.text.len(), runs);
             }
@@ -795,6 +823,7 @@ fn flush_si_batch(
     let chunks: Vec<&[(usize, usize)]> = si_ranges.chunks(chunk_len).collect();
     let next_chunk = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<PartOut>>> = (0..chunks.len()).map(|_| Mutex::new(None)).collect();
+    let root_scope = &*scope;
     crate::formula::pool::run_parallel(workers.min(chunks.len()), |_| loop {
         let chunk_idx = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(&sub) = chunks.get(chunk_idx) else {
@@ -804,8 +833,10 @@ fn flush_si_batch(
         let out = (|| -> PartOut {
             let mut arcs = Vec::with_capacity(sub.len());
             let mut rich = Vec::new();
+            // Reuse the root's bindings across this batch, including rich runs.
+            let mut scope = PartNamespace::clone(root_scope);
             for (local_i, &(start, end)) in sub.iter().enumerate() {
-                let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc)?;
+                let (arc, runs) = decode_si_slice(&buf[start..end], empty_arc, &mut scope)?;
                 if !runs.is_empty() {
                     rich.push((offset + local_i, runs));
                 }
@@ -923,6 +954,8 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
     let (mut opened, mut closed) = (false, false);
     let empty_arc = empty_shared_arc();
     let mut si_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut scope = PartNamespace::default();
+    let mut native_si = String::new();
 
     loop {
         if opened && !closed && si_ranges.is_empty() && sb.rem().len() < READ_BUF_BYTES {
@@ -938,7 +971,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             }
             let rem_str = std::str::from_utf8(sb.rem())?;
             ensure!(!closed || rem_str.trim().is_empty(), "sharedStrings.xml 根元素外存在内容");
-            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
+            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
             sb.pos = sb.buf.len();
             if !sb.fill_more()? {
                 break None;
@@ -957,7 +990,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             if let Some(tok) = parse_lt_at(&sb.buf, sb.pos)? {
                 break tok;
             }
-            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
+            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
             ensure!(sb.fill_more()?, "sharedStrings.xml 标签未闭合");
         };
         match tok {
@@ -968,35 +1001,31 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             XmlSlice::CData { .. } => anyhow::bail!("无效共享字符串 CDATA"),
             XmlSlice::Start { end, name_start, name_end, empty } => {
                 if opened && !closed && local_tag_name(&sb.buf[name_start..name_end]) == b"si" {
+                    // A bare tag using the root prefix has no local declarations.
+                    // Check aliases and local rebinding before assigning SST indices.
+                    let start = &sb.buf[name_start..end - 1 - usize::from(empty)];
+                    let native = start == native_si.as_bytes()
+                        || scope.includes(&BytesStart::from_content(
+                            std::str::from_utf8(start)?, name_end - name_start,
+                        ))?;
                     let rel_end = end - sb.pos;
                     let rel_item_end = if empty {
                         rel_end
                     } else {
-                        let raw_len = name_end - name_start;
-                        let mut raw_stack = [0u8; 32];
-                        let raw_heap;
-                        let raw_target: &[u8] = if raw_len <= raw_stack.len() {
-                            raw_stack[..raw_len].copy_from_slice(&sb.buf[name_start..name_end]);
-                            &raw_stack[..raw_len]
-                        } else {
-                            raw_heap = sb.buf[name_start..name_end].to_vec();
-                            &raw_heap
-                        };
-                        let mut rel_search = rel_end;
+                        let mut scan = RecordEnd::new(name_end - sb.pos, rel_end);
                         loop {
-                            if let Some(close_end) =
-                                find_matching_close(&sb.buf, sb.pos + rel_search, raw_target)?
-                            {
-                                break close_end - sb.pos;
+                            if let Some(end) = scan.find_matching_close(sb.rem())? {
+                                break end;
                             }
-                            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
-                            rel_search = sb.rem().len().saturating_sub(raw_len + 8).max(rel_end);
+                            flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
                             ensure!(sb.fill_more()?, "sharedStrings.xml 条目未闭合");
                             sb.prefetch_window(SST_BATCH_BYTES);
                         }
                     };
                     let item_end = sb.pos + rel_item_end;
-                    si_ranges.push((sb.pos, item_end));
+                    if native {
+                        si_ranges.push((sb.pos, item_end));
+                    }
                     sb.pos = item_end;
                     continue;
                 }
@@ -1005,6 +1034,10 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                 if !opened {
                     ensure!(local == b"sst", "无效共享字符串根元素");
                     let head = std::str::from_utf8(&sb.buf[sb.pos..end])?;
+                    scope.set_root(&BytesStart::from_content(
+                        &head[1..head.len() - 1 - usize::from(empty)], raw_name.len(),
+                    ))?;
+                    native_si = format!("{}si", crate::xml_scope::tag_prefix(head));
                     if let Some(pos) = head.find("uniqueCount=") {
                         let rest = &head[pos + "uniqueCount=".len()..];
                         if let Some(q) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
@@ -1021,7 +1054,7 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
                     sb.pos = end;
                 } else {
                     ensure!(!closed, "共享字符串根元素重复");
-                    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
+                    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
                     let rel_end = end - sb.pos;
                     let rel_item_end = if empty {
                         rel_end
@@ -1043,13 +1076,13 @@ pub(super) fn string_table(input: impl Read, table: &mut Strings) -> Result<()> 
             XmlSlice::End { end, name_start, name_end } => {
                 ensure!(opened && !closed, "sharedStrings.xml 结束标签无效");
                 ensure!(local_tag_name(&sb.buf[name_start..name_end]) == b"sst", "sharedStrings.xml 根结束标签不匹配");
-                flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
+                flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
                 closed = true;
                 sb.pos = end;
             }
         }
     }
-    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc)?;
+    flush_si_batch(&sb.buf, &mut si_ranges, table, &empty_arc, &mut scope)?;
     ensure!(opened && closed, "sharedStrings.xml 未正常结束");
     Ok(())
 }
@@ -2497,23 +2530,11 @@ fn scan_worksheet_stream<R: Read>(
                     let rel_row_end = if empty {
                         rel_end
                     } else {
-                        let mut raw_stack = [0u8; 32];
-                        let raw_heap;
-                        let raw_target: &[u8] = if raw_len <= raw_stack.len() {
-                            raw_stack[..raw_len].copy_from_slice(&sb.buf[name_start..name_end]);
-                            &raw_stack[..raw_len]
-                        } else {
-                            raw_heap = sb.buf[name_start..name_end].to_vec();
-                            &raw_heap
-                        };
-                        let mut rel_search = rel_end;
+                        let mut scan = RecordEnd::new(name_end - sb.pos, rel_end);
                         loop {
-                            if let Some(close_end) =
-                                find_matching_close(&sb.buf, sb.pos + rel_search, raw_target)?
-                            {
-                                break close_end - sb.pos;
+                            if let Some(end) = scan.find_matching_close(sb.rem())? {
+                                break end;
                             }
-                            rel_search = sb.rem().len().saturating_sub(raw_len + 8).max(rel_end);
                             ensure!(sb.fill_more()?, "工作表 row 未闭合");
                         }
                     };
@@ -3489,19 +3510,101 @@ mod tests {
         // `!` inside error literals, cross-sheet formulas, and text must not break single-pass scan.
         let normal = br#"<row r="1"><c r="A1" t="e"><v>#DIV/0!</v></c><c r="B1"><f>Sheet2!A1+1</f><v>2</v></c><c r="C1" t="inlineStr"><is><t>Wow!</t></is></c></row><row r="2"/>"#;
         let open_end = normal.iter().position(|&b| b == b'>').unwrap() + 1;
-        let end = find_matching_close(normal, open_end, b"row").unwrap().unwrap();
+        let end = RecordEnd::new(4, open_end).find_matching_close(normal).unwrap().unwrap();
         assert_eq!(&normal[..end], &normal[..normal.len() - br#"<row r="2"/>"#.len()]);
 
         // Comments and CDATA containing `</row>` must NOT prematurely terminate the row.
         let commented = br#"<row r="1"><!-- fake </row> --><c r="A1"><v>7</v></c></row><row r="2"/>"#;
         let c_open = commented.iter().position(|&b| b == b'>').unwrap() + 1;
-        let c_end = find_matching_close(commented, c_open, b"row").unwrap().unwrap();
+        let c_end = RecordEnd::new(4, c_open).find_matching_close(commented).unwrap().unwrap();
         assert_eq!(&commented[..c_end], &commented[..commented.len() - br#"<row r="2"/>"#.len()]);
 
         let cdata = br#"<row r="1"><c r="A1" t="inlineStr"><is><t><![CDATA[a</row>b]]></t></is></c></row>"#;
         let d_open = cdata.iter().position(|&b| b == b'>').unwrap() + 1;
-        let d_end = find_matching_close(cdata, d_open, b"row").unwrap().unwrap();
+        let d_end = RecordEnd::new(4, d_open).find_matching_close(cdata).unwrap().unwrap();
         assert_eq!(d_end, cdata.len());
+    }
+
+    #[test]
+    fn stream_close_retains_comment_cdata_pi_across_refills() {
+        let head = r#"<p:row xmlns:p="urn:sheet" r="1">"#;
+        let name_end = b"<p:row".len();
+        let body = "x".repeat(16 * 1024);
+        for (begin, end) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?test ", "?>")] {
+            let row = format!(
+                "{head}{begin}{body}</p:row>{end}<a:row xmlns:a='urn:other'></a:row>\
+                 <p:row xmlns:p='urn:other' text='>{body}'></p:row><p:rowLabel/>\
+                 </p:row \r\n\t{}>",
+                " ".repeat(2048)
+            );
+            let mut scan = RecordEnd::new(name_end, head.len());
+            let mut work = 0;
+            // One byte at a time exercises every token split. Count the bytes
+            // still eligible for scanning, including any overlap on each call.
+            for n in head.len()..row.len() {
+                work += n - scan.next;
+                assert_eq!(scan.find_matching_close(&row.as_bytes()[..n]).unwrap(), None);
+            }
+            assert!(work <= 4 * row.len(), "{begin} rescanned {work} bytes");
+            let with_next = format!("{row}<p:row></p:row>");
+            assert_eq!(scan.find_matching_close(with_next.as_bytes()).unwrap(), Some(row.len()));
+        }
+        let mut invalid = RecordEnd::new(4, 5);
+        assert!(invalid.find_matching_close(b"<row></row x><row></row>").is_err());
+    }
+
+    #[test]
+    fn si_batches_resume_at_the_same_item_after_compaction() {
+        let mut sst = String::from("<sst><si><!--");
+        sst.push_str(&"s".repeat(READ_BUF_BYTES));
+        sst.push_str("--><t>West</t></si><si><!--");
+        // Fill the initial prefetch and split a comment in the second item.
+        sst.push_str(&"s".repeat(SST_BATCH_BYTES + READ_BUF_BYTES - sst.len()));
+        sst.push_str("</si> --><t>East</t></si \n><si><t>South</t></si></sst>");
+        let mut table = Strings::default();
+        string_table(sst.as_bytes(), &mut table).unwrap();
+        for (i, expected) in ["West", "East", "South"].into_iter().enumerate() {
+            assert_eq!(table.text.get(i), Some(expected));
+        }
+        assert!(table.text.get(3).is_none());
+        let two = b"<si><t>West</t></si ><si><t>East</t></si>";
+        assert!(decode_si_slice(two, &empty_shared_arc(), &mut PartNamespace::default()).is_err());
+    }
+
+    #[test]
+    fn parallel_sst_batches_keep_rich_run_indices_across_namespace_shadows() {
+        use std::fmt::Write as _;
+
+        let mut sst = String::from(
+            r#"<s:sst xmlns:s="urn:sheet" xmlns:q="urn:sheet" xmlns:v="urn:other">"#,
+        );
+        let count = SST_PARALLEL_MIN_ITEMS + 8;
+        for i in 0..count {
+            if i % 127 == 0 {
+                write!(sst, r#"<v:si/><q:si xmlns:q="urn:other"><q:t>ignore</q:t></q:si>
+                    <q:si><s:r><q:rPr><v:i/><q:b/></q:rPr><q:t>{i}</q:t></s:r>
+                    <s:r xmlns:q="urn:other"><q:t>ignore</q:t><s:t>!</s:t></s:r>
+                    <q:si xmlns:q="urn:other"></q:si></q:si >"#).unwrap();
+            } else {
+                write!(sst, "<s:si><s:t>{i}</s:t></s:si>").unwrap();
+            }
+        }
+        sst.push_str("</s:sst>");
+        let mut table = Strings::default();
+        string_table(sst.as_bytes(), &mut table).unwrap();
+        assert_eq!(table.text.len(), count);
+        for i in 0..count {
+            if i % 127 == 0 {
+                assert_eq!(table.text.get(i).unwrap(), format!("{i}!"));
+                let runs = &table.rich[&i];
+                assert_eq!(runs.len(), 2);
+                assert!(runs[0].bold && !runs[0].italic);
+                assert_eq!(runs[1].text, "!");
+            } else {
+                assert_eq!(table.text.get(i).unwrap(), i.to_string());
+                assert!(!table.rich.contains_key(&i));
+            }
+        }
     }
 
     #[test]

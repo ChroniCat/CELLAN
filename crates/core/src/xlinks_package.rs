@@ -1,5 +1,6 @@
 use super::{ExternalBook, ResolvedFilter, defined_names_xml, sheet_data_xml_filtered};
 use crate::patch::append_to_node;
+use crate::xml_scope::{open_tag_end, prefix_for, tag_qname};
 use anyhow::Result;
 use roxmltree::{Document, Node};
 
@@ -151,30 +152,12 @@ pub(super) fn update_cache(
     Some(out)
 }
 
-fn open_tag_end(xml: &str, start: usize) -> Result<usize> {
-    let bytes = xml.as_bytes();
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Ok(i),
-            None => {}
-        }
-        i += 1;
-    }
-    anyhow::bail!("XML 开始标签未闭合")
-}
-
 /// Inject `<xxl21:alternateUrls><xxl21:absoluteUrl r:id="{rid}"/></xxl21:alternateUrls>`
 /// as the first child of `<externalBook>` inside an existing `externalLinkN.xml`, adding
 /// `xmlns:mc`, `xmlns:xxl21`, and `mc:Ignorable` (merging with any existing `mc:Ignorable`)
 /// on `<externalLink>` per `[MS-XLSX] 2.4.98`.
 pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
-    const MC_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    use crate::xml_scope::MC as MC_NS;
     const XXL21_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
 
     let doc = Document::parse(xml)?;
@@ -192,24 +175,31 @@ pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     };
 
-    let existing_mc = root
-        .namespaces()
-        .find(|ns| ns.uri() == MC_NS)
-        .and_then(|ns| ns.name());
-    let mc_prefix = existing_mc.unwrap_or("mc");
-
-    let existing_xxl21 = root
-        .namespaces()
-        .find(|ns| ns.uri() == XXL21_NS)
-        .and_then(|ns| ns.name());
-    let xxl21_prefix = existing_xxl21.unwrap_or("xxl21");
+    let urls = book.children().find(|n| n.has_tag_name((XXL21_NS, "alternateUrls")));
+    let parent = urls.unwrap_or(book);
+    if let Some(absolute) = urls.and_then(|n| {
+        n.children().find(|child| child.has_tag_name((XXL21_NS, "absoluteUrl")))
+    }) {
+        let Some(id) = absolute.attribute_node((rel_ns, "id")) else {
+            anyhow::bail!("absoluteUrl 缺少关系标识");
+        };
+        let mut out = xml.to_owned();
+        if id.value() != rid {
+            out.replace_range(id.range_value(), &crate::xml_text::attr_any_quote(rid));
+        }
+        return Ok(out);
+    }
+    // Ignorable is on the root, but its token also names the new element
+    // below externalBook. A local declaration can shadow a perfectly good root alias.
+    let (mc_prefix, add_mc) = prefix_for(root, root, MC_NS, "mc");
+    let (xxl21_prefix, add_xxl21) = prefix_for(root, parent, XXL21_NS, "xxl21");
 
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut root_extra_attrs = String::new();
-    if existing_mc.is_none() {
+    if add_mc {
         root_extra_attrs.push_str(&format!(r#" xmlns:{mc_prefix}="{MC_NS}""#));
     }
-    if existing_xxl21.is_none() {
+    if add_xxl21 {
         root_extra_attrs.push_str(&format!(r#" xmlns:{xxl21_prefix}="{XXL21_NS}""#));
     }
     if let Some(ignorable) = root.attribute_node((MC_NS, "Ignorable")) {
@@ -235,26 +225,28 @@ pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
         edits.push((insert_at..insert_at, root_extra_attrs));
     }
 
-    let r_binding = if book.lookup_namespace_uri(Some("r")) == Some(rel_ns) {
-        String::new()
+    let (rel_prefix, add_rel) = prefix_for(parent, parent, rel_ns, "r");
+    let r_binding = if add_rel {
+        format!(r#" xmlns:{rel_prefix}="{rel_ns}""#)
     } else {
-        format!(r#" xmlns:r="{rel_ns}""#)
+        String::new()
     };
-    let alt_markup = format!(
-        r#"<{xxl21_prefix}:alternateUrls><{xxl21_prefix}:absoluteUrl{r_binding} r:id="{}"/></{xxl21_prefix}:alternateUrls>"#,
+    let absolute = format!(
+        r#"<{xxl21_prefix}:absoluteUrl{r_binding} {rel_prefix}:id="{}"/>"#,
         crate::xml_text::attr_any_quote(rid)
     );
-
-    let book_start = book.range().start;
-    let book_gt = open_tag_end(xml, book_start)?;
-    if xml.as_bytes().get(book_gt.saturating_sub(1)) == Some(&b'/') {
-        let qname = xml[book_start + 1..book_gt - 1]
-            .split(|c: char| c.is_whitespace())
-            .next()
-            .unwrap_or("externalBook");
-        edits.push((book_gt - 1..book_gt + 1, format!(">{alt_markup}</{qname}>")));
+    let alt_markup = if urls.is_some() {
+        absolute
     } else {
-        edits.push((book_gt + 1..book_gt + 1, alt_markup));
+        format!("<{xxl21_prefix}:alternateUrls>{absolute}</{xxl21_prefix}:alternateUrls>")
+    };
+
+    let gt = open_tag_end(xml, parent.range().start)?;
+    if xml.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+        let qname = tag_qname(&xml[parent.range()]);
+        edits.push((gt - 1..gt + 1, format!(">{alt_markup}</{qname}>")));
+    } else {
+        edits.push((gt + 1..gt + 1, alt_markup));
     }
 
     edits.sort_by_key(|(r, _)| (r.start, r.end));
@@ -263,4 +255,54 @@ pub(super) fn inject_absolute_url(xml: &str, rid: &str) -> Result<String> {
         out.replace_range(range, &replacement);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_url_uses_bindings_visible_at_the_insertion_point_and_round_trips() {
+        const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        const EXT: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        for (decl, child) in [
+            (r#"xmlns:mc="urn:other" xmlns:xxl21="urn:other""#.to_string(), String::new()),
+            (format!(r#"xmlns:k="{MC}" k:Ignorable='keep old' xmlns:keep="urn:keep" xmlns:old="{EXT}""#),
+             r#"xmlns:old="urn:local" xmlns:xxl21="urn:other" xmlns:r="urn:other""#.to_string()),
+            (format!(r#"xmlns:r="{EXT}" xmlns:mc="{MC}" mc:Ignorable="r""#), String::new()),
+        ] {
+            let input = format!(r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" {decl}><externalBook xmlns:link="{REL}" link:id="rId1" note=">" {child}/></externalLink>"#);
+            let saved = inject_absolute_url(&input, "rId2").unwrap();
+            let doc = Document::parse(&saved).unwrap();
+            let root = doc.root_element();
+            let book = root.first_element_child().unwrap();
+            let urls = book.first_element_child().unwrap();
+            assert!(urls.has_tag_name((EXT, "alternateUrls")));
+            let url = urls.first_element_child().unwrap();
+            assert!(url.has_tag_name((EXT, "absoluteUrl")));
+            assert_eq!(url.attribute((REL, "id")), Some("rId2"));
+            assert_eq!(book.attribute((REL, "id")), Some("rId1"));
+            let tokens = root.attribute((MC, "Ignorable")).unwrap();
+            let prefix = tag_qname(&saved[urls.range()]).split_once(':').unwrap().0;
+            assert_eq!(root.lookup_namespace_uri(Some(prefix)), Some(EXT));
+            assert_eq!(tokens.split_whitespace().filter(|&t| t == prefix).count(), 1);
+            if decl.contains("keep old") {
+                assert!(tokens.starts_with("keep old "));
+                assert_eq!(book.lookup_namespace_uri(Some("old")), Some("urn:local"));
+            }
+            assert_eq!(super::super::parse_link_rids(&saved), (Some("rId1".into()), Some("rId2".into())));
+            assert_eq!(inject_absolute_url(&saved, "rId2").unwrap(), saved);
+            let next = inject_absolute_url(&saved, "rId3").unwrap();
+            assert_eq!(super::super::parse_link_rids(&next).1.as_deref(), Some("rId3"));
+            assert_eq!(next.matches(":absoluteUrl ").count(), 1);
+        }
+        let input = format!(r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{REL}" xmlns:ext="{EXT}"><externalBook r:id="rId1"><alt:alternateUrls xmlns:alt="{EXT}" xmlns:ext="urn:local" xmlns:r="urn:other"/></externalBook></externalLink>"#);
+        let saved = inject_absolute_url(&input, "rId2").unwrap();
+        let doc = Document::parse(&saved).unwrap();
+        assert_eq!(doc.descendants().filter(|n| n.has_tag_name((EXT, "alternateUrls"))).count(), 1);
+        let url = doc.descendants().find(|n| n.has_tag_name((EXT, "absoluteUrl"))).unwrap();
+        assert_eq!(url.attribute((REL, "id")), Some("rId2"));
+        assert_eq!(inject_absolute_url(&saved, "rId2").unwrap(), saved);
+    }
 }

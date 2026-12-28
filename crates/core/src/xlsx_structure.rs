@@ -46,73 +46,21 @@ fn attr(tag: &BytesStart<'_>, key: &str) -> Option<String> {
         .map(|a| crate::model::xml_unescape(&a.value))
 }
 
-fn is_office_rels_ns(uri: &str) -> bool {
-    uri == "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-        || uri == "http://purl.oclc.org/ooxml/officeDocument/relationships"
-}
-
-fn extract_rels_prefix_decl(tag: &BytesStart<'_>) -> Option<String> {
-    for a in tag.attributes().flatten() {
-        let key = a.key.as_ref();
-        if let Some(pfx) = key.strip_prefix("xmlns:") {
-            let val = crate::model::xml_unescape(&a.value);
-            if is_office_rels_ns(&val) {
-                return Some(pfx.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn sheet_rid_attr(tag: &BytesStart<'_>, rid_attr_name: &str) -> Option<String> {
-    attr(tag, rid_attr_name)
-        .or_else(|| attr(tag, "r:id"))
-        .or_else(|| {
-            tag.attributes()
-                .flatten()
-                .find(|a| a.key.as_ref().ends_with(":id"))
-                .map(|a| crate::model::xml_unescape(&a.value))
-        })
-}
-
 fn strip_calc_chain_rels(rels_xml: &[u8]) -> Result<(Vec<u8>, HashSet<String>, bool)> {
-    const RELS: &str = "xl/_rels/workbook.xml.rels";
-    let text = crate::xlsx::patch_xml_text(rels_xml, RELS)?;
-    let mut reader = Reader::from_str(&text);
-    let mut writer = Writer::new(Vec::new());
+    use crate::package_rels::{self, WORKBOOK};
+    let text = crate::xlsx::patch_xml_text(rels_xml, WORKBOOK)?;
     let mut calc_chain_parts = HashSet::new();
-    let mut removed_any = false;
-    loop {
-        let event = reader.read_event()?;
-        match &event {
-            Event::Empty(e)
-                if e.local_name().as_ref() == "Relationship"
-                    && attr(e, "Type").is_some_and(|t| t.ends_with("/calcChain")) =>
-            {
-                removed_any = true;
-                let external = attr(e, "TargetMode")
-                    .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-                if !external && let Some(target) = attr(e, "Target") {
-                    calc_chain_parts.insert(crate::fixups::resolve_target(RELS, &target));
-                }
-            }
-            Event::Start(e)
-                if e.local_name().as_ref() == "Relationship"
-                    && attr(e, "Type").is_some_and(|t| t.ends_with("/calcChain")) =>
-            {
-                removed_any = true;
-                let external = attr(e, "TargetMode")
-                    .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-                if !external && let Some(target) = attr(e, "Target") {
-                    calc_chain_parts.insert(crate::fixups::resolve_target(RELS, &target));
-                }
-                reader.read_to_end(e.name())?;
-            }
-            Event::Eof => break,
-            _ => writer.write_event(event)?,
+    let stripped = package_rels::remove(&text, |rel| {
+        if !rel.has_type("calcChain") {
+            return false;
         }
-    }
-    Ok((writer.into_inner(), calc_chain_parts, removed_any))
+        if let Some(part) = rel.part(WORKBOOK) {
+            calc_chain_parts.insert(part);
+        }
+        true
+    })?;
+    let changed = stripped.is_some();
+    Ok((stripped.unwrap_or_else(|| text.into_owned()).into_bytes(), calc_chain_parts, changed))
 }
 
 fn strip_removed_overrides(
@@ -121,41 +69,13 @@ fn strip_removed_overrides(
     removed_parts: &HashSet<String>,
 ) -> Result<(Vec<u8>, bool)> {
     let text = crate::xlsx::patch_xml_text(types_xml, "[Content_Types].xml")?;
-    let mut reader = Reader::from_str(&text);
-    let mut writer = Writer::new(Vec::new());
-    let mut removed_any = false;
-    let is_removed_override = |e: &BytesStart<'_>| -> bool {
-        if e.local_name().as_ref() != "Override" {
-            return false;
-        }
-        if !calc_chain_parts.is_empty()
-            && attr(e, "ContentType").is_some_and(|ct| ct.ends_with(".calcChain+xml"))
-        {
-            return true;
-        }
-        attr(e, "PartName").is_some_and(|pn| {
-            let norm = pn.trim_start_matches('/');
-            calc_chain_parts
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(norm))
-                || removed_parts.iter().any(|p| p.eq_ignore_ascii_case(norm))
-        })
-    };
-    loop {
-        let event = reader.read_event()?;
-        match &event {
-            Event::Empty(e) if is_removed_override(e) => {
-                removed_any = true;
-            }
-            Event::Start(e) if is_removed_override(e) => {
-                removed_any = true;
-                reader.read_to_end(e.name())?;
-            }
-            Event::Eof => break,
-            _ => writer.write_event(event)?,
-        }
-    }
-    Ok((writer.into_inner(), removed_any))
+    let removed: HashSet<_> = calc_chain_parts.iter().chain(removed_parts)
+        .map(|p| p.to_ascii_lowercase()).collect();
+    let (updated, count) = crate::fixups::remove_overrides(&text, |part, ty| {
+        (!calc_chain_parts.is_empty() && ty.ends_with(".calcChain+xml"))
+            || removed.contains(&part.to_ascii_lowercase())
+    })?;
+    Ok((updated.into_bytes(), count != 0))
 }
 
 fn rels_path_for(part: &str) -> Option<String> {
@@ -566,35 +486,35 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         (wb_bytes, rels_bytes, names, targets)
     };
     let wb_text = crate::xlsx::patch_xml_text(&xml, "xl/workbook.xml")?;
-    let mut reader = Reader::from_str(&wb_text);
-    let mut old = Vec::new();
-    let mut sheet_tag_name = String::from("sheet");
-    let mut declared_rels_prefix: Option<String> = None;
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) if e.local_name().as_ref() == "workbook" => {
-                if declared_rels_prefix.is_none() {
-                    declared_rels_prefix = extract_rels_prefix_decl(&e);
-                }
-            }
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "sheets" => {
-                if let Some((pfx, _)) = e.name().as_ref().split_once(':') {
-                    sheet_tag_name = format!("{pfx}:sheet");
-                }
-                if declared_rels_prefix.is_none() {
-                    declared_rels_prefix = extract_rels_prefix_decl(&e);
-                }
-            }
-            Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == "sheet" => {
-                old.push(e.into_owned());
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    let has_declared_rels_ns = declared_rels_prefix.is_some();
-    let rels_prefix = declared_rels_prefix.unwrap_or_else(|| "r".to_owned());
+    let wb_text = wb_text.strip_prefix('\u{feff}').unwrap_or(&wb_text);
+    let doc = roxmltree::Document::parse(wb_text)?;
+    let parent = crate::xml_scope::sheet_list(&doc)?;
+    let prefix = crate::xml_scope::tag_prefix(&wb_text[parent.range()]);
+    let sheet_tag_name = format!("{prefix}sheet");
+    let rels_ns = if parent.tag_name().namespace() == Some("http://purl.oclc.org/ooxml/spreadsheetml/main") {
+        crate::xml_scope::STRICT_RELS
+    } else {
+        crate::xml_scope::OFFICE_RELS
+    };
+    let (rels_prefix, declare_rels) = crate::xml_scope::prefix_for(parent, parent, rels_ns, "r");
     let rid_attr_name = format!("{rels_prefix}:id");
+    let mut old = Vec::new();
+    let mut old_ids = Vec::new();
+    let mut old_contents = Vec::new();
+    for node in crate::xml_scope::sheet_nodes(parent) {
+        let mut reader = Reader::from_str(&wb_text[node.range()]);
+        let tag = match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) => e.into_owned(),
+            _ => anyhow::bail!("无法确定工作表项边界"),
+        };
+        old_contents.push(if node.has_children() {
+            let raw = &wb_text[node.range()];
+            let end = raw.rfind("</").context("工作表项未闭合")?;
+            Some(&raw[reader.buffer_position() as usize..end])
+        } else { None });
+        old.push(tag);
+        old_ids.push(crate::xml_scope::sheet_rid(node).context("工作表缺少有效的关系 id")?);
+    }
     let old_names: Vec<String> = old.iter().map(|e| attr(e, "name").unwrap_or_default()).collect();
     let mut used = HashSet::new();
     let mut selected = Vec::new(); // (old index, final index, renamed tag)
@@ -617,7 +537,47 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         && selected.iter().enumerate().all(|(i, (old_i, new_i, tag))| {
             i == *old_i && i == *new_i && attr(tag, "name").as_ref() == Some(&old_names[i])
         });
-    if unchanged && owned.removed.is_empty() {
+    const WORKSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+    let mut generated = HashMap::new();
+    for (id, name) in old_ids.iter().zip(&old_names) {
+        if let Some(token) = id.strip_prefix("rIdNativeSheet")
+            && !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            let part = format!("xl/worksheets/native-sheet-{token}.xml");
+            if targets.get(name) == Some(&part) && part_names_from_base.contains(&part) {
+                generated.insert(*id, part);
+            }
+        }
+    }
+    let mut repaired_types = None;
+    let mut repaired_links = None;
+    if !generated.is_empty() {
+        use crate::package_rels as links;
+        let bytes = rels_from_base.as_deref().context("找不到原工作簿关系")?;
+        let text = crate::xlsx::patch_xml_text(bytes, links::WORKBOOK)?;
+        let native = links::parse(&text)?;
+        repaired_links = crate::xml_scope::qualify_legacy_children(
+            &text, links::NS, "Relationships", "Relationship", |node| {
+                let rel = links::Rel::read(node);
+                rel.is("worksheet") && !native.iter().any(|r| r.id == rel.id)
+                    && generated.get(rel.id.as_str()).is_some_and(|part| {
+                        rel.part(links::WORKBOOK).as_ref() == Some(part)
+                    })
+            },
+        )?;
+        let ct = "[Content_Types].xml";
+        let bytes = owned.replacements.get(ct).cloned()
+            .or_else(|| crate::fixups::read_part_file(base, ct)).context("找不到原部件类型")?;
+        let text = crate::xlsx::patch_xml_text(&bytes, ct)?;
+        let parts: HashSet<_> = generated.values().map(String::as_str).collect();
+        repaired_types = crate::xml_scope::qualify_legacy_children(
+            &text, crate::fixups::TYPES_NS, "Types", "Override", |node| {
+                node.attribute("ContentType") == Some(WORKSHEET)
+                    && node.attribute("PartName").and_then(|p| p.strip_prefix('/')).is_some_and(|part| parts.contains(part))
+            },
+        )?;
+    }
+    if unchanged && owned.removed.is_empty() && repaired_links.is_none() && repaired_types.is_none() {
         return Ok(original());
     }
 
@@ -629,7 +589,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let local_indices: HashMap<usize, usize> = selected.iter().map(|(a, b, _)| (*a, *b)).collect();
     let kept_ids: HashSet<String> = selected
         .iter()
-        .filter_map(|(_, _, e)| sheet_rid_attr(e, &rid_attr_name))
+        .map(|(index, _, _)| old_ids[*index].to_owned())
         .collect();
     let mut removed_parts = owned.removed.clone();
     let mut any_sheet_deleted = false;
@@ -667,35 +627,25 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     // Include new sheets in the prepared manifest, not only in umya's output.
     // Otherwise localSheetId values refer to a shorter list here, and restoring
     // the original workbook skeleton would drop the new sheets/relationships.
-    let rels = rels_from_base.context("读取基准工作簿关系失败")?;
+    let rels = repaired_links.map(String::into_bytes).or(rels_from_base)
+        .context("读取基准工作簿关系失败")?;
     let rels_text = crate::xlsx::patch_xml_text(&rels, "xl/_rels/workbook.xml.rels")?;
     let mut relationship_ids = HashSet::new();
     let mut calc_chain_parts = HashSet::new();
     if any_sheet_deleted {
         calc_chain_parts.insert("xl/calcChain.xml".to_owned());
     }
-    let mut reader = Reader::from_str(&rels_text);
-    loop {
-        match reader.read_event()? {
-            Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == "Relationship" => {
-                if let Some(id) = attr(&e, "Id") { relationship_ids.insert(id); }
-                if any_sheet_deleted
-                    && attr(&e, "Type").is_some_and(|t| t.ends_with("/calcChain"))
-                {
-                    let external = attr(&e, "TargetMode")
-                        .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-                    if !external && let Some(target) = attr(&e, "Target") {
-                        calc_chain_parts.insert(crate::fixups::resolve_target(
-                            "xl/_rels/workbook.xml.rels",
-                            &target,
-                        ));
-                    }
-                }
+    let kept_rels = crate::package_rels::remove(&rels_text, |rel| {
+        relationship_ids.insert(rel.id.clone());
+        if any_sheet_deleted && rel.has_type("calcChain") {
+            if let Some(part) = rel.part(crate::package_rels::WORKBOOK) {
+                calc_chain_parts.insert(part);
             }
-            Event::Eof => break,
-            _ => {}
+            return true;
         }
-    }
+        (rel.has_type("worksheet") || rel.has_type("chartsheet") || rel.has_type("dialogsheet"))
+            && !kept_ids.contains(&rel.id)
+    })?;
     if any_sheet_deleted {
         for existing in &part_names_from_base {
             if calc_chain_parts
@@ -710,10 +660,13 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     let mut part_names = part_names_from_base;
     let mut sheet_id = old.iter().filter_map(|e| attr(e, "sheetId")?.parse::<u64>().ok()).max().unwrap_or(0);
     let mut manifest = Vec::new();
-    let mut added = Vec::new(); // (part, relationship)
+    let mut contents = vec![None; wb.sheets.len()];
+    let mut added = Vec::new();
+    let mut added_rels = Vec::new();
     let mut restored_sheets = Vec::new();
     for (index, sheet) in wb.sheets.iter().enumerate() {
-        if let Some((_, _, tag)) = selected.iter().find(|(_, new_index, _)| *new_index == index) {
+        if let Some((old_index, _, tag)) = selected.iter().find(|(_, new_index, _)| *new_index == index) {
+            contents[index] = old_contents[*old_index];
             manifest.push(tag.clone());
             continue;
         }
@@ -737,41 +690,44 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         };
         sheet_id += 1;
         let mut tag = BytesStart::new(sheet_tag_name.as_str());
-        if !has_declared_rels_ns {
-            tag.push_attribute((
-                "xmlns:r",
-                "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
-            ));
+        if declare_rels {
+            let declaration = format!("xmlns:{rels_prefix}");
+            tag.push_attribute((declaration.as_str(), rels_ns));
         }
         tag.push_attribute(("name", sheet.name.as_str()));
         let id = sheet_id.to_string();
         tag.push_attribute(("sheetId", id.as_str()));
         tag.push_attribute((rid_attr_name.as_str(), rid.as_str()));
         manifest.push(tag.into_owned());
-        let mut rel = BytesStart::new("Relationship");
-        rel.push_attribute(("Id", rid.as_str()));
-        rel.push_attribute(("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"));
-        rel.push_attribute(("Target", part.trim_start_matches("xl/")));
-        added.push((part, rel.into_owned()));
+        added_rels.push(crate::package_rels::Rel::new(rid, format!("{rels_ns}/worksheet"), part.trim_start_matches("xl/")));
+        added.push(part);
     }
 
     let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_str(&wb_text);
+    let mut reader = Reader::from_str(wb_text);
     loop {
+        let at = reader.buffer_position() as usize;
         let event = reader.read_event()?;
         match event {
-            Event::Start(ref e) if e.local_name().as_ref() == "sheets" => {
+            Event::Start(ref e) | Event::Empty(ref e) if at == parent.range().start => {
                 writer.write_event(Event::Start(e.clone()))?;
-                for tag in &manifest {
-                    writer.write_event(Event::Empty(tag.clone()))?;
+                for (index, tag) in manifest.iter().enumerate() {
+                    if let Some(raw) = contents[index] {
+                        writer.write_event(Event::Start(tag.clone()))?;
+                        writer.get_mut().write_all(raw.as_bytes())?;
+                        writer.write_event(Event::End(tag.to_end()))?;
+                    } else {
+                        writer.write_event(Event::Empty(tag.clone()))?;
+                    }
                 }
-                reader.read_to_end(e.name())?;
-                writer.write_event(Event::End(e.to_end()))?;
-            }
-            Event::Empty(ref e) if e.local_name().as_ref() == "sheets" => {
-                writer.write_event(Event::Start(e.clone()))?;
-                for tag in &manifest {
-                    writer.write_event(Event::Empty(tag.clone()))?;
+                // 清单中的可忽略内容不参与工作表编号或关系认领。
+                for child in parent.children() {
+                    if !child.has_tag_name("sheet") || child.tag_name().namespace() != parent.tag_name().namespace() {
+                        writer.get_mut().write_all(wb_text[child.range()].as_bytes())?;
+                    }
+                }
+                if matches!(event, Event::Start(_)) {
+                    reader.read_to_end(e.name())?;
                 }
                 writer.write_event(Event::End(e.to_end()))?;
             }
@@ -806,40 +762,13 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     {
         workbook = updated;
     }
-    let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_str(&rels_text);
-    let should_drop_rel = |e: &BytesStart<'_>| -> bool {
-        if e.local_name().as_ref() != "Relationship" {
-            return false;
-        }
-        let ty = attr(e, "Type");
-        if ty.as_deref().is_some_and(|t| {
-            t.ends_with("/worksheet")
-                || t.ends_with("/chartsheet")
-                || t.ends_with("/dialogsheet")
-        }) && !attr(e, "Id").is_some_and(|id| kept_ids.contains(&id))
-        {
-            return true;
-        }
-        any_sheet_deleted && ty.as_deref().is_some_and(|t| t.ends_with("/calcChain"))
+    let relationships = if added_rels.is_empty() {
+        kept_rels.map(String::into_bytes).unwrap_or(rels)
+    } else {
+        crate::package_rels::append(kept_rels.as_deref().unwrap_or(&rels_text), &added_rels)?.into_bytes()
     };
-    loop {
-        let event = reader.read_event()?;
-        match &event {
-            Event::Empty(e) if should_drop_rel(e) => {}
-            Event::Start(e) if should_drop_rel(e) => {
-                reader.read_to_end(e.name())?;
-            }
-            Event::End(e) if e.local_name().as_ref() == "Relationships" => {
-                for (_, rel) in &added { writer.write_event(Event::Empty(rel.clone()))?; }
-                writer.write_event(event)?;
-            }
-            Event::Eof => break,
-            _ => writer.write_event(event)?,
-        }
-    }
-    let relationships = writer.into_inner();
-    let types = owned.replacements.get("[Content_Types].xml").cloned()
+    let types = repaired_types.map(String::into_bytes)
+        .or_else(|| owned.replacements.get("[Content_Types].xml").cloned())
         .or_else(|| crate::fixups::read_part_file(base, "[Content_Types].xml"))
         .context("读取基准工作簿内容类型失败")?;
     let types_stripped = if any_sheet_deleted || !removed_parts.is_empty() {
@@ -847,27 +776,14 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     } else {
         types
     };
-    let types_text = crate::xlsx::patch_xml_text(&types_stripped, "[Content_Types].xml")?;
-    let mut writer = Writer::new(Vec::new());
-    let mut reader = Reader::from_str(&types_text);
-    loop {
-        let event = reader.read_event()?;
-        match &event {
-            Event::End(e) if e.local_name().as_ref() == "Types" => {
-                for (part, _) in &added {
-                    let mut tag = BytesStart::new("Override");
-                    let part = format!("/{part}");
-                    tag.push_attribute(("PartName", part.as_str()));
-                    tag.push_attribute(("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"));
-                    writer.write_event(Event::Empty(tag))?;
-                }
-                writer.write_event(event)?;
-            }
-            Event::Eof => break,
-            _ => writer.write_event(event)?,
-        }
-    }
-    let content_types = writer.into_inner();
+    let content_types = if added.is_empty() {
+        types_stripped
+    } else {
+        let types_text = crate::xlsx::patch_xml_text(&types_stripped, "[Content_Types].xml")?;
+        let new_parts = added.iter().map(|part| (part.as_str(), WORKSHEET));
+        crate::fixups::append_content_types(&types_text, None, new_parts)?.map(String::into_bytes)
+            .unwrap_or(types_stripped)
+    };
 
     let _ = output;
     let scratch = crate::xlsx::private_workbook_dir()?;
@@ -908,7 +824,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             out.raw_copy_file(zip.by_index_raw(i)?)?;
         }
     }
-    for (part, _) in added {
+    for part in added {
         prepared.modified_parts.insert(part.clone());
         out.start_file(&part, crate::patch::zip_options_for_part(&part, Some(2)))?;
         out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData/></worksheet>")?;
@@ -919,6 +835,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
 
 #[cfg(test)]
 mod tests {
+    use crate::xml_scope::is_office_rels_ns;
     use super::*;
     use crate::model::{Cell, Sheet, Value};
 
@@ -1041,6 +958,207 @@ mod tests {
             assert_eq!(reopened.sheets.len(), 1);
             assert_eq!(reopened.sheets[0].formula_of(0, 0), Some("=1+1"));
         }
+    }
+
+    #[test]
+    fn added_sheet_uses_both_opc_parents_and_reopens() {
+        use crate::{fixups, package_rels as rels, xlsx};
+        const CT: &str = "[Content_Types].xml";
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("prefixed.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(41.0), formula: None });
+        xlsx::save_atomic(&base, &seed).unwrap();
+        let read = |path: &Path, part: &str| {
+            String::from_utf8(fixups::read_part_file(path, part).unwrap()).unwrap()
+        };
+        // 无默认命名空间，新增的裸 Relationship/Override 仍是良构 XML，但不属于 OPC。
+        let relationships = read(&base, rels::WORKBOOK)
+            .replace("<Relationships xmlns=", "<r:Relationships xmlns:r=")
+            .replace("<Relationship ", "<r:Relationship ")
+            .replace("</Relationship", "</r:Relationship");
+        let types = read(&base, CT)
+            .replace("<Types xmlns=", "<c:Types xmlns:c=")
+            .replace("<Default ", "<c:Default ")
+            .replace("<Override ", "<c:Override ")
+            .replace("</Default>", "</c:Default>")
+            .replace("</Override>", "</c:Override>")
+            .replace("</Types>", "</c:Types>");
+        assert!(relationships.contains("<r:Relationships "));
+        assert!(types.contains("<c:Types "));
+        fixups::write_parts(&base, &[
+            (rels::WORKBOOK.into(), relationships.into_bytes()),
+            (CT.into(), types.into_bytes()),
+        ]).unwrap();
+        let mut model = xlsx::load(&base).unwrap();
+        let mut added = Sheet::new("Added");
+        added.set(0, 1, Cell { value: Value::Number(73.0), formula: None });
+        model.sheets.push(added);
+        let check_package = |path: &Path| {
+            let book = read(path, "xl/workbook.xml");
+            let doc = roxmltree::Document::parse(&book).unwrap();
+            let sheet = doc.descendants().find(|n| n.has_tag_name("sheet") && n.attribute("name") == Some("Added")).unwrap();
+            let id = sheet.attributes().find(|a| a.name() == "id" && a.namespace().is_some_and(is_office_rels_ns))
+                .unwrap().value();
+            let rel_xml = read(path, rels::WORKBOOK);
+            let rels_doc = roxmltree::Document::parse(&rel_xml).unwrap();
+            let nodes: Vec<_> = rels_doc.root_element().children().filter(|n| n.attribute("Id") == Some(id)).collect();
+            assert_eq!(nodes.len(), 1, "{rel_xml}");
+            assert!(nodes[0].has_tag_name((rels::NS, "Relationship")), "{rel_xml}");
+            let rel = rels::Rel::read(nodes[0]);
+            assert!(rel.is("worksheet"));
+            let part = rel.part(rels::WORKBOOK).unwrap();
+            assert!(fixups::read_part_file(path, &part).is_some());
+            let absolute = format!("/{part}");
+            let ct_xml = read(path, CT);
+            let types_doc = roxmltree::Document::parse(&ct_xml).unwrap();
+            let declared: Vec<_> = types_doc.root_element().children()
+                .filter(|n| n.attribute("PartName") == Some(absolute.as_str())).collect();
+            assert_eq!(declared.len(), 1, "{ct_xml}");
+            assert!(declared[0].has_tag_name((fixups::TYPES_NS, "Override")), "{ct_xml}");
+            assert!(declared[0].attribute("ContentType").unwrap().ends_with(".worksheet+xml"));
+        };
+
+        let out = dir.path().join("saved.xlsx");
+        let prepared = prepare_base(&base, &out, &model).unwrap();
+        check_package(&prepared.path);
+        drop(prepared);
+        xlsx::save_atomic(&out, &model).unwrap();
+        check_package(&out);
+        let (back, diag) = xlsx::load_diag(&out).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert_eq!(back.sheets.len(), 2);
+        assert_eq!(back.sheets[0].value(0, 0), Value::Number(41.0));
+        assert_eq!(back.sheets[1].name, "Added");
+        assert_eq!(back.sheets[1].value(0, 1), Value::Number(73.0));
+
+        // 在隔离副本模拟旧版只给父节点加前缀、漏掉新增表的两个声明。
+        let legacy = dir.path().join("legacy.xlsx");
+        std::fs::copy(&out, &legacy).unwrap();
+        let added_part = back.sheets[1].source_part.as_deref().unwrap();
+        let bare = |part: &str, prefix: &str, field: &str| {
+            let xml = read(&legacy, part);
+            let at = xml.find(field).unwrap();
+            let from = xml[..at].rfind('<').unwrap();
+            let mut bare = xml.clone();
+            assert!(bare[from + 1..].starts_with(prefix));
+            bare.replace_range(from + 1..from + 1 + prefix.len(), "");
+            bare
+        };
+        let links = bare(rels::WORKBOOK, "r:", "rIdNativeSheet");
+        let types = bare(CT, "c:", added_part);
+        fixups::write_parts(&legacy, &[
+            (rels::WORKBOOK.into(), links.into_bytes()), (CT.into(), types.into_bytes()),
+        ]).unwrap();
+        let mut old = xlsx::load(&legacy).unwrap();
+        assert_eq!(old.sheets[1].value(0, 1), Value::Number(73.0));
+        old.sheets.remove(1);
+        xlsx::save_atomic(&legacy, &old).unwrap();
+        xlsx::verify_saved_package(&legacy).unwrap();
+        assert!(fixups::read_part_file(&legacy, added_part).is_none());
+        assert!(!read(&legacy, CT).contains(added_part));
+        assert!(!read(&legacy, rels::WORKBOOK).contains("rIdNativeSheet"));
+        let again = xlsx::load(&legacy).unwrap();
+        assert_eq!(again.sheets.len(), 1);
+        assert_eq!(again.sheets[0].value(0, 0), Value::Number(41.0));
+    }
+
+    #[test]
+    fn sheet_ids_follow_parent_rebindings_and_verify_before_replacement() {
+        use crate::{fixups, xlsx, xml_scope};
+        const BOOK: &str = "xl/workbook.xml";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shadow.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(41.0), formula: None });
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let read = || String::from_utf8(fixups::read_part_file(&path, BOOK).unwrap()).unwrap();
+        let book = read();
+        let doc = roxmltree::Document::parse(&book).unwrap();
+        let parent = xml_scope::sheet_list(&doc).unwrap();
+        let sheet = xml_scope::sheet_nodes(parent).next().unwrap();
+        let first_id = xml_scope::sheet_rid(sheet).unwrap();
+        let name = sheet.attribute("name").unwrap();
+        let shadow = format!(concat!(
+            "<workbook xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' xmlns:r='{0}'>",
+            "<sheets xmlns:r='urn:other' xmlns:q='{0}'>",
+            "<sheet name='{1}' sheetId='1' q:id='{2}'/><!-- marker -->",
+            "</sheets></workbook>"
+        ), xml_scope::OFFICE_RELS, name, first_id);
+        crate::patch::append_entry(&path, BOOK, shadow.as_bytes()).unwrap();
+        let mut loaded = xlsx::load(&path).unwrap();
+        let mut second = Sheet::new("Added");
+        second.set(0, 0, Cell { value: Value::Number(73.0), formula: None });
+        loaded.sheets.push(second);
+        xlsx::save_atomic(&path, &loaded).unwrap();
+        let saved = read();
+        assert!(saved.contains("<!-- marker -->"));
+        assert!(saved.contains("q:id=\"rIdNativeSheet"), "{saved}");
+        let mut again = xlsx::load(&path).unwrap();
+        assert_eq!(again.sheets[0].value(0, 0), Value::Number(41.0));
+        assert_eq!(again.sheets[1].value(0, 0), Value::Number(73.0));
+        again.sheets.swap(0, 1);
+        xlsx::save_atomic(&path, &again).unwrap();
+        let final_book = xlsx::load(&path).unwrap();
+        assert_eq!(final_book.sheets[0].value(0, 0), Value::Number(73.0));
+        assert_eq!(final_book.sheets[1].value(0, 0), Value::Number(41.0));
+        let corrupt = read().replace("q:id=\"rIdNativeSheet", "r:id=\"rIdNativeSheet");
+        assert!(corrupt.contains("r:id=\"rIdNativeSheet"));
+        crate::patch::append_entry(&path, BOOK, corrupt.as_bytes()).unwrap();
+        assert!(xlsx::verify_saved_package(&path).is_err());
+    }
+
+    #[test]
+    fn manifest_edits_ignore_nested_and_foreign_lookalikes() {
+        use crate::{fixups, package_rels as rels};
+        let shadow = "<v:Relationship Id='rId7' Type='r/calcChain' Target='other.xml'/>";
+        let nested = "<r:Relationships><r:Relationship Id='rId7' Type='r/calcChain' Target='nested.xml'/></r:Relationships>";
+        let old = "<r:Relationship Id='chain' Type='r/calcChain' Target='chain.xml'></r:Relationship>";
+        let xml = format!("<r:Relationships xmlns:r='{}' xmlns:v='urn:other'>{shadow}{nested}{old}</r:Relationships>", rels::NS);
+        let (stripped, removed, changed) = strip_calc_chain_rels(xml.as_bytes()).unwrap();
+        assert!(changed);
+        assert_eq!(removed, HashSet::from(["xl/chain.xml".to_owned()]));
+        let clean = String::from_utf8(stripped).unwrap();
+        assert_eq!(clean, xml.replace(old, ""));
+        let new = rels::Rel::office("rId7", "worksheet", "worksheets/new.xml");
+        let after = rels::append(&clean, std::slice::from_ref(&new)).unwrap();
+        assert!(after.contains(nested) && after.contains(shadow));
+        assert_eq!(rels::parse(&after).unwrap(), vec![new]);
+        assert!(rels::append("<Relationships xmlns='urn:other'/>", &[]).is_err());
+        let mixed = after.replace("</r:Relationships>", concat!(
+            "<Relationship Id='rId7' Target='wrong.xml'/>",
+            "<Relationship Id='old' Target='worksheets/native-sheet-old.xml'/></r:Relationships>"
+        ));
+        let links = rels::list(&mixed);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].target, "worksheets/new.xml");
+        assert_eq!(links[1].target, "worksheets/native-sheet-old.xml");
+        assert_eq!(rels::parse(&mixed).unwrap().len(), 1);
+        let another = rels::Rel::office("fresh", "worksheet", "worksheets/next.xml");
+        let extended = rels::append(&mixed, &[another]).unwrap();
+        assert_eq!(rels::list(&extended).len(), 3);
+        assert_eq!(rels::remove(&extended, |r| r.id == "fresh").unwrap().unwrap(), mixed);
+        assert!(rels::append(&mixed, &[rels::Rel::office("old", "worksheet", "reused.xml")]).is_err());
+
+        let foreign = "<v:Override PartName='/xl/chain.xml'/>";
+        let nested = "<c:Types><c:Override PartName='/xl/chain.xml'/></c:Types>";
+        let old = "<a:Override PartName='/xl/chain.xml'></a:Override>";
+        let xml = format!("<c:Types xmlns:c='{0}' xmlns:a='{0}' xmlns:v='urn:other'>{foreign}{nested}{old}</c:Types>",
+            fixups::TYPES_NS);
+        let (clean, changed) = strip_calc_chain_overrides(xml.as_bytes(), &removed).unwrap();
+        assert!(changed);
+        let clean = String::from_utf8(clean).unwrap();
+        assert_eq!(clean, xml.replace(old, ""));
+        let add = [("xl/new.xml", "worksheet")];
+        let after = fixups::append_content_types(&clean, None, add).unwrap().unwrap();
+        assert!(after.contains(nested) && after.contains(foreign));
+        assert_eq!(after.matches("<c:Override PartName=\"/xl/new.xml\"").count(), 1);
+        assert!(fixups::append_content_types(&after, None, add).unwrap().is_none());
+        assert!(fixups::append_content_types(&after, None, [("xl/new.xml", "conflict")]).is_err());
+        let empty = format!("<c:Types xmlns:c='{}' />", fixups::TYPES_NS);
+        let expanded = fixups::append_content_types(&empty, None, add).unwrap().unwrap();
+        let parsed = roxmltree::Document::parse(&expanded).unwrap();
+        assert!(parsed.root_element().children().any(|n| n.has_tag_name((fixups::TYPES_NS, "Override"))));
     }
 
     #[test]

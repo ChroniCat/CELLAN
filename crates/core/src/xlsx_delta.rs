@@ -2749,8 +2749,8 @@ fn extract_root_open_tag<'a>(header: &'a str, root_qname: &str) -> Option<&'a st
                 .get(start + nb.len())
                 .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace())
         {
-            let gt_rel = super::sheets::stream::simd_memchr(b'>', &bytes[start + nb.len()..])?;
-            return Some(&header[start..=start + nb.len() + gt_rel]);
+            let end = crate::patch::open_tag_end(header, start)?;
+            return Some(&header[start..=end]);
         }
         pos = start + 1;
     }
@@ -2764,23 +2764,27 @@ fn patch_footer_cf_dv<'a>(
     prefix: &str,
     cf_xml: Option<&str>,
     dv_xml: Option<&str>,
-) -> Option<std::borrow::Cow<'a, str>> {
+) -> Result<Option<std::borrow::Cow<'a, str>>> {
     if cf_xml.is_none() && dv_xml.is_none() {
-        return Some(std::borrow::Cow::Borrowed(footer));
+        return Ok(Some(std::borrow::Cow::Borrowed(footer)));
     }
-    let root_open = extract_root_open_tag(header, root_qname)?;
+    let Some(root_open) = extract_root_open_tag(header, root_qname) else {
+        return Ok(None);
+    };
     let mut cur = footer.to_owned();
     if let Some(cf) = cf_xml {
-        cur = super::fresh::patch_footer_with(root_open, &cur, prefix, |xml| {
-            crate::patch::insert_cf(xml, cf)
-        })?;
+        let Some(next) = super::fresh::patch_footer_with(root_open, &cur, prefix, |xml| {
+            Ok(crate::patch::insert_cf(xml, cf))
+        })? else { return Ok(None) };
+        cur = next;
     }
     if let Some(dv) = dv_xml {
-        cur = super::fresh::patch_footer_with(root_open, &cur, prefix, |xml| {
-            crate::patch::insert_dv(xml, dv)
-        })?;
+        let Some(next) = super::fresh::patch_footer_with(root_open, &cur, prefix, |xml| {
+            crate::patch::try_insert_dv(xml, dv)
+        })? else { return Ok(None) };
+        cur = next;
     }
-    Some(std::borrow::Cow::Owned(cur))
+    Ok(Some(std::borrow::Cow::Owned(cur)))
 }
 
 /// Use the XML parser's byte span on the small worksheet shell only. Literal
@@ -2824,19 +2828,21 @@ fn patch_shell_cf_dv(
     sheet_id: u64,
     cf_xml: Option<&str>,
     dv_xml: Option<&str>,
-) -> Option<SplicedSheetShell> {
-    let (root_qname, _) = extract_ws_prefix(shell)?;
-    let (header, footer, prefix) = split_verified_shell(shell)?;
-    let patched_footer = patch_footer_cf_dv(header, footer, root_qname, &prefix, cf_xml, dv_xml)?;
+) -> Result<Option<SplicedSheetShell>> {
+    let Some((root_qname, _)) = extract_ws_prefix(shell) else { return Ok(None) };
+    let Some((header, footer, prefix)) = split_verified_shell(shell) else { return Ok(None) };
+    let Some(patched_footer) = patch_footer_cf_dv(
+        header, footer, root_qname, &prefix, cf_xml, dv_xml,
+    )? else { return Ok(None) };
     let updated = format!("{header}<{prefix}sheetData/>{patched_footer}");
     if !super::fresh::verify_xml_document(updated.as_bytes(), Some("worksheet")) {
-        return None;
+        return Ok(None);
     }
-    Some(SplicedSheetShell {
+    Ok(Some(SplicedSheetShell {
         sheet_id,
         source_shell: Arc::clone(shell),
         next_shell: Arc::from(updated),
-    })
+    }))
 }
 
 /// Only splice a grid when both ends of the *actual* ZIP entry agree with the
@@ -3036,7 +3042,7 @@ impl<'a, W: Write> FooterPatchWriter<'a, W> {
             &self.prefix,
             self.cf_xml,
             self.dv_xml,
-        ) else {
+        )? else {
             return Ok((false, None));
         };
         let sd_empty = format!("<{}sheetData/>", self.prefix);
@@ -3627,7 +3633,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
                 &prefix,
                 changes.cf_xml.as_deref(),
                 changes.dv_xml.as_deref(),
-            ) else {
+            )? else {
                 return Ok(None);
             };
             let updated_header = super::fresh::update_dimension_in_header(
@@ -3736,7 +3742,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
         &prefix,
         changes.cf_xml.as_deref(),
         changes.dv_xml.as_deref(),
-    ) else {
+    )? else {
         return Ok(None);
     };
     let updated_header = super::fresh::update_dimension_in_header(
@@ -4326,7 +4332,7 @@ where
                         sheet.identity,
                         cf_xml.as_deref(),
                         dv_xml.as_deref(),
-                    )
+                    )?
                 {
                     if splice.next_shell.as_ref() != shell_str.as_ref() {
                         spliced_sheet_shells.insert(part.clone(), splice);
@@ -4355,7 +4361,7 @@ where
                         x = crate::patch::insert_cf(&x, cf);
                     }
                     if let Some(ref dv) = dv_xml {
-                        x = crate::patch::insert_dv(&x, dv);
+                        x = crate::patch::try_insert_dv(&x, dv)?;
                     }
                     Ok(x)
                 })?;

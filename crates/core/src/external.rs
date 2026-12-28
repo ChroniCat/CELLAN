@@ -465,52 +465,32 @@ pub(crate) fn read_sources_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     defined_names: &[(String, Option<usize>, String)],
 ) -> Vec<Source> {
-    if let Some(idx) = zip.index_for_name("docProps/custom.xml") {
-        if let Ok(mut entry) = zip.by_index(idx) {
-            if let Ok(xml) = crate::fixups::read_zip_entry_string_limited(
-                &mut entry,
-                crate::fixups::MAX_META_PART_BYTES,
-            ) {
-                let props = parse_sources_from_props_xml(&xml);
-                if !props.is_empty() {
-                    return props;
-                }
-            }
-        }
-    }
-    if let Some(idx) = zip.index_for_name("xl/sheetcore/sources.xml") {
-        if let Ok(mut entry) = zip.by_index(idx) {
-            if let Ok(xml) = crate::fixups::read_zip_entry_string_limited(
-                &mut entry,
-                crate::fixups::MAX_META_PART_BYTES,
-            ) {
-                let out = parse_sources_xml(&xml);
-                if !out.is_empty() {
-                    return out;
-                }
-            }
-        }
-    }
-    parse_sources_from_defined_names(defined_names)
+    let mut read = |part: &str, parse: fn(&str) -> Vec<Source>| {
+        let bytes = crate::fixups::read_zip_part_limited(zip, part, crate::fixups::MAX_META_PART_BYTES)?;
+        let xml = crate::xlsx::patch_xml_text(&bytes, part).ok()?;
+        let found = parse(&xml);
+        (!found.is_empty()).then_some(found)
+    };
+    read(CUSTOM_PART, parse_sources_from_props_xml)
+        .or_else(|| read("xl/sheetcore/sources.xml", parse_sources_xml))
+        .unwrap_or_else(|| parse_sources_from_defined_names(defined_names))
 }
 
-/// 从包里读数据源：优先新部件 `xl/sheetcore/sources.xml`，
-/// 老文件里存在 definedNames 的 `_sc_src_*` 也认。
+const CUSTOM_PART: &str = "docProps/custom.xml";
+const CUSTOM_TYPE: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+
+/// 与打开工作簿共用读取顺序、部件上限和 XML 解码，最后按需回查旧定义名称。
 pub fn read_sources(path: &std::path::Path) -> Vec<Source> {
-    let props = read_sources_from_props(path);
-    if !props.is_empty() {
-        return props;
+    let Some(mut zip) = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) else {
+        return Vec::new();
+    };
+    let found = read_sources_from_zip(&mut zip, &[]);
+    if !found.is_empty() {
+        return found;
     }
-    let out = crate::fixups::read_part_file(path, "xl/sheetcore/sources.xml")
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|xml| parse_sources_xml(&xml))
-        .unwrap_or_default();
-    if out.is_empty() {
-        return parse_sources_from_defined_names(&crate::patch::read_defined_names(path));
-    }
-    out
+    drop(zip);
+    parse_sources_from_defined_names(&crate::patch::read_defined_names(path))
 }
-
 
 /// 把数据源写进 `docProps/custom.xml`（Excel 的自定义文档属性）。
 ///
@@ -523,172 +503,95 @@ pub fn write_sources(path: &std::path::Path, sources: &[Source]) -> anyhow::Resu
 const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 
-/// 解析后的 `docProps/custom.xml` 结构：保留原有根标签与第三方属性的原始片段，
-/// 只标记出应用自己的属性范围。
-struct CustomPropsDoc {
-    /// 根标签原文（`<Properties ...>` 或 `<cp:Properties ...>`）
-    root_raw: String,
-    /// 根结束标签原文（`</Properties>` / `</cp:Properties>`）
-    root_close: String,
-    /// 文档声明（含 `<?xml ...?>` 与其后空白）
-    decl: String,
-    /// 第三方属性原始片段
-    kept: Vec<String>,
-    /// 保留属性的最大 pid
-    max_pid: u32,
-    /// 本应用属性现有的 (name, pid)，替换时按名字复用 pid，连续保存不漂移
-    owned: Vec<(String, u32)>,
-    /// 属性元素用的前缀（"" 或 "cp:"）；同命名空间的元素前缀应当一致
-    prop_prefix: String,
-    /// VT 命名空间已绑定的前缀（"vt:" 或别的）；None 表示根上没声明
-    vt_prefix: Option<String>,
-}
-
-/// 用 quick-xml 按**命名空间 + local name** 解析，而不是字符串找 `<property`：
-/// 合法文件里可能是 `<cp:property>`、`<property pid='2'>`（单引号）、
-/// 类型元素也可能写成 `<v:lpwstr>`。
-fn parse_custom_props(xml: &str) -> Option<CustomPropsDoc> {
-    use quick_xml::events::Event;
-    use quick_xml::name::{Namespace, ResolveResult};
-
-    let mut reader = quick_xml::NsReader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut buf = Vec::new();
-
-    let mut decl_end = 0usize;
-    let mut root_raw: Option<String> = None;
-    let mut root_close: Option<String> = None;
-    let mut kept: Vec<String> = Vec::new();
-    let mut max_pid = 1u32;
-    let mut owned: Vec<(String, u32)> = Vec::new();
-    let mut prop_prefix = String::new();
-    let mut vt_prefix: Option<String> = None;
-    let mut depth = 0usize;
-    let mut prop_start: Option<(usize, String, bool)> = None; // (pos, raw head, owned)
-
-    loop {
-        let pos = reader.buffer_position() as usize;
-        let (ns, ev) = reader.read_resolved_event_into(&mut buf).ok()?;
-        match ev {
-            Event::Decl(_) => decl_end = reader.buffer_position() as usize,
-            Event::Start(ref e) => {
-                let local = e.local_name();
-                let name = local.as_ref();
-                if depth == 0 {
-                    if name != "Properties" || ns != ResolveResult::Bound(Namespace(CP_NS)) {
-                        return None; // 根不是自定义属性文档
-                    }
-                    let end = reader.buffer_position() as usize;
-                    let raw = &xml[pos..end];
-                    // 记录命名空间声明
-                    for a in e.attributes().with_checks(false).flatten() {
-                        let key = a.key.as_ref();
-                        if key.starts_with("xmlns:") {
-                            let prefix = &key[6..];
-                            if a.value.as_ref() == VT_NS {
-                                vt_prefix = Some(format!("{prefix}:"));
-                            }
-                        }
-                    }
-                    root_raw = Some(raw.to_string());
-                } else if depth == 1 && name == "property" && ns == ResolveResult::Bound(Namespace(CP_NS)) {
-                    let mut pname = String::new();
-                    let mut pid = 0u32;
-                    for a in e.attributes().with_checks(false).flatten() {
-                        let key = a.key.local_name();
-                        let val = quick_xml::escape::unescape(a.value.as_ref()).map(|v| v.into_owned()).unwrap_or_default();
-                        match key.as_ref() {
-                            "name" => pname = val,
-                            "pid" => pid = val.trim().parse().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
-                    // 前缀沿用文件里的写法（`cp:` 或空），新建属性时保持一致
-                    let qname = e.name().as_ref().to_string();
-                    if let Some((pre, _)) = qname.split_once(':') {
-                        if prop_prefix.is_empty() {
-                            prop_prefix = format!("{pre}:");
-                        }
-                    }
-                    max_pid = max_pid.max(pid);
-                    let is_owned = pname.starts_with("_sc_src_");
-                    if is_owned {
-                        owned.push((pname.clone(), pid));
-                    }
-                    prop_start = Some((pos, qname, is_owned));
-                }
-                depth += 1;
-            }
-            Event::End(ref e) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let close_start = pos;
-                    root_close = Some(xml[close_start..reader.buffer_position() as usize].to_string());
-                    break;
-                }
-                if depth == 1 {
-                    if let Some((start_pos, qname, owned)) = prop_start.take() {
-                        let expect = format!("</{qname}>");
-                        let end_pos = reader.buffer_position() as usize;
-                        let raw = xml[start_pos..end_pos].to_string();
-                        if !own_starts_with_close(&raw, &expect) {
-                            return None;
-                        }
-                        if !owned {
-                            kept.push(raw);
-                        }
-                    }
-                }
-                let _ = e;
-            }
-            Event::Empty(ref e) => {
-                if depth == 1 && e.local_name().as_ref() == "property"
-                    && ns == ResolveResult::Bound(Namespace(CP_NS))
-                {
-                    let mut pname = String::new();
-                    let mut pid = 0u32;
-                    for a in e.attributes().with_checks(false).flatten() {
-                        let val = quick_xml::escape::unescape(a.value.as_ref()).map(|v| v.into_owned()).unwrap_or_default();
-                        match a.key.local_name().as_ref() {
-                            "name" => pname = val,
-                            "pid" => pid = val.trim().parse().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
-                    max_pid = max_pid.max(pid);
-                    if pname.starts_with("_sc_src_") {
-                        owned.push((pname, pid));
-                    } else {
-                        kept.push(xml[pos..reader.buffer_position() as usize].to_string());
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
+/// 只撤下本应用拥有的属性，其他元素、注释及其命名空间声明保留原文。
+/// 新属性与根下原属性同级，不能借用后者的局部前缀。
+fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow::Result<Option<String>> {
+    use crate::xml_scope::{open_tag_end, prefix_for, tag_prefix, tag_qname};
+    use anyhow::Context;
+    let empty = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
+         <Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\"/>"
+    );
+    let xml = existing.unwrap_or(&empty);
+    let doc = roxmltree::Document::parse(xml).context("无法解析自定义文档属性")?;
+    let root = doc.root_element();
+    anyhow::ensure!(root.has_tag_name((CP_NS, "Properties")), "自定义文档属性的根元素不受支持");
+    let raw = &xml[root.range()];
+    let prop_prefix = tag_prefix(raw);
+    let (vt, declare_vt) = prefix_for(root, root, VT_NS, "vt");
+    let gt = open_tag_end(xml, root.range().start)?;
+    let closed = xml.as_bytes()[gt - 1] == b'/';
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..gt - usize::from(closed)]);
+    if declare_vt && !sources.is_empty() {
+        out.push_str(&format!(r#" xmlns:{vt}="{VT_NS}""#));
     }
+    out.push('>');
 
-    let decl = xml[..decl_end].to_string();
-    Some(CustomPropsDoc {
-        root_raw: root_raw?,
-        root_close: root_close.unwrap_or_else(|| "</Properties>".into()),
-        decl,
-        kept,
-        max_pid,
-        owned,
-        prop_prefix,
-        vt_prefix,
-    })
+    let mut cursor = gt + 1;
+    let mut kept = false;
+    let mut max_pid = 1u32;
+    let mut owned = std::collections::HashMap::new();
+    for node in root.children().filter(roxmltree::Node::is_element) {
+        if !node.has_tag_name((CP_NS, "property")) {
+            kept = true;
+            continue;
+        }
+        let pid = node.attribute("pid").and_then(|s| s.trim().parse::<u32>().ok());
+        max_pid = max_pid.max(pid.unwrap_or_default());
+        let Some(name) = node.attribute("name").filter(|n| n.starts_with("_sc_src_")) else {
+            kept = true;
+            continue;
+        };
+        if let Some(id) = pid.filter(|id| *id > 1) {
+            owned.insert(name, id);
+        }
+        let range = node.range();
+        out.push_str(&xml[cursor..range.start]);
+        cursor = range.end;
+    }
+    if !kept && sources.is_empty() {
+        return Ok(None);
+    }
+    if !closed {
+        let close = root.range().start + raw.rfind("</").context("自定义属性缺少结束标签")?;
+        out.push_str(&xml[cursor..close]);
+        cursor = close;
+    }
+    let mut used = std::collections::HashSet::new();
+    for (i, src) in sources.iter().enumerate() {
+        let mut name = if src.name.starts_with("_sc_src_") {
+            src.name.clone()
+        } else {
+            format!("_sc_src_{}", i + 1)
+        };
+        let mut suffix = used.len() + 1;
+        while !used.insert(name.clone()) {
+            name = format!("_sc_src_{}_{suffix}", i + 1);
+            suffix += 1;
+        }
+        let pid = match owned.get(name.as_str()) {
+            Some(&id) => id,
+            None => {
+                max_pid = max_pid.checked_add(1).context("自定义属性编号已用尽")?;
+                max_pid
+            }
+        };
+        let text = src.to_name_text();
+        out.push_str(&format!(
+            "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{name}\"><{vt}:lpwstr>{text}</{vt}:lpwstr></{prop_prefix}property>",
+            name = crate::xml_text::attr(&name),
+            text = crate::xml_text::text_keep_quotes(text.trim_matches('"'))
+        ));
+    }
+    if closed {
+        out.push_str(&format!("</{}>", tag_qname(raw)));
+    }
+    out.push_str(&xml[cursor..]);
+    Ok(Some(out))
 }
 
-fn own_starts_with_close(raw: &str, expect: &str) -> bool {
-    raw.trim_end().ends_with(expect)
-}
-
-/// 把数据源写进 `docProps/custom.xml`（Excel 的自定义文档属性）。
-///
-/// 合并而不是重写：第三方属性连同它们用的前缀、类型元素、fmtid、pid 原样保留；
-/// 只替换本应用拥有的 `_sc_src_*`。
+/// 合并数据源和第三方自定义文档属性，保留原有属性编号。
 pub fn write_sources_from(
     path: &std::path::Path,
     sources: &[Source],
@@ -696,108 +599,31 @@ pub fn write_sources_from(
 ) -> anyhow::Result<()> {
     let existing = base
         .and_then(|b| crate::fixups::read_part(b, "docProps/custom.xml"))
-        .or_else(|| crate::fixups::read_part(path, "docProps/custom.xml"))
-        .and_then(|b| String::from_utf8(b).ok());
-
-    let parsed = existing.as_deref().and_then(parse_custom_props);
-    let kept = parsed.as_ref().map(|d| d.kept.len()).unwrap_or(0);
-    if kept == 0 && sources.is_empty() {
-        remove_custom_part(path)?;
-        return Ok(());
-    }
-
-    // 属性名前缀与 VT 前缀
-    let prop_prefix = parsed.as_ref().map(|d| d.prop_prefix.clone()).unwrap_or_default();
-    let vt_prefix = parsed
-        .as_ref()
-        .and_then(|d| d.vt_prefix.clone())
-        .unwrap_or_else(|| "vt:".into());
-    let mut root_raw = parsed
-        .as_ref()
-        .map(|d| d.root_raw.clone())
-        .unwrap_or_else(|| format!("<Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\">"));
-    let root_close = parsed
-        .as_ref()
-        .map(|d| d.root_close.clone())
-        .unwrap_or_else(|| "</Properties>".into());
-    let decl = parsed
-        .as_ref()
-        .map(|d| d.decl.clone())
-        .filter(|d| d.contains("<?xml"))
-        .unwrap_or_else(|| "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n".into());
-
-    // 根上没声明 VT 命名空间时补一条。判断必须用**解析出来的声明集合**：
-    // 合法文件可能写成 xmlns:v='URI'（单引号），按字符串找双引号会误判成"没声明"，
-    // 再补一条同名的 xmlns:v 就是重复属性，XML 直接非法。
-    let vt_declared = match parsed.as_ref() {
-        Some(d) => d.vt_prefix.is_some(),
-        None => true, // 新建的根已经带 xmlns:vt
+        .or_else(|| crate::fixups::read_part(path, "docProps/custom.xml"));
+    let xml = existing.as_deref()
+        .map(|bytes| {
+            anyhow::ensure!(bytes.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
+                "{CUSTOM_PART} 超出数据源读取上限，无法完整更新");
+            crate::xlsx::patch_xml_text(bytes, CUSTOM_PART)
+        })
+        .transpose()?;
+    let Some(xml) = merge_source_properties(xml.as_deref(), sources)? else {
+        return remove_custom_part(path);
     };
-    if !vt_declared
-    {
-        if let Some(i) = root_raw.rfind('>') {
-            let ins = format!(" xmlns:{}=\"{}\"", vt_prefix.trim_end_matches(':'), VT_NS);
-            root_raw.insert_str(i, &ins);
-        }
-    }
 
-    let mut next_pid = parsed.as_ref().map(|d| d.max_pid).unwrap_or(1) + 1;
-    let mut existing: Vec<(String, u32)> = parsed.as_ref().map(|d| d.owned.clone()).unwrap_or_default();
-    let mut body = String::new();
-    // 第三方属性原样搬过来（含它们自己的前缀）
-    if let Some(d) = parsed.as_ref() {
-        for raw in &d.kept {
-            body.push_str(raw);
-        }
-    }
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (i, src) in sources.iter().enumerate() {
-        // 归属只认 `_sc_src_` 前缀：名字必须落在这个命名空间里，否则下次保存会被当成第三方属性。
-        let mut name = if src.name.starts_with("_sc_src_") {
-            src.name.clone()
-        } else {
-            format!("_sc_src_{}", i + 1)
-        };
-        while !used.insert(name.clone()) {
-            name = format!("_sc_src_{}_{}", i + 1, used.len() + 1);
-        }
-        let pid = match existing.iter().position(|(n, _)| *n == name) {
-            Some(i) => existing.remove(i).1,
-            None => {
-                let p = next_pid;
-                next_pid += 1;
-                p
-            }
-        };
-        let text = src.to_name_text().trim_matches('"').to_string();
-        body.push_str(&format!(
-            "<{p}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{name}\"><{v}lpwstr>{text}</{v}lpwstr></{p}property>",
-            p = prop_prefix,
-            v = vt_prefix,
-            pid = pid,
-            name = crate::xml_text::attr(&name),
-            text = crate::xml_text::text_keep_quotes(&text)
-        ));
-    }
-    let xml = format!("{decl}{root_raw}{body}{root_close}");
-
-    let mut parts: Vec<(String, Vec<u8>)> = vec![("docProps/custom.xml".into(), xml.into_bytes())];
+    anyhow::ensure!(xml.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
+        "{CUSTOM_PART} 更新后超出数据源读取上限");
+    let mut parts: Vec<(String, Vec<u8>)> = vec![(CUSTOM_PART.into(), xml.into_bytes())];
     // 关系与内容类型（已有就不重复加）
     if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
         && let Some(linked) = crate::package_rels::link_custom_props(&rels)?
     {
         parts.push((crate::package_rels::ROOT.into(), linked.into_bytes()));
     }
-    if let Some(ct) = crate::fixups::read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
-        if !ct.contains("/docProps/custom.xml") {
-            if let Some(i) = ct.rfind("</Types>") {
-                let mut out = ct.clone();
-                out.insert_str(
-                    i,
-                    "<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>",
-                );
-                parts.push(("[Content_Types].xml".into(), out.into_bytes()));
-            }
+    if let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") {
+        let ct = crate::xlsx::patch_xml_text(&bytes, "[Content_Types].xml")?;
+        if let Some(out) = crate::fixups::append_content_types(&ct, None, [(CUSTOM_PART, CUSTOM_TYPE)])? {
+            parts.push(("[Content_Types].xml".into(), out.into_bytes()));
         }
     }
     crate::fixups::write_parts(path, &parts)?;
@@ -806,38 +632,24 @@ pub fn write_sources_from(
 
 /// 清掉本应用写的自定义属性部件，以及只为它存在的关系/内容类型
 fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
-    const PART: &str = "docProps/custom.xml";
-    if crate::fixups::read_part(path, PART).is_none() {
+    if crate::fixups::read_part(path, CUSTOM_PART).is_none() {
         return Ok(());
     }
-    crate::patch::remove_entry(path, PART)?;
+    crate::patch::remove_entry(path, CUSTOM_PART)?;
     use crate::package_rels as rels;
     if let Some(root) = rels::read(path, rels::ROOT)?
         && let Some(kept) = rels::remove(&root, |rel| rel.is("custom-properties"))?
     {
         crate::fixups::write_parts(path, &[(rels::ROOT.into(), kept.into_bytes())])?;
     }
-    if let Some(ct) = crate::fixups::read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok()) {
-        let needle = "<Override PartName=\"/docProps/custom.xml\"";
-        if let Some(i) = ct.find(needle) {
-            if let Some(end) = crate::patch::xml_element_end(&ct, i, "</Override>") {
-                let mut out = ct[..i].to_string();
-                out.push_str(&ct[end..]);
-                crate::fixups::write_parts(path, &[("[Content_Types].xml".into(), out.into_bytes())])?;
-            }
+    if let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") {
+        let ct = crate::xlsx::patch_xml_text(&bytes, "[Content_Types].xml")?;
+        let (out, removed) = crate::fixups::remove_overrides(&ct, |part, _| part.eq_ignore_ascii_case(CUSTOM_PART))?;
+        if removed > 0 {
+            crate::fixups::write_parts(path, &[("[Content_Types].xml".into(), out.into_bytes())])?;
         }
     }
     Ok(())
-}
-
-/// 从 `docProps/custom.xml` 里读数据源
-fn read_sources_from_props(path: &std::path::Path) -> Vec<Source> {
-    let Some(xml) = crate::fixups::read_part_file(path, "docProps/custom.xml")
-        .and_then(|b| String::from_utf8(b).ok())
-    else {
-        return Vec::new();
-    };
-    parse_sources_from_props_xml(&xml)
 }
 
 /// 按命名空间解析所有自定义属性 → (name, 文本值)。
@@ -1941,6 +1753,87 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf16_properties_reopen_and_keep_both_sources_on_add() {
+        use crate::{fixups, model::Workbook, patch, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let old = Source {
+            name: "_sc_src_1".into(),
+            kind: Kind::Csv { path: "甲&乙.csv".into(), delim: ',', header: true },
+            at: (1, 2), rows: 4, cols: 2, target_sheet: None, csv_opts: None,
+        };
+        let new = Source {
+            name: "_sc_src_2".into(),
+            kind: Kind::Csv { path: "新.csv".into(), delim: ',', header: false },
+            at: (8, 0), ..old.clone()
+        };
+        for le in [true, false] {
+            let path = dir.path().join(format!("props-{le}.xlsx"));
+            xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+            write_sources(&path, std::slice::from_ref(&old)).unwrap();
+            let xml = String::from_utf8(fixups::read_part_file(&path, CUSTOM_PART).unwrap()).unwrap();
+            let body = xml.split_once("?>").map_or(xml.as_str(), |(_, body)| body);
+            let xml = format!("\u{feff}<?xml version='1.0' encoding='UTF-16'?>{body}");
+            let bytes: Vec<_> = xml.encode_utf16()
+                .flat_map(|ch| if le { ch.to_le_bytes() } else { ch.to_be_bytes() }).collect();
+            patch::append_entry(&path, CUSTOM_PART, &bytes).unwrap();
+            assert_eq!(read_sources(&path), [old.clone()]);
+            let mut loaded = xlsx::load(&path).unwrap();
+            assert_eq!(loaded.external_sources(), std::slice::from_ref(&old));
+            loaded.sources.push(new.clone());
+            xlsx::save_atomic(&path, &loaded).unwrap();
+            let after = xlsx::load(&path).unwrap();
+            assert_eq!(after.sources, [old.clone(), new.clone()]);
+            let raw = String::from_utf8(fixups::read_part_file(&path, CUSTOM_PART).unwrap()).unwrap();
+            assert!(!raw.contains("UTF-16"));
+            assert_eq!(parse_sources_from_props_xml(&raw), after.sources);
+        }
+    }
+
+    #[test]
+    fn source_properties_use_root_bindings_and_keep_foreign_properties_on_resave() {
+        let src = Source {
+            name: "_sc_src_1".into(),
+            kind: Kind::Csv { path: "A&B.csv".into(), delim: ',', header: true },
+            at: (1, 2), rows: 4, cols: 2, target_sheet: Some("输入".into()), csv_opts: None,
+        };
+        let sources = std::slice::from_ref(&src);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sources.xlsx");
+        crate::xlsx::save(&path, &crate::model::Workbook::new_blank()).unwrap();
+        for (root, bindings, property) in [
+            ("Properties", format!(r#"xmlns="{CP_NS}" xmlns:vt="urn:other""#),
+             format!(r#"<cp:property xmlns:cp="{CP_NS}" name="Owner" pid="41"><v:lpwstr xmlns:v="{VT_NS}">甲</v:lpwstr></cp:property>"#)),
+            ("cp:Properties", format!(r#"xmlns:cp="{CP_NS}" xmlns:v='{VT_NS}'"#),
+             format!(r#"<property xmlns="{CP_NS}" name="Owner" pid="41"><v:lpwstr>甲</v:lpwstr></property>"#)),
+            ("cp:Properties", format!(r#"xmlns:cp="{CP_NS}" xmlns="{VT_NS}""#),
+             r#"<cp:property name="Owner" pid="41"><lpwstr>甲</lpwstr></cp:property>"#.into()),
+        ] {
+            let original = format!(r#"<{root} {bindings} note=">">{property}<!--保留--><u:property xmlns:u="urn:other" pid="99"/></{root}>"#);
+            let xml = merge_source_properties(Some(&original), sources).unwrap().unwrap();
+            assert!(xml.contains(&property) && xml.contains("<!--保留-->"));
+            assert!(xml.contains(r#"<u:property xmlns:u="urn:other" pid="99"/>"#));
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let node = doc.root_element().children().find(|n| n.attribute("name") == Some("_sc_src_1")).unwrap();
+            assert!(node.has_tag_name((CP_NS, "property")));
+            assert_eq!(node.attribute("pid"), Some("42"));
+            assert!(node.first_element_child().unwrap().has_tag_name((VT_NS, "lpwstr")));
+            assert_eq!(parse_sources_from_props_xml(&xml).as_slice(), sources);
+            assert_eq!(merge_source_properties(Some(&xml), sources).unwrap().unwrap(), xml);
+            crate::patch::append_entry(&path, "docProps/custom.xml", original.as_bytes()).unwrap();
+            write_sources(&path, sources).unwrap();
+            assert_eq!(read_sources(&path).as_slice(), sources);
+            write_sources(&path, sources).unwrap();
+            assert_eq!(crate::fixups::read_part(&path, "docProps/custom.xml").unwrap(), xml.as_bytes());
+            let removed = merge_source_properties(Some(&xml), &[]).unwrap().unwrap();
+            assert!(removed.contains(&property) && !removed.contains("_sc_src_1"));
+        }
+        let empty = format!(r#"<p:Properties xmlns:p="{CP_NS}"/>"#);
+        let saved = merge_source_properties(Some(&empty), sources).unwrap().unwrap();
+        assert_eq!(parse_sources_from_props_xml(&saved).as_slice(), sources);
+        assert!(merge_source_properties(Some("<p:Properties/>"), sources).is_err());
+    }
 
     #[test]
     fn csv_parallel_import_key_limit_skips_keys_and_preserves_exact_data() {

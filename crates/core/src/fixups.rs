@@ -266,53 +266,91 @@ fn defined_names_span(xml: &str) -> Option<(usize, usize)> {
 }
 
 
-/// 去掉 [Content_Types].xml 里指向已不存在部件的 Override。
-///
-/// 部件被搬走/删除后 Override 会悬空，Excel 见到就判文件损坏。
-pub fn prune_content_types(path: &Path) -> Result<usize> {
-    let names: std::collections::HashSet<String> = entries(path)
-        .into_iter()
-        .map(|n| n.trim_start_matches('/').to_string())
-        .collect();
-    let Some(ct) = read_part(path, "[Content_Types].xml").and_then(|b| String::from_utf8(b).ok())
-    else {
-        return Ok(0);
-    };
-    let mut out = String::with_capacity(ct.len());
-    let mut rest = ct.as_str();
-    let mut removed = 0usize;
-    while let Some(i) = rest.find("<Override ") {
-        out.push_str(&rest[..i]);
-        let tail = &rest[i..];
-        let end = tail.find("/>").map(|e| e + 2).or_else(|| tail.find('>').map(|e| e + 1));
-        let Some(end) = end else {
-            out.push_str(tail);
-            rest = "";
-            break;
-        };
-        let tag = &tail[..end];
-        let gone = tag
-            .find("PartName=\"")
-            .map(|p| {
-                let after = &tag[p + 10..];
-                let name = after.split('"').next().unwrap_or("");
-                !names.contains(name.trim_start_matches('/'))
-            })
-            .unwrap_or(false);
-        if gone {
-            removed += 1;
-        } else {
-            out.push_str(tag);
+const TYPES_PART: &str = "[Content_Types].xml";
+pub(crate) const TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+
+pub(crate) fn types_document(xml: &str) -> Result<roxmltree::Document<'_>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    anyhow::ensure!(
+        doc.root_element().has_tag_name((TYPES_NS, "Types")),
+        "{TYPES_PART} 缺少包内容类型命名空间的 Types 根元素"
+    );
+    Ok(doc)
+}
+
+/// 只在 Types 的直接子节点中删除完整声明。成对标签、属性顺序及引号都不改变边界。
+pub(crate) fn remove_overrides(xml: &str, remove: impl Fn(&str, &str) -> bool) -> Result<(String, usize)> {
+    let doc = types_document(xml)?;
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut count = 0;
+    for node in doc.root_element().children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
+        let Some(part) = node.attribute("PartName").and_then(|name| name.strip_prefix('/')) else { continue };
+        if !part.is_empty() && remove(part, node.attribute("ContentType").unwrap_or("")) {
+            let range = node.range();
+            out.push_str(&xml[cursor..range.start]);
+            cursor = range.end;
+            count += 1;
         }
-        rest = &tail[end..];
     }
-    out.push_str(rest);
-    if removed > 0 {
-        crate::patch::append_entry(path, "[Content_Types].xml", out.as_bytes())?;
+    out.push_str(&xml[cursor..]);
+    Ok((out, count))
+}
+
+/// 复用父节点的词法前缀。参数为不带前导 / 的包内路径，按输入顺序添加。
+pub(crate) fn append_content_types<'a>(
+    xml: &str,
+    default: Option<(&str, &str)>,
+    overrides: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Option<String>> {
+    use crate::xml_text::attr;
+    let doc = types_document(xml)?;
+    let root = doc.root_element();
+    let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]);
+    let mut added = String::new();
+    if let Some((ext, ty)) = default {
+        let found = root.children().find(|n| n.has_tag_name((TYPES_NS, "Default"))
+            && n.attribute("Extension").is_some_and(|name| name.eq_ignore_ascii_case(ext)));
+        if let Some(old) = found {
+            anyhow::ensure!(old.attribute("ContentType") == Some(ty), "{ext} 的默认内容类型冲突");
+        } else {
+            added.push_str(&format!("<{prefix}Default Extension=\"{}\" ContentType=\"{}\"/>", attr(ext), attr(ty)));
+        }
+    }
+    let mut known = HashMap::new();
+    for node in root.children().filter(|n| n.has_tag_name((TYPES_NS, "Override"))) {
+        if let Some(part) = node.attribute("PartName").and_then(|name| name.strip_prefix('/')) {
+            known.insert(part.to_ascii_lowercase(), node.attribute("ContentType").unwrap_or(""));
+        }
+    }
+    for (part, ty) in overrides {
+        if let Some(old) = known.insert(part.to_ascii_lowercase(), ty) {
+            anyhow::ensure!(old == ty, "部件 {part} 的内容类型冲突");
+        } else {
+            added.push_str(&format!("<{prefix}Override PartName=\"/{}\" ContentType=\"{}\"/>", attr(part), attr(ty)));
+        }
+    }
+    if added.is_empty() { Ok(None) } else { crate::patch::append_to_node(xml, root, &added).map(Some) }
+}
+
+/// 同时考虑暂存中的新增和删除。保留真实 ZIP 名或按 URI 解码后仍能匹配的声明。
+pub fn prune_content_types(path: &Path) -> Result<usize> {
+    let names: HashSet<String> = crate::patch::stage_entries_checked(path)?
+        .into_iter()
+        .map(|n| n.trim_start_matches('/').to_ascii_lowercase())
+        .collect();
+    if !names.contains("[content_types].xml") {
+        return Ok(0);
+    }
+    let bytes = crate::patch::stage_read_part(path, TYPES_PART)
+        .ok_or_else(|| anyhow::anyhow!("读取 {TYPES_PART} 失败"))?;
+    let xml = crate::xlsx::patch_xml_text(&bytes, TYPES_PART)?;
+    let (out, removed) = remove_overrides(&xml, |part, _| !contains_declared_part(&names, part))?;
+    if removed != 0 {
+        crate::patch::append_entry(path, TYPES_PART, out.as_bytes())?;
     }
     Ok(removed)
 }
-
 
 /// 重算 styles.xml 里各容器的 count 属性。
 ///
@@ -782,6 +820,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// 对 OOXML `.rels` 的 URI 百分号编码（如 `%20`、`%26`、`%E5%85%AC%E5%8F%B8`）做 UTF-8 解码，
 /// 非法 `%` 序列与非 UTF-8 字节原样保留，绝不 panic。
+pub(crate) fn contains_declared_part(names: &HashSet<String>, part: &str) -> bool {
+    names.contains(&part.to_ascii_lowercase())
+        || (part.contains('%') && names.contains(&percent_decode_uri(part).to_ascii_lowercase()))
+}
+
 fn percent_decode_uri(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut raw: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -1452,6 +1495,82 @@ pub fn normalise_workbook_ct(path: &std::path::Path, macro_enabled: bool) -> any
     }
     crate::patch::append_entry(path, "[Content_Types].xml", out.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod types_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_save_and_final_verification_share_native_declaration_rules() {
+        use crate::{model::{Cell, Value, Workbook}, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verify-types.xlsx");
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let read_types = || String::from_utf8(read_part_file(&path, TYPES_PART).unwrap()).unwrap();
+        let original = read_types();
+        let extra = concat!(
+            "<Override PartName='/xl/A&amp;B.xml' ContentType='application/xml'/>",
+            "<Override PartName='/XL/new%20part.xml' ContentType='application/xml'/>",
+            "<v:Override xmlns:v='urn:other' PartName='/xl/absent.xml'/>",
+            "<v:extra xmlns:v='urn:other'><Override PartName='/xl/absent.xml'/></v:extra>"
+        );
+        let updated = original.replace("</Types>", &format!("{extra}</Types>"));
+        assert!(updated.contains(extra));
+        write_parts(&path, &[
+            (TYPES_PART.into(), updated.into_bytes()),
+            ("xl/A&B.xml".into(), b"<one/>".to_vec()),
+            ("xl/new part.xml".into(), b"<two/>".to_vec()),
+        ]).unwrap();
+        xlsx::verify_saved_package(&path).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(73.0), formula: None });
+        xlsx::save_atomic(&path, &wb).unwrap();
+        xlsx::verify_saved_package(&path).unwrap();
+        assert_eq!(xlsx::load(&path).unwrap().sheets[0].value(0, 0), Value::Number(73.0));
+        assert!(read_types().contains(extra));
+        crate::patch::remove_entry(&path, "xl/A&B.xml").unwrap();
+        assert!(xlsx::verify_saved_package(&path).is_err());
+    }
+
+    #[test]
+    fn pruning_checks_the_package_scope_and_staged_part_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("types.xlsx");
+        crate::xlsx::save_atomic(&path, &crate::model::Workbook::new_blank()).unwrap();
+        let remove = "<a:Override ContentType='xml' PartName='/xl/removed.xml'></a:Override>";
+        let xml = format!(concat!(
+            "<p:Types xmlns:p='{0}' xmlns:a='{0}' xmlns:v='urn:other'>",
+            "<!-- <Override PartName=\"/ghost\"/> -->",
+            "<v:Override PartName='/xl/removed.xml'/><Override PartName='/xl/removed.xml'/>",
+            "<v:extra><p:Override PartName='/xl/removed.xml'/></v:extra>",
+            "{1}<p:Override PartName='/XL/new%20part.xml' ContentType='xml'/>",
+            "<p:Override PartName='/xl/A&amp;B.xml' ContentType='xml'/>",
+            "<a:Override PartName='/xl/styles.xml' ContentType='xml'/>",
+            "</p:Types>"
+        ), TYPES_NS, remove);
+        write_parts(&path, &[
+            (TYPES_PART.into(), xml.as_bytes().to_vec()),
+            ("xl/removed.xml".into(), b"<old/>".to_vec()),
+        ]).unwrap();
+        crate::patch::begin_stage_for(&path);
+        crate::patch::remove_entry(&path, "xl/removed.xml").unwrap();
+        write_parts(&path, &[
+            ("xl/new part.xml".into(), b"<new/>".to_vec()),
+            ("xl/A&B.xml".into(), b"<new/>".to_vec()),
+        ]).unwrap();
+        let pruned = crate::patch::prune_content_types_staged(&path).unwrap();
+        crate::patch::commit_stage(&path).unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(read_part_file(&path, TYPES_PART).unwrap(), xml.replace(remove, "").as_bytes());
+        assert_eq!(prune_content_types(&path).unwrap(), 0);
+        for bad in ["<Types xmlns='urn:other'/>", "<Types>"] {
+            crate::patch::append_entry(&path, TYPES_PART, bad.as_bytes()).unwrap();
+            let prior = std::fs::read(&path).unwrap();
+            assert!(prune_content_types(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), prior);
+        }
+    }
 }
 
 #[cfg(test)]

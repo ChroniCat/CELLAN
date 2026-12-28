@@ -352,9 +352,7 @@ pub(super) fn update_dimension_in_header(
         return header.to_owned();
     };
     let root = doc.root_element();
-    let Some(dim_attr) = root
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "dimension")
+    let Some(dim_attr) = crate::xml_scope::child(root, "dimension")
         .and_then(|n| n.attribute_node("ref"))
     else {
         return header.to_owned();
@@ -520,10 +518,10 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
         );
     }
     if !sheet.dv.is_empty() {
-        shell = crate::patch::insert_dv(
+        shell = crate::patch::try_insert_dv(
             &shell,
             &crate::patch::dv_xml_with_tables(&sheet.dv, formula_names),
-        );
+        )?;
     }
     if sheet.page != crate::page::PageSetup::default() {
         shell = crate::patch::set_page_xml(&shell, &sheet.page);
@@ -7708,12 +7706,12 @@ pub(super) fn patch_footer_with(
     root_open_tag: &str,
     footer: &str,
     prefix: &str,
-    f: impl FnOnce(&str) -> String,
-) -> Option<String> {
+    f: impl FnOnce(&str) -> Result<String>,
+) -> Result<Option<String>> {
     let sentinel = format!("{root_open_tag}<{prefix}sheetData/>");
     let wrapped = format!("{sentinel}{footer}");
-    let updated = f(&wrapped);
-    updated.strip_prefix(&sentinel).map(str::to_owned)
+    let updated = f(&wrapped)?;
+    Ok(updated.strip_prefix(&sentinel).map(str::to_owned))
 }
 
 struct ParallelRebuildOutput {
@@ -7800,7 +7798,7 @@ fn try_parallel_rebuild_from_clean_shell(
         _ => return Ok(None),
     };
     let prefix = prefix_owned.as_str();
-    let Some(root_gt) = after_decl.find('>') else {
+    let Some(root_gt) = crate::patch::open_tag_end(after_decl, 0) else {
         return Ok(None);
     };
     if after_decl.as_bytes()[root_gt.saturating_sub(1)] == b'/' {
@@ -8017,8 +8015,8 @@ fn try_parallel_rebuild_from_clean_shell(
     let mut handled_cf = false;
     if let Some(cf_xml) = precomputed_cf_xml
         && let Some(next_footer) = patch_footer_with(root_open_tag, &footer, prefix, |xml| {
-            crate::patch::insert_cf(xml, cf_xml)
-        })
+            Ok(crate::patch::insert_cf(xml, cf_xml))
+        })?
     {
         footer = next_footer;
         handled_cf = true;
@@ -8027,8 +8025,8 @@ fn try_parallel_rebuild_from_clean_shell(
     if sheet.dv_dirty {
         let dv_xml = crate::patch::dv_xml_with_tables(&sheet.dv, formula_names);
         if let Some(next_footer) = patch_footer_with(root_open_tag, &footer, prefix, |xml| {
-            crate::patch::insert_dv(xml, &dv_xml)
-        }) {
+            crate::patch::try_insert_dv(xml, &dv_xml)
+        })? {
             footer = next_footer;
             handled_dv = true;
         }
@@ -8246,8 +8244,8 @@ fn write_rebuilt_sheet(
     let mut handled_cf = false;
     if let Some(cf_xml) = precomputed_cf_xml
         && let Some(next_footer) = patch_footer_with(&scanned.root_open_tag, &footer, prefix, |xml| {
-            crate::patch::insert_cf(xml, cf_xml)
-        })
+            Ok(crate::patch::insert_cf(xml, cf_xml))
+        })?
     {
         footer = next_footer;
         handled_cf = true;
@@ -8256,8 +8254,8 @@ fn write_rebuilt_sheet(
     if sheet.dv_dirty {
         let dv_xml = crate::patch::dv_xml_with_tables(&sheet.dv, formula_names);
         if let Some(next_footer) = patch_footer_with(&scanned.root_open_tag, &footer, prefix, |xml| {
-            crate::patch::insert_dv(xml, &dv_xml)
-        }) {
+            crate::patch::try_insert_dv(xml, &dv_xml)
+        })? {
             footer = next_footer;
             handled_dv = true;
         }
@@ -8390,7 +8388,7 @@ fn write_rebuilt_sheet(
                 buf.extend_from_slice(b"/>");
             } else {
                 buf.extend_from_slice(open_tag.as_bytes());
-                write!(buf, "</{prefix}row>")?;
+                write!(buf, "</{}>", crate::xml_scope::tag_qname(&open_tag))?;
             }
             if buf.len() >= FLUSH_AT {
                 out.write_all(&buf)?;
@@ -8477,7 +8475,7 @@ fn write_rebuilt_sheet(
         if buf.len() == body_mark && row_xf.is_none() && !row_tag_has_non_r_attrs(&open_tag) {
             buf.truncate(row_mark);
         } else {
-            write!(buf, "</{prefix}row>")?;
+            write!(buf, "</{}>", crate::xml_scope::tag_qname(&open_tag))?;
         }
         if buf.len() >= FLUSH_AT {
             out.write_all(&buf)?;

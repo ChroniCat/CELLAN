@@ -303,55 +303,68 @@ fn with_attr_raw<T>(
     None
 }
 
+/// 读取和另存共用同一对关系。与 inject_absolute_url 一样，只认 externalBook
+/// 下的 alternateUrls/absoluteUrl。到达缓存区前即停止，避免为定位关系构建整部件 DOM。
 fn parse_link_rids(xml: &str) -> (Option<String>, Option<String>) {
+    use quick_xml::{NsReader, name::ResolveResult};
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+    const URL: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
+    let mut main = MAIN;
+    let mut rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let mut book_rid = None;
     let mut abs_rid = None;
-    let mut r = Reader::from_str(xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let qn = e.name();
-                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
-                match n {
-                    "externalBook" => {
-                        if let Some(v) = attr(&e, "id") {
-                            book_rid = Some(v);
-                        }
+    let mut r = NsReader::from_str(xml);
+    let mut depth = 0;
+    while let Ok((ns, event)) = r.read_resolved_event() {
+        let uri = match ns {
+            ResolveResult::Bound(n) => n.0,
+            ResolveResult::Unbound => "",
+            ResolveResult::Unknown(_) => break,
+        };
+        let paired = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                let slot = match (depth, e.local_name().as_ref()) {
+                    (0, "externalLink") if paired => {
+                        main = match uri {
+                            MAIN => MAIN,
+                            STRICT => {
+                                rel = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+                                STRICT
+                            }
+                            "" => "",
+                            _ => break,
+                        };
+                        None
                     }
-                    "absoluteUrl" => {
-                        if let Some(v) = attr(&e, "id") {
-                            abs_rid = Some(v);
-                        }
+                    (1, "externalBook") if uri == main => Some(&mut book_rid),
+                    (2, "alternateUrls") if uri == URL => None,
+                    (3, "absoluteUrl") if uri == URL => Some(&mut abs_rid),
+                    (2, "sheetNames" | "definedNames" | "sheetDataSet") if uri == main => break,
+                    _ => {
+                        if paired && r.read_to_end(e.name()).is_err() { break; }
+                        continue;
                     }
-                    "sheetNames" | "definedNames" | "sheetDataSet" => break,
-                    _ => {}
+                };
+                if let Some(id) = slot {
+                    *id = e.attributes().flatten().find_map(|a| {
+                        if a.key.local_name().as_ref() != "id" { return None; }
+                        let valid = match r.resolver().resolve_attribute(a.key).0 {
+                            ResolveResult::Bound(n) => n.0 == rel,
+                            // 旧版无命名空间片段只兼容字面的 r:id。
+                            ResolveResult::Unknown(_) => main.is_empty() && a.key.as_ref() == "r:id",
+                            _ => false,
+                        };
+                        valid.then(|| crate::model::xml_unescape(a.value.as_ref()))
+                    });
+                    if depth == 3 || !paired { break; }
                 }
+                if paired { depth += 1; }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::End(_) if depth > 2 => depth -= 1,
+            Event::End(_) | Event::Eof => break,
             _ => {}
-        }
-    }
-    if abs_rid.is_none()
-        && let Some(tail_at) = xml.rfind("</externalBook>")
-    {
-        let tail = &xml[tail_at..];
-        if tail.contains("absoluteUrl") {
-            let mut tr = Reader::from_str(tail);
-            loop {
-                match tr.read_event() {
-                    Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                        let qn = e.name();
-                        if qn.as_ref().rsplit(':').next() == Some("absoluteUrl")
-                            && let Some(v) = attr(&e, "id")
-                        {
-                            abs_rid = Some(v);
-                            break;
-                        }
-                    }
-                    Ok(Event::Eof) | Err(_) => break,
-                    _ => {}
-                }
-            }
         }
     }
     (book_rid, abs_rid)
@@ -448,11 +461,12 @@ enum ExtCellType {
 }
 
 fn parse_link_part(xml: &str) -> ParsedPart {
+    let (book_rid, abs_rid) = parse_link_rids(xml);
     let mut out = ParsedPart {
         sheets: Vec::new(),
         defined_names: Vec::new(),
-        book_rid: None,
-        abs_rid: None,
+        book_rid,
+        abs_rid,
         cache: BTreeMap::new(),
     };
     let mut r = Reader::from_str(xml);
@@ -467,16 +481,6 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                 let qn = e.name();
                 let n = qn.as_ref().rsplit(':').next().unwrap_or("");
                 match n {
-                    "externalBook" => {
-                        if let Some(v) = attr(&e, "id") {
-                            out.book_rid = Some(v);
-                        }
-                    }
-                    "absoluteUrl" => {
-                        if let Some(v) = attr(&e, "id") {
-                            out.abs_rid = Some(v);
-                        }
-                    }
                     "sheetName" => {
                         if let Some(v) = attr(&e, "val") {
                             out.sheets.push(v);
@@ -527,16 +531,6 @@ fn parse_link_part(xml: &str) -> ParsedPart {
                             let sid =
                                 with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok()).flatten();
                             out.defined_names.push((nm, sid, refers));
-                        }
-                    }
-                    "externalBook" => {
-                        if let Some(v) = attr(&e, "id") {
-                            out.book_rid = Some(v);
-                        }
-                    }
-                    "absoluteUrl" => {
-                        if let Some(v) = attr(&e, "id") {
-                            out.abs_rid = Some(v);
                         }
                     }
                     "sheetData" => {
@@ -2294,19 +2288,31 @@ fn ensure_parts_inner(
                 let mut used_rids: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 let mut book_rel_type: Option<String> = None;
-                for node in doc.root_element().children().filter(|n| n.is_element()).collect::<Vec<_>>().into_iter().rev() {
+                let root = doc.root_element();
+                for node in root.children().filter(|n| n.is_element()).rev() {
                     let id = node.attribute("Id");
                     if let Some(id_val) = id {
                         used_rids.insert(id_val.to_owned());
                     }
-                    let target = if id.is_some() && id == book_rid.as_deref() {
+                    if id.is_none() || (id != book_rid.as_deref() && id != abs_rid.as_deref()) {
+                        continue;
+                    }
+                    // 沿用 package_rels::list 的兼容顺序。仅旧的无命名空间关系需要查同 Id 原生节点。
+                    let native = (crate::package_rels::NS, "Relationship");
+                    if !node.has_tag_name(native)
+                        && (!node.has_tag_name("Relationship") || node.tag_name().namespace().is_some()
+                            || root.children().any(|n| n.has_tag_name(native) && n.attribute("Id") == id))
+                    {
+                        continue;
+                    }
+                    let target = if id == book_rid.as_deref() {
                         if let Some(ty) = node.attribute("Type") {
                             book_rel_type = Some(ty.to_owned());
                         }
                         Some(normalize_ooxml_file_target(&link.target))
-                    } else if id.is_some() && id == abs_rid.as_deref() {
+                    } else {
                         link.abs.as_deref().map(normalize_ooxml_file_target)
-                    } else { None };
+                    };
                     if let (Some(target), Some(old)) = (target, node.attribute_node("Target")) {
                         if old.value() != target.as_ref() {
                             result.replace_range(old.range_value(), &crate::xml_text::attr_any_quote(target.as_ref()));
@@ -7846,6 +7852,67 @@ mod tests {
         assert!(is_network_or_remote_target("file://fileserver/share/report.xlsx"));
         assert!(is_network_or_remote_target("file://localhost2/share/report.xlsx"));
         assert!(is_network_or_remote_target("file://localhost//fileserver/share/report.xlsx"));
+    }
+
+    #[test]
+    fn save_as_backfills_only_the_scoped_external_book_url() {
+        const PART: &str = "xl/externalLinks/externalLink1.xml";
+        const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const URL: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("prices.xlsx");
+        let main = dir.path().join("main.xlsx");
+        crate::xlsx::save_atomic(&source, &Workbook::new_blank()).unwrap();
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell {
+            value: Value::Empty,
+            formula: Some("=[1]Sheet1!A1".into()),
+        });
+        wb.links.push(ExternalBook {
+            index: 1, target: "prices.xlsx".into(), sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        crate::xlsx::save_atomic(&main, &wb).unwrap();
+        // 异 URI 的同名元素、嵌套的原生元素、抢在 q:id 前面的 v:id 均不属于工作簿链接。
+        let extra = "<v:absoluteUrl v:id='tracking'/><v:extra><e:alternateUrls><e:absoluteUrl q:id='tracking'/></e:alternateUrls></v:extra>";
+        let xml = format!(r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            xmlns:mc="{}" xmlns:v="urn:extra" xmlns:e="{URL}" mc:Ignorable="v e">
+            <externalBook xmlns:q="{REL}" v:id="tracking" q:id="rId1">{extra}<sheetNames><sheetName val="Sheet1"/></sheetNames></externalBook>
+            </externalLink>"#, crate::xml_scope::MC);
+        crate::patch::append_entry(&main, PART, xml.as_bytes()).unwrap();
+        let rels = part_rels(PART);
+        let old = crate::package_rels::require(&main, &rels).unwrap();
+        let marker = concat!(
+            r#"<Relationship Id="tracking" Type="urn:other" Target="keep.xlsx" TargetMode="External"/>"#,
+            r#"<v:Relationship xmlns:v="urn:other" Id="rId1" Target="untouched"/>"#,
+        );
+        let old = old.replace("</Relationships>", &format!("{marker}</Relationships>"));
+        crate::patch::append_entry(&main, &rels, old.as_bytes()).unwrap();
+        let mut loaded = crate::xlsx::load(&main).unwrap();
+        assert_eq!(loaded.links[0].target, "prices.xlsx");
+        assert_eq!(loaded.links[0].abs, None);
+        for (folder, relative) in [("next", "../prices.xlsx"), ("next/again", "../../prices.xlsx")] {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let path = folder.join("moved.xlsx");
+            crate::xlsx::save_atomic(&path, &loaded).unwrap();
+            let xml = String::from_utf8(crate::xlsx::read_part(&path, PART).unwrap()).unwrap();
+            assert!(xml.contains(extra));
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let book = crate::xml_scope::child(doc.root_element(), "externalBook").unwrap();
+            let mut lists = book.children().filter(|n| n.has_tag_name((URL, "alternateUrls")));
+            let list = lists.next().unwrap();
+            assert!(lists.next().is_none());
+            let abs = crate::xml_scope::child(list, "absoluteUrl").unwrap();
+            let id = abs.attribute((REL, "id")).unwrap();
+            let saved = crate::package_rels::require(&path, &rels).unwrap();
+            assert!(saved.contains(marker));
+            let target = path_to_file_url(&source);
+            assert_eq!(parse_rels(&saved)[id].0, target);
+            loaded = crate::xlsx::load(&path).unwrap();
+            assert_eq!(loaded.links[0].target, relative);
+            assert_eq!(loaded.links[0].abs.as_deref(), Some(target.as_str()));
+        }
     }
 
     #[test]

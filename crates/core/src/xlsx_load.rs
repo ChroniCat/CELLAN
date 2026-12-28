@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
+    name::{NamespaceResolver, ResolveResult},
 };
 use std::{
     borrow::Cow,
@@ -1774,37 +1775,61 @@ fn office_cell_text(s: &str) -> crate::model::CellText {
 }
 
 fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
-    let mut text = Cow::Borrowed("");
-    loop {
-        let next = match r.read_event()? {
-            Event::Text(t) if !t.as_ref().contains('\r') => t.into_inner(),
-            Event::CData(t) if !AsRef::<str>::as_ref(&t).contains('\r') => t.into_inner(),
-            Event::Text(t) => Cow::Owned(t.xml10_content().into_owned()),
-            Event::CData(t) => Cow::Owned(t.xml10_content().into_owned()),
-            Event::GeneralRef(e) => {
-                let s = crate::model::resolve_entity(e.as_ref().as_ref());
-                ensure!(!s.is_empty(), "无效 XML 实体");
-                Cow::Owned(s)
-            }
-            Event::End(_) => return Ok(text),
-            Event::Comment(_) => continue,
-            _ => anyhow::bail!("元素文本未正常结束"),
-        };
-        if text.is_empty() {
-            text = next;
-        } else {
-            text.to_mut().push_str(&next);
+    crate::xml_scope::simple_text(|| r.read_event())
+}
+
+/// Keep the part root's bindings when an element is decoded out of its original
+/// byte stream. Unqualified legacy parts keep their unbound default namespace.
+#[derive(Clone, Default)]
+pub(crate) struct PartNamespace {
+    bindings: NamespaceResolver,
+    root_uri: String,
+}
+
+impl PartNamespace {
+    fn uri(&self, tag: &BytesStart<'_>) -> Result<Cow<'_, str>> {
+        match self.bindings.resolve_element(tag.name()).0 {
+            ResolveResult::Bound(ns) => Ok(quick_xml::escape::unescape(ns.into_inner())?),
+            ResolveResult::Unbound => Ok(Cow::Borrowed("")),
+            ResolveResult::Unknown(p) => anyhow::bail!("未声明的 XML 前缀 {p}"),
         }
+    }
+
+    pub(crate) fn set_root(&mut self, tag: &BytesStart<'_>) -> Result<()> {
+        self.bindings.push(tag)?;
+        self.root_uri = self.uri(tag)?.into_owned();
+        Ok(())
+    }
+
+    pub(crate) fn includes(&mut self, tag: &BytesStart<'_>) -> Result<bool> {
+        self.enter(tag, false)
+    }
+
+    fn enter(&mut self, tag: &BytesStart<'_>, keep: bool) -> Result<bool> {
+        self.bindings.push(tag)?;
+        let native = self.uri(tag)? == self.root_uri.as_str();
+        if !native || !keep {
+            self.bindings.pop();
+        }
+        Ok(native)
     }
 }
 
-fn string_item(r: &mut Reader<&[u8]>) -> Result<(crate::model::CellText, Vec<RichRun>)> {
-    string_item_with(r, None)
+fn string_item(
+    r: &mut Reader<&[u8]>,
+    item: &BytesStart<'_>,
+    scope: &mut PartNamespace,
+) -> Result<(crate::model::CellText, Vec<RichRun>)> {
+    // The record scanner already checked this item's URI. Its local bindings
+    // remain in effect through the matching </si> consumed in string_item_with.
+    scope.bindings.push(item)?;
+    string_item_with(r, None, Some(scope))
 }
 
 fn string_item_with(
     r: &mut Reader<&[u8]>,
     mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
+    mut scope: Option<&mut PartNamespace>,
 ) -> Result<(crate::model::CellText, Vec<RichRun>)> {
     let mut first: Option<crate::model::CellText> = None;
     let mut text: Option<crate::cell_text::CellTextBuffer> = None;
@@ -1813,10 +1838,24 @@ fn string_item_with(
     let mut in_props = false;
     loop {
         let event = r.read_event()?;
+        if matches!(event, Event::End(_)) && let Some(ns) = scope.as_deref_mut() {
+            ns.bindings.pop();
+        }
         match &event {
             Event::Start(e) | Event::Empty(e) => {
                 let tag = e.local_name();
                 let empty = matches!(event, Event::Empty(_));
+                if let Some(ns) = scope.as_deref_mut() {
+                    // t and rPh consume their own end tags below. Neither an
+                    // extension nor a nested item can finish the outer string.
+                    let keep = !empty && !matches!(tag.as_ref(), "t" | "rPh");
+                    if matches!(tag.as_ref(), "si" | "is") || !ns.enter(e, keep)? {
+                        if !empty {
+                            r.read_to_end(e.name())?;
+                        }
+                        continue;
+                    }
+                }
                 match tag.as_ref() {
                     "r" if !empty => run = Some(RichRun::plain("")),
                     "rPr" if !empty => in_props = true,
@@ -2228,7 +2267,7 @@ fn cell(
                         let (text, runs) = if empty {
                             Default::default()
                         } else {
-                            string_item_with(r, text_interner.as_deref_mut())?
+                            string_item_with(r, text_interner.as_deref_mut(), None)?
                         };
                         value = Value::Text(text);
                         if !runs.is_empty() {

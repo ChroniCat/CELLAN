@@ -769,7 +769,7 @@ fn attr_local(tag: &str, local: &str) -> Option<String> {
     let mut fallback: Option<String> = None;
     for_each_attr_span(tag, |name, vs, ve| {
         let (p, l) = split_qname(name);
-        if l == local {
+        if p != "xmlns" && l == local {
             let v = crate::model::xml_unescape(&tag[vs..ve]);
             if p == "r" {
                 exact_r = Some(v);
@@ -867,44 +867,6 @@ fn find_open_tag_local(xml: &str, target_local: &str) -> Option<(usize, usize)> 
     None
 }
 
-/// 返回 drawing XML 中所有顶层锚点（`twoCellAnchor` / `oneCellAnchor` / `absoluteAnchor`）的字节区间，
-/// 兼容任意 XML 命名空间前缀，并自动跳过顶层 `<*:AlternateContent>...</*:AlternateContent>` 包装块。
-pub(crate) fn top_level_anchor_ranges(xml: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut cur = 0usize;
-    while let Some(tok) = next_xml_token(xml, cur) {
-        match tok {
-            XmlToken::Open {
-                start,
-                end,
-                local,
-                self_closing,
-                ..
-            } => match local {
-                "AlternateContent" => {
-                    cur = if self_closing {
-                        end
-                    } else {
-                        balanced_element_end(xml, end, local)
-                    };
-                }
-                "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor" => {
-                    let elem_end = if self_closing {
-                        end
-                    } else {
-                        balanced_element_end(xml, end, local)
-                    };
-                    ranges.push((start, elem_end));
-                    cur = elem_end.max(start + 1);
-                }
-                _ => cur = end,
-            },
-            XmlToken::Close { end, .. } => cur = end,
-        }
-    }
-    ranges
-}
-
 /// 判断单个锚点块是否为独立的浮动图片锚点（前缀无关）：
 /// 排除组合图形（`grpSp`）、图表/SmartArt（`graphicFrame`）、连接线（`cxnSp`）、
 /// 独立形状（`sp`）以及在对象层级包裹的非纯图片 `AlternateContent`。
@@ -992,7 +954,7 @@ pub(crate) fn rebind_blip_embed_rid(block: &str, new_rid: &str) -> String {
         let mut fb_span: Option<(usize, usize)> = None;
         for_each_attr_span(tag, |name, vs, ve| {
             let (p, l) = split_qname(name);
-            if l == "embed" {
+            if p != "xmlns" && l == "embed" {
                 if p == "r" {
                     r_span = Some((vs, ve));
                     return true;
@@ -1013,40 +975,63 @@ pub(crate) fn rebind_blip_embed_rid(block: &str, new_rid: &str) -> String {
     block.to_string()
 }
 
-/// 替换锚点直接子元素 `<*:from>...</*:from>` 或 `<*:to>...</*:to>`（保留原前缀与其它元素）。
-pub(crate) fn replace_direct_child_point(
-    block: &str,
+/// 只改原生锚点坐标中的数字，避免整段重建时丢失局部 xmlns、扩展与注释。
+/// 节点来自完整 drawing，不能在剥离祖先后重新推断命名空间。
+pub(crate) fn edit_point(
+    xml: &str,
+    anchor: roxmltree::Node<'_, '_>,
     which: &str,
     pt: (u32, i64, u32, i64),
-) -> Option<String> {
-    let (start, _, _, end, p) = direct_child_span(block, which)?;
-    let rep = format!(
-        "<{p}{which}><{p}col>{}</{p}col><{p}colOff>{}</{p}colOff><{p}row>{}</{p}row><{p}rowOff>{}</{p}rowOff></{p}{which}>",
-        pt.0, pt.1, pt.2, pt.3
-    );
-    let mut out = String::with_capacity(block.len() + rep.len());
-    out.push_str(&block[..start]);
-    out.push_str(&rep);
-    out.push_str(&block[end..]);
-    Some(out)
+    edits: &mut Vec<crate::xml_scope::Edit>,
+) -> anyhow::Result<()> {
+    use crate::xml_scope::{child, collect_text_token_edits, tag_prefix};
+    let marker = child(anchor, which).ok_or_else(|| anyhow::anyhow!("绘图锚点缺少 {which}"))?;
+    for (name, value) in [
+        ("col", i64::from(pt.0)), ("colOff", pt.1),
+        ("row", i64::from(pt.2)), ("rowOff", pt.3),
+    ] {
+        if let Some(cell) = child(marker, name) {
+            anyhow::ensure!(cell.text().is_some() && !cell.children().any(|n| n.is_element()),
+                "绘图锚点 {which}/{name} 不是坐标");
+            if cell.text().and_then(|s| s.trim().parse::<i64>().ok()) != Some(value)
+                || cell.children().filter(|n| n.is_text()).count() > 1
+            {
+                collect_text_token_edits(xml, cell, &value.to_string(), edits)?;
+            }
+        } else {
+            // 部分写入器省略零偏移，移动到非零偏移时才需补全。
+            anyhow::ensure!(name.ends_with("Off"), "绘图锚点 {which} 缺少 {name}");
+            if value == 0 {
+                continue;
+            }
+            let raw = &xml[marker.range()];
+            let p = tag_prefix(raw);
+            let at = if name == "colOff" {
+                child(marker, "row").ok_or_else(|| anyhow::anyhow!("绘图锚点缺少 row"))?.range().start
+            } else {
+                marker.range().start + raw.rfind("</").ok_or_else(|| anyhow::anyhow!("绘图锚点未闭合"))?
+            };
+            edits.push((at..at, format!("<{p}{name}>{value}</{p}{name}>")));
+        }
+    }
+    Ok(())
 }
 
-/// 替换锚点直接子元素 `<*:pos x="..." y="..."/>` 或 `<*:ext cx="..." cy="..."/>`（保留原前缀，不误改 `spPr/xfrm/ext`）。
-pub(crate) fn replace_direct_child_pair_i64(
-    block: &str,
+/// 仅处理锚点直接子元素 pos 或 ext，不能命中 spPr/xfrm/ext。
+pub(crate) fn edit_pair(
+    xml: &str,
+    anchor: roxmltree::Node<'_, '_>,
     local: &str,
-    k1: &str,
-    v1: i64,
-    k2: &str,
-    v2: i64,
-) -> Option<String> {
-    let (start, _, _, end, p) = direct_child_span(block, local)?;
-    let rep = format!("<{p}{local} {k1}=\"{v1}\" {k2}=\"{v2}\"/>");
-    let mut out = String::with_capacity(block.len() + rep.len());
-    out.push_str(&block[..start]);
-    out.push_str(&rep);
-    out.push_str(&block[end..]);
-    Some(out)
+    first: (&str, i64),
+    second: (&str, i64),
+    edits: &mut Vec<crate::xml_scope::Edit>,
+) -> anyhow::Result<()> {
+    let node = crate::xml_scope::child(anchor, local)
+        .ok_or_else(|| anyhow::anyhow!("绘图锚点缺少 {local}"))?;
+    for (name, value) in [first, second] {
+        crate::xml_scope::set_number(xml, node, name, value, edits)?;
+    }
+    Ok(())
 }
 
 fn child_text_i64(inner: &str, target_local: &str) -> Option<i64> {
@@ -1244,7 +1229,66 @@ fn parse_edit_as_attr(open_tag: &str) -> AnchorEditAs {
     }
 }
 
-fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
+type MarkerPoint = ((u32, u32), (i64, i64));
+const MARKER_FIELDS: [&str; 4] = ["row", "col", "colOff", "rowOff"];
+
+fn marker_point([row, col, x, y]: [Option<i64>; 4]) -> Option<MarkerPoint> {
+    Some(((u32::try_from(row?).ok()?, u32::try_from(col?).ok()?), (x.unwrap_or(0), y.unwrap_or(0))))
+}
+
+// 流式读入时沿用原绘图游标，直接子节点的局部声明和祖先绑定都还有效。
+fn read_drawing_point(
+    reader: &mut quick_xml::NsReader<&[u8]>, xdr: &str,
+) -> anyhow::Result<Option<MarkerPoint>> {
+    use quick_xml::{events::Event, name::ResolveResult};
+    let mut values = [None; 4];
+    loop {
+        let (ns, event) = reader.read_resolved_event()?;
+        match event {
+            Event::Start(tag) => {
+                if matches!(ns, ResolveResult::Bound(uri) if uri.0 == xdr)
+                    && let Some(i) = MARKER_FIELDS.iter().position(|&s| s == tag.local_name().as_ref())
+                {
+                    let text = crate::xml_scope::simple_text(|| reader.read_event())?;
+                    values[i] = text.trim().parse().ok();
+                } else {
+                    reader.read_to_end(tag.name())?;
+                }
+            }
+            Event::End(_) => return Ok(marker_point(values)),
+            Event::Eof => anyhow::bail!("图片锚点坐标未闭合"),
+            _ => {}
+        }
+    }
+}
+
+// 写回匹配原锚点时，只使用已有的绘图 DOM，查找路径与 edit_point 相同。
+pub(crate) fn parse_picture_node(
+    xml: &str, anchor: roxmltree::Node<'_, '_>,
+) -> Option<ParsedDrawingPic> {
+    use crate::xml_scope::child;
+    parse_picture_with_points(&xml[anchor.range()], |which| {
+        let marker = child(anchor, which)?;
+        marker_point(MARKER_FIELDS.map(|key| {
+            let field = child(marker, key)?;
+            let mut pieces = field.children().filter(|n| n.is_text()).filter_map(|n| n.text());
+            let mut text = std::borrow::Cow::Borrowed(pieces.next()?);
+            for piece in pieces {
+                text.to_mut().push_str(piece);
+            }
+            text.trim().parse().ok()
+        }))
+    })
+}
+
+// 兼容旧的独立锚点片段。整幅绘图走带作用域的读入和写回路径。
+pub(crate) fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
+    parse_picture_with_points(chunk, |which| Some((cell_of(chunk, which)?, off_of(chunk, which))))
+}
+
+fn parse_picture_with_points(
+    chunk: &str, point: impl Fn(&str) -> Option<MarkerPoint>,
+) -> Option<ParsedDrawingPic> {
     if !is_standalone_pic_anchor(chunk) {
         return None;
     }
@@ -1283,8 +1327,7 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
             (provisional.rect, provisional.off, placement)
         }
         "oneCellAnchor" => {
-            let (fr, fc) = cell_of(chunk, "from")?;
-            let (fx, fy) = off_of(chunk, "from");
+            let ((fr, fc), (fx, fy)) = point("from")?;
             let (cx, cy) = tag_pair_i64(chunk, "ext", "cx", "cy")
                 .or_else(|| fallback_xfrm_ext_i64(chunk))
                 .unwrap_or((1_900_000, 1_000_000));
@@ -1303,11 +1346,10 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
         }
         _ => {
             let edit_as = parse_edit_as_attr(root_tag);
-            let (fr, fc) = cell_of(chunk, "from")?;
-            let (fx, fy) = off_of(chunk, "from");
+            let ((fr, fc), (fx, fy)) = point("from")?;
             let (fx, fy) = (fx.max(0), fy.max(0));
-            let ((tr, tc), (tx, ty)) = if let Some((tr, tc)) = cell_of(chunk, "to") {
-                ((tr, tc), off_of(chunk, "to"))
+            let ((tr, tc), (tx, ty)) = if let Some(end) = point("to") {
+                end
             } else {
                 let (cx, cy) = tag_pair_i64(chunk, "ext", "cx", "cy")
                     .or_else(|| fallback_xfrm_ext_i64(chunk))
@@ -1361,14 +1403,77 @@ fn parse_pic_anchor_entry(chunk: &str) -> Option<ParsedDrawingPic> {
     })
 }
 
-pub(crate) fn parse_drawing_entries(xml: &str) -> Vec<ParsedDrawingPic> {
+/// 与写回一致，只接管 wsDr → 直接锚点 → 直接 pic。跳过整个扩展子树，
+/// 不为加载再建一棵绘图 DOM。公开的片段解析接口也接受独立锚点。
+fn parse_drawing_entries(xml: &str, in_package: bool) -> Vec<ParsedDrawingPic> {
+    use quick_xml::{NsReader, events::Event, name::ResolveResult};
     if !xml.contains("pic") {
         return Vec::new();
     }
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut reader = NsReader::from_str(xml);
+    let mut xdr = None;
+    let mut anchor = None;
+    let mut has_pic = false;
+    let mut points = [None; 2];
     let mut out = Vec::new();
-    for (start, end) in top_level_anchor_ranges(xml) {
-        if let Some(entry) = parse_pic_anchor_entry(&xml[start..end]) {
-            out.push(entry);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let Ok((ns, event)) = reader.read_resolved_event() else { break };
+        let uri = match ns {
+            ResolveResult::Bound(n) => n.0,
+            _ => "",
+        };
+        let paired = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let local = tag.local_name();
+                let is_anchor = matches!(local.as_ref(), "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor");
+                let Some(root_uri) = &xdr else {
+                    if paired && local.as_ref() == "wsDr"
+                        && (!in_package || crate::xml_scope::drawing_main(uri).is_some())
+                    {
+                        xdr = Some(uri.to_owned());
+                        continue;
+                    }
+                    if !in_package && is_anchor && paired && reader.read_to_end(tag.name()).is_ok() {
+                        out.extend(parse_pic_anchor_entry(&xml[start..reader.buffer_position() as usize]));
+                        continue;
+                    }
+                    break;
+                };
+                if anchor.is_none() && paired && is_anchor && root_uri == uri {
+                    anchor = Some(start);
+                    has_pic = false;
+                    points = [None; 2];
+                    continue;
+                }
+                if anchor.is_some() && paired && root_uri == uri
+                    && matches!(local.as_ref(), "from" | "to")
+                    && crate::xml_scope::drawing_main(root_uri).is_some()
+                {
+                    let Ok(point) = read_drawing_point(&mut reader, root_uri) else { break };
+                    points[usize::from(local.as_ref() == "to")] = point;
+                    continue;
+                }
+                has_pic |= anchor.is_some() && root_uri == uri && local.as_ref() == "pic";
+                if paired && reader.read_to_end(tag.name()).is_err() {
+                    break;
+                }
+            }
+            Event::End(_) => {
+                let Some(start) = anchor.take() else { break };
+                if has_pic {
+                    let chunk = &xml[start..reader.buffer_position() as usize];
+                    if xdr.as_deref().and_then(crate::xml_scope::drawing_main).is_some() {
+                        out.extend(parse_picture_with_points(chunk, |which| points[usize::from(which == "to")]));
+                    } else {
+                        out.extend(parse_pic_anchor_entry(chunk));
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
         }
     }
     out
@@ -1376,7 +1481,7 @@ pub(crate) fn parse_drawing_entries(xml: &str) -> Vec<ParsedDrawingPic> {
 
 /// 从 drawing XML 里挑出图片（不含图表与组合形状），带旋转与裁剪元数据。
 pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String, f32, [f32; 4])> {
-    parse_drawing_entries(xml)
+    parse_drawing_entries(xml, false)
         .into_iter()
         .map(|p| (p.rect.0, p.rect.1, p.rect.2, p.rect.3, p.off, p.rid, p.rot_deg, p.crop))
         .collect()
@@ -1384,7 +1489,7 @@ pub fn parse_drawing_full(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], Strin
 
 /// 从 drawing XML 里挑出图片（不含图表与组合形状）
 pub fn parse_drawing(xml: &str) -> Vec<(u32, u32, u32, u32, [i64; 4], String)> {
-    parse_drawing_entries(xml)
+    parse_drawing_entries(xml, false)
         .into_iter()
         .map(|p| (p.rect.0, p.rect.1, p.rect.2, p.rect.3, p.off, p.rid))
         .collect()
@@ -1444,17 +1549,14 @@ pub(crate) fn load_from_zip<R: std::io::Read + std::io::Seek>(
                 xml.into()
             }
         };
-        let parsed = parse_drawing_entries(&drawing_xml);
+        let parsed = parse_drawing_entries(&drawing_xml, true);
         if parsed.is_empty() {
             continue;
         }
         let drawing_rels_path = crate::package_rels::part_for(&drawing);
-        let mut draw_rels = HashMap::new();
-        if let Ok(xml) = crate::xlsx::read_zip_text(zip, &drawing_rels_path) {
-            for rel in crate::package_rels::list(&xml) {
-                draw_rels.insert(rel.id, crate::fixups::resolve_target(&drawing_rels_path, &rel.target));
-            }
-        }
+        let Ok(draw_rels) = crate::xlsx::read_zip_text(zip, &drawing_rels_path)
+            .map(|xml| crate::pic_write::image_parts(&xml, &drawing))
+        else { continue };
         let list: Vec<LoadedPicture> = parsed
             .into_iter()
             .filter_map(|entry| {

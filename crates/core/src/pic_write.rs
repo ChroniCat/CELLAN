@@ -361,30 +361,13 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
 }
 
 /// 扫描已有 drawing XML 中最大的 `cNvPr id`，用于为新图片分配不冲突的唯一 id。
-fn max_cnvpr_id(xml: &str) -> u32 {
-    if let Ok(doc) = roxmltree::Document::parse(xml) {
-        return doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "cNvPr")
-            .filter_map(|n| n.attribute("id").and_then(|v| v.trim().parse::<u32>().ok()))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-    }
-    let mut max_id = 1u32;
-    let mut rest = xml;
-    while let Some(i) = rest.find("cNvPr") {
-        let seg = &rest[i..];
-        let Some(gt) = seg.find('>') else { break };
-        let tag = &seg[..=gt];
-        if let Some(v) = crate::textbox::attr(tag, "id")
-            && let Ok(n) = v.trim().parse::<u32>()
-        {
-            max_id = max_id.max(n);
-        }
-        rest = &seg[gt + 1..];
-    }
-    max_id
+fn max_cnvpr_id(root: roxmltree::Node<'_, '_>) -> u32 {
+    root.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "cNvPr")
+        .filter_map(|n| n.attribute("id").and_then(|v| v.trim().parse::<u32>().ok()))
+        .max()
+        .unwrap_or(1)
+        .max(1)
 }
 
 
@@ -522,10 +505,10 @@ fn boxed<'a>(
     }
 }
 
-struct ExistingAnchor {
+struct ExistingAnchor<'a, 'input> {
     part: String,
     place: Place,
-    xml: String,
+    node: roxmltree::Node<'a, 'input>,
     entry: crate::pic::ParsedDrawingPic,
 }
 
@@ -536,17 +519,19 @@ fn shows(entry: &crate::pic::ParsedDrawingPic, look: PicLook, orientation: impl 
             && (crate::pic_look::lies_across(entry.rot_deg) || orientation() != 1))
 }
 
-fn extract_existing_pic_anchors(
+fn extract_existing_pic_anchors<'a, 'input>(
     xml: &str,
+    root: roxmltree::Node<'a, 'input>,
     rid_to_part: &std::collections::HashMap<String, String>,
     sheet: &crate::model::Sheet,
     orientation: impl Fn(&str) -> u8,
-) -> Vec<ExistingAnchor> {
+) -> Vec<ExistingAnchor<'a, 'input>> {
     let mut out = Vec::new();
-    for (start, end) in crate::pic::top_level_anchor_ranges(xml) {
-        let chunk = &xml[start..end];
-        if crate::pic::is_standalone_pic_anchor(chunk)
-            && let Some(entry) = crate::pic::parse_drawing_entries(chunk).into_iter().next()
+    let xdr = root.tag_name().namespace().unwrap_or_default();
+    // 与读取列表保持相同的图片属性解析。只认原生顶层锚点，不移出 MC 选择项或组合形状。
+    for node in root.children().filter(|&n| crate::xml_scope::is_anchor(n, xdr)) {
+        if crate::xml_scope::child(node, "pic").is_some()
+            && let Some(entry) = crate::pic::parse_picture_node(xml, node)
             && let Some(part) = rid_to_part.get(&entry.rid)
         {
             let file = AnchorPlace::of_parsed(&entry);
@@ -564,7 +549,7 @@ fn extract_existing_pic_anchors(
             out.push(ExistingAnchor {
                 part: part.clone(),
                 place: Place { frame, file },
-                xml: chunk.to_string(),
+                node,
                 entry,
             });
         }
@@ -572,107 +557,51 @@ fn extract_existing_pic_anchors(
     out
 }
 
-/// 原锚点块换到新位置/新尺寸，保留边框、替代文字、超链接、前缀等其余内容。
-fn moved_pic_anchor(block: &str, old: Place, new: Place) -> Option<String> {
+/// 只改锚点直接子元素的位置/尺寸，保留局部声明、边框、矢量原图与超链接。
+fn moved_pic_anchor(
+    xml: &str,
+    anchor: roxmltree::Node<'_, '_>,
+    old: Place,
+    new: Place,
+) -> anyhow::Result<Option<String>> {
+    use crate::pic::{edit_pair, edit_point, MIN_PICTURE_EMU};
+    let mut edits = Vec::new();
     match (old.file, new.file) {
         (
-            AnchorPlace::TwoCell {
-                edit_as: old_ea, ..
-            },
+            AnchorPlace::TwoCell { edit_as: old_ea, .. },
             AnchorPlace::TwoCell {
                 edit_as: new_ea,
                 rect: (r1, c1, r2, c2),
                 off: [dx1, dy1, dx2, dy2],
             },
-        ) => {
-            if old_ea != new_ea {
-                return None;
-            }
-            let moved = crate::pic::replace_direct_child_point(block, "from", (c1, dx1, r1, dy1))?;
-            crate::pic::replace_direct_child_point(&moved, "to", (c2, dx2, r2, dy2))
+        ) if old_ea == new_ea => {
+            edit_point(xml, anchor, "from", (c1, dx1, r1, dy1), &mut edits)?;
+            edit_point(xml, anchor, "to", (c2, dx2, r2, dy2), &mut edits)?;
         }
         (
             AnchorPlace::OneCell { .. },
-            AnchorPlace::OneCell {
-                row,
-                col,
-                col_off,
-                row_off,
-                width_emu,
-                height_emu,
-            },
+            AnchorPlace::OneCell { row, col, col_off, row_off, width_emu, height_emu },
         ) => {
-            let moved = crate::pic::replace_direct_child_point(
-                block,
-                "from",
-                (col, col_off.max(0), row, row_off.max(0)),
-            )?;
-            crate::pic::replace_direct_child_pair_i64(
-                &moved,
-                "ext",
-                "cx",
-                width_emu.max(crate::pic::MIN_PICTURE_EMU),
-                "cy",
-                height_emu.max(crate::pic::MIN_PICTURE_EMU),
-            )
+            edit_point(xml, anchor, "from", (col, col_off.max(0), row, row_off.max(0)), &mut edits)?;
+            edit_pair(xml, anchor, "ext", ("cx", width_emu.max(MIN_PICTURE_EMU)),
+                ("cy", height_emu.max(MIN_PICTURE_EMU)), &mut edits)?;
         }
         (
             AnchorPlace::Absolute { .. },
-            AnchorPlace::Absolute {
-                x_emu,
-                y_emu,
-                width_emu,
-                height_emu,
-            },
+            AnchorPlace::Absolute { x_emu, y_emu, width_emu, height_emu },
         ) => {
-            let moved = crate::pic::replace_direct_child_pair_i64(
-                block,
-                "pos",
-                "x",
-                x_emu.max(0),
-                "y",
-                y_emu.max(0),
-            )?;
-            crate::pic::replace_direct_child_pair_i64(
-                &moved,
-                "ext",
-                "cx",
-                width_emu.max(crate::pic::MIN_PICTURE_EMU),
-                "cy",
-                height_emu.max(crate::pic::MIN_PICTURE_EMU),
-            )
+            edit_pair(xml, anchor, "pos", ("x", x_emu.max(0)), ("y", y_emu.max(0)), &mut edits)?;
+            edit_pair(xml, anchor, "ext", ("cx", width_emu.max(MIN_PICTURE_EMU)),
+                ("cy", height_emu.max(MIN_PICTURE_EMU)), &mut edits)?;
         }
-        _ => None,
+        _ => return Ok(None),
     }
+    crate::xml_scope::edited_fragment(xml, anchor.range(), edits).map(Some)
 }
 
 /// 替换原图片锚点块里的 `*:embed="..."`（或 `embed="..."`），其余属性/样式原样保留。
 fn rebind_pic_anchor_rid(block: &str, new_rid: &str) -> String {
     crate::pic::rebind_blip_embed_rid(block, new_rid)
-}
-
-/// 去掉图片列表里已有的独立浮动图片锚点（稍后按列表重写）。
-/// 图表、文本框、组合形状（含内嵌图片）、AlternateContent，以及只有链接、不在列表里的图片原样保留。
-fn strip_pic_anchors(xml: &str, rid_to_part: &std::collections::HashMap<String, String>) -> String {
-    let mut ranges_to_strip = Vec::new();
-    for (start, end) in crate::pic::top_level_anchor_ranges(xml) {
-        let chunk = &xml[start..end];
-        let listed = crate::pic::is_standalone_pic_anchor(chunk)
-            && crate::pic::parse_drawing_entries(chunk)
-                .first()
-                .is_some_and(|picture| rid_to_part.contains_key(&picture.rid));
-        if listed {
-            ranges_to_strip.push((start, end));
-        }
-    }
-    if ranges_to_strip.is_empty() {
-        return xml.to_string();
-    }
-    let mut out = xml.to_string();
-    for (start, end) in ranges_to_strip.into_iter().rev() {
-        out.replace_range(start..end, "");
-    }
-    out
 }
 
 fn rewrite_drawing(mut kept: String, anchors: &str) -> String {
@@ -823,9 +752,8 @@ impl DroppedAnchors {
         let known = list
             .iter()
             .find(|a| a.sheet == sheet && a.part == pic.part && a.place.same(place))?;
-        let entry = crate::pic::parse_drawing_entries(&known.xml).into_iter().next()?;
-        shows(&entry, PicLook::of(pic), orientation)
-            .then(|| moved_pic_anchor(&known.xml, known.place, place))?
+        let entry = crate::pic::parse_pic_anchor_entry(&known.xml)?;
+        shows(&entry, PicLook::of(pic), orientation).then(|| known.xml.clone())
     }
 }
 
@@ -901,7 +829,14 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             rels::require(path, &draw_rels)?
         } else { rels::document(&[]) };
         let listed = image_parts(&old_rels, &draw_part);
-        let mut existing_pics = extract_existing_pic_anchors(&existing, &listed, sheet, |part| {
+        let doc = roxmltree::Document::parse(&existing)?;
+        let root = doc.root_element();
+        anyhow::ensure!(
+            root.tag_name().name() == "wsDr"
+                && root.tag_name().namespace().and_then(crate::xml_scope::drawing_main).is_some(),
+            "绘图部件 {draw_part} 的根元素或命名空间不受支持"
+        );
+        let mut existing_pics = extract_existing_pic_anchors(&existing, root, &listed, sheet, |part| {
             *orientations.borrow_mut().entry(part.to_owned()).or_insert_with(|| {
                 crate::patch::stage_read_head(path, part, crate::image_embed::EXIF_HEAD_BYTES)
                     .map_or(1, |head| crate::image_embed::exif_orientation(&head))
@@ -910,16 +845,26 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         let boxes: Vec<_> = sheet.pictures.iter().map(|pic| boxed(pic, sheet)).collect();
         let places: Vec<_> =
             sheet.pictures.iter().zip(&boxes).map(|(pic, boxed)| Place::of(pic, boxed)).collect();
-        let kept_drawing = strip_pic_anchors(&existing, &listed);
-        let mut still_used = kept_drawing.clone();
+        let kept_drawing = crate::xml_scope::edited_fragment(
+            &existing, 0..existing.len(),
+            existing_pics.iter().map(|p| (p.node.range(), String::new())).collect(),
+        )?;
+        // 每个可重绑的独立图片只消费一次关系引用。保留 MC、填充和矢量原图等额外引用，
+        // 包括等号前后有空白或值含字符实体的关系。按属性一次计数，避免对每个 ID 扫一遍绘图。
+        let mut refs = std::collections::HashMap::new();
+        for attr in root.descendants().flat_map(|n| n.attributes()) {
+            if listed.contains_key(attr.value()) {
+                *refs.entry(attr.value()).or_insert(0usize) += 1;
+            }
+        }
         for known in &existing_pics {
-            still_used.push_str(&rebind_pic_anchor_rid(&known.xml, ""));
+            if let Some(count) = refs.get_mut(known.entry.rid.as_str()) {
+                *count = count.saturating_sub(1);
+            }
         }
         // 图片关系重建，图表等其他关系保留；仍保留的绘图内容所引用的图片（形状填充、链接、矢量原图）也留下。
         let kept_rels = rels::remove(&old_rels, |rel| {
-            rel.has_type("image")
-                && !still_used.contains(&format!("=\"{}\"", rel.id))
-                && !still_used.contains(&format!("='{}'", rel.id))
+            rel.has_type("image") && refs.get(rel.id.as_str()).copied().unwrap_or(0) == 0
         })?
         .unwrap_or_else(|| old_rels.clone());
         let mut used_rids: std::collections::HashSet<String> =
@@ -928,7 +873,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             rels::list(&kept_rels).into_iter().filter(|rel| rel.has_type("hyperlink")).map(|rel| rel.id).collect();
         let mut new_links = Vec::new();
         let mut next_pic_rid = 1usize;
-        let mut next_id = max_cnvpr_id(&existing).saturating_add(1);
+        let mut next_id = max_cnvpr_id(root).saturating_add(1);
         let mut anchors = String::new();
         for ((pic, boxed), &place) in sheet.pictures.iter().zip(&boxes).zip(&places) {
             let rid_i = loop {
@@ -986,19 +931,21 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 })
             };
             let same_look =
-                |known: &ExistingAnchor| known.part == media && shows(&known.entry, PicLook::of(pic), orientation);
-            let source = existing_pics
+                |known: &ExistingAnchor<'_, '_>| known.part == media && shows(&known.entry, PicLook::of(pic), orientation);
+            let mut source = existing_pics
                 .iter()
                 .position(|known| known.place.same(place) && same_look(known))
-                .map(|pos| (pos, existing_pics[pos].xml.clone()))
-                .or_else(|| {
-                    // Leave the anchors of pictures that did not move to those pictures.
-                    let pos = existing_pics.iter().position(|known| {
-                        same_look(known) && !places.iter().any(|other| other.same(known.place))
-                    })?;
-                    let known = &existing_pics[pos];
-                    Some((pos, moved_pic_anchor(&known.xml, known.place, place)?))
-                });
+                .map(|pos| (pos, existing[existing_pics[pos].node.range()].to_owned()));
+            // Leave the anchors of pictures that did not move to those pictures.
+            if source.is_none()
+                && let Some(pos) = existing_pics.iter().position(|known| {
+                    same_look(known) && !places.iter().any(|other| other.same(known.place))
+                })
+            {
+                let known = &existing_pics[pos];
+                source = moved_pic_anchor(&existing, known.node, known.place, place)?
+                    .map(|block| (pos, block));
+            }
             if let Some((pos, block)) = source {
                 existing_pics.remove(pos);
                 anchors.push_str(&rebind_pic_anchor_rid(&block, &rid_i));
@@ -1029,12 +976,12 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                 }));
             }
         }
-        for ExistingAnchor { part, place, xml, .. } in existing_pics {
+        for ExistingAnchor { part, place, node, .. } in existing_pics {
             wb.dropped_pic_anchors.keep(DroppedAnchor {
                 sheet: sheet.identity,
                 part,
                 place,
-                xml,
+                xml: existing[node.range()].to_owned(),
             });
         }
         let drawing_rels = rels::append(&kept_rels, &new_links)?;
@@ -1090,6 +1037,106 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_picture_preserves_local_marker_declarations_media_and_alternate_content() {
+        use crate::pic::{Picture, PicturePlacement};
+        use crate::xml_scope::{MC, XDR, child};
+        const PNG: &[u8] = &[
+            137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222,
+            0,0,0,12,73,68,65,84,8,215,99,248,207,192,0,0,3,1,1,0,24,221,141,176,0,0,0,0,73,69,78,68,174,66,96,130,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("local.xlsx");
+        let moved = dir.path().join("moved.xlsx");
+        let drawing = "xl/drawings/drawing1.xml";
+        let mut wb = crate::model::Workbook::new_blank();
+        let part = memory_part(PNG, "png");
+        let picture = Picture {
+            name: "合成图片".to_owned(),
+            rect: (1, 2, 5, 6),
+            off: [25, 75, 0, 0],
+            placement: PicturePlacement::OneCell { width_emu: 960_000, height_emu: 840_000 },
+            part: part.clone(),
+            data: Some(std::sync::Arc::new(PNG.to_vec())),
+            ext: "png".into(),
+            ..Picture::default()
+        };
+        wb.sheets[0].pictures.push(picture.clone());
+        wb.sheets[0].pictures_dirty = true;
+        crate::xlsx::save(&source, &wb).unwrap();
+        let read = |path: &Path| String::from_utf8(crate::fixups::read_part(path, drawing).unwrap()).unwrap();
+        let xml = read(&source);
+        let rid = crate::pic::parse_drawing(&xml)[0].5.clone();
+        let other = pic_anchor_xml(&picture, &rid, 77, None)
+            .replace(&format!(r#"r:embed="{rid}""#), &format!("r:embed = '{rid}'"));
+        let alt = format!(r#"<k:AlternateContent xmlns:k="{MC}"><k:Choice Requires="a">{other}</k:Choice><k:Fallback>{other}</k:Fallback></k:AlternateContent>"#);
+        // 扩展里也可引用同一幅图，但嵌套锚点、同名异 URI 锚点都不属于可移动图片。
+        let nested = pic_anchor_xml(&picture, &rid, 78, None);
+        let shadow = pic_anchor_xml(&picture, &rid, 79, None)
+            .replace("xdr:oneCellAnchor", "v:oneCellAnchor");
+        let extra = format!("<v:metadata>{nested}</v:metadata>{shadow}");
+        let marker = format!(r#"<local:from xmlns:local = '{XDR}'><local:col>2</local:col><!--保留--><xdr:colOff>25</xdr:colOff><local:row>1</local:row><local:rowOff>75</local:rowOff></local:from>"#);
+        let mut xml = xml.replacen("<xdr:wsDr ", &format!(
+            r#"<xdr:wsDr xmlns:v="urn:extra" xmlns:k="{MC}" k:Ignorable="v" "#
+        ), 1).replace("</xdr:wsDr>", &format!("{alt}{extra}</xdr:wsDr>"));
+        let from = xml.find("<xdr:from>").unwrap();
+        let end = xml.find("</xdr:from>").unwrap() + "</xdr:from>".len();
+        xml.replace_range(from..end, &marker);
+        let xml = xml.replacen("<xdr:ext ", &format!("<size:ext xmlns:size='{XDR}' "), 1);
+        roxmltree::Document::parse(&xml).unwrap();
+        crate::patch::append_entry(&source, drawing, xml.as_bytes()).unwrap();
+        let mut wb = crate::xlsx::load(&source).unwrap();
+        assert_eq!(wb.sheets[0].pictures.len(), 1);
+        let pic = &mut wb.sheets[0].pictures[0];
+        pic.rect.0 = 4;
+        pic.rect.1 = 7;
+        pic.off = [125, 275, 0, 0];
+        wb.sheets[0].pictures_dirty = true;
+        wb.dirty = true;
+        crate::xlsx::save(&moved, &wb).unwrap();
+        let xml = read(&moved);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let anchor = child(doc.root_element(), "oneCellAnchor").unwrap();
+        let from = child(anchor, "from").unwrap();
+        assert_eq!(child(from, "col").unwrap().text(), Some("7"));
+        assert_eq!(child(from, "row").unwrap().text(), Some("4"));
+        assert_eq!(child(anchor, "ext").unwrap().attribute("cx"), Some("960000"));
+        assert!(xml.contains("<size:ext xmlns:size='") && xml.contains("<!--保留-->"));
+        assert!(xml.contains(&alt));
+        let rels = crate::package_rels::part_for(drawing);
+        let links = image_parts(&crate::package_rels::require(&moved, &rels).unwrap(), drawing);
+        assert_eq!(links.get(&rid), Some(&part));
+        assert_eq!(crate::fixups::read_part(&moved, &part).unwrap(), PNG);
+        assert!(xml.contains(&extra));
+        let mut loaded = crate::xlsx::load(&moved).unwrap();
+        assert_eq!(loaded.sheets[0].pictures.len(), 1);
+        let pic = &loaded.sheets[0].pictures[0];
+        assert_eq!((pic.rect.0, pic.rect.1, pic.off[0], pic.off[1], &pic.part),
+            (4, 7, 125, 275, &part));
+        assert_eq!(pic.placement, picture.placement);
+        assert_eq!(child(anchor, "ext").unwrap().attribute("cy"), Some("840000"));
+        // A single-cell anchor persists its origin and size. The lower right
+        // marker is derived on import using the actual row and column sizes.
+        let sh = &loaded.sheets[0];
+        let span = |pixels: f32| (f64::from(pixels) * crate::pic::EMU_PER_PX).round() as i64;
+        assert_eq!(span(sh.cols.pos(pic.rect.3) - sh.cols.pos(7)) + pic.off[2] - 125, 960_000);
+        assert_eq!(span(sh.rows.pos(pic.rect.2) - sh.rows.pos(4)) + pic.off[3] - 275, 840_000);
+        loaded.sheets[0].pictures[0].rect.0 += 1;
+        loaded.sheets[0].pictures_dirty = true;
+        loaded.dirty = true;
+        let again = dir.path().join("again.xlsx");
+        crate::xlsx::save(&again, &loaded).unwrap();
+        let xml = read(&again);
+        assert!(xml.contains(&extra) && xml.contains(&alt));
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().children().filter(|n| crate::xml_scope::is_anchor(*n, XDR)).count(), 1);
+        let links = image_parts(&crate::package_rels::require(&again, &rels).unwrap(), drawing);
+        assert_eq!(links.get(&rid), Some(&part));
+        let reloaded = crate::xlsx::load(&again).unwrap();
+        assert_eq!(reloaded.sheets[0].pictures.len(), 1);
+        assert_eq!(reloaded.sheets[0].pictures[0].rect.0, 5);
+    }
 
     #[test]
     fn m5_rewrite_drawing_handles_custom_prefix_and_self_closing_wsdr() {

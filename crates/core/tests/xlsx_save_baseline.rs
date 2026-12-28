@@ -61,6 +61,175 @@ fn grid_in(path: &Path, rows: u32, before: &str, seed: &Workbook) -> Workbook {
 }
 
 #[test]
+fn worksheet_comment_across_zip_refill_keeps_the_entire_grid() {
+    use std::{fs::File, io::Write as _};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("blank.xlsx");
+    xlsx::save_atomic(&base, &Workbook::new_blank()).unwrap();
+    let mut archive = ZipArchive::new(File::open(base).unwrap()).unwrap();
+    let padding = "Inventory. ".repeat(110);
+    let row = |r: usize, len: usize| {
+        let head = format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>"#);
+        let tail = "</t></is></c></row>";
+        format!("{head}{}{tail}", &padding[..len - head.len() - tail.len()])
+    };
+    // Hold the sheet length constant. The first ZIP block ends inside the
+    // comment in the last case. All three sheets use the large-sheet reader.
+    for (marker, shift) in [("</row>", 128), ("rowend", 0), ("</row>", 0)] {
+        let mut data = format!(r#"<worksheet xmlns="{NS}"><sheetData>"#);
+        for r in 1..64 {
+            data.push_str(&row(r, 1024));
+        }
+        let comment = r#"<row r="65"><!-- A row ends with the literal "#;
+        data.push_str(&row(64, 65_538 - shift - data.len() - comment.len()));
+        data.push_str(comment);
+        data.push_str(marker);
+        data.push_str(r#" in this example --><c r="A65"><v>7</v></c></row>"#);
+        data.push_str(&row(66, 1024 + shift));
+        for r in 67..1026 {
+            data.push_str(&row(r, 1024));
+        }
+        data.push_str(r#"<row r="1026"><c r="A1026"><v>9</v></c></row></sheetData></worksheet>"#);
+        assert_eq!(data.len(), 1_048_702);
+        roxmltree::Document::parse(&data).unwrap();
+        for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+            let path = dir.path().join(format!("grid-{method:?}-{shift}-{}.xlsx", marker == "rowend"));
+            let mut out = ZipWriter::new(File::create(&path).unwrap());
+            for index in 0..archive.len() {
+                let entry = archive.by_index(index).unwrap();
+                if entry.name().unwrap() == PART {
+                    out.start_file(PART, SimpleFileOptions::default().compression_method(method)).unwrap();
+                    out.write_all(data.as_bytes()).unwrap();
+                } else {
+                    out.raw_copy_file(entry).unwrap();
+                }
+            }
+            drop(out.finish().unwrap());
+            let control = std::sync::Arc::new(xlsx::LoadControl::new());
+            let (book, diag) = xlsx::load_diag_with_control(&path, Some(control)).unwrap();
+            assert!(diag.is_complete() && !book.load_incomplete, "{path:?} {:?}", diag.problems);
+            assert_eq!(book.sheet(0).len(), 1026);
+            assert_eq!(book.sheet(0).value(64, 0), Value::Number(7.));
+            assert_eq!(book.sheet(0).value(1025, 0), Value::Number(9.));
+        }
+    }
+}
+
+#[test]
+fn mixed_si_end_space_preserves_indices_and_recalc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Text("East".into()), formula: None });
+    let sheet = format!(
+        r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="B1"><f>IF(A1="East",112,779)</f><v>112</v></c></row></sheetData></worksheet>"#
+    );
+    for (i, (first, rest)) in [("", ""), (" ", " "), (" ", ""), ("\t\r\n", "")].into_iter().enumerate() {
+        let path = dir.path().join(format!("strings-{i}.xlsx"));
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let sst = format!(
+            r#"<sst xmlns="{NS}"><si><t>West</t></si{first}><si><t>East</t></si{rest}><si><t>South</t></si{rest}></sst>"#
+        );
+        append_entry(&path, "xl/sharedStrings.xml", sst.as_bytes()).unwrap();
+        append_entry(&path, PART, sheet.as_bytes()).unwrap();
+        let (mut book, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(diag.is_complete() && !book.load_incomplete);
+        assert_eq!(book.sheet(0).value(0, 1), Value::Number(112.));
+        sheetcore::formula::recalc_all_force(&mut book);
+        assert_eq!(book.sheet(0).value(0, 0), Value::Text("East".into()), "{sst}");
+        assert_eq!(book.sheet(0).value(0, 1), Value::Number(112.), "{sst}");
+    }
+}
+
+#[test]
+fn shared_string_scopes_and_text_instructions_preserve_indices_and_amounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    seed.sheets[0].set(0, 0, Cell { value: Value::Text("East".into()), formula: None });
+    let sheet = format!(
+        r#"<worksheet xmlns="{NS}"><sheetData><row r="1">
+        <c r="A1" t="s"><v>1</v></c><c r="B1"><f>IF(A1="East",112,779)</f><v>112</v></c>
+        <c r="C1" t="s"><v>2</v></c><c r="D1" t="inlineStr"><is><t>A<?sample </row> ?>B<![CDATA[</row>]]></t></is></c>
+        </row></sheetData></worksheet>"#
+    );
+    for (i, middle) in [
+        r#"<si><t>East</t><v:si></v:si><v:si/></si>"#.to_owned(),
+        r#"<v:si><v:t>South</v:t></v:si><s:si><s:t>East</s:t></s:si >"#.to_owned(),
+        format!(r#"<si xmlns="urn:other"><t>West</t></si><a:si xmlns:a="{NS}"><a:t>E<?sample </a:si> ?>a<![CDATA[st]]></a:t><v:t>Other</v:t></a:si>"#),
+    ].into_iter().enumerate() {
+        let path = dir.path().join(format!("scope-{i}.xlsx"));
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let sst = format!(
+            r#"<sst xmlns="{NS}" xmlns:s="{NS}" xmlns:v="urn:other"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v">
+            <si><t>West</t></si >{middle}<si><t>South</t></si></sst>"#
+        );
+        append_entry(&path, "xl/sharedStrings.xml", sst.as_bytes()).unwrap();
+        append_entry(&path, PART, sheet.as_bytes()).unwrap();
+        let check = || {
+            let (mut book, diag) = xlsx::load_diag(&path).unwrap();
+            assert!(diag.is_complete() && !book.load_incomplete, "{middle}");
+            assert_eq!(book.sheet(0).value(0, 1), Value::Number(112.));
+            sheetcore::formula::recalc_all_force(&mut book);
+            assert_eq!(book.sheet(0).value(0, 0), Value::Text("East".into()), "{middle}");
+            assert_eq!(book.sheet(0).value(0, 1), Value::Number(112.));
+            assert_eq!(book.sheet(0).value(0, 2), Value::Text("South".into()));
+            assert_eq!(book.sheet(0).value(0, 3), Value::Text("AB</row>".into()));
+            book
+        };
+        let mut book = check();
+        book.sheets[0].set(1, 0, number(42.));
+        save(&path, &mut book);
+        assert_eq!(check().sheet(0).value(1, 0), Value::Number(42.));
+    }
+}
+
+#[test]
+fn delta_mixed_row_end_space_writes_each_row_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seed = Workbook::new_blank();
+    for r in 0..3 {
+        seed.sheets[0].set(r, 0, number(f64::from((r + 1) * 11)));
+    }
+    for (i, close) in ["</row>", "</row >", "</row\t>", "</row\r\n>"].into_iter().enumerate() {
+        let path = dir.path().join(format!("rows-{i}.xlsx"));
+        xlsx::save_atomic(&path, &seed).unwrap();
+        let original = xml(&path, PART).replacen("</row>", close, 1);
+        append_entry(&path, PART, original.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        assert_eq!(book.sheet(0).value(1, 0), Value::Number(22.));
+        book.sheets[0].set(1, 1, number(9.));
+        let saved = dir.path().join(format!("out-{i}.xlsx"));
+        let receipt = xlsx::save_atomic_with_receipt(&saved, &book).unwrap();
+        assert!(receipt.used_cell_delta);
+
+        // A cell lookup can hide duplicate rows. A sequential reader needs
+        // both cells in the same second row, exactly once and in order.
+        let raw = xml(&saved, PART);
+        let doc = roxmltree::Document::parse(&raw).unwrap();
+        let rows: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "row")))
+            .collect();
+        let row_numbers: Vec<_> = rows.iter().map(|r| r.attribute("r").unwrap()).collect();
+        assert_eq!(row_numbers, ["1", "2", "3"], "{raw}");
+        let cells: Vec<_> = rows[1]
+            .children()
+            .filter(|n| n.has_tag_name((NS, "c")))
+            .map(|c| {
+                let value = c.children().find(|n| n.has_tag_name((NS, "v"))).unwrap();
+                (c.attribute("r").unwrap(), value.text().unwrap().parse::<f64>().unwrap())
+            })
+            .collect();
+        assert_eq!(cells, [("A2", 22.), ("B2", 9.)]);
+        let back = xlsx::load(&saved).unwrap();
+        assert_eq!(back.sheet(0).value(1, 0), Value::Number(22.));
+        assert_eq!(back.sheet(0).value(1, 1), Value::Number(9.));
+    }
+}
+
+#[test]
 fn validation_save_uses_the_real_grid_after_a_sheet_data_comment() {
     let dir = tempfile::tempdir().unwrap();
     let example = "<!-- blank <sheetData/> marker -->";
@@ -131,6 +300,47 @@ fn validation_after_expansion_keeps_the_latest_dimension_without_reopening() {
     let back = xlsx::load(&path).unwrap();
     assert_eq!(back.sheet(0).value(32_999, 25), Value::Number(438.));
     assert_eq!(back.sheet(0).dv.len(), 1);
+}
+
+#[test]
+fn expansion_uses_the_dimension_namespace_and_keeps_it_on_validation_resave() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, (rows, dim)) in [
+        (128, format!(r#"<a:dimension xmlns:a="{NS}" ref="A1:A128"/>"#)),
+        (32_768, r#"<q:dimension ref="A1:A32768"></q:dimension>"#.to_owned()),
+    ].into_iter().enumerate() {
+        let path = dir.path().join(format!("bounds-{i}.xlsx"));
+        drop(grid(&path, rows, "<!-- example <sheetData/> -->"));
+        let shadow = r#"<q:dimension xmlns:q="urn:other" ref="Y8"/>"#;
+        let raw = xml(&path, PART)
+            .replacen("<worksheet ", &format!(
+                r#"<worksheet xmlns:q="{NS}" xmlns:v="urn:other" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v" "#
+            ), 1)
+            .replace(&format!(r#"<dimension ref="A1:A{rows}"/>"#), &format!("{shadow}{dim}"));
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        book.sheets[0].set(32_999, 25, number(438.));
+        let (receipt, _) = xlsx::save_snapshot_with_receipt(&path, book.clone()).unwrap();
+        assert!(receipt.used_cell_delta);
+        receipt.adopt_document(&mut book, &path, true);
+        let check = || {
+            let raw = xml(&path, PART);
+            assert!(raw.contains(shadow) && raw.contains("<!-- example <sheetData/> -->"));
+            let doc = roxmltree::Document::parse(&raw).unwrap();
+            let dims: Vec<_> = doc.root_element().children()
+                .filter(|e| e.has_tag_name((NS, "dimension")))
+                .map(|e| e.attribute("ref").unwrap()).collect();
+            assert_eq!(dims, ["A1:Z33000"]);
+        };
+        check();
+        add_validation(&mut book.sheets[0]);
+        save(&path, &mut book);
+        check();
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheet(0).value(32_999, 25), Value::Number(438.));
+        assert_eq!(back.sheet(0).len(), rows as usize + 1);
+        assert_eq!(back.sheet(0).dv.len(), 1);
+    }
 }
 
 #[test]
@@ -775,5 +985,329 @@ fn restored_sheet_binds_a_save_that_finished_after_the_delete() {
             let key = sheetcore::model::CellRef::new(3, 2);
             assert_eq!(back.sheet(1).notes.get(&key).unwrap().text, "changed");
         }
+    }
+}
+
+// XML name and text boundaries shared by the reader and the save paths.
+#[test]
+fn dimension_after_stream_decline_preserves_foreign_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, close) in ["</sheetData>", "</sheetData >"].iter().enumerate() {
+        let path = dir.path().join(format!("dim-{i}.xlsx"));
+        drop(grid(&path, 128, ""));
+        let raw = xml(&path, PART)
+            .replacen("<worksheet ", r#"<worksheet xmlns:v="urn:other" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v" "#, 1)
+            .replacen("<dimension ", r#"<v:dimension ref="Y8"/><dimension "#, 1)
+            .replace("</sheetData>", close);
+        roxmltree::Document::parse(&raw).unwrap();
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        book.sheets[0].set(32_999, 25, number(438.));
+        let (receipt, _) = xlsx::save_snapshot_with_receipt(&path, book.clone()).unwrap();
+        eprintln!("case {i} used_cell_delta={}", receipt.used_cell_delta);
+        receipt.adopt_document(&mut book, &path, true);
+        let inspect = || {
+            let data = xml(&path, PART);
+            let doc = roxmltree::Document::parse(&data).unwrap();
+            let dims: Vec<_> = doc
+                .root_element()
+                .children()
+                .filter(|n| n.has_tag_name("dimension"))
+                .map(|n| {
+                    (
+                        n.tag_name().namespace().unwrap_or_default().to_owned(),
+                        n.attribute("ref").unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            let reread = xlsx::load(&path).unwrap();
+            assert_eq!(reread.sheet(0).value(32_999, 25), Value::Number(438.));
+            dims
+        };
+        let first = inspect();
+        add_validation(&mut book.sheets[0]);
+        save(&path, &mut book);
+        let second = inspect();
+        let expected = vec![
+            ("urn:other".to_owned(), "Y8".to_owned()),
+            (NS.to_owned(), "A1:Z33000".to_owned()),
+        ];
+        assert_eq!((&first, &second), (&expected, &expected), "case {i}");
+        assert_eq!(xlsx::load(&path).unwrap().sheet(0).dv.len(), 1);
+    }
+}
+
+#[test]
+fn row_alias_and_local_height_survive_a_cell_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    for p in ["", "q:"] {
+        let path = dir.path().join(format!("alias-{}.xlsx", p.len()));
+        drop(grid(&path, 128, ""));
+        let raw = xml(&path, PART)
+            .replacen("<worksheet ", &format!(r#"<worksheet xmlns:q="{NS}" "#), 1)
+            .replacen(
+                r#"<row r="1">"#,
+                &format!(r#"<{p}row r="1" ht="17" customHeight="1">"#),
+                1,
+            )
+            .replacen("</row>", &format!("</{p}row >"), 1);
+        roxmltree::Document::parse(&raw).unwrap();
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number(1.));
+        book.sheets[0].set(0, 0, number(500.));
+        save(&path, &mut book);
+        let data = xml(&path, PART);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        let rows: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name((NS, "row")))
+            .collect();
+        assert_eq!(rows.len(), 128);
+        assert_eq!(
+            rows[0].attribute("ht").and_then(|v| v.parse::<f64>().ok()),
+            Some(17.)
+        );
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheet(0).value(0, 0), Value::Number(500.));
+        assert_eq!(back.sheet(0).value(127, 0), Value::Number(128.));
+    }
+}
+
+#[test]
+fn validation_precedes_an_aliased_native_sparkline_container() {
+    use sheetcore::sparkline::Sparkline;
+    let dir = tempfile::tempdir().unwrap();
+    for (i, ext) in ["<extLst/>".to_owned(), format!(r#"<a:extLst xmlns:a="{NS}"/>"#)]
+        .iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("spark-order-{i}.xlsx"));
+        drop(grid(&path, 128, ""));
+        let raw = xml(&path, PART).replace("</worksheet>", &format!("{ext}</worksheet>"));
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        book.sheets[0].sparklines.push(Sparkline {
+            c: 2,
+            rect: (0, 0, 1, 0),
+            ..Default::default()
+        });
+        book.sheets[0].sparklines_dirty = true;
+        save(&path, &mut book);
+        let mut book = xlsx::load(&path).unwrap();
+        assert_eq!(book.sheet(0).sparklines.len(), 1);
+        add_validation(&mut book.sheets[0]);
+        save(&path, &mut book);
+        let data = xml(&path, PART);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        let names: Vec<_> = doc
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name((NS, "dataValidations")) || n.has_tag_name((NS, "extLst")))
+            .map(|n| n.tag_name().name())
+            .collect();
+        assert_eq!(names, ["dataValidations", "extLst"], "case {i}");
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheet(0).sparklines.len(), 1);
+        assert_eq!(back.sheet(0).dv.len(), 1);
+    }
+}
+
+#[test]
+fn validation_keeps_quoted_root_attribute_on_clean_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    for (i, marker) in ["A&gt;B", "A>B"].iter().enumerate() {
+        let path = dir.path().join(format!("shell-{i}.xlsx"));
+        drop(grid(&path, 32_768, ""));
+        let raw = xml(&path, PART)
+            .replacen("<worksheet ", &format!(r#"<worksheet xmlns:v="urn:other" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v" v:marker="{marker}" "#), 1)
+            .replace("</worksheet>", "<extLst/></worksheet>");
+        roxmltree::Document::parse(&raw).unwrap();
+        assert!(raw.len() > 1024 * 1024);
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        add_validation(&mut book.sheets[0]);
+        save(&path, &mut book);
+        let data = xml(&path, PART);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        assert_eq!(doc.root_element().attribute(("urn:other", "marker")), Some("A>B"));
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheet(0).dv.len(), 1);
+        assert_eq!(back.sheet(0).value(32_767, 0), Value::Number(32_768.));
+    }
+}
+
+#[test]
+fn sparkline_anchor_character_data_survives_adding_another() {
+    use sheetcore::sparkline::{Sparkline, groups_xml};
+    let dir = tempfile::tempdir().unwrap();
+    for (i, spelling) in ["C1", "<![CDATA[C1]]>", "C<!--note-->1"].iter().enumerate() {
+        let path = dir.path().join(format!("spark-text-{i}.xlsx"));
+        let seed = grid(&path, 128, "");
+        let spec = |c| Sparkline {
+            c,
+            rect: (0, 0, 1, 0),
+            ..Default::default()
+        };
+        let group = groups_xml(&[spec(2)], &seed.sheet(0).name);
+        assert!(group.contains("<xm:sqref>C1</xm:sqref>"));
+        let group = group.replace(
+            "<xm:sqref>C1</xm:sqref>",
+            &format!("<xm:sqref>{spelling}</xm:sqref>"),
+        );
+        let raw = xml(&path, PART).replace("</worksheet>", &format!("<extLst>{group}</extLst></worksheet>"));
+        roxmltree::Document::parse(&raw).unwrap();
+        append_entry(&path, PART, raw.as_bytes()).unwrap();
+        let mut book = xlsx::load(&path).unwrap();
+        let coords = |b: &Workbook| {
+            b.sheet(0)
+                .sparklines
+                .iter()
+                .map(|sp| (sp.r, sp.c))
+                .collect::<Vec<_>>()
+        };
+        let start = coords(&book);
+        book.sheets[0].sparklines.push(spec(3));
+        book.sheets[0].sparklines_dirty = true;
+        save(&path, &mut book);
+        let back = xlsx::load(&path).unwrap();
+        let data = xml(&path, PART);
+        let doc = roxmltree::Document::parse(&data).unwrap();
+        let cells: Vec<String> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name(("http://schemas.microsoft.com/office/excel/2006/main", "sqref")))
+            .map(|n| {
+                n.children()
+                    .filter(|x| x.is_text())
+                    .filter_map(|x| x.text())
+                    .collect::<String>()
+            })
+            .collect();
+        eprintln!(
+            "case {i} before={start:?} stored={cells:?} after={:?}",
+            coords(&back)
+        );
+        assert_eq!(cells, ["C1", "D1"]);
+        assert_eq!(start, [(0, 2)]);
+        assert_eq!(coords(&back), [(0, 2), (0, 3)]);
+    }
+}
+
+fn picture_advance(duplicate_row: bool, embed_alias: &str) {
+    use sheetcore::pic::{Picture, PicturePlacement};
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0,
+        144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221,
+        141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const DRAW: &str = "xl/drawings/drawing1.xml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("src.xlsx");
+    let changed = dir.path().join("dst.xlsx");
+    let mut book = Workbook::new_blank();
+    let part = sheetcore::pic_write::memory_part(PNG, "png");
+    book.sheets[0].pictures.push(Picture {
+        name: "image".into(),
+        rect: (1, 2, 5, 6),
+        off: [25, 75, 0, 0],
+        placement: PicturePlacement::OneCell {
+            width_emu: 960_000,
+            height_emu: 840_000,
+        },
+        part: part.clone(),
+        data: Some(std::sync::Arc::new(PNG.to_vec())),
+        ext: "png".into(),
+        ..Default::default()
+    });
+    book.sheets[0].pictures_dirty = true;
+    xlsx::save(&path, &book).unwrap();
+    let raw = xml(&path, DRAW);
+    let rid = sheetcore::pic::parse_drawing(&raw)[0].5.clone();
+    let other = if duplicate_row { "<v:row>8</v:row>" } else { "" };
+    let edit = raw
+        .replacen("<xdr:wsDr ", r#"<xdr:wsDr xmlns:v="urn:other" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="v" "#, 1)
+        .replacen("<xdr:row>1</xdr:row>", &format!(r#"{other}<local:row xmlns:local="{XDR}">1</local:row>"#), 1)
+        .replacen(&format!(r#"r:embed="{rid}""#), &format!(r#"xmlns:{embed_alias}="{REL}" {embed_alias}:embed="{rid}""#), 1);
+    let doc = roxmltree::Document::parse(&edit).unwrap();
+    assert!(
+        doc.descendants()
+            .any(|n| n.attribute((REL, "embed")) == Some(rid.as_str()))
+    );
+    assert!(edit.contains("<local:row "));
+    append_entry(&path, DRAW, edit.as_bytes()).unwrap();
+    let mut loaded = xlsx::load(&path).unwrap();
+    assert_eq!(loaded.sheet(0).pictures.len(), 1, "alias={embed_alias}");
+    let pic = &mut loaded.sheets[0].pictures[0];
+    let original = pic.rect.0;
+    pic.rect.0 = 4;
+    pic.rect.1 = 7;
+    pic.off = [125, 275, 0, 0];
+    loaded.sheets[0].pictures_dirty = true;
+    loaded.dirty = true;
+    xlsx::save(&changed, &loaded).unwrap();
+    let result = xml(&changed, DRAW);
+    let doc = roxmltree::Document::parse(&result).unwrap();
+    let row = doc.descendants().find(|n| n.has_tag_name((XDR, "row"))).unwrap();
+    assert_eq!(row.text(), Some("4"));
+    if duplicate_row {
+        assert!(result.contains(other));
+    }
+    assert_eq!(read_part_file(&changed, &part).unwrap().as_slice(), PNG);
+    let back = xlsx::load(&changed).unwrap();
+    assert_eq!(back.sheet(0).pictures.len(), 1);
+    let pic = &back.sheet(0).pictures[0];
+    assert_eq!((original, pic.rect.0, pic.rect.1), (1, 4, 7));
+}
+
+#[test]
+fn picture_native_row_keeps_preceding_ignorable_row() {
+    picture_advance(false, "k");
+    picture_advance(true, "k");
+}
+
+#[test]
+fn picture_relationship_prefix_may_itself_be_embed() {
+    picture_advance(false, "k");
+    picture_advance(false, "embed");
+}
+
+#[test]
+fn chart_relationship_prefix_may_itself_be_id() {
+    use sheetcore::charts::{ChartKind, ChartPlacement};
+    const DRAW: &str = "xl/drawings/drawing1.xml";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let dir = tempfile::tempdir().unwrap();
+    for alias in ["k", "id"] {
+        let source = dir.path().join(format!("chart-{alias}.xlsx"));
+        let locked = dir.path().join(format!("chart-{alias}-locked.xlsx"));
+        let mut seed = Workbook::new_blank();
+        let mut chart = sheetcore::chart_write::chart_from_selection(
+            seed.sheet(0),
+            &seed.sheet(0).name,
+            (0, 0, 2, 1),
+            "Sales",
+            ChartKind::Column,
+        );
+        chart.placement = ChartPlacement::default_free();
+        chart.lock_aspect = false;
+        seed.sheets[0].charts.push(chart);
+        seed.sheets[0].charts_dirty = true;
+        xlsx::save(&source, &seed).unwrap();
+        let raw = xml(&source, DRAW);
+        let edit = raw.replacen(" r:id=", &format!(r#" xmlns:{alias}="{REL}" {alias}:id="#), 1);
+        assert_ne!(edit, raw);
+        let doc = roxmltree::Document::parse(&edit).unwrap();
+        assert!(doc.descendants().any(|n| n.attribute((REL, "id")).is_some()));
+        append_entry(&source, DRAW, edit.as_bytes()).unwrap();
+        let mut book = xlsx::load(&source).unwrap();
+        assert_eq!(book.sheet(0).charts.len(), 1, "alias={alias}");
+        assert!(!book.sheet(0).charts[0].lock_aspect);
+        book.sheets[0].charts[0].lock_aspect = true;
+        book.sheets[0].charts_dirty = true;
+        book.dirty = true;
+        xlsx::save(&locked, &book).unwrap();
+        assert!(xlsx::load(&locked).unwrap().sheet(0).charts[0].lock_aspect);
     }
 }

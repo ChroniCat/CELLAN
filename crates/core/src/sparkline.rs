@@ -178,97 +178,106 @@ pub fn parse_ref(s: &str) -> Option<(Option<String>, (u32, u32, u32, u32))> {
     Some((sheet, range))
 }
 
-/// 从工作表 XML 里的 `<x14:sparklineGroups>` 解析出拍平的迷你图列表
+const SPARKLINE_URI: &str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}";
+const XM_NS: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+
+/// 只读原生扩展的直接 x14:sparklineGroups。游标保留 worksheet 和 extLst 的别名绑定。
 pub fn parse_sheet(xml: &str) -> Vec<Sparkline> {
     let mut out = Vec::new();
-    let Some(start) = xml.find("<x14:sparklineGroups") else {
-        return out;
-    };
-    let Some(end) = xml[start..]
-        .find("</x14:sparklineGroups>")
-        .map(|e| start + e)
-    else {
-        return out;
-    };
-    let body = &xml[start..end];
-    let mut from = 0usize;
-    while let Some(i) = body[from..].find("<x14:sparklineGroup") {
-        let i = from + i;
-        // 跳过 <x14:sparklineGroups 本身
-        if body[i..].starts_with("<x14:sparklineGroups") {
-            from = i + "<x14:sparklineGroups".len();
-            continue;
-        }
-        let Some(gt) = body[i..].find('>').map(|e| i + e) else {
-            break;
-        };
-        let tag = &body[i..=gt];
-        let next = body[gt..]
-            .find("<x14:sparklineGroup")
-            .map(|e| gt + e)
-            .unwrap_or(body.len());
-        let block = &body[i..next];
-        from = next;
-        // 自闭合（没有内容）的组直接跳过
-        if tag.ends_with("/>") {
-            continue;
-        }
-        let kind = match attr(tag, "type").as_deref() {
-            Some("column") => SparkKind::Column,
-            Some("stacked") => SparkKind::WinLoss,
-            _ => SparkKind::Line,
-        };
-        let color = find_tag_text(block, "x14:colorSeries")
-            .as_deref()
-            .and_then(|t| attr(t, "rgb"))
-            .and_then(|v| parse_argb(&v))
-            .unwrap_or([0x37, 0x60, 0x92]);
-        let base = Sparkline {
-            kind,
-            color,
-            markers: flag(tag, "markers"),
-            high: flag(tag, "high"),
-            low: flag(tag, "low"),
-            first: flag(tag, "first"),
-            last: flag(tag, "last"),
-            negative: flag(tag, "negative") || kind == SparkKind::WinLoss,
-            axis: flag(tag, "displayXAxis"),
-            empty: EmptyAs::from_key(&attr(tag, "displayEmptyCellsAs").unwrap_or_default()),
-            ..Default::default()
-        };
-        // 一条组里可能有多条 <x14:sparkline>
-        let mut p = 0usize;
-        while let Some(j) = block[p..].find("<x14:sparkline>") {
-            let j = p + j;
-            let Some(close) = block[j..].find("</x14:sparkline>") else {
-                break;
-            };
-            let one = &block[j..j + close];
-            p = j + close + 1;
-            let Some(f) = tag_text(one, "xm:f") else { continue };
-            let Some(sq) = tag_text(one, "xm:sqref") else {
-                continue;
-            };
-            let (sheet, rect) = if f == "#REF!" {
-                (Some(String::new()), (0, 0, 0, 0))
-            } else if let Some(reference) = parse_ref(&f) {
-                reference
-            } else {
-                continue;
-            };
-            let Some((r, c)) = crate::arr::parse_a1_range(&sq).map(|x| (x.0, x.1)) else {
-                continue;
-            };
-            out.push(Sparkline {
-                r,
-                c,
-                source_sheet: sheet,
-                rect,
-                ..base.clone()
-            });
+    if xml.contains("sparklineGroups") {
+        let read = crate::patch::visit_x14_extension(xml, SPARKLINE_URI, "sparklineGroups", |reader| {
+            read_groups(reader, &mut out)
+        });
+        if read.is_err() {
+            return Vec::new();
         }
     }
     out
+}
+
+fn read_groups(mut reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>) -> anyhow::Result<()> {
+    use crate::patch::X14_NS;
+    use quick_xml::{events::Event, name::ResolveResult};
+
+    // depth 0–3 依次是组列表、单组、组内图列表和单图。其它子树原样跳过。
+    let mut depth = 0usize;
+    let mut base = Sparkline::default();
+    let mut source = None;
+    let mut anchor = None;
+    loop {
+        let (ns, event) = reader.read_resolved_event()?;
+        let uri = match ns {
+            ResolveResult::Bound(ns) => ns.0,
+            _ => "",
+        };
+        let paired = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(tag) | Event::Empty(tag) => {
+                let name = tag.local_name();
+                let attr = |key: &str| tag.try_get_attribute(key).ok().flatten()
+                    .map(|a| crate::model::xml_unescape(a.value.as_ref()));
+                let flag = |key| matches!(attr(key).as_deref(), Some("1" | "true"));
+                match (depth, uri, name.as_ref()) {
+                    (0, X14_NS, "sparklineGroup") if paired => {
+                        let kind = match attr("type").as_deref() {
+                            Some("column") => SparkKind::Column,
+                            Some("stacked") => SparkKind::WinLoss,
+                            _ => SparkKind::Line,
+                        };
+                        base = Sparkline {
+                            kind,
+                            color: [0x37, 0x60, 0x92],
+                            markers: flag("markers"),
+                            high: flag("high"),
+                            low: flag("low"),
+                            first: flag("first"),
+                            last: flag("last"),
+                            negative: flag("negative") || kind == SparkKind::WinLoss,
+                            axis: flag("displayXAxis"),
+                            empty: EmptyAs::from_key(&attr("displayEmptyCellsAs").unwrap_or_default()),
+                            ..Default::default()
+                        };
+                        depth += 1;
+                    }
+                    (1, X14_NS, "colorSeries") => {
+                        if let Some(color) = attr("rgb").as_deref().and_then(parse_argb) {
+                            base.color = color;
+                        }
+                        if paired { reader.read_to_end(tag.name())?; }
+                    }
+                    (1, X14_NS, "sparklines") if paired => depth += 1,
+                    (2, X14_NS, "sparkline") if paired => {
+                        source = None;
+                        anchor = None;
+                        depth += 1;
+                    }
+                    (3, XM_NS, "f" | "sqref") if paired => {
+                        let value = crate::xml_scope::simple_text(|| reader.read_event())?;
+                        if name.as_ref() == "f" {
+                            source = if value == "#REF!" {
+                                Some((Some(String::new()), (0, 0, 0, 0)))
+                            } else {
+                                parse_ref(&value)
+                            };
+                        } else {
+                            anchor = crate::arr::parse_a1_range(&value);
+                        }
+                    }
+                    _ if paired => { reader.read_to_end(tag.name())?; }
+                    _ => {}
+                }
+            }
+            Event::End(_) if depth == 0 => return Ok(()),
+            Event::End(_) => {
+                if depth == 3 && let (Some((source_sheet, rect)), Some((r, c, _, _))) = (source.take(), anchor.take()) {
+                    out.push(Sparkline { r, c, source_sheet, rect, ..base.clone() });
+                }
+                depth -= 1;
+            }
+            Event::Eof => anyhow::bail!("迷你图分组未闭合"),
+            _ => {}
+        }
+    }
 }
 
 /// 把一组迷你图写成 `<ext …>` 块（不含 `<extLst>` 外壳）。
@@ -342,33 +351,17 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
 /// 把迷你图写回工作表 XML：仅操作根 `<worksheet>` 直接子 `<extLst>`，支持 `<x:worksheet>` 等命名空间前缀，
 /// 绝不误匹配 `<cfRule><extLst>` 等嵌套扩展块。
 pub fn set_sparklines(xml: &str, list: &[Sparkline], own_sheet: &str) -> String {
+    try_set_sparklines(xml, list, own_sheet).unwrap_or_else(|_| xml.to_owned())
+}
+
+fn try_set_sparklines(xml: &str, list: &[Sparkline], own_sheet: &str) -> anyhow::Result<String> {
     let block = groups_xml(list, own_sheet);
-    crate::patch::upsert_root_ext(
+    crate::patch::try_upsert_root_ext(
         xml,
-        is_sparkline_ext,
+        |ext| ext.uri.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(SPARKLINE_URI)),
+        "sparklineGroups",
         (!block.is_empty()).then_some(block.as_str()),
     )
-}
-
-fn is_sparkline_ext(ext: &crate::patch::RootExtItem<'_>) -> bool {
-    ext.uri
-        .as_deref()
-        .is_some_and(|u| u.eq_ignore_ascii_case("{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"))
-        || ext.child_locals.iter().any(|l| l == "sparklineGroups")
-}
-
-// ---------------------------------------------------------------- 小工具
-
-fn attr(tag: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}=\"");
-    let i = tag.find(&pat)? + pat.len();
-    let rest = &tag[i..];
-    let q = rest.find('"')?;
-    Some(crate::model::xml_unescape(&rest[..q]))
-}
-
-fn flag(tag: &str, name: &str) -> bool {
-    matches!(attr(tag, name).as_deref(), Some("1") | Some("true"))
 }
 
 fn parse_argb(s: &str) -> Option<[u8; 3]> {
@@ -381,23 +374,6 @@ fn parse_argb(s: &str) -> Option<[u8; 3]> {
     Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
-/// 找 `<tag …>` 这个起始标签（返回整段标签文本）
-fn find_tag_text<'a>(xml: &'a str, tag: &str) -> Option<String> {
-    let pat = format!("<{tag}");
-    let i = xml.find(&pat)?;
-    let gt = xml[i..].find('>').map(|e| i + e)?;
-    Some(xml[i..=gt].to_string())
-}
-
-/// 找 `<tag>文字</tag>` 里的文字
-fn tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let i = xml.find(&open)? + open.len();
-    let rest = &xml[i..];
-    let j = rest.find(&close)?;
-    Some(crate::model::xml_unescape(&rest[..j]))
-}
 
 /// 保存收尾：把迷你图写回各表（只处理 dirty 的表）
 pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
@@ -411,9 +387,9 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         if !s.sparklines_dirty {
             continue;
         }
-        if let Some(part) = targets.get(&s.name) {
-            map.insert(part.clone(), (s.sparklines.clone(), s.name.clone()));
-        }
+        let part = targets.get(&s.name)
+            .ok_or_else(|| anyhow::anyhow!("找不到工作表「{}」的迷你图部件", s.name))?;
+        map.insert(part.clone(), (s.sparklines.clone(), s.name.clone()));
     }
     if map.is_empty() {
         return Ok(());
@@ -421,7 +397,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     crate::patch::rewrite_zip_borrowed(path, |name| map.contains_key(name), |name, bytes| {
         let (list, sheet_name) = &map[name];
         crate::patch::transform_worksheet(name, bytes, true, |shell| {
-            Ok(set_sparklines(shell, list, sheet_name))
+            try_set_sparklines(shell, list, sheet_name)
         })
     })
 }
@@ -518,6 +494,119 @@ mod tests {
         assert_eq!(sp.data_ref("S1"), "'一季度 数据'!$A$1:$E$1");
         sp.source_sheet = None;
         assert_eq!(sp.data_ref("S 1"), "'S 1'!$A$1:$E$1");
+    }
+
+    const SS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    #[test]
+    fn mixed_extension_prefixes_save_and_reopen() {
+        use crate::{fixups, model::{Value, Workbook}, patch, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.xlsx");
+        let part = "xl/worksheets/sheet1.xml";
+        xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+        let xml = format!(concat!(
+            "<x:worksheet xmlns:x='{0}' xmlns='{0}'>",
+            "<x:sheetData><x:row r='1'><x:c r='A1'><x:v>17</x:v></x:c>",
+            "<x:c r='B1'><x:v>23</x:v></x:c></x:row></x:sheetData>",
+            "<extLst /></x:worksheet>"
+        ), SS);
+        patch::append_entry(&path, part, xml.as_bytes()).unwrap();
+        let mut wb = xlsx::load(&path).unwrap();
+        assert_eq!(wb.sheets[0].value(0, 1), Value::Number(23.0));
+        wb.sheets[0].sparklines.push(Sparkline {
+            c: 2, rect: (0, 0, 0, 1), kind: SparkKind::Column, markers: true, ..Default::default()
+        });
+        wb.sheets[0].sparklines_dirty = true;
+        xlsx::save_atomic(&path, &wb).unwrap();
+
+        let read = || String::from_utf8(fixups::read_part_file(&path, part).unwrap()).unwrap();
+        let result = read();
+        let parsed = roxmltree::Document::parse(&result).expect("根与 extLst 不同词法前缀仍须正确配对");
+        let lists: Vec<_> = parsed.root_element().children().filter(|n| n.has_tag_name((SS, "extLst"))).collect();
+        assert_eq!(lists.len(), 1, "{result}");
+        assert_eq!(crate::xml_scope::tag_qname(&result[lists[0].range()]), "extLst");
+        let ext = lists[0].children().find(|n| n.has_tag_name((SS, "ext"))).unwrap();
+        assert_eq!(ext.attribute("uri"), Some(SPARKLINE_URI));
+        assert!(ext.children().any(|n| n.has_tag_name((patch::X14_NS, "sparklineGroups"))));
+        let (mut again, diag) = xlsx::load_diag(&path).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert_eq!(again.sheets[0].sparklines.len(), 1);
+        let sp = &again.sheets[0].sparklines[0];
+        assert_eq!((sp.r, sp.c, sp.rect, sp.kind), (0, 2, (0, 0, 0, 1), SparkKind::Column));
+        assert!(sp.markers);
+        again.sheets[0].sparklines.clear();
+        again.sheets[0].sparklines_dirty = true;
+        xlsx::save_atomic(&path, &again).unwrap();
+        assert!(!read().contains("extLst"));
+        let saved = xlsx::load(&path).unwrap();
+        assert_eq!(saved.sheets[0].value(0, 0), Value::Number(17.0));
+        assert_eq!(saved.sheets[0].value(0, 1), Value::Number(23.0));
+        assert!(saved.sheets[0].sparklines.is_empty());
+    }
+
+    #[test]
+    fn extension_scope_preserves_aliases_unknown_nodes_and_grid() {
+        let sp = Sparkline { r: 2, c: 5, rect: (2, 0, 2, 4), ..Default::default() };
+        let other = groups_xml(&[Sparkline { r: 17, ..Default::default() }], "Other")
+            .replace(SPARKLINE_URI, "other");
+        let foreign = format!("<v:ext uri='{SPARKLINE_URI}'><v:sparklineGroups/></v:ext>");
+        let keep = format!("<!-- keep --><v:record/><![CDATA[<ext/>]]>{foreign}{other}");
+        let grid = (1..=2100).map(|row| format!("<s:row r='{row}'><s:c r='A{row}'><s:v>8</s:v></s:c></s:row>"))
+            .collect::<String>();
+        let hidden = format!("<v:extLst><v:ext uri='{SPARKLINE_URI}'/></v:extLst>");
+        let start = format!("\u{feff}<s:worksheet xmlns:s='{SS}' xmlns='{SS}' xmlns:v='urn:foreign'><s:sheetData>");
+        let end = format!("</s:sheetData>{hidden}<a:extLst xmlns:a='{SS}' xmlns:s='urn:foreign'>{keep}</a:extLst></s:worksheet>");
+        let original = format!("{start}{grid}{end}");
+        assert!(parse_sheet(&original).is_empty());
+        let result = crate::patch::transform_worksheet("sheet.xml", original.as_bytes(), true, |shell| {
+            assert_eq!(shell, format!("{start}{end}"));
+            try_set_sparklines(shell, std::slice::from_ref(&sp), "S")
+        }).unwrap().unwrap();
+        let saved = String::from_utf8(result).unwrap();
+        assert!(saved.contains(&grid) && saved.contains(&keep) && saved.contains(&hidden));
+        assert!(saved.contains("<a:ext uri=\"{05C60535"));
+        let parsed = roxmltree::Document::parse(&saved).unwrap();
+        assert_eq!(parsed.root_element().children().filter(|n| n.has_tag_name((SS, "extLst"))).count(), 1);
+        let read = parse_sheet(&saved);
+        assert_eq!(read.len(), 1);
+        assert_eq!((read[0].r, read[0].c, read[0].rect), (2, 5, sp.rect));
+        assert_eq!(try_set_sparklines(&saved, &[], "S").unwrap(), original);
+
+        // x14、xm 的词法别名和继承声明不影响解析。
+        let aliased = groups_xml(std::slice::from_ref(&sp), "S")
+            .replace("x14:", "data:").replace("xm:", "ref:")
+            .replace("xmlns:x14", "xmlns:data").replace("xmlns:xm", "xmlns:ref");
+        let aliased = format!("<worksheet xmlns='{SS}'><extLst>{aliased}</extLst></worksheet>");
+        assert_eq!(parse_sheet(&aliased)[0].rect, sp.rect);
+
+        // 父容器也可能合法使用 x14 作为 SpreadsheetML 的别名。
+        let conflict = format!("<s:worksheet xmlns:s='{SS}'><x14:extLst xmlns:x14='{SS}'/></s:worksheet>");
+        let next = try_set_sparklines(&conflict, &[sp], "S").unwrap();
+        let parsed = roxmltree::Document::parse(&next).unwrap();
+        assert!(parsed.descendants().any(|n| n.has_tag_name((SS, "ext"))));
+        assert_eq!(parse_sheet(&next).len(), 1);
+    }
+
+    #[test]
+    fn ambiguous_extension_writes_keep_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ambiguous.xlsx");
+        let mut wb = crate::model::Workbook::new_blank();
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        wb.sheets[0].sparklines.push(Sparkline { c: 3, ..Default::default() });
+        wb.sheets[0].sparklines_dirty = true;
+        for body in [
+            "<extLst/><a:extLst/>".to_owned(),
+            format!("<extLst><ext uri='{SPARKLINE_URI}'><v:unknown/></ext></extLst>"),
+        ] {
+            let xml = format!("<worksheet xmlns='{SS}' xmlns:a='{SS}' xmlns:v='urn:other'><sheetData/>{body}</worksheet>");
+            crate::patch::append_entry(&path, "xl/worksheets/sheet1.xml", xml.as_bytes()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            assert!(apply(&path, &wb).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(set_sparklines(&xml, &wb.sheets[0].sparklines, &wb.sheets[0].name), xml);
+        }
     }
 
     #[test]

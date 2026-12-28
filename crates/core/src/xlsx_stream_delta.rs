@@ -509,29 +509,6 @@ fn parse_row_r_attr(tag_inner: &[u8]) -> Option<u32> {
     None
 }
 
-/// Fast-path row close finder when the entire active buffer is known to contain zero `'!'` bytes
-/// (hence zero XML comments `<!--` and zero CDATA `<![CDATA[` sections).
-#[inline]
-fn find_row_close_no_bang(
-    slice: &[u8],
-    scan_from: usize,
-    close_tag: &[u8],
-) -> Option<usize> {
-    let w_off = close_tag.len() - 2; // index of 'w' inside `</{prefix}row>`
-    let mut search = scan_from;
-    while let Some(rel) = super::super::sheets::stream::simd_memchr(b'w', &slice[search..]) {
-        let w = search + rel;
-        if w >= w_off
-            && w + 1 < slice.len()
-            && &slice[w - w_off..w + 2] == close_tag
-        {
-            return Some(w + 2);
-        }
-        search = w + 1;
-    }
-    None
-}
-
 /// Fast-path parser for canonical `<row r="12345">` open tags (the overwhelmingly common case
 /// on large sheets). Returns `(open_end, row_0based)` when immediately closed after `r="..."`.
 #[inline]
@@ -569,93 +546,6 @@ fn try_parse_simple_row_open(buf: &[u8], attr_start: usize) -> Option<(usize, u3
         return Some((i + 2, val.checked_sub(1)?));
     }
     None
-}
-
-/// Find the end offset (exclusive, right after `</row>`) inside `slice` (which starts immediately
-/// after `<row ...>`). Returns `Ok(Some(end))` when found, `Ok(None)` if more bytes are needed,
-/// or `Err(())` if malformed/nested markup is encountered.
-fn find_row_close(
-    slice: &[u8],
-    scan_from: usize,
-    open_tag: &[u8],
-    close_tag: &[u8],
-) -> std::result::Result<Option<usize>, ()> {
-    let w_off = close_tag.len() - 2; // index of 'w' inside `</{prefix}row>`
-    let mut search = scan_from;
-    while let Some(rel) = super::super::sheets::stream::simd_memchr(b'w', &slice[search..]) {
-        let w = search + rel;
-        if w >= w_off
-            && w + 1 < slice.len()
-            && &slice[w - w_off..w + 2] == close_tag
-        {
-            let end = w + 2;
-            // Fast path: if no '!' appears in the row body, neither comments nor CDATA exist.
-            if super::super::sheets::stream::simd_memchr(b'!', &slice[..w - w_off]).is_none() {
-                return Ok(Some(end));
-            }
-            return find_row_close_aware(slice, open_tag, close_tag);
-        }
-        search = w + 1;
-    }
-    if let Some(mut excl) = super::super::sheets::stream::simd_memchr(b'!', slice) {
-        loop {
-            if excl > 0 && slice[excl - 1] == b'<' {
-                return find_row_close_aware(slice, open_tag, close_tag);
-            }
-            let next = excl + 1;
-            if next >= slice.len() {
-                break;
-            }
-            let Some(rel) = super::super::sheets::stream::simd_memchr(b'!', &slice[next..]) else {
-                break;
-            };
-            excl = next + rel;
-        }
-    }
-    Ok(None)
-}
-
-fn find_row_close_aware(
-    slice: &[u8],
-    open_tag: &[u8],
-    close_tag: &[u8],
-) -> std::result::Result<Option<usize>, ()> {
-    let mut i = 0usize;
-    let len = slice.len();
-    let clen = close_tag.len();
-    let olen = open_tag.len();
-    while i < len {
-        let Some(rel) = super::super::sheets::stream::simd_memchr(b'<', &slice[i..]) else {
-            return Ok(None);
-        };
-        i += rel;
-        if i + clen <= len && &slice[i..i + clen] == close_tag {
-            return Ok(Some(i + clen));
-        }
-        if slice[i..].starts_with(b"<!--") {
-            if let Some(end_rel) = slice[i + 4..].windows(3).position(|w| w == b"-->") {
-                i = i + 4 + end_rel + 3;
-                continue;
-            }
-            return Ok(None);
-        }
-        if slice[i..].starts_with(b"<![CDATA[") {
-            if let Some(end_rel) = slice[i + 9..].windows(3).position(|w| w == b"]]>") {
-                i = i + 9 + end_rel + 3;
-                continue;
-            }
-            return Ok(None);
-        }
-        if slice[i..].starts_with(open_tag)
-            && slice
-                .get(i + olen)
-                .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
-        {
-            return Err(());
-        }
-        i += 1;
-    }
-    Ok(None)
 }
 
 use super::super::fresh::XmlCheckState;
@@ -727,26 +617,23 @@ fn stream_sheet_data_fast<R: Read>(
     shared_state: &mut SharedFormulaState,
     mut emitted_xml_ok: Option<&mut bool>,
 ) -> Result<FastSheetOutcome<R>> {
+    use super::super::sheets::stream::RecordEnd;
     let sd_close_s = format!("</{prefix}sheetData>");
     let row_open_s = format!("<{prefix}row");
-    let row_close_s = format!("</{prefix}row>");
     let sd_close = sd_close_s.as_bytes();
     let row_open = row_open_s.as_bytes();
-    let row_close = row_close_s.as_bytes();
     let min_peek = sd_close.len().max(row_open.len() + 1);
 
     let mut buf = Vec::with_capacity(1024 * 1024);
     buf.extend_from_slice(&win.bytes[win.first..]);
     win.bytes.clear();
     win.first = 0;
-    let mut buf_has_bang = super::super::sheets::stream::simd_memchr(b'!', &buf).is_some();
 
     let mut pos = 0usize;
     let mut copy_start = 0usize;
     let mut last_row: Option<u32> = None;
 
     let refill = |buf: &mut Vec<u8>,
-                  buf_has_bang: &mut bool,
                   pos: &mut usize,
                   copy_start: &mut usize,
                   win: &mut Window<R>,
@@ -761,24 +648,17 @@ fn stream_sheet_data_fast<R: Read>(
                 buf.clear();
                 *pos = 0;
                 *copy_start = 0;
-                *buf_has_bang = false;
             } else {
                 let rem = buf.len() - *copy_start;
                 buf.copy_within(*copy_start.., 0);
                 buf.truncate(rem);
                 *pos -= *copy_start;
                 *copy_start = 0;
-                if *buf_has_bang {
-                    *buf_has_bang = super::super::sheets::stream::simd_memchr(b'!', buf).is_some();
-                }
             }
         }
         let chunk = win.input.fill_buf()?;
         if chunk.is_empty() {
             return Ok(false);
-        }
-        if !*buf_has_bang && super::super::sheets::stream::simd_memchr(b'!', chunk).is_some() {
-            *buf_has_bang = true;
         }
         buf.extend_from_slice(chunk);
         let n = chunk.len();
@@ -794,7 +674,7 @@ fn stream_sheet_data_fast<R: Read>(
             if buf.len() - pos >= min_peek {
                 break;
             }
-            if !refill(&mut buf, &mut buf_has_bang, &mut pos, &mut copy_start, &mut win, out)? {
+            if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
                 break;
             }
         }
@@ -844,7 +724,7 @@ fn stream_sheet_data_fast<R: Read>(
             win.first = 0;
             return Ok(FastSheetOutcome::FinishedSheetData(win));
         }
-        if buf_has_bang && buf[pos..].starts_with(b"<!--") {
+        if buf[pos..].starts_with(b"<!--") {
             let mut search = pos + 4;
             loop {
                 if let Some(rel) = buf[search..].windows(3).position(|w| w == b"-->") {
@@ -853,7 +733,7 @@ fn stream_sheet_data_fast<R: Read>(
                 }
                 let advance_to = buf.len().saturating_sub(3).max(pos);
                 pos = advance_to;
-                if !refill(&mut buf, &mut buf_has_bang, &mut pos, &mut copy_start, &mut win, out)? {
+                if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
                     return Ok(FastSheetOutcome::Declined);
                 }
                 search = pos;
@@ -904,7 +784,7 @@ fn stream_sheet_data_fast<R: Read>(
                             break e;
                         }
                         let scan_off = scan - pos;
-                        if !refill(&mut buf, &mut buf_has_bang, &mut pos, &mut copy_start, &mut win, out)? {
+                        if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
                             return Ok(FastSheetOutcome::Declined);
                         }
                         scan = pos + scan_off;
@@ -972,31 +852,16 @@ fn stream_sheet_data_fast<R: Read>(
         let row_end = if is_empty {
             open_end
         } else {
-            let mut scan_rel = 0usize;
+            let mut scan = RecordEnd::new(row_open.len(), tag_len);
             loop {
-                if !buf_has_bang {
-                    if let Some(rel_end) =
-                        find_row_close_no_bang(&buf[pos + tag_len..], scan_rel, row_close)
-                    {
-                        break pos + tag_len + rel_end;
-                    }
-                    let body_len = buf.len() - (pos + tag_len);
-                    scan_rel = body_len.saturating_sub(row_close.len());
-                    if !refill(&mut buf, &mut buf_has_bang, &mut pos, &mut copy_start, &mut win, out)? {
-                        return Ok(FastSheetOutcome::Declined);
-                    }
-                } else {
-                    match find_row_close(&buf[pos + tag_len..], scan_rel, row_open, row_close) {
-                        Ok(Some(rel_end)) => break pos + tag_len + rel_end,
-                        Ok(None) => {
-                            let body_len = buf.len() - (pos + tag_len);
-                            scan_rel = body_len.saturating_sub(row_close.len());
-                            if !refill(&mut buf, &mut buf_has_bang, &mut pos, &mut copy_start, &mut win, out)? {
-                                return Ok(FastSheetOutcome::Declined);
-                            }
+                match scan.find_matching_close(&buf[pos..]) {
+                    Ok(Some(end)) => break pos + end,
+                    Ok(None) => {
+                        if !refill(&mut buf, &mut pos, &mut copy_start, &mut win, out)? {
+                            return Ok(FastSheetOutcome::Declined);
                         }
-                        Err(()) => return Ok(FastSheetOutcome::Declined),
                     }
+                    Err(_) => return Ok(FastSheetOutcome::Declined),
                 }
             }
         };
@@ -1330,6 +1195,7 @@ fn worksheet_inner(
     let mut prefix = String::new();
     let mut binding = String::from("xmlns");
     let mut root_uri = String::new();
+    let mut dimension_scope = super::super::sheets::PartNamespace::default();
     let mut root_open_tag = String::new();
     let mut depth = 0usize;
     loop {
@@ -1363,11 +1229,14 @@ fn worksheet_inner(
                 if !prefix.is_empty() && filter_xml.is_some() && root_uri != SHEET_NS {
                     return Ok(false);
                 }
+                if additions.is_some() {
+                    dimension_scope.set_root(e)?;
+                }
             }
             Event::Start(ref e) | Event::Empty(ref e)
-                if depth == 1 && e.name().as_ref().strip_prefix(prefix.as_str()) == Some("dimension") && additions.is_some() =>
+                if depth == 1 && additions.is_some() && e.local_name().as_ref() == "dimension"
+                    && dimension_scope.includes(e)? =>
             {
-                if attr(e,&binding).is_some_and(|uri| uri != root_uri) { return Ok(false); }
                 let Some(bounds) = attr(e, "ref").and_then(|s| crate::arr::parse_a1_range(&s))
                 else {
                     return Ok(false);
@@ -1400,8 +1269,8 @@ fn worksheet_inner(
                             let mut st = XmlCheckState::new_fragment();
                             st.feed(dim_str.as_bytes());
                             st.feed(b"</");
-                            st.feed(prefix.as_bytes());
-                            st.feed(b"dimension>");
+                            st.feed(e.name().as_ref().as_bytes());
+                            st.feed(b">");
                             *flag = st.finish_fragment();
                         }
                         out.write_all(dim_str.as_bytes())?;
@@ -1659,6 +1528,38 @@ mod tests {
         let row = r#"<x:row r='1'><!-- <x:c/> --><x:c r='A1'><x:f>"x:c"</x:f><x:v>1</x:v></x:c></x:row>"#;
         let local = rebind(row,"x:","").unwrap();
         assert_eq!(rebind(&local,"","x:").as_deref(),Some(row));
+    }
+
+    #[test]
+    fn delta_row_refills_keep_unedited_markup_and_emit_before_the_tail() {
+        let mut sheet = Sheet::new("Sheet1");
+        let number = |v| Cell { value: Value::Number(v), formula: None };
+        sheet.set(0, 0, number(11.));
+        sheet.set(1, 0, number(22.));
+        let base = sheet.cells().clone();
+        sheet.set(1, 0, number(123.));
+        let head = r#"<worksheet><sheetData><row r="1"><!--"#;
+        let raw = format!(
+            "{head}{} </row> --><?sample </row> ?><c r='A1'><v>11</v></c></row \t>\
+             <row r=\"2\"><c r=\"A2\"><v>22</v></c></row></sheetData><!--{}--></worksheet>",
+            "a".repeat(1024 - head.len()),
+            "x".repeat(8192),
+        );
+        let changes = Changes {
+            keys: BTreeSet::from([CellRef::new(1, 0)]),
+            ..Default::default()
+        };
+        let read = Counter::new(0);
+        let mut sink = Sink {
+            bytes: Vec::new(),
+            read: &read,
+            tail: raw.len() / 2,
+            wrote_cell: false,
+        };
+        let input = Source { rest: raw.as_bytes(), read: &read };
+        assert!(worksheet(input, &mut sink, &sheet, &base, changes, &mut false).unwrap());
+        assert!(sink.wrote_cell);
+        assert_eq!(String::from_utf8(sink.bytes).unwrap(), raw.replace("<v>22</v>", "<v>123</v>"));
     }
 
     #[test]

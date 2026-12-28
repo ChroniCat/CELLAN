@@ -531,31 +531,11 @@ pub fn write_sheet_threaded_comments(
     // [Content_Types].xml
     if let Some(raw_ct) = crate::fixups::read_part(path, "[Content_Types].xml") {
         let ct_xml = crate::xlsx::patch_xml_text(&raw_ct, "[Content_Types].xml")?;
-        let mut ct = ct_xml.into_owned();
-        let mut changed = false;
-        let tc_ov = format!("PartName=\"/{tc_part}\"");
-        if !ct.contains(&tc_ov) {
-            if let Some(pos) = ct.rfind("</Types>") {
-                ct.insert_str(
-                    pos,
-                    &format!(
-                        "<Override PartName=\"/{tc_part}\" ContentType=\"application/vnd.ms-excel.threadedcomments+xml\"/>"
-                    ),
-                );
-                changed = true;
-            }
-        }
-        let p_ov = "PartName=\"/xl/persons/person.xml\"";
-        if !ct.contains(p_ov) {
-            if let Some(pos) = ct.rfind("</Types>") {
-                ct.insert_str(
-                    pos,
-                    "<Override PartName=\"/xl/persons/person.xml\" ContentType=\"application/vnd.ms-excel.person+xml\"/>",
-                );
-                changed = true;
-            }
-        }
-        if changed {
+        let overrides = [
+            (tc_part.as_str(), "application/vnd.ms-excel.threadedcomments+xml"),
+            ("xl/persons/person.xml", "application/vnd.ms-excel.person+xml"),
+        ];
+        if let Some(ct) = crate::fixups::append_content_types(&ct_xml, None, overrides)? {
             pending.push(("[Content_Types].xml".to_string(), ct.into_bytes()));
         }
     }
@@ -1523,6 +1503,49 @@ mod tests {
     }
 
     #[test]
+    fn clearing_last_note_preserves_the_next_type_declaration() {
+        use crate::model::{Cell, CellRef, Value, Workbook};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paired-comment.xlsx");
+        let mut seed = Workbook::new_blank();
+        seed.sheets[0].set(0, 0, Cell { value: Value::Number(19.0), formula: None });
+        seed.sheets[0].notes.insert(CellRef::new(0, 0),
+            Note { r: 0, c: 0, author: "核对".into(), text: "保留金额".into() });
+        seed.sheets[0].notes_dirty = true;
+        crate::xlsx::save_atomic(&path, &seed).unwrap();
+
+        let read = || String::from_utf8(crate::fixups::read_part_file(&path, "[Content_Types].xml").unwrap()).unwrap();
+        let original = read();
+        let doc = roxmltree::Document::parse(&original).unwrap();
+        let comment = doc.root_element().children().find(|n| n.attribute("ContentType")
+            .is_some_and(|ty| ty.ends_with(".comments+xml"))).unwrap();
+        let part = comment.attribute("PartName").unwrap();
+        let paired = format!(r#"<Override PartName="{part}" ContentType="{}"></Override>"#,
+            comment.attribute("ContentType").unwrap());
+        let styles = doc.root_element().children().find(|n| n.attribute("PartName") == Some("/xl/styles.xml")).unwrap();
+        let following = &original[styles.range()];
+        assert!(following.ends_with("/>"));
+        let before = original.replace(&original[comment.range()], "")
+            .replacen(following, &format!("{paired}{following}"), 1);
+        crate::patch::append_entry(&path, "[Content_Types].xml", before.as_bytes()).unwrap();
+
+        let mut edited = crate::xlsx::load(&path).unwrap();
+        assert_eq!(edited.sheets[0].notes.len(), 1);
+        edited.sheets[0].notes.clear();
+        edited.sheets[0].notes_dirty = true;
+        crate::xlsx::save_atomic(&path, &edited).unwrap();
+        let after = read();
+        let checked = roxmltree::Document::parse(&after).unwrap();
+        assert!(!checked.root_element().children().any(|n| n.attribute("PartName") == Some(part)));
+        assert!(crate::fixups::read_part_file(&path, part.trim_start_matches('/')).is_none());
+        assert!(after.contains(following), "紧邻的样式声明不应被连带裁掉");
+        let (back, diag) = crate::xlsx::load_diag(&path).unwrap();
+        assert!(diag.is_complete(), "{:?}", diag.problems);
+        assert!(back.sheets[0].notes.is_empty());
+        assert_eq!(back.sheets[0].value(0, 0), Value::Number(19.0));
+    }
+
+    #[test]
     fn h9_write_and_clear_notes_preserve_non_note_vml_controls() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("h9_vml_controls.xlsx");
@@ -1646,9 +1669,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     let Some(raw_rels) = crate::fixups::read_part(path, &rels_part) else {
         return Ok(());
     };
-    let Ok(rels_cow) = crate::xlsx::patch_xml_text(&raw_rels, &rels_part) else {
-        return Ok(());
-    };
+    let rels_cow = crate::xlsx::patch_xml_text(&raw_rels, &rels_part)?;
     let rels = rels_cow.as_ref();
     let doc = match roxmltree::Document::parse(rels) {
         Ok(d) => d,
@@ -1660,7 +1681,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     let mut rewritten_vmls: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rels_changed = false;
     let legacy = legacy_drawing_ids(path, part, rels);
-    for node in doc.descendants().filter(|n| n.has_tag_name("Relationship")) {
+    for node in crate::package_rels::elements(&doc)? {
         let ty = node.attribute("Type").unwrap_or("").trim_end_matches('/');
         let external = node
             .attribute("TargetMode")
@@ -1722,7 +1743,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         return Ok(());
     }
     for p in &removed {
-        let _ = crate::patch::remove_entry(path, p);
+        crate::patch::remove_entry(path, p)?;
     }
     let mut pending = rewritten_vmls;
     if rels_changed {
@@ -1743,7 +1764,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         crate::fixups::write_parts(path, &pending)?;
     }
     if !removed.is_empty() {
-        let _ = crate::fixups::prune_content_types(path);
+        crate::fixups::prune_content_types(path)?;
     }
     Ok(())
 }
@@ -1929,37 +1950,16 @@ pub fn write_sheet_notes(
     // 5) [Content_Types].xml
     if let Some(raw_ct) = crate::fixups::read_part(path, "[Content_Types].xml") {
         let ct_xml = crate::xlsx::patch_xml_text(&raw_ct, "[Content_Types].xml")?;
-        let mut ct = ct_xml.into_owned();
-        let mut changed = false;
-        if !ct.contains("Extension=\"vml\"") && !ct.contains("Extension='vml'") {
-            if let Some(pos) = ct.rfind("</Types>") {
-                ct.insert_str(
-                    pos,
-                    "<Default Extension=\"vml\" ContentType=\"application/vnd.openxmlformats-officedocument.vmlDrawing\"/>",
-                );
-                changed = true;
-            }
-        }
-        let part_override = format!("PartName=\"/{comments_part}\"");
-        if !ct.contains(&part_override) {
-            if let Some(pos) = ct.rfind("</Types>") {
-                ct.insert_str(
-                    pos,
-                    &format!(
-                        "<Override PartName=\"/{comments_part}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml\"/>"
-                    ),
-                );
-                changed = true;
-            }
-        }
-        if changed {
+        let default = ("vml", "application/vnd.openxmlformats-officedocument.vmlDrawing");
+        let overrides = [(comments_part.as_str(), "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")];
+        if let Some(ct) = crate::fixups::append_content_types(&ct_xml, Some(default), overrides)? {
             pending.push(("[Content_Types].xml".to_string(), ct.into_bytes()));
         }
     }
 
     for p in extra_removed {
         if p != comments_part {
-            let _ = crate::patch::remove_entry(path, &p);
+            crate::patch::remove_entry(path, &p)?;
         }
     }
     crate::patch::append_entries(path, &pending)?;
