@@ -82,6 +82,7 @@ function Invoke-CargoStep {
     )
 
     Write-Host ("==> [{0}] {1}" -f $Group, $Label) -ForegroundColor Cyan
+    Assert-M4Candidate "before $Label"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $prevEap = $ErrorActionPreference
     $lines = @()
@@ -104,6 +105,7 @@ function Invoke-CargoStep {
         $ErrorActionPreference = $prevEap
     }
     $sw.Stop()
+    Assert-M4Candidate "after $Label"
 
     $stats = Parse-CargoTestSummary -Lines $lines
     $ok = ($exitCode -eq 0) -and ($stats.failed -eq 0)
@@ -473,36 +475,17 @@ function Test-LiveLedgerContracts([object[]]$Rows) {
     }
 }
 
-function Get-GitWorkingTreeState {
-    $sha = 'unknown'
-    $dirty = $false
-    $dirtyEntries = @()
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $shaOut = & git rev-parse HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and $shaOut) {
-            $sha = ($shaOut | Select-Object -First 1).Trim()
-        }
-        $statusOut = & git status --porcelain=v1 --untracked-files=all 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            $dirty = $true
-            $dirtyEntries = @('<git status failed>')
-        } else {
-            $dirtyEntries = @($statusOut | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-            $dirty = ($dirtyEntries.Count -gt 0)
-        }
-    } catch {
-        $dirty = $true
-        $dirtyEntries = @('<git query exception>')
-    } finally {
-        $ErrorActionPreference = $prevEap
+function Assert-M4Candidate([string]$Phase) {
+    if (!$gitState.git_dirty) {
+        Assert-CellanCandidate $repoRoot $gitState.commit $Phase
+        return
     }
-    return [pscustomobject]@{
-        commit        = $sha
-        git_dirty     = $dirty
-        dirty_count   = $dirtyEntries.Count
-        dirty_entries = @($dirtyEntries)
+    # An initially dirty diagnostic can never be a clean admission, even if the
+    # list of paths is stable. Do not present it as evidence for a commit.
+    $now = Get-CellanCandidateState $repoRoot
+    if ($gitState.commit -cne $now.commit -or
+        ($gitState.dirty_entries -join [char]10) -cne ($now.dirty_entries -join [char]10)) {
+        throw "Diagnostic inputs changed during $Phase"
     }
 }
 
@@ -667,6 +650,7 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'candidate-state.ps1')
 $savedTarget = $env:CARGO_TARGET_DIR
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
@@ -697,9 +681,10 @@ try {
     }
 
     $workTemp = if (-not [string]::IsNullOrWhiteSpace($TempDir)) { $TempDir } else { [System.IO.Path]::GetTempPath() }
-    $offlineFlag = if ($Online) { @() } else { @('--offline') }
+    $testArgs = @('test','--locked')
+    if (!$Online) { $testArgs += '--offline' }
 
-    $gitState = Get-GitWorkingTreeState
+    $gitState = Get-CellanCandidateState $repoRoot
     $commitSha = $gitState.commit
     $gitDirty = [bool]$gitState.git_dirty
     $gitDirtyCount = [int]$gitState.dirty_count
@@ -773,7 +758,7 @@ try {
     )
 
     if ($overallPass) {
-        $prebuildArgs = @('test') + $offlineFlag + @('-p', 'sheetcore', '--no-run', '--lib', '--test', 'core_biff8', '--test', 'core_io')
+        $prebuildArgs = $testArgs + @('-p', 'sheetcore', '--no-run', '--lib', '--test', 'core_biff8', '--test', 'core_io')
         $prebuildRes = Invoke-CargoStep -Label 'sheetcore::prebuild' -Group 'build' -CargoArgs $prebuildArgs -RequirePositivePassed $false
         if ($prebuildRes.status -ne 'PASS') {
             $overallPass = $false
@@ -783,7 +768,7 @@ try {
 
     if ($overallPass) {
         foreach ($flt in $coreUnitFilters) {
-            $argsList = @('test') + $offlineFlag + @('-p', 'sheetcore', '--lib', $flt)
+            $argsList = $testArgs + @('-p', 'sheetcore', '--lib', $flt)
             $res = Invoke-CargoStep -Label "sheetcore::lib::$flt" -Group 'sheetcore-unit' -CargoArgs $argsList -RequirePositivePassed $true
             $suiteResults += $res
             if ($res.status -ne 'PASS') { $overallPass = $false }
@@ -791,14 +776,14 @@ try {
 
         foreach ($suite in $coreIntegrationSuites) {
             $hub = if ($suite -in @('format_contracts', 'format_audit_roundtrip')) { 'core_io' } else { 'core_biff8' }
-            $argsList = @('test') + $offlineFlag + @('-p', 'sheetcore', '--test', $hub, "${suite}::")
+            $argsList = $testArgs + @('-p', 'sheetcore', '--test', $hub, "${suite}::")
             $res = Invoke-CargoStep -Label "sheetcore::test::$suite" -Group 'sheetcore-int' -CargoArgs $argsList -RequirePositivePassed $true
             $suiteResults += $res
             if ($res.status -ne 'PASS') { $overallPass = $false }
         }
 
         # 2. crates/app .xls regression suites (glow feature, no default wgpu build overhead)
-        $appPrebuildArgs = @('test') + $offlineFlag + @('-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app', '--no-run')
+        $appPrebuildArgs = $testArgs + @('-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app', '--no-run')
         $appPrebuildRes = Invoke-CargoStep -Label 'app::prebuild' -Group 'build' -CargoArgs $appPrebuildArgs -RequirePositivePassed $false
         if ($appPrebuildRes.status -ne 'PASS') {
             $overallPass = $false
@@ -815,7 +800,7 @@ try {
                 'm4_e2e_invariant_tests::m4_e2e_standalone_m1_m2_m3_pipeline_s0_s1_s2_s3_xlsx_xls_and_recalc_equivalence'
             )
             foreach ($flt in $appFilters) {
-                $argsList = @('test') + $offlineFlag + @('-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app', $flt)
+                $argsList = $testArgs + @('-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app', $flt)
                 $res = Invoke-CargoStep -Label "app::$flt" -Group 'app-xls' -CargoArgs $argsList -RequirePositivePassed $true
                 $suiteResults += $res
                 if ($res.status -ne 'PASS') { $overallPass = $false }
@@ -855,7 +840,7 @@ try {
 
             # 3a. Pure CELLAN live host matrix (Office COM disabled inside CELLAN saves)
             $env:CELLAN_M4_LEDGER_OUT = $pureLedgerPath
-            $pureArgs = @('test') + $offlineFlag + @(
+            $pureArgs = $testArgs + @(
                 '-p', 'sheetcore', '--test', 'core_biff8',
                 'biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix', '--', '--ignored', '--exact', '--nocapture'
             )
@@ -865,7 +850,7 @@ try {
 
             # 3b. Office-COM-assisted boundary test in isolated subprocess
             $env:CELLAN_M4_LEDGER_OUT = $comLedgerPath
-            $comArgs = @('test') + $offlineFlag + @(
+            $comArgs = $testArgs + @(
                 '-p', 'sheetcore', '--test', 'core_biff8',
                 'biff8_m4_release_matrix::m4_live_office_com_assisted_boundary', '--', '--ignored', '--exact', '--nocapture'
             )
@@ -940,12 +925,14 @@ try {
     }
 
     # 4. Write final JSON ledger & Markdown report if requested
+    Assert-M4Candidate 'report generation'
     if (-not [string]::IsNullOrWhiteSpace($LedgerJsonOut)) {
         $ledgerPayload = [ordered]@{
             schema_version       = 1
             generated_at         = $timestampUtc
             commit               = $commitSha
             git_dirty            = $gitDirty
+            admission_eligible   = (!$gitDirty -and $overallPass)
             git_dirty_count      = $gitDirtyCount
             require_clean_tree   = [bool]$RequireCleanTree
             mode                 = $(if ($Mode -eq 'Full') { 'full_merged' } else { 'offline' })
@@ -977,11 +964,13 @@ try {
             -MissingExpectedIds $missingExpectedIds `
             -ContractViolations $contractViolations `
             -OverallPass $overallPass
+        Assert-M4Candidate 'Markdown report'
         Write-Utf8NoBom -Path $ReportMdOut -Text $mdText
         Write-Host "已写入 Markdown 报告：$ReportMdOut" -ForegroundColor Cyan
     }
 
     Write-Host '============================================================' -ForegroundColor White
+    Assert-M4Candidate 'M4 completion'
     if ($overallPass) {
         Write-Host ("M4 GATE PASSED (Mode={0}, Offline={1}/{2} suites / {3} tests)" -f `
             $Mode, $offlineSummary.suites_passed, $offlineSummary.suites_total, $offlineSummary.total_passed) -ForegroundColor Green

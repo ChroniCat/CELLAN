@@ -16,9 +16,7 @@ function Git-Line([string[]]$Argv) {
 }
 
 function Assert-Candidate {
-    $dirty = git status --porcelain=v1 --untracked-files=all
-    if ($LASTEXITCODE -or $dirty) { throw 'A clean, committed worktree is required' }
-    if ((Git-Line @('rev-parse', 'HEAD')) -ne $sha) { throw 'HEAD changed' }
+    Assert-CellanCandidate $PWD $sha 'Windows Gate'
     $tip = Git-Line @('ls-remote', '--exit-code', 'origin', 'refs/heads/main')
     if (($tip -split '\s+')[0] -ne $base) { throw 'main moved. Fetch and integrate the new tip first.' }
 }

@@ -252,12 +252,9 @@ if ($PrepareOnly) {
     return
 }
 
-$releaseCommit = git rev-parse --verify HEAD
-if ($LASTEXITCODE -ne 0 -or $releaseCommit -notmatch '^[0-9a-f]{40,64}$') {
-    throw "Cannot determine the release Git commit."
-}
-$pending = git status --porcelain
-if ($LASTEXITCODE -ne 0 -or $pending) {
+$releaseState = Get-CellanCandidateState $repoRoot
+$releaseCommit = $releaseState.commit
+if ($releaseState.git_dirty) {
     throw "Release sources must be clean. Review and commit pending changes before building."
 }
 $unsyncedFiles = @()
@@ -284,28 +281,6 @@ if ($CleanTarget) {
 [void][IO.Directory]::CreateDirectory($distTargetDir)
 Write-Host "[cache] Verify target : $verifyTargetDir" -ForegroundColor DarkGray
 Write-Host "[cache] Dist target   : $distTargetDir" -ForegroundColor DarkGray
-
-function Save-AndClearCargoBuildEnv {
-    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
-    $saved = [ordered]@{}
-    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
-        $saved[$item.Name] = $item.Value
-        Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
-    }
-    return $saved
-}
-
-function Restore-CargoBuildEnv([System.Collections.IDictionary]$Saved) {
-    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
-    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
-        if (-not $Saved.Contains($item.Name)) {
-            Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
-        }
-    }
-    foreach ($entry in $Saved.GetEnumerator()) {
-        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
-    }
-}
 
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
 $prevArchDiffBase = $env:CELLAN_ARCH_DIFF_BASE
@@ -365,6 +340,7 @@ $runGate = $null -eq $cachedAdmission
 $runPerf = $runGate -or -not $cachedAdmission.PerformanceReport
 # A retried publish of this commit (after a failed scorecard or build, say) then skips the checks that already passed.
 function Save-ReleaseAdmission([string]$PerformanceReport) {
+    Assert-CellanCandidate $repoRoot $releaseCommit 'before recording release admission'
     try {
         $recorded = Save-CellanAdmissionRecord -Store $admissionStore -Commit $releaseCommit -DiffBase $releaseDiffBase `
             -GatePath $gateJson -PerformanceReport $PerformanceReport -Environment $admissionEnvironment -Source 'publish'
@@ -451,41 +427,32 @@ if ($SkipAdmission) {
     }
 }
 
+Assert-CellanCandidate $repoRoot $releaseCommit 'after release admission'
+
 # 4. Build static single-file release executable with embedded update endpoint (x86-64-v3 + optional/auto PGO)
-function Test-ValidLlvmProfdata([string]$Candidate) {
-    if ([string]::IsNullOrWhiteSpace($Candidate) -or -not (Test-Path -LiteralPath $Candidate)) {
-        return $false
+. (Join-Path $PSScriptRoot 'pgo-profile.ps1')
+
+function Assert-ReleaseBuildInputs([string]$Phase) {
+    Assert-CellanCandidate $repoRoot $releaseCommit $Phase
+    if ($profileData -and (Get-CellanFileSha256 $profileData.path) -cne $profileData.sha256) {
+        throw "PGO input changed at $Phase"
     }
-    $resolved = (Resolve-Path -LiteralPath $Candidate).Path
-    if ($resolved -match '\s') {
-        return $false
-    }
-    $item = Get-Item -LiteralPath $resolved -ErrorAction SilentlyContinue
-    if (-not $item -or $item.Length -lt 64) {
-        return $false
-    }
-    $hdr = New-Object byte[] 8
-    $stream = [System.IO.File]::Open($resolved, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-    try {
-        if ($stream.Read($hdr, 0, 8) -ne 8) { return $false }
-    } finally {
-        $stream.Dispose()
-    }
-    # LLVM indexed instrprof magic: 0xff6c70726f666981 (little-endian: 81 'i' 'f' 'o' 'r' 'p' 'l' ff)
-    $isLe = ($hdr[0] -eq 0x81 -and $hdr[1] -eq 0x69 -and $hdr[2] -eq 0x66 -and $hdr[3] -eq 0x6F -and
-             $hdr[4] -eq 0x72 -and $hdr[5] -eq 0x70 -and $hdr[6] -eq 0x6C -and $hdr[7] -eq 0xFF)
-    $isBe = ($hdr[0] -eq 0xFF -and $hdr[1] -eq 0x6C -and $hdr[2] -eq 0x70 -and $hdr[3] -eq 0x72 -and
-             $hdr[4] -eq 0x6F -and $hdr[5] -eq 0x66 -and $hdr[6] -eq 0x69 -and $hdr[7] -eq 0x81)
-    return ($isLe -or $isBe)
 }
 
 function Invoke-ReleaseCargoBuild([switch]$AllowOnlineFallback) {
-    & cargo build --release --locked --offline -p app --features wgpu,glow
-    if ($LASTEXITCODE -eq 0) { return $true }
-    if (-not $AllowOnlineFallback) { return $false }
-    Write-Host "[build] Offline cache incomplete, retrying cargo build without --offline..." -ForegroundColor Yellow
-    & cargo build --release --locked -p app --features wgpu,glow
-    return ($LASTEXITCODE -eq 0)
+    $buildFlags = @('build','--release','--locked','-p','app','--features','wgpu,glow')
+    Assert-ReleaseBuildInputs 'before offline build'
+    & cargo @buildFlags --offline | Out-Host
+    $code = $LASTEXITCODE
+    Assert-ReleaseBuildInputs 'after offline build'
+    if (!$code) { return $true }
+    if (!$AllowOnlineFallback) { return $false }
+    Write-Host "[build] Retrying cargo build without --offline..." -ForegroundColor Yellow
+    Assert-ReleaseBuildInputs 'before online build'
+    & cargo @buildFlags | Out-Host
+    $code = $LASTEXITCODE
+    Assert-ReleaseBuildInputs 'after online build'
+    return ($code -eq 0)
 }
 
 $env:CELLAN_RELEASE_COMMIT = $releaseCommit
@@ -493,44 +460,15 @@ $baseRustFlags = "-C target-feature=+crt-static -C target-cpu=x86-64-v3"
 $rustFlags = $baseRustFlags
 $autoDetectedPgo = $false
 
+$profileData = $null
 if (-not $NoPgo) {
-    if (-not [string]::IsNullOrWhiteSpace($PgoProfdata)) {
-        if (-not (Test-Path -LiteralPath $PgoProfdata)) {
-            throw "PGO profile data file not found: $PgoProfdata"
-        }
-        $resolvedProfdata = (Resolve-Path -LiteralPath $PgoProfdata).Path
-        if ($resolvedProfdata -match '\s') {
-            throw "PGO profile data path must not contain whitespace (RUSTFLAGS is space-delimited): $resolvedProfdata"
-        }
-        if (-not (Test-ValidLlvmProfdata $resolvedProfdata)) {
-            throw "Invalid or corrupted LLVM .profdata file: $resolvedProfdata"
-        }
-        $rustFlags = "$baseRustFlags -C profile-use=$resolvedProfdata -C llvm-args=-pgo-warn-missing-function"
-        Write-Host "[pgo] Using explicit profile data: $resolvedProfdata" -ForegroundColor Cyan
+    $profileData = Resolve-CellanPgoProfile $repoRoot $releaseCommit $PgoProfdata
+    if ($profileData) {
+        $autoDetectedPgo = $profileData.automatic
+        $rustFlags = "$baseRustFlags -C profile-use=$($profileData.path) -C llvm-args=-pgo-warn-missing-function"
+        Write-Host "[pgo] Using verified profile data: $($profileData.path)" -ForegroundColor Cyan
     } else {
-        $pgoCandidates = @()
-        if (-not [string]::IsNullOrWhiteSpace($env:CELLAN_PGO_PROFDATA)) {
-            $pgoCandidates += $env:CELLAN_PGO_PROFDATA
-        }
-        $pgoCandidates += @(
-            "D:\CELLAN-build\pgo\cellan.profdata",
-            (Join-Path $keyDir "cellan.profdata"),
-            (Join-Path $repoRoot "target\pgo\cellan.profdata")
-        )
-        $validPgoItems = @(
-            $pgoCandidates |
-                Where-Object { Test-ValidLlvmProfdata $_ } |
-                ForEach-Object { Get-Item -LiteralPath (Resolve-Path -LiteralPath $_).Path } |
-                Sort-Object LastWriteTimeUtc -Descending
-        )
-        if ($validPgoItems.Count -gt 0) {
-            $resolvedProfdata = $validPgoItems[0].FullName
-            $autoDetectedPgo = $true
-            $rustFlags = "$baseRustFlags -C profile-use=$resolvedProfdata -C llvm-args=-pgo-warn-missing-function"
-            Write-Host "[pgo] Auto-detected latest valid profile data: $resolvedProfdata" -ForegroundColor Cyan
-        } else {
-            Write-Host "[pgo] No local .profdata detected; building with x86-64-v3 + fat LTO." -ForegroundColor DarkGray
-        }
+        Write-Host "[pgo] No matching full training run; building with x86-64-v3 + fat LTO." -ForegroundColor DarkGray
     }
 }
 
@@ -551,12 +489,13 @@ try {
     if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
         if ($autoDetectedPgo) {
             Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
+            $profileData = $null
             $env:RUSTFLAGS = $baseRustFlags
             if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
-                throw "cargo build failed with exit code $LASTEXITCODE"
+                throw "Release cargo build failed"
             }
         } else {
-            throw "cargo build failed with exit code $LASTEXITCODE"
+            throw "Release cargo build failed"
         }
     }
 } finally {
@@ -568,6 +507,7 @@ try {
     Restore-CargoBuildEnv $savedDistCargoEnv
 }
 
+Assert-ReleaseBuildInputs 'before signing'
 if (-not (Test-Path $builtExe)) {
     throw "Release binary not found at $builtExe"
 }
@@ -601,6 +541,7 @@ $manifestBytes = $utf8NoBom.GetBytes($manifestText)
 $lenBytes = [BitConverter]::GetBytes([uint32]$manifestBytes.Length)
 $magicBytes = [System.Text.Encoding]::ASCII.GetBytes("CLNUPD01")
 
+Assert-ReleaseBuildInputs 'before writing distribution files'
 $distDir = Join-Path $repoRoot "dist\CELLAN"
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 $distExe = Join-Path $distDir "CELLAN.exe"

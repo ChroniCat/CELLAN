@@ -1,12 +1,13 @@
 ﻿#requires -Version 5.1
 # Shared admission, comparison and archiving helpers. Dot-sourcing never runs tests.
+. (Join-Path $PSScriptRoot 'candidate-state.ps1')
 . (Join-Path $PSScriptRoot 'performance-inventory.ps1')
 . (Join-Path $PSScriptRoot 'blindspot-performance-results.ps1')
 
 function Invoke-CellanPerformanceAdmission {
     param([string]$Commit, [string]$Directory, [switch]$RequireSameEnvironment)
     $ErrorActionPreference = 'Stop'
-    foreach ($name in @('test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report','test-update-service')) {
+    foreach ($name in @('test-candidate-state','test-pgo-profile','test-performance-targets','test-performance-inventory','test-shared-performance-results','test-blindspot-performance-results','test-extended-performance-results','test-performance-report','test-update-service')) {
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "$name.ps1") | Out-Host
         if ($LASTEXITCODE) { throw "Performance checks failed: $name" }
     }
@@ -30,11 +31,33 @@ function Assert-CellanPerformanceAdmissionReport([string]$Commit, [string]$Repor
 function Test-CellanPerformanceImpact([string[]]$Paths) {
     foreach ($path in $Paths) {
         # Both sides of a rename are supplied by git diff --no-renames.
-        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|(test-)?update-service|test-data-integrity|.*performance.*)\.ps1$|scripts/integrity-manifests/[^/]+\.txt$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
+        if ($path -match '^(crates/|vendor/|assets/|\.cargo/|Cargo\.(toml|lock)$|rust-toolchain|scripts/(arch-baseline|verify-main|publish|candidate-state|pgo_collect|pgo-profile|(test-)?update-service|test-data-integrity|.*performance.*)\.ps1$|scripts/integrity-manifests/[^/]+\.txt$|docs/(architecture-baseline-m0|performance-.*)\.json$)') {
             return $true
         }
     }
     return $false
+}
+
+function Save-AndClearCargoBuildEnv {
+    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
+    $saved = [ordered]@{}
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
+        $saved[$item.Name] = $item.Value
+        Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+    }
+    return $saved
+}
+
+function Restore-CargoBuildEnv([System.Collections.IDictionary]$Saved) {
+    $pattern = '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_TARGET|CARGO_BUILD_RUSTFLAGS|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PROFILE_(RELEASE|BENCH)_.*)$'
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match $pattern })) {
+        if (-not $Saved.Contains($item.Name)) {
+            Remove-Item -LiteralPath "Env:$($item.Name)" -ErrorAction SilentlyContinue
+        }
+    }
+    foreach ($entry in $Saved.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, "Process")
+    }
 }
 
 function Ensure-CellanCargoPath {
