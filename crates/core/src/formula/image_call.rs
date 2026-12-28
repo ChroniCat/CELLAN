@@ -141,14 +141,14 @@ impl Calc<'_> {
         }
         let target = crate::cell_images::parse_image_formula(wb, sheet, at, &formula)?;
         // The other cell has its own position and sees none of this formula's LET names.
-        let prev = (self.cur, self.cur_sheet, self.ref_offset);
-        let env = (std::mem::take(&mut self.env_stack), std::mem::take(&mut self.env_extra));
-        (self.cur, self.cur_sheet, self.ref_offset) = (at, sheet, (0, 0));
-        let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            self.image_spec(&target, sheet, &mut Bound::new(), hops)
+        let prev = (self.cur, self.cur_sheet);
+        (self.cur, self.cur_sheet) = (at, sheet);
+        let out = self.with_bindings(super::NameScope::Cell, |calc| {
+            stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
+                calc.image_spec(&target, sheet, &mut Bound::new(), hops)
+            })
         });
-        (self.cur, self.cur_sheet, self.ref_offset) = prev;
-        (self.env_stack, self.env_extra) = env;
+        (self.cur, self.cur_sheet) = prev;
         out
     }
 

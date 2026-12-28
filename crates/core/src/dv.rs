@@ -5,8 +5,12 @@
 
 #[path = "dv_portable.rs"]
 mod portable;
+#[cfg(test)]
+#[path = "dv_offset_tests.rs"]
+mod offset_tests;
 pub use portable::excel_multiselect_copy;
 
+use crate::formula::{NameScope, dv_source::ListPass};
 use crate::model::{Sheet, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -726,6 +730,10 @@ fn parse_rect(text: &str) -> Option<(u32, u32, u32, u32)> {
         None => (t, t),
     };
     let (ac, ar) = parse_endpoint(a)?;
+    // 只有带冒号的 IDS:IDS 或 1:1 才是整轴。Ids 可能是短名称。
+    if !t.contains(':') && (ac.is_none() || ar.is_none()) {
+        return None;
+    }
     let (bc, br) = parse_endpoint(b)?;
     // 行/列必须成对出现：A:5 这种混合端点不合法
     if ar.is_some() != br.is_some() || ac.is_some() != bc.is_some() {
@@ -1078,23 +1086,115 @@ fn collect_rect_set(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> std::collectio
     set
 }
 
-fn count_rect(sheet: &Sheet, rect: (u32, u32, u32, u32), numeric_only: bool) -> f64 {
-    sheet
-        .cells()
-        .stored_cells_in(rect)
-        .filter(|(_, v)| {
-            if numeric_only {
-                v.as_f64().is_some()
-            } else {
-                !matches!(v.value().as_ref(), Value::Empty)
-            }
-        })
-        .count() as f64
+/// 表名选定取数的工作表，名称定义的作用域决定里面的裸名称怎么解析。
+#[derive(Clone, Copy)]
+struct ListOrigin {
+    sheet: usize,
+    scope: NameScope,
+    remaining: u8,
 }
 
-/// 列表来源的解析结果：是引用就取项，像引用但坏了就报配置错误，否则交给动态公式。
+struct ListSource<'a> {
+    expr: &'a str,
+    // An identical FILTER predicate moves with its source. Mixed anchors
+    // ($A1 versus $A$1) must still match after moving to the target cell.
+    filters: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> ListSource<'a> {
+    fn at(&self, (dr, dc): (u32, u32)) -> Option<&'a str> {
+        for &(range, condition_range) in &self.filters {
+            let range = shift_list_formula(range, dr, dc, None);
+            let condition_range = shift_list_formula(condition_range, dr, dc, None);
+            if norm_ref(&range) != norm_ref(&condition_range) {
+                return None;
+            }
+        }
+        Some(self.expr)
+    }
+}
+
+impl ListOrigin {
+    fn cell(sheet: usize) -> Self {
+        Self { sheet, scope: NameScope::Cell, remaining: 32 }
+    }
+
+    /// 先展开列表别名，随后按规则左上角平移定义中的相对引用。
+    fn expand<'a>(&mut self, wb: &'a crate::Workbook, text: &'a str) -> &'a str {
+        let mut expr = text.trim().trim_start_matches('=').trim();
+        while self.remaining > 0 {
+            if expr.is_empty() || expr.starts_with('"') || expr.contains(':')
+                || (expr.contains('(') && !expr.starts_with('\''))
+            {
+                break;
+            }
+            let (prefix, name) = split_sheet_prefix(expr);
+            if parse_rect(name).is_some() {
+                break;
+            }
+            let sheet = match prefix.as_deref() {
+                Some(n) => {
+                    let Some(index) = wb.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(n)) else {
+                        break;
+                    };
+                    index
+                }
+                None => self.sheet,
+            };
+            let Some(index) = self.scope.resolve(wb, None, name, sheet, prefix.is_some()) else {
+                break;
+            };
+            self.sheet = sheet;
+            self.scope = NameScope::Definition(wb.names[index].1);
+            self.remaining -= 1;
+            expr = wb.names[index].2.trim().trim_start_matches('=').trim();
+        }
+        expr
+    }
+
+    /// 下拉、手输和圈释都先取出实际列表来源，随后只平移一次。否则
+    /// UNIQUE(名称) 中的相对引用在整式平移之后才出现，第二行仍会取第一行。
+    /// collect_rect / collect_rect_set 已去重、跳过空白，只有下拉需要排序。
+    fn source<'a>(
+        &mut self,
+        wb: &'a crate::Workbook,
+        text: &'a str,
+        mut orders: Option<&mut Vec<bool>>,
+    ) -> Option<ListSource<'a>> {
+        let mut expr = self.expand(wb, text);
+        let mut filters = Vec::new();
+        while let Some((wrapper, args)) = ["FILTER", "UNIQUE", "SORT"].into_iter()
+            .find_map(|name| func_args(expr, name).map(|args| (name, args)))
+        {
+            self.remaining = self.remaining.checked_sub(1)?;
+            let parts = split_args(args);
+            let inner = *parts.first()?;
+            if wrapper == "FILTER" {
+                if parts.len() != 2 {
+                    return None;
+                }
+                let range = parts[1].strip_suffix("\"\"")?.trim_end().strip_suffix("<>")?.trim();
+                // 相同来源不必逐格再比较。字面量可能用于区分大小写的条件。
+                if range != inner && (inner.contains('"') || !range.eq_ignore_ascii_case(inner)) {
+                    filters.push((inner, range));
+                }
+            }
+            if wrapper == "SORT" && let Some(orders) = orders.as_mut() {
+                orders.push(parts.get(2) == Some(&"-1"));
+            }
+            expr = self.expand(wb, inner);
+            if expr.is_empty() || expr.starts_with('"') {
+                return None;
+            }
+        }
+        Some(ListSource { expr, filters })
+    }
+}
+
+/// 下拉选项及其成员集合共用同一矩形。
 enum ListSrc<'a> {
     Reference(&'a Sheet, (u32, u32, u32, u32)),
+    Empty,
     Invalid,
     NotRef,
 }
@@ -1112,15 +1212,34 @@ fn is_dynamic_ref_formula(expr: &str) -> bool {
         || func_args(expr, "XLOOKUP").is_some()
 }
 
-fn list_reference<'a>(wb: &'a crate::Workbook, si: usize, text: &str, at: (u32, u32)) -> ListSrc<'a> {
-    if is_dynamic_ref_formula(text) {
-        return match crate::formula::validation_reference(wb, si, at, text) {
-            Some(rect) => ListSrc::Reference(
-                wb.sheet(rect.sheet),
-                (rect.r1 as u32, rect.c1 as u32, rect.r2 as u32, rect.c2 as u32),
-            ),
-            None => ListSrc::Invalid,
+fn list_reference<'a>(
+    pass: &mut ListPass<'a>,
+    origin: ListOrigin,
+    text: &str,
+    at: (u32, u32),
+    delta: (u32, u32),
+) -> ListSrc<'a> {
+    let wb = pass.wb;
+    let si = origin.sheet;
+    // 名称在这里已被拆成定义体，与 OFFSET(名称,...) 共用表格解析。
+    // 平移先完成，展开后的实际表坐标不能再次随验证目标平移。
+    let expanded = match origin.scope {
+        NameScope::Definition(_) => {
+            crate::table::expand_structured_at(wb, si, Some(at.0), Some(at.1), text)
+        }
+        NameScope::Cell => None,
+    };
+    let text = expanded.as_deref().unwrap_or(text);
+    if func_args(text, "OFFSET").is_some() || is_dynamic_ref_formula(text) {
+        let rect = match pass.validation_reference(si, origin.scope, at, text, delta) {
+            Ok(Some(rect)) => rect,
+            Ok(None) => return ListSrc::Empty,
+            Err(_) => return ListSrc::Invalid,
         };
+        return ListSrc::Reference(
+            wb.sheet(rect.sheet),
+            (rect.r1 as u32, rect.c1 as u32, rect.r2 as u32, rect.c2 as u32),
+        );
     }
     let (sheet_name, range) = split_sheet_prefix(text);
     // 区域部分必须整段就是一个引用（A1、A1:B2、A:A）；否则这是公式，不是引用。
@@ -1150,125 +1269,67 @@ fn func_args<'a>(expr: &'a str, name: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-/// 按顶层逗号切参数（跳过字符串和嵌套括号）。
-fn split_args(args: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    for ch in args.chars() {
-        match ch {
-            '"' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            '(' | '{' if !in_str => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' | '}' if !in_str => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ',' if !in_str && depth == 0 => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
+/// 字符串、带引号的表名和结构化列名（含单引号转义）均作为一个词元。
+fn quoted_or_bracket_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes[i] {
+        b'"' | b'\'' => Some(crate::refs::quoted_end(bytes, i, bytes[i])),
+        b'[' => Some(crate::refs::skip_bracket_group(bytes, text, i)),
+        _ => None,
     }
-    if !cur.trim().is_empty() || !out.is_empty() {
-        out.push(cur.trim().to_string());
+}
+
+/// 按顶层逗号切参数，保留结构化引用中的分隔符。
+fn split_args(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    let mut pos = 0;
+    while pos < args.len() {
+        if let Some(end) = quoted_or_bracket_end(args, pos) {
+            pos = end;
+            continue;
+        }
+        match args.as_bytes()[pos] {
+            b'(' | b'{' => depth += 1,
+            b')' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(args[start..pos].trim());
+                start = pos + 1;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    let last = args[start..].trim();
+    if !last.is_empty() || !out.is_empty() {
+        out.push(last);
     }
     out
 }
 
-/// 求一个整数参数：字面量、COUNTA/COUNT/ROWS/COLUMNS(区域)，以及它们的 + - * / 组合。
-fn eval_int(wb: &crate::model::Workbook, default_sheet: &Sheet, expr: &str) -> Option<i64> {
-    let t = expr.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if let Ok(v) = t.parse::<i64>() {
-        return Some(v);
-    }
-    if let Some(rest) = t.strip_prefix('-') {
-        return eval_int(wb, default_sheet, rest.trim()).map(|v| -v);
-    }
-    for op in ['+', '-', '*', '/'] {
-        if let Some(idx) = top_level_op(t, op) {
-            let a = eval_int(wb, default_sheet, &t[..idx])?;
-            let b = eval_int(wb, default_sheet, &t[idx + 1..])?;
-            return match op {
-                '+' => Some(a + b),
-                '-' => Some(a - b),
-                '*' => Some(a * b),
-                '/' if b != 0 => Some(a / b),
-                _ => None,
-            };
-        }
-    }
-    for (fname, mode) in [("COUNTA", 0), ("COUNT", 1), ("ROWS", 2), ("COLUMNS", 3)] {
-        if let Some(args) = func_args(t, fname) {
-            let (sheet_name, range) = split_sheet_prefix(args.trim());
-            let sheet = match sheet_name.as_deref() {
-                Some(n) if !n.is_empty() => wb.sheets.iter().find(|s| s.name == n)?,
-                _ => default_sheet,
-            };
-            let rect = parse_rect(&range)?;
-            return Some(match mode {
-                0 => count_rect(sheet, rect, false) as i64,
-                1 => count_rect(sheet, rect, true) as i64,
-                2 => (rect.2 as i64 - rect.0 as i64 + 1) as i64,
-                _ => (rect.3 as i64 - rect.1 as i64 + 1) as i64,
-            });
-        }
-    }
-    None
-}
-
-/// 顶层（不在括号/字符串里）的运算符位置；取最右边，保证左结合。
-fn top_level_op(expr: &str, want: char) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut hit: Option<usize> = None;
-    let mut prev: Option<char> = None;
-    for (i, ch) in expr.char_indices() {
-        match ch {
-            '"' => in_str = !in_str,
-            '(' if !in_str => depth += 1,
-            ')' if !in_str => depth -= 1,
-            c if !in_str && depth == 0 && c == want => {
-                // 一元正负号不是运算符
-                if (want == '+' || want == '-')
-                    && matches!(prev, None | Some('+') | Some('-') | Some('*') | Some('/') | Some('('))
-                {
-                    prev = Some(c);
-                    continue;
-                }
-                hit = Some(i);
+/// FILTER 的同源非空简写只可忽略引用的锁定符和排版空白。
+/// 表名和列名中的空白及 $ 都有意义，字符串常量还要保留原有大小写。
+fn norm_ref(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut key = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = quoted_or_bracket_end(s, i) {
+            if bytes[i] == b'"' {
+                key.extend_from_slice(&bytes[i..end]);
+            } else {
+                key.extend(bytes[i..end].iter().map(u8::to_ascii_uppercase));
             }
-            _ => {}
+            i = end;
+        } else {
+            if bytes[i] != b'$' && !bytes[i].is_ascii_whitespace() {
+                key.push(bytes[i].to_ascii_uppercase());
+            }
+            i += 1;
         }
-        prev = Some(ch);
     }
-    hit
-}
-
-/// 动态来源：INDIRECT("区域") 与 OFFSET(锚点,行,列[,高[,宽]])。
-/// 本机求值器没有整块数组求值，这里按区域语义解析，不用数组字面量冒充公式。
-/// 去掉空格和 $ 后的规范形，用来判断 FILTER 的条件是不是"同一区域非空"。
-fn norm_ref(s: &str) -> String {
-    s.chars()
-        .filter(|c| *c != '$' && !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_uppercase()
-}
-
-/// `FILTER(区域, 区域<>"")` —— Excel 里最常见的动态列表写法（去掉空白）。
-fn is_nonblank_filter(range: &str, cond: &str) -> bool {
-    let want = format!("{}<>\"\"", norm_ref(range));
-    norm_ref(cond) == want
+    key
 }
 
 /// 数字优先、其余按文本排序，和 Excel 的 SORT 默认升序一致；
@@ -1297,124 +1358,25 @@ fn sort_items(items: &mut [String]) {
     }
 }
 
-/// 把来源文本解析成候选（静态引用或动态公式），供 UNIQUE/SORT 之类包装函数复用。
-fn resolve_any(wb: &crate::model::Workbook, si: usize, text: &str, at: (u32, u32)) -> Option<Vec<String>> {
-    match list_reference(wb, si, text, at) {
-        ListSrc::Reference(sheet, rect) => Some(collect_rect(sheet, rect)),
-        ListSrc::Invalid => None,
-        ListSrc::NotRef => dynamic_source(wb, si, text, at),
-    }
+fn lookup_name<'a>(wb: &'a crate::Workbook, si: usize, name: &str) -> Option<&'a str> {
+    let index = NameScope::Cell.resolve(wb, None, name, si, false)?;
+    Some(&wb.names[index].2)
 }
 
-fn dynamic_source(wb: &crate::model::Workbook, si: usize, expr: &str, at: (u32, u32)) -> Option<Vec<String>> {
-    // FILTER(区域, 区域<>"")：现代 Excel 的动态列表写法
-    if let Some(args) = func_args(expr, "FILTER") {
-        let parts = split_args(args);
-        if parts.len() != 2 {
-            return None;
-        }
-        if is_nonblank_filter(&parts[0], &parts[1]) {
-            return resolve_any(wb, si, &parts[0], at);
-        }
-        return None;
+/// 直接区域、展开的名称与 OFFSET 统一按复制公式平移，越过 XFD 得到 #REF!。
+fn shift_list_formula(
+    expr: &str,
+    dr: u32,
+    dc: u32,
+    fills: Option<&mut crate::refs::FillFormulas>,
+) -> String {
+    if dr == 0 && dc == 0 {
+        return expr.to_owned();
     }
-    // UNIQUE(来源)：去重，保留首次出现的顺序
-    if let Some(args) = func_args(expr, "UNIQUE") {
-        let parts = split_args(args);
-        let mut items = resolve_any(wb, si, parts.first()?, at)?;
-        let mut seen = std::collections::HashSet::new();
-        items.retain(|it| seen.insert(it.clone()));
-        return Some(items);
+    match fills {
+        Some(fills) => fills.translate(expr, dr.into(), dc.into()),
+        None => crate::refs::translate(expr, dr.into(), dc.into(), ""),
     }
-    // SORT(来源[, 排序索引, 方向])：默认按第一列升序
-    if let Some(args) = func_args(expr, "SORT") {
-        let parts = split_args(args);
-        let mut items = resolve_any(wb, si, parts.first()?, at)?;
-        let desc = parts
-            .get(2)
-            .map(|d| d.trim() == "-1")
-            .unwrap_or(false);
-        sort_items(&mut items);
-        if desc {
-            items.reverse();
-        }
-        return Some(items);
-    }
-    if let Some(args) = func_args(expr, "OFFSET") {
-        let parts = split_args(args);
-        if parts.len() < 3 {
-            return None;
-        }
-        // OFFSET 的其余参数在「公式所在表」里求值：跨表 reference 只决定从哪张表取数，
-        // 不会把 COUNTA($A:$A) 这类不带表名的参数换到 reference 的表上。
-        // 本机 Excel 16.0 实测：主表 A 列 2 个值、数据表 5 个值时
-        // =ROWS(OFFSET(数据!$A$1,0,0,COUNTA($A:$A),1)) 得 2。
-        let ctx = wb.sheet(si);
-        let (mut sheet_name, anchor_txt) = split_sheet_prefix(&parts[0]);
-        let anchor = match parse_rect(&anchor_txt) {
-            Some(r) => r,
-            None => {
-                // reference 允许是名称：名称指向区域时按区域处理
-                let target = lookup_name(wb, si, anchor_txt.trim())?;
-                let t = target.trim().trim_start_matches('=').trim();
-                let (name_sheet, inner) = split_sheet_prefix(t);
-                if let Some(n) = name_sheet {
-                    sheet_name = Some(n);
-                }
-                parse_rect(&inner)?
-            }
-        };
-        let sheet = match sheet_name.as_deref() {
-            Some(n) if !n.is_empty() => wb.sheets.iter().find(|s| s.name == n)?,
-            _ => wb.sheet(si),
-        };
-        let (ar, ac, ar2, ac2) = anchor;
-        // 省略 height/width 时继承 reference 自身的行列数（不是 1）
-        let def_h = ar2 as i64 - ar as i64 + 1;
-        let def_w = ac2 as i64 - ac as i64 + 1;
-        let rows = eval_int(wb, ctx, &parts[1])?;
-        let cols = eval_int(wb, ctx, &parts[2])?;
-        let h = if parts.len() > 3 && !parts[3].trim().is_empty() {
-            eval_int(wb, ctx, &parts[3])?
-        } else {
-            def_h
-        };
-        let w = if parts.len() > 4 && !parts[4].trim().is_empty() {
-            eval_int(wb, ctx, &parts[4])?
-        } else {
-            def_w
-        };
-        if h == 0 || w == 0 {
-            return Some(Vec::new());
-        }
-        let r0 = ar as i64 + rows;
-        let c0 = ac as i64 + cols;
-        // 负数 height/width 向反方向展开：OFFSET($A$3,0,0,-2,1) = $A$2:$A$3
-        let (r1, r2) = if h > 0 { (r0, r0 + h - 1) } else { (r0 + h + 1, r0) };
-        let (c1, c2) = if w > 0 { (c0, c0 + w - 1) } else { (c0 + w + 1, c0) };
-        if r1 < 0 || c1 < 0 || r2 > 1_048_575 || c2 > 16_383 {
-            // 越界在 Excel 里是 #REF!，这里按配置无效拒绝
-            return None;
-        }
-        return Some(collect_rect(sheet, (r1 as u32, c1 as u32, r2 as u32, c2 as u32)));
-    }
-    None
-}
-
-fn lookup_name<'a>(wb: &'a crate::model::Workbook, si: usize, name: &str) -> Option<&'a str> {
-    let mut global: Option<&str> = None;
-    for (n, scope, target) in wb.names.iter().rev() {
-        if !n.eq_ignore_ascii_case(name) {
-            continue;
-        }
-        if *scope == Some(si) {
-            return Some(target);
-        }
-        if scope.is_none() && global.is_none() {
-            global = Some(target);
-        }
-    }
-    global
 }
 
 /// 从工作簿上下文解析列表来源：内联、区域引用、名称、INDIRECT/OFFSET 动态来源。
@@ -1429,187 +1391,106 @@ pub fn list_items_wb(
     r: u32,
     c: u32,
 ) -> Option<Vec<String>> {
+    let mut pass = ListPass::new(wb);
     if let Some(original) = portable::original(wb, si, dv) {
-        return portable::next_choices(wb, si, original, r, c);
+        return portable::next_choices(&mut pass, si, original, r, c);
     }
-    if let Some(items) = inline_list_items(&dv.f1) {
-        return Some(items);
-    }
-    let allow_unquoted = !dv.f1.trim().starts_with('=');
-    let expr = list_expression(wb, si, dv);
     let (ar, ac) = range_anchor(dv, r, c);
-    let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    resolve_list_inner(wb, si, &shifted, (r, c), allow_unquoted)
-}
-
-fn list_expression<'a>(wb: &'a crate::Workbook, si: usize, dv: &'a DataValidation) -> &'a str {
-    let mut expr = dv.f1.trim().trim_start_matches('=').trim();
-    for _ in 0..8 {
-        // 裸名称才查名称表；带 ! 或 : 的是引用，带括号的是公式
-        if expr.starts_with('"') || expr.contains('!') || expr.contains(':') || expr.contains('(') {
-            break;
-        }
-        let Some(target) = lookup_name(wb, si, expr) else {
-            break;
-        };
-        expr = target.trim().trim_start_matches('=').trim();
-    }
-    expr
+    resolve_list(&mut pass, si, &dv.f1, (r, c), (r - ar, c - ac))
 }
 
 fn resolve_list(
-    wb: &crate::Workbook,
+    pass: &mut ListPass<'_>,
     si: usize,
     expr: &str,
     at: (u32, u32),
+    delta: (u32, u32),
 ) -> Option<Vec<String>> {
     if let Some(items) = inline_list_items(expr) {
         return Some(items);
     }
     let allow_unquoted = !expr.trim().starts_with('=');
-    resolve_list_inner(
-        wb,
-        si,
-        expr.trim().trim_start_matches('=').trim(),
-        at,
-        allow_unquoted,
-    )
-}
-
-fn resolve_list_inner(
-    wb: &crate::Workbook,
-    si: usize,
-    expr: &str,
-    at: (u32, u32),
-    allow_unquoted: bool,
-) -> Option<Vec<String>> {
+    let mut origin = ListOrigin::cell(si);
+    let mut orders = Vec::new();
+    let expr = origin.source(pass.wb, expr, Some(&mut orders))?.at(delta)?;
     if expr.is_empty() {
         return Some(Vec::new());
     }
     if let Some(items) = inline_items(expr) {
         return Some(items);
     }
-    match list_reference(wb, si, expr, at) {
-        ListSrc::Reference(sheet, rect) => Some(collect_rect(sheet, rect)),
-        ListSrc::Invalid => None,
-        ListSrc::NotRef => dynamic_source(wb, si, expr, at)
-            .or_else(|| allow_unquoted.then(|| inline_items_unquoted(expr)).flatten()),
-    }
-}
-
-/// Resolve `OFFSET(...)` or unwrapped `UNIQUE`/`SORT`/`FILTER(x, x<>"")` directly to `(Sheet, rect)`
-/// so membership checks reuse the slab-versioned `RECT_CACHE` instead of rescanning the source column per cell.
-fn dynamic_source_rect<'a>(
-    wb: &'a crate::model::Workbook,
-    si: usize,
-    expr: &str,
-    at: (u32, u32),
-) -> Option<(&'a Sheet, (u32, u32, u32, u32))> {
-    if let Some(args) = func_args(expr, "FILTER") {
-        let parts = split_args(args);
-        if parts.len() == 2 && is_nonblank_filter(&parts[0], &parts[1]) {
-            return unwrap_list_rect(wb, si, &parts[0], at);
-        }
-        return None;
-    }
-    if let Some(args) = func_args(expr, "UNIQUE") {
-        let parts = split_args(args);
-        return unwrap_list_rect(wb, si, parts.first()?, at);
-    }
-    if let Some(args) = func_args(expr, "SORT") {
-        let parts = split_args(args);
-        return unwrap_list_rect(wb, si, parts.first()?, at);
-    }
-    if let Some(args) = func_args(expr, "OFFSET") {
-        let parts = split_args(args);
-        if parts.len() < 3 {
-            return None;
-        }
-        let ctx = wb.sheet(si);
-        let (mut sheet_name, anchor_txt) = split_sheet_prefix(&parts[0]);
-        let anchor = match parse_rect(anchor_txt) {
-            Some(r) => r,
-            None => {
-                let target = lookup_name(wb, si, anchor_txt.trim())?;
-                let t = target.trim().trim_start_matches('=').trim();
-                let (name_sheet, inner) = split_sheet_prefix(t);
-                if let Some(n) = name_sheet {
-                    sheet_name = Some(n);
+    let shifted = shift_list_formula(expr, delta.0, delta.1, None);
+    match list_reference(pass, origin, &shifted, at, delta) {
+        ListSrc::Reference(sheet, rect) => {
+            let mut items = collect_rect(sheet, rect);
+            for descending in orders.into_iter().rev() {
+                sort_items(&mut items);
+                if descending {
+                    items.reverse();
                 }
-                parse_rect(inner)?
             }
-        };
-        let sheet = match sheet_name.as_deref() {
-            Some(n) if !n.is_empty() => wb.sheets.iter().find(|s| s.name == n)?,
-            _ => wb.sheet(si),
-        };
-        let (ar, ac, ar2, ac2) = anchor;
-        let def_h = ar2 as i64 - ar as i64 + 1;
-        let def_w = ac2 as i64 - ac as i64 + 1;
-        let rows = eval_int(wb, ctx, &parts[1])?;
-        let cols = eval_int(wb, ctx, &parts[2])?;
-        let h = if parts.len() > 3 && !parts[3].trim().is_empty() {
-            eval_int(wb, ctx, &parts[3])?
-        } else {
-            def_h
-        };
-        let w = if parts.len() > 4 && !parts[4].trim().is_empty() {
-            eval_int(wb, ctx, &parts[4])?
-        } else {
-            def_w
-        };
-        if h == 0 || w == 0 {
-            return None;
+            Some(items)
         }
-        let r0 = ar as i64 + rows;
-        let c0 = ac as i64 + cols;
-        let (r1, r2) = if h > 0 { (r0, r0 + h - 1) } else { (r0 + h + 1, r0) };
-        let (c1, c2) = if w > 0 { (c0, c0 + w - 1) } else { (c0 + w + 1, c0) };
-        if r1 < 0 || c1 < 0 || r2 > 1_048_575 || c2 > 16_383 {
-            return None;
-        }
-        return Some((sheet, (r1 as u32, c1 as u32, r2 as u32, c2 as u32)));
+        ListSrc::Empty => Some(Vec::new()),
+        ListSrc::Invalid => None,
+        ListSrc::NotRef => allow_unquoted.then(|| inline_items_unquoted(&shifted)).flatten(),
     }
-    None
 }
 
-fn unwrap_list_rect<'a>(
-    wb: &'a crate::model::Workbook,
-    si: usize,
-    expr: &str,
-    at: (u32, u32),
-) -> Option<(&'a Sheet, (u32, u32, u32, u32))> {
-    let mut text = expr.trim().trim_start_matches('=').trim();
-    for _ in 0..8 {
-        if text.contains('!') || text.contains(':') || text.contains('(') {
-            break;
-        }
-        if let Some(target) = lookup_name(wb, si, text) {
-            text = target.trim().trim_start_matches('=').trim();
-        } else {
-            break;
+/// 同一轮圈释中，绝对 OFFSET + COUNT/COUNTA 等固定来源只求一次。
+/// ROW()、隐式交集及动态名称即使平移后文本相同也不能跨目标复用。
+fn target_dependent(wb: &crate::Workbook, origin: ListOrigin, expr: &str) -> bool {
+    use crate::formula::Node;
+    fn fixed(wb: &crate::Workbook, mut origin: ListOrigin, node: &Node) -> bool {
+        match node {
+            Node::Ref(_) | Node::Range(..) | Node::Empty | Node::Number(_) | Node::Text(_)
+            | Node::Bool(_) => true,
+            Node::Unary(_, n) | Node::Percent(n) => fixed(wb, origin, n),
+            Node::Binary(_, a, b) => fixed(wb, origin, a) && fixed(wb, origin, b),
+            Node::Name(name) => {
+                // Translation cannot change the name token. A relative address
+                // inside its definition still moves with the validation target.
+                let target = origin.expand(wb, name);
+                portable::absolute_named_range(split_sheet_prefix(target).1)
+            }
+            Node::ScopedName { book: None, sheet: Some(sheet), name } => {
+                let qualified = format!("'{}'!{name}", sheet.replace('\'', "''"));
+                let target = origin.expand(wb, &qualified);
+                portable::absolute_named_range(split_sheet_prefix(target).1)
+            }
+            Node::Func(f, args) => matches!(f.as_str(),
+                "OFFSET" | "COUNTA" | "COUNT" | "ROWS" | "COLUMNS" | "SORT" | "UNIQUE" | "FILTER"
+            ) && args.iter().all(|arg| fixed(wb, origin, arg)),
+            _ => false,
         }
     }
-    match list_reference(wb, si, text, at) {
-        ListSrc::Reference(sheet, rect) => Some((sheet, rect)),
-        ListSrc::Invalid => None,
-        ListSrc::NotRef => dynamic_source_rect(wb, si, text, at),
+    if is_dynamic_ref_formula(expr) {
+        return true;
     }
+    if matches!(origin.scope, NameScope::Definition(_)) && expr.contains('[') {
+        // 不带目标坐标也能绑定到一个完整矩形，才可跨目标复用。
+        // 当前行或表内裸列随位置变化，不能复用首格的结果。
+        return !crate::table::expand_structured(wb, origin.sheet, expr)
+            .is_some_and(|s| parse_rect(split_sheet_prefix(&s).1).is_some());
+    }
+    func_args(expr, "OFFSET").is_some()
+        && !crate::formula::compile_at(expr, 0, 0).is_ok_and(|node| fixed(wb, origin, &node))
 }
 
 /// Membership for a single rule during a read-only validation pass. Compare the
 /// actual shifted expression so mixed, named and dynamic sources retain their anchors.
 pub struct ListMembership<'a> {
-    wb: &'a crate::Workbook,
-    sheet: usize,
+    pass: ListPass<'a>,
+    fills: crate::refs::FillFormulas,
+    origin: ListOrigin,
     rule: &'a DataValidation,
-    expr: &'a str,
+    source: Option<ListSource<'a>>,
     inline_literal: Option<std::borrow::Cow<'a, str>>,
     allow_unquoted: bool,
     portable_original: Option<&'a str>,
     shift_invariant: bool,
     last_expression: Option<String>,
-    uses_indirect: bool,
+    target_dependent: bool,
     items: Option<std::sync::Arc<std::collections::HashSet<String>>>,
 }
 
@@ -1618,23 +1499,28 @@ impl<'a> ListMembership<'a> {
         let portable_original = portable::original(wb, si, dv);
         let inline_literal = inline_list_literal(&dv.f1);
         let allow_unquoted = !dv.f1.trim().starts_with('=');
-        let expr = list_expression(wb, si, dv);
-        let uses_indirect = inline_literal.is_none()
-            && (expr.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"INDIRECT"))
-                || is_dynamic_ref_formula(expr));
-        let shift_invariant = portable_original.is_none()
-            && (inline_literal.is_some()
-                || (!uses_indirect && crate::cf::shift_formula(expr, 1, 1) == expr));
+        let mut origin = ListOrigin::cell(si);
+        let source = if portable_original.is_some() || inline_literal.is_some() {
+            None
+        } else {
+            origin.source(wb, &dv.f1, None)
+        };
+        let target_dependent = source.as_ref().is_some_and(|s| target_dependent(wb, origin, s.expr));
+        let shift_invariant = inline_literal.is_some()
+            || (!target_dependent && source.as_ref().is_some_and(|s| {
+                s.filters.is_empty() && shift_list_formula(s.expr, 1, 1, None) == s.expr
+            }));
         Self {
-            wb,
-            sheet: si,
+            pass: ListPass::new(wb),
+            fills: Default::default(),
+            origin,
             rule: dv,
-            expr,
+            source,
             inline_literal,
             allow_unquoted,
             portable_original,
             shift_invariant,
-            uses_indirect,
+            target_dependent,
             last_expression: None,
             items: None,
         }
@@ -1642,7 +1528,7 @@ impl<'a> ListMembership<'a> {
 
     pub fn contains(&mut self, value: &Value, r: u32, c: u32) -> Option<bool> {
         if let Some(original) = self.portable_original {
-            return portable::next_choices(self.wb, self.sheet, original, r, c)
+            return portable::next_choices(&mut self.pass, self.origin.sheet, original, r, c)
                 .map(|choices| match value {
                     Value::Empty => self.rule.allow_blank,
                     Value::Text(s) if self.rule.multi_select => {
@@ -1658,25 +1544,28 @@ impl<'a> ListMembership<'a> {
             }
         } else if self.shift_invariant {
             if self.last_expression.is_none() {
+                let (ar, ac) = range_anchor(self.rule, r, c);
                 self.items = cached_list_set_for_shifted(
-                    self.wb,
-                    self.sheet,
-                    self.expr,
+                    &mut self.pass,
+                    self.origin,
+                    self.source.as_ref()?.expr,
                     (r, c),
+                    (r - ar, c - ac),
                     self.allow_unquoted,
                 );
                 self.last_expression = Some(String::new());
             }
         } else {
             let (ar, ac) = range_anchor(self.rule, r, c);
-            let expr = crate::cf::shift_formula(self.expr, r - ar, c - ac);
-            // INDIRECT may depend on the evaluation cell even when its text is unchanged (ROW or R1C1).
-            if self.uses_indirect || self.last_expression.as_ref() != Some(&expr) {
+            let source = self.source.as_ref()?.at((r - ar, c - ac))?;
+            let expr = shift_list_formula(source, r - ar, c - ac, Some(&mut self.fills));
+            if self.target_dependent || self.last_expression.as_ref() != Some(&expr) {
                 self.items = cached_list_set_for_shifted(
-                    self.wb,
-                    self.sheet,
+                    &mut self.pass,
+                    self.origin,
                     &expr,
                     (r, c),
+                    (r - ar, c - ac),
                     self.allow_unquoted,
                 );
                 self.last_expression = Some(expr);
@@ -1932,10 +1821,11 @@ fn cached_inline_list_set(literal: &str) -> std::sync::Arc<std::collections::Has
 }
 
 fn cached_list_set_for_shifted(
-    wb: &crate::model::Workbook,
-    si: usize,
+    pass: &mut ListPass<'_>,
+    origin: ListOrigin,
     shifted: &str,
     at: (u32, u32),
+    delta: (u32, u32),
     allow_unquoted: bool,
 ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
     if shifted.is_empty() {
@@ -1944,56 +1834,51 @@ fn cached_list_set_for_shifted(
     if let Some(inner) = shifted.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         return Some(cached_inline_list_set(&undouble_quotes(inner)));
     }
-    let reference = list_reference(wb, si, shifted, at);
-    if matches!(reference, ListSrc::Invalid) {
-        return None;
-    }
-    let resolved_rect = match reference {
-        ListSrc::Reference(sheet, rect) => Some((sheet, rect)),
-        ListSrc::NotRef => dynamic_source_rect(wb, si, shifted, at),
-        ListSrc::Invalid => None,
-    };
-    if let Some((sheet, rect)) = resolved_rect {
-        thread_local! {
-            static RECT_CACHE: std::cell::RefCell<Vec<CachedRectEntry>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+    let (sheet, rect) = match list_reference(pass, origin, shifted, at, delta) {
+        ListSrc::Reference(sheet, rect) => (sheet, rect),
+        ListSrc::Empty => return Some(Default::default()),
+        ListSrc::Invalid => return None,
+        ListSrc::NotRef => {
+            return allow_unquoted.then(|| inline_items_unquoted(shifted)).flatten()
+                .map(|v| std::sync::Arc::new(v.into_iter().collect()));
         }
-        return RECT_CACHE.with(|cell| {
-            let mut cache = cell.borrow_mut();
-            let cur_ver = sheet.cell_version();
-            if let Some(pos) = cache.iter().position(|e| {
-                e.sheet_id == sheet.identity
-                    && e.rect == rect
-                    && (&e.last_version == cur_ver || slabs_match_rect(sheet, rect, &e.slabs))
-            }) {
-                cache[pos].last_version = cur_ver.clone();
-                let arc = cache[pos].set.clone();
-                if pos != 0 {
-                    cache.swap(0, pos);
-                }
-                return Some(arc);
-            }
-            let set = std::sync::Arc::new(collect_rect_set(sheet, rect));
-            let slabs = rect_slabs(sheet, rect);
-            if cache.len() >= 64 {
-                cache.pop();
-            }
-            cache.insert(
-                0,
-                CachedRectEntry {
-                    sheet_id: sheet.identity,
-                    rect,
-                    last_version: cur_ver.clone(),
-                    slabs,
-                    set: set.clone(),
-                },
-            );
-            Some(set)
-        });
+    };
+    thread_local! {
+        static RECT_CACHE: std::cell::RefCell<Vec<CachedRectEntry>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    dynamic_source(wb, si, shifted, at)
-        .or_else(|| allow_unquoted.then(|| inline_items_unquoted(shifted)).flatten())
-        .map(|v| std::sync::Arc::new(v.into_iter().collect()))
+    RECT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let cur_ver = sheet.cell_version();
+        if let Some(pos) = cache.iter().position(|e| {
+            e.sheet_id == sheet.identity
+                && e.rect == rect
+                && (&e.last_version == cur_ver || slabs_match_rect(sheet, rect, &e.slabs))
+        }) {
+            cache[pos].last_version = cur_ver.clone();
+            let arc = cache[pos].set.clone();
+            if pos != 0 {
+                cache.swap(0, pos);
+            }
+            return Some(arc);
+        }
+        let set = std::sync::Arc::new(collect_rect_set(sheet, rect));
+        let slabs = rect_slabs(sheet, rect);
+        if cache.len() >= 64 {
+            cache.pop();
+        }
+        cache.insert(
+            0,
+            CachedRectEntry {
+                sheet_id: sheet.identity,
+                rect,
+                last_version: cur_ver.clone(),
+                slabs,
+                set: set.clone(),
+            },
+        );
+        Some(set)
+    })
 }
 
 pub fn cached_list_set_wb(
@@ -2003,18 +1888,20 @@ pub fn cached_list_set_wb(
     r: u32,
     c: u32,
 ) -> Option<std::sync::Arc<std::collections::HashSet<String>>> {
+    let mut pass = ListPass::new(wb);
     if let Some(original) = portable::original(wb, si, dv) {
-        return portable::next_choices(wb, si, original, r, c)
+        return portable::next_choices(&mut pass, si, original, r, c)
             .map(|choices| std::sync::Arc::new(choices.into_iter().collect()));
     }
     if let Some(literal) = inline_list_literal(&dv.f1) {
         return Some(cached_inline_list_set(&literal));
     }
     let allow_unquoted = !dv.f1.trim().starts_with('=');
-    let expr = list_expression(wb, si, dv);
+    let mut origin = ListOrigin::cell(si);
     let (ar, ac) = range_anchor(dv, r, c);
-    let shifted = crate::cf::shift_formula(expr, r - ar, c - ac);
-    cached_list_set_for_shifted(wb, si, &shifted, (r, c), allow_unquoted)
+    let expr = origin.source(wb, &dv.f1, None)?.at((r - ar, c - ac))?;
+    let shifted = shift_list_formula(expr, r - ar, c - ac, None);
+    cached_list_set_for_shifted(&mut pass, origin, &shifted, (r, c), (r - ar, c - ac), allow_unquoted)
 }
 
 /// 带工作簿上下文的校验入口：列表来源可解析为命名区域或跨表区域，并复用版本安全的候选集合缓存。

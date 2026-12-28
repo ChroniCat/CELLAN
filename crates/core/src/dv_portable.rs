@@ -1,7 +1,7 @@
 //! A regular Excel list can write a complete next selection. The hidden sheet
 //! recalculates these strings after each edit, with no macros or event handlers.
 use super::{
-    DataValidation, DvKind, inline_items, inline_items_unquoted, lookup_name, parse_rect,
+    DataValidation, DvKind, ListPass, inline_items, inline_items_unquoted, lookup_name, parse_rect,
     split_sheet_prefix,
 };
 use crate::model::{Cell, CellRef, Sheet, Value, Workbook, cell_name, col_label};
@@ -203,7 +203,7 @@ fn source_expression(wb: &Workbook, si: usize, expr: &crate::formula::Node) -> R
     })
 }
 
-fn absolute_named_range(s: &str) -> bool {
+pub(super) fn absolute_named_range(s: &str) -> bool {
     parse_rect(s).is_some()
         && s.split(':').all(|part| {
             let Some(s) = part.strip_prefix('$') else {
@@ -413,16 +413,17 @@ pub(super) fn original<'a>(wb: &'a Workbook, si: usize, rule: &DataValidation) -
 }
 
 fn source_options(
-    wb: &Workbook,
+    pass: &mut ListPass<'_>,
     si: usize,
     source: &str,
     row: u32,
     col: u32,
 ) -> Option<Vec<String>> {
-    let f1 = lookup_name(wb, si, source).unwrap_or(source);
-    super::resolve_list(wb, si, f1, (row, col)).or_else(|| {
+    // Helpers::rule already shifted the source for this target. Resolve names
+    // in their definition scope, without translating the references again.
+    super::resolve_list(pass, si, source, (row, col), (0, 0)).or_else(|| {
         use crate::formula::FValue;
-        match crate::formula::eval_formula(wb, si, source) {
+        match pass.portable_values(si, (row, col), source) {
             FValue::Array(values) => Some(
                 values
                     .data
@@ -439,17 +440,17 @@ fn source_options(
 }
 
 pub(super) fn next_choices(
-    wb: &Workbook,
+    pass: &mut ListPass<'_>,
     si: usize,
     source: &str,
     row: u32,
     col: u32,
 ) -> Option<Vec<String>> {
-    let options = source_options(wb, si, source, row, col)?;
+    let options = source_options(pass, si, source, row, col)?;
     if options.len() >= MAX_DROPDOWN {
         return None;
     }
-    let current = wb.sheets[si].value(row, col).display();
+    let current = pass.wb.sheets[si].value(row, col).display();
     let selected = super::selected_items(&current);
     let allowed: HashSet<&str> = options.iter().map(String::as_str).collect();
     let valid = super::valid_selected_items(&selected, |item| allowed.contains(item));
@@ -499,13 +500,14 @@ impl Helpers {
 
     fn rule(
         &mut self,
-        book: &Workbook,
+        pass: &mut ListPass<'_>,
         si: usize,
         rule: &DataValidation,
         row: u32,
         col: u32,
         anchor: (u32, u32),
     ) -> Result<DataValidation> {
+        let book = pass.wb;
         let sheet = &book.sheets[si];
         let raw = crate::refs::translate(
             &rule.f1,
@@ -518,7 +520,7 @@ impl Helpers {
         if matches!(src, Source::Reference(_))
             && self.checked_sources.insert((si, original.clone()))
         {
-            let items = source_options(book, si, &original, row, col);
+            let items = source_options(pass, si, &original, row, col);
             ensure!(
                 items.is_none_or(|items| items.len() < MAX_DROPDOWN),
                 "来源超过 32766 个选项，Excel 下拉还需为当前选择保留一项"
@@ -581,6 +583,7 @@ pub fn excel_multiselect_copy(book: &Workbook) -> Result<(Workbook, usize)> {
     let mut copy = book.clone();
     copy.calc_manual = false;
     let mut helpers = Helpers::new(book);
+    let mut pass = ListPass::new(book);
     let mut count = 0;
     for (si, sheet) in book.sheets.iter().enumerate() {
         if !sheet
@@ -626,7 +629,7 @@ pub fn excel_multiselect_copy(book: &Workbook) -> Result<(Workbook, usize)> {
                     for c in ac..=cc {
                         let updated =
                             helpers
-                                .rule(book, si, rule, r, c, (ar, ac))
+                                .rule(&mut pass, si, rule, r, c, (ar, ac))
                                 .with_context(|| {
                                     format!(
                                         "「{}」{} 的多选规则无法转换",

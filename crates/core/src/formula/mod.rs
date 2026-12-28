@@ -14,6 +14,7 @@ mod array_prefix;
 pub(crate) mod compiled;
 mod scalar_batch;
 mod dependency_batch;
+pub(crate) mod dv_source;
 pub(crate) mod lookup_cache;
 mod conditional_index;
 pub(crate) mod criteria_ranges;
@@ -1767,23 +1768,14 @@ impl NameIndex {
         Some(Self { by_lower })
     }
 
-    pub(super) fn find(&self, name: &str, si: usize, scoped: bool) -> Option<usize> {
+    fn entries(&self, name: &str) -> Option<&[(Option<usize>, usize)]> {
         let entries = if !name.bytes().any(|b| b.is_ascii_uppercase()) {
             self.by_lower.get(name)?
         } else {
             let low = name.to_ascii_lowercase();
             self.by_lower.get(low.as_str())?
         };
-        let mut global = None;
-        for &(scope, index) in entries {
-            if scope == Some(si) {
-                return Some(index);
-            }
-            if scope.is_none() && (!scoped || global.is_none()) {
-                global = Some(index);
-            }
-        }
-        global
+        Some(entries)
     }
 }
 
@@ -1924,7 +1916,6 @@ fn single_sheet_range(node: &Node) -> Option<(RefExpr, RefExpr)> {
 }
 
 type EvalEnvironment = Vec<std::sync::Arc<value::EnvFrame>>;
-type EvalFrame = (deps::CellKey, EvalEnvironment);
 
 struct RangeRemainder {
     range: RangeKey,
@@ -3693,14 +3684,86 @@ pub(super) fn dot_f64_8way(a: &[f64], b: &[f64]) -> f64 {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + ((acc[6] + acc[7]) + rem))
 }
 
-fn named_definition(wb: &Workbook, name: &str, si: usize, scoped: bool) -> Option<usize> {
-    let mut global = None;
-    for (index, (nm, scope, _)) in wb.names.iter().enumerate() {
-        if !nm.eq_ignore_ascii_case(name) { continue; }
-        if *scope == Some(si) { return Some(index); }
-        if scope.is_none() && (!scoped || global.is_none()) { global = Some(index); }
+/// Unqualified names in a formula definition belong to that definition,
+/// independently of the sheet used for relative cell references.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NameScope {
+    #[default]
+    Cell,
+    Definition(Option<usize>),
+}
+
+/// A name may itself contain a table reference. Use the same expansion for
+/// values, reference functions, range fast paths and dependency extraction.
+fn definition_source<'s>(
+    wb: &Workbook, tables: bool, si: usize, at: (u32, u32), formula: &'s str, delta: (u32, u32),
+) -> Cow<'s, str> {
+    let raw = formula.trim_start_matches('=');
+    let body = if delta == (0, 0) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(crate::refs::translate(raw, delta.0.into(), delta.1.into(), ""))
+    };
+    if tables && let Some(expanded) =
+        crate::table::expand_structured_at(wb, si, Some(at.0), Some(at.1), &body)
+    {
+        return Cow::Owned(expanded);
     }
-    global
+    body
+}
+
+impl NameScope {
+    pub(crate) fn resolve(
+        self,
+        wb: &Workbook,
+        index: Option<&NameIndex>,
+        name: &str,
+        sheet: usize,
+        qualified: bool,
+    ) -> Option<usize> {
+        self.resolve_with_shadow(wb, index, name, sheet, qualified).0
+    }
+
+    /// Also report a local definition that a producer using caller scope
+    /// could have captured inside a workbook definition. Do this in the
+    /// same lookup as evaluation, including on the name-index fast path.
+    fn resolve_with_shadow(
+        self,
+        wb: &Workbook,
+        index: Option<&NameIndex>,
+        name: &str,
+        sheet: usize,
+        qualified: bool,
+    ) -> (Option<usize>, bool) {
+        let local = match self {
+            Self::Definition(scope) if !qualified => scope,
+            _ => Some(sheet),
+        };
+        // Both the linear and indexed paths must choose the same entry.
+        // Preserve the existing tie break for duplicate global definitions.
+        let mut shadowed = false;
+        let mut pick = |(scope, i): (Option<usize>, usize), global: &mut Option<usize>| {
+            shadowed |= local.is_none() && scope == Some(sheet);
+            if scope.is_some() && scope == local {
+                return Some(i);
+            }
+            if scope.is_none() && (!qualified || global.is_none()) {
+                *global = Some(i);
+            }
+            None
+        };
+        let mut global = None;
+        let found = if let Some(index) = index {
+            index.entries(name).and_then(|entries| {
+                entries.iter().find_map(|&entry| pick(entry, &mut global))
+            })
+        } else {
+            wb.names.iter().enumerate().find_map(|(i, (key, scope, _))| {
+                if key.eq_ignore_ascii_case(name) { pick((*scope, i), &mut global) } else { None }
+            })
+        };
+        (found.or(global), shadowed)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3811,6 +3874,10 @@ pub struct Calc<'a> {
     cycle_tainted: FxHashSet<usize>,
     /// LET / LAMBDA 词法环境帧栈（`<= 4` 绑定内联零堆分配）
     env_stack: EvalEnvironment,
+    name_scope: NameScope,
+    /// Only validation lists translate relative references in nested names
+    /// from the rule anchor. A normal worksheet always uses (0, 0).
+    definition_delta: (u32, u32),
     /// 与 `env_stack` 对齐的轻量元数据栈（记录 LET 引用绑定身份与 LAMBDA 省略参数，无数据时 `None` 零分配）
     env_extra: Vec<Option<std::sync::Arc<EnvExtra>>>,
     /// 可复用 `EnvFrame` 空闲列表：非逃逸 `LET`/`LAMBDA` 调用退出时回收唯一所有权帧，消除热循环堆分配
@@ -3825,7 +3892,7 @@ pub struct Calc<'a> {
     active_names: FxHashSet<(usize, deps::CellKey, usize)>,
     named_calls: Vec<(usize, deps::CellKey, usize, Vec<FValue>)>,
     scheduling: bool,
-    requested: Option<EvalFrame>,
+    requested: Option<deps::CellKey>,
     range_remainder: Option<RangeRemainder>,
     /// 正在求值的单元格（供 ROW()/COLUMN() 用）
     cur: (u32, u32),
@@ -4130,7 +4197,7 @@ impl CallbackRunner {
                 calc.ref_offset = (0, 0);
                 calc.lambda_slots += *needed;
                 let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-                    calc.eval_node(&lam.body, si)
+                    calc.eval_lambda_body(lam, si)
                 });
                 calc.lambda_slots -= *needed;
                 calc.ref_offset = prev_off;
@@ -4398,6 +4465,8 @@ impl<'a> Calc<'a> {
             cycle_tainted: FxHashSet::default(),
             local_cycle_hits: 0,
             env_stack: Vec::new(),
+            name_scope: NameScope::Cell,
+            definition_delta: (0, 0),
             env_extra: Vec::new(),
             recycled_env_frames: Vec::new(),
             crop_floor: None,
@@ -4730,6 +4799,8 @@ impl<'a> Calc<'a> {
         self.active_names.clear();
         self.named_calls.clear();
         self.lambda_slots = 0;
+        self.name_scope = NameScope::Cell;
+        self.definition_delta = (0, 0);
         self.env_stack.clear();
         self.env_extra.clear();
         self.crop_floor = None;
@@ -5056,11 +5127,7 @@ impl<'a> Calc<'a> {
     }
 
     fn defined_name_index(&self, name: &str, si: usize, scoped: bool) -> Option<usize> {
-        if let Some(ref ix) = self.name_index {
-            ix.find(name, si, scoped)
-        } else {
-            named_definition(self.wb, name, si, scoped)
-        }
+        self.name_scope.resolve(self.wb, self.name_index.as_deref(), name, si, scoped)
     }
 
     fn eval_defined_name(&mut self, name: &str, si: usize, scoped: bool, reference: Option<&mut ReturnedRef>) -> FValue {
@@ -5089,29 +5156,43 @@ impl<'a> Calc<'a> {
         FValue::Error(ErrKind::Name)
     }
 
-    fn eval_definition(&mut self, index: usize, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
+    /// A cell or name owns its bindings. The current position, recursion
+    /// checks and caches remain shared. Move the stacks, never copy frames.
+    fn with_bindings<R>(&mut self, scope: NameScope, eval: impl FnOnce(&mut Self) -> R) -> R {
+        let caller = std::mem::replace(&mut self.name_scope, scope);
+        let env = std::mem::take(&mut self.env_stack);
+        let extra = std::mem::take(&mut self.env_extra);
+        let offset = std::mem::take(&mut self.ref_offset);
+        let result = eval(self);
+        self.ref_offset = offset;
+        self.env_extra = extra;
+        self.env_stack = env;
+        self.name_scope = caller;
+        result
+    }
+
+    fn with_definition<T>(
+        &mut self, index: usize, si: usize, visit: impl FnOnce(&mut Self, &Node, usize) -> T,
+    ) -> Result<T, ErrKind> {
         let key = (index, (self.cur_sheet, self.cur.0, self.cur.1), si);
-        if self.active_names.len() >= 32 || !self.active_names.insert(key) { return FValue::Error(ErrKind::Name); }
-        let body = self.wb.names[index].2.trim_start_matches('=');
-        let expanded = if self.has_tables && body.contains('[') {
-            crate::table::expand_structured_at(self.wb, si, Some(self.cur.0), Some(self.cur.1), body)
-        } else {
-            None
-        };
-        // DA-10: Lexical scoping — LET/LAMBDA locals must never leak into workbook Defined Names.
-        let saved_env = std::mem::take(&mut self.env_stack);
-        let saved_extra = std::mem::take(&mut self.env_extra);
-        let prev_off = self.ref_offset;
-        self.ref_offset = (0, 0);
-        let value = compiled::with_shifted(expanded.as_deref().unwrap_or(body), self.cur.0, self.cur.1, |node, dr, dc| {
-            self.ref_offset = (dr, dc);
-            self.eval_return_node(node, si, reference)
-        }).unwrap_or(FValue::Error(ErrKind::Name));
-        self.ref_offset = prev_off;
-        self.env_stack = saved_env;
-        self.env_extra = saved_extra;
+        if self.active_names.len() >= 32 || !self.active_names.insert(key) {
+            return Err(ErrKind::Name);
+        }
+        let (_, owner, formula) = &self.wb.names[index];
+        let body = definition_source(self.wb, self.has_tables, si, self.cur, formula, self.definition_delta);
+        let result = self.with_bindings(NameScope::Definition(*owner), |calc| {
+            compiled::with_shifted(&body, calc.cur.0, calc.cur.1, |node, dr, dc| {
+                calc.ref_offset = (dr, dc);
+                visit(calc, node, si)
+            })
+        });
         self.active_names.remove(&key);
-        value
+        result
+    }
+
+    fn eval_definition(&mut self, index: usize, si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
+        self.with_definition(index, si, |calc, node, sheet| calc.eval_return_node(node, sheet, reference))
+            .unwrap_or(FValue::Error(ErrKind::Name))
     }
 
     fn call_named_lambda_omitted(
@@ -5255,12 +5336,12 @@ impl<'a> Calc<'a> {
             self.scheduling = false;
             return ready;
         };
-        let outer = std::mem::take(&mut self.env_stack);
-        let outer_extra = std::mem::take(&mut self.env_extra);
-        let mut stack = vec![(frame, None::<(RangeRemainder, EvalEnvironment)>)];
+        // A dependency belongs to its own formula. Its caller's bindings
+        // are neither inputs to its cached value nor part of a retry.
+        let mut stack = vec![(frame, None::<RangeRemainder>)];
         let result = loop {
-            let ((key, env), remainder) = stack.last_mut().unwrap();
-            if let Some((cells, bindings)) = remainder {
+            let (key, remainder) = stack.last_mut().unwrap();
+            if let Some(cells) = remainder {
                 let next = cells.find(|key| {
                     let (si, row, col) = *key;
                     !self.has_memo(*key)
@@ -5272,30 +5353,23 @@ impl<'a> Calc<'a> {
                         })
                 });
                 if let Some(key) = next {
-                    let frame = (key, bindings.clone());
-                    stack.push((frame, None));
+                    stack.push((key, None));
                     continue;
                 }
                 *remainder = None;
             }
             self.remove_visiting(*key);
-            self.env_stack = std::mem::take(env);
-            self.env_extra = vec![None; self.env_stack.len()];
             let (si, r, c) = *key;
             let value = self.cell_value_inner(si, r, c, true);
-            *env = std::mem::take(&mut self.env_stack);
-            self.env_extra.clear();
             if let Some(dependency) = self.requested.take() {
                 self.insert_visiting(*key);
-                *remainder = self.range_remainder.take().map(|cells| (cells, dependency.1.clone()));
+                *remainder = self.range_remainder.take();
                 stack.push((dependency, None));
                 continue;
             }
             stack.pop();
             if stack.is_empty() { break value; }
         };
-        self.env_stack = outer;
-        self.env_extra = outer_extra;
         self.scheduling = false;
         result
     }
@@ -5353,7 +5427,7 @@ impl<'a> Calc<'a> {
         }
         if !evaluate {
             self.remove_visiting(key);
-            self.requested = Some((key, self.env_stack.clone()));
+            self.requested = Some(key);
             return FValue::Error(ErrKind::Ref);
         }
         let expanded = if self.has_tables && f_ref.has_bracket() {
@@ -5401,16 +5475,18 @@ impl<'a> Calc<'a> {
             };
             fast.unwrap_or_else(|| this.eval_node_shifted(node, si, dr, dc))
         };
-        let mut v = if let Some(ref exp) = expanded {
-            compiled::with_eval_str(exp, r, c, |node, dr, dc, kind| {
-                eval_dispatch(self, node, dr, dc, kind)
-            })
-            .unwrap_or_else(FValue::Error)
+        let evaluate_formula = |calc: &mut Self| {
+            let eval = |node: &Node, dr, dc, kind| eval_dispatch(calc, node, dr, dc, kind);
+            if let Some(ref exp) = expanded {
+                compiled::with_eval_str(exp, r, c, eval)
+            } else {
+                compiled::with_eval_ref(f_ref, r, c, eval)
+            }.unwrap_or_else(FValue::Error)
+        };
+        let mut v = if self.env_stack.is_empty() && self.name_scope == NameScope::Cell {
+            evaluate_formula(self)
         } else {
-            compiled::with_eval_ref(f_ref, r, c, |node, dr, dc, kind| {
-                eval_dispatch(self, node, dr, dc, kind)
-            })
-            .unwrap_or_else(FValue::Error)
+            self.with_bindings(NameScope::Cell, evaluate_formula)
         };
         if outside_scope && !matches!(v, FValue::Lambda(_)) {
             v = to_fvalue(cached_val);
@@ -6314,8 +6390,8 @@ impl<'a> Calc<'a> {
                             b_col_abs: true,
                         });
                     }
-                    let src = self.wb.names[idx].2.trim_start_matches('=');
-                    let parsed = compile_at(src, self.cur.0, self.cur.1).ok()?;
+                    let src = definition_source(self.wb, self.has_tables, si, self.cur, &self.wb.names[idx].2, self.definition_delta);
+                    let parsed = compile_at(&src, self.cur.0, self.cur.1).ok()?;
                     let (a, b) = single_sheet_range(&parsed)?;
                     return Some(ResolvedRange {
                         book: a.book.or(b.book).map(Cow::Owned),
@@ -6383,8 +6459,8 @@ impl<'a> Calc<'a> {
                             b_col_abs: true,
                         });
                     }
-                    let src = self.wb.names[idx].2.trim_start_matches('=');
-                    let parsed = compile_at(src, self.cur.0, self.cur.1).ok()?;
+                    let src = definition_source(self.wb, self.has_tables, target, self.cur, &self.wb.names[idx].2, self.definition_delta);
+                    let parsed = compile_at(&src, self.cur.0, self.cur.1).ok()?;
                     let (a, b) = single_sheet_range(&parsed)?;
                     let sheet = a
                         .sheet
@@ -7995,6 +8071,10 @@ impl<'a> Calc<'a> {
                     params,
                     required,
                     env_extra: self.env_extra.clone(),
+                    name_scope: match self.name_scope {
+                        NameScope::Cell => NameScope::Definition(Some(si)),
+                        scope => scope,
+                    },
                     body,
                     env: self.env_stack.clone(),
                 }))
@@ -21084,6 +21164,19 @@ impl<'a> Calc<'a> {
     }
 
     /// 应用一等公民 lambda（`<= 4` 参数使用内联栈帧，零 HashMap 堆分配）
+    fn eval_lambda_body(&mut self, lam: &value::LambdaVal, si: usize) -> FValue {
+        let caller = std::mem::replace(&mut self.name_scope, lam.name_scope);
+        // Arguments were evaluated by the caller. A local closure keeps
+        // its own sheet even when passed through LET or a MAP callback.
+        let sheet = match lam.name_scope {
+            NameScope::Definition(Some(owner)) => owner,
+            _ => si,
+        };
+        let result = self.eval_node(&lam.body, sheet);
+        self.name_scope = caller;
+        result
+    }
+
     fn apply_lambda_val(
         &mut self,
         lam: &crate::formula::value::LambdaVal,
@@ -21166,7 +21259,7 @@ impl<'a> Calc<'a> {
         self.ref_offset = (0, 0);
         self.lambda_slots += needed;
         let out = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            self.eval_node(&lam.body, si)
+            self.eval_lambda_body(lam, si)
         });
         self.lambda_slots -= needed;
         self.ref_offset = prev_off;
@@ -21340,24 +21433,7 @@ impl<'a> Calc<'a> {
             }
             Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
-                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
-                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                        return false;
-                    }
-                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                    let ok = compile_at(&src, self.cur.0, self.cur.1).is_ok_and(|parsed| {
-                        let prev_off = self.ref_offset;
-                        let saved_env = std::mem::take(&mut self.env_stack);
-                        let saved_extra = std::mem::take(&mut self.env_extra);
-                        self.ref_offset = (0, 0);
-                        let r = self.node_is_valid_ref(&parsed, si);
-                        self.ref_offset = prev_off;
-                        self.env_stack = saved_env;
-                        self.env_extra = saved_extra;
-                        r
-                    });
-                    self.active_names.remove(&key);
-                    ok
+                    self.with_definition(idx, si, Self::node_is_valid_ref).unwrap_or(false)
                 } else {
                     self.has_tables && crate::table::find_table_data_range(self.wb, n).is_some()
                 }
@@ -21373,24 +21449,7 @@ impl<'a> Calc<'a> {
                 let Some(idx) = self.defined_name_index(name, target, true) else {
                     return false;
                 };
-                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), target);
-                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                    return false;
-                }
-                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                let ok = compile_at(&src, self.cur.0, self.cur.1).is_ok_and(|parsed| {
-                    let prev_off = self.ref_offset;
-                    let saved_env = std::mem::take(&mut self.env_stack);
-                    let saved_extra = std::mem::take(&mut self.env_extra);
-                    self.ref_offset = (0, 0);
-                    let r = self.node_is_valid_ref(&parsed, target);
-                    self.ref_offset = prev_off;
-                    self.env_stack = saved_env;
-                    self.env_extra = saved_extra;
-                    r
-                });
-                self.active_names.remove(&key);
-                ok
+                self.with_definition(idx, target, Self::node_is_valid_ref).unwrap_or(false)
             }
             _ => self.resolve_node_rect(node, si).is_ok(),
         }
@@ -21437,24 +21496,7 @@ impl<'a> Calc<'a> {
             }
             Node::Name(n) if !self.env_stack.iter().rev().any(|e| e.contains_key(n)) => {
                 if let Some(idx) = self.defined_name_index(n, si, false) {
-                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
-                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                        return Err(ErrKind::Name);
-                    }
-                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                    let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
-                        let prev_off = self.ref_offset;
-                        let saved_env = std::mem::take(&mut self.env_stack);
-                        let saved_extra = std::mem::take(&mut self.env_extra);
-                        self.ref_offset = (0, 0);
-                        let r = self.count_areas(&parsed, si);
-                        self.ref_offset = prev_off;
-                        self.env_stack = saved_env;
-                        self.env_extra = saved_extra;
-                        r
-                    });
-                    self.active_names.remove(&key);
-                    res
+                    self.with_definition(idx, si, Self::count_areas)?
                 } else if self.has_tables
                     && crate::table::find_table_data_range(self.wb, n).is_some()
                 {
@@ -21472,24 +21514,7 @@ impl<'a> Calc<'a> {
                 let Some(idx) = self.defined_name_index(name, target, true) else {
                     return Err(ErrKind::Name);
                 };
-                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), target);
-                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                    return Err(ErrKind::Name);
-                }
-                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
-                    let prev_off = self.ref_offset;
-                    let saved_env = std::mem::take(&mut self.env_stack);
-                    let saved_extra = std::mem::take(&mut self.env_extra);
-                    self.ref_offset = (0, 0);
-                    let r = self.count_areas(&parsed, target);
-                    self.ref_offset = prev_off;
-                    self.env_stack = saved_env;
-                    self.env_extra = saved_extra;
-                    r
-                });
-                self.active_names.remove(&key);
-                res
+                self.with_definition(idx, target, Self::count_areas)?
             }
             _ => match self.resolve_node_rect(node, si) {
                 Ok(_) => Ok(1),
@@ -21813,24 +21838,7 @@ impl<'a> Calc<'a> {
                         .ok_or(ErrKind::Ref);
                 }
                 if let Some(idx) = self.defined_name_index(n, si, false) {
-                    let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), si);
-                    if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                        return Err(ErrKind::Name);
-                    }
-                    let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                    let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
-                        let prev_off = self.ref_offset;
-                        let saved_env = std::mem::take(&mut self.env_stack);
-                        let saved_extra = std::mem::take(&mut self.env_extra);
-                        self.ref_offset = (0, 0);
-                        let r = self.resolve_node_rect(&parsed, si);
-                        self.ref_offset = prev_off;
-                        self.env_stack = saved_env;
-                        self.env_extra = saved_extra;
-                        r
-                    });
-                    self.active_names.remove(&key);
-                    return res;
+                    return self.with_definition(idx, si, Self::resolve_node_rect)?;
                 }
                 if self.has_tables
                     && let Some((ti, (r1, c1, r2, c2))) =
@@ -21849,24 +21857,7 @@ impl<'a> Calc<'a> {
                 let Some(idx) = self.defined_name_index(name, target, true) else {
                     return Err(ErrKind::Name);
                 };
-                let key = (idx, (self.cur_sheet, self.cur.0, self.cur.1), target);
-                if self.active_names.len() >= 32 || !self.active_names.insert(key) {
-                    return Err(ErrKind::Name);
-                }
-                let src = self.wb.names[idx].2.trim_start_matches('=').to_string();
-                let res = compile_at(&src, self.cur.0, self.cur.1).and_then(|parsed| {
-                    let prev_off = self.ref_offset;
-                    let saved_env = std::mem::take(&mut self.env_stack);
-                    let saved_extra = std::mem::take(&mut self.env_extra);
-                    self.ref_offset = (0, 0);
-                    let r = self.resolve_node_rect(&parsed, target);
-                    self.ref_offset = prev_off;
-                    self.env_stack = saved_env;
-                    self.env_extra = saved_extra;
-                    r
-                });
-                self.active_names.remove(&key);
-                res
+                self.with_definition(idx, target, Self::resolve_node_rect)?
             }
             Node::DynRange(a, b) => {
                 let (s1, r1a, c1a, r2a, c2a) = self.resolve_node_rect(a, si)?;
@@ -21971,54 +21962,7 @@ impl<'a> Calc<'a> {
                     };
                     Ok((idx, r1, c1, r2, c2))
                 }
-                FuncId::Offset if fargs.len() >= 3 => {
-                    let (idx, br1, bc1, br2, bc2) = self.resolve_node_rect(&fargs[0], si)?;
-                    let base_h = br2 - br1 + 1;
-                    let base_w = bc2 - bc1 + 1;
-                    let to_offset_i64 = |v: f64| -> Result<i64, ErrKind> {
-                        if !v.is_finite() {
-                            return Err(ErrKind::Ref);
-                        }
-                        let t = v.trunc();
-                        if !(-2_000_000.0..=2_000_000.0).contains(&t) {
-                            return Err(ErrKind::Ref);
-                        }
-                        Ok(t as i64)
-                    };
-                    let dr = to_offset_i64(self.eval_node(&fargs[1], si).to_number()?)?;
-                    let dc = to_offset_i64(self.eval_node(&fargs[2], si).to_number()?)?;
-                    let h = match fargs.get(3) {
-                        Some(n) if !matches!(n, Node::Empty) => {
-                            to_offset_i64(self.eval_node(n, si).to_number()?)?
-                        }
-                        _ => base_h,
-                    };
-                    let w = match fargs.get(4) {
-                        Some(n) if !matches!(n, Node::Empty) => {
-                            to_offset_i64(self.eval_node(n, si).to_number()?)?
-                        }
-                        _ => base_w,
-                    };
-                    if h == 0 || w == 0 {
-                        return Err(ErrKind::Ref);
-                    }
-                    let r0 = br1.checked_add(dr).ok_or(ErrKind::Ref)?;
-                    let c0 = bc1.checked_add(dc).ok_or(ErrKind::Ref)?;
-                    let (r1, r2) = if h > 0 {
-                        (r0, r0.checked_add(h - 1).ok_or(ErrKind::Ref)?)
-                    } else {
-                        (r0.checked_add(h + 1).ok_or(ErrKind::Ref)?, r0)
-                    };
-                    let (c1, c2) = if w > 0 {
-                        (c0, c0.checked_add(w - 1).ok_or(ErrKind::Ref)?)
-                    } else {
-                        (c0.checked_add(w + 1).ok_or(ErrKind::Ref)?, c0)
-                    };
-                    if r1 < 0 || c1 < 0 || r2 > 1_048_575 || c2 > 16_383 {
-                        return Err(ErrKind::Ref);
-                    }
-                    Ok((idx, r1, c1, r2, c2))
-                }
+                FuncId::Offset if fargs.len() >= 3 => self.resolve_offset_rect(fargs, si)?.ok_or(ErrKind::Ref),
                 FuncId::Indirect if !fargs.is_empty() => {
                     let txt = self.eval_node(&fargs[0], si).to_text()?;
                     let a1_style = match fargs.get(1) {
@@ -28362,17 +28306,6 @@ fn eval_data_table_pass(
 pub fn eval_cell(wb: &Workbook, si: usize, r: u32, c: u32) -> FValue {
     let mut calc = Calc::new(wb);
     calc.cell_value(si, r, c)
-}
-
-/// Resolve a validation formula after its relative references have been shifted
-/// for the target cell. Keep whole-row/column references sparse in the caller.
-pub(crate) fn validation_reference(wb: &Workbook, si: usize, at: (u32, u32), formula: &str) -> Option<deps::Rect> {
-    let node = compile_at(formula, at.0, at.1).ok()?;
-    let mut calc = Calc::new(wb);
-    calc.cur = at;
-    calc.cur_sheet = si;
-    let (sheet, r1, c1, r2, c2) = calc.resolve_node_rect(&node, si).ok()?;
-    Some(deps::Rect { sheet, r1, c1, r2, c2 })
 }
 
 /// 直接求一段公式文本（测试用）

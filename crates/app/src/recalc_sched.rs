@@ -3331,6 +3331,135 @@ mod tests {
         assert_eq!(host.ensure_visible_calls, 1);
     }
 
+    fn scoped_rate_host(index_names: bool, reverse: bool) -> MockRecalcHost {
+        let mut host = MockRecalcHost::new();
+        let wb = &mut host.wb;
+        wb.sheets[0].name = "First".into();
+        wb.sheets.push(Sheet::new("Second"));
+        for (r, amount) in [(0, 10.0), (1, 99.0)] {
+            wb.sheets[0].set(r, 0, Cell { value: Value::Number(amount), formula: None });
+        }
+        wb.names.extend([
+            ("Rate".into(), None, "First!$A$1".into()),
+            ("Rate".into(), Some(0), "First!$A$2".into()),
+            ("GlobalDoubleRate".into(), None, "Rate*2".into()),
+        ]);
+        // 三个名称走顺序查找，五个名称触发 NameIndex。与是否已有从属索引分开验证。
+        if index_names {
+            wb.names.extend([
+                ("Alias".into(), None, "GlobalDoubleRate".into()),
+                ("LocalDouble".into(), Some(0), "Rate*2".into()),
+            ]);
+        }
+        if reverse {
+            wb.names.reverse();
+        }
+        for sheet in &mut wb.sheets {
+            for (r, formula) in [(2, "=Rate"), (3, "=GlobalDoubleRate")] {
+                sheet.set(r, 1, Cell { value: Value::Empty, formula: Some(formula.into()) });
+            }
+        }
+        host
+    }
+
+    #[test]
+    fn named_precedents_trace_and_jump_use_definition_scope_across_sheets() {
+        let _env = crate::test_env::TestEnv::new("name-precedents-and-jump");
+        for index_names in [false, true] {
+            for reverse in [false, true] {
+                let mut host = scoped_rate_host(index_names, reverse);
+                recalc_all_and_deps_adaptive(&mut host);
+                assert_eq!(host.wb.sheet(0).value(2, 1), Value::Number(99.0));
+                assert_eq!(host.wb.sheet(1).value(2, 1), Value::Number(10.0));
+                for si in 0..2 {
+                    assert_eq!(host.wb.sheet(si).value(3, 1), Value::Number(20.0));
+                    host.sheet_idx = si;
+                    host.sel = (2, 1);
+                    host.sel_end = (3, 1);
+                    trace_precedents(&mut host);
+                    assert_eq!(host.analysis.trace_sheet_idx, si);
+                    if si == 0 {
+                        assert_eq!(host.analysis.trace_arrows, [
+                            ((1, 0, 1, 0), (2, 1)),
+                            ((0, 0, 0, 0), (3, 1)),
+                        ]);
+                        assert!(host.analysis.cross_sheet_traces.is_empty());
+                    } else {
+                        assert!(host.analysis.trace_arrows.is_empty());
+                        assert_eq!(host.analysis.cross_sheet_traces, [
+                            ((2, 1), vec![(0, 0, 0, 0, 0)]),
+                            ((3, 1), vec![(0, 0, 0, 0, 0)]),
+                        ]);
+                    }
+                }
+                for (si, row, source) in [(0, 2, 1), (0, 3, 0), (1, 2, 0), (1, 3, 0)] {
+                    host.sheet_idx = si;
+                    host.sel = (row, 1);
+                    host.sel_end = host.sel;
+                    jump_precedents_or_dependents(&mut host, true, false);
+                    assert_eq!((host.sheet_idx, host.sel, host.sel_end), (0, (source, 0), (source, 0)));
+                    assert!(host.extra_sel.is_empty());
+                }
+                assert_eq!(host.goto_history, [(0, 2, 1), (0, 3, 1), (1, 2, 1), (1, 3, 1)]);
+                assert_eq!(host.ensure_visible_calls, 4);
+            }
+        }
+    }
+
+    #[test]
+    fn named_dependents_trace_and_jump_agree_with_and_without_dependency_index() {
+        let _env = crate::test_env::TestEnv::new("name-dependents-and-jump");
+        for index_names in [false, true] {
+            for built in [false, true] {
+                let mut host = scoped_rate_host(index_names, true);
+                if built {
+                    recalc_all_and_deps_adaptive(&mut host);
+                } else {
+                    sheetcore::formula::recalc_all_force(&mut host.wb);
+                    host.calc.deps_built = false;
+                }
+                // First!A1 只被本表 B4 和另一表 B3:B4 引用。A2 只被本表 B3 引用。
+                host.sel = (0, 0);
+                host.sel_end = host.sel;
+                trace_dependents(&mut host);
+                assert_eq!(host.analysis.trace_arrows, [((0, 0, 0, 0), (3, 1))]);
+                assert_eq!(host.analysis.cross_sheet_traces.len(), 1);
+                host.analysis.cross_sheet_traces[0].1.sort_unstable();
+                assert_eq!(host.analysis.cross_sheet_traces, [
+                    ((0, 0), vec![(1, 2, 1, 2, 1), (1, 3, 1, 3, 1)]),
+                ]);
+                host.sel = (1, 0);
+                host.sel_end = host.sel;
+                trace_dependents(&mut host);
+                assert_eq!(host.analysis.trace_arrows, [((1, 0, 1, 0), (2, 1))]);
+                assert!(host.analysis.cross_sheet_traces.is_empty());
+                assert_eq!(host.calc.deps_built, built);
+                for (source, row) in [(0, 3), (1, 2)] {
+                    host.sel = (source, 0);
+                    host.sel_end = host.sel;
+                    jump_precedents_or_dependents(&mut host, false, false);
+                    assert_eq!((host.sheet_idx, host.sel, host.sel_end), (0, (row, 1), (row, 1)));
+                    assert!(host.extra_sel.is_empty());
+                    assert!(host.calc.deps_built);
+                }
+                assert_eq!(host.goto_history, [(0, 0, 0), (0, 1, 0)]);
+                assert_eq!(host.ensure_visible_calls, 2);
+            }
+
+            // 无本表从属时跳到另一表的全部命中格，不能误选使用局部 Rate 的 First!B3。
+            let mut host = scoped_rate_host(index_names, false);
+            host.wb.sheets[0].set(3, 1, Cell { value: Value::Empty, formula: None });
+            recalc_all_and_deps_adaptive(&mut host);
+            jump_precedents_or_dependents(&mut host, false, false);
+            assert_eq!(host.sheet_idx, 1);
+            let mut selected = host.sel_rects();
+            selected.sort_unstable();
+            assert_eq!(selected, [(2, 1, 2, 1), (3, 1, 3, 1)]);
+            assert_eq!(host.goto_history, [(0, 0, 0)]);
+            assert_eq!(host.ensure_visible_calls, 1);
+        }
+    }
+
     #[test]
     fn recalc_filter_hidden_on_recomputes_subtotal_visibility_formulas() {
         let mut host = MockRecalcHost::new();

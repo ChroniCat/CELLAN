@@ -9684,6 +9684,9 @@ fn key_event_alt(key: egui::Key) -> egui::Event {
     }
 }
 
+#[cfg(test)]
+mod dv_offset_tests;
+
 fn app_with_list(ratings: &str) -> (egui::Context, Box<SheetApp>) {
     let ctx = egui::Context::default();
     let mut app = SheetApp::new_with_context(&ctx, None);

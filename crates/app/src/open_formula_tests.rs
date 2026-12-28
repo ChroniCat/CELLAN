@@ -893,3 +893,84 @@ fn h14_signed_workbook_skips_auto_open_and_idle_xlinks_and_pivot_refresh() {
         "signed workbook pivot table must NOT be silently recomputed on open/idle"
     );
 }
+
+#[test]
+fn completed_xlsx_refreshes_shadowed_name_and_downstream_without_forcing_ordinary_names() {
+    let env = TestEnv::new("open-formula-name-scope");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (case, shadowed, manual) in [
+        ("ordinary", false, false),
+        ("manual-shadow", true, true),
+        ("auto-shadow", true, false),
+    ] {
+        let path = env.path(&format!("{case}.xlsx"));
+        // No fullCalcOnLoad, forceFullCalc, missing cache or calculate-always cell.
+        // The package used by write_fixture has one sheet and no definedNames.
+        let calc_pr = if manual {
+            r#"<calcPr calcMode="manual" calcId="191029"/>"#
+        } else {
+            COMPLETED
+        };
+        let rate = if shadowed {
+            // A producer evaluating the global definition with the calling sheet's
+            // local Rate would have produced 99 * 2, just like the ordinary control.
+            r#"<definedName name="Rate">10</definedName><definedName name="Rate" localSheetId="0">99</definedName>"#
+        } else {
+            // A producer without TEXTBEFORE legitimately cached 99 via IFERROR.
+            // This ordinary nested name must retain its cache until an explicit F9.
+            r#"<definedName name="Rate">IFERROR(LEN(_xlfn.TEXTBEFORE("0123456789 x"," ")),99)</definedName>"#
+        };
+        let definitions_and_calc = format!(
+            r#"<definedNames>{rate}<definedName name="GlobalDoubleRate">Rate*2</definedName></definedNames>{calc_pr}"#
+        );
+        write_fixture(
+            &path,
+            &definitions_and_calc,
+            "<f>GlobalDoubleRate</f>",
+            Some(198),
+            199,
+            1,
+        );
+        // Verify the raw import independently of the app worker, before any F9.
+        {
+            let (raw, diag) = sheetcore::xlsx::load_diag(&path).unwrap();
+            assert_eq!(raw.calc_manual, manual, "{case}");
+            assert!(!raw.calc_pending && !raw.load_incomplete, "{case}");
+            assert!(crate::open_formulas::diag_allows_cached_open(&diag), "{case}");
+            assert!(diag.open_formula_cache.declared_current, "{case}");
+            assert!(diag.open_formula_cache.dirty_formulas.is_empty(), "{case}");
+            assert_eq!(raw.sheet(0).value(0, 1), Value::Number(198.0), "{case}");
+            assert_eq!(raw.sheet(0).value(0, 2), Value::Number(199.0), "{case}");
+        }
+
+        let (mut app, ctx) = start_open(&path);
+        let texts = settle(&mut app, &ctx, &path);
+        assert_eq!(app.doc.calc.manual_calc, manual, "{case}");
+        assert_eq!(app.wb.calc_manual, manual, "{case}");
+        let (b, c) = if shadowed && !manual {
+            ("20", "21")
+        } else {
+            ("198", "199")
+        };
+        // D1 witnesses accidental full recalculation, including on the shadowed path.
+        check_row(&app, b, c, LEGACY_TEXT);
+        assert!(texts.iter().any(|s| s == c), "{case}");
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::F9,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let texts = settle(&mut app, &ctx, &path);
+        check_row(&app, "20", "21", RECALCULATED_TEXT);
+        assert!(texts.iter().any(|s| s == "21"), "{case}");
+        assert_eq!(app.doc.calc.manual_calc, manual, "{case}");
+        assert_eq!(app.wb.calc_manual, manual, "{case}");
+    }
+}

@@ -9,6 +9,9 @@ use std::collections::{HashMap, BTreeMap};
 use std::path::Path;
 
 mod carry;
+mod structured;
+#[cfg(test)]
+mod structured_tests;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Table {
@@ -711,70 +714,6 @@ fn attach_with_tables_inner(
 /// 返回 Excel 的错误值文本（`#REF!`/`#VALUE!`），不能静默改成别的区域。
 /// 结构化引用里的单引号是列名转义符，不是字符串/表名引号；
 /// 只有 `'Sheet 1'!` 这类真正的工作表限定符才应跳过。
-fn split_quoted_structured(text: &str) -> Vec<(bool, &str)> {
-    let bytes = text.as_bytes();
-    let mut out: Vec<(bool, &str)> = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            if i > start {
-                out.push((false, &text[start..i]));
-            }
-            let mut j = i + 1;
-            let mut end = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'"' {
-                    if j + 1 < bytes.len() && bytes[j + 1] == b'"' {
-                        j += 2;
-                        continue;
-                    } else {
-                        end = j + 1;
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            out.push((true, &text[i..end]));
-            start = end;
-            i = j + 1;
-            continue;
-        }
-        if b == b'\'' {
-            // 先看这是否是 `'Sheet'!` / `'Start 1:End 3'!`。
-            let mut j = i + 1;
-            let mut end = i + 1;
-            while j < bytes.len() {
-                if bytes[j] == b'\'' {
-                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                        j += 2;
-                        continue;
-                    } else {
-                        end = j + 1;
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if j + 1 < bytes.len() && bytes[j + 1] == b'!' {
-                if i > start {
-                    out.push((false, &text[start..i]));
-                }
-                out.push((true, &text[i..end]));
-                start = end;
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if start < text.len() {
-        out.push((false, &text[start..]));
-    }
-    out
-}
-
 pub fn expand_structured(wb: &crate::model::Workbook, si: usize, body: &str) -> Option<String> {
     expand_structured_at(wb, si, None, None, body)
 }
@@ -782,25 +721,6 @@ pub fn expand_structured(wb: &crate::model::Workbook, si: usize, body: &str) -> 
 /// 列名比较：表格列名在 Excel 中不区分大小写。
 fn same_col_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
-}
-
-/// 结构化引用列名的转义：`[ ] # ' @` 在公式里用单引号转义。
-fn unescape_ident<'a>(s: &'a str) -> std::borrow::Cow<'a, str> {
-    if !s.as_bytes().contains(&b'\'') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(ch) = it.next() {
-        if ch == '\'' {
-            if let Some(next) = it.next() {
-                out.push(next);
-                continue;
-            }
-        }
-        out.push(ch);
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 fn escape_ident(s: &str) -> String {
@@ -854,98 +774,8 @@ fn needs_structured_brackets(col: &str) -> bool {
 }
 
 fn needs_outer_column_brackets(col: &str) -> bool {
-    col.contains(',') || col.contains(':')
-}
-
-fn replace_col_token(
-    text: &str,
-    old: &str,
-    new: &str,
-    bracket_if_needed: bool,
-    outer_single: bool,
-) -> Option<String> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    let lead = text.len() - text.trim_start().len();
-    let trail = text.len() - text.trim_end().len();
-    let core = &text[lead..text.len().saturating_sub(trail)];
-    let unescaped = unescape_ident(core);
-    if unescaped.is_empty() || !same_col_name(&unescaped, old) {
-        return None;
-    }
-    let escaped = escape_ident(new);
-    let wrap = bracket_if_needed
-        && if outer_single {
-            needs_outer_column_brackets(new)
-        } else {
-            needs_structured_brackets(new)
-        };
-    let formatted = if wrap {
-        format!("[{escaped}]")
-    } else {
-        escaped
-    };
-    Some(format!(
-        "{}{}{}",
-        &text[..lead],
-        formatted,
-        &text[text.len() - trail..]
-    ))
-}
-
-/// 改写一个方括号组内部的列名；只替换完整列名，不碰 #Data/#This Row。
-/// `already_bracketed` 为真时说明当前切片本身已被一层 `[...]` 包裹，无需再补外层方括号。
-fn rename_specs(inner: &str, old: &str, new: &str, already_bracketed: bool) -> String {
-    if let Some(v) = replace_col_token(inner, old, new, !already_bracketed, true) {
-        return v;
-    }
-    let bytes = inner.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let (body, end) = match bracket_group(&inner[i..]) {
-                Some(v) => v,
-                None => {
-                    out.push('[');
-                    i += 1;
-                    continue;
-                }
-            };
-            out.push('[');
-            out.push_str(&rename_specs(body, old, new, true));
-            out.push(']');
-            i += end;
-        } else if bytes[i] == b'@' {
-            let rest = &inner[i + 1..];
-            if rest.starts_with('[') {
-                if let Some((body, end)) = bracket_group(rest) {
-                    out.push('@');
-                    out.push('[');
-                    out.push_str(&rename_specs(body, old, new, true));
-                    out.push(']');
-                    i += 1 + end;
-                    continue;
-                }
-            }
-            let end = rest
-                .find(|ch: char| ch == ',' || ch == ']' || ch == ':')
-                .unwrap_or(rest.len());
-            let token = &rest[..end];
-            out.push('@');
-            match replace_col_token(token, old, new, true, false) {
-                Some(v) => out.push_str(&v),
-                None => out.push_str(token),
-            }
-            i += 1 + end;
-        } else {
-            let ch = inner[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    // 只有内层方括号中的首尾空白属于列名，外层空白属于标点旁的排版。
+    col.trim() != col || col.contains(',') || col.contains(':')
 }
 
 /// 返回方括号组的内部切片和整个组的字节长度。
@@ -980,116 +810,8 @@ fn bracket_group(s: &str) -> Option<(&str, usize)> {
     None
 }
 
-fn rewrite_table_column_refs(
-    text: &str,
-    table: &str,
-    old: &str,
-    new: &str,
-    bare_inside: bool,
-) -> String {
-    let mut out = String::new();
-    let mut i = 0usize;
-    let bytes = text.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&text[start..i]);
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            let mut j = i + 1;
-            let mut closed = None;
-            while j < bytes.len() {
-                if bytes[j] == b'\'' {
-                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
-                        j += 2;
-                        continue;
-                    }
-                    closed = Some(j + 1);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(after_q) = closed
-                && bytes.get(after_q) == Some(&b'!')
-            {
-                out.push_str(&text[i..after_q + 1]);
-                i = after_q + 1;
-                continue;
-            }
-        }
-        if text.len() >= i + table.len()
-            && text.is_char_boundary(i)
-            && text.is_char_boundary(i + table.len())
-            && text[i..i + table.len()].eq_ignore_ascii_case(table)
-            && text[i + table.len()..].starts_with('[')
-            && (i == 0
-                || !text[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'))
-        {
-            // 表名匹配不区分大小写，但输出保留用户原文的写法。
-            out.push_str(&text[i..i + table.len()]);
-            if let Some((body, end)) = bracket_group(&text[i + table.len()..]) {
-                out.push('[');
-                out.push_str(&rename_specs(body, old, new, false));
-                out.push(']');
-                i += table.len() + end;
-                continue;
-            }
-        }
-        if bytes[i] == b'[' {
-            if let Some(after_ext) = crate::refs::consume_ext_qualifier(bytes, i) {
-                out.push_str(&text[i..after_ext]);
-                i = after_ext;
-                continue;
-            }
-            if let Some((body, end)) = bracket_group(&text[i..]) {
-                let prev_ok = i == 0
-                    || !text[..i]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ']'));
-                let after = text[i + end..].trim_start();
-                let looks_like_ext_book = after.starts_with('!')
-                    || after.starts_with('\'')
-                    || after
-                        .chars()
-                        .next()
-                        .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
-                if bare_inside && prev_ok && !looks_like_ext_book {
-                    out.push('[');
-                    out.push_str(&rename_specs(body, old, new, false));
-                    out.push(']');
-                } else {
-                    out.push_str(&text[i..i + end]);
-                }
-                i += end;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// 表格列重命名：更新表格定义及所有工作表中对该列的引用，保留稳定列 id。
-/// 只处理直接写出的列名；括号/单引号转义列名仍是未覆盖边界。
+/// 与求值共用结构化引用模板，按原文位置只替换确定的列名。
 pub fn rename_table_column(
     wb: &mut crate::model::Workbook,
     table_name: &str,
@@ -1111,7 +833,7 @@ pub fn rename_table_column(
     }) else {
         return false;
     };
-    let (idx, actual_name) = {
+    let (idx, rename) = {
         let t = &wb.sheets[si].tables[ti];
         let Some(idx) = t.columns.iter().position(|c| same_col_name(c, old)) else {
             return false;
@@ -1123,11 +845,11 @@ pub fn rename_table_column(
         {
             return false;
         }
-        (idx, t.name.clone())
+        (idx, structured::ColumnRename::new(t, old, new))
     };
     for (_, _, refers_to) in &mut wb.names {
         if refers_to.contains('[') {
-            let next = rewrite_table_column_refs(refers_to, &actual_name, old, new, false);
+            let next = rename.rewrite(refers_to, false);
             if *refers_to != next {
                 *refers_to = next;
                 wb.names_dirty = true;
@@ -1137,14 +859,17 @@ pub fn rename_table_column(
     for (sidx, sh) in wb.sheets.iter_mut().enumerate() {
         for t in &mut sh.tables {
             for definition in t.calculated_columns.values_mut() {
-                let renamed = rewrite_table_column_refs(definition, &actual_name, old, new, t.name.eq_ignore_ascii_case(&actual_name));
-                if *definition != renamed { *definition = renamed; sh.tables_dirty = true; }
+                let renamed = rename.rewrite(definition, t.name.eq_ignore_ascii_case(&rename.name));
+                if *definition != renamed {
+                    *definition = renamed;
+                    sh.tables_dirty = true;
+                }
             }
         }
         let table_ranges: Vec<(u32, u32, u32, u32)> = sh
             .tables
             .iter()
-            .filter(|t| t.name.eq_ignore_ascii_case(&actual_name))
+            .filter(|t| t.name.eq_ignore_ascii_case(&rename.name))
             .map(|t| t.range)
             .collect();
         let in_table = |ranges: &[(u32, u32, u32, u32)]| -> bool {
@@ -1160,7 +885,7 @@ pub fn rename_table_column(
             for rule in &mut blk.rules {
                 if rule.kind.rewrite_formulas(|f| {
                     if f.contains('[') {
-                        rewrite_table_column_refs(f, &actual_name, old, new, inside)
+                        rename.rewrite(f, inside)
                     } else {
                         f.to_string()
                     }
@@ -1174,14 +899,14 @@ pub fn rename_table_column(
             let inline_list = dv.kind == crate::dv::DvKind::List
                 && crate::dv::inline_list_literal(&dv.f1).is_some();
             if !inline_list && dv.f1.contains('[') {
-                let next = rewrite_table_column_refs(&dv.f1, &actual_name, old, new, inside);
+                let next = rename.rewrite(&dv.f1, inside);
                 if dv.f1 != next {
                     dv.f1 = next;
                     sh.dv_dirty = true;
                 }
             }
             if dv.f2.contains('[') {
-                let next = rewrite_table_column_refs(&dv.f2, &actual_name, old, new, inside);
+                let next = rename.rewrite(&dv.f2, inside);
                 if dv.f2 != next {
                     dv.f2 = next;
                     sh.dv_dirty = true;
@@ -1191,7 +916,7 @@ pub fn rename_table_column(
         for ch in &mut sh.charts {
             if ch.rewrite_refs_with(|f| {
                 if f.contains('[') {
-                    rewrite_table_column_refs(f, &actual_name, old, new, false)
+                    rename.rewrite(f, false)
                 } else {
                     f.to_string()
                 }
@@ -1207,7 +932,7 @@ pub fn rename_table_column(
                 if !f.contains('[') {
                     return None;
                 }
-                let nf = rewrite_table_column_refs(f, &actual_name, old, new, false);
+                let nf = rename.rewrite(f, false);
                 (nf != f).then(|| nf.into())
             })
         } else {
@@ -1236,7 +961,7 @@ pub fn rename_table_column(
                         let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
                             row >= r1 && row <= r2 && col >= c1 && col <= c2
                         });
-                        let nf = rewrite_table_column_refs(f, &actual_name, old, new, inside);
+                        let nf = rename.rewrite(f, inside);
                         if nf != f {
                             out.push((row, col, nf.into()));
                         }
@@ -1294,13 +1019,7 @@ pub fn rename_table_column(
                                         let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
                                             row >= r1 && row <= r2 && col >= c1 && col <= c2
                                         });
-                                        let nf = rewrite_table_column_refs(
-                                            &buf,
-                                            &actual_name,
-                                            old,
-                                            new,
-                                            inside,
-                                        );
+                                        let nf = rename.rewrite(&buf, inside);
                                         if nf != buf {
                                             out.push((row, col, nf.into()));
                                         }
@@ -1890,143 +1609,6 @@ pub fn fill_calculated_column(
     filled
 }
 
-
-#[derive(Clone)]
-enum StructuredPiece {
-    Literal(usize, usize),
-    BareThisRow { inner: (usize, usize) },
-    BareOther { raw: (usize, usize), inner: (usize, usize) },
-    Named { raw: (usize, usize), name: (usize, usize), inner: (usize, usize) },
-}
-
-#[derive(Clone)]
-struct ParsedStructuredTemplate {
-    has_candidates: bool,
-    pieces: Vec<StructuredPiece>,
-}
-
-fn parse_structured_template(body: &str) -> ParsedStructuredTemplate {
-    let mut pieces = Vec::new();
-    let mut has_candidates = false;
-    let push_lit = |pieces: &mut Vec<StructuredPiece>, a: usize, b: usize| {
-        if a >= b {
-            return;
-        }
-        if let Some(StructuredPiece::Literal(_, prev_b)) = pieces.last_mut()
-            && *prev_b == a
-        {
-            *prev_b = b;
-        } else {
-            pieces.push(StructuredPiece::Literal(a, b));
-        }
-    };
-    let mut start = 0usize;
-    let optional = crate::lambda_optional::bracket_ranges(body);
-    for decl in optional.into_iter().chain(std::iter::once(body.len()..body.len())) {
-        let mut seg_off = start;
-        for (in_quote, seg) in split_quoted_structured(&body[start..decl.start]) {
-            let seg_len = seg.len();
-            if in_quote || !seg.as_bytes().contains(&b'[') {
-                push_lit(&mut pieces, seg_off, seg_off + seg_len);
-                seg_off += seg_len;
-                continue;
-            }
-            let bytes = seg.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'['
-                    && let Some((inner, end_len)) = bracket_group(&seg[i..])
-                {
-                    let inner_start = seg_off + i + 1;
-                    let inner_end = inner_start + inner.len();
-                    let is_this_row = inner.trim_start().starts_with('@')
-                        || inner
-                            .as_bytes()
-                            .windows(9)
-                            .any(|w| w.eq_ignore_ascii_case(b"#THIS ROW"));
-                    if is_this_row {
-                        has_candidates = true;
-                        pieces.push(StructuredPiece::BareThisRow {
-                            inner: (inner_start, inner_end),
-                        });
-                        i += end_len;
-                        continue;
-                    }
-                    let after = seg[i + end_len..].trim_start();
-                    let looks_like_ext_book = after.starts_with('!')
-                        || after.starts_with('\'')
-                        || after
-                            .chars()
-                            .next()
-                            .is_some_and(|ch| ch.is_alphabetic() || ch == '_');
-                    if !looks_like_ext_book {
-                        has_candidates = true;
-                        pieces.push(StructuredPiece::BareOther {
-                            raw: (seg_off + i, seg_off + i + end_len),
-                            inner: (inner_start, inner_end),
-                        });
-                        i += end_len;
-                        continue;
-                    }
-                }
-                let ch0 = if b < 0x80 {
-                    b as char
-                } else {
-                    seg[i..].chars().next().unwrap()
-                };
-                if ch0.is_alphanumeric() || matches!(ch0, '_' | '.' | '\\') {
-                    let ident_start = i;
-                    i += ch0.len_utf8();
-                    while i < bytes.len() {
-                        let nb = bytes[i];
-                        if nb < 0x80 {
-                            if nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'.' | b'\\') {
-                                i += 1;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            let ch = seg[i..].chars().next().unwrap();
-                            if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\') {
-                                i += ch.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if i < bytes.len()
-                        && bytes[i] == b'['
-                        && let Some((inner, end_len)) = bracket_group(&seg[i..])
-                    {
-                        has_candidates = true;
-                        let inner_start = seg_off + i + 1;
-                        pieces.push(StructuredPiece::Named {
-                            raw: (seg_off + ident_start, seg_off + i + end_len),
-                            name: (seg_off + ident_start, seg_off + i),
-                            inner: (inner_start, inner_start + inner.len()),
-                        });
-                        i += end_len;
-                        continue;
-                    }
-                    push_lit(&mut pieces, seg_off + ident_start, seg_off + i);
-                    continue;
-                }
-                let clen = ch0.len_utf8();
-                push_lit(&mut pieces, seg_off + i, seg_off + i + clen);
-                i += clen;
-            }
-            seg_off += seg_len;
-        }
-        push_lit(&mut pieces, decl.start, decl.end);
-        start = decl.end;
-    }
-    ParsedStructuredTemplate {
-        has_candidates,
-        pieces,
-    }
-}
-
 /// 带当前公式位置的结构化引用展开。`cur_row`/`cur_col` 决定 `@` / `#This Row`
 /// 的归属表；同一行有多张表时必须用公式列定位，不能取第一张。
 pub fn expand_structured_at(
@@ -2039,105 +1621,51 @@ pub fn expand_structured_at(
     if !body.as_bytes().contains(&b'[') {
         return None;
     }
-    // Pure syntax-only 64-slot thread-local template cache: reuses bracket/quote lexing
-    // across 100k calculated-column rows sharing the same formula without depending on workbook state.
-    thread_local! {
-        static TEMPLATE_CACHE: std::cell::RefCell<Vec<(String, std::sync::Arc<ParsedStructuredTemplate>)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut scratch = String::new();
+    for reference in structured::template(body).iter() {
+        let name = &body[reference.start..reference.open];
+        let bare = name.is_empty();
+        let table = if bare {
+            cur_row.zip(cur_col).and_then(|(r, c)| find_table_at(wb, si, r, c))
+        } else {
+            find_table(wb, si, name)
+        };
+        let this_row = reference.spec.as_ref().is_some_and(|s| s.this_row);
+        if table.is_none() && !(bare && this_row) {
+            continue;
+        }
+        // 裸列也可能是其他语法的方括号。先试绑定，失败时原文留到下一段一次复制。
+        if bare && !this_row {
+            let (Some((tbl, on_si)), Some(spec)) = (table, &reference.spec) else {
+                continue;
+            };
+            scratch.clear();
+            push_table_spec(wb, si, on_si, cur_row, tbl, spec, &mut scratch);
+            if scratch == "#REF!" {
+                continue;
+            }
+        }
+        if copied == 0 {
+            out.reserve(body.len() + 16);
+        }
+        out.push_str(&body[copied..reference.start]);
+        match (table, &reference.spec) {
+            _ if bare && !this_row => out.push_str(&scratch),
+            (None, _) => out.push_str("#VALUE!"),
+            (Some(_), None) => out.push_str("#REF!"),
+            (Some((tbl, on_si)), Some(spec)) => {
+                push_table_spec(wb, si, on_si, cur_row, tbl, spec, &mut out);
+            }
+        }
+        copied = reference.end;
     }
-    let tmpl = TEMPLATE_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(k, _)| k == body) {
-            let arc = cache[pos].1.clone();
-            if pos != 0 {
-                cache.swap(0, pos);
-            }
-            return arc;
-        }
-        let parsed = std::sync::Arc::new(parse_structured_template(body));
-        if body.len() <= 2048 {
-            if cache.len() >= 64 {
-                cache.pop();
-            }
-            cache.insert(0, (body.to_string(), parsed.clone()));
-        }
-        parsed
-    });
-    if !tmpl.has_candidates {
+    if copied == 0 {
         return None;
     }
-
-    // Lazy output allocation: external refs like `[1]Sheet1!A1` or unknown identifiers do 0 String allocs.
-    fn ensure_out<'a>(out: &'a mut Option<String>, body: &str, prefix_end: usize) -> &'a mut String {
-        out.get_or_insert_with(|| {
-            let mut s = String::with_capacity(body.len() + 16);
-            s.push_str(&body[..prefix_end]);
-            s
-        })
-    }
-    let mut out: Option<String> = None;
-    let mut written_prefix = 0usize;
-    let mut scratch = String::new();
-
-    for piece in &tmpl.pieces {
-        match *piece {
-            StructuredPiece::Literal(a, b) => {
-                if let Some(s) = out.as_mut() {
-                    s.push_str(&body[a..b]);
-                } else {
-                    written_prefix = b;
-                }
-            }
-            StructuredPiece::BareThisRow { inner: (ia, ib) } => {
-                let s = ensure_out(&mut out, body, written_prefix);
-                let (Some(row), Some(col)) = (cur_row, cur_col) else {
-                    s.push_str("#VALUE!");
-                    continue;
-                };
-                if let Some((tbl, on_si)) = find_table_at(wb, si, row, col) {
-                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], false, s);
-                } else {
-                    s.push_str("#VALUE!");
-                }
-            }
-            StructuredPiece::BareOther {
-                raw: (ra, rb),
-                inner: (ia, ib),
-            } => {
-                if let (Some(row), Some(col)) = (cur_row, cur_col)
-                    && let Some((tbl, on_si)) = find_table_at(wb, si, row, col)
-                {
-                    scratch.clear();
-                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], false, &mut scratch);
-                    if scratch != "#REF!" {
-                        let s = ensure_out(&mut out, body, written_prefix);
-                        s.push_str(&scratch);
-                        continue;
-                    }
-                }
-                if let Some(s) = out.as_mut() {
-                    s.push_str(&body[ra..rb]);
-                } else {
-                    written_prefix = rb;
-                }
-            }
-            StructuredPiece::Named {
-                raw: (ra, rb),
-                name: (na, nb),
-                inner: (ia, ib),
-            } => {
-                if let Some((tbl, on_si)) = find_table(wb, si, &body[na..nb]) {
-                    let s = ensure_out(&mut out, body, written_prefix);
-                    push_table_spec(wb, si, on_si, cur_row, tbl, &body[ia..ib], true, s);
-                } else if let Some(s) = out.as_mut() {
-                    s.push_str(&body[ra..rb]);
-                } else {
-                    written_prefix = rb;
-                }
-            }
-        }
-    }
-    out
+    out.push_str(&body[copied..]);
+    Some(out)
 }
 
 #[inline]
@@ -2205,87 +1733,13 @@ fn push_ref_text(r1: u32, c1: u32, r2: u32, c2: u32, out: &mut String) {
     }
 }
 
-fn strip_outer_brackets(s: &str) -> &str {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('[') && t.ends_with(']') {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
-}
-
-/// 按顶层逗号切分说明符；列名里的逗号在 `[...]` 内，不切。
-fn split_specs(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            i += 1;
-            if i < bytes.len() {
-                i += s[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            continue;
-        }
-        match b {
-            b'[' => depth += 1,
-            b']' => depth -= 1,
-            b',' if depth == 0 => {
-                let piece = &s[start..i];
-                if !piece.trim().is_empty() {
-                    out.push(piece);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        let piece = &s[start..];
-        if !piece.trim().is_empty() {
-            out.push(piece);
-        }
-    }
-    out
-}
-
-fn split_colon(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            i += 1;
-            if i < bytes.len() {
-                i += s[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            continue;
-        }
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => depth -= 1,
-            b':' if depth == 0 => {
-                return Some((&s[..i], &s[i + 1..]));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 fn push_table_spec(
     wb: &crate::model::Workbook,
     si: usize,
     on_si: usize,
     cur_row: Option<u32>,
     tbl: &Table,
-    inner: &str,
-    allow_empty: bool,
+    spec: &structured::Spec,
     out: &mut String,
 ) {
     let (r1, c1, r2, c2) = tbl.range;
@@ -2296,121 +1750,9 @@ fn push_table_spec(
         r2
     };
     let col_count = (c2.saturating_sub(c1) + 1) as usize;
-    let mut areas = [0u8; 4]; // bitset/list: 1=data, 2=headers, 3=totals, 4=all
-    let mut area_len = 0usize;
-    let mut this_row = false;
-    let mut col_start: Option<usize> = None;
-    let mut col_end: Option<usize> = None;
-    let mut bad = false;
-
-    let specs = split_specs(inner);
-    if specs.is_empty() && !allow_empty {
+    let Some((cs, ce)) = spec.bounds(&tbl.columns, col_count) else {
         out.push_str("#REF!");
         return;
-    }
-    for raw in specs {
-        let outer = raw.trim();
-        let mut escaped = outer.starts_with('\'');
-        let mut tok = unescape_ident(outer);
-        if !escaped && tok.starts_with('@') {
-            this_row = true;
-            let trimmed = match tok {
-                std::borrow::Cow::Borrowed(s) => {
-                    std::borrow::Cow::Borrowed(s[1..].trim())
-                }
-                std::borrow::Cow::Owned(s) => {
-                    std::borrow::Cow::Owned(s[1..].trim().to_string())
-                }
-            };
-            escaped = trimmed.starts_with('\'');
-            tok = trimmed;
-        }
-        // Only check `direct_col_match` + `split_colon` when `:` actually appears!
-        if tok.as_bytes().contains(&b':') {
-            let direct_col_match = tbl.columns.iter().any(|c| c.eq_ignore_ascii_case(&tok));
-            if !direct_col_match && let Some((a, b)) = split_colon(&tok) {
-                let ca = unescape_ident(strip_outer_brackets(a).trim());
-                let cb = unescape_ident(strip_outer_brackets(b).trim());
-                if ca.is_empty() || cb.is_empty() {
-                    bad = true;
-                    continue;
-                }
-                let ia = tbl
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&ca));
-                let ib = tbl
-                    .columns
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(&cb));
-                match (ia, ib) {
-                    (Some(x), Some(y)) => {
-                        col_start = Some(x.min(y));
-                        col_end = Some(x.max(y));
-                    }
-                    _ => bad = true,
-                }
-                continue;
-            }
-        }
-        // 普通说明符去掉一层方括号：[#Data] / [Amount] / [@[Amount]]
-        if tok.starts_with('[') && tok.ends_with(']') {
-            let inner_t = strip_outer_brackets(&tok);
-            escaped = inner_t.starts_with('\'');
-            tok = std::borrow::Cow::Owned(unescape_ident(inner_t).into_owned());
-        }
-        if !escaped && tok.eq_ignore_ascii_case("#THIS ROW") {
-            this_row = true;
-            continue;
-        }
-        if !escaped && tok.starts_with('#') {
-            let a = if tok.eq_ignore_ascii_case("#DATA") {
-                1u8
-            } else if tok.eq_ignore_ascii_case("#HEADERS") {
-                2u8
-            } else if tok.eq_ignore_ascii_case("#TOTALS") {
-                3u8
-            } else if tok.eq_ignore_ascii_case("#ALL") {
-                4u8
-            } else {
-                bad = true;
-                continue;
-            };
-            if !areas[..area_len].contains(&a) {
-                areas[area_len] = a;
-                area_len += 1;
-            }
-            continue;
-        }
-        if tok.is_empty() {
-            if this_row {
-                continue;
-            }
-            bad = true;
-            continue;
-        }
-        let idx = tbl.columns.iter().position(|c| c.eq_ignore_ascii_case(&tok));
-        match idx {
-            Some(x) => {
-                if col_start.is_some() {
-                    bad = true;
-                } else {
-                    col_start = Some(x);
-                    col_end = Some(x);
-                }
-            }
-            None => bad = true,
-        }
-    }
-
-    if bad || (this_row && area_len > 0) {
-        out.push_str("#REF!");
-        return;
-    }
-
-    let (cs, ce) = match (col_start, col_end) {
-        (Some(a), Some(b)) => (a, b),
-        _ => (0, col_count.saturating_sub(1)),
     };
     if col_count == 0 || cs >= col_count || ce >= col_count {
         out.push_str("#REF!");
@@ -2419,7 +1761,7 @@ fn push_table_spec(
     let abs_c1 = c1 + cs as u32;
     let abs_c2 = c1 + ce as u32;
 
-    if this_row {
+    if spec.this_row {
         match cur_row {
             Some(row) if row >= data_start && row <= data_end => {
                 push_sheet_prefix(wb, on_si, si, out);
@@ -2429,6 +1771,8 @@ fn push_table_spec(
         }
         return;
     }
+    let mut areas = spec.areas;
+    let mut area_len = spec.area_len;
     if area_len == 0 {
         areas[0] = 1;
         area_len = 1;

@@ -2885,7 +2885,8 @@ fn static_offset_rect(
 struct Dependencies {
     rects: Vec<Rect>,
     unparsed: bool,
-    reads_environment: bool,
+    recheck_on_open: bool,
+    binding_shadows_name: bool,
     volatile: bool,
     nondet_volatile: bool,
     has_today: bool,
@@ -2997,15 +2998,11 @@ impl Walker<'_> {
     }
 
     fn formula(&mut self, si: usize, formula: &str) {
-        let raw = formula.strip_prefix('=').unwrap_or(formula);
-        let expanded = if self.has_tables {
-            crate::table::expand_structured_at(self.wb, si, Some(self.row), Some(self.col), raw)
-        } else {
-            None
-        };
-        self.result.indirect_definition |= expanded.is_some();
-        self.result.structural_sensitive |= expanded.is_some();
-        let body = expanded.as_deref().unwrap_or(raw);
+        let body = super::definition_source(self.wb, self.has_tables, si, (self.row, self.col), formula, (0, 0));
+        let expanded = matches!(body, std::borrow::Cow::Owned(_));
+        self.result.indirect_definition |= expanded;
+        self.result.structural_sensitive |= expanded;
+        let body = body.as_ref();
         let parsed = super::compiled::with_shifted(body, self.row, self.col, |node, dr, dc| {
             self.walk(node, si, dr, dc)
         });
@@ -3013,11 +3010,25 @@ impl Walker<'_> {
     }
 
     #[inline]
-    fn resolve_name(&self, name: &str, si: usize, scoped: bool) -> Option<usize> {
-        match self.name_index {
-            Some(ix) => ix.find(name, si, scoped),
-            None => super::named_definition(self.wb, name, si, scoped),
+    fn resolve_name(&mut self, name: &str, si: usize, scoped: bool) -> Option<usize> {
+        let scope = self.names.last().map_or(super::NameScope::Cell, |&(_, index)| {
+            super::NameScope::Definition(self.wb.names[index].1)
+        });
+        let (index, shadowed) = scope.resolve_with_shadow(self.wb, self.name_index, name, si, scoped);
+        self.result.recheck_on_open |= shadowed;
+        index
+    }
+
+    fn bind_local(&mut self, name: &str) {
+        // The referenced cell can be on another sheet with its own local
+        // definition, invisible at the call site. Include all name owners.
+        if !self.result.binding_shadows_name && !self.wb.names.is_empty() {
+            self.result.binding_shadows_name = match self.name_index {
+                Some(index) => index.entries(name).is_some(),
+                None => self.wb.names.iter().any(|(n, _, _)| name.eq_ignore_ascii_case(n)),
+            };
         }
+        self.bound.push(name.to_owned());
     }
 
     fn name(&mut self, si: usize, name: &str, scoped: bool) {
@@ -3330,7 +3341,7 @@ impl Walker<'_> {
                 for pair in args[..args.len() - 1].chunks_exact(2) {
                     if let Node::Name(n) = &pair[0] {
                         self.walk(&pair[1], si, dr, dc);
-                        self.bound.push(n.clone());
+                        self.bind_local(n);
                     }
                 }
                 self.walk(args.last().unwrap(), si, dr, dc);
@@ -3340,7 +3351,7 @@ impl Walker<'_> {
                 let base = self.bound.len();
                 for p in &args[..args.len() - 1] {
                     if let Node::Name(n) = p {
-                        self.bound.push(n.clone());
+                        self.bind_local(n);
                     }
                 }
                 self.walk(args.last().unwrap(), si, dr, dc);
@@ -3359,7 +3370,7 @@ impl Walker<'_> {
             }
             Node::Func(name, args) => {
                 let id = name.id();
-                self.result.reads_environment |= match (id, args.first(), args.get(1)) {
+                self.result.recheck_on_open |= match (id, args.first(), args.get(1)) {
                     (FuncId::Info, ..) => true,
                     (FuncId::Cell, Some(Node::Text(kind)), Some(reference))
                         if !matches!(reference, Node::Empty) => kind.eq_ignore_ascii_case("filename"),
@@ -3915,7 +3926,7 @@ fn dependencies_arc_with(
 }
 
 const DEP_FLAG_UNPARSED: u16 = 1 << 0;
-const DEP_FLAG_READS_ENV: u16 = 1 << 1;
+const DEP_FLAG_RECHECK_ON_OPEN: u16 = 1 << 1;
 const DEP_FLAG_VOLATILE: u16 = 1 << 2;
 const DEP_FLAG_HAS_TODAY: u16 = 1 << 3;
 const DEP_FLAG_HAS_OTHER_VOLATILE: u16 = 1 << 4;
@@ -3926,6 +3937,15 @@ const DEP_FLAG_SPILL_OP: u16 = 1 << 8;
 const DEP_FLAG_CACHED_SPILL_ERR: u16 = 1 << 9;
 const DEP_FLAG_STRUCTURAL_SENSITIVE: u16 = 1 << 10;
 const DEP_FLAG_INDIRECT_DEF: u16 = 1 << 11;
+const DEP_FLAG_SHADOWED_BINDING: u16 = 1 << 12;
+const OPEN_CLOSURE_CHECK_LIMIT: usize = 65_536;
+
+#[derive(Default)]
+struct LoadedCacheCheck {
+    dirty: Vec<CellKey>,
+    unparsed: bool,
+    bindings: Vec<CellKey>,
+}
 
 struct BuiltEntry {
     key: CompactCellKey,
@@ -3973,7 +3993,7 @@ fn extract_flat_deps(
                         flags |= DEP_FLAG_VISIBILITY;
                     }
                     if (tf & super::compiled::TEMPLATE_FLAG_READS_ENV) != 0 {
-                        flags |= DEP_FLAG_READS_ENV;
+                        flags |= DEP_FLAG_RECHECK_ON_OPEN;
                     }
                     if (tf & super::compiled::TEMPLATE_FLAG_STRUCTURAL_SENSITIVE) != 0 {
                         flags |= DEP_FLAG_STRUCTURAL_SENSITIVE;
@@ -4012,8 +4032,11 @@ fn extract_flat_deps(
         if info.unparsed {
             flags |= DEP_FLAG_UNPARSED;
         }
-        if info.reads_environment {
-            flags |= DEP_FLAG_READS_ENV;
+        if info.recheck_on_open {
+            flags |= DEP_FLAG_RECHECK_ON_OPEN;
+        }
+        if info.binding_shadows_name && !info.rects.is_empty() {
+            flags |= DEP_FLAG_SHADOWED_BINDING;
         }
         if info.volatile {
             flags |= DEP_FLAG_VOLATILE;
@@ -4102,7 +4125,7 @@ impl Deps {
     }
 
     pub(crate) fn build_filtered(wb: &crate::Workbook, selected: Option<&[bool]>) -> Deps {
-        Self::build_index(wb, selected, |_, _, _| {})
+        Self::build_index(wb, selected, None)
     }
 
     /// [`Self::build`] that polls `cancel` between extraction chunks and returns `None` as soon
@@ -4111,7 +4134,7 @@ impl Deps {
         wb: &crate::Workbook,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<Deps> {
-        Self::build_index_cancellable(wb, None, |_, _, _| {}, Some(cancel))
+        Self::build_index_cancellable(wb, None, None, Some(cancel))
     }
 
     /// Cancellable [`Self::build_after_recalc`]: use only immediately after a completed
@@ -4128,7 +4151,7 @@ impl Deps {
     fn build_index(
         wb: &crate::Workbook,
         selected: Option<&[bool]>,
-        inspect: impl FnMut(CellKey, bool, bool),
+        inspect: Option<&mut LoadedCacheCheck>,
     ) -> Deps {
         Self::build_index_cancellable(wb, selected, inspect, None)
             .expect("an uncancellable dependency build always completes")
@@ -4137,7 +4160,7 @@ impl Deps {
     fn build_index_cancellable(
         wb: &crate::Workbook,
         selected: Option<&[bool]>,
-        mut inspect: impl FnMut(CellKey, bool, bool),
+        mut inspect: Option<&mut LoadedCacheCheck>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<Deps> {
         let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
@@ -4181,7 +4204,15 @@ impl Deps {
                                chunk_rects: &[CompactRect]| {
             let key = entry.key.to_key();
             let f = entry.flags;
-            inspect(key, (f & DEP_FLAG_UNPARSED) != 0, (f & DEP_FLAG_READS_ENV) != 0);
+            if let Some(check) = &mut inspect {
+                check.unparsed |= f & DEP_FLAG_UNPARSED != 0;
+                if f & DEP_FLAG_RECHECK_ON_OPEN != 0 {
+                    check.dirty.push(key);
+                }
+                if f & DEP_FLAG_SHADOWED_BINDING != 0 {
+                    check.bindings.push(key);
+                }
+            }
             if (f & DEP_FLAG_CACHED_SPILL_ERR) != 0 {
                 blocked_spills.push(key);
             }
@@ -4330,6 +4361,9 @@ impl Deps {
         }
         deps.index_workbook_spills(wb, selected, &blocked_spills);
         deps.seal_indexes();
+        if let Some(check) = inspect && !check.unparsed && !check.bindings.is_empty() {
+            deps.recheck_bound_inputs(&jobs, check);
+        }
         Some(deps)
     }
 
@@ -4378,21 +4412,56 @@ impl Deps {
 
     /// The loader has verified the formula data. A retained BIFF8 package can meet
     /// this condition even when its objects still require restricted in-place saving.
-    pub fn plan_loaded_formula_cache(wb: &crate::Workbook, mut dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
-        let mut all_parsed = true;
-        let mut graph = Self::build_index(wb, None, |key, unparsed, reads_environment| {
-            all_parsed &= !unparsed;
-            if reads_environment {
-                dirty.push(key);
-            }
-        });
-        let plan = if all_parsed { graph.plan_cached_open(wb, dirty) } else { OpenRecalc::Full };
+    pub fn plan_loaded_formula_cache(wb: &crate::Workbook, dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
+        let mut check = LoadedCacheCheck { dirty, ..Default::default() };
+        let mut graph = Self::build_index(wb, None, Some(&mut check));
+        let plan = if check.unparsed { OpenRecalc::Full } else { graph.plan_cached_open(wb, check.dirty) };
         graph.computed_baseline = plan == OpenRecalc::Reuse;
         if graph.computed_baseline {
             // `plan_cached_open` verified every TODAY()-only formula against the clock.
             graph.today_eval_day = Self::baseline_day(wb);
         }
         (graph, plan)
+    }
+
+    /// Older evaluators could cache a referenced formula under its caller's
+    /// LET/LAMBDA bindings. Use the sorted build jobs because a formula
+    /// reading a constant definition has no entry in the dependency map.
+    fn recheck_bound_inputs(
+        &self,
+        jobs: &[(CellKey, crate::store::FormulaRef<'_>, bool)],
+        check: &mut LoadedCacheCheck,
+    ) {
+        if self.indirect_definitions.is_empty() {
+            return;
+        }
+        let LoadedCacheCheck { dirty, bindings: pending, .. } = check;
+        let mut seen = FxHashSet::default();
+        let mut budget = OPEN_CLOSURE_CHECK_LIMIT;
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            if self.indirect_definitions.contains(&key) {
+                dirty.push(key);
+            }
+            let Some(inputs) = self.refs.get(&key) else { continue };
+            for r in inputs.as_slice() {
+                let lo = jobs.partition_point(|j| j.0 < (r.sheet as usize, r.r1, r.c1));
+                let hi = jobs.partition_point(|j| j.0 <= (r.sheet as usize, r.r2, r.c2));
+                // Avoid quadratic work for overlapping or whole-column inputs.
+                // Names are already indexed, so the conservative fallback need
+                // not invalidate unrelated arithmetic formulas.
+                let Some(left) = budget.checked_sub(1 + hi - lo) else {
+                    dirty.extend(self.indirect_definitions.iter().copied());
+                    return;
+                };
+                budget = left;
+                pending.extend(jobs[lo..hi].iter()
+                    .map(|j| j.0)
+                    .filter(|&(_, _, col)| (r.c1..=r.c2).contains(&col)));
+            }
+        }
     }
 
     /// The package supplies the calculation declaration and any cells marked calculate-always.
@@ -4492,7 +4561,6 @@ impl Deps {
             return true;
         }
 
-        const OPEN_CLOSURE_CHECK_LIMIT: usize = 65_536;
         let check_affected_against_spills = |affected: &HashSet<CellKey>| -> bool {
             if !any_array_or_spill {
                 return false;
@@ -7593,9 +7661,10 @@ mod tests {
         assert!(!d.requires_full_recalc());
         assert_eq!(
             d.closure(&[(1, 0, 1)]),
-            HashSet::from([(1, 0, 2), (0, 0, 3)])
+            HashSet::from([(0, 0, 3)])
         );
-        assert_eq!(d.closure(&[(0, 0, 0)]), HashSet::from([(0, 0, 2)]));
+        // Alias belongs to the workbook. Explicit Report!Rate stays local.
+        assert_eq!(d.closure(&[(0, 0, 0)]), HashSet::from([(0, 0, 2), (1, 0, 2)]));
         formula(&mut wb, 0, 0, 4, "=LET(place,\"A1\",INDIRECT(place))");
         let d = Deps::build(&wb);
         assert!(!d.requires_full_recalc());
