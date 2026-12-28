@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 . (Join-Path $PSScriptRoot 'performance-report.ps1')
 . (Join-Path $PSScriptRoot 'pgo-profile.ps1')
-$lab = Join-Path (Split-Path -Parent $PSScriptRoot) ('target\test-tmp\pgo-' + [guid]::NewGuid().ToString('N'))
+$lab = Join-Path (Split-Path -Parent $PSScriptRoot) ('target\test-tmp\pgo ' + [guid]::NewGuid().ToString('N'))
 $tree = Join-Path $lab 'training'
 $fake = Join-Path $tree 'scripts'
 $store = Join-Path $lab 'ready'
@@ -15,6 +15,7 @@ $invoked = [Collections.Generic.List[string]]::new()
 $compiled = [Collections.Generic.List[string]]::new()
 $submitted = [Collections.Generic.List[string]]::new()
 $overlap = [pscustomobject]@{ armed=$false; interrupt=$false; output=''; target='' }
+$waveCatalog = @(Get-CellanPgoWaveNames)
 function Get-CellanPgoCompiler { return $machine }
 function Get-CellanPgoStore { return $store }
 function Get-CellanCandidateState { [pscustomobject]@{commit=$commitId;git_dirty=$false} }
@@ -43,8 +44,12 @@ function Invoke-TestExecutable {
         if ($fault -eq 'probeExit') { $global:LASTEXITCODE=2 }
         return
     }
-    $names = @(1..25 | ForEach-Object { "wave_$_" })
-    if ('--filter' -in $args) { $names=@('wave_13') }
+    $names = @($waveCatalog)
+    if ('--filter' -in $args) {
+        $filter=$args[[array]::IndexOf($args,'--filter')+1]
+        $names=@($names | Where-Object { $_.Contains($filter) })
+    }
+    if ($fault -eq 'missingBoth') { $names=@($names | Where-Object { $_ -cne 'date_format_100k' }) }
     Write-TestStream
     if ('--list' -in $args) {
         if ($fault -eq 'empty') { '[]'; return }
@@ -52,10 +57,10 @@ function Invoke-TestExecutable {
         return
     }
     foreach ($name in $names) {
-        if ($fault -eq 'short' -and $name -eq 'wave_1') { continue }
+        if ($fault -eq 'short' -and $name -ceq $names[0]) { continue }
         $row = 'PERF_WAVE_JSON: {"bench":"' + $name + '","metrics":{"ms":4}}'
         $row
-        if ($fault -eq 'duplicate' -and $name -eq 'wave_1') { $row }
+        if ($fault -eq 'duplicate' -and $name -ceq $names[0]) { $row }
     }
     if ($fault -eq 'waveExit') { $global:LASTEXITCODE=1 }
 }
@@ -85,7 +90,7 @@ function Invoke-TestMerge {
         $fake=Join-Path $lab 'second\scripts'
         [void][IO.Directory]::CreateDirectory($fake)
         $fault=if ($overlap.interrupt) { 'waveExit' } else { 'none' }
-        $inner={ & $collect -WorkDir $shared -Output $overlap.output -SkipAppBench -BenchFilter 'wave_13' }
+        $inner={ & $collect -WorkDir $shared -Output $overlap.output -SkipAppBench -BenchFilter 'date_format' }
         if ($overlap.interrupt) { Expect-Rejection $inner } else { & $inner }
         $overlap.target=$compiled[-1]
         if (!$outer.StartsWith((Join-Path $tree 'target\pgo\')) -or
@@ -113,8 +118,9 @@ if ($src -match '&\s*(cargo|rustc|\$Exe)\b|Start-Process') {
 }
 if ($src -match '&\s*(cargo|rustc|\$Exe)\b|Start-Process') { throw 'Unexpected external command' }
 $collect=[scriptblock]::Create($src)
-function Expect-Rejection([scriptblock]$Test) {
+function Expect-Rejection([scriptblock]$Test, [string]$Reason) {
     try { & $Test | Out-Null } catch {
+        if ($Reason -and $_.Exception.Message -cne $Reason) { throw }
         Write-Host "Checked rejection ($fault) $($_.Exception.Message)"
         return
     }
@@ -131,8 +137,22 @@ try {
     $env:CARGO_PROFILE_RELEASE_OPT_LEVEL='2'
     $env:SC_FAIL_SAVE_STEP='sync-all'
     $env:CELLAN_PGO_PROFDATA=$null
-    foreach ($fault in 'app','fixture','wave','probe','probeExit','waveExit','empty','short','duplicate','frames','appExit','timeout','merge') {
-        Expect-Rejection { & $collect }
+    # First exercise the real restriction. Then model the compiler's paths
+    # relative to the simulated machine root, regardless of the checkout name.
+    $fault='compilerPath'
+    $pathError='PGO paths cannot contain whitespace'
+    Expect-Rejection { & $collect } $pathError
+    $nativePathCheck=${function:Test-CellanPgoCompilerPath}
+    function Test-CellanPgoCompilerPath([string]$Path) {
+        if (!$Path.StartsWith($lab+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Outside simulated root' }
+        & $nativePathCheck ($Path.Substring($lab.Length))
+    }
+    Expect-Rejection { & $collect -WorkDir (Join-Path $lab 'raw data') } $pathError
+    Expect-Rejection { & $collect -Output (Join-Path $lab 'bad file.profdata') } $pathError
+    if ($compiled.Count) { throw 'Unexpected build for invalid PGO path' }
+    foreach ($fault in 'app','fixture','wave','probe','probeExit','waveExit','empty','short','duplicate','frames','appExit','timeout','merge','missingBoth') {
+        $reason=if ($fault -eq 'missingBoth') { 'Incomplete core workload' }
+        Expect-Rejection { & $collect } $reason
         if ((Resolve-CellanPgoProfile $tree $commitId '') -or $env:CARGO_TARGET_DIR -cne $oldTarget -or
             $env:CARGO_ENCODED_RUSTFLAGS -cne 'override' -or $env:CARGO_PROFILE_RELEASE_OPT_LEVEL -cne '2' -or
             $env:SC_FAIL_SAVE_STEP -cne 'sync-all' -or $PWD.Path -cne $origin) { throw "State leaked for $fault" }
@@ -162,10 +182,15 @@ try {
     }
     $explicit=Join-Path $lab 'explicit.profdata'
     $invoked.Clear()
-    & $collect -WorkDir $shared -Output $explicit -SkipAppBench -BenchFilter 'wave_13'
+    & $collect -WorkDir $shared -Output $explicit -SkipAppBench -BenchFilter 'xlsx_'
     if (($invoked -join ',') -cne 'unmeasured,wave') { throw 'Unexpected filtered workload' }
     $chosen=Resolve-CellanPgoProfile $tree $commitId $explicit
     if ($chosen.automatic -or $chosen.path -ne $explicit) { throw 'Bad explicit handoff' }
+    $fault='partialFilter'
+    $filtered=[IO.File]::ReadAllText("$explicit.json") | ConvertFrom-Json
+    $oneCase=@($filtered.steps[0].selected[0])
+    Expect-Rejection { Assert-CellanPgoCases $oneCase $oneCase $filtered.filter } 'Incomplete core workload'
+    $fault='none'
     Expect-Rejection { & $collect -Output $explicit }
     $invoked.Clear()
     & $collect -WorkDir $shared -SkipCoreBench
@@ -181,7 +206,7 @@ try {
     $text=[IO.File]::ReadAllText("$path.json")
     $env:CELLAN_PGO_PROFDATA=$explicit
     if ((Resolve-CellanPgoProfile $tree $commitId '').path -ne $path) { throw 'Selected partial result' }
-    foreach ($fault in 'commit','compiler','target','complete','foreignRaw','otherBook','missing','duplicate','digest') {
+    foreach ($fault in 'commit','compiler','target','complete','foreignRaw','otherBook','missing','duplicate','digest','missingCase','replacedCase') {
         $r=ConvertFrom-Json $text
         switch ($fault) {
             'commit' { $r.commit='b'*40 }
@@ -193,13 +218,26 @@ try {
             'missing' { $r.steps=$r.steps[0..1] }
             'duplicate' { $r.steps[0].measured[1]=$r.steps[0].measured[0] }
             'digest' { $r.sha256='b'*64 }
+            'missingCase' {
+                foreach ($key in 'selected','measured') {
+                    $r.steps[0].$key=@($r.steps[0].$key | Where-Object { $_ -cne 'autofit_measure_100k' })
+                }
+            }
+            'replacedCase' {
+                foreach ($key in 'selected','measured') { $r.steps[0].$key[0]='unknown_benchmark' }
+            }
         }
         [IO.File]::WriteAllText("$path.json",($r | ConvertTo-Json -Depth 9))
-        Expect-Rejection { Resolve-CellanPgoProfile $tree $commitId $path }
+        $reason=switch ($fault) {
+            'missingCase' { 'Incomplete core workload' }
+            'replacedCase' { 'Invalid benchmark selection' }
+        }
+        Expect-Rejection { Resolve-CellanPgoProfile $tree $commitId $path } $reason
         if (Resolve-CellanPgoProfile $tree $commitId '' -WarningAction SilentlyContinue) { throw "Selected $fault" }
     }
     [IO.File]::WriteAllText("$path.json",$text)
     [IO.File]::AppendAllText($path,'x')
+    $fault='changedProfile'
     Expect-Rejection { Resolve-CellanPgoProfile $tree $commitId $path }
     Write-Host "Training worktree and receipt checks passed"
 } finally {

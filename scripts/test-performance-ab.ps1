@@ -86,6 +86,10 @@ try {
     if (!(Test-Path -LiteralPath $baseRunner -PathType Leaf)) {
         throw "Base commit $baseSha does not contain scripts/test-performance.ps1"
     }
+    # A/B supplies its own references, so the runner's -ExpectedCommit mode is
+    # unavailable. Check both source trees before spending time on either one.
+    Assert-CellanCandidate $baseWorktree $baseSha 'before measuring Base'
+    Assert-CellanCandidate $headWorktree $headSha 'before measuring Base'
     Write-Host "[perf-ab] Phase 1/2: Measuring Base ($baseSha) on this host..." -ForegroundColor Cyan
     $env:CARGO_TARGET_DIR = Get-CellanWorktreeTargetDir $baseWorktree
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $baseRunner -OutDirectory $baseOut | Out-Host
@@ -96,10 +100,9 @@ try {
         throw "Missing base performance report: $baseReport"
     }
 
-    $baseResult = [IO.File]::ReadAllText($baseReport) | ConvertFrom-Json
-    if ($baseResult.commit -cne $baseSha -or $baseResult.verdict -cnotin 'GO','GO_WITH_WARNINGS') {
-        throw 'Base performance result does not match this run'
-    }
+    Assert-CellanCandidate $baseWorktree $baseSha 'after measuring Base'
+    $baseResult = Assert-CellanPerformanceAdmissionReport $baseSha $baseReport
+    Assert-CellanCandidate $headWorktree $headSha 'before measuring HEAD'
     $headRunner = Join-Path $headWorktree 'scripts\test-performance.ps1'
     Write-Host "[perf-ab] Phase 2/2: Measuring HEAD ($headSha) against Base ($baseSha) on the same host..." -ForegroundColor Cyan
     $env:CARGO_TARGET_DIR = Get-CellanWorktreeTargetDir $headWorktree
@@ -107,10 +110,18 @@ try {
         -OutDirectory $headOut -FixedBaseline $baseReport -StableBaseline $baseReport | Out-Host
     $headExit = $LASTEXITCODE
     if ($headExit) { exit $headExit }
-    $headResult = [IO.File]::ReadAllText((Join-Path $headOut 'report.json')) | ConvertFrom-Json
-    if ($headResult.commit -cne $headSha -or $headResult.verdict -cnotin 'GO','GO_WITH_WARNINGS' -or
-        $headResult.comparisons.fixed.commit -cne $baseSha -or $headResult.comparisons.stable.commit -cne $baseSha) {
-        throw 'Head performance result or reference does not match this run'
+    Assert-CellanCandidate $headWorktree $headSha 'after measuring HEAD'
+    $headResult = Assert-CellanPerformanceAdmissionReport $headSha (Join-Path $headOut 'report.json')
+    if ($headResult.environment.id -cne $baseResult.environment.id) {
+        throw 'Base and HEAD performance environments differ'
+    }
+    foreach ($kind in 'fixed','stable') {
+        $comparison = $headResult.comparisons.$kind
+        if ($comparison.commit -cne $baseSha -or
+            ($comparison.compared -isnot [int] -and $comparison.compared -isnot [long]) -or
+            $comparison.compared -le 0) {
+            throw "Missing comparable HEAD measurements against Base ($kind)"
+        }
     }
     Write-Host "[perf-ab] Complete. Same-host A/B report: $headOut\report.md" -ForegroundColor Green
     exit $headExit

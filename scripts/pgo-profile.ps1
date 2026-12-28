@@ -1,9 +1,14 @@
+function Test-CellanPgoCompilerPath([string]$Path) {
+    # Cargo splits RUSTFLAGS on whitespace, including profile-generate and profile-use paths.
+    return $Path -notmatch '\s'
+}
+
 function Test-ValidLlvmProfdata([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate) -or -not (Test-Path -LiteralPath $Candidate)) {
         return $false
     }
     $resolved = (Resolve-Path -LiteralPath $Candidate).Path
-    if ($resolved -match '\s') {
+    if (!(Test-CellanPgoCompilerPath $resolved)) {
         return $false
     }
     $item = Get-Item -LiteralPath $resolved -ErrorAction SilentlyContinue
@@ -43,11 +48,23 @@ function Get-CellanPgoPlan([bool]$Core, [bool]$App, [string]$Filter) {
     if ($App) { 'app' }
 }
 
+function Get-CellanPgoWaveNames {
+    # M0 and the extended measurements already name the core wave cases.
+    # The app_* series belong to the separate client benchmark.
+    $metrics = @(Get-CellanRequiredMetricNames -WaveOnly) + @(Get-CellanExtendedMetricNames)
+    $metrics | Where-Object { $_ -cnotlike 'app_*' } |
+        ForEach-Object { $_.Split('.')[0] } | Sort-Object -Unique
+}
+
 function Assert-CellanPgoCases([array]$Selected, [array]$Measured, [string]$Filter) {
+    # Apply the same case-sensitive substring filter as perf_wave_bench --list.
+    # Matching lists alone cannot detect a case omitted by both stages.
+    $required = @(Get-CellanPgoWaveNames | Where-Object { !$Filter -or $_.Contains($Filter) })
+    if ($Selected.Count -ne $required.Count) { throw 'Incomplete core workload' }
     $names = @{}
     foreach ($name in $Selected) {
         if ($name -isnot [string] -or $name -cnotmatch '^[a-z][a-z0-9_]*$' -or
-            ($Filter -and !$name.Contains($Filter))) { throw 'Invalid benchmark selection' }
+            $required -cnotcontains $name) { throw 'Invalid benchmark selection' }
         $names.Add($name,$true)
     }
     if (!$names.Count -or $Measured.Count -ne $names.Count) { throw 'Incomplete benchmark selection' }
@@ -84,7 +101,6 @@ function Assert-CellanPgoProfile([string]$Path, $Record, [string]$Commit, [strin
         switch ($phase) {
             'wave' {
                 Assert-CellanPgoCases $step.selected $step.measured $Record.filter
-                if (!$Record.filter -and $step.measured.Count -lt 19) { throw 'Incomplete core workload' }
             }
             'fixture' {
                 if ($step.kind -cne 'mixed' -or $step.cells -ne 100000 -or $step.bytes -le 0 -or
