@@ -585,8 +585,6 @@ pub(crate) struct DocumentTasks {
     pub audit_sync_rx: Option<Receiver<AuditSyncAsyncResult>>,
     /// Per-document async crash-recovery audit baseline & verification channel.
     pub audit_recovery_rx: Option<Receiver<AuditRecoveryAsyncResult>>,
-    /// Per-document async clean-copy `.xlsx` export channel.
-    pub clean_export_rx: Option<Receiver<Result<PathBuf, String>>>,
     /// Per-document async guest audit attestation digest `(doc_uid, doc_id, base_seq, digest)`.
     pub audit_attest_rx: Option<Receiver<(u64, String, u64, [u8; 32])>>,
     /// Workbook/sheet formula invariants captured when `OpenMsg::Loaded` arrives.
@@ -712,8 +710,6 @@ pub(crate) struct DocumentTasks {
     pub open_recalc_revs: Vec<u64>,
     /// 大文件快速解锁首屏后，异步补齐的磁盘 SHA-256 基准指纹
     pub base_hash_rx: Option<Receiver<(PathBuf, String)>>,
-    /// 大表后台 PDF 导出通道
-    pub pdf_export: Option<Receiver<Result<(PathBuf, usize), String>>>,
     /// 打印工作室单页高清 PNG 后台导出通道（光栅化/编码/落盘全在后台线程执行）
     pub png_export: Option<Receiver<Result<(PathBuf, u32), String>>>,
     #[cfg(test)]
@@ -1447,130 +1443,6 @@ impl DocumentTasks {
         true
     }
 
-    pub fn start_pdf_export_async(
-        &mut self,
-        wb: Workbook,
-        sheet_idx: usize,
-        target: sheetcore::xlsx::SaveTarget,
-        page_indices: Option<Vec<usize>>,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        self.pdf_export = Some(rx);
-        let tx_err = tx.clone();
-        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-            let res = match crate::print_studio::build_pdf_font_pack() {
-                Ok(pack) => {
-                    let wb_path = wb.path.clone();
-                    target
-                        .write_export(|stage| {
-                            sheetcore::print::export_pdf_sheet_with_pack(
-                                &wb,
-                                sheet_idx,
-                                stage,
-                                pack,
-                                wb_path.as_deref(),
-                                page_indices.as_deref(),
-                            )
-                        })
-                        .map(|n| (target.path().to_owned(), n))
-                        .map_err(|e| format!("{e:#}"))
-                }
-                Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
-            };
-            crate::recalc_sched::drop_large_workbook_and_collect(wb);
-            let _ = tx.send(res);
-        }) {
-            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
-        }
-    }
-
-    pub fn start_workbook_pdf_export_async(
-        &mut self,
-        wb: Workbook,
-        target: sheetcore::xlsx::SaveTarget,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        self.pdf_export = Some(rx);
-        let tx_err = tx.clone();
-        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-            let res = match crate::print_studio::build_pdf_font_pack() {
-                Ok(pack) => {
-                    let wb_path = wb.path.clone();
-                    target
-                        .write_export(|stage| {
-                            sheetcore::print::export_workbook_pdf_with_pack(
-                                &wb,
-                                stage,
-                                pack,
-                                wb_path.as_deref(),
-                            )
-                        })
-                        .map(|n| (target.path().to_owned(), n))
-                        .map_err(|e| format!("{e:#}"))
-                }
-                Err(e) => Err(format!("内嵌字体解析失败 {e:#}")),
-            };
-            crate::recalc_sched::drop_large_workbook_and_collect(wb);
-            let _ = tx.send(res);
-        }) {
-            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
-        }
-    }
-
-    pub fn start_pdf_export_pack(
-        &mut self,
-        wb: Workbook,
-        sheet_idx: usize,
-        target: sheetcore::xlsx::SaveTarget,
-        pack: sheetcore::print::PdfFontPack,
-        page_indices: Option<Vec<usize>>,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        self.pdf_export = Some(rx);
-        let tx_err = tx.clone();
-        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-            let wb_path = wb.path.clone();
-            let res = target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
-                &wb,
-                sheet_idx,
-                stage,
-                pack,
-                wb_path.as_deref(),
-                page_indices.as_deref(),
-            ))
-            .map(|n| (target.path().to_owned(), n))
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
-        }) {
-            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
-        }
-    }
-
-    pub fn start_workbook_pdf_export(
-        &mut self,
-        wb: Workbook,
-        target: sheetcore::xlsx::SaveTarget,
-        pack: sheetcore::print::PdfFontPack,
-    ) {
-        let (tx, rx) = mpsc::channel();
-        self.pdf_export = Some(rx);
-        let tx_err = tx.clone();
-        if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
-            let wb_path = wb.path.clone();
-            let res = target.write_export(|stage| sheetcore::print::export_workbook_pdf_with_pack(
-                &wb,
-                stage,
-                pack,
-                wb_path.as_deref(),
-            ))
-            .map(|n| (target.path().to_owned(), n))
-            .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
-        }) {
-            let _ = tx_err.send(Err(format!("无法启动后台 PDF 导出线程：{err}")));
-        }
-    }
-
     pub fn start_png_export_async(
         &mut self,
         source: PngExportSource,
@@ -1651,32 +1523,6 @@ impl DocumentTasks {
                 self.png_export = None;
                 ctx.request_repaint();
                 Some(Err("后台 PNG 导出线程异常中止".into()))
-            }
-        }
-    }
-
-    pub fn poll_pdf_export(&mut self, status: &mut String, ctx: &egui::Context) {
-        let Some(rx) = self.pdf_export.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(Ok((path, n))) => {
-                self.pdf_export = None;
-                *status = format!("已导出 {}", path.display());
-                eprintln!("[pdf] 已导出 {} 页 {}", n, path.display());
-                ctx.request_repaint();
-            }
-            Ok(Err(e)) => {
-                self.pdf_export = None;
-                *status = format!("导出失败：{e}");
-                eprintln!("[pdf] 导出失败 {e}");
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.pdf_export = None;
-                *status = "导出失败：后台 PDF 导出线程异常中止".into();
-                ctx.request_repaint();
             }
         }
     }

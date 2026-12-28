@@ -1374,7 +1374,7 @@ impl SheetApp {
 
     /// 原生 Windows GDI 硬件矢量打印（支持当前工作表 / 整个工作簿 / 选区 + 非连续页码 + 双面/逐份/黑白）
     pub(crate) fn print_to_printer_native(&mut self) {
-        if self.app.bg_print_rx.is_some() || !print_values_ready(self) {
+        if self.app.outputs.is_printing() || !print_values_ready(self) {
             return;
         }
         let en = crate::i18n::is_en();
@@ -1423,7 +1423,7 @@ impl SheetApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.app.bg_print_rx = Some(rx);
+        self.app.outputs.register_print(self.doc_uid, &self.wb, rx);
         self.status = if en {
             "Submitting print job via native vector driver…"
         } else {
@@ -1476,7 +1476,10 @@ impl SheetApp {
             } else {
                 format!("正在后台导出整簿 PDF {}…", path.display())
             };
-            self.tasks.start_workbook_pdf_export_async(snapshot, target);
+            let scope = crate::output_jobs::PdfScope::Workbook;
+            if let Err(msg) = self.app.outputs.start_pdf(self.doc_uid, snapshot, target, scope, None) {
+                self.status = msg;
+            }
             return;
         }
         match build_pdf_font_pack() {
@@ -1593,8 +1596,10 @@ impl SheetApp {
             } else {
                 format!("正在后台导出 PDF {}…", path.display())
             };
-            self.tasks
-                .start_pdf_export_async(wb_snap, si, target, indices);
+            let scope = crate::output_jobs::PdfScope::Sheet(si, indices);
+            if let Err(msg) = self.app.outputs.start_pdf(self.doc_uid, wb_snap, target, scope, None) {
+                self.status = msg;
+            }
             return;
         }
         let pack = match build_pdf_font_pack() {
@@ -2156,7 +2161,7 @@ impl SheetApp {
         if !self.print_studio.printers_requested {
             self.refresh_printers();
         }
-        let printing_now = self.app.bg_print_rx.is_some();
+        let printing_now = self.app.outputs.is_printing();
         let exporting_png = self.tasks.png_export.is_some();
 
         let (base_setup, eff_setup) = self.current_studio_effective_setup();
@@ -4634,16 +4639,17 @@ mod tests {
             let file = env.path(if whole_book { "book.pdf" } else { "sheet.pdf" });
             let target = sheetcore::xlsx::SaveTarget::capture(&file).unwrap();
             std::fs::write(&file, b"external report").unwrap();
-            let mut tasks = crate::document_tasks::DocumentTasks::default();
+            let mut tasks = crate::output_jobs::OutputJobs::default();
             let mut wb = sheetcore::Workbook::new_blank();
             wb.sheet_mut(0).set(0, 0, sheetcore::Cell { value: sheetcore::Value::Number(42.), formula: None });
             let pack = build_pdf_font_pack().unwrap();
-            if whole_book {
-                tasks.start_workbook_pdf_export(wb, target, pack);
+            let scope = if whole_book {
+                crate::output_jobs::PdfScope::Workbook
             } else {
-                tasks.start_pdf_export_pack(wb, 0, target, pack, None);
-            }
-            let result = tasks.pdf_export.take().unwrap().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+                crate::output_jobs::PdfScope::Sheet(0, None)
+            };
+            tasks.start_pdf(1, wb, target, scope, Some(pack)).unwrap();
+            let result = tasks.take_pdf_receiver().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             assert!(result.unwrap_err().contains("其他进程创建"));
             assert_eq!(std::fs::read(&file).unwrap(), b"external report");
         }

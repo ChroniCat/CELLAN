@@ -1414,7 +1414,6 @@ impl SheetApp {
                 }
             }
         }
-        self.tasks.poll_pdf_export(&mut self.status, ctx);
         if let Some(res) = self.tasks.poll_png_export(ctx) {
             Self::apply_png_export_result(&mut self.doc.load, &mut self.status, self.doc_uid, res);
         }

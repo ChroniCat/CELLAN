@@ -27819,3 +27819,647 @@ fn hyperlink_location_obeys_same_sheet_name_before_global_regardless_of_order() 
         assert_eq!(a.undo.depth(), depth);
     }
 }
+
+mod output_receipts {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect};
+    use sheetcore::{model::Workbook, xlsx};
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    struct View {
+        a: Box<SheetApp>,
+        c: egui::Context,
+        time: f64,
+    }
+
+    impl View {
+        fn open(path: &Path, book: &Workbook) -> Self {
+            xlsx::save_atomic(path, book).unwrap();
+            let c = egui::Context::default();
+            c.enable_accesskit();
+            crate::install_fonts(&c);
+            let mut a = crate::audit_history_tests::open(path, "测试甲");
+            a.app.prefs.lang = crate::i18n::AppLang::ZhCn as u8;
+            crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+            a.app.prefs.name_onboarded = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.backup_enabled = false;
+            a.app.prefs.local_history = false;
+            a.doc.collab.auto_share = false;
+            a.print_studio.printers_requested = true;
+            let mut v = Self { a, c, time: 0. };
+            v.idle(8);
+            assert_eq!(v.a.wb.path.as_deref(), Some(path));
+            assert!(v.a.net.is_none() && !v.a.wb.dirty);
+            v
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+            self.time += 0.04;
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                time: Some(self.time),
+                events,
+                modifiers,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(2040., 1180.))),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            self.c.run(input, |ctx| {
+                eframe::App::update(&mut *self.a, ctx, &mut frame)
+            })
+        }
+
+        fn idle(&mut self, n: usize) {
+            for _ in 0..n {
+                let _ = self.frame(vec![]);
+            }
+        }
+
+        fn wait(&mut self, name: &str, settled: impl Fn(&SheetApp) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                self.idle(1);
+                if settled(&self.a) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{name}: {}", self.a.status);
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            self.idle(8);
+        }
+
+        fn ctrl(&mut self, key: Key) {
+            for pressed in [true, false] {
+                let _ = self.frame(vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        command: true,
+                        ..Default::default()
+                    },
+                }]);
+            }
+        }
+
+        fn pointer(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        fn click_status(&mut self, text: &str) {
+            let out = self.frame(vec![]);
+            let pos = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .rev()
+                .find_map(|(_, n)| {
+                    if n.label() != Some(text) {
+                        return None;
+                    }
+                    let b = n.bounds().filter(|b| b.y0 > 1115.)?;
+                    Some(egui::pos2(
+                        ((b.x0 + b.x1) / 2.) as f32,
+                        ((b.y0 + b.y1) / 2.) as f32,
+                    ))
+                })
+                .unwrap();
+            let _ = self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = self.frame(vec![Event::PointerMoved(pos), Self::pointer(pos, pressed)]);
+            }
+            self.idle(4);
+        }
+
+        fn first_dashed_line(&mut self, rows: bool) -> i32 {
+            let out = self.frame(vec![]);
+            let mut counts = std::collections::BTreeMap::new();
+            for s in out.shapes {
+                if let egui::Shape::LineSegment { points: [l, r], .. } = s.shape
+                    && ((l.distance(r)) - 4.).abs() < 0.01
+                    && ((l.y - r.y).abs() < 0.01) == rows
+                {
+                    *counts
+                        .entry((if rows { l.y } else { l.x }) as i32)
+                        .or_insert(0) += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .find(|(_, n)| *n > 10)
+                .expect("分页虚线")
+                .0
+        }
+
+        fn save(&mut self, path: &Path) -> Workbook {
+            assert!(self.a.wb.dirty);
+            self.ctrl(Key::S);
+            self.wait("Ctrl+S", |a| !a.wb.dirty && !a.has_pending_save());
+            xlsx::load(path).unwrap()
+        }
+    }
+
+    #[test]
+    fn hidden_axes_shift_the_drawn_and_dragged_manual_page_break_together() {
+        let env = TestEnv::new("break-after-hide");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for rows in [true, false] {
+            let mut cold_edge = None;
+            for cold in [true, false] {
+                let mut w = Workbook::new_blank();
+                let sh = w.sheet_mut(0);
+                sh.set(0, 0, text("Amount"));
+                for r in 1..=160 {
+                    sh.set(r, 0, number(r as f64));
+                }
+                sh.set(160, 15, number(10.));
+                sh.page.row_breaks = vec![30];
+                sh.page.col_breaks = vec![5];
+                let source = env.path(&format!("break-{rows}-{cold}.xlsx"));
+                let mut v = View::open(&source, &w);
+                let hide = |v: &mut View| {
+                    v.a.sel = (1, 1);
+                    v.a.sel_end = (17, 2);
+                    v.a.ribbon_action(if rows { "HideRows" } else { "HideCols" }, &v.c);
+                    v.idle(5);
+                };
+                if cold {
+                    hide(&mut v);
+                }
+                v.click_status("分页预览");
+                assert!(v.a.doc.view.show_pages);
+                v.a.ribbon_action("NormalView", &v.c);
+                v.idle(6);
+                assert_eq!((v.a.doc.view.view_mode, v.a.doc.view.show_pages), (0, true));
+                let before = v.first_dashed_line(rows);
+                if !cold {
+                    hide(&mut v);
+                }
+                let sh = v.a.wb.sheet(0);
+                if rows {
+                    assert_eq!(sh.hidden_rows_user.intervals(), &[(1, 17)]);
+                } else {
+                    assert_eq!(sh.hidden_cols.intervals(), &[(1, 2)]);
+                }
+                let edge = v.first_dashed_line(rows);
+                let depth = v.a.undo.depth().0;
+                let start = if rows {
+                    egui::pos2(350., edge as f32)
+                } else {
+                    egui::pos2(edge as f32, 400.)
+                };
+                let end = start
+                    + if rows {
+                        egui::vec2(0., 80.)
+                    } else {
+                        egui::vec2(146., 0.)
+                    };
+                for ev in [
+                    vec![Event::PointerMoved(start)],
+                    vec![View::pointer(start, true)],
+                    vec![Event::PointerMoved(start.lerp(end, 0.5))],
+                    vec![Event::PointerMoved(end)],
+                    vec![View::pointer(end, false)],
+                    vec![],
+                ] {
+                    let _ = v.frame(ev);
+                }
+                assert_eq!(v.a.undo.depth().0, depth + 1);
+                let disk = v.save(&source);
+                let s = disk.sheet(0);
+                assert_eq!(s.page.row_breaks, vec![if rows { 34 } else { 30 }]);
+                assert_eq!(s.page.col_breaks, vec![if rows { 5 } else { 7 }]);
+                v.ctrl(Key::Z);
+                v.idle(4);
+                assert_eq!(v.a.undo.depth().0, depth);
+                let restored = v.save(&source);
+                assert_eq!(restored.sheet(0).page.row_breaks, vec![30]);
+                assert_eq!(restored.sheet(0).page.col_breaks, vec![5]);
+                if cold {
+                    cold_edge = Some(edge);
+                } else {
+                    assert!(edge < before);
+                    assert_eq!(Some(edge), cold_edge);
+                }
+            }
+        }
+    }
+
+    fn report() -> Workbook {
+        let mut w = Workbook::new_blank();
+        w.sheet_mut(0).set(0, 0, number(188.));
+        w
+    }
+
+    fn pack() -> sheetcore::print::PdfFontPack {
+        sheetcore::print::PdfFontPack {
+            regular: sheetcore::pdf::Font::parse_static(crate::FONT_SANS).unwrap(),
+            bold: None,
+            fallback: None,
+            fallback_bold: None,
+        }
+    }
+
+    fn check_pdf(path: &Path) {
+        let raw = std::fs::read(path).unwrap();
+        assert!(raw.starts_with(b"%PDF"));
+        let pdf =
+            sheetcore::pdf_import::inspect_pdf(&raw, &Default::default(), &Default::default())
+                .unwrap();
+        assert!(
+            pdf.preview_rows.iter().flatten().any(|s| s.trim() == "188"),
+            "{:?}",
+            pdf.preview_rows
+        );
+    }
+
+    fn history(a: &SheetApp, token: &str, succeeded: bool) -> usize {
+        a.app
+            .status_history
+            .iter()
+            .filter(|entry| {
+                entry.text.contains(token)
+                    && if succeeded {
+                        entry.text.contains("已导出") || entry.text.contains("导出成功")
+                    } else {
+                        entry.text.contains("失败")
+                            || entry.text.contains("中止")
+                            || entry.text.contains("冲突")
+                    }
+            })
+            .count()
+    }
+
+    fn outstanding(a: &SheetApp) -> bool {
+        a.app.outputs.is_busy()
+    }
+
+    fn start_sheet_pdf(a: &mut SheetApp, target: xlsx::SaveTarget) {
+        let scope = crate::output_jobs::PdfScope::Sheet(0, None);
+        a.app
+            .outputs
+            .start_pdf(a.doc_uid, a.wb.clone(), target, scope, Some(pack()))
+            .unwrap();
+    }
+
+    #[test]
+    fn parked_pdf_jobs_are_consumed_without_reactivating_the_workbook() {
+        let env = TestEnv::new("parked-pdf-result");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for state in ["active", "parked", "closed", "natural"] {
+            for mode in ["success", "changed", "disconnected"] {
+                let name = format!("source-{mode}-{state}");
+                if state == "natural" && mode != "success" {
+                    continue;
+                }
+                let mut v = View::open(&env.path(&format!("{name}.xlsx")), &report());
+                let uid = v.a.doc_uid;
+                let pdf = format!("output-{mode}-{state}.pdf");
+                let p = env.path(&pdf);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let result = if mode == "disconnected" {
+                    v.a.app
+                        .outputs
+                        .register_pdf(uid, &v.a.wb, p.clone(), rx)
+                        .unwrap();
+                    None
+                } else {
+                    let target = xlsx::SaveTarget::capture(&p).unwrap();
+                    if mode == "changed" {
+                        std::fs::write(&p, b"external").unwrap();
+                    }
+                    start_sheet_pdf(&mut v.a, target);
+                    if state == "natural" {
+                        v.a.open_in_new_tab(std::path::PathBuf::new());
+                        for _ in 0..84 {
+                            v.idle(1);
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        if !p.is_file() {
+                            v.wait("publish", |_| p.is_file());
+                        }
+                        check_pdf(&p);
+                        v.wait("active frame receives the parked task", |a| !outstanding(a));
+                        assert_ne!(uid, v.a.doc_uid);
+                        assert_eq!(history(&v.a, &pdf, true), 1);
+                        continue;
+                    }
+                    let result =
+                        v.a.app
+                            .outputs
+                            .defer_pdf(rx)
+                            .recv_timeout(Duration::from_secs(30))
+                            .unwrap();
+                    if mode == "changed" {
+                        assert!(result.is_err());
+                        assert_eq!(std::fs::read(&p).unwrap(), b"external");
+                    } else {
+                        assert!(matches!(&result, Ok((file, 1)) if file == &p));
+                        check_pdf(&p);
+                    }
+                    Some(result)
+                };
+                // 在发起标签未取得回执时切换。产品的实际结果在切换之后才送达。
+                if state != "active" {
+                    v.a.open_in_new_tab(std::path::PathBuf::new());
+                    assert_ne!(uid, v.a.doc_uid);
+                }
+                if state == "closed" {
+                    v.a.request_close_tab(0);
+                    assert_eq!(v.a.workspace.tabs.len(), 1);
+                }
+                if let Some(result) = result {
+                    assert!(tx.send(result).is_ok(), "交付后丢了回执槽");
+                }
+                drop(tx);
+                v.idle(84);
+                assert!(!outstanding(&v.a), "{name}");
+                if mode == "disconnected" {
+                    assert!(!p.exists());
+                }
+                let token = if mode == "success" {
+                    pdf.as_str()
+                } else {
+                    name.as_str()
+                };
+                assert_eq!(
+                    history(&v.a, token, mode == "success"),
+                    1,
+                    "{:?}",
+                    v.a.app.status_history
+                );
+                assert_eq!(history(&v.a, &name, mode == "success"), 1);
+                assert_eq!(history(&v.a, &pdf, mode == "success"), 1);
+                if state == "parked" {
+                    v.a.switch_tab(0);
+                    v.idle(8);
+                    assert_eq!(v.a.doc_uid, uid);
+                    assert!(!outstanding(&v.a));
+                    assert_eq!(history(&v.a, token, mode == "success"), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_sheet_and_workbook_pdf_exports_keep_conflict_and_success_receipts() {
+        let env = TestEnv::new("pdf-consecutive");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for serial in [true, false] {
+            let mut v = View::open(&env.path(&format!("amount-{serial}.xlsx")), &report());
+            let pb = env.path(&format!("second-{serial}.pdf"));
+            let first = env.path(&format!("first-{serial}.pdf"));
+            let target = xlsx::SaveTarget::capture(&first).unwrap();
+            std::fs::write(&first, b"externally created").unwrap();
+            start_sheet_pdf(&mut v.a, target);
+            if serial {
+                v.wait("first", |a| !outstanding(a));
+            }
+            v.a.app
+                .outputs
+                .start_pdf(
+                    v.a.doc_uid,
+                    v.a.wb.clone(),
+                    xlsx::SaveTarget::capture(&pb).unwrap(),
+                    crate::output_jobs::PdfScope::Workbook,
+                    Some(pack()),
+                )
+                .unwrap();
+            v.wait("pdfs", |a| !outstanding(a) && pb.is_file());
+            assert_eq!(std::fs::read(&first).unwrap(), b"externally created");
+            check_pdf(&pb);
+            assert_eq!(
+                history(&v.a, &format!("first-{serial}.pdf"), false),
+                1,
+                "{:?}",
+                v.a.app.status_history
+            );
+            assert_eq!(history(&v.a, &format!("second-{serial}.pdf"), true), 1);
+        }
+    }
+
+    fn deliver(
+        rx: std::sync::mpsc::Receiver<crate::audit_ui::CopyTestReceipt>,
+        dest: &Path,
+    ) -> bool {
+        let (tx, result) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(result.as_ref().unwrap().as_path(), dest);
+        tx.send(result).is_ok()
+    }
+
+    #[test]
+    fn clean_copy_export_receipts_survive_same_tab_overlap_and_reversed_delivery() {
+        let env = TestEnv::new("clean-copy-delivery");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for order in ["serial", "unpolled", "together", "reverse", "parked"] {
+            let source = env.path(&format!("original-{order}.xlsx"));
+            let a = env.path(&format!("first-{order}.xlsx"));
+            let b = env.path(&format!("second-{order}.xlsx"));
+            let mut book = Workbook::new_blank();
+            book.sheet_mut(0).set(0, 0, number(42.));
+            book.sheet_mut(0).set(
+                0,
+                1,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Empty,
+                    formula: Some("=A1*2".into()),
+                },
+            );
+            sheetcore::formula::recalc_all_force(&mut book);
+            let mut v = View::open(&source, &book);
+            let before = std::fs::read(&source).unwrap();
+            let initial = v.a.undo.depth();
+            let mut one = Some(crate::audit_ui::dispatch_copy_for_delivery_test(
+                &mut v.a,
+                a.clone(),
+            ));
+            assert!(outstanding(&v.a));
+            if matches!(order, "serial" | "unpolled") {
+                assert!(deliver(one.take().unwrap(), &a));
+                if order == "serial" {
+                    v.wait("first", |a| !outstanding(a));
+                }
+            }
+            let two = crate::audit_ui::dispatch_copy_for_delivery_test(&mut v.a, b.clone());
+            if order == "parked" {
+                v.a.open_in_new_tab(std::path::PathBuf::new());
+            }
+            let mut received = true;
+            if order == "reverse" {
+                received &= deliver(two, &b);
+                v.idle(5);
+                received &= deliver(one.take().unwrap(), &a);
+            } else {
+                if let Some(one) = one {
+                    received &= deliver(one, &a);
+                }
+                received &= deliver(two, &b);
+            }
+            v.wait("copies", |a| !outstanding(a));
+            for path in [&a, &b] {
+                let fresh = xlsx::load(path).unwrap();
+                assert_eq!(fresh.sheet(0).value(0, 0), sheetcore::Value::Number(42.));
+                assert_eq!(fresh.sheet(0).value(0, 1), sheetcore::Value::Number(84.));
+                assert_eq!(fresh.sheet(0).formula_of(0, 1), Some("=A1*2"));
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), before);
+            assert!(received, "结果所绑定的发起者已被另一个请求挤掉");
+            for dest in [&a, &b] {
+                assert_eq!(
+                    history(&v.a, dest.file_name().unwrap().to_str().unwrap(), true),
+                    1,
+                    "{order}: {:?}",
+                    v.a.app.status_history
+                );
+            }
+            if order == "parked" {
+                v.a.switch_tab(0);
+                v.idle(8);
+            }
+            assert_eq!(v.a.undo.depth(), initial);
+            assert!(!v.a.wb.dirty);
+        }
+    }
+
+    #[test]
+    fn full_export_queue_preserves_repeated_receipts_and_accepts_retry_after_draining() {
+        let env = TestEnv::new("bounded-exports");
+        let _display_guard = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut v = View::open(&env.path("queue.xlsx"), &report());
+        let p = env.path("retry.pdf");
+        let copies = env.path("same-dest.xlsx");
+        let mut senders = Vec::new();
+        for _ in 0..8 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            v.a.app
+                .outputs
+                .register_clean(v.a.doc_uid, &v.a.wb, copies.clone(), rx)
+                .unwrap();
+            senders.push(tx);
+        }
+        let send_pdf = |a: &mut SheetApp| {
+            a.app.outputs.start_pdf(
+                a.doc_uid,
+                a.wb.clone(),
+                xlsx::SaveTarget::capture(&p).unwrap(),
+                crate::output_jobs::PdfScope::Sheet(0, None),
+                None,
+            )
+        };
+        assert!(send_pdf(&mut v.a).unwrap_err().contains("已满"));
+        for tx in senders {
+            tx.send(Err("重复目标冲突".into())).unwrap();
+        }
+        v.wait("drain", |a| !outstanding(a));
+        assert_eq!(history(&v.a, "same-dest.xlsx", false), 8);
+        assert!(!p.exists() && !copies.exists());
+        send_pdf(&mut v.a).unwrap();
+        v.wait("retry", |a| !outstanding(a));
+        check_pdf(&p);
+        assert_eq!(history(&v.a, "retry.pdf", true), 1);
+    }
+
+    #[test]
+    fn print_failure_belongs_to_the_requester_after_switch_or_close() {
+        let env = TestEnv::new("print-owner");
+        let _display_guard = env.chinese_controls();
+
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["active", "parked", "closed"] {
+            let name = format!("report-{mode}");
+            let mut v = View::open(&env.path(&format!("{name}.xlsx")), &report());
+            let owner = v.a.doc_uid;
+            let (tx, rx) = std::sync::mpsc::channel();
+            // 从生产登记入口投递失败结果，不调用系统打印机或对话框。
+            v.a.app.outputs.register_print(owner, &v.a.wb, rx);
+            if mode != "active" {
+                v.a.new_document();
+                assert_ne!(v.a.doc_uid, owner);
+                if mode == "closed" {
+                    v.a.request_close_tab(0);
+                    assert_eq!(v.a.workspace.tabs.len(), 1);
+                }
+            }
+            tx.send(Err("synthetic failed print".into())).unwrap();
+            v.a.poll_async_ui_jobs();
+            assert!(!v.a.app.outputs.is_printing());
+            let mut seen = Vec::new();
+            let mut collect = |n: &crate::NoticeBanner| {
+                if n.title.contains("打印失败") && n.detail.contains("synthetic failed print") {
+                    seen.push((
+                        n.target_doc_uid,
+                        n.title.contains(&name) || n.detail.contains(&name),
+                    ));
+                }
+            };
+            for n in v.a.doc.load.notice.iter().chain(&v.a.doc.load.notice_queue) {
+                collect(n);
+            }
+            for t in &v.a.workspace.tabs {
+                if let crate::doc_session::TabSlot::Parked(p) = t {
+                    for n in p.state.load.notice.iter().chain(&p.state.load.notice_queue) {
+                        collect(n);
+                    }
+                }
+            }
+            assert_eq!(seen.len(), 1, "{mode}");
+            if mode == "closed" {
+                assert_eq!(seen[0], (None, true));
+            } else {
+                assert_eq!(seen[0].0, Some(owner));
+            }
+            if mode == "parked" {
+                assert!(
+                    !v.a.doc
+                        .load
+                        .notice
+                        .iter()
+                        .chain(&v.a.doc.load.notice_queue)
+                        .any(|n| n.detail.contains("synthetic failed print"))
+                );
+                v.a.switch_tab(0);
+                assert!(
+                    v.a.doc
+                        .load
+                        .notice
+                        .iter()
+                        .chain(&v.a.doc.load.notice_queue)
+                        .any(|n| n.target_doc_uid == Some(owner)
+                            && n.detail.contains("synthetic failed print"))
+                );
+            }
+        }
+    }
+}

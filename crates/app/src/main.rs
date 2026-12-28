@@ -13,6 +13,7 @@ mod bg_gate;
 mod sheet_edit_target;
 use csv_import::CsvDlg;
 mod document_tasks;
+mod output_jobs;
 mod collab_media;
 mod collab_outbox;
 mod collab_session;
@@ -2992,7 +2993,7 @@ impl SheetApp {
                 xlink_ref_history: std::collections::HashMap::new(),
                 xlink_bg_rx: None,
                 xlinks_trusted_docs: std::collections::HashSet::new(),
-                bg_print_rx: None,
+                outputs: Default::default(),
                 bg_printers_rx: None,
                 macro_run_rx: None,
                 csv_job: None,
@@ -4603,29 +4604,7 @@ impl SheetApp {
     pub(crate) fn poll_async_ui_jobs(&mut self) {
         self.poll_firewall_job();
         self.poll_system_print();
-        if let Some(rx) = &self.app.bg_print_rx {
-            match rx.try_recv() {
-                Ok(Ok(msg)) => {
-                    self.app.bg_print_rx = None;
-                    self.status = msg;
-                }
-                Ok(Err(err)) => {
-                    self.app.bg_print_rx = None;
-                    self.set_notice(NoticeBanner {
-                        level: NoticeLevel::Error,
-                        title: "打印失败".into(),
-                        detail: err,
-                        actions: Vec::new(),
-                        tag: Some("print_err"),
-                        target_doc_uid: Some(self.doc_uid),
-                    });
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.app.bg_print_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_output_jobs();
         if let Some(rx) = &self.app.bg_printers_rx {
             match rx.try_recv() {
                 Ok((printers, default_name)) => {
@@ -21338,6 +21317,7 @@ impl doc_io::DocIoHost for SheetApp {
                 xlink_ref_history: &mut self.app.xlink_ref_history,
                 xlink_bg_rx: &mut self.app.xlink_bg_rx,
                 xlinks_trusted_docs: &mut self.app.xlinks_trusted_docs,
+                outputs: &mut self.app.outputs,
                 macro_run_rx: &mut self.app.macro_run_rx,
                 macro_result_dlg: &mut self.dialogs.collab_chart_app.macro_result_dlg,
                 has_csv_job: self.app.csv_job.is_some(),

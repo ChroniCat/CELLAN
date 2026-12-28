@@ -663,7 +663,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) xlink_bg_rx: Option<crate::doc_io::xlinks::XlinkWatch>,
     pub(crate) xlinks_trusted_docs: HashSet<u64>,
     /// 异步打印/打印机枚举/宏/CSV导入回传通道
-    pub(crate) bg_print_rx: Option<Receiver<Result<String, String>>>,
+    pub(crate) outputs: crate::output_jobs::OutputJobs,
     pub(crate) bg_printers_rx: Option<Receiver<(Vec<String>, Option<String>)>>,
     pub(crate) macro_run_rx: Option<Receiver<Result<(String, PathBuf), String>>>,
     pub(crate) csv_job: Option<csv_import::PendingImport>,
