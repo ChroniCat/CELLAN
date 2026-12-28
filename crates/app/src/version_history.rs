@@ -31,7 +31,7 @@ pub(super) struct HistoryPanel {
     versions: Vec<timeline::Version>,
     password: Option<(timeline::Version, String)>,
     preview: Vec<SheetPreview>,
-    previewing_stamp: Option<String>,
+    previewing_version: Option<String>,
     preview_gen: u64,
     needs_reload: bool,
     message: String,
@@ -92,7 +92,7 @@ impl HistoryPanel {
         self.versions.clear();
         self.password = None;
         self.preview.clear();
-        self.previewing_stamp = None;
+        self.previewing_version = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.message.clear();
         self.message_is_error = false;
@@ -119,7 +119,7 @@ impl HistoryPanel {
         self.message.clear();
         self.message_is_error = false;
         self.preview.clear();
-        self.previewing_stamp = Some(version.stamp.clone());
+        self.previewing_version = Some(version.id().to_owned());
         self.background(ctx, move || {
             version.preview(&original, |path| {
                 match sheetcore::backup::vault::preview_ooxml_file(path, password.as_deref(), 6, 5) {
@@ -216,7 +216,7 @@ impl HistoryPanel {
                 self.message = e;
                 self.message_is_error = true;
                 if self.preview.is_empty() {
-                    self.previewing_stamp = None;
+                    self.previewing_version = None;
                 }
             }
         }
@@ -524,8 +524,8 @@ impl HistoryPanel {
                                             });
                                     } else {
                                         for (vi, version) in self.versions.iter().enumerate() {
-                                            let is_previewing = self.previewing_stamp.as_deref()
-                                                == Some(version.stamp.as_str());
+                                            let is_previewing = self.previewing_version.as_deref()
+                                                == Some(version.id());
                                             egui::Frame::NONE
                                                 .fill(pal.card_bg)
                                                 .stroke(egui::Stroke::new(

@@ -3736,11 +3736,15 @@ pub(crate) fn view_capture(
     sel: (u32, u32),
     name: &str,
 ) -> ui_prefs::SavedView {
+    let sheet = wb.sheet(sheet_idx);
+    let (saved_name, part) = wb.committed_sheet_binding(sheet.identity)
+        .map(|(name, part)| (name, Some(part)))
+        .unwrap_or((sheet.name(), None));
     ui_prefs::SavedView {
         name: name.to_string(),
-        sheet_name: wb.sheet(sheet_idx).name.clone(),
-        source_part: wb.sheet(sheet_idx).source_part.clone(),
-        sheet_identity: Some(wb.sheet(sheet_idx).identity),
+        sheet_name: saved_name.to_owned(),
+        source_part: part.map(str::to_owned),
+        sheet_identity: Some(sheet.identity),
         zoom,
         freeze: wb.sheet(sheet_idx).freeze,
         sel,
@@ -3858,6 +3862,7 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
         });
     if ok && !name.trim().is_empty() {
         let v = view_capture(ctx.wb, *ctx.sheet_idx, ctx.view.zoom, *ctx.sel, name.trim());
+        let persistent = ctx.wb.path.is_some() && v.source_part.is_some();
         // 同名覆盖
         if let Some(i) = ctx.analysis.views.iter().position(|x| x.name == v.name) {
             ctx.analysis.views[i] = v;
@@ -3866,9 +3871,13 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
             ctx.analysis.views.push(v);
             ctx.analysis.view_active = Some(ctx.analysis.views.len() - 1);
         }
-        let key = views_key(ctx.wb);
-        ui_prefs::save_views(&key, &ctx.analysis.views);
-        *ctx.status = if en {
+        if persistent {
+            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
+        }
+        *ctx.status = if !persistent {
+            tr("已创建视图，当前文件没有可绑定的工作表部件，仅本次会话可用",
+               "View created for this session only. The sheet has no saved package part.").into()
+        } else if en {
             format!("Saved sheet view \"{}\"", name.trim())
         } else {
             format!("已保存工作表视图「{}」", name.trim())
@@ -3995,8 +4004,9 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
     if let Some(i) = del {
         ctx.analysis.views.remove(i);
         ctx.analysis.view_active = None;
-        let key = views_key(ctx.wb);
-        ui_prefs::save_views(&key, &ctx.analysis.views);
+        if ctx.wb.biff8_source.is_none() {
+            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
+        }
         *ctx.status = tr("已删除视图", "Sheet view deleted").into();
     }
     ctx.cell_sheet.views_open = open;

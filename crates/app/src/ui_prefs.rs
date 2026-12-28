@@ -1107,8 +1107,10 @@ impl SavedView {
 pub fn bind_views(wb: &sheetcore::Workbook, mut views: Vec<SavedView>) -> Vec<SavedView> {
     for v in &mut views {
         v.sheet_identity = wb.sheets.iter().find(|s| {
-            !v.sheet_name.is_empty() && s.name == v.sheet_name
-                && v.source_part.is_some() && s.source_part == v.source_part
+            let binding = wb.committed_sheet_binding(s.identity)
+                .or_else(|| s.source_part.as_deref().map(|part| (s.name(), part)));
+            !v.sheet_name.is_empty()
+                && binding.is_some_and(|(name, part)| name == v.sheet_name && v.source_part.as_deref() == Some(part))
         }).map(|s| s.identity);
     }
     views
@@ -1121,19 +1123,29 @@ pub(crate) fn refresh_views_after_save(
     views: &mut [SavedView],
     new_path: bool,
 ) {
-    if views.is_empty() { return; }
+    if views.is_empty() || wb.biff8_source.is_some() { return; }
     let Some(path) = &wb.path else { return };
     let mut changed = new_path;
-    let sheets: std::collections::HashMap<_, _> = wb.sheets.iter()
-        .map(|sh| (sh.identity, sh)).collect();
+    // An unbound in-memory workbook can still supply its own explicit parts.
+    // Once a package exists, only that receipt can confirm a restored tab.
+    let fallback: std::collections::HashMap<_, _> = if wb.sheets.iter()
+        .any(|s| wb.committed_sheet_binding(s.identity).is_some())
+    {
+        Default::default()
+    } else {
+        wb.sheets.iter().map(|sh| (sh.identity, sh)).collect()
+    };
     for v in views.iter_mut() {
-        let sh = v.sheet_identity.and_then(|id| sheets.get(&id));
-        let name = sh.map_or("", |s| s.name.as_str());
-        let part = sh.and_then(|s| s.source_part.as_ref());
-        if v.sheet_name != name || v.source_part.as_ref() != part {
+        // Failure to bind an old view is not proof of a saved sheet deletion.
+        let Some(id) = v.sheet_identity else { continue };
+        let (name, part) = wb.committed_sheet_binding(id)
+            .map(|(name, part)| (name, Some(part)))
+            .or_else(|| fallback.get(&id).map(|s| (s.name(), s.source_part.as_deref())))
+            .unwrap_or(("", None));
+        if v.sheet_name != name || v.source_part.as_deref() != part {
             // Keep the session identity for undo, but invalidate deleted sheets on disk.
             v.sheet_name = name.to_owned();
-            v.source_part = part.cloned();
+            v.source_part = part.map(str::to_owned);
             changed = true;
         }
     }

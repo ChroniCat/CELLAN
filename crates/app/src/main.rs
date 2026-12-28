@@ -4078,6 +4078,7 @@ impl SheetApp {
         let en = i18n::is_en();
         let orphan_cnt = self.app.recovery_orphans.len();
         let busy = self.app.backup_center.is_busy();
+        let backed_up = self.app.backup_center.last_backup_hhmm(self.doc_uid, self.wb.path.as_deref());
         let (label, fg, bg, target_tab, tip) = if orphan_cnt > 0 {
             let lbl = if en {
                 format!("Recover {orphan_cnt}")
@@ -4110,7 +4111,7 @@ impl SheetApp {
                 backup_center::types::BackupCenterTab::CurrentDoc,
                 tip,
             )
-        } else if let Some(hhmm) = self.app.backup_center.last_backup_hhmm.as_deref() {
+        } else if let Some(hhmm) = backed_up {
             let lbl = if en {
                 format!("Backed up {hhmm}")
             } else {
@@ -4148,7 +4149,7 @@ impl SheetApp {
         // 窄屏下将静态「备份中心」折叠为图标以释放状态栏宽度；待恢复/备份中/时间戳态始终展示完整文字
         let idle_compact = orphan_cnt == 0
             && !busy
-            && self.app.backup_center.last_backup_hhmm.is_none()
+            && backed_up.is_none()
             && ui.ctx().screen_rect().width() < 1180.0;
         let font = FontId::proportional(11.0);
         let galley = (!idle_compact).then(|| {

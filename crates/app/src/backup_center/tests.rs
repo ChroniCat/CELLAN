@@ -2537,7 +2537,6 @@ fn legacy_preview_export_and_open_are_scoped_to_the_selected_book() {
         prefs: &prefs,
     };
     let aid = doc_id_for_path(&a);
-    let bid = doc_id_for_path(&b);
     let poll = |s: &mut BackupCenterState| {
         poll_until_idle(s, &ctx, Some(aid.clone()), Some(a.clone()), &prefs)
     };
@@ -2575,6 +2574,12 @@ fn legacy_preview_export_and_open_are_scoped_to_the_selected_book() {
             .clone();
         let snap = item.snap_id.clone();
         assert_eq!(item.legacy_path.as_ref(), Some(p));
+        let other_snap = s.current_doc_snapshots.iter()
+            .find(|i| i.doc_id == aid && i.is_legacy_clv).unwrap().snap_id.clone();
+        assert_ne!(snap, other_snap);
+        let wrong = env.path("crossed.xlsx");
+        assert!(!s.dispatch_export_snapshot(Some(&ctx), id.clone(), other_snap, true, wrong.clone()));
+        assert!(!wrong.exists());
         s.ui_state.selected_snap_key = Some((id.clone(), snap.clone()));
         act(
             &mut s,

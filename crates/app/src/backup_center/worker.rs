@@ -1380,8 +1380,8 @@ fn load_doc_snaps_with_legacy(
                 .and_then(|s| s.to_str())
                 .unwrap_or("xlsx")
                 .to_ascii_lowercase();
-            for (idx, ver) in versions.into_iter().enumerate() {
-                let snap_id = format!("legacy:{idx}:{}", ver.stamp);
+            for ver in versions {
+                let snap_id = format!("legacy:{doc_id}:{}", ver.id());
                 items.push(BackupSnapshotItem {
                     doc_id: doc_id.to_owned(),
                     snap_id: snap_id.clone(),

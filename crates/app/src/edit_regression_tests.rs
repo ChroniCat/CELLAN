@@ -27124,7 +27124,12 @@ mod view_receipt_tests {
             if parked {
                 a.switch_tab(0);
             }
-            assert_eq!(a.doc_uid, uid);
+            if parked {
+                assert_eq!(a.doc_uid, uid);
+            } else {
+                assert_ne!(a.doc_uid, uid, "a foreground reload creates a new document");
+            }
+            assert_eq!(a.wb.path.as_deref(), Some(path.as_path()));
             assert_eq!(a.doc.analysis.views.len(), 2);
             for i in 0..2 {
                 assert_eq!(a.doc.analysis.views[i].target(&a.wb), Some(0));
@@ -27188,6 +27193,63 @@ mod view_receipt_tests {
                     check_stored(&path, "Later");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn saved_views_follow_snapshot_through_move_and_delete_or_undo() {
+        let env = crate::test_env::TestEnv::new("view-snapshot-structure");
+        let _lang = Language(crate::i18n::current_lang());
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["move", "delete", "undo-while-saving"] {
+            let path = env.path(&format!("view-{mode}.xlsx"));
+            let ctx = egui::Context::default();
+            let mut a = local(&ctx, &path);
+            a.add_sheet();
+            assert!(a.set_sheet_name(1, "Other"));
+            a.switch_sheet_view(0);
+            a.save(false);
+            wait_save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            two_views(&mut a, &ctx);
+            write_amount(&mut a);
+            let id = a.wb.sheet(0).identity;
+            a.save(false);
+            assert!(a.has_pending_save());
+            let moved = mode == "move";
+            if moved {
+                a.move_sheet(0, 1);
+            } else {
+                a.delete_sheet(0);
+                assert!(a.confirm_delete_sheet());
+            }
+            wait_save(&mut a);
+            check_stored(&path, "Origin");
+            assert!(a.wb.dirty);
+            assert_eq!(a.doc.analysis.views[0].target(&a.wb), moved.then_some(1));
+            a.save(false);
+            assert!(a.has_pending_save());
+            if mode == "undo-while-saving" {
+                a.do_undo(false);
+            }
+            wait_save(&mut a);
+            let disk = xlsx::load(&path).unwrap();
+            assert_eq!(disk.sheet(0).name(), "Other", "{}", a.status);
+            let views = stored(&disk);
+            assert_eq!(views.len(), 2);
+            assert!(views.iter().all(|v| v.target(&disk) == moved.then_some(1)));
+            if moved {
+                assert_eq!(disk.sheet(1).value(0, 0), Value::Number(123.));
+                continue;
+            }
+            if mode == "delete" {
+                a.do_undo(false);
+            }
+            assert_eq!(a.wb.sheet(0).identity, id);
+            assert_eq!(a.doc.analysis.views[1].target(&a.wb), Some(0));
+            a.save(false);
+            wait_save(&mut a);
+            check_stored(&path, "Origin");
         }
     }
 

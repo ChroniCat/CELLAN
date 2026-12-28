@@ -2151,9 +2151,17 @@ impl SheetApp {
                 Some(i) => {
                     let name = self.doc.analysis.views[i].name.clone();
                     let v = self.view_capture(&name);
+                    let persistent = self.wb.path.is_some() && v.source_part.is_some();
                     self.doc.analysis.views[i] = v;
-                    ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
-                    self.status = format!("已保留「{name}」的当前状态");
+                    if persistent {
+                        ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
+                        self.status = format!("已保留「{name}」的当前状态");
+                    } else {
+                        self.status = crate::i18n::pick(
+                            "已保留当前视图状态，仅本次会话可用",
+                            "View updated for this session only.",
+                        ).into();
+                    }
                 }
                 None => self.status = "先切换到一个视图，再点「保留」".into(),
             },

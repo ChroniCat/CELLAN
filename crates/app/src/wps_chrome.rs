@@ -7255,6 +7255,10 @@ fn backup_time_follows_its_source_even_when_the_result_arrives_parked() {
         if !parked {
             a.open_in_new_tab(std::path::PathBuf::new());
         }
+        // Changing the path without a corresponding backup must not carry
+        // over the successful draft badge, even if the UID survived Save As.
+        assert!(a.app.backup_center.last_backup_hhmm(uid, None).is_some());
+        assert!(a.app.backup_center.last_backup_hhmm(uid, Some(&env.path("saved.xlsx"))).is_none());
         let other = a.app.backup_center.doc_key_and_id(a.doc_uid, None).1;
         assert_ne!(source, other);
         let v =
