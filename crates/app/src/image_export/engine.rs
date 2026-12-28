@@ -501,13 +501,11 @@ pub(crate) struct ExportEstimate {
     pub blocker: Option<String>,
 }
 
-fn estimate_pixel_buffer_mb(w: u32, h: u32, transparent_bg: bool) -> f32 {
-    let bytes_per_px: f64 = if transparent_bg { 4.0 } else { 3.0 };
-    let out_bytes = f64::from(w) * f64::from(h) * bytes_per_px;
-    let band_h = h.min(crate::native_print::RASTER_BAND_HEIGHT_PX);
-    let band_passes: f64 = if transparent_bg { 2.0 } else { 1.0 };
-    let band_bytes = f64::from(w) * f64::from(band_h) * 4.0 * band_passes;
-    ((out_bytes + band_bytes) / (1024.0 * 1024.0)) as f32
+fn pixel_buffer_bytes(w: u32, h: u32, transparent_bg: bool) -> u64 {
+    let width = u64::from(w);
+    let band_h = u64::from(h.min(crate::native_print::RASTER_BAND_HEIGHT_PX));
+    let (channels, band_channels) = if transparent_bg { (4, 8) } else { (3, 4) };
+    width.saturating_mul(u64::from(h) * channels + band_h * band_channels)
 }
 
 /// 计算当前导出配置的实时预检估算（O(spans)，百万行表亦可瞬间响应）。
@@ -605,11 +603,11 @@ pub(crate) fn compute_export_estimate(
                 evaluate_single_image_caps(pw, ph, requested_dpi, config.auto_fit_to_cap);
             let eff_pixels = u64::from(effective_px.0).saturating_mul(u64::from(effective_px.1));
             let over_clipboard_cap = fit_failed || eff_pixels > MAX_CLIPBOARD_PIXELS;
-            let estimated_mem_mb = estimate_pixel_buffer_mb(
+            let estimated_mem_mb = pixel_buffer_bytes(
                 effective_px.0,
                 effective_px.1,
                 config.effective_transparent_bg(),
-            );
+            ) as f32 / 1_048_576.0;
 
             let blocker = if fit_failed {
                 Some(if en {
@@ -675,13 +673,15 @@ pub(crate) fn compute_export_estimate(
             },
             Ok(plan) => {
                 let first_sheet = &plan.sheets[0];
-                let (pw, ph) = first_sheet.layout.page_size;
-                let page_px = raster_pixel_dims(pw, ph, requested_dpi);
-                let mem_mb = estimate_pixel_buffer_mb(
-                    page_px.0,
-                    page_px.1,
-                    config.effective_transparent_bg(),
-                );
+                // Pages render serially. Keep both dimensions of a real peak page
+                // together, while the filename example still belongs to the first page.
+                let transparent = config.effective_transparent_bg();
+                let (peak, page_px) = plan.sheets.iter().map(|sheet| {
+                    let (w, h) = sheet.layout.page_size;
+                    let px = raster_pixel_dims(w, h, requested_dpi);
+                    (pixel_buffer_bytes(px.0, px.1, transparent), px)
+                }).max_by_key(|&(bytes, _)| bytes).expect("non-empty batch");
+                let mem_mb = peak as f32 / 1_048_576.0;
                 let first_page_1 = first_sheet
                     .page_indices
                     .first()

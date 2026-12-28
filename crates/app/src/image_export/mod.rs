@@ -831,12 +831,12 @@ impl ImageExportPanel {
                 ImageExportMode::BatchPages => {
                     if en {
                         format!(
-                            "Estimated: {} pages ({} sheets) · ~{ew}×{eh} px/page · ~{:.1} MiB peak/page",
+                            "Estimated: {} pages ({} sheets) · peak page {ew}×{eh} px · ~{:.1} MiB of pixel buffers",
                             est.batch_page_count, est.batch_sheet_count, est.estimated_mem_mb
                         )
                     } else {
                         format!(
-                            "预估输出：共 {} 页（{} 张表）· 单页约 {ew}×{eh} px · 峰值内存约 {:.1} MiB",
+                            "预估输出：共 {} 页（{} 张表）· 峰值页 {ew}×{eh} px · 像素缓冲约 {:.1} MiB",
                             est.batch_page_count, est.batch_sheet_count, est.estimated_mem_mb
                         )
                     }
