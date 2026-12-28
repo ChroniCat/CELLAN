@@ -6654,13 +6654,20 @@ impl SheetApp {
             };
             if v.is_empty() || !source.contains(v) {self.status = "选项已从列表来源中移除".into(); return false;}
             let mut items=sheetcore::dv::selected_items(&old);
-            let text = if !items.is_empty() && !sheetcore::dv::valid_selected_items(&items,|s|source.contains(s)) {
+            if !items.is_empty() && !sheetcore::dv::valid_selected_items(&items,|s|source.contains(s)) {
                 if !replace_stale { self.status = "列表来源已更改，请在下拉面板中确认替换失效项".into(); return false; }
                 let mut seen = std::collections::HashSet::new();
                 items.retain(|s| !s.is_empty() && source.contains(s) && seen.insert(s.clone()));
                 if !items.iter().any(|s|s==v){items.push(v.to_owned());}
-                sheetcore::dv::encode_selected(items)
-            } else { sheetcore::dv::toggle_selected(&old, v) };
+            } else if items.iter().any(|s| s == v) {
+                items.retain(|s| s != v);
+            } else {
+                items.push(v.to_owned());
+            }
+            let text = match self.dv_encode_selection(items.iter().map(String::as_str)) {
+                Ok(text) => text,
+                Err(msg) => { self.status = msg.into(); return false; }
+            };
             if text.is_empty() && !rule.allow_blank {
                 self.status = "此列表至少需要选中一项".into();
                 return false;
@@ -7261,7 +7268,7 @@ impl SheetApp {
     /// C09：选文件后先打开选项对话框（编码/引号/表头/文本列 + 真实预览）
     fn open_csv_dialog(&mut self, path: &std::path::Path) {
         self.app.csv_job = None;
-        self.dialogs.data.csv_dlg = Some(CsvDlg::new(path, sheet_edit_target::SheetEditTarget::current(self, self.sel), self.wb.sheet(self.sheet_idx).reorder_snapshot()));
+        self.dialogs.data.csv_dlg = Some(CsvDlg::new(path, sheet_edit_target::SheetEditTarget::current(self, self.sel), &self.wb));
     }
 
     fn csv_dlg_ui(&mut self, ctx: &egui::Context) { doc_io::dialogs::csv_dlg_ui(self, ctx); }

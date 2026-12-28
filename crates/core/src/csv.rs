@@ -1279,18 +1279,41 @@ pub fn scan_summary_bounded(
         });
     }
 
-    // Fallback for non-ASCII delimiter/quote characters.
-    let rows = records_strict_while(text, delim, quote, keep_going)?;
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let row_count = rows.len();
-    if row_count > row_limit || cols > col_limit {
-        return Err(CSV_OUT_OF_GRID_ERR.into());
-    }
-    let preview_rows = rows.into_iter().take(preview_limit).collect();
+    // 非 ASCII 也按逻辑记录判界。字段结束符已经证明后面还有一列，
+    // 不必等待超宽行的其余字段，更不必在预览之外留存整份记录。
+    visit_fields_while(
+        text, delim, quote, true,
+        || keep_going().then_some(()).ok_or_else(|| "CSV 读取已取消".to_owned()),
+        |field, last| {
+            if last && cur_cols == 0 && field.trim().is_empty() {
+                return Ok(());
+            }
+            cur_cols += 1;
+            if row_count >= row_limit || cur_cols > col_limit || (!last && cur_cols == col_limit) {
+                return Err(CSV_OUT_OF_GRID_ERR.to_owned());
+            }
+            if row_count < preview_limit {
+                preview_row.push(field);
+                if last {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("csv.buffered_rows", 1);
+                    preview_rows.push(std::mem::take(&mut preview_row));
+                }
+            }
+            if last {
+                max_cols = max_cols.max(cur_cols);
+                row_count += 1;
+                cur_cols = 0;
+            }
+            Ok(())
+        },
+    ).map_err(|e| match e {
+        FieldScanError::Syntax(msg) | FieldScanError::Stopped(msg) => msg,
+    })?;
     Ok(CsvSummary {
         preview_rows,
         row_count,
-        cols,
+        cols: max_cols,
         delim,
         encoding,
     })
@@ -1685,4 +1708,54 @@ pub fn export_sheet_csv_to_target(
     write_encoded_csv(sheet, styles, date_system, temp.as_file_mut(), delim, encoding, utf8_bom)?;
     temp.as_file().sync_all()?;
     target.commit_export(&temp.into_temp_path())
+}
+
+#[cfg(test)]
+mod bounded_summary_cases {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+
+    #[test]
+    fn summary_stops_before_the_unread_tail_for_wide_quotes_and_delimiters() {
+        for (d, q) in [(',', '"'), (',', '＂'), ('，', '"'), ('，', '＂')] {
+            let line = format!("{q}a\nb{q}{d}{q}x{q}{q}y{q}\n\n");
+            let source = line.repeat(4);
+            let exact = scan_summary_bounded(&source, d, q, Encoding::Utf8, 2, (4, 2), || true).unwrap();
+            assert_eq!((exact.row_count, exact.cols, exact.preview_rows.len()), (4, 2, 2));
+            assert_eq!(exact.preview_rows[0], ["a\nb".to_owned(), format!("x{q}y")]);
+            let large = format!("{}{q}unfinished", "1\n".repeat(30_000));
+            let (result, work) =
+                observe(None, || scan_summary_bounded(&large, d, q, Encoding::Utf8, 8, (4, 2), || true));
+            eprintln!(
+                "delimiter={d} quote={q} buffered_rows={} result={:?}",
+                work.get("csv.buffered_rows"),
+                result.as_ref().err()
+            );
+            assert!(work.get("csv.buffered_rows") <= 4);
+            assert_eq!(result.err().as_deref(), Some(CSV_OUT_OF_GRID_ERR));
+            let early = format!("1\n2\n3\n{q}unfinished");
+            let syntax = scan_summary_bounded(&early, d, q, Encoding::Utf8, 8, (4, 2), || true).err().unwrap();
+            assert_ne!(syntax, CSV_OUT_OF_GRID_ERR);
+            let wider = format!("{source}1{d}2{d}3\n");
+            let all = scan_summary_bounded(&wider, d, q, Encoding::Utf8, 1, (5, 3), || true).unwrap();
+            assert_eq!((all.row_count, all.cols, all.preview_rows.len()), (5, 3, 1));
+            let full = scan_summary_bounded(&wider, d, q, Encoding::Utf8, 1, (5, 2), || true);
+            assert_eq!(full.err().as_deref(), Some(CSV_OUT_OF_GRID_ERR));
+            let rows = line.repeat(1_000);
+            let (normal, work) =
+                observe(None, || scan_summary_bounded(&rows, d, q, Encoding::Utf8, 3, (1_000, 2), || true));
+            assert_eq!(normal.unwrap().row_count, 1_000);
+            if !d.is_ascii() || !q.is_ascii() {
+                assert_eq!(work.get("csv.buffered_rows"), 3);
+            }
+            let mut checks = 0;
+            let stopped = scan_summary_bounded(&large, d, q, Encoding::Utf8, 3, (40_000, 2), || {
+                checks += 1;
+                checks < 2
+            });
+            assert!(stopped.err().unwrap().contains("取消"));
+            let stop = scan_summary_bounded(&large, d, q, Encoding::Utf8, 3, (40_000, 2), || false);
+            assert!(stop.err().unwrap().contains("取消"));
+        }
+    }
 }

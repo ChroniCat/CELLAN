@@ -312,7 +312,35 @@ pub fn toggle_selected(text: &str, selected: &str) -> String {
 }
 
 pub fn encode_selected(items: Vec<String>) -> String {
-    items.into_iter().map(|s| s.replace('\\', "\\\\").replace(';', "\\;")).collect::<Vec<_>>().join("; ")
+    encode_selected_for_grid(items.iter().map(String::as_str), false).expect("unlimited")
+}
+
+/// 按最终写入的转义文本计量。仅旧版 XLS 有此限制，超长时不继续取得剩余选项。
+pub fn encode_selected_for_grid<'a>(items: impl IntoIterator<Item = &'a str>, xls: bool) -> Option<String> {
+    let mut out = String::new();
+    let mut units = 0;
+    let mut append = |s: &str| {
+        if xls {
+            use crate::cell_text::CELL_TEXT_MAX_UTF16;
+            let left = CELL_TEXT_MAX_UTF16 - units;
+            units = crate::capacity::checked_total(
+                units, s.encode_utf16().take(left + 1).count(), 1, CELL_TEXT_MAX_UTF16,
+            )?;
+        }
+        out.push_str(s);
+        Some(())
+    };
+    for (i, item) in items.into_iter().enumerate() {
+        if i != 0 { append("; ")?; }
+        let mut start = 0;
+        for (idx, _) in item.match_indices([';', '\\']) {
+            append(&item[start..idx])?;
+            append("\\")?;
+            start = idx;
+        }
+        append(&item[start..])?;
+    }
+    Some(out)
 }
 
 impl DataValidation {

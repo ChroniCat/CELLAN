@@ -1012,6 +1012,7 @@ fn parse_csv_slice_chunk<'a>(
     text_cols_mask: &[bool],
     text_cols_extra: &[u32],
     at: (u32, u32),
+    grid: (u32, u32),
     key_limit: Option<usize>,
     date_system: Option<DateSystem>,
     keep_going: &(dyn Fn() -> bool + Sync),
@@ -1102,10 +1103,10 @@ fn parse_csv_slice_chunk<'a>(
         let r_abs = at
             .0
             .checked_add(*ri as u32)
-            .filter(|&r| r < crate::sync::MAX_ROWS)
+            .filter(|&r| r < grid.0)
             .ok_or_else(|| String::from("数据超出工作表边界"))?;
         let row_len = row_cells.len() as u32;
-        if at.1.saturating_add(row_len) > crate::sync::MAX_COLS {
+        if at.1.saturating_add(row_len) > grid.1 {
             return Err("数据超出工作表边界".into());
         }
         max_cols = max_cols.max(row_len);
@@ -1190,6 +1191,9 @@ fn parse_csv_slice_chunk<'a>(
             return Err(format!("第 {line} 行：引号字段结束后还有多余字符"));
         }
         if b == db {
+            if row_cells.len() + 1 >= (grid.1 - at.1) as usize {
+                return Err(crate::csv::CSV_OUT_OF_GRID_ERR.into());
+            }
             let raw = if quoted_field {
                 if had_escaped_quote {
                     unescaped.as_str()
@@ -1342,6 +1346,32 @@ pub fn import_csv_str_parallel_with_key_limit(
     date_system: Option<DateSystem>,
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Result<CsvParallelImport, String> {
+    import_csv_str_parallel_bounded(
+        sheet, text, delim, quote, header, text_cols, old, at, (MAX_SRC_ROWS, MAX_SRC_COLS),
+        key_limit, date_system, keep_going,
+    )
+}
+
+/// `grid` 是目标工作簿可容纳的总行列数。刷新时旧区域的清除也属于写集。
+#[allow(clippy::too_many_arguments)]
+pub fn import_csv_str_parallel_bounded(
+    sheet: &mut Sheet,
+    text: &str,
+    delim: char,
+    quote: char,
+    header: bool,
+    text_cols: &[u32],
+    old: (u32, u32),
+    at: (u32, u32),
+    grid: (u32, u32),
+    key_limit: Option<usize>,
+    date_system: Option<DateSystem>,
+    keep_going: &(dyn Fn() -> bool + Sync),
+) -> Result<CsvParallelImport, String> {
+    let grid = (grid.0.min(MAX_SRC_ROWS), grid.1.min(MAX_SRC_COLS));
+    if at.0 >= grid.0 || at.1 >= grid.1 || old.0 > grid.0 - at.0 || old.1 > grid.1 - at.1 {
+        return Err(crate::csv::CSV_OUT_OF_GRID_ERR.into());
+    }
     if !delim.is_ascii()
         || !quote.is_ascii()
         || delim == '\r'
@@ -1349,7 +1379,11 @@ pub fn import_csv_str_parallel_with_key_limit(
         || quote == '\r'
         || quote == '\n'
     {
-        let records = crate::csv::records_strict_while(text, delim, quote, || keep_going())?;
+        // 此处 text 已解码为 UTF-8。复用预览的限界扫描，仅在整份源放得下时才写入。
+        let available = ((grid.0 - at.0) as usize, (grid.1 - at.1) as usize);
+        let records = crate::csv::scan_summary_bounded(
+            text, delim, quote, crate::csv::Encoding::Utf8, available.0, available, keep_going,
+        )?.preview_rows;
         let mut keys = Vec::new();
         let mut collect_keys = key_limit != Some(0);
         let mut total_cells: usize = 0;
@@ -1427,6 +1461,7 @@ pub fn import_csv_str_parallel_with_key_limit(
                     &mask,
                     &extra,
                     at,
+                    grid,
                     key_limit,
                     date_system,
                     keep_going,
@@ -1450,6 +1485,7 @@ pub fn import_csv_str_parallel_with_key_limit(
                             mask_ref,
                             extra_ref,
                             at,
+                            grid,
                             key_limit,
                             date_system,
                             keep_going,

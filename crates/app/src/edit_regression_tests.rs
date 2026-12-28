@@ -26810,3 +26810,305 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
 
 #[cfg(test)]
 mod xml12_ui;
+
+mod import_size_cases {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use sheetcore::{
+        Workbook,
+        cells::Shift,
+        structural::{CellShift, Structural},
+        xlsx,
+    };
+
+    fn local() -> Box<SheetApp> {
+        let mut a = app();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.local_history = false;
+        a.app.prefs.backup_enabled = false;
+        a
+    }
+
+    fn import(a: &mut SheetApp, path: &std::path::Path, start: (u32, u32), quote: char) {
+        a.sel = start;
+        a.sel_end = start;
+        a.import_csv_choice(path, ',', false, None, quote, &[]);
+        a.finish_csv_probe();
+    }
+
+    #[test]
+    fn refresh_checks_original_rows_and_columns_before_replacing_bound_cells() {
+        let env = TestEnv::new("refresh-grid-edges");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("edge.csv");
+        for quote in ['"', '＂'] {
+            for vertical in [true, false] {
+                for (offset, two) in [(0, false), (1, true), (0, true)] {
+                    let mut a = local();
+                    let start = if vertical { (1_048_575 - offset, 0) } else { (0, 16_383 - offset) };
+                    let axis = if vertical { (1, 0) } else { (0, 1) };
+                    let side = (start.0 + axis.1, start.1 + axis.0);
+                    a.wb.sheet_mut(0).set(side.0, side.1, number(71.));
+                    std::fs::write(&path, "11").unwrap();
+                    import(&mut a, &path, start, quote);
+                    assert_eq!(a.wb.sources.len(), 1);
+                    let prev = a.wb.sources.clone();
+                    let depth = a.undo.depth();
+                    let dirty = a.wb.dirty;
+                    let data = if !two {
+                        "22"
+                    } else if vertical {
+                        "22\n33"
+                    } else {
+                        "22,33"
+                    };
+                    std::fs::write(&path, data).unwrap();
+                    a.refresh_import();
+                    a.finish_csv_probe();
+                    assert_eq!(a.wb.sheet(0).value(side.0, side.1), Value::Number(71.));
+                    if two && offset == 0 {
+                        assert_eq!(a.wb.sources, prev);
+                        assert_eq!(a.undo.depth(), depth);
+                        assert_eq!(a.wb.dirty, dirty);
+                        assert!(a.status.contains("失败") || a.status.contains("超出"), "{}", a.status);
+                        assert!(!a.status.contains("已刷新"));
+                    } else {
+                        assert_eq!(a.wb.sheet(0).value(start.0, start.1), Value::Number(22.));
+                        let s = &a.wb.sources[0];
+                        if two {
+                            assert_eq!(
+                                a.wb.sheet(0).value(start.0 + axis.0, start.1 + axis.1),
+                                Value::Number(33.)
+                            );
+                            assert_eq!((s.rows, s.cols), (1 + axis.0, 1 + axis.1));
+                        }
+                        assert_eq!(a.undo.depth().0, depth.0 + 1);
+                        a.do_undo_now(false);
+                    }
+                    assert_eq!(a.wb.sheet(0).value(start.0, start.1), Value::Number(11.));
+                }
+            }
+        }
+        let other = env.path("ok.csv");
+        let mut a = local();
+        for (src, pos) in [(&path, (0, 16_383)), (&other, (3, 3))] {
+            std::fs::write(src, "11").unwrap();
+            import(&mut a, src, pos, '＂');
+        }
+        let depth = a.undo.depth().0;
+        assert_eq!(a.wb.sources.len(), 2);
+        std::fs::write(&path, "22,33").unwrap();
+        std::fs::write(&other, "44").unwrap();
+        a.refresh_import();
+        a.finish_csv_probe();
+        assert_eq!(a.wb.sheet(0).value(0, 16_383), Value::Number(11.));
+        assert_eq!(a.wb.sheet(0).value(3, 3), Value::Number(44.));
+        assert_eq!(a.undo.depth().0, depth + 1);
+        assert!(a.status.contains("成功 1") && a.status.contains("失败 1"), "{}", a.status);
+        a.do_undo_now(false);
+        assert_eq!(a.wb.sheet(0).value(3, 3), Value::Number(11.));
+    }
+
+    #[test]
+    fn csv_import_respects_native_grid_before_large_or_late_commit() {
+        let env = TestEnv::new("native-grid-csv");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("ledger.xls");
+        let csv = env.path("amounts.csv");
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).set(0, 0, number(41.));
+        seed.mark_recalc_synced();
+        sheetcore::xls_write::write(&path, &seed).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let modern = env.path("ledger.xlsx");
+        xlsx::save_atomic(&modern, &xlsx::load(&path).unwrap()).unwrap();
+        for (at, body, end, last) in [
+            ((0, 255), "7,8".to_owned(), (0, 256), 8.),
+            ((65_535, 0), "7\n8".to_owned(), (65_536, 0), 8.),
+            ((0, 255), "7,8\n".repeat(9_000), (8_999, 256), 8.),
+            ((65_535, 255), "7".to_owned(), (65_535, 255), 7.),
+        ] {
+            std::fs::write(&csv, &body).unwrap();
+            for kind in ["modern", "native", "late-native"] {
+                if kind == "late-native" && at == end {
+                    continue;
+                }
+                let mut a = local();
+                a.wb = xlsx::load(if kind == "native" { &path } else { &modern }).unwrap();
+                let depth = a.undo.depth();
+                let dirty = a.wb.dirty;
+                a.sel = at;
+                a.sel_end = at;
+                if kind == "native" {
+                    a.open_csv_dialog(&csv);
+                    let mut dlg = a.dialogs.data.csv_dlg.take().unwrap();
+                    dlg.wait_preview();
+                    assert_eq!(dlg.err.is_none(), at == end);
+                    assert_eq!(dlg.preview().len(), usize::from(at == end));
+                    if at != end {
+                        assert_eq!(dlg.err.as_deref(), Some(sheetcore::csv::CSV_OUT_OF_GRID_ERR));
+                    }
+                    assert_eq!(a.undo.depth(), depth);
+                }
+                a.import_csv_choice(&csv, ',', false, None, '"', &[]);
+                if kind == "late-native" {
+                    // 仅改变目标格式前提，留着同一张表、同一来源和同一延后回执。
+                    a.wb.path = Some(path.clone());
+                }
+                a.finish_csv_probe();
+                let sh = a.wb.sheet(0);
+                assert_eq!(sh.value(0, 0), Value::Number(41.));
+                if kind == "modern" || (kind == "native" && at == end) {
+                    assert_eq!(sh.value(end.0, end.1), Value::Number(last));
+                    assert_eq!(a.undo.depth().0, depth.0 + 1);
+                    a.do_undo_now(false);
+                    assert_eq!(a.wb.sheet(0).value(at.0, at.1), Value::Empty);
+                } else {
+                    assert_eq!(sh.value(at.0, at.1), Value::Empty);
+                    assert_eq!(sh.value(end.0, end.1), Value::Empty);
+                    assert_eq!(a.undo.depth(), depth);
+                    assert_eq!(a.wb.dirty, dirty);
+                    assert!(a.wb.sources.is_empty());
+                    assert!(!a.status.is_empty());
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), old);
+            }
+        }
+
+        // Shrinking a binding still writes its *previous* tail. Change only the
+        // format precondition between importing and refreshing, or before polling.
+        for late in [false, true] {
+            let mut a = local();
+            a.wb = xlsx::load(&modern).unwrap();
+            std::fs::write(&csv, "71,72").unwrap();
+            import(&mut a, &csv, (0, 255), '＂');
+            let sources = a.wb.sources.clone();
+            let depth = a.undo.depth();
+            assert_eq!(sources[0].cols, 2);
+            std::fs::write(&csv, "81").unwrap();
+            if !late {
+                a.wb.path = Some(path.clone());
+            }
+            a.refresh_import();
+            if late {
+                a.wb.path = Some(path.clone());
+            }
+            a.finish_csv_probe();
+            assert_eq!(a.wb.sheet(0).value(0, 255), Value::Number(71.));
+            assert_eq!(a.wb.sheet(0).value(0, 256), Value::Number(72.));
+            assert_eq!(a.wb.sources, sources);
+            assert_eq!(a.undo.depth(), depth);
+            assert!(!a.status.contains("已刷新"));
+            assert_eq!(std::fs::read(&path).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn xls_axis_insert_preserves_tail_layout_and_does_not_restrict_unmoved_bands() {
+        let env = TestEnv::new("native-layout-insert");
+        env.sc("SC_AUTO_SHARE", "0");
+        for rows in [true, false] {
+            for mode in ["fits", "layout", "overlap", "number", "hidden", "outline", "style"] {
+                let path = env.path(&format!("{rows}-{mode}.xls"));
+                let mut seed = Workbook::new_blank();
+                let bold = seed.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+                let sh = seed.sheet_mut(0);
+                sh.set(0, 0, number(41.));
+                let limit = if rows { 65_535 } else { 255 };
+                let edge = limit - u32::from(mode == "fits");
+                if mode == "number" {
+                    let (r, c) = if rows { (edge, 0) } else { (0, edge) };
+                    sh.set(r, c, number(33.));
+                } else if mode == "hidden" {
+                    if rows {
+                        sh.hidden_rows_user.insert(edge);
+                    } else {
+                        sh.hidden_cols.insert(edge);
+                    }
+                } else if mode == "outline" {
+                    if rows {
+                        sh.row_levels.insert(edge, 1);
+                    } else {
+                        sh.col_levels.insert(edge, 1);
+                    }
+                } else if mode == "style" {
+                    if rows {
+                        sh.set_row_style(edge, bold);
+                    } else {
+                        sh.set_col_style(edge, bold);
+                    }
+                } else if rows {
+                    sh.rows.set(edge, 36.);
+                } else {
+                    sh.cols.set(edge, 46.);
+                }
+                seed.mark_recalc_synced();
+                sheetcore::xls_write::write(&path, &seed).unwrap();
+                let original = std::fs::read(&path).unwrap();
+                let mut a = local();
+                a.wb = xlsx::load(&path).unwrap();
+                let size =
+                    |w: &Workbook, i| if rows { w.sheet(0).rows.size(i) } else { w.sheet(0).cols.size(i) };
+                let initial = size(&a.wb, edge);
+                if matches!(mode, "fits" | "layout" | "overlap") {
+                    assert_ne!(initial, size(&a.wb, 2));
+                }
+                let loaded = a.wb.sheet(0);
+                match mode {
+                    "hidden" => assert!(if rows {
+                        loaded.hidden_rows_user.contains(&edge)
+                    } else {
+                        loaded.hidden_cols.contains(&edge)
+                    }),
+                    "outline" => assert_eq!(
+                        if rows { loaded.row_levels.get(&edge) } else { loaded.col_levels.get(&edge) },
+                        Some(&1)
+                    ),
+                    "style" => assert!(
+                        a.wb.styles
+                            .get(if rows { loaded.style_of(edge, 0) } else { loaded.style_of(0, edge) })
+                            .bold
+                    ),
+                    _ => (),
+                }
+                // 保存后原件证明允许残留的同值布局，不能掩盖表内的最后一行/列。
+                if mode == "overlap" {
+                    let sh = a.wb.sheet_mut(0);
+                    if rows {
+                        sh.rows.set(limit + 1, initial);
+                    } else {
+                        sh.cols.set(limit + 1, initial);
+                    }
+                }
+                let band =
+                    CellShift::new((3, 3, 3, 3), if rows { Shift::Vertical } else { Shift::Horizontal }, true);
+                assert!(crate::doc_io::xls_bounds_guard::check_cell_shift_bounds(&a.wb, 0, &band).is_ok());
+                let depth = a.undo.depth();
+                let dirty = a.wb.dirty;
+                a.structural(if rows {
+                    Structural::InsertRows { at: 0, n: 1 }
+                } else {
+                    Structural::InsertCols { at: 0, n: 1 }
+                });
+                if mode == "fits" {
+                    assert_eq!(a.undo.depth().0, depth.0 + 1);
+                    assert_eq!(size(&a.wb, limit), initial);
+                    xlsx::save_atomic(&path, &a.wb).unwrap();
+                    assert!((size(&xlsx::load(&path).unwrap(), limit) - initial).abs() < 1.);
+                    a.do_undo_now(false);
+                    assert_eq!(size(&a.wb, edge), initial);
+                } else {
+                    assert_eq!(a.undo.depth(), depth);
+                    assert_eq!(a.wb.dirty, dirty);
+                    assert_eq!(size(&a.wb, edge), initial);
+                    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(41.));
+                    assert_eq!(std::fs::read(&path).unwrap(), original);
+                }
+            }
+        }
+    }
+}
