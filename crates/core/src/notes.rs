@@ -216,9 +216,9 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
     targets: &HashMap<String, String>,
 ) -> Result<HashMap<String, Vec<ThreadedComment>>> {
     let person_names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i))
+        .filter_map(|i| zip.name_for_index(i)?.ok())
         .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
-        .map(str::to_owned)
+        .map(|n| n.into_owned())
         .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
     for pname in person_names {
@@ -589,8 +589,9 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
     // 读取新版 Excel 线程批注作者表（xl/persons/person.xml，若存在）：仅扫中央目录，零 seek/解压无关条目
     let person_names: Vec<String> = zip
         .file_names()
+        .flatten()
         .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
-        .map(str::to_owned)
+        .map(|n| n.into_owned())
         .collect();
     let mut persons: HashMap<String, String> = HashMap::new();
     for pname in person_names {
@@ -2409,7 +2410,7 @@ pub(crate) fn capture_external_rels(path: &std::path::Path) -> Vec<(String, Vec<
     let Ok(mut zip) = zip::ZipArchive::new(file) else {
         return Vec::new();
     };
-    let names: Vec<String> = zip.file_names().filter(|name| name.ends_with(".rels")).map(str::to_owned).collect();
+    let names: Vec<String> = zip.file_names().flatten().filter(|name| name.ends_with(".rels")).map(|n| n.into_owned()).collect();
     let mut out = Vec::new();
     for name in names {
         let Ok(xml) = crate::xlsx::read_zip_text(&mut zip, &name) else { continue };

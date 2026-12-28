@@ -235,7 +235,7 @@ fn xltx_saved_as_xlsx_normalizes_workbook_content_type() {
         let mut zout = zip::ZipWriter::new(dst);
         for i in 0..zin.len() {
             let mut f = zin.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             let mut data = Vec::new();
             std::io::Read::read_to_end(&mut f, &mut data).unwrap();
             if name == "[Content_Types].xml" {

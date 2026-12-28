@@ -558,7 +558,7 @@ fn h14_detached_save_and_olap_metadata_only_never_fabricate_rich_data_or_alias_v
     sheetcore::xlsx::save_atomic(&detached_plain, &wb).unwrap();
     {
         let zip = zip::ZipArchive::new(std::fs::File::open(&detached_plain).unwrap()).unwrap();
-        let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
         assert!(
             !names.iter().any(|n| n.contains("richData") || n.ends_with("metadata.xml")),
             "detached save must not fabricate empty richData/metadata parts: {names:?}"
@@ -638,7 +638,7 @@ fn h14_detached_save_and_olap_metadata_only_never_fabricate_rich_data_or_alias_v
     sheetcore::xlsx::save_atomic(&olap_out, &olap_wb).unwrap();
     {
         let zip = zip::ZipArchive::new(std::fs::File::open(&olap_out).unwrap()).unwrap();
-        let names: Vec<String> = zip.file_names().map(str::to_string).collect();
+        let names: Vec<String> = zip.file_names().map(|n| n.unwrap().into_owned()).collect();
         assert!(
             !names.iter().any(|n| n.contains("richData")),
             "OLAP metadata-only workbook must not gain empty richData parts: {names:?}"

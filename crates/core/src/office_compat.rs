@@ -292,7 +292,7 @@ fn inspect_empty_wps_custom_xml(
         if member.is_dir() {
             continue;
         }
-        let name = member.name().to_ascii_lowercase();
+        let name = member.name()?.to_ascii_lowercase();
         if !name.starts_with("customxml/") || member.size() > 256 * 1024 {
             continue;
         }
@@ -370,7 +370,7 @@ pub(crate) fn inspect_project(path: &Path, project: bool) -> Result<()> {
         let safe_custom_xml = inspect_empty_wps_custom_xml(&mut zip)?;
         for i in 0..zip.len() {
             let mut member = zip.by_index(i)?;
-            let original = member.name().to_owned();
+            let original = member.name()?.into_owned();
             let name = original.to_ascii_lowercase();
             if member.is_dir() {
                 continue;

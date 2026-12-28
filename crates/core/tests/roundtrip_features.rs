@@ -22,7 +22,7 @@ fn entry(path: &Path, name: &str) -> Option<String> {
 fn names(path: &Path) -> Vec<String> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
     (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter_map(|i| zip.by_index(i).ok().and_then(|e| e.name().ok().map(|n| n.into_owned())))
         .collect()
 }
 

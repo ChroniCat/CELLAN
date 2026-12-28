@@ -46,8 +46,9 @@ fn xlsm_base_saved_as_xlsx_declares_non_macro_content_type() {
             let mut zip = zip::ZipArchive::new(file).ok()?;
             let name = zip
                 .file_names()
+                .flatten()
                 .find(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml") && !n.contains("_rels"))
-                .map(|s| s.to_string())?;
+                .map(|s| s.into_owned())?;
             let mut f = zip.by_name(&name).ok()?;
             let mut buf = Vec::new();
             f.read_to_end(&mut buf).ok()?;
@@ -117,8 +118,9 @@ fn media_workbook_keeps_picture_shape_and_external_link() {
         let file = std::fs::File::open(&out).unwrap();
         let zip = zip::ZipArchive::new(file).unwrap();
         zip.file_names()
+            .flatten()
             .find(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml") && !n.contains("_rels"))
-            .map(|s| s.to_string())
+            .map(|s| s.into_owned())
             .unwrap()
     };
     let sheet = read_part(&out, &ws_name).unwrap();

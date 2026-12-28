@@ -2304,7 +2304,7 @@ mod prefilter_tests {
             }
             let mut zip = zip::ZipArchive::new(std::fs::File::open(&path2).unwrap()).unwrap();
             let has_slicer_cache = (0..zip.len())
-                .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+                .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned())))
                 .any(|name| name.starts_with("xl/slicerCaches/"));
             assert!(!has_slicer_cache, "stale slicerCache for deleted column must be pruned");
         }

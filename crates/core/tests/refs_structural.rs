@@ -52,7 +52,7 @@ fn chart_series_refs_shift_and_are_written_back() {
     let zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
     let mut z = zip;
     let mut part = String::new();
-    let names: Vec<String> = (0..z.len()).map(|i| z.name_for_index(i).unwrap().to_string()).collect();
+    let names: Vec<String> = (0..z.len()).map(|i| z.name_for_index(i).unwrap().unwrap().into_owned()).collect();
     let cp = names.iter().find(|n| n.starts_with("xl/charts/chart")).unwrap().clone();
     use std::io::Read;
     z.by_name(&cp).unwrap().read_to_string(&mut part).unwrap();
@@ -114,7 +114,7 @@ fn saving_keeps_chart_parts() {
     let _ = std::fs::remove_file(&out);
     sheetcore::xlsx::save(&out, &wb).unwrap();
     let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
-    let names: Vec<String> = (0..z.len()).map(|i| z.name_for_index(i).unwrap().to_string()).collect();
+    let names: Vec<String> = (0..z.len()).map(|i| z.name_for_index(i).unwrap().unwrap().into_owned()).collect();
     assert!(names.iter().any(|n| n.starts_with("xl/charts/chart")), "图表部件丢了：{names:?}");
     assert!(names.iter().any(|n| n.contains("drawings/_rels")), "drawing 关系丢了");
     // drawing 里的锚点也还在（否则图表有部件但显示不出来）

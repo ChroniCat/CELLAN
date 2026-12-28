@@ -114,8 +114,9 @@ pub(crate) fn read_zip_text_ci<R: std::io::Read + std::io::Seek>(
     }
     let matched = zip
         .file_names()
+        .flatten()
         .find(|n| n.eq_ignore_ascii_case(name))
-        .map(str::to_owned)?;
+        .map(|n| n.into_owned())?;
     read_zip_str(zip, &matched)
 }
 
@@ -140,11 +141,12 @@ pub(crate) fn read_theme_xml_from_zip<R: std::io::Read + std::io::Seek>(
     }
     let alt_xl = zip
         .file_names()
+        .flatten()
         .find(|n| {
             let low = n.to_ascii_lowercase();
             low.starts_with("xl/theme/") && low.ends_with(".xml") && !low.ends_with("thememanager.xml")
         })
-        .map(str::to_owned);
+        .map(|n| n.into_owned());
     if let Some(name) = alt_xl
         && let Some(xml) = read_zip_str(zip, &name)
     {
@@ -155,13 +157,14 @@ pub(crate) fn read_theme_xml_from_zip<R: std::io::Read + std::io::Seek>(
     }
     let alt_any = zip
         .file_names()
+        .flatten()
         .find(|n| {
             let low = n.to_ascii_lowercase();
             (low.starts_with("theme/") || low.contains("/theme/"))
                 && low.ends_with(".xml")
                 && !low.ends_with("thememanager.xml")
         })
-        .map(str::to_owned);
+        .map(|n| n.into_owned());
     alt_any.and_then(|name| read_zip_str(zip, &name))
 }
 
@@ -1003,7 +1006,7 @@ mod tests {
             let opts = zip::write::SimpleFileOptions::default();
             for i in 0..src.len() {
                 let mut entry = src.by_index(i).unwrap();
-                let name = entry.name().to_owned();
+                let name = entry.name().unwrap().into_owned();
                 if name == "xl/_rels/workbook.xml.rels" {
                     let xml = crate::fixups::read_zip_entry_string_limited(
                         &mut entry,

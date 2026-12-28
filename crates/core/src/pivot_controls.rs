@@ -1962,7 +1962,7 @@ mod rt_controls_tests {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let mut table_cache_ids = HashMap::new();
         for name in (0..zip.len())
-            .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+            .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned())))
             .collect::<Vec<_>>()
         {
             if name.starts_with("xl/pivotTables/") && name.ends_with(".xml") {
@@ -1976,7 +1976,7 @@ mod rt_controls_tests {
         assert_ne!(table_cache_ids["PivotA"], table_cache_ids["PivotB"], "incompatible pivots must use distinct caches");
 
         let slicer_cache_parts: Vec<String> = (0..zip.len())
-            .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_owned()))
+            .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.into_owned())))
             .filter(|n| n.starts_with("xl/slicerCaches/") && n.ends_with(".xml"))
             .collect();
         assert!(!slicer_cache_parts.is_empty());
@@ -2019,7 +2019,7 @@ mod rt_controls_tests {
 
     fn zip_parts(path: &Path, prefix: &str) -> Vec<String> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
-        let names: Vec<String> = zip.file_names().filter(|n| n.starts_with(prefix) && n.ends_with(".xml")).map(str::to_owned).collect();
+        let names: Vec<String> = zip.file_names().flatten().filter(|n| n.starts_with(prefix) && n.ends_with(".xml")).map(|n| n.into_owned()).collect();
         names.iter().map(|n| String::from_utf8(read_zip_part(&mut zip, n).unwrap()).unwrap()).collect()
     }
 

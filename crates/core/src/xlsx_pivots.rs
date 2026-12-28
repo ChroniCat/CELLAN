@@ -171,8 +171,9 @@ pub(super) fn superseded_tables<R: std::io::Read + std::io::Seek>(
 ) -> Result<Vec<String>> {
     let tables: Vec<String> = zip
         .file_names()
+        .flatten()
         .filter(|n| n.starts_with("xl/pivotTables/") && !n.contains("/_rels/") && n.ends_with(".xml"))
-        .map(str::to_owned)
+        .map(|n| n.into_owned())
         .collect();
     let mut superseded = Vec::new();
     for part in tables {
@@ -216,7 +217,7 @@ pub(super) fn strip_plan(
 ) -> Result<StripPlan> {
     let mut plan = StripPlan::default();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = zip.file_names().flatten().map(|n| n.into_owned()).collect();
     if extra_removed_tables.is_empty()
         && !names.iter().any(|n| n.contains("pivotCacheDefinition"))
     {

@@ -13,7 +13,7 @@ fn next_index(zip: &mut zip::ZipArchive<std::fs::File>, prefix: &str) -> u32 {
     let mut max = 0u32;
     for i in 0..zip.len() {
         let Ok(f) = zip.by_index(i) else { continue };
-        let name = f.name().to_string();
+        let Ok(name) = f.name().map(|n| n.into_owned()) else { continue };
         if let Some(rest) = name.strip_prefix(prefix) {
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u32>() {

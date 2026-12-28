@@ -3781,7 +3781,10 @@ fn collect_preserved_num_fmt_ids(
             preserve_all = true;
             continue;
         };
-        let name = raw.name();
+        let Ok(name) = raw.name() else {
+            preserve_all = true;
+            continue;
+        };
         let lower = name.to_ascii_lowercase();
         // Cache records hold only data, can be very large and never carry a `numFmtId`.
         if lower.ends_with(".xml")
@@ -3789,7 +3792,7 @@ fn collect_preserved_num_fmt_ids(
             && lower.contains("pivot")
             && !lower.contains("pivotcacherecords")
         {
-            candidate_parts.insert(name.to_owned());
+            candidate_parts.insert(name.into_owned());
         }
     }
     for pv in &wb.pivots {
@@ -7175,7 +7178,7 @@ pub(super) fn write(
     let mut out = ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     let mut wrote_styles = false;
     for i in 0..zip.len() {
-        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if let Some(sheet) = sheets.remove(part.as_str()) {
             if let Some(entry) = parallel_precomp.remove(&part) {
                 entry.write_to(&mut out, &part)?;
@@ -9157,7 +9160,7 @@ pub(super) fn rebuild_from_base(
     let mut wrote_styles = false;
 
     for i in 0..zip.len() {
-        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if deleted_parts.contains(&part) {
             continue;
         }
@@ -9739,7 +9742,7 @@ mod tests {
                 let mut output = ZipWriter::new(Cursor::new(Vec::new()));
                 for i in 0..base.len() {
                     let item = base.by_index(i).unwrap();
-                    if item.name() == PART {
+                    if item.name().unwrap().as_ref() == PART {
                         output.raw_copy_file(damaged_part.by_index(0).unwrap()).unwrap();
                     } else {
                         output.raw_copy_file(item).unwrap();
@@ -10997,7 +11000,7 @@ mod tests {
             let mut out = ZipWriter::new(File::create(&patched).unwrap());
             for i in 0..src.len() {
                 let mut part = src.by_index(i).unwrap();
-                let name = part.name().to_string();
+                let name = part.name().unwrap().into_owned();
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(&mut part, &mut data).unwrap();
                 if name == STYLES_PART {

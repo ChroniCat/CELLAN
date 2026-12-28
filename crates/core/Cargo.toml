@@ -29,7 +29,7 @@ quick-xml = "0.42"
 pcre2-sys = "0.2.10"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 unicode-normalization = "0.1.26"
 
@@ -39,7 +39,7 @@ windows-sys = { version = "0.52", features = ["Win32_Globalization", "Win32_Foun
 [dev-dependencies]
 same-file = "1.0.6"
 ttf-parser = "0.25"
-zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sha2 = "0.11.1"
 windows-sys = { version = "0.52", features = ["Win32_System_ProcessStatus", "Win32_Foundation", "Win32_System_Threading"] }
 

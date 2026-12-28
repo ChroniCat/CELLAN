@@ -210,13 +210,14 @@ fn values_loaded_from_a_file_are_rounded_by_the_first_edit() {
         let mut part = input.by_index(i).unwrap();
         let mut data = Vec::new();
         part.read_to_end(&mut data).unwrap();
-        if part.name() == "xl/workbook.xml" {
+        let part_name = part.name().unwrap().into_owned();
+        if part_name == "xl/workbook.xml" {
             let xml = String::from_utf8(data).unwrap();
             assert!(xml.contains("<calcPr "));
             data = xml.replacen("<calcPr ", "<calcPr fullPrecision=\"0\" ", 1).into_bytes();
         }
         output
-            .start_file(part.name(), zip::write::SimpleFileOptions::default())
+            .start_file(&part_name, zip::write::SimpleFileOptions::default())
             .unwrap();
         output.write_all(&data).unwrap();
     }

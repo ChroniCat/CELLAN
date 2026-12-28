@@ -454,14 +454,15 @@ fn compressible_worksheet(path: &Path) {
     let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
     for i in 0..zip.len() {
         let raw = zip.by_index_raw(i).unwrap();
-        if raw.name() != "xl/worksheets/sheet1.xml" {
+        if raw.name().unwrap().as_ref() != "xl/worksheets/sheet1.xml" {
             out.raw_copy_file(raw).unwrap();
             continue;
         }
         drop(raw);
         let mut part = zip.by_index(i).unwrap();
+        let part_name = part.name().unwrap().into_owned();
         out.start_file(
-            part.name(),
+            part_name,
             SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
         )
         .unwrap();

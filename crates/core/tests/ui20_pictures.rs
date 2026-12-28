@@ -47,7 +47,7 @@ fn part(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
 fn names(path: &std::path::Path) -> Vec<String> {
     let file = std::fs::File::open(path).unwrap();
     let mut zip = zip::ZipArchive::new(file).unwrap();
-    (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().to_string()).collect()
+    (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect()
 }
 
 fn base_book(path: &std::path::Path) {

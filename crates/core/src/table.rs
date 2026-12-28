@@ -2874,8 +2874,10 @@ mod sync_tests {
             if let Ok(mut zip) = zip::ZipArchive::new(file) {
                 for i in 0..zip.len() {
                     if let Ok(e) = zip.by_index(i) {
-                        if e.name().starts_with(prefix) {
-                            out.push(e.name().to_string());
+                        if let Ok(name) = e.name()
+                            && name.starts_with(prefix)
+                        {
+                            out.push(name.into_owned());
                         }
                     }
                 }
@@ -3559,7 +3561,7 @@ fn h8_convert_table_to_range_clears_pivot_source_name_and_rebuilds_xml() {
     {
         let mut z = zip::ZipArchive::new(std::fs::File::open(&p2).unwrap()).unwrap();
         for i in 0..z.len() {
-            let name = z.name_for_index(i).unwrap().to_owned();
+            let name = z.name_for_index(i).unwrap().unwrap().into_owned();
             if name.contains("pivotCacheDefinition") && name.ends_with(".xml") {
                 let mut s = String::new();
                 std::io::Read::read_to_string(&mut z.by_index(i).unwrap(), &mut s).unwrap();

@@ -468,9 +468,10 @@ fn calculated_field_lands_in_cache_definition_like_excel() {
         use std::io::Read;
         let name = z
             .file_names()
+            .flatten()
             .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
             .unwrap()
-            .to_string();
+            .into_owned();
         z.by_name(&name).unwrap().read_to_string(&mut xml).unwrap();
     }
     assert!(xml.contains("formula=\"金额*2\""), "{xml}");
@@ -502,15 +503,17 @@ fn calculated_item_writes_cache_items_and_calculated_items_block() {
         use std::io::Read;
         let cd = z
             .file_names()
+            .flatten()
             .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
             .unwrap()
-            .to_string();
+            .into_owned();
         z.by_name(&cd).unwrap().read_to_string(&mut cache).unwrap();
         let pt = z
             .file_names()
+            .flatten()
             .find(|n| n.starts_with("xl/pivotTables/") && n.ends_with(".xml"))
             .unwrap()
-            .to_string();
+            .into_owned();
         z.by_name(&pt).unwrap().read_to_string(&mut table).unwrap();
     }
     assert!(cache.contains("<s v=\"华东华北\" f=\"1\"/>"), "{cache}");
@@ -589,6 +592,7 @@ fn calc_field_survives_save_and_reload() {
     let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     let cd = z
         .file_names()
+        .flatten()
         // 新部件在 ZIP 里的先后次序不固定，须排除同名的 `_rels/*.rels`。
         .find(|n| n.starts_with("xl/pivotCache/pivotCacheDefinition") && n.ends_with(".xml"))
         .unwrap()
@@ -829,7 +833,7 @@ fn scoped_calc_field_touches_only_its_own_cache() {
         let mut out = Vec::new();
         for i in 0..z.len() {
             let mut e = z.by_index(i).unwrap();
-            let n = e.name().to_string();
+            let n = e.name().unwrap().into_owned();
             if !n.contains(part_kind) || !n.ends_with(".xml") {
                 continue;
             }

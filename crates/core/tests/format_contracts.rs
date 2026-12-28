@@ -119,7 +119,7 @@ fn zip_parts(path: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).unwrap();
-        let name = entry.name().to_string();
+        let name = entry.name().unwrap().into_owned();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
         out.insert(name, buf);

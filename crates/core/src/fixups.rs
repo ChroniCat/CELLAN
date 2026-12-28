@@ -133,7 +133,7 @@ fn entries(path: &Path) -> Vec<String> {
     let deleted = crate::patch::staged_deleted_at(path);
     let mut list: Vec<String> = match std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok()) {
         Some(mut zip) => (0..zip.len())
-            .filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.name().to_string()))
+            .filter_map(|i| zip.by_index_raw(i).ok().and_then(|e| e.name().ok().map(|n| n.into_owned())))
             .filter(|n| !deleted.contains(n))
             .collect(),
         None => Vec::new(),
@@ -1543,7 +1543,7 @@ mod f04_tests {
             let mut dst = zip::ZipWriter::new(std::fs::File::create(&bomb_path).unwrap());
             for i in 0..src.len() {
                 let entry = src.by_index(i).unwrap();
-                if entry.name() == "docProps/custom.xml" {
+                if entry.name().unwrap().as_ref() == "docProps/custom.xml" {
                     continue;
                 }
                 dst.raw_copy_file(entry).unwrap();

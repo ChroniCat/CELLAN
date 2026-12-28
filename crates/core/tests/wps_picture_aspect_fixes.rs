@@ -41,7 +41,7 @@ fn find_drawing_part(path: &Path) -> String {
     let f = std::fs::File::open(path).unwrap();
     let mut zip = zip::ZipArchive::new(f).unwrap();
     for i in 0..zip.len() {
-        let name = zip.by_index(i).unwrap().name().to_string();
+        let name = zip.by_index(i).unwrap().name().unwrap().into_owned();
         if name.starts_with("xl/drawings/drawing") && name.ends_with(".xml") {
             return name;
         }
@@ -1181,7 +1181,7 @@ fn photo_book(path: &Path, orientation: u8, anchor: &str) {
     let mut out = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).unwrap();
-        let name = entry.name().to_owned();
+        let name = entry.name().unwrap().into_owned();
         out.start_file(&name, zip::write::SimpleFileOptions::default()).unwrap();
         if name == drawing {
             out.write_all(body.as_bytes()).unwrap();

@@ -263,7 +263,7 @@ impl AttachmentPlan {
         } else {
             let zip = disk_zip.as_mut().unwrap();
             (0..zip.len())
-                .map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned()))
+                .map(|i| zip.by_index_raw(i).and_then(|e| e.name().map(|n| n.into_owned())))
                 .collect::<std::result::Result<_, _>>()?
         };
         fn read_part(
@@ -534,7 +534,7 @@ pub(crate) fn attach_shared_group_for_session_wb(
     } else {
         let zip = disk_zip.as_mut().unwrap();
         (0..zip.len())
-            .map(|i| zip.by_index_raw(i).map(|e| e.name().to_owned()))
+            .map(|i| zip.by_index_raw(i).and_then(|e| e.name().map(|n| n.into_owned())))
             .collect::<std::result::Result<_, _>>()?
     };
     fn read_part(
@@ -1007,7 +1007,7 @@ fn read_selected_parts(
         return Ok(parts);
     }
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let names: Vec<_> = zip.file_names().filter(|name| select(name)).map(str::to_owned).collect();
+    let names: Vec<String> = zip.file_names().flatten().filter(|name| select(name)).map(|n| n.into_owned()).collect();
     let mut parts = Vec::new();
     for name in names {
         let mut entry = zip.by_name(&name)?;
@@ -1825,7 +1825,7 @@ mod f10_tests {
         let mut z = zip::ZipArchive::new(f).unwrap();
         let mut names = Vec::with_capacity(z.len());
         for i in 0..z.len() {
-            names.push(z.by_index_raw(i).unwrap().name().to_owned());
+            names.push(z.by_index_raw(i).unwrap().name().unwrap().into_owned());
         }
         names.sort();
         names

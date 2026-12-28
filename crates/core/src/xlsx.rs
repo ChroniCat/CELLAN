@@ -1288,7 +1288,7 @@ fn load_rust_inner_opts<'a>(
             mut custom_props,
             mut sheet_rels,
         ) = (false, false, false, false, false, false, false, false, false, false);
-        for name in zip.file_names() {
+        for name in zip.file_names().flatten() {
             if name == "xl/vbaProject.bin" {
                 vba = true;
             } else if name.eq_ignore_ascii_case("xl/styles.xml") {
@@ -2439,8 +2439,9 @@ fn pivot_definitions_with_zip<R: std::io::Read + std::io::Seek>(
     if let Some(zip) = shared_zip {
         let names: Vec<String> = zip
             .file_names()
+            .flatten()
             .filter(|name| name.contains("pivotCacheDefinition") && name.ends_with(".xml"))
-            .map(str::to_owned)
+            .map(|n| n.into_owned())
             .collect();
         let mut out = Vec::with_capacity(names.len());
         for name in names {
@@ -4450,8 +4451,8 @@ fn verify_saved_zip_reader_with_path<R: std::io::Read + std::io::Seek>(
     for i in 0..zip.len() {
         let name = zip
             .name_for_index(i)
-            .with_context(|| format!("读取保存产物第 {i} 个条目名失败"))?
-            .to_owned();
+            .with_context(|| format!("读取保存产物第 {i} 个条目名失败"))??
+            .into_owned();
         if critical.contains_key(name.as_str()) {
             anyhow::ensure!(seen_critical.insert(name.clone()), "保存产物关键部件重复：{name}");
             continue;
@@ -5262,7 +5263,7 @@ fn replace_zip_part(path: &Path, part: &str, replacement: Option<&str>) {
     let opts: zip::write::FileOptions<()> = zip::write::FileOptions::default();
     for i in 0..src.len() {
         let Ok(mut e) = src.by_index(i) else { continue };
-        let name = e.name().to_string();
+        let Ok(name) = e.name().map(|n| n.into_owned()) else { continue };
         if name == part {
             if let Some(text) = replacement {
                 use std::io::Write;
@@ -7480,6 +7481,7 @@ fn try_save_encrypted_delta_in_memory(
         || base_zip.index_for_name("xl/cellimages.xml").is_some()
         || base_zip
             .file_names()
+            .flatten()
             .any(|n| n.starts_with("xl/richData/"))
     {
         return Ok(None);
@@ -7876,7 +7878,7 @@ fn try_load_ooxml_from_memory(
     let mut zip_has_comments = false;
     let mut zip_has_charts = false;
     let mut zip_has_external_links = false;
-    for name in shared_zip.file_names() {
+    for name in shared_zip.file_names().flatten() {
         if name == "xl/vbaProject.bin" {
             zip_has_vba = true;
         } else if name == "docProps/custom.xml"
@@ -8855,7 +8857,7 @@ fn restore_grids(
     .into_parts();
     let mut out = zip::ZipWriter::new(BufWriter::new(file));
     for i in 0..zip.len() {
-        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let part = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if strings.is_some() && part == delta::sst::PART { continue; }
         if let Some(merge) = strings.as_ref().filter(|m| m.remaps(&part)) {
             out.start_file(&part, delta::sst::compression())?;
@@ -9640,7 +9642,7 @@ fn save_plain_at(
                 .and_then(|f| {
                     zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, f)).ok()
                 })
-                .map(|z| z.file_names().map(str::to_owned).collect())
+                .map(|z| z.file_names().flatten().map(|n| n.into_owned()).collect())
                 .unwrap_or_default();
         }
         0
@@ -10635,7 +10637,7 @@ fn collect_baseline_raw_signatures(
         return trusted;
     };
     for i in 0..zip.len() {
-        let Some(name) = zip.name_for_index(i).map(str::to_owned) else {
+        let Some(name) = zip.name_for_index(i).and_then(|r| r.ok()).map(|n| n.into_owned()) else {
             continue;
         };
         if matches!(
@@ -10804,7 +10806,7 @@ fn commit_stage_fast_inner(
     };
 
     for i in 0..zip.len() {
-        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if let Some(part) = pending.remove(&name) {
             write_part(
                 &mut out,
@@ -15257,7 +15259,7 @@ mod tests {
         // Ensure no stale staged `sheet1.xml` / `.rels` / `[Content_Types].xml` resurrected table parts.
         let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let entry_names: Vec<String> = (0..z.len())
-            .map(|i| z.name_for_index(i).unwrap().to_owned())
+            .map(|i| z.name_for_index(i).unwrap().unwrap().into_owned())
             .collect();
         assert!(
             !entry_names.iter().any(|n| n.starts_with("xl/tables/")),
@@ -16003,7 +16005,8 @@ mod tests {
             let mut found_jpg = false;
             for i in 0..z.len() {
                 let e = z.by_index(i).unwrap();
-                if e.name().starts_with("xl/media/") && e.name().ends_with(".jpeg") {
+                let ename = e.name().unwrap();
+                if ename.starts_with("xl/media/") && ename.ends_with(".jpeg") {
                     assert_eq!(
                         e.compression(),
                         zip::CompressionMethod::Stored,
@@ -16021,7 +16024,7 @@ mod tests {
             let mut media_count = 0usize;
             for i in 0..z.len() {
                 let e = z.by_index(i).unwrap();
-                let name = e.name().to_owned();
+                let name = e.name().unwrap().into_owned();
                 if name.starts_with("xl/media/") {
                     assert_eq!(
                         e.compression(),
@@ -16093,12 +16096,12 @@ mod tests {
         let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         for i in 0..z.len() {
             let e = z.by_index(i).unwrap();
-            if e.name().starts_with("xl/media/") {
+            let ename = e.name().unwrap();
+            if ename.starts_with("xl/media/") {
                 assert_eq!(
                     e.compression(),
                     zip::CompressionMethod::Stored,
-                    "re-saved media part {} must remain Stored",
-                    e.name()
+                    "re-saved media part {ename} must remain Stored"
                 );
             }
         }

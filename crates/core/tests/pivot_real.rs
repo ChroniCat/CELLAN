@@ -81,7 +81,7 @@ fn writes_real_pivot_table() {
     // 结构检查
     let f = std::fs::File::open(&out).unwrap();
     let zip = zip::ZipArchive::new(f).unwrap();
-    let names: Vec<String> = (0..zip.len()).map(|i| zip.name_for_index(i).unwrap().to_string()).collect();
+    let names: Vec<String> = (0..zip.len()).map(|i| zip.name_for_index(i).unwrap().unwrap().into_owned()).collect();
     for must in [
         format!("xl/pivotCache/pivotCacheDefinition{cache_id}.xml"),
         "xl/pivotTables/pivotTable1.xml".to_string(),
@@ -169,7 +169,7 @@ fn pivot_parts_are_well_formed() {
     // 1) 部件都在
     let names: Vec<String> = {
         let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
-        (0..z.len()).map(|i| z.name_for_index(i).unwrap().to_string()).collect()
+        (0..z.len()).map(|i| z.name_for_index(i).unwrap().unwrap().into_owned()).collect()
     };
     for must in [cache_part.clone(), table_part.clone()] {
         assert!(names.iter().any(|n| *n == must), "缺少部件 {must}");
@@ -474,7 +474,7 @@ fn save_attaches_pending_pivot() {
     sheetcore::xlsx::save(&out, &wb).expect("保存");
 
     let zip = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
-    let names: Vec<String> = (0..zip.len()).map(|i| zip.name_for_index(i).unwrap().to_string()).collect();
+    let names: Vec<String> = (0..zip.len()).map(|i| zip.name_for_index(i).unwrap().unwrap().into_owned()).collect();
     assert!(names.iter().any(|n| n.contains("pivotCacheDefinition")), "没写缓存部件：{names:?}");
     assert!(names.iter().any(|n| n.contains("pivotTable1.xml")), "没写透视表部件");
     let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();

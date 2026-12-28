@@ -559,13 +559,14 @@ mod tests {
             .compression_method(zip::CompressionMethod::Deflated);
         for i in 0..src_zip.len() {
             let f = src_zip.by_index(i).unwrap();
-            match f.name() {
+            let fname = f.name().unwrap().into_owned();
+            match fname.as_str() {
                 "xl/_rels/workbook.bin.rels" => {
-                    out_zip.start_file(f.name(), f.options()).unwrap();
+                    out_zip.start_file(&fname, f.options()).unwrap();
                     out_zip.write_all(new_rels.as_bytes()).unwrap();
                 }
                 "xl/workbook.bin" => {
-                    out_zip.start_file(f.name(), f.options()).unwrap();
+                    out_zip.start_file(&fname, f.options()).unwrap();
                     out_zip.write_all(&wb_bin).unwrap();
                 }
                 _ => out_zip.raw_copy_file(f).unwrap(),

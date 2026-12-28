@@ -187,14 +187,18 @@ fn read_package(input: &Path, project: bool) -> Result<Package> {
     ensure_unsigned_package(input)?;
     let mut zip = zip::ZipArchive::new(File::open(input)?)?;
     let mut all = BTreeSet::new();
-    for name in zip.file_names().filter(|n| !n.ends_with('/')) {
+    for name in zip.file_names() {
+        let name = name?;
+        if name.ends_with('/') {
+            continue;
+        }
         ensure!(
             !name.starts_with('/')
                 && !name.contains('\\')
                 && name
                     .split('/')
                     .all(|s| !s.is_empty() && s != "." && s != "..")
-                && all.insert(name.to_owned()),
+                && all.insert(name.as_ref().to_owned()),
             "不规范或重复的包部件 {name}"
         );
     }
@@ -684,13 +688,13 @@ impl Original {
         let mut result = zip::ZipWriter::new(file);
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            if data.project_parts.contains(entry.name()) {
+            let entry_name = entry.name()?.into_owned();
+            if data.project_parts.contains(&entry_name) {
                 continue;
             }
             ensure!(
-                !data.attachments.contains(entry.name()),
-                "输出占用了私有附件路径 {}",
-                entry.name()
+                !data.attachments.contains(&entry_name),
+                "输出占用了私有附件路径 {entry_name}"
             );
             result.raw_copy_file(entry)?;
         }

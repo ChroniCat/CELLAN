@@ -385,7 +385,7 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 fn zip_may_have_pivots_or_controls<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> bool {
-    if zip.file_names().any(|name| {
+    if zip.file_names().flatten().any(|name| {
         let b = name.as_bytes();
         contains_ascii_ci(b, b"pivot")
             || contains_ascii_ci(b, b"slicer")

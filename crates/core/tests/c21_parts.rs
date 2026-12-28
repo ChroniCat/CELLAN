@@ -17,7 +17,7 @@ fn parts(path: &Path) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).unwrap();
-        let name = f.name().to_string();
+        let name = f.name().unwrap().into_owned();
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).unwrap();
         out.insert(name, buf);
@@ -83,7 +83,7 @@ fn query_table_and_custom_xml_survive_editing_a_normal_cell() {
         let mut items = Vec::new();
         for i in 0..zin.len() {
             let mut f = zin.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
             items.push((name, buf));

@@ -24,7 +24,7 @@ fn zip_names(path: &std::path::Path) -> Vec<String> {
     let file = std::fs::File::open(path).unwrap();
     let zip = zip::ZipArchive::new(file).unwrap();
     (0..zip.len())
-        .map(|i| zip.name_for_index(i).unwrap_or("").to_string())
+        .map(|i| zip.name_for_index(i).and_then(|r| r.ok()).map(|n| n.into_owned()).unwrap_or_default())
         .collect()
 }
 

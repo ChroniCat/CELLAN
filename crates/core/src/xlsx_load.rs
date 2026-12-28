@@ -1348,8 +1348,9 @@ fn parse_styles_from_zip_with_parts<R: Read + Seek>(
                 Some(part.to_owned())
             } else {
                 zip.file_names()
+                    .flatten()
                     .find(|n| n.eq_ignore_ascii_case(part))
-                    .map(str::to_owned)
+                    .map(|n| n.into_owned())
             }
         })
         .or_else(|| {
@@ -1357,8 +1358,9 @@ fn parse_styles_from_zip_with_parts<R: Read + Seek>(
                 Some("xl/styles.xml".to_owned())
             } else {
                 zip.file_names()
+                    .flatten()
                     .find(|n| n.eq_ignore_ascii_case("xl/styles.xml"))
-                    .map(str::to_owned)
+                    .map(|n| n.into_owned())
             }
         });
     let styles_xml = match resolved_styles.as_deref() {

@@ -250,6 +250,7 @@ fn removing_last_timeline_and_slicer_does_not_resurrect_on_reopen() {
     let z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
     assert!(
         !z.file_names()
+            .flatten()
             .any(|n| n.starts_with("xl/slicerCaches/") || n.starts_with("xl/timelineCaches/"))
     );
 }

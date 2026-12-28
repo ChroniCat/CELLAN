@@ -37,7 +37,7 @@ fn parts(path: &Path) -> Parts {
             let mut entry = zip.by_index(i).unwrap();
             let mut body = Vec::new();
             entry.read_to_end(&mut body).unwrap();
-            (entry.name().to_string(), String::from_utf8(body).unwrap())
+            (entry.name().unwrap().into_owned(), String::from_utf8(body).unwrap())
         })
         .collect()
 }

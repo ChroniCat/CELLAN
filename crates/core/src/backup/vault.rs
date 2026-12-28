@@ -913,13 +913,15 @@ fn classify_large_package_headers<R: Read + Seek>(
         ) {
             return false;
         }
-        let name = part.name();
+        let Ok(name) = part.name() else {
+            return false;
+        };
         if part.is_dir() || name.ends_with('/') {
             continue;
         }
         if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
             worksheet_bytes = worksheet_bytes.saturating_add(part.size());
-        } else if is_incompressible_part(name) {
+        } else if is_incompressible_part(&name) {
             media_bytes = media_bytes.saturating_add(part.size());
         }
     }
@@ -956,9 +958,9 @@ fn verify_zip_all_crcs<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<(), Va
             }
         }
         if total != part.size() || crc.sum() != part.crc32() {
+            let part_name = part.name().map(|n| n.into_owned()).unwrap_or_else(|_| format!("#{i}"));
             return Err(VaultError::Other(format!(
-                "OOXML 部件 {} 完整性校验失败，已中止备份",
-                part.name()
+                "OOXML 部件 {part_name} 完整性校验失败，已中止备份",
             )));
         }
     }
@@ -2576,7 +2578,9 @@ impl Vault {
                     CompressionMethod::Deflated => ZipEntryMethod::Deflated,
                     _ => return Ok(None),
                 };
-                let name = raw.name().to_owned();
+                let Ok(name) = raw.name().map(|n| n.into_owned()) else {
+                    return Ok(None);
+                };
                 let crc32 = raw.crc32();
                 let uncompressed_size = raw.size();
                 let compressed_size = raw.compressed_size();
@@ -5168,14 +5172,15 @@ mod perf_w3_tests {
             let mut out = ZipWriter::new(io::Cursor::new(Vec::new()));
             for i in 0..zip.len() {
                 let raw = zip.by_index_raw(i).unwrap();
-                if raw.name() != "xl/worksheets/sheet1.xml" {
+                if raw.name().unwrap().as_ref() != "xl/worksheets/sheet1.xml" {
                     out.raw_copy_file(raw).unwrap();
                     continue;
                 }
                 drop(raw);
                 let mut part = zip.by_index(i).unwrap();
+                let part_name = part.name().unwrap().into_owned();
                 out.start_file(
-                    part.name(),
+                    part_name,
                     SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
                 )
                 .unwrap();
@@ -5670,7 +5675,7 @@ mod perf_w3_tests {
         let mut zout = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
         for i in 0..zin.len() {
             let mut entry = zin.by_index(i).unwrap();
-            let name = entry.name().to_owned();
+            let name = entry.name().unwrap().into_owned();
             let mut body = Vec::new();
             entry.read_to_end(&mut body).unwrap();
             if name.starts_with("xl/worksheets/sheet") {

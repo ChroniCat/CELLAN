@@ -649,11 +649,13 @@ pub(crate) fn stage_with_meta(
     let sst_replaced = !shared.edits.is_empty() || !shared.added.is_empty();
     if sst_replaced {
         ensure!(refs_counted, "共享字符串可能被其他部件引用");
-        ensure!(
-            !zip.file_names()
-                .any(|n| n.starts_with("xl/macrosheets/") || n.starts_with("xl/dialogsheets/")),
-            "不能验证非工作表中的共享字符串引用"
-        );
+        for n in zip.file_names() {
+            let n = n?;
+            ensure!(
+                !n.starts_with("xl/macrosheets/") && !n.starts_with("xl/dialogsheets/"),
+                "不能验证非工作表中的共享字符串引用"
+            );
+        }
         shared.append(&mut sst)?;
         replaced.insert("xl/sharedStrings.bin".into(), sst);
     }
@@ -683,15 +685,12 @@ pub(crate) fn stage_with_meta(
         File::create(staged)?,
     ));
     out.set_raw_comment(zip.comment().into())?;
-    // Older ZIP writers used this optional field; carry existing bytes through
-    // without defining any new application metadata in it.
-    #[allow(deprecated)]
-    out.set_raw_zip64_comment(zip.zip64_comment().map(Into::into))?;
     for i in 0..expected_entry_count {
         let f = zip.by_index(i)?;
-        if let Some(bytes) = replaced.remove(f.name()) {
+        let fname = f.name()?.into_owned();
+        if let Some(bytes) = replaced.remove(&fname) {
             let opts = f.options();
-            out.start_file(f.name(), opts)?;
+            out.start_file(&fname, opts)?;
             out.write_all(&bytes)?;
         } else {
             out.raw_copy_file(f)?;

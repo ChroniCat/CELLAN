@@ -648,7 +648,7 @@ fn relationship_targets_are_resolved_the_xml_way() {
         let mut zw = zip::ZipWriter::new(out);
         for i in 0..src.len() {
             let mut e = src.by_index(i).unwrap();
-            let name = e.name().to_string();
+            let name = e.name().unwrap().into_owned();
             zw.start_file(name.clone(), zip::write::SimpleFileOptions::default()).unwrap();
             if name == "xl/_rels/workbook.xml.rels" {
                 std::io::Write::write_all(&mut zw, patched.as_bytes()).unwrap();
