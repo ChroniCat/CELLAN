@@ -1410,71 +1410,6 @@ pub(super) fn workbook_metadata<R: Read + Seek>(
     Ok(WorkbookMetadata { xml, targets, header })
 }
 
-fn dynamic_indices_generic<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    rels: &str,
-) -> Result<std::collections::HashSet<u32>> {
-    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
-    const REL: &str =
-        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata";
-    const RELS: &str = "xl/_rels/workbook.xml.rels";
-
-    let mut result = std::collections::HashSet::new();
-    let relationships = roxmltree::Document::parse(rels)?;
-    let Some(target) = relationships
-        .root_element()
-        .children()
-        .find(|r| r.unqualified_attr("Type") == Some(REL) && r.unqualified_attr("TargetMode") != Some("External"))
-        .and_then(|r| r.unqualified_attr("Target"))
-    else {
-        return Ok(result);
-    };
-    let body = super::read_zip_text(zip, &crate::fixups::resolve_target(RELS, target))?;
-    let doc = roxmltree::Document::parse(&body)?;
-    let root = doc.root_element();
-    let child = |n| root.children().find(|e| e.has_tag_name((NS, n)));
-    let (Some(types), Some(cells)) = (child("metadataTypes"), child("cellMetadata")) else {
-        return Ok(result);
-    };
-    let Some(t) = types
-        .children()
-        .filter(|n| n.has_tag_name((NS, "metadataType")))
-        .position(|n| n.unqualified_attr("name") == Some("XLDAPR"))
-    else {
-        return Ok(result);
-    };
-    let dynamic: std::collections::HashSet<_> = root
-        .children()
-        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.unqualified_attr("name") == Some("XLDAPR"))
-        .flat_map(|n| n.children().filter(|n| n.has_tag_name((NS, "bk"))))
-        .enumerate()
-        .filter(|(_, n)| {
-            n.descendants().any(|p| {
-                p.has_tag_name((XDA, "dynamicArrayProperties"))
-                    && matches!(p.unqualified_attr("fDynamic"), Some("1" | "true"))
-            })
-        })
-        .map(|(i, _)| i)
-        .collect();
-    for (i, block) in cells
-        .children()
-        .filter(|n| n.has_tag_name((NS, "bk")))
-        .enumerate()
-    {
-        if block.children().any(|r| {
-            r.has_tag_name((NS, "rc"))
-                && r.unqualified_attr("t").and_then(|a| a.parse().ok()) == Some(t + 1)
-                && r.unqualified_attr("v")
-                    .and_then(|a| a.parse::<usize>().ok())
-                    .is_some_and(|v| dynamic.contains(&v))
-        }) {
-            result.insert(u32::try_from(i + 1)?);
-        }
-    }
-    Ok(result)
-}
-
 /// Direct single-pass OOXML header & style loader: parses `xl/workbook.xml`,
 /// `xl/_rels/workbook.xml.rels`, `xl/theme/*.xml` and `xl/styles.xml` directly from
 /// the opened ZIP archive without constructing a synthetic in-memory ZIP for `calamine`.
@@ -1529,12 +1464,8 @@ pub(super) fn header<R: Read + Seek>(
 
     let parsed_styles =
         parse_styles_from_zip_with_parts(src, styles_part.as_deref(), theme_part.as_deref())?;
-    let dynamic = if rels_str.contains("sheetMetadata") {
-        dynamic_indices_generic(src, rels_str)?
-    } else {
-        Default::default()
-    };
-    let rich_errors = super::rich_errors::read_indices(src, rels_str)?;
+    let dynamic = super::dynamic::load_indices(src, &relations)?;
+    let rich_errors = super::rich_errors::read_indices(src, &relations)?;
     Ok(Some(Header {
         rich_errors,
         date_system: if crate::patch::date1904_xml(workbook) { crate::DateSystem::D1904 } else { crate::DateSystem::D1900 },

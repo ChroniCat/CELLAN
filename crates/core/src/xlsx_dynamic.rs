@@ -1,4 +1,5 @@
 //! SpreadsheetML cell metadata distinguishes modern spills from fixed CSE arrays.
+use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
 use std::collections::HashSet;
@@ -17,7 +18,21 @@ pub(super) const METADATA: &str = r#"<?xml version="1.0" encoding="UTF-8" standa
 
 /// Resolve the package path of `xl/metadata.xml` (or custom target) from `workbook.xml.rels`.
 pub(super) fn part_path_from_rels(rels: &str) -> Option<String> {
-    crate::package_rels::list(rels).iter().find(|rel| rel.kind == REL && !rel.external)?.part(RELS)
+    linked_part(&crate::package_rels::list(rels))
+}
+
+fn linked_part(rels: &[crate::package_rels::Rel]) -> Option<String> {
+    rels.iter().find(|rel| rel.kind == REL && !rel.external)?.part(RELS)
+}
+
+/// Use the same indices on initial load and on save. The latter additionally
+/// requires a standalone record before reusing one for a different cell.
+pub(super) fn load_indices<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    rels: &[crate::package_rels::Rel],
+) -> Result<HashSet<u32>> {
+    let Some(part) = linked_part(rels) else { return Ok(HashSet::new()) };
+    read_indices_from_xml(&super::read_zip_text(zip, &part)?, false)
 }
 
 /// Reuse an existing cell metadata record only when it carries dynamic-array
@@ -54,7 +69,7 @@ fn insert_child(
         edits.push((at..at, fragment));
     }
     if let Some(count) = count {
-        if let Some(a) = node.attribute_node("count") {
+        if let Some(a) = node.unqualified_attr_node("count") {
             edits.push((a.range_value(), count.to_string()));
         } else {
             let at = range.start + 1 + name.len();
@@ -82,7 +97,7 @@ fn append_metadata_record(
     let matching: Vec<_> = root
         .children()
         .filter(|n| {
-            n.has_tag_name((NS, container)) && group.is_none_or(|g| n.attribute("name") == Some(g))
+            n.has_tag_name((NS, container)) && group.is_none_or(|g| n.unqualified_attr("name") == Some(g))
         })
         .collect();
     let (index, edits) = if let Some(&node) = matching.last() {
@@ -147,18 +162,18 @@ pub(super) fn ensure_dynamic_metadata(meta_xml: &mut String) -> Result<u32> {
         .and_then(|n| {
             n.children()
                 .filter(|c| c.has_tag_name((NS, "metadataType")))
-                .position(|c| c.attribute("name") == Some("XLDAPR"))
+                .position(|c| c.unqualified_attr("name") == Some("XLDAPR"))
         });
     let existing_future = root
         .children()
-        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.attribute("name") == Some("XLDAPR"))
+        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.unqualified_attr("name") == Some("XLDAPR"))
         .flat_map(|n| n.children().filter(|c| c.has_tag_name((NS, "bk"))))
         .enumerate()
         .find(|(_, bk)| {
             standalone_dynamic(*bk)
                 && bk.descendants().any(|p| {
                     p.has_tag_name((XDA, "dynamicArrayProperties"))
-                        && matches!(p.attribute("fDynamic"), Some("1" | "true"))
+                        && matches!(p.unqualified_attr("fDynamic"), Some("1" | "true"))
                 })
         })
         .map(|(i, _)| i);
@@ -241,7 +256,7 @@ pub(super) fn declare(xml: &mut String, part: &str) -> Result<()> {
         .map(|(p, _)| format!("{p}:"))
         .unwrap_or_default();
     ensure!(
-        !root.children().any(|r| r.attribute("PartName") == Some("/xl/metadata.xml")),
+        !root.children().any(|r| r.unqualified_attr("PartName") == Some("/xl/metadata.xml")),
         "元数据类型已占用"
     );
     let record = format!("<{pfx}Override PartName=\"/xl/metadata.xml\" ContentType=\"{TYPE}\"/>");
@@ -274,7 +289,7 @@ fn standalone_dynamic(block: roxmltree::Node<'_, '_>) -> bool {
     }
     !node.children().any(|n| n.is_element()) &&
         node.attributes().all(|a| a.namespace().is_none() && matches!(a.name(),"fDynamic" | "fCollapsed")) &&
-        matches!(node.attribute("fCollapsed"),None | Some("0" | "false"))
+        matches!(node.unqualified_attr("fCollapsed"),None | Some("0" | "false"))
 }
 
 fn read_indices_from_xml(body: &str, standalone: bool) -> Result<HashSet<u32>> {
@@ -288,19 +303,19 @@ fn read_indices_from_xml(body: &str, standalone: bool) -> Result<HashSet<u32>> {
     let Some(t) = types
         .children()
         .filter(|n| n.has_tag_name((NS, "metadataType")))
-        .position(|n| n.attribute("name") == Some("XLDAPR"))
+        .position(|n| n.unqualified_attr("name") == Some("XLDAPR"))
     else {
         return Ok(result);
     };
     let dynamic: HashSet<_> = root
         .children()
-        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.attribute("name") == Some("XLDAPR"))
+        .filter(|n| n.has_tag_name((NS, "futureMetadata")) && n.unqualified_attr("name") == Some("XLDAPR"))
         .flat_map(|n| n.children().filter(|n| n.has_tag_name((NS, "bk"))))
         .enumerate()
         .filter(|(_, n)| {
             (!standalone || standalone_dynamic(*n)) && n.descendants().any(|p| {
                 p.has_tag_name((XDA, "dynamicArrayProperties"))
-                    && matches!(p.attribute("fDynamic"), Some("1" | "true"))
+                    && matches!(p.unqualified_attr("fDynamic"), Some("1" | "true"))
             })
         })
         .map(|(i, _)| i)
@@ -316,8 +331,8 @@ fn read_indices_from_xml(body: &str, standalone: bool) -> Result<HashSet<u32>> {
         if block.children().any(|r| {
             r.has_tag_name((NS, "rc"))
                 && (!standalone || (r.attributes().len() == 2 && !r.children().any(|child| child.is_element())))
-                && r.attribute("t").and_then(|a| a.parse().ok()) == Some(t + 1)
-                && r.attribute("v")
+                && r.unqualified_attr("t").and_then(|a| a.parse().ok()) == Some(t + 1)
+                && r.unqualified_attr("v")
                     .and_then(|a| a.parse::<usize>().ok())
                     .is_some_and(|v| dynamic.contains(&v))
         }) {
@@ -362,6 +377,25 @@ mod tests {
             HashSet::from([2])
         );
         assert_eq!(read_indices(&mut zip,rels.as_bytes(),true).unwrap(),HashSet::from([2]));
+    }
+
+    #[test]
+    fn metadata_counts_and_dynamic_indices_ignore_extension_attributes() {
+        let mut meta = format!(r#"<metadata xmlns="{NS}" xmlns:v="urn:other">
+            <metadataTypes v:count="9" count="1"><metadataType v:name="XLDAPR" name="XLRICHVALUE"/></metadataTypes>
+            <futureMetadata v:name="XLDAPR" name="XLRICHVALUE" count="1"><bk/></futureMetadata>
+            <cellMetadata v:count="10" count="1"><bk><rc v:t="2" t="1" v="0"/></bk></cellMetadata>
+        </metadata>"#);
+        let slot = ensure_dynamic_metadata(&mut meta).unwrap();
+        assert_eq!(slot, 2);
+        let doc = Document::parse(&meta).unwrap();
+        for (tag, vendor) in [("metadataTypes", "9"), ("cellMetadata", "10")] {
+            let parent = doc.root_element().children().find(|c| c.has_tag_name((NS, tag))).unwrap();
+            assert_eq!(parent.attribute(("urn:other", "count")), Some(vendor));
+            assert_eq!(parent.attributes().find(|a| a.name() == "count" && a.namespace().is_none()).unwrap().value(), "2");
+        }
+        assert_eq!(read_indices_from_xml(&meta, false).unwrap(), HashSet::from([2]));
+        assert_eq!(ensure_dynamic_metadata(&mut meta).unwrap(), 2);
     }
 
     #[test]

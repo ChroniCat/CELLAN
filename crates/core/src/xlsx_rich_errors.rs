@@ -1,6 +1,7 @@
 //! Modern SpreadsheetML errors store a legacy fallback plus a value-metadata index.
 //! Append to existing tables: their indexes also belong to images and linked data.
 use crate::formula::ErrKind;
+use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use std::collections::{BTreeMap, HashMap};
@@ -46,17 +47,17 @@ const PARTS: [(&str, &str, &str); 4] = [
 
 fn part_paths(rels: &str) -> Result<[Option<String>; 4]> {
     let doc = Document::parse(rels)?;
-    Ok(PARTS.map(|(rel, _, _)| {
-        doc.root_element()
-            .children()
-            .find(|n| {
-                n.has_tag_name((PKG, "Relationship"))
-                    && n.attribute("Type") == Some(rel)
-                    && n.attribute("TargetMode") != Some("External")
-            })
-            .and_then(|n| n.attribute("Target"))
-            .map(|target| crate::fixups::resolve_target(RELS, target))
-    }))
+    let items: Vec<_> = doc.root_element().children()
+        .filter(|n| n.has_tag_name((PKG, "Relationship")))
+        .map(crate::package_rels::Rel::read)
+        .collect();
+    Ok(resolved_parts(&items))
+}
+
+fn resolved_parts(rels: &[crate::package_rels::Rel]) -> [Option<String>; 4] {
+    PARTS.map(|(kind, _, _)| {
+        rels.iter().find(|rel| !rel.external && rel.kind == kind)?.part(RELS)
+    })
 }
 
 fn part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<String> {
@@ -68,7 +69,7 @@ fn part<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Result<Stri
 }
 
 fn integer(n: Node<'_, '_>, attr: &str) -> Option<usize> {
-    n.attribute(attr)?.parse().ok()
+    n.unqualified_attr(attr)?.parse().ok()
 }
 fn children<'a>(
     node: Node<'a, 'a>,
@@ -96,12 +97,12 @@ fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
         return Ok(out);
     };
     let Some(t) = children(types, MAIN, "metadataType").position(|n| {
-        n.attribute("name") == Some("XLRICHVALUE") && n.attribute("cellMeta") != Some("1")
+        n.unqualified_attr("name") == Some("XLRICHVALUE") && n.unqualified_attr("cellMeta") != Some("1")
     }) else {
         return Ok(out);
     };
     let Some(future) =
-        children(root, MAIN, "futureMetadata").find(|n| n.attribute("name") == Some("XLRICHVALUE"))
+        children(root, MAIN, "futureMetadata").find(|n| n.unqualified_attr("name") == Some("XLRICHVALUE"))
     else {
         return Ok(out);
     };
@@ -126,7 +127,7 @@ fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
             n.has_tag_name((RICH, "rvb"))
                 && n.parent_element().is_some_and(|p| {
                     p.has_tag_name((MAIN, "ext"))
-                        && p.attribute("uri")
+                        && p.unqualified_attr("uri")
                             .is_some_and(|v| v.eq_ignore_ascii_case(EXT))
                 })
         }) else {
@@ -138,7 +139,7 @@ fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
         let Some(structure) = integer(*rv, "s").and_then(|i| structs.get(i)) else {
             continue;
         };
-        if structure.attribute("t") != Some("_error") {
+        if structure.unqualified_attr("t") != Some("_error") {
             continue;
         }
         let keys = children(*structure, RICH, "k");
@@ -151,8 +152,8 @@ fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
         for (k, v) in keys.zip(values) {
             unique &= fields
                 .insert(
-                    k.attribute("n").unwrap_or(""),
-                    (k.attribute("t").unwrap_or("d"), v.text().unwrap_or("")),
+                    k.unqualified_attr("n").unwrap_or(""),
+                    (k.unqualified_attr("t").unwrap_or("d"), v.text().unwrap_or("")),
                 )
                 .is_none();
         }
@@ -197,12 +198,9 @@ fn decode(meta: &str, values: &str, structures: &str) -> Result<Indices> {
 
 pub(super) fn read_indices<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
-    rels: &str,
+    rels: &[crate::package_rels::Rel],
 ) -> Result<HashMap<u32, ErrKind>> {
-    if !rels.contains(VALUE_REL) {
-        return Ok(HashMap::new());
-    }
-    let [Some(meta), Some(rv), Some(s), _] = part_paths(rels)? else {
+    let [Some(meta), Some(rv), Some(s), _] = resolved_parts(rels) else {
         return Ok(HashMap::new());
     };
     Ok(decode(&part(zip, &meta)?, &part(zip, &rv)?, &part(zip, &s)?)?.known)
@@ -236,7 +234,7 @@ fn insert(
         edits.push((at..at, fragment));
     }
     if let Some(count) = count {
-        if let Some(a) = node.attribute_node("count") {
+        if let Some(a) = node.unqualified_attr_node("count") {
             edits.push((a.range_value(), count.to_string()));
         } else {
             let at = range.start + 1 + name.len();
@@ -261,7 +259,7 @@ fn append_record(
         Some(root)
     } else {
         root.children().find(|n| {
-            n.has_tag_name((ns, container)) && group.is_none_or(|g| n.attribute("name") == Some(g))
+            n.has_tag_name((ns, container)) && group.is_none_or(|g| n.unqualified_attr("name") == Some(g))
         })
     };
     let (index, edits) = if let Some(node) = node {
@@ -328,7 +326,7 @@ impl Tables {
             .and_then(|n| {
                 n.children()
                     .filter(|c| c.has_tag_name((MAIN, "metadataType")))
-                    .position(|n| n.attribute("name") == Some("XLRICHVALUE"))
+                    .position(|n| n.unqualified_attr("name") == Some("XLRICHVALUE"))
             });
         let t = match existing_type {
             Some(i) => i + 1,
@@ -350,12 +348,12 @@ impl Tables {
             .collect();
         let structures = Document::parse(&self.structures)?;
         let existing = children(structures.root_element(), RICH, "s").position(|n| {
-            n.attribute("t") == Some("_error")
+            n.unqualified_attr("t") == Some("_error")
                 && children(n, RICH, "k")
                     .map(|k| {
                         (
-                            k.attribute("n").unwrap_or(""),
-                            k.attribute("t").unwrap_or("d"),
+                            k.unqualified_attr("n").unwrap_or(""),
+                            k.unqualified_attr("t").unwrap_or("d"),
                         )
                     })
                     .eq(keys.iter().copied())
@@ -429,7 +427,7 @@ fn register(
             let root = doc.root_element();
             let id = (1..)
                 .map(|i| format!("rId{i}"))
-                .find(|id| !root.children().any(|r| r.attribute("Id") == Some(id)))
+                .find(|id| !root.children().any(|r| r.unqualified_attr("Id") == Some(id)))
                 .unwrap();
             let edits = insert(
                 rels,
@@ -445,11 +443,11 @@ fn register(
         let doc = Document::parse(types)?;
         let root = doc.root_element();
         if let Some(old) = children(root, CONTENT, "Override").find(|n| {
-            n.attribute("PartName")
+            n.unqualified_attr("PartName")
                 .is_some_and(|n| n.strip_prefix('/') == Some(path))
         }) {
             ensure!(
-                old.attribute("ContentType") == Some(*ct),
+                old.unqualified_attr("ContentType") == Some(*ct),
                 "富值内容类型冲突 {path}"
             );
         } else {
@@ -483,8 +481,8 @@ fn rich_cells(xml: &str) -> Result<HashMap<crate::CellRef, u32>> {
     let doc = Document::parse(xml)?;
     Ok(worksheet_cells(&doc)
         .filter_map(|n| {
-            let vm = n.attribute("vm")?.parse().ok()?;
-            let (r, c) = crate::sparse::parse_ref(n.attribute("r")?)?;
+            let vm = n.unqualified_attr("vm")?.parse().ok()?;
+            let (r, c) = crate::sparse::parse_ref(n.unqualified_attr("r")?)?;
             Some((crate::CellRef::new(r, c), vm))
         })
         .collect())
@@ -501,15 +499,15 @@ fn patch_cells(
     let mut edits = Vec::new();
     let bound: std::collections::HashSet<u32> = sheet.rich_vm.values().copied().collect();
     for cell in worksheet_cells(&doc) {
-        let Some((r, c)) = cell.attribute("r").and_then(crate::sparse::parse_ref) else {
+        let Some((r, c)) = cell.unqualified_attr("r").and_then(crate::sparse::parse_ref) else {
             continue;
         };
         let key = crate::CellRef::new(r, c);
         if sheet.spilled.contains(&key)
-            && cell.attribute("t").is_none()
+            && cell.unqualified_attr("t").is_none()
             && children(cell, MAIN, "v").next().is_none()
         {
-            if let Some(a) = cell.attribute_node("vm") {
+            if let Some(a) = cell.unqualified_attr_node("vm") {
                 edits.push((a.range(), String::new()));
             }
             continue;
@@ -519,7 +517,7 @@ fn patch_cells(
             crate::Value::Error(k) if modern(*k) => Some(*k),
             _ => None,
         });
-        let attr = cell.attribute_node("vm");
+        let attr = cell.unqualified_attr_node("vm");
         let present = attr.and_then(|a| a.value().parse::<u32>().ok());
         // Tracked per-cell `vm` follows row/col inserts, deletes, shifts, moves, and sorts.
         // A room undo restores cells without their binding, so an unchanged source cell gets its
@@ -552,14 +550,14 @@ fn patch_cells(
                     None => (a.range(), String::new()),
                 });
             } else if let Some(i) = vm {
-                let at = cell.attribute_node("r").unwrap().range().end;
+                let at = cell.unqualified_attr_node("r").unwrap().range().end;
                 edits.push((at..at, format!(" vm=\"{i}\"")));
             }
         }
         if desired.is_some() {
             // Legacy readers may only consume a member of ST_Error. Modern Excel
             // takes the logical error from vm (including when no formula is present).
-            let t = cell.attribute_node("t").context("现代错误单元格缺少类型")?;
+            let t = cell.unqualified_attr_node("t").context("现代错误单元格缺少类型")?;
             if t.value() != "e" {
                 edits.push((t.range_value(), "e".into()));
             }

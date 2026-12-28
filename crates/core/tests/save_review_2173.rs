@@ -274,6 +274,30 @@ fn legacy_drawings(path: &Path) -> (Option<String>, Option<String>) {
     (find("legacyDrawing"), find("legacyDrawingHF"))
 }
 
+fn verify_edited_drawings(path: &Path, append: bool) {
+    let mut wb = load(path);
+    assert_eq!(wb.sheets[0].notes.len(), 1);
+    if append {
+        wb.sheets[0].notes.insert(CellRef::new(3, 3), Note { r: 3, c: 3, text: "新批注".into(), author: "a".into() });
+    } else {
+        wb.sheets[0].notes.clear();
+    }
+    wb.sheets[0].notes_dirty = true;
+    wb.dirty = true;
+    save(path, &wb);
+    let (comments, header) = legacy_drawings(path);
+    let header = header.unwrap();
+    assert!(header.contains("imagedata") && !header.contains("ClientData"));
+    if append {
+        let comments = comments.unwrap();
+        assert_eq!(comments.matches("ObjectType=\"Note\"").count(), 2);
+        assert!(!comments.contains("imagedata"));
+    } else {
+        assert!(comments.is_none());
+    }
+    assert_eq!(load(path).sheets[0].notes.len(), if append { 2 } else { 0 });
+}
+
 #[test]
 fn extension_id_on_drawing_never_redirects_the_header_or_comment() {
     let dir = tempfile::tempdir().unwrap();
@@ -287,33 +311,134 @@ fn extension_id_on_drawing_never_redirects_the_header_or_comment() {
             change(&mut all, sheet, "<legacyDrawingHF ", r#"<legacyDrawingHF xmlns:v="urn:vendor" v:id="fake-hf" "#);
             change(&mut all, sheet, "</worksheet>", r#"<v:legacyDrawing xmlns:v="urn:vendor" v:id="extra"/></worksheet>"#);
             write_parts(&path, &all);
-            let mut wb = load(&path);
-            assert_eq!(wb.sheets[0].notes.len(), 1);
-            if append {
-                wb.sheets[0].notes.insert(CellRef::new(3, 3), Note { r: 3, c: 3, text: "新批注".into(), author: "a".into() });
-            } else {
-                wb.sheets[0].notes.clear();
-            }
-            wb.sheets[0].notes_dirty = true;
-            wb.dirty = true;
-            save(&path, &wb);
-            let (comments, header) = legacy_drawings(&path);
-            let header = header.unwrap();
-            assert!(header.contains("imagedata") && !header.contains("ClientData"));
-            if append {
-                let comments = comments.unwrap();
-                assert_eq!(comments.matches("ObjectType=\"Note\"").count(), 2);
-                assert!(!comments.contains("imagedata"));
-            } else {
-                assert!(comments.is_none());
-            }
-            assert_eq!(load(&path).sheets[0].notes.len(), if append { 2 } else { 0 });
+            verify_edited_drawings(&path, append);
             let after = parts(&path);
             let xml = part(&after, sheet);
             assert!(xml.contains("fake-hf") && xml.contains("v:legacyDrawing"));
             assert_eq!(xml.contains("fake-note"), append);
         }
     }
+}
+
+#[test]
+fn note_updates_preserve_unrelated_relationship_types_and_their_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom-parts.xlsx");
+    for append in [false, true] {
+        header_picture_book(&path, true, false);
+        let mut all = parts(&path);
+        let rels = "xl/worksheets/_rels/sheet1.xml.rels";
+        let names = ["Comments", "comments", "vmlDrawing", "threadedComment"];
+        for (i, name) in names.iter().enumerate() {
+            let xml = format!(r#"<Relationship Id="vendor{i}" Type="urn:vendor/{name}" Target="../customData/extra{i}.xml"/></Relationships>"#);
+            change(&mut all, rels, "</Relationships>", &xml);
+            all.push((format!("xl/customData/extra{i}.xml"), format!("<vendor>{i}</vendor>")));
+        }
+        write_parts(&path, &all);
+        verify_edited_drawings(&path, append);
+        let after = parts(&path);
+        let doc = roxmltree::Document::parse(part(&after, rels)).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let id = format!("vendor{i}");
+            let rel = doc.root_element().children().find(|n| n.attribute("Id") == Some(&id)).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(rel.attribute("Type").unwrap(), format!("urn:vendor/{name}"));
+            assert_eq!(rel.attribute("Target").unwrap(), format!("../customData/extra{i}.xml"));
+            assert_eq!(part(&after, &format!("xl/customData/extra{i}.xml")), format!("<vendor>{i}</vendor>"));
+        }
+    }
+}
+
+#[test]
+fn direct_note_update_does_not_consume_another_packages_raw_copy_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("independent.xlsx");
+    header_picture_book(&path, false, false);
+    let name = load(&path).sheets[0].name.clone();
+    let before = std::fs::read(&path).unwrap();
+    sheetcore::patch::stage_raw_copy("xl/other.xml", "xl/copy.xml");
+    let result = sheetcore::notes::clear_sheet_notes(&path, &name);
+    let retained = sheetcore::patch::raw_pending();
+    sheetcore::patch::clear_stage();
+    assert!(retained, "unrelated pending copy was lost");
+    assert!(result.is_err());
+    assert!(std::fs::read(&path).unwrap() == before);
+}
+
+#[test]
+fn direct_clear_rejects_ambiguous_note_binding_before_replacing_any_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ambiguous-note.xlsx");
+    let mut wb = Workbook::new_blank();
+    let sheet = &mut wb.sheets[0];
+    let name = sheet.name.clone();
+    sheet.notes.insert(CellRef::new(1, 1), Note { r: 1, c: 1, text: "保留".into(), author: "a".into() });
+    sheet.notes_dirty = true;
+    wb.dirty = true;
+    save(&path, &wb);
+    let mut all = parts(&path);
+    assert!(!part(&all, "xl/worksheets/sheet1.xml").contains("legacyDrawingHF"));
+    change(&mut all, "xl/worksheets/sheet1.xml", "<legacyDrawing ",
+        r#"<legacyDrawing xmlns:q="http://purl.oclc.org/ooxml/officeDocument/relationships" q:id="other" "#);
+    write_parts(&path, &all);
+    let before = std::fs::read(&path).unwrap();
+    let err = sheetcore::notes::clear_sheet_notes(&path, &name).unwrap_err();
+    let unchanged = std::fs::read(&path).unwrap() == before;
+    assert!(unchanged, "file changed after failed clear: {err:#}");
+    assert_eq!(load(&path).sheets[0].notes.len(), 1);
+}
+
+#[test]
+fn encoded_vml_relations_keep_header_pictures_for_both_edit_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    for (header_first, merged) in [(true, false), (false, false), (true, true)] {
+        for append in [true, false] {
+            let path = dir.path().join("escaped-header.xlsx");
+            header_picture_book(&path, header_first, merged);
+            let mut all = parts(&path);
+            let rels = all.iter_mut().find(|(n, _)| n == "xl/worksheets/_rels/sheet1.xml.rels").unwrap();
+            rels.1 = rels.1.replace("/vmlDrawing\"", "/vmlDra&#119;ing\"");
+            assert!(rels.1.contains("vmlDra&#119;ing"));
+            rels.1 = rels.1.replace("drawings/vmlDrawing", "drawings/header");
+            assert!(!rels.1.contains("/vmlDrawing"));
+            for (name, _) in &mut all {
+                *name = name.replace("drawings/vmlDrawing", "drawings/header");
+            }
+            write_parts(&path, &all);
+            verify_edited_drawings(&path, append);
+        }
+    }
+}
+
+#[test]
+fn direct_note_clear_keeps_original_and_unrelated_stage_on_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("header.xlsx");
+    let other = dir.path().join("second.xlsx");
+    header_picture_book(&path, false, false);
+    let name = load(&path).sheets[0].name.clone();
+    let mut all = parts(&path);
+    change(&mut all, "[Content_Types].xml", "</Types>", "</Malformed>");
+    write_parts(&path, &all);
+    let before = std::fs::read(&path).unwrap();
+    assert!(sheetcore::notes::clear_sheet_notes(&path, &name).is_err());
+    assert!(!sheetcore::patch::stage_active());
+    assert!(std::fs::read(&path).unwrap() == before, "a malformed manifest must not leave a partial clear");
+
+    header_picture_book(&path, true, false);
+    let before = std::fs::read(&path).unwrap();
+    sheetcore::patch::begin_stage_for(&other);
+    sheetcore::patch::append_entry(&other, "xl/test.xml", b"<saved/>").unwrap();
+    let result = sheetcore::notes::clear_sheet_notes(&path, &name);
+    let staged = sheetcore::patch::staged_at(&other, "xl/test.xml");
+    sheetcore::patch::clear_stage();
+    assert!(result.is_err());
+    assert_eq!(staged, Some(Some(b"<saved/>".to_vec())));
+    assert!(std::fs::read(&path).unwrap() == before);
+    sheetcore::notes::clear_sheet_notes(&path, &name).unwrap();
+    let (comments, header) = legacy_drawings(&path);
+    assert!(comments.is_none());
+    assert!(header.unwrap().contains("imagedata"));
+    assert!(load(&path).sheets[0].notes.is_empty());
 }
 
 #[test]

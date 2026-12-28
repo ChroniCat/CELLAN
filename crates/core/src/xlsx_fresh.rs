@@ -8628,7 +8628,8 @@ pub(super) fn rebuild_from_base(
     // and relationship-resolved paths like xl/metadata1.xml). When an existing metadata
     // part carries only XLRICHVALUE (e.g. #CALC! / cell images) without XLDAPR, inject
     // XLDAPR in-place instead of dropping dynamic metadata.
-    let existing_meta_part = super::dynamic::part_path_from_rels(&wb_rels_orig).or_else(|| {
+    let linked_meta_part = super::dynamic::part_path_from_rels(&wb_rels_orig);
+    let existing_meta_part = linked_meta_part.clone().or_else(|| {
         (zip.index_for_name(super::dynamic::PART).is_some())
             .then(|| super::dynamic::PART.to_owned())
     });
@@ -8643,7 +8644,7 @@ pub(super) fn rebuild_from_base(
             && let Ok(cm) = super::dynamic::ensure_dynamic_metadata(&mut meta_xml)
         {
             declare_existing_meta_rel = meta_part == super::dynamic::PART
-                && !wb_rels_orig.contains("relationships/sheetMetadata");
+                && linked_meta_part.is_none();
             patched_meta_part = Some((meta_part, meta_xml.into_bytes()));
             (Some(cm), false)
         } else {

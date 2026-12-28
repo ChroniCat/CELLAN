@@ -1534,3 +1534,191 @@ fn vault_preview_defers_utf16_parts_to_the_workbook_loader() {
         assert_eq!(loaded.sheet(0).value(0, 0), Value::Text("原值".into()));
     }
 }
+
+mod metadata_scope {
+    use roxmltree::{Document, Node};
+    use sheetcore::{Cell, CellRef, Value, Workbook, fixups, formula, patch, xlsx};
+    use std::path::Path;
+
+    const META: &str = "xl/metadata.xml";
+    const SHEET: &str = "xl/worksheets/sheet1.xml";
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const XDA: &str = "http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray";
+    const EXTRA: &str = "urn:cellan:fixture:vendor";
+    const RICH: &str = "XLRICHVALUE";
+    const DYN: &str = "XLDAPR";
+
+    fn xml(path: &Path, part: &str) -> String {
+        String::from_utf8(fixups::read_part_file(path, part).unwrap()).unwrap()
+    }
+
+    // Deliberately independent of the library's metadata parser and xml_scope.
+    fn attr<'a>(node: Node<'a, '_>, key: &str) -> Option<&'a str> {
+        node.attributes().find(|a| a.namespace().is_none() && a.name() == key).map(|a| a.value())
+    }
+
+    fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Node<'a, 'i> {
+        node.children().find(|n| n.has_tag_name((MAIN, name))).unwrap()
+    }
+
+    fn set_height(wb: &mut Workbook, count: u32) {
+        wb.sheets[0].set(0, 1, Cell { value: Value::Number(f64::from(count)), formula: None });
+    }
+
+    fn enter_series(wb: &mut Workbook) {
+        wb.sheets[0].set_with_dynamic_declaration(0, 0, Cell {
+            value: Value::Empty, formula: Some("=SEQUENCE(B1,1,10,5)".into()),
+        }, true);
+    }
+
+    fn check_state(wb: &Workbook, rows: u32, rich: bool, stage: &str, faults: &mut Vec<String>) {
+        let s = &wb.sheets[0];
+        let key = CellRef::new(0, 0);
+        let declared = s.is_declared_dynamic_formula(0, 0);
+        let shape = s.spill_shapes.get(&key).copied();
+        let fixed = s.arrays.iter().find(|(k, _)| *k == key).map(|(_, a)| *a);
+        let values: Vec<_> = (0..4).map(|r| s.value(r, 0)).collect();
+        let expected: Vec<_> = (0..4).map(|r| {
+            if r < rows { Value::Number(10.0 + 5.0 * f64::from(r)) } else { Value::Empty }
+        }).collect();
+        if s.value(0, 1) != Value::Number(f64::from(rows)) || values != expected {
+            faults.push(format!("{stage}: source or A1:A4, expected {expected:?}"));
+        }
+        if !declared || shape != Some((rows, 1)) || fixed.is_some() {
+            faults.push(format!("{stage}: expected a live {rows}x1 spill and no fixed array"));
+        }
+        if rich && s.value(0, 5) != Value::Error(formula::ErrKind::Calc) {
+            faults.push(format!("{stage}: rich value F1 is no longer #CALC!"));
+        }
+    }
+
+    fn check_parts(path: &Path, rows: u32, rich: bool, shadow: Option<bool>, stage: &str,
+                   faults: &mut Vec<String>) {
+        let grid = xml(path, SHEET);
+        let meta = xml(path, META);
+        let worksheet = Document::parse(&grid).unwrap();
+        let metadata = Document::parse(&meta).unwrap();
+        let root = metadata.root_element();
+        assert!(root.has_tag_name((MAIN, "metadata")));
+        let types: Vec<_> = child(root, "metadataTypes").children()
+            .filter(|n| n.has_tag_name((MAIN, "metadataType"))).collect();
+        let slots: Vec<_> = types.iter().map(|n| attr(*n, "name").unwrap()).collect();
+        let fake = types[0].attribute((EXTRA, "name"));
+        let cells = child(worksheet.root_element(), "sheetData");
+        let find_cell = |addr: &str| cells.children().filter(|n| n.has_tag_name((MAIN, "row")))
+            .flat_map(|r| r.children())
+            .find(|n| n.has_tag_name((MAIN, "c")) && attr(*n, "r") == Some(addr)).unwrap();
+        let chain = |cell: Node<'_, '_>, index_key: &str, table: &str| -> Option<(&str, usize)> {
+            let idx = attr(cell, index_key)?.parse::<usize>().ok()?.checked_sub(1)?;
+            let entry = root.children().find(|n| n.has_tag_name((MAIN, table)))?
+                .children().filter(|n| n.has_tag_name((MAIN, "bk"))).nth(idx)?;
+            let record = entry.children().find(|n| n.has_tag_name((MAIN, "rc")))?;
+            let t = attr(record, "t")?.parse::<usize>().ok()?.checked_sub(1)?;
+            let v = attr(record, "v")?.parse::<usize>().ok()?;
+            Some((*slots.get(t)?, v))
+        };
+        let anchor = find_cell("A1");
+        let formula = child(anchor, "f");
+        let cm = attr(anchor, "cm");
+        let reference = attr(formula, "ref");
+        let linked = chain(anchor, "cm", "cellMetadata");
+        let dynamic = linked.is_some_and(|(name, v)| name == DYN && root.children()
+            .filter(|n| n.has_tag_name((MAIN, "futureMetadata")) && attr(*n, "name") == Some(DYN))
+            .flat_map(|n| n.children().filter(|n| n.has_tag_name((MAIN, "bk")))).nth(v)
+            .is_some_and(|bk| bk.descendants().any(|p| p.has_tag_name((XDA, "dynamicArrayProperties"))
+                && matches!(attr(p, "fDynamic"), Some("1" | "true")))));
+        let vm = rich.then(|| chain(find_cell("F1"), "vm", "valueMetadata")).flatten();
+        let expected: &[&str] = if rich { &[RICH, DYN] } else { &[DYN] };
+        if slots != expected || fake != shadow.map(|_| if rich { DYN } else { RICH }) {
+            faults.push(format!("{stage}: native metadata types or extension changed"));
+        }
+        if !dynamic || attr(formula, "t") != Some("array") || reference != Some(format!("A1:A{rows}").as_str()) {
+            faults.push(format!("{stage}: broken cm={cm:?} or formula ref={reference:?}"));
+        }
+        if rich && !matches!(vm, Some((RICH, 0))) {
+            faults.push(format!("{stage}: F1.vm no longer references original rich value"));
+        }
+    }
+
+    fn roundtrip(rich: bool, shadow_before: Option<bool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.xlsx");
+        let mut wb = Workbook::new_blank();
+        set_height(&mut wb, 2);
+        if rich {
+            // Ask the actual writer for a working XLRICHVALUE package, including its rvData parts.
+            wb.sheets[0].set(0, 5, Cell { value: Value::Error(formula::ErrKind::Calc), formula: None });
+        } else {
+            enter_series(&mut wb);
+            formula::recalc_all(&mut wb);
+        }
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let clean = xlsx::load(&path).unwrap();
+        let mut faults = Vec::new();
+        if rich {
+            assert_eq!(clean.sheets[0].value(0, 5), Value::Error(formula::ErrKind::Calc));
+        } else {
+            check_state(&clean, 2, false, "clean", &mut faults);
+            assert!(faults.is_empty(), "{faults:?}");
+        }
+        let mut meta = xml(&path, META);
+        let doc = Document::parse(&meta).unwrap();
+        let first = child(child(doc.root_element(), "metadataTypes"), "metadataType");
+        let native = if rich { RICH } else { DYN };
+        assert_eq!(attr(first, "name"), Some(native));
+        if let Some(before) = shadow_before {
+            let q = first.attributes().find(|a| a.namespace().is_none() && a.name() == "name").unwrap().range();
+            let other = if rich { DYN } else { RICH };
+            let insertion = format!(r#" xmlns:vendor="{EXTRA}" vendor:name="{other}" "#);
+            meta.insert_str(if before { q.start } else { q.end }, &insertion);
+            let verified = Document::parse(&meta).unwrap();
+            let kind = child(child(verified.root_element(), "metadataTypes"), "metadataType");
+            assert_eq!(attr(kind, "name"), Some(native));
+            assert_eq!(kind.attribute((EXTRA, "name")), Some(other));
+            patch::append_entry(&path, META, meta.as_bytes()).unwrap();
+        }
+        let mut live = xlsx::load(&path).unwrap();
+        if rich {
+            if live.sheets[0].value(0, 5) != Value::Error(formula::ErrKind::Calc) {
+                faults.push("input: rich F1 #CALC! not read".to_owned());
+            }
+            enter_series(&mut live);
+        } else {
+            check_state(&live, 2, false, "input", &mut faults);
+            set_height(&mut live, 3);
+        }
+        let initial = if rich { 2 } else { 3 };
+        formula::recalc_all(&mut live);
+        check_state(&live, initial, rich, "before-save", &mut faults);
+        xlsx::save_atomic_with_receipt(&path, &live).unwrap();
+        check_parts(&path, initial, rich, shadow_before, "first", &mut faults);
+        let mut back = xlsx::load(&path).unwrap();
+        check_state(&back, initial, rich, "reopen", &mut faults);
+        set_height(&mut back, 4);
+        formula::recalc_all(&mut back);
+        check_state(&back, 4, rich, "after-recalc", &mut faults);
+        xlsx::save_atomic_with_receipt(&path, &back).unwrap();
+        check_parts(&path, 4, rich, shadow_before, "second", &mut faults);
+        check_state(&xlsx::load(&path).unwrap(), 4, rich, "reopen-again", &mut faults);
+        assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
+    fn rich_type_ignores_vendor_array_name_when_creating_spill() {
+        roundtrip(true, Some(true));
+    }
+
+    #[test]
+    fn array_type_ignores_vendor_rich_name_when_resizing_spill() {
+        roundtrip(false, Some(true));
+    }
+
+    #[test]
+    fn clean_and_trailing_vendor_names_keep_array_and_value_slots() {
+        for before in [None, Some(false)] {
+            for rich in [true, false] {
+                roundtrip(rich, before);
+            }
+        }
+    }
+}

@@ -386,7 +386,7 @@ pub fn write_sheet_threaded_comments(
         crate::patch::stage_entries(path).into_iter().collect();
 
     let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
-    let is_thread = |rel: &Rel| rel.is("threadedComment");
+    let is_thread = |rel: &Rel| is_note_relationship(rel, "threadedComment");
     let existing_tc_part = rels::parse(&old_rels)?.iter().filter(|rel| is_thread(rel)).filter_map(|rel| rel.part(&rels_part)).last();
     let kept_rels = rels::remove(&old_rels, is_thread)?.unwrap_or(old_rels);
 
@@ -667,13 +667,21 @@ fn find_comments_target(rels_xml: &str) -> Option<String> {
         .map(|t| t.trim_start_matches("../").to_string())
 }
 
+// The type URI, not just its final word, identifies the owner of a part.
+// Private relationships can use the same trailing name as a comment or drawing.
+fn is_note_relationship(rel: &crate::package_rels::Rel, kind: &str) -> bool {
+    let Some((base, name)) = rel.kind.trim_end_matches('/').rsplit_once('/') else { return false };
+    !rel.external && name == kind && (xml_scope::is_office_rels_ns(base)
+        || (kind == "threadedComment" && base == "http://schemas.microsoft.com/office/2017/10/relationships"))
+}
+
 fn find_comment_targets(rels_xml: &str) -> (Vec<String>, Vec<String>) {
     let mut legacy = Vec::new();
     let mut threaded = Vec::new();
     for rel in crate::package_rels::list(rels_xml).into_iter().filter(|rel| !rel.target.is_empty()) {
-        if rel.is("comments") {
+        if is_note_relationship(&rel, "comments") {
             legacy.push(rel.target);
-        } else if rel.is("threadedComment") {
+        } else if is_note_relationship(&rel, "threadedComment") {
             threaded.push(rel.target);
         }
     }
@@ -1693,39 +1701,29 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     };
     let rels_cow = crate::xlsx::patch_xml_text(&raw_rels, &rels_part)?;
     let rels = rels_cow.as_ref();
-    let doc = match roxmltree::Document::parse(rels) {
-        Ok(d) => d,
-        Err(e) => anyhow::bail!("关系部件 {rels_part} 不是合法 XML：{e}"),
-    };
+    let relationships = crate::package_rels::parse(rels)
+        .map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))?;
     let mut removed: Vec<String> = Vec::new();
     let mut removed_vml_ids: Vec<String> = Vec::new();
     let mut keep_ids: Vec<String> = Vec::new();
     let mut rewritten_vmls: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rels_changed = false;
-    let legacy = legacy_drawing_ids(path, part, rels)?;
-    for node in crate::package_rels::elements(&doc)? {
-        let ty = node.unqualified_attr("Type").unwrap_or("").trim_end_matches('/');
-        let external = node
-            .unqualified_attr("TargetMode")
-            .is_some_and(|m| m.eq_ignore_ascii_case("External"));
-        if ty.ends_with("/comments") || ty.ends_with("/threadedComment") {
+    let legacy = legacy_drawing_ids(path, part, &relationships)?;
+    for rel in relationships {
+        if is_note_relationship(&rel, "comments") || is_note_relationship(&rel, "threadedComment") {
             rels_changed = true;
-            if !external {
-                if let Some(t) = node.unqualified_attr("Target") {
-                    removed.push(crate::fixups::resolve_target(&rels_part, t));
-                }
+            if let Some(target) = rel.part(&rels_part) {
+                removed.push(target);
             }
-        } else if ty.ends_with("/vmlDrawing") {
-            let vml_part = (!external)
-                .then(|| node.unqualified_attr("Target").map(|t| crate::fixups::resolve_target(&rels_part, t)))
-                .flatten();
+        } else if is_note_relationship(&rel, "vmlDrawing") {
+            let vml_part = rel.part(&rels_part);
             let preserved = vml_part.as_deref().and_then(|vp| {
                 let raw = crate::fixups::read_part(path, vp)?;
                 let text = crate::xlsx::patch_xml_text(&raw, vp).ok()?;
                 let stripped = strip_note_shapes_from_vml(&text);
                 Some((text.into_owned(), stripped))
             });
-            let id = node.unqualified_attr("Id").unwrap_or("");
+            let id = rel.id.as_str();
             if legacy.header.contains(id) {
                 // 页眉页脚图片：关系和部件都留下，只去掉旧版本误并进来的批注形状。
                 keep_ids.push(id.to_string());
@@ -1740,9 +1738,7 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
             } else if let Some((orig_text, info)) = preserved
                 && info.has_non_note_shapes
             {
-                if let Some(id) = node.unqualified_attr("Id") {
-                    keep_ids.push(id.to_string());
-                }
+                keep_ids.push(rel.id);
                 if info.stripped_xml != orig_text
                     && let Some(vp) = vml_part
                 {
@@ -1750,22 +1746,17 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
                 }
             } else {
                 rels_changed = true;
-                if let Some(id) = node.unqualified_attr("Id") {
-                    removed_vml_ids.push(id.to_string());
-                }
+                removed_vml_ids.push(rel.id);
                 if let Some(vp) = vml_part {
                     removed.push(vp);
                 }
             }
-        } else if let Some(id) = node.unqualified_attr("Id") {
-            keep_ids.push(id.to_string());
+        } else {
+            keep_ids.push(rel.id);
         }
     }
     if !rels_changed && removed.is_empty() && removed_vml_ids.is_empty() && rewritten_vmls.is_empty() {
         return Ok(());
-    }
-    for p in &removed {
-        crate::patch::remove_entry(path, p)?;
     }
     let mut pending = rewritten_vmls;
     if rels_changed {
@@ -1773,20 +1764,51 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         pending.push((rels_part, out.into_bytes()));
     }
     if !removed_vml_ids.is_empty() {
-        if let Some(raw_sheet) = crate::fixups::read_part(path, part) {
-            if let Ok(sheet_xml) = crate::xlsx::patch_xml_text(&raw_sheet, part) {
-                let updated = strip_legacy_drawing(&sheet_xml, &removed_vml_ids)?;
-                if updated != sheet_xml.as_ref() {
-                    pending.push((part.clone(), updated.into_bytes()));
-                }
-            }
+        let raw = crate::fixups::read_part(path, part)
+            .ok_or_else(|| anyhow::anyhow!("无法读取批注所在的工作表 {part}"))?;
+        let xml = crate::xlsx::patch_xml_text(&raw, part)?;
+        let updated = strip_legacy_drawing(&xml, &removed_vml_ids)?;
+        if updated != xml.as_ref() {
+            pending.push((part.clone(), updated.into_bytes()));
         }
     }
-    if !pending.is_empty() {
-        crate::fixups::write_parts(path, &pending)?;
+    let prune = !removed.is_empty();
+    apply_note_parts(path, &pending, &removed, prune)
+}
+
+/// Direct calls need the same single ZIP replacement as workbook saves. Reuse the
+/// caller's stage for this file, and never commit or discard a different stage.
+fn apply_note_parts(
+    path: &Path,
+    pending: &[(String, Vec<u8>)],
+    removed: &[String],
+    prune: bool,
+) -> anyhow::Result<()> {
+    use crate::patch;
+    struct OwnedStage;
+    impl Drop for OwnedStage {
+        fn drop(&mut self) {
+            patch::clear_stage();
+        }
     }
-    if !removed.is_empty() {
+    let owned = if patch::stage_active_for(path) {
+        None
+    } else {
+        anyhow::ensure!(!patch::stage_active() && !patch::raw_pending(), "正在处理另一份工作簿，不能写入批注");
+        patch::begin_stage_for(path);
+        Some(OwnedStage)
+    };
+    for part in removed {
+        patch::remove_entry(path, part)?;
+    }
+    if !pending.is_empty() {
+        crate::fixups::write_parts(path, pending)?;
+    }
+    if prune {
         crate::fixups::prune_content_types(path)?;
+    }
+    if owned.is_some() {
+        patch::commit_stage(path)?;
     }
     Ok(())
 }
@@ -1863,12 +1885,13 @@ pub fn write_sheet_notes(
     let mut header_vmls: Vec<String> = Vec::new();
     let mut extra_removed: Vec<String> = Vec::new();
     let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
-    let legacy = legacy_drawing_ids(path, &part, &old_rels)?;
-    for rel in rels::parse(&old_rels).map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))? {
+    let relationships = rels::parse(&old_rels).map_err(|e| anyhow::anyhow!("关系部件 {rels_part} 不是合法 XML：{e}"))?;
+    let legacy = legacy_drawing_ids(path, &part, &relationships)?;
+    for rel in relationships {
         let Some(target) = rel.part(&rels_part) else { continue };
-        if rel.is("comments") {
+        if is_note_relationship(&rel, "comments") {
             if existing_comments.is_none() { existing_comments = Some(target) } else { extra_removed.push(target) }
-        } else if rel.is("vmlDrawing") {
+        } else if is_note_relationship(&rel, "vmlDrawing") {
             if legacy.header.contains(&rel.id) {
                 header_vmls.push(target);
             } else if existing_vml.is_none() || legacy.note.as_deref() == Some(rel.id.as_str()) {
@@ -1881,7 +1904,7 @@ pub fn write_sheet_notes(
     }
     // 页眉页脚图片也用 vmlDrawing 关系，不是批注的，原样保留。
     let kept_rels = rels::remove(&old_rels, |rel| {
-        rel.is("comments") || (rel.is("vmlDrawing") && !legacy.header.contains(&rel.id))
+        is_note_relationship(rel, "comments") || (is_note_relationship(rel, "vmlDrawing") && !legacy.header.contains(&rel.id))
     })?
     .unwrap_or(old_rels);
     let mut taken_ids: std::collections::HashSet<String> =
@@ -1979,15 +2002,9 @@ pub fn write_sheet_notes(
         }
     }
 
-    for p in extra_removed {
-        if p != comments_part {
-            crate::patch::remove_entry(path, &p)?;
-        }
-    }
-    crate::patch::append_entries(path, &pending)?;
-    Ok(())
+    extra_removed.retain(|p| p != &comments_part);
+    apply_note_parts(path, &pending, &extra_removed, false)
 }
-
 
 /// Which relationship each legacy drawing element of a worksheet uses.
 #[derive(Default)]
@@ -2000,9 +2017,9 @@ struct LegacyDrawingIds {
 
 /// Comments and header/footer pictures share one relationship type, so only the worksheet itself
 /// can tell them apart. Sheets without header pictures skip the XML parse.
-fn legacy_drawing_ids(path: &Path, part: &str, rels: &str) -> anyhow::Result<LegacyDrawingIds> {
+fn legacy_drawing_ids(path: &Path, part: &str, rels: &[crate::package_rels::Rel]) -> anyhow::Result<LegacyDrawingIds> {
     let mut ids = LegacyDrawingIds::default();
-    if !rels.contains("/vmlDrawing") {
+    if !rels.iter().any(|rel| is_note_relationship(rel, "vmlDrawing")) {
         return Ok(ids);
     }
     let raw = crate::fixups::read_part(path, part).ok_or_else(|| anyhow::anyhow!("无法读取批注所在的工作表 {part}"))?;
