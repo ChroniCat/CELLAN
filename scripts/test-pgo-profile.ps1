@@ -14,6 +14,7 @@ $machine = 'rustc synthetic'
 $invoked = [Collections.Generic.List[string]]::new()
 $compiled = [Collections.Generic.List[string]]::new()
 $submitted = [Collections.Generic.List[string]]::new()
+$overlap = [pscustomobject]@{ armed=$false; interrupt=$false; output=''; target='' }
 function Get-CellanPgoCompiler { return $machine }
 function Get-CellanPgoStore { return $store }
 function Get-CellanCandidateState { [pscustomobject]@{commit=$commitId;git_dirty=$false} }
@@ -73,6 +74,28 @@ function Invoke-TestMerge {
     $global:LASTEXITCODE=0
     if ($fault -eq 'merge') { $global:LASTEXITCODE=2; return }
     $files=@($args | Select-Object -Skip 3)
+    # Stop the first collector after training but before it reads the raw files.
+    # Run a second copy against the same parent, down to identical raw filenames.
+    if ($overlap.armed) {
+        $overlap.armed=$false
+        $outer=$env:CARGO_TARGET_DIR
+        $temp=$env:TEMP
+        $raw=$env:LLVM_PROFILE_FILE
+        $sums=@($files | ForEach-Object { Get-CellanFileSha256 $_ })
+        $fake=Join-Path $lab 'second\scripts'
+        [void][IO.Directory]::CreateDirectory($fake)
+        $fault=if ($overlap.interrupt) { 'waveExit' } else { 'none' }
+        $inner={ & $collect -WorkDir $shared -Output $overlap.output -SkipAppBench -BenchFilter 'wave_13' }
+        if ($overlap.interrupt) { Expect-Rejection $inner } else { & $inner }
+        $overlap.target=$compiled[-1]
+        if (!$outer.StartsWith((Join-Path $tree 'target\pgo\')) -or
+            !$overlap.target.StartsWith((Join-Path $lab 'second\target\pgo\')) -or
+            $env:CARGO_TARGET_DIR -cne $outer -or $env:TEMP -cne $temp -or $env:LLVM_PROFILE_FILE -cne $raw -or
+            (@($files | ForEach-Object { Get-CellanFileSha256 $_ }) -join ',') -cne ($sums -join ',')) {
+            throw 'Inner training interfered with pending merge'
+        }
+        $global:LASTEXITCODE=0
+    }
     $sources=@($files | ForEach-Object { [IO.File]::ReadAllText($_) })
     $runs=@($files | ForEach-Object { Split-Path -Parent (Split-Path -Parent $_) } | Sort-Object -Unique)
     if ($runs.Count -ne 1 -or $sources -contains 'unmeasured') { throw 'Mixed runs or setup probes' }
@@ -119,6 +142,24 @@ try {
     Expect-Rejection { & $collect -SkipCoreBench -SkipAppBench }
     Expect-Rejection { & $collect -SkipCoreBench -BenchFilter 'wave' }
     $shared=Join-Path $lab 'common'
+    foreach ($interrupt in $false,$true) {
+        $outer=Join-Path $lab "outer-$interrupt.profdata"
+        $overlap.output=Join-Path $lab "inner-$interrupt.profdata"
+        $overlap.armed=$true
+        $overlap.interrupt=$interrupt
+        $priorCount=$submitted.Count
+        & $collect -WorkDir $shared -Output $outer
+        $outerProfile=Resolve-CellanPgoProfile $tree $commitId $outer
+        if ($overlap.armed -or !$outerProfile -or $outerProfile.path -ne $outer) { throw 'Lost original profile' }
+        if ($interrupt) {
+            if ($submitted.Count -ne $priorCount+1 -or (Test-Path -LiteralPath $overlap.output) -or
+                (Test-Path -LiteralPath ($overlap.output+'.json'))) { throw 'Published interrupted inner batch' }
+        } elseif ($submitted.Count -ne $priorCount+2 -or $submitted[-2] -eq $submitted[-1] -or
+                  !(Resolve-CellanPgoProfile (Join-Path $lab 'second') $commitId $overlap.output)) {
+            throw 'Expected two independent training receipts'
+        }
+        Write-Host "Verified overlapping collectors interrupt=$interrupt"
+    }
     $explicit=Join-Path $lab 'explicit.profdata'
     $invoked.Clear()
     & $collect -WorkDir $shared -Output $explicit -SkipAppBench -BenchFilter 'wave_13'

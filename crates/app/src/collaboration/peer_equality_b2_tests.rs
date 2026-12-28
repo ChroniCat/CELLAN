@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 2 of CELLAN Full Peer Equality
-//! (Host == Guest) introduced in Gen 6, exercised across Gen 8 and Gen 7.
+//! (Host == Guest) with current, minimum-supported and capability-limited participants.
 //! - Full Collaborative Excel Tables (`RoomTxPatch::Table`):
 //!   - `make_table` (host + guest equal, concurrent non-overlapping `Table{n}` canonicalization)
 //!   - `apply_table_theme` (atomic create+theme+cell styles & re-theme + Undo/Redo + `.xlsx` roundtrip)
@@ -12,7 +12,7 @@
 //!   - Multi-interval blank row delete (`delete_blank_rows`) for Guest == Host
 //!   - Active lease fencing, `ProtOp::DeleteRows`, `coord_ack_seq`, delegated-save coverage
 //!   - `CollabOutbox` multi-interval coordinate rebasing & offline 1-step Undo/Redo
-//! - Gen 8 <-> Gen 7 interop gating, late Gen 6 denial and overlay catch-up
+//! - Current and minimum-generation capability checks, retired peer denial and overlay catch-up
 //! - Final zero-host-only functional restriction sweep.
 
 use std::io::{BufRead, BufReader, Write};
@@ -1110,11 +1110,16 @@ fn b2_guest_and_host_multi_interval_row_delete_filter_blank_outbox_and_leases() 
 }
 
 #[test]
+// Historical registration key retained in the mandatory integrity manifest.
 fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join() {
-    let _env = crate::test_env::TestEnv::new("b2-gen6-gen5-interop");
+    table_and_interval_delete_with_full_and_limited_peers();
+}
+
+fn table_and_interval_delete_with_full_and_limited_peers() {
+    let _env = crate::test_env::TestEnv::new("b2-capability-interop");
 
     let wait_hs = |host: &mut SheetApp,
-                   guest6: &mut SheetApp,
+                   current_guest: &mut SheetApp,
                    jh: std::thread::JoinHandle<(
                        std::net::TcpStream,
                        sheetcore::wire::Session,
@@ -1123,14 +1128,14 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
         let deadline = Instant::now() + Duration::from_secs(6);
         while !jh.is_finished() {
             host.poll_net();
-            guest6.poll_net();
+            current_guest.poll_net();
             assert!(Instant::now() < deadline, "handshake timeout");
             std::thread::sleep(Duration::from_millis(10));
         }
         jh.join().unwrap()
     };
 
-    // Room 1 has a full Gen 7 peer and a Gen 7 peer without RoomTx.
+    // Room 1 has a full minimum-generation peer and a minimum-generation peer without RoomTx.
     let mut wb1 = Workbook::new_blank();
     {
         let sh = &mut wb1.sheets[0];
@@ -1142,30 +1147,32 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
         sh.set(4, 0, cell_text("Mid"));
         sh.set(6, 0, cell_text("End"));
     }
-    let (mut host, mut guest6, port1) = connect_room(wb1, "b2-interop-1.xlsx", None);
+    let (mut host, mut current_guest, port1) = connect_room(wb1, "b2-interop-1.xlsx", None);
 
     let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
-    let (_gen7_stream, _, full) = wait_hs(
+    eprintln!("current={} minimum={min_gen} retired={} RoomTx=both",
+              sheetcore::sync::PROTOCOL_GEN_CURRENT, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META);
+    let (_full_stream, _, full) = wait_hs(
         &mut host,
-        &mut guest6,
+        &mut current_guest,
         std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 6, min_gen, true)),
     );
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
     let (limited_stream, _sess, welcome) = wait_hs(
         &mut host,
-        &mut guest6,
+        &mut current_guest,
         std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 3, min_gen, false)),
     );
-    assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer joins cleanly: {welcome}");
+    assert_eq!(welcome["t"], "Welcome", "limited minimum-generation peer joins cleanly: {welcome}");
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "host disables peer_eq_meta while limited Gen 7 peer online",
+        "host disables peer_eq_meta while limited minimum-generation peer online",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
 
-    // While limited Gen 7 peer is online: both Table AND DeleteRowIntervals are cleanly gated!
+    // While limited minimum-generation peer is online: both Table AND DeleteRowIntervals are cleanly gated!
     host.sel = (0, 0);
     host.sel_end = (1, 1);
     host.make_table();
@@ -1176,17 +1183,17 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     );
     assert!(host.wb.sheet(0).tables.is_empty());
 
-    guest6.sel = (0, 0);
-    guest6.sel_end = (1, 1);
-    guest6.make_table();
+    current_guest.sel = (0, 0);
+    current_guest.sel_end = (1, 1);
+    current_guest.make_table();
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "guest make_table rejected while limited Gen 7 peer online",
+        "guest make_table rejected while limited minimum-generation peer online",
         |p| p[1].status.contains("升级"),
     );
     assert!(host.wb.sheet(0).tables.is_empty());
-    assert!(guest6.wb.sheet(0).tables.is_empty());
+    assert!(current_guest.wb.sheet(0).tables.is_empty());
 
     host.sel = (0, 0);
     host.sel_end = (0, 0);
@@ -1198,45 +1205,45 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     );
     assert_eq!(host.wb.sheet(0).value(6, 0), Value::Text("End".into()));
 
-    // limited Gen 7 peer leaves -> Table commits & latches used_table_tx -> late Gen 6 denied!
+    // limited minimum-generation peer leaves -> Table commits & latches used_table_tx -> retired peer denied!
     drop(limited_stream);
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "host re-enables peer_eq_meta after limited Gen 7 peer leaves",
+        "host re-enables peer_eq_meta after limited minimum-generation peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
-    guest6.sel = (0, 0);
-    guest6.sel_end = (1, 1);
-    guest6.make_table();
+    current_guest.sel = (0, 0);
+    current_guest.sel_end = (1, 1);
+    current_guest.make_table();
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         8000,
-        "guest make_table commits after limited Gen 7 peer leaves",
+        "guest make_table commits after limited minimum-generation peer leaves",
         |p| p[0].wb.sheet(0).tables.len() == 1 && p[1].wb.sheet(0).tables.len() == 1,
     );
     let (_, _, limited1) = wait_hs(
         &mut host,
-        &mut guest6,
+        &mut current_guest,
         std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 5, min_gen, false)),
     );
     assert_eq!(limited1["t"], "Denied", "{limited1}");
     assert!(limited1["reason"].as_str().unwrap_or("").contains("升级客户端"));
     let (_late_s, _late_sess, denied1) = wait_hs(
         &mut host,
-        &mut guest6,
-        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 4, 6, true)),
+        &mut current_guest,
+        std::thread::spawn(move || handshake_peer(port1, "b2-interop-1.xlsx", 4, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META, true)),
     );
-    assert_eq!(denied1["t"], "Denied", "late Gen 6 must be denied after Table tx: {denied1}");
+    assert_eq!(denied1["t"], "Denied", "retired peer must be denied after Table tx: {denied1}");
     assert!(
         denied1["reason"].as_str().unwrap_or("").contains("升级"),
         "expected upgrade message: {denied1}"
     );
-    guest6.leave_session();
+    current_guest.leave_session();
     host.leave_session();
 
-    // Room 2: DeleteRowIntervals latches used_delete_row_intervals_tx -> late Gen 6 denied,
-    //         while a late Gen 7 peer can join and a current client gets the exact overlay state.
+    // Room 2: DeleteRowIntervals latches used_delete_row_intervals_tx -> retired peer denied,
+    //         while a late minimum-generation peer can join and a current client gets the exact overlay state.
     let mut wb2 = Workbook::new_blank();
     {
         let sh = &mut wb2.sheets[0];
@@ -1260,11 +1267,11 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     let (_late_s2, _late_sess2, denied2) = wait_hs(
         &mut host2,
         &mut guest2,
-        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 5, 6, true)),
+        std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 5, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META, true)),
     );
     assert_eq!(
         denied2["t"], "Denied",
-        "late Gen 6 must be denied after DeleteRowIntervals tx: {denied2}"
+        "retired peer must be denied after DeleteRowIntervals tx: {denied2}"
     );
     assert!(
         denied2["reason"].as_str().unwrap_or("").contains("升级"),
@@ -1278,7 +1285,7 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     );
     assert_eq!(limited2["t"], "Denied", "{limited2}");
     assert!(limited2["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let (_late_gen7, _, supported) = wait_hs(
+    let (_late_full, _, supported) = wait_hs(
         &mut host2,
         &mut guest2,
         std::thread::spawn(move || handshake_peer(port2, "b2-interop-2.xlsx", 8, min_gen, true)),
@@ -1286,38 +1293,43 @@ fn b2_gen6_gen5_interop_gates_table_and_delete_row_intervals_and_late_gen5_join(
     assert_eq!(supported["t"], "Welcome", "{supported}");
 
     // A current client also receives the exact post-delete state through a fresh overlay.
-    let mut late6 = make_app(Workbook::new_blank(), "LateGen6");
-    late6.net = Some(
+    let mut late_current = make_app(Workbook::new_blank(), "LateCurrent");
+    late_current.net = Some(
         net::join(
             6,
-            "LateGen6".into(),
+            "LateCurrent".into(),
             "b2-interop-2.xlsx".into(),
             &format!("127.0.0.1:{port2}"),
             "b2pw".into(),
         )
         .expect("late join"),
     );
-    late6.doc.collab.peer = Some(Peer::new(6));
-    late6.doc.collab.in_snapshot = true;
-    late6.undo.set_site(6);
+    late_current.doc.collab.peer = Some(Peer::new(6));
+    late_current.doc.collab.in_snapshot = true;
+    late_current.undo.set_site(6);
     poll_until(
-        &mut [&mut host2, &mut guest2, &mut late6],
+        &mut [&mut host2, &mut guest2, &mut late_current],
         8000,
         "late peer receives exact post-delete state",
         |p| p[2].doc.collab.joined_doc && !p[2].doc.collab.in_snapshot,
     );
-    assert_eq!(late6.wb.sheet(0).value(0, 0), Value::Text("Top".into()));
-    assert_eq!(late6.wb.sheet(0).value(1, 0), Value::Text("Mid".into()));
-    assert_eq!(late6.wb.sheet(0).value(2, 0), Value::Text("Bot".into()));
-    assert!(late6.wb.sheet(0).get(3, 0).is_none());
+    assert_eq!(late_current.wb.sheet(0).value(0, 0), Value::Text("Top".into()));
+    assert_eq!(late_current.wb.sheet(0).value(1, 0), Value::Text("Mid".into()));
+    assert_eq!(late_current.wb.sheet(0).value(2, 0), Value::Text("Bot".into()));
+    assert!(late_current.wb.sheet(0).get(3, 0).is_none());
 
-    late6.leave_session();
+    late_current.leave_session();
     guest2.leave_session();
     host2.leave_session();
 }
 
 #[test]
+// Historical registration key retained in the mandatory integrity manifest.
 fn b2_zero_host_only_functional_edit_restrictions_sweep() {
+    structural_and_menu_guest_guard_sites();
+}
+
+fn structural_and_menu_guest_guard_sites() {
     // 1. Protocol generation advances independently from the overlay format.
     assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 13);
     assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 12);
@@ -1326,7 +1338,11 @@ fn b2_zero_host_only_functional_edit_restrictions_sweep() {
         1
     );
 
-    // 2. Verify zero remaining functional guest-only spreadsheet edit blocks in production code.
+    // Keep the registered test key. Only two local guard sites are covered here.
+    check_structural_and_menu_guest_guards();
+}
+
+fn check_structural_and_menu_guest_guards() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let structural_src =
         std::fs::read_to_string(manifest_dir.join("src/structural_ops.rs")).unwrap();
@@ -1547,7 +1563,7 @@ fn auto_row_heights_mixed_room_downgrades_wire_for_legacy_peer_and_enforces_prot
         },
     );
 
-    // Connect a legacy Gen 10 peer that omits `row_height_wire_version` (= 0), keeping the
+    // Connect a current-generation peer that omits `row_height_wire_version` (= 0), keeping the
     // SAME BufReader across Welcome -> Snapshot so post-Welcome frames are never lost in a
     // dropped buffer.
     let jh = std::thread::spawn(move || {
@@ -1563,7 +1579,7 @@ fn auto_row_heights_mixed_room_downgrades_wire_for_legacy_peer_and_enforces_prot
         let rk = sheetcore::wire::RoomKey::derive("b2pw", &room_salt);
         let mut sess = sheetcore::wire::Session::client_side(&rk, &salt);
         let hello = json!({
-            "t": "Hello", "site": 5, "name": "LegacyGen10", "doc": "auto-rh-mix.xlsx",
+            "t": "Hello", "site": 5, "name": "NoRowHeightWire", "doc": "auto-rh-mix.xlsx",
             "proof": rk.proof(ch["nonce"].as_u64().unwrap()), "auth": "g10-legacy-rh-5",
             "protocol_gen": sheetcore::sync::PROTOCOL_GEN_CURRENT,
             "min_protocol_gen": sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,

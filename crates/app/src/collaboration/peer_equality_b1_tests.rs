@@ -1,5 +1,5 @@
 //! Comprehensive multi-peer TCP room tests for Batch 1 of CELLAN Full Peer Equality
-//! (Host == Guest) introduced in Gen 6, exercised across Gen 8 and Gen 7.
+//! (Host == Guest) with current, minimum-supported and capability-limited participants.
 //! - AI equal access (`set_conditional_format`, `set_validation`, stale host warning removal)
 //! - Forecast & Scenario Summary sheet creation via `RoomTxPatch::SheetTab` + structure lock
 //! - Freeze Panes, Page Setup, Manual Page Breaks, Outline Grouping & Settings + undo/redo + `.xlsx` roundtrip
@@ -7,7 +7,7 @@
 //! - Sparklines, TabColor, Scenarios, IgnoredErrors, SheetView (zoom strictly local non-dirty), CalcSettings + delegated save coverage
 //! - Guest Edit Audit opt-in / strict tamper upgrade over TCP (`Msg::AuditModeReq` -> `AuditSync` / `AuditModeRejected`)
 //! - Invite-code guest remote host save (`Msg::SaveReq` -> `Msg::Saved` / `Msg::SaveRejected`)
-//! - Gen 7 capability checks and Gen 6 upgrade guidance.
+//! - Minimum generation with/without RoomTx, plus a retired client.
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -277,7 +277,7 @@ fn b1_forecast_and_scenario_summary_sync_via_sheet_tab_tx_and_respect_structure_
         |p| p[0].wb.sheets.len() == 1 && p[1].wb.sheets.len() == 1,
     );
 
-    // 2. Guest adds a scenario (Gen 6 synced!) and builds Scenario Summary via SheetTabIntent::Append!
+    // 2. Guest adds a shared scenario and builds Scenario Summary via SheetTabIntent::Append!
     let sc = sheetcore::scenarios::capture(guest.wb.sheet(0), "乐观", "", (1, 1, 1, 1)).unwrap();
     let before_sc = guest.wb.capture_scenario_state(0).unwrap();
     let after_sc = ScenarioState::from_parts(&[sc], &guest.wb.sheet(0).scenario_settings);
@@ -2144,11 +2144,16 @@ fn b1_invite_code_guest_request_host_save_saved_and_untitled() {
 }
 
 #[test]
+// Historical registration key retained in the mandatory integrity manifest.
 fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
-    let _env = crate::test_env::TestEnv::new("b1-gen6-gen5-interop");
+    metadata_with_full_and_limited_minimum_generation_peers();
+}
+
+fn metadata_with_full_and_limited_minimum_generation_peers() {
+    let _env = crate::test_env::TestEnv::new("b1-capability-interop");
     let mut wb = Workbook::new_blank();
     wb.dirty = false;
-    let (mut host, mut guest6, port) = connect_room(wb, "interop.xlsx", None);
+    let (mut host, mut current_guest, port) = connect_room(wb, "interop.xlsx", None);
 
     let handshake = move |site: u32, generation: u16, room_tx: bool| {
         let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2185,46 +2190,48 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
     };
 
     let wait_hs = |host: &mut SheetApp,
-                   guest6: &mut SheetApp,
+                   current_guest: &mut SheetApp,
                    jh: std::thread::JoinHandle<(std::net::TcpStream, sheetcore::wire::Session, serde_json::Value)>| {
         let deadline = Instant::now() + Duration::from_secs(6);
         while !jh.is_finished() {
             host.poll_net();
-            guest6.poll_net();
+            current_guest.poll_net();
             assert!(Instant::now() < deadline, "handshake timeout");
             std::thread::sleep(Duration::from_millis(10));
         }
         jh.join().unwrap()
     };
 
-    // 1. Gen 5 & Gen 6 are outside the Gen 8/7 window. A full Gen 7 peer can participate throughout.
-    for retired_gen in [5u16, 6, 7, 8] {
+    // Keep the original refusal cases and include the immediate predecessor.
+    for retired_gen in 5u16..sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED {
         let (_, _, retired) = wait_hs(
             &mut host,
-            &mut guest6,
+            &mut current_guest,
             std::thread::spawn(move || handshake(7, retired_gen, true)),
         );
         assert_eq!(retired["t"], "Denied", "{retired}");
         assert!(retired["reason"].as_str().unwrap_or("").contains("升级客户端"));
     }
     let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
-    let (_gen7_stream, _, full) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(6, min_gen, true)));
+    eprintln!("current={} minimum={min_gen} retired={} RoomTx=both",
+              sheetcore::sync::PROTOCOL_GEN_CURRENT, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META);
+    let (_full_stream, _, full) =
+        wait_hs(&mut host, &mut current_guest, std::thread::spawn(move || handshake(6, min_gen, true)));
     assert_eq!(full["t"], "Welcome", "{full}");
     assert!(host.net.as_ref().unwrap().supports_peer_eq_meta());
 
     // A N-1 peer without RoomTx may join only before the room has used peer-equality metadata.
     let (limited_stream, _limited_sess, welcome) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(3, min_gen, false)));
-    assert_eq!(welcome["t"], "Welcome", "limited Gen 7 peer should join: {welcome}");
+        wait_hs(&mut host, &mut current_guest, std::thread::spawn(move || handshake(3, min_gen, false)));
+    assert_eq!(welcome["t"], "Welcome", "limited minimum-generation peer should join: {welcome}");
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "host sees limited Gen 7 peer online and gates peer_eq_meta",
+        "host sees limited minimum-generation peer online and gates peer_eq_meta",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
 
-    // 2. While limited Gen 7 peer is online:
+    // 2. While limited minimum-generation peer is online:
     //    - Host cannot commit peer-eq TabColor (blocked cleanly with upgrade guidance);
     //    - Guest's peer-eq TabColor is rolled back by host!
     //    - Freeze STILL succeeds!
@@ -2239,7 +2246,7 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         )
         .unwrap_err();
     assert!(host_err.contains("升级"), "expected upgrade guidance: {host_err}");
-    guest6
+    current_guest
         .commit_peer_eq_meta(
             0,
             "标签颜色",
@@ -2250,32 +2257,32 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         )
         .unwrap();
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "host rolls back guest TabColor while limited Gen 7 peer online",
+        "host rolls back guest TabColor while limited minimum-generation peer online",
         |p| p[0].wb.sheet(0).tab_color.is_none() && p[1].wb.sheet(0).tab_color.is_none(),
     );
     host.commit_peer_eq_meta(0, "冻结", SheetMetaKind::Freeze(Some((1, 0))))
-        .expect("Freeze must remain allowed with limited Gen 7 peer online");
+        .expect("Freeze must remain allowed with limited minimum-generation peer online");
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "Freeze syncs even with limited Gen 7 peer online",
+        "Freeze syncs even with limited minimum-generation peer online",
         |p| p[1].wb.sheet(0).freeze == Some((1, 0)),
     );
 
-    // 3. limited Gen 7 peer leaves -> peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
+    // 3. limited minimum-generation peer leaves -> peer-eq metadata commits & latches `used_peer_eq_meta_sync`!
     drop(limited_stream);
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "host re-enables peer_eq_meta after limited Gen 7 peer leaves",
+        "host re-enables peer_eq_meta after limited minimum-generation peer leaves",
         |p| p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
-    let before_out = OutlineState::capture(guest6.wb.sheet(0));
+    let before_out = OutlineState::capture(current_guest.wb.sheet(0));
     let mut after_out = before_out.clone();
     after_out.row_levels.push((1, 1));
-    guest6
+    current_guest
         .commit_peer_eq_meta(
             0,
             "组合行",
@@ -2286,26 +2293,26 @@ fn b1_gen6_gen5_interop_gates_peer_eq_meta_and_guides_late_gen5_upgrade() {
         )
         .unwrap();
     poll_until(
-        &mut [&mut host, &mut guest6],
+        &mut [&mut host, &mut current_guest],
         6000,
-        "guest Outline commits after limited Gen 7 peer leaves",
+        "guest Outline commits after limited minimum-generation peer leaves",
         |p| p[0].wb.sheet(0).row_levels.get(&1) == Some(&1),
     );
 
-    // 4. Reject both a limited N-1 rejoin and a retired Gen 6 peer.
+    // 4. Reject both a limited N-1 rejoin and a retired peer.
     let (_, _, limited) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(5, min_gen, false)));
+        wait_hs(&mut host, &mut current_guest, std::thread::spawn(move || handshake(5, min_gen, false)));
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("工作表元数据"));
     let (_late_s, _late_sess, denied) =
-        wait_hs(&mut host, &mut guest6, std::thread::spawn(move || handshake(4, 6, true)));
-    assert_eq!(denied["t"], "Denied", "late Gen 6 peer must be denied: {denied}");
+        wait_hs(&mut host, &mut current_guest, std::thread::spawn(move || handshake(4, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META, true)));
+    assert_eq!(denied["t"], "Denied", "retired peer must be denied: {denied}");
     assert!(
         denied["reason"].as_str().unwrap_or("").contains("升级"),
-        "expected upgrade guidance for late Gen 6 peer: {denied}"
+        "expected upgrade guidance for retired peer: {denied}"
     );
 
-    guest6.leave_session();
+    current_guest.leave_session();
     host.leave_session();
 }
 
@@ -2320,7 +2327,7 @@ fn b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta() {
     let (mut host, mut guest, _port) = connect_room(loaded, "audit-guards.xlsx", Some(path.clone()));
     host.wb.path = Some(path);
 
-    // 1. A2: Oversize/unsendable Gen 6 meta MUST fail BEFORE local mutation, undo push, or dirtying!
+    // 1. A2: Oversize/unsendable workbook metadata MUST fail BEFORE local mutation, undo push, or dirtying!
     let depth_before = guest.undo.depth();
     let page_before = guest.wb.sheet(0).page.clone();
     let mut oversize_page = page_before.clone();

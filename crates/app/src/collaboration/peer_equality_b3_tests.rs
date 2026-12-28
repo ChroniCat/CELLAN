@@ -1,9 +1,9 @@
 //! Comprehensive multi-peer TCP room tests for Batch 3 (Final Wave) of CELLAN Full Peer Equality
-//! (Host == Guest) introduced in Gen 6, exercised across Gen 8 and Gen 7.
+//! (Host == Guest) with current, minimum-supported and capability-limited participants.
 //! 1. Reversible Whole-Row / Whole-Column Insert & Delete (`RoomTxPatch::AxisStructural`) + Undo/Redo + CAS + legacy fallback
 //! 2. Collaborative Data Subtotal (`RoomTxPatch::Subtotal`): Apply / Replace / Remove + Undo/Redo + outline & page breaks + delegated save
 //! 3. Transfer Sheet (Move / Copy) into Collaborating Background (Parked) Tab with zero data loss on target rejection
-//! 4. Live Gen 6 Sync for External Links (`wb.links`, `wb.links_removed`), External CSV Sources (`wb.sources`), and Legacy CSE Arrays (`sh.arrays`) + delegated save coverage (`doc_host_receipt_covers_workbook`).
+//! 4. Live sync for External Links (`wb.links`, `wb.links_removed`), External CSV Sources (`wb.sources`), and Legacy CSE Arrays (`sh.arrays`) + delegated save coverage (`doc_host_receipt_covers_workbook`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
@@ -138,7 +138,7 @@ pub(super) fn connect_room(
     (host, guest, port)
 }
 
-pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> Box<SheetApp> {
+pub(super) fn join_late_current(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> Box<SheetApp> {
     let mut late = make_app(Workbook::new_blank(), name);
     late.net = Some(
         net::join(
@@ -148,7 +148,7 @@ pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, 
             &format!("127.0.0.1:{port}"),
             "b3pw".into(),
         )
-        .expect("late gen6 join"),
+        .expect("late current join"),
     );
     late.doc.collab.peer = Some(Peer::new(site));
     late.doc.collab.in_snapshot = true;
@@ -156,7 +156,7 @@ pub(super) fn join_late_gen6(port: u16, doc_title: &str, site: u32, name: &str, 
     poll_until(
         &mut [host, &mut late],
         8000,
-        "late gen6 peer joins room",
+        "late current peer joins room",
         |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
     );
     late
@@ -348,8 +348,8 @@ fn b3_axis_structural_host_and_guest_undo_redo_convergence_and_delegated_save() 
     );
     assert!(guest.host_receipt_covers_workbook(), "delegated save coverage preserved across full undo/redo");
 
-    // 6. Late Gen 6 peer catches up cleanly via overlay.
-    let late = join_late_gen6(port, "b3_axis_struct.xlsx", 3, "LatePeer", &mut host);
+    // 6. Late current peer catches up cleanly via overlay.
+    let late = join_late_current(port, "b3_axis_struct.xlsx", 3, "LatePeer", &mut host);
     for row in 1..=2 {
         let sid = late.wb.sheet(0).style_of(row, 100);
         assert_eq!(late.wb.styles.get(sid).border, [edge; 4], "late snapshot lost inserted row style");
@@ -408,7 +408,12 @@ fn ribbon_axis_guest_delete_column_respects_leases_and_roundtrips_on_both_peers(
 }
 
 #[test]
+// Historical registration key retained in the mandatory integrity manifest.
 fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
+    structural_leases_protection_and_capability_fallback();
+}
+
+fn structural_leases_protection_and_capability_fallback() {
     let _env = crate::test_env::TestEnv::new("b3-axis-struct-guards");
     let mut wb = Workbook::new_blank();
     {
@@ -500,31 +505,33 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     crate::structural_ops::structural(&mut *guest, Structural::InsertRows { at: 0, n: 1 });
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("Row1".into()));
 
-    // 4. A Gen 7 peer lacking RoomTx requires legacy Msg::Structural in a fresh room.
+    // 4. A minimum-generation peer lacking RoomTx requires legacy Msg::Structural in a fresh room.
     let mut wb5 = Workbook::new_blank();
     wb5.sheet_mut(0).set(0, 0, cell_text("Top"));
     wb5.sheet_mut(0).set(1, 0, cell_text("Bot"));
-    let (mut h5, mut g5, p5) = connect_room(wb5, "b3_gen5_fallback.xlsx", None);
+    let (mut h5, mut g5, p5) = connect_room(wb5, "b3_limited_fallback.xlsx", None);
     let min_gen = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
-    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_gen5_fallback.xlsx", 3, min_gen, false));
+    eprintln!("current={} minimum={min_gen} retired={} RoomTx=both",
+              sheetcore::sync::PROTOCOL_GEN_CURRENT, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META);
+    let jh5 = std::thread::spawn(move || handshake_peer(p5, "b3_limited_fallback.xlsx", 3, min_gen, false));
     while !jh5.is_finished() {
         h5.poll_net();
         g5.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
     let (_s5, _sess5, reply5) = jh5.join().unwrap();
-    assert_eq!(reply5["t"], "Welcome", "fresh room must admit limited Gen 7 peer: {reply5}");
+    assert_eq!(reply5["t"], "Welcome", "fresh room must admit limited minimum-generation peer: {reply5}");
     poll_until(
         &mut [&mut h5, &mut g5],
         4000,
-        "host registers limited Gen 7 peer in roster",
+        "host registers limited minimum-generation peer in roster",
         |p| !p[0].net.as_ref().unwrap().supports_peer_eq_meta(),
     );
     crate::structural_ops::structural(&mut *h5, Structural::InsertRows { at: 1, n: 1 });
     poll_until(
         &mut [&mut h5, &mut g5],
         6000,
-        "legacy Msg::Structural fallback converges with a limited Gen 7 peer",
+        "legacy Msg::Structural fallback converges with a limited minimum-generation peer",
         |p| p[0].wb.sheet(0).value(2, 0) == Value::Text("Bot".into())
             && p[1].wb.sheet(0).value(2, 0) == Value::Text("Bot".into()),
     );
@@ -537,14 +544,14 @@ fn b3_axis_structural_lease_protection_cas_and_gen5_fallback() {
     let (_, _, limited) = jh_limited.join().unwrap();
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let jh_rej = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 4, 6, true));
+    let jh_rej = std::thread::spawn(move || handshake_peer(port, "b3_axis_guards.xlsx", 4, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META, true));
     while !jh_rej.is_finished() {
         host.poll_net();
         guest.poll_net();
         std::thread::sleep(Duration::from_millis(5));
     }
     let (_s_rej, _sess_rej, reply_rej) = jh_rej.join().unwrap();
-    assert_eq!(reply_rej["t"], "Denied", "late Gen 6 join must be rejected after AxisStructural: {reply_rej}");
+    assert_eq!(reply_rej["t"], "Denied", "retired peer join must be rejected after AxisStructural: {reply_rej}");
     assert!(
         reply_rej["reason"].as_str().unwrap_or("").contains("升级"),
         "expected upgrade message: {reply_rej}"
@@ -695,7 +702,7 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     );
 
     // A current client gets the exact subtotal workbook. Limited and retired clients cannot join.
-    let late = join_late_gen6(port, "b3_subtotal.xlsx", 3, "LateSub", &mut host);
+    let late = join_late_current(port, "b3_subtotal.xlsx", 3, "LateSub", &mut host);
     assert_eq!(late.wb.sheet(0).formula_of(3, 1), Some("=SUBTOTAL(1,B2:B3)"));
     assert_eq!(late.wb.sheet(0).row_levels.get(&1), Some(&1));
     let (_, _, limited) = handshake_peer(
@@ -707,8 +714,8 @@ fn b3_subtotal_host_and_guest_apply_replace_remove_undo_redo_and_xlsx() {
     );
     assert_eq!(limited["t"], "Denied", "{limited}");
     assert!(limited["reason"].as_str().unwrap_or("").contains("升级客户端"));
-    let (_s, _sess, err) = handshake_peer(port, "b3_subtotal.xlsx", 4, 6, true);
-    assert_eq!(err["t"], "Denied", "late Gen 6 join must be rejected after Subtotal: {err}");
+    let (_s, _sess, err) = handshake_peer(port, "b3_subtotal.xlsx", 4, sheetcore::sync::PROTOCOL_GEN_PEER_EQ_META, true);
+    assert_eq!(err["t"], "Denied", "retired peer join must be rejected after Subtotal: {err}");
     assert!(
         err["reason"].as_str().unwrap_or("").contains("升级"),
         "expected upgrade message: {err}"
@@ -726,7 +733,7 @@ fn b3_parked_collab_tab_sheet_transfer_copy_move_and_zero_data_loss_on_reject() 
     let (mut target_host, target_guest, _port) = connect_room(dst_wb, "TargetCollab.xlsx", None);
 
     // Build `workspace_app` with active tab = SourceBook (3 sheets: Keep, MoveMe, StayOnReject)
-    // and parked tab[1] = target_guest (live Gen 6 collaborating tab!).
+    // and parked tab[1] = target_guest (live current collaborating tab!).
     let mut src_wb = Workbook::new_blank();
     src_wb.sheets[0].name = "Keep".into();
     src_wb.sheets.push(Sheet::new("MoveMe"));
@@ -850,7 +857,7 @@ fn b3_external_links_live_sync_change_break_overlay_and_delegated_save() {
 
     let (mut host, mut guest, port) = connect_room(wb, "b3_xlinks.xlsx", Some(path.clone()));
 
-    // 1. Guest registers an external link with cached value & syncs via Gen 6 ExternalLinks meta!
+    // 1. Guest registers an external link with cached value & syncs via ExternalLinks meta!
     let before_links = guest.wb.capture_external_links();
     let was_shared = guest.only_shared_cell_edits();
     let mut cache = std::collections::BTreeMap::new();
@@ -886,8 +893,8 @@ fn b3_external_links_live_sync_change_break_overlay_and_delegated_save() {
         "synced ExternalLinks must be covered by doc_host_receipt_covers_workbook"
     );
 
-    // 2. Late Gen 6 peer receives ExternalLinks via CellShiftOverlay!
-    let late = join_late_gen6(port, "b3_xlinks.xlsx", 3, "LateXlink", &mut host);
+    // 2. Late current peer receives ExternalLinks via CellShiftOverlay!
+    let late = join_late_current(port, "b3_xlinks.xlsx", 3, "LateXlink", &mut host);
     assert_eq!(late.wb.links.len(), 1);
     assert_eq!(late.wb.links[0].target, "Prices.xlsx");
 
@@ -1006,7 +1013,7 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
 
     let (mut host, mut guest, port) = connect_room(wb, "b3_src_arr.xlsx", Some(path.clone()));
 
-    // 1. External CSV / Internal Source live sync + delegated save coverage + Undo/Redo!
+    // Internal range and CSE. The real CSV paths have a separate two-peer import test.
     let src = sheetcore::external::Source {
         name: "_sc_src_1".into(),
         kind: sheetcore::external::Kind::Internal {
@@ -1139,8 +1146,8 @@ fn b3_external_csv_sources_and_legacy_cse_arrays_live_sync_undo_redo() {
         },
     );
 
-    // Late Gen 6 peer receives both ExternalSources & LegacyArrays via overlay!
-    let late = join_late_gen6(port, "b3_src_arr.xlsx", 3, "LateSrcArr", &mut host);
+    // Late current peer receives both ExternalSources & LegacyArrays via overlay!
+    let late = join_late_current(port, "b3_src_arr.xlsx", 3, "LateSrcArr", &mut host);
     assert_eq!(late.wb.sources.len(), 1);
     assert_eq!(late.wb.sheet(0).arrays, vec![(CellRef::new(0, 3), (0, 3, 1, 3))]);
 }
@@ -1253,4 +1260,65 @@ fn b3_subtotal_protection_leases_and_outbox_rebasing() {
     let rem_err = guest.subtotal_remove("A1:B6");
     assert!(rem_err.is_err(), "sheet protection must block subtotal_remove");
     assert_eq!(host.wb.sheet(0).value(5, 0), Value::Text("总计".into()));
+}
+
+#[test]
+fn b3_two_csv_path_imports_and_cell_history_agree_across_peers() {
+    let env = crate::test_env::TestEnv::new("b3-two-csv");
+    let path = env.path("register.xlsx");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let a = env.path("north.csv");
+    let b = env.path("south.csv");
+    std::fs::write(&a, b"17,18\n").unwrap();
+    std::fs::write(&b, b"27,28\n").unwrap();
+    let mut wb = Workbook::new_blank();
+    sheetcore::xlsx::save(&path, &wb).unwrap();
+    wb.path = Some(path.clone());
+    wb.dirty = false;
+    let (mut host, mut guest, _) = connect_room(wb, "register.xlsx", Some(path));
+    let has = |app: &SheetApp, r, file: &std::path::Path| {
+        let stored = sheetcore::external::store_path(&app.wb, file);
+        app.wb.sources.iter().any(|src| {
+            src.at == (r, 0) && matches!(&src.kind, sheetcore::external::Kind::Csv {path, ..} if *path == stored)
+        })
+    };
+    guest.sel = (5, 0);
+    guest.sel_end = guest.sel;
+    guest.import_csv_choice(&a, ',', false, None, '"', &[]);
+    guest.finish_csv_probe();
+    poll_until(&mut [&mut host, &mut guest], 6000, "north from guest", |p| {
+        p.iter().all(|app| has(app, 5, &a) && app.wb.sheet(0).value(5, 1) == Value::Number(18.0))
+    });
+    host.sel = (7, 0);
+    host.sel_end = host.sel;
+    host.import_csv_choice(&b, ',', false, None, '"', &[]);
+    host.finish_csv_probe();
+    poll_until(&mut [&mut host, &mut guest], 6000, "south from host", |p| {
+        p.iter().all(|app| app.wb.sources.len() == 2 && has(app, 5, &a) && has(app, 7, &b)
+            && app.wb.sheet(0).value(7, 1) == Value::Number(28.0))
+    });
+    assert!(guest.host_receipt_covers_workbook());
+    host.do_undo(false);
+    poll_until(&mut [&mut host, &mut guest], 6000, "undo south cells", |p| {
+        p.iter().all(|app| app.wb.sheet(0).value(7, 1) == Value::Empty
+            && app.wb.sheet(0).value(5, 1) == Value::Number(18.0) && has(app, 5, &a))
+            && p[0].wb.capture_external_sources() == p[1].wb.capture_external_sources()
+    });
+    host.do_undo(true);
+    poll_until(&mut [&mut host, &mut guest], 6000, "redo south cells", |p| {
+        p.iter().all(|app| app.wb.sheet(0).value(7, 1) == Value::Number(28.0)
+            && has(app, 5, &a) && has(app, 7, &b))
+    });
+    // A rejected guest command must not leave either a new path or history.
+    let old = guest.undo.depth();
+    let sources = guest.wb.capture_external_sources();
+    let entry = guest.doc_gen;
+    guest.sel = (9, 0);
+    guest.sel_end = guest.sel;
+    guest.import_csv_choice(&env.path("absent.csv"), ',', false, None, '"', &[]);
+    guest.finish_csv_probe();
+    assert_eq!(guest.undo.depth(), old);
+    assert_eq!(guest.doc_gen, entry);
+    assert_eq!(guest.wb.capture_external_sources(), sources);
+    assert_eq!(guest.wb.sheet(0).value(9, 0), Value::Empty);
 }

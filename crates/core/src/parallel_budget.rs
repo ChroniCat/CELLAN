@@ -5,8 +5,17 @@
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static BUDGET: LazyLock<Budget> =
-    LazyLock::new(|| Budget::new(std::thread::available_parallelism().map_or(1, usize::from)));
+static BUDGET: LazyLock<Budget> = LazyLock::new(|| {
+    // A separate test binary gets one fixed pool size before either pool starts.
+    // Processor affinity alone does not change available_parallelism on all Windows hosts.
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("CELLAN_TEST_BUDGET_CPUS") {
+        let cpus = raw.parse::<usize>().unwrap();
+        assert!((1..=32).contains(&cpus));
+        return Budget::new(cpus);
+    }
+    Budget::new(std::thread::available_parallelism().map_or(1, usize::from))
+});
 
 // One atomic snapshot prevents simultaneous reservations in the two pools from
 // both spending the same capacity. The upper half counts running workbook jobs
@@ -118,6 +127,46 @@ mod tests {
     use crate::{formula::pool, sort_filter::data_pool};
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn small_machine_worker_limits_and_batch_eligibility() {
+        if let Ok(raw) = std::env::var("CELLAN_TEST_BUDGET_CPUS") {
+            let cpus = raw.parse::<usize>().unwrap();
+            let expected = cpus.saturating_sub(1).clamp(1, 32);
+            assert_eq!(worker_limit(), expected);
+            assert_eq!(crate::formula::pool::max_workers(), expected);
+            assert_eq!(crate::sort_filter::data_pool::max_workers(), expected.min(16));
+            return;
+        }
+        for (cpus, limit, cap, eligible) in [
+            (1,1,1,false), (2,1,1,false), (3,2,2,true), (4,3,3,true),
+            (8,7,7,true), (9,8,8,true), (24,23,8,true),
+        ] {
+            let b = Budget::new(cpus);
+            assert_eq!(b.limit, limit);
+            assert_eq!(b.limit.min(8), cap);
+            let held = b.reserve(usize::MAX);
+            assert_eq!(held.count, limit - 1);
+            assert_eq!(held.count > 0, eligible);
+            assert_eq!(b.reserve(1).count, 0);
+            drop(held);
+            assert_eq!(b.available(), limit - 1);
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--test-threads=1", "--color=never",
+                       "parallel_budget::tests::small_machine_worker_limits_and_batch_eligibility",
+                       "formula::scalar_batch::tests::large_mixed_batch_reuses_numeric_results_and_preserves_spill_passes",
+                       "crypto::tests::autosave_budget_caps_crypto_parallel_workers_and_roundtrips_payload",
+                       "formula::pool::tests::worker_idle_hook_and_collect_epoch_wake_formula_and_data_pools"])
+                .env("CELLAN_TEST_BUDGET_CPUS", cpus.to_string())
+                .env("CELLAN_TEST_POOL_IDLE_CHILD", "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("4 passed; 0 failed; 0 ignored;"),
+                    "cpus={cpus} {stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            eprintln!("budget matrix processors={cpus} workers={limit} manual_cap={cap}");
+        }
+    }
 
     #[test]
     fn reserves_ui_and_caller_without_penalizing_a_single_job() {

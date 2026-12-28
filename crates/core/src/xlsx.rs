@@ -7308,6 +7308,11 @@ pub fn detach_as_new_document(mut wb: Workbook, source_path: &Path, title: &str)
     Ok(wb)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static RETURNED_MEMORY_DELTA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Pure in-memory encrypted delta fast path: when an encrypted workbook's cached plaintext ZIP
 /// is already in RAM and only cell/style edits occurred (no structural/VBA/pivot/audit/post-delta
 /// patches), apply the delta directly in memory, verify in memory, build the receipt in memory,
@@ -7601,6 +7606,8 @@ fn write_ooxml_with_cache(
             enc,
             pending_cache.as_deref_mut(),
         )? {
+            #[cfg(test)]
+            RETURNED_MEMORY_DELTA.set(RETURNED_MEMORY_DELTA.get() + 1);
             return Ok(receipt);
         }
     }
@@ -7640,6 +7647,8 @@ fn write_ooxml_with_cache(
                         pending_cache.as_deref_mut(),
                     )?
                 {
+                    #[cfg(test)]
+                    RETURNED_MEMORY_DELTA.set(RETURNED_MEMORY_DELTA.get() + 1);
                     return Ok(receipt);
                 }
                 std::fs::write(&base, cached.as_slice()).context("写临时明文基准失败")?;
@@ -15041,6 +15050,9 @@ mod tests {
             sh.hidden_rows_user.insert(5);
             sh.layout_dirty = true;
         }
+        let mut second = crate::model::Sheet::new("Unrelated");
+        second.set(1, 1, Cell { value: Value::Number(12.0), formula: None });
+        seed.sheets.push(second);
         save_atomic(&path, &seed).unwrap();
 
         let (mut wb, diag) = load_with_password_diag(&path, "pw-4b-test").unwrap();
@@ -15049,13 +15061,16 @@ mod tests {
         assert_eq!(wb.sheets[0].charts.len(), 1);
         assert!(wb.sheets[0].hidden_rows_user.contains(&5));
 
-        // 1-cell value edit under autosave budget must hit in-memory encrypted delta!
+        assert_eq!(wb.sheet(0).charts[0].series[0].vals[0], 100.);
+        RETURNED_MEMORY_DELTA.set(0);
+        // Chart source changed. A delta receipt alone does not identify the writer.
         wb.sheets[0].set(1, 1, Cell { value: Value::Number(777.0), formula: None });
         let receipt = with_autosave_budget(|| save_atomic_with_receipt(&path, &wb)).unwrap();
         assert!(
             receipt.used_cell_delta,
-            "encrypted 1-cell autosave with unmodified Table/Chart/hidden_rows_user must stay on in-memory delta"
+            "encrypted 1-cell autosave with unmodified Table/Chart/hidden_rows_user must still deliver a delta receipt"
         );
+        assert_eq!(RETURNED_MEMORY_DELTA.get(), 0, "chart source needs cache update");
         receipt.adopt_document(&mut wb, &path, true);
 
         let (reloaded, diag2) = load_with_password_diag(&path, "pw-4b-test").unwrap();
@@ -15064,6 +15079,22 @@ mod tests {
         assert_eq!(reloaded.sheets[0].tables.len(), 1);
         assert_eq!(reloaded.sheets[0].charts.len(), 1);
         assert!(reloaded.sheets[0].hidden_rows_user.contains(&5));
+
+        assert_eq!(reloaded.sheet(0).charts[0].series[0].vals[0], 777.);
+        // Same chart and file, same cell address on a different sheet.
+        let mut again = reloaded;
+        again.sheets[1].set(1, 1, Cell { value: Value::Number(314.0), formula: None });
+        RETURNED_MEMORY_DELTA.set(0);
+        let second = with_autosave_budget(|| save_atomic_with_receipt(&path, &again)).unwrap();
+        assert!(second.used_cell_delta);
+        assert_eq!(RETURNED_MEMORY_DELTA.get(), 1);
+        second.adopt_document(&mut again, &path, true);
+        let (back, diag) = load_with_password_diag(&path, "pw-4b-test").unwrap();
+        assert!(diag.is_complete());
+        assert_eq!(back.sheet(1).value(1, 1), Value::Number(314.));
+        assert_eq!(back.sheet(0).charts[0].series[0].vals[0], 777.);
+        assert_eq!(back.sheet(0).tables.len(), 1);
+        assert!(back.sheet(0).hidden_rows_user.contains(&5));
 
         // Verify cross-volume streaming helper computes exact SHA-256 without loading full file into RAM.
         let src = dir.path().join("stream-src.bin");

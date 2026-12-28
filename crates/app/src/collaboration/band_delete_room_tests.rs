@@ -1,7 +1,7 @@
 //! 协作房间里“筛选 → 定位可见单元格 → 删除单元格 → 下方上移”的真实连接回归：
 //! 两个方向的收敛、编辑锁、过期请求、重放、旧客户端、撤销重做和后加入成员。
 use super::peer_equality_b3_tests::{
-    connect_room, handshake_peer, join_late_gen6, make_app, poll_until,
+    connect_room, handshake_peer, join_late_current, make_app, poll_until,
 };
 use crate::SheetApp;
 use crate::cell_shift_band_tests::{filter_sales_and_pick_visible, ledger_book, number, select};
@@ -111,7 +111,7 @@ fn room_visible_delete_up_matches_offline_from_both_sides_with_undo_redo_and_lat
         assert_eq!(actor.undo.depth(), (depth.0 + 1, 0));
         assert!(other.status.contains("删除单元格"), "{}", other.status);
 
-        let late = join_late_gen6(port, "band.xlsx", 5, "Late", &mut host);
+        let late = join_late_current(port, "band.xlsx", 5, "Late", &mut host);
         assert_same(&late, &after, "late joiner after delete");
         drop(late);
 
@@ -126,7 +126,7 @@ fn room_visible_delete_up_matches_offline_from_both_sides_with_undo_redo_and_lat
             assert_same(&host, expected, "host history");
             assert_same(&guest, expected, "guest history");
         }
-        let late = join_late_gen6(port, "band.xlsx", 6, "Later", &mut host);
+        let late = join_late_current(port, "band.xlsx", 6, "Later", &mut host);
         assert_same(&late, &before, "late joiner after undo");
 
         // 撤销写回的内容随后还能正常编辑、保存。

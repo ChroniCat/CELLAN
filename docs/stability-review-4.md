@@ -34,7 +34,7 @@
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\test-stability-interop.ps1
 ```
 
-[测试脚本](../scripts/test-stability-interop.ps1)默认使用 `b9bc1a67` 和当前提交。[跨进程用例](../scripts/stability-interop.rs)检查双方实际协商代际、初始快照 A1=11、来宾写入 B1=42、主持人写入 C1=84，以及来宾将 D1:D2 从 9、2 排为 2、9。第 6 代主持人场景还给排序区域设置条件格式。
+[测试脚本](../scripts/test-stability-interop.ps1)固定使用 `b9bc1a67`（第 6 代，最低第 5 代）和 `018f86af`（第 7 代，最低第 6 代）。两端都在编译前校验协议代际，构建目录按本轮和提交端隔离。此命令只回放历史协议，当前协议的兼容性由另行登记的相邻代际测试验证。[跨进程用例](../scripts/stability-interop.rs)检查双方实际协商代际、初始快照 A1=11、来宾写入 B1=42、主持人写入 C1=84，以及来宾将 D1:D2 从 9、2 排为 2、9。第 6 代主持人场景还给排序区域设置条件格式。
 
 **本轮验收范围**为本机双进程。后续实机验收单列，使用两个支持相邻协议代际的发布客户端，在两台机器上互换主持人和来宾，分别核对初次加入、收发编辑、条件格式排序、断线接任和保存重开。本机归档的 v2.5 使用第 5 代协议，无法充当第 6 代客户端。
 

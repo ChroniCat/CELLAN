@@ -1052,14 +1052,15 @@ fn ocr_l7_wildcard_sumif_row_order_cancellation_parity() {
     let mut wb = Workbook::new_blank();
     {
         let sh = wb.sheet_mut(0);
-        // Row order: (1e16 + 1) + (-1e16) == 0.0
-        // Dictionary order ("a1", "b1", "b2"): (1 + 1e16) + (-1e16) == 1.0 (wrong!)
-        sh.set(0, 0, txt("b1"));
-        sh.set(0, 1, num(1e16));
-        sh.set(1, 0, txt("a1"));
-        sh.set(1, 1, num(1.0));
-        sh.set(2, 0, txt("b2"));
-        sh.set(2, 1, num(-1e16));
+        let mut rows = [("a1", 1e16_f64), ("c1", 1.), ("b1", -1e16)];
+        let original = rows.iter().fold(0., |v, (_, x)| v + *x);
+        for (r, (name, amount)) in rows.iter().enumerate() {
+            sh.set(r as u32, 0, txt(name));
+            sh.set(r as u32, 1, num(*amount));
+        }
+        rows.sort_by_key(|r| r.0);
+        let sorted = rows.iter().fold(0., |v, (_, x)| v + *x);
+        assert_eq!((original, sorted), (0., 1.), "fixture must distinguish row and key order");
         for r in 3..300u32 {
             sh.set(r, 0, txt("zzz"));
             sh.set(r, 1, num(0.0));

@@ -739,11 +739,13 @@ mod tests {
             );
             keys.push((0, row, 1));
         }
-        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        if super::pool::max_workers().min(keys.len() / 2_048) >= 2 {
             let values = evaluate(&wb, &keys, None, None).unwrap();
             assert!(values.pending.is_empty());
             assert!(matches!(values.values[0].3, FValue::Error(_)));
             assert_eq!(values.values[5].3, FValue::Number(0.6));
+        } else {
+            assert!(evaluate(&wb, &keys, None, None).is_none());
         }
         wb.sheet_mut(0).set(
             37,
@@ -753,9 +755,11 @@ mod tests {
                 formula: Some("=8+4".into()),
             },
         );
-        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        if super::pool::max_workers().min(keys.len() / 2_048) >= 2 {
             let batch = evaluate(&wb, &keys, None, None).unwrap();
             assert_eq!(batch.pending, [37]);
+        } else {
+            assert!(evaluate(&wb, &keys, None, None).is_none());
         }
         for (c, src) in [
             (2, "=SUM(B2:B3)"),

@@ -599,6 +599,11 @@ impl Calc<'_> {
             }
         }
 
+        #[cfg(test)]
+        IFS_BUCKET_PROBE.with(|probe| {
+            let (scans, buckets, residuals) = probe.get();
+            probe.set((scans + 1, buckets + multi_buckets.len(), residuals + residual.len()));
+        });
         let mut text_key_memo: FxHashMap<crate::model::CellText, Vec<u8>> = FxHashMap::default();
         let mut visited = 0usize;
         let mut row_vals = Vec::with_capacity(n_conds);
@@ -1794,7 +1799,7 @@ mod tests {
     use crate::model::{Cell, Workbook, Value};
 
     #[test]
-    fn sparse_ifs_many_hash_bucketing_matches_single_and_multi_column_semantics() {
+    fn column_mask_sumifs_one_and_two_criteria_match_scalar_rows() {
         let mut wb = Workbook::new_blank();
         let sh = &mut wb.sheets[0];
         // Populate 400 rows across cols A (dept), B (code, including numeric strings & blanks), C (amount)
@@ -1829,7 +1834,7 @@ mod tests {
             };
             sh.set(i, 4, Cell { value: e_val, formula: None });
         }
-        // Full-column sparse SUMIFS array formulas (triggers scan_sparse_ifs_many_typed with >= 16 criteria!)
+        // One column per range uses the ordinary mask path even with 32 criteria.
         sh.set(0, 6, Cell { value: Value::Empty, formula: Some("=SUMIFS(C:C,A:A,D1:D32)".into()) });
         sh.set(0, 7, Cell { value: Value::Empty, formula: Some("=SUMIFS(C:C,A:A,D1:D32,B:B,E1:E32)".into()) });
         // Reference scalar formulas row-by-row in cols I & J
@@ -1852,14 +1857,16 @@ mod tests {
                 },
             );
         }
+        super::IFS_BUCKET_PROBE.set((0, 0, 0));
         formula::recalc_all(&mut wb);
+        assert_eq!(super::IFS_BUCKET_PROBE.get(), (0, 0, 0));
         for i in 0u32..32 {
             let got1 = wb.sheets[0].get(i, 6).map(|c| c.value.clone());
             let exp1 = wb.sheets[0].get(i, 8).map(|c| c.value.clone());
-            assert_eq!(got1, exp1, "1-col sparse SUMIFS mismatch at row {i}");
+            assert_eq!(got1, exp1, "one-criterion mask SUMIFS mismatch at row {i}");
             let got2 = wb.sheets[0].get(i, 7).map(|c| c.value.clone());
             let exp2 = wb.sheets[0].get(i, 9).map(|c| c.value.clone());
-            assert_eq!(got2, exp2, "2-col sparse SUMIFS mismatch at row {i}");
+            assert_eq!(got2, exp2, "two-criterion mask SUMIFS mismatch at row {i}");
         }
     }
 
@@ -1933,5 +1940,102 @@ mod tests {
         assert!(memo.get(&99).is_some() && memo.get(&0).is_none());
         memo.put(200, super::ExtMemo::<usize, usize>::MAX_ROWS + 1, &std::sync::Arc::new(1));
         assert!(memo.get(&200).is_none());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SUMIF_WILDCARD_ROUTE: std::cell::Cell<(usize,usize)> = const {
+        std::cell::Cell::new((0,0))
+    };
+    static IFS_BUCKET_PROBE: std::cell::Cell<(usize, usize, usize)> = const {
+        std::cell::Cell::new((0, 0, 0))
+    };
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_ifs_two_column_boundary_and_residuals() {
+    use crate::{Cell, Value, Workbook};
+    let make = |n: u32, count: u32, scalar: bool| {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        let text = |s: &str| Value::Text(s.to_owned().into());
+        for (r, c, key, amount, status) in [
+            (0, 0, text("Dept-A"), 1., "ok"), (0, 1, text("Dept-B"), 2., "ok"),
+            (1, 0, Value::Number(7.), 4., "ok"), (1, 1, text("7"), 8., "ok"),
+            (2, 0, text(""), 16., "ok"), (2, 1, Value::Empty, 32., "ok"),
+            (3, 0, text("Dept-A"), 64., "skip"),
+            (n-1, 0, text("Dept-A"), 128., "ok"), (n-1, 1, text("tail"), 256., "ok"),
+        ] {
+            sh.set(r, c, Cell { value: key, formula: None });
+            sh.set(r, c+2, Cell { value: Value::Number(amount), formula: None });
+            sh.set(r, c+4, Cell { value: text(status), formula: None });
+        }
+        for r in 0..count {
+            let key = match r {
+                0 => text("Dept-A"), 1 => text("Dept-*"),
+                2 => text("7"), 3 => Value::Number(7.), 4 => text(""),
+                5 => text("tail"), _ => text(&format!("absent-{r}")),
+            };
+            sh.set(r, 6, Cell { value: key, formula: None });
+            if scalar || r == 0 {
+                let criteria = if scalar { format!("G{}", r+1) } else { format!("G1:G{count}") };
+                let expr = format!("=SUMIFS(C1:D{n},A1:B{n},{criteria},E1:F{n},\"ok\")");
+                sh.set(r, 7, Cell { value: Value::Empty, formula: Some(expr.into()) });
+            }
+        }
+        IFS_BUCKET_PROBE.with(|probe| probe.set((0, 0, 0)));
+        crate::formula::recalc_all_force(&mut wb);
+        let route = IFS_BUCKET_PROBE.with(|probe| probe.get());
+        let results: Vec<_> = (0..count).map(|r| wb.sheet(0).value(r, 7)).collect();
+        (route, results)
+    };
+    for count in [15,16] {
+        let (_, scalar) = make(5, count, true);
+        assert_eq!(scalar[0], Value::Number(129.));
+        assert_eq!(scalar[1], Value::Number(131.));
+        assert_eq!(scalar[5], Value::Number(256.));
+        for n in [100_000, 100_001] {
+            let ((scans, buckets, residuals), values) = make(n, count, false);
+            assert_eq!(values, scalar, "rows={n} tuples={count}");
+            assert_eq!(scans > 0, n == 100_001);
+            assert_eq!(buckets > 0, n == 100_001 && count == 16);
+            if buckets > 0 {
+                assert!(residuals > 0, "wildcard tuple must take residual evaluation");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wildcard_sumif_uses_dictionary_only_when_order_is_safe() {
+    use crate::{Cell, Value, Workbook};
+
+    for (len, large, expected, route) in [
+        (3_u32, true, 0.0, (0, 0)),
+        (300, false, 1.0, (1, 0)),
+        (300, true, 0.0, (1, 1)),
+    ] {
+        let mut wb = Workbook::new_blank();
+        let sheet = wb.sheet_mut(0);
+        let magnitude = if large { 1e16 } else { 10.0 };
+        for (row, (key, number)) in [("a1", magnitude), ("c1", 1.), ("b1", -magnitude)].into_iter().enumerate() {
+            sheet.set(row as u32, 0, Cell { value: Value::Text(key.into()), formula: None });
+            sheet.set(row as u32, 1, Cell { value: Value::Number(number), formula: None });
+        }
+        for row in 3..len {
+            sheet.set(row, 0, Cell { value: Value::Text("zzz".into()), formula: None });
+            sheet.set(row, 1, Cell { value: Value::Number(0.), formula: None });
+        }
+        sheet.set(0, 3, Cell {
+            value: Value::Empty,
+            formula: Some(format!(r#"=SUMIF(A1:A{len},"??",B1:B{len})"#).into()),
+        });
+        SUMIF_WILDCARD_ROUTE.set((0, 0));
+        crate::formula::recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(0, 3), Value::Number(expected));
+        assert_eq!(SUMIF_WILDCARD_ROUTE.get(), route, "rows={len} large={large}");
     }
 }

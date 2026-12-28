@@ -1259,13 +1259,24 @@ fn m4_e2e_collab_five_roles_convergence_and_m3c_protocol_generation_rejection() 
         .request(0, 6, 0, 99, "远端同事", 10);
     rejected_client.doc.collab.room_lost = true;
 
-    let deny_reason = ProtocolNegotiation::RejectedTooOld {
-        local_gen: PROTOCOL_GEN_CURRENT,
-        peer_gen: 5,
-        min_required: 4,
-    }
-    .denial_message(ProtocolRole::Guest)
-    .unwrap();
+    let negotiated = sheetcore::sync::negotiate_protocol(
+        PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED, 5, 4,
+    );
+    assert_eq!(negotiated, ProtocolNegotiation::RejectedTooOld {
+        local_gen: PROTOCOL_GEN_CURRENT, peer_gen: 5, min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+    });
+    let deny_reason = negotiated.denial_message(ProtocolRole::Guest).unwrap();
+    assert!(deny_reason.contains(&format!("第 {} 代", PROTOCOL_GEN_MIN_SUPPORTED)));
+    assert!(deny_reason.contains("升级宿主"));
+    let other = sheetcore::sync::negotiate_protocol(5, 4, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED);
+    assert_eq!(other, ProtocolNegotiation::RejectedTooOld {
+        local_gen: 5, peer_gen: PROTOCOL_GEN_CURRENT, min_required: PROTOCOL_GEN_MIN_SUPPORTED,
+    });
+    assert!(other.denial_message(ProtocolRole::Host).unwrap().contains("升级宿主"));
+    assert!(!sheetcore::sync::negotiate_protocol(
+        PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED,
+        PROTOCOL_GEN_MIN_SUPPORTED, PROTOCOL_GEN_MIN_SUPPORTED - 1,
+    ).is_rejected());
     rejected_client
         .net
         .as_ref()
@@ -1340,7 +1351,7 @@ fn m4_e2e_collab_five_roles_convergence_and_m3c_protocol_generation_rejection() 
         Value::Text("单机续编成功".into())
     );
 
-    // Auto-update channel remains completely unblocked after protocol rejection
+    // With a version already downloaded, rejection still leaves its update dialog available.
     rejected_client.app.update_ui.installed_ready_version = Some("9.99".into());
     rejected_client.check_update();
     assert!(

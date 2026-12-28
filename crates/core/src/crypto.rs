@@ -3248,7 +3248,9 @@ mod tests {
 
     #[test]
     fn autosave_budget_caps_crypto_parallel_workers_and_roundtrips_payload() {
-        assert_eq!(crypto_parallel_cap(8), 8, "manual save keeps full requested parallelism");
+        let manual = crypto_parallel_cap(8);
+        let pool = crate::formula::pool::max_workers();
+        assert_eq!(manual, 8.min(pool), "manual save respects the persistent pool limit");
         assert_eq!(crypto_parallel_cap(1), 1);
 
         let dir = tempfile::tempdir().unwrap();
@@ -3269,7 +3271,8 @@ mod tests {
             (1..=2).contains(&cap_during_autosave),
             "autosave budget must cap crypto parallelism to <= 2 workers, got {cap_during_autosave}"
         );
-        assert_eq!(crypto_parallel_cap(8), 8, "autosave budget must restore after closure");
+        assert!(cap_during_autosave <= pool);
+        assert_eq!(crypto_parallel_cap(8), manual, "autosave budget must restore after closure");
 
         let decrypted = decrypt(&path, &settings.password).unwrap();
         assert_eq!(decrypted, payload);

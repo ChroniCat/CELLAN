@@ -6385,6 +6385,57 @@ mod tests {
         assert_eq!(s0.page.print_area, Some((0, 0, 2, 1)));
     }
 
+    fn dense_route(path: &std::path::Path, loaded: &Workbook, cells: usize) -> bool {
+        let mut z = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let part = crate::patch::sheet_targets(path).unwrap()["Sheet1"].clone();
+        let sh = loaded.sheet(0);
+        assert_eq!(sh.len(), cells);
+        let raw = z.by_name(&part).unwrap().size();
+        let changes = coordinates(sh, sh.source_cells.as_ref().unwrap(),
+                                  &loaded.styles, None, |_, _, _| None).unwrap();
+        assert!(use_parallel_rewrite(&changes, sh));
+        let has_sst = z.file_names().any(|name| name.unwrap() == "xl/sharedStrings.xml");
+        try_parallel_high_dirty_sheet(&mut z, &part, raw, loaded, sh, &changes, has_sst,
+                                     &crate::FormulaNames::default(), 4).unwrap().is_some()
+    }
+
+    #[test]
+    fn default_style_ambiguity_matrix_checks_fallback_and_original_xf() {
+        for n in [5000u32, 34000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("matrix.xlsx");
+            let mut w = Workbook::new_blank();
+            let bold = w.styles.intern(crate::style::CellStyle { bold: true, ..Default::default() });
+            w.sheets[0].set_style(0, 1, bold);
+            for r in 0..n { w.sheets[0].set(r, 0, num(f64::from(r))); }
+            save(&path, &w).unwrap();
+            for (ambiguous, keep_original) in [(false, true), (true, true), (true, false)] {
+                let (mut loaded, diag) = load_diag(&path).unwrap();
+                assert!(diag.is_complete());
+                let source = loaded.sheets[0].source_cells.as_mut().unwrap();
+                let map = std::sync::Arc::make_mut(source.style_map.as_mut().expect("style fixture"));
+                assert_ne!(map.xfs.get(&0), Some(&None));
+                if ambiguous { map.xfs.insert(0, None); }
+                assert_eq!(map.xfs.get(&0) == Some(&None), ambiguous);
+                if !keep_original { source.non_canonical_xfs = None; }
+                let has_original = source.non_canonical_xfs.is_some();
+                if n == 34000 && keep_original { assert!(has_original); }
+                for r in 0..n { loaded.sheets[0].set(r, 0, num(f64::from(r+10))); }
+                let should_take = n == 34000 && (!ambiguous || has_original);
+                assert_eq!(dense_route(&path, &loaded, n as usize), should_take,
+                           "cells={n} ambiguous={ambiguous} original={has_original}");
+                if !keep_original { continue; } // deliberately stripped metadata, branch check only
+                let out = dir.path().join(format!("result-{ambiguous}.xlsx"));
+                save_atomic_with_receipt(&out, &loaded).unwrap();
+                let (back, diag2) = load_diag(&out).unwrap();
+                assert!(diag2.is_complete());
+                assert_eq!(back.sheet(0).value(n-1, 0), Value::Number(f64::from(n+9)));
+                assert!(back.styles.get(back.sheet(0).style_of(0, 1)).bold);
+                assert!(!back.styles.get(back.sheet(0).style_of(0, 0)).bold);
+            }
+        }
+    }
+
     #[test]
     fn high_dirty_parallel_rewrite_sst_header_precheck_and_trusted_parts_roundtrip() {
         // 1. SST root count attribute header precheck
@@ -6404,13 +6455,18 @@ mod tests {
             Some(false)
         );
 
-        // 2. High-dirty sheet (>= 16,384 dirty cells) triggers parallel rewrite inside xlsx_delta
-        // while preserving `<extLst>` outside `<sheetData>` and raw-copying untouched Sheet2.
+        // Check the work threshold independently from the dirty-cell threshold.
+        for (rows, bands) in [(20_000, false), (34_000, true)] {
+            check_formula_chain_rewrite(rows, bands);
+        }
+    }
+
+    fn check_formula_chain_rewrite(rows: u32, bands: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("high-dirty-chain.xlsx");
         let mut wb = Workbook::new_blank();
         wb.sheets[0].set(0, 0, num(1.0));
-        for r in 1..20_000u32 {
+        for r in 1..rows {
             wb.sheets[0].set(
                 r,
                 0,
@@ -6443,6 +6499,7 @@ mod tests {
         loaded.sheets[0].set(0, 0, num(100.0));
         crate::formula::recalc_all(&mut loaded);
 
+        assert_eq!(dense_route(&path, &loaded, rows as usize), bands);
         let out = dir.path().join("high-dirty-saved.xlsx");
         let receipt = save_atomic_with_receipt(&out, &loaded).unwrap();
         assert!(receipt.used_cell_delta);
@@ -6453,7 +6510,7 @@ mod tests {
         let (back, diag) = load_diag(&out).unwrap();
         assert!(diag.is_complete());
         assert_eq!(back.sheets[0].value(0, 0), Value::Number(100.0));
-        assert_eq!(back.sheets[0].value(19_999, 0), Value::Number(20_099.0));
+        assert_eq!(back.sheets[0].value(rows - 1, 0), Value::Number(f64::from(rows + 99)));
         assert_eq!(back.sheets[1].value(0, 0), Value::Text("保留不变".into()));
     }
 
@@ -6560,11 +6617,17 @@ mod tests {
 
     #[test]
     fn patch_dirty_preserves_shared_formulas_and_compact_size() {
+        for (rows, bands) in [(6_000, false), (17_000, true)] {
+            check_shared_formula_routes(rows, bands);
+        }
+    }
+
+    fn check_shared_formula_routes(rows: u32, bands: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shared-dirty.xlsx");
         let mut wb = Workbook::new_blank();
         wb.sheets[0].set(0, 0, num(2.0));
-        for r in 0..6_000u32 {
+        for r in 0..rows {
             let row1 = r + 1;
             wb.sheets[0].set(r, 1, num(f64::from(row1)));
             wb.sheets[0].set(
@@ -6579,13 +6642,14 @@ mod tests {
         save(&path, &wb).unwrap();
         let orig_size = std::fs::metadata(&path).unwrap().len();
 
-        // Path 1: high-dirty patch_dirty (triggers try_parallel_high_dirty_sheet -> SharedFormulaPlan).
+        // Path 1: high-dirty patch_dirty with and without a band rewrite.
         let (mut loaded, diag) = load_diag(&path).unwrap();
         assert!(diag.is_complete());
         loaded.sheets[0].set(0, 0, num(5.0));
-        for r in 0..6_000u32 {
+        for r in 0..rows {
             loaded.sheets[0].set_formula_cache(r, 2, Value::Number(f64::from(r + 1) * 5.0 + 1.0));
         }
+        assert_eq!(dense_route(&path, &loaded, (2 * rows + 1) as usize), bands);
         let out_high = dir.path().join("shared-dirty-high.xlsx");
         let receipt_high = save_atomic_with_receipt(&out_high, &loaded).unwrap();
         assert!(receipt_high.used_cell_delta);
@@ -6602,8 +6666,8 @@ mod tests {
         );
         let (back_high, diag_high) = load_diag(&out_high).unwrap();
         assert!(diag_high.is_complete());
-        assert_eq!(back_high.sheets[0].value(5_999, 2), Value::Number(30_001.0));
-        assert_eq!(back_high.sheets[0].formula_of(5_999, 2), Some("=B6000*$A$1+1"));
+        assert_eq!(back_high.sheets[0].value(rows - 1, 2), Value::Number(f64::from(rows * 5 + 1)));
+        assert_eq!(back_high.sheets[0].formula_of(rows - 1, 2), Some(format!("=B{rows}*$A$1+1").as_str()));
 
         // Path 2: medium-dirty stream::worksheet delta patch (below parallel rewrite threshold).
         let (mut loaded_med, diag_m) = load_diag(&path).unwrap();
@@ -6631,7 +6695,7 @@ mod tests {
         loaded_reb.sheets[0].merges.push((0, 4, 0, 5));
         loaded_reb.sheets[0].merges_dirty = true;
         loaded_reb.sheets[0].set(0, 0, num(7.0));
-        for r in 0..6_000u32 {
+        for r in 0..rows {
             loaded_reb.sheets[0].set_formula_cache(r, 2, Value::Number(f64::from(r + 1) * 7.0 + 1.0));
         }
         let out_reb = dir.path().join("shared-dirty-rebuild.xlsx");
@@ -6643,58 +6707,29 @@ mod tests {
         );
         let (back_reb, diag_rb) = load_diag(&out_reb).unwrap();
         assert!(diag_rb.is_complete());
-        assert_eq!(back_reb.sheets[0].value(5_999, 2), Value::Number(42_001.0));
-        assert_eq!(back_reb.sheets[0].formula_of(5_999, 2), Some("=B6000*$A$1+1"));
+        assert_eq!(back_reb.sheets[0].value(rows - 1, 2), Value::Number(f64::from(rows * 7 + 1)));
+        assert_eq!(back_reb.sheets[0].formula_of(rows - 1, 2), Some(format!("=B{rows}*$A$1+1").as_str()));
     }
 
     #[test]
     fn high_dirty_parallel_declines_ambiguous_default_style_zero() {
+        // Compare both mappings with sufficient work and no original XF context.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ambiguous-s0.xlsx");
         let mut wb = Workbook::new_blank();
-        let bold_sid = wb.styles.intern(crate::style::CellStyle {
-            bold: true,
-            ..Default::default()
-        });
-        wb.sheets[0].set_style(0, 1, bold_sid);
-        for r in 0..5_000u32 {
-            wb.sheets[0].set(r, 0, num(f64::from(r)));
-        }
+        let bold = wb.styles.intern(crate::style::CellStyle { bold: true, ..Default::default() });
+        wb.sheets[0].set_style(0, 1, bold);
+        for r in 0..34_000 { wb.sheets[0].set(r, 0, num(f64::from(r))); }
         save(&path, &wb).unwrap();
-
         let (mut loaded, diag) = load_diag(&path).unwrap();
         assert!(diag.is_complete());
-        // Simulate two distinct raw XFs mapping to sid=0 (map.xfs[0] = None).
-        if let Some(sc) = loaded.sheets[0].source_cells.as_mut() {
-            if let Some(sm) = sc.style_map.as_mut() {
-                std::sync::Arc::make_mut(sm).xfs.insert(0, None);
-            }
-        }
-        for r in 0..5_000u32 {
-            loaded.sheets[0].set(r, 0, num(f64::from(r + 10)));
-        }
-        let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
-        let s1_part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
-        let source = loaded.sheets[0].source_cells.as_ref().unwrap();
-        let changes = coordinates(&loaded.sheets[0], source, &loaded.styles, None, |_, _, _| None)
-            .unwrap();
-        let raw_uncomp = zip.by_name(&s1_part).unwrap().size();
-        let parallel = try_parallel_high_dirty_sheet(
-            &mut zip,
-            &s1_part,
-            raw_uncomp,
-            &loaded,
-            &loaded.sheets[0],
-            &changes,
-            false,
-            &crate::FormulaNames::default(),
-            4,
-        )
-        .unwrap();
-        assert!(
-            parallel.is_none(),
-            "ambiguous sid=0 must decline parallel high-dirty rewrite so raw XFs are preserved"
-        );
+        for r in 0..34_000 { loaded.sheets[0].set(r, 0, num(f64::from(r + 10))); }
+        loaded.sheets[0].source_cells.as_mut().unwrap().non_canonical_xfs = None;
+        assert!(dense_route(&path, &loaded, 34_000));
+        let source = loaded.sheets[0].source_cells.as_mut().unwrap();
+        let map = std::sync::Arc::make_mut(source.style_map.as_mut().unwrap());
+        assert_ne!(map.xfs.insert(0, None), Some(None));
+        assert!(!dense_route(&path, &loaded, 34_000));
     }
 
     #[test]
@@ -6774,11 +6809,17 @@ mod tests {
             let changes = coordinates(&loaded.sheets[0], source, &loaded.styles, None, |_, _, _| None)
                 .unwrap();
             assert!(!use_parallel_rewrite(&changes, &loaded.sheets[0]));
-            assert!(
-                can_parallel_rewrite_sparse_clean_sheet(&mut zip, s1_part, raw_uncomp, &loaded.sheets[0], true)
-                    .unwrap(),
-                "canonical >=4 MiB clean-shell sheet should route to parallel band rewrite"
-            );
+            let eligible = crate::xlsx::save_parallelism(2) >= 4;
+            assert_eq!(can_parallel_rewrite_sparse_clean_sheet(
+                &mut zip, s1_part, raw_uncomp, &loaded.sheets[0], true).unwrap(), eligible);
+            crate::xlsx::with_autosave_flag(true, || {
+                assert!(crate::xlsx::save_parallelism(2) <= 2);
+                assert!(!can_parallel_rewrite_sparse_clean_sheet(
+                    &mut zip, s1_part, raw_uncomp, &loaded.sheets[0], true).unwrap());
+                assert!(try_parallel_high_dirty_sheet(
+                    &mut zip, s1_part, raw_uncomp, &loaded, &loaded.sheets[0], &changes,
+                    true, &crate::FormulaNames::default(), 2).unwrap().is_none());
+            });
             let parallel = try_parallel_high_dirty_sheet(
                 &mut zip,
                 s1_part,
@@ -6791,7 +6832,7 @@ mod tests {
                 8,
             )
             .unwrap();
-            assert!(parallel.is_some(), "parallel rewrite must succeed for large canonical clean-shell");
+            assert_eq!(parallel.is_some(), eligible, "manual branch follows actual budget");
         }
 
         let receipt = save_atomic_with_receipt(&path, &loaded).unwrap();

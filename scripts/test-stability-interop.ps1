@@ -1,10 +1,9 @@
 #requires -Version 5.1
-# Run from a trusted Windows checkout. Local commits or preview trees only.
-# Separate Cargo target directories can be seeded in <BuildRoot>\gen6 and gen7.
+# Historical Gen6 / Gen7 replay. Each exported revision has a private Cargo target.
 [CmdletBinding()]
 param(
     [string]$Previous = 'b9bc1a67baebda4e0b25eb8422269c4e34140e51',
-    [string]$Current = 'HEAD',
+    [string]$Current = '018f86afbf3d29b577ec0f9785d8e153ff6ee980',
     [string]$BuildRoot
 )
 Set-StrictMode -Version Latest
@@ -21,12 +20,22 @@ $testName = 'net::stability_interop::exchange'
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 if (!(Test-Path -LiteralPath $cargo)) { $cargo = 'cargo.exe' }
 
-function Build-InteropPeer([int]$Generation, [string]$Revision) {
-    $sha = git -C $repo rev-parse --verify --end-of-options "$Revision^{tree}"
+function Resolve-InteropPeer([int]$Generation, [string]$Revision) {
+    $sha = git -C $repo rev-parse --verify --end-of-options "$Revision^{commit}"
     if ($LASTEXITCODE -or $sha -notmatch '^[0-9a-f]{40}$') { throw "Cannot resolve $Revision locally" }
+    $definition = @(& git -C $repo show "$($sha):crates/core/src/sync.rs")
+    if ($LASTEXITCODE -or $definition -cnotcontains "pub const PROTOCOL_GEN_CURRENT: u16 = $Generation;" -or
+        $definition -cnotcontains "pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = $($Generation - 1);") {
+        throw "Expected historical Gen$Generation at $sha. Use the documented revisions."
+    }
+    return $sha
+}
+
+function Build-InteropPeer([int]$Generation, [string]$Revision) {
+    $sha = $Revision
     $source = Join-Path $scratch "src$Generation"
     $archive = Join-Path $scratch "src$Generation.tar"
-    $env:CARGO_TARGET_DIR = Join-Path $BuildRoot "gen$Generation"
+    $env:CARGO_TARGET_DIR = Join-Path $run "gen$Generation"
     [void][IO.Directory]::CreateDirectory($source)
     Write-Host "Building Gen$Generation at $sha in $env:CARGO_TARGET_DIR"
     Add-Content -LiteralPath (Join-Path $run 'revisions.txt') -Value "Gen$Generation $sha" -Encoding UTF8
@@ -141,6 +150,9 @@ try {
         [void][IO.Directory]::CreateDirectory($isolated[$name])
         [Environment]::SetEnvironmentVariable($name, $isolated[$name], 'Process')
     }
+    # Resolve both sides before building either one. Never relabel HEAD on mismatch.
+    $Previous = Resolve-InteropPeer 6 $Previous
+    $Current = Resolve-InteropPeer 7 $Current
     $executables[6] = Build-InteropPeer 6 $Previous
     $executables[7] = Build-InteropPeer 7 $Current
     Invoke-InteropPair 6 7
@@ -150,7 +162,7 @@ try {
     foreach ($name in $prior.Keys) {
         [Environment]::SetEnvironmentVariable($name, $prior[$name], 'Process')
     }
-    # Keep the independent target caches and four peer logs, remove only this run's exports.
+    # Keep the two build directories and the four logs, remove only the exports.
     $path = (Resolve-Path -LiteralPath $scratch).ProviderPath
     if ($path -ne $scratch -or (Split-Path -Parent $path) -ne $run -or
         (Split-Path -Leaf $run) -notmatch '^run-[0-9a-f]{32}$') { throw "Unexpected cleanup path $path" }

@@ -366,45 +366,88 @@ mod tests {
 
     #[test]
     fn worker_idle_hook_and_collect_epoch_wake_formula_and_data_pools() {
-        static HOOK_HITS: AtomicUsize = AtomicUsize::new(0);
-        fn count_hit() {
-            HOOK_HITS.fetch_add(1, Ordering::Relaxed);
+        // The worker hook is a process-wide OnceLock. Keep a full-suite run
+        // independent of the other tests' helper reservations and collection epochs.
+        const CHILD: &str = "CELLAN_TEST_POOL_IDLE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "formula::pool::tests::worker_idle_hook_and_collect_epoch_wake_formula_and_data_pools",
+                       "--test-threads=1", "--color=never"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+                    "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
         }
-
-        set_worker_idle_hook(count_hit);
-        let before = HOOK_HITS.load(Ordering::Relaxed);
-
-        // Exercise both persistent pools so at least one helper worker in each has `ever_ran_work = true`.
-        let f_next = AtomicUsize::new(0);
-        run_parallel(max_workers().min(4).max(2), |_| {
-            while f_next.fetch_add(1, Ordering::Relaxed) < 128 {
-                std::hint::spin_loop();
-            }
-        });
-        let d_next = AtomicUsize::new(0);
-        crate::sort_filter::data_pool::run_parallel(
-            crate::sort_filter::data_pool::max_workers().min(4).max(2),
-            |_| {
-                while d_next.fetch_add(1, Ordering::Relaxed) < 128 {
-                    std::hint::spin_loop();
+        use std::time::{Duration, Instant};
+        thread_local! {
+            static WATCH: std::cell::Cell<Option<(u64, std::sync::Arc<AtomicUsize>)>> = const {
+                std::cell::Cell::new(None)
+            };
+        }
+        fn observed_idle() {
+            WATCH.with(|slot| {
+                if let Some((epoch, signal)) = slot.take() {
+                    if epoch == collect_epoch() {
+                        slot.set(Some((epoch, signal)));
+                    } else {
+                        signal.fetch_add(1, Ordering::Release);
+                    }
                 }
-            },
-        );
-
-        request_worker_heap_collect();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while HOOK_HITS.load(Ordering::Relaxed) == before
-            && std::time::Instant::now() < deadline
+            });
+        }
+        set_worker_idle_hook(observed_idle);
+        let round = |expect_helpers: bool| {
+            let mut hooks = Vec::new();
+            for data in [false, true] {
+                let started = AtomicUsize::new(0);
+                let ran = std::sync::Arc::new(AtomicUsize::new(0));
+                let f = |tid: usize| {
+                    if tid != 0 {
+                        WATCH.with(|slot| slot.set(Some((collect_epoch(), std::sync::Arc::clone(&ran)))));
+                        started.fetch_add(1, Ordering::Release);
+                    } else if expect_helpers {
+                        let end = Instant::now() + Duration::from_secs(3);
+                        while started.load(Ordering::Acquire) == 0 && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                };
+                if data { crate::sort_filter::data_pool::run_parallel(2, f); }
+                else { run_parallel(2, f); }
+                assert_eq!(started.load(Ordering::Acquire), usize::from(expect_helpers),
+                           "fresh task participation, data_pool={data}");
+                hooks.push(ran);
+            }
+            request_worker_heap_collect();
+            if expect_helpers {
+                let end = Instant::now() + Duration::from_secs(3);
+                while hooks.iter().any(|h| h.load(Ordering::Acquire) == 0) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            for (index, hook) in hooks.iter().enumerate() {
+                assert_eq!(hook.load(Ordering::Acquire), usize::from(expect_helpers),
+                           "round-local callbacks, data_pool={}", index == 1);
+            }
+        };
+        // Before and after a successful parallel job, even if existing workers now wake.
         {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _held = crate::parallel_budget::reserve_helpers(usize::MAX);
+            round(false);
         }
-        // On single-core systems where no background helper threads exist, `max_workers() == 1`.
-        if max_workers() > 1 {
-            assert!(
-                HOOK_HITS.load(Ordering::Relaxed) > before,
-                "expected request_worker_heap_collect() to invoke idle hook on pool workers"
-            );
+        if max_workers().min(crate::sort_filter::data_pool::max_workers()) == 1 {
+            round(false); // only serial behavior is observable on this machine
+            return;
         }
+        round(true);
+        {
+            let _held = crate::parallel_budget::reserve_helpers(usize::MAX);
+            round(false);
+        }
+        round(true);
     }
 
     /// F17: verify formula pool workers invoke `invoke_worker_idle_hook()` -> `compiled::clear_tls()`

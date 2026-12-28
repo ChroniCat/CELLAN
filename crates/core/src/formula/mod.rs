@@ -16065,6 +16065,11 @@ impl<'a> Calc<'a> {
                         }
                     }
                 }
+                #[cfg(test)]
+                criteria_ranges::SUMIF_WILDCARD_ROUTE.with(|probe| {
+                    let (attempts, refused) = probe.get();
+                    probe.set((attempts + 1, refused));
+                });
                 // Dictionary-order summation across multiple keys can drift from source-row order
                 // under large magnitudes or cancellation (e.g. `[1e16, 1, -1e16]` -> 0 vs 1):
                 // fall back cleanly to source-row-order evaluation when non-associative.
@@ -16075,6 +16080,11 @@ impl<'a> Calc<'a> {
                         || abs_sum > conditional_index::FLOAT_SORTED_ABS_LIMIT
                         || (abs_sum > 0.0 && abs_sum > sum.abs() * 1e6))
                 {
+                    #[cfg(test)]
+                    criteria_ranges::SUMIF_WILDCARD_ROUTE.with(|probe| {
+                        let (attempts, refused) = probe.get();
+                        probe.set((attempts, refused + 1));
+                    });
                     return None;
                 }
                 return Some(FValue::number(sum));

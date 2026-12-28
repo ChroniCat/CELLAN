@@ -5307,9 +5307,51 @@ mod tests {
     }
 
     #[test]
+    fn rect_edge_history_below_at_and_above_cow_threshold() {
+        let _env = crate::test_env::TestEnv::new("edge-cow-threshold");
+        let pen = sheetcore::style::Border { style: 2, color: [10, 20, 30] };
+        let no = sheetcore::style::Border::default();
+        let threshold = sheetcore::undo::COW_BATCH_THRESHOLD;
+        for (width, size) in [(3u32, threshold - 1), (128, threshold), (5, threshold + 1)] {
+            let height = size as u32 / width;
+            assert_eq!((height * width) as usize, size);
+            let mut host = MockCellStyleHost::new();
+            let (top, left) = (2, 1);
+            let (bottom, right) = (top + height - 1, left + width - 1);
+            host.sel = (top, left);
+            host.sel_end = (bottom, right);
+            assert!(apply_style_rect_edges(&mut host, move |st, edges| {
+                for (idx, edge) in edges.into_iter().enumerate() {
+                    if edge { st.border[idx] = pen; }
+                }
+            }));
+            assert_eq!(host.undo.depth(), (1, 0));
+            assert_eq!(host.undo.top_cow_batch_recalc_keys(usize::MAX).is_some(),
+                       size > threshold, "area={size}");
+            let check = |h: &MockCellStyleHost, active: bool| {
+                for r in [top, top + height / 2, bottom] {
+                    for c in [left, left + 1, right] {
+                        let expected = [c == left, c == right, r == top, r == bottom]
+                            .map(|edge| if active && edge { pen } else { no });
+                        let sid = h.wb.sheet(0).style_of(r, c);
+                        assert_eq!(h.wb.styles.get(sid).border, expected, "area={size} ({r},{c})");
+                    }
+                }
+            };
+            check(&host, true);
+            assert!(host.undo.undo(&mut host.wb.sheets, |_, _, _, _| true).is_some());
+            assert_eq!(host.undo.depth(), (0, 1));
+            check(&host, false);
+            assert!(host.undo.redo(&mut host.wb.sheets, |_, _, _, _| true).is_some());
+            assert_eq!(host.undo.depth(), (1, 0));
+            check(&host, true);
+        }
+    }
+
+    #[test]
     fn apply_style_rect_edges_large_selection_matches_per_cell_borders_and_undo() {
         let mut host = MockCellStyleHost::new();
-        // 3,000 x 3 = 9,000 cells (> COW_BATCH_THRESHOLD = 4,096), non-axis selection.
+        // 3,000 x 3 = 9,000 cells, below the current COW limit.
         host.sel = (2, 1);
         host.sel_end = (3001, 3);
         let pen = sheetcore::style::Border { style: 2, color: [10, 20, 30] };
@@ -5336,6 +5378,13 @@ mod tests {
         // Interior untouched (style 0!)
         assert_eq!(sh.style_of(1500, 2), 0);
         assert_eq!(b_of(1500, 2), [Default::default(); 4]);
+        assert_eq!(host.undo.depth(), (1, 0));
+        assert!(host.undo.undo(&mut host.wb.sheets, |_, _, _, _| true).is_some());
+        for (r, c) in [(2, 1), (2, 2), (1500, 3), (3001, 3), (1500, 2)] {
+            assert_eq!(host.wb.sheet(0).style_of(r, c), 0);
+        }
+        assert!(host.undo.redo(&mut host.wb.sheets, |_, _, _, _| true).is_some());
+        assert_eq!(host.wb.styles.get(host.wb.sheet(0).style_of(2, 1)).border[0], pen);
     }
 
     #[test]

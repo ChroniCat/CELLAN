@@ -1,6 +1,6 @@
 //! Gen 13 room edits over real connections: compound pastes that replace array formulas,
 //! broken links that change names and rules, and rules of protected sheets that follow a cut.
-use super::peer_equality_b3_tests::{connect_room, handshake_peer, join_late_gen6, poll_until};
+use super::peer_equality_b3_tests::{connect_room, handshake_peer, join_late_current, poll_until};
 use crate::SheetApp;
 use crate::data_reorder::{sort_apps_with_baseline, until};
 use crate::test_env::TestEnv;
@@ -284,7 +284,7 @@ fn v217_room_break_link_syncs_names_rules_undo_and_late_joiners() {
     }
 
     // Whoever joins later, and whoever opens the saved file, sees the same workbook.
-    let late = join_late_gen6(port, "links.xlsx", 9, "Late", &mut host);
+    let late = join_late_current(port, "links.xlsx", 9, "Late", &mut host);
     assert_eq!(late.wb.names, broken.names);
     assert_eq!(late.wb.links.len(), 1);
     let saved = env.path("saved.xlsx");
