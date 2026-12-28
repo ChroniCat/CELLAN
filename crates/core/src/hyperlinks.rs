@@ -574,8 +574,9 @@ pub(crate) fn read_rels_from_zip<R: std::io::Read + std::io::Seek>(
     } else {
         let Some(found) = zip
             .file_names()
+            .flatten()
             .find(|name| name.replace('\\', "/").eq_ignore_ascii_case(&rels))
-            .map(str::to_owned)
+            .map(|n| n.into_owned())
         else {
             return HashMap::new();
         };

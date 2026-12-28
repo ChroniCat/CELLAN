@@ -383,8 +383,9 @@ impl NoteSource {
             // This is also how notes::load_notes identifies the author tables.
             paths.extend(
                 zip.file_names()
+                    .flatten()
                     .filter(|p| p.starts_with("xl/persons/") && p.ends_with(".xml"))
-                    .map(str::to_owned),
+                    .map(|n| n.into_owned()),
             );
         }
         let mut parts = Vec::with_capacity(paths.len());
@@ -5104,8 +5105,8 @@ where
     for index in 0..zip.len() {
         let part = zip
             .name_for_index(index)
-            .context("缺少 ZIP 条目名")?
-            .to_owned();
+            .context("缺少 ZIP 条目名")??
+            .into_owned();
         if deleted.contains(&part) || part == "xl/sharedStrings.xml" {
             continue;
         }

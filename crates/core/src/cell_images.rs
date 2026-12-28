@@ -977,7 +977,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
     } else {
         disk_zip
             .as_ref()
-            .map(|z| z.file_names().map(str::to_owned).collect())
+            .map(|z| z.file_names().flatten().map(|n| n.into_owned()).collect())
             .unwrap_or_default()
     };
     let mut number = 1usize;

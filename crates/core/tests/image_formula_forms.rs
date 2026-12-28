@@ -49,7 +49,7 @@ fn load_file_as(formula: &str, cached: Option<&str>, calc_pr: &str) -> Workbook 
     let mut zout = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
     for i in 0..zin.len() {
         let mut e = zin.by_index(i).unwrap();
-        let name = e.name().to_owned();
+        let name = e.name().unwrap().into_owned();
         let mut body = Vec::new();
         e.read_to_end(&mut body).unwrap();
         if name.starts_with("xl/worksheets/sheet") {
@@ -413,7 +413,7 @@ fn shared_nested_formulas_resolve_per_row() {
     let mut zout = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
     for i in 0..zin.len() {
         let mut e = zin.by_index(i).unwrap();
-        let name = e.name().to_owned();
+        let name = e.name().unwrap().into_owned();
         let mut body = Vec::new();
         e.read_to_end(&mut body).unwrap();
         if name.starts_with("xl/worksheets/sheet") {

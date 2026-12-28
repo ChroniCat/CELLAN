@@ -351,7 +351,7 @@ pub(crate) fn rewrite_zip_borrowed(
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let mut any_match = false;
     for i in 0..zip.len() {
-        let name = zip.by_index_raw(i)?.name().to_string();
+        let name = zip.by_index_raw(i)?.name()?.into_owned();
         if pred(&name) {
             any_match = true;
             break;
@@ -368,8 +368,8 @@ pub(crate) fn rewrite_zip_borrowed(
         for i in 0..zip.len() {
             let name = zip
                 .name_for_index(i)
-                .context("缺少 ZIP 条目名")?
-                .to_owned();
+                .context("缺少 ZIP 条目名")??
+                .into_owned();
             if !pred(&name) {
                 let e = zip.by_index_raw(i)?;
                 zw.raw_copy_file(e)?;
@@ -4893,7 +4893,7 @@ pub(crate) fn stage_entries_checked(path: &Path) -> Result<Vec<String>> {
     let file = std::fs::File::open(path).with_context(|| format!("打开 {}", path.display()))?;
     let zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     Ok((0..zip.len())
-        .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+        .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
         .collect())
 }
 
@@ -4911,7 +4911,7 @@ pub(crate) fn stage_entries(path: &Path) -> Vec<String> {
             }
             let list = with_stage_zip(path, |zip| {
                 (0..zip.len())
-                    .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+                    .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -4924,7 +4924,7 @@ pub(crate) fn stage_entries(path: &Path) -> Vec<String> {
             .and_then(|f| zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, f)).ok())
             .map(|zip| {
                 (0..zip.len())
-                    .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+                    .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
                     .collect()
             })
             .unwrap_or_default()
@@ -5341,7 +5341,7 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
         Ok(())
     };
     for i in 0..zip.len() {
-        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if let Some(part) = pending.remove(&name) {
             write(&mut out, name, part)?;
         } else {
@@ -5409,7 +5409,7 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         let mut replaced = false;
         for i in 0..zip.len() {
-            let same = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+            let same = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
             if same == name {
                 // 目标条目：用新内容覆盖，其余条目原样搬运（不重新压缩）
                 let opts = zip_options_for_part(&same, Some(4));
@@ -5462,7 +5462,7 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
     {
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+            let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
             if let Some(body) = left.remove(name.as_str()) {
                 let opts = zip_options_for_part(&name, Some(4));
                 let body = crate::xml_legal::clean_part(&name, body);
@@ -5507,8 +5507,8 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
     let mut any_found = false;
     for i in 0..zip.len() {
-        let n = zip.name_for_index(i).context("缺少 ZIP 条目名")?;
-        if to_drop.contains(n) {
+        let n = zip.name_for_index(i).context("缺少 ZIP 条目名")??;
+        if to_drop.contains(n.as_ref()) {
             any_found = true;
             break;
         }
@@ -5524,8 +5524,8 @@ pub fn remove_entries(path: &Path, names: &[String]) -> Result<()> {
     {
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let n = zip.name_for_index(i).context("缺少 ZIP 条目名")?;
-            if to_drop.contains(n) {
+            let n = zip.name_for_index(i).context("缺少 ZIP 条目名")??;
+            if to_drop.contains(n.as_ref()) {
                 continue;
             }
             let e = zip.by_index_raw(i)?;
@@ -6037,7 +6037,7 @@ pub fn restore_missing_parts(path: &Path, base: &Path) -> Result<Vec<String>> {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(base)?)?;
         for i in 0..zip.len() {
             let mut e = zip.by_index(i)?;
-            let n = e.name().to_string();
+            let n = e.name()?.into_owned();
             if managed(&n) {
                 continue;
             }
@@ -6051,7 +6051,7 @@ pub fn restore_missing_parts(path: &Path, base: &Path) -> Result<Vec<String>> {
     let existing: Vec<String> = {
         let zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
         (0..zip.len())
-            .map(|i| zip.name_for_index(i).unwrap_or("").to_string())
+            .map(|i| zip.name_for_index(i).and_then(|r| r.ok()).map(|n| n.into_owned()).unwrap_or_default())
             .collect()
     };
     // 情况特殊：umya 会写出一个「空的」drawing（只有 wsDr 壳，没有锚点），
@@ -6519,7 +6519,7 @@ pub(crate) fn rewrite_zip_skip_where(
     {
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
-            let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+            let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
             if skip.contains(&name) {
                 any_changed = true;
                 continue;

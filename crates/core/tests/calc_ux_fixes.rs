@@ -49,7 +49,7 @@ fn replace_zip_part(path: &Path, entry: &str, new_content: &str) {
     let mut items: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..z.len() {
         let mut f = z.by_index(i).unwrap();
-        let name = f.name().to_string();
+        let name = f.name().unwrap().into_owned();
         if name == entry {
             items.push((name, new_content.as_bytes().to_vec()));
         } else {

@@ -240,7 +240,7 @@ fn collect_orphaned_sheet_drawings_and_charts(
 
     // Collect all parts still referenced by any non-removed `.rels` in the archive.
     let all_rels: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+        .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
         .filter(|name| {
             name.ends_with(".rels")
                 && !already_removed.iter().any(|r| r.eq_ignore_ascii_case(name))
@@ -400,12 +400,12 @@ pub(super) fn force_invalidate_calc_chain<R: std::io::Read + std::io::Seek>(
 
     let mut deleted: HashSet<String> = HashSet::new();
     for i in 0..zip.len() {
-        if let Some(name) = zip.name_for_index(i)
+        if let Some(Ok(name)) = zip.name_for_index(i)
             && calc_chain_parts
                 .iter()
-                .any(|p| p.eq_ignore_ascii_case(name))
+                .any(|p| p.eq_ignore_ascii_case(&name))
         {
-            deleted.insert(name.to_owned());
+            deleted.insert(name.into_owned());
         }
     }
 
@@ -557,7 +557,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         let targets =
             crate::patch::sheet_targets_xml(wb_text.as_deref(), rels_text.as_deref());
         let names: HashSet<String> = (0..zip.len())
-            .filter_map(|i| zip.name_for_index(i).map(str::to_owned))
+            .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
             .collect();
         (wb_bytes, rels_bytes, names, targets)
     };
@@ -875,7 +875,7 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
     ))?;
     let mut out = zip::ZipWriter::new(std::io::BufWriter::with_capacity(256 * 1024, file));
     for i in 0..zip.len() {
-        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")?.to_owned();
+        let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
         if removed_parts.contains(&name) { continue; }
         let pivot = if name.contains("pivotCacheDefinition") && name.ends_with(".xml") {
             let mut entry = zip.by_index(i)?;

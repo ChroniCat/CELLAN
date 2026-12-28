@@ -912,15 +912,16 @@ fn verify_cells(expected: &Workbook, actual: &Workbook, biff8: bool) -> Result<(
 
 fn vba_bindings(path: &Path) -> Result<std::collections::BTreeMap<String, Option<String>>> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(path)?)?;
-    let parts: Vec<_> = zip
+    let parts: Vec<String> = zip
         .file_names()
+        .flatten()
         .filter(|n| {
-            *n == "xl/workbook.xml"
+            n.as_ref() == "xl/workbook.xml"
                 || (n.starts_with("xl/worksheets/")
                     && !n["xl/worksheets/".len()..].contains('/')
                     && n.ends_with(".xml"))
         })
-        .map(str::to_owned)
+        .map(|n| n.into_owned())
         .collect();
     let mut bindings = std::collections::BTreeMap::new();
     for part in parts {

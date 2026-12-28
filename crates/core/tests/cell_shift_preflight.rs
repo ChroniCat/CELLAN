@@ -1633,7 +1633,8 @@ fn edge_pinned_rules_pivot_filter_layout_and_uniform_tail_styles_allow_insert_an
     let mut saw_cache = false;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).unwrap();
-        if entry.name().starts_with("xl/pivotCache/pivotCacheDefinition") && entry.name().ends_with(".xml") {
+        let ename = entry.name().unwrap();
+        if ename.starts_with("xl/pivotCache/pivotCacheDefinition") && ename.ends_with(".xml") {
             saw_cache = true;
             let mut xml = String::new();
             entry.read_to_string(&mut xml).unwrap();

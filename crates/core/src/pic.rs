@@ -1660,8 +1660,8 @@ impl MediaZipSource {
     /// Collect all entry names present in this archive's central directory without decompressing payloads.
     pub fn part_names(&self) -> std::collections::HashSet<String> {
         match self {
-            Self::File(z) => z.file_names().map(str::to_owned).collect(),
-            Self::Memory(z) => z.file_names().map(str::to_owned).collect(),
+            Self::File(z) => z.file_names().flatten().map(|n| n.into_owned()).collect(),
+            Self::Memory(z) => z.file_names().flatten().map(|n| n.into_owned()).collect(),
         }
     }
 

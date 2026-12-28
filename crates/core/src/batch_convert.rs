@@ -1953,7 +1953,7 @@ mod tests {
                 let mut writer = zip::ZipWriter::new(&mut out_buf);
                 for i in 0..reader.len() {
                     let mut entry = reader.by_index(i).unwrap();
-                    let name = entry.name().to_owned();
+                    let name = entry.name().unwrap().into_owned();
                     let mut data = Vec::new();
                     entry.read_to_end(&mut data).unwrap();
                     if name == "xl/workbook.xml" {

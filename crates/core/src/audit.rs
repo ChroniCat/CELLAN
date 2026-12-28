@@ -5037,7 +5037,7 @@ pub fn verify_workbook_audit(wb: &Workbook) -> Option<AuditVerification> {
 /// 从已打开的 OOXML ZIP 中读取内嵌审计日志及剥离检测标记
 pub fn read_from_zip<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> WorkbookAudit {
     let mut out = WorkbookAudit::default();
-    let names: Vec<String> = zip.file_names().map(str::to_owned).collect();
+    let names: Vec<String> = zip.file_names().flatten().map(|n| n.into_owned()).collect();
 
     // 1. 扫描所有 customXml/*.xml（兼容 Excel 重命名为 customXml/item1.xml 等情况）
     for name in &names {
@@ -5212,6 +5212,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
     // 1. 扫描并标记删除包里所有旧的 cellanAudit 部件（包括 Excel 改名后的 customXml/itemN.xml）
     let candidate_names: Vec<String> = zip
         .file_names()
+        .flatten()
         .filter(|name| {
             let lower = name.to_ascii_lowercase();
             lower.starts_with("customxml/")
@@ -5219,7 +5220,7 @@ pub(crate) fn plan_zip_audit_patch<R: Read + Seek>(
                 && !lower.contains("_rels/")
                 && !lower.contains("props")
         })
-        .map(str::to_owned)
+        .map(|n| n.into_owned())
         .collect();
     let mut old_parts = Vec::new();
     for name in candidate_names {

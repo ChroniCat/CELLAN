@@ -15,12 +15,14 @@ pub struct SigningCertificate {
 }
 
 pub(crate) fn signed_opc<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<bool> {
-    if zip.file_names().any(|p| {
-        !p.ends_with('/')
+    for p in zip.file_names() {
+        let p = p?;
+        if !p.ends_with('/')
             && p.get(..15)
                 .is_some_and(|s| s.eq_ignore_ascii_case("_xmlsignatures/"))
-    }) {
-        return Ok(true);
+        {
+            return Ok(true);
+        }
     }
     for name in ["_rels/.rels", "[Content_Types].xml"] {
         if zip.index_for_name(name).is_none() {
@@ -53,8 +55,10 @@ pub(crate) fn signed_opc<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result
             if node.has_tag_name("Default") {
                 return node.attribute("Extension").is_some_and(|ext| {
                     zip.file_names().any(|p| {
-                        p.rsplit_once('.')
-                            .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+                        p.ok().is_some_and(|p| {
+                            p.rsplit_once('.')
+                                .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+                        })
                     })
                 });
             }
@@ -641,8 +645,10 @@ fn unsigned_copy_in(dir: &Path, source: &Path, dest: &Path) -> Result<()> {
                     })
                     && n.attribute("Extension").is_some_and(|ext| {
                         !archive.file_names().any(|name| {
-                            name.rsplit_once('.')
-                                .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+                            name.ok().is_some_and(|name| {
+                                name.rsplit_once('.')
+                                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+                            })
                         })
                     })
             })

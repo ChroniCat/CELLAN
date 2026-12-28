@@ -1157,7 +1157,7 @@ pub fn any_sheet_uses_shared_strings(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else { return false };
     let Ok(mut zip) = zip::ZipArchive::new(file) else { return false };
     let names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i).map(|s| s.to_string()))
+        .filter_map(|i| zip.name_for_index(i)?.ok().map(|s| s.into_owned()))
         .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
         .collect();
     for n in names {

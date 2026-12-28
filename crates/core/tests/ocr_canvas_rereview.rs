@@ -417,7 +417,7 @@ fn a_book_that_already_lost_a_picture_can_still_be_saved() {
     let mut to = zip::ZipWriter::new(std::fs::File::create(&broken).unwrap());
     for i in 0..from.len() {
         let entry = from.by_index_raw(i).unwrap();
-        if !entry.name().starts_with("xl/media/") {
+        if !entry.name().unwrap().starts_with("xl/media/") {
             to.raw_copy_file(entry).unwrap();
         }
     }

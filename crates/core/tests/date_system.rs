@@ -34,7 +34,7 @@ fn make_1904_fixture(dir: &std::path::Path, serial: f64) -> std::path::PathBuf {
     let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
     for i in 0..zin.len() {
         let mut f = zin.by_index(i).unwrap();
-        let name = f.name().to_string();
+        let name = f.name().unwrap().into_owned();
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).unwrap();
         if name == "xl/workbook.xml" {
