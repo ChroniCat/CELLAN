@@ -7,3 +7,4 @@ app-bin doc_io::xlinks::tests::discarded_or_large_closed_pick_never_falls_back_t
 core-lib dv::offset_tests::list_name_relative_axes_survive_fresh_and_patched_xlsx_with_fixed_cell_calls
 core-lib patch::workbook_name_anchor_hints_are_local_and_require_an_exact_formula
 core-lib xlinks::tests::picked_filter_keeps_only_explicit_operands_and_rejects_unresolved_ranges
+core-test:core_io audit_io_tables::piu5_metadata_formulas_emit_xlfn_and_xlpm_prefixes
