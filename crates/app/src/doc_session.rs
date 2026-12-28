@@ -1047,6 +1047,12 @@ impl DocCollabState {
         if self.draft_receipt == cell_shift::DraftReceipt::ConfirmClear {
             self.draft_receipt = cell_shift::DraftReceipt::Uncopied;
         }
+        if self.cancelled_offline_drafts.is_empty() && self.cancelled_offline_drafts.capacity() > 64 {
+            self.cancelled_offline_drafts.shrink_to_fit();
+        }
+        if self.cancelled_offline_draft_index.is_empty() && self.cancelled_offline_draft_index.capacity() > 64 {
+            self.cancelled_offline_draft_index.shrink_to_fit();
+        }
         if self.pending_bg_net_events.is_empty() && self.pending_bg_net_events.capacity() > 64 {
             self.pending_bg_net_events.shrink_to_fit();
         }
@@ -1358,6 +1364,8 @@ mod tests {
         state.calc.pending_dep_updates.reserve(2_048);
         state.calc.open_edited_keys.reserve(2_048);
         state.collab.pending_bg_net_events.reserve(512);
+        state.collab.cancelled_offline_drafts.reserve(512);
+        state.collab.cancelled_offline_draft_index.reserve(512);
         state.analysis.trace_arrows.reserve(512);
         state.analysis.cross_sheet_traces.reserve(512);
 
@@ -1372,6 +1380,8 @@ mod tests {
         assert!(state.calc.pending_dep_updates.capacity() <= 64);
         assert!(state.calc.open_edited_keys.capacity() <= 64);
         assert!(state.collab.pending_bg_net_events.capacity() <= 64);
+        assert!(state.collab.cancelled_offline_drafts.capacity() <= 64);
+        assert!(state.collab.cancelled_offline_draft_index.capacity() <= 64);
         assert!(state.analysis.trace_arrows.capacity() <= 64);
         assert!(state.analysis.cross_sheet_traces.capacity() <= 64);
         assert!(
