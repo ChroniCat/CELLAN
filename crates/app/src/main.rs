@@ -1108,6 +1108,9 @@ impl Default for CsvExportDlg {
 pub(crate) struct RichDlg {
     doc_uid: u64,
     sheet_id: u64,
+    coordinates: u64,
+    source_cell: Option<sheetcore::Cell>,
+    source_runs: Option<Vec<sheetcore::richtext::RichRun>>,
     r: u32,
     c: u32,
     runs: Vec<sheetcore::richtext::RichRun>,
@@ -1440,6 +1443,7 @@ enum UpdateWorkerMsg {
 #[derive(Default)]
 pub(crate) struct UpdateUiState {
     rx: Option<std::sync::mpsc::Receiver<UpdateWorkerMsg>>,
+    download_attempt: Option<update::DownloadAttempt>,
     checking: bool,
     downloading: bool,
     progress: Option<(u64, u64)>,
@@ -2462,6 +2466,7 @@ impl fill_ops::FillOpHost for SheetApp {
 #[derive(Default)]
 pub(crate) struct DvEditMeta {
     rects: Vec<(u32, u32, u32, u32)>,
+    preview_at: (u32, u32),
     /// `rects` 所属工作表的身份与坐标版本。窗口不锁表格，打开期间可能切表或增删行列。
     target: Option<(u64, u64)>,
     source_rule: Option<sheetcore::dv::DataValidation>,
@@ -3374,10 +3379,13 @@ impl SheetApp {
                     zh_preview_variant: init_zh_variant,
                     proof_dlg: false,
                     proof_list: Vec::new(),
+                    proof_scope: None,
+                    proof_revision: 0,
                     proof_rules: sheetcore::proof::ProofRules::default(),
                     proof_only_sel: false,
                     a11y_open: false,
                     a11y_list: Vec::new(),
+                    a11y_scan_stamp: None,
                 },
                 security: SecurityDialogsState {
                     protect_dlg: None,
@@ -4094,6 +4102,7 @@ impl SheetApp {
         let en = i18n::is_en();
         let orphan_cnt = self.app.recovery_orphans.len();
         let busy = self.app.backup_center.is_busy();
+        let backed_up = self.app.backup_center.last_backup_hhmm(self.doc_uid, self.wb.path.as_deref());
         let (label, fg, bg, target_tab, tip) = if orphan_cnt > 0 {
             let lbl = if en {
                 format!("Recover {orphan_cnt}")
@@ -4126,7 +4135,7 @@ impl SheetApp {
                 backup_center::types::BackupCenterTab::CurrentDoc,
                 tip,
             )
-        } else if let Some(hhmm) = self.app.backup_center.last_backup_hhmm.as_deref() {
+        } else if let Some(hhmm) = backed_up {
             let lbl = if en {
                 format!("Backed up {hhmm}")
             } else {
@@ -4164,7 +4173,7 @@ impl SheetApp {
         // 窄屏下将静态「备份中心」折叠为图标以释放状态栏宽度；待恢复/备份中/时间戳态始终展示完整文字
         let idle_compact = orphan_cnt == 0
             && !busy
-            && self.app.backup_center.last_backup_hhmm.is_none()
+            && backed_up.is_none()
             && ui.ctx().screen_rect().width() < 1180.0;
         let font = FontId::proportional(11.0);
         let galley = (!idle_compact).then(|| {
@@ -7877,7 +7886,7 @@ impl SheetApp {
                                 changed
                             },
                         ) {
-                            data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
+                            data_dialogs_ui::cf_ranges_applied(ctx, sh_id, next_sel, &edits);
                             if self.net.is_none() {
                                 self.status = if edits.len() == 1 {
                                     let pretty = data_dialogs_ui::format_cf_union_ranges(
@@ -8627,10 +8636,12 @@ impl SheetApp {
 
     /// 记录一次跳转前的位置到 `goto_history`，供 `F5 / Ctrl+G` 回车返回原位。
     pub(crate) fn push_goto_history(&mut self, si: usize, r: u32, c: u32) {
-        if self.doc.analysis.goto_history.last() == Some(&(si, r, c)) {
+        let Some(sheet) = self.wb.sheets.get(si) else { return };
+        let location = (sheet.identity, r, c);
+        if self.doc.analysis.goto_history.last() == Some(&location) {
             return;
         }
-        self.doc.analysis.goto_history.push((si, r, c));
+        self.doc.analysis.goto_history.push(location);
         if self.doc.analysis.goto_history.len() > 32 {
             self.doc.analysis.goto_history.remove(0);
         }
@@ -12976,13 +12987,8 @@ impl SheetApp {
         let key = sheetcore::model::CellRef::new(r, c);
         let sid = self.wb.sheet(self.sheet_idx).identity;
         self.reveal_comment_display(sid, key);
-        let sh = self.wb.sheet(self.sheet_idx);
-        let cur = sh
-            .threads
-            .get(&key)
-            .and_then(|tc| tc.entries.first().map(|e| e.text.clone()))
-            .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
-            .unwrap_or_default();
+        let original = note_editor_dialog::NoteOrigin::capture(self.wb.sheet(self.sheet_idx), key);
+        let cur = original.text().to_owned();
         if let Some(ctx) = ctx {
             note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
         }
@@ -12990,6 +12996,7 @@ impl SheetApp {
         self.dialogs.note.note_edit_sheet = self.sheet_idx;
         self.dialogs.note.note_edit_anchor = anchor;
         self.dialogs.note.note_editor_ui.reset();
+        self.dialogs.note.note_editor_ui.origin = Some(original);
         self.dialogs.note.note_reply_buf.clear();
         self.dialogs.note.note_focus_requested = true;
         if let Some(ctx) = ctx {
@@ -13791,7 +13798,11 @@ impl SheetApp {
                     };
                     (vec![(entry.0, entry.0)], Some(entry))
                 } else {
-                    let points = s.coordinates(matches!(action, Some(Action::Select(true))));
+                    let points = if matches!(action, Some(Action::Select(true))) {
+                        s.current_results(self.wb.sheet(self.sheet_idx), |r, c| self.flash_local_owner(r, c))
+                    } else {
+                        s.coordinates(false)
+                    };
                     if points.is_empty() {
                         return;
                     }
@@ -15073,6 +15084,15 @@ impl SheetApp {
                 },
             )
         };
+        if actions.iter().any(|a| matches!(a, note_editor_dialog::NoteDialogAction::DeleteNote))
+            && self.dialogs.note.note_editor_ui.origin.as_ref().is_some_and(|source| {
+                !source.still_current(self.wb.sheet(target_sheet), key, true)
+            })
+        {
+            self.dialogs.note.note_edit = Some((r, c, text));
+            self.status = note_editor_dialog::draft_conflict();
+            return;
+        }
         let keep_open = actions
             .iter()
             .any(|a| matches!(a, note_editor_dialog::NoteDialogAction::KeepOpen));
@@ -17605,7 +17625,9 @@ impl SessionMonitor {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
-            let mut last_editor: Option<String> = None;
+            // None means not observed for this context. Some(None) is a
+            // real observation and must clear an old name on a returning tab.
+            let mut last_editor: Option<Option<String>> = None;
             let mut active_discovery_settled: Option<(u64, PathBuf)> = None;
             // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
             let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
@@ -17613,8 +17635,12 @@ impl SessionMonitor {
                                 parked: &mut Vec<SessionMonitorConfig>,
                                 timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
                                 active_discovery_settled: &mut Option<(u64, PathBuf)>,
+                                last_editor: &mut Option<Option<String>>,
                                 next_active: SessionMonitorConfig,
                                 next_parked: Vec<SessionMonitorConfig>| {
+                if !cfg.matches_session_context(&next_active) {
+                    *last_editor = None;
+                }
                 if cfg.doc_uid != next_active.doc_uid
                     || cfg.reset_needed(&next_active)
                     || cfg.auto_share != next_active.auto_share
@@ -17837,9 +17863,9 @@ impl SessionMonitor {
                                 }
                             };
                             if let Some(ed) = ed_update
-                                && ed != last_editor
+                                && last_editor.as_ref() != Some(&ed)
                             {
-                                last_editor = ed.clone();
+                                last_editor = Some(ed.clone());
                                 if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
                                     break;
                                 }
@@ -17960,6 +17986,7 @@ impl SessionMonitor {
                                 &mut parked,
                                 &mut timing,
                                 &mut active_discovery_settled,
+                                &mut last_editor,
                                 next,
                                 next_p,
                             );
@@ -17971,6 +17998,7 @@ impl SessionMonitor {
                                             &mut parked,
                                             &mut timing,
                                             &mut active_discovery_settled,
+                                            &mut last_editor,
                                             n,
                                             np,
                                         );
@@ -17993,6 +18021,7 @@ impl SessionMonitor {
                                 &mut parked,
                                 &mut timing,
                                 &mut active_discovery_settled,
+                                &mut last_editor,
                                 next,
                                 next_p,
                             );
@@ -18004,6 +18033,7 @@ impl SessionMonitor {
                                             &mut parked,
                                             &mut timing,
                                             &mut active_discovery_settled,
+                                            &mut last_editor,
                                             n,
                                             np,
                                         );

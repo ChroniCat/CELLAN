@@ -879,7 +879,7 @@ mod tests {
 /// 将每帧绘制与鼠标悬停判定从 O(N)（最高 10 万矩形）降至 O(log N + K_visible)。
 #[derive(Clone)]
 struct AiPreviewSpatialIndex {
-    key: (usize, usize, usize),
+    key: std::sync::Weak<crate::ai_agent::AiPendingPreview>,
     /// 按 `(r1, c1)` 排序后的 `(r1, c1, r2, c2, orig_idx)`
     sorted_rects: Vec<(u32, u32, u32, u32, usize)>,
     /// 单调非减前缀最大 `r2`：`prefix_max_r2[i] = max_{j<=i} sorted_rects[j].2`
@@ -890,7 +890,7 @@ struct AiPreviewSpatialIndex {
 
 impl AiPreviewSpatialIndex {
     fn build(
-        key: (usize, usize, usize),
+        key: std::sync::Weak<crate::ai_agent::AiPendingPreview>,
         rects: &[(u32, u32, u32, u32)],
         cells: &[(u32, u32, String, String)],
     ) -> Self {
@@ -970,15 +970,13 @@ fn ai_preview_spatial_index(
     ctx: &egui::Context,
     preview: &std::sync::Arc<crate::ai_agent::AiPendingPreview>,
 ) -> std::sync::Arc<AiPreviewSpatialIndex> {
-    let key = (
-        std::sync::Arc::as_ptr(preview) as usize,
-        preview.rects.len(),
-        preview.cells.len(),
-    );
+    // A Weak holds only the allocation identity. Replacing the preview
+    // (including Arc::make_mut) cannot reuse the old cache's address.
+    let key = std::sync::Arc::downgrade(preview);
     let cache_id = egui::Id::new("ai_preview_spatial_index_cache");
     if let Some(cached) = ctx.data(|d| {
         d.get_temp::<std::sync::Arc<AiPreviewSpatialIndex>>(cache_id)
-            .filter(|c| c.key == key)
+            .filter(|c| c.key.ptr_eq(&key))
     }) {
         return cached;
     }
@@ -1006,7 +1004,7 @@ mod ai_preview_spatial_tests {
             (50_000, 1, "old".into(), "new".into()),
             (50_000, 6, "a".into(), "b".into()),
         ];
-        let idx = AiPreviewSpatialIndex::build((1, rects.len(), cells.len()), &rects, &cells);
+        let idx = AiPreviewSpatialIndex::build(std::sync::Weak::new(), &rects, &cells);
         let mut hit = Vec::new();
         idx.visit_row_range(50_000, 50_010, |e| hit.push(e));
         // 仅命中 50000..=50010 的偶数行（6 个）+ 跨行矩形 (10,5,60000,7)

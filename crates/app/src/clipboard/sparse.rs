@@ -321,9 +321,9 @@ impl SheetApp {
 
     /// Runs the waiting command on what the worker read. The caller has checked the target and
     /// restored the selection the command was given for.
-    pub(super) fn run_waiting_paste(&mut self, reading: Reading, copied: Copied) {
-        let Reading { command, stamp, wants, .. } = reading;
-        if !Stamp::now().same_copy(stamp) {
+    pub(super) fn run_waiting_paste(&mut self, reading: Reading, (copied, stamp): (Copied, Stamp)) {
+        let Reading { command, wants, .. } = reading;
+        if Stamp::now() != stamp {
             self.set_status_warn(foreign::changed_message());
             return;
         }
@@ -371,7 +371,7 @@ impl SheetApp {
     pub(crate) fn poll_background_paste(&mut self) {
         enum Arrived {
             Parsed(BackgroundPastePayload),
-            Read(Copied),
+            Read((Copied, Stamp)),
         }
         let Some(paste) = &self.clipboard.bg_paste else { return };
         let recv_res = match &paste.result {

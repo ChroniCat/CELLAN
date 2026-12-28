@@ -1129,27 +1129,43 @@ impl SheetApp {
         for done in completed {
             let verb = if done.copy { "复制" } else { "移动" };
             if !done.copy {
-                if self.doc_uid == done.src_doc_uid {
-                    if let Some(pos) = self
-                        .wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.identity == done.src_sheet_identity)
-                        && self.wb.sheets.len() > 1
+                // The other book accepted the previous snapshot. A newly
+                // opened editor still belongs to the user, not this receipt.
+                let clear_source = |app: &mut Self| {
+                    if app.doc_uid != done.src_doc_uid
+                        || app.doc_gen != done.src_doc_gen
+                        || app.wb.sheets.len() < 2
+                        || app.net.as_ref().is_some_and(|n| n.pending_structure())
                     {
-                        crate::structural_ops::delete_sheet_immediate(self, pos);
+                        return false;
                     }
-                } else if let Some(src_tab) = self.workspace.tabs.iter().position(|t| {
-                    matches!(t, TabSlot::Parked(d) if d.core.doc_uid == done.src_doc_uid)
-                }) {
-                    let src_id = done.src_sheet_identity;
-                    let _ = self.with_parked_doc_shielded(src_tab, |app| {
-                        if let Some(pos) = app.wb.sheets.iter().position(|s| s.identity == src_id)
-                            && app.wb.sheets.len() > 1
-                        {
-                            crate::structural_ops::delete_sheet_immediate(app, pos);
-                        }
-                    });
+                    let Some(pos) = app.wb.sheets.iter().position(|s| {
+                        s.identity == done.src_sheet_identity && *s.cell_version() == done.src_cells
+                    }) else {
+                        return false;
+                    };
+                    let before = app.wb.sheets.len();
+                    crate::structural_ops::delete_sheet_immediate(app, pos);
+                    app.wb.sheets.len() < before
+                        || app.net.as_ref().is_some_and(|n| n.pending_structure())
+                };
+                let submitted = if self.doc_uid == done.src_doc_uid {
+                    !crate::doc_io::tabs::foreground_input_pending(self) && clear_source(self)
+                } else if self.editor.edit_doc_uid != Some(done.src_doc_uid)
+                    && let Some(src_tab) = self.workspace.tabs.iter().position(|t| {
+                        matches!(t, TabSlot::Parked(d) if d.core.doc_uid == done.src_doc_uid)
+                    })
+                {
+                    self.with_parked_doc_shielded(src_tab, clear_source).unwrap_or(false)
+                } else {
+                    false
+                };
+                if !submitted {
+                    self.set_status_warn(format!(
+                        "已将「{}」复制到「{}」。源工作簿已变化或当前无法移出，未继续删除原表，请核对两份内容",
+                        done.placed_name, done.dst_title
+                    ));
+                    continue;
                 }
             }
             self.set_status_info(format!(

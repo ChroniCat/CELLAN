@@ -526,6 +526,7 @@ impl CfRuleOp {
 #[derive(Clone, Debug)]
 pub(crate) struct CfRuleDlgState {
     pub edit_target: Option<(usize, usize)>,
+    source: Option<crate::data_dialogs_ui::CfDraftSource>,
     pub edit_extra_members: Vec<(usize, usize)>,
     pub sqref: String,
     pub op: CfRuleOp,
@@ -1681,49 +1682,63 @@ fn render_sheet_rect_to_rgba(wb: &Workbook, si: usize, rect: (u32, u32, u32, u32
     // 避免超大图导致 OOM：最多截取 60 行 × 30 列
     r2 = r2.min(r1 + 59);
     c2 = c2.min(c1 + 29);
-    render_sheet_lines_to_rgba(wb, PictureGrid::Sheet(si), (r1..=r2).collect(), (c1..=c2).collect())
-}
-
-enum PictureGrid<'a> {
-    Sheet(usize),
-    Matrix(&'a [Vec<(Cell, u16)>]),
+    render_sheet_lines_to_rgba(wb, si, (r1..=r2).collect(), (c1..=c2).collect())
 }
 
 /// `rows` and `cols` are absolute and may have gaps (several copied areas).
 fn render_sheet_lines_to_rgba(
-    wb: &Workbook,
-    source: PictureGrid<'_>,
-    mut rows: Vec<u32>,
-    mut cols: Vec<u32>,
+    wb: &Workbook, si: usize, rows: Vec<u32>, cols: Vec<u32>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    // A clipboard matrix has the default grid geometry, no sheet-level formats
-    // or merges. Read its cells directly without copying it into a temporary book.
-    let defaults;
-    let (sh, matrix) = match source {
-        PictureGrid::Sheet(si) => (wb.sheet(si), None),
-        PictureGrid::Matrix(matrix) => {
-            defaults = sheetcore::Sheet::new("Picture");
-            (&defaults, Some(matrix))
-        }
-    };
-    let matrix_cell = |r: u32, c: u32| matrix?.get(r as usize)?.get(c as usize);
-    let style_at = |r, c| matrix_cell(r, c).map_or_else(|| sh.style_of(r, c), |(_, sid)| *sid);
-    rows.truncate(60);
-    cols.truncate(30);
-    let (r1, c1) = (rows.first().copied().unwrap_or(0), cols.first().copied().unwrap_or(0));
-    let cols: Vec<u32> = cols
-        .into_iter()
-        .filter(|c| !sh.hidden_cols.contains(c) && sh.cols.size(*c) > 0.5)
-        .collect();
-    let rows: Vec<u32> = rows
-        .into_iter()
-        .filter(|r| !sh.hidden_rows.contains(r) && !sh.hidden_rows_user.contains(r) && sh.rows.size(*r) > 0.5)
-        .collect();
-    let cols = if cols.is_empty() { vec![c1] } else { cols };
-    let rows = if rows.is_empty() { vec![r1] } else { rows };
+    let sh = wb.sheet(si);
+    let rows = picture_axis(rows.into_iter().take(60), 12., |r| {
+        (sh.rows.size(r), sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r))
+    });
+    let cols = picture_axis(cols.into_iter().take(30), 16., |c| {
+        (sh.cols.size(c), sh.hidden_cols.contains(&c))
+    });
+    render_picture_grid(
+        rows, cols, &wb.styles, wb.date_system, &sh.merges,
+        |r, c| sh.get(r, c), |r, c| sh.style_of(r, c),
+    )
+}
 
-    let col_ws: Vec<f32> = cols.iter().map(|c| sh.cols.size(*c).max(16.0)).collect();
-    let row_hs: Vec<f32> = rows.iter().map(|r| sh.rows.size(*r).max(12.0)).collect();
+struct PictureAxis {
+    first: u32,
+    visible: Vec<u32>,
+    sizes: Vec<f32>,
+}
+
+fn picture_axis(
+    indices: impl Iterator<Item = u32>,
+    minimum: f32,
+    layout: impl Fn(u32) -> (f32, bool),
+) -> PictureAxis {
+    let mut indices = indices.peekable();
+    let first = indices.peek().copied().unwrap_or(0);
+    let (mut visible, mut sizes): (Vec<_>, Vec<_>) = indices.filter_map(|i| {
+        let (size, hidden) = layout(i);
+        (!hidden && size > 0.5).then(|| (i, size.max(minimum)))
+    }).unzip();
+    if visible.is_empty() {
+        visible.push(first);
+        sizes.push(layout(first).0.max(minimum));
+    }
+    PictureAxis { first, visible, sizes }
+}
+
+// Read the original sheet or the copied cell matrix directly. Neither
+// rendering path constructs a second workbook or writes cells.
+fn render_picture_grid<'a>(
+    rows: PictureAxis,
+    cols: PictureAxis,
+    styles: &sheetcore::style::StyleTable,
+    dates: sheetcore::model::DateSystem,
+    merges: &[(u32, u32, u32, u32)],
+    cell_at: impl Fn(u32, u32) -> Option<std::borrow::Cow<'a, Cell>>,
+    style_at: impl Fn(u32, u32) -> u16,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let PictureAxis { first: r1, visible: rows, sizes: row_hs } = rows;
+    let PictureAxis { first: c1, visible: cols, sizes: col_ws } = cols;
     let logical_w = col_ws.iter().sum::<f32>().max(24.0);
     let logical_h = row_hs.iter().sum::<f32>().max(18.0);
 
@@ -1788,20 +1803,20 @@ fn render_sheet_lines_to_rgba(
     // 2. 单元格背景（先普通格，再合并区域覆盖内部网格线）
     for (ri, &r) in rows.iter().enumerate() {
         for (ci, &c) in cols.iter().enumerate() {
-            let st = wb.styles.get(style_at(r, c));
+            let st = styles.get(style_at(r, c));
             if let Some(fill) = st.fill {
                 canvas.fill_rect(xs[ci] + 0.5, ys[ri] + 0.5, xs[ci + 1], ys[ri + 1], fill);
             }
         }
     }
-    for &(mr1, mc1, mr2, mc2) in &sh.merges {
+    for &(mr1, mc1, mr2, mc2) in merges {
         let (Some(ri1), Some(ci1)) = (row_pos(mr1.max(r1)), col_pos(mc1.max(c1))) else { continue };
         let ri2 = rows.iter().rposition(|&r| r <= mr2).unwrap_or(ri1);
         let ci2 = cols.iter().rposition(|&c| c <= mc2).unwrap_or(ci1);
         if ri2 < ri1 || ci2 < ci1 {
             continue;
         }
-        let st = wb.styles.get(sh.style_of(mr1, mc1));
+        let st = styles.get(style_at(mr1, mc1));
         let fill = st.fill.unwrap_or([255, 255, 255]);
         canvas.fill_rect(xs[ci1] + 0.5, ys[ri1] + 0.5, xs[ci2 + 1], ys[ri2 + 1], fill);
     }
@@ -1813,7 +1828,7 @@ fn render_sheet_lines_to_rgba(
     let latin_b = ttf_parser::Face::parse(crate::FONT_LATIN_BOLD, 0).expect("FONT_LATIN_BOLD");
 
     let merge_of = |r: u32, c: u32| -> Option<(u32, u32, u32, u32)> {
-        sh.merges
+        merges
             .iter()
             .find(|&&(a, b, cc, d)| r >= a && r <= cc && c >= b && c <= d)
             .copied()
@@ -1831,15 +1846,10 @@ fn render_sheet_lines_to_rgba(
             } else {
                 (xs[ci], ys[ri], xs[ci + 1], ys[ri + 1], r, c)
             };
-            let (cell, sid) = match matrix_cell(src_r, src_c) {
-                Some((cell, sid)) => (std::borrow::Cow::Borrowed(cell), *sid),
-                None => (match sh.get(src_r, src_c) {
-                    Some(cell) => cell,
-                    None => continue,
-                }, sh.style_of(src_r, src_c)),
-            };
-            let st = wb.styles.get(sid);
-            let text = sheetcore::style::format_cell_value_display(&cell.value, sid, &wb.styles, wb.date_system);
+            let Some(cell) = cell_at(src_r, src_c) else { continue };
+            let sid = style_at(src_r, src_c);
+            let st = styles.get(sid);
+            let text = sheetcore::style::format_cell_value_display(&cell.value, sid, styles, dates);
             if text.is_empty() {
                 continue;
             }
@@ -1897,7 +1907,7 @@ fn render_sheet_lines_to_rgba(
     let clip_all = [0.0, 0.0, px_w as f32, px_h as f32];
     for (ri, &r) in rows.iter().enumerate() {
         for (ci, &c) in cols.iter().enumerate() {
-            let st = wb.styles.get(style_at(r, c));
+            let st = styles.get(style_at(r, c));
             let x0 = xs[ci];
             let x1 = xs[ci + 1];
             let y0 = ys[ri];
@@ -1964,10 +1974,35 @@ impl SheetApp {
         render_sheet_rect_to_rgba(&self.wb, si, rect)
     }
 
-    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>]) -> Option<(u32, u32, Vec<u8>)> {
+    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>], clip: Option<&Clip>) -> Option<(u32, u32, Vec<u8>)> {
         let h = matrix.len().clamp(1, 60) as u32;
-        let w = matrix.iter().map(Vec::len).max().unwrap_or(1).clamp(1, 30) as u32;
-        render_sheet_lines_to_rgba(&self.wb, PictureGrid::Matrix(matrix), (0..h).collect(), (0..w).collect())
+        let w = matrix.iter().take(h as usize).map(Vec::len).max().unwrap_or(1).clamp(1, 30) as u32;
+        let layout = clip.and(self.clipboard.clip_outline.picture.as_ref());
+        let rows = picture_axis(0..h, 12., |r| {
+            layout.and_then(|l| l.rows.get(r as usize)).copied()
+                .unwrap_or((sheetcore::layout::DEFAULT_ROW_H, false))
+        });
+        let cols = picture_axis(0..w, 16., |c| {
+            layout.and_then(|l| l.cols.get(c as usize)).copied()
+                .unwrap_or((sheetcore::layout::DEFAULT_COL_W, false))
+        });
+        let mut merges = Vec::new();
+        if let Some(clip) = clip && layout.is_some() {
+            let (top, left, ..) = clip.rect;
+            merges.extend(clip.merges.iter().filter_map(|&(r, c, bottom, right)| {
+                (r >= top && c >= left && r - top < h && c - left < w)
+                    .then(|| (r - top, c - left, bottom - top, right - left))
+            }));
+        }
+        let get = |r: u32, c: u32| matrix.get(r as usize)?.get(c as usize);
+        render_picture_grid(
+            rows, cols,
+            layout.map_or(&self.wb.styles, |l| &l.styles),
+            layout.map_or(self.wb.date_system, |l| l.dates),
+            &merges,
+            |r, c| get(r, c).map(|(cell, _)| std::borrow::Cow::Borrowed(cell)),
+            |r, c| get(r, c).map_or(0, |(_, sid)| *sid),
+        )
     }
 
     fn render_clip_cells_to_rgba(&self, clip: &Clip) -> Option<(u32, u32, Vec<u8>)> {
@@ -1975,15 +2010,12 @@ impl SheetApp {
             let (r1, c1, r2, c2) = clip.rect;
             return render_sheet_lines_to_rgba(
                 range.book(),
-                PictureGrid::Sheet(0),
+                0,
                 clip.source_rows.as_ref().map_or_else(|| (r1..=r2).take(60).collect(), |rows| rows.iter().copied().take(60).collect()),
                 clip.source_cols.as_ref().map_or_else(|| (c1..=c2).take(30).collect(), |cols| cols.iter().copied().take(30).collect()),
             );
         }
-        if clip.source_rows.is_none() && clip.sheet < self.wb.sheets.len() && !clip.cells().is_empty() {
-            return self.render_range_to_rgba(clip.sheet, clip.rect);
-        }
-        self.render_matrix_to_rgba(clip.cells())
+        self.render_matrix_to_rgba(clip.cells(), Some(clip))
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
@@ -2058,6 +2090,7 @@ impl SheetApp {
                 let _ = cb.set_image(img);
             }
         }
+        self.clipboard.clip_seq = crate::current_os_clipboard_seq();
         self.status = if crate::i18n::is_en() {
             format!("Copied {label} as picture ({w}×{h} px)")
         } else {
@@ -2131,6 +2164,11 @@ impl SheetApp {
         if self.edit_blocked() || !self.object_edit_allowed(tr("粘贴为图片", "Paste as Picture")) {
             return;
         }
+        if self.clipboard.clip_pic.is_some()
+            && self.clipboard.clip_seq != crate::current_os_clipboard_seq()
+        {
+            self.clipboard.clip_pic = None;
+        }
         if self.clipboard.clip_pic.is_none()
             && self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Picture)
         {
@@ -2164,7 +2202,7 @@ impl SheetApp {
             if !ext.trim().is_empty() {
                 let mat = Self::parse_clip_text(&ext, self.wb.date_system).into_source_text();
                 if !mat.is_empty() {
-                    let Some((w, h, rgba)) = self.render_matrix_to_rgba(&mat) else {
+                    let Some((w, h, rgba)) = self.render_matrix_to_rgba(&mat, None) else {
                         self.status = selection_image_limit_message();
                         return;
                     };
@@ -4533,8 +4571,8 @@ impl SheetApp {
     //  定位 / 定位条件（WPS 一体化体验：引用 + 历史/名称/表格 + 全部 17 项条件同屏直达）
     // ========================================================================
 
-    fn format_goto_history_ref(&self, si: usize, r: u32, c: u32) -> Option<String> {
-        let sh = self.wb.sheets.get(si)?;
+    fn format_goto_history_ref(&self, sheet: u64, r: u32, c: u32) -> Option<String> {
+        let (si, sh) = self.wb.sheets.iter().enumerate().find(|(_, sh)| sh.identity == sheet && !sh.hidden)?;
         let addr = cell_name(r, c);
         if si == self.sheet_idx {
             Some(addr)
@@ -4569,7 +4607,7 @@ impl SheetApp {
             .iter()
             .rev()
             .find_map(|&(hsi, hr, hc)| {
-                if (hsi, hr, hc) != (self.sheet_idx, self.sel.0, self.sel.1) {
+                if (hsi, hr, hc) != (self.wb.sheet(self.sheet_idx).identity, self.sel.0, self.sel.1) {
                     self.format_goto_history_ref(hsi, hr, hc)
                 } else {
                     None
@@ -5838,8 +5876,9 @@ impl SheetApp {
         } else {
             cur_txt
         };
-        self.dialogs.cell_sheet.cf_rule_dlg = Some(CfRuleDlgState {
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(Box::new(CfRuleDlgState {
             edit_target: None,
+            source: None,
             edit_extra_members: Vec::new(),
             sqref: self.sel_sqref_string(),
             op,
@@ -5875,7 +5914,7 @@ impl SheetApp {
             icon_reverse: false,
             icon_show_value: true,
             icon_thresholds: cf_default_icon_thresholds("3TrafficLights1"),
-        });
+        }));
     }
 
     pub(crate) fn open_cf_new_rule_dlg(&mut self) {
@@ -5922,6 +5961,9 @@ impl SheetApp {
         let sqref = crate::data_dialogs_ui::format_cf_union_ranges(&coalesced);
         let mut st = CfRuleDlgState {
             edit_target: Some((bi, ri)),
+            source: Some(crate::data_dialogs_ui::CfDraftSource::capture(
+                self.doc_uid, sh.identity, &sh.cf.blocks, &sh.cf.dxfs, members,
+            )),
             edit_extra_members: extra_members,
             sqref,
             op: CfRuleOp::Greater,
@@ -6087,7 +6129,7 @@ impl SheetApp {
                 st.stop = false;
             }
         }
-        self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(Box::new(st));
     }
 
     pub(crate) fn draw_cf_rule_dlg(&mut self, ctx: &egui::Context) {
@@ -6968,6 +7010,17 @@ impl SheetApp {
                 let mut members = Vec::with_capacity(1 + st.edit_extra_members.len());
                 members.push((bi, ri));
                 members.extend(st.edit_extra_members.iter().copied());
+                let cf = &self.wb.sheet(self.sheet_idx).cf;
+                if !st.source.as_ref().is_some_and(|source| source.matches(
+                    self.doc_uid, sh_id, &cf.blocks, &cf.dxfs, &members,
+                )) {
+                    self.set_status_warn(tr(
+                        "原规则或应用范围已变化，已保留草稿。请核对并重新选择规则",
+                        "The original rule or range changed. Draft retained. Review and reselect the rule.",
+                    ));
+                    self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
+                    return;
+                }
                 let mut next_sel = Some((bi, ri));
                 if self.mutate_cf(tr("编辑条件格式规则", "Edit Conditional Formatting Rule"), |cf| {
                     if cf
@@ -8935,8 +8988,28 @@ mod clip_pixel_tests {
         let expected = a.render_range_to_rgba(0, (0, 0, 1, 1)).unwrap();
         a.wb.sheet_mut(0).rows.set(0, 80.);
         a.wb.sheet_mut(0).merges.merge_ranges(vec![(0, 0, 0, 1)]);
-        let actual = a.render_matrix_to_rgba(&matrix).unwrap();
+        let actual = a.render_matrix_to_rgba(&matrix, None).unwrap();
         assert_eq!((actual.0, actual.1), (expected.0, expected.1));
         assert!(actual.2 == expected.2);
+
+        // 同一张图经过普通复制后，换到样式表为空的新簿，逐像素核对。
+        a.wb.sheet_mut(0).cols.set(0, 113.5);
+        a.wb.sheet_mut(0).hidden_cols.insert(2);
+        a.sel = (0, 0);
+        a.sel_end = (1, 2);
+        let expected = a.render_range_to_rgba(0, (0, 0, 1, 2)).unwrap();
+        a.clip_copy(false, &ctx);
+        a.wb = Workbook::new_blank();
+        let clip = a.clipboard.clip.as_ref().unwrap();
+        assert!(clip.deferred.is_none());
+        assert_eq!(clip.merges, [(0, 0, 0, 1)]);
+        let actual = a.render_clip_cells_to_rgba(clip).unwrap();
+        assert_eq!((actual.0, actual.1), (expected.0, expected.1));
+        assert!(actual.2 == expected.2);
+        eprintln!("snapshot={}x{} identical_bytes={}", actual.0, actual.1, actual.2.len());
+        CASE.set(Some((3, 0)));
+        assert!(a.render_clip_cells_to_rgba(clip).is_none());
+        assert_eq!(CASE.get().unwrap().1, 0);
+        crate::clear_test_clipboard();
     }
 }

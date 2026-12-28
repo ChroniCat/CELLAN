@@ -2551,7 +2551,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                 }
                 Err(error) => {
-                    let foreign_host = crate::document_tasks::is_foreign_host_save_error(&error);
+                    let foreign_host = !new_path && crate::document_tasks::is_foreign_host_save_error(&error);
                     let parsed_foreign = foreign_host
                         .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
                         .flatten();
@@ -2891,7 +2891,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     }
                     Err(error) => {
                         let foreign_host =
-                            crate::document_tasks::is_foreign_host_save_error(&error);
+                            !new_path && crate::document_tasks::is_foreign_host_save_error(&error);
                         let parsed_foreign = foreign_host
                             .then(|| crate::document_tasks::parse_foreign_host_save_error(&error))
                             .flatten();

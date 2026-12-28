@@ -2477,3 +2477,167 @@ fn current_document_backup_never_submits_another_documents_unsent_note() {
         assert!(vault.list_snapshots(&doc_id_for_path(&a)).unwrap().is_empty());
     }
 }
+
+#[test]
+fn legacy_preview_export_and_open_are_scoped_to_the_selected_book() {
+    use sheetcore::backup::timeline;
+    let env = TestEnv::new("qv-legacy");
+    let ctx = egui::Context::default();
+    let prefs = UiPrefs::default();
+    let a = env.path("A.xlsx");
+    let b = env.path("B.xlsx");
+    let c = env.path("C.xlsx");
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    for (idx, path, label) in [(1, &a, "Alpha"), (2, &b, "Beta"), (3, &c, "Gamma")] {
+        let mut w = make_sample_book(idx as f64, label);
+        sheetcore::xlsx::save_atomic(path, &w).unwrap();
+        w.path = Some(path.clone());
+        capture_history(&vault, idx, Some(path), &w);
+    }
+    drop(vault);
+    let history = crate::version_history::storage_root().unwrap();
+    let clock = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+    };
+    let align = || {
+        let ms = clock().subsec_millis();
+        std::thread::sleep(Duration::from_millis((1010 - ms) as u64));
+    };
+    align();
+    timeline::capture(&history, &a).unwrap();
+    timeline::capture(&history, &b).unwrap();
+    align();
+    timeline::capture(&history, &c).unwrap();
+    let version_of = |p: &std::path::Path| {
+        timeline::list(&history, p)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+    };
+    let va = version_of(&a);
+    let vb = version_of(&b);
+    let vc = version_of(&c);
+    assert_eq!(va.stamp, vb.stamp);
+    assert_ne!(va.stamp, vc.stamp);
+    let active = ActiveDocContext {
+        has_active_doc: true,
+        version: version(1),
+        title: "A.xlsx".into(),
+        path: Some(a.clone()),
+        is_collab: false,
+        is_busy: false,
+        is_signed: false,
+        requires_modify_password: false,
+        is_encrypted: false,
+        lacks_local_open_password: false,
+        crash_orphans: &[],
+        prefs: &prefs,
+    };
+    let aid = doc_id_for_path(&a);
+    let poll = |s: &mut BackupCenterState| {
+        poll_until_idle(s, &ctx, Some(aid.clone()), Some(a.clone()), &prefs)
+    };
+    let refresh = |s: &mut BackupCenterState| {
+        s.trigger_refresh(Some(&ctx), Some(aid.clone()), Some(a.clone()), &prefs)
+    };
+    let act = |s: &mut BackupCenterState, ac: BackupCenterAction| {
+        s.handle_ui_actions(&ctx, &active, Some(aid.clone()), vec![ac])
+    };
+    let select = |s: &mut BackupCenterState, id: &str| {
+        s.ui_state.selected_doc_id = Some(id.to_owned());
+        s.ui_state.selected_snap_key = None;
+        act(s, BackupCenterAction::SelectDoc(id.to_owned()));
+    };
+    let mut s = BackupCenterState::default();
+    s.open_window(Some(BackupCenterTab::AllBackups), true, 0);
+    refresh(&mut s);
+    poll(&mut s);
+    assert_eq!(s.docs.len(), 3);
+    select(&mut s, &aid);
+    poll(&mut s);
+
+    for (p, label) in [(&b, "Beta"), (&c, "Gamma")] {
+        s.open_window(Some(BackupCenterTab::AllBackups), true, 0);
+        refresh(&mut s);
+        poll(&mut s);
+        let id = doc_id_for_path(p);
+        select(&mut s, &id);
+        poll(&mut s);
+        let item = s
+            .selected_doc_snapshots
+            .iter()
+            .find(|i| i.doc_id == id && i.is_legacy_clv)
+            .unwrap()
+            .clone();
+        let snap = item.snap_id.clone();
+        assert_eq!(item.legacy_path.as_ref(), Some(p));
+        let other_snap = s.current_doc_snapshots.iter()
+            .find(|i| i.doc_id == aid && i.is_legacy_clv).unwrap().snap_id.clone();
+        assert_ne!(snap, other_snap);
+        let wrong = env.path("crossed.xlsx");
+        assert!(!s.dispatch_export_snapshot(Some(&ctx), id.clone(), other_snap, true, wrong.clone()));
+        assert!(!wrong.exists());
+        s.ui_state.selected_snap_key = Some((id.clone(), snap.clone()));
+        act(
+            &mut s,
+            BackupCenterAction::RequestPreview {
+                doc_id: id.clone(),
+                snap_id: snap.clone(),
+                password: None,
+            },
+        );
+        poll(&mut s);
+        let prev = s.preview.as_ref().unwrap();
+        assert_eq!(prev.doc_id, id);
+        assert!(prev.error.is_none());
+        assert_eq!(prev.rows[0][0], label);
+        let dest = env.path(&format!("copy-{label}.xlsx"));
+        assert!(s.dispatch_export_snapshot(
+            Some(&ctx),
+            id.clone(),
+            snap.clone(),
+            true,
+            dest.clone()
+        ));
+        poll(&mut s);
+        let copy = sheetcore::xlsx::load(&dest).unwrap();
+        let direct = env.path(&format!("verify-{label}.xlsx"));
+        version_of(p).export_new(&direct).unwrap();
+        let expected = sheetcore::xlsx::load(&direct).unwrap();
+        assert_eq!(expected.sheet(0).value(0, 0), Value::Text(label.into()));
+        assert_eq!(copy.sheet(0).value(0, 0), expected.sheet(0).value(0, 0));
+        let missing = env.path("missing.xlsx");
+        assert!(!s.dispatch_export_snapshot(
+            Some(&ctx),
+            id.clone(),
+            "absent-legacy-version".into(),
+            true,
+            missing.clone()
+        ));
+        assert!(!missing.exists());
+        act(
+            &mut s,
+            BackupCenterAction::OpenAsNewTab {
+                doc_id: id,
+                snap_id: snap,
+                is_legacy_clv: true,
+                legacy_path: item.legacy_path.clone(),
+            },
+        );
+        let tab = poll(&mut s)
+            .into_iter()
+            .find_map(|e| {
+                if let BackupHostEffect::OpenNewTab { book, title, .. } = e {
+                    Some((book, title))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(tab.1, item.title);
+        assert_eq!(tab.0.sheet(0).value(0, 0), expected.sheet(0).value(0, 0));
+    }
+}

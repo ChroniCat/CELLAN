@@ -34,7 +34,7 @@ use net_seeder::{
     UpdateSeederQueue, make_update_slice_payload,
 };
 use sheetcore::cell_shift_patch::{CellShiftOverlay, CellShiftPatch};
-use sheetcore::sync::CellShiftPhase;
+use sheetcore::sync::{CellShiftPhase, UpdateSliceMode};
 use sheetcore::tx::RoomTxPatch;
 pub const DEFAULT_PORT: u16 = 7878;
 
@@ -2595,7 +2595,7 @@ impl RoomRoster {
     }
 }
 
-// 仅在本进程内标识一次拉取，隔离重试、跨房间同站点下载和异步验签结果。
+// 由接收端分配，发给供种端并回传，隔离重试、跨房间同站点下载和异步验签结果。
 static NEXT_PEER_UPDATE_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 // M6: maximum legal CLNUPD01 PE overlay trailer bytes (`MAX_MANIFEST_BYTES + 4B len + 8B magic`).
@@ -2603,6 +2603,8 @@ const MAX_UPDATE_TRAILER_BYTES: u64 = crate::update::MAX_MANIFEST_BYTES as u64 +
 
 struct ActivePeerDownload {
     attempt: u64,
+    slice_mode: UpdateSliceMode,
+    legacy_seen: Arc<AtomicBool>,
     peer_site: u32,
     manifest: crate::update::SignedManifest,
     file: Option<std::fs::File>,
@@ -2641,6 +2643,7 @@ fn accept_incoming_update_slice(
     evt_tx: &EvtTx,
     from_site: u32,
     version: &str,
+    req_id: u64,
     offset: u64,
     total: u64,
     data_b64: &str,
@@ -2652,6 +2655,7 @@ fn accept_incoming_update_slice(
         evt_tx,
         from_site,
         version,
+        req_id,
         offset,
         total,
         data_b64,
@@ -2667,6 +2671,7 @@ fn accept_incoming_update_slice_with_credit(
     evt_tx: &EvtTx,
     from_site: u32,
     version: &str,
+    req_id: u64,
     offset: u64,
     total: u64,
     data_b64: &str,
@@ -2678,8 +2683,13 @@ fn accept_incoming_update_slice_with_credit(
     let attempt = {
         let mut g = lock_unpoison(dl_slot);
         let Some(dl) = g.as_ref() else { return };
-        if dl.peer_site != from_site || dl.manifest.version != version {
+        if dl.peer_site != from_site || dl.manifest.version != version
+            || !dl.slice_mode.accepts(dl.attempt, req_id)
+        {
             return;
+        }
+        if req_id == 0 {
+            dl.legacy_seen.store(true, Ordering::Release);
         }
         if total == 0 && done {
             g.take().unwrap().fail(evt_tx, "供种节点当前繁忙，请稍后重试");
@@ -5508,6 +5518,9 @@ pub struct Net {
     // An explicitly unavailable cursor must survive until completion too.
     staged_save_cursor: Mutex<Option<(u64, Option<(u64, usize)>)>>,
     peer_update_dl: Arc<Mutex<Option<ActivePeerDownload>>>,
+    // Per connection. Only the very first request for each sender and version
+    // can be matched without an echoed id. Track legacy replies through cancel.
+    peer_update_sources: Mutex<HashMap<(u32, String), Arc<AtomicBool>>>,
     update_seed_override: SharedUpdateSeed,
     seeder_queue: UpdateSeederQueue,
     host_media_catalog: Option<crate::collab_media::HostMediaCatalog>,
@@ -13287,8 +13300,20 @@ impl Net {
         if !crate::update::verify_manifest_sig(manifest) {
             return Err("更新清单签名无效，已拒绝请求".into());
         }
+        let source = (peer_site, manifest.version.clone());
+        let mut requested = lock_unpoison(&self.peer_update_sources);
+        let (slice_mode, legacy_seen) = match requested.get(&source) {
+            None => (UpdateSliceMode::PreferId, Arc::new(AtomicBool::new(false))),
+            Some(legacy) if legacy.load(Ordering::Acquire) => {
+                // Old senders and relays have no way to distinguish a late
+                // response from a new one on the same route.
+                return Err("此来源未提供下载请求编号，请切换来源或重新连接后重试。".into());
+            }
+            Some(legacy) => (UpdateSliceMode::RequireId, legacy.clone()),
+        };
         let attempt = NEXT_PEER_UPDATE_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let req = Msg::UpdatePull {
+            slice_mode,
             from_site: self.site,
             to_site: peer_site,
             version: manifest.version.clone(),
@@ -13304,6 +13329,8 @@ impl Net {
             .map_err(|e| format!("无法创建临时更新文件：{e}"))?;
         let next = ActivePeerDownload {
             attempt,
+            slice_mode,
+            legacy_seen: legacy_seen.clone(),
             peer_site,
             manifest: manifest.clone(),
             file: Some(file),
@@ -13341,6 +13368,7 @@ impl Net {
             self.cancel_peer_update(attempt);
             return Err("协作连接已关闭".into());
         }
+        requested.insert(source, legacy_seen);
         Ok(attempt)
     }
 
@@ -14168,23 +14196,19 @@ fn dispatch_host_cmd(
 struct HostUpdatePullLease {
     version: String,
     req_id: u64,
+    slice_mode: UpdateSliceMode,
     #[allow(dead_code)]
     granted_at: std::time::Instant,
 }
 
-type HostUpdatePullLeases = Arc<Mutex<HashMap<(u32, u32), HostUpdatePullLease>>>;
-
-/// Peeks `(from_site, to_site, version, done)` from a compact `UpdateSlice` (`0x09`) frame.
-fn peek_compact_update_slice_header(bytes: &[u8]) -> Option<(u32, u32, &str, bool)> {
-    let (from_site, to_site) = sheetcore::sync::peek_compact_update_slice_target(bytes)?;
-    let done = bytes[25] != 0;
-    let vlen = bytes[26] as usize;
-    if vlen == 0 || vlen > 32 || bytes.len() < 27 + vlen + 4 {
-        return None;
+impl HostUpdatePullLease {
+    fn matches_control(&self, version: &str, req_id: u64) -> bool {
+        self.version == version
+            && (self.req_id == req_id || (req_id == 0 && self.slice_mode == UpdateSliceMode::Legacy))
     }
-    let version = std::str::from_utf8(&bytes[27..27 + vlen]).ok()?;
-    Some((from_site, to_site, version, done))
 }
+
+type HostUpdatePullLeases = Arc<Mutex<HashMap<(u32, u32), HostUpdatePullLease>>>;
 
 /// M8: fast non-blocking check that an incoming `UpdatePull.version` matches this node's
 /// local seed version before enqueuing into `UpdateSeederQueue`.
@@ -14238,6 +14262,7 @@ fn abort_host_update_relay_route(
             &[],
             true,
             target_tx.is_compact_v3(),
+            lease.slice_mode.reply_id(lease.req_id),
         );
         let _ = target_tx.send_update_cancel_slice(cancel_payload);
     }
@@ -14341,6 +14366,7 @@ fn cleanup_peer_update_leases(
                 &[],
                 true,
                 target_tx.is_compact_v3(),
+                lease.slice_mode.reply_id(lease.req_id),
             );
             let _ = target_tx.send_update_cancel_slice(cancel_payload);
         } else if receiver_site == departed_site
@@ -15354,19 +15380,20 @@ fn host_initialized(
                                     // pull-lease verification, `(from_site, to_site)` route isolation,
                                     // and abort/cancel signaling on slow targets.
                                     if let Some(conn_site) = hello_site
-                                        && let Some((from_s, to_s, ver_str, is_done)) =
-                                            peek_compact_update_slice_header(&bytes)
-                                        && from_s == conn_site
-                                        && to_s != conn_site
-                                        && to_s != host_site_id
+                                        && let Some(slice) = sheetcore::sync::compact_update_slice(&bytes)
+                                        && slice.from_site == conn_site
+                                        && slice.to_site != conn_site
+                                        && slice.to_site != host_site_id
                                         && bytes.len() <= 390_000
                                     {
+                                        let (to_s, ver_str, is_done) = (slice.to_site, slice.version, slice.done);
                                         if let Some(target_tx) = peer_sender(&roster, to_s)
                                             && target_tx.is_compact_v3()
                                         {
                                             let lease_req_id = lock_unpoison(&update_pull_leases)
                                                 .get(&(conn_site, to_s))
-                                                .filter(|l| l.version == ver_str)
+                                                .filter(|l| l.version == ver_str
+                                                    && l.slice_mode.accepts(l.req_id, slice.req_id))
                                                 .map(|l| l.req_id);
                                             let Some(lease_req_id) = lease_req_id else {
                                                 // H19: drop unsolicited compact UpdateSlice without lease.
@@ -17908,6 +17935,7 @@ fn host_initialized(
                                 }
                             }
                             Msg::UpdatePull {
+                                slice_mode,
                                 from_site,
                                 to_site,
                                 version,
@@ -17927,6 +17955,7 @@ fn host_initialized(
                                     let peer_tx_cancel = tx.clone();
                                     let use_compact_bin = peer_tx.compact_v3.clone();
                                     seeder_queue.enqueue(UpdateSeedJob {
+                                        slice_mode,
                                         my_site: host_site_id,
                                         to_site: conn_site,
                                         req_version: version,
@@ -17950,6 +17979,7 @@ fn host_initialized(
                                     lock_unpoison(&update_pull_leases).insert(
                                         (to_site, conn_site),
                                         HostUpdatePullLease {
+                                            slice_mode,
                                             version: version.clone(),
                                             req_id,
                                             granted_at: std::time::Instant::now(),
@@ -17957,6 +17987,7 @@ fn host_initialized(
                                     );
                                     relay_queue.clear_route(to_site, conn_site);
                                     if let Ok(fwd) = serde_json::to_string(&Msg::UpdatePull {
+                                        slice_mode,
                                         from_site: conn_site,
                                         to_site,
                                         version,
@@ -17982,11 +18013,13 @@ fn host_initialized(
                                 } else {
                                     {
                                         let mut leases = lock_unpoison(&update_pull_leases);
-                                        if leases.get(&(to_site, conn_site)).is_some_and(|l| {
-                                            req_id == 0 || l.req_id == req_id
-                                        }) {
-                                            leases.remove(&(to_site, conn_site));
+                                        if leases.get(&(to_site, conn_site))
+                                            .is_some_and(|l| !l.matches_control(&version, req_id))
+                                        {
+                                            // An older cancellation must not clear a retry's relay queue.
+                                            continue;
                                         }
+                                        leases.remove(&(to_site, conn_site));
                                     }
                                     relay_queue.clear_route(to_site, conn_site);
                                     if let Some(target_tx) = lock_unpoison(&roster).sender_of(to_site)
@@ -18024,10 +18057,7 @@ fn host_initialized(
                                 } else {
                                     let lease_ok = lock_unpoison(&update_pull_leases)
                                         .get(&(to_site, conn_site))
-                                        .is_some_and(|l| {
-                                            l.version == version
-                                                && (req_id == 0 || l.req_id == req_id)
-                                        });
+                                        .is_some_and(|l| l.matches_control(&version, req_id));
                                     if lease_ok
                                         && let Some(target_tx) =
                                             lock_unpoison(&roster).sender_of(to_site)
@@ -18046,6 +18076,7 @@ fn host_initialized(
                                 }
                             }
                             Msg::UpdateSlice {
+                                req_id,
                                 from_site,
                                 to_site,
                                 version,
@@ -18069,6 +18100,7 @@ fn host_initialized(
                                         &evt_tx,
                                         conn_site,
                                         &version,
+                                        req_id,
                                         offset,
                                         total,
                                         &data_b64,
@@ -18106,7 +18138,7 @@ fn host_initialized(
                                     // `(seeder=conn_site, receiver=to_site, version)` pull lease.
                                     let lease_req_id = lock_unpoison(&update_pull_leases)
                                         .get(&(conn_site, to_site))
-                                        .filter(|l| l.version == version)
+                                        .filter(|l| l.version == version && l.slice_mode.accepts(l.req_id, req_id))
                                         .map(|l| l.req_id);
                                     let Some(lease_req_id) = lease_req_id else {
                                         continue;
@@ -18140,6 +18172,7 @@ fn host_initialized(
                                                 slice_bytes,
                                                 done,
                                                 target_compact,
+                                                req_id,
                                             ))
                                         };
                                         if let Some(payload) = payload_opt {
@@ -18517,6 +18550,7 @@ fn host_initialized(
         audit_sync_sender: AuditSyncSender::default(),
         staged_save_cursor: Mutex::new(None),
         peer_update_dl: host_update_dl_for_self,
+        peer_update_sources: Mutex::new(HashMap::new()),
         update_seed_override: host_seed_override_for_self,
         seeder_queue: host_seeder_for_self,
         host_media_catalog: Some(host_media_catalog_for_self),
@@ -20868,6 +20902,7 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::UpdatePull {
+                            slice_mode,
                             from_site,
                             to_site,
                             version,
@@ -20887,6 +20922,7 @@ fn join_session_with_preauth_timeout(
                                 let conn_alive_cancel = conn_alive.clone();
                                 let use_compact_bin = host_compact_flag.clone();
                                 client_seeder_queue.enqueue(UpdateSeedJob {
+                                    slice_mode,
                                     my_site: site,
                                     to_site: from_site,
                                     req_version: version,
@@ -20990,6 +21026,7 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::UpdateSlice {
+                            req_id,
                             from_site,
                             to_site,
                             version,
@@ -21009,6 +21046,7 @@ fn join_session_with_preauth_timeout(
                                     &evt_tx,
                                     from_site,
                                     &version,
+                                    req_id,
                                     offset,
                                     total,
                                     &data_b64,
@@ -21365,6 +21403,7 @@ fn join_session_with_preauth_timeout(
         audit_sync_sender: AuditSyncSender::default(),
         staged_save_cursor: Mutex::new(None),
         peer_update_dl: client_update_dl_for_net,
+        peer_update_sources: Mutex::new(HashMap::new()),
         update_seed_override: client_seed_override_for_net,
         seeder_queue: client_seeder_for_net,
         host_media_catalog: None,
@@ -22614,6 +22653,126 @@ mod integrity_tests {
 
     #[cfg(windows)]
     #[test]
+    fn retry_ignores_first_chunk_and_busy_notice_from_the_last_attempt() {
+        let env = crate::test_env::TestEnv::new("peer-retry-order");
+        let key = crate::update::cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &key.pubkey_hex);
+        let (manifest, exe) =
+            crate::update::make_test_signed_release(&key, "99.6", b"status", "分片交错");
+        let (net, _) = host_for_test(1, "Host", "retry-order.xlsx", "pw");
+        let (tx, rx) = channel();
+        let (events, _) = EvtTx::new(tx, false);
+        let first = net.request_peer_update(2, &manifest).unwrap();
+        net.cancel_peer_update(first);
+        let current = net.request_peer_update(2, &manifest).unwrap();
+        let lease = HostUpdatePullLease {
+            version: manifest.version.clone(),
+            req_id: current,
+            slice_mode: UpdateSliceMode::RequireId,
+            granted_at: std::time::Instant::now(),
+        };
+        assert!(!lease.matches_control(&manifest.version, first));
+        assert!(!lease.matches_control(&manifest.version, 0));
+        assert!(lease.matches_control(&manifest.version, current));
+        let half = exe.len() / 2;
+        let deliver = |id, total, data: &[u8], done| {
+            accept_incoming_update_slice(
+                &net.peer_update_dl, &events, 2, &manifest.version, id, 0, total, "", data, done,
+            );
+        };
+        let total = exe.len() as u64;
+        for old in [first, 0] {
+            deliver(old, 0, &[], true);
+            deliver(old, total, &exe[..half], false);
+        }
+        {
+            let slot = lock_unpoison(&net.peer_update_dl);
+            let active = slot.as_ref().unwrap();
+            assert_eq!(active.attempt, current);
+            assert_eq!(active.written, 0);
+            assert_eq!(active.expected_total, None);
+        }
+        assert!(rx.try_recv().is_err());
+
+        deliver(current, total, &exe[..half], false);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == current));
+        deliver(first, 0, &[], true);
+        deliver(first, total, &exe[..half], false);
+        assert_eq!(lock_unpoison(&net.peer_update_dl).as_ref().unwrap().written, half as u64);
+        assert!(rx.try_recv().is_err());
+        deliver(current, 0, &[], true);
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateFailed(id, _)) if id == current));
+        assert!(lock_unpoison(&net.peer_update_dl).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retry_after_cancellation_reaches_the_same_seeder_through_the_host() {
+        let env = crate::test_env::TestEnv::new("peer-retry-relay");
+        let key = crate::update::cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &key.pubkey_hex);
+        let (manifest, exe) = crate::update::make_test_signed_release(
+            &key, "99.6", &vec![17; 420 * 1024], "同版本重试",
+        );
+        let seed = env.path("retry.bundle");
+        std::fs::write(&seed, &exe).unwrap();
+        let (_host, port) = host_for_test(1, "Host", "retry-relay.xlsx", "pw");
+        let addr = format!("127.0.0.1:{port}");
+        let peer = |site, name: &str| {
+            let net = join(site, name.into(), "retry-relay.xlsx".into(), &addr, "pw".into()).unwrap();
+            assert!(wait_event(&net, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
+            net
+        };
+        let seeder = peer(2, "Seeder");
+        let receiver = peer(3, "Receiver");
+        seeder.set_update_bundle_for_test(seed, manifest.clone());
+        let first = receiver.request_peer_update(2, &manifest).unwrap();
+        receiver.cancel_peer_update(first);
+        let retry = receiver.request_peer_update(2, &manifest).unwrap();
+        assert_ne!(retry, first);
+        let result = wait_event(&receiver, 8000, |e| matches!(e,
+            NetEvent::PeerUpdateReady { attempt, .. } | NetEvent::PeerUpdateFailed(attempt, _)
+                if *attempt == retry
+        ));
+        match result {
+            Some(NetEvent::PeerUpdateReady { verified_exe, .. }) => {
+                assert_eq!(std::fs::read(&verified_exe).unwrap(), exe);
+            }
+            other => panic!("同一来源重试未完成: {other:?}"),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn untagged_first_pull_can_finish_but_retry_requires_a_fresh_route() {
+        let env = crate::test_env::TestEnv::new("peer-retry-legacy");
+        let key = crate::update::cng::TestKeyPair::generate();
+        env.sc("SC_UPDATE_PUBKEY", &key.pubkey_hex);
+        let (manifest, exe) =
+            crate::update::make_test_signed_release(&key, "99.6", b"status", "旧版中继");
+        let (net, _) = host_for_test(1, "Host", "retry-legacy.xlsx", "pw");
+        let (tx, rx) = channel();
+        let (events, _) = EvtTx::new(tx, false);
+        let first = net.request_peer_update(2, &manifest).unwrap();
+        accept_incoming_update_slice(
+            &net.peer_update_dl, &events, 2, &manifest.version, 0, 0, exe.len() as u64, "", &exe, true,
+        );
+        assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == first));
+        let NetEvent::PeerUpdateReady { attempt, verified_exe, .. } =
+            rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("旧版首试失败") };
+        assert_eq!(attempt, first);
+        assert_eq!(std::fs::read(&verified_exe).unwrap(), exe);
+        let reason = net.request_peer_update(2, &manifest).unwrap_err();
+        assert!(reason.contains("重新连接"));
+        assert!(lock_unpoison(&net.peer_update_dl).is_none());
+        let from_other_site = net.request_peer_update(3, &manifest).unwrap();
+        net.cancel_peer_update(from_other_site);
+        assert!(lock_unpoison(&net.peer_update_dl).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn peer_update_retry_isolates_staging_and_ignores_stale_cancellation() {
         let env = crate::test_env::TestEnv::new("peer-update-retry");
         let key = crate::update::cng::TestKeyPair::generate();
@@ -22624,9 +22783,9 @@ mod integrity_tests {
         let (tx, rx) = channel();
         let (events, _) = EvtTx::new(tx, false);
         let path = || lock_unpoison(&net.peer_update_dl).as_ref().unwrap().part_path.clone();
-        let deliver = |offset: u64, data: &[u8], done: bool| {
+        let deliver = |id, offset: u64, data: &[u8], done: bool| {
             accept_incoming_update_slice(
-                &net.peer_update_dl, &events, 2, &manifest.version, offset, exe.len() as u64,
+                &net.peer_update_dl, &events, 2, &manifest.version, id, offset, exe.len() as u64,
                 "", data, done,
             );
         };
@@ -22634,7 +22793,7 @@ mod integrity_tests {
         let first = net.request_peer_update(2, &manifest).unwrap();
         let old_path = path();
         let half = exe.len() / 2;
-        deliver(0, &exe[..half], false);
+        deliver(first, 0, &exe[..half], false);
         net.cancel_peer_update(first);
         assert!(!old_path.exists());
 
@@ -22644,13 +22803,15 @@ mod integrity_tests {
         assert_ne!(old_path, retry_path);
         // 旧进度已入队，旧尾块和旧取消请求晚于重试到达。
         assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == first));
-        deliver(half as u64, &exe[half..], true);
+        deliver(first, half as u64, &exe[half..], true);
+        // 即便标为本轮，首块之前的非零偏移也不能污染新请求。
+        deliver(retry, half as u64, &exe[half..], true);
         net.cancel_peer_update(first);
         assert_eq!(path(), retry_path);
         assert!(retry_path.exists());
         assert!(rx.try_recv().is_err());
 
-        deliver(0, &exe, true);
+        deliver(retry, 0, &exe, true);
         assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == retry));
         let NetEvent::PeerUpdateReady { attempt, verified_exe, .. } =
             rx.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("更新包校验失败") };
@@ -22660,7 +22821,7 @@ mod integrity_tests {
 
         let failed = net.request_peer_update(2, &manifest).unwrap();
         let failed_path = path();
-        deliver(0, &exe[..half], true);
+        deliver(failed, 0, &exe[..half], true);
         assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateProgress { attempt, .. }) if attempt == failed));
         assert!(matches!(rx.try_recv(), Ok(NetEvent::PeerUpdateFailed(id, _)) if id == failed));
         assert!(!failed_path.exists());
@@ -24760,6 +24921,8 @@ mod integrity_tests {
         let file = std::fs::File::create(&part_path).unwrap();
         let dl_slot = Arc::new(Mutex::new(Some(ActivePeerDownload {
             attempt: 1,
+            slice_mode: UpdateSliceMode::PreferId,
+            legacy_seen: Arc::new(AtomicBool::new(false)),
             peer_site: 2,
             manifest: crate::update::SignedManifest {
                 version: "99.1".into(),
@@ -24781,7 +24944,7 @@ mod integrity_tests {
         let (tx, rx) = channel();
         let (evt_tx, _wake) = EvtTx::new(tx, false);
         // Site 3 sends invalid base64 claiming version "99.1": must NOT abort site 2's download!
-        accept_incoming_update_slice(&dl_slot, &evt_tx, 3, "99.1", 0, 16, "!!!bad!!!", &[], false);
+        accept_incoming_update_slice(&dl_slot, &evt_tx, 3, "99.1", 0, 0, 16, "!!!bad!!!", &[], false);
         assert!(dl_slot.lock().unwrap().is_some(), "unrelated peer must not abort active download");
         assert!(rx.try_recv().is_err());
         assert!(part_path.exists());
@@ -30710,7 +30873,7 @@ mod ocr_net_transport_tests {
             assert_eq!(sender.try_send_update_slice(&filler), TrySendSliceOutcome::Sent);
         }
         assert_eq!(sender.try_send_update_slice(&filler), TrySendSliceOutcome::Full);
-        let cancel_p = make_update_slice_payload(1, 2, "99.8", 0, 0, &[], true, false);
+        let cancel_p = make_update_slice_payload(1, 2, "99.8", 0, 0, &[], true, false, 0);
         assert!(
             sender.send_update_cancel_slice(cancel_p),
             "M7: cancel sentinel must bypass full LOW_PRIO_UPDATE_CAP"
@@ -30743,6 +30906,7 @@ mod ocr_net_transport_tests {
             &events,
             2,
             &manifest.version,
+            a1,
             0,
             manifest.size + MAX_UPDATE_TRAILER_BYTES + 1,
             "",
@@ -30760,6 +30924,7 @@ mod ocr_net_transport_tests {
             &events,
             2,
             &manifest.version,
+            a2,
             0,
             full_exe.len() as u64,
             "",
@@ -30777,6 +30942,7 @@ mod ocr_net_transport_tests {
             &events,
             2,
             &manifest.version,
+            a3,
             0,
             full_exe.len() as u64,
             "",
@@ -30788,6 +30954,7 @@ mod ocr_net_transport_tests {
             &events,
             2,
             &manifest.version,
+            a3,
             16,
             full_exe.len() as u64 + 1,
             "",
@@ -30903,6 +31070,7 @@ mod ocr_net_transport_tests {
         // Now peer 3 sends UpdatePull -> lease granted -> peer 2's slice IS relayed to peer 3!
         let _ = r3.get_ref().set_read_timeout(Some(Duration::from_secs(3)));
         let pull = Msg::UpdatePull {
+            slice_mode: UpdateSliceMode::Legacy,
             from_site: 3,
             to_site: 2,
             version: manifest.version.clone(),
@@ -30961,6 +31129,7 @@ mod ocr_net_transport_tests {
         // A receiver without flow control (every released client) that stops reading overflows the
         // relay. The host has to give up on that download, and must not lock itself up doing so.
         let pull_old = Msg::UpdatePull {
+            slice_mode: UpdateSliceMode::Legacy,
             from_site: 3,
             to_site: 2,
             version: manifest.version.clone(),
@@ -31013,6 +31182,7 @@ mod ocr_net_transport_tests {
             (2, 3),
             HostUpdatePullLease {
                 version: manifest.version.clone(),
+                slice_mode: UpdateSliceMode::Legacy,
                 req_id: 88,
                 granted_at: std::time::Instant::now(),
             },

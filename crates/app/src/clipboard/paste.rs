@@ -2221,6 +2221,7 @@ impl SheetApp {
         raw: Vec<u8>,
         fallback_text: Option<String>,
         allow_bg: bool,
+        direct_copy: Option<super::foreign::Stamp>,
     ) -> bool {
         let date_system = self.wb.date_system;
         let nul_len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -2235,6 +2236,16 @@ impl SheetApp {
         if allow_bg && frag.len() > BG_HTML_PARSE_THRESHOLD_BYTES {
             let mb = frag.len() as f64 / (1024.0 * 1024.0);
             let tx = self.begin_background_paste_payload(false, None);
+            // Copy the fallback from the same acquisition, not a later OS
+            // clipboard after parsing the HTML. Direct reads without a worker
+            // must still match the generation that supplied the HTML.
+            let fallback_raw = if fallback_text.as_ref().is_some_and(|s| !s.is_empty()) {
+                None
+            } else if super::foreign::running() {
+                super::foreign::take_html_fallback()
+            } else {
+                None
+            };
             self.status = format!("正在后台解析剪贴板 HTML 数据（{mb:.1} MB）…");
             crate::bg_gate::spawn_named("cellan-clipboard-paste", move || {
                 let res = match office_clipboard::parse_raw_html_checked(&raw) {
@@ -2247,38 +2258,19 @@ impl SheetApp {
                             Self::parse_tsv_checked(&t, date_system, MAX_TSV_INPUT_BYTES, MAX_TSV_PARSE_CELLS)
                                 .map(super::sparse::BackgroundPastePayload::Tsv)
                         } else {
-                            #[cfg(not(test))]
-                            {
-                                match office_clipboard::read_raw_unicode_text_checked(
-                                    MAX_TSV_INPUT_BYTES,
-                                ) {
-                                    Some(office_clipboard::RawTextRead::TooLarge {
-                                        actual_bytes,
-                                        limit_bytes,
-                                    }) => Err(format_tsv_size_limit_msg(
-                                        actual_bytes,
-                                        limit_bytes,
-                                    )),
-                                    Some(office_clipboard::RawTextRead::Utf16(words)) => {
-                                        let decoded = String::from_utf16_lossy(&words);
-                                        if decoded.is_empty() {
-                                            Err("剪贴板中没有可粘贴的表格数据".to_string())
-                                        } else {
-                                            Self::parse_tsv_checked(
-                                                &decoded,
-                                                date_system,
-                                                MAX_TSV_INPUT_BYTES,
-                                                MAX_TSV_PARSE_CELLS,
-                                            )
-                                            .map(super::sparse::BackgroundPastePayload::Tsv)
-                                        }
-                                    }
-                                    None => Err("剪贴板中没有可粘贴的表格数据".to_string()),
+                            match fallback_raw.or_else(|| direct_copy.and_then(|s| s.read_text_if_current())) {
+                                Some(office_clipboard::RawTextRead::TooLarge { actual_bytes, limit_bytes }) => {
+                                    Err(format_tsv_size_limit_msg(actual_bytes, limit_bytes))
                                 }
-                            }
-                            #[cfg(test)]
-                            {
-                                Err("剪贴板中没有可粘贴的表格数据".to_string())
+                                Some(office_clipboard::RawTextRead::Utf16(words)) if !words.is_empty() => {
+                                    Self::parse_tsv_checked(
+                                        &String::from_utf16_lossy(&words),
+                                        date_system,
+                                        MAX_TSV_INPUT_BYTES,
+                                        MAX_TSV_PARSE_CELLS,
+                                    ).map(super::sparse::BackgroundPastePayload::Tsv)
+                                }
+                                _ => Err("剪贴板中没有可粘贴的表格数据".to_string()),
                             }
                         }
                     }
@@ -2311,7 +2303,7 @@ impl SheetApp {
         if self.edit_blocked() {
             return false;
         }
-        self.handle_external_html_bytes(raw, None, true)
+        self.handle_external_html_bytes(raw, None, true, None)
     }
 
     fn try_paste_external_rich(
@@ -2369,13 +2361,14 @@ impl SheetApp {
             }
         }
         if !values_only && !skip_html && office_clipboard::has_html_format() {
+            let direct_copy = (!super::foreign::running()).then(super::foreign::Stamp::now);
             match office_clipboard::read_raw_html_checked() {
                 Some(office_clipboard::RawHtmlRead::TooLarge(limit)) => {
                     self.report_html_clipboard_limit(limit);
                     return true;
                 }
                 Some(office_clipboard::RawHtmlRead::Bytes(raw)) => {
-                    if self.handle_external_html_bytes(raw, fallback_text, allow_bg) {
+                    if self.handle_external_html_bytes(raw, fallback_text, allow_bg, direct_copy) {
                         return true;
                     }
                 }
@@ -3620,6 +3613,11 @@ impl SheetApp {
             return;
         }
 
+        // Committing the editor may have changed the very cells the move
+        // would clear. Resolve the source by identity before comparing it.
+        if !self.refresh_cut_sheet() {
+            return;
+        }
         let si = self.sheet_idx;
         let intervals = crate::ctx_menu_ops::selected_axis_intervals(&self.sel_rects(), is_col);
         let target = intervals.first().map_or(
@@ -3630,6 +3628,10 @@ impl SheetApp {
             let Some(clip) = self.clipboard.clip.as_ref() else {
                 return;
             };
+            if clip.cut && !self.cut_source_matches(clip) {
+                self.status = "剪切源内容已变化，请重新剪切后再插入".into();
+                return;
+            }
             let n = match kind {
                 crate::ctx_menu_ops::HeadClipInsertKind::CopiedRows(n)
                 | crate::ctx_menu_ops::HeadClipInsertKind::CutRows(n)
@@ -3646,7 +3648,13 @@ impl SheetApp {
         };
 
         // 1) 同表连续整行/整列剪切：直接走原子轴移动（离线/协作一致，单步撤销）
-        if clip_cut && !has_sparse_axis && src_sheet_opt == Some(si) {
+        if clip_cut && src_sheet_opt == Some(si) {
+            if has_sparse_axis {
+                // A contiguous permutation would move hidden records too.
+                // An insert alone would duplicate the visible records.
+                self.status = "无法在同一张表中插入不连续的剪切行或列，请先取消筛选或取消隐藏".into();
+                return;
+            }
             let (src_lo, src_hi) = if is_col {
                 (clip_rect.1, clip_rect.3)
             } else {

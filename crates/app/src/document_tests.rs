@@ -6243,6 +6243,9 @@ fn tab_switch_resets_object_selection_and_repeat_actions() {
     app.clipboard.border_brush = Some(BorderBrush::Outline);
     app.interaction.scroll_target = Some(Vec2::new(100.0, 200.0));
     app.editor.last_fill = Some(LastFillState {
+        stamp: crate::wps_tools::drag_flash::DragStamp::capture(
+            app.wb.sheet(0), app.doc_uid, app.doc_gen,
+        ),
         flash_guard: None,
         src_rect: (0, 0, 0, 0),
         fill_rect: (0, 0, 2, 0),
@@ -8874,4 +8877,63 @@ fn ocr_m3_tab_switch_preserves_queued_collab_notice_and_parked_open_aux_preserve
         tags.contains(&Some("audit_warn")),
         "parked open_aux must also record audit_warn, got {tags:?}"
     );
+}
+
+#[test]
+fn save_to_another_busy_path_must_not_pause_the_original_document() {
+    let env = crate::test_env::TestEnv::new("qv-save-other");
+    let source = env.path("a.xlsx");
+    let target = env.path("b.xlsx");
+    sheetcore::xlsx::save_atomic(&source, &book(11.)).unwrap();
+    sheetcore::xlsx::save_atomic(&target, &book(22.)).unwrap();
+    let msg = "检测到 Simulated（127.0.0.1:7878）正在主持此文件的实时协作，已阻止直接覆盖原文件；请先加入会话或使用「另存为」保存副本";
+    for other in [true, false] {
+        for background in [true, false] {
+            let mut a = app();
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.doc.collab.auto_share = false;
+            a.wb = sheetcore::xlsx::load(&source).unwrap();
+            let tx = delayed_save(
+                &mut a,
+                if other { &target } else { &source }.to_str().unwrap(),
+            );
+            if background {
+                a.open_in_new_tab(PathBuf::new());
+            }
+            tx.send(Err(msg.to_string())).unwrap();
+            a.poll_save();
+            let (wb, tasks, collab) = if background {
+                let d = parked(&a, 0);
+                (&d.core.wb, d.core.tasks.as_ref(), &d.state.collab)
+            } else {
+                (&a.wb, a.tasks.as_ref(), &a.doc.collab)
+            };
+            let blocked = crate::collab_session::doc_foreign_host_blocks_direct_save(
+                wb.path.as_ref(),
+                None,
+                tasks,
+                collab,
+            );
+            assert_eq!(wb.path.as_ref(), Some(&source));
+            assert_eq!(
+                tasks.foreign_host_autosave_paused_for(Some(&source)),
+                !other
+            );
+            assert_eq!(tasks.foreign_host_autosave_paused_for(Some(&target)), other);
+            assert_eq!(
+                collab.foreign_host_for_path(Some(&source)).is_some(),
+                !other
+            );
+            assert_eq!(blocked, !other);
+            assert_eq!(
+                sheetcore::xlsx::load(&source).unwrap().sheet(0).value(0, 0),
+                sheetcore::Value::Number(11.)
+            );
+            assert_eq!(
+                sheetcore::xlsx::load(&target).unwrap().sheet(0).value(0, 0),
+                sheetcore::Value::Number(22.)
+            );
+        }
+    }
 }

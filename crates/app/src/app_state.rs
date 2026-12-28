@@ -1512,14 +1512,15 @@ pub(crate) struct CellSheetDialogsState {
     pub(crate) cf_quick: bool,
     pub(crate) cf_v1: String,
     pub(crate) cf_v2: String,
-    pub(crate) cf_rule_dlg: Option<wps_menus::CfRuleDlgState>,
+    pub(crate) cf_rule_dlg: Option<Box<wps_menus::CfRuleDlgState>>,
     pub(crate) spark_dlg: Option<SparkDlg>,
     pub(crate) rich_dlg: Option<RichDlg>,
     pub(crate) hyper_dlg: Option<crate::small_dialogs::cell_sheet::HyperlinkDraft>,
     /// 非网页外部超链接（本地文件 / UNC / `file://` / 自定义协议）二次安全确认弹窗。
     pub(crate) hyper_confirm_dlg: Option<String>,
     pub(crate) symbol_dlg: bool,
-    pub(crate) rename_sheet: Option<(usize, String)>,
+    // Stable worksheet identity, never the mutable tab position.
+    pub(crate) rename_sheet: Option<(u64, String)>,
     pub(crate) sheet_move_dlg: Option<SheetMoveDlg>,
     pub(crate) size_dlg: Option<(bool, f32)>,
     pub(crate) zoom_dlg: Option<f32>,
@@ -1549,10 +1550,13 @@ pub(crate) struct ReviewDialogsState {
     pub(crate) zh_preview_variant: sheetcore::zhconv::Variant,
     pub(crate) proof_dlg: bool,
     pub(crate) proof_list: Vec<sheetcore::proof::ProofIssue>,
+    pub(crate) proof_scope: Option<crate::small_dialogs::review_security::ProofScope>,
+    pub(crate) proof_revision: u64,
     pub(crate) proof_rules: sheetcore::proof::ProofRules,
     pub(crate) proof_only_sel: bool,
     pub(crate) a11y_open: bool,
     pub(crate) a11y_list: Vec<sheetcore::a11y::Issue>,
+    pub(crate) a11y_scan_stamp: Option<u64>,
 }
 
 /// 8i. 保护、加密口令与数字签名对话框状态（7 字段）。
@@ -1620,6 +1624,7 @@ impl DialogsState {
         self.note.note_focus_requested = false;
         self.note.note_edit_anchor = None;
         self.note.note_reply_buf.clear();
+        self.note.note_editor_ui.reset();
 
         self.data.filter_popup = None;
         self.data.filter_expanded_years.clear();
@@ -1706,8 +1711,10 @@ impl DialogsState {
         self.review.zh_preview.clear();
         self.review.proof_dlg = false;
         self.review.proof_list.clear();
+        self.review.proof_scope = None;
         self.review.a11y_open = false;
         self.review.a11y_list.clear();
+        self.review.a11y_scan_stamp = None;
 
         self.security.protect_dlg = None;
         self.security.modify_password_prompt = None;

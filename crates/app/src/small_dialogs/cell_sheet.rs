@@ -819,6 +819,7 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
         .cloned();
     let mut meta = DvEditMeta {
         rects: rects.clone(),
+        preview_at: *ctx.sel,
         target: Some((sh.identity, sh.coordinate_revision())),
         ..Default::default()
     };
@@ -1050,6 +1051,7 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                     &mut ctx.data_dlg.dv_edit_meta,
                     &mut draft,
                 );
+                ctx.data_dlg.dv_edit_meta.preview_at = *ctx.sel;
                 target = dv_dialog_target(ctx.wb, &ctx.data_dlg.dv_edit_meta);
             }
             let mut tab = egui_ctx
@@ -1227,14 +1229,14 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                                         if draft.pill_style {
                                             let mut probe = draft.clone();
                                             probe.f1 = normalize_dv_list_source(ctx.wb, &probe.f1);
-                                            let preview_opts = sheetcore::dv::list_items_wb(
-                                                ctx.wb,
-                                                *ctx.sheet_idx,
-                                                &probe,
-                                                ctx.sel.0,
-                                                ctx.sel.1,
-                                            )
-                                            .unwrap_or_default();
+                                            let at = match target {
+                                                DvTarget::Stale => None,
+                                                DvTarget::Unpinned => Some((*ctx.sheet_idx, *ctx.sel)),
+                                                DvTarget::Sheet(si) => Some((si, ctx.data_dlg.dv_edit_meta.preview_at)),
+                                            };
+                                            let preview_opts = at.and_then(|(si, (r, c))| {
+                                                sheetcore::dv::list_items_wb(ctx.wb, si, &probe, r, c)
+                                            }).unwrap_or_default();
                                             crate::option_pills::show_dv_pill_color_editor(
                                                 ui,
                                                 &mut draft,
@@ -1910,16 +1912,32 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
         }
     });
     if apply {
-        let scope_ok = {
+        let (scope_ok, current) = {
             let ctx = host.ctx_mut();
-            d.doc_uid == ctx.doc_uid && d.sheet_id == ctx.wb.sheet(*ctx.sheet_idx).identity
+            let sh = ctx.wb.sheet(*ctx.sheet_idx);
+            (
+                d.doc_uid == ctx.doc_uid && d.sheet_id == sh.identity,
+                d.coordinates == sh.coordinate_revision()
+                    && d.source_cell.as_ref() == sh.get(d.r, d.c).as_deref()
+                    && d.source_runs.as_ref() == sh.rich.get(&(d.r, d.c)),
+            )
         };
         if !scope_ok {
+            host.ctx_mut().cell_sheet.rich_dlg = Some(d);
             *host.ctx_mut().status = tr(
                 "编辑目标已切换，请在原工作表重新打开富文本编辑",
                 "Target changed. Please reopen Rich Text on the original sheet.",
             )
             .into();
+            return;
+        }
+        if !current {
+            let ctx = host.ctx_mut();
+            ctx.cell_sheet.rich_dlg = Some(d);
+            *ctx.status = tr(
+                "单元格内容或格式已更新。请复制草稿后重新打开富文本编辑。",
+                "The cell or runs changed. Copy your draft and reopen Rich Text.",
+            ).into();
             return;
         }
         if host.prot_denied(
@@ -3700,11 +3718,15 @@ pub(crate) fn view_capture(
     sel: (u32, u32),
     name: &str,
 ) -> ui_prefs::SavedView {
+    let sheet = wb.sheet(sheet_idx);
+    let (saved_name, part) = wb.committed_sheet_binding(sheet.identity)
+        .map(|(name, part)| (name, Some(part)))
+        .unwrap_or((sheet.name(), None));
     ui_prefs::SavedView {
         name: name.to_string(),
-        sheet_name: wb.sheet(sheet_idx).name.clone(),
-        source_part: wb.sheet(sheet_idx).source_part.clone(),
-        sheet_identity: Some(wb.sheet(sheet_idx).identity),
+        sheet_name: saved_name.to_owned(),
+        source_part: part.map(str::to_owned),
+        sheet_identity: Some(sheet.identity),
         zoom,
         freeze: wb.sheet(sheet_idx).freeze,
         sel,
@@ -3822,6 +3844,7 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
         });
     if ok && !name.trim().is_empty() {
         let v = view_capture(ctx.wb, *ctx.sheet_idx, ctx.view.zoom, *ctx.sel, name.trim());
+        let persistent = ctx.wb.path.is_some() && v.source_part.is_some();
         // 同名覆盖
         if let Some(i) = ctx.analysis.views.iter().position(|x| x.name == v.name) {
             ctx.analysis.views[i] = v;
@@ -3830,9 +3853,13 @@ pub(crate) fn view_new_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::C
             ctx.analysis.views.push(v);
             ctx.analysis.view_active = Some(ctx.analysis.views.len() - 1);
         }
-        let key = views_key(ctx.wb);
-        ui_prefs::save_views(&key, &ctx.analysis.views);
-        *ctx.status = if en {
+        if persistent {
+            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
+        }
+        *ctx.status = if !persistent {
+            tr("已创建视图，当前文件没有可绑定的工作表部件，仅本次会话可用",
+               "View created for this session only. The sheet has no saved package part.").into()
+        } else if en {
             format!("Saved sheet view \"{}\"", name.trim())
         } else {
             format!("已保存工作表视图「{}」", name.trim())
@@ -3959,8 +3986,9 @@ pub(crate) fn views_window<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Cont
     if let Some(i) = del {
         ctx.analysis.views.remove(i);
         ctx.analysis.view_active = None;
-        let key = views_key(ctx.wb);
-        ui_prefs::save_views(&key, &ctx.analysis.views);
+        if ctx.wb.biff8_source.is_none() {
+            ui_prefs::save_views(&views_key(ctx.wb), &ctx.analysis.views);
+        }
         *ctx.status = tr("已删除视图", "Sheet view deleted").into();
     }
     ctx.cell_sheet.views_open = open;
@@ -4682,7 +4710,7 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
 
 /// 工作表重命名弹窗。
 pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
-    let Some((idx, mut name)) = host.ctx_mut().cell_sheet.rename_sheet.take() else {
+    let Some((id, mut name)) = host.ctx_mut().cell_sheet.rename_sheet.take() else {
         return;
     };
     let tr = crate::i18n::pick;
@@ -4716,11 +4744,18 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 open = false;
             }
         });
-    if open && ok && !name.trim().is_empty() && host.set_sheet_name(idx, name.trim()) {
-        return;
+    if open && ok && !name.trim().is_empty() {
+        let ctx = host.ctx_mut();
+        let Some(idx) = ctx.wb.sheets.iter().position(|sh| sh.identity == id) else {
+            *ctx.status = tr("原工作表已不存在，未重命名", "The original sheet no longer exists. Nothing was renamed.").into();
+            return;
+        };
+        if host.set_sheet_name(idx, name.trim()) {
+            return;
+        }
     }
     if open {
-        host.ctx_mut().cell_sheet.rename_sheet = Some((idx, name));
+        host.ctx_mut().cell_sheet.rename_sheet = Some((id, name));
     }
 }
 
@@ -4736,7 +4771,7 @@ mod tests {
         app.new_document();
         let original = app.wb.sheet(0).name.clone();
         let before = app.undo.depth();
-        app.dialogs.cell_sheet.rename_sheet = Some((0, String::new()));
+        app.dialogs.cell_sheet.rename_sheet = Some((app.wb.sheet(0).identity, String::new()));
         let draw = |app: &mut crate::SheetApp, events| {
             let _ = ctx.run(
                 egui::RawInput {

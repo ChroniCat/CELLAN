@@ -537,6 +537,12 @@ fn enforce_limits(root: &Path, dir: &Path, newest: &Path, count: usize, budget: 
 }
 
 impl Version {
+    /// Stable within one workbook's timeline. The display stamp loses fractions
+    /// of a second, whereas version() validated the complete file stem.
+    pub fn id(&self) -> &str {
+        self.path.file_stem().and_then(|s| s.to_str()).expect("validated version stem")
+    }
+
     fn unpack(&self, out: &mut File) -> Result<()> {
         let input = File::open(&self.path).context("此版本已轮转或暂时不可读")?;
         let mut reader = BufReader::with_capacity(256 * 1024, input);

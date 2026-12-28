@@ -1905,7 +1905,12 @@ fn plan_stats_with_slices(
                             dups.insert(text.to_string(), *cnt);
                         }
                     }
-                    next_dup_slice_cache.insert(key, entries);
+                    // Only incremental refresh retains the PageSlices. A raw
+                    // address from a one-shot computation can be reused by a
+                    // later edit and cannot identify a page on its own.
+                    if precomputed.is_some() {
+                        next_dup_slice_cache.insert(key, entries);
+                    }
                 }
                 planned_dup =
                     PlannedDup::Replace(std::sync::Arc::new(dups), std::sync::Arc::new(dup_nums));
@@ -1924,7 +1929,9 @@ fn plan_stats_with_slices(
                     .get(&key)
                     .copied()
                     .unwrap_or_else(|| SliceSummary::from_slice(slice));
-                next_slice_cache.insert(key, summary);
+                if precomputed.is_some() {
+                    next_slice_cache.insert(key, summary);
+                }
                 if summary.count > 0 {
                     min = min.min(summary.min);
                     max = max.max(summary.max);
@@ -5616,5 +5623,76 @@ mod wave5_cf_incremental_tests {
             stats.formula_cfvos.get(&(0, 0, 0)).map(|(_, v)| *v),
             Some(Some(5.0))
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compute_then_refresh_rechecks_averages_counts_and_overlay() {
+    use crate::{Cell, Sheet, Value};
+    let n = |v: f64| Cell {
+        value: Value::Number(v),
+        formula: None,
+    };
+    for full in [false, true] {
+        let mut s = Sheet::new("S");
+        s.cf.dxfs.push(Dxf {
+            fill: Some([180, 40, 90]),
+            ..Default::default()
+        });
+        s.cf.blocks.push(CfBlock {
+            ranges: vec![(0, 0, 1, 0)],
+            pivot: false,
+            rules: vec![
+                CfRule {
+                    kind: CfKind::Dup {
+                        unique: false,
+                        dxf: 0,
+                    },
+                    priority: 1,
+                    stop: false,
+                },
+                CfRule {
+                    kind: CfKind::Avg {
+                        above: true,
+                        dxf: 0,
+                    },
+                    priority: 2,
+                    stop: false,
+                },
+            ],
+        });
+        s.set(0, 0, n(1.));
+        s.set(1, 0, n(1.));
+        let mut st = CfStats::default();
+        if full {
+            compute_stats(&s.cf, &s, &mut st);
+        } else {
+            refresh_stats(&s, &mut st);
+        }
+        let fill =
+            |s: &Sheet, stats: &CfStats| overlay_at(&s.cf, stats, s, 0, 0, |_, _, _| false).fill;
+        assert_eq!(st.dup_num_count(0, 1.), 2);
+        assert_eq!(fill(&s, &st), Some([180, 40, 90]));
+        for amount in [5., 1., 9.] {
+            s.set(1, 0, n(amount));
+            assert!(refresh_stats(&s, &mut st));
+            let mut fresh = CfStats::default();
+            compute_stats(&s.cf, &s, &mut fresh);
+            assert_eq!(st.ranges.get(&0), Some(&(1., amount)), "{full}");
+            assert_eq!(st.averages.get(&0).copied(), Some((amount + 1.) / 2.));
+            assert_eq!(st.dup_num_count(0, 1.), if amount == 1. { 2 } else { 1 });
+            assert_eq!(
+                fill(&s, &st),
+                if amount == 1. {
+                    Some([180, 40, 90])
+                } else {
+                    None
+                }
+            );
+            assert!(fresh.visual_eq(&st));
+            assert!(!refresh_stats(&s, &mut st), "re-reading the same page is free");
+            assert!(!st.slice_cache.is_empty() && !st.dup_slice_cache.is_empty());
+        }
     }
 }

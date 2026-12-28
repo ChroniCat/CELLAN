@@ -2241,8 +2241,6 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                             doc.core.undo.clear();
                             doc.state.bump_instance_epoch();
                             doc.state.audit.rev.clear();
-                            doc.state.analysis.views.clear();
-                            doc.state.analysis.view_active = None;
                             doc.state.calc.pending_dep_updates.clear();
                             crate::recalc_sched::cancel_document_recalc(&mut doc.state.calc);
                             if let Some(join) = doc.core.tasks.member_join.as_mut() {
@@ -2266,6 +2264,10 @@ pub(crate) fn poll_parked_open_tabs<H: DocIoHost>(host: &mut H) {
                         doc.state.load.clear_notice_tag("load_incomplete");
                         doc.state.load.load_diag =
                             if diag.is_complete() { None } else { Some(*diag) };
+                        // A normal parked reload also replaces every sheet identity.
+                        // Allow its auxiliary data to bind to the newly installed book.
+                        doc.state.analysis.views.clear();
+                        doc.state.analysis.view_active = None;
                         let old_wb = std::mem::replace(&mut doc.core.wb, *wb);
                         drop_large_workbook_and_collect(old_wb);
                         loaded_parked_uids.push(doc.core.doc_uid);

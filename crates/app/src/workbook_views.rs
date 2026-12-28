@@ -1773,3 +1773,207 @@ mod goal_ownership {
         }
     }
 }
+
+#[cfg(test)]
+mod saved_fill_tests {
+    use crate::{HEAD_H, HEAD_W, SheetApp, test_env::TestEnv};
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect, Vec2};
+    use sheetcore::Value;
+    use std::time::{Duration, Instant};
+
+    fn event(key: Key, pressed: bool) -> Event {
+        let modifiers = if key == Key::A {
+            Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            }
+        } else {
+            Modifiers::NONE
+        };
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+    fn pointer(pos: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+    fn raw(events: Vec<Event>, size: Vec2) -> egui::RawInput {
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            modifiers,
+            ..Default::default()
+        }
+    }
+    fn make(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut app = SheetApp::new_with_context(ctx, None);
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app
+    }
+    fn frame(a: &mut SheetApp, c: &egui::Context, events: Vec<Event>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        c.run(raw(events, egui::vec2(1200., 880.)), |c| {
+            eframe::App::update(a, c, &mut f)
+        })
+    }
+    fn rest(a: &mut SheetApp, c: &egui::Context) -> egui::FullOutput {
+        for _ in 0..4 {
+            let _ = frame(a, c, vec![]);
+        }
+        frame(a, c, vec![])
+    }
+    fn click(a: &mut SheetApp, c: &egui::Context, p: Pos2) {
+        let _ = frame(a, c, vec![Event::PointerMoved(p)]);
+        let _ = frame(a, c, pointer(p, true));
+        let _ = frame(a, c, pointer(p, false));
+    }
+    fn text_pos(out: &egui::FullOutput, label: &str) -> Pos2 {
+        fn find(sh: &egui::Shape, label: &str) -> Option<Pos2> {
+            match sh {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|s| find(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
+            .unwrap_or_else(|| panic!("missing visible label {label}"))
+    }
+    fn click_text(a: &mut SheetApp, c: &egui::Context, label: &str) {
+        let p = text_pos(&rest(a, c), label);
+
+        click(a, c, p);
+    }
+    fn initial(a: &mut SheetApp, col: u32, s: &str) {
+        a.sel = (0, col);
+        a.sel_end = a.sel;
+        a.begin_edit(Some(s.into()));
+        assert!(a.commit_edit(None));
+    }
+    fn rect(a: &SheetApp, row: u32, col: u32) -> Rect {
+        let (xs, ys) = a.view_axes();
+        Rect::from_min_size(
+            a.interaction.last_pane + egui::vec2(HEAD_W + xs.pos(col), HEAD_H + ys.pos(row)),
+            egui::vec2(xs.size(col), ys.size(row)),
+        )
+    }
+    fn save(a: &mut SheetApp, env: &TestEnv, stem: &str) -> sheetcore::Workbook {
+        let path = env.path(&format!("{stem}.xlsx"));
+        assert!(!path.exists());
+        env.sc("SC_SAVE_AS", path.to_str().unwrap());
+        a.save(true);
+        let start = Instant::now();
+        while a.has_pending_save() {
+            a.poll_silent_recalc();
+            a.poll_save();
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(path.is_file() && !a.wb.dirty);
+        sheetcore::xlsx::load(&path).unwrap()
+    }
+    #[test]
+    fn a_fill_badge_cannot_replace_an_intervening_amount() {
+        for intervening in [false, true] {
+            let env = TestEnv::new("qhreach8-fill");
+            env.sc("SC_AUTO_SHARE", "0");
+            let c = egui::Context::default();
+            let mut a = make(&c);
+            initial(&mut a, 0, "1");
+            let _ = rest(&mut a, &c);
+            assert_eq!(a.sel, (0, 0));
+            let from = rect(&a, 0, 0).right_bottom();
+            let via = egui::pos2(from.x - 2., rect(&a, 1, 0).center().y);
+            let to = egui::pos2(from.x - 2., rect(&a, 2, 0).center().y);
+
+            let _ = frame(&mut a, &c, vec![Event::PointerMoved(from)]);
+            let _ = frame(&mut a, &c, pointer(from, true));
+            let _ = frame(&mut a, &c, vec![Event::PointerMoved(via)]);
+            let _ = frame(&mut a, &c, vec![Event::PointerMoved(to)]);
+
+            assert!(matches!(a.interaction.fill_drag, Some((0, 2, _))));
+            let _ = frame(&mut a, &c, pointer(to, false));
+            let _ = rest(&mut a, &c);
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(1.));
+            assert_eq!(a.wb.sheet(0).value(2, 0), Value::Number(1.));
+            assert!(!a.editor.last_fill.as_ref().unwrap().popup_open);
+
+            if intervening {
+                let a2 = rect(&a, 1, 0).center();
+                click(&mut a, &c, a2);
+                assert_eq!(a.sel, (1, 0));
+                let _ = frame(&mut a, &c, vec![Event::Text("99".into())]);
+                assert_eq!(a.editing.as_ref().map(|e| e.buf.as_str()), Some("99"));
+                let _ = frame(&mut a, &c, vec![event(Key::Enter, true)]);
+                let _ = frame(&mut a, &c, vec![event(Key::Enter, false)]);
+                let _ = rest(&mut a, &c);
+                assert!(a.editing.is_none());
+                assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(99.));
+            }
+            let prior = a.undo.depth();
+
+            if a.editor.last_fill.is_some() {
+                click_text(&mut a, &c, crate::i18n::pick("填充选项", "Auto Fill"));
+                if a.editor.last_fill.as_ref().is_some_and(|f| f.popup_open) {
+                    click_text(
+                        &mut a,
+                        &c,
+                        crate::i18n::pick("仅填充格式", "Fill Formatting Only"),
+                    );
+                }
+            }
+            let expected = if intervening {
+                Value::Number(99.)
+            } else {
+                Value::Empty
+            };
+            assert_eq!(a.wb.sheet(0).value(1, 0), expected);
+            let tail = a.wb.sheet(0).value(2, 0);
+            if intervening && tail == Value::Number(1.) {
+                assert_eq!(a.undo.depth(), prior);
+            } else {
+                assert_eq!(tail, Value::Empty);
+                assert_eq!(a.undo.depth(), (prior.0 + 1, 0));
+            }
+            let disk = save(&mut a, &env, "fill");
+            assert_eq!(disk.sheet(0).value(0, 0), Value::Number(1.));
+            assert_eq!(disk.sheet(0).value(1, 0), expected);
+            assert_eq!(disk.sheet(0).value(2, 0), tail);
+            a.do_undo(false);
+            let recovered = if intervening && tail == Value::Empty {
+                99.
+            } else {
+                1.
+            };
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(recovered));
+            assert_eq!(a.wb.sheet(0).value(2, 0), Value::Number(1.));
+        }
+    }
+}

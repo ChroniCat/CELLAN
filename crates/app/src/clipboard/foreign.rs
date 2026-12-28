@@ -40,16 +40,42 @@ impl Stamp {
         }
     }
 
-    /// Preparing a format raises the sequence number as well, whoever asked for it. The program
-    /// that copied stays the owner then, so only a new number with another owner is a new copy.
-    pub(super) fn same_copy(self, other: Self) -> bool {
-        self.seq == other.seq || (self.owner != 0 && self.owner == other.owner)
+    pub(super) fn read_text_if_current(self) -> Option<RawTextRead> {
+        #[cfg(test)]
+        { None }
+        #[cfg(not(test))]
+        {
+            let batch = office_clipboard::ReadBatch::open()?;
+            if self.seq.is_none() || self != Self::now() {
+                return None;
+            }
+            office_clipboard::read_raw_unicode_text_checked_in(
+                super::paste::MAX_TSV_INPUT_BYTES, Some(&batch),
+            )
+        }
+    }
+
+    /// A sequence change is legitimate only while holding this same copy
+    /// open (WM_RENDERFORMAT). Waiting for the worker or polling its reply
+    /// does not grant that exception, even when the owning HWND is unchanged.
+    fn read_locked(self, acquired: Self, read: impl FnOnce() -> (Copied, Self)) -> ReadResult {
+        if self.seq.is_none() || acquired != self {
+            return Err(changed_message());
+        }
+        let (got, rendered) = read();
+        if rendered == self || (rendered.seq.is_some() && self.owner != 0 && rendered.owner == self.owner) {
+            Ok((got, rendered))
+        } else {
+            Err(changed_message())
+        }
     }
 }
 
 /// What the worker read. `None` on the outside of a format: nobody asked the other program for it.
 #[derive(Clone, Default)]
 pub(crate) struct Copied {
+    #[cfg(test)]
+    pub(super) read_stamps: Option<(Stamp, Stamp)>,
     pub(super) has_xml: bool,
     pub(super) has_html: bool,
     pub(super) xml: Option<Option<Vec<u8>>>,
@@ -76,43 +102,55 @@ impl Wants {
     pub(super) const TABLES: Self = Self { tables: true, html: true, text: false, picture: false, all: false };
     pub(super) const TEXT: Self = Self { tables: false, html: false, text: true, picture: false, all: false };
 
-    #[cfg_attr(test, allow(dead_code))]
-    fn read(self) -> Copied {
+    #[cfg(not(test))]
+    fn read(self, stamp: Stamp) -> ReadResult {
+        // arboard opens the image in its own scope. A concurrent change
+        // cannot be attributed to that read, so require an unchanged copy.
+        if self.picture {
+            if Stamp::now() != stamp {
+                return Err(changed_message());
+            }
+            if let Some(picture) = office_clipboard::read_picture() {
+                if Stamp::now() != stamp || stamp.seq.is_none() {
+                    return Err(changed_message());
+                }
+                return Ok((Copied { picture: Some(picture), ..Default::default() }, stamp));
+            }
+        }
+        let batch = office_clipboard::ReadBatch::open().ok_or_else(changed_message)?;
+        stamp.read_locked(Stamp::now(), || (self.formats(&batch), Stamp::now()))
+    }
+
+    #[cfg(not(test))]
+    fn formats(self, batch: &office_clipboard::ReadBatch) -> Copied {
         let mut got = Copied {
             has_xml: office_clipboard::has_xml_spreadsheet(),
             has_html: office_clipboard::has_html_format(),
             ..Default::default()
         };
-        if self.picture {
-            got.picture = office_clipboard::read_picture();
-            if got.picture.is_some() {
-                return got;
-            }
-        }
         let mut found_table = false;
         if self.tables && got.has_xml {
-            let raw = office_clipboard::read_raw_xmlss();
+            let raw = office_clipboard::read_raw_xmlss_in(Some(batch));
             found_table = raw.as_ref().is_some_and(|raw| raw.windows(4).any(|w| w == b"Cell"));
             got.xml = Some(raw);
         }
         if self.html && got.has_html && (!found_table || self.all) {
-            got.html = Some(office_clipboard::read_raw_html_checked());
+            got.html = Some(office_clipboard::read_raw_html_checked_in(Some(batch)));
         }
         if self.text || !found_table {
-            got.text = Some(office_clipboard::read_raw_unicode_text_checked(
-                super::paste::MAX_TSV_INPUT_BYTES,
+            got.text = Some(office_clipboard::read_raw_unicode_text_checked_in(
+                super::paste::MAX_TSV_INPUT_BYTES, Some(batch),
             ));
         }
         got
     }
 }
 
-pub(super) type ReadResult = Result<Copied, String>;
+pub(super) type ReadResult = Result<(Copied, Stamp), String>;
 
 pub(super) struct Reading {
     pub(super) result: mpsc::Receiver<ReadResult>,
     pub(super) command: PasteCommand,
-    pub(super) stamp: Stamp,
     pub(super) wants: Wants,
 }
 
@@ -124,15 +162,16 @@ impl Reading {
         let source = TEST_SOURCE.with(|s| s.borrow().clone()).expect("a clipboard to read");
         crate::bg_gate::spawn_named("cellan-clipboard-read", move || {
             #[cfg(test)]
-            let read = Ok((source.read)());
-            #[cfg(not(test))]
             let read = {
-                let copied = wants.read();
-                if Stamp::now().same_copy(stamp) { Ok(copied) } else { Err(changed_message()) }
+                let copied = (source.read)();
+                let (opened, rendered) = copied.read_stamps.unwrap_or((source.stamp, source.stamp));
+                stamp.read_locked(opened, || (copied, rendered))
             };
+            #[cfg(not(test))]
+            let read = wants.read(stamp);
             let _ = tx.send(read);
         });
-        Self { result, command, stamp, wants }
+        Self { result, command, wants }
     }
 }
 
@@ -219,6 +258,12 @@ impl Copied {
     }
 }
 
+/// Long HTML is parsed after the scope that owns the other formats ends.
+/// Transfer any text from that same read without cloning a large UTF-16 buffer.
+pub(super) fn take_html_fallback() -> Option<RawTextRead> {
+    HELD.with(|held| held.borrow_mut().as_mut()?.text.take().flatten())
+}
+
 /// Lets clipboard queries on this thread see `copied` until dropped.
 pub(super) struct Hold;
 
@@ -281,21 +326,23 @@ mod tests {
 
     /// Another program that hands over `copied` only once the test lets it.
     struct Program {
-        release: mpsc::Sender<()>,
+        release: mpsc::Sender<Stamp>,
         asked: Arc<AtomicUsize>,
     }
 
     impl Program {
         fn copies(copied: Copied) -> Self {
-            let (release, wait) = mpsc::channel::<()>();
+            let (release, wait) = mpsc::channel::<Stamp>();
             let wait = Mutex::new(wait);
             let asked = Arc::new(AtomicUsize::new(0));
             let count = asked.clone();
             let read = move || {
                 assert_eq!(std::thread::current().name(), Some("cellan-clipboard-read"));
                 count.fetch_add(1, Ordering::SeqCst);
-                let _ = wait.lock().unwrap().recv();
-                copied.clone()
+                let rendered = wait.lock().unwrap().recv().unwrap_or(EXCEL);
+                // The immutable input was already locked. The owner may
+                // render another representation while answering.
+                Copied { read_stamps: Some((EXCEL, rendered)), ..copied.clone() }
             };
             TEST_SOURCE.with(|s| {
                 *s.borrow_mut() = Some(TestSource { stamp: EXCEL, read: Arc::new(read) });
@@ -308,7 +355,7 @@ mod tests {
         }
 
         fn answers(&self, app: &mut SheetApp) {
-            self.release.send(()).unwrap();
+            self.release.send(Stamp::now()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while app.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_reading) {
                 assert!(Instant::now() < deadline, "the clipboard was never read");
@@ -476,7 +523,7 @@ mod tests {
         let _ = ctx.run(input, |ctx| app.handle_keys(ctx));
         assert!(app.clipboard.bg_paste.is_none());
         assert_eq!(app.status, "已取消粘贴");
-        excel.release.send(()).unwrap();
+        excel.release.send(Stamp::now()).unwrap();
         app.poll_background_paste();
         assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
     }
@@ -527,7 +574,7 @@ mod tests {
         let excel = Program::copies(first);
         select(&mut app, (4, 0));
         app.clip_paste(false, None);
-        excel.release.send(()).unwrap();
+        excel.release.send(Stamp::now()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while excel.asked.load(Ordering::SeqCst) < 2 {
             assert!(Instant::now() < deadline, "{}", app.status);
@@ -551,5 +598,245 @@ mod tests {
         app.clip_paste(false, None);
         assert!(app.clipboard.bg_paste.is_none());
         assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(9.0));
+    }
+}
+
+#[cfg(test)]
+mod paste_generation_tests {
+    use super::*;
+    use crate::SheetApp;
+    use crate::clipboard::sparse::BackgroundPaste;
+    use sheetcore::Value;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            TEST_SOURCE.with(|s| *s.borrow_mut() = None);
+            crate::clear_test_clipboard();
+        }
+    }
+    fn isolated(ctx: &eframe::egui::Context) -> Box<SheetApp> {
+        crate::clear_test_clipboard();
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.sel = (2, 1);
+        a.sel_end = a.sel;
+        a
+    }
+    fn settle(a: &mut SheetApp, read_only: bool) {
+        let start = Instant::now();
+        while a
+            .clipboard
+            .bg_paste
+            .as_ref()
+            .is_some_and(|bg| !read_only || bg.is_reading())
+        {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", a.status);
+            a.poll_background_paste();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn long_html_without_cells_uses_text_from_the_same_read() {
+        let env = crate::test_env::TestEnv::new("html-origin");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        for (long, replace) in [(false, false), (true, false), (true, true)] {
+            let _clear = Clear;
+            let mut a = isolated(&ctx);
+            let html = format!(
+                "<html><body><p>{}</p></body></html>",
+                "x".repeat(if long { 257 * 1024 } else { 50 })
+            );
+            let original = Copied {
+                has_html: true,
+                html: Some(Some(RawHtmlRead::Bytes(html.into_bytes()))),
+                text: Some(Some(RawTextRead::Utf16("10".encode_utf16().collect()))),
+                ..Default::default()
+            };
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        owner: 77,
+                        seq: Some(10),
+                    },
+                    read: Arc::new(move || original.clone()),
+                })
+            });
+            let depth = a.undo.depth();
+            a.clip_paste(false, None);
+            assert!(
+                a.clipboard
+                    .bg_paste
+                    .as_ref()
+                    .is_some_and(BackgroundPaste::is_reading)
+            );
+            settle(&mut a, true);
+            if long {
+                assert!(a.clipboard.bg_paste.is_some(), "{}", a.status);
+            }
+            if replace {
+                TEST_SOURCE.with(|s| {
+                    *s.borrow_mut() = Some(TestSource {
+                        stamp: Stamp {
+                            owner: 88,
+                            seq: Some(12),
+                        },
+                        read: Arc::new(|| Copied {
+                            text: Some(Some(RawTextRead::Utf16("20".encode_utf16().collect()))),
+                            ..Default::default()
+                        }),
+                    })
+                });
+            }
+            settle(&mut a, false);
+            let value = a.wb.sheet(0).value(2, 1);
+            if replace && value == Value::Empty {
+                assert_eq!(a.undo.depth(), depth);
+                assert!(!a.status.is_empty());
+            } else {
+                assert_eq!(value, Value::Number(10.), "{}", a.status);
+                assert_eq!(a.undo.depth().0, depth.0 + 1);
+                a.do_undo(false);
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_owner_can_publish_a_different_copy_before_reading() {
+        let env = crate::test_env::TestEnv::new("new-sequence-old-window");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = eframe::egui::Context::default();
+        let request = Stamp { owner: 77, seq: Some(10) };
+        let later = Stamp { owner: 77, seq: Some(12) };
+        assert!(request.read_locked(later, || panic!("changed before acquiring the copy")).is_err());
+        let (_, observed) = request.read_locked(request, || (Copied::default(), later)).unwrap();
+        assert_eq!(observed, later);
+        for owner in [None, Some(88), Some(77)] {
+            let _clear = Clear;
+            let mut a = isolated(&ctx);
+            let value = Arc::new(Mutex::new("10"));
+            let current = value.clone();
+            let (go, rx) = std::sync::mpsc::channel::<Stamp>();
+            let rx = Mutex::new(rx);
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        owner: 77,
+                        seq: Some(10),
+                    },
+                    read: Arc::new(move || {
+                        let acquired = rx.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        let v = *current.lock().unwrap();
+                        Copied {
+                            read_stamps: Some((acquired, acquired)),
+                            text: Some(Some(RawTextRead::Utf16(v.encode_utf16().collect()))),
+                            ..Default::default()
+                        }
+                    }),
+                })
+            });
+            let depth = a.undo.depth();
+            a.clip_paste(false, None);
+            assert!(
+                a.clipboard
+                    .bg_paste
+                    .as_ref()
+                    .is_some_and(BackgroundPaste::is_reading)
+            );
+            if let Some(owner) = owner {
+                *value.lock().unwrap() = "20";
+                TEST_SOURCE.with(|t| {
+                    t.borrow_mut().as_mut().unwrap().stamp = Stamp {
+                        seq: Some(12),
+                        owner,
+                    }
+                });
+            }
+            go.send(Stamp::now()).unwrap();
+            settle(&mut a, false);
+            if owner.is_some() {
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
+                assert_eq!(a.undo.depth(), depth);
+                assert!(!a.status.is_empty());
+            } else {
+                assert_eq!(a.wb.sheet(0).value(2, 1), Value::Number(10.));
+                assert_eq!(a.undo.depth().0, depth.0 + 1);
+            }
+        }
+    }
+    #[test]
+    fn paste_as_picture_uses_the_new_copy_instead_of_the_cached_picture() {
+        let _env = crate::test_env::TestEnv::new("qcpic-stale");
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut cursor = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20u8, 110, 180, 255]))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        let incoming = cursor.into_inner();
+        let seq = crate::clipboard::TestOsClipSeqGuard::set(Some(100));
+        for (cached, current_seq) in [(false, 101), (true, 101), (true, 100)] {
+            crate::clear_test_clipboard();
+            let _clear = Clear;
+            let ctx = eframe::egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            if cached {
+                a.copy_selection_as_picture(&ctx);
+            }
+            let old = a.clipboard.clip_pic.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let (counter, bytes) = (reads.clone(), incoming.clone());
+            seq.update(Some(current_seq));
+            TEST_SOURCE.with(|s| {
+                *s.borrow_mut() = Some(TestSource {
+                    stamp: Stamp {
+                        seq: Some(current_seq),
+                        owner: 77,
+                    },
+                    read: Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Copied {
+                            picture: Some((4, 4, bytes.clone())),
+                            ..Default::default()
+                        }
+                    }),
+                })
+            });
+            a.sel = (3, 3);
+            a.sel_end = a.sel;
+            a.paste_as_picture(&ctx);
+            settle(&mut a, false);
+            let got = a.wb.sheets[0]
+                .pictures
+                .first()
+                .and_then(|p| p.data.as_deref());
+            if cached && current_seq == 100 {
+                assert!(old.is_some());
+                assert_eq!(got, old.as_ref().map(|x| &x.2));
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(got, Some(&incoming));
+                assert!(reads.load(Ordering::SeqCst) > 0);
+                assert_ne!(got, old.as_ref().map(|x| &x.2));
+            }
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            a.do_undo(false);
+            assert!(a.wb.sheet(0).pictures.is_empty());
+            TEST_SOURCE.with(|s| *s.borrow_mut() = None);
+            seq.update(Some(100));
+        }
     }
 }

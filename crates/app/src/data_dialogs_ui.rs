@@ -67,13 +67,70 @@ enum CfMgrScope {
     CurrentSelection,
 }
 
+/// Positions alone identify neither a rule nor all the pieces of a union.
+/// Capture only the members actually being edited, including their resolved
+/// differential styles. An unrelated workbook edit can then leave a draft live.
+#[derive(Clone, Debug)]
+pub(crate) struct CfDraftSource {
+    document: u64,
+    sheet: u64,
+    members: Vec<CfDraftMember>,
+}
+
+#[derive(Clone, Debug)]
+struct CfDraftMember {
+    position: (usize, usize),
+    ranges: Vec<(u32, u32, u32, u32)>,
+    pivot: bool,
+    rule: sheetcore::cf::CfRule,
+    style: Option<sheetcore::cf::Dxf>,
+}
+
+impl CfDraftSource {
+    pub(crate) fn capture(
+        document: u64, sheet: u64,
+        blocks: &[sheetcore::cf::CfBlock], dxfs: &[sheetcore::cf::Dxf],
+        positions: &[(usize, usize)],
+    ) -> Self {
+        let members = positions.iter().filter_map(|&(bi, ri)| {
+            let block = blocks.get(bi)?;
+            let rule = block.rules.get(ri)?;
+            Some(CfDraftMember {
+                position: (bi, ri),
+                ranges: block.ranges.clone(),
+                pivot: block.pivot,
+                rule: rule.clone(),
+                style: rule.kind.dxf_id().and_then(|id| dxfs.get(id)).cloned(),
+            })
+        }).collect();
+        Self { document, sheet, members }
+    }
+
+    pub(crate) fn matches(
+        &self, document: u64, sheet: u64,
+        blocks: &[sheetcore::cf::CfBlock], dxfs: &[sheetcore::cf::Dxf],
+        positions: &[(usize, usize)],
+    ) -> bool {
+        self.document == document && self.sheet == sheet
+            && !positions.is_empty() && positions.len() == self.members.len()
+            && self.members.iter().zip(positions).all(|(old, &(bi, ri))| {
+                old.position == (bi, ri) && blocks.get(bi).is_some_and(|b| {
+                    b.ranges == old.ranges && b.pivot == old.pivot
+                        && b.rules.get(ri) == Some(&old.rule)
+                        && old.rule.kind.dxf_id().and_then(|id| dxfs.get(id)) == old.style.as_ref()
+                })
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CfMgrUiState {
     scope: CfMgrScope,
     search: String,
     selected: Option<(usize, usize)>,
-    /// Keyed by group `primary = (block_idx, rule_idx)` -> `(baseline_union_sqref, draft_sqref)`
-    range_drafts: BTreeMap<(usize, usize), (String, String)>,
+    checked: Option<(u64, u64, u64)>,
+    /// Keyed by group `primary = (block_idx, rule_idx)` -> `(original members, draft_sqref)`
+    range_drafts: BTreeMap<(usize, usize), (std::sync::Arc<CfDraftSource>, String)>,
     /// Active inline range editor for a multi-range union chip strip (keyed by group `primary`)
     editing_range_for: Option<(usize, usize)>,
     /// One-shot focus request applied on the exact frame the inline range editor mounts
@@ -87,6 +144,7 @@ impl Default for CfMgrUiState {
             search: String::new(),
             selected: None,
             range_drafts: BTreeMap::new(),
+            checked: None,
             editing_range_for: None,
             focus_range_edit: None,
         }
@@ -110,6 +168,20 @@ pub(crate) fn set_cf_manager_selected(
         st.range_drafts.clear();
         st.editing_range_for = None;
         st.focus_range_edit = None;
+    });
+}
+
+/// Only discard the drafts accepted by the current command. The remaining
+/// members are revalidated against the next model revision before use.
+pub(crate) fn cf_ranges_applied(
+    ctx: &egui::Context, sheet: u64, selected: Option<(usize, usize)>, edits: &[CfRangeEdit],
+) {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<CfMgrUiState>(cf_mgr_ui_state_id(sheet));
+        st.selected = selected;
+        for primary in edits.iter().filter_map(|e| e.members.first()) {
+            st.range_drafts.remove(primary);
+        }
     });
 }
 
@@ -2533,15 +2605,25 @@ pub(crate) fn show_cf_manager(
         .collect();
     let sel_hit_count = sel_hit_flags.iter().filter(|&&h| h).count();
 
-    // 清理过期的范围草稿（底层规则被移动、编辑或删除后自动回归实时范围）
-    if !ui_st.range_drafts.is_empty() {
-        ui_st.range_drafts.retain(|&primary, (base, _)| {
-            all_groups
-                .iter()
-                .position(|g| g.primary == primary)
-                .is_some_and(|gi| prep_rows[gi].base_sqref == *base)
-        });
+    let current = (state.doc_uid, state.wb_epoch, state.doc_gen);
+    if ui_st.checked != Some(current) {
+        if !ui_st.range_drafts.is_empty() {
+            let mut old = std::mem::take(&mut ui_st.range_drafts);
+            for g in all_groups {
+                if let Some((source, draft)) = old.remove(&g.primary)
+                    && source.matches(
+                        state.doc_uid, state.sheet_id, state.blocks, state.dxfs, &g.members,
+                    )
+                {
+                    ui_st.range_drafts.insert(g.primary, (source, draft));
+                }
+            }
+        }
+        ui_st.checked = Some(current);
     }
+    let capture = |g: &CfRuleGroup| std::sync::Arc::new(CfDraftSource::capture(
+        state.doc_uid, state.sheet_id, state.blocks, state.dxfs, &g.members,
+    ));
     if let Some(editing) = ui_st.editing_range_for
         && !all_groups.iter().any(|g| g.primary == editing)
     {
@@ -3339,7 +3421,7 @@ pub(crate) fn show_cf_manager(
                                                             ui_st.range_drafts.insert(
                                                                 group.primary,
                                                                 (
-                                                                    base_sqref.clone(),
+                                                                    capture(group),
                                                                     edit_sqref.clone(),
                                                                 ),
                                                             );
@@ -3564,7 +3646,7 @@ pub(crate) fn show_cf_manager(
                                                                     ui_st.range_drafts.insert(
                                                                         group.primary,
                                                                         (
-                                                                            base_sqref.clone(),
+                                                                            capture(group),
                                                                             edit_sqref.clone(),
                                                                         ),
                                                                     );
@@ -3657,7 +3739,7 @@ pub(crate) fn show_cf_manager(
                                                                 ui_st.range_drafts.insert(
                                                                     group.primary,
                                                                     (
-                                                                        base_sqref.clone(),
+                                                                        capture(group),
                                                                         sel_sqref_text.clone(),
                                                                     ),
                                                                 );
@@ -3858,8 +3940,7 @@ pub(crate) fn show_cf_manager(
         ui_st.range_drafts.clear();
         ui_st.editing_range_for = None;
     }
-    if let Some((edit, primary)) = immediate_range_apply {
-        ui_st.range_drafts.remove(&primary);
+    if let Some((edit, _)) = immediate_range_apply {
         actions.push(CfManagerAction::ApplyRanges(vec![edit]));
     } else if batch_apply_all {
         let mut edits = Vec::new();
@@ -3873,7 +3954,6 @@ pub(crate) fn show_cf_manager(
                 });
             }
         }
-        ui_st.range_drafts.clear();
         ui_st.editing_range_for = None;
         if !edits.is_empty() {
             actions.push(CfManagerAction::ApplyRanges(edits));
@@ -5465,4 +5545,272 @@ mod tests {
         assert_eq!(got_axis, exp_axis);
         assert_eq!(got_axis.len(), 4, "4 pairs of relative whole-col/whole-row rules must unite into 4 groups");
     }
+}
+
+#[cfg(test)]
+fn exercise_cf_inline_ranges(restore: bool) {
+    use crate::SheetApp;
+    use egui::{Event as E, Modifiers as M, accesskit::Role};
+    use sheetcore::cf::{self, CfBlock, CfKind, CfRule, CfStats, Dxf};
+    let env = crate::test_env::TestEnv::new("ocr-cfreal08");
+    let block = |c: u32, dxf: usize, priority: u32| CfBlock {
+        ranges: vec![(0, c, 0, c)],
+        rules: vec![CfRule {
+            kind: CfKind::Blanks { blank: false, dxf },
+            stop: true,
+            priority,
+        }],
+        pivot: false,
+    };
+    let read = |w: &Workbook| {
+        let sh = w.sheet(0);
+        let cf = &sh.cf;
+        let g = cf_united_rule_groups(&cf.blocks, &cf.dxfs, &sh.name);
+        let order = g
+            .iter()
+            .map(|g| {
+                let (i, j) = g.primary;
+                let rule = &cf.blocks[i].rules[j];
+                format!(
+                    "{}:{:?}",
+                    format_cf_union_ranges(&g.ranges),
+                    rule.kind.dxf_id()
+                )
+            })
+            .collect::<Vec<_>>();
+        let color = cf::overlay_at(cf, &CfStats::default(), sh, 0, 0, |_, _, _| false).fill;
+        (order, color)
+    };
+    for case in if restore {
+        ["undo_same_area", "undo_other_area"]
+    } else {
+        ["draft_enter", "draft_apply"]
+    } {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        let sh = a.wb.sheet_mut(0);
+        let sid = sh.identity;
+        for c in 0..4 {
+            sh.set(
+                0,
+                c,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(9.),
+                    formula: None,
+                },
+            );
+        }
+        let cf = &mut sh.cf;
+        cf.dxfs = [[255, 0, 0], [0, 0, 255], [0, 255, 0]]
+            .map(|fill| Dxf {
+                fill: Some(fill),
+                ..Default::default()
+            })
+            .to_vec();
+        cf.blocks = match case {
+            "undo_same_area" => vec![block(0, 0, 1), block(0, 2, 2)],
+            "undo_other_area" => vec![block(0, 0, 1), block(1, 2, 2)],
+            _ => vec![block(0, 0, 1), block(1, 1, 2)],
+        };
+        a.dialogs.cell_sheet.cf_mgr = true;
+        set_cf_manager_selected(&ctx, sid, Some((0, 0)));
+        let frame = std::cell::RefCell::new(eframe::Frame::_new_kittest());
+        let render = |a: &mut SheetApp, events: Vec<E>| {
+            let modifiers = events
+                .iter()
+                .find_map(|e| {
+                    if let E::Key { modifiers, .. } = e {
+                        Some(*modifiers)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    modifiers,
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut *frame.borrow_mut()),
+            )
+        };
+        let id = cf_mgr_ui_state_id(sid);
+        let st = || ctx.data(|d| d.get_temp::<CfMgrUiState>(id).unwrap_or_default());
+        let key = |key, modifiers| E::Key {
+            key,
+            pressed: true,
+            physical_key: None,
+            repeat: false,
+            modifiers,
+        };
+        let field = |bi: usize| egui::Id::new(("cf_mgr_sqref", sid, bi, 0usize));
+        let click = |a: &mut SheetApp, label: &str| {
+            let out = render(a, vec![]);
+            let btn = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Button
+                        && n.label() == Some(label)
+                        && n.bounds().is_some_and(|b| b.x0 > 600. && b.y0 > 120.)
+                });
+            let b = btn
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            let pos = egui::pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32);
+            let _ = render(a, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = render(
+                    a,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        for _ in 0..10 {
+            let _ = render(&mut a, vec![]);
+        }
+
+        if restore {
+            click(&mut a, crate::i18n::pick("删除", "Delete"));
+            for _ in 0..5 {
+                let _ = render(&mut a, vec![]);
+            }
+            assert_eq!(a.undo.depth(), (1, 0));
+            assert_eq!(read(&a.wb).0.len(), 1);
+        }
+        let edit = |a: &mut SheetApp, i: usize, v: &str, submit: bool| {
+            ctx.memory_mut(|m| m.request_focus(field(i)));
+            let _ = render(a, vec![]);
+            let mut ev = vec![key(egui::Key::A, M::COMMAND), E::Text(v.into())];
+            if submit {
+                ev.push(key(egui::Key::Enter, M::NONE));
+            }
+            let _ = render(a, ev);
+            let _ = render(a, vec![]);
+        };
+
+        edit(&mut a, 0, "C3", false);
+        assert!(st().range_drafts.values().any(|(_, text)| text == "C3"));
+        if restore {
+            let pos = egui::pos2(260., 520.);
+            let _ = render(&mut a, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = render(
+                    &mut a,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: M::NONE,
+                        },
+                    ],
+                );
+            }
+            let _ = render(&mut a, vec![]);
+            let ctrl = M {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            };
+            let _ = render(&mut a, vec![key(egui::Key::Z, ctrl)]);
+            for _ in 0..4 {
+                let _ = render(&mut a, vec![]);
+            }
+
+            assert!(a.dialogs.cell_sheet.cf_mgr);
+            assert_eq!(a.undo.depth(), (0, 1));
+            assert_eq!(read(&a.wb).0.len(), 2);
+            // 草稿失效允许清除。保留时必须跟原来的绿色规则一起移动。
+            if !st().range_drafts.is_empty() {
+                click(&mut a, crate::i18n::pick("应用", "Apply"));
+            }
+        } else {
+            edit(&mut a, 1, "D4", false);
+            assert_eq!(st().range_drafts.len(), 2);
+            if case == "draft_enter" {
+                let _ = render(&mut a, vec![key(egui::Key::Enter, M::NONE)]);
+                for _ in 0..4 {
+                    let _ = render(&mut a, vec![]);
+                }
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "D4:Some(1)"]);
+                assert_eq!(st().range_drafts.len(), 1);
+                assert!(st().range_drafts.values().any(|(_, text)| text == "C3"));
+            }
+            click(&mut a, crate::i18n::pick("应用", "Apply"));
+        }
+        for _ in 0..3 {
+            let _ = render(&mut a, vec![]);
+        }
+        let p = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&p).unwrap();
+        for w in [&a.wb, &disk] {
+            let (order, fill) = read(w);
+            if restore {
+                let green = if case == "undo_same_area" {
+                    "A1:Some(2)"
+                } else {
+                    "B1:Some(2)"
+                };
+                assert_eq!(order.len(), 2);
+                assert_eq!(order[0], "A1:Some(0)");
+                assert_eq!(fill, Some([255, 0, 0]));
+                assert!(order[1] == green || order[1] == "C3:Some(2)");
+            } else {
+                assert_eq!(order, ["C3:Some(0)", "D4:Some(1)"]);
+            }
+        }
+        if !restore {
+            assert!(st().range_drafts.is_empty());
+            assert_eq!(a.undo.depth().0, if case == "draft_enter" { 2 } else { 1 });
+            a.do_undo(false);
+            if case == "draft_enter" {
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "D4:Some(1)"]);
+            } else {
+                assert_eq!(read(&a.wb).0, ["A1:Some(0)", "B1:Some(1)"]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manager_undo_never_hands_an_inline_range_to_the_restored_rule() {
+    exercise_cf_inline_ranges(true);
+}
+
+#[cfg(test)]
+#[test]
+fn manager_enter_keeps_the_other_draft_for_the_next_apply() {
+    println!(
+        "DialogsState {} B, CF rule draft (only while open) {} B",
+        std::mem::size_of::<crate::app_state::DialogsState>(),
+        std::mem::size_of::<crate::wps_menus::CfRuleDlgState>(),
+    );
+    exercise_cf_inline_ranges(false);
 }

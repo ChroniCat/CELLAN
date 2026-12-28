@@ -3003,3 +3003,113 @@ mod track_d_sort_tests {
         assert!(host.validate_remote_sort_request(3, 0, (0, 0, 1, 0)).is_err());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn unchanged_or_empty_note_draft_cannot_replace_the_hosts_new_text() {
+    use crate::note_editor_dialog::{
+        NoteDialogAction, NoteDialogTarget, apply_note_dialog_actions,
+    };
+    let env = crate::test_env::TestEnv::new("note-pair");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = eframe::egui::Context::default();
+    ctx.set_fonts(crate::font_defs());
+    let k = sheetcore::CellRef::new(0, 0);
+    let body = |a: &crate::SheetApp| a.wb.sheet(0).notes.get(&k).map(|n| n.text.clone());
+    for (old, thread, remote, edit) in [
+        (true, false, true, false),
+        (true, true, true, false),
+        (false, false, true, false),
+        (true, false, true, true),
+        (true, false, false, true),
+    ] {
+        let (mut h, mut g) = sort_apps_with_baseline(&env, |_| {});
+        for a in [&mut h, &mut g] {
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+        }
+        let wait = |h: &mut crate::SheetApp, g: &mut crate::SheetApp, expected: &str| {
+            let start = std::time::Instant::now();
+            let mut matches = 0;
+            while matches < 5 {
+                h.drain_collab_outbox_frame();
+                g.drain_collab_outbox_frame();
+                h.poll_net();
+                g.poll_net();
+                if body(h).as_deref() == Some(expected) && body(g).as_deref() == Some(expected) {
+                    matches += 1;
+                } else {
+                    matches = 0;
+                }
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "{} / {}",
+                    h.status,
+                    g.status
+                );
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        };
+        if old {
+            assert!(
+                g.set_comment_cell(0, 0, 0, "old", Some("Guest"), thread)
+                    .unwrap()
+            );
+            wait(&mut h, &mut g, "old");
+        }
+        g.open_note_editor_at_direct(Some(&ctx), None);
+        let draft = g.dialogs.note.note_edit.as_ref().unwrap().2.clone();
+        assert_eq!(draft, if old { "old" } else { "" });
+        if remote {
+            assert!(
+                h.set_comment_cell(0, 0, 0, "new", Some("Host"), thread)
+                    .unwrap()
+            );
+            wait(&mut h, &mut g, "new");
+        }
+        let before = g.undo.depth();
+        let text = if edit { "my edits".into() } else { draft };
+        if let Some((_, _, buffer)) = &mut g.dialogs.note.note_edit {
+            buffer.clone_from(&text);
+            apply_note_dialog_actions(
+                &mut *g,
+                None,
+                NoteDialogTarget {
+                    sheet_idx: 0,
+                    row: 0,
+                    col: 0,
+                },
+                vec![NoteDialogAction::CommitNote {
+                    text,
+                    apply: true,
+                    step_dir: None,
+                }],
+            );
+        } else {
+            assert!(remote && !edit);
+        }
+        let expected = if remote { "new" } else { "my edits" };
+        wait(&mut h, &mut g, expected);
+        if remote {
+            assert_eq!(g.undo.depth(), before);
+            if edit {
+                assert!(
+                    g.dialogs
+                        .note
+                        .note_edit
+                        .as_ref()
+                        .is_some_and(|(_, _, s)| s == "my edits")
+                );
+            }
+        }
+        let path = env.path(&format!("note-{old}-{thread}-{remote}-{edit}.xlsx"));
+        sheetcore::xlsx::save(&path, &h.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(disk.sheet(0).notes.get(&k).unwrap().text, expected);
+        g.leave_session();
+        h.leave_session();
+    }
+}

@@ -233,6 +233,12 @@ pub(crate) struct PreSlimBackupReceipt {
     pub(crate) display_name: String,
 }
 
+struct BackupBadge {
+    doc_id: String,
+    path: Option<PathBuf>,
+    hhmm: Option<String>,
+}
+
 /// 本地备份中心运行时状态（托管在 `AppRuntimeState` 内，零顶层 `SheetApp` 字段）。
 pub(crate) struct BackupCenterState {
     pub(crate) open: bool,
@@ -259,7 +265,7 @@ pub(crate) struct BackupCenterState {
     /// 当前是否处于多标签/大表错峰波次中（波次内每帧严格只派发 1 本，直至本波全部完成）。
     stagger_wave_active: bool,
     /// 最近一次备份成功的时间标签（`HH:MM`，用于状态栏徽章）。
-    pub(crate) last_backup_hhmm: Option<String>,
+    badges: HashMap<u64, BackupBadge>,
     pub(crate) last_backup_error: Option<String>,
     /// 缓存的备份库文档与快照列表。
     docs: Vec<BackupDocItem>,
@@ -307,7 +313,7 @@ impl Default for BackupCenterState {
             inflight_captures: HashMap::new(),
             last_timed_attempt_at: HashMap::new(),
             stagger_wave_active: false,
-            last_backup_hhmm: None,
+            badges: HashMap::new(),
             last_backup_error: None,
             docs: Vec::new(),
             current_doc_id_cached: None,
@@ -343,6 +349,29 @@ impl BackupCenterState {
 
     pub(crate) fn forget_draft_id(&mut self, uid: u64) {
         self.recovered_drafts.remove(&uid);
+        self.badges.remove(&uid);
+    }
+
+    fn track_badge(&mut self, uid: u64, doc_id: &str, path: Option<&Path>) {
+        if !self.badges.get(&uid).is_some_and(|b| b.doc_id == doc_id && b.path.as_deref() == path) {
+            self.badges.insert(uid, BackupBadge {
+                doc_id: doc_id.to_owned(),
+                path: path.map(Path::to_owned),
+                hhmm: None,
+            });
+        }
+    }
+
+    fn record_badge(&mut self, uid: u64, doc_id: &str, hhmm: &str) {
+        if let Some(badge) = self.badges.get_mut(&uid).filter(|b| b.doc_id == doc_id) {
+            if !hhmm.is_empty() {
+                badge.hhmm = Some(hhmm.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn last_backup_hhmm(&self, uid: u64, path: Option<&Path>) -> Option<&str> {
+        self.badges.get(&uid).filter(|b| b.path.as_deref() == path)?.hhmm.as_deref()
     }
 
     pub(crate) fn doc_key_and_id(&self, uid: u64, path: Option<&Path>) -> (DocKey, String) {
@@ -626,7 +655,8 @@ impl BackupCenterState {
             );
             return false;
         }
-        let (doc_key, _doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
+        let (doc_key, doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
+        self.track_badge(doc_uid, &doc_id, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
             .path
@@ -685,7 +715,8 @@ impl BackupCenterState {
             );
             return false;
         }
-        let (doc_key, _doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
+        let (doc_key, doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
+        self.track_badge(doc_uid, &doc_id, wb.path.as_deref());
         let fp = workbook_fingerprint(wb);
         let ext = wb
             .path
@@ -782,6 +813,7 @@ impl BackupCenterState {
             return;
         }
         let doc_id = doc_id_for_path(&new_path);
+        self.track_badge(doc_uid, &doc_id, Some(&new_path));
         let title = new_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -960,7 +992,7 @@ impl BackupCenterState {
         dest: PathBuf,
     ) -> bool {
         let legacy = if is_legacy_clv {
-            self.find_legacy_version(&snap_id).map(|(_, v)| v)
+            self.find_legacy_version(&doc_id, &snap_id).map(|(_, v)| v)
         } else {
             None
         };
@@ -1143,7 +1175,8 @@ impl BackupCenterState {
         let mut dispatched_cells = 0usize;
         let mut failed_send = false;
         for (cand, fp, cells) in eligible.into_iter().take(max_this_tick) {
-            let (doc_key, _) = self.doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
+            let (doc_key, doc_id) = self.doc_key_and_id(cand.doc_uid, cand.wb.path.as_deref());
+            self.track_badge(cand.doc_uid, &doc_id, cand.wb.path.as_deref());
             let ext = cand
                 .wb
                 .path
@@ -1248,9 +1281,7 @@ impl BackupCenterState {
                             self.last_captured_fp.insert(doc_uid, fingerprint);
                             self.last_backup_error = None;
                             let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
-                            if !hhmm.is_empty() {
-                                self.last_backup_hhmm = Some(hhmm.clone());
-                            }
+                            self.record_badge(doc_uid, &out.meta().doc_id, &hhmm);
                             if matches_pending_pre_slim {
                                 let meta = out.meta();
                                 let display_name = if hhmm.is_empty() {
@@ -1307,9 +1338,7 @@ impl BackupCenterState {
                         }
                         self.last_backup_error = None;
                         let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
-                        if !hhmm.is_empty() {
-                            self.last_backup_hhmm = Some(hhmm);
-                        }
+                        self.record_badge(doc_uid, &out.meta().doc_id, &hhmm);
                         if rekeyed_doc_id.is_some() || self.open {
                             should_refresh = true;
                         }
@@ -1807,7 +1836,11 @@ impl BackupCenterState {
                             self.cached_password_for(&doc_id, &snap_id)
                         }
                     };
-                    let legacy = self.find_legacy_version(&snap_id);
+                    let legacy = self.find_legacy_version(&doc_id, &snap_id);
+                    if snap_id.starts_with("legacy:") && legacy.is_none() {
+                        self.set_feedback(crate::i18n::pick("未找到对应的旧版历史版本，请刷新后重试", "Legacy version unavailable. Refresh and try again."), true);
+                        continue;
+                    }
                     self.preview = Some(PreviewGridData {
                         doc_id: doc_id.clone(),
                         snap_id: snap_id.clone(),
@@ -1841,8 +1874,12 @@ impl BackupCenterState {
                         .then(|| self.ui_state.preview_password.clone())
                         .or_else(|| self.cached_password_for(&doc_id, &snap_id));
                     let legacy = is_legacy_clv
-                        .then(|| self.find_legacy_version(&snap_id))
+                        .then(|| self.find_legacy_version(&doc_id, &snap_id))
                         .flatten();
+                    if is_legacy_clv && legacy.is_none() {
+                        self.set_feedback(crate::i18n::pick("未找到对应的旧版历史版本，请刷新后重试", "Legacy version unavailable. Refresh and try again."), true);
+                        continue;
+                    }
                     self.dispatch(
                         Some(ctx),
                         BackupWorkerCmd::OpenAsNewTab {
@@ -1985,10 +2022,13 @@ impl BackupCenterState {
             .find(|s| s.doc_id == doc_id && s.snap_id == snap_id)
     }
 
-    fn find_legacy_version(&self, snap_id: &str) -> Option<(PathBuf, timeline::Version)> {
-        self.current_legacy_map
-            .get(snap_id)
-            .or_else(|| self.selected_legacy_map.get(snap_id))
+    fn find_legacy_version(&self, doc_id: &str, snap_id: &str) -> Option<(PathBuf, timeline::Version)> {
+        let item = self.find_snapshot_item(doc_id, snap_id)?;
+        let path = item.legacy_path.as_deref()?;
+        [&self.current_legacy_map, &self.selected_legacy_map]
+            .into_iter()
+            .filter_map(|map| map.get(snap_id))
+            .find(|(source, _)| source == path)
             .cloned()
     }
 }

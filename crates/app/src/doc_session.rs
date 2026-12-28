@@ -651,6 +651,8 @@ pub(crate) struct PendingCrossTabSheetMove {
     pub(crate) tx_id: u64,
     pub(crate) src_doc_uid: u64,
     pub(crate) src_sheet_identity: u64,
+    pub(crate) src_doc_gen: u64,
+    pub(crate) src_cells: sheetcore::store::CellVersion,
     pub(crate) placed_name: String,
     pub(crate) dst_title: String,
     pub(crate) copy: bool,
@@ -1240,7 +1242,7 @@ pub(crate) struct DocAnalysisState {
     pub(crate) cross_sheet_traces: Vec<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)>,
     pub(crate) cross_trace_popup: Option<((u32, u32), Vec<(usize, u32, u32, u32, u32)>)>,
     /// Ctrl+[ / Ctrl+] 跳转返回栈
-    pub(crate) goto_history: Vec<(usize, u32, u32)>,
+    pub(crate) goto_history: Vec<(u64, u32, u32)>,
     /// 上次导入的外部数据（路径, 起始行, 起始列），刷新用
     pub(crate) last_import: Option<(PathBuf, u32, u32)>,
     /// 受保护工作表内已通过密码授权的区域

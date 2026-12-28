@@ -2070,7 +2070,7 @@ impl SheetApp {
         let preview_table_rect = live_preview
             .as_ref()
             .filter(|lp| lp.table_style_name.is_some())
-            .map(|_| retained::compute_preview_table_rect(ctx, self.wb.sheet(si), self.sel_rect()));
+            .map(|_| retained::compute_preview_table_rect(ctx, self.wb.sheet(si), self.sel_rect(), self.sel));
 
         let view_r1 = body_rows.first().copied().unwrap_or(first_row);
         let view_r2 = body_rows.last().copied().unwrap_or(first_row);

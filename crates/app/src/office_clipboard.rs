@@ -205,6 +205,26 @@ impl Drop for GlobalLockGuard {
     }
 }
 
+/// Keep the clipboard open across the sequence checks and delayed rendering
+/// of the formats needed by one paste request.
+pub(crate) struct ReadBatch {
+    #[cfg(windows)]
+    _clip: ClipboardOpenGuard,
+}
+
+impl ReadBatch {
+    pub(crate) fn open() -> Option<Self> {
+        Some(Self {
+            #[cfg(windows)]
+            _clip: unsafe {
+                open_clipboard_with_retry(
+                    std::ptr::null_mut(), CLIPBOARD_OPEN_ATTEMPTS, CLIPBOARD_OPEN_DELAY,
+                )?
+            },
+        })
+    }
+}
+
 /// Retry `OpenClipboard(hwnd)` up to `attempts` times with `delay` between failed attempts,
 /// returning an RAII guard that always calls `CloseClipboard()` on drop.
 #[cfg(windows)]
@@ -361,17 +381,13 @@ fn read_format(fmt: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(windows, not(test)))]
-fn read_html_format_checked(fmt: u32, max_bytes: usize) -> Option<RawHtmlRead> {
+fn read_html_format_checked(fmt: u32, max_bytes: usize, batch: Option<&ReadBatch>) -> Option<RawHtmlRead> {
     let _wait = crate::slow_frame::Wait::Clipboard.begin();
     if fmt == 0 {
         return None;
     }
     unsafe {
-        let _clip = open_clipboard_with_retry(
-            std::ptr::null_mut(),
-            CLIPBOARD_OPEN_ATTEMPTS,
-            CLIPBOARD_OPEN_DELAY,
-        )?;
+        let _clip = if batch.is_none() { Some(ReadBatch::open()?) } else { None };
         let handle = GetClipboardData(fmt);
         if handle.is_null() {
             return None;
@@ -669,6 +685,12 @@ pub fn read_rich_table_ext(values_only: bool) -> Option<RichClipboard> {
 /// Read raw `"XML Spreadsheet"` bytes once from the system clipboard so callers can invoke
 /// zero-copy `sheetcore::clipboard_xmlss::parse_sparse_borrowed` / `apply_sparse_xmlss_to_sheet`.
 pub fn read_raw_xmlss() -> Option<Vec<u8>> {
+    read_raw_xmlss_in(None)
+}
+
+pub(crate) fn read_raw_xmlss_in(batch: Option<&ReadBatch>) -> Option<Vec<u8>> {
+    #[cfg(any(test, not(windows)))]
+    let _ = batch;
     if let Some(raw) = held(|copied| copied.raw_xml()) {
         return raw;
     }
@@ -682,13 +704,19 @@ pub fn read_raw_xmlss() -> Option<Vec<u8>> {
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
             return None;
         }
-        read_format_raw(fmt)
+        read_format_raw_in(fmt, batch)
     }
 }
 
 /// Read raw `CF_UNICODETEXT` UTF-16 code units with an early `GlobalSize` cap check before
 /// copying or UTF-8 decoding gigantic clipboard text on the UI thread.
 pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRead> {
+    read_raw_unicode_text_checked_in(max_utf8_bytes, None)
+}
+
+pub(crate) fn read_raw_unicode_text_checked_in(max_utf8_bytes: usize, batch: Option<&ReadBatch>) -> Option<RawTextRead> {
+    #[cfg(any(test, not(windows)))]
+    let _ = batch;
     if let Some(text) = held(|copied| copied.raw_text()) {
         return text;
     }
@@ -704,11 +732,7 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
         if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
             return None;
         }
-        let _clip = open_clipboard_with_retry(
-            std::ptr::null_mut(),
-            CLIPBOARD_OPEN_ATTEMPTS,
-            CLIPBOARD_OPEN_DELAY,
-        )?;
+        let _clip = if batch.is_none() { Some(ReadBatch::open()?) } else { None };
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
             return None;
@@ -772,6 +796,12 @@ pub fn read_raw_unicode_text_checked(max_utf8_bytes: usize) -> Option<RawTextRea
 /// Read raw `"HTML Format"` fragment bytes with early `GlobalSize` / byte-limit rejection
 /// BEFORE copying or decoding >`MAX_HTML_INPUT_BYTES` payloads on the UI thread.
 pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
+    read_raw_html_checked_in(None)
+}
+
+pub(crate) fn read_raw_html_checked_in(batch: Option<&ReadBatch>) -> Option<RawHtmlRead> {
+    #[cfg(any(test, not(windows)))]
+    let _ = batch;
     if let Some(raw) = held(|copied| copied.raw_html()) {
         return raw;
     }
@@ -785,7 +815,7 @@ pub fn read_raw_html_checked() -> Option<RawHtmlRead> {
         if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
             return None;
         }
-        read_html_format_checked(fmt, MAX_HTML_INPUT_BYTES)
+        read_html_format_checked(fmt, MAX_HTML_INPUT_BYTES, batch)
     }
     #[cfg(all(not(windows), not(test)))]
     {
@@ -1726,16 +1756,19 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
 /// 读整块内存（二进制格式不能按 NUL 截断）
 #[cfg(windows)]
 fn read_format_raw(fmt: u32) -> Option<Vec<u8>> {
+    read_format_raw_in(fmt, None)
+}
+
+#[cfg(windows)]
+fn read_format_raw_in(fmt: u32, batch: Option<&ReadBatch>) -> Option<Vec<u8>> {
+    #[cfg(any(test, not(windows)))]
+    let _ = batch;
     let _wait = crate::slow_frame::Wait::Clipboard.begin();
     if fmt == 0 {
         return None;
     }
     unsafe {
-        let _clip = open_clipboard_with_retry(
-            std::ptr::null_mut(),
-            CLIPBOARD_OPEN_ATTEMPTS,
-            CLIPBOARD_OPEN_DELAY,
-        )?;
+        let _clip = if batch.is_none() { Some(ReadBatch::open()?) } else { None };
         let handle = GetClipboardData(fmt);
         if handle.is_null() {
             return None;

@@ -1108,6 +1108,7 @@ impl SheetApp {
             });
             self.ai.messages.drain(..discard);
             self.ai.card_heights.clear();
+            self.ai.tool_err_count_cache.clear();
         }
         for (role, content) in [
             (AiRole::User, display_prompt),
@@ -3449,8 +3450,7 @@ impl SheetApp {
         resumed.approval_rules.clear();
         self.reset_ai_runtime_session();
         self.ai.messages.clear();
-        self.ai.card_heights.clear();
-        self.ai.markdown_cache.clear();
+        self.ai.clear_render_caches();
         self.ai.pending_approval = None;
         self.ai.confirmation_label = None;
         self.ai.pending_python = None;
@@ -13617,5 +13617,172 @@ impl SheetApp {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.ai.runtime_turn_reads.clear();
         (elapsed_ms, win_rows, win_cols)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn steering_uses_the_current_turn_after_history_eviction() {
+    use crate::ai_runtime::protocol::Event;
+    let _env = crate::test_env::TestEnv::new("qcsteer");
+    fn frame(a: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1640., 1050.),
+                )),
+                ..Default::default()
+            },
+            |ctx| a.draw_ai_panel(ctx),
+        )
+    }
+    fn scan(s: &egui::epaint::Shape, clip: egui::Rect, hit: &mut Vec<(String, egui::Pos2)>) {
+        match s {
+            egui::epaint::Shape::Text(t) if t.visual_bounding_rect().intersects(clip) => {
+                let tx = t.galley.text();
+                if tx == "插话"
+                    || tx == "Steer"
+                    || tx.contains("表格操作")
+                    || tx.contains("sheet actions")
+                    || tx.contains("用户插话")
+                    || tx.contains("按月份合计")
+                {
+                    hit.push((
+                        tx.to_owned(),
+                        t.galley.rect.translate(t.pos.to_vec2()).center(),
+                    ));
+                }
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for el in v {
+                    scan(el, clip, hit)
+                }
+            }
+            _ => {}
+        }
+    }
+    fn visible(a: &mut SheetApp, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
+        for _ in 0..5 {
+            let _ = frame(a, ctx, vec![]);
+        }
+        let out = frame(a, ctx, vec![]);
+        let mut hit = Vec::new();
+        for el in &out.shapes {
+            scan(&el.shape, el.clip_rect, &mut hit);
+        }
+        hit
+    }
+    for prior in [0, DISPLAY_TURNS - 1] {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.ai.open = true;
+        a.ai.bound_doc_uid = Some(a.doc_uid);
+        a.ai.bound_session_key = Some(a.ai_session_binding_key());
+        let (handle, rx, tx) = crate::ai_runtime::session::offline_steer_events_for_render_tests();
+        a.ai.runtime_session = Some(handle);
+        for n in 0..prior {
+            a.append_ai_exchange(format!("Q{n}"), format!("A{n}"));
+        }
+        for (turn, msg) in ["请检查错误", "按月份合计", "按季度"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = turn as u64 + 1;
+            let emit = |msg| {
+                tx.send(Event {
+                    attempt: 0,
+                    seq: 1,
+                    turn_id: Some(id),
+                    timestamp_ms: 1,
+                    msg,
+                })
+                .unwrap()
+            };
+            a.append_ai_exchange(format!("汇总表{turn}"), String::new());
+            a.ai.busy = true;
+            emit(EventMsg::TurnStarted {
+                turn_id: id,
+                config_summary: String::new(),
+            });
+            a.poll_ai_runtime_events(&ctx);
+            a.ai.draft = msg.to_string();
+            let idx = a.ai.messages.len() - 1;
+            let hit = visible(&mut a, &ctx);
+            let pos = hit
+                .iter()
+                .find(|(txt, _)| txt == "插话" || txt == "Steer")
+                .map(|(_, p)| *p);
+            if let Some(pos) = pos {
+                let _ = frame(&mut a, &ctx, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = frame(
+                        &mut a,
+                        &ctx,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            }
+            let clicked = a.ai.draft.is_empty();
+            assert!(clicked, "the real panel must send the steering message");
+            assert!(matches!(rx.try_recv(), Ok((Op::Steer { .. }, _))));
+            let v = visible(&mut a, &ctx);
+            if prior > 0 && turn > 0 {
+                assert_eq!(idx, DISPLAY_TURNS * 2 - 1);
+            }
+            let metric = |v: &[(String, egui::Pos2)]| {
+                v.iter()
+                    .filter(|(s, _)| s.contains("表格操作") || s.contains("sheet actions"))
+                    .map(|(s, _)| s.clone())
+                    .collect::<Vec<_>>()
+            };
+            if turn == 1 {
+                assert!(
+                    v.iter().any(|(s, _)| s.contains(msg)),
+                    "steer must be visible: {v:?}"
+                );
+            }
+            if turn > 0 {
+                let warm = metric(&v);
+                a.ai.clear_render_caches();
+                let cold = metric(&visible(&mut a, &ctx));
+                assert_eq!(warm, cold, "{prior} {msg}");
+                assert!(
+                    !warm
+                        .iter()
+                        .any(|s| s.contains("失败") || s.to_ascii_lowercase().contains("failed"))
+                );
+            }
+            emit(EventMsg::SteerApplied {
+                turn_id: id,
+                item_id: 1,
+                text: msg.into(),
+                attachments: Vec::new(),
+            });
+            emit(EventMsg::TurnCompleted {
+                turn_id: id,
+                status: TurnEndStatus::Completed,
+                final_text: "已答复".into(),
+                usage: Default::default(),
+                undo_ids: vec![],
+                exported_files: vec![],
+                completion_notes: vec![],
+            });
+            a.poll_ai_runtime_events(&ctx);
+            let _ = visible(&mut a, &ctx);
+            assert!(!a.ai.messages[idx].timeline.is_empty());
+        }
     }
 }

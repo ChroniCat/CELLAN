@@ -501,3 +501,185 @@ fn chart_insert_uses_the_visible_current_range_or_refuses() {
         check(&sheetcore::xlsx::load(&path).unwrap());
     }
 }
+
+#[test]
+fn filter_toast_action_expires_when_the_target_or_criteria_change() {
+    let _env = TestEnv::new("ocr-toast08");
+    struct Restore(i18n::AppLang, theme::AppTheme);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+            theme::set_current_theme(self.1);
+        }
+    }
+    let _restore = Restore(i18n::current_lang(), theme::current_theme());
+    for case in ["current", "sheet", "book", "changed", "same-mask"] {
+        let mut h = Harness::new();
+        let ctx = h.ctx.clone();
+        h.app.workspace.has_open_workbook = true;
+        h.app.app.autosave = false;
+        h.app.app.prefs.autorecover = false;
+        h.app.app.prefs.backup_enabled = false;
+        h.app.doc.collab.auto_share = false;
+        if h.app.wb.sheets.len() < 2 {
+            h.app.wb.sheets.push(sheetcore::Sheet::new("Sheet2"));
+        }
+        for i in 0..2 {
+            let sh = h.app.wb.sheet_mut(i);
+            for (r, val) in [0., 10., 30., 50.].into_iter().enumerate() {
+                sh.set(
+                    r as u32,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(val),
+                        formula: None,
+                    },
+                );
+            }
+            let mut f = sheetcore::sort_filter::Filter::new(0, 0, 3, 0);
+            f.criteria.insert(
+                0,
+                sheetcore::sort_filter::Criterion::new(
+                    sheetcore::sort_filter::CmpOp::Gt,
+                    if i == 0 { "15" } else { "35" },
+                ),
+            );
+            sh.filter = Some(f.clone());
+            sh.hidden_rows = f.hidden_rows(sh).into();
+        }
+        h.app.sel = (1, 0);
+        h.app.sel_end = (3, 0);
+        for j in 0..5 {
+            let _ = h.run(1. + j as f64 * 0.1, vec![]);
+        }
+        let _ = h.run(2., key_press());
+        h.app.ribbon_action("MergeCells", &ctx);
+        let _ = h.run(2.1, vec![]);
+        let _ = h.run(2.4, vec![]);
+
+        assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
+        assert_eq!(h.app.wb.sheet(1).hidden_rows.len(), 2);
+        let button = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.text() == i18n::pick("清除筛选", "Clear Filter")
+                            && t.pos.y > 490. =>
+                    {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .last()
+        };
+        assert!(button(&h.run(2.5, vec![])).is_some(), "{}", h.app.status);
+        let original = h.app.doc_uid;
+        if case == "sheet" {
+            let cmd = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            };
+            let _ = h.run(
+                2.6,
+                vec![egui::Event::Key {
+                    key: egui::Key::PageDown,
+                    pressed: true,
+                    physical_key: None,
+                    repeat: false,
+                    modifiers: cmd,
+                }],
+            );
+            assert_eq!(h.app.sheet_idx, 1);
+        } else if case == "book" {
+            h.app.open_in_new_tab(std::path::PathBuf::new());
+            assert_ne!(h.app.doc_uid, original);
+            let sh = h.app.wb.sheet_mut(0);
+            for (r, val) in [0., 10., 30., 50.].into_iter().enumerate() {
+                sh.set(
+                    r as u32,
+                    0,
+                    sheetcore::Cell {
+                        value: sheetcore::Value::Number(val),
+                        formula: None,
+                    },
+                );
+            }
+            let mut f = sheetcore::sort_filter::Filter::new(0, 0, 3, 0);
+            f.criteria.insert(
+                0,
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "35"),
+            );
+            sh.filter = Some(f.clone());
+            sh.hidden_rows = f.hidden_rows(sh).into();
+        } else if case == "same-mask" {
+            // The criterion changes but the hidden rows and edit counters
+            // stay the same. The action must still check its exact filter.
+            let sh = h.app.wb.sheet_mut(0);
+            sh.filter.as_mut().unwrap().criteria.insert(
+                0,
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "18"),
+            );
+        } else if case == "changed" {
+            let sh = h.app.wb.sheet_mut(0);
+            let before = sh.filter.clone();
+            let hidden = sh.hidden_rows.clone();
+            let dirty = sh.filter_dirty;
+            let mut f = before.clone().unwrap();
+            f.criteria.insert(
+                0,
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "35"),
+            );
+            sh.filter = Some(f.clone());
+            sh.hidden_rows = f.hidden_rows(sh).into();
+            assert!(
+                h.app
+                    .record_sheet_filter_undo("更改筛选", before, hidden, dirty, false)
+            );
+        }
+        let depth = h.app.undo.depth();
+        let _ = h.run(2.7, vec![]);
+        let out = h.run(2.8, vec![]);
+        if let Some(pos) = button(&out) {
+            let _ = h.run(2.9, vec![egui::Event::PointerMoved(pos)]);
+            for (tm, pressed) in [(3., true), (3.1, false)] {
+                let _ = h.run(
+                    tm,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            let _ = h.run(3.3, vec![]);
+        }
+        let n = h.app.wb.sheet(h.app.sheet_idx).hidden_rows.len();
+        if case == "current" {
+            assert_eq!(n, 0);
+            assert_eq!(h.app.undo.depth().0, depth.0 + 1);
+            h.app.do_undo(false);
+            assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
+        } else if case == "same-mask" {
+            assert_eq!(n, 1);
+            assert_eq!(h.app.undo.depth(), depth);
+            assert_eq!(
+                h.app.wb.sheet(0).filter.as_ref().unwrap().criteria[&0],
+                sheetcore::sort_filter::Criterion::new(sheetcore::sort_filter::CmpOp::Gt, "18"),
+            );
+        } else {
+            assert_eq!(n, 2, "{case}");
+            assert_eq!(h.app.undo.depth(), depth);
+            if case == "book" {
+                h.app.switch_tab(0);
+                assert_eq!(h.app.doc_uid, original);
+            }
+            if case != "changed" {
+                assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
+            }
+        }
+        assert_eq!(h.app.wb.sheet(1).hidden_rows.len(), 2);
+    }
+}

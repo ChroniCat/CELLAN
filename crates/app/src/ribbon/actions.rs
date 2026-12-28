@@ -1995,19 +1995,18 @@ impl SheetApp {
                     .styles
                     .get(self.wb.sheet(self.sheet_idx).style_of(r, c))
                     .clone();
-                let runs = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .rich
-                    .get(&(r, c))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let t = self.wb.display_cell(self.sheet_idx, r, c);
-                        vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
-                    });
+                let sh = self.wb.sheet(self.sheet_idx);
+                let source_runs = sh.rich.get(&(r, c)).cloned();
+                let runs = source_runs.clone().unwrap_or_else(|| {
+                    let t = self.wb.display_cell(self.sheet_idx, r, c);
+                    vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
+                });
                 self.dialogs.cell_sheet.rich_dlg = Some(crate::RichDlg {
                     doc_uid: self.doc_uid,
-                    sheet_id: self.wb.sheet(self.sheet_idx).identity,
+                    sheet_id: sh.identity,
+                    coordinates: sh.coordinate_revision(),
+                    source_cell: sh.get(r, c).map(|cell| cell.into_owned()),
+                    source_runs,
                     r,
                     c,
                     runs,
@@ -2151,9 +2150,17 @@ impl SheetApp {
                 Some(i) => {
                     let name = self.doc.analysis.views[i].name.clone();
                     let v = self.view_capture(&name);
+                    let persistent = self.wb.path.is_some() && v.source_part.is_some();
                     self.doc.analysis.views[i] = v;
-                    ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
-                    self.status = format!("已保留「{name}」的当前状态");
+                    if persistent {
+                        ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
+                        self.status = format!("已保留「{name}」的当前状态");
+                    } else {
+                        self.status = crate::i18n::pick(
+                            "已保留当前视图状态，仅本次会话可用",
+                            "View updated for this session only.",
+                        ).into();
+                    }
                 }
                 None => self.status = "先切换到一个视图，再点「保留」".into(),
             },

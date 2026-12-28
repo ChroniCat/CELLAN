@@ -1394,6 +1394,55 @@ fn paint_visible_find_highlights(
 // 3. Narrow Mutation Layer (Short-Lived `ctx_mut()`, Preserving `wb` for M1)
 // ============================================================================
 
+/// A draft refers to one root. Replies appended by a peer need not block
+/// editing that root, but an empty draft must never delete new replies.
+pub(crate) struct NoteOrigin {
+    sheet: u64,
+    coordinates: u64,
+    key: CellRef,
+    text: Option<String>,
+    author: Option<String>,
+    root_id: Option<String>,
+    entries: usize,
+}
+
+impl NoteOrigin {
+    pub(crate) fn capture(sh: &sheetcore::Sheet, key: CellRef) -> Self {
+        let thread = sh.threads.get(&key);
+        let root = thread.and_then(|t| t.entries.first());
+        let note = sh.notes.get(&key);
+        Self {
+            sheet: sh.identity,
+            coordinates: sh.coordinate_revision(),
+            key,
+            text: root.map(|t| &t.text).or_else(|| note.map(|n| &n.text)).cloned(),
+            author: root.map(|t| &t.author).or_else(|| note.map(|n| &n.author)).cloned(),
+            root_id: root.map(|t| t.id.clone()),
+            entries: thread.map_or(0, |t| t.entries.len()),
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn still_current(&self, sh: &sheetcore::Sheet, key: CellRef, deleting: bool) -> bool {
+        let current = Self::capture(sh, key);
+        self.key == current.key && self.sheet == current.sheet
+            && self.coordinates == current.coordinates
+            && self.text == current.text && self.author == current.author
+            && self.root_id == current.root_id
+            && (!deleting || self.entries == current.entries)
+    }
+}
+
+pub(crate) fn draft_conflict() -> String {
+    crate::i18n::pick(
+        "原批注已变动。请先复制草稿，再重新打开批注核对。",
+        "The comment changed. Copy your draft, then reopen the comment to review it.",
+    ).into()
+}
+
 /// 批注弹窗提交/回复/删除所需的最小可变状态视图（保留 `wb` 字段名以保持 M1 棘轮透明）。
 pub(crate) struct NoteDialogMutationCtx<'a> {
     pub(crate) wb: &'a mut Workbook,
@@ -1540,6 +1589,14 @@ pub(crate) fn apply_note_dialog_actions(
                 return;
             }
             NoteDialogAction::SendReply { mut text, reply_text } => {
+                let ctx = host.ctx_mut();
+                if ctx.note_editor_ui.origin.as_ref().is_some_and(|source| {
+                    !source.still_current(ctx.wb.sheet(target_sheet), key, false)
+                }) {
+                    *ctx.status = draft_conflict();
+                    *ctx.note_edit = Some((r, c, text));
+                    return;
+                }
                 if !reply_text.is_empty()
                     && host.comment_write_preflight_on(
                         target_sheet,
@@ -1683,8 +1740,12 @@ pub(crate) fn apply_note_dialog_actions(
                                 false,
                                 Vec::new(),
                             );
-                            host.ctx_mut().note_reply_buf.clear();
-                            *host.ctx_mut().status = if en {
+                            let ctx = host.ctx_mut();
+                            ctx.note_reply_buf.clear();
+                            ctx.note_editor_ui.origin = Some(NoteOrigin::capture(
+                                ctx.wb.sheet(target_sheet), key,
+                            ));
+                            *ctx.status = if en {
                                 format!("Added reply to {}", cell_name(r, c))
                             } else {
                                 format!("已在 {} 添加线程回复", cell_name(r, c))
@@ -1776,7 +1837,7 @@ pub(crate) fn apply_note_dialog_actions(
                 apply,
                 step_dir,
             } => {
-                let has_thread = {
+                let (has_thread, unchanged) = {
                     let ctx = host.ctx_mut();
                     *ctx.note_focus_requested = false;
                     if !ctx.note_reply_buf.trim().is_empty() {
@@ -1784,9 +1845,21 @@ pub(crate) fn apply_note_dialog_actions(
                         *ctx.note_edit = Some((r, c, text));
                         return;
                     }
-                    ctx.wb.sheet(target_sheet).threads.contains_key(&key)
+                    let sheet = ctx.wb.sheet(target_sheet);
+                    let original = ctx.note_editor_ui.origin.as_ref();
+                    let unchanged = original.is_some_and(|s| s.text() == text);
+                    if !unchanged && original.is_some_and(|s| !s.still_current(sheet, key, text.trim().is_empty())) {
+                        *ctx.status = draft_conflict();
+                        *ctx.note_edit = Some((r, c, text));
+                        return;
+                    }
+                    (sheet.threads.contains_key(&key), unchanged)
                 };
-                if host.thread_change_allowed(has_thread)
+                if unchanged {
+                    // Save/Next with untouched text acknowledges no edit, even
+                    // if a peer has since replaced the root or added a thread.
+                    *host.ctx_mut().note_edit = None;
+                } else if host.thread_change_allowed(has_thread)
                     && host.comment_write_preflight_on(
                         target_sheet,
                         &[(r, c)],

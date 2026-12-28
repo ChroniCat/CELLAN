@@ -2163,7 +2163,7 @@ pub(crate) fn draw_cross_trace_popup<H: WhatIfFormulaHost>(
             let need_switch = {
                 let ctx = host.ctx_mut();
                 let cur_si = *ctx.sheet_idx;
-                ctx.analysis.goto_history.push((cur_si, ctx.sel.0, ctx.sel.1));
+                ctx.analysis.goto_history.push((ctx.wb.sheet(cur_si).identity, ctx.sel.0, ctx.sel.1));
                 if ctx.analysis.goto_history.len() > 64 {
                     ctx.analysis.goto_history.remove(0);
                 }

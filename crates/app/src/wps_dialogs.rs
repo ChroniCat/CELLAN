@@ -1756,7 +1756,12 @@ impl SheetApp {
 
     /// 浮动「自动填充选项」切换器
     pub(crate) fn draw_fill_options_badge(&mut self, ctx: &egui::Context, anchor: egui::Pos2) {
-        self.expire_drag_flash_snapshot();
+        if self.editor.last_fill.as_ref().is_some_and(|last| {
+            last.sheet_idx == self.sheet_idx && last.stamp != self.drag_flash_stamp()
+        }) {
+            self.editor.last_fill = None;
+            return;
+        }
         let Some((cur_mode, is_open, can_flash)) = self
             .editor.last_fill
             .as_ref()

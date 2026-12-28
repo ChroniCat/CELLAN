@@ -31,7 +31,7 @@ pub(super) struct HistoryPanel {
     versions: Vec<timeline::Version>,
     password: Option<(timeline::Version, String)>,
     preview: Vec<SheetPreview>,
-    previewing_stamp: Option<String>,
+    previewing_version: Option<String>,
     preview_gen: u64,
     needs_reload: bool,
     message: String,
@@ -92,7 +92,7 @@ impl HistoryPanel {
         self.versions.clear();
         self.password = None;
         self.preview.clear();
-        self.previewing_stamp = None;
+        self.previewing_version = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.message.clear();
         self.message_is_error = false;
@@ -119,7 +119,7 @@ impl HistoryPanel {
         self.message.clear();
         self.message_is_error = false;
         self.preview.clear();
-        self.previewing_stamp = Some(version.stamp.clone());
+        self.previewing_version = Some(version.id().to_owned());
         self.background(ctx, move || {
             version.preview(&original, |path| {
                 match sheetcore::backup::vault::preview_ooxml_file(path, password.as_deref(), 6, 5) {
@@ -216,7 +216,7 @@ impl HistoryPanel {
                 self.message = e;
                 self.message_is_error = true;
                 if self.preview.is_empty() {
-                    self.previewing_stamp = None;
+                    self.previewing_version = None;
                 }
             }
         }
@@ -524,8 +524,8 @@ impl HistoryPanel {
                                             });
                                     } else {
                                         for (vi, version) in self.versions.iter().enumerate() {
-                                            let is_previewing = self.previewing_stamp.as_deref()
-                                                == Some(version.stamp.as_str());
+                                            let is_previewing = self.previewing_version.as_deref()
+                                                == Some(version.id());
                                             egui::Frame::NONE
                                                 .fill(pal.card_bg)
                                                 .stroke(egui::Stroke::new(
@@ -852,5 +852,87 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("history list did not reload");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn same_second_history_cards_highlight_only_the_displayed_snapshot() {
+    use sheetcore::{Cell, Value, Workbook};
+    let env = crate::test_env::TestEnv::new("history-one-card");
+    let ctx = egui::Context::default();
+    let path = env.path("ledger.xlsx");
+    let root = storage_root().unwrap();
+    for n in [10., 20., 30.] {
+        let mut book = Workbook::new_blank();
+        book.sheets[0].set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+        sheetcore::xlsx::save_atomic(&path, &book).unwrap();
+        timeline::capture(&root, &path).unwrap();
+    }
+    let mut panel = HistoryPanel {
+        source: path.clone(),
+        versions: timeline::list(&root, &path).unwrap(),
+        ..Default::default()
+    };
+    assert_eq!(panel.versions.len(), 3);
+    // 仅统一展示秒，底层版本各自独立。按卡片 Y 坐标核对选中行。
+    let stamp = panel.versions[0].stamp.clone();
+    for v in &mut panel.versions {
+        v.stamp.clone_from(&stamp);
+    }
+    fn collect(s: &egui::Shape, needle: &str, ys: &mut Vec<f32>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == needle => ys.push(t.pos.y),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, needle, ys)),
+            _ => {}
+        }
+    }
+    for (i, expected) in [(1, "20"), (0, "30"), (2, "10")] {
+        panel.preview(&ctx, panel.versions[i].clone(), None);
+        let start = std::time::Instant::now();
+        while panel.task.is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+            panel.poll();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(!panel.message_is_error, "{}", panel.message);
+        assert_eq!(panel.preview[0].sample[0][0], expected);
+        let mut render = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1420., 1520.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    panel.show(ctx);
+                },
+            )
+        };
+        let _ = render();
+        let out = render();
+        let mut cards = Vec::new();
+        let mut marks = Vec::new();
+        for s in out.shapes {
+            collect(&s.shape, &stamp, &mut cards);
+            collect(
+                &s.shape,
+                crate::i18n::pick("预览中", "Previewing"),
+                &mut marks,
+            );
+        }
+        assert_eq!(cards.len(), 3);
+        cards.sort_by(f32::total_cmp);
+        assert_eq!(marks.len(), 1);
+        assert!((cards[i] - marks[0]).abs() < 16., "{cards:?} {marks:?}");
     }
 }

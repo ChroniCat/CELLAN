@@ -1638,6 +1638,7 @@ impl SheetApp {
         }
         #[cfg(test)]
         let _ = rgba;
+        self.clipboard.clip_seq = crate::current_os_clipboard_seq();
         self.status = format!("已复制「{label}」到剪贴板（{w}×{h} px）");
         true
     }

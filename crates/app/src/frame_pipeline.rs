@@ -808,12 +808,32 @@ pub(crate) fn run_frame(
 // ============================================================================
 
 #[derive(Clone, Debug)]
+struct ToastStep {
+    action: crate::action_feedback::NextStep,
+    doc_uid: u64,
+    sheet_id: u64,
+    generation: u64,
+    hidden_rows: u64,
+    filter: Option<std::sync::Arc<sheetcore::sort_filter::Filter>>,
+}
+
+impl ToastStep {
+    fn current(&self, st: &FramePipelineRef<'_>) -> bool {
+        !st.workspace.show_start && self.doc_uid == st.doc_uid
+            && self.generation == st.doc_gen
+            && st.wb.sheets.get(st.sheet_idx).is_some_and(|sh| {
+                self.sheet_id == sh.identity && self.hidden_rows == sh.hidden_rows.revision()
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
 struct FloatingToastState {
     message: String,
     level: ui_kit::ToastLevel,
     started_at: f64,
     duration: f32,
-    next_step: Option<crate::action_feedback::NextStep>,
+    next_step: Option<ToastStep>,
 }
 
 impl Default for FloatingToastState {
@@ -852,7 +872,7 @@ fn push_toast_with_next_step(
     message: impl Into<String>,
     level: ui_kit::ToastLevel,
     duration: f32,
-    next_step: Option<crate::action_feedback::NextStep>,
+    next_step: Option<ToastStep>,
 ) {
     let msg = message.into();
     if msg.trim().is_empty() || !duration.is_finite() || duration <= 0.0 {
@@ -1204,6 +1224,17 @@ fn collab_save_status_pill_spec(
     }
 }
 
+fn status_cycle_target(rd: &FramePipelineRef<'_>) -> Option<(usize, (u32, u32), usize)> {
+    let generation = (rd.doc_gen, rd.workspace.wb_epoch);
+    let cells = rd.caches.diagnostics.current_sheet_cycles(
+        rd.doc_uid, generation, rd.wb, rd.sheet_idx, &rd.caches.cycles,
+    );
+    crate::diagnostic_cache::status_bar_cycle_target(
+        rd.doc_uid, generation, rd.wb, rd.sheet_idx, cells, rd.doc.calc.manual_calc,
+        rd.tasks.has_pending_calculation(false),
+    )
+}
+
 /// 用户操作没有得到结果时，把状态消息同步弹到表格上方。状态栏和消息历史照常保留。
 fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
@@ -1241,7 +1272,21 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
     let next_step = (!output && !st.workspace.show_start && !ui_kit::is_dialog_blocking(ctx))
         .then(|| st.wb.sheets.get(*st.sheet_idx))
         .flatten()
-        .and_then(|sheet| crate::action_feedback::next_step(&notice.text, sheet));
+        .and_then(|sheet| {
+            let action = crate::action_feedback::next_step(&notice.text, sheet)?;
+            Some(ToastStep {
+                action,
+                doc_uid: st.doc_uid,
+                sheet_id: sheet.identity,
+                generation: *st.doc_gen,
+                hidden_rows: sheet.hidden_rows.revision(),
+                filter: if action.command == "FilterClear" {
+                    sheet.filter.clone().map(std::sync::Arc::new)
+                } else {
+                    None
+                },
+            })
+        });
     let level = match notice.level {
         crate::app_state::StatusLevel::Info => ui_kit::ToastLevel::Info,
         crate::app_state::StatusLevel::Warn => ui_kit::ToastLevel::Warn,
@@ -1257,8 +1302,12 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
 }
 
 /// 绘制当前通知，返回用户点击的下一步命令。
-fn draw_active_floating_toast(ctx: &egui::Context) -> Option<&'static str> {
+fn draw_active_floating_toast(ctx: &egui::Context, st: FramePipelineRef<'_>) -> Option<&'static str> {
     let state = ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id()))?;
+    if state.next_step.as_ref().is_some_and(|step| !step.current(&st)) {
+        ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+        return None;
+    }
     let now = ctx.input(|i| i.time);
     let elapsed = (now - state.started_at).max(0.0) as f32;
     let (active, clicked) = ui_kit::draw_floating_toast_with_action(
@@ -1268,17 +1317,26 @@ fn draw_active_floating_toast(ctx: &egui::Context) -> Option<&'static str> {
         state.level,
         elapsed,
         state.duration,
-        state.next_step.map(|step| crate::i18n::pick(step.label.0, step.label.1)),
+        state.next_step.as_ref().map(|step| {
+            crate::i18n::pick(step.action.label.0, step.action.label.1)
+        }),
     );
     if !active || clicked {
         ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
     }
-    state.next_step.filter(|_| clicked).map(|step| step.command)
+    let step = state.next_step.filter(|_| clicked && !ui_kit::is_dialog_blocking(ctx))?;
+    // A large value checklist may be shared. Compare it only on click,
+    // including changes of criteria that reproduce the same visible rows.
+    let sh = st.wb.sheets.get(st.sheet_idx)?;
+    if step.action.command == "FilterClear" && sh.filter.as_ref() != step.filter.as_deref() {
+        return None;
+    }
+    Some(step.action.command)
 }
 
 fn show_action_feedback(host: &mut impl FramePipelineHost, ctx: &egui::Context) {
     surface_action_notice(host, ctx);
-    if let Some(command) = draw_active_floating_toast(ctx) {
+    if let Some(command) = draw_active_floating_toast(ctx, host.ctx()) {
         host.ribbon_action(command, ctx);
         ctx.request_repaint();
     }
@@ -6644,15 +6702,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
             let has_alert_actions = {
                 let rd = host.ctx();
                 rd.doc.calc.manual_calc
-                    || crate::diagnostic_cache::status_bar_cycle_target(
-                        rd.doc_uid,
-                        (rd.doc_gen, rd.workspace.wb_epoch),
-                        rd.wb,
-                        rd.sheet_idx,
-                        &rd.caches.cycles,
-                        rd.doc.calc.manual_calc,
-                        rd.tasks.has_pending_calculation(false),
-                    )
+                    || status_cycle_target(&rd)
                     .is_some()
                     || !rd.doc.collab.cancelled_offline_drafts.is_empty()
                     || rd.doc.collab.cancelled_offline_drafts_dropped > 0
@@ -7522,15 +7572,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         // 循环引用：Excel 在状态栏用红字提示「循环引用: C3」，点一下可以跳过去
                         let cycle_info = {
                             let rd = host.ctx();
-                            crate::diagnostic_cache::status_bar_cycle_target(
-                                rd.doc_uid,
-                                (rd.doc_gen, rd.workspace.wb_epoch),
-                                rd.wb,
-                                rd.sheet_idx,
-                                &rd.caches.cycles,
-                                rd.doc.calc.manual_calc,
-                                rd.tasks.has_pending_calculation(false),
-                            )
+                            status_cycle_target(&rd)
                             .map(|(target_si, c0, count)| {
                                 let other_sheet = (target_si != rd.sheet_idx)
                                     .then(|| rd.wb.sheets.get(target_si).map(|s| s.name.clone()))

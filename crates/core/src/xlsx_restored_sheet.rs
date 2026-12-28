@@ -1,5 +1,5 @@
 //! Proof that a saved deletion, rather than a mismatched source package, removed
-//! an undoable worksheet. Keep only part identities and a reason for refusing
+//! an undoable worksheet. Keep only names, part identities and a reason for refusing
 //! reconstruction. Do not keep old cells, notes, XML or a second package alive.
 
 use super::{SavedSheet, SourceCells, delta, read_zip_text};
@@ -21,6 +21,7 @@ struct VerifiedDrawing {
 
 #[derive(Debug, Clone)]
 struct Origin {
+    name: String,
     part: String,
     signature: (u32, u64),
     generation: Weak<()>,
@@ -29,8 +30,9 @@ struct Origin {
 }
 
 impl Origin {
-    fn new(part: &str, source: &SourceCells) -> Self {
+    fn new(name: &str, part: &str, source: &SourceCells) -> Self {
         Self {
+            name: name.to_owned(),
             part: part.to_owned(),
             signature: source.trusted_signatures().0,
             generation: Arc::downgrade(&source.origin),
@@ -54,6 +56,15 @@ pub(crate) struct SheetOrigins {
     retired: HashMap<u64, (Origin, Option<&'static str>)>,
 }
 
+impl Workbook {
+    /// Names and package parts belong to the last loaded or adopted snapshot.
+    /// Live tabs may already have moved, been renamed or been removed.
+    pub fn committed_sheet_binding(&self, identity: u64) -> Option<(&str, &str)> {
+        let origin = self.package_revision.sheet_origins.active.get(&identity)?;
+        Some((&origin.name, &origin.part))
+    }
+}
+
 impl SheetOrigins {
     pub(super) fn loaded(wb: &Workbook) -> Arc<Self> {
         let active = wb
@@ -62,7 +73,7 @@ impl SheetOrigins {
             .filter_map(|s| {
                 Some((
                     s.identity,
-                    Origin::new(s.source_part.as_deref()?, s.source_cells.as_ref()?),
+                    Origin::new(s.name(), s.source_part.as_deref()?, s.source_cells.as_ref()?),
                 ))
             })
             .collect();
@@ -83,7 +94,7 @@ impl SheetOrigins {
             .iter()
             .filter_map(|sheet| {
                 let s = sheets.get(&sheet.identity)?;
-                let mut origin = Origin::new(&s.part, s.source_cells.as_ref()?);
+                let mut origin = Origin::new(sheet.name(), &s.part, s.source_cells.as_ref()?);
                 if let Some(source) = &sheet.source_cells
                     && sheet.source_part.as_deref() == Some(s.part.as_str())
                 {

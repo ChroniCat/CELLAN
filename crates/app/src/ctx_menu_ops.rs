@@ -2483,8 +2483,8 @@ pub(crate) fn run_ctx_menu_action(
         CtxAct::DeleteSheet => host.exec_op(CtxHostOp::DeleteSheet(idx), ctx),
         CtxAct::RenameSheet => {
             let c = host.ctx_mut();
-            if let Some(name) = c.wb.sheets.get(idx).map(|s| s.name.clone()) {
-                c.cell_sheet.rename_sheet = Some((idx, name));
+            if let Some(sheet) = c.wb.sheets.get(idx) {
+                c.cell_sheet.rename_sheet = Some((sheet.identity, sheet.name.clone()));
             }
         }
         CtxAct::CopySheet => host.exec_op(CtxHostOp::DuplicateSheet(idx), ctx),

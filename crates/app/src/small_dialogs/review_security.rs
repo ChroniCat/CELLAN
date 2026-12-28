@@ -627,20 +627,55 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
 // 2. 拼写与排版校对检查
 // ============================================================================
 
+#[derive(PartialEq)]
+pub(crate) struct ProofScope {
+    doc_uid: u64,
+    sheet: u64,
+    coordinates: u64,
+    cells: sheetcore::store::CellVersion,
+    range: Option<(u32, u32, u32, u32)>,
+}
+
+fn proof_scope<H: ReviewSecurityHost>(host: &mut H) -> ProofScope {
+    let selection = host.sel_rect();
+    let ctx = host.ctx_mut();
+    let sh = ctx.wb.sheet(*ctx.sheet_idx);
+    ProofScope {
+        doc_uid: ctx.doc_uid,
+        sheet: sh.identity,
+        coordinates: sh.coordinate_revision(),
+        cells: sh.cell_version().clone(),
+        range: ctx.review.proof_only_sel.then_some(selection),
+    }
+}
+
 /// 按当前范围重扫：整表或选区。
 pub(crate) fn proof_rescan<H: ReviewSecurityHost>(host: &mut H) {
-    let sel_rect = host.sel_rect();
+    let scope = proof_scope(host);
     let ctx = host.ctx_mut();
-    let all = sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
-    if ctx.review.proof_only_sel {
-        let (r1, c1, r2, c2) = sel_rect;
-        ctx.review.proof_list = all
-            .into_iter()
-            .filter(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2)
-            .collect();
-    } else {
-        ctx.review.proof_list = all;
+    let mut issues = sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
+    if let Some((r1, c1, r2, c2)) = scope.range {
+        issues.retain(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2);
     }
+    ctx.review.proof_list = issues;
+    ctx.review.proof_scope = Some(scope);
+    ctx.review.proof_revision = ctx.review.proof_revision.wrapping_add(1);
+}
+
+// A stale click must not confirm the newly scanned results. This also keeps
+// a previous list row from redirecting a double click after a peer insert.
+fn proof_targets_current<H: ReviewSecurityHost>(host: &mut H) -> bool {
+    let scope = proof_scope(host);
+    let review = host.ctx_mut().review;
+    if !review.proof_dlg || review.proof_scope.as_ref() == Some(&scope) {
+        return true;
+    }
+    proof_rescan(host);
+    *host.ctx_mut().status = crate::i18n::pick(
+        "工作表或选区已改变，已重新检查，请核对后再次确认",
+        "The sheet or selection changed. Review the refreshed issues and try again.",
+    ).into();
+    false
 }
 
 fn proof_kind_detail(kind: sheetcore::proof::ProofKind) -> &'static str {
@@ -676,7 +711,7 @@ pub(crate) fn open_proof<H: ReviewSecurityHost>(host: &mut H) {
 pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, mut cells: Vec<(u32, u32)>) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    if host.edit_blocked_non_lock() || cells.is_empty() {
+    if host.edit_blocked_non_lock() || cells.is_empty() || !proof_targets_current(host) {
         return;
     }
     cells.sort_unstable();
@@ -750,7 +785,7 @@ pub(crate) fn proof_fix_cells<H: ReviewSecurityHost>(host: &mut H, mut cells: Ve
 pub(crate) fn proof_apply_fix<H: ReviewSecurityHost>(host: &mut H, only_sel: bool) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    if host.edit_blocked_non_lock() {
+    if host.edit_blocked_non_lock() || !proof_targets_current(host) {
         return;
     }
     let (si, cur_sel, mut targets) = {
@@ -986,25 +1021,12 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
                 }
                 #[derive(Clone)]
                 struct ProofViewCache {
-                    key: (usize, bool, u64),
+                    key: (u64, bool, u64),
                     rows: std::sync::Arc<Vec<ProofRow>>,
                 }
                 let group_mode = ctx.prefs.proof_group;
-                let list_fp = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    ctx.review.proof_list.len().hash(&mut h);
-                    (ctx.review.proof_list.as_ptr() as usize).hash(&mut h);
-                    if let Some(first) = ctx.review.proof_list.first() {
-                        (first.row, first.col, first.kind as u8).hash(&mut h);
-                    }
-                    if let Some(last) = ctx.review.proof_list.last() {
-                        (last.row, last.col, last.kind as u8).hash(&mut h);
-                    }
-                    h.finish()
-                };
                 let cache_id = egui::Id::new("proof_window_rows_view_cache");
-                let cache_key = (ctx.review.proof_list.len(), group_mode, list_fp);
+                let cache_key = (ctx.doc_uid, group_mode, ctx.review.proof_revision);
                 let rows_view: std::sync::Arc<Vec<ProofRow>> = if let Some(hit) = egui_ctx.data(|d| {
                     d.get_temp::<ProofViewCache>(cache_id)
                         .filter(|c| c.key == cache_key)
@@ -1208,21 +1230,22 @@ pub(crate) fn proof_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui:
         });
         (open, jump, changed, fix_all, fix_one, do_rescan, fix_cells)
     };
-    if do_rescan {
+    if do_rescan || changed {
         proof_rescan(host);
-    }
-    if !fix_cells.is_empty() {
-        proof_fix_cells(host, fix_cells);
+    } else if !fix_cells.is_empty() {
+        if proof_targets_current(host) {
+            proof_fix_cells(host, fix_cells);
+            if let Some((r, c)) = jump {
+                host.focus_error_cell(r, c);
+            }
+        }
     } else if fix_all {
         proof_apply_fix(host, false);
     } else if fix_one {
         proof_apply_fix(host, true);
-    } else if changed {
-        let ctx = host.ctx_mut();
-        ctx.review.proof_list =
-            sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
-    }
-    if let Some((r, c)) = jump {
+    } else if let Some((r, c)) = jump
+        && proof_targets_current(host)
+    {
         host.focus_error_cell(r, c);
     }
     if !open {
@@ -2533,15 +2556,12 @@ pub(crate) fn a11y_scan<H: ReviewSecurityHost>(host: &mut H) {
     let en = crate::i18n::is_en();
     let ctx = host.ctx_mut();
     ctx.review.a11y_list = sheetcore::a11y::scan(ctx.wb);
+    ctx.review.a11y_scan_stamp = Some(a11y_structure_stamp(ctx.wb));
     *ctx.status = if en {
         format!("Accessibility Checker: {} issue(s)", ctx.review.a11y_list.len())
     } else {
         format!("辅助功能检查器：{} 项", ctx.review.a11y_list.len())
     };
-}
-
-fn a11y_stamp_id() -> egui::Id {
-    egui::Id::new("a11y_window_structure_stamp")
 }
 
 /// 工作表次序与行列结构的摘要，只在结构变动时改变，编辑单元格内容不影响。
@@ -2567,15 +2587,7 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
         }
         let list = &ctx.review.a11y_list;
         // 窗口不锁表格，结果列出后工作表可能增删行列；记住列出时的结构，变动后提醒重新检查。
-        let stamp = (list.as_ptr() as usize, list.len(), a11y_structure_stamp(ctx.wb));
-        let seen = egui_ctx.data(|d| d.get_temp::<(usize, usize, u64)>(a11y_stamp_id()));
-        let stale = match seen {
-            Some((ptr, len, structure)) if (ptr, len) == (stamp.0, stamp.1) => structure != stamp.2,
-            _ => {
-                egui_ctx.data_mut(|d| d.insert_temp(a11y_stamp_id(), stamp));
-                false
-            }
-        };
+        let stale = ctx.review.a11y_scan_stamp != Some(a11y_structure_stamp(ctx.wb));
         let width = if en { 660.0_f32 } else { 600.0_f32 };
         ui_kit::window(egui_ctx, tr("辅助功能检查器", "Accessibility Checker"), width)
         .id_salt("a11y_checker")
@@ -2589,7 +2601,7 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
             let n = list.len();
             let a11y_pal = theme::palette();
             ui.spacing_mut().item_spacing.y = 0.0;
-            let (text, color) = if n == 0 {
+            let (text, color) = if n == 0 && !stale {
                 (
                     tr(
                         "一切就绪：没有发现辅助功能问题",
@@ -2680,9 +2692,6 @@ pub(crate) fn a11y_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::
             );
             });
         });
-    }
-    if rescan || !open {
-        egui_ctx.data_mut(|d| d.remove_temp::<(usize, usize, u64)>(a11y_stamp_id()));
     }
     if rescan {
         a11y_scan(host);
@@ -3006,10 +3015,13 @@ mod tests {
                     zh_preview_variant: sheetcore::zhconv::Variant::Generic,
                     proof_dlg: false,
                     proof_list: Vec::new(),
+                    proof_scope: None,
+                    proof_revision: 0,
                     proof_rules: sheetcore::proof::ProofRules::default(),
                     proof_only_sel: false,
                     a11y_open: false,
                     a11y_list: Vec::new(),
+                    a11y_scan_stamp: None,
                 },
                 formula_dlg: FormulaDialogsState {
                     fn_wizard: None,

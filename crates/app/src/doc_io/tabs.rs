@@ -523,6 +523,7 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
     a.update_ui.downloading = true;
     a.update_ui.installing = false;
     a.update_ui.progress = Some((0, avail.manifest.size.max(1)));
+    a.update_ui.download_attempt = None;
 
     if let update::UpdateSource::CollabPeer { peer_site, .. } = &avail.source {
         let net = update_peer(&c, a.update_ui.peer_doc_uid);
@@ -542,6 +543,8 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
 
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
+    let attempt = update::DownloadAttempt::new();
+    a.update_ui.download_attempt = Some(attempt.clone());
     let wake = ctx.clone();
     let ver = avail.manifest.version.clone();
     *c.status = format!("正在下载并校验 v{ver} 更新包…");
@@ -550,7 +553,7 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
         let wake_prog = wake.clone();
         let mut last_pct = 0u64;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            update::download_and_verify(&avail, |done, total| {
+            update::download_for_attempt(&avail, &attempt, |done, total| {
                 let pct = (done.saturating_mul(100)) / total.max(1);
                 // 从头重下时进度会回退，也要如实显示。
                 if done == total || pct < last_pct || pct >= last_pct.saturating_add(2) {
@@ -563,7 +566,12 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
                 }
             })
             .and_then(|verified_path| {
-                // From here on the program file is replaced, so cancelling is no longer offered.
+                if !attempt.try_install() {
+                    // Only this attempt owns this verified staging file.
+                    let _ = std::fs::remove_file(&verified_path);
+                    return Err("已取消更新下载".into());
+                }
+                // A cancellation racing the notification must now leave the receiver intact.
                 let _ = tx.send(UpdateWorkerMsg::Installing);
                 wake.request_repaint();
                 update::install_in_place(&verified_path)
@@ -1002,6 +1010,7 @@ pub(crate) fn update_probe<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
                     a.update_ui.rx = None;
                     a.update_ui.error = None;
                     a.update_ui.available = None;
+                    a.update_ui.download_attempt = None;
                     a.update_ui.installed_ready_version = Some(version.clone());
                     a.update_ui.dialog_open = true;
                     *a.update_ready_restart = true;
@@ -2697,9 +2706,19 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
     open_in_new_tab_after_check(host, path);
 }
 
+/// Defer a background tab or sheet switch until it cannot take the current
+/// editor, modal decision or the input events still to be consumed this frame.
+pub(crate) fn foreground_input_pending(host: &impl DocIoHost) -> bool {
+    host.is_editing()
+        || host.has_pending_join_input()
+        || host.wiz_pick_active()
+        || host.is_note_editing()
+        || host.foreground_action_pending()
+}
+
 /// Return the allocated UID only after dispatch. File loading can still
 /// fail asynchronously, independently of the edit and slot transition.
-pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
+pub(crate) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
     if !host.finish_pending_edit() {
         return None;
     }

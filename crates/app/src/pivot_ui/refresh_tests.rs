@@ -5638,3 +5638,261 @@ mod slicer_input_regressions {
         }
     }
 }
+
+fn insertion_with_pending_edit(pages: bool, mode: &str) {
+    use egui::{Event, Key, Modifiers};
+    use sheetcore::{
+        dv::{DataValidation, DvKind, DvStyle},
+        xlsx,
+    };
+    use std::time::{Duration, Instant};
+    let env = TestEnv::new("pivot-insert-pending");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("workbook.xlsx");
+    env.sc("SC_SAVE_AS", path.to_str().unwrap());
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut a = report_app(false);
+    a.doc.collab.auto_share = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    a.app.prefs.name_onboarded = true;
+    a.app.autosave = false;
+    a.wb.sheets.push(Sheet::new("Later"));
+    let id = a.wb.pivots[0].id;
+    let src = a.wb.sheet_mut(0);
+    src.set(0, 2, text("Area"));
+    for r in 1..=8001 {
+        src.set(r, 0, text("Sales"));
+        src.set(r, 1, number(r as f64));
+        src.set(r, 2, text(if r % 2 == 0 { "West" } else { "East" }));
+    }
+    let (owner, target) = if pages { (1, (15, 7)) } else { (2, (3, 1)) };
+    let original = a.wb.sheet(owner).identity;
+    if mode != "commit" {
+        a.wb.sheet_mut(owner).dv.push(DataValidation {
+            kind: DvKind::Whole,
+            f1: "1".into(),
+            f2: "10".into(),
+            error_style: if mode == "stop" {
+                DvStyle::Stop
+            } else {
+                DvStyle::Warning
+            },
+            show_error: true,
+            ranges: vec![(target.0, target.1, target.0, target.1)],
+            ..Default::default()
+        });
+    }
+    let p = &mut a.wb.pivots[0];
+    p.spec.source = (0, 0, 8001, 2);
+    p.options.auto_expand_source = false;
+    if pages {
+        p.spec.filters = vec![FilterField {
+            col: 2,
+            keep: vec![],
+        }];
+    }
+    p.ensure_ext_synced();
+    assert!(a.recompute_pivot_by_id_checked(id, "setup", false));
+    let start = Instant::now();
+    let tick = || {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    while a.pivot_ui.bg_rx.is_some() {
+        a.poll_pivot_model_bg();
+        tick();
+    }
+    let v = &a.wb.pivots[0];
+    let r = v
+        .last_meta
+        .row_kinds
+        .iter()
+        .position(|k| *k == PivotRowKind::Detail)
+        .unwrap() as u32
+        + v.anchor.0;
+    let c = v.anchor.1 + v.last_meta.row_label_cols;
+    a.sel = (r, c);
+    a.sel_end = a.sel;
+    let frame = |a: &mut SheetApp, events: Vec<Event>| {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::Key { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                modifiers,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1580., 980.))),
+                ..Default::default()
+            },
+            |c| eframe::App::update(a, c, &mut f),
+        );
+    };
+    let key = |a: &mut SheetApp, key: Key| {
+        for pressed in [true, false] {
+            let modifiers = if key == Key::S {
+                Modifiers::CTRL | Modifiers::COMMAND
+            } else {
+                Modifiers::NONE
+            };
+            frame(
+                a,
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+    };
+    for _ in 0..3 {
+        frame(&mut a, vec![]);
+    }
+    if pages {
+        a.show_pivot_filter_pages(id, 2).unwrap();
+    } else {
+        assert!(a.try_drill_down_pivot_at(r, c));
+        assert!(a.switch_sheet_view(owner));
+    }
+    a.sel = target;
+    a.sel_end = target;
+    assert_eq!(a.wb.sheet(a.sheet_idx).identity, original);
+    let before = a.undo.depth();
+    // Delay delivery, not the worker. Never manufacture a successful payload.
+    macro_rules! deliver_after_typing {
+        ($rx:ident) => {{
+            let live = a.pivot_ui.$rx.take().expect("real asynchronous insert");
+            let (tx, rx) = std::sync::mpsc::channel();
+            a.pivot_ui.$rx = Some(rx);
+            frame(&mut a, vec![Event::Text("887".into())]);
+            assert_eq!(a.editing.as_ref().unwrap().buf, "887");
+            if mode != "commit" {
+                assert!(!a.commit_edit(None));
+            }
+            if mode == "warn" {
+                assert!(a.editor.dv_alert.is_some());
+            }
+            if mode == "stop" {
+                assert!(a.editing.as_ref().unwrap().dv_error.is_some());
+            }
+            assert!(
+                tx.send(live.recv_timeout(Duration::from_secs(15)).unwrap())
+                    .is_ok()
+            );
+            frame(&mut a, vec![]);
+        }};
+    }
+    if pages {
+        deliver_after_typing!(bg_filter_pages_rx);
+    } else {
+        deliver_after_typing!(bg_drill_rx);
+    }
+    assert_eq!(a.wb.sheets.len(), 3);
+    assert_eq!(a.wb.sheet(a.sheet_idx).identity, original);
+    assert_eq!(a.undo.depth(), before);
+    assert_eq!(a.wb.sheet(owner).value(target.0, target.1), Value::Empty);
+    if mode == "warn" {
+        assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, "887");
+        key(&mut a, Key::Escape);
+        assert!(a.editor.dv_alert.is_none());
+    } else {
+        assert_eq!(a.editing.as_ref().unwrap().buf, "887");
+        key(
+            &mut a,
+            if mode == "stop" {
+                Key::Escape
+            } else {
+                Key::Enter
+            },
+        );
+    }
+    assert!(a.editing.is_none());
+    while a.pivot_ui.bg_filter_pages_rx.is_some() || a.pivot_ui.bg_drill_rx.is_some() {
+        frame(&mut a, vec![]);
+        tick();
+    }
+    if mode == "commit" {
+        // The foreground edit invalidates the old generation. The user can
+        // retry explicitly, with the new amount and an up-to-date source.
+        assert_eq!(a.wb.sheets.len(), 3);
+        assert_eq!(a.wb.sheet(owner).value(target.0, target.1), Value::Number(887.));
+        assert!(a.status.contains("重试") || a.status.contains("retry"), "{}", a.status);
+        assert!(a.switch_sheet_view(1));
+        a.sel = (r, c);
+        a.sel_end = a.sel;
+        if pages {
+            a.show_pivot_filter_pages(id, 2).unwrap();
+        } else {
+            assert!(a.try_drill_down_pivot_at(r, c));
+        }
+        while a.pivot_ui.bg_filter_pages_rx.is_some() || a.pivot_ui.bg_drill_rx.is_some() {
+            frame(&mut a, vec![]);
+            tick();
+        }
+    }
+    for _ in 0..3 {
+        frame(&mut a, vec![]);
+    }
+    let check = |wb: &sheetcore::Workbook| {
+        let name = if pages { "Report" } else { "Later" };
+        let sh = wb.sheets.iter().find(|sh| sh.name() == name).unwrap();
+        let expected = if mode == "commit" {
+            Value::Number(887.)
+        } else {
+            Value::Empty
+        };
+        assert_eq!(sh.value(target.0, target.1), expected, "{name} {mode}");
+        assert_eq!(wb.sheet(0).value(3, 1), Value::Number(3.));
+        assert!(
+            wb.sheets
+                .iter()
+                .filter(|s| s.name() != name)
+                .all(|s| s.value(target.0, target.1) != Value::Number(887.))
+        );
+        if pages {
+            assert_eq!(wb.sheets.len(), 5);
+            for label in ["East", "West"] {
+                let page = wb.sheets.iter().find(|s| s.name().contains(label)).unwrap();
+                assert_eq!(page.value(15, 7), Value::Empty);
+            }
+        } else {
+            assert_eq!(wb.sheets.len(), 4);
+            let details = wb
+                .sheets
+                .iter()
+                .find(|s| !matches!(s.name(), "Data" | "Report" | "Later"))
+                .unwrap();
+            assert_eq!(details.value(3, 1), Value::Number(3.));
+        }
+    };
+    check(&a.wb);
+    key(&mut a, Key::S);
+    while a.has_pending_save() || a.tasks.busy || a.wb.dirty {
+        frame(&mut a, vec![]);
+        tick();
+    }
+    assert_eq!(a.wb.path.as_deref(), Some(path.as_path()));
+    check(&xlsx::load(&path).unwrap());
+}
+
+#[test]
+fn filter_pages_do_not_take_a_report_draft_or_its_validation_decision() {
+    for mode in ["commit", "warn", "stop"] {
+        insertion_with_pending_edit(true, mode);
+    }
+}
+
+#[test]
+fn drilling_down_does_not_take_a_later_sheet_draft_or_overwrite_the_detail() {
+    for mode in ["commit", "warn", "stop"] {
+        insertion_with_pending_edit(false, mode);
+    }
+}

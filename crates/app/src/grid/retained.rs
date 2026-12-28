@@ -168,13 +168,9 @@ pub(super) fn compute_preview_table_rect(
     ctx: &egui::Context,
     sh: &sheetcore::Sheet,
     sel_rect: (u32, u32, u32, u32),
+    anchor: (u32, u32),
 ) -> (u32, u32, u32, u32, bool) {
-    let (r, c) = (sel_rect.0, sel_rect.1);
-    if let Some(t) = sh
-        .tables
-        .iter()
-        .find(|t| r >= t.range.0 && r <= t.range.2 && c >= t.range.1 && c <= t.range.3)
-    {
+    if let Some(t) = crate::structural_ops::table_at_anchor(sh, anchor) {
         return (t.range.0, t.range.1, t.range.2, t.range.3, t.totals_row);
     }
     let (r1, c1, r2, c2) = sel_rect;
@@ -2972,17 +2968,17 @@ mod tests {
             sh.set(r, 1, value());
         }
         let anchor = (0, 0, 0, 0);
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 999, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor, (0, 0)), (0, 0, 999, 1, false));
         let unexpected = |_: &sheetcore::Sheet, _, _| -> CellRect { panic!("repeat region scan") };
         assert_eq!(preview_region(&ctx, &sh, (0, 0), unexpected), (0, 0, 999, 1));
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 0, 2, 1)), (0, 0, 2, 1, false));
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 9, 0, 9)), (0, 9, 0, 9, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 0, 2, 1), (0, 0)), (0, 0, 2, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, (0, 9, 0, 9), (0, 9)), (0, 9, 0, 9, false));
         let mut fork = sh.clone();
         sh.set(1000, 0, value());
         fork.set(0, 2, value());
         assert_eq!(sh.cell_revision(), fork.cell_revision());
-        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor), (0, 0, 1000, 1, false));
-        assert_eq!(compute_preview_table_rect(&ctx, &fork, anchor), (0, 0, 999, 2, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &sh, anchor, (0, 0)), (0, 0, 1000, 1, false));
+        assert_eq!(compute_preview_table_rect(&ctx, &fork, anchor, (0, 0)), (0, 0, 999, 2, false));
     }
 
     #[test]
@@ -4001,6 +3997,80 @@ mod tests {
                 grid_render_cache::PreparedText::Pills(_)
             ),
             "M18: row 1 must stop rendering pills once higher-priority non-pill rule 0 shadows it"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn table_theme_preview_and_commit_pick_the_same_table_for_both_directions() {
+    let env = crate::test_env::TestEnv::new("qccross-tables");
+    let ctx = egui::Context::default();
+    for (case, start, end) in [
+        ("reverse", 3, 1),
+        ("forward", 1, 3),
+        ("one", 4, 3),
+        ("blank", 1, 2),
+    ] {
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        for (first, n) in [(0, "Orders"), (3, "Income")] {
+            let table = sheetcore::table::Table {
+                name: n.into(),
+                display: n.into(),
+                range: (0, first, 4, first + 1),
+                columns: vec!["Item".into(), "Amount".into()],
+                header_row: true,
+                totals_row: true,
+                style_name: "TableStyleMedium2".into(),
+                ..Default::default()
+            };
+            a.wb.sheets[0].tables.push(table);
+            for r in 0..=4 {
+                for c in 0..2 {
+                    a.wb.sheets[0].set(
+                        r,
+                        first + c,
+                        sheetcore::Cell {
+                            value: if r == 0 {
+                                sheetcore::Value::Text(
+                                    if c == 0 { "Item" } else { "Amount" }.into(),
+                                )
+                            } else {
+                                sheetcore::Value::Number(r as f64)
+                            },
+                            formula: None,
+                        },
+                    );
+                }
+            }
+        }
+        a.sel = (1, start);
+        a.sel_end = (1, end);
+
+        let area = compute_preview_table_rect(&ctx, a.wb.sheet(0), a.sel_rect(), a.sel);
+        let before = a.undo.depth();
+        let target = if start >= 3 { 1 } else { 0 };
+        let r = a.wb.sheet(0).tables[target].range;
+        a.apply_table_theme("TableThemeGreen");
+        assert_eq!(a.undo.depth().0, before.0 + 1);
+        let path = env.path(&format!("{case}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        for w in [&a.wb, &disk] {
+            let ts = &w.sheet(0).tables;
+            assert_eq!(ts.len(), 2);
+            assert_eq!(ts[target].style_name, "TableStyleMedium7");
+            assert_eq!(ts[1 - target].style_name, "TableStyleMedium2");
+        }
+        assert_eq!(area, (r.0, r.1, r.2, r.3, true), "{case}");
+        a.do_undo(false);
+        assert!(
+            a.wb.sheet(0)
+                .tables
+                .iter()
+                .all(|t| t.style_name == "TableStyleMedium2")
         );
     }
 }

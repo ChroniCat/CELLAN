@@ -1780,6 +1780,31 @@ pub(super) struct Diagnostics {
 }
 
 impl Diagnostics {
+    // Runtime results are workbook-scoped. Only a validated *static*
+    // sheet scan can be the fallback while calculation or a new scan waits.
+    // The scan checked names, tables and cross-sheet formula revisions when
+    // publishing seen. Reuse that decision until the generation changes.
+    pub(crate) fn current_sheet_cycles<'a>(
+        &self,
+        doc_uid: u64,
+        generation: (u64, u64),
+        wb: &Workbook,
+        si: usize,
+        cells: &'a [(u32, u32)],
+    ) -> &'a [(u32, u32)] {
+        if !cells.is_empty()
+            && let (Some(key), Some(seen)) = (self.cycles.as_ref(), self.seen.as_ref())
+            && seen.document_generation == generation
+            && seen.source == key.source
+            && key.source.gate.matches_sheet(doc_uid, wb) == Some(si)
+            && &key.source.cells == wb.sheet(si).cell_version()
+        {
+            cells
+        } else {
+            &[]
+        }
+    }
+
     #[cfg(any(feature = "glow", test))]
     pub(super) fn prepare_worker(&mut self) {
         self.worker.get_or_insert_with(Worker::new);
