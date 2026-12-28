@@ -3486,7 +3486,13 @@ impl SheetApp {
                     }
                     if self.sel_blocked_on(si, r, c) {
                         self.block_selection();
-                    } else if si == self.sheet_idx || self.switch_sheet_view(si) {
+                        continue;
+                    }
+                    let (ar, ac) = self.wb.sheet(si).merge_at(r, c).map_or((r, c), |rect| (rect.0, rect.1));
+                    if !self.finish_note_for_target(Some(ctx), si, ar, ac) {
+                        continue;
+                    }
+                    if si == self.sheet_idx || self.switch_sheet_view(si) {
                         if self.apply_selection_span((r, c), (r, c), false) {
                             self.doc.view.extra_sel.clear();
                             self.ensure_visible();

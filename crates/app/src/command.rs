@@ -263,15 +263,17 @@ pub fn action_for_ctl(id: &str) -> &str {
 impl SheetApp {
     /// 当前键盘层级，优先级见模块文档。
     pub fn key_layer(&self, ctx: &egui::Context) -> Layer {
-        if self.workspace.show_start {
-            if crate::doc_io::tabs::recent_rename::is_open(ctx) {
-                return Layer::Dialog;
-            }
-            return Layer::Start;
-        }
         let shown = crate::ui_kit::take_dialog_shown(ctx);
-        if crate::ui_kit::is_dialog_blocking(ctx) || (shown && ctx.wants_keyboard_input()) {
+        if self.chrome.palette_open
+            || self.dialogs.collab_chart_app.options_dlg_open
+            || crate::ui_kit::is_dialog_blocking(ctx)
+            || (shown && ctx.wants_keyboard_input())
+            || (self.workspace.show_start && crate::doc_io::tabs::recent_rename::is_open(ctx))
+        {
             return Layer::Dialog;
+        }
+        if self.workspace.show_start {
+            return Layer::Start;
         }
         if self.editing.is_some() {
             return Layer::CellEdit;
@@ -287,6 +289,12 @@ impl SheetApp {
             Layer::CellEdit => cmd.in_cell_edit,
             Layer::Grid => true,
         }
+    }
+
+    /// Command search must not edit a workbook behind the start page.
+    pub(crate) fn palette_action_allowed(&self, action: &str) -> bool {
+        !self.workspace.show_start || by_action(action_for_ctl(action))
+            .is_some_and(|command| self.command_allowed(command, Layer::Start))
     }
 
     /// 命令此刻是否可用（功能区按钮与快捷键共用这一个判断）。

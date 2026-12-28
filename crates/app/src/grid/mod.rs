@@ -33,6 +33,24 @@ pub(crate) use geometry::{
 };
 use super::*;
 
+/// The release may arrive in the same frame as the last pointer motion.
+/// Use its own position and modifiers, not a later hover or a key-up.
+pub(crate) fn primary_release(input: &egui::InputState) -> Option<(egui::Pos2, egui::Modifiers)> {
+    primary_button(input, false)
+}
+
+fn primary_button(input: &egui::InputState, down: bool) -> Option<(egui::Pos2, egui::Modifiers)> {
+    if !(if down { input.pointer.primary_pressed() } else { input.pointer.primary_released() }) {
+        return None;
+    }
+    input.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton {
+            button: egui::PointerButton::Primary, pressed, pos, modifiers,
+        } if *pressed == down => Some((*pos, *modifiers)),
+        _ => None,
+    })
+}
+
 /// The target must remain reachable after paging, resizing or zooming. At large
 /// offsets a sub-ULP interpolation step can round back to the current position.
 fn advance_smooth_scroll(scroll: &mut Vec2, target: &mut Option<Vec2>, limit: Vec2, dt: f32) -> bool {
@@ -257,6 +275,13 @@ pub(crate) struct HeaderDeselectSnapshot {
 
 const PAGE_GAP: f32 = 26.0;
 pub(crate) const PAGE_PAD: f32 = 18.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridLayer {
+    Active,
+    Passive, // split pane or detached workbook canvas
+    Comparison,
+}
 
 /// Geometry and clipping shared by all layers of a single grid pane.
 struct GridSurface<'a, 'axis> {
@@ -1024,8 +1049,32 @@ impl SheetApp {
         }
     }
 
+    /// The comparison host borrows the main grid's renderer, never its
+    /// edit/drag state, viewport measurements or recalculation priority.
+    pub(crate) fn draw_comparison_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut secondary = self.doc.compare.interaction.take().unwrap_or_default();
+        if self.doc.compare.compare_sync {
+            if let Some(target) = &mut secondary.scroll_target {
+                target.y = self.doc.view.scroll.y;
+            }
+        }
+        std::mem::swap(&mut self.interaction, &mut secondary);
+        let split = self.doc.view.split_panes.take();
+        let extra = std::mem::take(&mut self.doc.view.extra_sel);
+        self.draw_grid_layer(ui, ctx, GridLayer::Comparison);
+        self.doc.view.extra_sel = extra;
+        self.doc.view.split_panes = split;
+        std::mem::swap(&mut self.interaction, &mut secondary);
+        self.doc.compare.interaction = Some(secondary);
+    }
+
     pub(crate) fn draw_grid_contents(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, readonly: bool) {
-        if self.interaction.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
+        self.draw_grid_layer(ui, ctx, if readonly { GridLayer::Passive } else { GridLayer::Active });
+    }
+
+    fn draw_grid_layer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, role: GridLayer) {
+        let readonly = role != GridLayer::Active;
+        if role != GridLayer::Comparison && self.interaction.layout_drag_target.as_ref().is_some_and(|target| target.sheet != self.sheet_idx || !target.valid(self)) {
             self.cancel_layout_drags();
         }
         let avail = ui.available_size();
@@ -1047,10 +1096,11 @@ impl SheetApp {
         if !ui.input(|i| i.pointer.any_down()) {
             self.interaction.drag_cancelled_until_release = false;
         }
-        if !ui.input(|i| i.pointer.primary_down()) {
+        // The originating view must process the end of the gesture before releasing its anchor.
+        if role != GridLayer::Comparison && !ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
             self.editor.pick_drag = FormulaPickDrag::None;
         }
-        if self.chrome.dialog_modal {
+        if role != GridLayer::Comparison && self.chrome.dialog_modal {
             self.clear_grid_press();
             self.editor.pick_drag = FormulaPickDrag::None;
             self.interaction.cell_move = None;
@@ -1456,9 +1506,11 @@ impl SheetApp {
             .copied()
             .zip(body_cols.last().copied())
             .or_else(|| frozen_cols.first().copied().zip(frozen_cols.last().copied()));
-        self.doc.calc.last_viewport = vp_rows
-            .zip(vp_cols)
-            .map(|((r1, r2), (c1, c2))| (self.sheet_idx, r1, r2, c1, c2));
+        if role != GridLayer::Comparison {
+            self.doc.calc.last_viewport = vp_rows
+                .zip(vp_cols)
+                .map(|((r1, r2), (c1, c2))| (self.sheet_idx, r1, r2, c1, c2));
+        }
         // 无界面验收：SC_HIT="x,y" 走一遍和鼠标点击一样的命中测试，打印命中的格子
         if let Some(spec) = debug_flags::var("SC_HIT") {
             static ONCE: std::sync::atomic::AtomicBool =
@@ -2706,6 +2758,13 @@ impl SheetApp {
         }
 
         let chart_ui_consumed = self.draw_canvas_objects(ctx, &surface, visible, &tb_rects, viewport_hit, dumping, &mut dump);
+        if role == GridLayer::Comparison {
+            // All controls below belong to the editable sheet, including
+            // validation, paste options, selection, context menu and editor.
+            self.draw_grid_comments(ctx, &surface, has_notes);
+            self.draw_page_gaps(&surface);
+            return;
+        }
 
         let dragging_page_break = if (self.doc.view.show_pages && !page_mode) || self.doc.view.view_mode == 2 {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -2951,12 +3010,7 @@ impl SheetApp {
         // 格内浮层编辑器激活时由编辑器自身统一绘制锐角边框，避免与选区边框叠加碰撞。
         let (mut er1, mut ec1, mut er2, mut ec2) = self.sel_rect();
         if er1 == er2 && ec1 == ec2 {
-            let sh_m = if readonly && active_brush.is_none() {
-                self.doc.compare.compare.as_ref().map(|(w, s, _)| w.sheet(*s)).or_else(|| Some(self.wb.sheet(self.sheet_idx)))
-            } else {
-                Some(self.wb.sheet(self.sheet_idx))
-            };
-            if let Some((mr1, mc1, mr2, mc2)) = sh_m.and_then(|s| s.merge_at(er1, ec1)) {
+            if let Some((mr1, mc1, mr2, mc2)) = self.wb.sheet(self.sheet_idx).merge_at(er1, ec1) {
                 (er1, ec1, er2, ec2) = (mr1, mc1, mr2, mc2);
             }
         }
@@ -3227,9 +3281,12 @@ impl SheetApp {
             }
             if !readonly && self.interaction.fill_drag.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                let down = ui.input(|i| i.pointer.primary_down());
-                if down {
-                    if let Some(p) = ui.ctx().pointer_interact_pos() {
+                let released = ui.input(primary_release);
+                let down = released.is_none() && ui.input(|i| i.pointer.primary_down());
+                if (down || released.is_some())
+                    && let Some(p) = released.map(|(p, _)| p).or_else(|| ui.ctx().pointer_interact_pos())
+                {
+                    if down {
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, grid_content_rect, dt);
                         if delta.length_sq() > 0.01 {
@@ -3238,14 +3295,16 @@ impl SheetApp {
                             self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                             ctx.request_repaint();
                         }
-                        let cp = egui::pos2(
-                            p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
-                            p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
-                        );
-                        let rr = view.y.index_at(cp.y);
-                        let cc = view.x.index_at(cp.x);
-                        let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
-                        self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                    }
+                    let cp = egui::pos2(
+                        p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
+                        p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
+                    );
+                    let rr = view.y.index_at(cp.y);
+                    let cc = view.x.index_at(cp.x);
+                    let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
+                    self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                    if down {
                         let (preview, fill_hud) = if vertical && rr > sr2 {
                             let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, sr1, rr, "sel_hud_vis_r");
                             let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, sc1, sc2, "sel_hud_vis_c");
@@ -3348,8 +3407,10 @@ impl SheetApp {
                             dump.push(format!("fill drag to ({rr},{cc})"));
                         }
                     }
-                } else if let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
-                    let ctrl_toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                }
+                if !down && let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
+                    let mods = released.map(|(_, mods)| mods).unwrap_or_else(|| ui.input(|i| i.modifiers));
+                    let ctrl_toggle = mods.command || mods.ctrl;
                     if dir == 0 && rr >= sr1 && rr < sr2 {
                         // 拖回选区内部：走统一 CellBatchIntent 清除路径清除 (rr+1..=sr2, sc1..=sc2)，提交成功才收缩选区
                         let before_id = self.undo.top_undo_id();
@@ -3813,6 +3874,9 @@ impl SheetApp {
                             self.editor.pick_span = None;
                             self.editor.pick_drag = FormulaPickDrag::None;
                         }
+                    }
+                    if ed.reference_resize.as_ref().is_some_and(|drag| !drag.still_matches(&ed.buf)) {
+                        ed.reference_resize = None;
                     }
                     if let Some(drag) = ed.reference_resize.as_mut() {
                         resizing_reference = true;

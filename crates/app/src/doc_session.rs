@@ -794,6 +794,7 @@ pub(crate) struct DocCollabState {
     pub(crate) cancelled_offline_draft_index: HashMap<cell_shift::CancelledDraftKey, usize>,
     /// 超出容量上限而被截断丢弃的冲突草稿条数
     pub(crate) cancelled_offline_drafts_dropped: usize,
+    pub(crate) draft_receipt: cell_shift::DraftReceipt,
     /// 后台宿主启动/接任/自动发现预检任务（在 `tick_session_monitor` 中每帧无阻塞轮询收口）
     pub(crate) pending_host_start: Option<PendingHostStart>,
     /// 供 `apply_host_start_outcome` 同步交接给 `start_host_with_options` 的已预检选主参数（单次消费）
@@ -960,6 +961,7 @@ impl DocCollabState {
             cancelled_offline_drafts: Vec::new(),
             cancelled_offline_draft_index: HashMap::new(),
             cancelled_offline_drafts_dropped: 0,
+            draft_receipt: cell_shift::DraftReceipt::Uncopied,
             pending_host_start: None,
             ready_host_start: None,
             host_start_wake_ctx: None,
@@ -1034,23 +1036,26 @@ impl DocCollabState {
         self.bg_editor_rx = None;
         self.lock_beat = None;
         self.fw_blocked_peer = None;
-        self.office_editor = None;
+        // The heartbeat only reports changes. Preserve the displayed owner
+        // (or an explicit dismissal) while its document remains parked.
         self.collab_ui_cache = None;
         self.collab_ui_probe_rx = None;
         self.collab_ui_probe_path = None;
         self.auto_join_tried = None;
-        self.cancelled_offline_drafts.clear();
-        if self.cancelled_offline_drafts.capacity() > 64 {
+        // Cancelled edits, their deduplication index and the overflow counter
+        // are part of this document, not transient foreground controls.
+        if self.draft_receipt == cell_shift::DraftReceipt::ConfirmClear {
+            self.draft_receipt = cell_shift::DraftReceipt::Uncopied;
+        }
+        if self.cancelled_offline_drafts.is_empty() && self.cancelled_offline_drafts.capacity() > 64 {
             self.cancelled_offline_drafts.shrink_to_fit();
         }
-        self.cancelled_offline_draft_index.clear();
-        if self.cancelled_offline_draft_index.capacity() > 64 {
+        if self.cancelled_offline_draft_index.is_empty() && self.cancelled_offline_draft_index.capacity() > 64 {
             self.cancelled_offline_draft_index.shrink_to_fit();
         }
         if self.pending_bg_net_events.is_empty() && self.pending_bg_net_events.capacity() > 64 {
             self.pending_bg_net_events.shrink_to_fit();
         }
-        self.cancelled_offline_drafts_dropped = 0;
         if self
             .pending_host_start
             .as_ref()
@@ -1223,8 +1228,10 @@ pub(crate) struct CompareLoad {
     pub(crate) result: std::sync::mpsc::Receiver<Result<Box<sheetcore::model::Workbook>, String>>,
 }
 
-/// 单文档并排比较状态（4 字段）。
+/// 单文档并排比较状态。
 pub(crate) struct DocCompareState {
+    /// Independent transient viewport state, allocated only when painted.
+    pub(crate) interaction: Option<Box<crate::app_state::GridInteractionState>>,
     /// 并排比较的第二个工作簿 + 表序号 + 滚动
     pub(crate) compare: Option<(Box<sheetcore::model::Workbook>, usize, Vec2)>,
     /// 正在后台读取的比较文件；重新选择文件时直接替换，旧结果随通道丢弃
@@ -1238,6 +1245,7 @@ pub(crate) struct DocCompareState {
 impl DocCompareState {
     pub(crate) fn new_blank() -> Self {
         Self {
+            interaction: None,
             compare: None,
             loading: None,
             compare_sync: true,
@@ -1356,6 +1364,8 @@ mod tests {
         state.calc.pending_dep_updates.reserve(2_048);
         state.calc.open_edited_keys.reserve(2_048);
         state.collab.pending_bg_net_events.reserve(512);
+        state.collab.cancelled_offline_drafts.reserve(512);
+        state.collab.cancelled_offline_draft_index.reserve(512);
         state.analysis.trace_arrows.reserve(512);
         state.analysis.cross_sheet_traces.reserve(512);
 
@@ -1370,6 +1380,8 @@ mod tests {
         assert!(state.calc.pending_dep_updates.capacity() <= 64);
         assert!(state.calc.open_edited_keys.capacity() <= 64);
         assert!(state.collab.pending_bg_net_events.capacity() <= 64);
+        assert!(state.collab.cancelled_offline_drafts.capacity() <= 64);
+        assert!(state.collab.cancelled_offline_draft_index.capacity() <= 64);
         assert!(state.analysis.trace_arrows.capacity() <= 64);
         assert!(state.analysis.cross_sheet_traces.capacity() <= 64);
         assert!(

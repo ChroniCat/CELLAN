@@ -16,12 +16,15 @@ pub(crate) struct WorkbookWindow {
 #[derive(Clone, PartialEq)]
 pub(super) struct DraftSource {
     display: String,
+    merge: Option<(u32, u32, u32, u32)>,
     cell: Option<sheetcore::model::Cell>,
     rich: Option<Vec<sheetcore::richtext::RichRun>>,
 }
 
 impl DraftSource {
-    fn capture(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> Self {
+    pub(crate) fn capture(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> Self {
+        let merge = sheet.merge_at(pos.0, pos.1);
+        let pos = merge.map_or(pos, |m| (m.0, m.1));
         let cell = sheet.get(pos.0, pos.1).map(|cell| {
             let mut source = cell.into_owned();
             if source.formula.is_some() {
@@ -30,10 +33,36 @@ impl DraftSource {
             source
         });
         Self {
+            merge,
             display: input_text(book, sheet, pos),
             cell,
             rich: sheet.rich.get(&pos).cloned(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WindowReturn {
+    doc: u64,
+    previous_doc: u64,
+    previous_sheet: u64,
+    selection: crate::cell_edit::GridSelection,
+    scroll: (Vec2, Option<Vec2>),
+    id: egui::ViewportId,
+    source: DraftSource,
+    sheet: u64,
+    pos: (u32, u32),
+}
+
+impl WindowReturn {
+    fn owns(&self, window: &WorkbookWindow, buf: &str) -> bool {
+        window.id == self.id && window.doc == self.doc && window.sheet == self.sheet
+            && window.selected == self.pos
+            && window.draft.as_ref().is_some_and(|(src, edit)| *src == self.source && edit.buf == buf)
+    }
+
+    pub(crate) fn matches(&self, app: &SheetApp, buf: &str) -> bool {
+        app.workspace.workbook_windows.iter().any(|w| self.owns(w, buf))
     }
 }
 
@@ -121,6 +150,26 @@ fn input_text(book: &Workbook, sheet: &Sheet, pos: (u32, u32)) -> String {
 }
 
 impl SheetApp {
+    pub(crate) fn finish_window_return(&mut self, origin: WindowReturn, buf: &str, retry: bool) {
+        if let Some(w) = self.workspace.workbook_windows.iter_mut().find(|w| origin.owns(w, buf)) {
+            w.notice.clear();
+            w.focus_input = retry;
+            if !retry {
+                w.draft = None;
+            }
+        }
+        if origin.doc == self.doc_uid {
+            if let Some(si) = self.wb.sheets.iter().position(|s| s.identity == origin.previous_sheet && !s.hidden) {
+                self.sheet_idx = si;
+                self.restore_grid_selection(origin.selection);
+                (self.doc.view.scroll, self.interaction.scroll_target) = origin.scroll;
+            }
+            if let Some(slot) = self.find_tab_by_uid(origin.previous_doc) {
+                self.switch_tab(slot);
+            }
+        }
+    }
+
     pub(super) fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId> {
         self.workspace.workbook_windows
             .iter()
@@ -378,7 +427,7 @@ impl SheetApp {
                 }
             }
             if let Some((before, after)) = commit {
-                match self.commit_window_input(w.doc, w.sheet, w.selected, &before, after) {
+                match self.commit_window_input_from(w.doc, w.sheet, w.selected, &before, after, Some(w.id)) {
                     Ok(()) => {
                         w.draft = None;
                         w.notice.clear();
@@ -392,6 +441,7 @@ impl SheetApp {
         self.workspace.workbook_windows = windows;
     }
 
+    #[cfg(test)]
     pub(super) fn commit_window_input(
         &mut self,
         doc: u64,
@@ -399,6 +449,18 @@ impl SheetApp {
         pos: (u32, u32),
         old: &DraftSource,
         input: String,
+    ) -> Result<(), String> {
+        self.commit_window_input_from(doc, sheet, pos, old, input, None)
+    }
+
+    fn commit_window_input_from(
+        &mut self,
+        doc: u64,
+        sheet: u64,
+        pos: (u32, u32),
+        old: &DraftSource,
+        input: String,
+        viewport: Option<egui::ViewportId>,
     ) -> Result<(), String> {
         if self.editing.is_some() || self.editor.dv_alert.is_some() {
             return Err(crate::i18n::pick("请先完成主窗口中正在编辑的单元格", "Finish editing the cell in the main window first").into());
@@ -410,7 +472,12 @@ impl SheetApp {
             return Err(self.status.clone());
         }
         let previous_si = self.sheet_idx;
-        let previous_sel = (self.sel, self.sel_end, std::mem::take(&mut self.doc.view.extra_sel));
+        let previous_sel = crate::cell_edit::GridSelection::capture(self);
+        if !self.doc.view.extra_sel.is_empty() {
+            self.doc.view.extra_sel.clear();
+            self.doc.view.bump_extra_sel_rev();
+        }
+        self.interaction.nav_rect = None;
         let grouped = std::mem::take(&mut self.interaction.selected_sheets);
         let scroll = (self.doc.view.scroll, self.interaction.scroll_target);
         let result = (|| {
@@ -424,9 +491,9 @@ impl SheetApp {
                 return Err(crate::i18n::pick("该单元格已被修改，请取消后重新编辑", "The cell has changed. Cancel and edit it again.").into());
             }
             self.sheet_idx = si;
-            self.sel = pos;
-            self.sel_end = pos;
-            if !self.write_preflight(&[pos], "独立窗口编辑") {
+            self.sel = old.merge.map_or(pos, |m| (m.0, m.1));
+            self.sel_end = self.sel;
+            if !self.write_preflight(&[self.sel], "独立窗口编辑") {
                 return Err(self.status.clone());
             }
             if input == old.display {
@@ -447,10 +514,18 @@ impl SheetApp {
             Ok(())
         })();
         self.interaction.selected_sheets = grouped;
-        if self.editor.dv_alert.is_none() {
+        let previous_sheet = self.wb.sheet(previous_si).identity;
+        if let Some(alert) = self.editor.dv_alert.as_mut() {
+            if let (Some(id), Some(target)) = (viewport, alert.target.as_mut()) {
+                target.window = Some(WindowReturn {
+                    doc, previous_doc: previous, previous_sheet, selection: previous_sel, scroll,
+                    id, source: old.clone(), sheet, pos,
+                });
+            }
+        } else {
             self.sheet_idx = previous_si;
             (self.doc.view.scroll, self.interaction.scroll_target) = scroll;
-            (self.sel, self.sel_end, self.doc.view.extra_sel) = previous_sel;
+            self.restore_grid_selection(previous_sel);
             if let Some(slot) = self.find_tab_by_uid(previous) {
                 self.switch_tab(slot);
             }
@@ -1155,5 +1230,247 @@ mod window_and_object_review {
         assert!(moved[1].x > before[1].x);
         assert_eq!(moved[0], before[0]);
         assert_eq!(moved[2..], before[2..]);
+    }
+}
+
+#[cfg(test)]
+mod detached_draft_regressions {
+    use super::*;
+    use crate::{DvAlertChoice, test_env::TestEnv};
+    use sheetcore::{Cell, Value, dv::{DataValidation, DvKind, DvOp, DvStyle}, xlsx};
+
+    fn number(value: f64) -> Cell {
+        Cell { value: Value::Number(value), formula: None }
+    }
+
+    fn app(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a
+    }
+
+    #[test]
+    fn warning_keeps_the_originating_windows_group_scope() {
+        let env = TestEnv::new("draft-window-warning");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (case, detached, grouped, input, choice, expected) in [
+            ("valid", true, true, "9", None, [9., 700.]),
+            ("cancel", true, true, "99", Some(DvAlertChoice::Cancel), [1., 700.]),
+            ("retry", true, true, "99", Some(DvAlertChoice::Secondary), [1., 700.]),
+            ("solo", true, false, "99", Some(DvAlertChoice::Primary), [99., 700.]),
+            ("main", false, true, "99", Some(DvAlertChoice::Primary), [99., 99.]),
+            ("detached", true, true, "99", Some(DvAlertChoice::Primary), [99., 700.]),
+        ] {
+            let ctx = egui::Context::default();
+            let mut a = app(&ctx);
+            a.wb.sheets.push(Sheet::new("Second"));
+            a.wb.sheet_mut(0).set(0, 0, number(1.));
+            a.wb.sheet_mut(1).set(0, 0, number(700.));
+            a.wb.sheet_mut(0).dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 0)], kind: DvKind::Whole, op: DvOp::Between,
+                f1: "1".into(), f2: "10".into(), error_style: DvStyle::Warning,
+                show_error: true, ..Default::default()
+            });
+            if grouped {
+                a.interaction.selected_sheets.extend([0, 1]);
+            }
+            let group = a.interaction.selected_sheets.clone();
+            let read = |w: &Workbook| [0, 1].map(|s| w.sheet(s).value(0, 0));
+            let before = read(&a.wb);
+            let dirty = a.wb.dirty;
+            if detached {
+                let doc = a.doc_uid;
+                let sheet = a.wb.sheet(0).identity;
+                a.open_workbook_window(doc);
+                let draft = DraftSource::capture(&a.wb, a.wb.sheet(0), (0, 0));
+                let result = a.commit_window_input(doc, sheet, (0, 0), &draft, input.into());
+                assert_eq!(result.is_ok(), choice.is_none(), "{case} {result:?}");
+            } else {
+                a.begin_edit(Some(input.into()));
+                assert!(!a.commit_edit(None));
+            }
+            if let Some(action) = choice {
+                assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, input, "{case}");
+                assert_eq!(read(&a.wb), before, "{case}");
+                assert_eq!((a.undo.depth(), a.wb.dirty), ((0, 0), dirty), "{case}");
+                a.resolve_dv_alert(action);
+                if action == DvAlertChoice::Secondary {
+                    assert_eq!(a.editing.as_ref().unwrap().buf, input);
+                    a.cancel_edit();
+                }
+            }
+            assert!(a.editor.dv_alert.is_none() && a.editing.is_none(), "{case}");
+            assert_eq!(a.interaction.selected_sheets, group, "{case}");
+            assert_eq!(read(&a.wb), expected.map(Value::Number), "{case}");
+            if expected[0] == 1. {
+                assert_eq!((a.undo.depth(), a.wb.dirty), ((0, 0), dirty));
+            } else {
+                assert_eq!(a.undo.depth(), (1, 0), "{case}");
+                let path = env.path(&format!("scope-{case}.xlsx"));
+                xlsx::save_atomic(&path, &a.wb).unwrap();
+                assert_eq!(read(&xlsx::load(&path).unwrap()), expected.map(Value::Number));
+                assert!(a.apply_undo(false));
+                assert_eq!(read(&a.wb), before, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_warning_returns_to_its_own_draft_and_main_selection() {
+        use std::{cell::RefCell, rc::Rc};
+        let env = TestEnv::new("detached-window-confirm");
+        env.sc("SC_AUTO_SHARE", "0");
+        for choice in [DvAlertChoice::Secondary, DvAlertChoice::Primary, DvAlertChoice::Cancel] {
+            let ctx = egui::Context::default();
+            ctx.set_embed_viewports(false);
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let queued = events.clone();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let mut raw = egui::RawInput {
+                    viewport_id: viewport.ids.this,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(940., 660.))),
+                    events: std::mem::take(&mut *queued.borrow_mut()),
+                    ..Default::default()
+                };
+                raw.viewports.insert(viewport.ids.this, egui::ViewportInfo {
+                    parent: Some(viewport.ids.parent), focused: Some(true), ..Default::default()
+                });
+                let _ = ctx.run(raw, |ctx| (viewport.viewport_ui_cb)(ctx));
+            });
+            let mut a = app(&ctx);
+            a.wb.sheets.push(Sheet::new("Second"));
+            a.wb.sheet_mut(1).set(0, 0, number(700.));
+            a.wb.sheet_mut(0).dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 0)], kind: DvKind::Whole, op: DvOp::Between,
+                f1: "1".into(), f2: "10".into(), error_style: DvStyle::Warning,
+                show_error: true, ..Default::default()
+            });
+            a.interaction.selected_sheets.extend([0, 1]);
+            let doc = a.doc_uid;
+            a.open_workbook_window(doc);
+            a.sel = (8, 9);
+            a.sel_end = (8, 11);
+            a.doc.view.extra_sel.push((12, 5, 13, 6));
+            a.doc.view.bump_extra_sel_rev();
+            let frame = |a: &mut SheetApp, input| {
+                events.replace(input);
+                let _ = ctx.run(Default::default(), |ctx| a.show_workbook_windows(ctx));
+            };
+            let key = |key, modifiers| egui::Event::Key {
+                key, modifiers, pressed: true, repeat: false, physical_key: None,
+            };
+            let enter = || key(egui::Key::Enter, egui::Modifiers::NONE);
+            frame(&mut a, vec![key(egui::Key::F2, egui::Modifiers::NONE)]);
+            frame(&mut a, vec![]);
+            frame(&mut a, vec![egui::Event::Text("99".into())]);
+            frame(&mut a, vec![enter()]);
+            assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, "99");
+            assert!(a.workbook_draft_window(Some(doc)).is_some());
+            a.resolve_dv_alert(choice);
+            assert!(a.editor.dv_alert.is_none() && a.editing.is_none());
+            let first = match choice {
+                DvAlertChoice::Primary => Value::Number(99.),
+                DvAlertChoice::Cancel => Value::Empty,
+                DvAlertChoice::Secondary => {
+                    frame(&mut a, vec![]);
+                    frame(&mut a, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+                    frame(&mut a, vec![egui::Event::Text("7".into())]);
+                    frame(&mut a, vec![enter()]);
+                    Value::Number(7.)
+                }
+            };
+            assert!(a.workbook_draft_window(Some(doc)).is_none());
+            assert_eq!((a.sel, a.sel_end), ((8, 9), (8, 11)));
+            assert_eq!(a.doc.view.extra_sel, [(12, 5, 13, 6)]);
+            assert_eq!(a.interaction.selected_sheets, [0, 1].into_iter().collect());
+            assert_eq!(a.wb.sheet(0).value(0, 0), first);
+            assert_eq!(a.wb.sheet(1).value(0, 0), Value::Number(700.));
+            assert_eq!(a.undo.depth(), (usize::from(choice != DvAlertChoice::Cancel), 0));
+        }
+    }
+
+    #[test]
+    fn detached_formula_allows_a_cache_only_change_but_undo_restores_the_formula() {
+        let env = TestEnv::new("draft-window-formula-cache");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut a = app(&ctx);
+        a.wb.sheet_mut(0).set(0, 0, number(1.));
+        a.wb.sheet_mut(0).set(0, 1, Cell { value: Value::Empty, formula: Some("=A1+1".into()) });
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(2.));
+        let doc = a.doc_uid;
+        let sheet = a.wb.sheet(0).identity;
+        a.open_workbook_window(doc);
+        let source = DraftSource::capture(&a.wb, a.wb.sheet(0), (0, 1));
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.begin_edit(Some("888".into()));
+        assert!(a.commit_edit(None));
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).formula_of(0, 1), Some("=A1+1"));
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(889.));
+        a.commit_window_input(doc, sheet, (0, 1), &source, "77".into()).unwrap();
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(77.));
+        assert_eq!(a.undo.depth(), (2, 0));
+        assert!(a.apply_undo(false));
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(888.));
+        assert_eq!(a.wb.sheet(0).formula_of(0, 1), Some("=A1+1"));
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(889.));
+    }
+
+    #[test]
+    fn detached_blank_cell_never_redirects_to_a_different_merge_anchor() {
+        let env = TestEnv::new("draft-window-anchor");
+        env.sc("SC_AUTO_SHARE", "0");
+        for case in ["plain", "height", "conflict", "merged"] {
+            let ctx = egui::Context::default();
+            let mut a = app(&ctx);
+            a.wb.sheet_mut(0).set(0, 0, number(888.));
+            let doc = a.doc_uid;
+            let sheet = a.wb.sheet(0).identity;
+            a.open_workbook_window(doc);
+            let draft = DraftSource::capture(&a.wb, a.wb.sheet(0), (0, 1));
+            match case {
+                "merged" => {
+                    a.sel = (0, 0);
+                    a.sel_end = (0, 1);
+                    a.ribbon_action("MergeCells", &ctx);
+                    assert_eq!(a.merge_anchor_at(0, 1), (0, 0));
+                }
+                "conflict" => {
+                    a.sel = (0, 1);
+                    a.sel_end = a.sel;
+                    a.begin_edit(Some("12".into()));
+                    assert!(a.commit_edit(None));
+                }
+                "height" => a.wb.sheet_mut(0).rows.set(0, 45.0),
+                _ => {}
+            }
+            let before = (a.undo.depth(), a.wb.dirty, a.sel, a.sel_end);
+            let result = a.commit_window_input(doc, sheet, (0, 1), &draft, "77".into());
+            let accept = matches!(case, "plain" | "height");
+            assert_eq!(result.is_ok(), accept, "{case}: {result:?}");
+            if accept {
+                assert_eq!(a.undo.depth(), (1, 0));
+            } else {
+                assert!(!result.unwrap_err().trim().is_empty());
+                assert_eq!((a.undo.depth(), a.wb.dirty, a.sel, a.sel_end), before);
+            }
+            let path = env.path(&format!("anchor-{case}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let saved = xlsx::load(&path).unwrap();
+            for wb in [&a.wb, &saved] {
+                assert_eq!(wb.sheet(0).value(0, 0), Value::Number(888.), "{case}");
+                assert_eq!(wb.sheet(0).value(0, 1), match case {
+                    "merged" => Value::Empty,
+                    "conflict" => Value::Number(12.),
+                    _ => Value::Number(77.),
+                }, "{case}");
+                assert_eq!(!wb.sheet(0).merges.is_empty(), case == "merged");
+            }
+        }
     }
 }

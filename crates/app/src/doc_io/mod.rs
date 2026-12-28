@@ -9,6 +9,7 @@
 //! - [`xlinks`]：外部链接内存标签同步、后台磁盘监控与不受信任链接横幅；
 //! - [`tabs`]：工作簿多标签停放/激活/切换/重排/关闭、重启会话恢复、窗口标题与单实例状态同步。
 
+mod conflict_close;
 pub(crate) mod dialogs;
 pub(crate) mod export_import;
 pub(crate) mod open;
@@ -297,6 +298,7 @@ pub(crate) trait DocIoHost {
     fn is_on_edit_origin_doc(&self) -> bool;
     fn edit_origin_label(&self) -> String;
     fn return_to_edit_origin(&mut self);
+    fn copy_cancelled_offline_drafts_to_clipboard(&mut self) -> bool;
     fn clear_cancelled_offline_drafts(&mut self);
     fn drop_merge_confirmation(&mut self);
     fn clear_transient_on_doc_switch(&mut self, preserve_edit: bool);
@@ -661,6 +663,7 @@ mod tests {
         fn is_on_edit_origin_doc(&self) -> bool { true }
         fn edit_origin_label(&self) -> String { String::new() }
         fn return_to_edit_origin(&mut self) {}
+        fn copy_cancelled_offline_drafts_to_clipboard(&mut self) -> bool { false }
         fn clear_cancelled_offline_drafts(&mut self) {}
         fn drop_merge_confirmation(&mut self) {}
         fn clear_transient_on_doc_switch(&mut self, _preserve_edit: bool) { self.transient_resets += 1; }

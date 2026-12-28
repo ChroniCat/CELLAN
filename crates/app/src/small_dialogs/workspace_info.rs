@@ -1490,7 +1490,7 @@ pub(crate) struct CompareWindowCtx<'a> {
 
 pub(crate) trait CompareWindowHost {
     fn compare_ctx_mut(&mut self) -> CompareWindowCtx<'_>;
-    fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, read_only: bool);
+    fn draw_comparison_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context);
 }
 
 /// 把比较工作簿临时换进状态里画一帧，再换回来（主/副窗格各自持久化 cf_stats、cf_cache 与 Rules，不再每帧清空）。
@@ -1504,6 +1504,15 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
         let Some(mut cmp) = c.compare.compare.take() else {
             return;
         };
+        if cmp.0.sheets.get(cmp.1).is_none_or(|sh| sh.is_hidden()) {
+            let Some(active) = cmp.0.visible_active_sheet() else {
+                c.compare.compare = Some(cmp);
+                return;
+            };
+            cmp.1 = active;
+            cmp.2 = Vec2::ZERO;
+            c.compare.interaction = None;
+        }
         let (cmp_sheet, cmp_scroll) = (cmp.1, cmp.2);
         std::mem::swap(c.wb, cmp.0.as_mut());
         let saved_sheet = *c.sheet_idx;
@@ -1554,7 +1563,7 @@ pub(crate) fn draw_compare_pane<H: CompareWindowHost>(
         mut cmp_cf_inputs,
     ) = swapped;
 
-    host.draw_grid_pane(ui, ctx, true);
+    host.draw_comparison_grid(ui, ctx);
 
     let c = host.compare_ctx_mut();
     let used_scroll = *c.scroll;
@@ -1610,30 +1619,24 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
             let c = host.compare_ctx_mut();
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(tr("只读视图", "Read-Only View")).small());
-                if c.compare
-                    .compare
-                    .as_ref()
-                    .map(|cmp| cmp.0.sheets.len() > 1)
-                    .unwrap_or(false)
+                if let Some(cmp) = c.compare.compare.as_mut()
+                    && cmp.0.sheets.len() > 1
                 {
-                    let mut pick = c.compare.compare.as_ref().map(|cmp| cmp.1).unwrap_or(0);
-                    let names: Vec<String> = c
-                        .compare
-                        .compare
-                        .as_ref()
-                        .map(|cmp| cmp.0.sheets.iter().map(|s| s.name.clone()).collect())
-                        .unwrap_or_default();
-                    let cur_name = names.get(pick).map(String::as_str).unwrap_or("");
+                    let mut pick = cmp.1;
+                    let sheets = &cmp.0.sheets;
+                    let cur_name = sheets.get(pick).filter(|s| !s.is_hidden()).map_or("", |s| s.name.as_str());
                     ui_kit::combo_box_custom(ui, "cmp_sheet", cur_name, 160.0, |ui, close| {
-                        for (i, n) in names.iter().enumerate() {
-                            if ui_kit::combo_option_row(ui, n, pick == i, 140.0).clicked() {
+                        for (i, sh) in sheets.iter().enumerate().filter(|(_, s)| !s.is_hidden()) {
+                            if ui_kit::combo_option_row(ui, &sh.name, pick == i, 140.0).clicked() {
                                 pick = i;
                                 *close = true;
                             }
                         }
                     });
-                    if let Some(cmp) = c.compare.compare.as_mut() {
+                    if cmp.1 != pick {
                         cmp.1 = pick;
+                        cmp.2 = Vec2::ZERO;
+                        c.compare.interaction = None;
                     }
                 }
                 let mut sync = c.compare.compare_sync;
@@ -1658,6 +1661,7 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
         if let Some((old_wb, _, _)) = c.compare.compare.take() {
             crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
         }
+        c.compare.interaction = None;
         c.caches.normal_page_breaks.reset_compare_cache();
         *c.status = tr("已关闭比较窗口", "Compare window closed").into();
     }
@@ -1730,9 +1734,18 @@ pub(crate) fn poll_compare_load(
     match loaded {
         Ok(wb) => {
             let n = wb.sheets.len();
-            if let Some((old_wb, _, _)) = compare.compare.replace((wb, 0, Vec2::ZERO)) {
+            let Some(active) = wb.visible_active_sheet() else {
+                *status = crate::i18n::pick(
+                    "比较文件没有可见工作表，保留原视图。",
+                    "The comparison file has no visible worksheets. The previous view is unchanged.",
+                ).into();
+                crate::recalc_sched::drop_large_workbook_and_collect(*wb);
+                return;
+            };
+            if let Some((old_wb, _, _)) = compare.compare.replace((wb, active, Vec2::ZERO)) {
                 crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
             }
+            compare.interaction = None;
             caches.normal_page_breaks.reset_compare_cache();
             *status = if en {
                 let unit = if n == 1 { "sheet" } else { "sheets" };

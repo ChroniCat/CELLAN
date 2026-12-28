@@ -770,6 +770,9 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     };
     let mut open_win = true;
     let mut action = 0;
+    if super::conflict_close::show_if_needed(host, idx, ctx) {
+        return;
+    }
     let title = tabs::tab_title(host, idx);
     let (retry, has_saveable_path, retry_copy, close_save_error, detached_pictures) = {
         let (c, _) = host.io_mut();

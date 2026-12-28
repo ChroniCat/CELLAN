@@ -3745,6 +3745,7 @@ names
             let draft = crate::EditState::new("draft".into());
             if pending_alert {
                 app.editor.dv_alert = Some(crate::DvAlert {
+                    target: None,
                     draft: Some(draft),
                     r: 0,
                     c: 0,

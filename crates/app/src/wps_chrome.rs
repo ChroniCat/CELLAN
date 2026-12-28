@@ -5759,11 +5759,14 @@ impl SheetApp {
         let Some(slot_idx) = self.find_tab_by_uid(uid) else {
             return false;
         };
-        self.workspace.show_start = false;
         if slot_idx != self.workspace.active_tab {
             self.switch_tab(slot_idx);
         }
-        self.doc_uid == uid
+        if self.doc_uid != uid {
+            return false;
+        }
+        self.workspace.show_start = false;
+        true
     }
 
     fn exec_doc_tab_menu_action(
@@ -5901,8 +5904,8 @@ impl SheetApp {
                 }
             }
             A::OpenBackupCenter => {
-                if let Some(uid) = target_uid {
-                    let _ = self.activate_tab_for_menu(uid);
+                if let Some(uid) = target_uid && !self.activate_tab_for_menu(uid) {
+                    return;
                 }
                 self.open_backup_center(Some(
                     crate::backup_center::types::BackupCenterTab::CurrentDoc,

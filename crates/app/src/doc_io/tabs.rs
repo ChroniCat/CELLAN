@@ -1118,21 +1118,7 @@ pub(crate) fn open_detached_workbook_in_new_tab(
     }
     install_blank_doc_state(host, loaded);
     host.reset_editor_state();
-    let reveal_sel = {
-        let (c, a) = host.io_mut();
-        let resolved =
-            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
-        *c.sheet_idx = resolved.sheet_idx;
-        *c.sel = resolved.sel;
-        *c.sel_end = resolved.sel;
-        c.doc.view.scroll = resolved.scroll;
-        c.doc.view.zoom = resolved.zoom;
-        c.doc.view.show_gridlines = resolved.show_gridlines;
-        c.doc.view.show_headings = resolved.show_headings;
-        c.doc.view.sheet_views = resolved.sheet_views;
-        resolved.reveal_sel
-    };
-    host.set_reveal_probe_selection(reveal_sel);
+    install_workbook_view(host);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let (uid, need_recalc) = {
@@ -1180,21 +1166,7 @@ pub(crate) fn replace_active_workbook_with_restored(
     // Evict derived caches bound to the outgoing workbook while keeping `doc_uid`
     // unchanged for unnamed-document backup lineage.
     host.forget_closed_doc_caches(old_uid);
-    let reveal_sel = {
-        let (c, a) = host.io_mut();
-        let resolved =
-            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
-        *c.sheet_idx = resolved.sheet_idx;
-        *c.sel = resolved.sel;
-        *c.sel_end = resolved.sel;
-        c.doc.view.scroll = resolved.scroll;
-        c.doc.view.zoom = resolved.zoom;
-        c.doc.view.show_gridlines = resolved.show_gridlines;
-        c.doc.view.show_headings = resolved.show_headings;
-        c.doc.view.sheet_views = resolved.sheet_views;
-        resolved.reveal_sel
-    };
-    host.set_reveal_probe_selection(reveal_sel);
+    install_workbook_view(host);
     let deps = sheetcore::formula::deps::Deps::build(host.io_ref().0.wb).into();
     host.set_deps(deps);
     let uid = {
@@ -1211,6 +1183,26 @@ pub(crate) fn replace_active_workbook_with_restored(
         host.set_notice(banner);
     }
     host.ai_sync_sandbox_mounts(uid);
+}
+
+/// Restore the workbook's own visible sheet and per-sheet selection
+/// when there is no local path history (templates, copies and recovery).
+pub(crate) fn install_workbook_view(host: &mut impl DocIoHost) {
+    let reveal_sel = {
+        let (c, a) = host.io_mut();
+        let resolved =
+            crate::open_positions::resolve_open_view(c.wb, a.prefs.grid_density, None);
+        *c.sheet_idx = resolved.sheet_idx;
+        *c.sel = resolved.sel;
+        *c.sel_end = resolved.sel;
+        c.doc.view.scroll = resolved.scroll;
+        c.doc.view.zoom = resolved.zoom;
+        c.doc.view.show_gridlines = resolved.show_gridlines;
+        c.doc.view.show_headings = resolved.show_headings;
+        c.doc.view.sheet_views = resolved.sheet_views;
+        resolved.reveal_sel
+    };
+    host.set_reveal_probe_selection(reveal_sel);
 }
 
 /// 把当前文档从活动槽位“取下来”，打包为统一 `DocSession`。
@@ -2349,18 +2341,13 @@ pub(crate) fn tab_display_name(host: &impl DocIoHost, uid: u64) -> Option<String
 
 /// 在指定锚点标签右侧新建空白标签页（保持固定区在最左侧不变量）。
 pub(crate) fn open_new_tab_right_of(host: &mut impl DocIoHost, anchor_uid: u64) {
-    let anchor_idx = find_tab_by_uid(host, anchor_uid);
-    let pinned_cnt = pinned_tab_count(host);
-    open_in_new_tab(host, PathBuf::new());
-    let (new_idx, len) = {
-        let (c, _) = host.io_ref();
-        (c.workspace.active_tab, c.workspace.tabs.len())
+    let Some(new_uid) = open_in_new_tab_after_check(host, PathBuf::new()) else { return };
+    let (Some(anchor), Some(new_idx)) = (find_tab_by_uid(host, anchor_uid), find_tab_by_uid(host, new_uid)) else {
+        return;
     };
-    if let Some(a_idx) = anchor_idx {
-        let desired = (a_idx + 1).max(pinned_cnt).min(len.saturating_sub(1));
-        if new_idx != desired {
-            move_tab(host, new_idx, desired);
-        }
+    let desired = (anchor + 1).max(pinned_tab_count(host)).min(host.io_ref().0.workspace.tabs.len() - 1);
+    if new_idx != desired {
+        move_tab(host, new_idx, desired);
     }
 }
 
@@ -2422,6 +2409,9 @@ pub(crate) fn request_close_tabs_batch<H: DocIoHost>(host: &mut H, kind: BatchCl
         host.io_mut().0.workspace.batch_close_queue.clear();
         return;
     }
+    if super::conflict_close::pause_for_any(host, Some(&targets)) {
+        return;
+    }
     if let BatchCloseKind::Other(keep_uid) = kind {
         let active_uid = host.io_ref().0.doc_uid;
         if active_uid != keep_uid
@@ -2478,8 +2468,7 @@ pub(crate) fn drain_batch_close_queue<H: DocIoHost>(host: &mut H) {
 /// 重新打开最近关闭的本地已保存工作簿（`Ctrl+Shift+T` 或标签右键入口）。
 pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
     loop {
-        let popped = host.io_mut().0.workspace.recently_closed_tabs.pop_back();
-        let Some(path) = popped else {
+        let Some(path) = host.io_ref().0.workspace.recently_closed_tabs.back().cloned() else {
             *host.io_mut().0.status = crate::i18n::pick(
                 "没有可重新打开的已关闭标签页",
                 "No recently closed tabs to reopen",
@@ -2487,11 +2476,17 @@ pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
             .into();
             return false;
         };
-        if open::focus_existing_tab_by_path(host, &path) {
-            return true;
+        match open::try_focus_path(host, &path) {
+            open::FocusPath::Activated | open::FocusPath::Queued => {
+                host.io_mut().0.workspace.recently_closed_tabs.pop_back();
+                return true;
+            }
+            open::FocusPath::Rejected => return false,
+            open::FocusPath::Unmatched => {}
         }
         // The open worker finds out about a file on a share.
         if super::path_checks::is_quick(&path) && !path.is_file() {
+            host.io_mut().0.workspace.recently_closed_tabs.pop_back();
             let name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2507,7 +2502,10 @@ pub(crate) fn reopen_last_closed_tab(host: &mut impl DocIoHost) -> bool {
             };
             return false;
         }
-        open_in_new_tab(host, path);
+        if open_in_new_tab_after_check(host, path).is_none() {
+            return false;
+        }
+        host.io_mut().0.workspace.recently_closed_tabs.pop_back();
         return true;
     }
 }
@@ -2699,9 +2697,11 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
     open_in_new_tab_after_check(host, path);
 }
 
-pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) {
+/// Return the allocated UID only after dispatch. File loading can still
+/// fail asynchronously, independently of the edit and slot transition.
+pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
     if !host.finish_pending_edit() {
-        return;
+        return None;
     }
     host.release_lock();
     host.drop_merge_confirmation();
@@ -2744,6 +2744,7 @@ pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathB
         *host.io_mut().0.doc_uid = next_doc_uid();
         open::open_path_in_new_slot(host, path);
     }
+    Some(host.io_ref().0.doc_uid)
 }
 
 pub(crate) fn find_tab_by_uid(host: &impl DocIoHost, uid: u64) -> Option<usize> {
@@ -2806,6 +2807,9 @@ pub(crate) fn request_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
         }
         *host.io_mut().0.status =
             "此工作簿有待主持人确认的编辑，确认后可关闭，也可在状态栏处理排队的编辑".into();
+        return;
+    }
+    if super::conflict_close::pause(host, idx) {
         return;
     }
     let pivot_running = host.pivot_bg_running();
@@ -2937,6 +2941,10 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
     let Some(closing_uid) = tab_uid(host, idx) else {
         return;
     };
+    // A new conflict can arrive after Save was chosen, including for a parked tab.
+    if super::conflict_close::pause(host, idx) {
+        return;
+    }
     save_tab_position(host, idx);
     {
         let (c, _) = host.io_mut();

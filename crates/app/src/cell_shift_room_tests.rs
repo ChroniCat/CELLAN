@@ -2513,11 +2513,37 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     assert!(guest.copy_cancelled_offline_drafts_to_clipboard());
     assert_eq!(crate::clipboard::read_system_clip().text, tsv);
 
-    // 4) Switching / opening a new document tab clears cancelled_offline_drafts.
+    // 4) A newly opened document has no conflicts belonging to the guest.
+    let parked_uid = guest.doc_uid;
+    let parked_tab = guest.workspace.active_tab;
+    let parked_depth = guest.undo.depth();
+    let sh = guest.wb.sheet(0);
+    let parked_cells = (
+        sh.value(6, 1), sh.value(6, 2), sh.formula_of(6, 2).map(str::to_owned), sh.merges.clone(),
+    );
     guest.open_in_new_tab(std::path::PathBuf::new());
     assert!(guest.doc.collab.cancelled_offline_drafts.is_empty());
     assert_eq!(guest.doc.collab.cancelled_offline_drafts_dropped, 0);
     assert!(guest.export_cancelled_offline_drafts_tsv().is_empty());
+
+    // 5) Returning to the disconnected guest's document must restore the exact export.
+    assert_ne!(guest.doc_uid, parked_uid);
+    assert!(guest.doc.collab.cancelled_offline_draft_index.is_empty());
+    guest.switch_tab(parked_tab);
+    assert_eq!(guest.doc_uid, parked_uid);
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts.len(), 3);
+    assert_eq!(guest.doc.collab.cancelled_offline_draft_index.len(), 3);
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts_dropped, 0);
+    assert_eq!(guest.export_cancelled_offline_drafts_tsv(), tsv);
+    assert_eq!(guest.wb.sheet(0).value(6, 1), parked_cells.0);
+    assert_eq!(guest.wb.sheet(0).value(6, 2), parked_cells.1);
+    assert_eq!(guest.wb.sheet(0).formula_of(6, 2), parked_cells.2.as_deref());
+    assert_eq!(guest.wb.sheet(0).merges, parked_cells.3);
+    assert_eq!(guest.undo.depth(), parked_depth);
+    crate::clipboard::set_test_clipboard("");
+    assert!(guest.copy_cancelled_offline_drafts_to_clipboard());
+    assert_eq!(crate::clipboard::read_system_clip().text, tsv);
+    crate::clipboard::clear_test_clipboard();
 }
 
 fn tick_ui_frame(app: &mut SheetApp) {
@@ -6187,4 +6213,171 @@ fn in_cell_rich_edit_collab_tcp_sync_preserves_multi_font_runs() {
 
     guest.leave_session();
     host.leave_session();
+}
+
+#[test]
+fn validation_choice_rechecks_a_shift_already_accepted_before_the_lease() {
+    use sheetcore::{
+        Value, dv::{DataValidation, DvKind, DvOp, DvStyle}, structural::Structural,
+    };
+
+    fn wait_for(h: &mut SheetApp, g: &mut SheetApp, done: impl Fn(&SheetApp, &SheetApp) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(h, g) {
+            h.poll_net();
+            g.poll_net();
+            h.drain_collab_outbox_frame();
+            g.drain_collab_outbox_frame();
+            assert!(start.elapsed().as_secs() < 10, "H={} G={}", h.status, g.status);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    let env = crate::test_env::TestEnv::new("dv-warning-shift-order");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "0");
+    for case in ["lease-before-shift", "lease-before-row", "shift-before-lease"] {
+        let (mut h, mut g) = sort_apps_with_baseline(&env, |wb| {
+            wb.sheet_mut(0).dv.push(DataValidation {
+                ranges: vec![(0, 0, 0, 0)], kind: DvKind::Whole, op: DvOp::Between,
+                f1: "1".into(), f2: "10".into(), error_style: DvStyle::Warning,
+                show_error: true, ..Default::default()
+            });
+        });
+        let shift = |a: &mut SheetApp| {
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            if case == "lease-before-row" {
+                a.structural(Structural::DeleteRows { at: 0, n: 1 });
+            } else {
+                a.ribbon_action("DeleteCellsUp", &eframe::egui::Context::default());
+            }
+        };
+        let read = |a: &SheetApp| [0, 1].map(|r| a.wb.sheet(0).value(r, 0));
+        let before = [Value::Number(2.), Value::Number(1.)];
+        let moved = [Value::Number(1.), Value::Empty];
+        assert_eq!(read(&h), before);
+        assert_eq!(read(&g), before);
+        let earlier = case == "shift-before-lease";
+        if earlier {
+            // The guest's UI must not consume the move until its validation is pending.
+            shift(&mut h);
+            let start = std::time::Instant::now();
+            while read(&h) != moved {
+                h.poll_net();
+                h.drain_collab_outbox_frame();
+                assert!(start.elapsed().as_secs() < 10, "{}", h.status);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(h.undo.depth(), (1, 0));
+            assert_eq!(read(&g), before);
+        }
+        g.sel = (0, 0);
+        g.sel_end = g.sel;
+        g.begin_edit(Some("88".into()));
+        assert!(!g.commit_edit(None));
+        assert_eq!(g.editor.dv_alert.as_ref().unwrap().buf, "88", "{case}");
+        assert_eq!(g.undo.depth(), (0, 0));
+        if earlier {
+            wait_for(&mut h, &mut g, |host, guest| {
+                read(host) == moved && read(guest) == moved
+                    && !host.net.as_ref().unwrap().pending_structure()
+                    && !guest.net.as_ref().unwrap().pending_structure()
+            });
+            if g.editor.dv_alert.is_some() {
+                g.resolve_dv_alert(crate::DvAlertChoice::Primary);
+            }
+            assert_eq!(read(&g), moved, "{}", g.status);
+            assert_eq!(g.undo.depth(), (0, 0));
+            assert!(g.doc.collab.outbox.is_empty());
+            // The stale text must remain recoverable, without one-shot consent on the new A1.
+            assert!(!g.editor.dv_force_once);
+            assert!(
+                g.editing.as_ref().is_some_and(|e| e.buf == "88")
+                    || g.editor.dv_alert.as_ref().is_some_and(|a| a.buf == "88"),
+                "stale input lost: {}", g.status
+            );
+            if g.editor.dv_alert.is_some() {
+                g.resolve_dv_alert(crate::DvAlertChoice::Cancel);
+            }
+            if g.editing.is_some() {
+                g.cancel_edit();
+            }
+            // A later guest write is an ordering witness. Avoid a negative assertion
+            // that could pass just because no frame delivered a delayed write yet.
+            g.sel = (4, 4);
+            g.sel_end = g.sel;
+            g.begin_edit(Some("501".into()));
+            assert!(g.commit_edit(None), "{}", g.status);
+            wait_for(&mut h, &mut g, |host, guest| {
+                [host, guest].iter().all(|a| a.wb.sheet(0).value(4, 4) == Value::Number(501.))
+            });
+            assert_eq!(read(&h), moved);
+            assert_eq!(read(&g), moved);
+            assert_eq!(g.undo.depth(), (1, 0));
+        } else {
+            wait_for(&mut h, &mut g, |host, _| {
+                host.net.as_ref().unwrap().host_lock_conflict_cells(0, &[(0, 0)])
+                    .is_some_and(|entry| entry.0 == 2)
+            });
+            shift(&mut h);
+            assert_eq!(h.undo.depth(), (0, 0), "{case} {}", h.status);
+            assert_eq!(read(&h), before);
+            assert_eq!(read(&g), before);
+            assert_eq!(g.editor.dv_alert.as_ref().unwrap().buf, "88");
+            g.resolve_dv_alert(crate::DvAlertChoice::Primary);
+            wait_for(&mut h, &mut g, |host, guest| {
+                [host, guest].iter().all(|a| read(a) == [Value::Number(88.), Value::Number(1.)])
+            });
+            assert_eq!(h.undo.depth(), (0, 0));
+            assert_eq!(g.undo.depth(), (1, 0));
+        }
+        g.leave_session();
+        h.leave_session();
+    }
+}
+
+#[test]
+fn parked_conflicts_keep_multiline_body_dropped_count_and_dedup_index() {
+    use crate::cell_shift::{CancelledDraftValue, CancelledOfflineDraft, DraftArchiveOutcome};
+    use crate::net::CoordEpoch;
+    let env = crate::test_env::TestEnv::new("input-park-drafts");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.doc.collab.auto_share = false;
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    app.app.prefs.local_history = false;
+    let uid = app.doc_uid;
+    let draft = |display: &str| CancelledOfflineDraft {
+        room_id: "demo".into(), coord_epoch: CoordEpoch { struct_rev: 1, shift_seq: 2 },
+        sheet: 0, sheet_name: "Sheet1".into(), row: 8, col: 1,
+        value: CancelledDraftValue::Value { display: display.into(), formula: None },
+        style_changed: false, merge_rect: None, merge_on: None, reason: "工作表坐标已改变".into(),
+    };
+    let text = "一\n二\t三";
+    assert_eq!(app.push_cancelled_offline_draft(draft(text)), DraftArchiveOutcome::Stored);
+    // The existing 10,001-item test covers the cap. Seed only its residual counter here.
+    app.doc.collab.cancelled_offline_drafts_dropped = 2;
+    let export = app.export_cancelled_offline_drafts_tsv();
+    assert!(export.contains("Sheet1\tB9\t一 二 三\t"));
+    app.open_in_new_tab(std::path::PathBuf::new());
+    assert_ne!(app.doc_uid, uid);
+    assert!(app.export_cancelled_offline_drafts_tsv().is_empty());
+    assert_eq!(app.push_cancelled_offline_draft(draft("乙")), DraftArchiveOutcome::Stored);
+    app.switch_tab(0);
+    assert_eq!(app.doc_uid, uid);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 2);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts[0].value, draft(text).value);
+    assert_eq!(app.export_cancelled_offline_drafts_tsv(), export);
+    assert_eq!(app.push_cancelled_offline_draft(draft("甲")), DraftArchiveOutcome::Updated);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts.len(), 1);
+    assert!(app.export_cancelled_offline_drafts_tsv().contains("Sheet1\tB9\t甲\t"));
+    app.switch_tab(1);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 0);
+    assert_eq!(app.doc.collab.cancelled_offline_drafts[0].value, draft("乙").value);
+    assert_eq!(app.wb.sheet(0).value(8, 1), sheetcore::Value::Empty);
 }

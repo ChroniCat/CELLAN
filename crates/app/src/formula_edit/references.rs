@@ -309,6 +309,7 @@ enum ReferenceDragMode {
 pub(crate) struct ReferenceResize {
     pub span: std::ops::Range<usize>,
     token: String,
+    last_label: Option<String>,
     mode: ReferenceDragMode,
     reversed: (bool, bool),
     pub press: egui::Pos2,
@@ -341,6 +342,7 @@ impl ReferenceResize {
         Self {
             span,
             token,
+            last_label: None,
             mode: ReferenceDragMode::Resize { fixed },
             reversed,
             press,
@@ -368,6 +370,7 @@ impl ReferenceResize {
         Self {
             span,
             token,
+            last_label: None,
             mode: ReferenceDragMode::Move {
                 origin_rect: (r1, c1, r2, c2),
                 start_cell,
@@ -416,6 +419,24 @@ impl ReferenceResize {
                 pointer + egui::vec2(f32::from_bits(nudge_bits.0), f32::from_bits(nudge_bits.1))
             }
         }
+    }
+
+    pub fn still_matches(&self, buf: &str) -> bool {
+        buf.get(self.span.clone()) == Some(self.last_label.as_deref().unwrap_or(&self.token))
+    }
+
+    /// F4 targets the dragged occurrence. Keep the byte range and the next move's
+    /// lock mask in sync with the editor's character-based selection.
+    pub fn cycle_locks(&mut self, buf: &mut String) -> Option<usize> {
+        if !self.still_matches(buf) {
+            return None;
+        }
+        let span = (buf[..self.span.start].chars().count(), buf[..self.span.end].chars().count());
+        let (_, caret) = cycle_formula_ref_span(buf, span)?;
+        self.span.end = byte_index_of_char(buf, caret);
+        self.token = buf[self.span.clone()].to_owned();
+        self.last_label = None;
+        Some(caret)
     }
 
     pub fn update(&mut self, buf: &mut String, point: (u32, u32)) -> usize {
@@ -489,8 +510,27 @@ impl ReferenceResize {
         }
         buf.replace_range(self.span.clone(), &label);
         self.span.end = self.span.start + label.len();
+        self.last_label = Some(label);
         buf[..self.span.end].chars().count()
     }
+}
+
+#[test]
+fn reference_drag_cycles_unicode_occurrence_and_rejects_stale_offsets() {
+    let mut buf = "=宽度+'价 格'!C3:D4+1".to_owned();
+    let start = buf.find('\'').unwrap();
+    let end = buf.rfind('+').unwrap();
+    let mut drag = ReferenceResize::new(&buf, start..end, (2, 2), egui::Pos2::ZERO);
+    drag.update(&mut buf, (9, 4));
+    let caret = drag.cycle_locks(&mut buf).unwrap();
+    assert_eq!(buf, "=宽度+'价 格'!$C$3:$E$10+1");
+    assert_eq!(caret, buf.chars().count() - 2);
+    drag.update(&mut buf, (7, 5));
+    assert_eq!(buf, "=宽度+'价 格'!$C$3:$F$8+1");
+    buf.replace_range(1..1, "形状+");
+    assert!(!drag.still_matches(&buf));
+    assert_eq!(drag.cycle_locks(&mut buf), None);
+    assert_eq!(buf, "=形状+宽度+'价 格'!$C$3:$F$8+1");
 }
 
 /// Excel R1C1 风格标识符检测：`R`/`C`/`RC`/`R1`/`C1`/`R1C`/`RC1`/`R1C1`（大小写不敏感）。

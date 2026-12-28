@@ -156,12 +156,18 @@ impl SheetApp {
         if self.workspace.polling_parked_collab {
             return;
         }
-        self.interaction.layout_drag_target = None;
+        self.pivot_ui.slicer_drag_before = None;
+        let owner = self.interaction.layout_drag_target.take();
         self.interaction.chart_drag = None;
         self.interaction.pic_drag = None;
         if let Some(d) = self.interaction.tb_drag.take() {
-            self.wb
-                .preview_sheet_textboxes_transient(self.sheet_idx, d.before);
+            // Only the legacy in-model preview and Ctrl+drag's temporary copy
+            // need rolling back. A screen overlay never owns later model edits.
+            if owner.as_ref().is_none_or(|target| {
+                target.is_current(self) && (!d.screen_space || d.ctrl_copy_idx.is_some())
+            }) {
+                self.wb.preview_sheet_textboxes_transient(self.sheet_idx, d.before);
+            }
             self.interaction.tb_align_guides.clear();
         }
         self.interaction.col_drag = None;

@@ -39,6 +39,7 @@ pub(super) struct DiagonalHeaderPanel {
     pub(super) spec: DiagonalHeaderSpec,
     /// 目标单元格当前是否已经存在斜线表头（用于决定是否展示「清除斜线表头」按钮）。
     pub(super) has_existing: bool,
+    original: Option<(crate::workbook_views::DraftSource, Option<DiagonalHeaderSpec>)>,
     focused_once: bool,
     pub(super) error: String,
 }
@@ -51,6 +52,7 @@ impl DiagonalHeaderPanel {
                 anchor: active,
                 spec: DiagonalHeaderSpec::default(),
                 has_existing: false,
+                original: None,
                 focused_once: false,
                 error: String::new(),
             };
@@ -65,12 +67,14 @@ impl DiagonalHeaderPanel {
             anchor.1,
         );
         let has_existing = existing.is_some();
+        let original = Some((crate::workbook_views::DraftSource::capture(view.book, sh, anchor), existing.clone()));
         let spec = existing.unwrap_or_default();
         Self {
             sheet_identity: sh.identity,
             anchor,
             spec,
             has_existing,
+            original,
             focused_once: false,
             error: String::new(),
         }
@@ -101,13 +105,31 @@ impl DiagonalHeaderPanel {
             })
     }
 
+    // Geometry is recomputed from the live sheet, but a replacement
+    // cell/merge/header may not inherit a draft addressed to its predecessor.
+    fn checked_sheet<'a>(&self, view: &'a SplitView<'_>, sheet_idx: usize) -> Result<&'a sheetcore::model::Sheet, String> {
+        let (_, sh) = self.resolve_live_sheet(view, sheet_idx)?;
+        if !self.original.as_ref().is_some_and(|(cell, header)| {
+            *cell == crate::workbook_views::DraftSource::capture(view.book, sh, self.anchor)
+                && *header == diagonal_header::detect_existing_diagonal_header(
+                    sh, &view.book.styles, view.book.date_system, self.anchor.0, self.anchor.1,
+                )
+        }) {
+            return Err(pick(
+                "目标单元格或斜线表头已变化，请复制草稿后重新选择。",
+                "The target cell or diagonal header changed. Copy the draft and reselect the target.",
+            ).into());
+        }
+        Ok(sh)
+    }
+
     /// 按最新工作表状态生成应用方案（绝不使用过时的行高/列宽或图形快照）。
     pub(super) fn build_apply_plan(
         &self,
         view: &SplitView<'_>,
         sheet_idx: usize,
     ) -> Result<DiagonalHeaderPlan, String> {
-        let (_, sh) = self.resolve_live_sheet(view, sheet_idx)?;
+        let sh = self.checked_sheet(view, sheet_idx)?;
         Ok(diagonal_header::plan_diagonal_header(
             sh,
             &view.book.styles,
@@ -123,7 +145,7 @@ impl DiagonalHeaderPanel {
         view: &SplitView<'_>,
         sheet_idx: usize,
     ) -> Result<DiagonalHeaderPlan, String> {
-        let (_, sh) = self.resolve_live_sheet(view, sheet_idx)?;
+        let sh = self.checked_sheet(view, sheet_idx)?;
         diagonal_header::plan_clear_diagonal_header(
             sh,
             &view.book.styles,

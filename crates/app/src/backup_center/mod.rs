@@ -1649,6 +1649,9 @@ impl BackupCenterState {
             .then(|| self.doc_key_and_id(active.version.doc_uid, active.path.as_deref()).1);
         let version = active.has_active_doc.then_some(active.version);
         if self.displayed_version != version {
+            if self.displayed_version.map(|v| v.doc_uid) != version.map(|v| v.doc_uid) {
+                self.ui_state.manual_note.clear();
+            }
             self.ui_state.clear_confirmations();
             if self.displayed_version.is_some_and(|prev| {
                 prev.doc_uid != active.version.doc_uid || prev.wb_epoch != active.version.wb_epoch

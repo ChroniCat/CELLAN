@@ -26,7 +26,7 @@ use crate::formula_edit::references::{insert_reference, range_label, ref_spans, 
 use crate::formula_edit::{
     FormulaHelp, FormulaHelpKeyOutcome, SmartEditOutcome, analyze_formula_parens,
     clear_formula_help_rect, draw_formula_help, formula_expects_ref_at_caret,
-    formula_help_at_with_recent, formula_help_keys_ext, formula_layout_job_with_caret,
+    formula_help_at_with_recent, formula_layout_job_with_caret,
     intercept_formula_smart_edit, pointer_over_formula_help, sync_text_edit_cursor,
 };
 use crate::net::Net;
@@ -483,6 +483,7 @@ pub(crate) trait FramePipelineHost {
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context);
     fn begin_edit(&mut self, initial: Option<String>);
     fn switch_sheet_for_ref(&mut self, idx: usize);
+    fn goto_cycle_target(&mut self, sheet: usize, cell: (u32, u32));
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String;
     fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool;
     fn ribbon_action(&mut self, cmd: &str, ctx: &egui::Context);
@@ -2587,7 +2588,14 @@ pub(crate) fn update_phase1_frame_init_and_async_polls(
                 st.tasks.recalc_total.clone(),
             ) {
                 let cancelled = cancel.load(Ordering::Relaxed);
-                if !cancelled && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                if !cancelled
+                    && !st.chrome.palette_open
+                    && !st.chrome.dialog_modal
+                    && !st.dialogs.collab_chart_app.options_dlg_open
+                    && !st.chrome.file_menu_open
+                    && ui_kit::loading_escape_available(ctx)
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                {
                     st.tasks.cancel_manual_recalc();
                     *st.status = "正在取消重算…".into();
                 } else if !cancelled {
@@ -3984,7 +3992,15 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
     let (ctrl, wheel) = ctx.input(|i| (i.modifiers.command, i.raw_scroll_delta.y));
     // epaint keys font families by exact point size. Use the status bar's
     // whole-percent precision while accumulating high-resolution wheel motion.
-    if ctrl && wheel.abs() > 0.5 {
+    if ctrl && wheel.abs() > 0.5 && {
+        let r = host.ctx_mut();
+        r.workspace.has_open_workbook && !r.workspace.show_start
+            && !r.app.backstage && !r.chrome.dialog_modal
+            && !r.chrome.palette_open && !r.chrome.file_menu_open
+            && r.interaction.ctx_menu.is_none() && r.dialogs.data.filter_popup.is_none()
+            && !ctx.memory(|m| m.any_popup_open())
+            && !ui_kit::is_dialog_blocking(ctx)
+    } {
         let (doc_uid, cur_zoom) = {
             let r = host.ctx();
             (r.doc_uid, r.doc.view.zoom)
@@ -5775,7 +5791,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                         let tab_pressed_before_help = ui.ctx().input(|i| i.key_pressed(Key::Tab));
                         if show_suggestions0 && !keys_blocked {
                             if let (Some(h), Some(ed)) = (&help0, host.ctx_mut().editing.as_mut()) {
-                                match formula_help_keys_ext(ui.ctx(), h, &mut ed.complete_idx) {
+                                match crate::formula_edit::editor_help_keys(ui.ctx(), h, ed) {
                                     FormulaHelpKeyOutcome::Accept(idx) => {
                                         pick = Some(idx);
                                     }
@@ -7575,18 +7591,7 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                                 ))
                                 .clicked();
                             if cyc_clicked {
-                                let cur_si = host.ctx().sheet_idx;
-                                if target_si != cur_si {
-                                    host.switch_sheet_for_ref(target_si);
-                                }
-                                if host.ctx().sheet_idx == target_si {
-                                    {
-                                        let st = host.ctx_mut();
-                                        *st.sel = c0;
-                                        *st.sel_end = c0;
-                                    }
-                                    host.ensure_visible();
-                                }
+                                host.goto_cycle_target(target_si, c0);
                             }
                         }
                         // 后台粘贴进度提示始终独立可见（不依赖瞬态状态文本计时器）

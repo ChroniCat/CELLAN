@@ -6632,12 +6632,15 @@ impl Workbook {
 
     /// 返回有效的打开活动工作表索引：优先 `active_sheet`（需未越界且可见），否则首张可见表，兜底 `0`。
     pub fn effective_active_sheet(&self) -> usize {
-        if let Some(idx) = self.active_sheet
-            && self.sheets.get(idx).is_some_and(|s| !s.hidden)
-        {
-            return idx;
-        }
-        self.sheets.iter().position(|s| !s.hidden).unwrap_or(0)
+        self.visible_active_sheet().unwrap_or(0)
+    }
+
+    /// Use when a missing visible worksheet must leave the current book
+    /// untouched. Some external files contain only hidden worksheets.
+    pub fn visible_active_sheet(&self) -> Option<usize> {
+        self.active_sheet
+            .filter(|&idx| self.sheets.get(idx).is_some_and(|s| !s.is_hidden()))
+            .or_else(|| self.sheets.iter().position(|s| !s.is_hidden()))
     }
 
     /// 保存前同步活动工作表索引（仅当目标表可见且与当前活动表不同时标记 `active_sheet_dirty`）。

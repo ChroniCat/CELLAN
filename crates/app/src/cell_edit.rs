@@ -2,6 +2,100 @@
 
 use super::*;
 
+use crate::sheet_edit_target::SheetEditTarget;
+use crate::workbook_views::{DraftSource, WindowReturn};
+
+#[derive(Clone)]
+struct ValidationDestination {
+    sheet: usize,
+    identity: u64,
+    coordinates: u64,
+    source: DraftSource,
+}
+
+#[derive(Clone)]
+pub(crate) struct ValidationTarget {
+    edit: SheetEditTarget,
+    selection: GridSelection,
+    group: std::collections::BTreeSet<usize>,
+    destinations: Vec<ValidationDestination>,
+    rule: Option<sheetcore::dv::DataValidation>,
+    // Ctrl+Enter can fill a large selection. Keep the original projection
+    // and a write generation, not a second copy of every cell.
+    fill: Option<(u64, Vec<grid::CellRect>)>,
+    pub(crate) window: Option<WindowReturn>,
+    pub(crate) moved: bool,
+}
+
+impl ValidationTarget {
+    fn capture(app: &SheetApp, alert: &DvAlert) -> Self {
+        let group = app.interaction.selected_sheets.clone();
+        let other = group.iter().copied().filter(|&si| {
+            group.contains(&app.sheet_idx) && si != app.sheet_idx
+        });
+        let destinations = std::iter::once(app.sheet_idx).chain(other).filter_map(|si| {
+            let sh = app.wb.sheets.get(si)?;
+            Some(ValidationDestination {
+                sheet: si,
+                identity: sh.identity,
+                coordinates: sh.coordinate_revision(),
+                source: DraftSource::capture(&app.wb, sh, app.sel),
+            })
+        }).collect();
+        let rule = sheetcore::dv::find(&app.wb.sheet(app.sheet_idx).dv, alert.r, alert.c).cloned();
+        Self {
+            edit: SheetEditTarget::current(app, app.sel),
+            selection: GridSelection::capture(app),
+            destinations,
+            group,
+            rule,
+            fill: alert.fill_selection.then(|| (app.doc_gen, app.visible_rects_for_filter(&app.sel_rects()))),
+            window: None,
+            moved: false,
+        }
+    }
+
+    pub(crate) fn moved_by(&self, touched: impl Fn(usize, u32, u32) -> bool) -> bool {
+        self.destinations.iter().any(|d| touched(d.sheet, self.edit.at.0, self.edit.at.1))
+    }
+
+    fn valid(&self, app: &SheetApp, alert: &DvAlert) -> bool {
+        !self.moved
+            && self.edit.is_current(app)
+            && self.destinations.iter().all(|d| {
+                app.wb.sheets.get(d.sheet).is_some_and(|sh| {
+                    sh.identity == d.identity && !sh.hidden
+                        && sh.coordinate_revision() == d.coordinates
+                        && d.source == DraftSource::capture(&app.wb, sh, self.edit.at)
+                })
+            })
+            && self.rule.as_ref() == sheetcore::dv::find(&app.wb.sheet(app.sheet_idx).dv, alert.r, alert.c)
+            && self.fill.as_ref().is_none_or(|(gen_before, _)| *gen_before == app.doc_gen)
+            && self.window.as_ref().is_none_or(|w| w.matches(app, &alert.buf))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GridSelection {
+    doc: u64,
+    start: (u32, u32),
+    end: (u32, u32),
+    extra: Vec<grid::CellRect>,
+    nav: Option<grid::CellRect>,
+}
+
+impl GridSelection {
+    pub(crate) fn capture(app: &SheetApp) -> Self {
+        Self {
+            doc: app.doc_uid,
+            start: app.sel,
+            end: app.sel_end,
+            extra: app.doc.view.extra_sel.clone(),
+            nav: app.interaction.nav_rect,
+        }
+    }
+}
+
 /// Keep the original Lamport order (active cell, anchor, table fills, then the
 /// rectangle in row order). The rectangle never repeats a coordinate, so only
 /// the prefix needs an index, even for a million-cell array.
@@ -54,6 +148,99 @@ impl SheetApp {
 }
 
 impl SheetApp {
+    pub(crate) fn restore_grid_selection_in(&mut self, selection: GridSelection, sheet: u64) {
+        if self.doc_uid != selection.doc {
+            return;
+        }
+        if self.wb.sheet(self.sheet_idx).identity == sheet {
+            self.restore_grid_selection(selection);
+        } else if let Some(view) = self.doc.view.sheet_views.get_mut(&sheet) {
+            view.sel = selection.start;
+            view.sel_end = selection.end;
+            view.extra_sel = selection.extra;
+            view.selection_bounds = selection.nav;
+        }
+    }
+
+    pub(crate) fn restore_grid_selection(&mut self, selection: GridSelection) {
+        if self.doc_uid != selection.doc {
+            return;
+        }
+        self.sel = selection.start;
+        self.sel_end = selection.end;
+        self.interaction.nav_rect = selection.nav;
+        if self.doc.view.extra_sel != selection.extra {
+            self.doc.view.extra_sel = selection.extra;
+            self.doc.view.bump_extra_sel_rev();
+        }
+    }
+
+    fn defer_validation(&mut self, mut alert: DvAlert) {
+        alert.target = Some(Box::new(ValidationTarget::capture(self, &alert)));
+        self.editor.dv_alert = Some(alert);
+    }
+
+    pub(crate) fn resolve_dv_alert(&mut self, choice: DvAlertChoice) {
+        let Some(mut a) = self.editor.dv_alert.take() else { return };
+        self.editor.cse_pending = false;
+        if choice == DvAlertChoice::Cancel {
+            self.release_lock();
+            self.status = format!("已取消输入：{}", a.msg);
+            if let Some(window) = a.target.and_then(|t| t.window) {
+                self.finish_window_return(window, &a.buf, false);
+            }
+            return;
+        }
+        let Some(mut target) = a.target.take() else {
+            self.editor.dv_alert = Some(a);
+            return;
+        };
+        let current = target.valid(self, &a);
+        if current {
+            self.restore_grid_selection(target.selection.clone());
+        }
+        if !current || target.fill.as_ref().is_some_and(|(_, rects)| {
+            rects != &self.visible_rects_for_filter(&self.sel_rects())
+        }) {
+            target.moved = true;
+            a.msg = crate::i18n::pick(
+                "目标或输入已变更，请复制草稿后取消并重新选择。",
+                "The target or input has changed. Copy the draft, cancel and reselect the cell.",
+            ).into();
+            self.status.clone_from(&a.msg);
+            a.target = Some(target);
+            self.editor.dv_alert = Some(a);
+            return;
+        }
+        if choice == DvAlertChoice::Secondary && let Some(window) = target.window.take() {
+            self.release_lock();
+            self.finish_window_return(window, &a.buf, true);
+            return;
+        }
+        self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf.clone())));
+        self.restore_edit_origin_markers();
+        if choice == DvAlertChoice::Secondary {
+            self.restore_editor_focus_after_popup();
+            self.status = a.msg;
+            return;
+        }
+        let current_group = std::mem::replace(&mut self.interaction.selected_sheets, target.group);
+        self.editor.dv_force_once = true;
+        let committed = if a.fill_selection {
+            self.commit_edit_fill_selection()
+        } else {
+            self.commit_edit(None)
+        };
+        self.editor.dv_force_once = false;
+        self.interaction.selected_sheets = current_group;
+        if let Some(window) = target.window {
+            if !committed {
+                self.cancel_edit();
+            }
+            self.finish_window_return(window, &a.buf, !committed);
+        }
+    }
+
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
         let trimmed = draft.trim_end();
         let input = if trimmed.starts_with('=') {
@@ -232,43 +419,10 @@ impl SheetApp {
         self.status = format!("正在编辑 {}", cell_name(r, c));
     }
 
-    /// 提交当前编辑。缓冲的唯一所有者是 `self.editing`；数据验证不通过时不写、
-    /// 不移动选区、保留编辑内容和协作租约（Excel 的「重试」）。返回是否真的写入。
-    /// 数据验证警告/信息框的选择：是/确定→写入；否→回编辑框；取消→放弃本次输入。
-    pub(crate) fn resolve_dv_alert(&mut self, choice: DvAlertChoice) {
-        let Some(a) = self.editor.dv_alert.take() else { return };
-        // 只有“确定/是”才写入；取消（含信息框的 Esc）必须原样丢弃，
-        // 否则用户按 Esc 却被写进去，还会平白多一条撤销记录。
-        let commit = choice == DvAlertChoice::Primary;
-        if commit {
-            if !a.fill_selection {
-                self.sel = (a.r, a.c);
-            }
-            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
-            self.editor.dv_force_once = true;
-            if a.fill_selection {
-                self.commit_edit_fill_selection();
-            } else {
-                self.commit_edit(None);
-            }
-        } else if choice == DvAlertChoice::Secondary {
-            self.editor.cse_pending = false;
-            if !a.fill_selection {
-                self.sel = (a.r, a.c);
-            }
-            self.editing = Some(a.draft.unwrap_or_else(|| EditState::new(a.buf)));
-            self.status = a.msg;
-        } else {
-            self.editor.cse_pending = false;
-            self.release_lock();
-            self.status = format!("已取消输入：{}", a.msg);
-        }
-    }
-
     /// 警告/信息提示框。信息样式是“确定/取消”（Excel：取消则不写入），
     /// 警告样式是“是/否/取消”。Esc 一律等于取消。
     pub(crate) fn dv_alert_window(&mut self, ctx: &egui::Context) {
-        let Some(a) = self.editor.dv_alert.clone() else { return };
+        let Some(a) = self.editor.dv_alert.as_ref() else { return };
         let mut choice: Option<DvAlertChoice> = None;
         // 模态框期间 handle_keys 让路（dialog_modal），键盘在这里收：
         // Enter = 默认按钮（是/确定），Esc = 取消（三种样式一致，都不写入）。
@@ -287,6 +441,14 @@ impl SheetApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                if a.target.as_ref().is_some_and(|target| target.moved) {
+                    ui.label(&a.msg);
+                    ui.add(egui::Label::new(a.draft.as_ref().map_or(a.buf.as_str(), |ed| ed.buf.as_str())).selectable(true));
+                    if ui_kit::secondary_button(ui, if en { "Cancel" } else { "取消" }).clicked() {
+                        choice = Some(DvAlertChoice::Cancel);
+                    }
+                    return;
+                }
                 ui_kit::state_banner(
                     ui,
                     if a.info_only {
@@ -597,6 +759,7 @@ impl SheetApp {
                     return Err((
                         None,
                         Some(DvAlert {
+                            target: None,
                             draft: None,
                             r,
                             c,
@@ -612,6 +775,7 @@ impl SheetApp {
                     return Err((
                         None,
                         Some(DvAlert {
+                            target: None,
                             draft: None,
                             r,
                             c,
@@ -773,7 +937,7 @@ impl SheetApp {
                     if let Some(mut alert) = pending_alert {
                         alert.buf = ed.buf.clone();
                         alert.draft = Some(ed);
-                        self.editor.dv_alert = Some(alert);
+                        self.defer_validation(alert);
                         self.editing = None;
                         return false;
                     }
@@ -1958,7 +2122,7 @@ impl SheetApp {
                 }
                 if let Some(mut alert) = first_alert {
                     alert.draft = Some(ed);
-                    self.editor.dv_alert = Some(alert);
+                    self.defer_validation(alert);
                     self.editing = None;
                     return false;
                 }
@@ -2050,7 +2214,7 @@ impl SheetApp {
                     }
                     if let Some(mut alert) = first_alert {
                         alert.draft = Some(ed);
-                        self.editor.dv_alert = Some(alert);
+                        self.defer_validation(alert);
                         self.editing = None;
                         return false;
                     }
@@ -2172,7 +2336,7 @@ impl SheetApp {
             }
             if let Some(mut alert) = first_alert {
                 alert.draft = Some(ed);
-                self.editor.dv_alert = Some(alert);
+                self.defer_validation(alert);
                 self.editing = None;
                 return false;
             }

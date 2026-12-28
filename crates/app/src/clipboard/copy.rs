@@ -453,6 +453,41 @@ impl SheetApp {
     }
 
     pub(crate) fn clip_copy(&mut self, cut: bool, ctx: &egui::Context) {
+        // A canvas command never falls through to the inactive cell selection, even
+        // when copying the selected object fails. The ribbon uses this same entry.
+        use crate::app_state::CanvasFocus;
+        match self.interaction.canvas_focus() {
+            CanvasFocus::Grid => {}
+            CanvasFocus::Chart(i) => {
+                self.copy_chart_at(*i, cut);
+                return;
+            }
+            CanvasFocus::Shape { .. } => {
+                self.tb_copy_selected(cut);
+                return;
+            }
+            CanvasFocus::Picture(i) => {
+                if cut {
+                    self.set_status_warn(crate::i18n::pick(
+                        "图片暂不支持剪切，可用 Ctrl+C 复制",
+                        "Pictures cannot be cut. Use Ctrl+C to copy.",
+                    ));
+                } else {
+                    self.copy_picture_at(*i);
+                }
+                return;
+            }
+            CanvasFocus::Objects { .. } => {
+                self.set_status_warn(crate::i18n::pick(
+                    "已选中多类对象，暂不支持一起复制或剪切；可按 Delete 删除，或单击某个对象单独操作",
+                    "Copying or cutting several kinds of objects together is not supported; press Delete to remove them, or click one object",
+                ));
+                return;
+            }
+        }
+        self.clipboard.pic_clip_obj = None;
+        self.clipboard.tb_clip_objs.clear();
+        self.clipboard.chart_clip_obj = None;
         let si = self.sheet_idx;
         if cut
             && self

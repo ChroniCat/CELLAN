@@ -71,7 +71,7 @@ use formula_edit::{
     fn_arg_names, fn_arg_plain, fn_formula_from_args, fn_is_variadic, fn_variadic_step,
     formula_accepts_mouse_ref_pick, formula_arg_char_span, formula_expects_ref_at_caret,
     formula_help_at_with_recent,
-    formula_help_keys_ext, formula_layout_job_with_caret, formula_signature, function_desc,
+    formula_layout_job_with_caret, formula_signature, function_desc,
     help_url, intercept_formula_smart_edit, parse_formula_call_at_caret, parse_outer_formula_call,
     pointer_over_formula_help, sync_text_edit_cursor,
 };
@@ -655,6 +655,9 @@ pub(crate) struct EditState {
     skip_unchanged_formula: bool,
     /// 自动补全当前高亮项；缓冲区/候选变化时会被夹到范围内。
     complete_idx: usize,
+    // Enter may complete a valid A1 address only after explicit navigation
+    // of the suggestion list for that exact buffer and caret.
+    help_navigated_at: Option<(String, usize)>,
     /// 最近一次处理 Alt+Enter 的帧，防止同一帧重复插入换行
     alt_frame: u64,
     /// 光标位置（字符下标）：点选单元格建立引用时按它插入/替换
@@ -750,6 +753,7 @@ impl EditState {
             typing_style: None,
             selection_format_rect: None,
             complete_idx: 0,
+            help_navigated_at: None,
             alt_frame: u64::MAX,
             caret,
             text_selection: None,
@@ -851,6 +855,10 @@ impl EditState {
     }
 
     fn sync_help_dismissed(&mut self) {
+        if self.help_navigated_at.as_ref().is_some_and(|(b, c)| *c != self.caret || b != &self.buf) {
+            self.help_navigated_at = None;
+            self.complete_idx = 0;
+        }
         if self
             .help_dismissed_at
             .as_ref()
@@ -935,6 +943,7 @@ pub(crate) fn note_formula_use(text: &str) {
 /// UI-11.4：函数向导（搜索 + 参数填空）。
 #[derive(Clone, Default)]
 pub(crate) struct FnWizard {
+    target: Option<crate::sheet_edit_target::SheetEditTarget>,
     query: String,
     name: String,
     args: Vec<String>,
@@ -978,6 +987,7 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
 /// 停止样式不弹这个框：它留在编辑框里让用户重试。
 #[derive(Clone)]
 pub(crate) struct DvAlert {
+    target: Option<Box<cell_edit::ValidationTarget>>,
     draft: Option<EditState>,
     r: u32,
     c: u32,
@@ -1596,8 +1606,7 @@ impl structural_ops::StructuralOpsHost for SheetApp {
             && self.wb.sheet(self.sheet_idx).identity == self.dialogs.page_setup.page_setup_sheet
             && let Some(pick) = self.dialogs.page_setup.ui.picking.take()
         {
-            self.sel = pick.orig_sel;
-            self.sel_end = pick.orig_sel_end;
+            self.restore_grid_selection(pick.original);
             self.dialogs.page_setup.ui.synced = false;
             self.dialogs.page_setup.page_setup_open = false;
             self.dialogs.page_setup.pagination_cache = None;
@@ -3065,55 +3074,7 @@ impl SheetApp {
                 find_scan: None,
                 find_navigation: None,
             },
-            interaction: Box::new(GridInteractionState {
-                nav_rect: None,
-                selected_sheets: std::collections::BTreeSet::new(),
-                clear_grid_focus: false,
-                grid_press: None,
-                grid_press_mode: grid::GridPressMode::None,
-                cell_move: None,
-                cell_move_armed: None,
-                drag_cancelled_until_release: false,
-                header_move: None,
-                header_sel_drag: None,
-                fill_drag: None,
-                col_drag: None,
-                row_drag: None,
-                layout_drag_target: None,
-                split_drag: None,
-                canvas_focus: app_state::CanvasFocusSlot::default(),
-                tb_drag: None,
-                tb_insert: false,
-                tb_insert_kind: None,
-                tb_lock_draw_mode: false,
-                tb_inline_edit: None,
-                tb_recent_shapes: sheetcore::textbox::ShapeKind::DEFAULT_RECENT.to_vec(),
-                tb_align_guides: Vec::new(),
-                tb_ctx_menu: None,
-                pic_ctx_menu: None,
-                chart_ctx_menu: None,
-                tb_change_picker: None,
-                chart_drag: None,
-                pic_drag: None,
-                ctx_menu: None,
-                grid_menu_target: None,
-                ctx_rects: Vec::new(),
-                dv_open: None,
-                dv_query: String::new(),
-                dv_hilite: 0,
-                note_hover_hold: None,
-                dismissed_selected_comment: None,
-                dismissed_hover_comment: None,
-                last_comment_callout_rects: Vec::new(),
-                callout_scroll_cmds: std::collections::HashMap::new(),
-                last_view: Vec2::new(800.0, 600.0),
-                last_pane: egui::Pos2::ZERO,
-                last_grid_hit: None,
-                last_sel_cell_rect: None,
-                scroll_target: None,
-                wheel_soft_stop: grid::scroll_bounds::WheelSoftStopState::default(),
-                paint_scale: 1.0,
-            }),
+            interaction: Box::default(),
             chrome: ChromeState {
                 ribbon: ribbon::load(),
                 ribbon_tab: debug_flags::var("SC_TAB").and_then(|v| v.parse().ok()).unwrap_or(1),
@@ -6531,6 +6492,13 @@ impl SheetApp {
     /// Ctrl+D / Ctrl+R：用选区首行（首列）填满整个选区，公式按位移调整（自动跳过筛选隐藏行）；
     /// 单行按 Ctrl+D 时从上方最近可见行复制到当前行，单列按 Ctrl+R 时从左侧一列复制到当前列（Excel 同款）。
     fn fill_cmd(&mut self, down: bool) {
+        if !self.canvas_focus().is_grid() {
+            self.set_status_warn(i18n::pick(
+                "请先选择要填充的单元格",
+                "Select the cells to fill first.",
+            ));
+            return;
+        }
         fill_ops::fill_cmd(self, down);
     }
     #[cfg(test)]
@@ -6998,7 +6966,9 @@ impl SheetApp {
                 && i.key_pressed(Key::Q);
             ctrl_q || alt_q
         });
-        if shortcut {
+        if shortcut && !self.dialogs.collab_chart_app.options_dlg_open
+            && !ui_kit::is_dialog_blocking(ctx)
+        {
             self.chrome.palette_open = true;
             self.chrome.palette_q.clear();
             self.chrome.palette_idx = 0;
@@ -7013,7 +6983,8 @@ impl SheetApp {
         if !self.chrome.palette_open {
             return;
         }
-        let all = palette::entries(self);
+        let mut all = palette::entries(self);
+        all.retain(|entry| self.palette_action_allowed(&entry.action));
         let actions = command_palette::show(
             ctx,
             &mut command_palette::CommandPaletteCtx {
@@ -7044,6 +7015,9 @@ impl SheetApp {
         entries: &[palette::Entry],
         ctx: &egui::Context,
     ) -> bool {
+        if !self.palette_action_allowed(action) {
+            return false;
+        }
         let entry_opt = entries.iter().find(|e| e.action == action);
         let action_st = self.ctl_state(action);
         let ctl_st = entry_opt
@@ -8658,11 +8632,14 @@ impl SheetApp {
                 return Err(self.status.clone());
             }
         }
+        if !self.finish_edit_for_sheet_command() {
+            return Err(self.status.clone());
+        }
         let prev = (self.sheet_idx, self.sel.0, self.sel.1);
         if target_si != self.sheet_idx && !self.switch_sheet_view(target_si) {
             return Err("目标工作表已隐藏或不可访问".into());
         }
-        self.commit_edit(None);
+        self.clear_canvas_focus();
         if prev != (self.sheet_idx, first_a.0, first_a.1) {
             self.push_goto_history(prev.0, prev.1, prev.2);
         }
@@ -9640,6 +9617,13 @@ impl SheetApp {
         if !ed.buf.starts_with('=') {
             return false;
         }
+        if let Some(mut drag) = ed.reference_resize.take() {
+            let Some(caret) = drag.cycle_locks(&mut ed.buf) else { return false };
+            ed.caret = caret;
+            ed.caret_override = Some(caret);
+            ed.reference_resize = Some(drag);
+            return true;
+        }
         if let Some(span) = self.editor.pick_span {
             if ed.caret >= span.0 && ed.caret <= span.1 {
                 if let Some(new_span) = cycle_formula_ref_span(&mut ed.buf, span) {
@@ -9725,6 +9709,10 @@ impl SheetApp {
                 || self.interaction.cell_move_armed.is_some()
                 || self.interaction.fill_drag.is_some()
                 || self.interaction.header_move.is_some()
+                || self.interaction.col_drag.is_some()
+                || self.interaction.row_drag.is_some()
+                || self.interaction.chart_drag.is_some()
+                || self.interaction.pic_drag.is_some()
                 || self.interaction.tb_drag.is_some(),
             has_painter_or_merge_pending: self.clipboard.format_painter.is_some()
                 || self.editor.merge_pending.is_some()
@@ -9736,6 +9724,7 @@ impl SheetApp {
             wants_keyboard_input: ctx.wants_keyboard_input(),
         };
         let grid_owns_idle_ime = self.editing.is_none()
+            && self.canvas_focus().is_grid()
             && !dispatch_ctx.wants_keyboard_input
             && !key_dispatch::is_modal_blocked(&dispatch_ctx)
             && !dispatch_ctx.ctx_menu_open
@@ -9881,32 +9870,23 @@ impl SheetApp {
             }
             PreModalAction::CancelActiveDrag => {
                 self.sync_alt_chord_on_bypass(&snap);
-                if let Some(d) = self.interaction.tb_drag.take() {
-                    self.wb.preview_sheet_textboxes_transient(self.sheet_idx, d.before);
-                    self.interaction.tb_align_guides.clear();
-                    self.interaction.layout_drag_target = None;
-                    self.clear_grid_press();
-                    if ctx.input(|i| i.pointer.any_down()) {
-                        self.interaction.drag_cancelled_until_release = true;
-                    }
-                    self.status = "已取消形状调整".into();
-                    return;
-                }
-                let msg = if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
+                let msg = if self.interaction.tb_drag.is_some() {
+                    "已取消形状调整"
+                } else if self.interaction.chart_drag.is_some() {
+                    "已取消图表调整"
+                } else if self.interaction.pic_drag.is_some() {
+                    "已取消图片调整"
+                } else if self.interaction.row_drag.is_some() || self.interaction.col_drag.is_some() {
+                    "已取消行高或列宽调整"
+                } else if self.interaction.cell_move.is_some() || self.interaction.cell_move_armed.is_some() {
                     "已取消移动单元格"
                 } else if self.interaction.fill_drag.is_some() {
                     "已取消自动填充"
                 } else {
                     "已取消移动行/列"
                 };
-                self.interaction.cell_move = None;
-                self.interaction.cell_move_armed = None;
-                self.interaction.fill_drag = None;
-                self.interaction.header_move = None;
-                self.clear_grid_press();
-                if ctx.input(|i| i.pointer.any_down()) {
-                    self.interaction.drag_cancelled_until_release = true;
-                }
+                self.cancel_layout_drags();
+                self.interaction.drag_cancelled_until_release = ctx.input(|i| i.pointer.any_down());
                 self.status = msg.into();
                 return;
             }
@@ -10454,51 +10434,9 @@ impl SheetApp {
             self.clip_paste(values_only, None);
             return;
         }
-        if matches!(post.intent, PostKeyTipsIntent::Copy | PostKeyTipsIntent::Cut)
-            && self.interaction.canvas_focus().objects().is_some()
-        {
-            // 混选对象只支持整体删除；不能让复制/剪切悄悄落到底下的单元格上。
-            self.set_status_warn(crate::i18n::pick(
-                "已选中多类对象，暂不支持一起复制或剪切；可按 Delete 删除，或单击某个对象单独操作",
-                "Copying or cutting several kinds of objects together is not supported; press Delete to remove them, or click one object",
-            ));
-            return;
-        }
         match post.intent {
-            PostKeyTipsIntent::Copy => {
-                if let Some(ci) = self.interaction.selected_chart()
-                    && self.copy_chart_at(ci, false)
-                {
-                    return;
-                }
-                if self.interaction.selected_shape().is_some() && self.tb_copy_selected(false) {
-                    return;
-                }
-                if let Some(pi) = self.interaction.selected_picture()
-                    && self.copy_picture_at(pi)
-                {
-                    return;
-                }
-                self.clipboard.pic_clip_obj = None;
-                self.clipboard.tb_clip_objs.clear();
-                self.clipboard.chart_clip_obj = None;
-                self.clip_copy(false, ctx);
-                return;
-            }
-            PostKeyTipsIntent::Cut => {
-                if let Some(ci) = self.interaction.selected_chart()
-                    && self.copy_chart_at(ci, true)
-                {
-                    return;
-                }
-                if self.interaction.selected_shape().is_some() {
-                    self.tb_copy_selected(true);
-                    return;
-                }
-                self.clipboard.pic_clip_obj = None;
-                self.clipboard.tb_clip_objs.clear();
-                self.clipboard.chart_clip_obj = None;
-                self.clip_copy(true, ctx);
+            PostKeyTipsIntent::Copy | PostKeyTipsIntent::Cut => {
+                self.clip_copy(matches!(post.intent, PostKeyTipsIntent::Cut), ctx);
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
@@ -10691,6 +10629,16 @@ impl SheetApp {
         }
 
         // 阶段 5：选中形状时的方向键微调与 F2/Enter 原地文字编辑（对标 WPS 键盘体验）
+        // Text typed on an object must not reach an old cell or be carried
+        // backwards into a shape editor opened by a later Enter in this frame.
+        let (typed_before_motion, typed_cutoff) = if idle_ime_active {
+            (true, usize::MAX)
+        } else {
+            ctx.input(|i| key_dispatch::idle_typed_precedes_motion(&i.events))
+        };
+        if typed_before_motion && !self.canvas_focus().is_grid() {
+            return;
+        }
         if let Some(sel_i) = self.interaction.selected_shape() {
             let motion_tb = key_dispatch::classify_grid_motion(&snap);
             if motion_tb.start_edit || (motion_tb.commit && motion_tb.dr == 1 && motion_tb.dc == 0) {
@@ -10717,11 +10665,6 @@ impl SheetApp {
         // 阶段 5：网格方向键 / Enter / Tab / Delete / Backspace / F2 与直接键入
         // 若本帧处于空闲网格 IME 组字/上屏保护，或可键入字符先于移动/提交键到达，
         // 则先在当前选中格开启内联编辑，杜绝先跳格再写到下一格；反之先执行网格移动并消费已处理按键。
-        let (typed_before_motion, typed_cutoff) = if idle_ime_active {
-            (true, usize::MAX)
-        } else {
-            ctx.input(|i| key_dispatch::idle_typed_precedes_motion(&i.events))
-        };
         if !typed_before_motion {
             let motion = key_dispatch::classify_grid_motion(&snap);
             if (motion.del_clear || motion.bksp_edit) && self.interaction.canvas_focus().objects().is_some() {
@@ -10746,6 +10689,9 @@ impl SheetApp {
                 } else if let Some(i) = self.interaction.selected_picture() {
                     self.pic_delete(i);
                 } else if motion.bksp_edit {
+                    if !self.canvas_focus().is_grid() {
+                        return;
+                    }
                     ctx.input_mut(|i| {
                         i.events.retain(|ev| {
                             !matches!(
@@ -10871,7 +10817,7 @@ impl SheetApp {
                     });
                 }
             }
-            if motion.start_edit {
+            if motion.start_edit && self.canvas_focus().is_grid() {
                 ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, Key::F2);
                 });
@@ -10880,7 +10826,7 @@ impl SheetApp {
         }
         // 直接打字（含中文输入法拼音 Preedit / 候选词 Commit）零延迟开启内联编辑，
         // 并就地消费已吸收的字符事件，杜绝同一帧后续 TextEdit 重复插入或首字母丢失。
-        if self.editing.is_none() {
+        if self.editing.is_none() && self.canvas_focus().is_grid() {
             let (typed, has_ime_preedit) = ctx.input_mut(|i| {
                 let mut acc = String::new();
                 let mut preedit = false;
@@ -11960,7 +11906,7 @@ impl SheetApp {
 
     /// 关于窗口：版本、协作方式、常用快捷键、许可
     /// 把一个符号插进当前编辑框；没在编辑就先通过 `begin_edit(None)` 进入编辑（继承锁定、透视表、隐藏行与隐藏公式守卫）
-    fn insert_symbol(&mut self, ch: char) {
+    fn insert_symbol(&mut self, ch: char) -> bool {
         if self.editing.is_none() {
             self.begin_edit(None);
         }
@@ -11970,7 +11916,9 @@ impl SheetApp {
             e.caret = caret;
             e.caret_override = Some(caret);
             e.focus_requested = true;
+            return true;
         }
+        false
     }
 
     /// 单元格当前数值（数字才算，其它返回 None）
@@ -12961,6 +12909,31 @@ impl SheetApp {
         self.open_note_editor_at_direct(ctx, anchor);
     }
 
+    /// Reopening the same card must not reload the stored text over
+    /// its draft. A different card follows the normal Next/Save path.
+    fn finish_note_for_target(&mut self, ctx: Option<&egui::Context>, si: usize, r: u32, c: u32) -> bool {
+        let note = &mut self.dialogs.note;
+        let Some((row, col, _)) = note.note_edit.as_ref() else { return true };
+        if (note.note_edit_sheet, *row, *col) == (si, r, c) {
+            note.note_focus_requested = true;
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+            return false;
+        }
+        let target = note_editor_dialog::NoteDialogTarget {
+            sheet_idx: note.note_edit_sheet, row: *row, col: *col,
+        };
+        if target.sheet_idx >= self.wb.sheets.len() {
+            return false;
+        }
+        let Some((_, _, text)) = self.dialogs.note.note_edit.take() else { return true };
+        note_editor_dialog::apply_note_dialog_actions(self, ctx, target, vec![
+            note_editor_dialog::NoteDialogAction::CommitNote { text, apply: true, step_dir: None },
+        ]);
+        self.dialogs.note.note_edit.is_none()
+    }
+
     fn open_note_editor_at_direct(&mut self, ctx: Option<&egui::Context>, anchor: Option<egui::Pos2>) {
         if self.edit_blocked() {
             return;
@@ -12970,6 +12943,9 @@ impl SheetApp {
         }
         let (r, c) = self.note_anchor(self.sel.0, self.sel.1);
         if !self.preflight_comment_write_on(self.sheet_idx, &[(r, c)], "编辑批注") {
+            return;
+        }
+        if !self.finish_note_for_target(ctx, self.sheet_idx, r, c) {
             return;
         }
         let key = sheetcore::model::CellRef::new(r, c);
@@ -12983,14 +12959,6 @@ impl SheetApp {
             .or_else(|| sh.notes.get(&key).map(|n| n.text.clone()))
             .unwrap_or_default();
         if let Some(ctx) = ctx {
-            if let Some((prev_r, prev_c, _)) = self.dialogs.note.note_edit {
-                note_editor_dialog::clear_note_editor_widget_state(
-                    ctx,
-                    self.dialogs.note.note_edit_sheet,
-                    prev_r,
-                    prev_c,
-                );
-            }
             note_editor_dialog::clear_note_editor_widget_state(ctx, self.sheet_idx, r, c);
         }
         self.dialogs.note.note_edit = Some((r, c, cur));
@@ -13063,9 +13031,10 @@ impl SheetApp {
                 }
                 return;
             };
-            self.sel = t;
-            self.sel_end = t;
-            self.ensure_visible();
+            if let Err(msg) = self.apply_goto_ranges(Some(si), &[(t, t)]) {
+                self.status = msg;
+                return;
+            }
             let sid = self.wb.sheet(si).identity;
             let first_key = sheetcore::model::CellRef::new(t.0, t.1);
             self.doc.comments.pinned_comments.insert((sid, first_key));
@@ -15853,13 +15822,13 @@ impl SheetApp {
     }
 
     /// UI-11.4：把向导拼好的公式插到当前编辑光标处（没有编辑会话就从当前格新起）。
-    fn insert_formula_at_caret(&mut self, formula: &str) {
+    fn insert_formula_at_caret(&mut self, formula: &str) -> bool {
         if self.editing.is_none() {
             // 不在编辑态时向导是「替换当前格」，不能把已有单元格文本当成前缀。
             self.begin_edit(Some(String::new()));
         }
         let Some(ed) = self.editing.as_mut() else {
-            return;
+            return false;
         };
         let chars: Vec<char> = ed.buf.chars().collect();
         let caret = ed.caret.min(chars.len());
@@ -15885,17 +15854,17 @@ impl SheetApp {
         ed.caret = caret_new;
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
+        true
     }
 
     /// UI-11.4：将当前编辑缓冲中的字符区间 `[start, end)` 原地替换为向导生成的公式（避免重复拼接）。
     /// 当 `span.0 > 0` 时表示替换复合公式中的嵌套函数调用，自动去掉多余的前导 `=`。
-    fn replace_formula_span(&mut self, span: (usize, usize), formula: &str) {
+    fn replace_formula_span(&mut self, span: (usize, usize), formula: &str) -> bool {
         if self.editing.is_none() {
-            self.insert_formula_at_caret(formula);
-            return;
+            return self.insert_formula_at_caret(formula);
         }
         let Some(ed) = self.editing.as_mut() else {
-            return;
+            return false;
         };
         let chars: Vec<char> = ed.buf.chars().collect();
         let s = span.0.min(chars.len());
@@ -15916,6 +15885,7 @@ impl SheetApp {
         ed.caret_override = Some(caret_new);
         ed.focus_requested = true;
         self.editor.pick_span = None;
+        true
     }
 
     /// 收集可用于自动匹配外部链接源文件的候选路径（同窗口已打开标签页 + 最近打开记录）
@@ -18568,6 +18538,11 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
     fn open_dropped_workbooks(&mut self, ctx: &egui::Context) { SheetApp::open_dropped_workbooks(self, ctx); }
     fn begin_edit(&mut self, initial: Option<String>) { SheetApp::begin_edit(self, initial); }
     fn switch_sheet_for_ref(&mut self, idx: usize) { SheetApp::switch_sheet_for_ref(self, idx); }
+    fn goto_cycle_target(&mut self, sheet: usize, cell: (u32, u32)) {
+        if let Err(msg) = self.apply_goto_ranges(Some(sheet), &[(cell, cell)]) {
+            self.status = msg;
+        }
+    }
     fn insert_pick_reference(&mut self, r: u32, c: u32) -> String { SheetApp::insert_pick_reference(self, r, c) }
     fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool { SheetApp::commit_edit(self, advance) }
     fn ribbon_action(&mut self, cmd: &str, ctx: &egui::Context) { SheetApp::ribbon_action(self, cmd, ctx); }
@@ -18832,6 +18807,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.draw_pivot_slicer_picker(ctx);
         if show_slicers {
             self.draw_modern_pivot_slicers(ctx);
+        } else {
+            self.pivot_ui.slicer_drag_before = None;
         }
     }
     fn run_phase2_tool_and_overlay_dialogs(&mut self, ctx: &egui::Context) {
@@ -19598,8 +19575,8 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn clear_outline(&mut self) {
         SheetApp::clear_outline(self);
     }
-    fn insert_symbol(&mut self, ch: char) {
-        SheetApp::insert_symbol(self, ch);
+    fn insert_symbol(&mut self, ch: char) -> bool {
+        SheetApp::insert_symbol(self, ch)
     }
     fn shift_cells(&mut self, insert: bool, right_or_left: bool) {
         SheetApp::shift_cells(self, insert, right_or_left);
@@ -20050,8 +20027,8 @@ impl small_dialogs::workspace_info::CompareWindowHost for SheetApp {
         }
     }
 
-    fn draw_grid_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, read_only: bool) {
-        SheetApp::draw_grid_pane(self, ui, ctx, read_only);
+    fn draw_comparison_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        SheetApp::draw_comparison_grid(self, ui, ctx);
     }
 }
 
@@ -21792,6 +21769,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn is_on_edit_origin_doc(&self) -> bool { SheetApp::is_on_edit_origin_doc(self) }
     fn edit_origin_label(&self) -> String { SheetApp::edit_origin_label(self) }
     fn return_to_edit_origin(&mut self) { SheetApp::return_to_edit_origin(self); }
+    fn copy_cancelled_offline_drafts_to_clipboard(&mut self) -> bool { SheetApp::copy_cancelled_offline_drafts_to_clipboard(self) }
     fn clear_cancelled_offline_drafts(&mut self) { SheetApp::clear_cancelled_offline_drafts(self); }
     fn drop_merge_confirmation(&mut self) { SheetApp::drop_merge_confirmation(self); }
     fn clear_transient_on_doc_switch(&mut self, preserve_edit: bool) {

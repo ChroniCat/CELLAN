@@ -8042,25 +8042,12 @@ impl SheetApp {
         if let Some(idx) = undo_requested_idx {
             self.undo_ai_message(idx);
         }
-        if jump_preview && self.ai_session_matches_active_doc() {
-            if let Some(prev) = self.ai.pending_preview.clone() {
-                let blocked = prev.rects.first().is_some_and(|&(r1, c1, r2, c2)| {
-                    self.rect_sel_blocked_on(prev.sheet_idx, (r1, c1), (r2, c2))
-                });
-                let shown = !blocked
-                    && (prev.sheet_idx == self.sheet_idx
-                        || (prev.sheet_idx < self.wb.sheets.len()
-                            && self.switch_sheet_view(prev.sheet_idx)));
-                if blocked {
-                    self.block_selection();
-                }
-                if shown && let Some(&(r1, c1, r2, c2)) = prev.rects.first() {
-                    self.doc.view.extra_sel.clear();
-                    self.sel = (r1, c1);
-                    self.sel_end = (r2, c2);
-                    self.ensure_visible();
-                }
-            }
+        if jump_preview && self.ai_session_matches_active_doc()
+            && let Some(prev) = self.ai.pending_preview.as_ref()
+            && let Some(&(r1, c1, r2, c2)) = prev.rects.first()
+            && let Err(msg) = self.apply_goto_ranges(Some(prev.sheet_idx), &[((r1, c1), (r2, c2))])
+        {
+            self.status = msg;
         }
         if let Some((mode, persist)) = next_exec_mode {
             self.set_ai_execution_mode_with_persist(mode, persist, ctx);
@@ -13328,5 +13315,95 @@ mod grouped_undo_tests {
         app.ai.poll_pending_vision_image_load(doc_a + 1, &ctx);
         assert!(app.ai.pending_image_load.is_none());
         assert!(app.ai.pending_images.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_jump_replaces_reverse_selection_expanded_by_a_merge() {
+    use crate::ai_runtime::protocol::{ApprovalRequest, RiskLevel};
+    use sheetcore::{Cell, Value, xlsx};
+
+    fn locate(s: &egui::Shape, clip: egui::Rect) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(t) if ["定位预览", "Preview"].contains(&t.galley.text())
+                && clip.intersects(t.visual_bounding_rect()) => Some(t.visual_bounding_rect().center()),
+            egui::Shape::Vec(parts) => parts.iter().find_map(|s| locate(s, clip)),
+            _ => None,
+        }
+    }
+
+    let env = crate::test_env::TestEnv::new("preview-merge-jump");
+    env.sc("SC_AUTO_SHARE", "0");
+    for row in [5u32, 1] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.has_open_workbook = true;
+        app.workspace.show_start = false;
+        app.app.autosave = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.local_history = false;
+        app.app.prefs.backup_enabled = false;
+        app.doc.collab.auto_share = false;
+        let sh = app.wb.sheet_mut(0);
+        for (r, c, value) in [(0, 0, 42.), (1, 1, 110.), (2, 2, 650.), (5, 1, 327.)] {
+            sh.set(r, c, Cell { value: Value::Number(value), formula: None });
+        }
+        sh.merges.push((0, 1, 0, 3));
+        assert!(app.apply_selection_span((2, 2), (0, 0), false));
+        assert_eq!(app.sel_rects(), vec![(0, 0, 2, 3)]);
+        // Isolated in-memory confirmation card. No model, prompt or tool execution.
+        app.ai.open = true;
+        app.ai.bound_doc_uid = Some(app.doc_uid);
+        app.ai.bound_session_key = Some(app.ai_session_binding_key());
+        app.ai.busy = true;
+        app.ai.confirmation_label = Some("更改一项数值".into());
+        app.ai.pending_approval = Some(ApprovalRequest {
+            approval_id: 11, turn_id: 3, call_id: "t".into(), tool_name: "set_cells".into(),
+            risk: RiskLevel::ReversibleWrite, summary: "更改一项数值".into(),
+            detail: None, suggested_session_rule: None, preview: None, captured_revision: None,
+        });
+        app.ai.pending_preview = Some(std::sync::Arc::new(AiPendingPreview {
+            sheet_idx: 0, rects: vec![(row, 1, row, 1)],
+            cells: vec![(row, 1, app.wb.display_cell(0, row, 1), "200".into())],
+        }));
+        assert!(app.ai_session_matches_active_doc());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300., 900.));
+        let frame = |a: &mut SheetApp, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ctx| a.draw_ai_panel(ctx))
+        };
+        for _ in 0..4 {
+            let _ = frame(&mut app, vec![]);
+        }
+        let out = frame(&mut app, vec![]);
+        let pos = out.shapes.iter().find_map(|s| locate(&s.shape, screen.intersect(s.clip_rect)))
+            .expect("preview button on the approval card");
+        let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!((app.sel, app.sel_end), ((row, 1), (row, 1)));
+        assert_eq!(app.sel_rects(), vec![(row, 1, row, 1)]);
+        assert_eq!(app.undo.depth(), (0, 0));
+        let values = |w: &sheetcore::Workbook| [(0, 0), (1, 1), (2, 2), (5, 1)]
+            .map(|(r, c)| w.sheet(0).value(r, c));
+        let before = [42., 110., 650., 327.].map(Value::Number);
+        assert_eq!(values(&app.wb), before);
+        app.stop_ai_generation();
+        assert!(!app.ai.busy);
+        app.ribbon_action("ClearValues", &ctx);
+        let mut after = before.clone();
+        after[if row == 1 { 1 } else { 3 }] = Value::Empty;
+        assert_eq!(values(&app.wb), after);
+        assert_eq!(app.undo.depth(), (1, 0));
+        let file = env.path(&format!("preview-{row}.xlsx"));
+        xlsx::save_atomic(&file, &app.wb).unwrap();
+        assert_eq!(values(&xlsx::load(&file).unwrap()), after);
+        assert!(app.apply_undo(false));
+        assert_eq!(values(&app.wb), before);
     }
 }

@@ -2470,3 +2470,326 @@ fn b1_oversize_meta_outline_layout_mask_and_outbox_workbook_meta() {
     assert_eq!(drained[2].0, 0, "ClearOpenPassword must remain pinned at sheet 0");
     assert_eq!(drained[3].0, 1, "sheet-level TabColor must still remap with sheet Move 0 -> 1");
 }
+
+mod diagonal_draft_regressions {
+    use super::*;
+    use crate::{i18n::{self, AppLang}, test_env::TestEnv};
+    use egui::{Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2};
+    use sheetcore::{diagonal_header as dh, xlsx};
+    use std::path::PathBuf;
+
+    struct Lang(AppLang);
+    impl Drop for Lang {
+        fn drop(&mut self) {
+            i18n::set_current_lang(self.0);
+        }
+    }
+
+    fn title(w: &Workbook, row: u32) -> Option<String> {
+        dh::detect_existing_diagonal_header(w.sheet(0), &w.styles, w.date_system, row, 1)
+            .map(|spec| spec.top_right)
+    }
+
+    fn initial_header(w: &mut Workbook, row: u32, text: &str) {
+        let spec = dh::DiagonalHeaderSpec {
+            top_right: text.into(), bottom_left: "Region".into(), ..Default::default()
+        };
+        let plan = dh::plan_diagonal_header(w.sheet(0), &w.styles, row, 1, &spec);
+        dh::apply_plan_to_workbook(w, 0, &plan).unwrap();
+    }
+
+    fn point(out: &FullOutput, name: &str) -> Option<Pos2> {
+        fn find(s: &egui::Shape, name: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == name =>
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                egui::Shape::Vec(parts) => parts.iter().find_map(|s| find(s, name)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape, name))
+    }
+
+    struct Room {
+        host: Box<SheetApp>,
+        guest: Box<SheetApp>,
+        hc: Context,
+        gc: Context,
+        path: PathBuf,
+        _lang: Lang,
+    }
+
+    impl Room {
+        fn new(env: &TestEnv, case: &str, other_title: bool) -> Self {
+            env.sc("SC_HOST_ADDR", "127.0.0.1");
+            env.sc("SC_AUTO_SHARE", "0");
+            let lang = Lang(i18n::current_lang());
+            i18n::set_current_lang(AppLang::ZhCn);
+            let path = env.path(&format!("header-{case}.xlsx"));
+            let mut seed = Workbook::new_blank();
+            seed.sheet_mut(0).set(0, 1, cell_formula("=6+5"));
+            initial_header(&mut seed, 1, "Jan");
+            if other_title {
+                initial_header(&mut seed, 2, "March");
+            } else {
+                seed.sheet_mut(0).set(2, 1, cell_formula("=9+8"));
+            }
+            sheetcore::formula::recalc_all_force(&mut seed);
+            xlsx::save_atomic(&path, &seed).unwrap();
+            let (mut host, mut guest, _) =
+                connect_room(xlsx::load(&path).unwrap(), "header.xlsx", Some(path.clone()));
+            let hc = Context::default();
+            let gc = Context::default();
+            for (app, ctx) in [(&mut *host, &hc), (&mut *guest, &gc)] {
+                crate::install_fonts(ctx);
+                app.app.autosave = false;
+                app.app.prefs.autosave = false;
+                app.app.prefs.autorecover = false;
+                app.app.prefs.backup_enabled = false;
+                app.app.prefs.local_history = false;
+                app.app.prefs.name_onboarded = true;
+                app.app.prefs.user_name = app.app.my_name.clone();
+                app.app.prefs.lang = AppLang::ZhCn as u8;
+                app.doc.collab.auto_share = false;
+                app.net.as_ref().unwrap().set_wake_ctx(ctx);
+            }
+            i18n::set_current_lang(AppLang::ZhCn);
+            assert!(guest.is_delegated_collab_client());
+            let mut room = Self { host, guest, hc, gc, path, _lang: lang };
+            room.wait(|a, b| !a.doc.calc.deps_pending && !b.doc.calc.deps_pending);
+            for book in [&room.host.wb, &room.guest.wb] {
+                assert_eq!(title(book, 1).as_deref(), Some("Jan"));
+                assert_eq!(book.sheet(0).formula_of(0, 1), Some("=6+5"));
+                if other_title {
+                    assert_eq!(title(book, 2).as_deref(), Some("March"));
+                } else {
+                    assert_eq!(book.sheet(0).formula_of(2, 1), Some("=9+8"));
+                }
+            }
+            room
+        }
+
+        fn frame(&mut self, host_input: bool, events: Vec<Event>) -> FullOutput {
+            fn step(a: &mut SheetApp, ctx: &Context, events: Vec<Event>) -> FullOutput {
+                let modifiers = events.iter().find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                }).unwrap_or_default();
+                let mut frame = eframe::Frame::_new_kittest();
+                ctx.run(egui::RawInput {
+                    events, modifiers,
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1540., 880.))),
+                    ..Default::default()
+                }, |ctx| eframe::App::update(a, ctx, &mut frame))
+            }
+            if host_input {
+                let _ = step(&mut self.guest, &self.gc, vec![]);
+                step(&mut self.host, &self.hc, events)
+            } else {
+                let _ = step(&mut self.host, &self.hc, vec![]);
+                step(&mut self.guest, &self.gc, events)
+            }
+        }
+
+        fn wait(&mut self, done: impl Fn(&SheetApp, &SheetApp) -> bool) {
+            let start = Instant::now();
+            loop {
+                let _ = self.frame(false, vec![]);
+                let a = &self.host;
+                let b = &self.guest;
+                if b.doc.collab.joined_doc && !b.doc.collab.in_snapshot
+                    && !b.doc.collab.room_lost && b.net.as_ref().is_some_and(|n| n.is_live())
+                    && b.doc.collab.outbox.is_empty()
+                    && !b.net.as_ref().unwrap().has_unconfirmed_guest_edits()
+                    && !a.net.as_ref().unwrap().pending_structure()
+                    && !b.net.as_ref().unwrap().pending_structure()
+                    && done(a, b)
+                {
+                    return;
+                }
+                assert!(start.elapsed().as_secs() < 12, "host={} guest={}", a.status, b.status);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn key(&mut self, on_host: bool, key: Key) {
+            for pressed in [true, false] {
+                let _ = self.frame(on_host, vec![Event::Key {
+                    key, physical_key: Some(key), pressed, repeat: false,
+                    modifiers: Modifiers { ctrl: true, command: true, ..Default::default() },
+                }]);
+            }
+        }
+
+        fn draft(&mut self) {
+            self.guest.sel = (1, 1);
+            self.guest.sel_end = self.guest.sel;
+            self.guest.ribbon_action("DiagonalHeader", &self.gc);
+            for _ in 0..6 {
+                let _ = self.frame(false, vec![]);
+            }
+            let out = self.frame(false, vec![]);
+            assert!(self.guest.dialogs.data.wps_data_dialog.is_some());
+            for label in ["Jan", "Region", "清除斜线表头", "应用"] {
+                assert!(point(&out, label).is_some(), "{label}");
+            }
+            self.key(false, Key::A);
+            let _ = self.frame(false, vec![Event::Text("Feb".into())]);
+            let out = self.frame(false, vec![]);
+            assert!(point(&out, "Feb").is_some());
+            assert_eq!(title(&self.guest.wb, 1).as_deref(), Some("Jan"));
+            assert_eq!(self.guest.undo.depth(), (0, 0));
+        }
+
+        fn click(&mut self, label: &str) {
+            for _ in 0..3 {
+                let _ = self.frame(false, vec![]);
+            }
+            let out = self.frame(false, vec![]);
+            let pos = point(&out, label).unwrap_or_else(|| panic!("no {label} button"));
+            let _ = self.frame(false, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = self.frame(false, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.wait(|_, _| true);
+        }
+
+        fn save_and_reopen(&mut self) -> Workbook {
+            assert_eq!(self.host.wb.path.as_ref(), Some(&self.path));
+            assert!(self.host.wb.dirty);
+            self.key(true, Key::S);
+            self.wait(|h, _| !h.has_pending_save() && !h.wb.dirty && !h.tasks.busy);
+            let mut wb = xlsx::load(&self.path).unwrap();
+            sheetcore::formula::recalc_all_force(&mut wb);
+            wb
+        }
+
+        fn finish(&mut self) {
+            self.guest.leave_session();
+            self.host.leave_session();
+        }
+    }
+
+    #[test]
+    fn unchanged_diagonal_target_still_accepts_apply_and_clear() {
+        let env = TestEnv::new("diagonal-same-target");
+        for case in ["apply", "clear", "height", "below"] {
+            let mut room = Room::new(&env, case, false);
+            room.draft();
+            match case {
+                "height" => {
+                    room.host.apply_row_heights_undoable(vec![(1, 94.)], "调整行高".into());
+                    room.wait(|h, g| [h, g].iter().all(|a| (a.wb.sheet(0).rows.size(1) - 94.).abs() < 0.1));
+                }
+                "below" => {
+                    let epoch = room.guest.wb.coord_epoch();
+                    room.host.sel = (3, 0);
+                    room.host.sel_end = room.host.sel;
+                    room.host.ribbon_action("DeleteRow", &room.hc);
+                    room.wait(|_, g| g.wb.coord_epoch() != epoch);
+                }
+                _ => {}
+            }
+            assert_eq!(title(&room.guest.wb, 1).as_deref(), Some("Jan"));
+            let clear = case == "clear";
+            room.click(if clear { "清除斜线表头" } else { "应用" });
+            assert!(room.guest.dialogs.data.wps_data_dialog.is_none(), "{case}: {}", room.guest.status);
+            assert_eq!(room.guest.undo.depth(), (1, 0), "{case}");
+            let want = (!clear).then_some("Feb");
+            room.wait(|h, g| [h, g].iter().all(|a| title(&a.wb, 1).as_deref() == want));
+            let disk = room.save_and_reopen();
+            for wb in [&room.host.wb, &room.guest.wb, &disk] {
+                assert_eq!(title(wb, 1).as_deref(), want, "{case}");
+                assert_eq!(wb.sheet(0).formula_of(0, 1), Some("=6+5"));
+                assert_eq!(wb.sheet(0).formula_of(2, 1), Some("=9+8"));
+                if clear {
+                    assert_eq!(wb.sheet(0).value(1, 1), Value::Empty);
+                }
+            }
+            room.finish();
+        }
+    }
+
+    fn moved_target(env: &TestEnv, case: &str, insert: bool, clear: bool) {
+        let mut room = Room::new(env, case, clear);
+        room.draft();
+        let epoch = room.guest.wb.coord_epoch();
+        let new_row = if insert { 2 } else { 0 };
+        let moved_formula = if insert { "=6+5" } else { "=9+8" };
+        room.host.sel = (0, 0);
+        room.host.sel_end = room.host.sel;
+        room.host.ribbon_action(if insert { "InsertRow" } else { "DeleteRow" }, &room.hc);
+        room.wait(|h, g| g.wb.coord_epoch() != epoch && [h, g].iter().all(|a| {
+            title(&a.wb, new_row).as_deref() == Some("Jan")
+        }));
+        let untouched = |wb: &Workbook| {
+            if clear {
+                assert_eq!(title(wb, 1).as_deref(), Some("March"), "{case}: cleared the neighbour");
+            } else {
+                assert_eq!(wb.sheet(0).formula_of(1, 1), Some(moved_formula), "{case}: B2");
+                assert_eq!(wb.sheet(0).value(1, 1), Value::Number(if insert { 11. } else { 17. }));
+                assert!(title(wb, 1).is_none());
+                if insert {
+                    assert_eq!(wb.sheet(0).formula_of(3, 1), Some("=9+8"));
+                }
+            }
+        };
+        untouched(&room.host.wb);
+        untouched(&room.guest.wb);
+        assert_eq!(room.guest.undo.depth(), (0, 0));
+        let out = room.frame(false, vec![]);
+        assert!(point(&out, "Feb").is_some(), "lost the original draft on incoming change");
+        let button = if clear { "清除斜线表头" } else { "应用" };
+        if point(&out, button).is_some() {
+            room.click(button);
+        }
+        untouched(&room.guest.wb);
+        // Either a proven mapping changed the intended header, or the dialog
+        // explicitly refused the stale target and kept the editable text.
+        let want = if room.guest.dialogs.data.wps_data_dialog.is_some() {
+            let out = room.frame(false, vec![]);
+            assert!(point(&out, "Feb").is_some());
+            assert!(
+                point(&out, "无法应用斜线表头").is_some()
+                    || room.guest.status.contains("重新打开")
+                    || room.guest.status.contains("重新选择"),
+                "expected explicit stale-target feedback, got {}", room.guest.status
+            );
+            assert_eq!(room.guest.undo.depth(), (0, 0));
+            assert!(room.guest.doc.collab.outbox.is_empty());
+            Some("Jan")
+        } else {
+            assert_eq!(room.guest.undo.depth(), (1, 0));
+            (!clear).then_some("Feb")
+        };
+        assert_eq!(title(&room.guest.wb, new_row).as_deref(), want);
+        room.wait(|h, _| title(&h.wb, new_row).as_deref() == want);
+        untouched(&room.host.wb);
+        let disk = room.save_and_reopen();
+        for wb in [&room.host.wb, &room.guest.wb, &disk] {
+            untouched(wb);
+            assert_eq!(title(wb, new_row).as_deref(), want, "{case}");
+        }
+        room.finish();
+    }
+
+    #[test]
+    fn diagonal_apply_after_peer_delete_keeps_the_formula_that_moved_into_b2() {
+        let env = TestEnv::new("diagonal-delete");
+        moved_target(&env, "delete", false, false);
+    }
+
+    #[test]
+    fn diagonal_apply_after_peer_insert_keeps_the_formula_that_moved_into_b2() {
+        let env = TestEnv::new("diagonal-insert");
+        moved_target(&env, "insert", true, false);
+    }
+
+    #[test]
+    fn diagonal_clear_after_peer_delete_cannot_remove_a_different_title() {
+        let env = TestEnv::new("diagonal-clear-other");
+        moved_target(&env, "clear-other", false, true);
+    }
+}

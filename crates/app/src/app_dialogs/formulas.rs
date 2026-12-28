@@ -262,6 +262,8 @@ impl SheetApp {
             orig_doc_uid,
             orig_sheet,
             orig_sel,
+            target: (orig_doc_uid == self.doc_uid && orig_sheet == self.sheet_idx)
+                .then(|| crate::sheet_edit_target::SheetEditTarget::current(self, orig_sel)),
             picked_books: self.editor.edit_picked_books.clone(),
             replace_span,
         });
@@ -277,7 +279,18 @@ impl SheetApp {
         {
             let _ = self.swap_active_tab_preserving_edit(ti);
         }
-        if self.sheet_idx != w.orig_sheet && w.orig_sheet < self.wb.sheets.len() {
+        if self.doc_uid != w.orig_doc_uid
+            || self.wb.sheets.get(w.orig_sheet).is_none_or(|sh| sh.hidden)
+            || self.editing.is_some() != w.editing
+            || w.target.as_ref().is_some_and(|target| !target.valid(self))
+            || (w.editing && (self.editor.edit_doc_uid.is_some_and(|uid| uid != w.orig_doc_uid)
+                || self.editor.edit_sheet.is_some_and(|si| si != w.orig_sheet)
+                || self.editor.edit_sel.is_some_and(|cell| cell != w.orig_sel)))
+        {
+            self.status = crate::i18n::pick("函数输入目标已变化，请重新选择。", "The formula target changed. Reselect the cell.").into();
+            return;
+        }
+        if self.sheet_idx != w.orig_sheet {
             self.remember_sheet_view();
             self.load_sheet_view(w.orig_sheet);
         }
@@ -286,14 +299,13 @@ impl SheetApp {
             self.sel_end = w.orig_sel;
         }
         let formula = w.as_formula();
-        if w.editing {
-            if let Some(span) = w.replace_span {
-                self.replace_formula_span(span, &formula);
-            } else {
-                self.insert_formula_at_caret(&formula);
-            }
+        let inserted = if let Some(span) = w.replace_span.filter(|_| w.editing) {
+            self.replace_formula_span(span, &formula)
         } else {
-            self.insert_formula_at_caret(&formula);
+            self.insert_formula_at_caret(&formula)
+        };
+        if !inserted {
+            return;
         }
         self.editor.edit_picked_books.extend(w.picked_books.clone());
         if !cfg!(test) || debug_flags::fnrecent_record() {
@@ -393,28 +405,9 @@ impl SheetApp {
             w.name = "SUM".into();
         }
         let mut pick_req: Option<usize> = None;
-        let q = w.query.trim().to_ascii_uppercase();
-        let mut list: Vec<&'static str> = sheetcore::formula::fncat::catalog()
-            .into_iter()
-            .filter(|n| {
-                (q.is_empty() || n.contains(&q))
-                    && (w.cat.is_empty() || sheetcore::formula::fncat::category(n) == w.cat)
-            })
-            .collect();
-        list.sort_unstable();
-        if !q.is_empty() {
-            // 前缀命中的排前面
-            list.sort_by_key(|n| (!n.starts_with(q.as_str())) as u8);
-        }
+        let mut list: Vec<&'static str> = Vec::new();
         let mut open = true;
         let mut apply = false;
-        if !list.is_empty() && !list.iter().any(|n| **n == w.name) {
-            // 搜索把当前函数过滤掉了：选中第一个匹配项
-            w.name = list[0].to_string();
-            w.args.clear();
-            w.explicit_end = 0;
-            w.scrolled = false;
-        }
         let mut cancel = false;
         // Focused controls own Enter. Only use the default action without a focus owner.
         let enter_pressed = ctx.memory(|m| m.focused().is_none() && !m.any_popup_open())
@@ -471,6 +464,28 @@ impl SheetApp {
                                 });
                                 apply |= ui_kit::text_edit_enter_submitted(ui, &search);
                                 ui_kit::autofocus(ui, &search);
+                                // The search and category controls can change on the
+                                // very frame that confirms the dialog.
+                                let q = w.query.trim().to_ascii_uppercase();
+                                list = sheetcore::formula::fncat::catalog()
+                                    .into_iter()
+                                    .filter(|n| {
+                                        (q.is_empty() || n.contains(&q))
+                                            && (w.cat.is_empty() || sheetcore::formula::fncat::category(n) == w.cat)
+                                    })
+                                    .collect();
+                                list.sort_unstable();
+                                if !q.is_empty() {
+                                    // 前缀命中的排前面
+                                    list.sort_by_key(|n| (!n.starts_with(q.as_str())) as u8);
+                                }
+                                if !list.is_empty() && !list.iter().any(|n| **n == w.name) {
+                                    // 搜索把当前函数过滤掉了：选中第一个匹配项
+                                    w.name = list[0].to_string();
+                                    w.args.clear();
+                                    w.explicit_end = 0;
+                                    w.scrolled = false;
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let count_txt = if en {
                                         format!("{} functions", list.len())
@@ -707,7 +722,7 @@ impl SheetApp {
                 let (ok_clicked, cancel_clicked) = ui_kit::footer_ok_cancel(
                     ui,
                     tr("确定", "OK"),
-                    true,
+                    !list.is_empty(),
                     tr("取消", "Cancel"),
                 );
                 if ok_clicked {
@@ -733,7 +748,7 @@ impl SheetApp {
                 dlg_rect
             );
         }
-        if apply && open && !cancel {
+        if apply && !list.is_empty() && open && !cancel {
             // 回车确定后要把这个按键吃掉：同一帧稍后画的格内编辑器
             // 会把它当成「提交并下移」，导致刚插进去的公式被立刻写死。
             ctx.input_mut(|i| {

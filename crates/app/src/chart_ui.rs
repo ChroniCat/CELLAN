@@ -2521,6 +2521,10 @@ impl SheetApp {
         target_sheet: usize,
         focus: (usize, u32, u32),
     ) -> bool {
+        if self.wb.sheets.get(target_sheet).is_none_or(|sh| sh.is_hidden()) {
+            self.set_status_warn(pick("目标工作表已隐藏或不可访问", "The target worksheet is hidden or unavailable"));
+            return false;
+        }
         let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart(
             &self.wb,
             src_sheet,
@@ -2558,7 +2562,13 @@ impl SheetApp {
             focus,
         ) {
             Ok(_) => {
-                self.switch_sheet_view(target_sheet);
+                if self.sheet_idx != target_sheet && !self.switch_sheet_view(target_sheet) {
+                    // The transaction succeeded. Never apply the destination's
+                    // object index to a different sheet if navigation failed.
+                    self.clear_canvas_focus();
+                    self.set_status_warn(pick("已移动图表，但未能切换到目标工作表", "Chart moved, but the destination could not be activated"));
+                    return true;
+                }
                 let new_idx = self
                     .wb
                     .sheet(target_sheet)

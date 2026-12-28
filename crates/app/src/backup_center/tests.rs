@@ -2391,3 +2391,89 @@ fn restore_only_closes_center_and_reports_copy_for_accepted_result() {
         }
     }
 }
+
+#[test]
+fn current_document_backup_never_submits_another_documents_unsent_note() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, Shape};
+    let env = TestEnv::new("input-park-backup-note");
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let mut prefs = UiPrefs::default();
+    prefs.backup_on_save = false;
+    let vault = Vault::open(storage_root().unwrap()).unwrap();
+    fn button_center(shape: &Shape) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if matches!(t.galley.text(), "立即备份" | "Back up now") =>
+                Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+            Shape::Vec(v) => v.iter().find_map(button_center),
+            _ => None,
+        }
+    }
+    let mut now = 1.;
+    let mut draw = |s: &mut BackupCenterState, uid, path: &PathBuf, events| {
+        now += 0.05;
+        let doc = ActiveDocContext {
+            has_active_doc: true, version: version(uid), title: format!("Book-{uid}"),
+            path: Some(path.clone()), is_collab: false, is_busy: false, is_signed: false,
+            requires_modify_password: false, is_encrypted: false, lacks_local_open_password: false,
+            crash_orphans: &[], prefs: &prefs,
+        };
+        let mut effects = Vec::new();
+        let out = ctx.run(egui::RawInput {
+            events, time: Some(now),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 960.))),
+            ..Default::default()
+        }, |ctx| effects.extend(s.show_window(ctx, &doc)));
+        effects.extend(poll_until_idle(s, &ctx, Some(doc_id_for_path(path)), Some(path.clone()), &prefs));
+        let hit = out.shapes.iter().find_map(|shape| button_center(&shape.shape));
+        let notes: Vec<String> = effects.into_iter().filter_map(|effect| match effect {
+            BackupHostEffect::RequestManualBackup { note } => Some(note),
+            _ => None,
+        }).collect();
+        (hit, notes)
+    };
+    for (uid, submitted) in [(2, ""), (3, "OnlyForB")] {
+        let mut s = BackupCenterState::default();
+        let a = env.path(&format!("A-{uid}.xlsx"));
+        let b = env.path(&format!("B-{uid}.xlsx"));
+        let book_a = make_sample_book(1., "Alpha");
+        let mut book_b = make_sample_book(3., "Beta");
+        sheetcore::xlsx::save_atomic(&a, &book_a).unwrap();
+        sheetcore::xlsx::save_atomic(&b, &book_b).unwrap();
+        book_b.path = Some(b.clone());
+        s.open_window(Some(BackupCenterTab::CurrentDoc), true, 0);
+        for _ in 0..6 { assert!(draw(&mut s, 1, &a, vec![]).1.is_empty()); }
+        assert!(draw(&mut s, 1, &a, vec![]).0.is_some());
+        s.ui_state.manual_note = "OnlyForA".into();
+        assert!(draw(&mut s, 1, &a, vec![]).1.is_empty());
+        assert_eq!(s.ui_state.manual_note, "OnlyForA");
+        s.close_window();
+        s.open_window(Some(BackupCenterTab::CurrentDoc), true, 0);
+        for _ in 0..6 { assert!(draw(&mut s, 1, &a, vec![]).1.is_empty()); }
+        assert_eq!(s.ui_state.manual_note, "OnlyForA");
+        s.close_window();
+        s.open_window(Some(BackupCenterTab::CurrentDoc), true, 0);
+        for _ in 0..6 { assert!(draw(&mut s, uid, &b, vec![]).1.is_empty()); }
+        let inherited = s.ui_state.manual_note.clone();
+        if !submitted.is_empty() { s.ui_state.manual_note = submitted.into(); }
+        let pos = draw(&mut s, uid, &b, vec![]).0.expect("manual backup button");
+        assert!(draw(&mut s, uid, &b, vec![Event::PointerMoved(pos)]).1.is_empty());
+        let mut notes = Vec::new();
+        for pressed in [true, false] {
+            notes.extend(draw(&mut s, uid, &b, vec![Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]).1);
+        }
+        assert_eq!(notes.len(), 1);
+        let note = notes.pop().unwrap();
+        assert!(s.trigger_manual_backup(Some(&ctx), uid, "Beta".into(), &book_b, note.clone(), &prefs));
+        let bid = doc_id_for_path(&b);
+        let _ = poll_until_idle(&mut s, &ctx, Some(bid.clone()), Some(b), &prefs);
+        let snapshots = vault.list_snapshots(&bid).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].note, submitted);
+        assert_eq!(note, submitted);
+        assert!(inherited.is_empty() && s.ui_state.manual_note.is_empty());
+        assert!(vault.list_snapshots(&doc_id_for_path(&a)).unwrap().is_empty());
+    }
+}

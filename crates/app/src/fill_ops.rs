@@ -4939,6 +4939,15 @@ pub(crate) fn move_selection_with_history(
     true
 }
 
+/// Preview and commit project onto the same axis. A diagonal tie is vertical.
+pub(crate) fn shift_insert_delta(dr: i64, dc: i64) -> (i64, i64) {
+    if dr.unsigned_abs() >= dc.unsigned_abs() {
+        (dr, 0)
+    } else {
+        (0, dc)
+    }
+}
+
 /// Shift+拖动：把选区「插」到目标位置（整行下移 / 整列右移），Excel 的 shift 拖放。
 pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
     let raw_sel = host.sel_rect();
@@ -4951,8 +4960,9 @@ pub(crate) fn shift_insert_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
             .saturating_add(delta)
             .clamp(0, i64::from(u32::MAX)) as u32
     };
+    let (dr, dc) = shift_insert_delta(dr, dc);
     let (nr1, nc1) = (offset(r1, dr), offset(c1, dc));
-    let vertical = dr.unsigned_abs() >= dc.unsigned_abs();
+    let vertical = dc == 0;
     let (height, width) = (r2 - r1 + 1, c2 - c1 + 1);
     let too_large = u64::from(height) * u64::from(width) > 200_000;
     let (dst_r1, dst_c1) = if vertical { (nr1, c1) } else { (r1, nc1) };

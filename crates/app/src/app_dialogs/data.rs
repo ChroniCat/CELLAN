@@ -778,10 +778,6 @@ impl SheetApp {
         let tr = crate::i18n::pick;
         let mut open = true;
         let mut ok = false;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.dialogs.data.ff_dlg = None;
-            return;
-        }
         if !d.target.valid(self) || d.target.sheet != self.sheet_idx || d.selection != self.sel_rects() {
             self.dialogs.data.ff_dlg = None;
             self.status = "工作表或选区已变化，已取消智能填充".into();
@@ -3005,12 +3001,13 @@ impl SheetApp {
                 });
             ops_rect = ar.response.rect;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if st.crit_dlg.is_some() {
-                st.crit_dlg = None;
-            } else if st.top_dlg.is_some() {
-                st.top_dlg = None;
-            } else if st.ops_open {
+        // Let child inputs process IME events and their combo boxes before
+        // deciding which layer owns Escape.
+        if st.crit_dlg.is_none() && st.top_dlg.is_none()
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if st.ops_open {
                 st.ops_open = false;
             } else {
                 cancel = true;
@@ -3146,6 +3143,7 @@ impl SheetApp {
         }
         let mut crit_close = false;
         let mut crit_open = true;
+        let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if let Some((op, v1, v2)) = st.crit_dlg.clone() {
             let mut a = v1.clone();
             let mut b = v2.clone();
@@ -3890,7 +3888,11 @@ impl SheetApp {
             return;
         }
         if !crit_open {
-            crit_close = true;
+            if escape_pressed {
+                st.crit_dlg = None;
+            } else {
+                crit_close = true;
+            }
         }
         if crit_close {
             self.dialogs.data.filter_popup = None;

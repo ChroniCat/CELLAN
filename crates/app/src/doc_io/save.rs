@@ -3772,6 +3772,11 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         return;
     }
+    if super::conflict_close::pause_for_any(host, None) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.request_repaint();
+        return;
+    }
     let headless_exit = [
         "SC_SHOT",
         "SC_DUMP",
@@ -3988,6 +3993,9 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
             c.workspace.save_all_before_exit = false;
             c.workspace.prompt_next_dirty_on_exit = false;
             clear_aborted_close_copies(&mut c);
+            return;
+        }
+        if super::conflict_close::pause_for_any(host, None) {
             return;
         }
         let pivot_running = host.pivot_bg_running();
@@ -4215,6 +4223,9 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
     idx: usize,
     choose_path: bool,
 ) {
+    if super::conflict_close::pause(host, idx) {
+        return;
+    }
     // Remember the choice before *any* wait. Both the window-exit loop and the tab
     // queue can revisit this document after it moved to a different slot.
     let choose_path = {
