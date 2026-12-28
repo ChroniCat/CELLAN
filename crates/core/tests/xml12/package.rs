@@ -893,6 +893,81 @@ fn repeat_label_extension_never_advances_the_physical_field_cursor() {
     }
 }
 
+// #1238 / #1253. A similarly named extension must not change the measure or its owner.
+#[test]
+fn pivot_x14_settings_belong_only_to_their_own_table_field_and_measure() {
+    use sheetcore::pivot_multi::ShowAs;
+    const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+    const KIND: &str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}";
+    let tmp = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for (mode, expected) in [
+        ("foreign", ShowAs::Normal),
+        ("wrong-role", ShowAs::Normal),
+        ("wrapped", ShowAs::Normal),
+        ("wrong-ext", ShowAs::Normal),
+        ("qualified", ShowAs::Normal),
+        ("native", ShowAs::PercentOfParentRow),
+        ("plain", ShowAs::PercentOfTotal),
+    ] {
+        let file = tmp.path().join(format!("owned-{mode}.xlsx"));
+        let (mut book, pivot) = report("row");
+        refresh_and_keep(&mut book, pivot, 100.);
+        xlsx::save_atomic(&file, &book).unwrap();
+        let part = unique_part(&file, "xl/pivotTables/pivotTable");
+        let raw = xml(&file, &part);
+        let doc = Document::parse(&raw).unwrap();
+        let list = one(doc.root_element(), NS, "dataFields");
+        let field = one(list, NS, "dataField");
+        let span = field.range();
+        let start = raw[span.clone()].strip_suffix("/>").unwrap();
+        let payload = match mode {
+            "foreign" => r#"<z:dataField pivotShowAs="percentOfTotal"/>"#,
+            "wrong-role" => r#"<d:pivotField fillDownLabels="1" pivotShowAs="percentOfTotal"/><d:pivotTableDefinition hideValuesRow="true"/>"#,
+            "wrapped" => r#"<z:extra><d:dataField pivotShowAs="percentOfTotal"/></z:extra>"#,
+            "wrong-ext" => r#"<d:dataField pivotShowAs="percentOfTotal"/>"#,
+            "qualified" => r#"<d:dataField z:pivotShowAs="percentOfTotal"/>"#,
+            "native" => r#"<d:dataField pivotShowAs="percentOfParentRow"></d:dataField>"#,
+            "plain" => "",
+            _ => unreachable!(),
+        };
+        let uri = if mode == "wrong-ext" { "urn:other".to_owned() } else { KIND.to_ascii_lowercase() };
+        let replacement = if mode == "plain" {
+            format!(r#"{start} showDataAs="percentOfTotal"/>"#)
+        } else {
+            format!(r#"{start}><extLst><ext uri="{uri}" xmlns:d="{X14}" xmlns:z="urn:other">{payload}</ext></extLst></dataField>"#)
+        };
+        let mut text = raw.clone();
+        text.replace_range(span, &replacement);
+        append_entry(&file, &part, text.as_bytes()).unwrap();
+        for pass in 0..2 {
+            let mut actual = xlsx::load(&file).unwrap();
+            assert_eq!(actual.pivots.len(), 1);
+            let p = actual.pivots.remove(0);
+            let setting = p.spec.values[0].show_as;
+            let hide = p.options.hide_values_row;
+            if setting != expected || hide || p.options.row_ext[0].repeat_labels {
+                let result = sheetcore::pivot_engine::compute_table_with_styles(actual.sheet(0), &actual.styles, &p);
+                let grand_total = result.grid.rows.last().unwrap().last().unwrap().clone();
+                failures.push((mode, pass, setting, hide, grand_total));
+                break;
+            }
+            assert_eq!(p.options.row_ext[0].hidden_items, ["West"]);
+            if expected == ShowAs::Normal {
+                refresh_and_keep(&mut actual, p, 100.);
+            } else {
+                let mut p = p;
+                p.modified = true;
+                actual.pivots.push(p);
+            }
+            if pass == 0 {
+                save(&file, &mut actual);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "unexpected pivot modes {failures:?}");
+}
+
 fn source() -> sheetcore::external::Source {
     sheetcore::external::Source {
         name: "_sc_src_1".into(),

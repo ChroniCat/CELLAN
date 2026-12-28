@@ -19,6 +19,12 @@ use std::{collections::{HashMap, HashSet}, path::Path};
 const MAIN_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
+// Both the container URI and the qualified payload identify an Office 2010 option.
+pub(crate) const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+pub(crate) const X14_FIELD: &str = "{2946ED86-A175-432a-8AC1-64E0C546D7DE}";
+pub(crate) const X14_TABLE: &str = "{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}";
+pub(crate) const X14_MEASURE: &str = "{E15A36E0-9728-4e99-A89B-3F7291B0FE68}";
+
 use crate::pivot_parts2::esc;
 
 fn attr(tag: &BytesStart<'_>, key: &str) -> Result<Option<String>> {

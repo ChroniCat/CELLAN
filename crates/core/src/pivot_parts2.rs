@@ -9,6 +9,7 @@ use crate::model::{DateSystem, Sheet, Value, Workbook};
 use crate::pivot::{member_caption, member_is_selected};
 use crate::pivot_engine::{FieldSortMode, TopNKind, TopNMode};
 use crate::pivot_multi::ShowAs;
+use crate::pivot_xml::{X14_FIELD, X14_MEASURE, X14_NS, X14_TABLE};
 use crate::sort_filter::{FxHashMap, FxHashSet, data_pool};
 use crate::store::{ColSlab, PAGE_ROWS, StyleColumn};
 use anyhow::{Context, Result};
@@ -953,15 +954,16 @@ pub(crate) fn build_table_xml_from_cache(
             let repeat = row_pos.and_then(|p| opts.row_ext.get(p))
                 .or_else(|| col_pos.and_then(|p| opts.col_ext.get(p))).is_some_and(|f| f.repeat_labels)
                 || opts.repeat_labels && (row_pos.is_some() || col_pos.is_some());
-            let layout_ext = if repeat {
-                r#"<extLst><ext uri="{2946ED86-A175-432a-8AC1-64E0C546D7DE}"><x14:pivotField xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" fillDownLabels="1"/></ext></extLst>"#
-            } else { "" };
             emitted_pivot_field_items[i] = items.len() + extra_sub_items;
             let _ = write!(
                 pfields,
-                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"{pf_show_all}\"><items count=\"{}\">{items_xml}</items>{sort_scope}{layout_ext}</pivotField>",
+                "<pivotField{attrs} compact=\"{pf_compact}\" outline=\"{pf_outline}\" showAll=\"{pf_show_all}\"><items count=\"{}\">{items_xml}</items>{sort_scope}",
                 emitted_pivot_field_items[i]
             );
+            if repeat {
+                let _ = write!(pfields, r#"<extLst><ext uri="{X14_FIELD}"><x14:pivotField xmlns:x14="{X14_NS}" fillDownLabels="1"/></ext></extLst>"#);
+            }
+            pfields.push_str("</pivotField>");
         } else {
             let _ = write!(pfields, "<pivotField{attrs} compact=\"0\" outline=\"0\" showAll=\"0\"/>");
         }
@@ -1326,7 +1328,7 @@ pub(crate) fn build_table_xml_from_cache(
     if k > 1 && opts.hide_values_row || opts.repeat_labels {
         let hide_values = if k > 1 && opts.hide_values_row { r#" hideValuesRow="1""# } else { "" };
         let repeat = if opts.repeat_labels { r#" fillDownLabelsDefault="1""# } else { "" };
-        let _ = write!(extensions, r#"<ext uri="{{962EF5D1-5CA2-4c93-8EF4-DBF5C05439D2}}"><x14:pivotTableDefinition xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"{repeat}{hide_values}/></ext>"#);
+        let _ = write!(extensions, r#"<ext uri="{X14_TABLE}"><x14:pivotTableDefinition xmlns:x14="{X14_NS}"{repeat}{hide_values}/></ext>"#);
     }
     if opts.auto_refresh || opts.auto_expand_source {
         let _ = write!(extensions, r#"<ext uri="{{40919084-33EC-4671-9FCB-57B6FF79922B}}"><cellan:refreshPolicy xmlns:cellan="{REFRESH_POLICY_NS}" onSourceEdit="{}" expandRange="{}"/></ext>"#,
@@ -2011,7 +2013,7 @@ fn show_as_xml(mode: ShowAs) -> (String, String) {
                 | ShowAs::RankDesc
         ) {
             end = format!(
-                r#"><extLst><ext uri="{{E15A36E0-9728-4e99-A89B-3F7291B0FE68}}"><x14:dataField xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" pivotShowAs="{value}"/></ext></extLst></dataField>"#
+                r#"><extLst><ext uri="{X14_MEASURE}"><x14:dataField xmlns:x14="{X14_NS}" pivotShowAs="{value}"/></ext></extLst></dataField>"#
             );
         } else {
             attributes = format!(r#" showDataAs="{value}""#);

@@ -1,0 +1,2 @@
+# Scope pivot extensions to their owning native table, physical field and measure.
+core-test:core_io xlsx_save_baseline::xml12_package::pivot_x14_settings_belong_only_to_their_own_table_field_and_measure

@@ -573,6 +573,7 @@ fn parse_pivot_table_xml(
 ) -> Option<PivotTableModel> {
     // The options below already require the definition document. Resolve
     // physical fields once. An x14:pivotField belongs to its enclosing field.
+    use crate::pivot_xml::{X14_FIELD, X14_MEASURE, X14_NS, X14_TABLE};
     use crate::xml_scope::child;
     fn records<'a, 'i>(
         parent: roxmltree::Node<'a, 'i>,
@@ -582,6 +583,15 @@ fn parse_pivot_table_xml(
         let ns = parent.tag_name().namespace();
         child(parent, list).into_iter().flat_map(|n| n.children())
             .filter(move |n| n.has_tag_name(item) && n.tag_name().namespace() == ns)
+    }
+    fn x14_option<'a, 'i>(
+        owner: roxmltree::Node<'a, 'i>,
+        uri: &str,
+        role: &str,
+    ) -> Option<roxmltree::Node<'a, 'i>> {
+        records(owner, "extLst", "ext")
+            .filter(|n| n.unqualified_attr("uri").is_some_and(|v| v.eq_ignore_ascii_case(uri)))
+            .find_map(|n| n.children().find(|c| c.has_tag_name((X14_NS, role))))
     }
     let xml_text = std::str::from_utf8(xml).ok()?;
     let document = roxmltree::Document::parse(xml_text).ok()?;
@@ -661,10 +671,8 @@ fn parse_pivot_table_xml(
         Some((fld, item))
     }).collect::<Vec<_>>();
     let mut data_fields = Vec::new();
-    let hide_values_row = document.descendants().any(|n| {
-        n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
-            && matches!(n.unqualified_attr("hideValuesRow"), Some("1" | "true"))
-    });
+    let table_x14 = x14_option(root, X14_TABLE, "pivotTableDefinition");
+    let hide_values_row = on(table_x14.and_then(|n| n.unqualified_attr("hideValuesRow")));
     let calc_items: Vec<(String, String)> = document
         .descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "calcItem")))
@@ -685,8 +693,8 @@ fn parse_pivot_table_xml(
         let agg = Agg::from_ooxml_subtotal(n.unqualified_attr("subtotal"));
         let label = text_attr(n, "name");
         let show_as = ShowAs::from_ooxml(
-            n.descendants()
-                .find_map(|child| child.unqualified_attr("pivotShowAs"))
+            x14_option(n, X14_MEASURE, "dataField")
+                .and_then(|child| child.unqualified_attr("pivotShowAs"))
                 .or_else(|| n.unqualified_attr("showDataAs")),
         );
         let base: Option<(usize, usize)> = matches!(
@@ -846,9 +854,8 @@ fn parse_pivot_table_xml(
             ext.set_subtotal_mode(crate::pivot_engine::SubtotalMode::None);
         }
         ext.blank_line = matches!(pf.unqualified_attr("insertBlankRow"), Some("1" | "true"));
-        ext.repeat_labels = pf.descendants().any(|n|
-            n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotField"))
-            && matches!(n.unqualified_attr("fillDownLabels"), Some("1" | "true")));
+        ext.repeat_labels = on(x14_option(*pf, X14_FIELD, "pivotField")
+            .and_then(|n| n.unqualified_attr("fillDownLabels")));
         let measure = pf.children().find(|n| n.has_tag_name("autoSortScope"))
             .and_then(|n| n.descendants().find(|n| n.has_tag_name("reference") && n.unqualified_attr("field") == Some("4294967294")))
             .and_then(|n| n.children().find(|x| x.has_tag_name("x")))
@@ -1379,8 +1386,7 @@ fn parse_pivot_table_xml(
         slicer_filters,
         cell_style_overrides,
         merge_labels: matches!(root_el.attribute("mergeItem"), Some("1" | "true")),
-        repeat_labels: document.descendants().any(|n| n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
-            && matches!(n.attribute("fillDownLabelsDefault"), Some("1" | "true")))
+        repeat_labels: on(table_x14.and_then(|n| n.unqualified_attr("fillDownLabelsDefault")))
             && row_ext.iter().chain(&col_ext).all(|f| f.repeat_labels),
         row_grand_totals: row_grand,
         col_grand_totals: col_grand,
