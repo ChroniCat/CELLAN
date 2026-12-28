@@ -3309,6 +3309,15 @@ impl AxisStructuralPatch {
             return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
         }
 
+        // Do this before either dry run, including the filter-dependent fallback.
+        if let Structural::InsertRows { at, n } = op && !sh.tables.is_empty() {
+            let limit = MAX_STRUCTURAL_UNDO_CELLS;
+            #[cfg(test)]
+            let limit = crate::capacity::expansion_cost::limit("axis.fills", limit);
+            if !sh.table_row_fills_fit(at, n, limit) {
+                return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+            }
+        }
         if needs_cell_eval_for_filters(sh, &op) {
             return Self::prepare_two_pass_after_preflight(wb, sheet, op, deleted_rect);
         }
@@ -3326,43 +3335,31 @@ impl AxisStructuralPatch {
         if let Structural::InsertRows { at, n } = op
             && !sh.tables.is_empty()
         {
-            let fills = sh.capture_table_row_fills_direct(at, n);
-            if !fills.is_empty() {
-                let mut merged: BTreeMap<(u32, u32), (Arc<str>, Option<u16>)> = BTreeMap::new();
-                for f in fills {
-                    let entry = merged
-                        .entry((f.row, f.col))
-                        .or_insert_with(|| (Arc::from(""), None));
-                    entry.0 = f.formula;
-                    if let Some(id) = f.style {
-                        entry.1 = (id != 0 || sh.col_styles.contains_key(&f.col)).then_some(id);
-                    }
-                }
-                if merged.len() > MAX_STRUCTURAL_UNDO_CELLS {
-                    return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
-                }
-                forward_cells.reserve(merged.len());
-                for ((r, c), (formula_arc, sid)) in merged {
-                    let style_idx = match sid {
-                        Some(id) => Some(
-                            palette
-                                .intern(wb, id)
-                                .ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string())?,
-                        ),
-                        None => None,
-                    };
-                    forward_cells.push(PortableAxisCell {
-                        sheet,
-                        row: r,
-                        col: c,
-                        value: ShiftValue {
-                            value: ValueWire::Empty,
-                            formula: Some(formula_arc.to_string()),
-                        },
-                        style_idx,
-                        changes_input: true,
-                    });
-                }
+            let mut fills = sh.capture_table_row_fills_direct(at, n);
+            if fills.len() > MAX_STRUCTURAL_UNDO_CELLS {
+                return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
+            }
+            // Template selection has already merged overlapping columns. Keep wire order.
+            fills.sort_unstable_by_key(|fill| (fill.row, fill.col));
+            forward_cells.reserve(fills.len());
+            for fill in fills {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("axis.merged", 1);
+                let style_idx = fill.style
+                    .filter(|&id| id != 0 || sh.col_styles.contains_key(&fill.col))
+                    .map(|id| palette.intern(wb, id).ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string()))
+                    .transpose()?;
+                forward_cells.push(PortableAxisCell {
+                    sheet,
+                    row: fill.row,
+                    col: fill.col,
+                    value: ShiftValue {
+                        value: ValueWire::Empty,
+                        formula: Some(fill.formula.to_string()),
+                    },
+                    style_idx,
+                    changes_input: true,
+                });
             }
         }
 
@@ -7101,5 +7098,108 @@ mod tests {
         };
         let err = SubtotalPatch::prepare(&wb, &intent).unwrap_err();
         assert!(err.contains("锁定"), "expected locked-row error, got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod fill_budget_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+    use crate::model::{Cell, Value};
+
+    #[test]
+    fn table_insert_preflights_computed_columns_before_generating_forward_fills() {
+        let mut rejected = Vec::new();
+        for (n, cols, computed, totals) in [
+            (10, 20, 20, false),
+            (100, 29, 2, true),
+            (200, 1, 1, false),
+            (201, 1, 1, false),
+            (10, 21, 21, false),
+            (10, 40, 40, true),
+        ] {
+            let mut w = Workbook::new_blank();
+            let sh = w.sheet_mut(0);
+            let columns: Vec<_> = (0..=cols).map(|i| format!("N_{i}")).collect();
+            for (j, name) in columns.iter().enumerate() {
+                sh.set(0, j as u32, Cell { value: Value::text(name.as_str()), formula: None });
+            }
+            for i in [1, 2] {
+                sh.set(i, 0, Cell { value: Value::Number((i * 2) as f64), formula: None });
+            }
+            let calculated_columns = columns
+                .iter()
+                .skip(1)
+                .take(computed)
+                .enumerate()
+                .map(|(j, name)| (name.clone(), (if j == 0 { "A2+1" } else { "[@N_0]+1" }).to_owned()))
+                .collect();
+            let end = 2 + u32::from(totals);
+            sh.tables.push(crate::table::Table {
+                column_ids: (1..=cols + 1).collect(),
+                name: "T".into(),
+                display: "T".into(),
+                range: (0, 0, end, cols),
+                columns,
+                header_row: true,
+                totals_row: totals,
+                style_name: "TableStyleMedium2".into(),
+                calculated_columns,
+                ..Default::default()
+            });
+            // Probe production bounds before expanding any rows. Multiple tables can
+            // claim a column, but only one effective formula reaches the wire.
+            let normal = MAX_STRUCTURAL_UNDO_CELLS as u32 / computed as u32;
+            assert!(sh.table_row_fills_fit(2, normal, MAX_STRUCTURAL_UNDO_CELLS));
+            if n == 10 && computed == 20 {
+                let mut peer = sh.tables[0].clone();
+                peer.name = "Other".into();
+                peer.display = "Other".into();
+                peer.calculated_columns.insert("N_1".into(), "A2+3".into());
+                sh.tables.push(peer);
+                assert!(sh.table_row_fills_fit(2, n, 200));
+                let direct = sh.capture_table_row_fills_direct(2, n);
+                assert_eq!(direct.len(), 200);
+                assert_eq!(&*direct[0].formula, "=A3+3");
+                sh.tables.pop();
+            }
+            let too_many = if computed == 21 || computed == 40 { 10_000 } else { normal + 1 };
+            let (limit, actual) = observe(None, || {
+                AxisStructuralPatch::prepare(&w, 0, Structural::InsertRows { at: 2, n: too_many })
+            });
+            assert_eq!(limit.err().as_deref(), Some(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR));
+            assert_eq!(actual.get("axis.fills"), 0);
+            eprintln!("production_over={} fills=0", too_many as usize * computed);
+            let (res, cost) = observe(Some(("axis.fills", 200)), || {
+                AxisStructuralPatch::prepare(&w, 0, Structural::InsertRows { at: 2, n })
+            });
+            let generated = cost.get("axis.fills");
+            let merged = cost.get("axis.merged");
+            let count = n as usize * computed;
+            eprintln!("n={n} cols={cols} computed={computed} fills={generated} merged={merged}");
+            assert_eq!(w.sheet(0).tables[0].range, (0, 0, end, cols));
+            assert_eq!(w.sheet(0).value(2, 0), Value::Number(4.0));
+            if count > 200 {
+                assert_eq!(res.err().as_deref(), Some(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR));
+                rejected.push((generated, merged));
+                continue;
+            }
+            let patch = res.unwrap();
+            assert!(patch.wire_valid());
+            assert_eq!(patch.forward_cells.len(), count);
+            assert_eq!(generated, count);
+            assert!(patch.apply(&mut w, true));
+            assert_eq!(w.sheet(0).value(n + 2, 0), Value::Number(4.0));
+            assert_eq!(w.sheet(0).formula_of(2, 1), Some("=A3+1"));
+            if computed > 1 {
+                assert_eq!(w.sheet(0).formula_of(n + 1, 2), Some("=[@N_0]+1"));
+            }
+            assert!(patch.apply(&mut w, false));
+            assert_eq!(w.sheet(0).value(2, 0), Value::Number(4.0));
+            assert_eq!(w.sheet(0).tables[0].range, (0, 0, end, cols));
+            assert!(w.sheet(0).formula_of(2, 1).is_none());
+        }
+        // 单表无重叠，确定的计算列已经足以判越界，无须先物化上限内的前缀。
+        assert_eq!(rejected, [(0, 0); 3]);
     }
 }

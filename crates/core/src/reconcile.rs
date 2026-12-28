@@ -18,7 +18,7 @@ use crate::sort_filter::FxHashMap;
 use crate::style::{CellStyle, StyleTable, format_cell_display, is_date_format};
 use crate::wps_data::text_cell;
 use anyhow::{Result, bail, ensure};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 一次最多标色的单元格数。
 pub const MAX_MARKS: usize = 1_000_000;
@@ -227,6 +227,16 @@ pub fn plan_reconcile(
     req: &ReconcileRequest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ReconcilePlan> {
+    plan_with_marks(book, sheets, req, [true; 2], cancelled)
+}
+
+fn plan_with_marks(
+    book: &Workbook,
+    sheets: [usize; 2],
+    req: &ReconcileRequest,
+    writable: [bool; 2],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReconcilePlan> {
     ensure!(!req.keys.is_empty(), "请选择用来匹配的列");
     ensure!(req.keys.len() <= MAX_KEYS, "最多同时用 {MAX_KEYS} 列匹配");
     ensure!(sheets[0] != sheets[1], "请选择两张不同的工作表");
@@ -278,16 +288,41 @@ pub fn plan_reconcile(
     let mut differences = Vec::new();
     // (问题, 哪张表, 行, 关键字编号)
     let mut leftovers: Vec<(Issue, usize, u32, u32)> = Vec::new();
-    let mut marks: [Vec<Mark>; 2] = Default::default();
-    let mut mark = |side: usize, row: u32, col: u32, issue| {
-        if marks[0].len() + marks[1].len() < MAX_MARKS {
-            let (row, col) = anchor(sides[side], row, col);
-            let base = sides[side].style_of(row, col);
-            marks[side].push(Mark { row, col, base, issue: Some(issue) });
-            true
-        } else {
-            false
+    let limit = MAX_MARKS;
+    #[cfg(test)]
+    let limit = crate::capacity::expansion_cost::limit("reconcile.marks", limit);
+    // 依次处理差异格、按 Issue 优先级排好的关键列和旧底色。即使颜色已正确，
+    // 也要记住这个锚点，不能在后面的步骤将它改色或清空。每个 8×8 块只需一个位图。
+    let mut seen: [FxHashMap<(u32, u32), u64>; 2] = Default::default();
+    let ours = Issue::ALL.map(Issue::fill);
+    let mut mark = |side: usize, row: u32, col: u32, issue: Option<Issue>| {
+        if !writable[side] {
+            return true;
         }
+        let (row, col) = anchor(sides[side], row, col);
+        let base = sides[side].style_of(row, col);
+        let old = book.styles.get(base).fill;
+        if issue.is_none() && !old.is_some_and(|f| ours.contains(&f)) {
+            return true;
+        }
+        let block = seen[side].entry((row / 8, col / 8)).or_default();
+        let bit = 1_u64 << ((row % 8) * 8 + col % 8);
+        if *block & bit != 0 {
+            return true;
+        }
+        *block |= bit;
+        if old == issue.map(Issue::fill) {
+            return true;
+        }
+        if plan.marks[0].len() + plan.marks[1].len() >= limit {
+            return false;
+        }
+        #[cfg(test)]
+        if issue.is_none() {
+            crate::capacity::expansion_cost::add("reconcile.stale", 1);
+        }
+        plan.marks[side].push(Mark { row, col, base, issue });
+        true
     };
     let mut fits = true;
     for (side, sh) in sides.into_iter().enumerate() {
@@ -344,7 +379,10 @@ pub fn plan_reconcile(
                         };
                         differs = true;
                         plan.different_cells += 1;
-                        fits &= mark(0, row, lc, Issue::Differ) && mark(1, other, rc, Issue::Differ);
+                        if fits {
+                            fits = mark(0, row, lc, Some(Issue::Differ))
+                                && mark(1, other, rc, Some(Issue::Differ));
+                        }
                         if differences.len() <= MAX_RECORDS {
                             differences.push(Difference { rows: [row, other], column, gap });
                         }
@@ -359,16 +397,7 @@ pub fn plan_reconcile(
                 }
             };
             leftovers.push((issue, side, row, id));
-            for key in &req.keys {
-                fits &= mark(side, row, side_of(key, side), issue);
-            }
         }
-    }
-    plan.marks_overflow = !fits;
-    for (side, sh) in sides.into_iter().enumerate() {
-        plan.marks[side] =
-            settle_marks(book, sh, &req.layouts[side], &rows[side], std::mem::take(&mut marks[side]));
-        ensure!(!cancelled(), "已取消核对");
     }
 
     // 重复的按关键字放在一起，方便对着看。
@@ -376,6 +405,44 @@ pub fn plan_reconcile(
         Issue::Duplicate => (issue, id, side, row),
         _ => (issue, 0, side, row),
     });
+    if fits && writable.contains(&true) {
+        for (i, &(issue, side, row, _)) in leftovers.iter().enumerate() {
+            check(i)?;
+            fits = req.keys.iter().all(|key| mark(side, row, side_of(key, side), Some(issue)));
+            if !fits {
+                break;
+            }
+        }
+        if fits && (0..book.styles.len()).any(|i| {
+            book.styles.get(i as u16).fill.is_some_and(|f| ours.contains(&f))
+        }) {
+            'stale: for side in 0..2 {
+                if !writable[side] || rows[side].is_empty() {
+                    continue;
+                }
+                let (first, last) = req.layouts[side].cols;
+                for col in first..=last {
+                    for (i, &(row, _)) in rows[side].iter().enumerate() {
+                        check(i)?;
+                        if !mark(side, row, col, None) {
+                            fits = false;
+                            break 'stale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fits {
+        for marks in &mut plan.marks {
+            marks.sort_unstable_by_key(|m| (m.col, m.row));
+        }
+    } else {
+        plan.marks_overflow = true;
+        plan.marks = Default::default();
+    }
+    drop(seen);
+    ensure!(!cancelled(), "已取消核对");
     plan.styles = book.styles.clone();
     if differences.len().max(leftovers.len()) > MAX_RECORDS {
         plan.reports_error =
@@ -402,12 +469,21 @@ pub fn plan_on_snapshot(
     req: &ReconcileRequest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ReconcilePlan> {
-    let read_only = snapshot.other.is_some();
+    plan_on_snapshot_with_marks(snapshot, room, sheets, req, true, cancelled)
+}
+
+/// 仅生成结果表时不读取旧底色。外部文件只参与比对，不占用原表的标色额度。
+pub fn plan_on_snapshot_with_marks(
+    snapshot: Snapshot,
+    room: bool,
+    sheets: [usize; 2],
+    req: &ReconcileRequest,
+    highlight: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReconcilePlan> {
+    let writable = [highlight, highlight && snapshot.other.is_none()];
     let book = snapshot.settle()?;
-    let mut plan = plan_reconcile(&book, sheets, req, cancelled)?;
-    if read_only {
-        plan.marks[1].clear();
-    }
+    let mut plan = plan_with_marks(&book, sheets, req, writable, cancelled)?;
     if room {
         match crate::sheet_split::prepare_for_room(std::mem::take(&mut plan.reports)) {
             Ok(reports) => plan.reports = reports,
@@ -420,48 +496,6 @@ pub fn plan_on_snapshot(
         }
     }
     Ok(plan)
-}
-
-/// 每格只留一种颜色，去掉已经是这个颜色的，再补上要清掉的旧标记。
-fn settle_marks(
-    book: &Workbook,
-    sh: &Sheet,
-    layout: &SplitLayout,
-    rows: &[(u32, u32)],
-    mut marks: Vec<Mark>,
-) -> Vec<Mark> {
-    marks.sort_unstable_by_key(|m| (m.col, m.row, m.issue));
-    marks.dedup_by_key(|m| (m.col, m.row));
-    let ours: Vec<[u8; 3]> = Issue::ALL.map(Issue::fill).to_vec();
-    let marked: HashSet<u16> = (0..book.styles.len())
-        .map(|id| id as u16)
-        .filter(|&id| book.styles.get(id).fill.is_some_and(|f| ours.contains(&f)))
-        .collect();
-    if !marked.is_empty() {
-        let mut stale = Vec::new();
-        let has_merges = !sh.merges.is_empty();
-        for col in layout.cols.0..=layout.cols.1 {
-            for &(row, _) in rows {
-                let (ar, ac) = if has_merges {
-                    anchor(sh, row, col)
-                } else {
-                    (row, col)
-                };
-                let base = sh.style_of(ar, ac);
-                if marked.contains(&base)
-                    && marks.binary_search_by_key(&(ac, ar), |m| (m.col, m.row)).is_err()
-                {
-                    stale.push(Mark { row: ar, col: ac, base, issue: None });
-                }
-            }
-        }
-        stale.sort_unstable_by_key(|m| (m.col, m.row));
-        stale.dedup_by_key(|m| (m.col, m.row));
-        marks.retain(|m| book.styles.get(m.base).fill != m.issue.map(Issue::fill));
-        marks.extend(stale);
-        marks.sort_unstable_by_key(|m| (m.col, m.row));
-    }
-    marks
 }
 
 /// 标色后的样式编号，只改底色。
@@ -977,5 +1011,94 @@ mod tests {
             [(1, 2, None)],
             "slave row alone must still resolve anchor (1, 2) to clear stale mark"
         );
+    }
+}
+
+#[cfg(test)]
+mod final_mark_tests {
+    use super::*;
+    use crate::capacity::expansion_cost::observe;
+    use crate::sheet_split::detect_layout;
+
+    fn pair() -> Workbook {
+        let mut w = Workbook::new_blank();
+        w.sheets = vec![Sheet::new("左"), Sheet::new("右")];
+        for sh in &mut w.sheets {
+            sh.set(0, 0, text_cell("ID"));
+            sh.set(0, 1, text_cell("金额"));
+            sh.set(0, 11, text_cell("备注"));
+            for row in 1..=10 {
+                sh.set(row, 0, Cell { value: Value::Number(row as f64), formula: None });
+                sh.set(row, 1, Cell { value: Value::Number(23.0), formula: None });
+            }
+        }
+        w
+    }
+
+    fn plan(w: &Workbook, limit: usize) -> (ReconcilePlan, usize) {
+        let req = ReconcileRequest {
+            layouts: [0, 1].map(|i| detect_layout(&w.sheets[i], (0, 0)).unwrap().with_header(Some(0))),
+            keys: vec![(0, 0)],
+            columns: vec![(1, 1)],
+            tolerance: 0.0,
+        };
+        let (p, cost) =
+            observe(Some(("reconcile.marks", limit)), || plan_reconcile(w, [0, 1], &req, &|| false).unwrap());
+        let stale = cost.get("reconcile.stale");
+        eprintln!(
+            "limit={limit} paired={} kept={} stale={stale} overflow={} reports={}",
+            p.paired,
+            p.mark_count(),
+            p.marks_overflow,
+            p.reports.len()
+        );
+        assert_eq!(p.paired, 10);
+        (p, stale)
+    }
+
+    #[test]
+    fn stale_marks_share_the_final_budget_across_sheets_and_keep_reports_available() {
+        let mut w = pair();
+        let sid = w.styles.intern(CellStyle { fill: Some(Issue::Differ.fill()), ..Default::default() });
+        let other = w.styles.intern(CellStyle { fill: Some([1, 2, 3]), ..Default::default() });
+        w.sheets[0].row_styles.set_range(1, 10, other);
+        let (plain, _) = plan(&w, 1);
+        assert_eq!((plain.mark_count(), plain.marks_overflow), (0, false));
+        for sh in &mut w.sheets {
+            sh.row_styles.set_range(1, 5, sid);
+        }
+        let (exact, recorded) = plan(&w, 120);
+        assert_eq!((exact.issues(), exact.mark_count(), exact.marks_overflow), (0, 120, false));
+        assert_eq!(recorded, 120);
+        let (one_more, _) = plan(&w, 119);
+        let (early, attempted) = plan(&w, 18);
+        w.sheets[1].set(6, 1, Cell { value: Value::Number(60.0), formula: None });
+        let (reports, _) = plan(&w, 120);
+        assert_eq!(reports.issues(), 1);
+        assert!(reports.reports_error.is_none() && !reports.reports.is_empty());
+        assert!(one_more.marks_overflow && one_more.mark_count() <= 119);
+        assert!(early.marks_overflow && early.mark_count() <= 18 && attempted <= 19);
+        assert!(reports.marks_overflow && reports.mark_count() <= 120);
+    }
+
+    #[test]
+    fn repeated_merge_anchors_and_already_correct_fills_are_not_extra_changes() {
+        let mut w = pair();
+        let sid = w.styles.intern(CellStyle { fill: Some(Issue::Differ.fill()), ..Default::default() });
+        w.sheets[0].merges.push((2, 3, 2, 6));
+        w.sheets[0].set_style(2, 3, sid);
+        let (merged, _) = plan(&w, 1);
+        assert_eq!((merged.mark_count(), merged.marks_overflow), (1, false));
+        let mark = &merged.marks[0][0];
+        assert_eq!((mark.row, mark.col, mark.issue), (2, 3, None));
+
+        let mut w = pair();
+        let sid = w.styles.intern(CellStyle { fill: Some(Issue::Differ.fill()), ..Default::default() });
+        w.sheets[0].set_style(1, 1, sid);
+        w.sheets[1].set(1, 1, Cell { value: Value::Number(45.0), formula: None });
+        let (different, _) = plan(&w, 1);
+        assert_eq!((different.issues(), different.mark_count(), different.marks_overflow), (1, 1, false));
+        assert!(different.marks[0].is_empty());
+        assert_eq!(different.marks[1][0].issue, Some(Issue::Differ));
     }
 }

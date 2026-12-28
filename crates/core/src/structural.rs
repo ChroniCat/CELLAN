@@ -184,6 +184,14 @@ fn shift_axis(v: u32, at: u32, n: u32, del: bool, limit: u32) -> Option<u32> {
     }
 }
 
+struct FillColumn<'a> {
+    source: u32,
+    data_start: u32,
+    between: bool,
+    col: u32,
+    declared: Option<&'a str>,
+}
+
 /// 行插入到表格数据区时，从相邻数据行复制计算列公式。
 pub(crate) struct TableRowFill {
     between_data_rows: bool,
@@ -1719,6 +1727,37 @@ impl Sheet {
         self.capture_table_row_fills(at, n, &[])
     }
 
+    fn fill_columns(&self, at: u32) -> impl Iterator<Item = FillColumn<'_>> {
+        self.tables.iter().filter_map(move |t| {
+            let (r1, c1, r2, c2) = t.range;
+            let data_start = r1 + u32::from(t.header_row);
+            let data_end = r2.saturating_sub(u32::from(t.totals_row));
+            if at <= r1 || at > data_end.saturating_add(1) || data_start > data_end {
+                return None;
+            }
+            let source = (at - 1).max(data_start);
+            Some((c1..=c2).map(move |col| FillColumn {
+                source,
+                data_start,
+                between: data_start < at && at <= data_end,
+                col,
+                declared: t.columns.get((col - c1) as usize)
+                    .and_then(|name| t.calculated_columns.get(name)).map(String::as_str),
+            }))
+        }).flatten()
+    }
+
+    /// All templates fill exactly the same n rows. One debit per distinct
+    /// target column is therefore exact, including overlapping tables.
+    pub(crate) fn table_row_fills_fit(&self, at: u32, n: u32, limit: usize) -> bool {
+        let mut distinct = HashSet::new();
+        self.fill_columns(at).all(|x| {
+            (x.declared.is_none() && self.formula_of(x.source, x.col).is_none())
+                || !distinct.insert(x.col)
+                || crate::capacity::checked_total(0, distinct.len(), n as usize, limit).is_some()
+        })
+    }
+
     pub(crate) fn capture_table_row_fills_with_templates<'a>(
         &'a self,
         at: u32,
@@ -1726,83 +1765,83 @@ impl Sheet {
         later_insertions: &[u32],
         mut get_template: impl FnMut(u32, u32) -> (Option<std::borrow::Cow<'a, str>>, Option<u16>),
     ) -> Vec<TableRowFill> {
+        struct Template<'a> {
+            origin: u32,
+            formula: std::borrow::Cow<'a, str>,
+            style: Option<u16>,
+            between: bool,
+        }
+
+        let mut columns: std::collections::BTreeMap<u32, Template<'_>> = Default::default();
+        for x in self.fill_columns(at) {
+            let (template, style) = get_template(x.source, x.col);
+            let (origin, formula) = if let Some(body) = x.declared {
+                (x.data_start, std::borrow::Cow::Owned(format!("={}", body.trim_start_matches('='))))
+            } else if let Some(f) = template {
+                (x.source, f)
+            } else {
+                continue;
+            };
+            // Last formula wins. A missing style leaves the preceding template in place.
+            let old = columns.get(&x.col).filter(|_| style.is_none());
+            let style = style.or_else(|| old.and_then(|t| t.style));
+            let between = old.map_or(x.between, |t| t.between);
+            columns.insert(x.col, Template { origin, formula, style, between });
+        }
         let mut out = Vec::new();
-        for t in &self.tables {
-            let (r1, c1, r2, c2) = t.range;
-            let data_start = if t.header_row { r1 + 1 } else { r1 };
-            let data_end = if t.totals_row { r2.saturating_sub(1) } else { r2 };
-            let max_insert = if t.totals_row { r2 } else { r2 + 1 };
-            if at <= r1 || at > max_insert || data_start > data_end {
-                continue;
-            }
-            let source = if at > data_start { at - 1 } else { data_start };
-            if source < data_start || source > data_end {
-                continue;
-            }
-            for col in c1..=c2 {
-                let (template_formula, style) = get_template(source, col);
-                let declared = t
-                    .columns
-                    .get((col - c1) as usize)
-                    .and_then(|name| t.calculated_columns.get(name));
-                let normalized;
-                let (formula_origin, formula) = if let Some(body) = declared {
-                    normalized = format!("={}", body.trim_start_matches('='));
-                    (data_start, normalized.as_str())
-                } else if let Some(f) = template_formula.as_deref() {
-                    (source, f)
-                } else {
-                    continue;
-                };
-                // In descending insertion order, the source formula has already
-                // been rewritten for all group boundaries below this one.
-                let rewritten;
-                let formula = if later_insertions.is_empty() {
-                    formula
-                } else {
-                    let shift = crate::refs::Shift {
-                        own_sheet: self.name.clone(),
-                        target_sheet: self.name.clone(),
-                        ..Default::default()
-                    };
-                    rewritten = crate::refs::rewrite_mapped(
-                        formula,
-                        &MappedShift {
-                            shift: &shift,
-                            insertions: later_insertions,
-                        },
-                    );
-                    &rewritten
-                };
-                let mut shift = crate::refs::Shift {
-                    axis: crate::refs::Axis::Row,
-                    translate: Some((1, 0)),
-                    target_sheet: self.name.clone(),
+        for (col, template) in columns {
+            let formula_origin = template.origin;
+            let formula = template.formula.as_ref();
+            // In descending insertion order, the source formula has already
+            // been rewritten for all group boundaries below this one.
+            let rewritten;
+            let formula = if later_insertions.is_empty() {
+                formula
+            } else {
+                let shift = crate::refs::Shift {
                     own_sheet: self.name.clone(),
+                    target_sheet: self.name.clone(),
                     ..Default::default()
                 };
-                // Pure structured-ref formulas like `=[@单价]*[@数量]` are row-translation invariant:
-                // check once and share one `Arc<str>` across all `n` inserted rows.
-                let row_invariant = n > 1 && crate::refs::rewrite(formula, &shift) == formula;
-                let shared_invariant: Option<std::sync::Arc<str>> =
-                    row_invariant.then(|| formula.into());
-                for k in 0..n {
-                    let row = at + k;
-                    let formula_arc = if let Some(ref shared) = shared_invariant {
-                        shared.clone()
-                    } else {
-                        let delta = row as i64 - formula_origin as i64;
-                        shift.translate = Some((delta, 0));
-                        crate::refs::rewrite(formula, &shift).into()
-                    };
-                    out.push(TableRowFill {
-                        between_data_rows: data_start < at && at <= data_end,
-                        row,
-                        col,
-                        formula: formula_arc,
-                        style,
-                    });
-                }
+                rewritten = crate::refs::rewrite_mapped(
+                    formula,
+                    &MappedShift {
+                        shift: &shift,
+                        insertions: later_insertions,
+                    },
+                );
+                &rewritten
+            };
+            let mut shift = crate::refs::Shift {
+                axis: crate::refs::Axis::Row,
+                translate: Some((1, 0)),
+                target_sheet: self.name.clone(),
+                own_sheet: self.name.clone(),
+                ..Default::default()
+            };
+            // Pure structured-ref formulas like `=[@单价]*[@数量]` are row-translation invariant:
+            // check once and share one `Arc<str>` across all `n` inserted rows.
+            let row_invariant = n > 1 && crate::refs::rewrite(formula, &shift) == formula;
+            let shared_invariant: Option<std::sync::Arc<str>> =
+                row_invariant.then(|| formula.into());
+            for k in 0..n {
+                let row = at + k;
+                let formula_arc = if let Some(ref shared) = shared_invariant {
+                    shared.clone()
+                } else {
+                    let delta = row as i64 - formula_origin as i64;
+                    shift.translate = Some((delta, 0));
+                    crate::refs::rewrite(formula, &shift).into()
+                };
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("axis.fills", 1);
+                out.push(TableRowFill {
+                    between_data_rows: template.between,
+                    row,
+                    col,
+                    formula: formula_arc,
+                    style: template.style,
+                });
             }
         }
         out
