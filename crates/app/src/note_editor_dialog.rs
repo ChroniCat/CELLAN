@@ -231,6 +231,7 @@ pub(crate) struct NoteDialogUiCtx<'a> {
     pub(crate) thread_snap: Option<&'a sheetcore::notes::ThreadedComment>,
     pub(crate) existing_author: &'a str,
     pub(crate) has_existing: bool,
+    pub(crate) source_missing: bool,
     pub(crate) has_nav: bool,
     pub(crate) default_author_for_stamp: &'a str,
     pub(crate) note_focus_requested: &'a mut bool,
@@ -328,7 +329,9 @@ pub(crate) fn show_note_dialog(
 
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    let title = if en {
+    let title = if ui_ctx.source_missing {
+        tr("原工作表已移除，可复制草稿后关闭", "Sheet removed. Copy your draft before closing.").to_owned()
+    } else if en {
         format!("Comment {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
     } else {
         format!("批注 {}  ·  {}", cell_name(r, c), ui_ctx.existing_author)
@@ -409,7 +412,7 @@ pub(crate) fn show_note_dialog(
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                     || i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
             }) {
-                apply = true;
+                apply = !ui_ctx.source_missing;
             }
             if ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Semicolon)
@@ -1184,7 +1187,8 @@ pub(crate) fn show_note_dialog(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let reply_clicked = ui_kit::secondary_button(ui, tr("回复", "Reply")).clicked();
+                    let reply_clicked = !ui_ctx.source_missing
+                        && ui_kit::secondary_button(ui, tr("回复", "Reply")).clicked();
                     let r_resp = ui_kit::compact_text_input(
                         ui,
                         Some(reply_id),
@@ -1195,7 +1199,8 @@ pub(crate) fn show_note_dialog(
                         ),
                     );
                     let enter_in_reply = ui_kit::text_edit_enter_submitted(ui, &r_resp);
-                    if (reply_clicked || enter_in_reply) && !ui_ctx.note_reply_buf.trim().is_empty()
+                    if !ui_ctx.source_missing && (reply_clicked || enter_in_reply)
+                        && !ui_ctx.note_reply_buf.trim().is_empty()
                     {
                         send_reply = true;
                     }
@@ -1240,7 +1245,7 @@ pub(crate) fn show_note_dialog(
                     if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
                         cancel = true;
                     }
-                    if ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
+                    if !ui_ctx.source_missing && ui_kit::primary_button(ui, tr("确定", "OK")).clicked() {
                         apply = true;
                     }
                 },
@@ -1426,6 +1431,14 @@ impl NoteOrigin {
         self.text.as_deref().unwrap_or_default()
     }
 
+    /// Moving a tab changes its slot, not the comment being edited.
+    pub(crate) fn sheet_index(&self, wb: &Workbook, hint: usize) -> Option<usize> {
+        if wb.sheets.get(hint).is_some_and(|sh| sh.identity == self.sheet) {
+            return Some(hint);
+        }
+        wb.sheets.iter().position(|sh| sh.identity == self.sheet)
+    }
+
     pub(crate) fn still_current(&self, sh: &sheetcore::Sheet, key: CellRef, deleting: bool) -> bool {
         let current = Self::capture(sh, key);
         self.key == current.key && self.sheet == current.sheet
@@ -1560,6 +1573,16 @@ pub(crate) fn apply_note_dialog_actions(
     let tr = crate::i18n::pick;
 
     for action in actions {
+        if let NoteDialogAction::ToggleResolved { text } | NoteDialogAction::SendReply { text, .. } = &action {
+            let ctx = host.ctx_mut();
+            if ctx.note_editor_ui.origin.as_ref().is_some_and(|source| {
+                !source.still_current(ctx.wb.sheet(target_sheet), key, false)
+            }) {
+                *ctx.status = draft_conflict();
+                *ctx.note_edit = Some((r, c, text.clone()));
+                return;
+            }
+        }
         match action {
             NoteDialogAction::CopyToClipboard { text, status } => {
                 if let Some(ctx) = egui_ctx {
@@ -1589,14 +1612,6 @@ pub(crate) fn apply_note_dialog_actions(
                 return;
             }
             NoteDialogAction::SendReply { mut text, reply_text } => {
-                let ctx = host.ctx_mut();
-                if ctx.note_editor_ui.origin.as_ref().is_some_and(|source| {
-                    !source.still_current(ctx.wb.sheet(target_sheet), key, false)
-                }) {
-                    *ctx.status = draft_conflict();
-                    *ctx.note_edit = Some((r, c, text));
-                    return;
-                }
                 if !reply_text.is_empty()
                     && host.comment_write_preflight_on(
                         target_sheet,

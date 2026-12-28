@@ -12888,24 +12888,30 @@ impl SheetApp {
         self.open_note_editor_at_direct(ctx, anchor);
     }
 
+    fn resolve_note_editor_sheet(&mut self) -> Option<usize> {
+        let note = &mut self.dialogs.note;
+        if let Some(origin) = &note.note_editor_ui.origin {
+            note.note_edit_sheet = origin.sheet_index(&self.wb, note.note_edit_sheet)?;
+        }
+        (note.note_edit_sheet < self.wb.sheets.len()).then_some(note.note_edit_sheet)
+    }
+
     /// Reopening the same card must not reload the stored text over
     /// its draft. A different card follows the normal Next/Save path.
     fn finish_note_for_target(&mut self, ctx: Option<&egui::Context>, si: usize, r: u32, c: u32) -> bool {
-        let note = &mut self.dialogs.note;
-        let Some((row, col, _)) = note.note_edit.as_ref() else { return true };
-        if (note.note_edit_sheet, *row, *col) == (si, r, c) {
-            note.note_focus_requested = true;
+        let Some(&(row, col, _)) = self.dialogs.note.note_edit.as_ref() else { return true };
+        let Some(sheet_idx) = self.resolve_note_editor_sheet() else {
+            self.status = note_editor_dialog::draft_conflict();
+            return false;
+        };
+        if (sheet_idx, row, col) == (si, r, c) {
+            self.dialogs.note.note_focus_requested = true;
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
             return false;
         }
-        let target = note_editor_dialog::NoteDialogTarget {
-            sheet_idx: note.note_edit_sheet, row: *row, col: *col,
-        };
-        if target.sheet_idx >= self.wb.sheets.len() {
-            return false;
-        }
+        let target = note_editor_dialog::NoteDialogTarget { sheet_idx, row, col };
         let Some((_, _, text)) = self.dialogs.note.note_edit.take() else { return true };
         note_editor_dialog::apply_note_dialog_actions(self, ctx, target, vec![
             note_editor_dialog::NoteDialogAction::CommitNote { text, apply: true, step_dir: None },
@@ -14964,20 +14970,17 @@ impl SheetApp {
         let Some((r, c, mut text)) = self.dialogs.note.note_edit.take() else {
             return;
         };
+        // A removed sheet leaves a detached draft. Keep the window available
+        // for copying or cancelling without borrowing a replacement sheet.
+        let source = self.resolve_note_editor_sheet();
         let target_sheet = self.dialogs.note.note_edit_sheet;
-        if target_sheet >= self.wb.sheets.len() {
-            self.dialogs.note.note_focus_requested = false;
-            self.dialogs.note.note_edit_anchor = None;
-            return;
-        }
-        let (r, c) = self
-            .wb
-            .sheet(target_sheet)
-            .merge_at(r, c)
+        let (r, c) = source
+            .and_then(|si| self.wb.sheet(si).merge_at(r, c))
             .map(|(mr1, mc1, _, _)| (mr1, mc1))
             .unwrap_or((r, c));
         let key = sheetcore::model::CellRef::new(r, c);
-        let has_nav = !self.app.update_ui.required() && self.sheet_has_other_comment(target_sheet, r, c);
+        let has_nav = !self.app.update_ui.required()
+            && source.is_some_and(|si| self.sheet_has_other_comment(si, r, c));
         self.comments_panel.ensure_phrases_loaded();
         let default_author_for_stamp = self.comment_author_default();
         let target = note_editor_dialog::NoteDialogTarget {
@@ -14986,23 +14989,17 @@ impl SheetApp {
             col: c,
         };
         let actions = {
-            let sh = self.wb.sheet(target_sheet);
-            let thread_snap = sh.threads.get(&key);
+            let sh = source.map(|si| self.wb.sheet(si));
+            let thread_snap = sh.and_then(|s| s.threads.get(&key));
             let fallback_author = {
                 let trimmed = self.app.my_name.trim();
                 if trimmed.is_empty() { "CELLAN" } else { trimmed }
             };
-            let existing_author = thread_snap
-                .map(|t| t.root_author())
-                .filter(|a| !a.is_empty())
-                .or_else(|| {
-                    sh.notes
-                        .get(&key)
-                        .map(|n| n.author.as_str())
-                        .filter(|a| !a.is_empty())
-                })
+            let note = sh.and_then(|s| s.notes.get(&key));
+            let existing_author = thread_snap.map(|t| t.root_author()).filter(|a| !a.is_empty())
+                .or_else(|| note.map(|n| n.author.as_str()).filter(|a| !a.is_empty()))
                 .unwrap_or(fallback_author);
-            let has_existing = thread_snap.is_some() || sh.notes.contains_key(&key);
+            let has_existing = thread_snap.is_some() || note.is_some();
             note_editor_dialog::show_note_dialog(
                 ctx,
                 &mut note_editor_dialog::NoteDialogUiCtx {
@@ -15011,6 +15008,7 @@ impl SheetApp {
                     thread_snap,
                     existing_author,
                     has_existing,
+                    source_missing: source.is_none(),
                     has_nav,
                     default_author_for_stamp: &default_author_for_stamp,
                     note_focus_requested: &mut self.dialogs.note.note_focus_requested,
@@ -15024,9 +15022,9 @@ impl SheetApp {
             )
         };
         if actions.iter().any(|a| matches!(a, note_editor_dialog::NoteDialogAction::DeleteNote))
-            && self.dialogs.note.note_editor_ui.origin.as_ref().is_some_and(|source| {
-                !source.still_current(self.wb.sheet(target_sheet), key, true)
-            })
+            && source.is_none_or(|si| self.dialogs.note.note_editor_ui.origin.as_ref().is_some_and(|origin| {
+                !origin.still_current(self.wb.sheet(si), key, true)
+            }))
         {
             self.dialogs.note.note_edit = Some((r, c, text));
             self.status = note_editor_dialog::draft_conflict();

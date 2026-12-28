@@ -1,0 +1,5 @@
+# Pending commands keep their target across a move, deletion or selection change.
+app-bin action_feedback::tests::session_edge_filter_toast_cannot_clear_another_table_on_the_same_sheet
+app-bin collaboration::peer_equality_b3_tests::pending_dialog_tests::session_edge_deleted_sheet_keeps_the_note_draft_until_cancel
+app-bin collaboration::peer_equality_b3_tests::pending_dialog_tests::session_edge_f5_history_keeps_identity_until_the_user_types
+app-bin collaboration::peer_equality_b3_tests::pending_dialog_tests::session_edge_note_resolve_follows_a_moved_sheet_and_rejects_a_replaced_root

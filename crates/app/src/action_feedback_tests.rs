@@ -228,17 +228,112 @@ fn refused_messages_are_english_in_english_ui() {
     i18n::set_current_lang(i18n::AppLang::ZhCn);
 }
 
+fn clear_filter_button(out: &egui::FullOutput) -> Option<Pos2> {
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t)
+                if t.galley.text() == i18n::pick("清除筛选", "Clear Filter") && t.pos.y > 490. =>
+            {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .last()
+}
+
+struct RestoreAppearance(i18n::AppLang, theme::AppTheme);
+impl Drop for RestoreAppearance {
+    fn drop(&mut self) {
+        i18n::set_current_lang(self.0);
+        theme::set_current_theme(self.1);
+    }
+}
+
+#[test]
+fn session_edge_filter_toast_cannot_clear_another_table_on_the_same_sheet() {
+    use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+    use sheetcore::table::Table;
+    let env = TestEnv::new("toast-table-target");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _restore = RestoreAppearance(i18n::current_lang(), theme::current_theme());
+    for action in ["switch", "same", "other-table", "changed-table", "advanced"] {
+        let mut h = Harness::new();
+        h.app.workspace.has_open_workbook = true;
+        h.app.app.autosave = false;
+        h.app.app.prefs.autorecover = false;
+        h.app.app.prefs.backup_enabled = false;
+        for top in [0, 7] {
+            let sh = h.app.wb.sheet_mut(0);
+            for (i, v) in [0., 25., 10., 30., 50.].into_iter().enumerate() {
+                sh.set(top + i as u32, 0, sheetcore::Cell { value: sheetcore::Value::Number(v), formula: None });
+            }
+            let mut f = Filter::new(top, 0, top + 4, 1);
+            if top == 7 {
+                sh.tables.push(Table {
+                    name: "Records".into(),
+                    display: "Records".into(),
+                    range: f.range,
+                    columns: vec!["amount".into(), "key".into()],
+                    header_row: true,
+                    filter: Some(Box::new(f.clone())),
+                    ..Default::default()
+                });
+            } else if action == "advanced" {
+                continue;
+            }
+            f.criteria.insert(0, Criterion::new(CmpOp::Gt, "15"));
+            h.app.wb.apply_filter_for_range(0, f.range, Some(f)).unwrap();
+        }
+        if action == "advanced" {
+            let sh = h.app.wb.sheet_mut(0);
+            sh.in_place_advanced_filter = true;
+            sh.hidden_rows.insert(2);
+        }
+        assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 2);
+        let row = if action.contains("table") { 8 } else { 1 };
+        h.app.sel = (row, 0);
+        h.app.sel_end = (row + 2, 0);
+        for i in 0..4 {
+            h.run(1. + i as f64 / 10., vec![]);
+        }
+        h.run(2., key_press());
+        h.app.ribbon_action("MergeCells", &h.ctx);
+        h.run(2.1, vec![]);
+        let pos = clear_filter_button(&h.run(2.5, vec![]))
+            .unwrap_or_else(|| panic!("{action}: {}", h.app.status));
+        let depth = h.app.undo.depth();
+        if action == "changed-table" {
+            // Identical visible rows, same generation, different applied criterion.
+            let table = &mut h.app.wb.sheet_mut(0).tables[0];
+            table.filter.as_mut().unwrap().criteria.insert(0, Criterion::new(CmpOp::Gt, "18"));
+        } else {
+            let dest = if action == "switch" { "A9" } else if row == 8 { "B9" } else { "B2" };
+            h.app.goto_ref_from_dialog(dest).unwrap();
+        }
+        h.run(2.7, vec![egui::Event::PointerMoved(pos)]);
+        for (time, pressed) in [(2.8, true), (2.9, false)] {
+            h.run(time, vec![egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        h.run(3., vec![]);
+        let sh = h.app.wb.sheet(0);
+        let reject = matches!(action, "switch" | "changed-table");
+        assert_eq!(sh.hidden_rows.len(), if reject { 2 } else { 1 }, "{action}");
+        assert_eq!(sh.hidden_rows.contains(&9), action != "other-table", "{action}");
+        assert_eq!(h.app.undo.depth().0, depth.0 + usize::from(!reject), "{action}");
+        if !reject {
+            h.app.do_undo(false);
+            assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 2);
+        }
+    }
+}
+
 #[test]
 fn filter_toast_action_expires_when_the_target_or_criteria_change() {
     let _env = TestEnv::new("ocr-toast08");
-    struct Restore(i18n::AppLang, theme::AppTheme);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            i18n::set_current_lang(self.0);
-            theme::set_current_theme(self.1);
-        }
-    }
-    let _restore = Restore(i18n::current_lang(), theme::current_theme());
+    let _restore = RestoreAppearance(i18n::current_lang(), theme::current_theme());
     for case in ["current", "sheet", "book", "changed", "same-mask"] {
         let mut h = Harness::new();
         let ctx = h.ctx.clone();
@@ -285,21 +380,7 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
 
         assert_eq!(h.app.wb.sheet(0).hidden_rows.len(), 1);
         assert_eq!(h.app.wb.sheet(1).hidden_rows.len(), 2);
-        let button = |out: &egui::FullOutput| {
-            out.shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Text(t)
-                        if t.galley.text() == i18n::pick("清除筛选", "Clear Filter")
-                            && t.pos.y > 490. =>
-                    {
-                        Some(Rect::from_min_size(t.pos, t.galley.size()).center())
-                    }
-                    _ => None,
-                })
-                .last()
-        };
-        assert!(button(&h.run(2.5, vec![])).is_some(), "{}", h.app.status);
+        assert!(clear_filter_button(&h.run(2.5, vec![])).is_some(), "{}", h.app.status);
         let original = h.app.doc_uid;
         if case == "sheet" {
             let cmd = egui::Modifiers {
@@ -367,7 +448,7 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
         let depth = h.app.undo.depth();
         let _ = h.run(2.7, vec![]);
         let out = h.run(2.8, vec![]);
-        if let Some(pos) = button(&out) {
+        if let Some(pos) = clear_filter_button(&out) {
             let _ = h.run(2.9, vec![egui::Event::PointerMoved(pos)]);
             for (tm, pressed) in [(3., true), (3.1, false)] {
                 let _ = h.run(
