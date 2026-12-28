@@ -5817,7 +5817,7 @@ impl SheetApp {
         } else {
             cur_txt
         };
-        self.dialogs.cell_sheet.cf_rule_dlg = Some(CfRuleDlgState {
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(Box::new(CfRuleDlgState {
             edit_target: None,
             source: None,
             edit_extra_members: Vec::new(),
@@ -5855,7 +5855,7 @@ impl SheetApp {
             icon_reverse: false,
             icon_show_value: true,
             icon_thresholds: cf_default_icon_thresholds("3TrafficLights1"),
-        });
+        }));
     }
 
     pub(crate) fn open_cf_new_rule_dlg(&mut self) {
@@ -6070,7 +6070,7 @@ impl SheetApp {
                 st.stop = false;
             }
         }
-        self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
+        self.dialogs.cell_sheet.cf_rule_dlg = Some(Box::new(st));
     }
 
     pub(crate) fn draw_cf_rule_dlg(&mut self, ctx: &egui::Context) {

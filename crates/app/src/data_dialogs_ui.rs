@@ -5807,5 +5807,10 @@ fn manager_undo_never_hands_an_inline_range_to_the_restored_rule() {
 #[cfg(test)]
 #[test]
 fn manager_enter_keeps_the_other_draft_for_the_next_apply() {
+    println!(
+        "DialogsState {} B, CF rule draft (only while open) {} B",
+        std::mem::size_of::<crate::app_state::DialogsState>(),
+        std::mem::size_of::<crate::wps_menus::CfRuleDlgState>(),
+    );
     exercise_cf_inline_ranges(false);
 }
