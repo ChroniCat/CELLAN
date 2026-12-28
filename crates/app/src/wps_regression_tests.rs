@@ -5154,13 +5154,14 @@ fn goto_multi_conditions_select_the_union_once_without_double_counting() {
         expected.sort_unstable();
         expected.dedup();
         app.doc.analysis.goto_history.clear();
+        let origin = app.wb.sheet(app.sheet_idx).identity;
         app.select_special_many(&combo, SpecialOptions::default());
         let cells = goto_selected_cells(&app);
         assert_eq!(cells, expected, "{combo:?} 应选中各条件结果的并集");
         let mut unique = cells.clone();
         unique.dedup();
         assert_eq!(unique.len(), cells.len(), "{combo:?} 的选区矩形不得重叠");
-        assert_eq!(app.doc.analysis.goto_history, vec![(0, 6, 2)], "多条件定位只记一次返回位置");
+        assert_eq!(app.doc.analysis.goto_history, vec![(origin, 6, 2)], "多条件定位只在原表记一次返回位置");
         assert!(app.status.contains(&format!("已选中 {} 个单元格", expected.len())), "{}", app.status);
         for t in &combo {
             assert!(app.status.contains(t.label()), "状态栏列出每个条件的命中数: {}", app.status);
