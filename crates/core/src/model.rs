@@ -6130,6 +6130,7 @@ pub(crate) struct PackageRevision {
     current: std::sync::Mutex<Option<PackageSource>>,
     template: Option<PackageSource>,
     pub(crate) sheet_origins: std::sync::Arc<crate::xlsx::SheetOrigins>,
+    pub(crate) xls_columns: Option<std::sync::Arc<crate::xls_layout::ColumnOrigins>>,
     crypto_keys: std::sync::Arc<crate::crypto::DerivedKeyCache>,
 }
 
@@ -6139,6 +6140,7 @@ impl Default for PackageRevision {
             current: std::sync::Mutex::new(None),
             template: None,
             sheet_origins: Default::default(),
+            xls_columns: None,
             crypto_keys: std::sync::Arc::new(crate::crypto::DerivedKeyCache::new()),
         }
     }
@@ -6150,6 +6152,7 @@ impl Clone for PackageRevision {
             current: std::sync::Mutex::new(self.snapshot(None)),
             template: self.template.clone(),
             sheet_origins: self.sheet_origins.clone(),
+            xls_columns: self.xls_columns.clone(),
             crypto_keys: std::sync::Arc::clone(&self.crypto_keys),
         }
     }
@@ -6161,6 +6164,7 @@ impl PackageRevision {
         source: Option<PackageSource>,
     ) -> (Option<PackageSource>, Option<PackageSource>) {
         self.sheet_origins = Default::default();
+        self.xls_columns = None;
         let old_template = std::mem::replace(
             &mut self.template,
             source.as_ref().filter(|source| source.ooxml_template).cloned(),

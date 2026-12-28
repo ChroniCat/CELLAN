@@ -1229,3 +1229,262 @@ fn inserted_columns_push_formats_but_not_data_off_the_last_column() {
         assert_eq!(std::fs::read(&path).unwrap(), kept);
     }
 }
+
+mod final_record_bounds {
+    use super::*;
+
+    // 支持的附加存储使读取器启用原包写回。纯 Workbook 则走轻量重建。
+    fn keep_original(path: &Path) {
+        let mut cf = ::cfb::open_rw(path).unwrap();
+        cf.create_storage("/MsoDataStore").unwrap();
+        cf.create_stream("/\u{5}SummaryInformation").unwrap().write_all(&[0u8; 64]).unwrap();
+        cf.flush().unwrap();
+    }
+
+    #[test]
+    fn xls_preserves_a_uniform_shift_but_refuses_new_tail_layout_even_beside_iv() {
+        let temp = dir("xls-tail-budget");
+        for original in [false, true] {
+            for case in [
+                "width",
+                "adjacent",
+                "style",
+                "styles",
+                "value",
+                "uniform",
+                "edited",
+                "manual-same",
+                "replace-both",
+                "edited-before",
+                "copy",
+                "undone",
+            ] {
+                let path = temp.0.join(format!("{original}-{case}.xls"));
+                let mut seed = Workbook::new_blank();
+                seed.sheet_mut(0).set(0, 0, num(5.));
+                if matches!(case, "uniform" | "edited" | "manual-same" | "replace-both" | "copy" | "undone") {
+                    let s = seed.styles.intern(CellStyle { bold: true, ..Default::default() });
+                    for c in 0..256 {
+                        seed.sheet_mut(0).cols.set(c, 120.);
+                        seed.sheet_mut(0).set_col_style(c, s);
+                    }
+                }
+                xls_write::write(&path, &seed).unwrap();
+                if original {
+                    keep_original(&path);
+                }
+                let raw = std::fs::read(&path).unwrap();
+                let mut w = xlsx::load(&path).unwrap();
+                assert_eq!(w.biff8_source.is_some(), original);
+                match case {
+                    "manual-same" => {
+                        let width = w.sheet(0).cols.size(255);
+                        w.sheet_mut(0).cols.set(256, width);
+                    }
+                    "copy" => {
+                        let mut second = w.sheet(0).clone();
+                        second.renew_identity();
+                        second.name = "副表".into();
+                        w.sheets.push(second);
+                        apply_structural_wb(&mut w, 1, &Structural::InsertCols { at: 1, n: 1 });
+                    }
+                    "uniform" | "edited" | "replace-both" | "edited-before" | "undone" => {
+                        if case == "edited-before" {
+                            w.sheet_mut(0).cols.set(254, 190.);
+                            w.sheet_mut(0).cols.set(255, 190.);
+                        }
+                        apply_structural_wb(&mut w, 0, &Structural::InsertCols { at: 1, n: 1 });
+                        assert!(w.sheet(0).cols.custom_size_at(256).is_some());
+                        if case == "undone" {
+                            apply_structural_wb(&mut w, 0, &Structural::DeleteCols { at: 1, n: 1 });
+                            let width = w.sheet(0).cols.size(255);
+                            w.sheet_mut(0).cols.set(256, width);
+                        }
+                        if matches!(case, "edited" | "replace-both") {
+                            w.sheet_mut(0).cols.set(256, 190.);
+                        }
+                        if case == "replace-both" {
+                            w.sheet_mut(0).cols.set(255, 190.);
+                        }
+                    }
+                    "style" | "styles" => {
+                        for c in if case == "style" { 256..257 } else { 255..257 } {
+                            let fill = if c == 255 { [255, 0, 0] } else { [0, 255, 0] };
+                            let id = w.styles.intern(CellStyle { fill: Some(fill), ..Default::default() });
+                            w.sheet_mut(0).set_style(0, c, id);
+                        }
+                    }
+                    _ => {
+                        if case != "width" {
+                            w.sheet_mut(0).cols.set(255, 130.);
+                        }
+                        w.sheet_mut(0).cols.set(256, 190.);
+                        if case == "value" {
+                            w.sheet_mut(0).set(0, 256, num(77.));
+                        }
+                    }
+                }
+                w.sheet_mut(0).layout_dirty = true;
+                w.dirty = true;
+                recalc_all_force(&mut w);
+                let result = xlsx::save_atomic_with_receipt(&path, &w);
+                eprintln!("template={original} layout={case} saved={}", result.is_ok());
+                if case == "uniform" {
+                    result.unwrap().adopt_document(&mut w, &path, true);
+                    let fresh = xlsx::load(&path).unwrap();
+                    assert_eq!(fresh.sheet(0).value(0, 0), Value::Number(5.));
+                    assert!((fresh.sheet(0).cols.size(255) - 120.).abs() < 2.);
+                    assert!(fresh.styles.get(fresh.sheet(0).style_of(0, 255)).bold);
+                    assert!(w.sheet(0).cols.custom_size_at(256).is_some(), "writer must not clip live");
+                    w.sheet_mut(0).set(0, 0, num(9.));
+                    w.dirty = true;
+                    let next = xlsx::save_atomic_with_receipt(&path, &w).unwrap();
+                    next.adopt_document(&mut w, &path, true);
+                    assert_eq!(xlsx::load(&path).unwrap().sheet(0).value(0, 0), Value::Number(9.));
+                    let saved = std::fs::read(&path).unwrap();
+                    w.sheet_mut(0).cols.set(256, 195.);
+                    w.sheet_mut(0).layout_dirty = true;
+                    w.dirty = true;
+                    assert!(xlsx::save_atomic_with_receipt(&path, &w).is_err());
+                    assert!(w.dirty);
+                    assert_eq!(std::fs::read(&path).unwrap(), saved);
+                } else {
+                    assert!(result.is_err(), "accepted {case}");
+                    assert!(w.dirty);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                    if !matches!(case, "edited" | "copy") {
+                        let mut new = Workbook::new_blank();
+                        new.styles = w.styles.clone();
+                        new.sheets[0] = w.sheets[0].clone();
+                        let rebuild = temp.0.join(format!("rebuilt-{case}.xls"));
+                        assert!(xlsx::save_atomic(&rebuild, &new).is_err(), "rebuilt {case}");
+                        assert!(!rebuild.exists());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xls_crn_no_partial_external_value_or_change_after_offline_recalc() {
+        let temp = dir("xls-external-records");
+        for (i, input) in [
+            "x".repeat(1),
+            "x".repeat(255),
+            "x".repeat(256),
+            "x".repeat(300),
+            "x".repeat(253) + "😃",
+            "x".repeat(254) + "😃",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = temp.0.join(format!("text-{i}.xls"));
+            let mut w = Workbook::new_blank();
+            // BIFF8 使用兼容版本 1，LEN 按 UTF-16 码元计数，不能拿新版 Unicode
+            // 标量计数和旧版公式语义的差别冒充外链缓存被截断。
+            w.compatibility_version = 1;
+            let mut link = sheetcore::xlinks::ExternalBook {
+                index: 1,
+                target: "absent.xls".into(),
+                sheets: vec!["Data".into()],
+                refreshed: true,
+                ..Default::default()
+            };
+            link.cache.insert((0, 0, 1), Value::text(input.clone()));
+            // The formula refers only to B1. Neither another worksheet slot nor
+            // an unreferenced E5 on the same sheet should block a legitimate save.
+            for sid in [0, 2] {
+                link.cache.insert((sid, 4, 4), Value::text("not-emitted".repeat(32)));
+            }
+            w.links.push(link);
+            w.sheet_mut(0).set(0, 0, formula("=LEN([1]Data!B1)"));
+            recalc_all_force(&mut w);
+            let before = w.sheet(0).value(0, 0);
+            assert_eq!(before, Value::Number(input.encode_utf16().count() as f64));
+            let warnings = xls_write::compatibility_warnings(&w);
+            let result = xlsx::save_atomic(&path, &w);
+            eprintln!("crn utf16={} saved={} LEN={before:?}", input.encode_utf16().count(), result.is_ok());
+            if input.encode_utf16().count() > 255 {
+                assert!(result.is_err(), "the cache was shortened");
+                assert!(!path.exists());
+                assert!(warnings.iter().any(|s| s.contains("255") || s.contains("外部") || s.contains("外链")));
+            } else {
+                result.unwrap();
+                let mut read = xlsx::load(&path).unwrap();
+                assert_eq!(read.sheet(0).value(0, 0), before);
+                assert_eq!(read.links[0].cache.get(&(0, 0, 1)), Some(&Value::text(input)));
+                for sid in [0, 2] {
+                    assert!(!read.links[0].cache.contains_key(&(sid, 4, 4)));
+                }
+                assert!(warnings.iter().all(|s| !s.contains("255")));
+                recalc_all_force(&mut read);
+                assert_eq!(read.sheet(0).value(0, 0), before);
+                if i == 1 {
+                    if read.biff8_source.is_none() {
+                        keep_original(&path);
+                        read = xlsx::load(&path).unwrap();
+                    }
+                    assert!(read.biff8_source.is_some());
+                    let raw = std::fs::read(&path).unwrap();
+                    read.links[0].cache.insert((0, 0, 1), Value::text("x".repeat(256)));
+                    read.links[0].refreshed = true;
+                    read.dirty = true;
+                    recalc_all_force(&mut read);
+                    assert_eq!(read.sheet(0).value(0, 0), Value::Number(256.));
+                    assert!(xlsx::save_atomic_with_receipt(&path, &read).is_err());
+                    assert!(read.dirty);
+                    assert_eq!(std::fs::read(&path).unwrap(), raw);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xls_page_text_and_page_number_must_fit_before_any_write() {
+        let temp = dir("xls-page-fields");
+        for original in [false, true] {
+            for field in ["header", "footer", "page"] {
+                for n in 0..4 {
+                    let path = temp.0.join(format!("{original}-{field}-{n}.xls"));
+                    let mut w = Workbook::new_blank();
+                    w.sheet_mut(0).set(0, 0, num(41.));
+                    if original {
+                        xls_write::write(&path, &w).unwrap();
+                        keep_original(&path);
+                        w = xlsx::load(&path).unwrap();
+                        assert!(w.biff8_source.is_some());
+                    }
+                    let before = std::fs::read(&path).ok();
+                    let text =
+                        ["Z".repeat(4096), "Z".repeat(4094) + "😃", "Z".repeat(4095) + "😃", "Z".repeat(4097)]
+                            [n]
+                            .clone();
+                    let value = [2, 65_535, 65_536, 70_000][n];
+                    let sh = w.sheet_mut(0);
+                    match field {
+                        "header" => sh.page.header = text,
+                        "footer" => sh.page.footer = text,
+                        _ => sh.page.first_page_number = Some(value),
+                    }
+                    let expected = sh.page.clone();
+                    sh.layout_dirty = true;
+                    w.dirty = true;
+                    let result = xlsx::save_atomic(&path, &w);
+                    eprintln!("template={original} field={field} n={n} saved={}", result.is_ok());
+                    if n >= 2 {
+                        assert!(result.is_err(), "{field} {original} {n}");
+                        assert_eq!(std::fs::read(&path).ok(), before);
+                    } else {
+                        result.unwrap();
+                        let read = xlsx::load(&path).unwrap();
+                        let actual = &read.sheet(0).page;
+                        assert_eq!(actual.header, expected.header);
+                        assert_eq!(actual.footer, expected.footer);
+                        assert_eq!(actual.first_page_number, expected.first_page_number);
+                    }
+                }
+            }
+        }
+    }
+}
