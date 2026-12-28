@@ -1722,3 +1722,142 @@ mod metadata_scope {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "xml12/package.rs"]
+mod xml12_package;
+
+#[cfg(test)]
+mod xml12_encoding {
+    use super::*;
+
+    // #196
+    #[test]
+    fn bom_boundary_works_in_stored_and_deflated_sheets() {
+        use std::{fs::File, io::Write as _};
+        use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let blank = dir.path().join("base.xlsx");
+        xlsx::save_atomic(&blank, &Workbook::new_blank()).unwrap();
+        let mut archive = ZipArchive::new(File::open(blank).unwrap()).unwrap();
+        for rows in [2u32, 22_222] {
+            let mut raw = format!(r#"<worksheet xmlns="{NS}"><dimension ref="A1:B{rows}"/><sheetData>"#);
+            for r in 1..=rows {
+                write!(raw, r#"<row r="{r}"><c r="A{r}" t="n"><v>{}</v></c>"#, r + 100).unwrap();
+                if r == 1 {
+                    write!(raw, r#"<c r="B1"><f>A1+A{rows}</f><v>{}</v></c>"#, rows + 201).unwrap();
+                }
+                raw.push_str("</row>");
+            }
+            raw.push_str("</sheetData></worksheet>");
+            if rows > 2 {
+                assert!(raw.len() >= 1 << 20);
+            }
+            let sizes = if rows == 2 {
+                vec![1_048_575, 1_048_576, 1_048_577]
+            } else {
+                vec![raw.len() + 3]
+            };
+            for size in sizes {
+                for marker in ["", "\u{feff}"] {
+                    let mut data = format!("{marker}{raw}").into_bytes();
+                    data.resize(size, b' ');
+                    for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+                        let path = dir
+                            .path()
+                            .join(format!("e{rows}-{size}-{}-{method:?}.xlsx", marker.len()));
+                        let mut out = ZipWriter::new(File::create_new(&path).unwrap());
+                        for index in 0..archive.len() {
+                            let part = archive.by_index(index).unwrap();
+                            if part.name().unwrap() == PART {
+                                out.start_file(PART, SimpleFileOptions::default().compression_method(method))
+                                    .unwrap();
+                                out.write_all(&data).unwrap();
+                            } else {
+                                out.raw_copy_file(part).unwrap();
+                            }
+                        }
+                        drop(out.finish().unwrap());
+                        let inspect = || {
+                            let (mut book, diag) = xlsx::load_diag(&path).unwrap();
+                            assert!(
+                                diag.is_complete() && !book.load_incomplete,
+                                "{path:?} {:?}",
+                                diag.problems
+                            );
+                            assert_eq!(book.sheet(0).value(0, 0), Value::Number(101.));
+                            assert_eq!(
+                                book.sheet(0).value(rows - 1, 0),
+                                Value::Number((rows + 100) as f64)
+                            );
+                            assert_eq!(book.sheet(0).value(0, 1), Value::Number((rows + 201) as f64));
+                            sheetcore::formula::recalc_all_force(&mut book);
+                            assert_eq!(book.sheet(0).value(0, 1), Value::Number((rows + 201) as f64));
+                            book
+                        };
+                        let mut book = inspect();
+                        book.sheet_mut(0).set(1, 2, number(438.));
+                        save(&path, &mut book);
+                        assert_eq!(inspect().sheet(0).value(1, 2), Value::Number(438.));
+                        assert!(!xml(&path, PART).starts_with("\u{feff}\u{feff}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // #173
+    #[test]
+    fn inherited_sst_space_is_visible_to_len_before_and_after_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Text("Seed".into()),
+                formula: None,
+            },
+        );
+        let keep = r#" xml:space="preserve""#;
+        let reset = r#" xml:space="default""#;
+        for (i, (root, item, text, val)) in [
+            ("", "", keep, " A "),
+            (keep, "", "", " A "),
+            ("", keep, "", " A "),
+            (keep, "", reset, "A"),
+            (keep, reset, "", "A"),
+            (keep, reset, keep, " A "),
+            (keep, "", r#" v:space="default""#, " A "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("space{i}.xlsx"));
+            xlsx::save_atomic(&path, &seed).unwrap();
+            let sst = format!(
+                r#"<sst xmlns="{NS}" xmlns:v="urn:other"{root}><si{item}><t{text}> A </t></si><si><t> Z </t></si></sst>"#
+            );
+            let sheet = format!(
+                r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>LEN(A1)</f><v>{}</v></c><c r="C1" t="s"><v>1</v></c></row></sheetData></worksheet>"#,
+                val.len()
+            );
+            append_entry(&path, "xl/sharedStrings.xml", sst.as_bytes()).unwrap();
+            append_entry(&path, PART, sheet.as_bytes()).unwrap();
+            let check = || {
+                let (mut b, diag) = xlsx::load_diag(&path).unwrap();
+                assert!(diag.is_complete() && !b.load_incomplete);
+                assert_eq!(b.sheet(0).value(0, 0), Value::Text(val.into()), "case {i}");
+                let sibling = if root == keep { " Z " } else { "Z" };
+                assert_eq!(b.sheet(0).value(0, 2), Value::Text(sibling.into()), "case {i}");
+                sheetcore::formula::recalc_all_force(&mut b);
+                assert_eq!(b.sheet(0).value(0, 1), Value::Number(val.len() as f64));
+                b
+            };
+            let mut b = check();
+            b.sheet_mut(0).set(3, 0, number(42.));
+            save(&path, &mut b);
+            assert_eq!(check().sheet(0).value(3, 0), Value::Number(42.));
+        }
+    }
+}

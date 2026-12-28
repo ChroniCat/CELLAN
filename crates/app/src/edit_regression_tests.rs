@@ -26807,3 +26807,6 @@ fn m3_programmatic_selection_shortcuts_and_jumps_honor_select_locked_and_unlocke
         );
     }
 }
+
+#[cfg(test)]
+mod xml12_ui;
