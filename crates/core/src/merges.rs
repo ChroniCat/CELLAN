@@ -319,7 +319,11 @@ pub(crate) fn parse_layout_with_palettes(
     let mut column_levels = ColumnRuns::default();
     let mut column_styles = ColumnRuns::default();
     let mut defined_through = 0;
-    let mut ext_depth = 0usize;
+    let mut depth = 0usize;
+    let mut worksheet = false;
+    let mut scope = crate::xlsx::sheets::PartNamespace::default();
+    let mut in_filter = table_range.is_some();
+    let mut in_views = false;
     let mut r = Reader::from_str(xml);
     loop {
         match r.read_event() {
@@ -331,21 +335,33 @@ pub(crate) fn parse_layout_with_palettes(
                 };
                 let nm = e.name();
                 let name = nm.as_ref();
-                if ext_depth > 0 {
+                let parent = depth;
+                depth += usize::from(is_start);
+                // No namespace lookup per cell or row. Only the primary view
+                // and filter subtrees need per-element bindings here.
+                if !in_filter && !in_views && matches!(name, "c" | "v" | "f" | "t" | "is" | "r") {
+                    continue;
+                }
+                let local = e.local_name();
+                let tag = local.as_ref();
+                if parent == 0 && tag == "worksheet" {
+                    worksheet = scope.set_root(e).is_ok();
+                    continue;
+                }
+                let section = matches!(tag, "sheetViews" | "autoFilter");
+                if matches!(tag, "extLst" | "customSheetViews")
+                    || (worksheet && (section || in_filter || in_views)
+                        && ((section && parent != 1) || !scope.enter(e, is_start).unwrap_or(false)))
+                {
                     if is_start {
-                        ext_depth += 1;
+                        depth -= 1;
+                        if r.read_to_end(e.name()).is_err() { break; }
                     }
                     continue;
                 }
-                if name == "extLst" || name.ends_with(":extLst") {
-                    if is_start {
-                        ext_depth = 1;
-                    }
-                    continue;
-                }
-                // Fast-skip 95%+ of worksheet tags (`<c>`, `<v>`, `<f>`, `<t>`, `<is>`, `<r>`).
-                if matches!(name, "c" | "v" | "f" | "t" | "is" | "r") {
-                    continue;
+                if (worksheet || parent == 0) && section {
+                    in_filter = is_start && tag == "autoFilter";
+                    in_views = is_start && tag == "sheetViews";
                 }
                 if name == "row" || name.ends_with(":row") {
                     let mut idx = 0u32;
@@ -625,35 +641,35 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                     }
-                } else if name.ends_with("autoFilter") && table_range.is_none() {
+                } else if tag == "autoFilter" && table_range.is_none() {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("ref") {
+                        if a.key.as_ref() == "ref" {
                             let v = crate::model::xml_unescape(&a.value.to_string());
                             if let Some(rect) = crate::cf::parse_sqref(&v).into_iter().next() {
                                 af_range = Some(rect);
                             }
                         }
                     }
-                } else if name.ends_with("filterColumn") {
+                } else if in_filter && tag == "filterColumn" {
                     cur_custom_and = false;
                     cur_col = None;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("colId") {
+                        if a.key.as_ref() == "colId" {
                             cur_col = crate::model::xml_unescape(&a.value.to_string()).parse().ok()
                                 .filter(|&col| af_range.is_some_and(|(_, left, _, right)| {
                                     left.checked_add(col).is_some_and(|absolute| absolute <= right)
                                 }));
                         }
                     }
-                } else if name.ends_with("customFilters") {
+                } else if in_filter && tag == "customFilters" {
                     cur_custom_and = false;
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("and") {
+                        if a.key.as_ref() == "and" {
                             let v = crate::model::xml_unescape(&a.value.to_string());
                             cur_custom_and = v == "1" || v.eq_ignore_ascii_case("true");
                         }
                     }
-                } else if name.ends_with("top10") {
+                } else if in_filter && tag == "top10" {
                     if let (Some(col), Some(range)) = (cur_col, af_range) {
                         let mut top = true;
                         let mut percent = false;
@@ -661,11 +677,11 @@ pub(crate) fn parse_layout_with_palettes(
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("top") {
+                            if k == "top" {
                                 top = v != "0" && !v.eq_ignore_ascii_case("false");
-                            } else if k.ends_with("percent") {
+                            } else if k == "percent" {
                                 percent = v == "1" || v.eq_ignore_ascii_case("true");
-                            } else if k.ends_with("val") {
+                            } else if k == "val" {
                                 count = v.parse::<f64>().map(|x| x.round().max(1.0) as u32).unwrap_or(10);
                             }
                         }
@@ -673,10 +689,10 @@ pub(crate) fn parse_layout_with_palettes(
                             af_top_filters.insert(key, crate::sort_filter::TopFilter { top, count, percent });
                         }
                     }
-                } else if name.ends_with("dynamicFilter") {
+                } else if in_filter && tag == "dynamicFilter" {
                     if let (Some(col), Some(range)) = (cur_col, af_range) {
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref().ends_with("type") {
+                            if a.key.as_ref() == "type" {
                                 let v = crate::model::xml_unescape(&a.value.to_string());
                                 if let Some(df) = crate::sort_filter::DynamicFilter::from_ooxml(&v) {
                                     if let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384) {
@@ -686,7 +702,7 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                     }
-                } else if name.ends_with("customFilter") {
+                } else if in_filter && tag == "customFilter" {
                     // OOXML 标准：文本筛选使用 equal/notEqual + *通配符；Between 为 Ge + Le 两条 and="1"
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
@@ -696,9 +712,9 @@ pub(crate) fn parse_layout_with_palettes(
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("operator") {
+                            if k == "operator" {
                                 op_s = v;
-                            } else if k.ends_with("val") {
+                            } else if k == "val" {
                                 val = v;
                             }
                         }
@@ -722,13 +738,13 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                     }
-                } else if name == "filters" || name.ends_with(":filters") {
+                } else if in_filter && tag == "filters" {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
                     {
                         af_lists.insert(key);
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref().ends_with("blank") {
+                            if a.key.as_ref() == "blank" {
                                 let v = crate::model::xml_unescape(&a.value.to_string());
                                 if v == "1" || v.eq_ignore_ascii_case("true") {
                                     af_allows.entry(key).or_default().insert(String::new());
@@ -736,12 +752,12 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                     }
-                } else if name == "filter" || name.ends_with(":filter") {
+                } else if in_filter && tag == "filter" {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
                     {
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref().ends_with("val") {
+                            if a.key.as_ref() == "val" {
                                 let v = crate::model::xml_unescape(&a.value.to_string());
                                 af_allows
                                     .entry(key)
@@ -750,7 +766,7 @@ pub(crate) fn parse_layout_with_palettes(
                             }
                         }
                     }
-                } else if name.ends_with("dateGroupItem") {
+                } else if in_filter && tag == "dateGroupItem" {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
                     {
@@ -761,13 +777,13 @@ pub(crate) fn parse_layout_with_palettes(
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("year") {
+                            if k == "year" {
                                 year = v.parse().ok();
-                            } else if k.ends_with("month") {
+                            } else if k == "month" {
                                 month = v.parse().ok();
-                            } else if k.ends_with("day") {
+                            } else if k == "day" {
                                 day = v.parse().ok();
-                            } else if k.ends_with("dateTimeGrouping") {
+                            } else if k == "dateTimeGrouping" {
                                 grouping = v;
                             }
                         }
@@ -780,7 +796,7 @@ pub(crate) fn parse_layout_with_palettes(
                             af_date_groups.entry(key).or_default().push(item);
                         }
                     }
-                } else if name.ends_with("colorFilter") {
+                } else if in_filter && tag == "colorFilter" {
                     if let (Some(col), Some(range)) = (cur_col, af_range)
                         && let Some(key) = range.1.checked_add(col).filter(|&k| k < 16_384)
                     {
@@ -790,11 +806,11 @@ pub(crate) fn parse_layout_with_palettes(
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
                             let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("dxfId") {
+                            if k == "dxfId" {
                                 dxf_id = v.parse().ok();
                             } else if k == "cln:colors" {
                                 colors = serde_json::from_str::<Vec<crate::sort_filter::ColorFilter>>(&v).ok();
-                            } else if k.ends_with("cellColor") {
+                            } else if k == "cellColor" {
                                 cell_color = v != "0" && !v.eq_ignore_ascii_case("false");
                             }
                         }
@@ -850,9 +866,18 @@ pub(crate) fn parse_layout_with_palettes(
                 }
             }
             Ok(Event::End(e)) => {
-                if ext_depth > 0 {
-                    ext_depth -= 1;
-                } else if in_primary_sheet_view {
+                depth = depth.saturating_sub(1);
+                if in_filter && e.local_name().as_ref() == "filterColumn" {
+                    cur_col = None;
+                }
+                if worksheet && (in_filter || in_views) {
+                    scope.leave();
+                    if depth == 1 {
+                        in_filter = false;
+                        in_views = false;
+                    }
+                }
+                if in_primary_sheet_view {
                     let nm = e.name();
                     let name = nm.as_ref();
                     if name == "sheetView" || name.ends_with(":sheetView") {

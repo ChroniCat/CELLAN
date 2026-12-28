@@ -4,6 +4,7 @@
 //! 兼容 Excel、WPS 以及 CELLAN 自身保存的数据透视表；解析容错，单个不支持的高级特性不会阻断打开。
 
 use crate::package_rels::part_for as rels_path;
+use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::Workbook;
 use crate::pivot::Agg;
 use crate::pivot_engine::{
@@ -31,7 +32,7 @@ fn raw_attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
 
 /// Attribute text with Excel's `_x000a_` escapes resolved.
 fn text_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
-    node.attribute(name).map(|text| crate::xlsx::decode_xstring(text).into_owned())
+    node.unqualified_attr(name).map(|text| crate::xlsx::decode_xstring(text).into_owned())
 }
 
 fn rel_id_attr(e: &BytesStart<'_>) -> Option<String> {
@@ -570,278 +571,99 @@ fn parse_pivot_table_xml(
     styles: &crate::pivot_xml::number_formats::PivotStyles,
     mut load_cache: impl FnMut(u32) -> Option<std::sync::Arc<ParsedCache>>,
 ) -> Option<PivotTableModel> {
-    let mut reader = Reader::from_reader(xml);
-    let mut name = "数据透视表".to_string();
-    let mut cache_id: u32 = 0;
-    let mut compact = false;
-    let mut data_caption = "值".to_owned();
-    let mut grand_total_caption: Option<String> = None;
-    let mut data_on_rows = false;
-    let mut preserve_formatting = true;
-    let mut show_drill = true;
-    let mut show_headers = true;
-    let mut outline = true;
-    let mut row_grand = true;
-    let mut col_grand = true;
-    let mut empty_caption = String::new();
-    let mut page_wrap: u32 = 0;
-    let mut page_over_then_down = false;
-    let mut show_drop_downs = true;
-    let mut loc_rect: Option<(u32, u32, u32, u32)> = None;
-    let mut loc_first_header_row: Option<u32> = None;
-    let mut loc_first_data_row: Option<u32> = None;
-    let mut loc_first_data_col: Option<u32> = None;
-    let mut loc_row_page_count: Option<u32> = None;
-    let mut loc_col_page_count: Option<u32> = None;
-    let mut has_style_info = false;
-    let mut raw_style_name: Option<String> = None;
-    let mut style_theme = PivotStyleTheme::Blue;
-    let mut show_row_headers = true;
-    let mut show_col_headers = true;
-    let mut show_last_column = true;
-    let mut banded_rows = false;
-    let mut banded_cols = false;
-
-    let mut pivot_fields: Vec<RawPivotField> = Vec::new();
-    let mut row_field_ids: Vec<i32> = Vec::new();
-    let mut col_field_ids: Vec<i32> = Vec::new();
-    let mut page_fields: Vec<(usize, Option<usize>)> = Vec::new();
-    let mut data_fields = Vec::new();
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Sec {
-        None,
-        PivotFields,
-        RowFields,
-        ColFields,
-        PageFields,
-        DataFields,
+    // The options below already require the definition document. Resolve
+    // physical fields once. An x14:pivotField belongs to its enclosing field.
+    use crate::xml_scope::child;
+    fn records<'a, 'i>(
+        parent: roxmltree::Node<'a, 'i>,
+        list: &str,
+        item: &'static str,
+    ) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> + use<'a, 'i> {
+        let ns = parent.tag_name().namespace();
+        child(parent, list).into_iter().flat_map(|n| n.children())
+            .filter(move |n| n.has_tag_name(item) && n.tag_name().namespace() == ns)
     }
-    let mut sec = Sec::None;
-
-    let parse_location = |e: &BytesStart<'_>,
-                          loc_rect: &mut Option<(u32, u32, u32, u32)>,
-                          fhr: &mut Option<u32>,
-                          fdr: &mut Option<u32>,
-                          fdc: &mut Option<u32>,
-                          rpc: &mut Option<u32>,
-                          cpc: &mut Option<u32>| {
-        if let Some(rf) = attr(e, "ref") {
-            *loc_rect = parse_a1_range(&rf);
-        }
-        if let Some(v) = attr(e, "firstHeaderRow").and_then(|s| s.parse().ok()) {
-            *fhr = Some(v);
-        }
-        if let Some(v) = attr(e, "firstDataRow").and_then(|s| s.parse().ok()) {
-            *fdr = Some(v);
-        }
-        if let Some(v) = attr(e, "firstDataCol").and_then(|s| s.parse().ok()) {
-            *fdc = Some(v);
-        }
-        if let Some(v) = attr(e, "rowPageCount").and_then(|s| s.parse().ok()) {
-            *rpc = Some(v);
-        }
-        if let Some(v) = attr(e, "colPageCount").and_then(|s| s.parse().ok()) {
-            *cpc = Some(v);
-        }
-    };
-
-    let parse_style_info = |e: &BytesStart<'_>,
-                            has_style_info: &mut bool,
-                            raw_style_name: &mut Option<String>,
-                            style_theme: &mut PivotStyleTheme,
-                            show_row_headers: &mut bool,
-                            show_col_headers: &mut bool,
-                            show_last_column: &mut bool,
-                            banded_rows: &mut bool,
-                            banded_cols: &mut bool| {
-        *has_style_info = true;
-        *raw_style_name = attr(e, "name");
-        *style_theme = PivotStyleTheme::from_ooxml_name(raw_style_name.as_deref());
-        *show_row_headers = attr(e, "showRowHeaders").as_deref() == Some("1");
-        *show_col_headers = attr(e, "showColHeaders").as_deref() == Some("1");
-        *show_last_column = attr(e, "showLastColumn").as_deref() == Some("1");
-        *banded_rows = attr(e, "showRowStripes").as_deref() == Some("1");
-        *banded_cols = attr(e, "showColStripes").as_deref() == Some("1");
-    };
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "pivotTableDefinition" => {
-                    if let Some(caption) = attr(&e, "dataCaption") {
-                        data_caption = caption;
-                    }
-                    if let Some(gc) = attr(&e, "grandTotalCaption").filter(|s| !s.is_empty()) {
-                        grand_total_caption = Some(gc);
-                    }
-                    data_on_rows = matches!(attr(&e, "dataOnRows").as_deref(), Some("1" | "true"));
-                    preserve_formatting = !matches!(attr(&e, "preserveFormatting").as_deref(), Some("0" | "false"));
-                    show_drill = !matches!(attr(&e, "showDrill").as_deref(), Some("0" | "false"));
-                    show_headers = !matches!(attr(&e, "showHeaders").as_deref(), Some("0" | "false"));
-                    if let Some(n) = attr(&e, "name") {
-                        name = n;
-                    }
-                    if let Some(c) = attr(&e, "cacheId").and_then(|s| s.parse().ok()) {
-                        cache_id = c;
-                    }
-                    compact = !matches!(attr(&e, "compact").as_deref(), Some("0" | "false"));
-                    outline = attr(&e, "outline").as_deref() != Some("0");
-                    row_grand = attr(&e, "rowGrandTotals").as_deref() != Some("0");
-                    col_grand = attr(&e, "colGrandTotals").as_deref() != Some("0");
-                    if let Some(mc) = attr(&e, "missingCaption") {
-                        empty_caption = mc;
-                    }
-                    if let Some(pw) = attr(&e, "pageWrap").and_then(|s| s.parse().ok()) {
-                        page_wrap = pw;
-                    }
-                    page_over_then_down = attr(&e, "pageOverThenDown").as_deref() == Some("1");
-                    show_drop_downs = attr(&e, "showDropDowns").as_deref() != Some("0");
-                }
-                "location" => {
-                    parse_location(
-                        &e,
-                        &mut loc_rect,
-                        &mut loc_first_header_row,
-                        &mut loc_first_data_row,
-                        &mut loc_first_data_col,
-                        &mut loc_row_page_count,
-                        &mut loc_col_page_count,
-                    );
-                }
-                "pivotFields" => sec = Sec::PivotFields,
-                "rowFields" => sec = Sec::RowFields,
-                "colFields" => sec = Sec::ColFields,
-                "pageFields" => sec = Sec::PageFields,
-                "dataFields" => sec = Sec::DataFields,
-                "pivotField" if sec == Sec::PivotFields => {
-                    let sort_desc = attr(&e, "sortType").as_deref() == Some("descending");
-                    let subtotal_off = attr(&e, "defaultSubtotal").as_deref() == Some("0");
-                    let outline_attr = attr(&e, "outline").map(|s| s != "0");
-                    pivot_fields.push(RawPivotField {
-                        item_indices: Vec::new(),
-                        hidden_indices: Vec::new(),
-                        page_multiple: matches!(attr(&e, "multipleItemSelectionAllowed").as_deref(), Some("1" | "true")),
-                        sort_desc,
-                        subtotal_off,
-                        outline_attr,
-                    });
-                }
-                "pivotTableStyleInfo" => {
-                    parse_style_info(
-                        &e,
-                        &mut has_style_info,
-                        &mut raw_style_name,
-                        &mut style_theme,
-                        &mut show_row_headers,
-                        &mut show_col_headers,
-                        &mut show_last_column,
-                        &mut banded_rows,
-                        &mut banded_cols,
-                    );
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "location" => {
-                    parse_location(
-                        &e,
-                        &mut loc_rect,
-                        &mut loc_first_header_row,
-                        &mut loc_first_data_row,
-                        &mut loc_first_data_col,
-                        &mut loc_row_page_count,
-                        &mut loc_col_page_count,
-                    );
-                }
-                "pivotField" if sec == Sec::PivotFields => {
-                    let sort_desc = attr(&e, "sortType").as_deref() == Some("descending");
-                    let subtotal_off = attr(&e, "defaultSubtotal").as_deref() == Some("0");
-                    let outline_attr = attr(&e, "outline").map(|s| s != "0");
-                    pivot_fields.push(RawPivotField {
-                        item_indices: Vec::new(),
-                        hidden_indices: Vec::new(),
-                        page_multiple: matches!(attr(&e, "multipleItemSelectionAllowed").as_deref(), Some("1" | "true")),
-                        sort_desc,
-                        subtotal_off,
-                        outline_attr,
-                    });
-                }
-                "item" if sec == Sec::PivotFields => {
-                    if let Some(pf) = pivot_fields.last_mut() {
-                        pf.item_indices
-                            .push(attr(&e, "x").and_then(|s| s.parse().ok()));
-                    }
-                    if attr(&e, "h").as_deref() == Some("1")
-                        && let Some(x) = attr(&e, "x").and_then(|s| s.parse::<usize>().ok())
-                        && let Some(pf) = pivot_fields.last_mut()
-                    {
-                        pf.hidden_indices.push(x);
-                    }
-                }
-                "field" if sec == Sec::RowFields => {
-                    if let Some(x) = attr(&e, "x").and_then(|s| s.parse::<i32>().ok()) {
-                        row_field_ids.push(x);
-                    }
-                }
-                "field" if sec == Sec::ColFields => {
-                    if let Some(x) = attr(&e, "x").and_then(|s| s.parse::<i32>().ok()) {
-                        col_field_ids.push(x);
-                    }
-                }
-                "pageField" if sec == Sec::PageFields => {
-                    if let Some(fld) = attr(&e, "fld").and_then(|s| s.parse::<usize>().ok()) {
-                        let item = attr(&e, "item").and_then(|s| s.parse::<usize>().ok());
-                        page_fields.push((fld, item));
-                    }
-                }
-                "pivotTableStyleInfo" => {
-                    parse_style_info(
-                        &e,
-                        &mut has_style_info,
-                        &mut raw_style_name,
-                        &mut style_theme,
-                        &mut show_row_headers,
-                        &mut show_col_headers,
-                        &mut show_last_column,
-                        &mut banded_rows,
-                        &mut banded_cols,
-                    );
-                }
-                _ => {}
-            },
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "pivotFields" | "rowFields" | "colFields" | "pageFields" | "dataFields" => {
-                    sec = Sec::None;
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
-    let _ = loc_first_header_row;
-    let style_name = if has_style_info {
-        // `<pivotTableStyleInfo .../>` 存在但无 name 属性在 Excel 中表示「无样式（None）」
-        match raw_style_name {
-            Some(s) if !s.is_empty() => Some(s),
-            _ => {
-                style_theme = PivotStyleTheme::Minimal;
-                Some(String::new())
-            }
-        }
-    } else if let Some(def) = styles.default_style.as_deref() {
-        style_theme = PivotStyleTheme::from_ooxml_name(Some(def));
-        Some(def.to_string())
-    } else {
-        None
-    };
-
     let xml_text = std::str::from_utf8(xml).ok()?;
     let document = roxmltree::Document::parse(xml_text).ok()?;
+    let root = document.root_element();
+    let on = |v: Option<&str>| matches!(v, Some("1" | "true"));
+    let off = |v: Option<&str>| matches!(v, Some("0" | "false"));
+    let name = text_attr(root, "name").unwrap_or_else(|| "数据透视表".to_owned());
+    let cache_id = root.unqualified_attr("cacheId").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let compact = !off(root.unqualified_attr("compact"));
+    let data_caption = text_attr(root, "dataCaption").unwrap_or_else(|| "值".to_owned());
+    let grand_total_caption = text_attr(root, "grandTotalCaption").filter(|s| !s.is_empty());
+    let data_on_rows = on(root.unqualified_attr("dataOnRows"));
+    let preserve_formatting = !off(root.unqualified_attr("preserveFormatting"));
+    let show_drill = !off(root.unqualified_attr("showDrill"));
+    let show_headers = !off(root.unqualified_attr("showHeaders"));
+    let outline = !off(root.unqualified_attr("outline"));
+    let row_grand = !off(root.unqualified_attr("rowGrandTotals"));
+    let col_grand = !off(root.unqualified_attr("colGrandTotals"));
+    let empty_caption = text_attr(root, "missingCaption").unwrap_or_default();
+    let page_wrap = root.unqualified_attr("pageWrap").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let page_over_then_down = on(root.unqualified_attr("pageOverThenDown"));
+    let show_drop_downs = !off(root.unqualified_attr("showDropDowns"));
+
+    let location = child(root, "location")?;
+    let rect = parse_a1_range(location.unqualified_attr("ref")?)?;
+    let loc_num = |key| location.unqualified_attr(key).and_then(|s| s.parse::<u32>().ok());
+    let loc_first_data_row = loc_num("firstDataRow");
+    let loc_first_data_col = loc_num("firstDataCol");
+    let loc_row_page_count = loc_num("rowPageCount");
+    let loc_col_page_count = loc_num("colPageCount");
+
+    let info = child(root, "pivotTableStyleInfo");
+    let style_flag = |key, default| info.map_or(default, |s| on(s.unqualified_attr(key)));
+    let show_row_headers = style_flag("showRowHeaders", true);
+    let show_col_headers = style_flag("showColHeaders", true);
+    let show_last_column = style_flag("showLastColumn", true);
+    let banded_rows = style_flag("showRowStripes", false);
+    let banded_cols = style_flag("showColStripes", false);
+    // A present style element with no name means "none", unlike an absent one.
+    let style_name = match info {
+        Some(s) => Some(text_attr(s, "name").unwrap_or_default()),
+        None => styles.default_style.clone(),
+    };
+    let style_theme = match style_name.as_deref() {
+        Some("") => PivotStyleTheme::Minimal,
+        Some(name) => PivotStyleTheme::from_ooxml_name(Some(name)),
+        None => PivotStyleTheme::Blue,
+    };
+
+    let native_fields = records(root, "pivotFields", "pivotField").collect::<Vec<_>>();
+    let mut pivot_fields = Vec::with_capacity(native_fields.len());
+    for &field in &native_fields {
+        let mut pf = RawPivotField {
+            item_indices: Vec::new(),
+            hidden_indices: Vec::new(),
+            page_multiple: on(field.unqualified_attr("multipleItemSelectionAllowed")),
+            sort_desc: field.unqualified_attr("sortType") == Some("descending"),
+            subtotal_off: off(field.unqualified_attr("defaultSubtotal")),
+            outline_attr: field.unqualified_attr("outline").map(|s| !off(Some(s))),
+        };
+        for item in records(field, "items", "item") {
+            let index = item.unqualified_attr("x").and_then(|v| v.parse::<usize>().ok());
+            pf.item_indices.push(index);
+            if let Some(i) = index && on(item.unqualified_attr("h")) {
+                pf.hidden_indices.push(i);
+            }
+        }
+        pivot_fields.push(pf);
+    }
+    let axis_fields = |list| records(root, list, "field")
+        .filter_map(|f| f.unqualified_attr("x")?.parse::<i32>().ok()).collect::<Vec<_>>();
+    let row_field_ids = axis_fields("rowFields");
+    let col_field_ids = axis_fields("colFields");
+    let page_fields = records(root, "pageFields", "pageField").filter_map(|p| {
+        let fld = p.unqualified_attr("fld")?.parse::<usize>().ok()?;
+        let item = p.unqualified_attr("item").and_then(|v| v.parse::<usize>().ok());
+        Some((fld, item))
+    }).collect::<Vec<_>>();
+    let mut data_fields = Vec::new();
     let hide_values_row = document.descendants().any(|n| {
         n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotTableDefinition"))
-            && matches!(n.attribute("hideValuesRow"), Some("1" | "true"))
+            && matches!(n.unqualified_attr("hideValuesRow"), Some("1" | "true"))
     });
     let calc_items: Vec<(String, String)> = document
         .descendants()
@@ -856,52 +678,45 @@ fn parse_pivot_table_xml(
     let refresh_policy = document.descendants().find(|n| {
         n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "refreshPolicy"))
     });
-    if let Some(fields) = document
-        .root_element()
-        .children()
-        .find(|n| n.has_tag_name("dataFields"))
-    {
-        for n in fields.children().filter(|n| n.has_tag_name("dataField")) {
-            let Some(fld) = n.attribute("fld").and_then(|v| v.parse::<usize>().ok()) else {
-                continue;
-            };
-            let agg = Agg::from_ooxml_subtotal(n.attribute("subtotal"));
-            let label = text_attr(n, "name");
-            let show_as = ShowAs::from_ooxml(
-                n.descendants()
-                    .find_map(|child| child.attribute("pivotShowAs"))
-                    .or_else(|| n.attribute("showDataAs")),
-            );
-            let base: Option<(usize, usize)> = matches!(
-                show_as,
-                ShowAs::DifferencePrev
-                    | ShowAs::PercentDifferencePrev
-                    | ShowAs::PercentOfItem
-                    | ShowAs::PercentOfParent
-                    | ShowAs::RunningTotal
-                    | ShowAs::PercentRunningTotal
-                    | ShowAs::RankAsc
-                    | ShowAs::RankDesc
-            )
-            .then(|| {
-                Some((
-                    n.attribute("baseField")?.parse().ok()?,
-                    n.attribute("baseItem").unwrap_or("0").parse().ok()?,
-                ))
-            })
-            .flatten();
-            let number_format = n.attribute("numFmtId").and_then(|v| v.parse().ok()).and_then(|id| styles.code(id));
-            data_fields.push((fld, agg, label, show_as, base, number_format));
-        }
+    for n in records(root, "dataFields", "dataField") {
+        let Some(fld) = n.unqualified_attr("fld").and_then(|v| v.parse::<usize>().ok()) else {
+            continue;
+        };
+        let agg = Agg::from_ooxml_subtotal(n.unqualified_attr("subtotal"));
+        let label = text_attr(n, "name");
+        let show_as = ShowAs::from_ooxml(
+            n.descendants()
+                .find_map(|child| child.unqualified_attr("pivotShowAs"))
+                .or_else(|| n.unqualified_attr("showDataAs")),
+        );
+        let base: Option<(usize, usize)> = matches!(
+            show_as,
+            ShowAs::DifferencePrev
+                | ShowAs::PercentDifferencePrev
+                | ShowAs::PercentOfItem
+                | ShowAs::PercentOfParent
+                | ShowAs::RunningTotal
+                | ShowAs::PercentRunningTotal
+                | ShowAs::RankAsc
+                | ShowAs::RankDesc
+        )
+        .then(|| {
+            Some((
+                n.unqualified_attr("baseField")?.parse().ok()?,
+                n.unqualified_attr("baseItem").unwrap_or("0").parse().ok()?,
+            ))
+        })
+        .flatten();
+        let number_format = n.unqualified_attr("numFmtId").and_then(|v| v.parse().ok()).and_then(|id| styles.code(id));
+        data_fields.push((fld, agg, label, show_as, base, number_format));
     }
-    let rect = loc_rect?;
     let cache = load_cache(cache_id)?;
     let (_, c1, _, c2) = cache.source_rect;
     let n_src_cols = (c2.saturating_sub(c1) + 1) as usize;
 
     let aliases: HashMap<usize, usize> = document.descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "axis")))
-        .filter_map(|n| Some((n.attribute("field")?.parse().ok()?, n.attribute("groupedField")?.parse().ok()?))).collect();
+        .filter_map(|n| Some((n.unqualified_attr("field")?.parse().ok()?, n.unqualified_attr("groupedField")?.parse().ok()?))).collect();
     let item_captions = crate::pivot_groups::captioned_axes(&document, &cache.fields);
     let axis_group = |fi: usize| cache.groups.get(aliases.get(&fi).unwrap_or(&fi)).or_else(|| item_captions.get(&fi));
     let parse_axis = |ids: &[i32]| {
@@ -932,14 +747,12 @@ fn parse_pivot_table_xml(
     let (rows, mut row_ext, row_axis_ids) = parse_axis(&row_field_ids);
     let (cols, mut col_ext, col_axis_ids) = parse_axis(&col_field_ids);
 
-    let native_fields = document.root_element().children().find(|n| n.has_tag_name("pivotFields"))
-        .into_iter().flat_map(|n| n.children().filter(|f| f.has_tag_name("pivotField"))).collect::<Vec<_>>();
     let mut cellan_manual_orders: HashMap<usize, Vec<String>> = HashMap::new();
     for mo in document
         .descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "manualOrder")))
     {
-        if let Some(fld) = mo.attribute("fld").and_then(|s| s.parse::<usize>().ok()) {
+        if let Some(fld) = mo.unqualified_attr("fld").and_then(|s| s.parse::<usize>().ok()) {
             let keys: Vec<String> = mo
                 .children()
                 .filter(|c| c.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "item")))
@@ -956,7 +769,7 @@ fn parse_pivot_table_xml(
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "itemCaption")))
     {
         if let (Some(fld), Some(key), Some(cap)) = (
-            ic.attribute("fld").and_then(|s| s.parse::<usize>().ok()),
+            ic.unqualified_attr("fld").and_then(|s| s.parse::<usize>().ok()),
             text_attr(ic, "key"),
             text_attr(ic, "caption"),
         ) && !cap.is_empty()
@@ -977,9 +790,8 @@ fn parse_pivot_table_xml(
         }
         let mut raw_item_keys: Vec<String> = Vec::new();
         let mut raw_item_indices: Vec<usize> = Vec::new();
-        for item in pf.children().filter(|n| n.has_tag_name("items")).flat_map(|n| n.children())
-            .filter(|n| n.has_tag_name("item")) {
-            let Some(i) = item.attribute("x").and_then(|x| x.parse::<usize>().ok()) else { continue };
+        for item in records(*pf, "items", "item") {
+            let Some(i) = item.unqualified_attr("x").and_then(|x| x.parse::<usize>().ok()) else { continue };
             raw_item_indices.push(i);
             let resolved_key = if let Some(group) = axis_group(idx) {
                 group.keys.get(i).and_then(|v| v.first()).cloned()
@@ -995,7 +807,7 @@ fn parse_pivot_table_xml(
                     ext.item_captions.insert(k.clone(), n_cap);
                 }
             }
-            if matches!(item.attribute("sd"), Some("0" | "false")) {
+            if matches!(item.unqualified_attr("sd"), Some("0" | "false")) {
                 if let Some(group) = axis_group(idx) {
                     if let Some(keys) = group.keys.get(i) { ext.collapsed_items.extend(keys.iter().cloned()); }
                 } else if let Some(key) = cache.fields.get(idx).and_then(|f| f.1.get(i)) {
@@ -1009,7 +821,7 @@ fn parse_pivot_table_xml(
             }
         }
         // The attribute defaults to true, and Excel leaves it out when the option is on.
-        ext.show_all_items = !matches!(pf.attribute("showAll"), Some("0" | "false"));
+        ext.show_all_items = !matches!(pf.unqualified_attr("showAll"), Some("0" | "false"));
         let mut custom_subs = Vec::new();
         for &(attr_name, agg) in &[
             ("sumSubtotal", Agg::Sum),
@@ -1024,7 +836,7 @@ fn parse_pivot_table_xml(
             ("varSubtotal", Agg::Var),
             ("varPSubtotal", Agg::VarP),
         ] {
-            if matches!(pf.attribute(attr_name), Some("1" | "true")) {
+            if matches!(pf.unqualified_attr(attr_name), Some("1" | "true")) {
                 custom_subs.push(agg);
             }
         }
@@ -1033,15 +845,15 @@ fn parse_pivot_table_xml(
         } else if !ext.show_subtotal {
             ext.set_subtotal_mode(crate::pivot_engine::SubtotalMode::None);
         }
-        ext.blank_line = matches!(pf.attribute("insertBlankRow"), Some("1" | "true"));
+        ext.blank_line = matches!(pf.unqualified_attr("insertBlankRow"), Some("1" | "true"));
         ext.repeat_labels = pf.descendants().any(|n|
             n.has_tag_name(("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "pivotField"))
-            && matches!(n.attribute("fillDownLabels"), Some("1" | "true")));
+            && matches!(n.unqualified_attr("fillDownLabels"), Some("1" | "true")));
         let measure = pf.children().find(|n| n.has_tag_name("autoSortScope"))
-            .and_then(|n| n.descendants().find(|n| n.has_tag_name("reference") && n.attribute("field") == Some("4294967294")))
+            .and_then(|n| n.descendants().find(|n| n.has_tag_name("reference") && n.unqualified_attr("field") == Some("4294967294")))
             .and_then(|n| n.children().find(|x| x.has_tag_name("x")))
-            .and_then(|x| x.attribute("v").unwrap_or("0").parse::<usize>().ok());
-        ext.sort = match (pf.attribute("sortType"), measure) {
+            .and_then(|x| x.unqualified_attr("v").unwrap_or("0").parse::<usize>().ok());
+        ext.sort = match (pf.unqualified_attr("sortType"), measure) {
             (Some("ascending"), Some(i)) => FieldSortMode::ValueAsc(i),
             (Some("descending"), Some(i)) => FieldSortMode::ValueDesc(i),
             (Some("manual"), _) => {
@@ -1064,7 +876,7 @@ fn parse_pivot_table_xml(
     for filter in document.root_element().children().filter(|n| n.has_tag_name("filters"))
         .flat_map(|n| n.children().filter(|f| f.has_tag_name("filter")))
     {
-        let Some(field) = filter.attribute("fld").and_then(|f| f.parse::<usize>().ok()) else { continue };
+        let Some(field) = filter.unqualified_attr("fld").and_then(|f| f.parse::<usize>().ok()) else { continue };
         let Some((_, ext)) = row_axis_ids.iter().zip(&mut row_ext).chain(col_axis_ids.iter().zip(&mut col_ext))
             .find(|(idx, _)| **idx == field) else { continue };
         if let Some(date) = crate::pivot_field_filter::date::read_filter(filter, wb.date_system) {
@@ -1081,19 +893,19 @@ fn parse_pivot_table_xml(
             else { ext.label_filter = Some(condition); }
             continue;
         }
-        let mode = match filter.attribute("type") {
+        let mode = match filter.unqualified_attr("type") {
             Some("count") => crate::pivot_engine::TopNMode::Items,
             Some("percent") => crate::pivot_engine::TopNMode::Percent,
             Some("sum") => crate::pivot_engine::TopNMode::Sum,
             _ => continue,
         };
         let Some(top) = filter.descendants().find(|n| n.has_tag_name("top10")) else { continue };
-        let Some(threshold) = top.attribute("val").and_then(|v| v.parse().ok()).filter(|&n| mode.valid_threshold(n)) else { continue };
+        let Some(threshold) = top.unqualified_attr("val").and_then(|v| v.parse().ok()).filter(|&n| mode.valid_threshold(n)) else { continue };
         ext.top_n = Some(TopNFilter {
-                kind: if matches!(top.attribute("top"), Some("0" | "false")) { TopNKind::Bottom } else { TopNKind::Top },
+                kind: if matches!(top.unqualified_attr("top"), Some("0" | "false")) { TopNKind::Bottom } else { TopNKind::Top },
                 mode,
                 threshold,
-                value_idx: filter.attribute("iMeasureFld").and_then(|v| v.parse().ok()).unwrap_or(0),
+                value_idx: filter.unqualified_attr("iMeasureFld").and_then(|v| v.parse().ok()).unwrap_or(0),
         });
     }
     // CELLAN keeps the text the user typed; other files only have the native definition.
@@ -1240,7 +1052,7 @@ fn parse_pivot_table_xml(
         }
     }
 
-    let root_outline = matches!(document.root_element().attribute("outline"), Some("1" | "true"));
+    let root_outline = matches!(document.root_element().unqualified_attr("outline"), Some("1" | "true"));
     let has_row_outline = row_field_ids.iter().any(|&fid| {
         fid >= 0
             && pivot_fields

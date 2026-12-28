@@ -656,7 +656,7 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
                     next_col = 0;
                     let mut explicit = false;
                     for a in e.attributes().flatten() {
-                        if local_name(a.key.as_ref()) == "r" {
+                        if a.key.as_ref() == "r" {
                             if let Ok(rn) = a.value.trim().parse::<u32>() {
                                 explicit = true;
                                 cur_row = rn.saturating_sub(1);
@@ -664,12 +664,16 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
                         }
                     }
                     implicit_coordinates |= !explicit;
+                    // A self-closing row has no End event, but still consumes one address.
+                    if matches!(&ev, Ok(Event::Empty(_))) {
+                        cur_row = cur_row.saturating_add(1);
+                    }
                 } else if in_data && lname == "c" {
                     let mut coord: Option<(u32, u32)> = None;
                     let mut has_ref = false;
                     let mut s_idx: Option<u16> = None;
                     for a in e.attributes().flatten() {
-                        let k = local_name(a.key.as_ref());
+                        let k = a.key.as_ref();
                         if k == "r" {
                             has_ref = true;
                             coord = crate::a1::parse_cell_anchored(&a.value);
@@ -701,7 +705,7 @@ pub(crate) fn visit_cell_styles(xml: &str, mut cell: impl FnMut(u32, u32, u16)) 
                 if root.as_deref() == Some(name) { closed = true; }
                 if name == "sheetData" { in_data = false; }
                 if in_data && name == "row" {
-                    cur_row += 1;
+                    cur_row = cur_row.saturating_add(1);
                     next_col = 0;
                 }
             }

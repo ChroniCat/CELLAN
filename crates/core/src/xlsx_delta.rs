@@ -2504,78 +2504,15 @@ pub(super) fn invalidate_chain<R: Read + Seek>(
 
 /// Mark the persisted caches for Excel without discarding a still-valid dependency chain.
 pub(super) fn recalc_on_open(xml: &str, manual: bool) -> Result<Option<Vec<u8>>> {
-    let Some((parts, close)) = children(&xml, "workbook") else {
-        return Ok(None);
+    let updated = if manual {
+        crate::patch::edit_calc_properties(
+            xml, &["calcId"], " calcId=\"0\"", Some(" calcMode=\"manual\" calcId=\"0\""),
+        )?
+    } else {
+        let attrs = " calcId=\"0\" fullCalcOnLoad=\"1\"";
+        crate::patch::edit_calc_properties(xml, &["calcId", "fullCalcOnLoad"], attrs, Some(attrs))?
     };
-    let mut tag = BytesStart::new("calcPr");
-    let mut empty = true;
-    let mut from = close;
-    let mut to = close;
-    if let Some(e) = parts
-        .iter()
-        .find(|p| p.tag.local_name().as_ref() == "calcPr")
-    {
-        tag = BytesStart::new(e.tag.name().as_ref().to_owned());
-        for a in e.tag.attributes() {
-            let a = a?;
-            if a.key.as_ref() != "calcId" && (manual || a.key.as_ref() != "fullCalcOnLoad") {
-                tag.push_attribute(a);
-            }
-        }
-        let mut reader = Reader::from_str(&xml[e.from..e.to]);
-        empty = matches!(reader.read_event()?, Event::Empty(_));
-        from = e.from;
-        to = e.from + reader.buffer_position() as usize;
-    } else {
-        let Some(sheets) = parts
-            .iter()
-            .find(|p| p.tag.local_name().as_ref() == "sheets")
-        else {
-            return Ok(None);
-        };
-        if let Some((prefix, _)) = sheets.tag.name().as_ref().split_once(':') {
-            tag = BytesStart::new(format!("{prefix}:calcPr"));
-        }
-        if let Some(next) = parts.iter().find(|p| {
-            matches!(
-                p.tag.local_name().as_ref(),
-                "oleSize"
-                    | "customWorkbookViews"
-                    | "pivotCaches"
-                    | "smartTagPr"
-                    | "smartTagTypes"
-                    | "webPublishing"
-                    | "fileRecoveryPr"
-                    | "webPublishObjects"
-                    | "extLst"
-            )
-        }) {
-            from = next.from;
-            to = from;
-        }
-        if manual {
-            tag.push_attribute(("calcMode", "manual"));
-        }
-    }
-    tag.push_attribute(("calcId", "0"));
-    if !manual {
-        tag.push_attribute(("fullCalcOnLoad", "1"));
-    }
-    let mut w = quick_xml::Writer::new(Vec::new());
-    w.write_event(if empty {
-        Event::Empty(tag)
-    } else {
-        Event::Start(tag)
-    })?;
-    Ok(Some(replace_spans(
-            &xml,
-            [Edit {
-                from,
-                to,
-                text: String::from_utf8(w.into_inner())?,
-            }],
-        )))
-
+    Ok(Some(updated.into_bytes()))
 }
 
 #[cfg(test)]

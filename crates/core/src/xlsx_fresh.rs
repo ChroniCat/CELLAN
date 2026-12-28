@@ -2726,6 +2726,25 @@ impl<'a> SheetSstLookup<'a> {
     }
 }
 
+// Only the root start tag is parsed when appending. Keep quote style,
+// namespace declarations and extension attributes byte-for-byte.
+fn append_sst_open(xml: &mut String, header: &str) -> Result<()> {
+    let opening = header.strip_suffix("/>").or_else(|| header.strip_suffix('>'))
+        .context("共享字符串根标签无效")?;
+    let isolated = format!("{opening}/>");
+    let doc = roxmltree::Document::parse(&isolated)?;
+    let mut pos = 0;
+    for a in doc.root_element().attributes() {
+        if a.namespace().is_none() && matches!(a.name(), "count" | "uniqueCount") {
+            xml.push_str(opening[pos..a.range().start].trim_end());
+            pos = a.range().end;
+        }
+    }
+    xml.push_str(&opening[pos..]);
+    xml.push('>');
+    Ok(())
+}
+
 struct FreshSst<'a> {
     indices: FxHashMap<&'a str, u32>,
     large_indices: FxHashMap<&'a str, u32>,
@@ -2993,8 +3012,9 @@ impl<'a> FreshSst<'a> {
             .is_some_and(|z| z.index_for_name(SST_PART).is_some());
         // F25：已有 SST 只索引本次需要的串（借用 `needed_seen` 的 `&str`，零 `String` 克隆）；
         // 现有正文在确认确有追加后才拷入输出，`!appended_any` 时完全跳过整份复制。
-        let mut existing_body: Option<(String, String, std::ops::Range<usize>)> = None;
+        let mut existing_body: Option<(String, usize, usize)> = None;
         let mut tail = String::new();
+        let mut before_extensions = None;
         let mut next_idx: u32 = 0;
         let mut existing_plain: FxHashMap<&'a str, u32> = FxHashMap::default();
         let mut sst_prefix = String::new();
@@ -3003,22 +3023,23 @@ impl<'a> FreshSst<'a> {
         if existed_in_zip {
             let existing = super::read_zip_text(zip.unwrap(), SST_PART)?;
             // Single-pass streaming scan of existing sharedStrings.xml (no full DOM).
-            let mut reader = quick_xml::Reader::from_str(&existing);
+            let text = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
+            let bom = existing.len() - text.len();
+            let mut reader = quick_xml::Reader::from_str(text);
             let mut depth = 0usize;
             let mut root_end = 0usize;
-            let mut empty_root = false;
-            let mut clean_open = String::new();
-            let mut close_pos = None;
             let mut saw_root = false;
             let mut cur_si_idx: u32 = 0;
             let mut cur_si_plain = false;
             let mut cur_si_saw_t = false;
             let mut in_plain_t = false;
             let mut cur_t_buf = String::new();
+            let mut scope = super::sheets::PartNamespace::default();
+            let mut preserve = false;
             loop {
-                let start = reader.buffer_position() as usize;
+                let start = bom + reader.buffer_position() as usize;
                 let ev = reader.read_event()?;
-                let end = reader.buffer_position() as usize;
+                let end = bom + reader.buffer_position() as usize;
                 match ev {
                     quick_xml::events::Event::Start(ref e)
                     | quick_xml::events::Event::Empty(ref e) => {
@@ -3028,29 +3049,27 @@ impl<'a> FreshSst<'a> {
                                 !saw_root && e.local_name().as_ref() == "sst",
                                 "共享字符串根节点无效"
                             );
+                            scope.set_root(e)?;
                             saw_root = true;
-                            empty_root = empty;
                             root_end = end;
                             let qname = e.name().as_ref().to_owned();
                             if let Some((pfx, _)) = qname.split_once(':') {
                                 sst_prefix = format!("{pfx}:");
                             }
-                            root_close = format!("</{qname}>");
-                            let mut tag = quick_xml::events::BytesStart::new(qname);
-                            for a in e.attributes() {
-                                let a = a?;
-                                if !matches!(a.key.as_ref(), "count" | "uniqueCount") {
-                                    tag.push_attribute(a);
-                                }
-                            }
-                            let mut w = quick_xml::Writer::new(Vec::new());
-                            w.write_event(quick_xml::events::Event::Start(tag))?;
-                            clean_open = String::from_utf8(w.into_inner())?;
-                            if !empty {
+                            if empty {
+                                root_close = format!("</{qname}>");
+                                before_extensions = Some(end);
+                            } else {
+                                root_close.clear();
                                 depth = 1;
                             }
                         } else if depth == 1 {
-                            if e.local_name().as_ref() == "si" {
+                            // Count only direct native entries. Unknown children
+                            // stay byte-for-byte in place and own no string slot.
+                            let native = scope.enter(e, !empty && e.local_name().as_ref() == "si")?;
+                            if native && e.local_name().as_ref() == "si" {
+                                ensure!(before_extensions.is_none(), "共享字符串项目位于扩展之后");
+                                preserve = super::sheets::preserve_space(e, scope.root_space);
                                 cur_si_idx = next_idx;
                                 next_idx =
                                     next_idx.checked_add(1).context("共享字符串索引溢出")?;
@@ -3058,16 +3077,21 @@ impl<'a> FreshSst<'a> {
                                 cur_si_saw_t = false;
                                 in_plain_t = false;
                                 cur_t_buf.clear();
-                            }
-                            if !empty {
-                                depth = 2;
+                                if !empty { depth = 2; }
+                            } else {
+                                if native && e.local_name().as_ref() == "extLst" {
+                                    ensure!(before_extensions.replace(start).is_none(), "共享字符串扩展列表重复");
+                                }
+                                if !empty { reader.read_to_end(e.name())?; }
                             }
                         } else if depth == 2 {
                             if cur_si_plain
                                 && !cur_si_saw_t
                                 && e.local_name().as_ref() == "t"
+                                && scope.includes(e)?
                             {
                                 cur_si_saw_t = true;
+                                preserve = super::sheets::preserve_space(e, preserve);
                                 if !empty {
                                     in_plain_t = true;
                                 }
@@ -3117,9 +3141,16 @@ impl<'a> FreshSst<'a> {
                         if depth == 2 {
                             in_plain_t = false;
                         } else if depth == 1 {
+                            scope.leave();
                             if cur_si_plain && cur_si_saw_t && existing_plain.len() < needed_seen.len() {
-                                let decoded = decode_xstring(&cur_t_buf);
-                                if let Some(&needed) = needed_seen.get(decoded.as_ref()) {
+                                let raw = if preserve { cur_t_buf.as_str() }
+                                    else { cur_t_buf.trim_matches([' ', '\t', '\r', '\n']) };
+                                // Do not match a lossily displayed surrogate to U+FFFD.
+                                // Ordinary strings stay borrowed; escapes use the reader's decoder.
+                                let decoded = raw.contains("_x").then(|| super::sheets::office_cell_text(raw));
+                                if !decoded.as_ref().is_some_and(|v| v.unpaired_units().is_some())
+                                    && let Some(&needed) = needed_seen.get(decoded.as_deref().map_or(raw, |s| s.as_ref()))
+                                {
                                     existing_plain.entry(needed).or_insert(cur_si_idx);
                                 }
                             }
@@ -3127,7 +3158,7 @@ impl<'a> FreshSst<'a> {
                             cur_si_saw_t = false;
                             in_plain_t = false;
                         } else if depth == 0 {
-                            close_pos = Some(start);
+                            before_extensions.get_or_insert(start);
                         }
                     }
                     quick_xml::events::Event::Eof => break,
@@ -3135,12 +3166,8 @@ impl<'a> FreshSst<'a> {
                 }
             }
             ensure!(saw_root && depth == 0, "共享字符串缺少根标签");
-            let body = if empty_root {
-                0..0
-            } else {
-                root_end..close_pos.context("共享字符串缺少闭合标签")?
-            };
-            existing_body = Some((existing, clean_open, body));
+            let at = before_extensions.context("共享字符串缺少闭合标签")?;
+            existing_body = Some((existing, root_end, at));
         }
 
         let mut indices: FxHashMap<&'a str, u32> = FxHashMap::default();
@@ -3206,21 +3233,23 @@ impl<'a> FreshSst<'a> {
         let final_xml = if modified {
             let mut xml = String::new();
             match existing_body.take() {
-                Some((existing, clean_open, body)) => {
-                    xml.reserve(clean_open.len() + body.len() + tail.len() + root_close.len());
-                    xml.push_str(&clean_open);
-                    xml.push_str(&existing[body]);
-                    drop(existing);
+                Some((existing, root_end, at)) => {
+                    xml.reserve(existing.len() + tail.len() + root_close.len());
+                    append_sst_open(&mut xml, &existing[..root_end])?;
+                    xml.push_str(&existing[root_end..at]);
+                    xml.push_str(&tail);
+                    xml.push_str(&root_close);
+                    xml.push_str(&existing[at..]);
                 }
                 None => {
                     xml.reserve(160 + tail.len() + root_close.len());
                     xml.push_str(
                         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
                     );
+                    xml.push_str(&tail);
+                    xml.push_str(&root_close);
                 }
             }
-            xml.push_str(&tail);
-            xml.push_str(&root_close);
             xml.into_bytes()
         } else {
             Vec::new()
@@ -7432,19 +7461,12 @@ fn scan_base_sheet(xml: &str, need_cell_xf: bool) -> Result<ScannedBaseSheet> {
                     if let Some(xf) = row_s {
                         orig_row_xf.insert(row_idx, xf);
                     }
-                    if has_extra_attr && explicit_r.is_some() {
+                    if has_extra_attr {
                         let raw = &xml[start..end];
-                        let clean = if has_spans {
-                            let mut tag =
-                                quick_xml::events::BytesStart::new(e.name().as_ref().to_owned());
-                            for a in e.attributes().flatten() {
-                                if a.key.as_ref() != "spans" {
-                                    tag.push_attribute(a);
-                                }
-                            }
-                            let mut w = quick_xml::Writer::new(Vec::new());
-                            w.write_event(quick_xml::events::Event::Start(tag))?;
-                            String::from_utf8(w.into_inner())?
+                        let clean = if has_spans || explicit_r.is_none() {
+                            crate::patch::layout_xml::rebuilt_row_open(
+                                raw, explicit_r.is_none().then_some(row_idx),
+                            )?
                         } else if let Some(stem) = raw.strip_suffix("/>") {
                             format!("{stem}>")
                         } else {
@@ -8014,7 +8036,7 @@ fn try_parallel_rebuild_from_clean_shell(
     if sheet.freeze_dirty {
         let sentinel = format!("{sd_empty}</{root_qname}>");
         let wrapped = format!("{header}{sentinel}");
-        let updated = crate::patch::set_freeze_xml(&wrapped, sheet.freeze);
+        let updated = crate::patch::try_set_freeze_xml(&wrapped, sheet.freeze)?;
         if let Some(stripped) = updated.strip_suffix(&sentinel) {
             header = stripped.to_owned();
             handled_freeze = true;

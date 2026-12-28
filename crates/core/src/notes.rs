@@ -725,9 +725,14 @@ fn normalize_note_text(s: &str) -> String {
 pub fn parse_comments(xml: &str) -> Vec<Note> {
     let mut r = Reader::from_str(xml);
     r.config_mut().trim_text(false);
+    // Empty authors own an index just like <author></author>.
+    r.config_mut().expand_empty_elements = true;
+    let mut ns = crate::xlsx::sheets::PartNamespace::default();
+    let mut depth = 0usize;
     let mut authors: Vec<String> = Vec::new();
     let mut notes: Vec<Note> = Vec::new();
     let mut in_authors = false;
+    let mut in_comments = false;
     let mut in_author = false;
     let mut author_buf = String::new();
     let mut cur: Option<Note> = None;
@@ -739,16 +744,29 @@ pub fn parse_comments(xml: &str) -> Vec<Note> {
             Ok(Event::Start(e)) => {
                 let nm = e.name();
                 let name = local(nm.as_ref());
-                if name == "authors" {
+                if depth == 0 {
+                    if name != "comments" || ns.set_root(&e).is_err() {
+                        break;
+                    }
+                } else if name == "extLst" || !ns.enter(&e, true).unwrap_or(false) {
+                    if r.read_to_end(e.name()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                depth += 1;
+                if depth == 2 && name == "authors" {
                     in_authors = true;
-                } else if in_authors && name == "author" {
+                } else if depth == 3 && in_authors && name == "author" {
                     in_author = true;
                     author_buf.clear();
-                } else if name == "comment" {
+                } else if depth == 2 && name == "commentList" {
+                    in_comments = true;
+                } else if depth == 3 && in_comments && name == "comment" {
                     let mut coord = String::new();
                     let mut aid = 0usize;
                     for a in e.attributes().flatten() {
-                        let k = local(a.key.as_ref());
+                        let k = a.key.as_ref();
                         let v = crate::model::xml_unescape(&a.value.to_string());
                         if k == "ref" {
                             coord = v;
@@ -807,11 +825,15 @@ pub fn parse_comments(xml: &str) -> Vec<Note> {
             Ok(Event::End(e)) => {
                 let nm = e.name();
                 let name = local(nm.as_ref());
+                ns.leave();
+                depth = depth.saturating_sub(1);
                 if name == "author" && in_author {
                     authors.push(author_buf.trim().to_string());
                     in_author = false;
-                } else if name == "authors" {
+                } else if depth == 1 && name == "authors" {
                     in_authors = false;
+                } else if depth == 1 && name == "commentList" {
+                    in_comments = false;
                 } else if name == "t" {
                     in_t = false;
                 } else if name == "text" {
@@ -1713,6 +1735,9 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
         if is_note_relationship(&rel, "comments") || is_note_relationship(&rel, "threadedComment") {
             rels_changed = true;
             if let Some(target) = rel.part(&rels_part) {
+                if is_note_relationship(&rel, "comments") {
+                    edits::preserve_source(path, &target, None)?;
+                }
                 removed.push(target);
             }
         } else if is_note_relationship(&rel, "vmlDrawing") {
@@ -1890,7 +1915,12 @@ pub fn write_sheet_notes(
     for rel in relationships {
         let Some(target) = rel.part(&rels_part) else { continue };
         if is_note_relationship(&rel, "comments") {
-            if existing_comments.is_none() { existing_comments = Some(target) } else { extra_removed.push(target) }
+            if existing_comments.is_none() {
+                existing_comments = Some(target);
+            } else {
+                edits::preserve_source(path, &target, None)?;
+                extra_removed.push(target);
+            }
         } else if is_note_relationship(&rel, "vmlDrawing") {
             if legacy.header.contains(&rel.id) {
                 header_vmls.push(target);
@@ -1930,6 +1960,10 @@ pub fn write_sheet_notes(
         }
     }
 
+    let preserved = match &existing_comments {
+        Some(part) => edits::preserve_source(path, part, Some(notes))?,
+        None => None,
+    };
     let comments_part = existing_comments.unwrap_or_else(|| {
         let mut n = 1usize;
         loop {
@@ -1970,6 +2004,7 @@ pub fn write_sheet_notes(
     let existing_vml_text = crate::fixups::read_part(path, &vml_part)
         .and_then(|raw| crate::xlsx::patch_xml_text(&raw, &vml_part).ok().map(|c| c.into_owned()));
     let (comments_xml, vml_xml) = encode_legacy_notes(notes, existing_vml_text.as_deref());
+    let comments_xml = preserved.unwrap_or(comments_xml);
 
     // 3) sheet rels XML
     let rels_out = rels::append(&kept_rels, &[

@@ -4377,22 +4377,12 @@ pub(crate) fn parse_dxfs_with_palettes(
             return;
         }
         let Some(d) = cur.as_mut() else { return };
-        if name.ends_with("font") {
-            *in_font = true;
-        }
-        if name == "fill" || name.ends_with(":fill") {
-            *in_fill = true;
-        }
-        if name == "border" || name.ends_with(":border") {
-            *in_border = true;
-        }
-        if *in_border
-            && matches!(
-                name.to_ascii_lowercase().rsplit(':').next().unwrap_or(""),
-                "diagonal" | "vertical" | "horizontal" | "start" | "end"
-            )
-        {
-            *skip_color = true;
+        // Empty children cannot lend their formatting context to the next sibling.
+        match e.local_name().as_ref() {
+            "font" => *in_font = !empty,
+            "fill" => *in_fill = !empty,
+            "border" => *in_border = !empty,
+            _ => {}
         }
         if name.ends_with("numFmt") {
             if let Some(fc) = attr_val(e, "formatCode") {
@@ -4425,7 +4415,7 @@ pub(crate) fn parse_dxfs_with_palettes(
         if *in_border
             && matches!(local, "diagonal" | "vertical" | "horizontal" | "start" | "end")
         {
-            *skip_color = true;
+            *skip_color = !empty;
             return;
         }
         if let Some(idx) = side_index(local) {

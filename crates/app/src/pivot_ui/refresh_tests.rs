@@ -4112,3 +4112,69 @@ fn joining_and_deferred_copies_never_persist_a_provisional_pivot_definition() {
         assert_eq!(disk.sheet(1).value(5, 12), Value::Number(731.));
     }
 }
+
+// #1253
+#[test]
+fn xml12_repeat_labels_keep_the_second_filter_when_the_ribbon_refreshes() {
+    let env = TestEnv::new("xml12-repeat");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for repeat in [false, true] {
+        let mut a = report_app(false);
+        a.doc.collab.auto_share = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 2, text("Product"));
+        s.set(0, 3, text("Seller"));
+        for (r, product, seller, amount) in [(1, "GPU", "A", 20.), (2, "CPU", "B", 80.)] {
+            s.set(r, 0, text("North"));
+            s.set(r, 1, number(amount));
+            s.set(r, 2, text(product));
+            s.set(r, 3, text(seller));
+        }
+        let p = &mut a.wb.pivots[0];
+        p.spec.source = (0, 0, 2, 3);
+        p.options.auto_expand_source = false;
+        p.spec.rows.push(AxisField::plain(2));
+        p.options.report_layout = ReportLayout::Tabular;
+        p.ensure_ext_synced();
+        p.options.row_ext[1].hidden_items = vec!["GPU".into()];
+        let id = p.id;
+        assert!(a.recompute_pivot_by_id_checked(id, "init", false));
+        a.pivot_ui.active_pivot_id = Some(id);
+        a.sel = (a.wb.pivots[0].last_meta.header_rows, 1);
+        a.sel_end = a.sel;
+        assert!(a.ctl_state("PivotRepeatLabels").enabled);
+        if repeat { a.ribbon_action("PivotRepeatLabels", &ctx); }
+        let check = |a: &SheetApp, amount| {
+            let p = &a.wb.pivots[0];
+            assert_eq!(p.options.repeat_labels, repeat);
+            assert_eq!(p.spec.rows.iter().map(|f| f.col).collect::<Vec<_>>(), [0, 2]);
+            assert_eq!(p.options.row_ext[1].hidden_items, ["GPU"]);
+            assert_eq!(a.wb.sheet(1).value(p.rect.2, p.rect.3), sheetcore::Value::Number(amount));
+        };
+        check(&a, 80.);
+        let path = env.path(&format!("repeat-{repeat}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let mut b = report_app(false);
+        b.doc.collab.auto_share = false;
+        b.app.autosave = false;
+        b.wb = sheetcore::xlsx::load(&path).unwrap();
+        b.sheet_idx = 1;
+        b.pivot_ui.active_pivot_id = Some(b.wb.pivots[0].id);
+        b.sel = b.wb.pivots[0].anchor;
+        b.sel_end = b.sel;
+        check(&b, 80.);
+        b.ribbon_action("PivotRefresh", &ctx);
+        check(&b, 80.);
+        // A changed visible value proves the command actually recomputed the result.
+        b.wb.sheet_mut(0).set(2, 1, number(81.));
+        b.ribbon_action("PivotRefresh", &ctx);
+        check(&b, 81.);
+        let copy = env.path(&format!("refreshed-{repeat}.xlsx"));
+        sheetcore::xlsx::save_atomic(&copy, &b.wb).unwrap();
+        b.wb = sheetcore::xlsx::load(&copy).unwrap();
+        check(&b, 81.);
+    }
+}

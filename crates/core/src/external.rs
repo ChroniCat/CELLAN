@@ -501,18 +501,44 @@ pub fn write_sources(path: &std::path::Path, sources: &[Source]) -> anyhow::Resu
     write_sources_from(path, sources, None)
 }
 
-const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
-const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+pub(crate) const CP_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
+pub(crate) const VT_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 
 /// 只撤下本应用拥有的属性，其他元素、注释及其命名空间声明保留原文。
 /// 新属性与根下原属性同级，不能借用后者的局部前缀。
 fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow::Result<Option<String>> {
+    let mut used = std::collections::HashSet::new();
+    let values = sources.iter().enumerate().map(|(i, src)| {
+        let mut name = if src.name.starts_with("_sc_src_") {
+            src.name.clone()
+        } else {
+            format!("_sc_src_{}", i + 1)
+        };
+        let mut suffix = used.len() + 1;
+        while !used.insert(name.clone()) {
+            name = format!("_sc_src_{}_{suffix}", i + 1);
+            suffix += 1;
+        }
+        (name, src.to_name_text().trim_matches('"').to_owned())
+    });
+    merge_text_properties(existing, |n| n.starts_with("_sc_src_"), values)
+}
+
+/// The data-source list and the single audit marker are siblings. Both must
+/// choose their VT prefix and next pid in the root scope, preserving the rest.
+pub(crate) fn merge_text_properties(
+    existing: Option<&str>,
+    owns: impl Fn(&str) -> bool,
+    values: impl Iterator<Item = (String, String)>,
+) -> anyhow::Result<Option<String>> {
     use crate::xml_scope::{open_tag_end, prefix_for, tag_prefix, tag_qname};
     use anyhow::Context;
     let empty = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
          <Properties xmlns=\"{CP_NS}\" xmlns:vt=\"{VT_NS}\"/>"
     );
+    let mut values = values.peekable();
+    let writing = values.peek().is_some();
     let xml = existing.unwrap_or(&empty);
     let doc = roxmltree::Document::parse(xml).context("无法解析自定义文档属性")?;
     let root = doc.root_element();
@@ -524,13 +550,14 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
     let closed = xml.as_bytes()[gt - 1] == b'/';
     let mut out = String::with_capacity(xml.len());
     out.push_str(&xml[..gt - usize::from(closed)]);
-    if declare_vt && !sources.is_empty() {
+    if declare_vt && writing {
         out.push_str(&format!(r#" xmlns:{vt}="{VT_NS}""#));
     }
     out.push('>');
 
     let mut cursor = gt + 1;
     let mut kept = false;
+    let mut removed = false;
     let mut max_pid = 1u32;
     let mut owned = std::collections::HashMap::new();
     for node in root.children().filter(roxmltree::Node::is_element) {
@@ -540,10 +567,11 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
         }
         let pid = node.unqualified_attr("pid").and_then(|s| s.trim().parse::<u32>().ok());
         max_pid = max_pid.max(pid.unwrap_or_default());
-        let Some(name) = node.unqualified_attr("name").filter(|n| n.starts_with("_sc_src_")) else {
+        let Some(name) = node.unqualified_attr("name").filter(|n| owns(n)) else {
             kept = true;
             continue;
         };
+        removed = true;
         if let Some(id) = pid.filter(|id| *id > 1) {
             owned.insert(name, id);
         }
@@ -551,7 +579,10 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
         out.push_str(&xml[cursor..range.start]);
         cursor = range.end;
     }
-    if !kept && sources.is_empty() {
+    if !writing && !removed {
+        return Ok(existing.map(str::to_owned));
+    }
+    if !kept && !writing {
         return Ok(None);
     }
     if !closed {
@@ -559,18 +590,7 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
         out.push_str(&xml[cursor..close]);
         cursor = close;
     }
-    let mut used = std::collections::HashSet::new();
-    for (i, src) in sources.iter().enumerate() {
-        let mut name = if src.name.starts_with("_sc_src_") {
-            src.name.clone()
-        } else {
-            format!("_sc_src_{}", i + 1)
-        };
-        let mut suffix = used.len() + 1;
-        while !used.insert(name.clone()) {
-            name = format!("_sc_src_{}_{suffix}", i + 1);
-            suffix += 1;
-        }
+    for (name, text) in values {
         let pid = match owned.get(name.as_str()) {
             Some(&id) => id,
             None => {
@@ -578,11 +598,10 @@ fn merge_source_properties(existing: Option<&str>, sources: &[Source]) -> anyhow
                 max_pid
             }
         };
-        let text = src.to_name_text();
         out.push_str(&format!(
             "<{prop_prefix}property fmtid=\"{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}\" pid=\"{pid}\" name=\"{name}\"><{vt}:lpwstr>{text}</{vt}:lpwstr></{prop_prefix}property>",
             name = crate::xml_text::attr(&name),
-            text = crate::xml_text::text_keep_quotes(text.trim_matches('"'))
+            text = crate::xml_text::text_keep_quotes(&text)
         ));
     }
     if closed {

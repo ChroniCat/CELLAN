@@ -1616,7 +1616,7 @@ fn attr<'a>(e: &'a BytesStart<'a>, name: &str) -> Option<Cow<'a, str>> {
 }
 
 // _x005F_x0041_ is the literal text "_x0041_". Decode escapes exactly once.
-fn office_cell_text(s: &str) -> crate::model::CellText {
+pub(super) fn office_cell_text(s: &str) -> crate::model::CellText {
     if !s.contains("_x") { return s.into(); }
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
@@ -1643,12 +1643,20 @@ fn content<'a>(r: &mut Reader<&'a [u8]>) -> Result<Cow<'a, str>> {
     crate::xml_scope::simple_text(|| r.read_event())
 }
 
+/// XML space applies to descendants and is overridden only by the nearest
+/// explicit setting. The SST writer uses the same policy when reusing slots.
+pub(super) fn preserve_space(tag: &BytesStart<'_>, inherited: bool) -> bool {
+    let Some(value) = attr(tag, "xml:space") else { return inherited };
+    quick_xml::escape::unescape(&value).is_ok_and(|v| v == "preserve")
+}
+
 /// Keep the part root's bindings when an element is decoded out of its original
 /// byte stream. Unqualified legacy parts keep their unbound default namespace.
 #[derive(Clone, Default)]
 pub(crate) struct PartNamespace {
     bindings: NamespaceResolver,
     root_uri: String,
+    pub(super) root_space: bool,
 }
 
 impl PartNamespace {
@@ -1663,6 +1671,7 @@ impl PartNamespace {
     pub(crate) fn set_root(&mut self, tag: &BytesStart<'_>) -> Result<()> {
         self.bindings.push(tag)?;
         self.root_uri = self.uri(tag)?.into_owned();
+        self.root_space = preserve_space(tag, false);
         Ok(())
     }
 
@@ -1733,14 +1742,17 @@ fn string_item(
     // The record scanner already checked this item's URI. Its local bindings
     // remain in effect through the matching </si> consumed in string_item_with.
     scope.bindings.push(item)?;
-    string_item_with(r, None, Some(scope))
+    let item_space = preserve_space(item, scope.root_space);
+    string_item_with(r, None, Some(scope), item_space)
 }
 
 fn string_item_with(
     r: &mut Reader<&[u8]>,
     mut text_interner: Option<&mut stream::FastTextInterner<'_>>,
     mut scope: Option<&mut PartNamespace>,
+    item_space: bool,
 ) -> Result<(crate::model::CellText, Vec<RichRun>)> {
+    let mut run_space = item_space;
     let mut first: Option<crate::model::CellText> = None;
     let mut text: Option<crate::cell_text::CellTextBuffer> = None;
     let mut runs = Vec::new();
@@ -1767,14 +1779,17 @@ fn string_item_with(
                     }
                 }
                 match tag.as_ref() {
-                    "r" if !empty => run = Some(RichRun::plain("")),
+                    "r" if !empty => {
+                        run = Some(RichRun::plain(""));
+                        run_space = preserve_space(e, item_space);
+                    }
                     "rPr" if !empty => in_props = true,
                     "rPh" if !empty => {
                         r.read_to_end(e.name())?;
                     }
                     "t" if !empty => {
                         let value = content(r)?;
-                        let preserve = attr(e, "xml:space").as_deref() == Some("preserve");
+                        let preserve = preserve_space(e, run_space);
                         let slice = if preserve {
                             &value
                         } else {
@@ -1856,6 +1871,7 @@ fn string_item_with(
                     return Ok((out, runs));
                 }
                 "r" => {
+                    run_space = item_space;
                     if let Some(run) = run.take() {
                         runs.push(run);
                     }
@@ -1895,7 +1911,7 @@ pub(super) fn utf16_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encod
     }
 }
 
-pub(super) fn decode_xml_part(bytes: Vec<u8>, part: &str) -> Result<String> {
+pub(crate) fn decode_xml_part(bytes: Vec<u8>, part: &str) -> Result<String> {
     if let Some(encoding) = utf16_encoding(&bytes) {
         let (s, _, invalid) = encoding.decode(&bytes);
         ensure!(!invalid, "{part}: UTF-16 编码错误");
@@ -2177,7 +2193,7 @@ fn cell(
                         let (text, runs) = if empty {
                             Default::default()
                         } else {
-                            string_item_with(r, text_interner.as_deref_mut(), None)?
+                            string_item_with(r, text_interner.as_deref_mut(), None, preserve_space(&e, false))?
                         };
                         value = Value::Text(text);
                         if !runs.is_empty() {

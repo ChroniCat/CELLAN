@@ -14,93 +14,9 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 use crate::fixups;
+use crate::xml_scope::{self, UnqualifiedAttrs};
 
-fn insert_defined_name_xml(wb_xml: &str, pfx: &str, dn: &str) -> String {
-    if let Ok(doc) = roxmltree::Document::parse(wb_xml) {
-        let root = doc.root_element();
-        if root.tag_name().name() == "workbook" {
-            if let Some(dnames) = root
-                .children()
-                .find(|n| n.is_element() && n.tag_name().name() == "definedNames")
-            {
-                let range = dnames.range();
-                let raw = &wb_xml[range.clone()];
-                if raw.ends_with("/>") {
-                    let qname = raw
-                        .strip_prefix('<')
-                        .and_then(|s| {
-                            s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-                                .next()
-                        })
-                        .unwrap_or("definedNames");
-                    let mut out = String::with_capacity(wb_xml.len() + dn.len() + qname.len() + 4);
-                    out.push_str(&wb_xml[..range.end - 2]);
-                    out.push('>');
-                    out.push_str(dn);
-                    out.push_str("</");
-                    out.push_str(qname);
-                    out.push('>');
-                    out.push_str(&wb_xml[range.end..]);
-                    return out;
-                }
-                if let Some(close_rel) = raw.rfind("</") {
-                    let insert_at = range.start + close_rel;
-                    let mut out = String::with_capacity(wb_xml.len() + dn.len());
-                    out.push_str(&wb_xml[..insert_at]);
-                    out.push_str(dn);
-                    out.push_str(&wb_xml[insert_at..]);
-                    return out;
-                }
-            }
-            let block = format!("<{pfx}definedNames>{dn}</{pfx}definedNames>");
-            const AFTER_DEFINED_NAMES: &[&str] = &[
-                "calcPr",
-                "oleSize",
-                "customWorkbookViews",
-                "pivotCaches",
-                "smartTagPr",
-                "smartTagTypes",
-                "webPublishing",
-                "fileRecoveryPr",
-                "webPublishObjects",
-                "extLst",
-            ];
-            if let Some(next) = root.children().find(|n| {
-                n.is_element() && AFTER_DEFINED_NAMES.contains(&n.tag_name().name())
-            }) {
-                let mut out = String::with_capacity(wb_xml.len() + block.len());
-                out.push_str(&wb_xml[..next.range().start]);
-                out.push_str(&block);
-                out.push_str(&wb_xml[next.range().start..]);
-                return out;
-            }
-            let range = root.range();
-            let raw = &wb_xml[range.clone()];
-            if let Some(close_rel) = raw.rfind("</") {
-                let insert_at = range.start + close_rel;
-                let mut out = String::with_capacity(wb_xml.len() + block.len());
-                out.push_str(&wb_xml[..insert_at]);
-                out.push_str(&block);
-                out.push_str(&wb_xml[insert_at..]);
-                return out;
-            }
-        }
-    }
-    if wb_xml.contains("<definedNames />") {
-        wb_xml.replacen("<definedNames />", &format!("<definedNames>{dn}</definedNames>"), 1)
-    } else if wb_xml.contains("<definedNames/>") {
-        wb_xml.replacen("<definedNames/>", &format!("<definedNames>{dn}</definedNames>"), 1)
-    } else if wb_xml.contains("</definedNames>") {
-        wb_xml.replacen("</definedNames>", &format!("{dn}</definedNames>"), 1)
-    } else {
-        match wb_xml.find("<calcPr") {
-            Some(i) => format!("{}<definedNames>{dn}</definedNames>{}", &wb_xml[..i], &wb_xml[i..]),
-            None => wb_xml.replacen("</workbook>", &format!("<definedNames>{dn}</definedNames></workbook>"), 1),
-        }
-    }
-}
-
-fn next_index(existing: &[String], prefix: &str, suffix: &str) -> u32 {
+fn next_index(existing: &[String], prefix: &str, suffix: &str) -> Result<u32> {
     let mut max = 0;
     for n in existing {
         if let Some(rest) = n.strip_prefix(prefix) {
@@ -111,7 +27,7 @@ fn next_index(existing: &[String], prefix: &str, suffix: &str) -> u32 {
             }
         }
     }
-    max + 1
+    max.checked_add(1).context("查询表编号已用尽")
 }
 
 /// 给某个工作表挂一个指向 CSV 的查询表。
@@ -132,41 +48,55 @@ pub fn attach_csv(
         anyhow::bail!("找不到工作表 {sheet_name}");
     };
 
-    // 已经挂过同一条连接就不再重复挂（每次保存都会走这里）
-    if let Some(old) = fixups::read_part(path, "xl/connections.xml").and_then(|b| String::from_utf8(b).ok()) {
-        let needle = format!("sourceFile=\"{}\"", crate::xml_text::attr(&csv.to_string_lossy().replace('/', "\\")));
-        if old.contains(&needle) {
-            return Ok(());
-        }
+    use crate::package_rels as rels;
+    const PART: &str = "xl/connections.xml";
+    let wrels = rels::require(path, rels::WORKBOOK)?;
+    let entries = rels::parse(&wrels)?;
+    let mut bindings = entries.iter().filter(|r| r.has_type("connections"));
+    if let Some(binding) = bindings.next() {
+        anyhow::ensure!(
+            bindings.next().is_none() && binding.part(rels::WORKBOOK).as_deref() == Some(PART),
+            "无法确认工作簿的查询连接部件，已保留原文件"
+        );
     }
-
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let names = fixups::parts(path);
-    // ---- 连接：接在已有 connections.xml 后面
-    let conn_id = {
-        let existing = fixups::read_part(path, "xl/connections.xml")
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default();
-        let ids: Vec<u32> = existing
-            .match_indices("<connection ")
-            .filter_map(|(i, _)| {
-                let tail = &existing[i..];
-                tail.find("id=\"").and_then(|p| {
-                    let after = &tail[p + 4..];
-                    after.split('"').next().and_then(|v| v.parse().ok())
-                })
-            })
-            .collect();
-        ids.into_iter().max().unwrap_or(0) + 1
+    let raw = fixups::read_part(path, PART);
+    anyhow::ensure!(raw.is_some() || !names.iter().any(|p| p == PART), "无法读取查询连接部件");
+    let blank = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<connections xmlns=\"{NS}\"/>");
+    let existing = match &raw {
+        Some(bytes) => {
+            anyhow::ensure!(bytes.len() as u64 <= fixups::MAX_META_PART_BYTES, "查询连接部件超过读取上限");
+            crate::xlsx::patch_xml_text(bytes, PART)?
+        }
+        None => std::borrow::Cow::Borrowed(blank.as_str()),
     };
-
-    // 连接里的路径要写反斜杠，Excel 的 textPr/@sourceFile 只认这种
+    let doc = roxmltree::Document::parse(&existing)?;
+    let root = doc.root_element();
+    anyhow::ensure!(root.has_tag_name((NS, "connections")), "查询连接部件类型不受支持");
     let sources = csv.to_string_lossy().replace('/', "\\");
+    let mut ids = std::collections::HashSet::new();
+    let mut max_id = 0u32;
+    let mut duplicate = false;
+    for c in root.children().filter(|c| c.has_tag_name((NS, "connection"))) {
+        let id = c.unqualified_attr("id").and_then(|v| v.parse::<u32>().ok())
+            .context("查询连接缺少有效编号")?;
+        anyhow::ensure!(id != 0 && ids.insert(id), "查询连接编号重复或无效");
+        max_id = max_id.max(id);
+        duplicate |= xml_scope::child(c, "textPr")
+            .is_some_and(|p| p.unqualified_attr("sourceFile") == Some(&sources));
+    }
+    // Preserve the original attach-once behavior on repeated saves.
+    if duplicate { return Ok(()); }
+    let conn_id = max_id.checked_add(1).context("查询连接编号已用尽")?;
+    let element = &existing[root.range()];
+    let p = xml_scope::tag_prefix(element);
     // Excel 无论有没有表头都会写这个空字段表；省掉它文件就打不开
     let _ = header;
-    let text_fields = "<textFields><textField/></textFields>";
+    let text_fields = format!("<{p}textFields><{p}textField/></{p}textFields>");
     let conn_xml = format!(
-        "<connection id=\"{conn_id}\" name=\"Query{conn_id}\" type=\"6\" refreshedVersion=\"8\" background=\"1\" saveData=\"1\">\
-<textPr prompt=\"0\" codePage=\"65001\" sourceFile=\"{file}\" {delim_attr}>{tf}</textPr></connection>",
+        "<{p}connection id=\"{conn_id}\" name=\"Query{conn_id}\" type=\"6\" refreshedVersion=\"8\" background=\"1\" saveData=\"1\">\
+<{p}textPr prompt=\"0\" codePage=\"65001\" sourceFile=\"{file}\" {delim_attr}>{tf}</{p}textPr></{p}connection>",
         file = crate::xml_text::attr(&sources),
         // 制表符分隔要写 tab="1"，逗号写 comma="1"；别的分隔符用自定义
         delim_attr = if delim as u32 == 9 {
@@ -185,15 +115,18 @@ pub fn attach_csv(
         tf = text_fields
     );
 
-    let merged = match fixups::read_part(path, "xl/connections.xml").and_then(|b| String::from_utf8(b).ok()) {
-        Some(old) if old.contains("</connections>") => old.replacen("</connections>", &format!("{conn_xml}</connections>"), 1),
-        _ => format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n<connections xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{conn_xml}</connections>"
-        ),
-    };
+    let mut merged = existing.to_string();
+    if element.ends_with("/>") {
+        let close = xml_scope::tag_qname(element);
+        merged.replace_range(root.range().end - 2..root.range().end, &format!(">{conn_xml}</{close}>"));
+    } else {
+        let at = root.range().start + element.rfind("</").context("查询连接部件未闭合")?;
+        merged.insert_str(at, &conn_xml);
+    }
+    anyhow::ensure!(merged.len() as u64 <= fixups::MAX_META_PART_BYTES, "查询连接更新后超过读取上限");
 
     // ---- 查询表本体
-    let qt_no = next_index(&names, "xl/queryTables/queryTable", ".xml");
+    let qt_no = next_index(&names, "xl/queryTables/queryTable", ".xml")?;
     let qt_part = format!("xl/queryTables/queryTable{qt_no}.xml");
     let qt_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n\
@@ -203,14 +136,12 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     );
 
     // ---- 工作表 rels：加一条 queryTable 关系（工作表 XML 里不用写东西）
-    use crate::package_rels as rels;
     let rels_part = rels::part_for(&sheet_part);
     let rels_xml = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
-    let target = format!("../queryTables/queryTable{qt_no}.xml");
+    let target = fixups::relative_to(&rels_part, &qt_part);
     let rels_xml = rels::append(&rels_xml, &[rels::Rel::office(rels::next_id_in(&rels_xml), "queryTable", target)])?;
 
     // ---- 工作簿 rels：必须有一条 connections 关系，否则 Excel 打不开
-    let wrels = rels::require(path, rels::WORKBOOK)?;
     let wrels_out = rels::ensure_type(&wrels, "connections", |id| {
         rels::Rel::office(id, "connections", "connections.xml")
     })?
@@ -219,33 +150,14 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     // ---- 目标区域要有一条定义名称，Excel 靠它知道刷新写哪儿
     let wb_bytes = fixups::read_part(path, "xl/workbook.xml").context("没有 workbook.xml")?;
     let wb_xml = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml")?.into_owned();
-    let (local_idx, wb_pfx) = if let Ok(doc) = roxmltree::Document::parse(&wb_xml) {
-        let root = doc.root_element();
-        let raw_root = &wb_xml[root.range()];
-        let qname = raw_root
-            .strip_prefix('<')
-            .and_then(|s| {
-                s.split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
-                    .next()
-            })
-            .unwrap_or("workbook");
-        let pfx = qname.strip_suffix("workbook").unwrap_or("").to_string();
-        let idx = root
-            .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "sheets")
-            .into_iter()
-            .flat_map(|sheets| {
-                sheets
-                    .children()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "sheet")
-            })
-            .enumerate()
-            .find_map(|(i, n)| (n.attribute("name") == Some(sheet_name)).then_some(i as u32))
-            .unwrap_or(0);
-        (idx, pfx)
-    } else {
-        (0, String::new())
-    };
+    let wb_doc = roxmltree::Document::parse(&wb_xml)?;
+    let sheets = xml_scope::sheet_list(&wb_doc)?;
+    let local_idx = xml_scope::sheet_nodes(sheets)
+        .position(|n| n.unqualified_attr("name") == Some(sheet_name))
+        .context("无法确定查询表所属工作表")?;
+    let wb_root = wb_doc.root_element();
+    let scope = xml_scope::child(wb_root, "definedNames").unwrap_or(wb_root);
+    let wb_pfx = xml_scope::tag_prefix(&wb_xml[scope.range()]);
     let col_name = |mut c: u32| -> String {
         let mut out = String::new();
         loop {
@@ -277,47 +189,28 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
         crate::xml_text::attr(&format!("ExternalData_{qt_no}")),
         crate::xml_text::text(&area)
     );
-    let wb_out = insert_defined_name_xml(&wb_xml, &wb_pfx, &dn);
-    fixups::write_parts(path, &[("xl/workbook.xml".to_string(), wb_out.into_bytes())])?;
+    let wb_out = crate::patch::insert_defined_names_xml(&wb_xml, &dn);
+    anyhow::ensure!(wb_out != wb_xml, "无法定位查询区域定义名称");
+    let ct = fixups::read_part(path, "[Content_Types].xml").context("没有 [Content_Types].xml")?;
+    let types = crate::xlsx::patch_xml_text(&ct, "[Content_Types].xml")?;
+    let qt_override = format!("/{qt_part}");
+    let types = fixups::append_content_types(&types, None, [
+        ("/xl/connections.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"),
+        (qt_override.as_str(), "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"),
+    ])?;
 
-    // ---- 一次写完
-    fixups::write_parts(
-        path,
-        &[
-            ("xl/connections.xml".to_string(), merged.into_bytes()),
-            (qt_part.clone(), qt_xml.into_bytes()),
-            (rels_part, rels_xml.into_bytes()),
-            (rels::WORKBOOK.to_string(), wrels_out.into_bytes()),
-        ],
-    )?;
-
-    // ---- 内容类型
-    let ct = fixups::read_part(path, "[Content_Types].xml")
-        .and_then(|b| String::from_utf8(b).ok())
-        .context("没有 [Content_Types].xml")?;
-    let mut out = ct.clone();
-    let mut add = |part: &str, ty: &str| {
-        if !out.contains(part) {
-            if let Some(i) = out.rfind("</Types>") {
-                out.insert_str(
-                    i,
-                    &format!("<Override PartName=\"{part}\" ContentType=\"{ty}\"/>"),
-                );
-            }
-        }
-    };
-    add(
-        "/xl/connections.xml",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml",
-    );
-    add(
-        &format!("/{qt_part}"),
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml",
-    );
-    if out != ct {
-        fixups::write_parts(path, &[("[Content_Types].xml".to_string(), out.into_bytes())])?;
+    // 所有编号和部件都核对完，再一次提交到同一包。
+    let mut parts = vec![
+        ("xl/workbook.xml".to_owned(), wb_out.into_bytes()),
+        (PART.to_owned(), merged.into_bytes()),
+        (qt_part, qt_xml.into_bytes()),
+        (rels_part, rels_xml.into_bytes()),
+        (rels::WORKBOOK.to_owned(), wrels_out.into_bytes()),
+    ];
+    if let Some(types) = types {
+        parts.push(("[Content_Types].xml".to_owned(), types.into_bytes()));
     }
-    Ok(())
+    fixups::write_parts(path, &parts)
 }
 
 #[cfg(test)]

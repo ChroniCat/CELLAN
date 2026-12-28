@@ -27821,3 +27821,6 @@ fn hyperlink_location_obeys_same_sheet_name_before_global_regardless_of_order() 
         assert_eq!(a.undo.depth(), depth);
     }
 }
+
+#[cfg(test)]
+mod xml12_ui;

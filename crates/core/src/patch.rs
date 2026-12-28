@@ -141,23 +141,38 @@ fn workbook_xml(path: &Path) -> Option<String> {
     crate::xlsx::patch_xml_text(&bytes, name).ok().map(|xml| xml.into_owned())
 }
 
-pub(crate) fn date1904_xml(xml: &str) -> bool {
+/// Find only immediate children in the workbook's namespace. A similarly
+/// named extension can carry its own unrelated calculation and date settings.
+fn workbook_child_open<'a>(xml: &'a str, name: &str) -> Option<quick_xml::events::BytesStart<'a>> {
     let mut r = Reader::from_str(xml);
+    let mut root = false;
+    let mut ns = crate::xlsx::sheets::PartNamespace::default();
     loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "workbookPr" => {
-                for a in e.attributes().flatten() {
-                    if a.key.local_name().as_ref() == "date1904" {
-                        let v = a.value.to_ascii_lowercase();
-                        return v == "1" || v == "true";
-                    }
-                }
-                return false;
+        let event = r.read_event().ok()?;
+        let paired = matches!(&event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) if !root => {
+                if !paired || e.local_name().as_ref() != "workbook" { return None; }
+                ns.set_root(&e).ok()?;
+                root = true;
             }
-            Ok(Event::Eof) | Err(_) => return false,
+            Event::Start(e) | Event::Empty(e) => {
+                if e.local_name().as_ref() == name && ns.includes(&e).ok()? {
+                    return Some(e);
+                }
+                if paired { r.read_to_end(e.name()).ok()?; }
+            }
+            Event::End(_) | Event::Eof => return None,
             _ => {}
         }
     }
+}
+
+pub(crate) fn date1904_xml(xml: &str) -> bool {
+    workbook_child_open(xml, "workbookPr").is_some_and(|e| {
+        e.attributes().flatten().any(|a| a.key.as_ref() == "date1904" &&
+            quick_xml::escape::unescape(&a.value).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    })
 }
 
 pub(crate) fn set_date1904(xml: &str, is_1904: bool) -> String {
@@ -168,17 +183,8 @@ pub(crate) fn set_date1904(xml: &str, is_1904: bool) -> String {
         return xml.to_string();
     };
     let root = doc.root_element();
-    let prefix = root
-        .tag_name()
-        .namespace()
-        .and_then(|uri| root.lookup_prefix(uri))
-        .map(|p| format!("{p}:"))
-        .unwrap_or_default();
-    if let Some(pr) = root
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "workbookPr")
-    {
-        let mut out = xml.to_string();
+    let mut out = xml.to_owned();
+    if let Some(pr) = crate::xml_scope::child(root, "workbookPr") {
         if let Some(attr) = pr.unqualified_attr_node("date1904") {
             if is_1904 {
                 out.replace_range(attr.range_value(), "1");
@@ -186,34 +192,19 @@ pub(crate) fn set_date1904(xml: &str, is_1904: bool) -> String {
                 out.replace_range(attr.range(), "");
             }
         } else if is_1904 {
-            let r = pr.range();
-            let raw = &xml[r.clone()];
-            if let Some(gt) = raw.find('>') {
-                let insert_at = if raw.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
-                    r.start + gt - 1
-                } else {
-                    r.start + gt
-                };
-                out.insert_str(insert_at, " date1904=\"1\"");
-            }
+            let at = pr.range().start + 1 + crate::xml_scope::tag_qname(&xml[pr.range()]).len();
+            out.insert_str(at, " date1904=\"1\"");
         }
-        return out;
+    } else if is_1904 {
+        let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]);
+        let insert_at = crate::xml_scope::child(root, "fileSharing")
+            .or_else(|| crate::xml_scope::child(root, "fileVersion"))
+            .map(|n| n.range().end)
+            .or_else(|| open_tag_end(xml, root.range().start).map(|i| i + 1));
+        if let Some(at) = insert_at.filter(|&i| i < root.range().end) {
+            out.insert_str(at, &format!("<{prefix}workbookPr date1904=\"1\"/>"));
+        }
     }
-    if !is_1904 {
-        return xml.to_string();
-    }
-    let mut out = xml.to_string();
-    let insert_at = root
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "fileVersion")
-        .map(|n| n.range().end)
-        .or_else(|| {
-            xml[root.range().start..]
-                .find('>')
-                .map(|gt| root.range().start + gt + 1)
-        })
-        .unwrap_or(0);
-    out.insert_str(insert_at, &format!("<{prefix}workbookPr date1904=\"1\"/>"));
     out
 }
 
@@ -1956,17 +1947,20 @@ fn prefix_of_qname(qname: &str) -> &str {
 /// Split a worksheet XML immediately before its top-level `<sheetData>` child (if present)
 /// in O(header) time so header metadata rewriters can DOM-parse the header without touching huge cell bodies.
 fn split_worksheet_header(xml: &str) -> Option<(&str, &str, String)> {
-    let mut reader = Reader::from_str(xml);
+    let input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let mut reader = Reader::from_str(input);
+    let mut scope = crate::xlsx::sheets::PartNamespace::default();
     let mut depth = 0usize;
     let mut root_qname: Option<String> = None;
     loop {
-        let start = reader.buffer_position() as usize;
+        let start = xml.len() - input.len() + reader.buffer_position() as usize;
         match reader.read_event().ok()? {
             Event::Start(e) => {
                 if depth == 0 {
+                    scope.set_root(&e).ok()?;
                     root_qname = Some(e.name().as_ref().to_owned());
                     depth = 1;
-                } else if depth == 1 && e.local_name().as_ref() == "sheetData" {
+                } else if depth == 1 && e.local_name().as_ref() == "sheetData" && scope.includes(&e).ok()? {
                     let root = root_qname?;
                     return Some((&xml[..start], &xml[start..], root));
                 } else {
@@ -1976,7 +1970,7 @@ fn split_worksheet_header(xml: &str) -> Option<(&str, &str, String)> {
             Event::Empty(e) => {
                 if depth == 0 {
                     return Some((xml, "", e.name().as_ref().to_owned()));
-                } else if depth == 1 && e.local_name().as_ref() == "sheetData" {
+                } else if depth == 1 && e.local_name().as_ref() == "sheetData" && scope.includes(&e).ok()? {
                     let root = root_qname?;
                     return Some((&xml[..start], &xml[start..], root));
                 }
@@ -2021,24 +2015,10 @@ fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
         ))
     };
 
-    let mut pane_ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut first_svs = None;
-    let mut first_sv = None;
-    for svs in root.children().filter(|n| is_ws(*n, "sheetViews")) {
-        if first_svs.is_none() {
-            first_svs = Some(svs);
-        }
-        for sv in svs.children().filter(|n| is_ws(*n, "sheetView")) {
-            if first_sv.is_none() {
-                first_sv = Some(sv);
-            }
-            for pane in sv.children().filter(|n| is_ws(*n, "pane")) {
-                pane_ranges.push(pane.range());
-            }
-        }
-    }
-    pane_ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
-
+    // CELLAN edits the first native view only. A second window has its
+    // own pane and selection, even if the first view is empty.
+    let first_svs = crate::xml_scope::child(root, "sheetViews");
+    let first_sv = first_svs.and_then(|views| crate::xml_scope::child(views, "sheetView"));
     let mut out = String::with_capacity(xml.len() + 128);
     out.push_str(header);
 
@@ -2047,34 +2027,33 @@ fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
         let gt = open_tag_end(header, sv_range.start)?;
         let sv_qname = qname_at(header, sv_range.start);
         let sv_pfx = prefix_of_qname(sv_qname);
-        let self_closing =
-            gt + 1 == sv_range.end && header[sv_range.start..gt].trim_end().ends_with('/');
-        if self_closing {
-            let mut shift = 0usize;
-            for r in &pane_ranges {
-                out.replace_range(r.clone(), "");
-                if r.end <= sv_range.start {
-                    shift += r.len();
+        let mut panes = sv.children().filter(|n| is_ws(*n, "pane"));
+        if let Some(old) = panes.next() {
+            if panes.next().is_some() { return None; }
+            const KNOWN: &[&str] = &["xSplit", "ySplit", "topLeftCell", "activePane", "state"];
+            if let Some(pane) = make_pane("") {
+                let mut edits = Vec::new();
+                for attr in old.attributes().filter(|a| a.namespace().is_none() && KNOWN.contains(&a.name())) {
+                    let range = attr.range();
+                    edits.push((header[..range.start].trim_end().len()..range.end, String::new()));
                 }
-            }
-            if let Some(pane) = make_pane(sv_pfx) {
-                let adj = (sv_range.start - shift)..(sv_range.end - shift);
-                let open = header[sv_range.start..gt]
-                    .trim_end()
-                    .trim_end_matches('/')
-                    .trim_end();
-                out.replace_range(adj, &format!("{open}>{pane}</{sv_qname}>"));
-            }
-        } else {
-            let mut insert_at = gt + 1;
-            for r in &pane_ranges {
-                out.replace_range(r.clone(), "");
-                if r.end <= insert_at {
-                    insert_at -= r.len();
+                let at = old.range().start + 1 + crate::xml_scope::tag_qname(&header[old.range()]).len();
+                edits.push((at..at, pane.strip_prefix("<pane")?.strip_suffix("/>")?.to_owned()));
+                let updated = crate::xml_scope::edited_fragment(header, old.range(), edits).ok()?;
+                out.replace_range(old.range(), &updated);
+            } else {
+                if old.children().any(|n| n.is_element()) ||
+                    old.attributes().any(|a| a.namespace().is_some() || !KNOWN.contains(&a.name()))
+                {
+                    return None;
                 }
+                out.replace_range(old.range(), "");
             }
-            if let Some(pane) = make_pane(sv_pfx) {
-                out.insert_str(insert_at, &pane);
+        } else if let Some(pane) = make_pane(sv_pfx) {
+            if gt + 1 == sv_range.end && header[..gt].ends_with('/') {
+                out.replace_range(gt - 1..gt + 1, &format!(">{pane}</{sv_qname}>"));
+            } else {
+                out.insert_str(gt + 1, &pane);
             }
         }
     } else if let Some(svs) = first_svs {
@@ -2119,71 +2098,14 @@ fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
     Some(out)
 }
 
-/// 写入/清除 <pane>：没有就建成 <sheetView>…</sheetView>，有就先删掉旧的（支持 `<x:worksheet>` 前缀与非自闭合 `<pane></pane>`）
+/// Modify only the primary pane; callers writing a workbook must propagate
+/// failures rather than deleting panes without a verified view boundary.
+pub(crate) fn try_set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> Result<String> {
+    set_freeze_xml_dom(xml, freeze).context("无法安全修改工作表冻结窗格，请保留原文件")
+}
+
 pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
-    if let Some(updated) = set_freeze_xml_dom(xml, freeze) {
-        return updated;
-    }
-    let pfx = worksheet_root_prefix(xml);
-    let pane_open = format!("<{pfx}pane");
-    let pane_close = format!("</{pfx}pane>");
-    // 安全回退：先检查开标签 '>' 是否以 '/>' 结束，绝不跨过 '</pane>' 吞掉后续标签
-    let mut base = String::with_capacity(xml.len());
-    {
-        let mut rest = xml;
-        while let Some(i) = find_exact_open_tag(rest, &pane_open) {
-            base.push_str(&rest[..i]);
-            if let Some(end) = xml_element_end(rest, i, &pane_close) {
-                rest = &rest[end..];
-            } else {
-                rest = "";
-            }
-        }
-        base.push_str(rest);
-    }
-    let Some((rows, cols)) = freeze else { return base };
-    if rows == 0 && cols == 0 {
-        return base;
-    }
-    let pane = format!(
-        "<{pfx}pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{}{}\" activePane=\"bottomRight\" state=\"frozen\"/>",
-        crate::model::col_label(cols),
-        rows + 1
-    );
-    let sv_open = format!("<{pfx}sheetView");
-    let Some(i) = find_exact_open_tag(&base, &sv_open) else {
-        let anchor = find_exact_open_tag(&base, &format!("<{pfx}sheetFormatPr"))
-            .or_else(|| find_exact_open_tag(&base, &format!("<{pfx}cols")))
-            .or_else(|| find_exact_open_tag(&base, &format!("<{pfx}sheetData")));
-        let Some(at) = anchor else { return base };
-        let block = format!(
-            "<{pfx}sheetViews><{pfx}sheetView workbookViewId=\"0\">{pane}</{pfx}sheetView></{pfx}sheetViews>"
-        );
-        let mut out = String::with_capacity(base.len() + block.len());
-        out.push_str(&base[..at]);
-        out.push_str(&block);
-        out.push_str(&base[at..]);
-        return out;
-    };
-    let Some(gt) = open_tag_end(&base, i) else { return base };
-    let self_closing = gt > i && base[i..gt].trim_end().ends_with('/');
-    if self_closing {
-        let sv_close = format!("</{pfx}sheetView>");
-        let open = base[i..gt].trim_end().trim_end_matches('/').trim_end();
-        let mut out = String::with_capacity(base.len() + pane.len() + sv_close.len() + 4);
-        out.push_str(&base[..i]);
-        out.push_str(open);
-        out.push('>');
-        out.push_str(&pane);
-        out.push_str(&sv_close);
-        out.push_str(&base[gt + 1..]);
-        return out;
-    }
-    let mut out = String::with_capacity(base.len() + pane.len());
-    out.push_str(&base[..gt + 1]);
-    out.push_str(&pane);
-    out.push_str(&base[gt + 1..]);
-    out
+    set_freeze_xml_dom(xml, freeze).unwrap_or_else(|| xml.to_owned())
 }
 
 #[cfg(test)]
@@ -5706,24 +5628,34 @@ pub fn read_defined_names(path: &Path) -> Vec<(String, Option<usize>, String)> {
     workbook_xml(path).map(|xml| defined_names_xml(&xml)).unwrap_or_default()
 }
 
-/// 提取 `workbook.xml` 根元素的命名空间前缀（例如 `<x:workbook ...>` 返回 `"x:"`，无前缀返回 `""`）。
+/// Names are added in the existing container's scope when present. It may
+/// rebind the root prefix, or have its own default namespace.
 fn workbook_ns_prefix(xml: &str) -> String {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return String::new();
-    };
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return String::new() };
     let root = doc.root_element();
-    let open = &xml[root.range()];
-    let Some(after_lt) = open.strip_prefix('<') else {
-        return String::new();
-    };
-    let qname = after_lt
-        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
-        .next()
-        .unwrap_or("");
-    match qname.split_once(':') {
-        Some((pfx, _)) if !pfx.is_empty() => format!("{pfx}:"),
-        _ => String::new(),
-    }
+    let scope = crate::xml_scope::child(root, "definedNames").unwrap_or(root);
+    crate::xml_scope::tag_prefix(&xml[scope.range()]).to_owned()
+}
+
+fn name_entries<'a, 'i>(root: roxmltree::Node<'a, 'i>) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
+    let ns = root.tag_name().namespace();
+    crate::xml_scope::child(root, "definedNames").into_iter().flat_map(|n| n.children())
+        .filter(move |n| n.has_tag_name("definedName") && n.tag_name().namespace() == ns)
+}
+
+/// CT_Workbook orders functionGroups and externalReferences before definedNames,
+/// then calcPr, then the remaining settings. Never splice inside an extension.
+fn workbook_insert_at(xml: &str, root: roxmltree::Node<'_, '_>, names: bool) -> Option<usize> {
+    root.children().find(|n| {
+        n.is_element() && n.tag_name().namespace() == root.tag_name().namespace()
+            && ((names && n.has_tag_name("calcPr"))
+                || matches!(n.tag_name().name(), "oleSize" | "customWorkbookViews" |
+                    "pivotCaches" | "smartTagPr" | "smartTagTypes" | "webPublishing" |
+                    "fileRecoveryPr" | "webPublishObjects" | "extLst"))
+    }).map(|n| n.range().start).or_else(|| {
+        let r = root.range();
+        xml[r.clone()].rfind("</").map(|at| r.start + at)
+    })
 }
 
 /// 按命名空间感知方式移除满足条件的 `<definedName>` / `<x:definedName>` 元素。
@@ -5734,13 +5666,8 @@ fn strip_defined_names_where(
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return xml.to_string();
     };
-    let main_ns = doc.root_element().tag_name().namespace();
     let mut ranges = Vec::new();
-    for node in doc.descendants().filter(|n| {
-        n.is_element()
-            && n.tag_name().namespace() == main_ns
-            && n.tag_name().name() == "definedName"
-    }) {
+    for node in name_entries(doc.root_element()) {
         let name = node.unqualified_attr("name").unwrap_or("");
         let local = node
             .unqualified_attr("localSheetId")
@@ -5761,7 +5688,7 @@ fn strip_defined_names_where(
 }
 
 /// 将已构造的 `<...definedName>` 片段插入 `workbook.xml`（兼容带命名空间前缀的 `<x:definedNames>` / `<x:sheets>`）。
-fn insert_defined_names_xml(xml: &str, defs: &str) -> String {
+pub(crate) fn insert_defined_names_xml(xml: &str, defs: &str) -> String {
     if defs.is_empty() {
         return xml.to_string();
     }
@@ -5769,47 +5696,23 @@ fn insert_defined_names_xml(xml: &str, defs: &str) -> String {
         return xml.to_string();
     };
     let root = doc.root_element();
-    let main_ns = root.tag_name().namespace();
-    let pfx = workbook_ns_prefix(xml);
-
-    if let Some(dn) = root.children().find(|n| {
-        n.is_element()
-            && n.tag_name().namespace() == main_ns
-            && n.tag_name().name() == "definedNames"
-    }) {
+    let mut out = xml.to_owned();
+    if let Some(dn) = crate::xml_scope::child(root, "definedNames") {
         let range = dn.range();
         let slice = &xml[range.clone()];
-        let mut out = String::with_capacity(xml.len() + defs.len() + 32);
         if slice.ends_with("/>") {
-            // 自闭合 `<definedNames/>` 或 `<x:definedNames />` 展开为容器标签
-            out.push_str(&xml[..range.start]);
-            out.push_str(&format!("<{pfx}definedNames>{defs}</{pfx}definedNames>"));
-            out.push_str(&xml[range.end..]);
-        } else if let Some(close_rel) = slice.rfind("</") {
-            let insert_at = range.start + close_rel;
-            out.push_str(&xml[..insert_at]);
-            out.push_str(defs);
-            out.push_str(&xml[insert_at..]);
-        } else {
-            return xml.to_string();
+            let qname = crate::xml_scope::tag_qname(slice);
+            out.replace_range(range.end - 2..range.end, &format!(">{defs}</{qname}>"));
+        } else if let Some(close) = slice.rfind("</") {
+            out.insert_str(range.start + close, defs);
         }
-        return out;
+    } else if crate::xml_scope::child(root, "sheets").is_some()
+        && let Some(at) = workbook_insert_at(xml, root, true)
+    {
+        let pfx = crate::xml_scope::tag_prefix(&xml[root.range()]);
+        out.insert_str(at, &format!("<{pfx}definedNames>{defs}</{pfx}definedNames>"));
     }
-
-    if let Some(sheets) = root.children().find(|n| {
-        n.is_element()
-            && n.tag_name().namespace() == main_ns
-            && n.tag_name().name() == "sheets"
-    }) {
-        let insert_at = sheets.range().end;
-        let mut out = String::with_capacity(xml.len() + defs.len() + 40);
-        out.push_str(&xml[..insert_at]);
-        out.push_str(&format!("<{pfx}definedNames>{defs}</{pfx}definedNames>"));
-        out.push_str(&xml[insert_at..]);
-        return out;
-    }
-
-    xml.to_string()
+    out
 }
 
 pub(crate) fn defined_names_xml(xml: &str) -> Vec<(String, Option<usize>, String)> {
@@ -5825,14 +5728,9 @@ pub(crate) fn defined_names_with_hidden_xml(
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return (Vec::new(), std::collections::BTreeSet::new());
     };
-    let main_ns = doc.root_element().tag_name().namespace();
     let mut out = Vec::new();
     let mut hidden_set = std::collections::BTreeSet::new();
-    for node in doc.descendants().filter(|n| {
-        n.is_element()
-            && n.tag_name().namespace() == main_ns
-            && n.tag_name().name() == "definedName"
-    }) {
+    for node in name_entries(doc.root_element()) {
         let Some(name) = node.unqualified_attr("name") else {
             continue;
         };
@@ -7650,11 +7548,8 @@ pub(crate) fn set_displayed_precision(xml: &mut String, displayed: bool) -> anyh
         }
     } else {
         if !displayed { return Ok(()); }
-        let at = children().find(|n| matches!(n.tag_name().name(), "oleSize" | "customWorkbookViews" |
-            "pivotCaches" | "smartTagPr" | "smartTagTypes" | "webPublishing" | "fileRecoveryPr" |
-            "webPublishObjects" | "extLst")).map(|n| n.range().start)
-            .or_else(|| xml.rfind("</")).context("缺少 workbook 结束标签")?;
-        let prefix = root.tag_name().namespace().and_then(|uri| root.lookup_prefix(uri));
+        let at = workbook_insert_at(xml, root, false).context("缺少 workbook 结束标签")?;
+        let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]).strip_suffix(':');
         let tag = prefix.map_or_else(|| "calcPr".to_owned(), |p| format!("{p}:calcPr"));
         (at..at, format!("<{tag} fullPrecision=\"0\"/>"))
     };
@@ -7663,142 +7558,59 @@ pub(crate) fn set_displayed_precision(xml: &mut String, displayed: bool) -> anyh
 }
 
 pub(crate) fn calc_manual_xml(xml: &str) -> bool {
-    let mut r = Reader::from_str(xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "calcPr" => {
-                for a in e.attributes().flatten() {
-                    if a.key.local_name().as_ref() == "calcMode" {
-                        return a.value.eq_ignore_ascii_case("manual");
-                    }
-                }
-                return false;
+    workbook_child_open(xml, "calcPr").is_some_and(|e| {
+        e.attributes().flatten().any(|a| a.key.as_ref() == "calcMode" &&
+            quick_xml::escape::unescape(&a.value).is_ok_and(|v| v.eq_ignore_ascii_case("manual")))
+    })
+}
+
+/// Both normal saves and delta saves must edit the same native calculation
+/// properties. Do not reserialize the tag: other prefixes and attributes stay put.
+pub(crate) fn edit_calc_properties(
+    xml: &str,
+    remove: &[&str],
+    append: &str,
+    create: Option<&str>,
+) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    anyhow::ensure!(root.has_tag_name("workbook"), "不是工作簿部件");
+    let mut found = root.children().filter(|n| n.has_tag_name("calcPr")
+        && n.tag_name().namespace() == root.tag_name().namespace());
+    if let Some(calc) = found.next() {
+        anyhow::ensure!(found.next().is_none(), "工作簿有重复计算设置");
+        let mut edits = Vec::new();
+        for attr in calc.attributes() {
+            if attr.namespace().is_none() && remove.contains(&attr.name()) {
+                let r = attr.range();
+                let start = xml[..r.start].trim_end().len();
+                edits.push((start..r.end, String::new()));
             }
-            Ok(Event::Eof) | Err(_) => return false,
-            _ => {}
         }
+        if !append.is_empty() {
+            let end = crate::xml_scope::open_tag_end(xml, calc.range().start)?;
+            let at = xml[..end].strip_suffix('/').map_or(end, str::len);
+            edits.push((at..at, append.to_owned()));
+        }
+        return crate::xml_scope::edited_fragment(xml, 0..xml.len(), edits);
     }
-}
-
-struct ElementSpan {
-    start: usize,
-    end: usize,
-    qname: String,
-    self_closing: bool,
-}
-
-fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')
-}
-
-/// 按 local_name 找元素，兼容 `<calcPr>` 与 `<x:calcPr>`；跳过注释/CDATA/PI。
-fn find_element(xml: &str, local: &str) -> Option<ElementSpan> {
-    let bytes = xml.as_bytes();
-    let mut i = 0usize;
-    while let Some(rel) = xml[i..].find('<') {
-        let s = i + rel;
-        let rest = &xml[s..];
-        if rest.starts_with("<!--") {
-            let e = rest.find("-->")?;
-            i = s + e + 3;
-            continue;
-        }
-        if rest.starts_with("<![CDATA[") {
-            let e = rest.find("]]>")?;
-            i = s + e + 3;
-            continue;
-        }
-        if rest.starts_with("<?") {
-            let e = rest.find("?>")?;
-            i = s + e + 2;
-            continue;
-        }
-        if rest.starts_with("<!") {
-            let e = rest.find('>')?;
-            i = s + e + 1;
-            continue;
-        }
-        let mut j = s + 1;
-        if bytes.get(j) == Some(&b'/') {
-            i = s + 1;
-            continue;
-        }
-        let name_start = j;
-        while j < bytes.len() && is_name_byte(bytes[j]) {
-            j += 1;
-        }
-        if j == name_start {
-            i = s + 1;
-            continue;
-        }
-        let qname = &xml[name_start..j];
-        let local_name = qname.rsplit(':').next().unwrap_or(qname);
-        let Some(rel_end) = xml[s..].find('>') else { return None };
-        let end = s + rel_end;
-        if local_name == local {
-            return Some(ElementSpan {
-                start: s,
-                end,
-                qname: qname.to_string(),
-                self_closing: xml[s..=end].trim_end().ends_with("/>"),
-            });
-        }
-        i = end + 1;
+    let mut out = xml.to_owned();
+    if let Some(attrs) = create {
+        let at = workbook_insert_at(xml, root, false).context("缺少 workbook 结束标签")?;
+        let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]);
+        out.insert_str(at, &format!("<{prefix}calcPr{attrs}/>"));
     }
-    None
+    Ok(out)
 }
 
-/// 写 workbook.xml 的 calcPr/@calcMode：手动模式加 calcMode="manual"，
-/// 自动模式删除该属性（Excel 默认 auto），保留 calcPr 里其它属性。
-/// 前缀感知：x:workbook / x:calcPr 不会被字面量匹配漏掉。
+/// 手动模式加 calcMode="manual"，自动模式删除该属性（Excel 默认 auto）。
 pub fn set_calc_mode(xml: &str, manual: bool) -> String {
-    let Some(calc) = find_element(xml, "calcPr") else {
-        if !manual {
-            return xml.to_string();
-        }
-        let Some(root) = find_element(xml, "workbook") else {
-            return xml.to_string();
-        };
-        let prefix = root.qname.split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
-        let tag = format!("<{prefix}calcPr calcId=\"191029\" calcMode=\"manual\"/>");
-        let close = format!("</{}>", root.qname);
-        return match xml.rfind(&close) {
-            Some(i) => format!("{}{}{}", &xml[..i], tag, &xml[i..]),
-            None => xml.to_string(),
-        };
-    };
-    let raw = &xml[calc.start..calc.end];
-    let mut tag = if calc.self_closing {
-        raw.trim_end().trim_end_matches('/').trim_end().to_string()
-    } else {
-        raw.trim_end().trim_end_matches('>').trim_end().to_string()
-    };
-    for key in ["calcMode", "fullCalcOnLoad"] {
-        loop {
-            let Some(k) = tag.find(key) else { break };
-            let after = &tag[k + key.len()..];
-            let Some(eq_rel) = after.find('=') else { break };
-            if !after[..eq_rel].trim().is_empty() {
-                break;
-            }
-            let attr_start = tag[..k].rfind(char::is_whitespace).map(|i| i).unwrap_or(k);
-            let rest = &tag[k + key.len() + eq_rel + 1..];
-            let rest = rest.trim_start();
-            let quote = rest.chars().next().unwrap_or('"');
-            let Some(qend) = rest[1..].find(quote) else { break };
-            let end_attr = tag.len() - rest.len() + 1 + qend + 1;
-            tag.replace_range(attr_start..end_attr, "");
-        }
-    }
-    if manual {
-        tag.push_str(" calcMode=\"manual\"");
-    }
-    let mut out = String::with_capacity(xml.len() + 32);
-    out.push_str(&xml[..calc.start]);
-    out.push_str(&tag);
-    out.push_str(if calc.self_closing { "/>" } else { ">" });
-    out.push_str(&xml[calc.end + 1..]);
-    out
+    edit_calc_properties(
+        xml,
+        &["calcMode", "fullCalcOnLoad"],
+        if manual { " calcMode=\"manual\"" } else { "" },
+        manual.then_some(" calcId=\"191029\" calcMode=\"manual\""),
+    ).unwrap_or_else(|_| xml.to_owned())
 }
 
 #[cfg(test)]
@@ -7963,109 +7775,25 @@ pub fn read_calc_iteration(path: &Path) -> Option<(bool, u32, f64)> {
 }
 
 pub(crate) fn calc_iteration_xml(xml: &str) -> Option<(bool, u32, f64)> {
-    let mut r = Reader::from_str(xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "calcPr" => {
-                let mut iterate: Option<bool> = None;
-                let mut std_iter: Option<u32> = None;
-                let mut legacy_iter: Option<u32> = None;
-                let mut std_change: Option<f64> = None;
-                let mut legacy_change: Option<f64> = None;
-                for a in e.attributes().flatten() {
-                    let v = a.value;
-                    match a.key.local_name().as_ref() {
-                        "iterate" => iterate = Some(v == "1" || v.eq_ignore_ascii_case("true")),
-                        "iterateCount" => {
-                            if let Ok(n) = v.parse::<u32>() {
-                                std_iter = Some(n.clamp(1, crate::formula::MAX_CALC_ITERATIONS));
-                            }
-                        }
-                        "maxIterations" => {
-                            if let Ok(n) = v.parse::<u32>() {
-                                legacy_iter = Some(n.clamp(1, crate::formula::MAX_CALC_ITERATIONS));
-                            }
-                        }
-                        "iterateDelta" => {
-                            if let Ok(n) = v.parse::<f64>() && n.is_finite() {
-                                std_change = Some(n.max(0.0));
-                            }
-                        }
-                        "maxChange" => {
-                            if let Ok(n) = v.parse::<f64>() && n.is_finite() {
-                                legacy_change = Some(n.max(0.0));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let max_iter = std_iter.or(legacy_iter).unwrap_or(100);
-                let max_change = std_change.or(legacy_change).unwrap_or(0.001);
-                return iterate.map(|i| (i, max_iter, max_change));
-            }
-            Ok(Event::Eof) | Err(_) => return None,
+    let e = workbook_child_open(xml, "calcPr")?;
+    let (mut iterate, mut count, mut delta, mut legacy_count, mut legacy_delta) =
+        (None, None, None, None, None);
+    for a in e.attributes().flatten() {
+        let value = quick_xml::escape::unescape(&a.value).ok()?;
+        match a.key.as_ref() {
+            "iterate" => iterate = Some(value == "1" || value.eq_ignore_ascii_case("true")),
+            "iterateCount" => count = value.parse::<u32>().ok(),
+            "maxIterations" => legacy_count = value.parse::<u32>().ok(),
+            "iterateDelta" => delta = value.parse::<f64>().ok().filter(|n| n.is_finite()),
+            "maxChange" => legacy_delta = value.parse::<f64>().ok().filter(|n| n.is_finite()),
             _ => {}
         }
     }
-}
-
-/// 按 XML 属性边界剥离起始标签（不含结尾 `>` / `/>`）中的指定属性，避免 `iterate` 误匹配 `iterateCount` 等前缀冲突。
-fn strip_open_tag_attrs(tag: &str, remove: &[&str]) -> String {
-    let bytes = tag.as_bytes();
-    let len = bytes.len();
-    // 跳过 `<tagName`
-    let mut i = 0usize;
-    while i < len && !bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let mut out = String::with_capacity(len);
-    out.push_str(&tag[..i]);
-    while i < len {
-        let ws_start = i;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let name_start = i;
-        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let attr_name = &tag[name_start..i];
-        let local_name = attr_name.rsplit_once(':').map_or(attr_name, |(_, l)| l);
-        let mut j = i;
-        while j < len && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < len && bytes[j] == b'=' {
-            j += 1;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                let quote = bytes[j];
-                j += 1;
-                while j < len && bytes[j] != quote {
-                    j += 1;
-                }
-                if j < len {
-                    j += 1;
-                }
-            } else {
-                while j < len && !bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-            }
-            if !remove.contains(&local_name) {
-                out.push_str(&tag[ws_start..j]);
-            }
-            i = j;
-        } else {
-            out.push_str(&tag[ws_start..i]);
-        }
-    }
-    out
+    Some((
+        iterate?,
+        count.or(legacy_count).unwrap_or(100).clamp(1, crate::formula::MAX_CALC_ITERATIONS),
+        delta.or(legacy_delta).unwrap_or(0.001).max(0.0),
+    ))
 }
 
 /// 写 calcPr 的 ECMA-376 标准迭代计算三属性（`iterate` / `iterateCount` / `iterateDelta`），
@@ -8078,44 +7806,21 @@ pub fn set_calc_iteration(xml: &str, iterate: bool, max_iterations: u32, max_cha
     } else {
         0.001
     };
-    let Some(calc) = find_element(xml, "calcPr") else {
-        if !iterate {
-            return xml.to_string();
-        }
-        let Some(root) = find_element(xml, "workbook") else {
-            return xml.to_string();
-        };
-        let prefix = root.qname.split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
-        let tag = format!(
-            "<{prefix}calcPr calcId=\"191029\" iterate=\"1\" iterateCount=\"{}\" iterateDelta=\"{}\"/>",
-            clamped_iter,
-            fmt_change(clamped_change)
-        );
-        let close = format!("</{}>", root.qname);
-        return match xml.rfind(&close) {
-            Some(i) => format!("{}{}{}", &xml[..i], tag, &xml[i..]),
-            None => xml.to_string(),
-        };
-    };
-    let raw = &xml[calc.start..calc.end];
-    let head = if calc.self_closing {
-        raw.trim_end().trim_end_matches('/').trim_end()
-    } else {
-        raw.trim_end().trim_end_matches('>').trim_end()
-    };
-    let mut tag = strip_open_tag_attrs(
-        head,
-        &["iterate", "iterateCount", "iterateDelta", "maxIterations", "maxChange"],
-    );
-    if iterate {
-        tag.push_str(&format!(
-            " iterate=\"1\" iterateCount=\"{}\" iterateDelta=\"{}\"",
-            clamped_iter,
-            fmt_change(clamped_change)
-        ));
+    if !iterate && !xml.contains("iterate") && !xml.contains("maxIterations") && !xml.contains("maxChange") {
+        return xml.to_owned();
     }
-    tag.push_str(if calc.self_closing { "/>" } else { ">" });
-    format!("{}{}{}", &xml[..calc.start], tag, &xml[calc.end + 1..])
+    let attrs = if iterate {
+        format!(" iterate=\"1\" iterateCount=\"{clamped_iter}\" iterateDelta=\"{}\"", fmt_change(clamped_change))
+    } else {
+        String::new()
+    };
+    let create = iterate.then(|| format!(" calcId=\"191029\"{attrs}"));
+    edit_calc_properties(
+        xml,
+        &["iterate", "iterateCount", "iterateDelta", "maxIterations", "maxChange"],
+        &attrs,
+        create.as_deref(),
+    ).unwrap_or_else(|_| xml.to_owned())
 }
 
 fn fmt_change(v: f64) -> String {

@@ -287,8 +287,9 @@ pub fn label(link: &ExternalBook) -> String {
 fn read_zip_part<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
-) -> Option<Vec<u8>> {
-    crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))
+) -> Option<String> {
+    let bytes = crate::fixups::read_zip_part_limited(zip, name, crate::fixups::open_part_cap(name))?;
+    crate::xlsx::sheets::decode_xml_part(bytes, name).ok()
 }
 
 fn with_attr_raw<T>(
@@ -384,16 +385,24 @@ pub fn read(path: &Path) -> Vec<ExternalBook> {
 pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
 ) -> Vec<ExternalBook> {
-    let Some(bytes) = read_zip_part(zip, "xl/workbook.xml") else {
+    let Some(xml) = read_zip_part(zip, "xl/workbook.xml") else {
         return Vec::new();
     };
-    let xml = String::from_utf8_lossy(&bytes);
-    let ids = parse_external_ids(&xml);
+    read_from_workbook(zip, &xml)
+}
+
+/// The workbook loader already decoded the workbook part. Reuse its exact
+/// reference order instead of opening it again under a different text codec.
+pub(crate) fn read_from_workbook<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    xml: &str,
+) -> Vec<ExternalBook> {
+    let ids = parse_external_ids(xml);
     if ids.is_empty() {
         return Vec::new();
     }
     let rels = read_zip_part(zip, "xl/_rels/workbook.xml.rels")
-        .and_then(|b| Some(parse_rels(&crate::xlsx::patch_xml_text(&b, "rels").ok()?)))
+        .map(|xml| parse_rels(&xml))
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(ids.len());
@@ -407,7 +416,7 @@ pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
             continue;
         };
         let part = join_part("xl", target);
-        let Some(pb) = read_zip_part(zip, &part) else {
+        let Some(pxml) = read_zip_part(zip, &part) else {
             out.push(ExternalBook {
                 index: i + 1,
                 part,
@@ -415,10 +424,9 @@ pub(crate) fn read_from_zip<R: std::io::Read + std::io::Seek>(
             });
             continue;
         };
-        let pxml = String::from_utf8_lossy(&pb);
         let parsed = parse_link_part(&pxml);
         let prels = read_zip_part(zip, &part_rels(&part))
-            .and_then(|b| Some(parse_rels(&crate::xlsx::patch_xml_text(&b, "rels").ok()?)))
+            .map(|xml| parse_rels(&xml))
             .unwrap_or_default();
         let target = parsed
             .book_rid
@@ -1986,7 +1994,7 @@ fn write_cache_inner(
         let Some(bytes) = crate::patch::stage_read_part(path, &l.part) else {
             continue;
         };
-        let xml = String::from_utf8_lossy(&bytes).to_string();
+        let xml = crate::xlsx::sheets::decode_xml_part(bytes, &l.part)?;
         let resolved = filters
             .and_then(|fs| fs.get(i))
             .map(|bf| bf.resolve(&l.sheets, &l.defined_names));
@@ -2211,13 +2219,14 @@ fn ensure_parts_inner(
     let Some(wb_bytes) = crate::patch::stage_read_part(path, "xl/workbook.xml") else {
         return Ok(0);
     };
-    let wbxml = String::from_utf8_lossy(&wb_bytes).to_string();
+    let wbxml = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml")?;
     let mut ids = Vec::with_capacity(links.len());
     let old_rels = crate::package_rels::read(path, crate::package_rels::WORKBOOK)?.unwrap_or_default();
     let mut rels = old_rels.clone();
     let mut rel_map = parse_rels(&rels);
     let ct_bytes = crate::patch::stage_read_part(path, "[Content_Types].xml").unwrap_or_default();
-    let mut ct = String::from_utf8_lossy(&ct_bytes).to_string();
+    let orig = crate::xlsx::patch_xml_text(&ct_bytes, "[Content_Types].xml")?;
+    let mut ct = orig.to_string();
     let mut changed_parts = 0usize;
     let mut lazy_filters: Option<Vec<BookFilter>> = None;
 
@@ -2279,11 +2288,12 @@ fn ensure_parts_inner(
             changed_parts += 1;
         } else if let Some(bytes) = existing_part_bytes {
             // Preserve the rIds and unrelated relationships of imported links without parsing full sheetDataSet.
-            let part_xml = String::from_utf8_lossy(&bytes);
+            let part_xml = crate::xlsx::sheets::decode_xml_part(bytes, &part)?;
             let (book_rid, abs_rid) = parse_link_rids(&part_xml);
             let rel_path = part_rels(&part);
             if let Some(original) = crate::patch::stage_read_part(path, &rel_path) {
-                let xml = std::str::from_utf8(&original)?;
+                let decoded = crate::xlsx::patch_xml_text(&original, &rel_path)?;
+                let xml = decoded.as_ref();
                 let doc = roxmltree::Document::parse(xml)?;
                 let mut result = xml.to_owned();
                 let mut used_rids: std::collections::HashSet<String> =
@@ -2400,7 +2410,6 @@ fn ensure_parts_inner(
         }
     }
     if !ct.is_empty() {
-        let orig = String::from_utf8_lossy(&ct_bytes).to_string();
         if ct != orig {
             crate::patch::append_entry(path, "[Content_Types].xml", ct.as_bytes())?;
         }
