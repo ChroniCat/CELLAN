@@ -2821,6 +2821,26 @@ mod tests {
     use sheetcore::model::{Cell, Value};
 
     #[test]
+    fn page_setup_draft_merges_disjoint_margins_but_rejects_two_different_print_areas() {
+        let _env = TestEnv::new("print-area-draft-owner");
+        let mut base = PageSetup::default();
+        base.print_area = Some((0, 0, 3, 1));
+        let mut draft = base.clone();
+        draft.margins[0] += 0.2;
+        let mut live = base.clone();
+        live.margins[1] += 0.3;
+        live.print_area = Some((0, 0, 4, 1));
+        let merged = merge_page_setup(&base, &draft, &live).unwrap();
+        assert_eq!(merged.print_area, live.print_area);
+        assert_eq!(merged.margins[0], draft.margins[0]);
+        assert_eq!(merged.margins[1], live.margins[1]);
+        draft.print_area = Some((0, 0, 5, 1));
+        assert!(merge_page_setup(&base, &draft, &live).is_none());
+        draft.print_area = live.print_area;
+        assert_eq!(merge_page_setup(&base, &draft, &live), Some(merged));
+    }
+
+    #[test]
     fn page_setup_dialog_caches_pagination_across_redraws_and_invalidates_on_change() {
         let _env = TestEnv::new("page_setup_pagination_cache");
         let ctx = egui::Context::default();

@@ -4435,6 +4435,26 @@ mod collab_canvas_ui_tests {
     }
 
     #[test]
+    fn textbox_dialog_merges_disjoint_edits_and_refuses_a_conflicting_text_change() {
+        let _env = TestEnv::new("canvas-draft-owner");
+        let mut live = sheetcore::textbox::TextBox::default();
+        live.id = 42;
+        live.text = "100".into();
+        let mut draft = ObjectDraft::new(0, live.clone());
+        draft.value.text = "120".into();
+        live.rot_deg = 15.;
+        let merged = draft.merged(&live).unwrap();
+        assert_eq!(merged.text, "120");
+        assert_eq!(merged.rot_deg, 15.);
+        live.text = "200".into();
+        assert!(draft.merged(&live).is_none());
+        assert_eq!(draft.value.text, "120");
+        assert_eq!(live.text, "200");
+        live.text = "120".into();
+        assert_eq!(draft.merged(&live), Some(live));
+    }
+
+    #[test]
     fn remote_mutation_guard_remaps_and_preempts_canvas_focus_and_dialogs() {
         let _env = TestEnv::new("canvas-remote-ui-guard");
         let ctx = egui::Context::default();

@@ -1380,7 +1380,7 @@ fn split_excluded_literal_blank_is_distinct_from_missing_cell() {
         a.doc.collab.auto_share = false;
         a
     };
-    use sheetcore::{Cell, Value};
+    use sheetcore::Value;
 
     use super::split_tests::fill;
     for literal in ["空白", "乙"] {

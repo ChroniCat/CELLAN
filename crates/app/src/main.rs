@@ -4604,7 +4604,36 @@ impl SheetApp {
     pub(crate) fn poll_async_ui_jobs(&mut self) {
         self.poll_firewall_job();
         self.poll_system_print();
-        self.poll_output_jobs();
+        // Record every terminal status, even when several jobs complete in the same frame.
+        while let Some(done) = self.app.outputs.poll_next() {
+            if done.clean_copy && done.uid == self.doc_uid {
+                self.dialogs.review.audit_archive_msg = Some((done.ok, done.text.clone()));
+            }
+            let level = if done.ok { app_state::StatusLevel::Info } else { app_state::StatusLevel::Error };
+            self.set_status_with_level(level, done.text);
+            if let Some((title, detail)) = done.print_failure {
+                let mut banner = NoticeBanner {
+                    level: NoticeLevel::Error,
+                    title,
+                    detail,
+                    actions: Vec::new(),
+                    tag: Some("print_err"),
+                    target_doc_uid: Some(done.uid),
+                };
+                if done.uid != self.doc_uid {
+                    if let Some(owner) = self.workspace.tabs.iter_mut().find_map(|tab| match tab {
+                        TabSlot::Parked(doc) if doc.core.doc_uid == done.uid => Some(doc),
+                        _ => None,
+                    }) {
+                        owner.state.load.push_notice(banner);
+                        continue;
+                    }
+                    // The source tab has closed. Keep the original title in a global notice.
+                    banner.target_doc_uid = None;
+                }
+                self.doc.load.push_notice(banner);
+            }
+        }
         if let Some(rx) = &self.app.bg_printers_rx {
             match rx.try_recv() {
                 Ok((printers, default_name)) => {

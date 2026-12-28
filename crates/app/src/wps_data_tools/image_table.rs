@@ -1818,37 +1818,11 @@ mod vision_handoff {
         Some(out)
     }
 
-    fn text(s: &str) -> sheetcore::Cell {
-        sheetcore::Cell {
-            value: sheetcore::Value::text(s),
-            formula: None,
-        }
-    }
     fn settle(a: &mut SheetApp, c: &egui::Context, n: usize) {
         for _ in 0..n {
             let _ = frame(a, c, 2, vec![]);
         }
     }
-    fn labels(out: &egui::FullOutput) -> Vec<String> {
-        out.shapes
-            .iter()
-            .filter_map(|x| match &x.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                _ => None,
-            })
-            .filter(|s| {
-                s.contains("翻译")
-                    || s.contains("译文")
-                    || s.contains("Alpha")
-                    || s.contains("Beta")
-                    || s.contains("设置…")
-                    || s == "收起"
-                    || s == "A1"
-                    || s == "B1"
-            })
-            .collect()
-    }
-
     #[test]
     fn changing_image_blocks_old_insert_but_preserves_cancelled_draft() {
         let env = crate::test_env::TestEnv::new("qcvisionind");

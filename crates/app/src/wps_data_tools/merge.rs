@@ -2108,7 +2108,6 @@ fn merge_preview_and_output_use_the_same_current_sheet_names() {
         a.doc.collab.auto_share = false;
         a
     };
-    use sheetcore::{Cell, Value};
 
     use super::split_tests::fill;
     for filter in ["明细", ""] {

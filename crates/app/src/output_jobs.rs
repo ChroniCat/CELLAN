@@ -1,7 +1,6 @@
 //! Outputs which may finish after the source tab is parked or closed.
 //! Own one channel and destination per request. Never move results to the
 //! currently active document or use its title to describe a previous job.
-use crate::{NoticeBanner, NoticeLevel, SheetApp, TabSlot, app_state::StatusLevel};
 use sheetcore::{Workbook, print::PdfFontPack, xlsx::SaveTarget};
 use std::{
     path::PathBuf,
@@ -176,20 +175,42 @@ fn next_result<T>(jobs: &mut Vec<Export<T>>) -> Option<(Owner, PathBuf, Result<T
     Some((job.owner, job.dest, result))
 }
 
-impl SheetApp {
-    pub(crate) fn poll_output_jobs(&mut self) {
+pub(crate) struct OutputReceipt {
+    pub(crate) uid: u64,
+    pub(crate) text: String,
+    pub(crate) ok: bool,
+    pub(crate) clean_copy: bool,
+    pub(crate) print_failure: Option<(String, String)>,
+}
+
+impl Owner {
+    fn receipt(self, ok: bool, msg: String) -> OutputReceipt {
+        OutputReceipt {
+            uid: self.uid,
+            text: format!("[{} · #{}] {msg}", self.title, self.serial),
+            ok,
+            clean_copy: false,
+            print_failure: None,
+        }
+    }
+}
+
+impl OutputJobs {
+    // Drain one available result at a time. A delayed export doesn't block
+    // results which are already available from a different worker.
+    pub(crate) fn poll_next(&mut self) -> Option<OutputReceipt> {
         let en = crate::i18n::is_en();
-        while let Some((owner, dest, result)) = next_result(&mut self.app.outputs.pdf) {
+        if let Some((owner, dest, result)) = next_result(&mut self.pdf) {
             let path = dest.display();
-            let msg = match result {
+            let msg = match &result {
                 Ok((_, pages)) if en => format!("Exported {path} ({pages} pages)"),
                 Ok((_, pages)) => format!("已导出 {path}（共 {pages} 页）"),
-                Err(ref error) if en => format!("Failed to export {path}: {error}"),
-                Err(ref error) => format!("导出失败 {path}：{error}"),
+                Err(error) if en => format!("Failed to export {path}: {error}"),
+                Err(error) => format!("导出失败 {path}：{error}"),
             };
-            self.record_output(&owner, result.is_ok(), msg);
+            return Some(owner.receipt(result.is_ok(), msg));
         }
-        while let Some((owner, dest, result)) = next_result(&mut self.app.outputs.clean) {
+        if let Some((owner, dest, result)) = next_result(&mut self.clean) {
             let path = dest.display();
             let msg = match &result {
                 Ok(_) if en => format!("Exported a clean copy (no audit history): {path}"),
@@ -197,55 +218,21 @@ impl SheetApp {
                 Err(error) if en => format!("Failed to export clean copy {path}: {error}"),
                 Err(error) => format!("导出干净副本失败 {path}：{error}"),
             };
-            if owner.uid == self.doc_uid {
-                self.dialogs.review.audit_archive_msg = Some((result.is_ok(), msg.clone()));
-            }
-            self.record_output(&owner, result.is_ok(), msg);
+            let mut receipt = owner.receipt(result.is_ok(), msg);
+            receipt.clean_copy = true;
+            return Some(receipt);
         }
-        if let Some((_, rx)) = &self.app.outputs.print
-            && let Some(result) = receive(rx)
-        {
-            let (owner, _) = self.app.outputs.print.take().unwrap();
-            match result {
-                Ok(msg) => self.record_output(&owner, true, msg),
-                Err(detail) => {
-                    let title = crate::i18n::pick("打印失败", "Print failed");
-                    self.record_output(&owner, false, format!("{title}：{detail}"));
-                    let mut banner = NoticeBanner {
-                        level: NoticeLevel::Error,
-                        title: format!("{title} · {}", owner.title),
-                        detail,
-                        actions: Vec::new(),
-                        tag: Some("print_err"),
-                        target_doc_uid: Some(owner.uid),
-                    };
-                    if owner.uid != self.doc_uid {
-                        for tab in &mut self.workspace.tabs {
-                            if let TabSlot::Parked(doc) = tab
-                                && doc.core.doc_uid == owner.uid
-                            {
-                                doc.state.load.push_notice(banner);
-                                return;
-                            }
-                        }
-                        // No open document owns the result any more.
-                        banner.target_doc_uid = None;
-                    }
-                    self.doc.load.push_notice(banner);
-                }
+        let result = receive(&self.print.as_ref()?.1)?;
+        let (owner, _) = self.print.take()?;
+        Some(match result {
+            Ok(msg) => owner.receipt(true, msg),
+            Err(detail) => {
+                let title = crate::i18n::pick("打印失败", "Print failed");
+                let header = format!("{title} · {}", owner.title);
+                let mut receipt = owner.receipt(false, format!("{title}：{detail}"));
+                receipt.print_failure = Some((header, detail));
+                receipt
             }
-        }
-    }
-
-    fn record_output(&mut self, owner: &Owner, ok: bool, msg: String) {
-        // Record each result immediately: several channels can be ready in the same frame.
-        self.set_status_with_level(
-            if ok {
-                StatusLevel::Info
-            } else {
-                StatusLevel::Error
-            },
-            format!("[{} · #{}] {msg}", owner.title, owner.serial),
-        );
+        })
     }
 }
