@@ -319,7 +319,10 @@ class HostUse(SyntheticFiles):
                     cells[r, 4] = "42"
                     cells[r, 5] = "42"
                     cells[r, 6] = "PASS" if r != 201 else "FAIL"
-                sheets.cells = lambda row, col: SimpleNamespace(Text=cells.get((row, col), ""))
+                sheets.cells = lambda row, col: SimpleNamespace(
+                    Text=cells.get((row, col), ""),
+                    Value2=42.03 if col == 5 and row == 201 else 42.0,
+                )
                 book = SimpleNamespace(Worksheets=sheets, Names=SimpleNamespace(Count=0),
                                        Close=lambda save: None)
                 app = SimpleNamespace(Version="16.0", Hwnd=103, Visible=False, Quit=lambda: None,
@@ -336,6 +339,11 @@ class HostUse(SyntheticFiles):
                 self.assertEqual(set(points), {"cp-6", "cp-79", "cp-80", "cp-201"})
                 if schema == "status":
                     self.assertEqual(points["cp-201"]["status"], "FAIL")
+                else:
+                    self.assertEqual(points["cp-201"]["expected_value"], 42.0)
+                    self.assertEqual(points["cp-201"]["actual_value"], 42.03)
+                    self.assertEqual(points["cp-201"]["actual"], points["cp-201"]["expected"])
+                    self.assertTrue(acceptance.office_issues("ordinary.xlsx", result, result))
 
     def test_t02_old_busy_unidentified_instances_are_untouched(self):
         # Inject at the actual DispatchEx import and the process-snapshot helpers.
@@ -668,6 +676,7 @@ class AcceptancePaths(SyntheticFiles):
                 for point in before["checkpoints"]:
                     point.pop("status")
                     point["expected"] = point["actual"]
+                    point.update(expected_value=42, actual_value=42.0)
                 after = deepcopy(before)
                 if replacement is not None:
                     after["sheets"][0][key] = replacement
@@ -677,6 +686,44 @@ class AcceptancePaths(SyntheticFiles):
                 self.assertEqual(ok, key == "unchanged", issues)
                 if not ok:
                     self.assertTrue(issues)
+
+    def test_t19_wrong_on_both_sides_cannot_pass_numeric_checkpoints(self):
+        sample = "02_rendering_layout.xlsx"
+        probe = self.probe(sample, 5)
+        before = self.baseline()
+        before["sheets"][0]["comments"] = 48
+        before["checkpoints"] = [dict(id=k, actual="42", expected="42",
+                                      expected_value=42.0, actual_value=42.0)
+                                 for k in probe["checkpoints"]["ids"]]
+        for label, changed, ok in [
+            ("within", {"actual_value": 41.99}, True),
+            ("edge", {"actual_value": 0.02, "expected_value": 0.0}, True),
+            ("outside", {"actual_value": 42.021}, False),
+            ("same wrong value", {"actual_value": 99, "actual": "99"}, False),
+            ("bad status schema", {"status": "PASS"}, False),
+            ("unavailable", {"actual_value": None}, False),
+            ("expected missing", {"expected_value": None}, False),
+            ("numeric text", {"actual_value": "42"}, False),
+            ("boolean", {"expected_value": 1, "actual_value": True}, False),
+            ("positive integer", {"expected_value": 2148139012, "actual_value": 2148139012}, True),
+            ("spreadsheet error", {"expected_value": -2146826281, "actual_value": -2146826281}, False),
+            ("not finite", {"actual_value": float("nan")}, False),
+            ("infinite", {"expected_value": float("inf")}, False),
+        ]:
+            with self.subTest(label=label):
+                observation = deepcopy(before)
+                next(v for v in observation["checkpoints"] if v["id"] == "V02").update(changed)
+                run = dict(host="wps", base=observation, saved=deepcopy(observation))
+                verdict, issues = acceptance.evaluate_workbook_verdict(probe, [run])
+                self.assertEqual(verdict, ok, issues)
+                if not ok:
+                    for side in ("原件", "保存副本"):
+                        self.assertTrue(any(side in issue and "V02" in issue for issue in issues), issues)
+
+        # A descriptive row in an unrelated workbook is not a failed numeric formula.
+        before["checkpoints"] = [dict(id="note", actual="Example", expected="Explanation",
+                                      expected_value=None, actual_value=None)]
+        self.assertFalse(acceptance.office_issues("ordinary.xlsx", before, deepcopy(before)))
 
     def test_t19_registered_sample_evidence_counts_and_propagation(self):
         for filename, count, pivots, mutation, expected in (

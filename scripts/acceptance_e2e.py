@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -154,6 +155,16 @@ def prog_id_for(host: str) -> str:
     return "Excel.Application" if host == "excel" else "KET.Application"
 
 
+def checkpoint_number(value: Any) -> float | None:
+    # Read the underlying Value2. Exclude bools, numeric strings,
+    # and VT_ERROR values surfaced by pywin32 as signed Excel HRESULTs.
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    if type(value) is int and value < 0 and (value & 0xFFFF0000) == 0x800A0000:
+        return None
+    return float(value)
+
+
 def office_snapshot(host: str, path: Path) -> dict[str, Any]:
     import win32com.client  # type: ignore
 
@@ -241,6 +252,8 @@ def office_snapshot(host: str, path: Path) -> dict[str, Any]:
                                 "name": str(_safe(lambda: sh.Cells(r, 3).Text, "") or ""),
                                 "actual": actual_txt,
                                 "expected": str(_safe(lambda: sh.Cells(r, 4).Text, "") or "").strip(),
+                                "expected_value": checkpoint_number(_safe(lambda: sh.Cells(r, 4).Value2, None)),
+                                "actual_value": checkpoint_number(_safe(lambda: sh.Cells(r, 5).Value2, None)),
                             })
 
         names_count = 0
@@ -393,14 +406,27 @@ def checkpoint_issues(probe: dict[str, Any], sample: str) -> list[str]:
 def office_issues(sample: str, base: dict[str, Any], saved: dict[str, Any]) -> list[str]:
     issues = []
     required = REGISTERED_POINTS.get(sample)
+    numeric_sample = sample == "02_rendering_layout.xlsx"
     before, after = base["checkpoints"], saved["checkpoints"]
     for label, items in (("原件", before), ("保存副本", after)):
         ids = {item["id"] for item in items}
         if len(items) != len(ids) or (required is not None and ids != required):
             issues.append(f"{label}检查点编号缺失、重复或与固定样本不符")
         for item in items:
-            if "status" in item and item["status"].strip().upper() != "PASS":
-                issues.append(f"{label}检查点 {item['id']} 未通过")
+            point = f"{label}检查点 {item['id']}"
+            if required is not None and ("status" not in item) != numeric_sample:
+                issues.append(f"{point} 与登记的检查方式不符")
+            elif "status" in item:
+                if not isinstance(item["status"], str) or item["status"].strip().upper() != "PASS":
+                    issues.append(f"{point} 未通过")
+            else:
+                # Compare each observation with its own reference before comparing
+                # the pair. Unregistered nonnumeric rows can be explanatory notes.
+                expected = checkpoint_number(item.get("expected_value"))
+                actual = checkpoint_number(item.get("actual_value"))
+                if numeric_sample or expected is not None:
+                    if expected is None or actual is None or abs(actual - expected) > 0.02:
+                        issues.append(f"{point} 缺少数值或与预期相差超过 0.02")
     if {x["id"]: x for x in before} != {x["id"]: x for x in after}:
         issues.append("保存副本的检查点、结果或基准值改变")
 
@@ -409,7 +435,7 @@ def office_issues(sample: str, base: dict[str, Any], saved: dict[str, Any]) -> l
     if (base["sheet_count"] != saved["sheet_count"] or orig.keys() != copy.keys()
             or len(orig) != base["sheet_count"] or len(copy) != saved["sheet_count"]):
         issues.append("工作表数量或名称改变")
-    if sample == "02_rendering_layout.xlsx":
+    if numeric_sample:
         dimensions = ("charts", "tables", "comments", "cf")
         if tuple(sum(s[k] for s in orig.values()) for k in dimensions) != (45, 14, 48, 267):
             issues.append("版式样本原件的图表、表格、批注或条件格式缺少实测证据")
@@ -508,6 +534,7 @@ def write_markdown_report(out_path: Path, results: list[dict[str, Any]], meta: d
         f"- **Office COM 模式**：`{meta['host_mode']}`",
         f"- **透视表原地刷新写回**：{'已开启 (--refresh-pivots)' if meta['refresh_pivots'] else '仅内存计算验证（保真原 XML 往返）'}",
         f"- **工作簿检查**：{'PASS' if meta['passed'] else 'FAIL'}",
+        "- Office 记录只读重开的观测值，未请求宿主强制重算。数值检查点对原件及副本分别允许 0.02 绝对误差。",
         f"- {meta['admission_rule']}",
         *(f"- **FAIL** {name} 探针退出码 {code}，本轮未发布该工作簿的保存副本和单表报告。"
           for name, code in meta["probe_failures"].items()),
