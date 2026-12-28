@@ -28,6 +28,14 @@
 - 在任务分支审阅差异、运行相关测试和构建，仅提交本任务的改动，并推送任务分支。交接时报告分支名、提交号、验证结果，以及是否已合入远端 `main`。
 - 由负责集成的 AI 或维护者将通过验证的任务分支合入 `main`。如果其他任务已经更新 `main`，先核对合并结果，再运行受影响的测试。保留其他任务的提交历史，不强制推送覆盖远端。
 
+### 测试分层与重复验证控制（必守）
+
+1. **开发时按影响范围验证。** 下方命令供选用。按调用链、行为契约和风险选直接回归，保留 M6 要求的 Fast 和适用的专项实测。已知失败先单独复现、定位、修复并复测失败项及相邻回归。除非需要诊断套件间干扰，不带着未解决的失败反复跑全量。
+2. **按机制或批次收口。** 关联修复一起跑模块和跨模块契约，覆盖适用的文件往返、协作及架构检查。禁止按问题编号逐条跑全量。公共接口、基础数据结构、广泛的数据完整性风险、跨模块回归或影响范围难以界定时，在候选稳定后集中跑受影响 crate 全量。用户或正式脚本指定的测试照常执行。
+3. **重跑全量前说明依据。** 记录上次命令、代码状态、范围和结果，说明后续变化、待验证风险和针对性测试为何不足。同一开发批次中，代码、依赖、构建配置、环境和相关行为均未受影响时可沿用开发结论。局部客户端改动不默认重跑核心全量。性能实测避开其他编译、全量测试和大规模验收，原有熔断条件不变。
+4. **每个合入候选统一准入。** 先推任务分支，再在可信 Windows 干净工作树执行下文的 `verify-main.ps1 -Publish` 流程。无具体诊断需要时，不在它前面另跑同一套 Metrics、Gate、数据完整性、Perf 或 Release。开发结果、其他提交或其他工作树的通过记录均不能替代本次正式准入。主线前进或候选改变后重新集成验证，等待同一提交的 Windows Gate 成功再快进。
+5. **正式发版**仍通过 `scripts/publish.ps1` 完成，按第 2 节核验同提交准入记录，保留完整发版检查。
+
 ### 常用测试命令
 
 以下命令均从当前任务的 worktree 根目录运行。
@@ -72,17 +80,18 @@
    - 复合交互矩阵共 17 项。第 6–12 项覆盖透视图绑定、整列合并与继承样式、反向拖选及表尾定位、筛选后手排和拒绝无副作用、零勾选统计菜单、不连续格式混合态、输入法和菜单按键。第 13–17 项覆盖智能填充、纠正、多列验证、预览、混合字段和汇总公式。改动时同步维护真实操作回归和 `scripts/test-data-integrity.ps1` 的逐名清单。
    - `ai_composer_must_share_text_edit_input_guards` 与 `bare_text_edit_must_use_ui_kit` 共同禁止 AI 草稿恢复独立 IME 状态或裸输入框。画布命令应以当前对象的唯一绑定为准，选区命令应在成功替换选区时才清除合并闭合范围。
 6. [架构治理路线图](docs/architecture-roadmap.md)覆盖 M0–M10。现行 Fast、Gate、Release 使用隔离环境、锁定依赖和严格架构检查。
-   - **每次合入必跑（结构防退化 + 严格棘轮全量不变量与契约门禁）**：
+   - **每次合入必跑的统一入口**（含 Metrics 结构基线比较和 `-FailOnRegression`、严格 Gate 及适用的性能成绩单）
      ```powershell
-     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-m0.json -FailOnRegression
-     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Gate
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-main.ps1 -Publish
      ```
-     （自动校验结构指标防反弹、`arch_guard_tests` 严格棘轮、M1–M3 核心事务/属性传递/协作协议代际测试、已落盘的 M4 BIFF8/OOXML 契约与跨功能不变量套件，以及 `scripts/test-data-integrity.ps1`。）
+     Metrics 防止结构指标回退。Gate 检查 `arch_guard_tests` 严格棘轮、M1–M3 核心事务、属性传递、协作协议代际、M4 BIFF8/OOXML 契约与跨功能不变量，并把本轮的测试程序和通过的用例全名交给 `scripts/test-data-integrity.ps1`。单独排查可运行 `scripts/arch-baseline.ps1 -Mode Metrics -CompareJson .\docs\architecture-baseline-structural.json -FailOnRegression` 或 `scripts/arch-baseline.ps1 -Mode Gate -DiffBase <主线提交>`。
+
+     Fast 和 Gate 各自合并同一程序、同一配置下有重叠的客户端筛选组。每组独立核验通过数，组内不得引入忽略项。报告中 `batch_filters` 相同的组共用一次计时，`reused` 表示已计入前组的通过数。修改分组或解析时运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-arch-batches.ps1`。数据完整性的小规模正确性检查与性能成绩单的计时负载分别执行。
    - **独立全量 Go/No-Go 预检档位（按需干跑，发版时已由 `scripts/publish.ps1` 单遍内置覆盖）**：
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\arch-baseline.ps1 -Mode Release -CompareJson .\docs\architecture-baseline-m0.json
      ```
-     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 5 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；其中测试与基准二进制默认使用与 `test-performance.ps1` 一致的 `lto=off/codegen-32`，需显式测 fat LTO 基准时追加 `-FatLtoPerf`；`-FailOnRegression` 仅用于 `-Mode Metrics` 结构校验，正式性能准入以 `test-performance.ps1` 同配置固定/稳定基线为准。正式发版直接运行 `scripts/publish.ps1` 即可单遍完成全部 `Metrics` + `Gate` + 性能成绩单与最终 `fat LTO` 打包，无需再手工前置重复跑一轮 `-Mode Release`。）
+     （顺序执行 `Metrics` 基线对比 + `Gate` 严格棘轮全量门禁 + `Perf` 核心 19 项 / 6 组核心回归 / App 5 项基准并输出 Go/No-Go 验收汇总表；其中测试与基准二进制默认使用与 `test-performance.ps1` 一致的 `lto=off/codegen-32`，需显式测 fat LTO 基准时追加 `-FatLtoPerf`；`-FailOnRegression` 仅用于 `-Mode Metrics` 结构校验，正式性能准入以 `test-performance.ps1` 同配置固定/稳定基线为准。正式发版直接运行 `scripts/publish.ps1` 即可单遍完成全部 `Metrics` + `Gate` + 性能成绩单与最终 `fat LTO` 打包，无需再手工前置重复跑一轮 `-Mode Release`。）
    - **架构债务零回流红线**：禁止新增 `Sheet::get_mut()` 生产调用、绕过 `tx_exec.rs` 的裸 `.undo.push*`/`wb.dirty = true`、绕过统一事务广播的 AI 批量写入、随意向 `SheetApp` 顶层堆叠新业务状态字段或回流 `ParkedDoc`，以及在 `Msg::Hello` 未登记代际归属的情况下新增临时布尔能力开关。
 
 ---
@@ -91,7 +100,7 @@
 
 当用户要求 **“发版”、“发布新版本”、“打包更新”、“打个新包”**，或在改完需求/Bug 后要求直接发布给同事时，**必须且只能通过 `scripts/publish.ps1` 完成**。
 
-正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、5 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至发布 worktree 的 `target/dist/` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。`verify-main.ps1` 通过后按提交号把 Gate 报告和性能成绩单记录在 `<主仓库>\.worktrees\.release-cache\admission\<完整提交号>\`。`publish.ps1` 发布同一提交时，如果记录文件未被改动、本机 CPU/内存/系统/Rust 工具链与记录一致、Gate 的比较起点是该提交的祖先，就直接复用 Gate 而不重跑；成绩单还须是与当前稳定版比较得出的，才一并复用，否则只重测性能。`Metrics` 每次都重跑（约 20 秒）。发版中途失败时，已通过的部分同样会记录，重试时跳过。需要强制全量重跑时追加 `-ForceGate`；仅当用户明确要求跳过准入时追加 `-SkipAdmission -SkipReason "<原因>"`：必须提供跳过原因，仍会执行轻量 `Metrics (-FailOnRegression)` 与 `Fast` 检查，并在 `版本.txt` 和签名发布说明中显式标注“未过准入”及原因（用户明确要求更新说明不带该标注时再追加 `-NoSkipLabel`，`版本.txt` 仍照常记录）；不记录该版本的性能成绩单，同时在 `版本.txt` 沿用并显式写入上一份有成绩单的稳定版提交指针（`PerformanceStable:`），打包、签名和热发布照常；显式设置了 `CELLAN_ARCH_DIFF_BASE` 时，只复用以同一提交为起点的记录。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
+正式打包前，`scripts/publish.ps1` 在独立发布目录中单遍依次执行：`arch-baseline.ps1 -Mode Metrics -FailOnRegression`、`arch-baseline.ps1 -Mode Gate`（开启严格棘轮，涵盖全部 30 个架构/M1–M6 套件及 `scripts/test-data-integrity.ps1` 全部必跑用例，并按 `HEAD^` 校验增量与清单防删）以及 `scripts/test-performance.ps1`（完整性能成绩单，含 19 项核心基准、6 组核心性能回归、5 项客户端基准与 60 秒双端共享表实测），通过后再切至发布 worktree 的 `target/dist/` 以完整 `fat LTO` 编译签名正式 `CELLAN.exe`。`verify-main.ps1` 通过后按提交号把 Gate 报告和性能成绩单记录在 `<主仓库>\.worktrees\.release-cache\admission\<完整提交号>\`。`publish.ps1` 发布同一提交时，如果记录文件未被改动、本机 CPU/内存/系统/Rust 工具链与记录一致、Gate 的比较起点是该提交的祖先，就直接复用 Gate 而不重跑；成绩单还须是与当前稳定版比较得出的，才一并复用，否则只重测性能。`Metrics` 每次都重跑（约 20 秒）。发版中途失败时，已通过的部分同样会记录，重试时跳过。需要强制全量重跑时追加 `-ForceGate`；仅当用户明确要求跳过准入时追加 `-SkipAdmission -SkipReason "<原因>"`：必须提供跳过原因，仍会执行轻量 `Metrics (-FailOnRegression)` 与 `Fast` 检查，并在 `版本.txt` 和签名发布说明中显式标注“未过准入”及原因（用户明确要求更新说明不带该标注时再追加 `-NoSkipLabel`，`版本.txt` 仍照常记录）；不记录该版本的性能成绩单，同时在 `版本.txt` 沿用并显式写入上一份有成绩单的稳定版提交指针（`PerformanceStable:`），打包、签名和热发布照常；显式设置了 `CELLAN_ARCH_DIFF_BASE` 时，只复用以同一提交为起点的记录。工作簿与导出目标冲突、整笔协作移动、保存重开后的财务公式及附件对应关系均须通过。新增同类写入或记录移动入口时，把该入口的回归加入脚本。任一必跑用例失败、改名或缺失都会中止发布。可单独运行 `scripts/test-data-integrity.ps1` 或 `arch-baseline.ps1 -Mode Release` 预检当前提交。
 
 ### 发布前选定 main 提交
 
