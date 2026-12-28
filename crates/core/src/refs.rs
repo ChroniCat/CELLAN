@@ -746,7 +746,7 @@ impl ParsedRef {
                 end,
                 change: RefChange::ReplacedRangeWithQual {
                     lhs,
-                    repeated_qual: (colon + 1, qual_end),
+                    repeated_qual: (colon, qual_end),
                     rhs,
                 },
             }
@@ -914,6 +914,14 @@ fn parse_row_ref(
     }
 }
 
+/// Skip whitespace on both sides of a colon, without consuming an
+/// intersection space in formulas without the range operator.
+fn range_rhs(formula: &str, after_left: usize) -> Option<(usize, usize)> {
+    let tail = formula[after_left..].trim_start();
+    let after = tail.strip_prefix(':')?.trim_start();
+    Some((formula.len() - tail.len(), formula.len() - after.len()))
+}
+
 /// 解析一个单元格引用或区域；识别但不需改动的引用也返回 `Unchanged`，以消费表名限定符。
 fn parse_ref(
     b: &[u8],
@@ -1030,7 +1038,7 @@ fn parse_ref(
     }
 
     // 函数名（LOG10( 之类）或表名限定（Q1! 之类）不是单元格引用
-    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, i) {
+    if crate::call_follows(&formula[i..]) || matches!(b.get(i), Some(b'$' | b'!')) || is_ident_at(b, i) {
         return None;
     }
     // 前面紧挨着字母/数字说明是更长标识符的一部分
@@ -1042,10 +1050,9 @@ fn parse_ref(
     let r1 = row_index(digits)?;
     // 区域：A1:B2 或 Sheet2!A1:Sheet2!B5；若 `:` 后不是有效单元格终点（如 `A1:INDEX(...)`），
     // 回落到独立处理左侧单元格 `A1` 而不是直接放弃。
-    if b.get(i) == Some(&b':') {
-        let colon = i;
-        let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qualified_sheet);
-        let mut j = repeated_end.unwrap_or(colon + 1);
+    if let Some((colon, rhs)) = range_rhs(formula, i) {
+        let repeated_end = match_repeated_qualifier(b, formula, rhs, qualified_sheet);
+        let mut j = repeated_end.unwrap_or(rhs);
         let d3 = if b.get(j) == Some(&b'$') {
             j += 1;
             true
@@ -1069,9 +1076,8 @@ fn parse_ref(
         }
         if !letters2.is_empty()
             && !b[ds2..j].is_empty()
-            && !b
-                .get(j)
-                .is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!')
+            && !crate::call_follows(&formula[j..])
+            && !matches!(b.get(j), Some(b'$' | b'!'))
             && !is_ident_at(b, j)
             && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j]))
         {
@@ -1113,7 +1119,7 @@ fn parse_ref(
             let (nr2, nc2) = p2;
             return match (nr1, nc1, nr2, nc2) {
                 (Some(a), Some(b1), Some(c), Some(d)) => {
-                    if let Some(q_end) = repeated_end {
+                    if let Some(q_end) = repeated_end.or_else(|| (i != colon || rhs != colon + 1).then_some(rhs)) {
                         let mut lhs = RefBuf::new();
                         if out_d1 {
                             lhs.push_byte(b'$');
@@ -1133,7 +1139,7 @@ fn parse_ref(
                         }
                         rhs.push_u32(c + 1);
                         Some(ParsedRef::from_range_with_qual(
-                            b, start, colon, q_end, j, lhs, rhs,
+                            b, start, i, q_end, j, lhs, rhs,
                         ))
                     } else {
                         let mut rb = RefBuf::new();
@@ -1395,7 +1401,7 @@ fn copy_references(src: &str) -> Option<Vec<CopyReference>> {
                 i += 1;
             }
             let word = &src[start..i];
-            if b.get(i) != Some(&b'(') && let Some(r) = crate::formula::parse_a1(word) {
+            if !crate::call_follows(&src[i..]) && let Some(r) = crate::formula::parse_a1(word) {
                 if r.row >= 1_048_576 || r.col >= 16_384 { return None; }
                 refs.push(CopyReference {
                     span: start..i, row: r.row as u32, col: r.col as u32,
@@ -1405,7 +1411,7 @@ fn copy_references(src: &str) -> Option<Vec<CopyReference>> {
                 need_ref = false;
                 continue;
             }
-            let function = b.get(i) == Some(&b'(') && !word.contains('$') && b[start].is_ascii_alphabetic();
+            let function = crate::call_follows(&src[i..]) && !word.contains('$') && b[start].is_ascii_alphabetic();
             if need_ref || (!function && !word.bytes().all(|c| c.is_ascii_digit() || c == b'.')) {
                 return None;
             }
@@ -1683,7 +1689,7 @@ fn parse_ref_slot(
         return None;
     }
 
-    if b.get(i).is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!') || is_ident_at(b, i) {
+    if crate::call_follows(&formula[i..]) || matches!(b.get(i), Some(b'$' | b'!')) || is_ident_at(b, i) {
         return None;
     }
     if is_ident_before(b, start) {
@@ -1691,10 +1697,9 @@ fn parse_ref_slot(
     }
     let c1 = col_index(letters)?;
     let r1 = row_index(digits)?;
-    if b.get(i) == Some(&b':') {
-        let colon = i;
-        let repeated_end = match_repeated_qualifier(b, formula, colon + 1, qual);
-        let mut j = repeated_end.unwrap_or(colon + 1);
+    if let Some((colon, rhs)) = range_rhs(formula, i) {
+        let repeated_end = match_repeated_qualifier(b, formula, rhs, qual);
+        let mut j = repeated_end.unwrap_or(rhs);
         let d3 = b.get(j) == Some(&b'$');
         j += usize::from(d3);
         let ls2 = j;
@@ -1710,9 +1715,8 @@ fn parse_ref_slot(
         }
         if !letters2.is_empty()
             && !b[ds2..j].is_empty()
-            && !b
-                .get(j)
-                .is_some_and(|c| *c == b'(' || *c == b'$' || *c == b'!')
+            && !crate::call_follows(&formula[j..])
+            && !matches!(b.get(j), Some(b'$' | b'!'))
             && !is_ident_at(b, j)
             && let (Some(c2), Some(r2)) = (col_index(letters2), row_index(&b[ds2..j]))
         {
@@ -1770,7 +1774,7 @@ fn starts_cell_range(first: &[u8], second: &[u8]) -> bool {
     is_cell(first) && !is_cell(second)
 }
 
-fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn consume_3d_qualifier(b: &[u8], i: usize) -> Option<usize> {
     if i > 0 && (matches!(b[i - 1], b'!' | b':' | b'$' | b'#') || is_ident_before(b, i)) {
         return None;
     }
@@ -5419,6 +5423,36 @@ impl<'a> QualState<'a> {
 /// Rewrite references in `formula` into `out`, returning `true` iff at least one
 /// reference changed. When returning `false`, `out` is untouched (zero allocations!).
 fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool {
+    rewrite_references(formula, sh, out, None)
+}
+
+/// Called only on an already parsed, sheetless A1 reference. CELLAN names
+/// select a sheet at evaluation time, but positions within it are fixed.
+/// In Excel an unanchored !A1 in a NAME is an offset from the calling cell.
+fn name_missing_anchor(reference: &[u8], index: usize) -> bool {
+    let ch = reference[index];
+    let prev = index.checked_sub(1).map_or(0, |p| reference[p]);
+    prev != b'$' && ((ch.is_ascii_alphabetic() && !prev.is_ascii_alphabetic())
+        || (ch.is_ascii_digit() && !prev.is_ascii_digit()))
+}
+
+/// OOXML defined names use an empty sheet qualifier for references
+/// relative to the calling sheet. Share the structural reference scanner:
+/// never edit quoted text, structured selectors or a qualified range's RHS.
+pub(crate) fn defined_name_refs(body: &str, writing: bool) -> Option<String> {
+    if !writing && !body.contains('!') {
+        return None;
+    }
+    let shift = Shift::default();
+    let ms = MappedShift { shift: &shift, insertions: &[] };
+    let mut out = Vec::new();
+    rewrite_references(body, &AxisMapper::mapped(&ms), &mut out, Some(writing))
+        .then(|| String::from_utf8(out).expect("formula slices preserve UTF-8"))
+}
+
+fn rewrite_references(
+    formula: &str, sh: &AxisMapper, out: &mut Vec<u8>, name_write: Option<bool>
+) -> bool {
     let b = formula.as_bytes();
     if sh.ext_book.is_some() && !b.contains(&b'[') {
         return false;
@@ -5544,6 +5578,34 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
             let boundary = !is_ident_before(b, i);
             if boundary {
                 if let Some(r) = parse_ref(b, formula, i, sh, qual.as_ref()) {
+                    if let Some(writing) = name_write && matches!(qual, QualState::Own) {
+                        // A leading '!' is consumed as a standalone separator
+                        // above; qualified sheets keep their QualState.
+                        let marked = i > 0 && b[i - 1] == b'!';
+                        let reference = &b[i..r.end];
+                        if writing && !marked {
+                            out.extend_from_slice(&b[copied_until..i]);
+                            out.push(b'!');
+                            for (j, &byte) in reference.iter().enumerate() {
+                                if name_missing_anchor(reference, j) {
+                                    out.push(b'$');
+                                }
+                                out.push(byte);
+                            }
+                            copied_until = r.end;
+                            changed = true;
+                        } else if !writing && marked
+                            && !(0..reference.len()).any(|j| name_missing_anchor(reference, j))
+                        {
+                            // Only remove the empty sheet qualifier for a fixed
+                            // address. Preserve imported Excel-relative names.
+                            out.extend_from_slice(&b[copied_until..i - 1]);
+                            copied_until = i;
+                            changed = true;
+                        }
+                        i = r.end;
+                        continue;
+                    }
                     match r.change {
                         RefChange::Unchanged => {}
                         RefChange::Replaced(rb) => {
@@ -5572,7 +5634,6 @@ fn rewrite_with_into(formula: &str, sh: &AxisMapper, out: &mut Vec<u8>) -> bool 
                             }
                             out.extend_from_slice(&b[copied_until..i]);
                             out.extend_from_slice(lhs.as_bytes());
-                            out.push(b':');
                             out.extend_from_slice(&b[qs..qe]);
                             out.extend_from_slice(rhs.as_bytes());
                             copied_until = r.end;
@@ -5750,10 +5811,7 @@ fn name_at(b: &[u8], formula: &str, i: usize) -> Option<(String, usize)> {
 }
 
 fn is_valid_unquoted_3d_atom(raw: &str) -> bool {
-    if raw.is_empty() || raw.bytes().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    crate::formula::parse_a1(raw).is_none()
+    !raw.is_empty() && !raw.bytes().all(|c| c.is_ascii_digit())
 }
 
 /// 识别 `Sheet1:Sheet3!` 的三维限定符。返回：
@@ -5772,7 +5830,9 @@ fn scan_3d(b: &[u8], formula: &str, i: usize) -> Option<(usize, String, String, 
     }
     let z_quoted = b.get(ea + 1) == Some(&b'\'');
     let (z, ez) = name_at(b, formula, ea + 1)?;
-    if !z_quoted && !is_valid_unquoted_3d_atom(&z) {
+    if (!z_quoted && !is_valid_unquoted_3d_atom(&z))
+        || starts_cell_range(&b[i..ea], &b[ea + 1..ez])
+    {
         return None;
     }
     (b.get(ez) == Some(&b'!')).then_some((ez + 1, a, z, ea, ez))

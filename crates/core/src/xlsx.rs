@@ -1608,15 +1608,7 @@ fn load_rust_inner_opts<'a>(
         wb.styles.set_implicit_display_font(&convert_style(xf));
     }
     let mut style_ids = std::collections::HashMap::<u16, u16>::new();
-    let mut page_names = std::collections::HashMap::new();
-    if workbook_xml.contains("Print_Area") || workbook_xml.contains("Print_Titles") {
-        for i in 0..names.len() as u32 {
-            let settings = crate::page::parse_defined_names(&workbook_xml, i);
-            if settings != (None, None, None) {
-                page_names.insert(i, settings);
-            }
-        }
-    }
+    let page_names = crate::page::parse_all_defined_names(&workbook_xml);
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
     let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
@@ -7951,15 +7943,7 @@ fn try_load_ooxml_from_memory(
         coord_epoch: 0,
     };
 
-    let mut page_names = std::collections::HashMap::new();
-    if workbook_xml.contains("definedName") {
-        for i in 0..header.names.len() as u32 {
-            let settings = crate::page::parse_defined_names(&workbook_xml, i);
-            if settings != (None, None, None) {
-                page_names.insert(i, settings);
-            }
-        }
-    }
+    let page_names = crate::page::parse_all_defined_names(&workbook_xml);
     let states = crate::patch::sheet_visibility_xml(&workbook_xml);
     let workbook_active_tab = crate::patch::workbook_active_tab_xml(&workbook_xml);
     let declaration = cache_declaration(&workbook_xml);
@@ -17271,4 +17255,165 @@ pub fn read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let mut entry = zip.by_name(name).ok()?;
     crate::fixups::read_zip_entry_limited(&mut entry, 4 * 1024 * 1024).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn print_name_suffix_does_not_create_an_area_when_rotating_a_sheet() {
+    use crate::{Cell, Sheet, Value, Workbook, fixups, print};
+    let dir = tempfile::tempdir().unwrap();
+    for (i, name) in ["DeptArea", "DeptPrint_Area", "DeptPrint_Titles"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut w = Workbook::new_blank();
+        w.sheets.push(Sheet::new("Other"));
+        for (r, c, n) in [(0, 0, 412.), (1, 0, 21.), (1, 1, 43.)] {
+            w.sheets[0].set(
+                r,
+                c,
+                Cell {
+                    value: Value::Number(n),
+                    formula: None,
+                },
+            );
+        }
+        w.names.push((name.into(), None, "Other!$B$2:$C$5".into()));
+        w.names_dirty = true;
+        let p = dir.path().join(format!("user-{i}.xlsx"));
+        save_atomic(&p, &w).unwrap();
+        let check = |w: &Workbook| {
+            assert!(w.names.iter().any(|n| n.0 == name && n.1.is_none()));
+            for s in &w.sheets {
+                assert_eq!(
+                    (s.page.print_area, s.page.title_rows, s.page.title_cols),
+                    (None, None, None)
+                );
+            }
+            let layout = print::paginate(w.sheet(0), &print::effective_page_setup(w, 0));
+            let ops = print::page_ops(w, 0, &layout, 0);
+            for amount in ["412", "21", "43"] {
+                assert!(
+                    ops.texts.iter().any(|piece| piece.text == amount),
+                    "{amount} {name}"
+                );
+            }
+        };
+        let bytes = std::fs::read(&p).unwrap();
+        let plain = try_load_ooxml_from_memory(&p, &bytes, None)
+            .unwrap()
+            .unwrap()
+            .0;
+        check(&plain);
+        let mut edit = load(&p).unwrap();
+        check(&edit);
+        edit.sheet_mut(0).page.landscape = true;
+        edit.sheet_mut(0).page_dirty = true;
+        edit.dirty = true;
+        save_atomic(&p, &edit).unwrap();
+        let read = load(&p).unwrap();
+        assert!(read.sheet(0).page.landscape);
+        check(&read);
+        let xml =
+            String::from_utf8(fixups::read_part_file(&p, "xl/workbook.xml").unwrap()).unwrap();
+        assert!(
+            xml.contains(name)
+                && !xml.contains("_xlnm.Print_Area")
+                && !xml.contains("_xlnm.Print_Titles")
+        );
+    }
+    let input = r#"<workbook><sheets><sheet name="First"/><sheet name="Other"/></sheets><definedNames>
+        <definedName name="Print_Area" localSheetId="0">First!$A$3:$B$6</definedName>
+        <definedName name="_xlnm.Print_Titles" localSheetId="1">Other!$1:$2</definedName>
+        <m:definedName xmlns:m="urn:extension" name="Print_Area" localSheetId="0">First!$F$6</m:definedName>
+        <definedName name="Print_Area" localSheetId="bogus">First!$J$10</definedName>
+    </definedNames><extLst><ext><definedName name="Print_Area" localSheetId="0">First!$K$11</definedName></ext></extLst></workbook>"#;
+    let by_sheet = crate::page::parse_all_defined_names(input);
+    assert_eq!(by_sheet.get(&0).unwrap().0, Some((2, 0, 5, 1)));
+    assert_eq!(by_sheet.get(&1).unwrap().1, Some((0, 1)));
+    for i in 0..=1 {
+        assert_eq!(&crate::page::parse_defined_names(input, i), &by_sheet[&i]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn print_names_do_at_most_one_scan_per_disk_or_buffer_open() {
+    use crate::{Sheet, Workbook, page};
+    // 纯解析层同时测空输入、50、500。输入字节是工作量，不能等同磁盘 IO。
+    for n in [0u32, 50, 500] {
+        let mut xml = String::from("<workbook><sheets>");
+        for i in 0..n {
+            xml.push_str(&format!(r#"<sheet name="S{i}" sheetId="{}"/>"#, i + 1));
+        }
+        xml.push_str("</sheets><definedNames>");
+        for i in 0..n {
+            xml.push_str(&format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{i}">S{i}!$B$2:$C$5</definedName>"#));
+        }
+        xml.push_str("</definedNames></workbook>");
+        let _ = page::take_print_scan_count();
+        let map = page::parse_all_defined_names(&xml);
+        assert_eq!(map.len(), n as usize);
+        for i in 0..n {
+            assert_eq!(map.get(&i).unwrap().0, Some((1, 1, 4, 2)));
+        }
+        let count = page::take_print_scan_count();
+        assert!(count.0 <= 1 && count.1 <= xml.len());
+        if n != 0 {
+            assert_eq!(count, (1, xml.len()));
+        }
+        eprintln!(
+            "formula-M06 parser sheets={n} calls={} bytes={}",
+            count.0, count.1
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for has in [true, false] {
+        let mut w = Workbook::new_blank();
+        w.sheets[0].name = "Page0".into();
+        for i in 1..50 {
+            w.sheets.push(Sheet::new(&format!("Page{i}")));
+        }
+        w.names
+            .push(("OtherName".into(), None, "Page0!$B$2".into()));
+        w.names_dirty = true;
+        for (i, s) in w.sheets.iter_mut().enumerate() {
+            if has {
+                s.page.print_area = Some((1, 1, i as u32 + 4, 2));
+                s.page.title_rows = Some((0, 0));
+                s.page_dirty = true;
+            }
+        }
+        let p = dir.path().join(format!("sheets-{has}.xlsx"));
+        save_atomic(&p, &w).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let xml = crate::fixups::read_part_file(&p, "xl/workbook.xml").unwrap();
+        for disk in [true, false] {
+            let _ = page::take_print_scan_count();
+            let read = if disk {
+                load(&p).unwrap()
+            } else {
+                try_load_ooxml_from_memory(&p, &bytes, None)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            let (calls, volume) = page::take_print_scan_count();
+            eprintln!(
+                "formula-M06 open has={has} disk={disk} calls={calls} bytes={volume} xml={}",
+                xml.len()
+            );
+            assert_eq!(read.sheets.len(), 50);
+            for (s, r) in w.sheets.iter().zip(&read.sheets) {
+                assert_eq!(s.name, r.name);
+                assert_eq!(s.page.print_area, r.page.print_area);
+                assert_eq!(s.page.title_rows, r.page.title_rows);
+            }
+            if has {
+                assert_eq!((calls, volume), (1, xml.len()));
+            } else {
+                assert!(calls <= 1 && volume <= xml.len());
+            }
+        }
+    }
 }

@@ -672,7 +672,7 @@ fn build_fresh_package_xmls(
             if name == crate::patch::MANUAL_HIDDEN_NAME {
                 continue;
             }
-            let body = crate::add_fn_prefixes_with_names_cow(text.trim_start_matches('='), &formula_names);
+            let body = crate::patch::stored_name_formula(text, &formula_names);
             let hidden_attr = if wb.is_name_hidden(name, *local) {
                 " hidden=\"1\""
             } else {

@@ -5846,6 +5846,7 @@ pub(crate) fn defined_names_with_hidden_xml(
             hidden_set.insert((name.to_ascii_lowercase(), local));
         }
         let text: String = node.children().filter_map(|c| c.text()).collect();
+        let text = crate::refs::defined_name_refs(&text, false).unwrap_or(text);
         out.push((name.to_string(), local, text));
     }
     (out, hidden_set)
@@ -5886,6 +5887,13 @@ pub(crate) fn write_user_names_with_tables(
     )
 }
 
+pub(crate) fn stored_name_formula<'a>(
+    text: &'a str, names: &crate::FormulaNames,
+) -> std::borrow::Cow<'a, str> {
+    let body = crate::add_fn_prefixes_with_names_cow(text.trim_start_matches('='), names);
+    crate::refs::defined_name_refs(&body, true).map(std::borrow::Cow::Owned).unwrap_or(body)
+}
+
 pub(crate) fn write_user_names_with_tables_and_hidden(
     path: &Path,
     names: &[(String, Option<usize>, String)],
@@ -5905,7 +5913,7 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
         let mut defs = String::new();
         for (name, local, text) in names {
             // OOXML 的 definedName 正文不带前导 '='；带了 Excel 会拒绝打开
-            let body = crate::add_fn_prefixes_with_names(text.trim_start_matches('='), formula_names);
+            let body = stored_name_formula(text, formula_names);
             let is_hidden = crate::model::Workbook::is_solver_hidden_name(name, *local)
                 || hidden_names.contains(&(name.to_ascii_lowercase(), *local));
             let hidden_attr = if is_hidden { " hidden=\"1\"" } else { "" };

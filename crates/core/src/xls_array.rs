@@ -18,56 +18,112 @@ pub(crate) enum ArrayCell {
     Member(u32, u32),
 }
 
-/// Lower-case names whose definition is a multi-cell range (`=SUM(单价*数量)`).
-pub(crate) struct RangeNames(HashSet<String>);
+/// Shape of a name, including local scalars that shadow a global range.
+#[derive(Default)]
+struct NameShape {
+    global: bool,
+    local: HashMap<usize, bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct RangeNames {
+    shapes: HashMap<String, NameShape>,
+    sheets: HashMap<String, usize>,
+}
 
 impl RangeNames {
     pub(crate) fn new(wb: &Workbook) -> Self {
-        Self(
-            wb.names
-                .iter()
-                .filter(|(_, _, text)| {
-                    matches!(
-                        crate::formula::parse(text.trim_start_matches('=')),
-                        Ok(Node::Range(a, b)) if a.row != b.row || a.col != b.col
-                    )
-                })
-                .map(|(name, ..)| name.to_lowercase())
-                .collect(),
-        )
+        use crate::formula::{NameIndex, NameScope};
+        if wb.names.is_empty() {
+            return Self::default();
+        }
+        let sheets: HashMap<_, _> = wb.sheets.iter().enumerate()
+            .map(|(si, s)| (s.name.to_ascii_lowercase(), si)).collect();
+        let index = NameIndex::build_if_needed(wb);
+        // A direct alias has one outgoing edge. Propagate the range bit
+        // backwards once, so chains and cycles never recurse per formula.
+        let mut aliases: Vec<Vec<usize>> = vec![Vec::new(); wb.names.len()];
+        let mut ranges = vec![false; wb.names.len()];
+        let mut ready = Vec::new();
+        for (i, (_, owner, body)) in wb.names.iter().enumerate() {
+            let scope = NameScope::Definition(*owner);
+            let alias = match crate::formula::parse(body.trim().trim_start_matches('=')) {
+                Ok(Node::Name(name)) => scope.resolve(wb, index.as_ref(), &name, owner.unwrap_or(0), false),
+                Ok(Node::ScopedName { name, sheet: Some(sheet), book: None }) =>
+                    sheets.get(&sheet.to_ascii_lowercase())
+                        .and_then(|&si| scope.resolve(wb, index.as_ref(), &name, si, true)),
+                Ok(Node::Range(a, b)) if a.row != b.row || a.col != b.col => {
+                    ranges[i] = true;
+                    ready.push(i);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(target) = alias {
+                aliases[target].push(i);
+            }
+        }
+        while let Some(source) = ready.pop() {
+            for &i in &aliases[source] {
+                if !ranges[i] {
+                    ranges[i] = true;
+                    ready.push(i);
+                }
+            }
+        }
+        let mut shapes = HashMap::new();
+        for ((name, _, _), &range) in wb.names.iter().zip(&ranges) {
+            if range {
+                shapes.entry(name.to_ascii_lowercase()).or_insert_with(NameShape::default);
+            }
+        }
+        for ((name, owner, _), range) in wb.names.iter().zip(ranges) {
+            let Some(entry) = shapes.get_mut(&name.to_ascii_lowercase()) else { continue };
+            if let Some(si) = owner {
+                entry.local.entry(*si).or_insert(range);
+            } else {
+                entry.global = range;
+            }
+        }
+        Self { shapes, sheets }
     }
 
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        !self.0.is_empty() && self.0.contains(&name.to_lowercase())
+    pub(crate) fn contains(&self, si: usize, sheet: Option<&str>, name: &str) -> bool {
+        if self.shapes.is_empty() { return false; }
+        let Some(shape) = self.shapes.get(&name.to_ascii_lowercase()) else { return false };
+        let target = if let Some(sheet) = sheet {
+            let Some(&target) = self.sheets.get(&sheet.to_ascii_lowercase()) else { return false };
+            target
+        } else { si };
+        shape.local.get(&target).copied().unwrap_or(shape.global)
     }
 
     #[cfg(test)]
     pub(crate) fn from_names(names: &[&str]) -> Self {
-        Self(names.iter().map(|name| name.to_lowercase()).collect())
+        let shapes = names.iter().map(|name| (
+            name.to_ascii_lowercase(), NameShape { global: true, ..Default::default() },
+        )).collect();
+        Self { shapes, ..Default::default() }
     }
 
     pub(crate) fn mentioned_in(&self, formula: &str) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        let formula = formula.to_lowercase();
-        self.0.iter().any(|name| formula.contains(name.as_str()))
+        !self.shapes.is_empty() && formula.split(|c| !crate::formula_id_char(c))
+            .any(|word| !word.is_empty() && self.shapes.contains_key(&word.to_ascii_lowercase()))
     }
 }
 
-/// `formula` rewritten the way Excel reads it from an ordinary formula record, or `None` when
-/// that makes no difference and no array record is needed.
-fn as_ordinary_formula(names: &RangeNames, formula: &str) -> Option<(Node, Node)> {
+fn as_ordinary_formula(names: &RangeNames, si: usize, formula: &str) -> Option<(Node, Node)> {
     // Without a range, a range name or a function that builds an array there is nothing to reduce.
     if !formula.contains(':')
         && !names.mentioned_in(formula)
         && !crate::formula_needs_dynamic_meta(formula)
+        && !crate::formula_call_names(formula).any(|f| f.eq_ignore_ascii_case("OFFSET"))
     {
         return None;
     }
     let array = crate::formula::parse(formula.trim().trim_start_matches('=')).ok()?;
     let mut ordinary = array.clone();
-    crate::xls_formula::apply_implicit_intersection(&mut ordinary, &|name| names.contains(name))
+    crate::xls_formula::intersect_operands(&mut ordinary, &|sheet, name| names.contains(si, sheet, name))
         .then_some((array, ordinary))
 }
 
@@ -87,7 +143,7 @@ pub(crate) fn scalar_needs_array(
     if matches!(shown, Value::Error(crate::formula::ErrKind::Spill)) {
         return false;
     }
-    let Some((array, ordinary)) = as_ordinary_formula(names, formula) else {
+    let Some((array, ordinary)) = as_ordinary_formula(names, si, formula) else {
         return false;
     };
     let Some(value) = crate::formula::eval_scalar_on_cached_cells(wb, si, at, &array) else {

@@ -191,29 +191,11 @@ pub fn formula_functions(text: &str) -> Vec<String> {
             .into_iter()
             .collect()
     });
-    let b: Vec<char> = text.chars().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        let boundary = i == 0
-            || !(b[i - 1].is_alphanumeric() || matches!(b[i - 1], '_' | '.' | '$'));
-        if !boundary || !(b[i].is_ascii_alphabetic() || b[i] == '_') {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], '_' | '.')) {
-            i += 1;
-        }
-        let mut j = i;
-        while j < b.len() && b[j] == ' ' {
-            j += 1;
-        }
-        if j < b.len() && b[j] == '(' {
-            let name = b[s..i].iter().collect::<String>().to_ascii_uppercase();
-            if known.contains(name.as_str()) && !out.contains(&name) {
-                out.push(name);
-            }
+    let mut out = Vec::new();
+    for call in sheetcore::formula_call_names(text) {
+        let name = call.to_ascii_uppercase();
+        if known.contains(name.as_str()) && !out.contains(&name) {
+            out.push(name);
         }
     }
     out

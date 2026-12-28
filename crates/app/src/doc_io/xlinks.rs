@@ -797,6 +797,11 @@ pub(crate) fn register_external_books_for_formula(
         let (c, a) = host.io_mut();
         let uid = *c.doc_uid;
         let wb_path = c.wb.path.clone();
+        let registered = if picked_uid.is_none() {
+            sheetcore::xlinks::resolve_book(c.wb, &name)
+        } else {
+            None
+        };
         let matched_tab = picked_uid
             .and_then(|suid| {
                 c.workspace
@@ -805,6 +810,15 @@ pub(crate) fn register_external_books_for_formula(
                     .position(|tab| matches!(tab, TabSlot::Parked(d) if d.core.doc_uid == suid))
             })
             .or_else(|| {
+                if picked_uid.is_some() {
+                    return None;
+                }
+                if let Some(slot) = registered {
+                    return find_open_tab_for_link_parts(
+                        uid, wb_path.as_deref(), &c.workspace.tabs, a.xlink_tab_uids,
+                        a.xlink_resolved, &c.wb.links[slot],
+                    );
+                }
                 c.workspace.tabs.iter().position(|tab| {
                     let TabSlot::Parked(doc) = tab else {
                         return false;
@@ -838,7 +852,20 @@ pub(crate) fn register_external_books_for_formula(
                     .iter()
                     .position(|l| a.xlink_tab_uids.get(&(uid, l.index)) == Some(&suid))
             })
-            .or_else(|| sheetcore::xlinks::resolve_book(c.wb, &name));
+            .or_else(|| {
+                if picked_uid.is_none() {
+                    return registered;
+                }
+                // Explicit picks may reuse an exact source, never another
+                // tab's slot just because the two files have the same name.
+                let TabSlot::Parked(src) = &c.workspace.tabs[matched_tab?] else { return None; };
+                let source = src.core.wb.path.as_deref()?;
+                c.wb.links.iter().position(|l| {
+                    !a.xlink_tab_uids.contains_key(&(uid, l.index))
+                        && candidate_link_path_parts(uid, wb_path.as_deref(), a.xlink_resolved, l)
+                            .is_some_and(|p| paths_match_for_xlink(&p, source))
+                })
+            });
 
         if let Some(li) = existing {
             if !is_offline_binary_xlinks(c.wb)

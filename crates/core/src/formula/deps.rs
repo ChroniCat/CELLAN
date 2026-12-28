@@ -3086,12 +3086,10 @@ impl Walker<'_> {
 
     fn name(&mut self, si: usize, name: &str, scoped: bool) {
         let Some(index) = self.resolve_name(name, si, scoped) else {
-            // Bare table name (e.g. `=SUM(Table1)` or `=ROWS(Table1)`): resolve its data range
-            // statically so incremental recalculation tracks edits inside the table (PIU-4).
-            if !scoped
-                && self.has_tables
-                && let Some((t_si, (r1, c1, r2, c2))) =
-                    crate::table::find_table_data_range(self.wb, name)
+            // Resolve bare tables (PIU-4) and live print/filter names using
+            // the evaluator's fallback, so the same rectangle is tracked.
+            if let Some((t_si, (r1, c1, r2, c2))) =
+                super::sheet_name_range(self.wb, si, name, scoped, self.has_tables)
             {
                 self.result.indirect_definition = true;
                 self.result.structural_sensitive = true;

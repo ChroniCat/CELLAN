@@ -1639,21 +1639,8 @@ fn parse_bound_in_uncached(trimmed: &str, sys: crate::model::DateSystem) -> Opti
     if let Ok(v) = s.parse::<f64>() {
         return Some(v);
     }
-    // DATE(2026,1,1)（大小写不敏感）
-    if s.len() > 6
-        && s.as_bytes()
-            .get(..5)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"DATE("))
-        && s.ends_with(')')
-    {
-        let inner = &s[5..s.len() - 1];
-        let mut p = inner.split(',');
-        if let (Some(ys), Some(ms), Some(ds), None) = (p.next(), p.next(), p.next(), p.next()) {
-            let y = ys.trim().parse::<i32>().ok()?;
-            let m = ms.trim().parse::<u32>().ok()?;
-            let d = ds.trim().parse::<u32>().ok()?;
-            return crate::formula::functions::date_to_serial_in(sys, y, m, d);
-        }
+    if let Some(serial) = crate::formula::functions::literal_date(s, sys) {
+        return Some(serial);
     }
     // TIME(h,m,s)
     if s.len() > 6
@@ -2245,6 +2232,15 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
             Ok(Event::Eof) => break,
             Err(_) => break,
             _ => {}
+        }
+    }
+    // Attribute, element and x14 forms all carry the same OOXML formula.
+    // Decode after collecting the full text, including escaped string data.
+    for validation in &mut out {
+        for source in [&mut validation.f1, &mut validation.f2] {
+            if let std::borrow::Cow::Owned(decoded) = crate::normalize_formula_cow(source) {
+                *source = decoded;
+            }
         }
     }
     out
@@ -3014,5 +3010,36 @@ mod wave5_dv_cache_tests {
         assert!(validate_wb(&wb, 0, &dv, &Value::Number(50.0), 0, 0, eval));
         assert!(!validate_wb(&wb, 0, &dv, &Value::Number(150.0), 0, 0, eval));
         assert!(!validate_wb(&wb, 0, &dv, &Value::Number(5.0), 0, 0, eval));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn list_prefix_is_decoded_in_attribute_element_and_x14_but_not_text() {
+    for (xml, expected) in [
+        (
+            r#"<dataValidation type="list" sqref="B1" formula1="_xlfn.UNIQUE(A1:A2)"/>"#,
+            "UNIQUE(A1:A2)",
+        ),
+        (
+            r#"<dataValidation type="list" sqref="B1"><formula1>_xlfn._xlws.SORT(A1:A2)</formula1></dataValidation>"#,
+            "SORT(A1:A2)",
+        ),
+        (
+            r#"<x14:dataValidation type="list"><x14:formula1><xm:f>_xlfn._xlws.FILTER(A1:A2,A1:A2)</xm:f></x14:formula1><xm:sqref>B1</xm:sqref></x14:dataValidation>"#,
+            "FILTER(A1:A2,A1:A2)",
+        ),
+        (
+            r#"<dataValidation type="list" sqref="B1"><formula1>"_xlfn.UNIQUE(abc),正常"</formula1></dataValidation>"#,
+            r#""_xlfn.UNIQUE(abc),正常""#,
+        ),
+    ] {
+        let sheet = format!(
+            r#"<worksheet xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><dataValidations count="1">{xml}</dataValidations></worksheet>"#
+        );
+        let rules = parse_validations(&sheet);
+        assert_eq!(rules.len(), 1, "{xml}");
+        assert_eq!(rules[0].f1.trim_start_matches('='), expected);
+        assert_eq!(rules[0].ranges, vec![(0, 1, 0, 1)]);
     }
 }

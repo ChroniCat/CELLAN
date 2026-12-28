@@ -569,16 +569,13 @@ fn views_same_input(a: &crate::store::CellView<'_>, b: &crate::store::CellView<'
 }
 
 fn normalize_node_for_biff8_equiv(node: &crate::formula::Node) -> crate::formula::Node {
-    use crate::formula::{BinOp, Node};
+    use crate::formula::Node;
     match node {
+        // A grouped root (Add/Sub) deliberately retains the IEEE residue;
+        // FinalAdd/FinalSub may round it to zero. Keep that distinction.
         Node::Binary(op, a, b) => {
-            let norm_op = match op {
-                BinOp::FinalAdd => BinOp::Add,
-                BinOp::FinalSub => BinOp::Sub,
-                other => *other,
-            };
             Node::Binary(
-                norm_op,
+                *op,
                 Box::new(normalize_node_for_biff8_equiv(a)),
                 Box::new(normalize_node_for_biff8_equiv(b)),
             )
@@ -1826,12 +1823,9 @@ fn diff_sheet_incremental_with_equiv(
         cell_val_diffs.retain(|&at, _| !crate::xls_array::is_array_result(after, at));
     }
 
-    // 6a. Ctrl+Shift+Enter on an unchanged formula turns it into a one-cell array formula.
-    for &(anchor, _) in &after.arrays {
-        let at = (anchor.row, anchor.col);
-        if crate::xls_array::is_single_cell_array(after, at)
-            && !crate::xls_array::is_single_cell_array(before, at)
-            && !cell_val_diffs.contains_key(&at)
+    // 6a. The same formula text may gain OR lose one-cell CSE.
+    for at in single_array_changes(before, after) {
+        if !cell_val_diffs.contains_key(&at)
             && let Some(formula) = after.formula_of(at.0, at.1)
         {
             diff.has_formula_edits = true;
@@ -3037,19 +3031,32 @@ fn check_relocatable_cfb_source(
     }
 }
 
+fn single_array_changes(a: &Sheet, b: &Sheet) -> HashSet<Pos> {
+    let mut delta = HashSet::new();
+    if a.arrays != b.arrays {
+        for &(_, (r, c, r2, c2)) in a.arrays.iter().chain(b.arrays.iter()) {
+            if (r, c) == (r2, c2) && !delta.insert((r, c)) {
+                delta.remove(&(r, c));
+            }
+        }
+    }
+    delta
+}
+
 /// Verify a single worksheet's roundtrip fidelity across cells, formulas, effective styles,
 /// row/col layout, merges, freeze panes, zoom, and notes.
 #[allow(clippy::too_many_arguments)]
 fn verify_one_sheet_roundtrip(
     wb: &Workbook,
     roundtrip: &Workbook,
-    s_wb: &Sheet,
-    s_rt: &Sheet,
+    si: usize,
+    range_names: &std::sync::OnceLock<crate::xls_array::RangeNames>,
     diff: &SheetIncrementalDiff,
     proj_map: &HashMap<Pos, CellStyle>,
     style_equiv: &StyleEquiv,
     verify_structural_meta: bool,
 ) -> Result<()> {
+    let (s_wb, s_rt) = (&wb.sheets[si], &roundtrip.sheets[si]);
     if diff.added_sheet {
         ensure!(
             s_wb.name == s_rt.name && s_wb.visibility() == s_rt.visibility()
@@ -3057,6 +3064,24 @@ fn verify_one_sheet_roundtrip(
             "新增工作表「{}」名称、可见性或超链接不一致",
             s_wb.name
         );
+    }
+    // Disk-only ARRAY is allowed for an ordinary formula that needs
+    // legacy array evaluation, never as a substitute for an edited CSE.
+    if diff.has_formula_edits {
+        for at in single_array_changes(s_wb, s_rt) {
+            let Some(CellDiffValue::Formula { formula, cached }) =
+                diff.cells.get(&at).map(|cd| &cd.value)
+            else { continue; };
+            ensure!(
+                !crate::xls_array::is_single_cell_array(s_wb, at)
+                    && crate::xls_array::scalar_needs_array(
+                        wb, range_names.get_or_init(|| crate::xls_array::RangeNames::new(wb)),
+                        si, at, formula, cached,
+                    ),
+                "复开后工作表「{}」单元格 ({}, {}) 数组公式模式不一致",
+                s_wb.name, at.0 + 1, at.1 + 1
+            );
+        }
     }
     // 1. Cells & formulas.
     ensure!(
@@ -3400,6 +3425,7 @@ fn verify_incremental_roundtrip_with_baseline(
         .filter(|&si| verify_mask.as_ref().is_none_or(|m| m[si]))
         .collect();
 
+    let range_names = std::sync::OnceLock::new();
     if verify_indices.len() >= 2 {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..verify_indices.len())
@@ -3414,8 +3440,8 @@ fn verify_incremental_roundtrip_with_baseline(
             let res = verify_one_sheet_roundtrip(
                 wb,
                 &roundtrip,
-                &wb.sheets[si],
-                &roundtrip.sheets[si],
+                si,
+                &range_names,
                 &diffs[si],
                 &projected_styles[si],
                 &style_equiv,
@@ -3433,8 +3459,8 @@ fn verify_incremental_roundtrip_with_baseline(
             verify_one_sheet_roundtrip(
                 wb,
                 &roundtrip,
-                &wb.sheets[si],
-                &roundtrip.sheets[si],
+                si,
+                &range_names,
                 &diffs[si],
                 &projected_styles[si],
                 &style_equiv,

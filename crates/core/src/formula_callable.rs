@@ -136,14 +136,23 @@ impl Parser<'_> {
         let function = name.strip_prefix("_XLFN.").unwrap_or(&name);
         match function {
             "LAMBDA" => {
+                let mut optional = false;
                 !args.is_empty()
                     && args.len() <= 254
                     && args[..args.len() - 1].iter().all(|p| {
-                        self.name(*p).is_some_and(|n| {
-                            !n.contains('.')
-                                && n != "R"
-                                && n != "C"
-                                && !super::looks_like_a1_cell_name(&n)
+                        self.name(*p).is_some_and(|raw| {
+                            let name = if let Some(name) = raw.strip_prefix("_XLOP.") {
+                                optional = true;
+                                name.strip_prefix("_XLPM.").unwrap_or(name)
+                            } else if optional {
+                                return false;
+                            } else {
+                                &raw
+                            };
+                            !name.is_empty() && !name.contains('.')
+                                && name != "R"
+                                && name != "C"
+                                && !super::looks_like_a1_cell_name(name)
                         })
                     })
                     && {

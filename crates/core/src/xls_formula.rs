@@ -613,9 +613,29 @@ impl Compiler<'_> {
             Node::Implicit(_) => bail!("隐式交集 @ 不能写入 .xls"),
             Node::Range(a, b) => self.emit_area(a, b, ctx, fctx, out)?,
             Node::Array(rows, cols, vals) => self.emit_array(*rows, *cols, vals, out)?,
-            Node::ScopedName { .. } => bail!("作用域限定名称暂不支持写入 .xls"),
-            Node::Name(n) => {
-                let idx = match fctx {
+            Node::Name(_) | Node::ScopedName { .. } => {
+                let idx = match node {
+                    // Use a self-book PtgNameX for an explicitly qualified
+                    // worksheet name. A bare PtgName slot calculates in Excel
+                    // but can rebind to the caller's local name on round-trip.
+                    Node::ScopedName { book: None, sheet: Some(sheet), name }
+                        if matches!(fctx, FormulaContext::Worksheet | FormulaContext::ArrayFormula) =>
+                    {
+                        let target = self.sheets.iter().position(|s| s.eq_ignore_ascii_case(sheet))
+                            .ok_or_else(|| anyhow::anyhow!("名称作用表「{sheet}」不存在"))?;
+                        let idx = *self.names.defined.get(&(Some(target), name.to_lowercase()))
+                            .ok_or_else(|| anyhow::anyhow!("表「{sheet}」未定义局部名称「{name}」"))?;
+                        let xti = self.externs.add(0, target as u16, target as u16);
+                        out.push(match ctx {
+                            TokenClass::Ref => 0x39,
+                            TokenClass::Value => 0x59,
+                            TokenClass::Array => 0x79,
+                        });
+                        out.extend_from_slice(&xti.to_le_bytes());
+                        out.extend_from_slice(&u32::from(idx).to_le_bytes());
+                        return Ok(());
+                    }
+                    Node::Name(n) => match fctx {
                     FormulaContext::WorkbookScopedName => match self.names.lookup_workbook(n) {
                         Some(idx) => idx,
                         None if self.names.lookup(n).is_some() => {
@@ -631,6 +651,8 @@ impl Compiler<'_> {
                         };
                         idx
                     }
+                    },
+                    _ => bail!("作用域限定名称暂不支持写入 .xls"),
                 };
                 out.push(match ctx {
                     TokenClass::Ref => 0x23,
@@ -1094,22 +1116,11 @@ fn is_reference_operand(node: &Node) -> bool {
 /// Wrap every multi-cell operand that Excel would reduce to one cell when `node` is stored as an
 /// ordinary (non-array) BIFF8 formula. Returns whether there was one: such a formula only keeps
 /// its array result when it is stored in an `ARRAY` record.
-pub(crate) fn apply_implicit_intersection(
+pub(crate) fn intersect_operands(
     node: &mut Node,
-    is_range_name: &dyn Fn(&str) -> bool,
+    is_range_name: &dyn Fn(Option<&str>, &str) -> bool,
 ) -> bool {
-    intersect_operands(node, &IntersectRules { is_range_name, reference_functions: false })
-}
-
-/// What counts as a multi-cell operand besides a written-out range.
-pub(crate) struct IntersectRules<'a> {
-    pub(crate) is_range_name: &'a dyn Fn(&str) -> bool,
-    /// Also `INDEX(…,0,…)` and `OFFSET` with a size, which may return a range.
-    pub(crate) reference_functions: bool,
-}
-
-pub(crate) fn intersect_operands(node: &mut Node, rules: &IntersectRules) -> bool {
-    intersect_operand(node, TokenClass::Value, rules)
+    intersect_operand(node, TokenClass::Value, is_range_name)
 }
 
 pub(crate) fn bare_func_name(upper: &str) -> &str {
@@ -1136,14 +1147,15 @@ fn returns_range(bare: &str, args: &[Node]) -> bool {
 fn intersect_operand(
     node: &mut Node,
     ctx: TokenClass,
-    rules: &IntersectRules,
+    rules: &dyn Fn(Option<&str>, &str) -> bool,
 ) -> bool {
     let operator_ctx = if ctx == TokenClass::Array { ctx } else { TokenClass::Value };
     let multi_cell = |node: &Node| match node {
         Node::Range(a, b) => {
             a.row != b.row || a.col != b.col || a.sheet2.is_some() || b.sheet2.is_some()
         }
-        Node::Name(name) => (rules.is_range_name)(name),
+        Node::Name(name) => rules(None, name),
+        Node::ScopedName { name, sheet: Some(sheet), book: None } => rules(Some(sheet), name),
         Node::DynRange(..) => true,
         _ => false,
     };
@@ -1176,7 +1188,7 @@ fn intersect_operand(
                     || (matches!(bare, "ROW" | "COLUMN") && args.first().is_some_and(multi_cell))
                     || (ctx == TokenClass::Value
                         && (func_returns_array(bare)
-                            || (rules.reference_functions && returns_range(bare, args)))));
+                            || returns_range(bare, args))));
             let mut hit = array_source;
             for (i, arg) in args.iter_mut().enumerate() {
                 hit |= intersect_operand(arg, arg_class(bare, i, ctx), rules);
@@ -1245,6 +1257,11 @@ pub(crate) fn arg_class(upper: &str, idx: usize, parent_ctx: TokenClass) -> Toke
     match upper {
         // BIFF8 Array-class parameters
         "SUMPRODUCT" => TokenClass::Array,
+        "FVSCHEDULE" if idx == 1 => TokenClass::Ref,
+        "SERIESSUM" if idx == 3 => TokenClass::Ref,
+        "NETWORKDAYS" | "WORKDAY" if idx == 2 => TokenClass::Ref,
+        "NETWORKDAYS.INTL" | "WORKDAY.INTL" if idx == 3 => TokenClass::Ref,
+        "GCD" | "LCM" | "MULTINOMIAL" | "PERCENTOF" => TokenClass::Ref,
         "SINGLE" => TokenClass::Ref, // The `@` operator needs the range itself.
         "MDETERM" | "MINVERSE" | "TRANSPOSE" => {
             if idx == 0 {
@@ -1765,6 +1782,53 @@ pub fn parse_externname(body: &[u8]) -> Option<String> {
     Some(name)
 }
 
+/// EXTERNNAME uses ExtPtgRef3D/Area3D, not worksheet tokens: the two
+/// sheet indices refer directly to this SUPBOOK, not to the XTI table.
+/// Keep unsupported, relative, broken and multi-sheet definitions unresolved.
+pub(crate) fn external_name_range(body: &[u8], sheets: &[String]) -> Option<(String, Option<usize>, String)> {
+    if dec_u16(body, 0)? & !1 != 0 {
+        return None;
+    }
+    let scope = dec_u16(body, 2)?.checked_sub(1).map(usize::from);
+    if scope.is_some_and(|si| si >= sheets.len()) {
+        return None;
+    }
+    let (name, size) = read_short_xl_unicode_string(body, 6)?;
+    let tail = body.get(6 + size..)?;
+    let tokens = tail.get(2..)?;
+    if name.is_empty() || usize::from(dec_u16(tail, 0)?) != tokens.len() {
+        return None;
+    }
+    let first = dec_u16(tokens, 1)?;
+    if dec_u16(tokens, 3)? != first {
+        return None;
+    }
+    let sheet = sheets.get(usize::from(first))?;
+    let mut text = String::new();
+    push_sheet_name(sheet, &mut text);
+    text.push('!');
+    let mut cell = |r, c| -> Option<()> {
+        let col = dec_u16(tokens, c)?;
+        if col > 255 {
+            return None;
+        }
+        push_cell_ref(dec_u16(tokens, r)?, col, true, true, &mut text);
+        Some(())
+    };
+    match (tokens[0], tokens.len()) {
+        (0x3a | 0x5a | 0x7a, 9) => cell(5, 7)?,
+        (0x3b | 0x5b | 0x7b, 13) => {
+            cell(5, 9)?;
+            let last_col = dec_u16(tokens, 11)?;
+            if last_col > 255 { return None; }
+            text.push(':');
+            push_cell_ref(dec_u16(tokens, 7)?, last_col, true, true, &mut text);
+        }
+        _ => return None,
+    }
+    Some((name, scope, text))
+}
+
 pub fn parse_name_record(body: &[u8]) -> Option<DecodedName> {
     if body.len() < 15 {
         return None;
@@ -1831,6 +1895,7 @@ pub struct DecodeScratch {
     /// Accumulated across decoded cell formulas, including expanded shared formulas.
     pub(crate) uses_external_operand: bool,
     pub(crate) uses_addin_operand: bool,
+    pub(crate) owner_sheet: Option<String>,
 }
 
 impl DecodeScratch {
@@ -1842,6 +1907,7 @@ impl DecodeScratch {
             tmp: String::with_capacity(128),
             uses_external_operand: false,
             uses_addin_operand: false,
+            owner_sheet: None,
         }
     }
 }
@@ -1925,6 +1991,16 @@ fn push_escaped_quoted(s: &str, out: &mut String) {
     }
 }
 
+fn push_sheet_name(sheet: &str, out: &mut String) {
+    if sheet_needs_quotes(sheet) {
+        out.push('\'');
+        push_escaped_quoted(sheet, out);
+        out.push('\'');
+    } else {
+        out.push_str(sheet);
+    }
+}
+
 fn push_quoted_str_literal(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -1960,6 +2036,20 @@ fn push_f64(n: f64, out: &mut String) -> Result<()> {
 }
 
 impl DecodeContext {
+    fn push_name(&self, entry: &DecodedName, caller: Option<&str>, out: &mut String) -> Result<()> {
+        if let Some(slot) = entry.scope_sheet.checked_sub(1) {
+            let Some(owner) = self.sheets.get(usize::from(slot)) else {
+                bail!("BIFF8 名称作用表越界");
+            };
+            if caller != Some(owner.as_str()) {
+                push_sheet_name(owner, out);
+                out.push('!');
+            }
+        }
+        out.push_str(&entry.name);
+        Ok(())
+    }
+
     fn push_extern_sheet_prefix(&self, ixti: u16, out: &mut String, uses_external: &mut bool) -> Result<bool> {
         let Some(xti) = self.extern_sheets.get(usize::from(ixti)) else {
             return Ok(false);
@@ -1981,13 +2071,7 @@ impl DecodeContext {
                     return Ok(false);
                 };
                 if f == l {
-                    if sheet_needs_quotes(s1) {
-                        out.push('\'');
-                        push_escaped_quoted(s1, out);
-                        out.push('\'');
-                    } else {
-                        out.push_str(s1);
-                    }
+                    push_sheet_name(s1, out);
                 } else {
                     let Some(s2) = self.sheets.get(l) else {
                         return Ok(false);
@@ -2418,7 +2502,7 @@ impl DecodeContext {
                         bail!("BIFF8 PtgName 索引 {idx} 越界");
                     };
                     stack.push(Operand::atom(buf.len()));
-                    buf.push_str(&entry.name);
+                    self.push_name(entry, scratch.owner_sheet.as_deref(), buf)?;
                 }
                 0x39 | 0x59 | 0x79 => {
                     // PtgNameX: ixti(2) + nameindex(2, 1-based) + reserved(2)
@@ -2443,7 +2527,7 @@ impl DecodeContext {
                             else {
                                 bail!("BIFF8 PtgNameX 本簿名称 {name_idx} 越界");
                             };
-                            buf.push_str(&entry.name);
+                            self.push_name(entry, scratch.owner_sheet.as_deref(), buf)?;
                         }
                         Some(DecodedSupBook::AddIn) => {
                             let Some(name) = name_idx
@@ -3121,6 +3205,15 @@ pub(crate) fn try_shift_formula_rpn(
             return false;
         }
 
+        // In [1]S1:S3!A1 the digits in S1 identify a sheet, not a
+        // relative row. Let the normal compiler choose the XTI in that case.
+        if (b.get(i) == Some(&b':') && crate::refs::consume_3d_qualifier(b, prefix_end).is_some())
+            || (c.get(j) == Some(&b':') && crate::refs::consume_3d_qualifier(c, j0 - (i0 - prefix_end)).is_some())
+            || crate::call_follows(&base_text[i..])
+            || crate::call_follows(&cur_text[j..])
+        {
+            return false;
+        }
         let delta = n1 as i32 - n0 as i32;
         if delta == 0 {
             return false;
@@ -3871,4 +3964,37 @@ mod tests {
             assert_eq!(decoded, want_decoded, "roundtrip for `{src}`");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn three_d_sheet_tail_is_never_a_row_delta_for_an_external_sum() {
+    let mut out = Vec::new();
+    // PtgRef3d(ixti 2, A1 relative), PtgAttrSum. Only the row bytes may be translated.
+    let from = [0x3a, 2, 0, 0, 0, 0, 0xc0, 0x19, 0x10, 0, 0];
+    if let Some(slots) = extract_rel_row_slots(&from) {
+        assert!(!try_shift_formula_rpn(
+            "=SUM([1]S1:S3!A1)",
+            "=SUM([1]S2:S3!A1)",
+            &from,
+            &slots,
+            &mut out
+        ));
+        // 允许三维输入回退。命中快路时只允许移动真正的地址。
+        if try_shift_formula_rpn(
+            "=SUM([1]S1:S3!A1)",
+            "=SUM([1]S1:S3!A2)",
+            &from,
+            &slots,
+            &mut out,
+        ) {
+            let mut expected = from;
+            expected[3] = 1;
+            assert_eq!(out, expected);
+        }
+    }
+    let local = [0x44, 0, 0, 0, 0xc0];
+    let rows = extract_rel_row_slots(&local).unwrap();
+    assert!(try_shift_formula_rpn("=A1", "=A2", &local, &rows, &mut out));
+    assert_eq!(out, [0x44, 1, 0, 0, 0xc0]);
 }

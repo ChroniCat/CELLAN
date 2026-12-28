@@ -23,6 +23,38 @@ fn fn_category_label(cat: &str) -> &str {
     }
 }
 
+/// LET has a fixed tail after the optional pairs. Always grow before
+/// the calculation slot, and keep a single spare pair for further input.
+fn size_wizard_slots(name: &str, args: &mut Vec<String>, minimum: usize) {
+    if name.eq_ignore_ascii_case("LET") {
+        let calculation = if args.len() % 2 == 1 { args.pop().unwrap() } else { String::new() };
+        if args.len() < minimum.saturating_sub(1) {
+            args.resize(minimum - 1, String::new());
+        }
+        if args.len() <= 252 && args.iter().rev().take(2).any(|s| !s.trim().is_empty()) {
+            args.resize(args.len() + 2, String::new());
+        }
+        args.push(calculation);
+        return;
+    }
+    if args.len() < minimum {
+        args.resize(minimum, String::new());
+    }
+    if args.len() < 255 && args.last().is_some_and(|s| !s.trim().is_empty()) && fn_is_variadic(name) {
+        args.resize((args.len() + fn_variadic_step(name)).min(255), String::new());
+    }
+}
+
+impl FnWizard {
+    fn as_formula(&self) -> String {
+        if self.explicit_end == 0 {
+            fn_formula_from_args(&self.name, &self.args)
+        } else {
+            crate::formula_edit::formula_from_slots(&self.name, &self.args, self.explicit_end)
+        }
+    }
+}
+
 impl SheetApp {
     pub(crate) fn eval_formula_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.dialogs.formula.eval_formula_dlg.take() else {
@@ -212,27 +244,18 @@ impl SheetApp {
                     .map(|(n, a)| (None, n, a))
             }
         };
-        let (replace_span, name, args) = parsed
+        let (replace_span, name, args, explicit_end) = parsed
             .map(|(span, n, mut a)| {
-                let labels = fn_arg_names(&n);
-                if !labels.is_empty() && a.len() < labels.len() {
-                    a.resize(labels.len(), String::new());
-                }
-                if fn_is_variadic(&n)
-                    && a.len() < 255
-                    && a.last().is_some_and(|s| !s.trim().is_empty())
-                {
-                    let step = fn_variadic_step(&n);
-                    let target = (a.len() + step).min(255);
-                    a.resize(target, String::new());
-                }
-                (span, n, a)
+                let end = if a.last().is_some_and(|s| s.is_empty()) { a.len() } else { 0 };
+                size_wizard_slots(&n, &mut a, fn_arg_names(&n).len());
+                (span, n, a, end)
             })
-            .unwrap_or_else(|| (None, "SUM".into(), Vec::new()));
+            .unwrap_or_else(|| (None, "SUM".into(), Vec::new(), 0));
         self.dialogs.formula.fn_wizard = Some(FnWizard {
             query: String::new(),
             name,
             args,
+            explicit_end,
             scrolled: false,
             editing: self.editing.is_some(),
             cat: String::new(),
@@ -262,7 +285,7 @@ impl SheetApp {
             self.sel = w.orig_sel;
             self.sel_end = w.orig_sel;
         }
-        let formula = fn_formula_from_args(&w.name, &w.args);
+        let formula = w.as_formula();
         if w.editing {
             if let Some(span) = w.replace_span {
                 self.replace_formula_span(span, &formula);
@@ -294,8 +317,8 @@ impl SheetApp {
         let cross_doc = orig_doc_uid.is_some_and(|u| u != self.doc_uid);
         let mut picked_book_entry: Option<(String, u64)> = None;
         let label = if cross_doc {
-            let book = self.current_doc_book_name();
-            picked_book_entry = Some((book.to_lowercase(), self.doc_uid));
+            let book = self.picked_book_label();
+            picked_book_entry = Some((sheetcore::path_norm::normalize_nfc(&book).to_lowercase(), self.doc_uid));
             let core = wiz_range_label_with_abs(self.sel, self.sel_end, true);
             let sh_name = self
                 .wb
@@ -326,14 +349,7 @@ impl SheetApp {
                 w.args.resize(i + 1, String::new());
             }
             w.args[i] = label.clone();
-            if fn_is_variadic(&w.name)
-                && w.args.len() < 255
-                && w.args.last().is_some_and(|s| !s.trim().is_empty())
-            {
-                let step = fn_variadic_step(&w.name);
-                let target = (w.args.len() + step).min(255);
-                w.args.resize(target, String::new());
-            }
+            size_wizard_slots(&w.name, &mut w.args, 0);
             restore_doc_uid = Some(w.orig_doc_uid);
             restore_sheet = Some(w.orig_sheet);
             restore_sel = Some(w.orig_sel);
@@ -396,6 +412,7 @@ impl SheetApp {
             // 搜索把当前函数过滤掉了：选中第一个匹配项
             w.name = list[0].to_string();
             w.args.clear();
+            w.explicit_end = 0;
             w.scrolled = false;
         }
         let mut cancel = false;
@@ -526,6 +543,7 @@ impl SheetApp {
                                             if resp.clicked() {
                                                 w.name = (*name).to_string();
                                                 w.args.clear();
+                                                w.explicit_end = 0;
                                             }
                                         }
                                     });
@@ -607,17 +625,7 @@ impl SheetApp {
                                         .color(pal.text_weak),
                                     );
                                 } else {
-                                    if w.args.len() < base_labels.len() {
-                                        w.args.resize(base_labels.len(), String::new());
-                                    }
-                                    if fn_is_variadic(&w.name)
-                                        && w.args.len() < 255
-                                        && w.args.last().is_some_and(|s| !s.trim().is_empty())
-                                    {
-                                        let step = fn_variadic_step(&w.name);
-                                        let target = (w.args.len() + step).min(255);
-                                        w.args.resize(target, String::new());
-                                    }
+                                    size_wizard_slots(&w.name, &mut w.args, base_labels.len());
                                     let labels = fn_arg_labels_for(&w.name, w.args.len());
                                     let arg_w = if en { 164.0_f32 } else { 150.0_f32 };
                                     ui.scope(|ui| {
@@ -676,7 +684,7 @@ impl SheetApp {
                                         ui.set_width(ui.available_width());
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(fn_formula_from_args(&w.name, &w.args))
+                                                egui::RichText::new(w.as_formula())
                                                     .monospace()
                                                     .size(ui_kit::T_SMALL)
                                                     .color(if pal.theme.is_dark() {
@@ -731,7 +739,7 @@ impl SheetApp {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             });
-            let formula = fn_formula_from_args(&w.name, &w.args);
+            let formula = w.as_formula();
             self.apply_fn_wizard(&w);
             if std::env::var("SC_WIZ_LOG").is_ok() {
                 eprintln!(

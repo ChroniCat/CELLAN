@@ -3758,16 +3758,29 @@ pub(crate) struct FormulaGlobalsAppender {
     new_names: Vec<Vec<u8>>,
 }
 
-fn rgce_references_ptg_name_above(rgce: &[u8], min_1based_excl: u16) -> Result<bool> {
+fn rgce_references_ptg_name_above(globals: &FormulaGlobalsAppender, rgce: &[u8], min_1based_excl: u16) -> Result<bool> {
     let mut pos = 0usize;
     while pos < rgce.len() {
         let len = ptg_token_len(&rgce[pos..])?;
         let ptg = rgce[pos];
-        if matches!(ptg, 0x23 | 0x43 | 0x63) {
-            let idx = word(rgce, pos + 1)?;
-            if idx > min_1based_excl {
-                return Ok(true);
+        let index = match ptg {
+            0x23 | 0x43 | 0x63 => Some(word(rgce, pos + 1)?),
+            0x39 | 0x59 | 0x79 => {
+                let xti = usize::from(word(rgce, pos + 1)?);
+                let Some(book) = globals.all_extern_sheets.get(xti)
+                    .and_then(|xti| globals.supbooks.get(usize::from(xti.supbook)))
+                else { return Ok(true); };
+                match book {
+                    crate::xls_formula::DecodedSupBook::SelfBook => Some(word(rgce, pos + 3)?),
+                    crate::xls_formula::DecodedSupBook::External { .. }
+                    | crate::xls_formula::DecodedSupBook::AddIn => None,
+                    _ => return Ok(true),
+                }
             }
+            _ => None,
+        };
+        if index.is_some_and(|idx| idx > min_1based_excl) {
+            return Ok(true);
         }
         pos += len;
     }
@@ -3775,13 +3788,13 @@ fn rgce_references_ptg_name_above(rgce: &[u8], min_1based_excl: u16) -> Result<b
 }
 
 fn stream_may_reference_ptg_name_above(
+    globals: &FormulaGlobalsAppender,
     data: &[u8],
     layout: &WorkbookLayout,
-    orig_name_bodies: &[Vec<u8>],
     deleted_indices: &HashSet<usize>,
     min_1based_excl: u16,
 ) -> Result<bool> {
-    for (idx, body) in orig_name_bodies.iter().enumerate() {
+    for (idx, body) in globals.orig_name_bodies.iter().enumerate() {
         if deleted_indices.contains(&idx) || body.len() < 15 {
             continue;
         }
@@ -3795,7 +3808,7 @@ fn stream_may_reference_ptg_name_above(
         let Some(rgce) = body.get(rgce_start..rgce_start + cce) else {
             return Ok(true);
         };
-        if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+        if rgce_references_ptg_name_above(globals, rgce, min_1based_excl)? {
             return Ok(true);
         }
     }
@@ -3833,7 +3846,7 @@ fn stream_may_reference_ptg_name_above(
                     let Some(rgce) = body.get(22..22 + cce) else {
                         return Ok(true);
                     };
-                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                    if rgce_references_ptg_name_above(globals, rgce, min_1based_excl)? {
                         return Ok(true);
                     }
                 }
@@ -3846,7 +3859,7 @@ fn stream_may_reference_ptg_name_above(
                     let Some(rgce) = body.get(10..10 + cce) else {
                         return Ok(true);
                     };
-                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                    if rgce_references_ptg_name_above(globals, rgce, min_1based_excl)? {
                         return Ok(true);
                     }
                 }
@@ -3859,12 +3872,17 @@ fn stream_may_reference_ptg_name_above(
                     let Some(rgce) = body.get(14..14 + cce) else {
                         return Ok(true);
                     };
-                    if rgce_references_ptg_name_above(rgce, min_1based_excl)? {
+                    if rgce_references_ptg_name_above(globals, rgce, min_1based_excl)? {
                         return Ok(true);
                     }
                 }
-                // CF / CF12 / DV formulas could reference a NAME by 1-based index; be conservative.
-                0x01B1 | 0x087A | 0x01BE => return Ok(true),
+                0x01B1 | 0x087A | 0x01BE => {
+                    if crate::biff8_structural::any_rule_formula(id, body, |rgce| {
+                        rgce_references_ptg_name_above(globals, rgce, min_1based_excl)
+                    }).context("移除自动筛选前无法核实条件格式或数据验证的名称引用")? {
+                        return Ok(true);
+                    }
+                }
                 _ => {}
             }
         }
@@ -4088,24 +4106,23 @@ impl FormulaGlobalsAppender {
             if !surviving_after.is_empty() {
                 // Only allow deleting a non-trailing `_FilterDatabase` when EVERY surviving
                 // NAME after it is a built-in (`_FilterDatabase`/`Print_Area`/`Print_Titles`)
-                // AND zero PtgName tokens in the workbook reference any index > min_del + 1.
+                // AND no PtgName tokens reference a removed or shifted index.
                 for &j in &surviving_after {
                     ensure!(
                         inspect_builtin_name_kind(&self.orig_name_bodies[j]).is_some(),
                         "工作簿在自动筛选名称之后包含其他定义名称，移除该自动筛选会偏移公式名称索引，请另存为 .xlsx"
                     );
                 }
-                ensure!(
-                    !stream_may_reference_ptg_name_above(
-                        data,
-                        layout,
-                        &self.orig_name_bodies,
-                        &del_set,
-                        (min_del + 1) as u16,
-                    )?,
-                    "工作簿在自动筛选名称之后存在可能被公式引用的名称，移除该自动筛选会偏移索引，请另存为 .xlsx"
-                );
             }
+            // A one-based name token equal to min_del+1 refers to the
+            // *deleted* slot. Even a trailing slot may be reused by a
+            // future-function stub compiled later in this same save.
+            ensure!(
+                !stream_may_reference_ptg_name_above(
+                    self, data, layout, &del_set, u16::try_from(min_del)?,
+                )?,
+                "工作簿中的公式可能引用将移除或重排的自动筛选名称，请保留该筛选或另存为 .xlsx"
+            );
 
             // Apply removals and shrink `self.all_names` in exact post-deletion order so any
             // subsequent `compile_formula` `_xlfn.*` stubs receive valid 1-based NAME indices.

@@ -1456,6 +1456,9 @@ fn parse_biff_worksheet_slot(
     let mut calc_manual: Option<bool> = None;
 
     let mut formula_scratch = DecodeScratch::new();
+    if !formula_ctx.names.is_empty() {
+        formula_scratch.owner_sheet = Some(sh.name.clone());
+    }
     let mut u16_scratch: Vec<u16> = Vec::with_capacity(256);
     let mut note_state = crate::notes::XlsSheetNoteState::default();
 
@@ -2865,6 +2868,11 @@ fn read_biff8_masked(
                 continue;
             }
             EXTERNNAME => {
+                if let Some(book) = cur_ext_link.and_then(|index| ext_links.get_mut(index))
+                    && let Some(def) = crate::xls_formula::external_name_range(body, &book.sheets)
+                {
+                    book.defined_names.push(def);
+                }
                 if let Some(list) = formula_ctx.extern_names.last_mut() {
                     list.push(parse_externname(body).unwrap_or_default());
                 }
@@ -3073,11 +3081,15 @@ fn read_biff8_masked(
                     None => continue,
                 }
             };
+            name_scratch.owner_sheet = scope.map(|si| wb.sheets[si].name.clone());
             if let Ok(decoded) =
                 formula_ctx.decode_rgce(rgce, rgcb, (0, 0), None, &mut name_scratch)
             {
                 let text = decoded.trim_start_matches('=');
                 if !text.is_empty() {
+                    if flags & 1 != 0 {
+                        wb.mark_name_hidden(&dn.name, scope);
+                    }
                     wb.names.push((dn.name.clone(), scope, text.to_owned()));
                 }
             }

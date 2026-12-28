@@ -2244,21 +2244,16 @@ enum LitVal<'a> {
 }
 
 /// 零分配解析公式里的比较值：数字、带引号文本或 `DATE(y,m,d)`（自动剥离可选前导 `=`）。
-fn parse_lit_ref(s: &str) -> Option<LitVal<'_>> {
+fn parse_lit_ref(s: &str, date_system: crate::DateSystem) -> Option<LitVal<'_>> {
     let s = s.trim();
     let s = s.strip_prefix('=').map(str::trim).unwrap_or(s);
     if let Some(inner) = s.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-        return Some(LitVal::Text(inner));
+        // A further quote can delimit an operator or an escaped quote.
+        // The evaluator must parse those before comparing the result.
+        return (!inner.contains('"')).then_some(LitVal::Text(inner));
     }
-    if let Some(inner) = s.strip_prefix("DATE(").and_then(|x| x.strip_suffix(')')) {
-        let mut parts = inner.split(',');
-        let y = parts.next()?.trim().parse::<i32>().ok()?;
-        let m = parts.next()?.trim().parse::<u32>().ok()?;
-        let d = parts.next()?.trim().parse::<u32>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        return crate::formula::date_to_serial_pub(y, m, d).map(LitVal::Number);
+    if let Some(serial) = crate::formula::functions::literal_date(s, date_system) {
+        return Some(LitVal::Number(serial));
     }
     s.parse::<f64>().ok().map(LitVal::Number)
 }
@@ -2269,12 +2264,13 @@ fn resolve_cell_is_arg<FV>(
     sheet: &Sheet,
     dr: u32,
     dc: u32,
+    date_system: crate::DateSystem,
     eval_val: &mut FV,
 ) -> Option<Value>
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    if let Some(lit) = parse_lit_ref(expr_str) {
+    if let Some(lit) = parse_lit_ref(expr_str, date_system) {
         return Some(match lit {
             LitVal::Number(n) => Value::Number(n),
             LitVal::Text(t) => Value::Text(t.into()),
@@ -3113,14 +3109,14 @@ impl<'a> RowRules<'a> {
                     let a = shifted_a.as_deref().unwrap_or(a);
                     let b = shifted_b.as_deref().unwrap_or(b);
                     // 零分配快路径：字面量直接比较；含单元格引用/公式时回退至完整值求值
-                    if let Some(av) = parse_lit_ref(a) {
+                    if let Some(av) = parse_lit_ref(a, date_system) {
                         if matches!(op, CfOp::Between | CfOp::NotBetween) {
-                            if let Some(bv) = parse_lit_ref(b) {
+                            if let Some(bv) = parse_lit_ref(b, date_system) {
                                 if test_op_lit(*op, raw, av, Some(bv)) {
                                     apply_dxf(cf, *dxf, &mut out);
                                     hit = true;
                                 }
-                            } else if let Some(bv_val) = resolve_cell_is_arg(b, sheet, dr, dc, &mut eval_val) {
+                            } else if let Some(bv_val) = resolve_cell_is_arg(b, sheet, dr, dc, date_system, &mut eval_val) {
                                 let av_val = match av {
                                     LitVal::Number(n) => Value::Number(n),
                                     LitVal::Text(t) => Value::Text(t.into()),
@@ -3134,9 +3130,9 @@ impl<'a> RowRules<'a> {
                             apply_dxf(cf, *dxf, &mut out);
                             hit = true;
                         }
-                    } else if let Some(av_val) = resolve_cell_is_arg(a, sheet, dr, dc, &mut eval_val) {
+                    } else if let Some(av_val) = resolve_cell_is_arg(a, sheet, dr, dc, date_system, &mut eval_val) {
                         let bv_val = if matches!(op, CfOp::Between | CfOp::NotBetween) {
-                            let Some(v) = resolve_cell_is_arg(b, sheet, dr, dc, &mut eval_val) else {
+                            let Some(v) = resolve_cell_is_arg(b, sheet, dr, dc, date_system, &mut eval_val) else {
                                 continue;
                             };
                             Some(v)
@@ -3556,288 +3552,18 @@ fn scale_color(points: &[(f64, [u8; 3])], v: f64) -> Option<[u8; 3]> {
     Some(points[points.len() - 1].1)
 }
 
+/// CF, validation and fill all use the same reference slots. Keep the
+/// compiled template in the existing bounded cache, including whole axes.
 #[derive(Clone, Debug)]
-enum ShiftToken {
-    Literal(std::ops::Range<usize>),
-    RowRange {
-        span: std::ops::Range<usize>,
-        a_abs: bool,
-        r1: u32,
-        b_abs: bool,
-        r2: u32,
-    },
-    Cell {
-        span: std::ops::Range<usize>,
-        abs_col: bool,
-        col: u32,
-        abs_row: bool,
-        row: u32,
-    },
-}
-
-/// Pre-tokenized CF/DV relative-reference formula template: lexes once over UTF-8 bytes
-/// and renders `(dr, dc)` offsets without `Vec<char>` or `format!()` allocations.
-#[derive(Clone, Debug)]
-pub struct CompiledShiftFormula {
-    src: String,
-    tokens: Vec<ShiftToken>,
-    has_relative: bool,
-}
-
-#[inline]
-fn push_u32_decimal(out: &mut String, mut v: u32) {
-    let mut buf = [0u8; 10];
-    let mut i = buf.len();
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    // SAFETY: `buf[i..]` contains only ASCII digits `b'0'..=b'9'`.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
-}
-
-#[inline]
-fn push_col_letters(out: &mut String, col_one_based: u32) {
-    let mut n = col_one_based;
-    let mut buf = [0u8; 4];
-    let mut i = buf.len();
-    while n > 0 {
-        let rem = (n - 1) % 26;
-        i -= 1;
-        buf[i] = b'A' + rem as u8;
-        n = (n - 1) / 26;
-    }
-    // SAFETY: `buf[i..]` contains only ASCII uppercase letters `b'A'..=b'Z'`.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
-}
-
-#[inline]
-fn parse_u32_bytes(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut acc = 0u32;
-    for &b in bytes {
-        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u32)?;
-    }
-    Some(acc)
-}
+pub struct CompiledShiftFormula(crate::refs::SharedFormulaTemplate);
 
 impl CompiledShiftFormula {
     pub fn compile(f: &str) -> Self {
-        let bytes = f.as_bytes();
-        let mut tokens = Vec::new();
-        let mut has_relative = false;
-        let mut lit_start = 0usize;
-        let mut i = 0usize;
-        let mut in_str = false;
-        let mut in_single_quote = false;
-        let mut bracket_depth = 0usize;
-
-        while i < bytes.len() {
-            let b = bytes[i];
-            if !in_single_quote && b == b'"' {
-                in_str = !in_str;
-                i += 1;
-                continue;
-            }
-            if !in_str && b == b'\'' {
-                if in_single_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single_quote = !in_single_quote;
-                i += 1;
-                continue;
-            }
-            if in_single_quote {
-                i += 1;
-                continue;
-            }
-            if !in_str && b == b'[' {
-                bracket_depth += 1;
-                i += 1;
-                continue;
-            }
-            if !in_str && b == b']' {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'_'
-                    || bytes[i - 1] >= 0x80);
-            if !in_str && bracket_depth == 0 && (b == b'$' || b.is_ascii_digit()) && prev_ok {
-                let mut j = i;
-                let a_abs = bytes[j] == b'$';
-                j += usize::from(a_abs);
-                let a0 = j;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let a1 = j;
-                if j > a0 && j < bytes.len() && bytes[j] == b':' {
-                    j += 1;
-                    let b_abs = j < bytes.len() && bytes[j] == b'$';
-                    j += usize::from(b_abs);
-                    let b0 = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    let b1 = j;
-                    let end_ok = j == bytes.len()
-                        || !(bytes[j].is_ascii_alphanumeric()
-                            || bytes[j] == b'_'
-                            || bytes[j] == b'('
-                            || bytes[j] == b'$'
-                            || bytes[j] >= 0x80);
-                    if j > b0
-                        && end_ok
-                        && let (Some(r1), Some(r2)) =
-                            (parse_u32_bytes(&bytes[a0..a1]), parse_u32_bytes(&bytes[b0..b1]))
-                    {
-                        if lit_start < i {
-                            tokens.push(ShiftToken::Literal(lit_start..i));
-                        }
-                        has_relative |= !a_abs || !b_abs || r1 == 0 || r2 == 0 || r1 > 1_048_576 || r2 > 1_048_576;
-                        tokens.push(ShiftToken::RowRange {
-                            span: i..j,
-                            a_abs,
-                            r1,
-                            b_abs,
-                            r2,
-                        });
-                        i = j;
-                        lit_start = j;
-                        continue;
-                    }
-                }
-            }
-            if !in_str && (b == b'$' || b.is_ascii_alphabetic()) && prev_ok {
-                let mut j = i;
-                let abs_col = bytes[j] == b'$';
-                j += usize::from(abs_col);
-                let col_start = j;
-                let mut col = 0u32;
-                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
-                    col = col
-                        .saturating_mul(26)
-                        .saturating_add((bytes[j].to_ascii_uppercase() - b'A') as u32 + 1);
-                    j += 1;
-                }
-                let has_col = j > col_start;
-                let mut abs_row = false;
-                if has_col && j < bytes.len() && bytes[j] == b'$' {
-                    abs_row = true;
-                    j += 1;
-                }
-                let row_start = j;
-                let mut row = 0u32;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    row = row.saturating_mul(10).saturating_add((bytes[j] - b'0') as u32);
-                    j += 1;
-                }
-                let has_row = j > row_start;
-                let next_ok = j >= bytes.len()
-                    || !(bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'('
-                        || bytes[j] >= 0x80);
-                if has_col && has_row && next_ok && col > 0 && col <= 16_384 {
-                    if lit_start < i {
-                        tokens.push(ShiftToken::Literal(lit_start..i));
-                    }
-                    has_relative |= !abs_col || !abs_row || row == 0;
-                    tokens.push(ShiftToken::Cell {
-                        span: i..j,
-                        abs_col,
-                        col,
-                        abs_row,
-                        row,
-                    });
-                    i = j;
-                    lit_start = j;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        if lit_start < bytes.len() {
-            tokens.push(ShiftToken::Literal(lit_start..bytes.len()));
-        }
-        Self {
-            src: f.to_string(),
-            tokens,
-            has_relative,
-        }
+        Self(crate::refs::SharedFormulaTemplate::compile_normalized(f))
     }
 
     pub fn shift(&self, r: u32, c: u32) -> String {
-        if (r == 0 && c == 0) || !self.has_relative {
-            return self.src.clone();
-        }
-        let mut out = String::with_capacity(self.src.len() + 8);
-        for tok in &self.tokens {
-            match tok {
-                ShiftToken::Literal(span) => out.push_str(&self.src[span.clone()]),
-                ShiftToken::RowRange {
-                    span,
-                    a_abs,
-                    r1,
-                    b_abs,
-                    r2,
-                } => {
-                    if r == 0 && *r1 >= 1 && *r2 >= 1 && *r1 <= 1_048_576 && *r2 <= 1_048_576 {
-                        out.push_str(&self.src[span.clone()]);
-                        continue;
-                    }
-                    let nr1 = if *a_abs { *r1 } else { r1.saturating_add(r) };
-                    let nr2 = if *b_abs { *r2 } else { r2.saturating_add(r) };
-                    if nr1 == 0 || nr2 == 0 || nr1 > 1_048_576 || nr2 > 1_048_576 {
-                        out.push_str("#REF!");
-                    } else {
-                        if *a_abs {
-                            out.push('$');
-                        }
-                        push_u32_decimal(&mut out, nr1);
-                        out.push(':');
-                        if *b_abs {
-                            out.push('$');
-                        }
-                        push_u32_decimal(&mut out, nr2);
-                    }
-                }
-                ShiftToken::Cell {
-                    span,
-                    abs_col,
-                    col,
-                    abs_row,
-                    row,
-                } => {
-                    let nc = if *abs_col { *col } else { col.saturating_add(c) };
-                    let nr = if *abs_row { *row } else { row.saturating_add(r) };
-                    if nc >= 1 && nc <= 16_384 {
-                        if *abs_col {
-                            out.push('$');
-                        }
-                        push_col_letters(&mut out, nc);
-                        if *abs_row {
-                            out.push('$');
-                        }
-                        push_u32_decimal(&mut out, nr.max(1));
-                    } else {
-                        out.push_str(&self.src[span.clone()]);
-                    }
-                }
-            }
-        }
-        out
+        self.0.render_cow(i64::from(r), i64::from(c)).into_owned()
     }
 }
 

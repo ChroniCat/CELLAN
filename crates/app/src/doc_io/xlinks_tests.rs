@@ -1341,3 +1341,124 @@ fn links_are_only_kept_twice_for_a_room() {
     let before = links_before_change(&*app).expect("a room needs the earlier links");
     assert_eq!(before.0, app.wb.links);
 }
+
+#[test]
+fn two_picked_sources_keep_independent_identity_when_display_names_match() {
+    let env = crate::test_env::TestEnv::new("duplicate-pick");
+    env.sc("SC_AUTO_SHARE", "0");
+    for kind in ["different", "same", "existing", "unsaved"] {
+        for reverse in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            let path = env.path(&format!("summary-{kind}-{reverse}.xlsx"));
+            a.wb.path = Some(path.clone());
+            for i in 1..=2 {
+                a.open_in_new_tab(PathBuf::new());
+                let v = if i == 1 { 11. } else { 22. };
+                a.wb.sheets[0].set(
+                    0,
+                    0,
+                    Cell {
+                        value: Value::Number(v),
+                        formula: None,
+                    },
+                );
+                if kind == "unsaved" {
+                    a.wb.dirty = true;
+                    continue;
+                }
+                let folder = env.path(&format!("src-{kind}-{reverse}-{i}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let src = folder.join(if i == 1 || kind != "different" {
+                    "预算.xlsx"
+                } else {
+                    "第二.xlsx"
+                });
+                sheetcore::xlsx::save_atomic(&src, &a.wb).unwrap();
+                a.wb = sheetcore::xlsx::load(&src).unwrap();
+            }
+            a.switch_tab(0);
+            let depth = a.undo.depth();
+            let origin = a.doc_uid;
+            let input = |a: &mut crate::SheetApp| {
+                a.sel = (0, 0);
+                a.sel_end = a.sel;
+                a.begin_edit(Some("=".into()));
+                let order = if reverse { [2, 1] } else { [1, 2] };
+                a.switch_tab_for_ref(order[0]);
+                assert!(!a.insert_pick_reference(0, 0).is_empty());
+                a.clear_formula_pick_state();
+                // 唯一人工输入是中间的 +。两次选取均走实际引用插入处理器。
+                let edit = a.editing.as_mut().unwrap();
+                edit.buf.push('+');
+                edit.caret = edit.buf.chars().count();
+                edit.caret_override = Some(edit.caret);
+                a.switch_tab_for_ref(order[1]);
+                assert!(!a.insert_pick_reference(0, 0).is_empty());
+            };
+            input(&mut a);
+            a.cancel_edit();
+            assert_eq!(a.doc_uid, origin);
+            assert_eq!(a.undo.depth(), depth);
+            assert!(a.wb.links.is_empty());
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Empty);
+            if kind == "existing" {
+                // First commit one token. In an F2 draft its label is still
+                // unique. A second pick must not retarget the existing token.
+                let first = if reverse { 2 } else { 1 };
+                a.begin_edit(Some("=".into()));
+                a.switch_tab_for_ref(first);
+                assert!(!a.insert_pick_reference(0, 0).is_empty());
+                assert!(a.commit_edit(None));
+                drain_silent_recalc(&mut a);
+                assert_eq!(a.wb.links.len(), 1);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(11. * first as f64));
+                a.begin_edit(None);
+                let edit = a.editing.as_mut().unwrap();
+                assert!(edit.buf.contains("预算.xlsx"), "{}", edit.buf);
+                edit.buf.push('+');
+                edit.caret = edit.buf.chars().count();
+                edit.caret_override = Some(edit.caret);
+                a.switch_tab_for_ref(3 - first);
+                assert!(!a.insert_pick_reference(0, 0).is_empty());
+            } else {
+                input(&mut a);
+            }
+            assert!(a.commit_edit(None), "{}", a.status);
+            drain_silent_recalc(&mut a);
+            assert_eq!(a.doc_uid, origin);
+            assert_eq!(
+                a.undo.depth().0,
+                depth.0 + 1 + usize::from(kind == "existing")
+            );
+            let verify = |w: &sheetcore::Workbook| {
+                assert_eq!(w.links.len(), 2);
+                let t = w.sheet(0).formula_of(0, 0).unwrap();
+                assert!(t.contains("[1]") && t.contains("[2]"), "{t}");
+                assert_eq!(w.sheet(0).value(0, 0), Value::Number(33.));
+                if kind != "unsaved" {
+                    for i in 1..=2 {
+                        let marker = format!("src-{kind}-{reverse}-{i}");
+                        let link = w.links.iter().find(|b| b.target.contains(&marker)).unwrap();
+                        assert_eq!(
+                            link.cache.get(&(0, 0, 0)),
+                            Some(&Value::Number(11. * i as f64))
+                        );
+                    }
+                }
+            };
+            verify(&a.wb);
+            if kind != "unsaved" {
+                sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+                let mut read = sheetcore::xlsx::load(&path).unwrap();
+                verify(&read);
+                sheetcore::formula::recalc_all_force(&mut read);
+                verify(&read);
+            }
+        }
+    }
+}

@@ -270,6 +270,38 @@ fn formula_id_char(c: char) -> bool {
         || (c > '\u{7f}' && formula::is_unicode_ident_continue(c))
 }
 
+/// The start of a call is a token boundary even when whitespace separates
+/// the identifier from the opening parenthesis. All offsets here are bytes.
+#[inline]
+pub(crate) fn call_follows(rest: &str) -> bool {
+    rest.trim_start().starts_with('(')
+}
+
+/// Names of calls in source order, excluding literals, quoted sheets and
+/// structured fields. No argument parsing, allocation or name resolution.
+pub fn formula_call_names(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while let Some(first) = text.chars().next() {
+            let bytes = text.as_bytes();
+            if matches!(first, '"' | '\'') {
+                text = &text[refs::quoted_end(bytes, 0, bytes[0])..];
+            } else if first == '[' {
+                text = &text[refs::skip_bracket_group(bytes, text, 0)..];
+            } else if formula_id_char(first) || first == '$' {
+                let end = text.find(|ch| !formula_id_char(ch) && ch != '$').unwrap_or(text.len());
+                let token = &text[..end];
+                text = &text[end..];
+                if formula_id_start(first) && call_follows(text) {
+                    return Some(lambda_optional::unprefix(token, "_xlfn.").unwrap_or(token));
+                }
+            } else {
+                text = &text[first.len_utf8()..];
+            }
+        }
+        None
+    })
+}
+
 /// 引号外、方括号外的字符位置（`[`…`]` 是结构化引用里的列名）
 fn formula_code_mask(chars: &[char]) -> Vec<bool> {
     let mut mask = vec![false; chars.len()];
@@ -1191,10 +1223,18 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
             return std::borrow::Cow::Owned(qualify_formula(text, formula_names, true));
         }
         if is_id_start_byte(b) {
+            // A non-ASCII whitespace character would be consumed as part
+            // of the name by this ASCII-first scanner.
+            if b >= 0x80 && text.is_char_boundary(i) && text[i..].starts_with(char::is_whitespace) {
+                return std::borrow::Cow::Owned(qualify_formula(text, formula_names, true));
+            }
             let at_boundary = i == 0 || !(is_id_char_byte(bytes[i - 1]) || bytes[i - 1] == b'$');
             if at_boundary {
                 let mut j = i + 1;
                 while j < len && is_id_char_byte(bytes[j]) {
+                    if bytes[j] >= 0x80 && text.is_char_boundary(j) && text[j..].starts_with(char::is_whitespace) {
+                        return std::borrow::Cow::Owned(qualify_formula(text, formula_names, true));
+                    }
                     j += 1;
                 }
                 let mut k = j;
@@ -1224,6 +1264,9 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
                                 edits.push(FastEdit::Prefix(i, "_xlfn."));
                             }
                         }
+                    }
+                    if k != j {
+                        edits.push(FastEdit::Replace(j, k, ""));
                     }
                 } else if !formula_names.tables.is_empty() || !formula_names.table_rewrites.is_empty() {
                     let has_adjacent_bracket = bytes.get(j) == Some(&b'[');
@@ -1504,7 +1547,8 @@ fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_redu
             if qualify_bare_table {
                 out.push_str("[]");
             }
-            i = j;
+            // Excel treats a space here as the intersection operator.
+            i = if is_call { k } else { j };
             continue;
         }
         out.push(chars[i]);
