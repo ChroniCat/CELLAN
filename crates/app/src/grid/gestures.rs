@@ -351,10 +351,14 @@ impl SheetApp {
         }
         if let Some(mut drag) = self.interaction.cell_move {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            let down = ui.input(|i| i.pointer.primary_down());
+            let released = ui.input(primary_release);
+            let down = released.is_none() && ui.input(|i| i.pointer.primary_down());
+            let mods = released.map(|(_, mods)| mods).unwrap_or_else(|| ui.input(|i| i.modifiers));
             let mut autoscrolled = false;
             let mut final_delta = (0i64, 0i64);
-            if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
+            if let Some(p) = released.map(|(p, _)| p)
+                .or_else(|| resp.interact_pointer_pos()).or_else(|| ui.ctx().pointer_interact_pos())
+            {
                 if down {
                     let dt = ui.input(|i| i.stable_dt);
                     let delta = edge_autoscroll(p, grid_content_rect, dt);
@@ -371,8 +375,12 @@ impl SheetApp {
                     p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
                 );
                 let target_cell = (view.y.index_at(cp.y), view.x.index_at(cp.x));
-                let (dr, dc) = drag.update_and_delta(p, target_cell, autoscrolled);
-                final_delta = (dr, dc);
+                final_delta = drag.update_and_delta(p, target_cell, autoscrolled);
+                let (dr, dc) = if mods.shift {
+                    crate::fill_ops::shift_insert_delta(final_delta.0, final_delta.1)
+                } else {
+                    final_delta
+                };
                 if dr != 0 || dc != 0 {
                     // 目标位置画清晰的虚线预览框，拖的时候能明确看见落点并提示 Esc 取消
                     let (r1, c1, r2, c2) = drag.origin_rect;
@@ -394,10 +402,9 @@ impl SheetApp {
                         5.0,
                         3.0,
                     ));
-                    let (ctrl_now, shift_now) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
-                    let verb = if shift_now {
+                    let verb = if mods.shift {
                         "插入移动到"
-                    } else if drag.copy || ctrl_now {
+                    } else if drag.copy || mods.command {
                         "复制到"
                     } else {
                         "移动到"
@@ -415,11 +422,9 @@ impl SheetApp {
                 let (dr, dc) = final_delta;
                 if dr != 0 || dc != 0 {
                     // 松开这一刻的 Ctrl/Shift 状态说了算（按下时的可能晚一帧才到）
-                    let ctrl_now = ui.input(|i| i.modifiers.command);
-                    let shift_now = ui.input(|i| i.modifiers.shift);
-                    if shift_now {
+                    if mods.shift {
                         self.shift_insert_by(dr, dc);
-                    } else if drag.copy || ctrl_now {
+                    } else if drag.copy || mods.command {
                         self.copy_selection_by(dr, dc);
                     } else {
                         self.move_selection_by(dr, dc);

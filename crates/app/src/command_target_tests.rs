@@ -3214,7 +3214,7 @@ mod input_command_gestures {
     fn fill_release_replaces_shrink_preview_with_the_last_valid_extent() {
         let env = TestEnv::new("input-fill-tail");
         let _session = UiSession::new();
-        for mode in ["joined", "split", "shrink"] {
+        for mode in ["joined", "split", "shrink", "hover-after-up"] {
             let path = env.path(&format!("{mode}.xlsx"));
             let mut w = window(&env);
             for r in 0..6 { w.app.wb.sheet_mut(0).set(r, 0, number(f64::from(r + 1))); }
@@ -3233,7 +3233,12 @@ mod input_command_gestures {
             assert_eq!(w.app.interaction.fill_drag, Some((0, 2, 0)));
             assert_eq!(w.app.undo.depth(), (0, 0));
             if mode == "split" { w.pointer(end, Primary, None); }
-            w.pointer(end, Primary, Some(false));
+            if mode == "hover-after-up" {
+                let _ = w.frame(vec![Event::PointerMoved(end), button(end, false, Modifiers::NONE),
+                    Event::PointerMoved(shrink)]);
+            } else {
+                w.pointer(end, Primary, Some(false));
+            }
             w.settle();
             assert!(w.app.interaction.fill_drag.is_none());
             assert_eq!(w.app.undo.depth(), (1, 0));
@@ -3275,7 +3280,8 @@ mod input_command_gestures {
             assert!(w.app.interaction.cell_move.is_some());
             let preview = w.app.status.clone();
             assert_eq!(w.app.undo.depth(), (0, 0));
-            sized_frame(&mut w, vec![Event::PointerMoved(end), button(end, false, mods)], mods, size);
+            let frame_end = if to == (3, 3) { Modifiers::NONE } else { mods };
+            sized_frame(&mut w, vec![Event::PointerMoved(end), button(end, false, mods)], frame_end, size);
             assert!(w.app.interaction.cell_move.is_none());
             assert_eq!(w.app.sel, expected);
             assert_eq!(w.app.undo.depth(), (1, 0));

@@ -33,6 +33,20 @@ pub(crate) use geometry::{
 };
 use super::*;
 
+/// The release may arrive in the same frame as the last pointer motion.
+/// Use its own position and modifiers, not a later hover or a key-up.
+pub(crate) fn primary_release(input: &egui::InputState) -> Option<(egui::Pos2, egui::Modifiers)> {
+    if !input.pointer.primary_released() {
+        return None;
+    }
+    input.events.iter().find_map(|event| match event {
+        egui::Event::PointerButton {
+            button: egui::PointerButton::Primary, pressed: false, pos, modifiers,
+        } => Some((*pos, *modifiers)),
+        _ => None,
+    })
+}
+
 /// The target must remain reachable after paging, resizing or zooming. At large
 /// offsets a sub-ULP interpolation step can round back to the current position.
 fn advance_smooth_scroll(scroll: &mut Vec2, target: &mut Option<Vec2>, limit: Vec2, dt: f32) -> bool {
@@ -3262,9 +3276,12 @@ impl SheetApp {
             }
             if !readonly && self.interaction.fill_drag.is_some() {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                let down = ui.input(|i| i.pointer.primary_down());
-                if down {
-                    if let Some(p) = ui.ctx().pointer_interact_pos() {
+                let released = ui.input(primary_release);
+                let down = released.is_none() && ui.input(|i| i.pointer.primary_down());
+                if (down || released.is_some())
+                    && let Some(p) = released.map(|(p, _)| p).or_else(|| ui.ctx().pointer_interact_pos())
+                {
+                    if down {
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, grid_content_rect, dt);
                         if delta.length_sq() > 0.01 {
@@ -3273,14 +3290,16 @@ impl SheetApp {
                             self.doc.view.scroll.y = (self.doc.view.scroll.y + delta.y).max(0.0);
                             ctx.request_repaint();
                         }
-                        let cp = egui::pos2(
-                            p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
-                            p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
-                        );
-                        let rr = view.y.index_at(cp.y);
-                        let cc = view.x.index_at(cp.x);
-                        let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
-                        self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                    }
+                    let cp = egui::pos2(
+                        p.x.clamp(grid_content_rect.left() + 1.0, grid_content_rect.right() - 1.0),
+                        p.y.clamp(grid_content_rect.top() + 1.0, grid_content_rect.bottom() - 1.0),
+                    );
+                    let rr = view.y.index_at(cp.y);
+                    let cc = view.x.index_at(cp.x);
+                    let vertical = (p.y - hy).abs() >= (p.x - hx).abs();
+                    self.interaction.fill_drag = Some((if vertical { 0 } else { 1 }, rr, cc));
+                    if down {
                         let (preview, fill_hud) = if vertical && rr > sr2 {
                             let vis_r = headers::cached_axis_visible_count(ctx, view.y.axis, sr1, rr, "sel_hud_vis_r");
                             let vis_c = headers::cached_axis_visible_count(ctx, view.x.axis, sc1, sc2, "sel_hud_vis_c");
@@ -3383,8 +3402,10 @@ impl SheetApp {
                             dump.push(format!("fill drag to ({rr},{cc})"));
                         }
                     }
-                } else if let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
-                    let ctrl_toggle = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+                }
+                if !down && let Some((dir, rr, cc)) = self.interaction.fill_drag.take() {
+                    let mods = released.map(|(_, mods)| mods).unwrap_or_else(|| ui.input(|i| i.modifiers));
+                    let ctrl_toggle = mods.command || mods.ctrl;
                     if dir == 0 && rr >= sr1 && rr < sr2 {
                         // 拖回选区内部：走统一 CellBatchIntent 清除路径清除 (rr+1..=sr2, sc1..=sc2)，提交成功才收缩选区
                         let before_id = self.undo.top_undo_id();
