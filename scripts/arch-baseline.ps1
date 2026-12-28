@@ -520,12 +520,63 @@ function Invoke-IsolatedRun {
     }
 }
 
+# libtest runs the union of substring filters once. Keep the logical suites
+# separate for report thresholds, and hand off each passing name only once.
+# Only group filters that have no optional probes.
+function Split-AppTestBatch {
+    param([string[]]$Filters, [string[]]$Lines, [double]$Seconds,
+        [System.Collections.Generic.List[string]]$PassedCollector = $null)
+
+    $summaries = @($Lines -cmatch '^test result:')
+    if ($summaries.Count -ne 1 -or
+        $summaries[0] -cnotmatch '^test result: ok\. (\d+) passed; 0 failed; 0 ignored;' -or
+        @($Lines -cmatch '^test \S+ \.\.\. (ignored|FAILED)').Count) {
+        throw "Incomplete or failed app batch: $Filters"
+    }
+    $expected = [int]$Matches[1]
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^test (\S+) \.\.\. ok$') { $names.Add($Matches[1]) }
+    }
+    if ($names.Count -ne $expected) { throw "Missing app batch results: $Filters" }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($filter in $Filters) {
+        $passed = 0
+        $reused = 0
+        foreach ($n in $names) {
+            if ($n.Contains($filter)) {
+                $passed++
+                if (!$seen.Add($n)) { $reused++ }
+            }
+        }
+        if (!$passed) { throw "No passing tests for app::$filter in combined run" }
+        [ordered]@{
+            suite = "app::$filter"
+            passed = $passed
+            reused = $reused
+            failed = 0
+            ignored = 0
+            ignored_names = @()
+            seconds = $Seconds
+            batch_filters = $Filters
+            status = "PASS"
+        }
+    }
+    if ($seen.Count -ne $expected) { throw "Duplicate or unmatched test in app batch: $Filters" }
+    if ($null -ne $PassedCollector) {
+        foreach ($n in $names) { $PassedCollector.Add("app-bin`t$n") }
+    }
+    Write-Host "    ok: $expected unique tests in batch ($Seconds s)" -ForegroundColor Green
+}
+
 function Invoke-CargoTestSuite {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][string[]]$CargoArgs,
-        [switch]$BuildOnly
+        [switch]$BuildOnly,
+        [string[]]$AppFilters = @()
     )
+    if ($AppFilters.Count) { $CargoArgs += $AppFilters }
     Write-Host ("==> [{0}] cargo {1}" -f $Name, ($CargoArgs -join " ")) -ForegroundColor Cyan
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $prevPref = $ErrorActionPreference
@@ -539,6 +590,9 @@ function Invoke-CargoTestSuite {
     $sw.Stop()
     $lines = @($output | ForEach-Object { $_.ToString() })
 
+    if ($AppFilters.Count -and $exitCode -eq 0) {
+        return Split-AppTestBatch $AppFilters $lines ([Math]::Round($sw.Elapsed.TotalSeconds, 2))
+    }
     if ($BuildOnly) {
         if ($exitCode -ne 0) {
             $lines | ForEach-Object { Write-Host $_ }
@@ -663,8 +717,13 @@ function Invoke-PrebuiltTestSuite {
         [Parameter(Mandatory = $true)][string]$TargetKey,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$TargetInfo,
         [string[]]$TestArgs = @(),
+        [string[]]$AppFilters = @(),
         [System.Collections.Generic.List[string]]$PassedCollector = $null
     )
+    if ($AppFilters.Count) {
+        if ($TargetKey -cne 'app-bin') { throw 'Only app-bin supports grouped filters' }
+        $TestArgs += $AppFilters
+    }
     Write-Host ("==> [{0}] {1} {2}" -f $Name, (Split-Path -Leaf $TargetInfo.exe), ($TestArgs -join " ")) -ForegroundColor Cyan
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $prevPref = $ErrorActionPreference
@@ -687,6 +746,9 @@ function Invoke-PrebuiltTestSuite {
     $sw.Stop()
     $lines = @($output | ForEach-Object { $_.ToString() })
 
+    if ($AppFilters.Count -and $exitCode -eq 0) {
+        return Split-AppTestBatch $AppFilters $lines ([Math]::Round($sw.Elapsed.TotalSeconds, 2)) $PassedCollector
+    }
     $passed = 0
     $failed = 0
     $ignored = 0
@@ -751,12 +813,15 @@ function Run-FastSuites {
         return Invoke-IsolatedRun -RepoRoot $RepoRoot -Body {
             $argsForTest = @("test", "--locked", "--offline", "-p", "app", "--no-default-features",
                 "--features", "glow", "--bin", "app", "--profile", $FastProfile, "--", "--test-threads=1")
-            $checks = @()
-            foreach ($filter in @("arch_guard_tests::", "m6_") + $RelatedTests) {
+            $filters = @("arch_guard_tests::", "m6_")
+            $checks = @(Invoke-CargoTestSuite -Name "app fast guards" -CargoArgs $argsForTest -AppFilters $filters)
+            foreach ($filter in $RelatedTests) {
                 if ([string]::IsNullOrWhiteSpace($filter) -or $filter.StartsWith("-")) {
                     throw "Provide a nonempty test name, not a libtest flag"
                 }
+                if ($filter -cin $filters) { continue }
                 $checks += Invoke-CargoTestSuite -Name "app::$filter" -CargoArgs ($argsForTest + $filter)
+                $filters += $filter
             }
             return [ordered]@{ strict_ratchet = $true; suites = $checks }
         }
@@ -838,7 +903,7 @@ function Run-GateSuites {
             $verifiedPassRecords = New-Object System.Collections.Generic.List[string]
             $coreBuildTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
             foreach ($spec in $coreTestSpecs) { [void]$coreBuildTargets.Add($spec.target) }
-            foreach ($extraHub in @('core_biff8', 'core_formula', 'core_pivot', 'core_tx_sync', 'core_io', 'core_features', 'save_failure_injection')) {
+            foreach ($extraHub in @('core_biff8', 'core_formula', 'core_pivot', 'core_tx_sync', 'core_io', 'core_features', 'core_office_compat', 'save_failure_injection')) {
                 [void]$coreBuildTargets.Add($extraHub)
             }
             $buildCoreArgsList = New-Object System.Collections.Generic.List[string]
@@ -882,23 +947,20 @@ function Run-GateSuites {
                 $prebuiltTargets[$kv.Key] = $kv.Value
             }
 
-            $appFiltersList = New-Object System.Collections.Generic.List[string]
-            foreach ($flt in @(
-                "arch_guard_tests",
-                "m6_",
-                "tx_exec::tests",
+            # Only group overlapping filters on the same serial binary.
+            # Keep unrelated suites and optional probes in separate processes.
+            $appBatches = @(
+                @("arch_guard_tests", "m6_", "tx_exec::tests"),
                 "doc_io::tests",
                 "perf_typing_input_tests",
                 "multi_table_filter_tests",
                 "find_navigation",
                 "clipboard::regression_tests",
-                "m3c_protocol_",
                 "pivot_collab_sync_tests",
                 "ai_sandbox::tests",
                 "ai_agent::workflow_tests"
-            )) {
-                $appFiltersList.Add($flt)
-            }
+            )
+            $protocolFilters = @("m3c_protocol_")
 
             # Auto-detect M4 app E2E invariant suite when present (required to run with passed > 0 once landed)
             $m4AppSpecs = @(
@@ -920,23 +982,31 @@ function Run-GateSuites {
                 $m4SuiteIndex[$spec.suite] = $entry
                 if ($exists) {
                     Write-Host ("==> [Gate] Auto-detected M4 app suite: {0} ({1})" -f $spec.suite, $spec.rel) -ForegroundColor Cyan
-                    $appFiltersList.Add($spec.filter)
+                    $protocolFilters += $spec.filter
                 } else {
                     Write-Host ("    [Gate] M4 app suite not present yet (auto-enrolled when added): {0}" -f $spec.rel) -ForegroundColor DarkGray
                 }
             }
-            $appFilters = $appFiltersList.ToArray()
-
-            foreach ($flt in $appFilters) {
-                $suiteName = "app::{0}" -f $flt
-                $res = Invoke-PrebuiltTestSuite -Name $suiteName -TargetKey 'app-bin' -TargetInfo $prebuiltTargets['app-bin'] `
-                    -TestArgs @($flt, "--test-threads=1") -PassedCollector $verifiedPassRecords
-                $suites.Add($res)
-                if ($m4SuiteIndex.ContainsKey($suiteName)) {
-                    $m4SuiteIndex[$suiteName].status = $res.status
-                    $m4SuiteIndex[$suiteName].passed = $res.passed
-                    $m4SuiteIndex[$suiteName].ignored = $res.ignored
-                    $m4SuiteIndex[$suiteName].seconds = $res.seconds
+            $appBatches += ,$protocolFilters
+            foreach ($batch in $appBatches) {
+                $run = @{
+                    Name = "app::$($batch -join ', ')"
+                    TargetKey = 'app-bin'
+                    TargetInfo = $prebuiltTargets['app-bin']
+                    PassedCollector = $verifiedPassRecords
+                    TestArgs = @("--test-threads=1")
+                }
+                if ($batch -is [array]) { $run.AppFilters = $batch }
+                else { $run.TestArgs += $batch }
+                foreach ($res in (Invoke-PrebuiltTestSuite @run)) {
+                    $suites.Add($res)
+                    if ($m4SuiteIndex.ContainsKey($res.suite)) {
+                        $entry = $m4SuiteIndex[$res.suite]
+                        $entry.status = $res.status
+                        $entry.passed = $res.passed
+                        $entry.ignored = $res.ignored
+                        $entry.seconds = $res.seconds
+                    }
                 }
             }
 
@@ -1007,7 +1077,7 @@ function Run-GateSuites {
                         throw "Unexpected ignored tests in $($s.suite): $($s.ignored_names -join ', ')"
                     }
                     $totalSuitesPassed += 1
-                    $totalPassed += [int]$s.passed
+                    $totalPassed += [int]$s.passed - [int]$s["reused"]
                     $totalIgnored += [int]$s.ignored
                 }
             }
