@@ -260,10 +260,13 @@ impl SheetApp {
     }
 
     pub(crate) fn poll_external_pivot_pending(&mut self, ctx: &egui::Context) -> bool {
-        let state = &mut self.pivot_ui.desktop;
-        if self.editing.is_none()
-            && let Some(rx) = &state.pending
+        if self.pivot_ui.desktop.pending.is_none()
+            || crate::doc_io::tabs::foreground_input_pending(self)
         {
+            return false;
+        }
+        let state = &mut self.pivot_ui.desktop;
+        if let Some(rx) = &state.pending {
             match rx.try_recv() {
                 Ok(result) => {
                     state.pending = None;
@@ -318,12 +321,13 @@ impl SheetApp {
             && result.origin == revision
             && self.wb.path.is_none()
             && self.net.is_none()
-            && self.tasks.saving.is_none();
+            && self.tasks.saving.is_none()
+            && self.workbook_draft_window(Some(self.doc_uid)).is_none();
         if reuse {
             self.cancel_bg_recalc_on_switch();
             self.reset_editor_state();
-        } else {
-            self.open_in_new_tab(PathBuf::new());
+        } else if crate::doc_io::tabs::open_in_new_tab_after_check(self, PathBuf::new()).is_none() {
+            return;
         }
         self.wb = result.workbook;
         self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);

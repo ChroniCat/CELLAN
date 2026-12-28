@@ -6106,7 +6106,7 @@ impl SheetApp {
                     Stroke::new(hairline, pal.chrome_separator()),
                 );
                 let mut goto: Option<usize> = None;
-                let mut ren: Option<(usize, String)> = None;
+                let mut ren: Option<(u64, String)> = None;
                 let mut pending_drop: Option<(SheetTabDropAction, u64, f32)> = None;
                 let structure_unavailable = self.sheet_structure_unavailable_reason();
                 let can_drag_sheets = structure_unavailable.is_none()
@@ -6595,7 +6595,8 @@ impl SheetApp {
                                     }
                                 }
                                 if resp.double_clicked() && structure_unavailable.is_none() {
-                                    ren = Some((i, self.wb.sheets[i].name.clone()));
+                                    let sheet = self.wb.sheet(i);
+                                    ren = Some((sheet.identity, sheet.name.clone()));
                                 }
                                 if resp.secondary_clicked() {
                                     if self.editing.is_some() && !self.finish_pending_edit() {
@@ -7085,8 +7086,8 @@ impl SheetApp {
                         self.switch_sheet_view(i);
                     }
                 }
-                if let Some((i, n)) = ren {
-                    self.dialogs.cell_sheet.rename_sheet = Some((i, n));
+                if let Some(target) = ren {
+                    self.dialogs.cell_sheet.rename_sheet = Some(target);
                 }
             });
     }

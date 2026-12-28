@@ -1369,7 +1369,10 @@ mod pending_dialog_tests {
             Case::Rename => d
                 .rename_sheet
                 .as_ref()
-                .map(|(i, n)| format!("index {i} name {n}")),
+                .map(|(id, n)| {
+                    let i = a.wb.sheets.iter().position(|s| s.identity == *id).unwrap();
+                    format!("index {i} name {n}")
+                }),
         }
     }
     fn status(a: &SheetApp) -> String {

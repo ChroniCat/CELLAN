@@ -4718,7 +4718,7 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
 
 /// 工作表重命名弹窗。
 pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
-    let Some((idx, mut name)) = host.ctx_mut().cell_sheet.rename_sheet.take() else {
+    let Some((id, mut name)) = host.ctx_mut().cell_sheet.rename_sheet.take() else {
         return;
     };
     let tr = crate::i18n::pick;
@@ -4752,11 +4752,18 @@ pub(crate) fn rename_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
                 open = false;
             }
         });
-    if open && ok && !name.trim().is_empty() && host.set_sheet_name(idx, name.trim()) {
-        return;
+    if open && ok && !name.trim().is_empty() {
+        let ctx = host.ctx_mut();
+        let Some(idx) = ctx.wb.sheets.iter().position(|sh| sh.identity == id) else {
+            *ctx.status = tr("原工作表已不存在，未重命名", "The original sheet no longer exists. Nothing was renamed.").into();
+            return;
+        };
+        if host.set_sheet_name(idx, name.trim()) {
+            return;
+        }
     }
     if open {
-        host.ctx_mut().cell_sheet.rename_sheet = Some((idx, name));
+        host.ctx_mut().cell_sheet.rename_sheet = Some((id, name));
     }
 }
 
@@ -4772,7 +4779,7 @@ mod tests {
         app.new_document();
         let original = app.wb.sheet(0).name.clone();
         let before = app.undo.depth();
-        app.dialogs.cell_sheet.rename_sheet = Some((0, String::new()));
+        app.dialogs.cell_sheet.rename_sheet = Some((app.wb.sheet(0).identity, String::new()));
         let draw = |app: &mut crate::SheetApp, events| {
             let _ = ctx.run(
                 egui::RawInput {

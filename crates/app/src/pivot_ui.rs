@@ -2608,6 +2608,14 @@ impl SheetApp {
     pub(crate) fn poll_pivot_model_bg(&mut self) {
         self.advance_pivot_refreshes(None);
         self.run_waiting_undo(false);
+        // The two insertion jobs change both the selected sheet and its
+        // neighbours' indices. Do not move an open edit or steal this frame's
+        // command. A committed edit must still pass the original source guards.
+        if (self.pivot_ui.bg_filter_pages_rx.is_some() || self.pivot_ui.bg_drill_rx.is_some())
+            && crate::doc_io::tabs::foreground_input_pending(self)
+        {
+            return;
+        }
         self.poll_bg_filter_pages();
         self.poll_bg_drill_down();
     }

@@ -1506,7 +1506,8 @@ pub(crate) struct CellSheetDialogsState {
     /// 非网页外部超链接（本地文件 / UNC / `file://` / 自定义协议）二次安全确认弹窗。
     pub(crate) hyper_confirm_dlg: Option<String>,
     pub(crate) symbol_dlg: bool,
-    pub(crate) rename_sheet: Option<(usize, String)>,
+    // Stable worksheet identity, never the mutable tab position.
+    pub(crate) rename_sheet: Option<(u64, String)>,
     pub(crate) sheet_move_dlg: Option<SheetMoveDlg>,
     pub(crate) size_dlg: Option<(bool, f32)>,
     pub(crate) zoom_dlg: Option<f32>,

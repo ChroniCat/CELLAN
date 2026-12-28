@@ -2697,9 +2697,19 @@ pub(crate) fn open_in_new_tab(host: &mut impl DocIoHost, path: PathBuf) {
     open_in_new_tab_after_check(host, path);
 }
 
+/// Defer a background tab or sheet switch until it cannot take the current
+/// editor, modal decision or the input events still to be consumed this frame.
+pub(crate) fn foreground_input_pending(host: &impl DocIoHost) -> bool {
+    host.is_editing()
+        || host.has_pending_join_input()
+        || host.wiz_pick_active()
+        || host.is_note_editing()
+        || host.foreground_action_pending()
+}
+
 /// Return the allocated UID only after dispatch. File loading can still
 /// fail asynchronously, independently of the edit and slot transition.
-pub(super) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
+pub(crate) fn open_in_new_tab_after_check(host: &mut impl DocIoHost, path: PathBuf) -> Option<u64> {
     if !host.finish_pending_edit() {
         return None;
     }

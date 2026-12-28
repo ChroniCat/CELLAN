@@ -4487,8 +4487,8 @@ impl SheetApp {
     //  定位 / 定位条件（WPS 一体化体验：引用 + 历史/名称/表格 + 全部 17 项条件同屏直达）
     // ========================================================================
 
-    fn format_goto_history_ref(&self, si: usize, r: u32, c: u32) -> Option<String> {
-        let sh = self.wb.sheets.get(si)?;
+    fn format_goto_history_ref(&self, sheet: u64, r: u32, c: u32) -> Option<String> {
+        let (si, sh) = self.wb.sheets.iter().enumerate().find(|(_, sh)| sh.identity == sheet && !sh.hidden)?;
         let addr = cell_name(r, c);
         if si == self.sheet_idx {
             Some(addr)
@@ -4523,7 +4523,7 @@ impl SheetApp {
             .iter()
             .rev()
             .find_map(|&(hsi, hr, hc)| {
-                if (hsi, hr, hc) != (self.sheet_idx, self.sel.0, self.sel.1) {
+                if (hsi, hr, hc) != (self.wb.sheet(self.sheet_idx).identity, self.sel.0, self.sel.1) {
                     self.format_goto_history_ref(hsi, hr, hc)
                 } else {
                     None

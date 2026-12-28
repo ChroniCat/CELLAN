@@ -4577,6 +4577,7 @@ fn insertion_with_pending_edit(pages: bool, mode: &str) {
     a.sel = target;
     a.sel_end = target;
     assert_eq!(a.wb.sheet(a.sheet_idx).identity, original);
+    let before = a.undo.depth();
     // Delay delivery, not the worker. Never manufacture a successful payload.
     macro_rules! deliver_after_typing {
         ($rx:ident) => {{
@@ -4606,6 +4607,10 @@ fn insertion_with_pending_edit(pages: bool, mode: &str) {
     } else {
         deliver_after_typing!(bg_drill_rx);
     }
+    assert_eq!(a.wb.sheets.len(), 3);
+    assert_eq!(a.wb.sheet(a.sheet_idx).identity, original);
+    assert_eq!(a.undo.depth(), before);
+    assert_eq!(a.wb.sheet(owner).value(target.0, target.1), Value::Empty);
     if mode == "warn" {
         assert_eq!(a.editor.dv_alert.as_ref().unwrap().buf, "887");
         key(&mut a, Key::Escape);
@@ -4625,6 +4630,25 @@ fn insertion_with_pending_edit(pages: bool, mode: &str) {
     while a.pivot_ui.bg_filter_pages_rx.is_some() || a.pivot_ui.bg_drill_rx.is_some() {
         frame(&mut a, vec![]);
         tick();
+    }
+    if mode == "commit" {
+        // The foreground edit invalidates the old generation. The user can
+        // retry explicitly, with the new amount and an up-to-date source.
+        assert_eq!(a.wb.sheets.len(), 3);
+        assert_eq!(a.wb.sheet(owner).value(target.0, target.1), Value::Number(887.));
+        assert!(a.status.contains("重试") || a.status.contains("retry"), "{}", a.status);
+        assert!(a.switch_sheet_view(1));
+        a.sel = (r, c);
+        a.sel_end = a.sel;
+        if pages {
+            a.show_pivot_filter_pages(id, 2).unwrap();
+        } else {
+            assert!(a.try_drill_down_pivot_at(r, c));
+        }
+        while a.pivot_ui.bg_filter_pages_rx.is_some() || a.pivot_ui.bg_drill_rx.is_some() {
+            frame(&mut a, vec![]);
+            tick();
+        }
     }
     for _ in 0..3 {
         frame(&mut a, vec![]);

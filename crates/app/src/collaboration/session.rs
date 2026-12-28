@@ -4234,7 +4234,7 @@ impl SheetApp {
             self.dialogs.collab_chart_app.members_join_error = Some(msg);
             return;
         };
-        if member.is_none() && self.editing.is_some() && !self.finish_pending_edit() {
+        if member.is_none() && !self.finish_edit_for_sheet_command() {
             return;
         }
         discard_pending_join_probe(self.doc_uid);
@@ -4337,6 +4337,14 @@ impl SheetApp {
             let Some(probe) = map.get(&self.doc_uid) else {
                 return;
             };
+            if probe.member_id.is_none()
+                && (self.workspace.polling_parked_collab
+                    || crate::doc_io::DocIoHost::foreground_action_pending(self)
+                    || self.caches.ui_ctx.as_ref().is_some_and(Self::incoming_cell_text)
+                    || crate::doc_io::open::member_join_waits_for_reference(self))
+            {
+                return;
+            }
             match probe.rx.try_recv() {
                 Ok(lock_opt) => map.remove(&self.doc_uid).map(|p| (p, Some(lock_opt))),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -4363,6 +4371,12 @@ impl SheetApp {
             self.set_status_warn("共享状态检查已中断，请重新加入协作。");
             return;
         };
+        // A regular address may open a new tab or reuse a clean file. Recheck
+        // before making that choice, even if validation has moved the draft
+        // out of the inline editor. A member join has its own read-only gate.
+        if member.is_none() && !self.finish_edit_for_sheet_command() {
+            return;
+        }
         let valid_lock = matching_lock.filter(|_| self.wb.path == probe.expected_path);
         self.finish_join_shared_with_lock(
             probe.addr,
@@ -4484,7 +4498,9 @@ impl SheetApp {
                 && !reconnecting_guest)
         {
             // 无论输入 cellan:// 邀请码还是普通 IP:端口，只要当前标签是已有工作簿或正在协作就开新标签，绝不覆盖或断开原会话
-            self.open_in_new_tab(PathBuf::new());
+            if crate::doc_io::tabs::open_in_new_tab_after_check(self, PathBuf::new()).is_none() {
+                return;
+            }
             if self.doc.collab.host_start_wake_ctx.is_none() {
                 self.doc.collab.host_start_wake_ctx = join_wake_ctx.clone();
             }

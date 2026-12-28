@@ -8606,10 +8606,12 @@ impl SheetApp {
 
     /// 记录一次跳转前的位置到 `goto_history`，供 `F5 / Ctrl+G` 回车返回原位。
     pub(crate) fn push_goto_history(&mut self, si: usize, r: u32, c: u32) {
-        if self.doc.analysis.goto_history.last() == Some(&(si, r, c)) {
+        let Some(sheet) = self.wb.sheets.get(si) else { return };
+        let location = (sheet.identity, r, c);
+        if self.doc.analysis.goto_history.last() == Some(&location) {
             return;
         }
-        self.doc.analysis.goto_history.push((si, r, c));
+        self.doc.analysis.goto_history.push(location);
         if self.doc.analysis.goto_history.len() > 32 {
             self.doc.analysis.goto_history.remove(0);
         }
