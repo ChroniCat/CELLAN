@@ -626,6 +626,8 @@ pub(crate) struct PendingCrossTabSheetMove {
     pub(crate) tx_id: u64,
     pub(crate) src_doc_uid: u64,
     pub(crate) src_sheet_identity: u64,
+    pub(crate) src_doc_gen: u64,
+    pub(crate) src_cells: sheetcore::store::CellVersion,
     pub(crate) placed_name: String,
     pub(crate) dst_title: String,
     pub(crate) copy: bool,

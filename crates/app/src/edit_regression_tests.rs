@@ -27496,6 +27496,51 @@ fn copied_amount_has_the_same_pixels_and_value_after_a_peer_edit() {
     }
 }
 
+#[test]
+fn pasted_picture_and_value_retain_the_copied_formula_result_after_recalc() {
+    let env = crate::test_env::TestEnv::new("formula-as-picture");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    a.wb.sheet_mut(0).cols.set(1, 122.);
+    let write = |a: &mut SheetApp, col, text: &str| {
+        a.sel = (0, col);
+        a.sel_end = a.sel;
+        a.begin_edit(Some(text.into()));
+        assert!(a.commit_edit(None), "{}", a.status);
+    };
+    write(&mut a, 0, "21");
+    write(&mut a, 1, "=A1*2");
+    let amount = |a: &SheetApp| a.wb.sheet(0).value(0, 1);
+    assert_eq!(amount(&a), Value::Number(42.));
+    a.sel = (0, 1);
+    a.sel_end = a.sel;
+    let original = a.render_range_to_rgba(0, (0, 1, 0, 1));
+    a.clip_copy(false, &ctx);
+    let stamp = a.clipboard.clip_stamp.clone().unwrap();
+    crate::clipboard::set_test_clipboard(&stamp);
+    write(&mut a, 0, "90");
+    assert_eq!(amount(&a), Value::Number(180.));
+    a.wb.sheet_mut(0).cols.set(1, 63.);
+    a.sel = (4, 1);
+    a.sel_end = a.sel;
+    a.paste_as_picture(&ctx);
+    let pic = &a.wb.sheet(0).pictures[0];
+    let img = image::load_from_memory(pic.data.as_deref().unwrap()).unwrap().to_rgba8();
+    assert_eq!(img.dimensions(), (original.0, original.1));
+    assert!(img.into_raw() == original.2);
+    a.clear_canvas_focus();
+    a.sel = (12, 0);
+    a.sel_end = a.sel;
+    a.clip_paste(true, Some(stamp));
+    assert_eq!(a.wb.sheet(0).value(12, 0), Value::Number(42.));
+    a.do_undo(false);
+    assert_eq!(a.wb.sheet(0).value(12, 0), Value::Empty);
+    a.do_undo(false);
+    assert!(a.wb.sheet(0).pictures.is_empty());
+    crate::clipboard::clear_test_clipboard();
+}
+
 #[cfg(test)]
 mod review_scope_tests {
     use super::*;

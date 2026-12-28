@@ -920,6 +920,7 @@ impl SheetApp {
         self.clipboard.clip_pic = None;
         self.clipboard.eager_cut_source = cut.then(|| Box::new(office_clipboard::delayed::Range::new(&self.wb, si, rect)));
         self.capture_clip_metadata(si, (r1, c1, r2, c2), None, None);
+        self.clipboard.clip_outline.picture = Some(super::PictureLayout::capture(&self.wb, si, rect));
         let small_deferred = (!self.wb.cell_images.is_empty())
             .then(|| {
                 let (link_tab_uids, link_resolved) =

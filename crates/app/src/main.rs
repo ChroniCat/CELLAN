@@ -7847,7 +7847,7 @@ impl SheetApp {
                                 changed
                             },
                         ) {
-                            data_dialogs_ui::set_cf_manager_selected(ctx, sh_id, next_sel);
+                            data_dialogs_ui::cf_ranges_applied(ctx, sh_id, next_sel, &edits);
                             if self.net.is_none() {
                                 self.status = if edits.len() == 1 {
                                     let pretty = data_dialogs_ui::format_cf_union_ranges(

@@ -3750,6 +3750,8 @@ pub(crate) fn transfer_sheet_to_workbook(
             tx_id: 0,
             src_doc_uid,
             src_sheet_identity,
+            src_doc_gen: *host.ctx_mut().doc_gen,
+            src_cells: src_wb.sheet(from).cell_version().clone(),
             placed_name: placed.clone(),
             dst_title: dst_title.clone(),
             copy,

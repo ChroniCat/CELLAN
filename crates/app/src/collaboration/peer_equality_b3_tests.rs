@@ -1728,6 +1728,7 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
     env.sc("SC_AUTO_SHARE", "0");
     for (case, parked, edit, reject) in [
         ("clean", false, "", false),
+        ("parked-clean", true, "", false),
         ("committed", false, "commit", false),
         ("draft", false, "draft", false),
         ("parked", true, "commit", false),

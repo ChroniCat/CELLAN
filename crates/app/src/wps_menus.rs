@@ -526,6 +526,7 @@ impl CfRuleOp {
 #[derive(Clone, Debug)]
 pub(crate) struct CfRuleDlgState {
     pub edit_target: Option<(usize, usize)>,
+    source: Option<crate::data_dialogs_ui::CfDraftSource>,
     pub edit_extra_members: Vec<(usize, usize)>,
     pub sqref: String,
     pub op: CfRuleOp,
@@ -1922,14 +1923,35 @@ impl SheetApp {
         render_sheet_rect_to_rgba(&self.wb, si, rect)
     }
 
-    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>]) -> (u32, u32, Vec<u8>) {
+    fn render_matrix_to_rgba(&self, matrix: &[Vec<(Cell, u16)>], clip: Option<&Clip>) -> (u32, u32, Vec<u8>) {
         let mut tmp_wb = Workbook::new_blank();
-        tmp_wb.styles = self.wb.styles.clone();
-        tmp_wb.date_system = self.wb.date_system;
-        let h = matrix.len().max(1);
-        let w = matrix.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-        for (i, row) in matrix.iter().enumerate() {
-            for (j, (cell, sid)) in row.iter().enumerate() {
+        let h = matrix.len().clamp(1, 60);
+        let w = matrix.iter().take(h).map(|r| r.len()).max().unwrap_or(1).clamp(1, 30);
+        if let Some(clip) = clip
+            && let Some(layout) = &self.clipboard.clip_outline.picture
+        {
+            tmp_wb.styles = layout.styles.clone();
+            tmp_wb.date_system = layout.dates;
+            let sh = &mut tmp_wb.sheets[0];
+            for (r, &(size, hidden)) in layout.rows.iter().enumerate() {
+                sh.rows.set(r as u32, size);
+                if hidden { sh.hidden_rows.insert(r as u32); }
+            }
+            for (c, &(size, hidden)) in layout.cols.iter().enumerate() {
+                sh.cols.set(c as u32, size);
+                if hidden { sh.hidden_cols.insert(c as u32); }
+            }
+            let (top, left, ..) = clip.rect;
+            sh.merge_ranges(clip.merges.iter().filter_map(|&(r, c, bottom, right)| {
+                (r >= top && c >= left && r - top < h as u32 && c - left < w as u32)
+                    .then(|| (r - top, c - left, bottom - top, right - left))
+            }));
+        } else {
+            tmp_wb.styles = self.wb.styles.clone();
+            tmp_wb.date_system = self.wb.date_system;
+        }
+        for (i, row) in matrix.iter().take(h).enumerate() {
+            for (j, (cell, sid)) in row.iter().take(w).enumerate() {
                 tmp_wb.sheets[0].set(i as u32, j as u32, cell.clone());
                 tmp_wb.sheets[0].set_style(i as u32, j as u32, *sid);
             }
@@ -1947,10 +1969,7 @@ impl SheetApp {
                 clip.source_cols.as_ref().map_or_else(|| (c1..=c2).take(30).collect(), |cols| cols.iter().copied().take(30).collect()),
             );
         }
-        if clip.source_rows.is_none() && clip.sheet < self.wb.sheets.len() && !clip.cells().is_empty() {
-            return self.render_range_to_rgba(clip.sheet, clip.rect);
-        }
-        self.render_matrix_to_rgba(clip.cells())
+        self.render_matrix_to_rgba(clip.cells(), Some(clip))
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
@@ -2018,6 +2037,7 @@ impl SheetApp {
                 let _ = cb.set_image(img);
             }
         }
+        self.clipboard.clip_seq = crate::current_os_clipboard_seq();
         self.status = if crate::i18n::is_en() {
             format!("Copied {label} as picture ({w}×{h} px)")
         } else {
@@ -2091,6 +2111,11 @@ impl SheetApp {
         if self.edit_blocked() || !self.object_edit_allowed(tr("粘贴为图片", "Paste as Picture")) {
             return;
         }
+        if self.clipboard.clip_pic.is_some()
+            && self.clipboard.clip_seq != crate::current_os_clipboard_seq()
+        {
+            self.clipboard.clip_pic = None;
+        }
         if self.clipboard.clip_pic.is_none()
             && self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Picture)
         {
@@ -2121,7 +2146,7 @@ impl SheetApp {
             if !ext.trim().is_empty() {
                 let mat = Self::parse_clip_text(&ext, self.wb.date_system).into_source_text();
                 if !mat.is_empty() {
-                    let (w, h, rgba) = self.render_matrix_to_rgba(&mat);
+                    let (w, h, rgba) = self.render_matrix_to_rgba(&mat, None);
                     let png = encode_rgba_png(w, h, &rgba);
                     decoded = Some((w, h, png));
                 }
@@ -5794,6 +5819,7 @@ impl SheetApp {
         };
         self.dialogs.cell_sheet.cf_rule_dlg = Some(CfRuleDlgState {
             edit_target: None,
+            source: None,
             edit_extra_members: Vec::new(),
             sqref: self.sel_sqref_string(),
             op,
@@ -5876,6 +5902,9 @@ impl SheetApp {
         let sqref = crate::data_dialogs_ui::format_cf_union_ranges(&coalesced);
         let mut st = CfRuleDlgState {
             edit_target: Some((bi, ri)),
+            source: Some(crate::data_dialogs_ui::CfDraftSource::capture(
+                self.doc_uid, sh.identity, &sh.cf.blocks, &sh.cf.dxfs, members,
+            )),
             edit_extra_members: extra_members,
             sqref,
             op: CfRuleOp::Greater,
@@ -6922,6 +6951,17 @@ impl SheetApp {
                 let mut members = Vec::with_capacity(1 + st.edit_extra_members.len());
                 members.push((bi, ri));
                 members.extend(st.edit_extra_members.iter().copied());
+                let cf = &self.wb.sheet(self.sheet_idx).cf;
+                if !st.source.as_ref().is_some_and(|source| source.matches(
+                    self.doc_uid, sh_id, &cf.blocks, &cf.dxfs, &members,
+                )) {
+                    self.set_status_warn(tr(
+                        "原规则或应用范围已变化，已保留草稿。请核对并重新选择规则",
+                        "The original rule or range changed. Draft retained. Review and reselect the rule.",
+                    ));
+                    self.dialogs.cell_sheet.cf_rule_dlg = Some(st);
+                    return;
+                }
                 let mut next_sel = Some((bi, ri));
                 if self.mutate_cf(tr("编辑条件格式规则", "Edit Conditional Formatting Rule"), |cf| {
                     if cf

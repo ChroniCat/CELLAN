@@ -67,13 +67,70 @@ enum CfMgrScope {
     CurrentSelection,
 }
 
+/// Positions alone identify neither a rule nor all the pieces of a union.
+/// Capture only the members actually being edited, including their resolved
+/// differential styles. An unrelated workbook edit can then leave a draft live.
+#[derive(Clone, Debug)]
+pub(crate) struct CfDraftSource {
+    document: u64,
+    sheet: u64,
+    members: Vec<CfDraftMember>,
+}
+
+#[derive(Clone, Debug)]
+struct CfDraftMember {
+    position: (usize, usize),
+    ranges: Vec<(u32, u32, u32, u32)>,
+    pivot: bool,
+    rule: sheetcore::cf::CfRule,
+    style: Option<sheetcore::cf::Dxf>,
+}
+
+impl CfDraftSource {
+    pub(crate) fn capture(
+        document: u64, sheet: u64,
+        blocks: &[sheetcore::cf::CfBlock], dxfs: &[sheetcore::cf::Dxf],
+        positions: &[(usize, usize)],
+    ) -> Self {
+        let members = positions.iter().filter_map(|&(bi, ri)| {
+            let block = blocks.get(bi)?;
+            let rule = block.rules.get(ri)?;
+            Some(CfDraftMember {
+                position: (bi, ri),
+                ranges: block.ranges.clone(),
+                pivot: block.pivot,
+                rule: rule.clone(),
+                style: rule.kind.dxf_id().and_then(|id| dxfs.get(id)).cloned(),
+            })
+        }).collect();
+        Self { document, sheet, members }
+    }
+
+    pub(crate) fn matches(
+        &self, document: u64, sheet: u64,
+        blocks: &[sheetcore::cf::CfBlock], dxfs: &[sheetcore::cf::Dxf],
+        positions: &[(usize, usize)],
+    ) -> bool {
+        self.document == document && self.sheet == sheet
+            && !positions.is_empty() && positions.len() == self.members.len()
+            && self.members.iter().zip(positions).all(|(old, &(bi, ri))| {
+                old.position == (bi, ri) && blocks.get(bi).is_some_and(|b| {
+                    b.ranges == old.ranges && b.pivot == old.pivot
+                        && b.rules.get(ri) == Some(&old.rule)
+                        && old.rule.kind.dxf_id().and_then(|id| dxfs.get(id)) == old.style.as_ref()
+                })
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CfMgrUiState {
     scope: CfMgrScope,
     search: String,
     selected: Option<(usize, usize)>,
-    /// Keyed by group `primary = (block_idx, rule_idx)` -> `(baseline_union_sqref, draft_sqref)`
-    range_drafts: BTreeMap<(usize, usize), (String, String)>,
+    checked: Option<(u64, u64, u64)>,
+    /// Keyed by group `primary = (block_idx, rule_idx)` -> `(original members, draft_sqref)`
+    range_drafts: BTreeMap<(usize, usize), (std::sync::Arc<CfDraftSource>, String)>,
     /// Active inline range editor for a multi-range union chip strip (keyed by group `primary`)
     editing_range_for: Option<(usize, usize)>,
     /// One-shot focus request applied on the exact frame the inline range editor mounts
@@ -87,6 +144,7 @@ impl Default for CfMgrUiState {
             search: String::new(),
             selected: None,
             range_drafts: BTreeMap::new(),
+            checked: None,
             editing_range_for: None,
             focus_range_edit: None,
         }
@@ -110,6 +168,20 @@ pub(crate) fn set_cf_manager_selected(
         st.range_drafts.clear();
         st.editing_range_for = None;
         st.focus_range_edit = None;
+    });
+}
+
+/// Only discard the drafts accepted by the current command. The remaining
+/// members are revalidated against the next model revision before use.
+pub(crate) fn cf_ranges_applied(
+    ctx: &egui::Context, sheet: u64, selected: Option<(usize, usize)>, edits: &[CfRangeEdit],
+) {
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<CfMgrUiState>(cf_mgr_ui_state_id(sheet));
+        st.selected = selected;
+        for primary in edits.iter().filter_map(|e| e.members.first()) {
+            st.range_drafts.remove(primary);
+        }
     });
 }
 
@@ -2533,15 +2605,25 @@ pub(crate) fn show_cf_manager(
         .collect();
     let sel_hit_count = sel_hit_flags.iter().filter(|&&h| h).count();
 
-    // 清理过期的范围草稿（底层规则被移动、编辑或删除后自动回归实时范围）
-    if !ui_st.range_drafts.is_empty() {
-        ui_st.range_drafts.retain(|&primary, (base, _)| {
-            all_groups
-                .iter()
-                .position(|g| g.primary == primary)
-                .is_some_and(|gi| prep_rows[gi].base_sqref == *base)
-        });
+    let current = (state.doc_uid, state.wb_epoch, state.doc_gen);
+    if ui_st.checked != Some(current) {
+        if !ui_st.range_drafts.is_empty() {
+            let mut old = std::mem::take(&mut ui_st.range_drafts);
+            for g in all_groups {
+                if let Some((source, draft)) = old.remove(&g.primary)
+                    && source.matches(
+                        state.doc_uid, state.sheet_id, state.blocks, state.dxfs, &g.members,
+                    )
+                {
+                    ui_st.range_drafts.insert(g.primary, (source, draft));
+                }
+            }
+        }
+        ui_st.checked = Some(current);
     }
+    let capture = |g: &CfRuleGroup| std::sync::Arc::new(CfDraftSource::capture(
+        state.doc_uid, state.sheet_id, state.blocks, state.dxfs, &g.members,
+    ));
     if let Some(editing) = ui_st.editing_range_for
         && !all_groups.iter().any(|g| g.primary == editing)
     {
@@ -3339,7 +3421,7 @@ pub(crate) fn show_cf_manager(
                                                             ui_st.range_drafts.insert(
                                                                 group.primary,
                                                                 (
-                                                                    base_sqref.clone(),
+                                                                    capture(group),
                                                                     edit_sqref.clone(),
                                                                 ),
                                                             );
@@ -3564,7 +3646,7 @@ pub(crate) fn show_cf_manager(
                                                                     ui_st.range_drafts.insert(
                                                                         group.primary,
                                                                         (
-                                                                            base_sqref.clone(),
+                                                                            capture(group),
                                                                             edit_sqref.clone(),
                                                                         ),
                                                                     );
@@ -3657,7 +3739,7 @@ pub(crate) fn show_cf_manager(
                                                                 ui_st.range_drafts.insert(
                                                                     group.primary,
                                                                     (
-                                                                        base_sqref.clone(),
+                                                                        capture(group),
                                                                         sel_sqref_text.clone(),
                                                                     ),
                                                                 );
@@ -3858,8 +3940,7 @@ pub(crate) fn show_cf_manager(
         ui_st.range_drafts.clear();
         ui_st.editing_range_for = None;
     }
-    if let Some((edit, primary)) = immediate_range_apply {
-        ui_st.range_drafts.remove(&primary);
+    if let Some((edit, _)) = immediate_range_apply {
         actions.push(CfManagerAction::ApplyRanges(vec![edit]));
     } else if batch_apply_all {
         let mut edits = Vec::new();
@@ -3873,7 +3954,6 @@ pub(crate) fn show_cf_manager(
                 });
             }
         }
-        ui_st.range_drafts.clear();
         ui_st.editing_range_for = None;
         if !edits.is_empty() {
             actions.push(CfManagerAction::ApplyRanges(edits));

@@ -56,6 +56,31 @@ pub(crate) struct CopyOutline {
     areas: Vec<(u32, u32, u32, u32)>,
     by_row: bool,
     pub(super) source: Option<(u64, u64)>,
+    pub(super) picture: Option<PictureLayout>,
+}
+
+/// The eager cell matrix has the values and style IDs but no geometry.
+/// Keep only the geometry visible in a picture (at most 60 by 30), and
+/// share the original format table until either side changes.
+pub(super) struct PictureLayout {
+    pub(super) rows: Vec<(f32, bool)>,
+    pub(super) cols: Vec<(f32, bool)>,
+    pub(super) styles: sheetcore::style::StyleTable,
+    pub(super) dates: sheetcore::model::DateSystem,
+}
+
+impl PictureLayout {
+    fn capture(wb: &Workbook, si: usize, (r1,c1,r2,c2): (u32,u32,u32,u32)) -> Self {
+        let sh = wb.sheet(si);
+        Self {
+            rows: (r1..=r2).take(60).map(|r| (
+                sh.rows.size(r), sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r),
+            )).collect(),
+            cols: (c1..=c2).take(30).map(|c| (sh.cols.size(c), sh.hidden_cols.contains(&c))).collect(),
+            styles: wb.styles.clone(),
+            dates: wb.date_system,
+        }
+    }
 }
 
 impl CopyOutline {
@@ -64,6 +89,7 @@ impl CopyOutline {
             areas: Vec::new(),
             by_row,
             source: None,
+            picture: None,
         };
         for &rect in rects {
             if let Some(last) = outline.areas.last_mut() {

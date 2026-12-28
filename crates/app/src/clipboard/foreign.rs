@@ -40,16 +40,42 @@ impl Stamp {
         }
     }
 
-    /// Preparing a format raises the sequence number as well, whoever asked for it. The program
-    /// that copied stays the owner then, so only a new number with another owner is a new copy.
-    pub(super) fn same_copy(self, other: Self) -> bool {
-        self.seq == other.seq || (self.owner != 0 && self.owner == other.owner)
+    pub(super) fn read_text_if_current(self) -> Option<RawTextRead> {
+        #[cfg(test)]
+        { None }
+        #[cfg(not(test))]
+        {
+            let batch = office_clipboard::ReadBatch::open()?;
+            if self.seq.is_none() || self != Self::now() {
+                return None;
+            }
+            office_clipboard::read_raw_unicode_text_checked_in(
+                super::paste::MAX_TSV_INPUT_BYTES, Some(&batch),
+            )
+        }
+    }
+
+    /// A sequence change is legitimate only while holding this same copy
+    /// open (WM_RENDERFORMAT). Waiting for the worker or polling its reply
+    /// does not grant that exception, even when the owning HWND is unchanged.
+    fn read_locked(self, acquired: Self, read: impl FnOnce() -> (Copied, Self)) -> ReadResult {
+        if self.seq.is_none() || acquired != self {
+            return Err(changed_message());
+        }
+        let (got, rendered) = read();
+        if rendered == self || (rendered.seq.is_some() && self.owner != 0 && rendered.owner == self.owner) {
+            Ok((got, rendered))
+        } else {
+            Err(changed_message())
+        }
     }
 }
 
 /// What the worker read. `None` on the outside of a format: nobody asked the other program for it.
 #[derive(Clone, Default)]
 pub(crate) struct Copied {
+    #[cfg(test)]
+    pub(super) read_stamps: Option<(Stamp, Stamp)>,
     pub(super) has_xml: bool,
     pub(super) has_html: bool,
     pub(super) xml: Option<Option<Vec<u8>>>,
@@ -76,43 +102,55 @@ impl Wants {
     pub(super) const TABLES: Self = Self { tables: true, html: true, text: false, picture: false, all: false };
     pub(super) const TEXT: Self = Self { tables: false, html: false, text: true, picture: false, all: false };
 
-    #[cfg_attr(test, allow(dead_code))]
-    fn read(self) -> Copied {
+    #[cfg(not(test))]
+    fn read(self, stamp: Stamp) -> ReadResult {
+        // arboard opens the image in its own scope. A concurrent change
+        // cannot be attributed to that read, so require an unchanged copy.
+        if self.picture {
+            if Stamp::now() != stamp {
+                return Err(changed_message());
+            }
+            if let Some(picture) = office_clipboard::read_picture() {
+                if Stamp::now() != stamp || stamp.seq.is_none() {
+                    return Err(changed_message());
+                }
+                return Ok((Copied { picture: Some(picture), ..Default::default() }, stamp));
+            }
+        }
+        let batch = office_clipboard::ReadBatch::open().ok_or_else(changed_message)?;
+        stamp.read_locked(Stamp::now(), || (self.formats(&batch), Stamp::now()))
+    }
+
+    #[cfg(not(test))]
+    fn formats(self, batch: &office_clipboard::ReadBatch) -> Copied {
         let mut got = Copied {
             has_xml: office_clipboard::has_xml_spreadsheet(),
             has_html: office_clipboard::has_html_format(),
             ..Default::default()
         };
-        if self.picture {
-            got.picture = office_clipboard::read_picture();
-            if got.picture.is_some() {
-                return got;
-            }
-        }
         let mut found_table = false;
         if self.tables && got.has_xml {
-            let raw = office_clipboard::read_raw_xmlss();
+            let raw = office_clipboard::read_raw_xmlss_in(Some(batch));
             found_table = raw.as_ref().is_some_and(|raw| raw.windows(4).any(|w| w == b"Cell"));
             got.xml = Some(raw);
         }
         if self.html && got.has_html && (!found_table || self.all) {
-            got.html = Some(office_clipboard::read_raw_html_checked());
+            got.html = Some(office_clipboard::read_raw_html_checked_in(Some(batch)));
         }
         if self.text || !found_table {
-            got.text = Some(office_clipboard::read_raw_unicode_text_checked(
-                super::paste::MAX_TSV_INPUT_BYTES,
+            got.text = Some(office_clipboard::read_raw_unicode_text_checked_in(
+                super::paste::MAX_TSV_INPUT_BYTES, Some(batch),
             ));
         }
         got
     }
 }
 
-pub(super) type ReadResult = Result<Copied, String>;
+pub(super) type ReadResult = Result<(Copied, Stamp), String>;
 
 pub(super) struct Reading {
     pub(super) result: mpsc::Receiver<ReadResult>,
     pub(super) command: PasteCommand,
-    pub(super) stamp: Stamp,
     pub(super) wants: Wants,
 }
 
@@ -124,15 +162,16 @@ impl Reading {
         let source = TEST_SOURCE.with(|s| s.borrow().clone()).expect("a clipboard to read");
         crate::bg_gate::spawn_named("cellan-clipboard-read", move || {
             #[cfg(test)]
-            let read = Ok((source.read)());
-            #[cfg(not(test))]
             let read = {
-                let copied = wants.read();
-                if Stamp::now().same_copy(stamp) { Ok(copied) } else { Err(changed_message()) }
+                let copied = (source.read)();
+                let (opened, rendered) = copied.read_stamps.unwrap_or((source.stamp, source.stamp));
+                stamp.read_locked(opened, || (copied, rendered))
             };
+            #[cfg(not(test))]
+            let read = wants.read(stamp);
             let _ = tx.send(read);
         });
-        Self { result, command, stamp, wants }
+        Self { result, command, wants }
     }
 }
 
@@ -219,6 +258,12 @@ impl Copied {
     }
 }
 
+/// Long HTML is parsed after the scope that owns the other formats ends.
+/// Transfer any text from that same read without cloning a large UTF-16 buffer.
+pub(super) fn take_html_fallback() -> Option<RawTextRead> {
+    HELD.with(|held| held.borrow_mut().as_mut()?.text.take().flatten())
+}
+
 /// Lets clipboard queries on this thread see `copied` until dropped.
 pub(super) struct Hold;
 
@@ -281,21 +326,23 @@ mod tests {
 
     /// Another program that hands over `copied` only once the test lets it.
     struct Program {
-        release: mpsc::Sender<()>,
+        release: mpsc::Sender<Stamp>,
         asked: Arc<AtomicUsize>,
     }
 
     impl Program {
         fn copies(copied: Copied) -> Self {
-            let (release, wait) = mpsc::channel::<()>();
+            let (release, wait) = mpsc::channel::<Stamp>();
             let wait = Mutex::new(wait);
             let asked = Arc::new(AtomicUsize::new(0));
             let count = asked.clone();
             let read = move || {
                 assert_eq!(std::thread::current().name(), Some("cellan-clipboard-read"));
                 count.fetch_add(1, Ordering::SeqCst);
-                let _ = wait.lock().unwrap().recv();
-                copied.clone()
+                let rendered = wait.lock().unwrap().recv().unwrap_or(EXCEL);
+                // The immutable input was already locked. The owner may
+                // render another representation while answering.
+                Copied { read_stamps: Some((EXCEL, rendered)), ..copied.clone() }
             };
             TEST_SOURCE.with(|s| {
                 *s.borrow_mut() = Some(TestSource { stamp: EXCEL, read: Arc::new(read) });
@@ -308,7 +355,7 @@ mod tests {
         }
 
         fn answers(&self, app: &mut SheetApp) {
-            self.release.send(()).unwrap();
+            self.release.send(Stamp::now()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while app.clipboard.bg_paste.as_ref().is_some_and(BackgroundPaste::is_reading) {
                 assert!(Instant::now() < deadline, "the clipboard was never read");
@@ -476,7 +523,7 @@ mod tests {
         let _ = ctx.run(input, |ctx| app.handle_keys(ctx));
         assert!(app.clipboard.bg_paste.is_none());
         assert_eq!(app.status, "已取消粘贴");
-        excel.release.send(()).unwrap();
+        excel.release.send(Stamp::now()).unwrap();
         app.poll_background_paste();
         assert_eq!(app.wb.sheet(0).value(3, 0), Value::Empty);
     }
@@ -527,7 +574,7 @@ mod tests {
         let excel = Program::copies(first);
         select(&mut app, (4, 0));
         app.clip_paste(false, None);
-        excel.release.send(()).unwrap();
+        excel.release.send(Stamp::now()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while excel.asked.load(Ordering::SeqCst) < 2 {
             assert!(Instant::now() < deadline, "{}", app.status);
@@ -665,12 +712,17 @@ mod paste_generation_tests {
         let env = crate::test_env::TestEnv::new("new-sequence-old-window");
         env.sc("SC_AUTO_SHARE", "0");
         let ctx = eframe::egui::Context::default();
+        let request = Stamp { owner: 77, seq: Some(10) };
+        let later = Stamp { owner: 77, seq: Some(12) };
+        assert!(request.read_locked(later, || panic!("changed before acquiring the copy")).is_err());
+        let (_, observed) = request.read_locked(request, || (Copied::default(), later)).unwrap();
+        assert_eq!(observed, later);
         for owner in [None, Some(88), Some(77)] {
             let _clear = Clear;
             let mut a = isolated(&ctx);
             let value = Arc::new(Mutex::new("10"));
             let current = value.clone();
-            let (go, rx) = std::sync::mpsc::channel::<()>();
+            let (go, rx) = std::sync::mpsc::channel::<Stamp>();
             let rx = Mutex::new(rx);
             TEST_SOURCE.with(|s| {
                 *s.borrow_mut() = Some(TestSource {
@@ -679,12 +731,13 @@ mod paste_generation_tests {
                         seq: Some(10),
                     },
                     read: Arc::new(move || {
-                        rx.lock()
+                        let acquired = rx.lock()
                             .unwrap()
                             .recv_timeout(Duration::from_secs(5))
                             .unwrap();
                         let v = *current.lock().unwrap();
                         Copied {
+                            read_stamps: Some((acquired, acquired)),
                             text: Some(Some(RawTextRead::Utf16(v.encode_utf16().collect()))),
                             ..Default::default()
                         }
@@ -708,7 +761,7 @@ mod paste_generation_tests {
                     }
                 });
             }
-            go.send(()).unwrap();
+            go.send(Stamp::now()).unwrap();
             settle(&mut a, false);
             if owner.is_some() {
                 assert_eq!(a.wb.sheet(0).value(2, 1), Value::Empty);
