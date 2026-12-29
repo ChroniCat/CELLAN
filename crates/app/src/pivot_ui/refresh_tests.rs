@@ -1469,6 +1469,107 @@ fn pivot_refresh_keys_keep_fixed_ranges_and_target_the_selected_report() {
 }
 
 #[test]
+fn selected_pivot_alt_f5_matches_sheet_rounding_before_and_after_save_as() {
+    use crate::open_formula_tests::recalc_receipts::{
+        edit, finish_calculation, finish_save, offline_open,
+    };
+    let env = TestEnv::new("m2-pivot-round-client");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = report_app(false);
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    a.app.autosave = false;
+    a.app.prefs.backup_enabled = false;
+    a.doc.collab.auto_share = false;
+    let funcs = ["ROUND", "ROUNDUP", "ROUNDDOWN", "TRUNC"];
+    let fields = ["Nearest", "Away", "Toward", "Chopped"];
+    let p = &mut a.wb.pivots[0];
+    let id = p.id;
+    p.options.auto_expand_source = false;
+    p.options.calc_fields = fields
+        .iter()
+        .zip(funcs.iter())
+        .map(|(name, f)| (name.to_string(), format!("{f}(Amount,2)")))
+        .collect();
+    p.ensure_ext_synced();
+    for (i, f) in funcs.iter().enumerate() {
+        a.wb.sheet_mut(0)
+            .set(1, i as u32 + 2, formula(&format!("={f}(B2,2)")));
+    }
+    a.recalc_all_and_deps_adaptive();
+    finish_calculation(&mut a, &ctx);
+    assert!(a.recompute_pivot_by_id_checked(id, "seed", false), "{}", a.status);
+
+    let check = |wb: &sheetcore::Workbook, number: f64, expected: [f64; 4]| {
+        assert_eq!(wb.pivots.len(), 1);
+        assert_eq!(wb.pivots[0].options.calc_fields.len(), 4);
+        assert_eq!(wb.sheet(0).value(1, 1), Value::Number(number));
+        assert_eq!(
+            wb.sheet(1).value(1, 1),
+            Value::Number(number),
+            "unrounded subtotal"
+        );
+        for (i, n) in expected.into_iter().enumerate() {
+            let c = i as u32 + 2;
+            assert!(wb.sheet(0).formula_of(1, c).is_some());
+            assert_eq!(wb.sheet(0).value(1, c), Value::Number(n), "ordinary {}", funcs[i]);
+            assert_eq!(wb.sheet(1).value(1, c), Value::Number(n), "pivot {}", funcs[i]);
+        }
+    };
+    check(&a.wb, 100., [100.; 4]);
+
+    let update = |a: &mut SheetApp, ctx: &egui::Context, amount: &str, expected| {
+        let old = a.wb.sheet(1).value(1, 1);
+        edit(a, 0, 1, 1, amount);
+        finish_calculation(a, ctx);
+        assert_eq!(a.wb.sheet(1).value(1, 1), old, "the pivot must await refresh");
+        a.sheet_idx = 1;
+        a.sel = (1, 1);
+        a.sel_end = a.sel;
+        let modifiers = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for pressed in [true, false] {
+            let raw = egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: Some(egui::Key::F5),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| a.handle_keys(ctx));
+        }
+        assert!(a.dialogs.cell_sheet.goto_dlg.is_none());
+        assert!(a.pivot_ui.bg_rx.is_none(), "one record should run synchronously");
+        finish_calculation(a, ctx);
+        check(&a.wb, amount.parse().unwrap(), expected);
+    };
+    // Exact non-midpoint versus three historically incorrect cases.
+    update(&mut a, &ctx, "0.021", [0.02, 0.03, 0.02, 0.02]);
+    update(&mut a, &ctx, "1.005", [1.01, 1.01, 1., 1.]);
+    update(&mut a, &ctx, "-0.07", [-0.07; 4]);
+    update(&mut a, &ctx, "0.29", [0.29; 4]);
+    let path = env.path("pivot-calcs.xlsx");
+    env.sc("SC_SAVE_AS", path.to_str().unwrap());
+    assert!(a.command_exec("FileSaveAs", &ctx));
+    assert!(a.has_pending_save(), "{}", a.status);
+    finish_save(&mut a, &ctx, &path);
+    env.retain_xlsx("1414-app", &path);
+    check(&sheetcore::xlsx::load(&path).unwrap(), 0.29, [0.29; 4]);
+    drop(a);
+
+    let (mut fresh, ctx) = offline_open(&path);
+    check(&fresh.wb, 0.29, [0.29; 4]);
+    update(&mut fresh, &ctx, "-1.005", [-1.01, -1.01, -1., -1.]);
+}
+
+
+#[test]
 fn pivot_checks_actual_destination_protection_for_creation_and_refresh() {
     let _env = TestEnv::new("pivot-protected-output");
     let mut app = report_app(false);

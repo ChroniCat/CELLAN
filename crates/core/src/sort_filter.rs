@@ -2877,6 +2877,26 @@ pub struct CompiledCriterion {
 }
 
 impl CompiledCriterion {
+    // An Advanced Filter condition cell may be a calculation result. Only
+    // literal text needs the operator/wildcard parser.
+    fn advanced(value: &Value) -> Option<Self> {
+        if let Value::Number(n) = *value && n.is_finite() {
+            return Some(Self {
+                op: CmpOp::Eq,
+                num1: Some(n),
+                num2: None,
+                lower1: filter_number_text(CmpOp::Eq, n),
+                lower2: String::new(),
+                ascii_only: true,
+                wildcard: None,
+                second: None,
+            });
+        }
+        value.with_display_str(|text| {
+            (!text.trim().is_empty()).then(|| Self::new(&parse_adv_cell_criterion(text)))
+        })
+    }
+
     pub fn new(c: &Criterion) -> Self {
         if let Some((lo, hi)) = c.mixed_between_bounds() {
             return Self::new(&Criterion::compound(CmpOp::Ge, lo, true, CmpOp::Le, hi));
@@ -6952,7 +6972,33 @@ fn parse_adv_cell_criterion(expr: &str) -> Criterion {
     }
 }
 
-/// Zero-allocation hash of a row's display values across `lc1..=lc2`, resolving
+/// Keep the existing mixed rule (100 and "100" share a key). Only numeric
+/// cells need a non-lossy spelling. Retain the exponent convention used for
+/// large/small numbers, and normalize both signed zeros through the integer path.
+#[inline]
+fn with_advanced_key<R>(value: &Value, visit: impl FnOnce(&str) -> R) -> R {
+    use std::fmt::Write;
+    let Value::Number(n) = *value else { return value.with_display_str(visit) };
+    if !n.is_finite() || (n.fract() == 0.0 && n.abs() < 1e15) {
+        return value.with_display_str(visit);
+    }
+    // A round-tripping mantissa uses at most 17 significant digits. The
+    // non-exponential branch adds at most ten leading fractional places.
+    let mut key = crate::style::StackFmt::<48>::new();
+    if !(1e-10..1e15).contains(&n.abs()) {
+        write!(key, "{n:E}").unwrap();
+        if let Some((m, e)) = key.as_str().split_once('E') && !e.starts_with('-') {
+            let mut positive = crate::style::StackFmt::<48>::new();
+            write!(positive, "{m}E+{e}").unwrap();
+            return visit(positive.as_str());
+        }
+    } else {
+        write!(key, "{n}").unwrap();
+    }
+    visit(key.as_str())
+}
+
+/// Zero-allocation hash of a row's comparison keys across `lc1..=lc2`, resolving
 /// data-region merged slave cells to their anchor consistently with AutoFilter.
 #[inline]
 fn hash_row_display_values(
@@ -6965,7 +7011,7 @@ fn hash_row_display_values(
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for c in lc1..=lc2 {
         let (er, ec) = col_merges[(c - lc1) as usize].resolve(row, c);
-        sheet.value_ref(er, ec).with_display_str(|s| {
+        with_advanced_key(&sheet.value_ref(er, ec), |s| {
             h ^= (s.len() as u64).wrapping_add(1);
             h = h.wrapping_mul(0x0100_0000_01b3);
             for &b in s.as_bytes() {
@@ -6979,7 +7025,7 @@ fn hash_row_display_values(
     h
 }
 
-/// Zero-allocation equality check of two rows' display values across `lc1..=lc2`,
+/// Zero-allocation equality check of two rows' comparison keys across `lc1..=lc2`,
 /// resolving data-region merged slave cells to their anchor consistently with AutoFilter.
 #[inline]
 fn rows_display_values_equal(
@@ -6994,8 +7040,8 @@ fn rows_display_values_equal(
         let cm = &col_merges[(c - lc1) as usize];
         let (ra, ca) = cm.resolve(r_a, c);
         let (rb, cb) = cm.resolve(r_b, c);
-        let same = sheet.value_ref(ra, ca).with_display_str(|a| {
-            sheet.value_ref(rb, cb).with_display_str(|b| a == b)
+        let same = with_advanced_key(&sheet.value_ref(ra, ca), |a| {
+            with_advanced_key(&sheet.value_ref(rb, cb), |b| a == b)
         });
         if !same {
             return false;
@@ -7065,11 +7111,11 @@ pub fn find_advanced_filter_matches(
         for r in (cr1 + 1)..=cr2 {
             let mut and_terms: Vec<(u32, CompiledCriterion)> = Vec::new();
             for (idx, c) in (cc1..=cc2).enumerate() {
-                let raw = sheet.value(r, c).display();
+                let criterion = CompiledCriterion::advanced(&sheet.value_ref(r, c));
                 let target_col = match &crit_cols[idx] {
                     Ok(col) => *col,
                     // 留空的列不限制匹配。忽略有输入的列会放宽整条分支，甚至把全部记录复制到目标区。
-                    Err(_) if raw.trim().is_empty() && sheet.formula_of(r, c).is_none() => continue,
+                    Err(_) if criterion.is_none() && sheet.formula_of(r, c).is_none() => continue,
                     Err(header) => {
                         let addr = crate::model::cell_name(cr1, c);
                         let header = header.trim();
@@ -7080,13 +7126,9 @@ pub fn find_advanced_filter_matches(
                         });
                     }
                 };
-                if raw.trim().is_empty() {
-                    continue;
+                if let Some(criterion) = criterion {
+                    and_terms.push((target_col, criterion));
                 }
-                and_terms.push((
-                    target_col,
-                    CompiledCriterion::new(&parse_adv_cell_criterion(&raw)),
-                ));
             }
             if !and_terms.is_empty() {
                 or_branches.push(and_terms);
@@ -7117,7 +7159,7 @@ pub fn find_advanced_filter_matches(
 
     let stop = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
     let total = (eff_lr2 - lr1) as usize;
-    // Rows that meet the criteria, with a hash of what they show when duplicates are to go.
+    // Hash the same keys that will be checked for equality when removing duplicates.
     let test_rows = |from: u32, to: u32| -> Vec<(u32, u64)> {
         let mut out = Vec::new();
         for r in from..=to {

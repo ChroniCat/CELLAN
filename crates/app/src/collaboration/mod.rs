@@ -17,6 +17,8 @@ mod peer_equality_b2_tests;
 #[cfg(test)]
 mod peer_equality_b3_tests;
 #[cfg(test)]
+mod recalc_save_tests;
+#[cfg(test)]
 mod collab_media_room_tests;
 #[cfg(test)]
 mod arrays_links_room_tests;

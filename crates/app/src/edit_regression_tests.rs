@@ -29930,6 +29930,9 @@ mod list_preview_tests {
 }
 
 #[cfg(test)]
+mod numeric16;
+
+#[cfg(test)]
 mod pending_cycle_tests {
     use super::*;
     use egui::{Event as E, Pos2};
@@ -30049,6 +30052,233 @@ mod pending_cycle_tests {
             let _ = frame(a, ctx, 2, vec![e]);
         }
     }
+
+    fn numeric_dialog_case(
+        env: &crate::test_env::TestEnv,
+        label: &str,
+        multi: bool,
+        source: sheetcore::Cell,
+        target: Option<sheetcore::Cell>,
+        other: f64,
+        add: bool,
+        want: Option<Value>,
+    ) {
+        use crate::open_formula_tests::recalc_receipts::{finish_calculation, finish_save, offline_open};
+        crate::clear_test_clipboard();
+        let _sequence = crate::clipboard::TestOsClipSeqGuard::set(Some(630));
+        let path = env.path(&format!("{label}-{multi}.xlsx"));
+        let mut w = sheetcore::Workbook::new_blank();
+        let s = w.sheet_mut(0);
+        s.set(0, 0, source);
+        if let Some(x) = target.clone() {
+            s.set(3, 0, x);
+        }
+        s.set(7, 0, number(other));
+        s.set(3, 1, formula("=IF(ISERROR(A4),0,INT(A4))"));
+        sheetcore::formula::recalc_all_force(&mut w);
+        sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+        let (mut a, ctx) = offline_open(&path);
+        ctx.enable_accesskit();
+        opt(&mut a);
+        a.app.prefs.name_onboarded = true;
+        for _ in 0..3 {
+            let _ = frame(&mut a, &ctx, 2, vec![]);
+        }
+        let depth = a.undo.depth();
+        assert!(!a.wb.dirty);
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.clip_copy(false, &ctx);
+        assert!(a.clipboard.clip.is_some());
+        a.sel = (3, 0);
+        a.sel_end = a.sel;
+        if multi {
+            a.doc.view.extra_sel = vec![(7, 0, 7, 0)];
+            a.doc.view.bump_extra_sel_rev();
+        }
+        a.ribbon_action("PasteSpecial", &ctx);
+        assert!(a.dialogs.cell_sheet.paste_special);
+        let choose = |a: &mut SheetApp, zh, en| {
+            let label = crate::i18n::pick(zh, en);
+            for _ in 0..3 {
+                let _ = frame(a, &ctx, 2, vec![]);
+            }
+            let out = frame(a, &ctx, 2, vec![]);
+            // Prefer the last dialog widget over a ribbon label with the same wording.
+            let pos = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .and_then(|u| {
+                    u.nodes.iter().rev().find_map(|(_, node)| {
+                        if node.label() != Some(label) {
+                            return None;
+                        }
+                        node.bounds()
+                            .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                    })
+                })
+                .or_else(|| {
+                    out.shapes.iter().rev().find_map(|v| {
+                        let egui::Shape::Text(t) = &v.shape else {
+                            return None;
+                        };
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        (t.galley.text() == label && v.clip_rect.contains(p)).then_some(p)
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing paste dialog control {label}"));
+            let _ = frame(a, &ctx, 2, vec![E::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = frame(
+                    a,
+                    &ctx,
+                    2,
+                    vec![
+                        E::PointerMoved(pos),
+                        E::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        choose(&mut a, "数值", "Values");
+        assert_eq!(a.dialogs.cell_sheet.ps_kind, 1);
+        if add {
+            choose(&mut a, "加", "Add");
+        } else {
+            choose(&mut a, "乘", "Multiply");
+        }
+        assert_eq!(a.dialogs.cell_sheet.ps_op, if add { 1 } else { 3 });
+        assert_eq!(a.undo.depth(), depth, "opening the options is not an edit");
+        choose(&mut a, "确定", "OK");
+        assert!(!a.dialogs.cell_sheet.paste_special);
+        finish_calculation(&mut a, &ctx);
+        let Some(expected) = want else {
+            assert!(a.wb.sheet(0).get(3, 0).is_none(), "empty A4 must remain absent");
+            assert_eq!(a.wb.sheet(0).value(7, 0), Value::Number(other));
+            assert_eq!(a.undo.depth(), depth);
+            assert!(!a.wb.dirty);
+            // A no-op has no UI save. Serialize the unchanged model separately
+            // and verify the empty slot again, independently of retaining the file.
+            let mode = match label {
+                "text-source" => "text",
+                "text-formula" => "formula",
+                _ => panic!("new no-op fixture"),
+            };
+            let snapshot = env.path(&format!("{label}-{multi}-observed.xlsx"));
+            sheetcore::xlsx::save_atomic(&snapshot, &a.wb).unwrap();
+            let reopened = sheetcore::xlsx::load(&snapshot).unwrap();
+            assert!(reopened.sheet(0).get(3, 0).is_none());
+            assert_eq!(reopened.sheet(0).value(7, 0), Value::Number(other));
+            env.retain_xlsx(
+                &format!("614-{mode}-{}", if multi { "multi" } else { "single" }),
+                &snapshot,
+            );
+            return;
+        };
+        assert_eq!(a.undo.depth().0, depth.0 + 1);
+        let check = |wb: &sheetcore::Workbook| {
+            let s = wb.sheet(0);
+            let keep = if multi {
+                expected.clone()
+            } else {
+                Value::Number(other)
+            };
+            assert_eq!(s.value(3, 0), expected, "{label}");
+            assert_eq!(s.value(7, 0), keep);
+            let has_error = matches!(&expected, Value::Error(_));
+            assert_eq!(s.value(3, 1), Value::Number(if has_error { 0. } else { 1. }));
+            assert_eq!(
+                s.formula_of(3, 0).is_some(),
+                target.as_ref().unwrap().formula.is_some()
+            );
+        };
+        check(&a.wb);
+        send(&mut a, &ctx, egui::Key::S, true);
+        finish_save(&mut a, &ctx, &path);
+        if let Some(divisor) = label.strip_prefix("one-over-") {
+            env.retain_xlsx(
+                &format!("996-div{divisor}-{}", if multi { "multi" } else { "single" }),
+                &path,
+            );
+        } else if label == "overflow" && multi {
+            env.retain_xlsx("603-multi", &path);
+        }
+        check(&sheetcore::xlsx::load(&path).unwrap());
+        a.do_undo(false);
+        finish_calculation(&mut a, &ctx);
+        assert_eq!(a.wb.sheet(0).value(3, 0), Value::Number(other));
+        assert_eq!(a.wb.sheet(0).value(7, 0), Value::Number(other));
+        drop(a);
+        let (fresh, _) = offline_open(&path);
+        check(&fresh.wb);
+    }
+
+    #[test]
+    fn paste_values_multiply_clicks_keep_integer_result_for_formula_and_constant() {
+        let env = crate::test_env::TestEnv::new("m2-click-multiply");
+        let _language = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for multi in [false, true] {
+            for n in [4, 3] {
+                numeric_dialog_case(
+                    &env,
+                    &format!("one-over-{n}"),
+                    multi,
+                    formula(&format!("=1/{n}")),
+                    Some(formula(&format!("={n}"))),
+                    n as f64,
+                    false,
+                    Some(Value::Number(1.)),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paste_values_multiply_clicks_show_typed_overflow_and_preserve_it_on_disk() {
+        let env = crate::test_env::TestEnv::new("m2-click-overflow");
+        let _language = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for multi in [false, true] {
+            numeric_dialog_case(
+                &env,
+                "overflow",
+                multi,
+                number(1e200),
+                Some(number(1e200)),
+                1e200,
+                false,
+                Some(Value::Error(sheetcore::formula::ErrKind::Num)),
+            );
+        }
+    }
+
+    #[test]
+    fn paste_values_add_clicks_do_not_install_text_in_blank_destinations() {
+        let env = crate::test_env::TestEnv::new("m2-click-text");
+        let _language = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for multi in [false, true] {
+            numeric_dialog_case(&env, "text-source", multi, text("xx"), None, 4., true, None);
+            numeric_dialog_case(
+                &env,
+                "text-formula",
+                multi,
+                formula(r#"="foo""#),
+                None,
+                4.,
+                true,
+                None,
+            );
+        }
+    }
+
 
     #[test]
     fn stale_cycle_hint_cannot_select_the_other_sheets_amount() {

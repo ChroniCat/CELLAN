@@ -1,5 +1,7 @@
 //! Open on-disk OOXML through the same worker and egui update loop used by the desktop app.
 
+pub(crate) mod recalc_receipts;
+
 use super::*;
 use crate::test_env::TestEnv;
 use std::fmt::Write as _;
@@ -161,6 +163,32 @@ fn completed_xlsx_reuses_cached_results() {
     assert!(!app.wb.dirty);
 }
 
+#[cfg(test)]
+fn add_offline_rate(path: &Path) {
+    // Add Excel's saved copy of Rates!A1 to the external SUPBOOK. CELLAN's fresh
+    // writer emits the reference and cached formula result, but no XCT/CRN.
+    let mut stream = sheetcore::cfb::read_workbook_stream_file(path).unwrap();
+    let mut cache = vec![0x59, 0, 4, 0, 1, 0, 0, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1];
+    cache.extend_from_slice(&42.0f64.to_le_bytes());
+    let mut offset = 0;
+    loop {
+        let tag = u16::from_le_bytes(stream[offset..offset + 2].try_into().unwrap());
+        let len = usize::from(u16::from_le_bytes(stream[offset + 2..offset + 4].try_into().unwrap()));
+        let body = offset + 4;
+        offset = body + len;
+        if tag == 0x0085 { // The worksheet moves when its globals grow.
+            let start = u32::from_le_bytes(stream[body..body + 4].try_into().unwrap());
+            stream[body..body + 4].copy_from_slice(&(start + cache.len() as u32).to_le_bytes());
+        }
+        if tag == 0x01ae && len > 4 {
+            stream.splice(offset..offset, cache);
+            break;
+        }
+        assert_ne!(tag, 0x000a, "missing external SUPBOOK");
+    }
+    sheetcore::ole_write::write(path, &stream).unwrap();
+}
+
 #[test]
 fn preserved_biff_reference_opens_offline_with_its_saved_result() {
     let env = TestEnv::new("open-xls-offline-reference");
@@ -199,28 +227,7 @@ fn preserved_biff_reference_opens_offline_with_its_saved_result() {
         assert_eq!(app.wb.sheets[0].value(0, 3), Value::Number(55.25));
         assert!(app.status.contains("尚未重算"), "{}", app.status);
     }
-    // Add Excel's saved copy of Rates!A1 to the external SUPBOOK. CELLAN's fresh
-    // writer emits the reference and cached formula result, but no XCT/CRN.
-    let mut stream = sheetcore::cfb::read_workbook_stream_file(&path).unwrap();
-    let mut cache = vec![0x59, 0, 4, 0, 1, 0, 0, 0, 0x5a, 0, 13, 0, 0, 0, 0, 0, 1];
-    cache.extend_from_slice(&42.0f64.to_le_bytes());
-    let mut offset = 0;
-    loop {
-        let tag = u16::from_le_bytes(stream[offset..offset + 2].try_into().unwrap());
-        let len = usize::from(u16::from_le_bytes(stream[offset + 2..offset + 4].try_into().unwrap()));
-        let body = offset + 4;
-        offset = body + len;
-        if tag == 0x0085 { // The worksheet moves when its globals grow.
-            let start = u32::from_le_bytes(stream[body..body + 4].try_into().unwrap());
-            stream[body..body + 4].copy_from_slice(&(start + cache.len() as u32).to_le_bytes());
-        }
-        if tag == 0x01ae && len > 4 {
-            stream.splice(offset..offset, cache);
-            break;
-        }
-        assert_ne!(tag, 0x000a, "missing external SUPBOOK");
-    }
-    sheetcore::ole_write::write(&path, &stream).unwrap();
+    add_offline_rate(&path);
     let original = std::fs::read(&path).unwrap();
     let (mut app, ctx) = start_open(&path);
     settle(&mut app, &ctx, &path);

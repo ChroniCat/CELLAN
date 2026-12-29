@@ -747,7 +747,8 @@ pub(crate) struct DocumentTasks {
     /// 正在协作中。此时另存的副本仍会收到主持人的内容，下次另存还要询问是否加密。
     pub(crate) save_in_room: bool,
     /// Optional fresh `Deps` supplied by `doc_io/save.rs` for the current `poll_save` call so
-    /// concurrent edits during save can adopt untainted cross-sheet results without changing
+    /// concurrent edits can adopt untainted cross-sheet results. On accepting a worker's
+    /// dynamic graph this slot returns it with its calculated cells, preserving
     /// `poll_save`'s public signature.
     pub(crate) save_poll_deps: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
     /// Outcome of calculated-snapshot adoption from the most recent completed `poll_save`.
@@ -984,9 +985,16 @@ impl PictureCopy {
     }
 }
 
+/// Only calculators with mutable runtime watches need to carry the isolated
+/// index back. It must pass exactly the checks applied to the calculated cells.
+pub(crate) struct SaveCalculation {
+    snapshot: CalculatedSnapshot,
+    graph: Option<std::sync::Arc<sheetcore::formula::deps::Deps>>,
+}
+
 pub(crate) struct PendingSave {
     pub target: PathBuf,
-    pub rx: Receiver<Result<(SaveReceipt, Option<CalculatedSnapshot>, Duration), String>>,
+    pub rx: Receiver<Result<(SaveReceipt, Option<SaveCalculation>, Duration), String>>,
     pub quiet: bool,
     pub used_dirty_graph: bool,
     /// Host session, collaboration clock, and optional room watermark cursor `(wm_seq, struct_rev)`
@@ -2490,12 +2498,20 @@ impl DocumentTasks {
                 );
             }
             if snapshot.calc_manual { sheetcore::formula::normalize_displayed_inputs(&mut snapshot); }
+            let mut evaluated_graph = None;
             let revisions = recalc.then(|| {
                 let revisions = snapshot.sheets.iter().map(|sh| sh.cell_revision()).collect();
                 // Evaluate CELL("filename") / INFO("directory") against the save target path
                 // while keeping template_path intact for OOXML package inheritance below.
                 snapshot.path = Some(target.clone());
                 if let Some((graph, seeds)) = incremental {
+                    let graph = if graph.has_dynamic_references() {
+                        let private = std::sync::Arc::new(graph.fork_isolated());
+                        evaluated_graph = Some(private.clone());
+                        private
+                    } else {
+                        graph
+                    };
                     sheetcore::formula::recalc_dirty(&mut snapshot, &graph, &seeds);
                 } else if !structure.is_some_and(|s| s.apply(&mut snapshot,&false.into()).is_some()) {
                     sheetcore::formula::recalc_all(&mut snapshot);
@@ -3053,9 +3069,12 @@ impl DocumentTasks {
                                     }
                                 });
                             (
-                                Some(CalculatedSnapshot {
-                                    revisions,
-                                    workbook: Box::new(snapshot),
+                                Some(SaveCalculation {
+                                    snapshot: CalculatedSnapshot {
+                                        revisions,
+                                        workbook: Box::new(snapshot),
+                                    },
+                                    graph: evaluated_graph,
                                 }),
                                 base,
                             )
@@ -3163,6 +3182,11 @@ impl DocumentTasks {
                 {
                     self.autosave_after_detach = None;
                 }
+                let mut evaluated_graph = None;
+                let calculated = calculated.map(|result| {
+                    evaluated_graph = result.graph;
+                    result.snapshot
+                });
                 let calculated_on_save = calculated.is_some();
                 let adoption = match calculated {
                     Some(_) if superseded_by_bg => SaveCalcAdoption::None,
@@ -3202,13 +3226,22 @@ impl DocumentTasks {
                             && !wb.calc_manual
                             && poll_deps.is_some();
                         let (deps_arg, edits_arg) = if can_partial_cell_adopt {
-                            (poll_deps.as_deref(), concurrent_edits.as_slice())
+                            // Taint must include dependencies discovered by this calculation.
+                            let deps = evaluated_graph.as_deref().or(poll_deps.as_deref());
+                            (deps, concurrent_edits.as_slice())
                         } else {
                             (None, &[][..])
                         };
                         let pre_revs: Vec<u64> =
                             wb.sheets.iter().map(|s| s.cell_revision()).collect();
-                        let outcome = result.apply_with_deps_and_edits(wb, deps_arg, edits_arg);
+                        let outcome = if evaluated_graph.is_some() && (!can_partial_cell_adopt
+                            || edits_arg.len() > crate::recalc_sched::SYNC_DEP_UPDATE_MAX_CELLS)
+                        {
+                            // An incomplete edit set cannot repair a speculative graph.
+                            ApplyOutcome::NeedsIncrementalRetry
+                        } else {
+                            result.apply_with_deps_and_edits(wb, deps_arg, edits_arg)
+                        };
                         let any_sheet_updated = wb
                             .sheets
                             .iter()
@@ -3222,16 +3255,30 @@ impl DocumentTasks {
                                 self.structural_recalc = None;
                                 self.needs_full = false;
                                 self.dirty_recalc_seeds.clear();
+                                if let Some(deps) = &mut evaluated_graph {
+                                    // The worker has released its isolated index.
+                                    std::sync::Arc::make_mut(deps).catch_up(wb, concurrent_edits.iter().copied());
+                                }
                                 self.dirty_recalc_seeds.extend(concurrent_edits);
                                 self.dirty_recalc_seeds.extend(take_partial_spill_reseeds());
                                 wb.calc_pending = !self.dirty_recalc_seeds.is_empty();
                                 SaveCalcAdoption::PartialAdopted
                             }
                             _ => {
+                                // A clean, independent sheet can be installed before the
+                                // partial pass asks for a retry. That does not certify the
+                                // worker's workbook-wide dynamic watches.
+                                if let Some(deps) = evaluated_graph.take() {
+                                    crate::recalc_sched::drop_large_deps_and_collect(deps);
+                                    if outcome == ApplyOutcome::NeedsFullRecalc {
+                                        self.needs_full = true;
+                                        wb.calc_pending = true;
+                                    }
+                                }
                                 if outcome == ApplyOutcome::NeedsIncrementalRetry {
                                     // The save finished for the captured generation only. Retain
                                     // its pending seeds as well as edits made during the save.
-                                    self.needs_full |= !pending.used_dirty_graph
+                                    self.needs_full |= !tracked_revs_ok || !pending.used_dirty_graph
                                         || self.dirty_recalc_seeds.is_empty();
                                     self.dirty_recalc_seeds.extend(concurrent_edits);
                                     wb.calc_pending = true;
@@ -3246,6 +3293,13 @@ impl DocumentTasks {
                     }
                     None => SaveCalcAdoption::None,
                 };
+                if let Some(deps) = evaluated_graph {
+                    if adoption != SaveCalcAdoption::None {
+                        self.save_poll_deps = Some(deps);
+                    } else {
+                        crate::recalc_sched::drop_large_deps_and_collect(deps);
+                    }
+                }
                 self.last_save_adoption = adoption;
                 let applied = adoption == SaveCalcAdoption::FullySynced;
                 if applied {

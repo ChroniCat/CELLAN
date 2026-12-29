@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 
 pub type CellKey = (usize, u32, u32);
 
+mod snapshot_reads;
+pub use snapshot_reads::SnapshotReads;
+
 /// Work needed to bring imported formula caches up to date.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenRecalc {
@@ -1945,6 +1948,12 @@ impl Deps {
 
     pub fn empty() -> Self {
         Deps::default()
+    }
+
+    /// Static graphs can be shared with a calculation worker. Dynamic formulas
+    /// also write watches through a shared reference, including their first evaluation.
+    pub fn has_dynamic_references(&self) -> bool {
+        !self.volatile_refs.is_empty() || !self.runtime_refs.is_empty()
     }
 
     /// Clone this dependency graph with an isolated `dynamic_watches` table (`OFFSET`/`INDIRECT`)

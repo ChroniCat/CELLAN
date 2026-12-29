@@ -1700,7 +1700,11 @@ pub(crate) fn start_compare_load(
     crate::bg_gate::spawn_named("cellan-compare-load", move || {
         let ask = |path: &std::path::Path, wrong| asker.ask(path, wrong);
         let loaded = sheetcore::other_book::load_workbook(&source, &ask)
-            .map(|(book, _)| Box::new(book))
+            .and_then(|(book, diag)| {
+                let cached = crate::open_formulas::diag_allows_cached_open(&diag);
+                sheetcore::formula::deps::SnapshotReads::comparison(book, diag, cached)
+            })
+            .map(Box::new)
             .map_err(|e| e.to_string());
         let _ = tx.send(loaded);
         if let Some(ctx) = wake {

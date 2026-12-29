@@ -2614,7 +2614,7 @@ pub(crate) fn range_get(a: &Arg, r: usize, c: usize) -> FValue {
 
 // Shift the decimal point in Excel's 15-significant-digit representation. Multiplying
 // the binary value by 100 first would turn an exact monetary 0.29 into 28.999… .
-fn truncate_decimal(n: f64, digits: f64) -> f64 {
+pub(crate) fn truncate_decimal(n: f64, digits: f64) -> f64 {
     if n == 0.0 { return n; }
     let digits = digits.trunc();
     let exponent = n.abs().log10().floor();
@@ -2638,7 +2638,7 @@ fn truncate_decimal(n: f64, digits: f64) -> f64 {
     format!("{truncated}e{exp}").parse().unwrap_or(n)
 }
 
-fn round_decimal(n: f64, digits: f64, up: bool) -> Result<f64, ErrKind> {
+pub(crate) fn round_decimal(n: f64, digits: f64, up: bool) -> Result<f64, ErrKind> {
     if !n.is_finite() || !digits.is_finite() {
         return Err(ErrKind::Num);
     }

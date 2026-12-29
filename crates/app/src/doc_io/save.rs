@@ -2332,6 +2332,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
         let picture_copy = check_picture_copy(c.tasks, c.doc, *c.doc_uid, *c.doc_gen);
         c.tasks.save_in_room = c.net.is_some();
         let poll_res = c.tasks.poll_save(c.wb);
+        if matches!(&poll_res, Some(Ok(_)))
+            && let Some(deps) = c.tasks.save_poll_deps.take()
+        {
+            crate::recalc_sched::replace_deps(&mut c.doc.calc.deps, deps);
+        }
         if picture_copy && c.tasks.saving.is_none() {
             match &poll_res {
                 Some(Ok(_)) => finish_picture_copy(c.doc),
@@ -2683,6 +2688,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             );
             doc.core.tasks.save_in_room = doc.core.net.is_some();
             if let Some(result) = doc.core.tasks.poll_save(&mut doc.core.wb) {
+                if result.is_ok() && let Some(deps) = doc.core.tasks.save_poll_deps.take() {
+                    crate::recalc_sched::replace_deps(&mut doc.state.calc.deps, deps);
+                }
                 if picture_copy && result.is_ok() {
                     finish_picture_copy(&mut doc.state);
                 }

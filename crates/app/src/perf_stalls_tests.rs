@@ -252,6 +252,8 @@ fn finish_adv(app: &mut SheetApp, d: &AdvFilterDlg) -> Result<String, String> {
     panic!("no outcome");
 }
 
+mod numeric_filter_client;
+
 #[test]
 fn advanced_filter_rejects_unknown_headers_without_editing_in_both_dialog_paths() {
     let _env = TestEnv::new("advanced-filter-unknown-header");
