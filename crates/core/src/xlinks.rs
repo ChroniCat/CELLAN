@@ -292,28 +292,41 @@ fn read_zip_part<R: std::io::Read + std::io::Seek>(
     crate::xlsx::sheets::decode_xml_part(bytes, name).ok()
 }
 
-fn with_attr_raw<T>(
+/// The cache attributes are unqualified even when the elements are prefixed.
+/// Keep the common numeric and A1 cases borrowed, decoding references once.
+fn with_cache_attr<T>(
     e: &quick_xml::events::BytesStart<'_>,
     key: &str,
     f: impl FnOnce(&str) -> T,
 ) -> Option<T> {
-    for a in e.attributes().flatten() {
-        if a.key.as_ref().rsplit(':').next() == Some(key) {
-            return Some(f(a.value.as_ref()));
-        }
+    let attr = e.attributes().flatten().find(|a| a.key.as_ref() == key)?;
+    let raw: &str = attr.value.as_ref();
+    Some(if raw.contains('&') {
+        f(&crate::model::xml_unescape(raw))
+    } else {
+        f(raw)
+    })
+}
+
+fn link_namespaces(uri: &str) -> Option<(&'static str, &'static str)> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+    match uri {
+        MAIN => Some((MAIN, crate::xml_scope::OFFICE_RELS)),
+        STRICT => Some((STRICT, crate::xml_scope::STRICT_RELS)),
+        // Legacy fragments without a default namespace.
+        "" => Some(("", crate::xml_scope::OFFICE_RELS)),
+        _ => None,
     }
-    None
 }
 
 /// 读取和另存共用同一对关系。与 inject_absolute_url 一样，只认 externalBook
 /// 下的 alternateUrls/absoluteUrl。到达缓存区前即停止，避免为定位关系构建整部件 DOM。
 fn parse_link_rids(xml: &str) -> (Option<String>, Option<String>) {
     use quick_xml::{NsReader, name::ResolveResult};
-    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    const STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
     const URL: &str = "http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021";
-    let mut main = MAIN;
-    let mut rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut main = "";
+    let mut rel = crate::xml_scope::OFFICE_RELS;
     let mut book_rid = None;
     let mut abs_rid = None;
     let mut r = NsReader::from_str(xml);
@@ -329,15 +342,8 @@ fn parse_link_rids(xml: &str) -> (Option<String>, Option<String>) {
             Event::Start(e) | Event::Empty(e) => {
                 let slot = match (depth, e.local_name().as_ref()) {
                     (0, "externalLink") if paired => {
-                        main = match uri {
-                            MAIN => MAIN,
-                            STRICT => {
-                                rel = "http://purl.oclc.org/ooxml/officeDocument/relationships";
-                                STRICT
-                            }
-                            "" => "",
-                            _ => break,
-                        };
+                        let Some(namespaces) = link_namespaces(uri) else { break };
+                        (main, rel) = namespaces;
                         None
                     }
                     (1, "externalBook") if uri == main => Some(&mut book_rid),
@@ -469,7 +475,33 @@ enum ExtCellType {
     Err,
 }
 
+impl ExtCellType {
+    fn value(self, text: &str) -> Value {
+        match self {
+            Self::Str => Value::Text(crate::xlsx::decode_xstring(text).as_ref().into()),
+            Self::Bool => Value::Bool(text.trim() == "1"),
+            Self::Err => crate::formula::ErrKind::from_text(text)
+                .map(Value::Error)
+                .unwrap_or_else(|| Value::Text(text.into())),
+            Self::Num => text.trim().parse::<f64>().map(Value::Number).unwrap_or(Value::Empty),
+        }
+    }
+}
+
 fn parse_link_part(xml: &str) -> ParsedPart {
+    use quick_xml::{NsReader, name::ResolveResult};
+    #[derive(Clone, Copy)]
+    enum Scope {
+        Document,
+        Link,
+        Book,
+        Sheets,
+        Names,
+        Set,
+        Sheet(usize),
+        Row(usize),
+        Cell((usize, u32, u32), ExtCellType),
+    }
     let (book_rid, abs_rid) = parse_link_rids(xml);
     let mut out = ParsedPart {
         sheets: Vec::new(),
@@ -478,121 +510,86 @@ fn parse_link_part(xml: &str) -> ParsedPart {
         abs_rid,
         cache: BTreeMap::new(),
     };
-    let mut r = Reader::from_str(xml);
-    let mut sheet_id: usize = 0;
-    let mut cur: Option<(u32, u32)> = None;
-    let mut cur_t = ExtCellType::Num;
-    let mut text = String::new();
-    let mut in_v = false;
-    loop {
-        match r.read_event() {
-            Ok(Event::Start(e)) => {
-                let qn = e.name();
-                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
-                match n {
-                    "sheetName" => {
-                        if let Some(v) = attr(&e, "val") {
-                            out.sheets.push(v);
-                        }
-                    }
-                    "definedName" => {
-                        if let Some(nm) = attr(&e, "name").filter(|s| !s.is_empty()) {
-                            let refers = attr(&e, "refersTo").unwrap_or_default();
-                            let sid =
-                                with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok()).flatten();
-                            out.defined_names.push((nm, sid, refers));
-                        }
-                    }
-                    "sheetData" => {
-                        sheet_id = with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok())
-                            .flatten()
-                            .unwrap_or(0);
-                    }
-                    "cell" => {
-                        cur = with_attr_raw(&e, "r", crate::a1::parse_cell).flatten();
-                        cur_t = with_attr_raw(&e, "t", |t| match t {
-                            "str" => ExtCellType::Str,
-                            "b" => ExtCellType::Bool,
-                            "e" => ExtCellType::Err,
-                            _ => ExtCellType::Num,
-                        })
-                        .unwrap_or(ExtCellType::Num);
-                    }
-                    "v" => {
-                        in_v = true;
-                        text.clear();
-                    }
-                    _ => {}
-                }
+    // Only descend through the native hierarchy down to cell. A vendor extension
+    // can contain even same-namespace descendants with identical local names.
+    let mut path = [Scope::Document; 7];
+    let mut depth = 0;
+    let mut main = "";
+    let mut reader = NsReader::from_str(xml);
+    while let Ok((ns, event)) = reader.read_resolved_event() {
+        let paired = matches!(event, Event::Start(_));
+        let e = match event {
+            Event::Start(e) | Event::Empty(e) => e,
+            Event::Eof => break,
+            Event::End(_) => {
+                if depth <= 1 { break; }
+                depth -= 1;
+                continue;
             }
-            Ok(Event::Empty(e)) => {
-                let qn = e.name();
-                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
-                match n {
-                    "sheetName" => {
-                        if let Some(v) = attr(&e, "val") {
-                            out.sheets.push(v);
-                        }
+            _ => continue,
+        };
+        let uri = match ns {
+            ResolveResult::Bound(n) => Some(n.0),
+            ResolveResult::Unbound => Some(""),
+            ResolveResult::Unknown(_) => None,
+        };
+        let local = e.local_name();
+        let child = if depth == 0 {
+            let Some((uri, _)) = uri.and_then(link_namespaces) else { break };
+            if !paired || local.as_ref() != "externalLink" { break; }
+            main = uri;
+            Some(Scope::Link)
+        } else if uri != Some(main) {
+            None
+        } else {
+            match (path[depth], local.as_ref()) {
+                (Scope::Link, "externalBook") => Some(Scope::Book),
+                (Scope::Book, "sheetNames") => Some(Scope::Sheets),
+                (Scope::Book, "definedNames") => Some(Scope::Names),
+                (Scope::Book, "sheetDataSet") => Some(Scope::Set),
+                (Scope::Sheets, "sheetName") => {
+                    if let Some(name) = with_cache_attr(&e, "val", str::to_owned) {
+                        out.sheets.push(name);
                     }
-                    "definedName" => {
-                        if let Some(nm) = attr(&e, "name").filter(|s| !s.is_empty()) {
-                            let refers = attr(&e, "refersTo").unwrap_or_default();
-                            let sid =
-                                with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok()).flatten();
-                            out.defined_names.push((nm, sid, refers));
-                        }
-                    }
-                    "sheetData" => {
-                        sheet_id = with_attr_raw(&e, "sheetId", |s| s.parse::<usize>().ok())
-                            .flatten()
-                            .unwrap_or(0);
-                    }
-                    _ => {}
+                    None
                 }
-            }
-            Ok(Event::Text(t)) => {
-                if in_v {
-                    let raw = t.as_ref();
-                    if raw.as_bytes().contains(&b'&') {
-                        text.push_str(&crate::model::xml_unescape(raw));
-                    } else {
-                        text.push_str(raw);
+                (Scope::Names, "definedName") => {
+                    if let Some(name) = with_cache_attr(&e, "name", str::to_owned).filter(|s| !s.is_empty()) {
+                        let refers = with_cache_attr(&e, "refersTo", str::to_owned).unwrap_or_default();
+                        let sheet = with_cache_attr(&e, "sheetId", |s| s.parse().ok()).flatten();
+                        out.defined_names.push((name, sheet, refers));
                     }
+                    None
                 }
-            }
-            Ok(Event::GeneralRef(e)) => {
-                if in_v {
-                    text.push_str(&crate::model::resolve_entity(e.as_ref()));
+                (Scope::Set, "sheetData") => {
+                    with_cache_attr(&e, "sheetId", |s| s.parse().ok()).flatten().map(Scope::Sheet)
                 }
-            }
-            Ok(Event::End(e)) => {
-                let qn = e.name();
-                let n = qn.as_ref().rsplit(':').next().unwrap_or("");
-                if n == "v" {
-                    if let Some((row, col)) = cur {
-                        let v = match cur_t {
-                            ExtCellType::Str => Value::Text(crate::xlsx::decode_xstring(&text).as_ref().into()),
-                            ExtCellType::Bool => Value::Bool(text.trim() == "1"),
-                            ExtCellType::Err => match crate::formula::ErrKind::from_text(&text) {
-                                Some(k) => Value::Error(k),
-                                None => Value::Text(text.as_str().into()),
-                            },
-                            ExtCellType::Num => text
-                                .trim()
-                                .parse::<f64>()
-                                .map(Value::Number)
-                                .unwrap_or(Value::Empty),
-                        };
-                        out.cache.insert((sheet_id, row, col), v);
-                    }
-                    in_v = false;
-                } else if n == "cell" {
-                    cur = None;
+                (Scope::Sheet(id), "row") => Some(Scope::Row(id)),
+                (Scope::Row(id), "cell") => {
+                    let pos = with_cache_attr(&e, "r", crate::a1::parse_cell).flatten();
+                    let kind = with_cache_attr(&e, "t", |s| match s {
+                        "str" => ExtCellType::Str,
+                        "b" => ExtCellType::Bool,
+                        "e" => ExtCellType::Err,
+                        _ => ExtCellType::Num,
+                    }).unwrap_or(ExtCellType::Num);
+                    pos.map(|(row, col)| Scope::Cell((id, row, col), kind))
                 }
+                (Scope::Cell(key, kind), "v") if paired => {
+                    let Ok(text) = crate::xml_scope::simple_text(|| reader.read_event()) else { break };
+                    out.cache.insert(key, kind.value(&text));
+                    continue;
+                }
+                _ => None,
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
+        };
+        if paired {
+            if let Some(child) = child {
+                depth += 1;
+                path[depth] = child;
+            } else if reader.read_to_end(e.name()).is_err() {
+                break;
+            }
         }
     }
     out
@@ -6696,6 +6693,101 @@ mod tests {
         assert!(matches!(p.cache.get(&(0, 0, 0)), Some(Value::Number(n)) if *n == 10.0));
         assert!(matches!(p.cache.get(&(0, 0, 1)), Some(Value::Text(t)) if t.as_ref() == "预算"));
         assert!(matches!(p.cache.get(&(1, 2, 2)), Some(Value::Bool(true))));
+    }
+
+    #[test]
+    fn offline_cache_266_decodes_each_native_scalar_once() {
+        let xml = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <externalBook><sheetNames><sheetName val="Sheet1"/></sheetNames>
+          <sheetDataSet><sheetData sheetId="0"><row r="1">
+            <cell r="A1"><v><![CDATA[72]]></v></cell>
+            <cell r="B1"><v>7<!--skip--><?next x?><![CDATA[.]]>&#50;</v></cell>
+            <cell r="C1" t="str"><v>East &amp; <![CDATA[&amp;<]]>_x0041_</v></cell>
+            <cell r="D1" t="b"><v><![CDATA[1]]></v></cell>
+            <cell r="E1" t="e"><v><![CDATA[#REF!]]></v></cell>
+            <cell r="F1"/><cell r="G1"><v>19</v></cell>
+          </row></sheetData></sheetDataSet></externalBook></externalLink>"#;
+        let p = parse_link_part(xml);
+        assert_eq!(p.cache.get(&(0, 0, 0)), Some(&Value::Number(72.)));
+        assert_eq!(p.cache.get(&(0, 0, 1)), Some(&Value::Number(7.2)));
+        assert_eq!(p.cache.get(&(0, 0, 2)), Some(&Value::text("East & &amp;<A")));
+        assert_eq!(p.cache.get(&(0, 0, 3)), Some(&Value::Bool(true)));
+        assert_eq!(p.cache.get(&(0, 0, 4)), Some(&Value::Error(crate::formula::ErrKind::Ref)));
+        assert_eq!(p.cache.get(&(0, 0, 6)), Some(&Value::Number(19.)));
+        assert_eq!(p.cache.len(), 6);
+    }
+
+    #[test]
+    fn offline_cache_266_ignores_extension_cells_and_same_uri_descendants() {
+        let xml = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:v="urn:vendor">
+          <externalBook><sheetNames><sheetName val="Sheet1"/></sheetNames>
+            <sheetDataSet><sheetData sheetId="0"><row r="1">
+              <cell r="A1"><v>72</v></cell>
+            </row></sheetData></sheetDataSet>
+          </externalBook>
+          <extLst><ext uri="urn:other">
+            <v:sheetData sheetId="0"><v:cell r="A1"><v:v>999</v:v></v:cell></v:sheetData>
+            <v:container><sheetNames><sheetName val="ghost"/></sheetNames>
+              <definedNames><definedName name="ghost" refersTo="1"/></definedNames>
+              <sheetDataSet><sheetData sheetId="0"><row r="1"><cell r="B1"><v>999</v></cell></row></sheetData></sheetDataSet>
+            </v:container>
+          </ext></extLst>
+        </externalLink>"#;
+        let p = parse_link_part(xml);
+        assert_eq!(p.cache.get(&(0, 0, 0)), Some(&Value::Number(72.)));
+        assert_eq!(p.cache.len(), 1);
+        assert_eq!(p.sheets, ["Sheet1"]);
+        assert!(p.defined_names.is_empty());
+    }
+
+    #[test]
+    fn offline_cache_266_matches_scoped_tags_and_unqualified_fields_for_both_dialects() {
+        for (main, rel) in [
+            ("http://schemas.openxmlformats.org/spreadsheetml/2006/main", crate::xml_scope::OFFICE_RELS),
+            ("http://purl.oclc.org/ooxml/spreadsheetml/main", crate::xml_scope::STRICT_RELS),
+        ] {
+            let xml = format!(r#"<s:externalLink xmlns:s="{main}" xmlns:x="{main}" xmlns:q="{rel}" xmlns:z="urn:vendor">
+              <x:externalBook q:id="rId5"><s:sheetNames>
+                <x:sheetName z:val="Fake" val="One"></x:sheetName><s:sheetName val="Two"/>
+              </s:sheetNames><s:definedNames>
+                <x:definedName z:name="Other" name="Rate" z:refersTo="42" refersTo="Two!A1" z:sheetId="0" sheetId="1"/>
+              </s:definedNames><s:sheetDataSet>
+                <s:sheetData z:sheetId="0" sheetId="1"><x:row r="1">
+                  <x:cell z:r="B1" r="A1" z:t="str"><s:v>72</s:v><z:v>999</z:v></x:cell>
+                  <x:cell r="A1" xmlns:x="urn:vendor"><s:v>987</s:v></x:cell>
+                  <x:cell r="C1"><s:v>18</s:v></x:cell>
+                </x:row></s:sheetData>
+                <s:sheetData sheetId="0"><x:row r="1"><s:cell r="A1"><x:v>28</x:v></s:cell></x:row></s:sheetData>
+              </s:sheetDataSet></x:externalBook></s:externalLink>"#);
+            let p = parse_link_part(&xml);
+            assert_eq!(p.book_rid.as_deref(), Some("rId5"));
+            assert_eq!(p.sheets, ["One", "Two"]);
+            assert_eq!(p.defined_names, [("Rate".to_owned(), Some(1), "Two!A1".to_owned())]);
+            assert_eq!(p.cache.len(), 3);
+            assert_eq!(p.cache.get(&(1, 0, 0)), Some(&Value::Number(72.)));
+            assert_eq!(p.cache.get(&(1, 0, 2)), Some(&Value::Number(18.)));
+            assert_eq!(p.cache.get(&(0, 0, 0)), Some(&Value::Number(28.)));
+        }
+    }
+
+    #[test]
+    fn offline_cache_266_legacy_fragments_keep_split_text_and_reject_rebound_children() {
+        let raw = r#"<externalLink><externalBook r:id="rId1">
+          <sheetNames><sheetName val="A&amp;B"/></sheetNames>
+          <sheetDataSet><sheetData sheetId="0"><row r="1">
+            <cell r="A1"><v>0<![CDATA[7]]><![CDATA[2]]>.0</v></cell>
+            <cell r="B1" t="str"><v>A<![CDATA[&]]>B&amp;C<![CDATA[D]]>E</v></cell>
+            <cell r="A1" xmlns="urn:vendor"><v>999</v></cell>
+            <cell r="C1"><v>18</v></cell>
+          </row></sheetData></sheetDataSet>
+        </externalBook></externalLink>"#;
+        let p = parse_link_part(raw);
+        assert_eq!(p.book_rid.as_deref(), Some("rId1"));
+        assert_eq!(p.sheets, ["A&B"]);
+        assert_eq!(p.cache.len(), 3);
+        assert_eq!(p.cache.get(&(0, 0, 0)), Some(&Value::Number(72.)));
+        assert_eq!(p.cache.get(&(0, 0, 1)), Some(&Value::text("A&B&CDE")));
+        assert_eq!(p.cache.get(&(0, 0, 2)), Some(&Value::Number(18.)));
     }
 
     #[test]

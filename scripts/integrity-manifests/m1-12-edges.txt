@@ -1,0 +1,6 @@
+# M1-12 #266. Read only native offline external values across aliases and CDATA.
+core-lib xlinks::tests::offline_cache_266_decodes_each_native_scalar_once
+core-lib xlinks::tests::offline_cache_266_ignores_extension_cells_and_same_uri_descendants
+core-lib xlinks::tests::offline_cache_266_matches_scoped_tags_and_unqualified_fields_for_both_dialects
+core-lib xlinks::tests::offline_cache_266_legacy_fragments_keep_split_text_and_reject_rebound_children
+app-bin edit_regression_tests::xml12_ui::offline_link_266_f9_and_resave_read_only_native_values_from_the_second_part
