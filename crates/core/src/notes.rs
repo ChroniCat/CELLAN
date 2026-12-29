@@ -1738,6 +1738,38 @@ mod tests {
     }
 
     #[test]
+    fn m309_note_boxes_at_the_sheet_edges_stay_inside_the_sheet() {
+        use crate::model::{Cell, CellRef, Value, Workbook};
+        let (bottom, right) = (crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edge-notes.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, Cell { value: Value::Number(19.0), formula: None });
+        let spots = [(2, 1), (bottom - 4, 1), (bottom - 3, 1), (bottom, 1), (2, right - 3),
+            (2, right - 2), (2, right), (bottom, right)];
+        for (r, c) in spots {
+            wb.sheets[0].notes.insert(CellRef::new(r, c),
+                Note { r, c, author: "核对".into(), text: format!("{r}/{c}") });
+        }
+        wb.sheets[0].notes_dirty = true;
+        crate::xlsx::save_atomic(&path, &wb).unwrap();
+        let vml = String::from_utf8(
+            crate::fixups::read_part_file(&path, "xl/drawings/vmlDrawing1.vml").unwrap()).unwrap();
+        let boxes: Vec<Vec<u32>> = vml.split("<x:Anchor>").skip(1)
+            .map(|t| t.split('<').next().unwrap().split(',').map(|n| n.trim().parse().unwrap()).collect())
+            .collect();
+        assert_eq!(boxes.len(), spots.len());
+        assert!(boxes.contains(&vec![2, 15, 2, 10, 4, 15, 6, 4]), "an ordinary note keeps its place");
+        for b in &boxes {
+            assert!(b[0] < b[4] && b[4] <= right && b[2] < b[6] && b[6] <= bottom, "{b:?}");
+        }
+        let back = crate::xlsx::load(&path).unwrap();
+        for (r, c) in spots {
+            assert_eq!(back.sheets[0].notes[&CellRef::new(r, c)].text, format!("{r}/{c}"));
+        }
+    }
+
+    #[test]
     fn clearing_last_note_preserves_the_next_type_declaration() {
         use crate::model::{Cell, CellRef, Value, Workbook};
         let dir = tempfile::tempdir().unwrap();
@@ -2616,15 +2648,17 @@ fn build_vml_with_notes(existing_vml: Option<&str>, items: &[(u32, u32, &Note)])
     {
         let shape_id = start_shape_id.saturating_add(idx);
         let z = start_z.saturating_add(idx);
-        let c1 = c.saturating_add(1);
-        let c2 = c.saturating_add(3);
-        let r2 = r.saturating_add(4);
+        // Excel refuses the whole workbook when a box ends outside the sheet, so a note at
+        // the bottom or right edge gets its box moved up or left.
+        let c2 = c.saturating_add(3).min(crate::sync::MAX_COLS - 1);
+        let r2 = r.saturating_add(4).min(crate::sync::MAX_ROWS - 1);
+        let (c1, r1) = (c2 - 2, r2 - 4);
         note_shapes.push_str(&format!(
             "<v:shape id=\"_x0000_s{shape_id}\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:{z};visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\">\
 <v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/>\
 <v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox>\
 <x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/>\
-<x:Anchor>{c1}, 15, {r}, 10, {c2}, 15, {r2}, 4</x:Anchor>\
+<x:Anchor>{c1}, 15, {r1}, 10, {c2}, 15, {r2}, 4</x:Anchor>\
 <x:AutoFill>False</x:AutoFill><x:Row>{r}</x:Row><x:Column>{c}</x:Column>\
 </x:ClientData></v:shape>"
         ));
