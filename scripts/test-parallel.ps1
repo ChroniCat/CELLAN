@@ -264,9 +264,42 @@ function Build-TestPrograms([string[]]$CargoArgs) {
     }
     foreach ($m in $messages) {
         if ($m.reason -cne 'compiler-artifact' -or !$m.executable -or !$m.profile.test) { continue }
+        if (@($m.target.kind) -ccontains 'example') { continue }
         $key = if ($m.target.name -ceq 'app') { 'app-bin' } elseif (@($m.target.kind) -contains 'lib') { 'core-lib' } else { "core-test:$($m.target.name)" }
         [pscustomobject]@{ Target = $key; Exe = [string]$m.executable; Dir = Split-Path -Parent ([string]$m.manifest_path) }
     }
+}
+
+function Get-CoreTestTargets {
+    $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $json = (& $cargo metadata --no-deps --locked --offline --format-version 1 2>$null) -join ''; $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $previous }
+    if ($code) { throw "cargo metadata failed ($code)" }
+    $core = @(($json | ConvertFrom-Json).packages | Where-Object { $_.name -ceq 'sheetcore' })
+    $names = @($core.targets | Where-Object { @($_.kind) -ccontains 'test' } | ForEach-Object { $_.name })
+    if (!$names.Count) { throw 'No sheetcore test targets found' }
+    $names
+}
+
+# A doc test needs a fenced or indented block in a doc comment. This digest covers every
+# line that could open one, with the line before it, because that decides how an
+# indented line is read. Empty means the source has forms this check does not follow.
+function Get-DocBlockDigest {
+    $unknown = [regex]'(?m)/\*[*!][^*/]|/\*[*!]\r?$|#!?\[.*\bdoc\s*=|^\s*doc\s*=\s*("|r#|\w+!)'
+    $opener = [regex]'(?m)^[ \t]*//[/!](.*(```|~~~)| *\t| {4,}\S).*$'
+    $files = [string[]]@([IO.Directory]::GetFiles((Join-Path $repo 'crates/core/src'), '*.rs', 'AllDirectories'))
+    [Array]::Sort($files, [StringComparer]::Ordinal)
+    $found = New-Object Text.StringBuilder
+    foreach ($file in $files) {
+        $text = [IO.File]::ReadAllText($file)
+        if ($unknown.IsMatch($text)) { return '' }
+        foreach ($m in $opener.Matches($text)) {
+            $start = if ($m.Index -gt 1) { $text.LastIndexOf("`n", $m.Index - 2) + 1 } else { 0 }
+            [void]$found.Append([IO.Path]::GetFileName($file)).Append("`n").Append($text, $start, $m.Index + $m.Length - $start).Append("`n")
+        }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($found.ToString()))) } finally { $sha.Dispose() }
 }
 
 function Get-TestNames([object]$Program) {
@@ -330,9 +363,20 @@ try {
     $dirty = [bool](& git status --porcelain)
 
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $programs = @()
-    if ($Suite -ne 'app') { $programs += @(Build-TestPrograms @('test', '--locked', '--offline', '-p', 'sheetcore')) }
-    if ($Suite -ne 'core') { $programs += @(Build-TestPrograms @('test', '--locked', '--offline', '-p', 'app', '--no-default-features', '--features', 'glow', '--bin', 'app')) }
+    # The app's dependencies switch on extra features in crates that sheetcore also uses,
+    # so two cargo commands compile sheetcore twice and run one after the other.
+    # One command for both compiles it once and lets the app start without waiting for
+    # the core test programs. Its app program is the one a separate app build produces.
+    # Core tests are named one by one because --tests would add the app's window test,
+    # which is not part of this run. Examples are compiled but not run, as before.
+    $coreTargets = @('--lib', '--examples') + @(Get-CoreTestTargets | ForEach-Object { '--test', $_ })
+    $appTargets = @('--bin', 'app')
+    $packages, $targets = switch ($Suite) {
+        'core' { @('-p', 'sheetcore'), $coreTargets }
+        'app' { @('-p', 'app', '--no-default-features', '--features', 'glow'), $appTargets }
+        'all' { @('-p', 'sheetcore', '-p', 'app', '--no-default-features', '--features', 'app/glow'), ($coreTargets + $appTargets) }
+    }
+    $programs = @(Build-TestPrograms (@('test', '--locked', '--offline') + $packages + $targets))
     if (!$programs.Count) { throw 'No test programs were built' }
     $buildSeconds = $timer.Elapsed.TotalSeconds
     Write-Host ("Built {0} test programs in {1:F1}s" -f $programs.Count, $buildSeconds)
@@ -406,13 +450,22 @@ try {
     $duplicates = @($results | Where-Object { !$seen.Add("$($_.Target)`t$($_.Name)") })
     $lost = @($tests | Where-Object { !$seen.Contains("$($_.Target)`t$($_.Name)") })
 
+    # Doc tests need another build of sheetcore, so a run that found none is reused until
+    # a comment that could hold one changes.
     $docs = 'not run'
     if ($Suite -ne 'app' -and !$Filter.Count) {
-        $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        try { $docOutput = @(& $cargo test --locked --offline -p sheetcore --doc 2>&1 | ForEach-Object { $_.ToString() }); $docCode = $LASTEXITCODE }
-        finally { $ErrorActionPreference = $previous }
-        $docs = [string](@($docOutput -cmatch '^test result: ') | Select-Object -Last 1)
-        if ($docCode -or !$docs) { $docOutput | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }; $anomalies += "doc tests failed ($docCode)" }
+        $docsFile = Join-Path $stateDir 'no-doc-tests.txt'
+        $digest = Get-DocBlockDigest
+        if ($digest -and (Test-Path -LiteralPath $docsFile) -and [IO.File]::ReadAllText($docsFile) -ceq $digest) {
+            $docs = 'none in the source (doc comments unchanged since the last doc test run)'
+        } else {
+            $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { $docOutput = @(& $cargo test --locked --offline -p sheetcore --doc 2>&1 | ForEach-Object { $_.ToString() }); $docCode = $LASTEXITCODE }
+            finally { $ErrorActionPreference = $previous }
+            $docs = [string](@($docOutput -cmatch '^test result: ') | Select-Object -Last 1)
+            if ($docCode -or !$docs) { $docOutput | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }; $anomalies += "doc tests failed ($docCode)" }
+            elseif ($digest -and $docs -cmatch '^test result: ok\. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out') { [IO.File]::WriteAllText($docsFile, $digest) }
+        }
     }
     $testSeconds = $timer.Elapsed.TotalSeconds
 
