@@ -72,6 +72,8 @@ pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 pub(crate) const CELL_FLOAT_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请改用「提取为浮动图片（保留原格）」，或等所有成员升级后再转换";
+pub(crate) const FILTER_TIME_NEEDS_UPGRADE: &str =
+    "当前协作版本不支持时分秒筛选，请所有成员升级后重试";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
@@ -124,6 +126,7 @@ pub(super) struct ShiftJournal {
     used_sheet_tab_tx: bool,
     used_canvas_object_tx: bool,
     used_chart_filter_sync: bool,
+    used_filter_time: bool,
     used_sheet_filter_sync: bool,
     used_peer_eq_meta_sync: bool,
     used_table_tx: bool,
@@ -346,6 +349,7 @@ pub(super) struct PreparedOverlayIntro {
     pub(super) key: OverlayCacheKey,
     pub(super) has_cell_images: bool,
     pub(super) has_chart_filters: bool,
+    pub(super) has_filter_time: bool,
     pub(super) legacy_v190_err: Option<&'static str>,
     pending_media_index: Option<Arc<PendingMediaIndex>>,
     body: Mutex<PreparedOverlayBody>,
@@ -372,6 +376,7 @@ impl PreparedOverlayIntro {
             key,
             has_cell_images,
             has_chart_filters,
+            has_filter_time: overlay.has_filter_time(),
             legacy_v190_err,
             pending_media_index,
             body: Mutex::new(PreparedOverlayBody::Pending(Box::new(overlay))),
@@ -2205,6 +2210,9 @@ impl CellShiftHost {
                 "房间中有旧版本客户端，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
         }
+        if patch.needs_filter_time() && !roster.supports_filter_time() {
+            return Err(FILTER_TIME_NEEDS_UPGRADE.into());
+        }
         if patch.needs_chart_filter_sync() && !roster.all_peers_have_cap(|c| c.supports_chart_filter_sync()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级客户端后再使用或修改图表筛选".into(),
@@ -3370,6 +3378,7 @@ impl CellShiftHost {
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
         journal.used_chart_filter_sync |= canonical.needs_chart_filter_sync();
+        journal.used_filter_time |= canonical.needs_filter_time();
         journal.used_table_tx |= matches!(*canonical, RoomTxPatch::Table(_));
         journal.used_delete_row_intervals_tx |=
             matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
@@ -4677,6 +4686,9 @@ impl CellShiftHost {
         }
     }
 
+    pub(super) fn note_filter_time(&self) {
+        lock_unpoison(&self.transactions).used_filter_time = true;
+    }
     pub(super) fn note_sheet_filter_sync(&self) {
         lock_unpoison(&self.transactions).used_sheet_filter_sync = true;
     }
@@ -4720,6 +4732,9 @@ impl CellShiftHost {
                 }
                 if j.used_canvas_object_tx && !caps.supports_canvas_object_tx() {
                     return Err("该房间已编辑形状、图表或图片，请升级客户端后加入".into());
+                }
+                if j.used_filter_time && !caps.supports_filter_time() {
+                    return Err("该房间已使用时分秒筛选，请升级客户端后加入".into());
                 }
                 if j.used_chart_filter_sync && !caps.supports_chart_filter_sync() {
                     return Err("该房间已使用图表筛选同步，请升级客户端后加入".into());
@@ -4800,6 +4815,12 @@ impl CellShiftHost {
             let check_prepared = |prepared: &PreparedOverlayIntro| -> Result<(), String> {
                 if !caps.table_image_sync && prepared.has_cell_images {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                }
+                if !caps.supports_filter_time()
+                    && (prepared.has_filter_time
+                        || lock_unpoison(&self.transactions).used_filter_time)
+                {
+                    return Err("此工作簿含时分秒筛选，请升级客户端后加入".into());
                 }
                 if !caps.supports_chart_filter_sync() && prepared.has_chart_filters {
                     return Err("此工作簿含图表筛选配置，请升级客户端后加入".into());
@@ -5278,6 +5299,9 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
+        }
+        if patch.needs_filter_time() && !self.supports_filter_time() {
+            return Err(FILTER_TIME_NEEDS_UPGRADE.into());
         }
         if patch.needs_chart_filter_sync() && !self.supports_chart_filter_sync() {
             return Err(
@@ -7217,5 +7241,99 @@ mod shift_journal_tests {
             Err(e) => e,
         };
         assert!(gen12_err.contains("升级"), "unexpected gen12 error: {gen12_err}");
+    }
+
+    #[test]
+    fn timed_filter_join_and_mixed_publication_reject_before_watermark() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::sort_filter::{DateClock, DateGroupItem, Filter};
+        use sheetcore::sync::{Cursor, ProtocolCapabilities, SheetMetaKind};
+
+        fn seed(filter: Option<Filter>) -> Net {
+            let (host, _) = crate::net::tests::host_for_test(1, "Local", "TimeFilter", "synthetic");
+            let mut wb = sheetcore::Workbook::new_blank();
+            wb.fixture_sheet_mut(0).filter = filter;
+            host.seed_snapshot(
+                &sheetcore::sync::Peer::new(1),
+                &wb,
+                Cursor {
+                    site: 1,
+                    name: "Local".into(),
+                    color: 1,
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    end_row: None,
+                    end_col: None,
+                },
+            );
+            host
+        }
+        let _env = crate::test_env::TestEnv::new("m2-time-filter-journal");
+        let mut gen13 = ProtocolCapabilities::current_with_transport(true, true);
+        gen13.protocol_gen = 13;
+        assert!(gen13.supports_sheet_filter_sync());
+        assert!(!gen13.supports_filter_time());
+        let mut day = Filter::new(0, 0, 4, 1);
+        day.date_groups.insert(
+            0,
+            vec![DateGroupItem {
+                year: 2024,
+                month: Some(1),
+                day: Some(1),
+                clock: DateClock::Unspecified,
+            }],
+        );
+        let mut timed = day.clone();
+        timed.date_groups.get_mut(&0).unwrap()[0].clock = DateClock::Second(9, 0, 30);
+
+        // Unedited source file: the portable overlay itself governs admission, even at seq 0.
+        for (criteria, allowed) in [(day.clone(), true), (timed.clone(), false)] {
+            let host = seed(Some(criteria));
+            let shift = host.shift_host.as_ref().unwrap();
+            assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+            let order = lock_unpoison(&shift.order);
+            let result = shift.capture_intro(order, 3, gen13);
+            match result {
+                Ok((_, intro)) => {
+                    assert!(allowed);
+                    assert!(
+                        intro.overlay.is_some(),
+                        "positive case must actually have an overlay"
+                    );
+                }
+                Err(e) => assert!(!allowed && e.contains("时分秒"), "{e}"),
+            }
+        }
+
+        let host = seed(None);
+        let shift = host.shift_host.as_ref().unwrap();
+        // Normal live sender + synthetic roster, no forged messages or changes to the host model.
+        let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+        let (sender, _low_prio) = LiveSender::new(queue, Arc::new(AtomicBool::new(false)));
+        {
+            let mut r = lock_unpoison(&shift.roster);
+            r.peers.insert(2, (100, sender, Weak::new()));
+            r.set_peer_caps(2, 100, gen13);
+            r.refresh_senders_snapshot();
+        }
+        assert!(host.supports_sheet_filter_sync());
+        assert!(!host.supports_filter_time());
+        let original = lock_unpoison(&shift.wm).seq;
+        let set = SheetMetaKind::sheet_filter(None, Some(&timed));
+        let clear = SheetMetaKind::table_filter("Records", timed.range, Some(&timed), None);
+        assert!(!host.broadcast_sheet_meta(0, set.clone()));
+        assert!(!host.publish_sheet_filter(0, None, Some(set), true));
+        assert!(!host.publish_table_filter(0, None, Some(clear), true));
+        assert_eq!(lock_unpoison(&shift.wm).seq, original);
+        assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+        assert!(host.publish_sheet_filter(
+            0,
+            None,
+            Some(SheetMetaKind::sheet_filter(None, Some(&day))),
+            true
+        ));
+        assert_eq!(lock_unpoison(&shift.wm).seq, original + 1);
+        assert!(!lock_unpoison(&shift.transactions).used_filter_time);
     }
 }

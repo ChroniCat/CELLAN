@@ -2828,3 +2828,93 @@ fn pivot_made_in_the_room_is_saved_once_after_a_guest_takes_over() {
         guest.leave_session();
     }
 }
+
+use crate::test_env::FixtureSheets as _;
+
+#[test]
+fn named_formulatext_updates_without_a_direct_reader() {
+    let env = crate::test_env::TestEnv::new("named-formula-meta");
+    env.sc("SC_AUTO_SHARE", "0");
+    for branch in ["name", "indirect", "direct", "both", "unrelated"] {
+        let mut w = Workbook::new_blank();
+        w.fixture_sheet_mut(0).name = "Data".into();
+        w.sheets.push(sheetcore::Sheet::new("NoReaders"));
+        let hidden = w.styles.intern(sheetcore::style::CellStyle {
+            hidden: true,
+            ..Default::default()
+        });
+        let f = |s: &str| Cell {
+            formula: Some(s.into()),
+            value: Value::Empty,
+        };
+        w.fixture_sheet_mut(0).set(0, 1, f("=1+2"));
+        w.fixture_sheet_mut(0).set_style(0, 1, hidden);
+        w.names
+            .push(("ExprText".into(), None, "FORMULATEXT(Data!$B$1)".into()));
+        w.names.push(("NestedText".into(), None, "ExprText".into()));
+        let reader = match branch {
+            "direct" => "=IFERROR(LEN(FORMULATEXT(B1)),-1)",
+            "indirect" => "=IFERROR(LEN(NestedText),-1)",
+            _ => "=IFERROR(LEN(ExprText),-1)",
+        };
+        w.fixture_sheet_mut(0).set(0, 2, f(reader));
+        w.fixture_sheet_mut(0).set(0, 3, f("=C1*10"));
+        if branch == "both" {
+            w.fixture_sheet_mut(0).set(0, 4, f("=LEN(FORMULATEXT(C1))"));
+        }
+        let mut a = make_app_with_wb(w);
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        a.recalc_all_and_deps_adaptive();
+        let values = |w: &Workbook| [2, 3].map(|c| w.sheet(0).value(0, c));
+        assert_eq!(values(&a.wb), [4., 40.].map(Value::Number));
+        let sheet = usize::from(branch == "unrelated");
+        // Protection changes do not enter the ordinary undo stack. Change it
+        // explicitly in both directions via the same workbook command.
+        let protection = Box::new(sheetcore::protection::SheetProtection {
+            sheet: true,
+            ..Default::default()
+        });
+        let depth = a.undo.depth();
+        for (i, on) in [true, false, true].into_iter().enumerate() {
+            let op = sheetcore::sync::SheetMetaKind::SheetProtection {
+                before: (!on).then(|| protection.clone()),
+                after: on.then(|| protection.clone()),
+                before_ranges: Vec::new(),
+                after_ranges: Vec::new(),
+                password: None,
+            };
+            assert!(a.commit_peer_eq_meta(sheet, "设置工作表状态", op).unwrap());
+            let start = Instant::now();
+            while a.tasks.recalc_pending() || a.doc.calc.bg_recalc_rx.is_some() {
+                a.poll_silent_recalc();
+                a.start_silent_recalc(&egui::Context::default());
+                assert!(start.elapsed() < Duration::from_secs(15));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(a.undo.depth(), depth, "{branch}/{i}");
+            assert_eq!(a.wb.sheet(sheet).protection.is_some(), on);
+            let live = values(&a.wb);
+            assert_eq!(
+                live,
+                (if on && sheet == 0 {
+                    [-1., -10.]
+                } else {
+                    [4., 40.]
+                })
+                .map(Value::Number),
+                "{branch}/{i}"
+            );
+            let mut forced = a.wb.clone();
+            sheetcore::formula::recalc_all_force(&mut forced);
+            assert_eq!(values(&forced), live);
+            let path = env.path(&format!("formula-text-{branch}-{i}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut reopened = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(values(&reopened), live);
+            sheetcore::formula::recalc_all_force(&mut reopened);
+            assert_eq!(values(&reopened), live);
+        }
+    }
+}

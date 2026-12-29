@@ -773,6 +773,8 @@ pub(crate) fn parse_layout_with_palettes(
                         let mut year: Option<i32> = None;
                         let mut month: Option<u32> = None;
                         let mut day: Option<u32> = None;
+                        let (mut hour, mut minute, mut second) =
+                            (None::<u8>, None::<u8>, None::<u8>);
                         let mut grouping = String::new();
                         for a in e.attributes().flatten() {
                             let k = a.key.as_ref();
@@ -783,17 +785,42 @@ pub(crate) fn parse_layout_with_palettes(
                                 month = v.parse().ok();
                             } else if k == "day" {
                                 day = v.parse().ok();
+                            } else if k == "hour" {
+                                hour = v.parse().ok().filter(|&h| h <= 23);
+                            } else if k == "minute" {
+                                minute = v.parse().ok().filter(|&m| m <= 59);
+                            } else if k == "second" {
+                                second = v.parse().ok().filter(|&s| s <= 59);
                             } else if k == "dateTimeGrouping" {
                                 grouping = v;
                             }
                         }
                         if let Some(y) = year {
-                            let item = match grouping.as_str() {
-                                "year" => crate::sort_filter::DateGroupItem { year: y, month: None, day: None },
-                                "month" => crate::sort_filter::DateGroupItem { year: y, month, day: None },
-                                _ => crate::sort_filter::DateGroupItem { year: y, month, day },
+                            use crate::sort_filter::{DateClock, DateGroupItem};
+                            let clock = match (grouping.as_str(), month, day, hour, minute, second)
+                            {
+                                ("hour", Some(_), Some(_), Some(h), _, _) => DateClock::Hour(h),
+                                ("minute", Some(_), Some(_), Some(h), Some(m), _) => {
+                                    DateClock::Minute(h, m)
+                                }
+                                ("second", Some(_), Some(_), Some(h), Some(m), Some(s)) => {
+                                    DateClock::Second(h, m, s)
+                                }
+                                ("hour" | "minute" | "second", ..) => continue,
+                                _ => DateClock::Unspecified,
                             };
-                            af_date_groups.entry(key).or_default().push(item);
+                            if grouping == "year" {
+                                month = None;
+                            }
+                            if grouping == "month" || grouping == "year" {
+                                day = None;
+                            }
+                            af_date_groups.entry(key).or_default().push(DateGroupItem {
+                                year: y,
+                                month,
+                                day,
+                                clock,
+                            });
                         }
                     }
                 } else if in_filter && tag == "colorFilter" {

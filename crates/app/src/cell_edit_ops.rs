@@ -1043,6 +1043,9 @@ pub(crate) fn adjust_format_decimals(fmt: &str, delta: i32) -> Option<String> {
 }
 
 fn adjust_section_decimals(sec: &str, delta: i32) -> Option<String> {
+    if sheetcore::style::is_fraction_section(sec) || sheetcore::style::is_date_format(sec) {
+        return None;
+    }
     let mut in_quote = false;
     let mut in_bracket = false;
     let mut dot_byte: Option<usize> = None;
@@ -1058,6 +1061,12 @@ fn adjust_section_decimals(sec: &str, delta: i32) -> Option<String> {
             '"' if !in_bracket => in_quote = !in_quote,
             '[' if !in_quote => in_bracket = true,
             ']' if !in_quote => in_bracket = false,
+            'e' | 'E' if !in_quote && !in_bracket && last_int_digit_end.is_some() => {
+                let exponent = &sec.as_bytes()[i + 1..];
+                if matches!(exponent, [b'+' | b'-', b'0' | b'#' | b'?', ..]) {
+                    break;
+                }
+            }
             '.' if !in_quote && !in_bracket && dot_byte.is_none() => {
                 dot_byte = Some(i);
             }
@@ -2929,7 +2938,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             for &m in &matching_merges {
                 host.sync_merge_edit(si, m, false);
             }
-            // 取消合并完全不修改任何单元格的值或公式：绝不触发同步 Deps::build 与全表 recalc_all
+            // 普通区域不重算。提交入口按溢出范围判断取消合并是否解除了阻挡。
             *host.ctx_mut().status = "已取消合并".into();
         } else {
             *host.ctx_mut().status = "所选区域没有合并单元格".into();
@@ -3084,18 +3093,19 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             },
             rich_notes,
             false,
-            sheetcore::tx::RecalcScope::None,
+            if removed_coords.is_empty() {
+                sheetcore::tx::RecalcScope::None
+            } else {
+                sheetcore::tx::RecalcScope::Cells(
+                    removed_coords.iter().map(|&(r, c)| (si, r, c)).collect(),
+                )
+            },
             false,
             true,
         );
     }
     host.sync_local_cell_ops_live(si, &removed_coords);
     host.queue_or_broadcast_merge(si, (r1, c1, r2, c2), true);
-    if !removed_coords.is_empty() {
-        let touched: Vec<(usize, u32, u32)> =
-            removed_coords.iter().map(|&(r, c)| (si, r, c)).collect();
-        host.fast_recalc_cells(&touched);
-    }
     {
         let ctx = host.ctx_mut();
         ctx.wb.dirty = true;
@@ -3253,7 +3263,13 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
             },
             rich_notes,
             false,
-            sheetcore::tx::RecalcScope::None,
+            if cleared_keys.is_empty() {
+                sheetcore::tx::RecalcScope::None
+            } else {
+                sheetcore::tx::RecalcScope::Cells(
+                    cleared_keys.iter().map(|&(r, c)| (si, r, c)).collect(),
+                )
+            },
             false,
             true,
         );
@@ -3265,11 +3281,6 @@ pub(crate) fn merge_across(host: &mut impl CellStyleHost) {
                     host.sync_merge_edit(si, (r, vc1, r, vc2), true);
                 }
             }
-        }
-        if !cleared_keys.is_empty() {
-            let touched: Vec<(usize, u32, u32)> =
-                cleared_keys.iter().map(|&(r, c)| (si, r, c)).collect();
-            host.fast_recalc_cells(&touched);
         }
         host.set_repeat_action(RepeatAction::MergeAcross);
         *host.ctx_mut().status = format!("已跨越合并 {vis_rows} 行");
@@ -4129,6 +4140,11 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             }
             return;
         }
+        host.ctx_mut().wb.normalize_displayed_format_targets(
+            si,
+            original.sheet(si),
+            changes.iter().map(|d| (d.row, d.col)),
+        );
         if !host.submit_room_paste(original, false, false) {
             return;
         }

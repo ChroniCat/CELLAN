@@ -766,7 +766,16 @@ fn show_condition(
     });
     let dates = f.date_groups.get(&col).filter(|d| !d.is_empty()).map(|dates| {
         dates.iter().map(|d| match (d.month, d.day) {
-            (Some(m), Some(day)) => format!("{}-{m:02}-{day:02}", d.year),
+            (Some(m), Some(day)) => {
+                use sheetcore::sort_filter::DateClock;
+                let date = format!("{}-{m:02}-{day:02}", d.year);
+                match d.clock {
+                    DateClock::Unspecified => date,
+                    DateClock::Hour(h) => format!("{date} {h:02}"),
+                    DateClock::Minute(h, m) => format!("{date} {h:02}:{m:02}"),
+                    DateClock::Second(h, m, s) => format!("{date} {h:02}:{m:02}:{s:02}"),
+                }
+            }
             (Some(m), None) => format!("{}-{m:02}", d.year),
             _ => d.year.to_string(),
         })

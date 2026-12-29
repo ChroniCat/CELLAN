@@ -3105,8 +3105,22 @@ fn scan_formula_field_refs(
 }
 
 fn calc_formula_workbook() -> &'static crate::model::Workbook {
-    static WB: std::sync::OnceLock<crate::model::Workbook> = std::sync::OnceLock::new();
-    WB.get_or_init(crate::model::Workbook::new_blank)
+    use crate::model::{DateSystem, Workbook};
+    use std::sync::OnceLock;
+    // The pivot worker has entered the source epoch already. eval_formula
+    // enters the evaluator workbook's epoch again, including for DATE/TODAY.
+    static EXCEL_1900: OnceLock<Workbook> = OnceLock::new();
+    static EXCEL_1904: OnceLock<Workbook> = OnceLock::new();
+    let epoch = crate::formula::current_date_system();
+    let slot = match epoch {
+        DateSystem::D1900 => &EXCEL_1900,
+        DateSystem::D1904 => &EXCEL_1904,
+    };
+    slot.get_or_init(|| {
+        let mut wb = Workbook::new_blank();
+        wb.date_system = epoch;
+        wb
+    })
 }
 
 fn is_ident_boundary(ch: char) -> bool {
@@ -13795,6 +13809,15 @@ fn try_compute_table_with_preagg(
 
     // 11. 空单元格与错误值替换（含回退路径计算项行）
     if !opts.empty_cell_text.is_empty() || opts.error_cell_text.is_some() {
+        let empty = (!opts.empty_cell_text.is_empty()).then(|| {
+            opts.empty_cell_text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(Value::Number)
+                .unwrap_or_else(|| Value::text(opts.empty_cell_text.as_str()))
+        });
         for (ri, line) in grid.rows.iter_mut().enumerate() {
             let rk = row_kinds_data.get(ri).copied().unwrap_or(PivotRowKind::Detail);
             if matches!(
@@ -13806,11 +13829,9 @@ fn try_compute_table_with_preagg(
             ) {
                 for c in row_label_cols..line.len() {
                     match &line[c] {
-                        Value::Empty if !opts.empty_cell_text.is_empty() => {
-                            if let Ok(n) = opts.empty_cell_text.trim().parse::<f64>() {
-                                line[c] = Value::Number(n);
-                            } else {
-                                line[c] = Value::Text(opts.empty_cell_text.clone().into());
+                        Value::Empty => {
+                            if let Some(value) = &empty {
+                                line[c] = value.clone();
                             }
                         }
                         Value::Error(_) if opts.error_cell_text.is_some() => {
@@ -18579,5 +18600,110 @@ mod tests {
             build_rect_changed_coords_fast(0, &snap, &sh, big_rect),
             vec![(0, 25_000, 15)]
         );
+    }
+
+    #[test]
+    fn missing_cross_points_require_finite_numbers_or_preserve_literal_text() {
+        use crate::pivot::Agg;
+        use crate::pivot_multi::{AxisField, PivotSpec2, ShowAs, ValueField};
+        use crate::{Cell, Sheet, Value, Workbook, xlsx};
+        use std::io::Read;
+        for (raw, expected) in [
+            ("NaN", Value::text("NaN")),
+            ("1e309", Value::text("1e309")),
+            ("N/A", Value::text("N/A")),
+            ("0", Value::Number(0.)),
+            ("", Value::Empty),
+            ("2.5", Value::Number(2.5)),
+        ] {
+            let mut w = Workbook::new_blank();
+            let s = w.sheet_mut(0);
+            s.name = "Data".into();
+            for (r, row) in [
+                [
+                    Value::text("Store"),
+                    Value::text("Region"),
+                    Value::text("Sales"),
+                ],
+                [
+                    Value::text("Main"),
+                    Value::text("East"),
+                    Value::Number(100.),
+                ],
+                [
+                    Value::text("Flag"),
+                    Value::text("West"),
+                    Value::Number(200.),
+                ],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for (c, value) in row.into_iter().enumerate() {
+                    s.set(
+                        r as u32,
+                        c as u32,
+                        Cell {
+                            value,
+                            formula: None,
+                        },
+                    );
+                }
+            }
+            let mut p = PivotTableModel::new(
+                "Sales".into(),
+                s.name.clone(),
+                Some(s.identity()),
+                1,
+                (0, 0),
+                PivotSpec2 {
+                    source: (0, 0, 2, 2),
+                    rows: vec![AxisField::plain(0)],
+                    cols: vec![AxisField::plain(1)],
+                    values: vec![ValueField {
+                        col: 2,
+                        agg: Agg::Sum,
+                        show_as: ShowAs::Normal,
+                        label: None,
+                        base: None,
+                    }],
+                    filters: vec![],
+                    layout: Default::default(),
+                },
+            );
+            w.sheets.push(Sheet::new("Report"));
+            p.options.auto_expand_source = false;
+            p.options.auto_refresh = false;
+            p.options.empty_cell_text = raw.into();
+            p.ensure_ext_synced();
+            let mut cp = compute_table_with_styles(w.sheet(0), &w.styles, &p);
+            assert_eq!(cp.grid.rows[0][0], Value::text("Flag"));
+            assert_eq!(cp.grid.rows[0][1], expected, "{raw}");
+            assert_eq!(cp.grid.rows[1][2], expected, "{raw}");
+            assert_eq!(cp.grid.rows[2][3], Value::Number(300.));
+            p.rect = write_table_styled(&mut w.sheets[1], &mut w.styles, p.anchor, &cp, &p);
+            cp.meta.rect = p.rect;
+            p.last_meta = cp.meta;
+            p.last_source_rev = w.sheet(0).cell_revision();
+            p.modified = true;
+            w.pivots.push(p);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("missing.xlsx");
+            xlsx::save_atomic(&path, &w).unwrap();
+            let mut xml = String::new();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            archive
+                .by_name("xl/worksheets/sheet2.xml")
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert!(!xml.contains("#NUM!"));
+            let opened = xlsx::load(&path).unwrap();
+            for b in [&w, &opened] {
+                assert_eq!(b.sheet(1).value(2, 1), expected);
+                assert_eq!(b.sheet(1).value(3, 2), expected);
+                assert_eq!(b.sheet(1).value(4, 3), Value::Number(300.));
+            }
+        }
     }
 }

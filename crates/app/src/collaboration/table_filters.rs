@@ -106,6 +106,7 @@ impl SheetApp {
             return;
         };
         let author = Some((site, conn, revision));
+        let unsupported_time = kind.needs_filter_time() && !net.supports_filter_time();
         match &kind {
             SheetMetaKind::TableFilter {
                 name,
@@ -122,7 +123,8 @@ impl SheetApp {
                     return;
                 };
                 let current = sh.filter_for_range(*range);
-                if current.map(OverlayFilter::capture).as_ref() != before.as_deref()
+                if unsupported_time
+                    || current.map(OverlayFilter::capture).as_ref() != before.as_deref()
                     || sh
                         .protection
                         .as_ref()
@@ -146,7 +148,8 @@ impl SheetApp {
                     net.publish_sheet_filter(sheet, author, None, false);
                     return;
                 }
-                if !net.supports_sheet_filter_sync()
+                if unsupported_time
+                    || !net.supports_sheet_filter_sync()
                     || !self.wb.check_sheet_filter_cas(
                         sheet,
                         before.as_deref(),

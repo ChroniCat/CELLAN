@@ -190,6 +190,8 @@ pub struct SplitPlan {
     pub skipped_hidden: usize,
     /// 识别到的表尾里有内容的行数，没带进结果时也计入
     pub footer_rows: usize,
+    // PartBuilder can run without an ambient workbook, including on a worker.
+    date_system: DateSystem,
     rows: Vec<u32>,
     /// 每张结果表顶部都要保留的源行（闭区间）
     kept: Option<(u32, u32)>,
@@ -970,6 +972,7 @@ pub fn plan_split(
     Ok(SplitPlan {
         request: req.clone(),
         groups,
+        date_system: sys,
         data_rows: start,
         skipped_totals: totals,
         skipped_blank,
@@ -1299,6 +1302,7 @@ impl<'a> PartBuilder<'a> {
             return sh;
         }
         let mut wb = Workbook::new_blank();
+        wb.date_system = self.plan.date_system;
         wb.sheets[0] = sh;
         for (r, c) in live {
             let value = fvalue_to_value(crate::formula::eval_cell(&wb, 0, r, c));

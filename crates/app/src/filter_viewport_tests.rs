@@ -1345,3 +1345,269 @@ fn cross_feature_filter_jump_tightens_scrollbar_and_blank_col_delete_preserves_a
         "right-click cell filter must simultaneously tighten vertical scrollbar extent"
     );
 }
+
+use crate::test_env::FixtureSheets as _;
+
+fn settle_filter_numbers(a: &mut SheetApp, ctx: &egui::Context) {
+    crate::audit_history_tests::wait(
+        a,
+        "calc",
+        |a| a.tasks.recalc_pending() || a.doc.calc.bg_recalc_rx.is_some(),
+        |a| {
+            a.poll_silent_recalc();
+            a.start_silent_recalc(ctx);
+        },
+    );
+}
+
+fn load_filter_numbers(path: &std::path::Path, ctx: &egui::Context) -> Box<SheetApp> {
+    let mut a = make_app(ctx);
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    a.app.prefs.backup_enabled = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.local_history = false;
+    a.open_path(path.to_path_buf());
+    crate::audit_history_tests::wait(
+        &mut a,
+        "open",
+        |a| a.tasks.open_rx.is_some() || a.tasks.open_aux_rx.is_some(),
+        |a| {
+            a.poll_open();
+        },
+    );
+    settle_filter_numbers(&mut a, ctx);
+    assert!(a.net.is_none());
+    assert_eq!(a.wb.path.as_deref(), Some(path));
+    a
+}
+
+fn enter_other_criterion(
+    a: &mut SheetApp,
+    ctx: &egui::Context,
+    last: u32,
+    col: u32,
+    op: CmpOp,
+    t: &str,
+) {
+    open_popup_loaded(a, ctx, (0, 0, last, 1), col);
+    a.dialogs.data.filter_popup.as_mut().unwrap().crit_dlg =
+        Some((op, String::new(), String::new()));
+    for _ in 0..3 {
+        let _ = run_filter_frame(a, ctx, vec![]);
+    }
+    let _ = run_filter_frame(a, ctx, vec![egui::Event::Text(t.into())]);
+    assert_eq!(
+        a.dialogs
+            .data
+            .filter_popup
+            .as_ref()
+            .unwrap()
+            .crit_dlg
+            .as_ref()
+            .unwrap()
+            .1,
+        t
+    );
+    let shown = run_filter_frame(a, ctx, vec![]);
+    let _ = click_pos(a, ctx, find_label_center(&shown, "确定"));
+    assert!(a.dialogs.data.filter_popup.is_none());
+    settle_filter_numbers(a, ctx);
+}
+
+fn check_filter_numbers(a: &SheetApp, mask: &str, expected: f64) {
+    let s = a.wb.sheet(0);
+    let actual = (1..=mask.len() as u32)
+        .map(|r| {
+            if s.hidden_rows_user.contains(&r) {
+                'U'
+            } else if s.hidden_rows.contains(&r) {
+                'F'
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    assert_eq!(actual, mask);
+    for c in [3, 4] {
+        assert_eq!(s.value(0, c), Value::Number(expected));
+    }
+}
+
+#[test]
+fn custom_text_equality_survives_same_display_number_and_edit_after_xls_reopen() {
+    use crate::audit_history_tests::{save, type_in};
+    use sheetcore::{Workbook, xlsx};
+    let env = crate::test_env::TestEnv::new("m2-filter-xls");
+    env.sc("SC_AUTO_SHARE", "0");
+    assert!(!sheetcore::office_compat::enabled());
+    for (case, ext, label, fmt) in [
+        ("pct", "xls", "50%", "0%"),
+        ("money", "xls", "0.50 USD", r#"0.00" USD""#),
+        ("plain", "xls", "50%", "General"),
+        ("pct", "xlsx", "50%", "0%"),
+    ] {
+        let p = env.path(&format!("{case}.{ext}"));
+        let ctx = egui::Context::default();
+        let mut w = Workbook::new_blank();
+        let sid = w.styles.intern(CellStyle {
+            format: fmt.into(),
+            ..Default::default()
+        });
+        let s = w.fixture_sheet_mut(0);
+        s.set(0, 0, cell_text("Category"));
+        s.set(0, 1, cell_text("Cost"));
+        s.set(1, 0, cell_text(label));
+        s.set(2, 0, cell_num(0.5));
+        s.set_style(2, 0, sid);
+        s.set(3, 0, cell_num(7.));
+        for (r, n) in [(1, 100.), (2, 800.), (3, 70.)] {
+            s.set(r, 1, cell_num(n));
+        }
+        for (c, op) in [(3, 9), (4, 109)] {
+            s.set(
+                0,
+                c,
+                Cell {
+                    formula: Some(format!("=SUBTOTAL({op},B2:B4)").into()),
+                    value: Value::Empty,
+                },
+            );
+        }
+        s.filter = Some(Filter::new(0, 0, 3, 1));
+        s.filter_dirty = true;
+        sheetcore::formula::recalc_all_force(&mut w);
+        xlsx::save_atomic(&p, &w).unwrap();
+        let mut a = load_filter_numbers(&p, &ctx);
+        if fmt != "General" {
+            assert_eq!(a.wb.display_cell(0, 2, 0), label);
+        }
+        enter_other_criterion(&mut a, &ctx, 3, 0, CmpOp::Eq, label);
+        check_filter_numbers(&a, "-FF", 100.);
+        save(&mut a);
+        assert!(!a.wb.dirty);
+        drop(a);
+        let mut a = load_filter_numbers(&p, &ctx);
+        check_filter_numbers(&a, "-FF", 100.);
+        type_in(&mut a, 1, 1, "125");
+        settle_filter_numbers(&mut a, &ctx);
+        check_filter_numbers(&a, "-FF", 125.);
+        save(&mut a);
+        assert!(!a.wb.dirty);
+        drop(a);
+        let mut a = load_filter_numbers(&p, &ctx);
+        check_filter_numbers(&a, "-FF", 125.);
+        if ext == "xlsx" {
+            env.retain_xlsx("268-pct-xlsx", &p);
+        }
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        assert!(a.clear_filter_criteria());
+        settle_filter_numbers(&mut a, &ctx);
+        check_filter_numbers(&a, "---", 995.);
+    }
+}
+
+#[test]
+fn date_groups_keep_hour_minute_and_second_when_another_column_is_filtered() {
+    use sheetcore::{Workbook, fixups, xlsx};
+    let env = crate::test_env::TestEnv::new("m2-filter-time");
+    env.sc("SC_AUTO_SHARE", "0");
+    assert!(!sheetcore::office_compat::enabled());
+    let sheet = "xl/worksheets/sheet1.xml";
+    let xml = |path: &std::path::Path| {
+        String::from_utf8(fixups::read_part_file(path, sheet).unwrap()).unwrap()
+    };
+    for (level, attrs, mask, sum) in [
+        ("day", "", "----F", 1050.),
+        ("hour", r#" hour="9""#, "---FF", 350.),
+        ("minute", r#" hour="9" minute="0""#, "--FFF", 300.),
+        (
+            "second",
+            r#" hour="9" minute="0" second="30""#,
+            "-FFFF",
+            100.,
+        ),
+    ] {
+        let p = env.path(&format!("dates-{level}.xlsx"));
+        let ctx = egui::Context::default();
+        let mut w = Workbook::new_blank();
+        let sid = w.styles.intern(CellStyle {
+            format: "yyyy-mm-dd hh:mm:ss".into(),
+            ..Default::default()
+        });
+        let s = w.fixture_sheet_mut(0);
+        s.set(0, 0, cell_text("Timestamp"));
+        s.set(0, 1, cell_text("Cost"));
+        for (r, secs, n) in [
+            (1, 32430., 100.),
+            (2, 32440., 200.),
+            (3, 34200., 50.),
+            (4, 54000., 700.),
+            (5, 118830., 800.),
+        ] {
+            s.set(r, 0, cell_num(45292. + secs / 86400.));
+            s.set_style(r, 0, sid);
+            s.set(r, 1, cell_num(n));
+        }
+        for (c, op) in [(3, 9), (4, 109)] {
+            s.set(
+                0,
+                c,
+                Cell {
+                    formula: Some(format!("=SUBTOTAL({op},B2:B6)").into()),
+                    value: Value::Number(sum),
+                },
+            );
+        }
+        xlsx::save_atomic(&p, &w).unwrap();
+        let mut text = xml(&p).replace("<sheetPr>", r#"<sheetPr filterMode="1">"#);
+        for (i, m) in mask.chars().enumerate() {
+            if m != 'F' {
+                continue;
+            }
+            let token = format!("<row r=\"{}\"", i + 2);
+            assert_eq!(text.matches(&token).count(), 1);
+            text = text.replace(&token, &format!("{token} hidden=\"1\""));
+        }
+        let filter = format!(
+            r#"<autoFilter ref="A1:B6"><filterColumn colId="0"><filters><dateGroupItem year="2024" month="1" day="1"{attrs} dateTimeGrouping="{level}"/></filters></filterColumn></autoFilter>"#
+        );
+        assert_eq!(text.matches("</sheetData>").count(), 1);
+        text = text.replace("</sheetData>", &format!("</sheetData>{filter}"));
+        fixups::write_parts(&p, &[(sheet.to_string(), text.into_bytes())]).unwrap();
+        let mut a = load_filter_numbers(&p, &ctx);
+        check_filter_numbers(&a, mask, sum);
+        enter_other_criterion(&mut a, &ctx, 5, 1, CmpOp::Gt, "5");
+        check_filter_numbers(&a, mask, sum);
+        crate::audit_history_tests::save(&mut a);
+        assert!(!a.wb.dirty);
+        drop(a);
+        let saved = xml(&p);
+        let start = saved
+            .split("<dateGroupItem")
+            .nth(1)
+            .unwrap()
+            .split('>')
+            .next()
+            .unwrap();
+        assert!(start.contains(&format!("dateTimeGrouping=\"{level}\"")));
+        for attr in attrs.split_ascii_whitespace() {
+            assert!(start.contains(attr), "{start}");
+        }
+        let mut a = load_filter_numbers(&p, &ctx);
+        check_filter_numbers(&a, mask, sum);
+        env.retain_xlsx(&format!("294-{level}"), &p);
+        // The XML proves >5 persisted. >100 actually removes rows; verify the intersection.
+        let (narrow, amount) = match level {
+            "day" => ("F-F-F", 900.),
+            "hour" | "minute" => ("F-FFF", 200.),
+            "second" => ("FFFFF", 0.),
+            _ => unreachable!(),
+        };
+        enter_other_criterion(&mut a, &ctx, 5, 1, CmpOp::Gt, "100");
+        check_filter_numbers(&a, narrow, amount);
+        enter_other_criterion(&mut a, &ctx, 5, 1, CmpOp::Gt, "5");
+        check_filter_numbers(&a, mask, sum);
+    }
+}

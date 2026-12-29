@@ -752,6 +752,8 @@ pub(super) struct StatsKey {
     sheet: u64,
     cells: sheetcore::store::CellVersion,
     style_revision: u64,
+    // Only an evaluated filter can turn merge membership into row visibility.
+    filter_merges: Option<u64>,
     rows: u64,
     visibility: (u64, u64),
     rects: StatsRects,
@@ -812,6 +814,9 @@ impl StatsKey {
         if self.document != doc
             || self.sheet != live.identity
             || self.style_revision != live.display_style_revision()
+            || self
+                .filter_merges
+                .is_some_and(|rev| rev != live.merges.revision())
             || !self.matches_selection_raw(rects)
         {
             return false;
@@ -855,6 +860,11 @@ impl StatsKey {
             }
         }
         if self.cells != *live.cell_version() {
+            if self.filter_merges.is_some() && !live.merges.is_empty() {
+                // A merged criterion may resolve to a cell outside the selected
+                // filter column or row. Recheck in the worker, not on the frame.
+                return false;
+            }
             let Some(old) = source else { return false; };
             // Avoid synchronous UI-thread multi-thousand rect scan; let StatsWorker recompute.
             if rects.len() > 64 {
@@ -900,6 +910,9 @@ impl StatsKey {
         if self.document != doc
             || self.sheet != live.identity
             || self.style_revision != live.display_style_revision()
+            || self
+                .filter_merges
+                .is_some_and(|rev| rev != live.merges.revision())
             || !self.matches_selection_indexed(sel_idx)
         {
             return false;
@@ -943,6 +956,11 @@ impl StatsKey {
             }
         }
         if self.cells != *live.cell_version() {
+            if self.filter_merges.is_some() && !live.merges.is_empty() {
+                // A merged criterion may resolve to a cell outside the selected
+                // filter column or row. Recheck in the worker, not on the frame.
+                return false;
+            }
             let Some(old) = source else { return false; };
             let rects = sel_idx.all_sorted_raw();
             if rects.len() > 64 {
@@ -981,6 +999,9 @@ impl StatsKey {
 /// 与统计快照一起共享单元格、行和列样式的 COW 存储，继承样式在后台按相同优先级解析。
 fn stats_snapshot(sheet: &sheetcore::Sheet, with_filter: bool) -> std::sync::Arc<sheetcore::Sheet> {
     let mut snapshot = sheet.selection_stats_snapshot_with_filter(with_filter);
+    if with_filter {
+        snapshot.merges = sheet.merges.clone();
+    }
     snapshot.styles = sheet.styles.clone();
     snapshot.row_styles = sheet.row_styles.clone();
     snapshot.col_styles = sheet.col_styles.clone();
@@ -1195,6 +1216,7 @@ impl SheetApp {
             sheet: sheet.identity,
             cells: sheet.cell_version().clone(),
             style_revision: sheet.display_style_revision(),
+            filter_merges: has_active_filter.then(|| sheet.merges.revision()),
             rows: sheet.rows.revision(),
             visibility: (
                 sheet.hidden_rows.revision(),
@@ -1282,9 +1304,11 @@ impl SheetApp {
         if offload && self.caches.stats_job.is_some() {
             return crate::i18n::pick("计算中…", "Calculating…").into();
         }
+        let has_active_filter = stats_filters(sheet, rects).next().is_some();
         let key = StatsKey {
             document: self.doc_uid, sheet: sheet.identity, cells: sheet.cell_version().clone(),
             style_revision: sheet.display_style_revision(),
+            filter_merges: has_active_filter.then(|| sheet.merges.revision()),
             rows: sheet.rows.revision(), visibility: (sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision()),
             rects: StatsRects::Raw(rects.to_vec()), filters: if !offload { stats_filters(sheet, rects).cloned().collect() } else { Vec::new() },
         };
@@ -1295,7 +1319,7 @@ impl SheetApp {
             return result;
         }
         if self.caches.stats_job.is_none() {
-            let snapshot = stats_snapshot(sheet, stats_filters(sheet, rects).next().is_some());
+            let snapshot = stats_snapshot(sheet, has_active_filter);
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker = self.caches.stats_worker.get_or_insert_with(StatsWorker::new);
             let id = worker.submit(
@@ -1412,6 +1436,9 @@ impl SheetApp {
             let same_doc_sheet = key.document == self.doc_uid
                 && key.sheet == sh.identity
                 && key.style_revision == sh.display_style_revision()
+                && key
+                    .filter_merges
+                    .is_none_or(|rev| rev == sh.merges.revision())
                 && key.cells == *sh.cell_version()
                 && key.rows == sh.rows.revision()
                 && key.visibility
@@ -3353,5 +3380,95 @@ mod perf_tests {
         app.sel_end = (0, 1);
         app.clip_paste(false, None);
         assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(30429.64));
+    }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn merged_filter_stats_agree_across_background_cutoff() {
+        use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+        let env = crate::test_env::TestEnv::new("stats-merge-filter");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _ = crate::i18n::sync_current_lang(crate::i18n::AppLang::ZhCn);
+        let ctx = egui::Context::default();
+        for mode in ["merged", "plain", "unfiltered", "hidden"] {
+            for split in [false, true] {
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                a.app.autosave = false;
+                a.doc.collab.auto_share = false;
+                a.workspace.show_start = false;
+                a.workspace.has_open_workbook = true;
+                let t = |s: &str| Cell {
+                    formula: None,
+                    value: Value::text(s),
+                };
+                let n = |v| Cell {
+                    formula: None,
+                    value: Value::Number(v),
+                };
+                let s = a.wb.fixture_sheet_mut(0);
+                s.set(0, 0, t("Tag"));
+                s.set(0, 1, t("Amount"));
+                s.set(1, 0, t("A"));
+                s.set(1, 1, n(10.));
+                s.set(2, 1, n(20.));
+                if mode == "plain" {
+                    s.set(2, 0, t("A"));
+                } else {
+                    s.merges.push((1, 0, 2, 0));
+                }
+                if mode == "hidden" {
+                    s.set(3, 0, t("B"));
+                    s.set(3, 1, n(999.));
+                }
+                if mode != "unfiltered" {
+                    let mut filter = Filter::new(0, 0, if mode == "hidden" { 3 } else { 2 }, 1);
+                    filter.criteria.insert(0, Criterion::new(CmpOp::Eq, "A"));
+                    s.filter = Some(filter);
+                }
+                a.recalc_filter_hidden();
+                assert!(!a.wb.sheet(0).hidden_rows.contains(&2));
+                assert_eq!(a.wb.sheet(0).hidden_rows.contains(&3), mode == "hidden");
+                a.sel = (1, 1);
+                let mut baseline = String::new();
+                for area in [2u32, 4096, 4097] {
+                    if split && area > 2 {
+                        a.sel_end = (2, 1);
+                        // The rest is disjoint and empty, the two input amounts stay selected.
+                        a.doc.view.extra_sel = vec![(6, 1, area + 3, 1)];
+                        a.doc.view.bump_extra_sel_rev();
+                    } else {
+                        a.sel_end = (area, 1);
+                    }
+                    let mut label = a.selection_stats_label_cached(&ctx, 255);
+                    assert_eq!(
+                        super::is_calculating_stat_label(&label),
+                        area > 4096,
+                        "{mode}/{area}/{split}"
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while super::is_calculating_stat_label(&label) {
+                        assert!(std::time::Instant::now() < deadline);
+                        label = a.selection_stats_label_cached(&ctx, 255);
+                        std::thread::yield_now();
+                    }
+                    let parts: Vec<_> = label.split("    ").collect();
+                    for item in [
+                        "平均值: 15",
+                        "计数: 2",
+                        "数值计数: 2",
+                        "求和: 30",
+                        "最小值: 10",
+                        "最大值: 20",
+                    ] {
+                        assert!(parts.contains(&item), "{mode}/{area}/{split} {label}");
+                    }
+                    if area == 2 {
+                        baseline = label.clone();
+                    }
+                    assert_eq!(label, baseline);
+                }
+            }
+        }
     }
 }

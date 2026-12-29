@@ -4746,6 +4746,8 @@ struct InnerCaches {
     recalc_dynamic_watches: Option<(
         Vec<crate::store::CellVersion>,
         Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>,
+        crate::model::DateSystem,
+        i64,
     )>,
 }
 
@@ -4902,19 +4904,37 @@ impl SharedLookup {
         &self,
         versions: Vec<crate::store::CellVersion>,
         watches: Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>,
+        ctx: super::functions::EvalCtx,
     ) {
         if let Ok(mut guard) = self.0.caches.lock() {
-            guard.recalc_dynamic_watches = Some((versions, watches));
+            let day = ctx
+                .now_snapshot
+                .filter(|v| v.is_finite())
+                .map_or(0, |v| v.floor() as i64);
+            guard.recalc_dynamic_watches = Some((versions, watches, ctx.date_system, day));
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn get_recalc_dynamic_watches(
         &self,
         wb: &crate::Workbook,
     ) -> Option<Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>> {
+        self.recalc_snapshot(wb).map(|(watches, _)| watches)
+    }
+
+    /// Calculation day and dynamic reads belong to the very same accepted
+    /// calculation. A superseded clone cannot certify a different book.
+    pub(super) fn recalc_snapshot(
+        &self,
+        wb: &crate::Workbook,
+    ) -> Option<(
+        Arc<FxHashMap<super::deps::CellKey, super::deps::DynamicWatch>>,
+        i64,
+    )> {
         let guard = self.0.caches.lock().ok()?;
-        let (versions, watches) = guard.recalc_dynamic_watches.as_ref()?;
-        if versions.len() != wb.sheets.len() {
+        let (versions, watches, epoch, day) = guard.recalc_dynamic_watches.as_ref()?;
+        if *epoch != wb.date_system || versions.len() != wb.sheets.len() {
             return None;
         }
         for (v, sh) in versions.iter().zip(wb.sheets.iter()) {
@@ -4922,7 +4942,7 @@ impl SharedLookup {
                 return None;
             }
         }
-        Some(watches.clone())
+        Some((watches.clone(), *day))
     }
 
     /// Returns true if a warm `SharedCondColumn` (even from a prior snapshot or prior tail length)

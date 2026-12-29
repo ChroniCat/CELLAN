@@ -680,6 +680,15 @@ pub struct OverlayFilter {
 }
 
 impl OverlayFilter {
+    pub fn uses_filter_time(&self) -> bool {
+        self.date_groups
+            .iter()
+            .any(|(_, groups)| groups.iter().any(|g| !g.clock.is_unspecified()))
+    }
+
+    pub(crate) fn table_uses_filter_time(t: &Table) -> bool {
+        t.filter.as_deref().is_some_and(Filter::uses_filter_time)
+    }
     pub fn capture(f: &Filter) -> Self {
         let mut allows: Vec<(u32, Vec<String>)> = f
             .allows
@@ -791,7 +800,8 @@ impl OverlayFilter {
             && self
                 .date_groups
                 .iter()
-                .all(|(c, _)| *c < crate::sync::MAX_COLS)
+                .all(|(c, groups)| *c < crate::sync::MAX_COLS
+                    && groups.iter().all(DateGroupItem::valid_clock))
             && self
                 .color_filters
                 .iter()
@@ -2042,6 +2052,15 @@ impl CellShiftOverlay {
                 .cell_image_metas
                 .as_ref()
                 .is_some_and(|metas| !metas.is_empty())
+    }
+
+    pub fn has_filter_time(&self) -> bool {
+        self.sheets.iter().any(|s| {
+            s.filter
+                .as_ref()
+                .is_some_and(OverlayFilter::uses_filter_time)
+                || s.tables.iter().any(OverlayFilter::table_uses_filter_time)
+        })
     }
 
     #[inline]

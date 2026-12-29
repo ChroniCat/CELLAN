@@ -1672,7 +1672,7 @@ pub(crate) fn show_options_dialog(
                             } else {
                                 0.001
                             };
-                            if ui_kit::spin(ui, &mut max_change, 1e-10, 1e6, 0.0001, 96.0)
+                            if ui_kit::spin_exact(ui, &mut max_change, 1e-10, 1e6, 0.0001, 96.0)
                                 && max_change.is_finite()
                                 && max_change > 0.0
                             {
@@ -2688,5 +2688,148 @@ mod tests {
         assert!(en_texts.contains("Win11 Mica Backdrop"), "{en_texts}");
 
         i18n::set_current_lang(i18n::AppLang::ZhCn);
+    }
+
+    #[test]
+    fn iterative_options_keep_unedited_submicro_change_and_commit_a_smaller_delta() {
+        use egui::{Event as E, Modifiers as M};
+        use sheetcore::{Workbook, xlsx};
+        let env = crate::test_env::TestEnv::new("m2-options-submicro");
+        let pointer = |pos, pressed| E::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: M::NONE,
+        };
+        let key = |key, pressed, modifiers| E::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        for (case, initial, typed, want) in [
+            ("blur", 1e-7, None, 1e-7),
+            ("tiny", 1e-10, Some("0.0000000002"), 2e-10),
+            ("normal", 0.001, Some("0.002"), 0.002),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let mut wb = Workbook::new_blank();
+            wb.calc_iterate = true;
+            wb.calc_max_iterations = 100;
+            wb.calc_max_change = initial;
+            let mut open = true;
+            let mut tab = 2u8;
+            let mut prefs = ui_prefs::UiPrefs::default();
+            let mut autosave = false;
+            let mut ec = ErrorCheckOptions::default();
+            let mut manual = false;
+            let mut actions = Vec::new();
+            let mut t = 0.;
+            let mut frame = |events: Vec<E>| {
+                t += 0.05;
+                let modifiers = match events.first() {
+                    Some(E::Key { modifiers, .. }) => *modifiers,
+                    _ => M::NONE,
+                };
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(1024., 720.),
+                        )),
+                        time: Some(t),
+                        events,
+                        modifiers,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let mut octx = OptionsCtx {
+                            open: &mut open,
+                            tab: &mut tab,
+                            prefs: &mut prefs,
+                            autosave: &mut autosave,
+                            ec: &mut ec,
+                            manual_calc: &mut manual,
+                            wb_calc_manual: &mut wb.calc_manual,
+                            calc_iterate: &mut wb.calc_iterate,
+                            calc_max_iterations: &mut wb.calc_max_iterations,
+                            calc_max_change: &mut wb.calc_max_change,
+                            my_name: "Test",
+                            wheel_scroll_lines: 3,
+                            has_wb_path: false,
+                        };
+                        actions.extend(show_options_dialog(ctx, &mut octx));
+                    },
+                )
+            };
+            for _ in 0..4 {
+                let _ = frame(vec![]);
+            }
+            fn right(shape: &egui::Shape) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t)
+                        if matches!(t.galley.text(), "最大误差" | "Maximum Change") =>
+                    {
+                        Some(t.pos + egui::vec2(t.galley.size().x, t.galley.size().y / 2.))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(right),
+                    _ => None,
+                }
+            }
+            let out = frame(vec![]);
+            let label = out
+                .shapes
+                .iter()
+                .find_map(|s| right(&s.shape))
+                .expect("visible Maximum Change label");
+            let p = label + egui::vec2(28., 0.);
+            let _ = frame(vec![E::PointerMoved(p)]);
+            for down in [true, false] {
+                let _ = frame(vec![pointer(p, down)]);
+            }
+            let _ = frame(vec![]);
+            let edit_id = ctx
+                .memory(|m| m.focused())
+                .expect("maximum change text editor must have focus");
+            if let Some(text) = typed {
+                for down in [true, false] {
+                    let _ = frame(vec![key(egui::Key::A, down, M::COMMAND | M::CTRL)]);
+                }
+                let _ = frame(vec![E::Text(text.into())]);
+                for down in [true, false] {
+                    let _ = frame(vec![key(egui::Key::Enter, down, M::NONE)]);
+                }
+            } else {
+                let q = label - egui::vec2(12., 0.);
+                let _ = frame(vec![E::PointerMoved(q)]);
+                for down in [true, false] {
+                    let _ = frame(vec![pointer(q, down)]);
+                }
+            }
+            let _ = frame(vec![]);
+            assert!(!ctx.memory(|m| m.has_focus(edit_id)));
+            drop(frame);
+            assert_eq!(wb.calc_max_change, want, "{case}");
+            assert_eq!(wb.calc_max_iterations, 100);
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, OptionsAction::CalcSettingsChanged)),
+                typed.is_some()
+            );
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, OptionsAction::RecalcAll)),
+                typed.is_some()
+            );
+            let path = env.path(&format!("max-change-{case}.xlsx"));
+            xlsx::save_atomic(&path, &wb).unwrap();
+            let read = xlsx::load(&path).unwrap();
+            assert!(read.calc_iterate);
+            assert_eq!(read.calc_max_change, want);
+        }
     }
 }

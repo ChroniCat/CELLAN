@@ -13236,8 +13236,18 @@ mod tests {
             flt.date_groups.insert(
                 0,
                 vec![
-                    crate::sort_filter::DateGroupItem { year: 2026, month: Some(11), day: None },
-                    crate::sort_filter::DateGroupItem { year: 2025, month: None, day: None },
+                    crate::sort_filter::DateGroupItem {
+                        year: 2026,
+                        month: Some(11),
+                        day: None,
+                        clock: Default::default(),
+                    },
+                    crate::sort_filter::DateGroupItem {
+                        year: 2025,
+                        month: None,
+                        day: None,
+                        clock: Default::default(),
+                    },
                 ],
             );
             flt.color_filters
@@ -13253,8 +13263,18 @@ mod tests {
         let back = load(&path).expect("reload fresh");
         let flt = back.sheet(0).filter.as_ref().expect("filter preserved");
         let mut expected_dates = vec![
-            crate::sort_filter::DateGroupItem { year: 2025, month: None, day: None },
-            crate::sort_filter::DateGroupItem { year: 2026, month: Some(11), day: None },
+            crate::sort_filter::DateGroupItem {
+                year: 2025,
+                month: None,
+                day: None,
+                clock: Default::default(),
+            },
+            crate::sort_filter::DateGroupItem {
+                year: 2026,
+                month: Some(11),
+                day: None,
+                clock: Default::default(),
+            },
         ];
         expected_dates.sort();
         assert_eq!(flt.date_groups.get(&0), Some(&expected_dates));
@@ -13277,6 +13297,7 @@ mod tests {
                     year: 2026,
                     month: Some(11),
                     day: Some(25),
+                    clock: Default::default(),
                 }],
             );
             f.color_filters
@@ -13293,6 +13314,7 @@ mod tests {
                 year: 2026,
                 month: Some(11),
                 day: Some(25),
+                clock: Default::default(),
             }])
         );
         assert_eq!(

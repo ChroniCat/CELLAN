@@ -4445,16 +4445,17 @@ fn size_combo_with_host(
     let mut esc_cancelled = false;
     {
         let (size_buf, size_menu, font_menu) = host.compact_size_combo_state_mut();
+        let edited = sid.with("size_edited");
         if !ui.memory(|m| m.has_focus(sid)) && !ui_kit::text_edit_context_menu_open(ui.ctx(), sid) {
+            ui.ctx().data_mut(|d| d.remove_temp::<bool>(edited));
             if rc.size_mixed {
                 if !size_buf.is_empty() {
                     size_buf.clear();
                 }
             } else {
-                let want_i = cur.size.round() as i32;
-                if size_buf.parse::<i32>().ok() != Some(want_i) {
+                if size_buf.parse::<f32>().ok() != Some(cur.size) {
                     size_buf.clear();
-                    let _ = std::fmt::Write::write_fmt(size_buf, format_args!("{want_i}"));
+                    let _ = std::fmt::Write::write_fmt(size_buf, format_args!("{}", cur.size));
                 }
             }
         }
@@ -4520,18 +4521,34 @@ fn size_combo_with_host(
             *size_menu = !*size_menu;
             *font_menu = false;
         }
+        if sr.changed() {
+            ui.ctx().data_mut(|d| d.insert_temp(edited, true));
+        }
         enter_pick = if ui_kit::text_edit_enter_submitted(ui, &sr) {
             ui.ctx().input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             });
             ui.memory_mut(|m| m.surrender_focus(sid));
-            size_buf.trim().parse::<f32>().ok().map(|v| v.clamp(6.0, 409.0))
+            // Enter on a merely focused field must not apply the active cell's
+            // size to an entire mixed selection. An explicit edit of that same
+            // size remains meaningful for other cells in the selection.
+            let changed = ui
+                .ctx()
+                .data_mut(|d| d.remove_temp::<bool>(edited))
+                .unwrap_or(false);
+            size_buf
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| changed && v.is_finite())
+                .map(|v| v.clamp(6.0, 409.0))
         } else {
             None
         };
         if (size_focused || sr.lost_focus())
             && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
+            ui.ctx().data_mut(|d| d.remove_temp::<bool>(edited));
             ui.memory_mut(|m| m.surrender_focus(sid));
             *size_menu = false;
             esc_cancelled = true;

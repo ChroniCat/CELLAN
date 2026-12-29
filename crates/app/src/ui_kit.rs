@@ -5866,6 +5866,45 @@ pub fn autofocus(ui: &mut egui::Ui, resp: &Response) {
 
 /// 数字与同排字段对齐，过长的值显示省略号，完整值可悬停查看；点击数值区或聚焦键入数字可直接编辑。
 pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width: f32) -> bool {
+    spin_number(ui, v, min, max, step, width, false)
+}
+
+/// Small workbook tolerances may differ below 1e-9. Allow the input to
+/// round-trip the stored value, including when the editor simply lost focus.
+pub(crate) fn spin_exact(
+    ui: &mut egui::Ui,
+    v: &mut f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    width: f32,
+) -> bool {
+    spin_number(ui, v, min, max, step, width, true)
+}
+
+fn spin_number(
+    ui: &mut egui::Ui,
+    v: &mut f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    width: f32,
+    exact: bool,
+) -> bool {
+    let format_value = |n: f64| {
+        if exact {
+            n.to_string()
+        } else {
+            egui::emath::format_with_decimals_in_range(n, 0..=6)
+        }
+    };
+    let parsed_value = |text: &str, current: f64| {
+        let parsed = text.trim().parse::<f64>().ok()?;
+        if exact && (!parsed.is_finite() || parsed == current) {
+            return None;
+        }
+        Some(parsed.clamp(min, max))
+    };
     use egui::accesskit::Action;
     let pal = crate::theme::palette();
     let height = ui.spacing().interact_size.y.max(26.0);
@@ -5901,8 +5940,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
                 ticks += if pos.y < rect.center().y { 1 } else { -1 };
                 // 点击步进箭头前先提交正在编辑的数值
                 if let Some(buf) = edit_buf.take() {
-                    if let Ok(parsed) = buf.trim().parse::<f64>() {
-                        let clamped = parsed.clamp(min, max);
+                    if let Some(clamped) = parsed_value(&buf, *v) {
                         if clamped != *v {
                             *v = clamped;
                             resp.mark_changed();
@@ -5911,7 +5949,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
                     ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
                 }
             } else if edit_buf.is_none() {
-                start_edit_with = Some(egui::emath::format_with_decimals_in_range(*v, 0..=6));
+                start_edit_with = Some(format_value(*v));
             }
         }
     }
@@ -5960,7 +5998,7 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
     );
     let value_rect = Rect::from_min_max(rect.min, egui::pos2(arrow_left, rect.bottom()))
         .shrink2(Vec2::new(4.0, 0.0));
-    let txt = egui::emath::format_with_decimals_in_range(*v, 0..=6);
+    let txt = format_value(*v);
     let mut elided = false;
     if let Some(mut buf) = edit_buf {
         let te_resp = ui.allocate_new_ui(
@@ -5983,9 +6021,13 @@ pub fn spin(ui: &mut egui::Ui, v: &mut f64, min: f64, max: f64, step: f64, width
             ui.ctx().data_mut(|d| d.remove_temp::<String>(edit_state_id));
             ui.memory_mut(|m| m.request_focus(resp.id));
         } else if enter_hit || (te_resp.lost_focus() && !ctx_menu_open) {
-            if let Ok(parsed) = buf.trim().parse::<f64>() {
-                let clamped = parsed.clamp(min, max);
-                if (clamped - *v).abs() > 1e-9 {
+            if let Some(clamped) = parsed_value(&buf, *v) {
+                let changed = if exact {
+                    clamped != *v
+                } else {
+                    (clamped - *v).abs() > 1e-9
+                };
+                if changed {
                     *v = clamped;
                     resp.mark_changed();
                 }

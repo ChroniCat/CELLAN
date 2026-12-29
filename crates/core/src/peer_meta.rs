@@ -426,10 +426,17 @@ impl Workbook {
             f.len() > NAME.len()
                 && f.as_bytes().windows(NAME.len()).any(|w| w.eq_ignore_ascii_case(NAME))
         };
-        self.sheets.iter().any(|sheet| {
-            sheet
-                .formula_cells()
-                .any(|(_, view)| view.formula_ref().is_some_and(|f| uses(f.as_cow().as_ref())))
+        let named = self.names.iter().any(|(_, _, body)| uses(body));
+        let reads =
+            std::cell::LazyCell::new(|| crate::formula::deps::FormulaSnapshotReads::new(self));
+        self.sheets.iter().enumerate().any(|(si, sheet)| {
+            sheet.formula_cells().any(|(cr, view)| {
+                view.formula_ref().is_some_and(|f| {
+                    let text = f.as_cow();
+                    uses(text.as_ref())
+                        || (named && reads.reads_formula_text((si, cr.row, cr.col), text.as_ref()))
+                })
+            })
         })
     }
 

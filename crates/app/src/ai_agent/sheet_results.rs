@@ -4,6 +4,41 @@ use sheetcore::Workbook;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 
+pub(super) fn add_inspect_sizes(
+    sh: &sheetcore::Sheet,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+    payload: &mut JsonValue,
+) {
+    let default_col_w = sh.cols.default_size().round() as i64;
+    let default_row_h = sh.rows.default_size().round() as i64;
+    let mut col_widths = serde_json::Map::new();
+    for cc in c1..=c2 {
+        let w = sh.cols.size(cc);
+        if (w - sh.cols.default_size()).abs() >= 0.5 {
+            let col_lbl = cell_name(0, cc);
+            col_widths.insert(
+                col_lbl.trim_end_matches('1').to_string(),
+                json!(w.round() as i64),
+            );
+        }
+    }
+    let mut row_heights = serde_json::Map::new();
+    for rr in r1..=r2 {
+        let h = sh.rows.size(rr);
+        if (h - sh.rows.default_size()).abs() >= 0.5 {
+            row_heights.insert((rr + 1).to_string(), json!(h.round() as i64));
+        }
+    }
+    payload["default_col_width_px"] = json!(default_col_w);
+    payload["default_row_height_px"] = json!(default_row_h);
+    if !col_widths.is_empty() {
+        payload["col_widths_px"] = JsonValue::Object(col_widths);
+    }
+    if !row_heights.is_empty() {
+        payload["row_heights_px"] = JsonValue::Object(row_heights);
+    }
+}
+
 pub(crate) enum AiToolOutput {
     Ready(String, JsonValue),
     Calculating(AiToolCalculation),
@@ -181,17 +216,8 @@ impl SheetApp {
             return ("核对失败".into(), json!({"ok":false,"error":"工作簿需要先完成重算"})).into();
         }
         let snapshot = self.take_python_snapshot();
-        // When manual calc holds separate calculated values, hash the live sheet snapshot so the
-        // precomputed baseline matches `&self.wb` during drift checks without scanning on UI thread.
-        let live_hash_target = if self.wb.calc_manual && self.wb.calc_pending {
-            Some((
-                self.wb.sheet(si).search_snapshot(),
-                self.wb.styles.clone(),
-                self.wb.date_system.is_1904(),
-            ))
-        } else {
-            None
-        };
+        // Fingerprint exactly what the verification worker read. The live
+        // manual cache may contain a different value for the same formula.
         let revision = self.ai_calc_revision();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -202,13 +228,7 @@ impl SheetApp {
                     .and_then(JsonValue::as_str)
                     .and_then(super::checked_ai_range)
                     .map(|rect| {
-                        let hash = if let Some((ref live_sh, ref live_styles, date_1904)) =
-                            live_hash_target
-                        {
-                            super::turn::sheet_range_hash(live_sh, live_styles, date_1904, rect)
-                        } else {
-                            super::turn::python_range_hash(&snapshot, si, rect)
-                        };
+                        let hash = super::turn::python_range_hash(&snapshot, si, rect);
                         (rect, hash)
                     })
             } else {
@@ -256,16 +276,9 @@ impl SheetApp {
             )
                 .into();
         };
-        let is_live = std::ptr::eq(wb, &self.wb);
         let sheet = wb.sheet(index).search_snapshot();
         let styles = wb.styles.clone();
         let date_1904 = self.wb.date_system.is_1904();
-        let live_hash_sheet = (!is_live).then(|| {
-            (
-                self.wb.sheet(index).search_snapshot(),
-                self.wb.styles.clone(),
-            )
-        });
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -280,11 +293,7 @@ impl SheetApp {
                         let exact = args.get("mode").and_then(JsonValue::as_str) == Some("exact");
                         let header = args.get("header").and_then(JsonValue::as_bool).unwrap_or(false);
                         let obs_rect = super::profile::sampled_rect(rect, exact, header);
-                        let hash = if let Some((ref live_sh, ref live_st)) = live_hash_sheet {
-                            super::turn::sheet_range_hash(live_sh, live_st, date_1904, obs_rect)
-                        } else {
-                            super::turn::sheet_range_hash(&sheet, &styles, date_1904, obs_rect)
-                        };
+                        let hash = super::turn::sheet_range_hash(&sheet, &styles, date_1904, obs_rect);
                         (obs_rect, hash)
                     })
             } else {
@@ -353,6 +362,7 @@ impl SheetApp {
             })
             .collect();
         let styles = wb.styles.clone();
+        let date_system = wb.date_system;
         let query_owned = query.to_owned();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -361,7 +371,13 @@ impl SheetApp {
         if let Err(error) = std::thread::Builder::new()
             .name("ai-search-cells".into())
             .spawn(move || {
-                let output = search_snapshots(&query_owned, &styles, snapshots, Some(&worker_cancel));
+                let output = search_snapshots(
+                    &query_owned,
+                    &styles,
+                    date_system,
+                    snapshots,
+                    Some(&worker_cancel),
+                );
                 let _ = tx.send(output);
                 wake.request_repaint();
             })
@@ -446,7 +462,7 @@ impl SheetApp {
         } else {
             &self.wb
         };
-        let snapshot = Arc::new(build_scrubbed_eval_snapshot(src_wb, formula_str));
+        let snapshot = Arc::new(build_scrubbed_eval_snapshot(src_wb, si, formula_str));
         let formula_owned = formula_str.to_owned();
         let wake = ctx.clone();
         let (tx, rx) = mpsc::channel();
@@ -664,9 +680,14 @@ impl SheetApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let (worker_cancel, worker_progress) = (cancel.clone(), progress.clone());
-        let full = incremental
-            .is_none()
-            .then(|| sheetcore::sync::calc_snapshot_workbook(&self.wb));
+        let full = incremental.is_none().then(|| {
+            // Here the consumer is a whole private recalculation, not a
+            // single preview. Avoid a synchronous scan of every formula.
+            let mut snap = sheetcore::sync::calc_snapshot_workbook(&self.wb);
+            snap.pivots = self.wb.pivots.clone();
+            snap.external_pivots = self.wb.external_pivots.clone();
+            snap
+        });
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         crate::bg_gate::spawn_named("cellan-ai-agent-sheet-results", move || {
@@ -1212,7 +1233,9 @@ impl WrittenCells {
                 }
             }
             if samples.len() < self.sample_limit {
-                samples.push(json!({"cell": cell_name(r, c), "value": value.display()}));
+                let shown =
+                    sheetcore::style::format_cell_display(sheet, &wb.styles, wb.date_system, r, c);
+                samples.push(json!({"cell": cell_name(r, c), "value": shown}));
             }
         }
         let mut metadata = self.metadata.clone();
@@ -1236,6 +1259,8 @@ pub(crate) struct SheetBandSearchCache {
 }
 
 pub(super) struct SearchCacheState {
+    pub(super) date_system: sheetcore::model::DateSystem,
+    pub(super) styles: sheetcore::style::StyleTable,
     pub entries: Vec<SheetBandSearchCache>,
     pub stopped_early: bool,
     pub cached_hash: u64,
@@ -1352,6 +1377,7 @@ impl PreparedSearchQuery {
     fn hit(
         &self,
         styles: &sheetcore::style::StyleTable,
+        date_system: sheetcore::model::DateSystem,
         sh: &sheetcore::model::Sheet,
         r: u32,
         c: u32,
@@ -1363,7 +1389,22 @@ impl PreparedSearchQuery {
             .filter(|_| !crate::ai_quick_actions::formula_hidden(styles, sh, r, c));
         let matched = self.matches_value(&cell.value)
             || formula.is_some_and(|f| !f.is_empty() && self.matches_str(f));
-        matched.then(|| (cell.value.display(), formula.map(|f| format!("={f}"))))
+        let style = sh.style_of(r, c);
+        if !matched {
+            let fmt = styles.get(style).format.trim();
+            if fmt.is_empty() || sheetcore::style::is_general_format_code(fmt) {
+                // Preserve the no-allocation miss path for ordinary text and
+                // short integer General. A rounded or exponent-form General
+                // number can differ from its original numeric representation.
+                match &cell.value {
+                    Value::Number(n) if n.fract() != 0.0 || n.abs() >= 1e10 => {}
+                    _ => return None,
+                }
+            }
+        }
+        let shown =
+            sheetcore::style::format_cell_value_display(&cell.value, style, styles, date_system);
+        (matched || self.matches_str(&shown)).then(|| (shown, formula.map(|f| format!("={f}"))))
     }
 }
 
@@ -1434,41 +1475,14 @@ impl WorkbookToolView<'_> {
                 break;
             }
         }
-        let default_col_w = sh.cols.default_size().round() as i64;
-        let default_row_h = sh.rows.default_size().round() as i64;
-        let mut col_widths = serde_json::Map::new();
-        for cc in c1..=c2 {
-            let w = sh.cols.size(cc);
-            if (w - sh.cols.default_size()).abs() >= 0.5 {
-                let col_lbl = cell_name(0, cc);
-                col_widths.insert(
-                    col_lbl.trim_end_matches('1').to_string(),
-                    json!(w.round() as i64),
-                );
-            }
-        }
-        let mut row_heights = serde_json::Map::new();
-        for rr in r1..=r2 {
-            let h = sh.rows.size(rr);
-            if (h - sh.rows.default_size()).abs() >= 0.5 {
-                row_heights.insert((rr + 1).to_string(), json!(h.round() as i64));
-            }
-        }
         let span = range_label((r1, c1), (r2, c2));
         let mut payload = json!({
             "ok": true,
             "sheet": sh.name,
             "range": span,
-            "default_col_width_px": default_col_w,
-            "default_row_height_px": default_row_h,
             "cells": cells
         });
-        if !col_widths.is_empty() {
-            payload["col_widths_px"] = JsonValue::Object(col_widths);
-        }
-        if !row_heights.is_empty() {
-            payload["row_heights_px"] = JsonValue::Object(row_heights);
-        }
+        add_inspect_sizes(sh, (r1, c1, r2, c2), &mut payload);
         (
             format!("查看 {}!{span}（{} 项）", sh.name, cells.len()),
             payload,
@@ -1494,7 +1508,7 @@ impl WorkbookToolView<'_> {
         let mut has_more = false;
         for si in sheets {
             let sh = self.wb.sheet(si);
-            let scanned = scan_sheet_search_bands(sh, &self.wb.styles, &prepared, &mut hits, None, None)
+            let scanned = scan_sheet_search_bands(sh, &self.wb.styles, self.wb.date_system, &prepared, &mut hits, None, None)
                 .expect("non-cancelable sync search cannot abort");
             if scanned != u32::MAX {
                 has_more = true;
@@ -1513,7 +1527,7 @@ impl WorkbookToolView<'_> {
         let Some(si) = self.resolve_sheet_index(args.get("sheet").and_then(|v| v.as_str())) else {
             return ("公式试算失败".into(), json!({"ok": false, "error": "未找到工作表"}));
         };
-        let snap = build_scrubbed_eval_snapshot(self.wb, f);
+        let snap = build_scrubbed_eval_snapshot(self.wb, si, f);
         let fv = formula::eval_formula(&snap, si, f);
         let displayed = scrub_eval_preview_output(&fv.display(), self.wb.path.as_deref());
         (
@@ -1526,16 +1540,15 @@ impl WorkbookToolView<'_> {
 /// Builds a lightweight formula-evaluation snapshot with `wb.path = None` so
 /// `=INFO("directory")` and `=CELL("filename")` never expose local/UNC host paths
 /// or Windows usernames to the LLM.
-fn build_scrubbed_eval_snapshot(wb: &Workbook, formula_str: &str) -> Workbook {
+fn build_scrubbed_eval_snapshot(wb: &Workbook, si: usize, formula_str: &str) -> Workbook {
     let mut snap = sheetcore::sync::calc_snapshot_workbook(wb);
     snap.path = None;
-    if !wb.pivots.is_empty()
-        && formula_str
-            .as_bytes()
-            .windows(12)
-            .any(|w| w.eq_ignore_ascii_case(b"getpivotdata"))
+    if (!wb.pivots.is_empty() || !wb.external_pivots.is_empty())
+        && sheetcore::formula::deps::FormulaSnapshotReads::new(wb)
+            .may_use_pivot_data(si, formula_str)
     {
         snap.pivots = wb.pivots.clone();
+        snap.external_pivots = wb.external_pivots.clone();
     }
     snap
 }
@@ -1621,6 +1634,7 @@ type SearchBandMap = std::collections::BTreeMap<u32, Vec<(u32, u32, String, Opti
 fn scan_sheet_search_bands(
     sh: &sheetcore::model::Sheet,
     styles: &sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
     prepared: &PreparedSearchQuery,
     hits: &mut Vec<JsonValue>,
     mut bands: Option<&mut SearchBandMap>,
@@ -1639,11 +1653,14 @@ fn scan_sheet_search_bands(
         let band_start = b * SEARCH_BAND_ROWS;
         let band_end = band_start.saturating_add(SEARCH_BAND_ROWS - 1);
         let mut band_hits = Vec::new();
-        for (cr, cell) in
-            sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
+        for (i, (cr, cell)) in
+            sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX)).enumerate()
         {
+            if i % 256 == 255 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
             let Some((value, formula)) =
-                prepared.hit(styles, sh, cr.row, cr.col, cell.as_ref())
+                prepared.hit(styles, date_system, sh, cr.row, cr.col, cell.as_ref())
             else {
                 continue;
             };
@@ -1684,7 +1701,10 @@ pub(super) fn verify_or_update_search_cache(
     } else {
         sheet_indices.len() == state.entries.len()
     };
-    if scope_matches
+    let same_display =
+        state.date_system == wb.date_system && state.styles.is_unchanged_in(&wb.styles);
+    if same_display
+        && scope_matches
         && sheet_indices
             .iter()
             .zip(state.entries.iter())
@@ -1696,9 +1716,7 @@ pub(super) fn verify_or_update_search_cache(
                     && sh.name == entry.snapshot.name
                     && sh.cell_version() == entry.snapshot.cell_version()
                     && prot_now == prot_was
-                    && (!prot_now
-                        || sh.display_style_revision()
-                            == entry.snapshot.display_style_revision())
+                    && sh.display_style_revision() == entry.snapshot.display_style_revision()
             })
     {
         return SearchVerifyOutcome::Computed {
@@ -1737,9 +1755,9 @@ pub(super) fn verify_or_update_search_cache(
         };
         let prot_now = sh.protection.as_ref().is_some_and(|p| p.sheet);
         let prot_was = entry.snapshot.protection.as_ref().is_some_and(|p| p.sheet);
-        let same_prot_and_styles = prot_now == prot_was
-            && (!prot_now
-                || sh.display_style_revision() == entry.snapshot.display_style_revision());
+        let same_prot_and_styles = same_display
+            && prot_now == prot_was
+            && sh.display_style_revision() == entry.snapshot.display_style_revision();
         let same_ver =
             sh.cell_version() == entry.snapshot.cell_version() && same_prot_and_styles;
         if same_ver && entry.scanned_bands > last_band {
@@ -1777,19 +1795,21 @@ pub(super) fn verify_or_update_search_cache(
                         && sh.same_cells_in(&entry.snapshot, &rect, true)));
             if !reuse_band {
                 if std::time::Instant::now() >= deadline {
-                    // Restore untouched entries without advancing `cached_hash`
-                    // so we never falsely claim the timed-out state matches.
-                    next_entries.push(entry);
-                    next_entries.extend(old_entries);
-                    state.entries = next_entries;
+                    // A partially visited prefix cannot attest the old hash.
+                    state.entries.clear();
                     return SearchVerifyOutcome::TimedOut;
                 }
                 let mut band_hits = Vec::new();
-                for (cr, cell) in
+                for (i, (cr, cell)) in
                     sheetcore::sync::iter_sheet_rect(sh, (band_start, 0, band_end, u32::MAX))
+                        .enumerate()
                 {
+                    if i % 256 == 255 && std::time::Instant::now() >= deadline {
+                        state.entries.clear();
+                        return SearchVerifyOutcome::TimedOut;
+                    }
                     if let Some((value, formula)) =
-                        prepared.hit(&wb.styles, sh, cr.row, cr.col, cell.as_ref())
+                        prepared.hit(&wb.styles, wb.date_system, sh, cr.row, cr.col, cell.as_ref())
                     {
                         band_hits.push((cr.row, cr.col, value, formula));
                         if band_hits.len() > SEARCH_HIT_LIMIT {
@@ -1834,6 +1854,8 @@ pub(super) fn verify_or_update_search_cache(
     }
 
     let hash = read_json_hash(&json!({"ok": true, "has_more": has_more, "hits": hits}));
+    state.date_system = wb.date_system;
+    state.styles = wb.styles.clone();
     state.entries = next_entries;
     state.stopped_early = has_more;
     state.cached_hash = hash;
@@ -1843,6 +1865,7 @@ pub(super) fn verify_or_update_search_cache(
 fn search_snapshots(
     query: &str,
     styles: &sheetcore::style::StyleTable,
+    date_system: sheetcore::model::DateSystem,
     snapshots: Vec<sheetcore::model::Sheet>,
     cancel: Option<&AtomicBool>,
 ) -> SearchWorkerOutput {
@@ -1853,7 +1876,7 @@ fn search_snapshots(
     for sh in snapshots {
         let mut bands = SearchBandMap::new();
         let scanned_bands =
-            scan_sheet_search_bands(&sh, styles, &prepared, &mut hits, Some(&mut bands), cancel)?;
+            scan_sheet_search_bands(&sh, styles, date_system, &prepared, &mut hits, Some(&mut bands), cancel)?;
         entries.push(SheetBandSearchCache {
             identity: sh.identity,
             snapshot: sh,
@@ -1868,6 +1891,8 @@ fn search_snapshots(
     let label = format_search_label(query, hits.len(), stopped_early);
     let result = json!({"ok": true, "has_more": stopped_early, "hits": hits});
     let state = SearchCacheState {
+        date_system,
+        styles: styles.clone(),
         entries,
         stopped_early,
         cached_hash: read_json_hash(&result),
@@ -2263,7 +2288,14 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let snaps = vec![app.wb.sheet(0).search_snapshot()];
         assert!(
-            search_snapshots("target-row", &app.wb.styles, snaps, Some(&cancel)).is_none(),
+            search_snapshots(
+                "target-row",
+                &app.wb.styles,
+                app.wb.date_system,
+                snaps,
+                Some(&cancel)
+            )
+            .is_none(),
             "pre-cancelled search must abort before scanning bands"
         );
 
@@ -2475,5 +2507,100 @@ mod tests {
         let wb_ctx = super::super::build_workbook_context(&app, 0, (0, 0, 1, 1));
         assert!(!wb_ctx.contains("SECRET_TOKEN"), "build_workbook_context leaked hidden formula: {wb_ctx}");
         assert!(wb_ctx.contains("VISIBLE_TOKEN"), "build_workbook_context should retain visible formula: {wb_ctx}");
+    }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn preview_uses_native_and_imported_pivots_through_names() {
+        let env = crate::test_env::TestEnv::new("pivot-eval-preview");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for imported in [false, true] {
+            let path = env.path(&format!("pivot-{imported}.xlsx"));
+            std::fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../core/tests/fixtures/pivot-review/native-pivot-controls.xlsx"),
+                &path,
+            )
+            .unwrap();
+            if imported {
+                sheetcore::patch::rewrite_zip_where(
+                    &path,
+                    |part| part == "xl/pivotCache/pivotCacheDefinition1.xml",
+                    |_, data| {
+                        let xml = String::from_utf8(data).unwrap();
+                        let start = xml.find("<cacheSource ").unwrap();
+                        let end = xml.find("</cacheSource>").unwrap() + "</cacheSource>".len();
+                        format!(
+                            r#"{}<cacheSource type="external" connectionId="96"/>{}"#,
+                            &xml[..start],
+                            &xml[end..]
+                        )
+                        .into_bytes()
+                    },
+                )
+                .unwrap();
+            }
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            a.wb = sheetcore::xlsx::load(&path).unwrap();
+            a.sheet_idx = 0;
+            assert_eq!(a.wb.pivots.len(), usize::from(!imported));
+            assert_eq!(a.wb.external_pivots.len(), usize::from(imported));
+            let direct = r#"=GETPIVOTDATA("Sales",$B$5)"#;
+            a.wb.names
+                .push(("PTTotal".into(), None, direct[1..].to_string()));
+            a.wb.names
+                .push(("AliasTotal".into(), None, "PTTotal".into()));
+            let formulas = [direct, "=PTTotal", "=AliasTotal", "=F9", "=3+4"];
+            for (i, expr) in formulas.iter().enumerate() {
+                a.wb.fixture_sheet_mut(0).set(
+                    1,
+                    11 + i as u32,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some((*expr).into()),
+                    },
+                );
+            }
+            formula::recalc_all_force(&mut a.wb);
+            let displayed = |w: &Workbook| [11, 12, 13, 14, 15].map(|c| w.display_cell(0, 1, c));
+            let expected = ["140", "140", "140", "140", "7"];
+            assert_eq!(displayed(&a.wb), expected);
+            let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+            for (expr, amount) in formulas.into_iter().zip(expected) {
+                let request = json!({"formula":expr});
+                let normal = formula::eval_formula(&a.wb, 0, expr).display();
+                assert_eq!(normal, amount);
+                let direct = WorkbookToolView {
+                    wb: &a.wb,
+                    sheet_idx: 0,
+                }
+                .tool_eval_preview(&request)
+                .1;
+                let pending = a.start_ai_eval_preview(&ctx, &request);
+                let async_result = match pending {
+                    AiToolOutput::Ready(_, v) => v,
+                    pending => calculated(&mut a, &ctx, pending),
+                };
+                for result in [direct, async_result] {
+                    assert_eq!(result["ok"], true, "{imported}/{expr}: {result}");
+                    assert_eq!(result["result"], amount);
+                }
+            }
+            a.wb.calc_manual = true;
+            a.wb.calc_pending = true;
+            a.doc.calc.manual_calc = true;
+            let output = a.with_calculated_ai_view(
+                &ctx,
+                Box::new(move |v| ("check".into(), json!(displayed(v.wb)))),
+            );
+            assert_eq!(calculated(&mut a, &ctx, output), json!(expected));
+            assert_eq!(displayed(&a.wb), expected);
+            assert!(a.wb.calc_manual && a.wb.calc_pending && a.doc.calc.manual_calc);
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+        }
     }
 }

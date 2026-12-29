@@ -560,7 +560,7 @@ fn local_date_order() -> DateOrder {
 }
 
 fn local_year(sys: DateSystem) -> Option<i32> {
-    let serial = super::functions::now_snapshot()
+    let serial = super::functions::now_snapshot_in(sys)
         .unwrap_or_else(|| super::functions::now_serial_uncached_in(sys));
     serial_to_date_in(sys, serial).map(|(y, _, _)| y)
 }

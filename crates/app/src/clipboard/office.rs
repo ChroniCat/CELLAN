@@ -3,70 +3,24 @@
 use crate::{NoticeBanner, NoticeLevel, SheetApp, office_clipboard};
 use sheetcore::{Cell, Value};
 
-fn is_xmlss_calendar_date_format(fmt: &str) -> bool {
-    if fmt.is_empty() || !sheetcore::style::is_date_format(fmt) {
-        return false;
-    }
-    let mut tokens = String::with_capacity(fmt.len());
-    let mut chars = fmt.chars();
-    let mut has_elapsed = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                for c2 in chars.by_ref() {
-                    if c2 == '"' {
-                        break;
-                    }
-                }
-            }
-            '\\' | '!' | '_' | '*' => {
-                let _ = chars.next();
-            }
-            '[' => {
-                let mut buf = String::new();
-                for c2 in chars.by_ref() {
-                    if c2 == ']' {
-                        break;
-                    }
-                    buf.push(c2.to_ascii_lowercase());
-                }
-                if !buf.is_empty()
-                    && (buf.bytes().all(|b| b == b'h')
-                        || buf.bytes().all(|b| b == b'm')
-                        || buf.bytes().all(|b| b == b's'))
-                {
-                    has_elapsed = true;
-                }
-            }
-            _ => tokens.push(c.to_ascii_lowercase()),
-        }
-    }
-    !has_elapsed
-        && (tokens.contains(['y', 'd'])
-            || tokens.contains("aaa")
-            || (tokens.contains('m') && !tokens.contains(['h', 's', ':', '0', '#'])))
-}
-
-fn effective_sparse_cell_format<'a>(
-    sb: &'a sheetcore::clipboard_xmlss::SparseBlock,
+fn is_calendar_cell(
+    sb: &sheetcore::clipboard_xmlss::SparseBlock,
     sc: &sheetcore::clipboard_xmlss::SparseCell,
-) -> &'a str {
-    if sc.style_idx != 0 {
-        return sb
-            .styles
-            .get(sc.style_idx as usize)
-            .map_or("", |s| s.num_format.as_str());
+    calendar: &[bool],
+) -> bool {
+    if sc.calendar_number {
+        return true;
     }
-    if !sc.has_explicit_style
+    let sid = if sc.style_idx != 0 {
+        sc.style_idx
+    } else if !sc.has_explicit_style
         && let Ok(idx) = sb.col_styles.binary_search_by_key(&sc.col, |&(c, _)| c)
     {
-        let col_sid = sb.col_styles[idx].1;
-        return sb
-            .styles
-            .get(col_sid as usize)
-            .map_or("", |s| s.num_format.as_str());
-    }
-    ""
+        sb.col_styles[idx].1
+    } else {
+        return false;
+    };
+    calendar.get(sid as usize).copied().unwrap_or(false)
 }
 
 fn rebase_xmlss_date_serial(
@@ -108,11 +62,18 @@ pub(super) fn rebase_sparse_block_dates(
     if src_sys == target_sys {
         return;
     }
+    let calendar: Vec<bool> = sb
+        .styles
+        .iter()
+        .map(|style| {
+            !style.num_format.is_empty() && sheetcore::style::is_calendar_format(&style.num_format)
+        })
+        .collect();
     for i in 0..sb.cells.len() {
         if sb.cells[i].kind != sheetcore::clipboard_xmlss::Kind::Number {
             continue;
         }
-        let is_date = is_xmlss_calendar_date_format(effective_sparse_cell_format(sb, &sb.cells[i]));
+        let is_date = is_calendar_cell(sb, &sb.cells[i], &calendar);
         if !is_date {
             continue;
         }
@@ -1503,5 +1464,125 @@ mod tests {
             .expect("materialize 1900 -> 1904");
         assert_eq!(table2.rows[0][0].0.value, Value::Number(43_830.0));
         assert_eq!(table2.rows[0][1].0.value, Value::Number(43_830.0));
+    }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn xmlss_values_keep_calendar_meaning_but_not_source_format_across_epochs() {
+        use crate::office_clipboard::{XmlssRawParse, parse_raw_xmlss_checked};
+        use DateSystem::{D1900, D1904};
+        use sheetcore::{Value, Workbook, style::CellStyle, xlsx};
+        let env = crate::test_env::TestEnv::new("xmlss-calendar-meaning");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for src in [D1900, D1904] {
+            let input = if src == D1904 { 43830. } else { 45292. };
+            let flag = if src == D1904 { "<x:Date1904/>" } else { "" };
+            let xml = format!(
+                r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+              xmlns:x="urn:schemas-microsoft-com:office:excel"><x:ExcelWorkbook>{flag}</x:ExcelWorkbook>
+              <Styles><Style ss:ID="dt"><NumberFormat ss:Format="yyyy/mm/dd"/></Style>
+              <Style ss:ID="tm"><NumberFormat ss:Format="hh:mm"/></Style>
+              <Style ss:ID="gen"><NumberFormat ss:Format="General"/></Style></Styles>
+              <Worksheet><Table><Column ss:Index="5" ss:StyleID="dt"/>
+              <Column ss:Index="6" ss:StyleID="dt"/><Row>
+              <Cell ss:StyleID="dt"><Data ss:Type="Number">{input}</Data></Cell>
+              <Cell><Data ss:Type="Number">{input}</Data></Cell>
+              <Cell><Data ss:Type="DateTime">2024-01-01T00:00:00.000</Data></Cell>
+              <Cell ss:StyleID="tm"><Data ss:Type="Number">0.25</Data></Cell>
+              <Cell><Data ss:Type="Number">{input}</Data></Cell>
+              <Cell ss:StyleID="gen"><Data ss:Type="Number">{input}</Data></Cell>
+              </Row></Table></Worksheet></Workbook>"#
+            );
+            for dst in [D1900, D1904] {
+                let converted = if dst == D1904 { 43830. } else { 45292. };
+                for (values, multi) in [(true, false), (false, false), (true, true), (false, true)]
+                {
+                    let mut a = SheetApp::new_with_context(&ctx, None);
+                    a.workspace.show_start = false;
+                    a.workspace.has_open_workbook = true;
+                    a.app.autosave = false;
+                    a.doc.collab.auto_share = false;
+                    a.wb.date_system = dst;
+                    // Ensure a readable host date before saving. Keep this width in the undo baseline.
+                    for c in [0, 2, 4] {
+                        a.wb.fixture_sheet_mut(0).cols.set(c, 220.0);
+                    }
+                    let fmt = a.wb.styles.intern(CellStyle {
+                        format: "yyyy-mm-dd".into(),
+                        ..Default::default()
+                    });
+                    let rows: &[u32] = if multi { &[0, 3] } else { &[0] };
+                    a.sel = (0, 0);
+                    a.sel_end = (0, 5);
+                    if multi {
+                        a.doc.view.extra_sel = vec![(3, 0, 3, 5)];
+                        a.doc.view.bump_extra_sel_rev();
+                    }
+                    for &row in rows {
+                        for c in [0, 2, 4] {
+                            a.wb.fixture_sheet_mut(0).set_style(row, c, fmt);
+                        }
+                    }
+                    a.wb.fixture_sheet_mut(0).set(
+                        1,
+                        0,
+                        sheetcore::Cell {
+                            value: Value::Number(8.),
+                            formula: None,
+                        },
+                    );
+                    let XmlssRawParse::Sparse(mut b) =
+                        parse_raw_xmlss_checked(xml.as_bytes(), values)
+                    else {
+                        panic!("应走稀疏 XMLSS 路径")
+                    };
+                    rebase_sparse_block_dates(&mut b, dst);
+                    assert!(a.paste_sparse_xmlss_ext(&b, values));
+                    let check = |w: &Workbook| {
+                        assert_eq!(w.date_system, dst);
+                        assert_eq!(w.sheet(0).value(1, 0), Value::Number(8.));
+                        for &row in rows {
+                            let raw = [0, 1, 2, 3, 4, 5].map(|c| w.sheet(0).value(row, c));
+                            assert_eq!(
+                                raw,
+                                [converted, input, converted, 0.25, converted, input]
+                                    .map(Value::Number),
+                                "{src:?}->{dst:?} values={values} multi={multi}"
+                            );
+                            if values {
+                                for c in [0, 2, 4] {
+                                    assert_eq!(w.display_cell(0, row, c), "2024-01-01");
+                                    assert_eq!(
+                                        w.styles.get(w.sheet(0).style_of(row, c)).format,
+                                        "yyyy-mm-dd"
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    check(&a.wb);
+                    let path = env.path(&format!("{src:?}-{dst:?}-{values}-{multi}.xlsx"));
+                    xlsx::save_atomic(&path, &a.wb).unwrap();
+                    check(&xlsx::load(&path).unwrap());
+                    a.do_undo_now(false);
+                    for &row in rows {
+                        for c in 0..6 {
+                            assert_eq!(a.wb.sheet(0).value(row, c), Value::Empty);
+                        }
+                        assert_eq!(a.wb.sheet(0).style_of(row, 0), fmt);
+                    }
+                    assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(8.));
+                    a.do_undo_now(true);
+                    check(&a.wb);
+                    if !multi && src != dst {
+                        let year = if src == D1904 { "1904" } else { "1900" };
+                        let kind = if values { "values" } else { "all" };
+                        env.retain_xlsx(&format!("483-{year}-{kind}"), &path);
+                    }
+                }
+            }
+        }
     }
 }

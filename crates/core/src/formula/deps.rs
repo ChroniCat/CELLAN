@@ -1920,6 +1920,7 @@ pub struct Deps {
     today_only_cells: CowSet<CellKey>,
     volatile_refs: CowSet<CellKey>,
     visibility: CowSet<CellKey>,
+    style_readers: CowSet<CellKey>,
     runtime_refs: CowSet<CellKey>,
     structural_sensitive: CowSet<CellKey>,
     indirect_definitions: CowSet<CellKey>,
@@ -1994,6 +1995,7 @@ impl Deps {
             && self.spill_watches.is_empty()
             && self.untracked_spill_errors.is_empty()
             && self.visibility.is_empty()
+            && self.style_readers.is_empty()
     }
 
     pub fn requires_full_recalc(&self) -> bool {
@@ -2010,12 +2012,6 @@ impl Deps {
     /// recalculation and pass it to [`Self::note_today_evaluated`] once the result is adopted.
     pub fn today_clock_serial(wb: &crate::Workbook) -> f64 {
         super::functions::now_serial_uncached_in(wb.date_system)
-    }
-
-    /// Day certified by a whole-workbook calculation that has just finished.
-    #[inline]
-    fn baseline_day(wb: &crate::Workbook) -> i64 {
-        Self::current_day(wb)
     }
 
     /// `true` when the next edit closure must re-evaluate the `TODAY()`-only formulas because
@@ -2112,6 +2108,7 @@ impl Deps {
             || self.volatile.contains(&key)
             || self.volatile_refs.contains(&key)
             || self.visibility.contains(&key)
+            || self.style_readers.contains(&key)
             || wb
                 .sheets
                 .get(key.0)
@@ -2685,6 +2682,49 @@ impl Deps {
         (local, cross)
     }
 
+    /// Include the readers themselves. CELL without its reference can read
+    /// its own style, and a name can redirect the read to a different sheet.
+    pub fn style_reader_seeds(&self, limit: usize) -> Option<Vec<CellKey>> {
+        if self.style_readers.len() > limit {
+            return None;
+        }
+        Some(self.style_readers.iter().copied().collect())
+    }
+
+    /// Merge changes can obstruct a currently materialized array or release
+    /// a blocked one. The projection includes both cases. Never expand a
+    /// whole rectangle or perform an unbounded cross product.
+    pub fn merge_overlaps_spill(
+        &self,
+        rects: impl IntoIterator<Item = (usize, (u32, u32, u32, u32))>,
+    ) -> bool {
+        if self.spill_watches.is_empty() && self.untracked_spill_errors.is_empty() {
+            return false;
+        }
+        let mut left = 4096usize;
+        for (sheet, (r1, c1, r2, c2)) in rects {
+            for (&(si, r, c), &(_, watch)) in self.spill_watches.iter() {
+                if left == 0
+                    || (si == sheet
+                        && r <= r2
+                        && c <= c2
+                        && watch.r2 >= r1
+                        && u32::from(watch.c2) >= c1)
+                {
+                    return true;
+                }
+                left -= 1;
+            }
+            for &(si, r, c) in self.untracked_spill_errors.iter() {
+                if left == 0 || (si == sheet && r <= r2 && c <= c2) {
+                    return true;
+                }
+                left -= 1;
+            }
+        }
+        false
+    }
+
     /// Recalculate visibility-aware formulas that could read the filtered sheet, plus
     /// volatile formulas. Unresolved references require the full calculation path.
     pub fn visibility_seeds(&self, sheet: usize) -> Option<Vec<CellKey>> {
@@ -2902,18 +2942,19 @@ struct Dependencies {
     has_other_volatile: bool,
     volatile_ref: bool,
     visibility: bool,
+    reads_style: bool,
     runtime: bool,
     spill_op: bool,
     structural_sensitive: bool,
     indirect_definition: bool,
 }
 
-/// Only used to check the provenance of caches with a name collision.
-/// An identifier here represents its spelling, regardless of which sheet
-/// owns a particular declaration. Resolution still uses NameScope.
+/// Additional information requested on demand from the existing dependency
+/// walker. Only named/indirect observations need this pass.
 enum BindingProbe<'a> {
     Collect(&'a mut Vec<(usize, std::ops::Range<usize>)>),
     Reads(&'a [usize]),
+    Metadata(MetadataUse, &'a mut bool),
 }
 
 struct Walker<'a> {
@@ -3127,6 +3168,9 @@ impl Walker<'_> {
             || self.names.contains(&(si, index))
         {
             self.result.runtime = true;
+            if let Some(BindingProbe::Metadata(_, observed)) = &mut self.binding_probe {
+                **observed = true;
+            }
             return;
         }
         self.result.indirect_definition = true;
@@ -3430,6 +3474,14 @@ impl Walker<'_> {
             }
             Node::Func(name, args) => {
                 let id = name.id();
+                if let Some(BindingProbe::Metadata(usage, observed)) = &mut self.binding_probe {
+                    **observed |= match usage {
+                        MetadataUse::Pivot => {
+                            id == FuncId::Indirect || name.as_str() == "GETPIVOTDATA"
+                        }
+                        MetadataUse::FormulaText => name.as_str() == "FORMULATEXT",
+                    };
+                }
                 // A literal INDIRECT can traverse another definition before
                 // reaching a shadowed name. Keep the dynamic watch as well.
                 if id == FuncId::Indirect && !self.names.is_empty() {
@@ -3481,6 +3533,7 @@ impl Walker<'_> {
                             && super::extra::is_database_function(name.as_str()));
                 }
                 self.result.visibility |= id.is_visibility();
+                self.result.reads_style |= super::compiled::reads_cell_style(id, args.first());
                 if id.is_volatile() {
                     self.result.volatile = true;
                     if id.is_nondeterministic_volatile() {
@@ -3558,6 +3611,62 @@ impl Walker<'_> {
             }
             _ => {}
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MetadataUse {
+    Pivot,
+    FormulaText,
+}
+
+/// Shared by the validation snapshot and private preview. Resolves definitions
+/// through the regular NameScope / LET / LAMBDA walk with its original limits.
+pub struct FormulaSnapshotReads<'a> {
+    wb: &'a crate::Workbook,
+    sheets: Option<super::SheetNameIndex>,
+    names: Option<super::NameIndex>,
+    tables: bool,
+}
+
+impl<'a> FormulaSnapshotReads<'a> {
+    pub fn new(wb: &'a crate::Workbook) -> Self {
+        Self {
+            wb,
+            sheets: super::SheetNameIndex::build_if_needed(wb),
+            names: super::NameIndex::build_if_needed(wb),
+            tables: wb.sheets.iter().any(|sh| !sh.tables.is_empty()),
+        }
+    }
+
+    fn observes(&self, key: CellKey, formula: &str, usage: MetadataUse) -> bool {
+        let mut seen = false;
+        let mut walker = Walker {
+            binding_probe: Some(BindingProbe::Metadata(usage, &mut seen)),
+            wb: self.wb,
+            sheet_index: self.sheets.as_ref(),
+            name_index: self.names.as_ref(),
+            has_tables: self.tables,
+            row: key.1,
+            col: key.2,
+            bound: Vec::new(),
+            names: Vec::new(),
+            name_expansions: 0,
+            narrow_lookups: false,
+            result: Dependencies::default(),
+        };
+        walker.formula(key.0, formula);
+        let uncertain = walker.result.unparsed || walker.result.runtime;
+        drop(walker);
+        seen || uncertain
+    }
+
+    pub fn may_use_pivot_data(&self, sheet: usize, formula: &str) -> bool {
+        self.observes((sheet, 0, 0), formula, MetadataUse::Pivot)
+    }
+
+    pub(crate) fn reads_formula_text(&self, key: CellKey, formula: &str) -> bool {
+        self.observes(key, formula, MetadataUse::FormulaText)
     }
 }
 
@@ -4031,6 +4140,7 @@ const DEP_FLAG_CACHED_SPILL_ERR: u16 = 1 << 9;
 const DEP_FLAG_STRUCTURAL_SENSITIVE: u16 = 1 << 10;
 const DEP_FLAG_INDIRECT_DEF: u16 = 1 << 11;
 const DEP_FLAG_SHADOWED_BINDING: u16 = 1 << 12;
+const DEP_FLAG_READS_STYLE: u16 = 1 << 13;
 const OPEN_CLOSURE_CHECK_LIMIT: usize = 65_536;
 
 #[derive(Default)]
@@ -4081,6 +4191,9 @@ fn extract_flat_deps(
                     }
                     if (tf & super::compiled::TEMPLATE_FLAG_HAS_OTHER_VOLATILE) != 0 {
                         flags |= DEP_FLAG_HAS_OTHER_VOLATILE;
+                    }
+                    if (tf & super::compiled::TEMPLATE_FLAG_READS_STYLE) != 0 {
+                        flags |= DEP_FLAG_READS_STYLE;
                     }
                     if (tf & super::compiled::TEMPLATE_FLAG_VISIBILITY) != 0 {
                         flags |= DEP_FLAG_VISIBILITY;
@@ -4142,6 +4255,9 @@ fn extract_flat_deps(
         }
         if info.volatile_ref {
             flags |= DEP_FLAG_VOLATILE_REF;
+        }
+        if info.reads_style {
+            flags |= DEP_FLAG_READS_STYLE;
         }
         if info.visibility {
             flags |= DEP_FLAG_VISIBILITY;
@@ -4314,6 +4430,9 @@ impl Deps {
             }
             if (f & DEP_FLAG_STRUCTURAL_SENSITIVE) != 0 {
                 deps.structural_sensitive.insert(key);
+            }
+            if (f & DEP_FLAG_READS_STYLE) != 0 {
+                deps.style_readers.insert(key);
             }
             if (f & DEP_FLAG_VISIBILITY) != 0 {
                 deps.visibility.insert(key);
@@ -4508,11 +4627,15 @@ impl Deps {
     pub fn plan_loaded_formula_cache(wb: &crate::Workbook, dirty: Vec<CellKey>) -> (Self, OpenRecalc) {
         let mut check = LoadedCacheCheck { dirty, ..Default::default() };
         let mut graph = Self::build_index(wb, None, Some(&mut check));
-        let plan = if check.unparsed { OpenRecalc::Full } else { graph.plan_cached_open(wb, check.dirty) };
+        let checked_day = (!graph.today_only_cells.is_empty()).then(|| Self::current_day(wb));
+        let plan = if check.unparsed {
+            OpenRecalc::Full
+        } else {
+            graph.plan_cached_open(wb, check.dirty, checked_day)
+        };
         graph.computed_baseline = plan == OpenRecalc::Reuse;
         if graph.computed_baseline {
-            // `plan_cached_open` verified every TODAY()-only formula against the clock.
-            graph.today_eval_day = Self::baseline_day(wb);
+            graph.today_eval_day = checked_day.unwrap_or_default();
         }
         (graph, plan)
     }
@@ -4620,6 +4743,7 @@ impl Deps {
         &self,
         wb: &crate::Workbook,
         mut dirty: Vec<CellKey>,
+        checked_day: Option<i64>,
     ) -> OpenRecalc {
         if wb.calc_pending || wb.calc_manual
             || self.has_uncertain_anchors()
@@ -4627,8 +4751,7 @@ impl Deps {
         {
             return OpenRecalc::Full;
         }
-        let today = (!self.today_only_cells.is_empty())
-            .then(|| (wb, super::functions::now_serial_uncached_in(wb.date_system).floor()));
+        let today = checked_day.map(|day| (wb, day as f64));
         // Preserve the bounded cached-result check for compound TODAY expressions.
         // In a large set, enqueue their roots and let the dependency evaluator share work.
         let check_today_results = dirty.is_empty() && self.volatile.len() == self.today_only_cells.len()
@@ -4836,12 +4959,17 @@ impl Deps {
     pub fn mark_computed_baseline(&mut self, wb: &crate::Workbook) {
         self.computed_baseline = !wb.calc_manual && !wb.calc_pending;
         if self.computed_baseline {
-            self.today_eval_day = Self::baseline_day(wb);
-            if !self.volatile_refs.is_empty()
-                && let Some(recorded) = wb
-                    .sheets
+            let snapshot = if self.today_only_cells.is_empty() && self.volatile_refs.is_empty() {
+                None
+            } else {
+                wb.sheets
                     .first()
-                    .and_then(|s| s.shared_lookup.get_recalc_dynamic_watches(wb))
+                    .and_then(|s| s.shared_lookup.recalc_snapshot(wb))
+            };
+            // Missing provenance deliberately leaves the first edit uncertified.
+            self.today_eval_day = snapshot.as_ref().map_or(0, |(_, day)| *day);
+            if !self.volatile_refs.is_empty()
+                && let Some((recorded, _)) = snapshot
                 && let Ok(mut wg) = self.dynamic_watches.write()
             {
                 for &key in self.volatile_refs.iter() {
@@ -5534,6 +5662,7 @@ impl Deps {
         self.structural_sensitive.remove(&key);
         let was_dynamic = self.runtime_refs.remove(&key) | self.volatile_refs.remove(&key);
         self.visibility.remove(&key);
+        self.style_readers.remove(&key);
         self.volatile.remove(&key);
         self.today_only_cells.remove(&key);
         self.untracked_spill_errors.remove(&key);
@@ -5567,6 +5696,7 @@ impl Deps {
         self.structural_sensitive.remove(&key);
         let was_dynamic = self.runtime_refs.remove(&key) | self.volatile_refs.remove(&key);
         self.visibility.remove(&key);
+        self.style_readers.remove(&key);
         self.volatile.remove(&key);
         self.today_only_cells.remove(&key);
         self.untracked_spill_errors.remove(&key);
@@ -5586,6 +5716,9 @@ impl Deps {
         }
         if (flags & DEP_FLAG_STRUCTURAL_SENSITIVE) != 0 {
             self.structural_sensitive.insert(key);
+        }
+        if (flags & DEP_FLAG_READS_STYLE) != 0 {
+            self.style_readers.insert(key);
         }
         if (flags & DEP_FLAG_VISIBILITY) != 0 {
             self.visibility.insert(key);
@@ -5918,6 +6051,9 @@ impl Deps {
             return None;
         }
         let selected = self.structural_sheets(edited, wb.sheets.len());
+        // structural_sheets includes volatile readers. Use a conservative
+        // dispatch day; graph reconstruction itself may cross midnight.
+        let started_day = Self::current_day(wb);
         if !super::recalc_selected(wb, Some(&selected), Some(cancel), None, None) {
             return None;
         }
@@ -6024,7 +6160,7 @@ impl Deps {
         let mut next = Self {
             computed_baseline: true,
             has_spill_op_refs: self.has_spill_op_refs,
-            today_eval_day: Self::baseline_day(wb),
+            today_eval_day: started_day,
             ..Default::default()
         };
         let keep_sheet = |k: CellKey| !selected.get(k.0).copied().unwrap_or(true);
@@ -6056,6 +6192,11 @@ impl Deps {
         for &k in self.visibility.iter() {
             if keep_sheet(k) {
                 next.visibility.insert(k);
+            }
+        }
+        for &k in self.style_readers.iter() {
+            if keep_sheet(k) {
+                next.style_readers.insert(k);
             }
         }
         for &k in self.indirect_definitions.iter() {
@@ -6297,6 +6438,7 @@ impl Deps {
             .volatile
             .iter()
             .chain(self.visibility.iter())
+            .chain(self.style_readers.iter())
             .chain(self.indirect_definitions.iter())
         {
             if moves(k) && !push(&mut affected, k) {
@@ -6830,6 +6972,11 @@ impl Deps {
                 next.visibility.insert(k);
             }
         }
+        for &k in self.style_readers.iter() {
+            if !affected_old.contains(&k) {
+                next.style_readers.insert(k);
+            }
+        }
         for &k in self.indirect_definitions.iter() {
             if !affected_old.contains(&k) {
                 next.indirect_definitions.insert(k);
@@ -7126,9 +7273,59 @@ impl Deps {
         self.collect(seeds, false, usize::MAX, None, None, false).unwrap()
     }
 
+    /// The preceding full pass recorded real dynamic targets. Index them
+    /// once for the TABLE phase. Subsequent waves only refresh their subset.
+    pub(super) fn install_table_watches(
+        &self,
+        recorder: &DynamicWatchRecorder,
+        subset: Option<&HashSet<CellKey>>,
+    ) {
+        if self.volatile_refs.is_empty() {
+            return;
+        }
+        let map = recorder.by_cell.borrow();
+        let Ok(mut guard) = self.dynamic_watches.write() else {
+            return;
+        };
+        let mut install = |key| {
+            guard.remove(key);
+            if let Some(watch) = map.get(&key) {
+                for &rect in watch.as_slice() {
+                    guard.record(key, rect);
+                }
+                guard.mark_evaluated(key);
+            } // no observation: preserve conservative dispatch until evaluated
+        };
+        match subset {
+            None => self.volatile_refs.iter().copied().for_each(install),
+            Some(keys) if keys.len() <= self.volatile_refs.len() => {
+                for &key in keys {
+                    if self.volatile_refs.contains(&key) {
+                        install(key);
+                    }
+                }
+            }
+            Some(keys) => {
+                for &key in self.volatile_refs.iter() {
+                    if keys.contains(&key) {
+                        install(key);
+                    }
+                }
+            }
+        }
+    }
+
     /// Forward dependency closure that also follows resolved dynamic (`OFFSET`/`INDIRECT`) watches.
     pub(super) fn closure_with_dynamic(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
-        self.collect(seeds, false, usize::MAX, None, None, true).unwrap()
+        self.table_reader_closure(seeds, None).unwrap()
+    }
+
+    pub(super) fn table_reader_closure(
+        &self,
+        seeds: &[CellKey],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<HashSet<CellKey>> {
+        self.collect(seeds, false, usize::MAX, cancel, None, true)
     }
 
     pub(super) fn closure_excluding_watches(
@@ -7136,6 +7333,15 @@ impl Deps {
         seeds: &[CellKey],
         anchors: &HashSet<CellKey>,
     ) -> HashSet<CellKey> {
+        self.closure_after_spills(seeds, anchors, None).unwrap()
+    }
+
+    pub(super) fn closure_after_spills(
+        &self,
+        seeds: &[CellKey],
+        anchors: &HashSet<CellKey>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<HashSet<CellKey>> {
         let excluded: FxHashSet<u32> = anchors
             .iter()
             .filter_map(|k| self.spill_watches.get(k).map(|(wid, _)| *wid))
@@ -7148,11 +7354,9 @@ impl Deps {
             .collect();
         let mut sources = seeds.to_vec();
         sources.extend(blocked.iter().copied());
-        let mut downstream = self
-            .collect(&sources, false, usize::MAX, None, ex_opt, true)
-            .unwrap();
+        let mut downstream = self.collect(&sources, false, usize::MAX, cancel, ex_opt, true)?;
         downstream.extend(blocked);
-        downstream
+        Some(downstream)
     }
 
     pub fn edit_closure(&self, seeds: &[CellKey]) -> HashSet<CellKey> {

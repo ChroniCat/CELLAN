@@ -316,8 +316,8 @@ pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 
 // ---------------------------------------------------------------- 日期体系
 //
-// 函数库拿不到 Workbook，所以当前日期体系放在线程本地：`Calc` / `eval_formula`
-// 在求值前用 `with_date_system` 设好，退出时恢复。默认 1900。
+// Calc owns a private context. Only an active evaluation (or explicit
+// with_date_system scope) exposes it through the legacy ambient APIs.
 
 use crate::model::DateSystem;
 use std::cell::Cell;
@@ -326,8 +326,8 @@ thread_local! {
     static DATE_SYSTEM: Cell<DateSystem> = const { Cell::new(DateSystem::D1900) };
     /// 验收注入：UTC Unix 秒 + 本地偏移秒；None 时读系统时钟/系统时区。
     static CLOCK_OVERRIDE: Cell<Option<(i64, i32)>> = const { Cell::new(None) };
-    /// 一次 Calc 求值内固定的本地序列号，保证 NOW/TODAY 同轮取同一个时刻。
-    static NOW_SNAPSHOT: Cell<Option<f64>> = const { Cell::new(None) };
+    /// One calculation instant. A nested evaluation may use another epoch.
+    static NOW_SNAPSHOT: Cell<Option<(DateSystem, f64)>> = const { Cell::new(None) };
 }
 
 /// 在这段求值里使用指定的 UTC 时间和本地 UTC 偏移（秒）。
@@ -339,23 +339,26 @@ pub fn with_clock_at<T>(unix_secs: i64, offset_seconds: i32, f: impl FnOnce() ->
     out
 }
 
+#[inline]
+pub(super) fn now_snapshot_in(sys: DateSystem) -> Option<f64> {
+    let (epoch, value) = NOW_SNAPSHOT.with(Cell::get)?;
+    // This conversion is only for the wall clock, never a user-entered serial.
+    Some(if sys == epoch {
+        value
+    } else if sys.is_1904() {
+        value - DateSystem::OFFSET
+    } else {
+        value + DateSystem::OFFSET
+    })
+}
+
+#[inline]
 pub fn now_snapshot() -> Option<f64> {
-    NOW_SNAPSHOT.with(|c| c.get())
+    now_snapshot_in(current_date_system())
 }
 
 pub fn set_now_snapshot(v: Option<f64>) {
-    NOW_SNAPSHOT.with(|c| c.set(v));
-}
-
-/// 顶层重算开始前固定一次 NOW；返回进入前的值，结束时用 set_now_snapshot 还原。
-/// 必须显式传入目标工作簿的日期体系：`now_serial_uncached` 默认读线程本地的
-/// D1900，若在 `Calc::new` 设置 D1904 之前先快照，会把 D1900 序列号泄漏给 1904 工作簿。
-pub(crate) fn ensure_now_snapshot_in(sys: DateSystem) -> Option<f64> {
-    if let Some(v) = now_snapshot() {
-        return Some(v);
-    }
-    set_now_snapshot(Some(now_serial_uncached_in(sys)));
-    None
+    NOW_SNAPSHOT.with(|c| c.set(v.map(|n| (current_date_system(), n))));
 }
 
 fn clock_now() -> (i64, i32) {
@@ -392,7 +395,7 @@ impl EvalCtx {
         Self {
             date_system: sys,
             compatibility_version: 2,
-            now_snapshot: Some(now_snapshot().unwrap_or_else(|| now_serial_uncached_in(sys))),
+            now_snapshot: Some(now_snapshot_in(sys).unwrap_or_else(|| now_serial_uncached_in(sys))),
         }
     }
 
@@ -406,7 +409,7 @@ impl EvalCtx {
     }
 }
 
-/// 由 `Calc::new` 设置、`Calc::drop` 恢复
+/// Legacy ambient functions read the lexical evaluation scope.
 pub fn set_current_date_system(sys: DateSystem) {
     DATE_SYSTEM.with(|c| c.set(sys));
 }

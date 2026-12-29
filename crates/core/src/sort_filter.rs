@@ -2721,15 +2721,69 @@ pub enum ColorFilter {
     Font([u8; 3]),
 }
 
-/// 日期层级筛选节点（年 / 年-月 / 年-月-日）。
+/// Hour / minute / second constraints on an imported complete calendar date.
+/// Unspecified preserves the existing year / month / day matcher.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum DateClock {
+    #[default]
+    Unspecified,
+    Hour(u8),
+    Minute(u8, u8),
+    Second(u8, u8, u8),
+}
+
+impl DateClock {
+    pub fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+    fn matches(self, h: u8, m: u8, s: u8) -> bool {
+        match self {
+            Self::Unspecified => true,
+            Self::Hour(hour) => h == hour,
+            Self::Minute(hour, min) => (h, m) == (hour, min),
+            Self::Second(hour, min, sec) => (h, m, s) == (hour, min, sec),
+        }
+    }
+}
+
+/// 日期层级筛选节点（年、月、日，或含完整年月日的时、分、秒）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct DateGroupItem {
     pub year: i32,
     pub month: Option<u32>,
     pub day: Option<u32>,
+    #[serde(default, skip_serializing_if = "DateClock::is_unspecified")]
+    pub clock: DateClock,
 }
 
 impl DateGroupItem {
+    // Earlier files also contain year + day with no month. That wildcard is
+    // valid only for the old day-or-coarser match, not for a clock constraint.
+    pub(crate) fn valid_clock(&self) -> bool {
+        let (h, m, s) = match self.clock {
+            DateClock::Unspecified => return true,
+            DateClock::Hour(h) => (h, 0, 0),
+            DateClock::Minute(h, m) => (h, m, 0),
+            DateClock::Second(h, m, s) => (h, m, s),
+        };
+        matches!(self.month, Some(1..=12))
+            && matches!(self.day, Some(1..=31))
+            && h < 24
+            && m < 60
+            && s < 60
+    }
     #[inline]
     pub fn matches(&self, y: i32, m: u32, d: u32) -> bool {
         if self.year != y {
@@ -2754,13 +2808,29 @@ impl DateGroupItem {
 pub struct DateGroupMatcher<'a> {
     groups: &'a [DateGroupItem],
     index: Option<FxHashSet<DateGroupItem>>,
+    timed: bool,
+    timed_dates: Option<FxHashSet<(i32, u32, u32)>>,
 }
 
 impl<'a> DateGroupMatcher<'a> {
     pub fn new(groups: &'a [DateGroupItem]) -> Self {
+        let timed = groups.iter().any(|g| !g.clock.is_unspecified());
+        let timed_dates = (timed && groups.len() > 8).then(|| {
+            groups
+                .iter()
+                .filter_map(|g| {
+                    if g.clock.is_unspecified() {
+                        return None;
+                    }
+                    Some((g.year, g.month?, g.day?))
+                })
+                .collect()
+        });
         Self {
             groups,
             index: (groups.len() > 8).then(|| groups.iter().copied().collect()),
+            timed,
+            timed_dates,
         }
     }
 
@@ -2769,9 +2839,67 @@ impl<'a> DateGroupMatcher<'a> {
         let Some(index) = &self.index else {
             return self.groups.iter().any(|g| g.matches(year, month, day));
         };
-        let has = |month, day| index.contains(&DateGroupItem { year, month, day });
+        self.timed_dates
+            .as_ref()
+            .is_some_and(|dates| dates.contains(&(year, month, day)))
+            || Self::whole_day(index, year, month, day)
+    }
+
+    fn whole_day(index: &FxHashSet<DateGroupItem>, year: i32, month: u32, day: u32) -> bool {
+        let has = |month, day| index.contains(&DateGroupItem {
+            year, month, day, clock: DateClock::Unspecified,
+        });
         has(Some(month), Some(day)) || has(Some(month), None)
             || has(None, None) || has(None, Some(day))
+    }
+
+    fn matches_serial(&self, sys: crate::model::DateSystem, serial: f64) -> bool {
+        let Some((year, month, day)) = crate::formula::functions::serial_to_date_in(sys, serial)
+        else {
+            return false;
+        };
+        if !self.timed {
+            return self.matches(year, month, day);
+        }
+        // A 15-significant-digit serial can round down at a whole
+        // second. Half its last decimal unit plus binary roundoff recovers
+        // 45292.3753472222 as 09:00:30. Preserve subsecond values away
+        // from that interval. The maximum tolerance is below 0.6 ms.
+        let secs = serial.fract() * 86400.0;
+        let decimal = if serial >= 1e6 {
+            5e-9
+        } else if serial >= 1e5 {
+            5e-10
+        } else if serial >= 1e4 {
+            5e-11
+        } else {
+            5e-12
+        };
+        let roundoff = (decimal + serial.max(1.0) * f64::EPSILON * 2.0) * 86400.0;
+        let seconds = (secs + roundoff).floor().min(86399.0) as u32;
+        let (h, m, s) = (
+            (seconds / 3600) as u8,
+            (seconds / 60 % 60) as u8,
+            (seconds % 60) as u8,
+        );
+        let Some(index) = &self.index else {
+            return self
+                .groups
+                .iter()
+                .any(|g| g.matches(year, month, day) && g.clock.matches(h, m, s));
+        };
+        let has = |clock| {
+            index.contains(&DateGroupItem {
+                year,
+                month: Some(month),
+                day: Some(day),
+                clock,
+            })
+        };
+        Self::whole_day(index, year, month, day)
+            || has(DateClock::Hour(h))
+            || has(DateClock::Minute(h, m))
+            || has(DateClock::Second(h, m, s))
     }
 }
 
@@ -3860,6 +3988,12 @@ fn push_mask_intervals(base: u32, mask: [u64; 4], intervals: &mut Vec<(u32, u32)
 }
 
 impl Filter {
+    pub fn uses_filter_time(&self) -> bool {
+        self.date_groups
+            .values()
+            .flatten()
+            .any(|g| !g.clock.is_unspecified())
+    }
     pub fn new(r1: u32, c1: u32, r2: u32, c2: u32) -> Self {
         Self {
             range: (r1, c1, r2, c2),
@@ -5084,14 +5218,17 @@ impl Filter {
                             if !n.is_finite() || n < 0.0 {
                                 return false;
                             }
-                            let day = n.floor() as i64;
+                            let day = if groups.timed {
+                                n.to_bits() as i64
+                            } else {
+                                n.floor() as i64
+                            };
                             if let Some((cached_day, hit)) = *day_cache
                                 && cached_day == day
                             {
                                 return hit;
                             }
-                            let hit = crate::formula::functions::serial_to_date_in(sys, n)
-                                .is_some_and(|(y, m, d)| groups.matches(y, m, d));
+                            let hit = groups.matches_serial(sys, n);
                             *day_cache = Some((day, hit));
                             hit
                         };
@@ -5177,8 +5314,7 @@ impl Filter {
                         };
                         let date_matched = match val {
                             Value::Number(n) if is_date_fmt => {
-                                crate::formula::functions::serial_to_date_in(sys, *n)
-                                    .is_some_and(|(y, m, d)| groups.matches(y, m, d))
+                                groups.matches_serial(sys, *n)
                             }
                             _ => false,
                         };
@@ -9979,7 +10115,15 @@ mod tests {
         // clear_col_all & clear_all_criteria clear all 7 filter maps
         f.allows.insert(0, ["R1".into()].into_iter().collect());
         f.criteria.insert(0, Criterion::new(CmpOp::Contains, "R"));
-        f.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: None, day: None }]);
+        f.date_groups.insert(
+            0,
+            vec![DateGroupItem {
+                year: 2026,
+                month: None,
+                day: None,
+                clock: Default::default(),
+            }],
+        );
         f.color_filters.insert(0, ColorFilter::Fill(Some(yellow)));
         f.multi_color_filters.insert(0, vec![ColorFilter::Fill(Some(blue)), ColorFilter::Font(red_font)]);
         f.top_filters.insert(0, TopFilter { top: true, count: 2, percent: false });
@@ -9998,12 +10142,28 @@ mod tests {
     #[test]
     fn indexed_date_groups_match_linear_wildcards_duplicates_and_thresholds() {
         let mut groups = vec![
-            DateGroupItem { year: 2023, month: None, day: None },
-            DateGroupItem { year: 2024, month: Some(2), day: None },
-            DateGroupItem { year: 2025, month: None, day: Some(7) },
+            DateGroupItem {
+                year: 2023,
+                month: None,
+                day: None,
+                clock: Default::default(),
+            },
+            DateGroupItem {
+                year: 2024,
+                month: Some(2),
+                day: None,
+                clock: Default::default(),
+            },
+            DateGroupItem {
+                year: 2025,
+                month: None,
+                day: Some(7),
+                clock: Default::default(),
+            },
         ];
         groups.extend((0..1000).map(|i| DateGroupItem {
             year: 2026 + i / 28, month: Some(3), day: Some((i % 28 + 1) as u32),
+            clock: Default::default(),
         }));
         groups.push(groups[3]);
         for n in [0, 1, 7, 8, 9, groups.len()] {
@@ -10056,7 +10216,15 @@ mod tests {
 
         // (a) date_groups (2026-07) + allows {""} -> keeps merged rows 1, 2 AND blank row 5; hides 3, 4!
         let mut f_or = Filter::new(0, 0, 5, 1);
-        f_or.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: Some(7), day: None }]);
+        f_or.date_groups.insert(
+            0,
+            vec![DateGroupItem {
+                year: 2026,
+                month: Some(7),
+                day: None,
+                clock: Default::default(),
+            }],
+        );
         f_or.allows.insert(0, [String::new()].into_iter().collect());
         let hid_or = f_or.hidden_row_intervals_with_styles(&sh, &styles, crate::model::DateSystem::D1900);
         assert!(!hid_or.contains(&1) && !hid_or.contains(&2), "2026-07 merged rows kept");
@@ -11421,6 +11589,78 @@ mod tests {
             assert!((0..=last + 1).all(|r| hidden.contains(&r) == ((1..=last).contains(&r) && !kept.contains(&r))));
             let stop = AtomicBool::new(true);
             assert_eq!(find_advanced_filter_matches(&sh, list, crit, unique, &stop), Ok(None));
+        }
+    }
+
+    #[test]
+    fn timed_filter_matches_fractional_seconds_across_index_threshold_and_epoch() {
+        use crate::model::DateSystem::{D1900, D1904};
+        // Literal decimal forms exercise ordinary 15-digit OOXML cache values.
+        for (clock, serial) in [
+            (DateClock::Second(9, 0, 30), 45292.3753472222_f64),
+            (DateClock::Minute(9, 30), 45292.3958333333),
+            (DateClock::Second(23, 59, 59), 45292.9999884259),
+        ] {
+            let imported = [DateGroupItem {
+                year: 2024,
+                month: Some(1),
+                day: Some(1),
+                clock,
+            }];
+            let matcher = DateGroupMatcher::new(&imported);
+            assert!(matcher.matches_serial(D1900, serial), "{clock:?} {serial}");
+            assert!(!matcher.matches_serial(D1900, serial - 0.001 / 86400.0));
+        }
+        for sys in [D1900, D1904] {
+            let midnight = crate::formula::functions::date_to_serial_in(sys, 2024, 1, 1).unwrap();
+            let at = |sec: f64| midnight + (9.0 * 3600.0 + sec) / 86400.0;
+            for len in [1usize, 8, 9, 64] {
+                for (clock, seconds) in [
+                    (DateClock::Hour(9), 3600.0),
+                    (DateClock::Minute(9, 0), 60.0),
+                    (DateClock::Second(9, 0, 0), 1.0),
+                ] {
+                    let mut groups = vec![DateGroupItem {
+                        year: 2024,
+                        month: Some(1),
+                        day: Some(1),
+                        clock,
+                    }];
+                    for k in 1..len {
+                        groups.push(DateGroupItem {
+                            year: 2100 + k as i32,
+                            month: None,
+                            day: None,
+                            clock: DateClock::Unspecified,
+                        });
+                    }
+                    let matcher = DateGroupMatcher::new(&groups);
+                    assert!(matcher.matches(2024, 1, 1));
+                    assert!(!matcher.matches(2024, 1, 2));
+                    for (t, wanted) in [
+                        (-0.001, false),
+                        (0.0, true),
+                        (0.9, true),
+                        (seconds - 0.001, true),
+                        (seconds, false),
+                        (seconds + 0.001, false),
+                    ] {
+                        assert_eq!(
+                            matcher.matches_serial(sys, at(t)),
+                            wanted,
+                            "{sys:?} {clock:?}/{len} @ {t}"
+                        );
+                    }
+                    assert!(!matcher.matches_serial(sys, at(0.) + 1.));
+                    groups.push(DateGroupItem {
+                        year: 2024,
+                        month: Some(1),
+                        day: Some(1),
+                        clock: DateClock::Unspecified,
+                    });
+                    assert!(DateGroupMatcher::new(&groups).matches_serial(sys, at(seconds + 1.)));
+                }
+            }
         }
     }
 }

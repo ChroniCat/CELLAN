@@ -390,6 +390,7 @@ fn audit_3_10_and_3_11_cross_sheet_trace_eval_formula_and_date_color_filter() {
                 year: 2026,
                 month: None,
                 day: None,
+                clock: Default::default(),
             }],
         );
         sh.filter = Some(f);
@@ -1000,7 +1001,7 @@ fn reg_m7_m8_l4_l7_ctrl_enter_cse_undo_merge_across_chart_filter_and_shortcuts()
         let mut f = sheetcore::sort_filter::Filter::new(0, 0, 5, 1);
         f.date_groups.insert(
             0,
-            vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None }],
+            vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None, clock: Default::default() }],
         );
         f.color_filters
             .insert(1, sheetcore::sort_filter::ColorFilter::Fill(Some([255, 255, 0])));

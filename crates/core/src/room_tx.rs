@@ -2548,6 +2548,41 @@ impl RoomTxPatch {
         matches!(self, Self::CanvasObjects(_))
     }
 
+    /// Check all serialized images, including the before-image used by undo and CAS.
+    pub fn needs_filter_time(&self) -> bool {
+        fn in_undo(u: &PortableStructuralUndoDelta) -> bool {
+            u.filter
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(OverlayFilter::uses_filter_time)
+                || u.tables
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(OverlayFilter::table_uses_filter_time))
+        }
+        match self {
+            Self::SheetTab(p) => p.ops.iter().any(|op| {
+                matches!(op,
+                SheetTabOp::Insert { sheet, .. }
+                    if sheet.filter.as_ref().is_some_and(OverlayFilter::uses_filter_time))
+            }),
+            Self::Table(p) => {
+                p.before_filter
+                    .iter()
+                    .chain(&p.after_filter)
+                    .any(OverlayFilter::uses_filter_time)
+                    || p.sheet_tables.iter().any(|s| {
+                        s.before_tables
+                            .iter()
+                            .chain(&s.after_tables)
+                            .any(OverlayFilter::table_uses_filter_time)
+                    })
+            }
+            Self::AxisStructural(p) => in_undo(&p.undo),
+            Self::Subtotal(p) => in_undo(&p.undo),
+            Self::DeleteBandRows(p) => p.undo.as_deref().is_some_and(in_undo),
+            _ => false,
+        }
+    }
     /// True when this patch carries non-default chart-filter state (`hidden_categories`,
     /// `series_name_mode`, or `cat_name_mode`), gated on `chart_filter_version >= 1`.
     pub fn needs_chart_filter_sync(&self) -> bool {

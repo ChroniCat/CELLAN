@@ -9081,8 +9081,10 @@ impl Workbook {
                         if before_style == eff_sid {
                             continue;
                         }
+                        // A style delta owns the authored input only. A spill tail's
+                        // displayed cache can change as soon as the format is applied.
                         let value = sheet
-                            .get(row, col)
+                            .authored_input(row, col)
                             .map(|c| c.into_owned())
                             .unwrap_or_default();
                         changes.push(crate::undo::CellDelta {

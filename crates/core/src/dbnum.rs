@@ -19,16 +19,66 @@ pub enum DbNumKind {
 
 /// 从 Excel/WPS 数字格式字符串片段中识别 `[DBNumN]` 标记。
 pub fn detect_dbnum(raw: &str) -> Option<DbNumKind> {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("[dbnum2]") {
-        let rmb = raw.contains('￥') || raw.contains('¥') || lower.contains("rmb");
-        Some(DbNumKind::Upper { rmb })
-    } else if lower.contains("[dbnum1]") {
-        Some(DbNumKind::Lower)
-    } else if lower.contains("[dbnum3]") {
-        Some(DbNumKind::FullWidth)
-    } else {
-        None
+    if !raw.contains('[') {
+        return None;
+    }
+    let mut mode = None;
+    let mut currency = false;
+    let mut other_locale = false;
+    let mut chars = raw.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        match ch {
+            '"' => {
+                for (_, next) in chars.by_ref() {
+                    if next == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '!' | '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let Some((end, _)) = chars.find(|&(_, next)| next == ']') else {
+                    break;
+                };
+                let tag = &raw[pos + 1..end];
+                if tag.eq_ignore_ascii_case("dbnum2") {
+                    mode = Some(DbNumKind::Upper { rmb: false });
+                } else if tag.eq_ignore_ascii_case("dbnum1")
+                    && !matches!(mode, Some(DbNumKind::Upper { .. }))
+                {
+                    mode = Some(DbNumKind::Lower);
+                } else if tag.eq_ignore_ascii_case("dbnum3") && mode.is_none() {
+                    mode = Some(DbNumKind::FullWidth);
+                } else if let Some(spec) = tag.strip_prefix('$') {
+                    let (symbol, locale) = spec.split_once('-').unwrap_or((spec, ""));
+                    currency |= matches!(symbol, "¥" | "￥")
+                        || symbol.eq_ignore_ascii_case("RMB")
+                        || symbol.eq_ignore_ascii_case("CNY");
+                    // Japanese yen and RMB use the same sign. A locale tag
+                    // without a currency never selects the Chinese preset.
+                    other_locale |= !locale.is_empty()
+                        && !locale.eq_ignore_ascii_case("zh-CN")
+                        && locale.trim_start_matches('0') != "804";
+                }
+            }
+            '¥' | '￥' => currency = true,
+            'R' | 'r'
+                if raw[pos..]
+                    .get(..3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("RMB")) =>
+            {
+                currency = true;
+            }
+            _ => {}
+        }
+    }
+    match mode {
+        Some(DbNumKind::Upper { .. }) => Some(DbNumKind::Upper {
+            rmb: currency && !other_locale,
+        }),
+        kind => kind,
     }
 }
 

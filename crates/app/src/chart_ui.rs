@@ -6560,20 +6560,18 @@ impl SheetApp {
                             5 => TrendlineKind::MovingAverage(self.chart_studio.new_tl_ma_period),
                             _ => TrendlineKind::Linear,
                         };
-                        let fwd = self
-                            .chart_studio
-                            .new_tl_forward
-                            .trim()
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 100.0);
-                        let bwd = self
-                            .chart_studio
-                            .new_tl_backward
-                            .trim()
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 100.0);
+                        // Keep the previous empty / unparseable-text fallback, but
+                        // never turn an infinite forecast into a valid capped one.
+                        let forecast = |text: &str| {
+                            let value = text.trim().parse::<f64>().unwrap_or(0.0);
+                            value.is_finite().then(|| value.clamp(0.0, 100.0))
+                        };
+                        let (Some(fwd), Some(bwd)) = (
+                            forecast(&self.chart_studio.new_tl_forward),
+                            forecast(&self.chart_studio.new_tl_backward),
+                        ) else {
+                            return;
+                        };
                         self.mutate_chart_at(ci, "添加趋势线", |ch| {
                             if let Some(s) = ch.series.get_mut(si) {
                                 s.trendlines.push(Trendline {
@@ -6963,6 +6961,8 @@ impl SheetApp {
                         self.chart_studio.new_ref_low.trim().parse::<f64>(),
                         self.chart_studio.new_ref_high.trim().parse::<f64>(),
                     )
+                    && lo.is_finite()
+                    && hi.is_finite()
                 {
                     let lbl = if self.chart_studio.new_ref_label.is_empty() {
                         pick("目标带", "Target Band").into()

@@ -1303,7 +1303,12 @@ impl SheetApp {
         let mut first = true;
         let mut replaying_intro = false;
         let mut seen_gen = self.doc_gen;
+        let mut merged_result_changed = false;
         while let Some(mut e) = events_iter.next() {
+            if merged_result_changed && !matches!(&e, net::NetEvent::Merge { .. }) {
+                crate::recalc_sched::queue_merge_refresh(self);
+                merged_result_changed = false;
+            }
             self.keep_queued_coverage(&mut seen_gen);
             if !first && self.net.as_ref().map(|n| n.handle_id()) != connection {
                 break;
@@ -2498,11 +2503,19 @@ impl SheetApp {
                             }
                         } else {
                             let sh = self.wb.sheet_mut(sheet);
+                            let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(rect.0, rect.1, rect.2, rect.3);
                             } else {
                                 sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
                             }
+                            merged_result_changed = merged_result_changed
+                                || (rev != sh.merges_revision()
+                                    && crate::tx_exec::merge_needs_calculation(
+                                        &self.wb,
+                                        &self.doc.calc,
+                                        [(sheet, rect)],
+                                    ));
                             self.tasks.last_edit = Some(std::time::Instant::now());
                             self.wb.dirty = true;
                             self.audit_note_merge(Some(site), sheet, rect);
@@ -2654,11 +2667,18 @@ impl SheetApp {
                         }
                         if let Some((r1, c1, r2, c2, on)) = revert_merge {
                             let sh = self.wb.sheet_mut(sheet);
+                            let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(r1, c1, r2, c2);
                             } else {
                                 sh.unmerge_range(r1, c1, r2, c2);
                             }
+                            merged_result_changed = rev != sh.merges_revision()
+                                && crate::tx_exec::merge_needs_calculation(
+                                    &self.wb,
+                                    &self.doc.calc,
+                                    [(sheet, (r1, c1, r2, c2))],
+                                );
                         }
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                         if !hosting {
@@ -4537,6 +4557,9 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+        if merged_result_changed {
+            crate::recalc_sched::queue_merge_refresh(self);
+        }
         self.keep_queued_coverage(&mut seen_gen);
         self.answer_deferred_save_requests();
         self.poll_guest_media(budget.map(|(ctx, _)| ctx));
@@ -5030,6 +5053,66 @@ mod frame_budget_tests {
         app.doc.collab.peer = Some(Peer::new(1));
         app.doc.calc.manual_calc = true;
         app
+    }
+
+    #[test]
+    fn remote_merge_refresh_respects_manual_calculation_and_releases_spill_on_unmerge() {
+        use crate::open_formula_tests::recalc_receipts::finish_calculation;
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("net-merge-spill");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for manual in [false, true] {
+            let mut app = host(&ctx);
+            app.doc.calc.manual_calc = false;
+            app.wb.calc_manual = false;
+            for (col, formula) in [(0, "=SEQUENCE(3)"), (3, "=SUM(A1:A3)")] {
+                app.wb.fixture_sheet_mut(0).set(
+                    0,
+                    col,
+                    Cell {
+                        formula: Some(formula.into()),
+                        value: Value::Empty,
+                    },
+                );
+            }
+            app.recalc_all_and_deps_adaptive();
+            finish_calculation(&mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(6.));
+            app.doc.calc.manual_calc = manual;
+            app.wb.calc_manual = manual;
+            for on in [true, false] {
+                let rect = (1, 0, 1, 1);
+                app.net
+                    .as_ref()
+                    .unwrap()
+                    .inject_event_for_test(NetEvent::Merge {
+                        site: 2,
+                        sheet: 0,
+                        rect,
+                        on,
+                    });
+                app.poll_net();
+                assert_eq!(app.wb.sheet(0).merges.contains(&rect), on);
+                assert!(!app.undo.can_undo());
+                if manual {
+                    assert!(app.wb.calc_pending);
+                    assert!(!app.tasks.recalc_pending());
+                    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(6.));
+                } else {
+                    finish_calculation(&mut app, &ctx);
+                    let s = app.wb.sheet(0);
+                    assert_eq!(s.input_state(2, 0).is_spill_tail(), !on);
+                    if on {
+                        for col in [0, 3] {
+                            assert!(sheetcore::formula::is_cached_spill_error(&s.value(0, col)));
+                        }
+                    } else {
+                        assert_eq!(s.value(0, 3), Value::Number(6.));
+                    }
+                }
+            }
+        }
     }
 
     fn inject_rows(app: &SheetApp, rows: usize) {

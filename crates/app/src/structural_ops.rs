@@ -4646,7 +4646,14 @@ fn record_filter_undo_for_range_inner(
         }
     };
     if broadcast_failed {
-        *host.ctx_mut().status = "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into();
+        let ctx = host.ctx_mut();
+        *ctx.status = if before.iter().chain(&after).any(Filter::uses_filter_time)
+            && ctx.net.is_some_and(|net| !net.supports_filter_time())
+        {
+            "时分秒筛选未能同步，已保留原条件。请所有成员升级后重试".into()
+        } else {
+            "表格筛选未能同步，已保留原条件。请检查连接或缩小筛选列表".into()
+        };
         return false;
     }
     let recalc = if before_hidden != after_hidden {
@@ -4788,7 +4795,17 @@ fn record_sheet_filter_undo_inner(
         }
     };
     if send_failed {
-        *host.ctx_mut().status = "工作表筛选未能同步，已保留原状态。请检查连接或缩小筛选范围".into();
+        let ctx = host.ctx_mut();
+        *ctx.status = if before_filter
+            .iter()
+            .chain(&after_filter)
+            .any(Filter::uses_filter_time)
+            && ctx.net.is_some_and(|net| !net.supports_filter_time())
+        {
+            "时分秒筛选未能同步，已保留原条件。请所有成员升级后重试".into()
+        } else {
+            "工作表筛选未能同步，已保留原状态。请检查连接或缩小筛选范围".into()
+        };
         return false;
     }
     let recalc = if vis_changed {
@@ -6576,6 +6593,28 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     } else {
         (RecalcScope::Full, true)
     };
+    let recalc_scope = if !applied.merge_changes.is_empty() && {
+        let ctx = host.ctx_mut();
+        crate::tx_exec::merge_needs_calculation(
+            ctx.wb,
+            ctx.calc,
+            applied
+                .merge_changes
+                .iter()
+                .map(|&(si, rect, _)| (si, rect)),
+        )
+    } {
+        RecalcScope::Full
+    } else if applied.style_only
+        || !applied.style_changes.is_empty()
+        || applied.recalc_journal.is_some()
+    {
+        let ctx = host.ctx_mut();
+        crate::tx_exec::with_style_readers(ctx.wb, ctx.calc, recalc_scope)
+    } else {
+        recalc_scope
+    };
+    let invalidate_deps = invalidate_deps || matches!(recalc_scope, RecalcScope::Full);
     host.finish_post_mutation_effects(&recalc_scope, invalidate_deps, true, true, None);
     if let Some(eid) = undo_entry_id {
         host.replay_external_ref_history(eid, redo);

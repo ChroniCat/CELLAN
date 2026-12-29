@@ -334,6 +334,7 @@ fn autofilter_blank_flag_and_date_groups_or_allows_roundtrip() {
                 year: 2026,
                 month: None,
                 day: None,
+                clock: Default::default(),
             }],
         );
         sh.filter = Some(af);

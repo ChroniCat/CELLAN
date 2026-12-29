@@ -2518,7 +2518,7 @@ pub(crate) struct XlinkWatchResult {
         (
             Vec<String>,
             std::collections::BTreeMap<(usize, u32, u32), sheetcore::model::Value>,
-            Vec<(String, Option<usize>, String)>,
+            Option<Vec<(String, Option<usize>, String)>>,
         ),
     )>,
 }

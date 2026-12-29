@@ -696,6 +696,15 @@ impl SheetMetaKind {
         self
     }
 
+    pub fn needs_filter_time(&self) -> bool {
+        match self {
+            Self::SheetFilter { before, after, .. } | Self::TableFilter { before, after, .. } => {
+                before.iter().chain(after).any(|f| f.uses_filter_time())
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn is_host_arbitrated_filter(&self) -> bool {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
@@ -2010,6 +2019,10 @@ pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
 /// 引入全员工作表自动筛选与原地高级筛选同步（`SheetMetaKind::SheetFilter`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
 
+/// Hour/minute/second DateGroupItem fields would be silently read as an entire day
+/// by earlier peers. Date-only filters continue to use their existing generation.
+pub const PROTOCOL_GEN_FILTER_TIME: u16 = 14;
+
 /// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
 pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
 
@@ -2670,6 +2683,13 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_canvas_object_tx(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_CANVAS_OBJECT_TX
+    }
+
+    #[inline]
+    pub const fn supports_filter_time(&self) -> bool {
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_FILTER_TIME
+            && self.protocol_gen >= PROTOCOL_GEN_FILTER_TIME
+            && self.supports_sheet_filter_sync()
     }
 
     #[inline]
@@ -14108,5 +14128,165 @@ mod tests {
             window_bytes: 64 * 1024 * 1024,
         };
         assert!(!bad_credit.is_within_limits());
+    }
+
+    #[test]
+    fn filter_time_roundtrip_and_generation_preserve_day_contract() {
+        use crate::sort_filter::{DateClock, DateGroupItem, Filter};
+
+        // This mirrors the old data model. Unknown fields are ignored by serde,
+        // so a successful decode by a previous client does not imply equivalence.
+        #[derive(serde::Deserialize)]
+        struct DayOnly {
+            year: i32,
+            month: Option<u32>,
+            day: Option<u32>,
+        }
+        let day = DateGroupItem {
+            year: 2024,
+            month: Some(1),
+            day: Some(1),
+            clock: DateClock::Unspecified,
+        };
+        assert_eq!(
+            serde_json::to_value(day).unwrap(),
+            serde_json::json!({
+                "year": 2024, "month": 1, "day": 1
+            })
+        );
+        let mut previous = ProtocolCapabilities::current_with_transport(true, true);
+        previous.protocol_gen = PROTOCOL_GEN_FILTER_TIME - 1;
+        assert!(previous.supports_sheet_filter_sync());
+        assert!(!previous.supports_filter_time());
+        let mut matching = ProtocolCapabilities::current_with_transport(true, true);
+        assert_eq!(
+            matching.supports_filter_time(),
+            PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_FILTER_TIME
+        );
+        matching.table_filter_sync = false;
+        assert!(!matching.supports_filter_time());
+        for clock in [
+            DateClock::Unspecified,
+            DateClock::Hour(9),
+            DateClock::Minute(9, 0),
+            DateClock::Second(9, 0, 30),
+        ] {
+            let entry = DateGroupItem { clock, ..day };
+            let decoded: DayOnly =
+                serde_json::from_value(serde_json::to_value(entry).unwrap()).unwrap();
+            assert_eq!(
+                (decoded.year, decoded.month, decoded.day),
+                (2024, Some(1), Some(1))
+            );
+            let mut f = Filter::new(0, 0, 5, 1);
+            f.date_groups.insert(0, vec![entry]);
+            for kind in [
+                SheetMetaKind::sheet_filter(None, Some(&f)),
+                SheetMetaKind::sheet_filter(Some(&f), None),
+                SheetMetaKind::table_filter("Records", f.range, None, Some(&f)),
+                SheetMetaKind::table_filter("Records", f.range, Some(&f), None),
+            ] {
+                assert!(kind.valid(0));
+                assert_eq!(kind.needs_filter_time(), clock != DateClock::Unspecified);
+                let msg = Msg::SheetMetaOp {
+                    site: 2,
+                    sheet: 0,
+                    ts: 0,
+                    kind: kind.clone(),
+                };
+                let raw = serde_json::to_string(&msg).unwrap();
+                assert_eq!(raw.contains("\"clock\""), !clock.is_unspecified());
+                match decode_msg_compact(&encode_msg_compact(&msg)) {
+                    Some(Msg::SheetMetaOp { kind: got, .. }) => assert_eq!(got, kind),
+                    other => panic!("unexpected round trip {other:?}"),
+                }
+            }
+        }
+        for clock in [
+            DateClock::Hour(24),
+            DateClock::Minute(9, 60),
+            DateClock::Second(9, 0, 60),
+        ] {
+            let mut f = Filter::new(0, 0, 5, 1);
+            f.date_groups
+                .insert(0, vec![DateGroupItem { clock, ..day }]);
+            assert!(!SheetMetaKind::sheet_filter(None, Some(&f)).valid(0));
+        }
+    }
+
+    #[test]
+    fn timed_sheet_and_table_overlays_remain_present_for_join_and_insert() {
+        use crate::cell_shift_patch::CellShiftOverlay;
+        use crate::room_tx::{RoomTxPatch, SheetTabPatch};
+        use crate::sort_filter::{DateClock, DateGroupItem, Filter};
+        use crate::table::Table;
+
+        for clock in [DateClock::Unspecified, DateClock::Second(9, 0, 30)] {
+            for table in [false, true] {
+                let mut wb = crate::Workbook::new_blank();
+                let mut f = Filter::new(0, 0, 3, 0);
+                f.date_groups.insert(
+                    0,
+                    vec![DateGroupItem {
+                        year: 2024,
+                        month: Some(1),
+                        day: Some(1),
+                        clock,
+                    }],
+                );
+                let sh = wb.sheet_mut(0);
+                sh.name = "TimeSource".into();
+                if table {
+                    sh.tables.push(Table {
+                        name: "Records".into(),
+                        display: "Records".into(),
+                        range: f.range,
+                        header_row: true,
+                        totals_row: false,
+                        columns: vec!["Stamp".into()],
+                        column_ids: vec![1],
+                        style_name: "TableStyleMedium2".into(),
+                        totals_fns: vec!["none".into()],
+                        calculated_columns: Default::default(),
+                        filter: Some(Box::new(f.clone())),
+                    });
+                } else {
+                    sh.filter = Some(f.clone());
+                    let target = crate::Workbook::new_blank();
+                    let patch = SheetTabPatch::prepare_insert_sheet(
+                        &target,
+                        &wb,
+                        wb.sheet(0),
+                        target.sheets.len(),
+                    )
+                    .expect("the sheet and its filter can be transferred");
+                    assert_eq!(
+                        RoomTxPatch::SheetTab(patch).needs_filter_time(),
+                        !clock.is_unspecified()
+                    );
+                }
+                for overlay in [
+                    CellShiftOverlay::capture(&wb),
+                    CellShiftOverlay::capture_for_media_channel(&wb),
+                ] {
+                    assert!(overlay.wire_valid());
+                    assert_eq!(overlay.has_filter_time(), !clock.is_unspecified());
+                    let mut dst = crate::Workbook::new_blank();
+                    assert!(overlay.apply_to_adopting_sheets(&mut dst));
+                    let got = if table {
+                        dst.sheet(0)
+                            .tables
+                            .first()
+                            .unwrap()
+                            .filter
+                            .as_deref()
+                            .unwrap()
+                    } else {
+                        dst.sheet(0).ordinary_filter().unwrap()
+                    };
+                    assert_eq!(got.date_groups, f.date_groups);
+                }
+            }
+        }
     }
 }
