@@ -1662,6 +1662,80 @@ fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
 }
 
 #[test]
+fn same_address_replacement_announces_once_per_room_and_retires_the_old_advice() {
+    let env = TestEnv::new("monitor-notice-owner");
+    let path = env.path("room.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book_with_num(61.)).unwrap();
+    let mut app = new_app();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.doc.collab.auto_share = true;
+    let ctx = egui::Context::default();
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (tx, evt_rx) = mpsc::channel();
+    let last_cfg = monitor_cfg(app.doc_uid, &path, true);
+    app.app.session_monitor = Some(SessionMonitor {
+        cmd_tx, evt_rx, last_cfg, last_parked: vec![],
+    });
+    let observed = |name: &str, room: &str| crate::collab_session::ObservedEditor {
+        user: name.into(), host: "127.0.0.1:7878".into(), session: room.into(),
+    };
+    for (name, room, visible) in [
+        ("Echo", "a", true),
+        ("Bravo", "b", true),
+        ("Bravo", "b", false),
+        ("Bravo", "c", true),
+    ] {
+        app.tick_session_monitor(&ctx);
+        let cfg = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+        let ed = observed(name, room);
+        tx.send((cfg.clone(), SessionMonitorEvent::ProbeFailed(ed.clone()))).unwrap();
+        tx.send((cfg, SessionMonitorEvent::RemoteEditor(Some(ed)))).unwrap();
+        app.tick_session_monitor(&ctx);
+        assert_eq!(app.doc.collab.remote_editor.as_deref(), Some(name));
+        let block = app.doc.collab.foreign_host_for_path(Some(&path)).unwrap();
+        assert_eq!(block.reason, ForeignHostBlockReason::Firewalled);
+        assert_eq!(block.session, room);
+        assert!(app.doc.load.notice_queue.is_empty());
+        if visible {
+            let banner = app.doc.load.notice.as_ref().unwrap();
+            assert_eq!(banner.tag, Some("collab_fw_blocked"));
+            assert!(banner.title.contains(name) && banner.detail.contains(name));
+            if room == "b" {
+                app.doc.load.dismiss_notice();
+            }
+        } else {
+            assert!(app.doc.load.notice.is_none());
+        }
+    }
+
+    app.doc.collab.auto_share = false;
+    app.tick_session_monitor(&ctx);
+    let cfg = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+    tx.send((cfg, SessionMonitorEvent::RemoteEditor(Some(observed("Chloe", "d"))))).unwrap();
+    app.tick_session_monitor(&ctx);
+    assert!(app.doc.load.notice.is_none() && app.doc.load.notice_queue.is_empty());
+    assert!(doc_foreign_host_blocks_direct_save(
+        Some(&path), app.net.as_ref(), &app.tasks, &app.doc.collab,
+    ));
+    assert_eq!(
+        compute_collab_save_status(
+            app.doc_uid, app.doc_gen, &app.wb, app.net.as_ref(), &app.tasks, &app.doc.collab,
+        ),
+        CollabSaveStatus::BlockedByForeignHost {
+            user: "Chloe".into(), host: "127.0.0.1:7878".into(), dirty: false, firewalled: false,
+        }
+    );
+    app.tick_session_monitor(&ctx);
+    let cfg = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+    tx.send((cfg, SessionMonitorEvent::RemoteEditor(None))).unwrap();
+    app.tick_session_monitor(&ctx);
+    assert!(!doc_foreign_host_blocks_direct_save(
+        Some(&path), app.net.as_ref(), &app.tasks, &app.doc.collab,
+    ));
+    app.app.session_monitor.take().unwrap().stop();
+}
+
+#[test]
 fn monitor_rechecks_local_completion_after_a_new_guard() {
     let env = TestEnv::new("monitor-rearm-idle");
     let path = env.path("local.xlsx");

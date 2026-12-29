@@ -693,7 +693,12 @@ impl SheetApp {
         });
     }
 
-    fn set_collab_fw_blocked_notice(&mut self, who: &str, disp: &str) {
+    fn announce_firewalled_host(&mut self, who: &str, disp: &str, session: &str) -> bool {
+        if !self.announce_blocked_host(
+            "collab_fw_blocked", &format!("{disp:?}|{session:?}|{who:?}"),
+        ) {
+            return false;
+        }
         let title = if who.is_empty() {
             "无法连接共享主持人，当前处于离线单机状态".into()
         } else {
@@ -719,6 +724,7 @@ impl SheetApp {
             tag: Some("collab_fw_blocked"),
             target_doc_uid: Some(self.doc_uid),
         });
+        true
     }
 
     pub(crate) fn set_collab_join_denied_notice(&mut self, reason: &str) {
@@ -2222,14 +2228,13 @@ impl SheetApp {
                     self.status = format!(
                         "检测到 {who}（{disp}）正在打开此文件，但无法连接（已在对方顶部提示一键放行防火墙）"
                     );
-                    self.announce_blocked_host("collab_fw_blocked", &disp);
-                    self.set_collab_fw_blocked_notice(who, &disp);
+                    self.announce_firewalled_host(who, &disp, &info.session);
                 } else {
                     self.status = format!(
                         "检测到 {who}（{}）正在打开此文件（对方防火墙可能未放行协作端口）",
                         info.host
                     );
-                    self.set_collab_fw_blocked_notice(who, &info.host);
+                    self.announce_firewalled_host(who, &info.host, &info.session);
                 }
                 if mark_auto_join_tried {
                     self.doc.collab.auto_join_tried = req_path;
@@ -3873,6 +3878,24 @@ impl SheetApp {
         }
     }
 
+    // Refusal to overwrite persists across a change of owner. A message
+    // asking someone to fix their firewall only describes that particular room.
+    fn reconcile_host_notices(
+        &mut self,
+        ed: &crate::collab_session::ObservedEditor,
+        reachable: bool,
+    ) -> Option<ForeignHostBlockReason> {
+        let block = self.doc.collab.foreign_host_for_path(self.wb.path.as_ref())?;
+        if block.host != ed.host || block.session != ed.session || block.user != ed.user {
+            self.clear_notice_tag("collab_join_blocked_dirty");
+            self.clear_notice_tag("collab_join_denied");
+        } else if !reachable || block.reason != ForeignHostBlockReason::Firewalled {
+            return Some(block.reason);
+        }
+        self.clear_notice_tag("collab_fw_blocked");
+        None
+    }
+
     fn apply_session_monitor_event(
         &mut self,
         editor: &crate::collab_session::EditorSnapshot,
@@ -3917,18 +3940,17 @@ impl SheetApp {
                     return;
                 };
                 self.doc.collab.remote_editor = Some(ed.user.clone());
-                if let Some(path) = self.wb.path.as_ref()
+                if let Some(path) = self.wb.path.clone()
                     && crate::collab_session::doc_foreign_host_blocks_direct_save(
-                        Some(path), self.net.as_ref(), &self.tasks, &self.doc.collab,
+                        Some(&path), self.net.as_ref(), &self.tasks, &self.doc.collab,
                     )
                 {
                     // A different owner can take over while auto-share is off.
                     // Keep the refusal and the original failed-save receipt.
-                    let reason = self.doc.collab.foreign_host_for_path(Some(path))
-                        .map(|b| b.reason)
+                    let reason = self.reconcile_host_notices(&ed, false)
                         .unwrap_or(ForeignHostBlockReason::SaveIntercepted);
                     self.doc.collab.set_foreign_host_block(
-                        path.clone(), ed.host, ed.user, ed.session, reason,
+                        path, ed.host, ed.user, ed.session, reason,
                     );
                 }
             }
@@ -3940,8 +3962,7 @@ impl SheetApp {
                 if self.net.is_none() && let Some(path) = self.wb.path.clone() {
                     let ed = crate::collab_session::ObservedEditor::from(&info);
                     self.doc.collab.remote_editor = Some(ed.user.clone());
-                    let reason = self.doc.collab.foreign_host_for_path(Some(&path))
-                        .map(|b| b.reason)
+                    let reason = self.reconcile_host_notices(&ed, true)
                         .unwrap_or_else(|| {
                             if self.wb.dirty && !self.can_retry_guest_rejoin(&info) {
                                 ForeignHostBlockReason::DirtyAutoJoinBlocked
@@ -3956,24 +3977,22 @@ impl SheetApp {
             }
             SessionMonitorEvent::ProbeFailed(ed) => {
                 self.doc.collab.awaiting_initial_discovery = false;
+                let _ = self.reconcile_host_notices(&ed, false);
                 let disp = ed.host;
                 self.doc.collab.remote_editor = Some(ed.user.clone());
                 if let Some(path) = self.wb.path.clone() {
                     self.doc.collab.set_foreign_host_block(
-                        path, disp.clone(), ed.user.clone(), ed.session,
+                        path, disp.clone(), ed.user.clone(), ed.session.clone(),
                         ForeignHostBlockReason::Firewalled,
                     );
                 }
                 if !parked && self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
                     self.dialogs.collab_chart_app.join_addr = disp.clone();
                 }
-                if self.announce_blocked_host("collab_fw_blocked", &disp) {
-                    if !parked {
-                        self.status = format!(
-                            "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
-                        );
-                    }
-                    self.set_collab_fw_blocked_notice(&ed.user, &disp);
+                if self.announce_firewalled_host(&ed.user, &disp, &ed.session) && !parked {
+                    self.status = format!(
+                        "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
+                    );
                 }
             }
             SessionMonitorEvent::AutoHost { prev_expired } => {
