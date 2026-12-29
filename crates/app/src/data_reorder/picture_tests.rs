@@ -1,3 +1,5 @@
+#[path = "native_duplicate_tests.rs"]
+mod native_duplicate_tests;
 use super::{ASYNC_REORDER_CELLS, SheetApp};
 use crate::{HEAD_H, HEAD_W, test_env::TestEnv};
 use eframe::egui::{self, Event};
@@ -567,3 +569,283 @@ fn same_error_different_native_binding_survives_a_late_receipt_and_an_incrementa
         assert!(!w.sheet(0).edited);
     }
 }
+
+pub(crate) mod vm05 {
+    use super::{
+        COLORS, CellRef, Path, SheetApp, Value, Workbook, egui, fixups, picture_book, xlsx,
+    };
+    use quick_xml::{Reader, events::Event};
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Seed {
+        Rows,
+        Band,
+        Merge,
+        Existing,
+        Repeat,
+        Staff,
+    }
+
+    // Reuse the actual three image relationships, metadata and package created by picture_book.
+    // Inline strings avoid a dependency on an SST from another workbook.
+    pub(crate) fn source(path: &Path, kind: Seed) -> Workbook {
+        drop(picture_book(path));
+        let mut rows = String::new();
+        if matches!(kind, Seed::Merge | Seed::Existing | Seed::Repeat) {
+            rows.push_str(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>照片</t></is></c><c r="B1" t="inlineStr"><is><t>姓名</t></is></c></row>"#);
+        } else if matches!(kind, Seed::Staff) {
+            rows.push_str(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>姓名</t></is></c><c r="B1" t="inlineStr"><is><t>照片</t></is></c><c r="C1" t="inlineStr"><is><t>金额</t></is></c></row>"#);
+        }
+        let first = if rows.is_empty() { 1 } else { 2 };
+        let mut parts = vec![];
+        for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+            let r = first + i;
+            let id = if matches!(kind, Seed::Repeat) && i == 2 {
+                1
+            } else {
+                i + 1
+            };
+            let col = if matches!(kind, Seed::Staff) {
+                "B"
+            } else {
+                "A"
+            };
+            let vm = format!(r#"<c r="{col}{r}" t="e" vm="{id}"><v>#VALUE!</v></c>"#);
+            let cells = match kind {
+                Seed::Rows | Seed::Band => format!(r#"{vm}<c r="B{r}"><v>{}</v></c>"#, [20, 10, 30][i]),
+                Seed::Merge | Seed::Existing | Seed::Repeat => {
+                    format!(r#"{vm}<c r="B{r}" t="inlineStr"><is><t>A</t></is></c>"#)
+                }
+                Seed::Staff => format!(
+                    r#"<c r="A{r}" t="inlineStr"><is><t>{name}</t></is></c>{vm}<c r="C{r}"><v>{id}</v></c>"#
+                ),
+            };
+            rows.push_str(&format!(r#"<row r="{r}">{cells}</row>"#));
+            if matches!(kind, Seed::Existing) {
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::RgbImage::from_pixel(16, 16, image::Rgb([id as u8 * 32; 3]))
+                    .write_to(&mut png, image::ImageFormat::Png)
+                    .unwrap();
+                parts.push((format!("xl/media/image{id}.png"), png.into_inner()));
+            }
+        }
+        if matches!(kind, Seed::Band) {
+            rows.push_str(r#"<row r="4"><c r="A4"><v>88</v></c></row>"#);
+        }
+        let xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        parts.push(("xl/worksheets/sheet1.xml".into(), xml.into_bytes()));
+        fixups::write_parts(path, &parts).unwrap();
+        let book = xlsx::load(path).unwrap();
+        assert_eq!(book.sheet(0).rich_vm.len(), 3);
+        for i in 0..3 {
+            let r = (first + i - 1) as u32;
+            let c = u32::from(matches!(kind, Seed::Staff));
+            let expected = if matches!(kind, Seed::Existing) {
+                [(i + 1) as u8 * 32; 3]
+            } else if matches!(kind, Seed::Repeat) && i == 2 {
+                COLORS[0]
+            } else {
+                COLORS[i]
+            };
+            assert_eq!(rgb(path, &book, 0, r, c), expected);
+        }
+        book
+    }
+
+    pub(crate) fn app(path: &Path, kind: Seed) -> (egui::Context, Box<SheetApp>) {
+        crate::clear_test_clipboard();
+        let ctx = egui::Context::default();
+        let mut a = SheetApp::new_with_context(&ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.workspace.detached_canvas = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        a.wb = source(path, kind);
+        a.wb.shared_disk_digest_for_current_path()
+            .expect("opened OOXML package");
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        (ctx, a)
+    }
+
+    pub(crate) fn rgb_for(i: usize) -> [u8; 3] {
+        COLORS[i]
+    }
+
+    // Oracle only for the small canonical local-image fixtures above. Do not infer
+    // the media file from vm, a relationship number, or a matching filename.
+    fn fields(xml: &str, tag: &str, attr: &str) -> Vec<String> {
+        let mut reader = Reader::from_str(xml);
+        let mut out = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == tag => {
+                    out.push(
+                        e.attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == attr)
+                            .map(|a| a.value.into_owned())
+                            .unwrap_or_default(),
+                    );
+                }
+                Event::Eof => return out,
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn rgb(path: &Path, wb: &Workbook, si: usize, row: u32, col: u32) -> [u8; 3] {
+        let s = wb.sheet(si);
+        assert_eq!(
+            s.value(row, col),
+            Value::Error(sheetcore::formula::ErrKind::Value)
+        );
+        assert!(s.formula_of(row, col).is_none());
+        let vm = *s
+            .rich_vm
+            .get(&CellRef::new(row, col))
+            .expect("native vm missing");
+        let read =
+            |file: &str| String::from_utf8(xlsx::read_part(path, file).expect(file)).unwrap();
+        let meta = read("xl/metadata.xml");
+        let idx = |v: &str| v.parse::<usize>().unwrap();
+        let blocks = meta
+            .split_once("<valueMetadata")
+            .unwrap()
+            .1
+            .split_once("</valueMetadata>")
+            .unwrap()
+            .0;
+        let blocks = format!("<valueMetadata{blocks}</valueMetadata>");
+        let v = idx(&fields(&blocks, "rc", "v")[vm as usize - 1]);
+        let rv = idx(&fields(&meta, "rvb", "i")[v]);
+        let structure = read("xl/richData/rdrichvaluestructure.xml");
+        let values = read("xl/richData/rdrichvalue.xml");
+        let s_index = idx(&fields(&values, "rv", "s")[rv]);
+        assert_eq!(fields(&structure, "s", "t")[s_index], "_localImage");
+        let mut schema = Reader::from_str(&structure);
+        let mut seen = 0;
+        let keys = loop {
+            match schema.read_event().unwrap() {
+                Event::Start(n) if n.local_name().as_ref() == "s" => {
+                    if seen == s_index {
+                        break schema.read_text(n.name()).unwrap().into_owned();
+                    }
+                    seen += 1;
+                }
+                Event::Eof => panic!("local image schema not present"),
+                _ => {}
+            }
+        };
+        assert_eq!(fields(&keys, "k", "n")[0], "_rvRel:LocalImageIdentifier");
+        let mut xml = Reader::from_str(&values);
+        let mut ids = vec![];
+        let mut first = false;
+        loop {
+            match xml.read_event().unwrap() {
+                Event::Start(e) if e.local_name().as_ref() == "rv" => first = true,
+                Event::Start(e) if first && e.local_name().as_ref() == "v" => {
+                    ids.push(xml.read_text(e.name()).unwrap().parse::<usize>().unwrap());
+                    first = false;
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        let rels = fields(&read("xl/richData/richValueRel.xml"), "rel", "r:id");
+        let links = read("xl/richData/_rels/richValueRel.xml.rels");
+        let pos = fields(&links, "Relationship", "Id")
+            .iter()
+            .position(|id| id == &rels[ids[rv]])
+            .expect("missing media relationship");
+        let targets = fields(&links, "Relationship", "Target");
+        let media = targets[pos]
+            .strip_prefix("../media/")
+            .or_else(|| targets[pos].strip_prefix("/xl/media/"))
+            .expect("expected a local image");
+        let data = xlsx::read_part(path, &format!("xl/media/{media}")).expect("missing media");
+        let image = image::load_from_memory(&data).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (16, 16));
+        let color = image.get_pixel(0, 0).0;
+        assert!(image.pixels().all(|p| p.0 == color));
+        color
+    }
+}
+
+#[test]
+fn advanced_copy_selected_array_rows_must_not_expand_into_the_unselected_photo_row() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{formula::recalc_all_force as recalc, sort_filter as sf};
+    let env = TestEnv::new("vm05-advanced-map");
+    for (file, rows) in [("head", vec![1]), ("tail", vec![2]), ("full", vec![1, 2])] {
+        let mut w = vm05::source(&env.path(&format!("{file}-in.xlsx")), vm05::Seed::Staff);
+        let sheet = w.fixture_sheet_mut(0);
+        sheet.set(
+            0,
+            3,
+            Cell {
+                value: Value::text("序号"),
+                formula: None,
+            },
+        );
+        sheet.set(
+            1,
+            3,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(2)".into()),
+            },
+        );
+        recalc(&mut w);
+        let photo_slots = w.sheet(0).rich_vm.clone();
+        let plan = sf::AdvancedFilterCopyPlan {
+            list_range: (0, 2, 2, 3),
+            copy_to: (0, 5),
+            matched_rows: rows.clone(),
+            total: 2,
+            output_rect: (0, 5, rows.len() as u32, 6),
+        };
+        let (intent, _, _) = sf::build_advanced_filter_copy_intent(w.sheet(0), 0, &plan);
+        assert_eq!(intent.writes.len(), 2 * (rows.len() + 1));
+        for item in &intent.writes {
+            assert!(item.col <= 6 && item.row <= rows.len() as u32);
+            if item.row > 0 && item.col == 6 && rows.len() == 1 {
+                assert!(item.cell.as_ref().unwrap().formula.is_none());
+            }
+        }
+        sf::apply_advanced_filter_copy(w.fixture_sheet_mut(0), &plan);
+        recalc(&mut w);
+        assert_eq!(w.sheet(0).rich_vm, photo_slots);
+        let out = env.path(&format!("{file}-out.xlsx"));
+        xlsx::save_atomic(&out, &w).unwrap();
+        env.retain_xlsx(&format!("record392-{file}"), &out);
+        let mut back = xlsx::load(&out).unwrap();
+        recalc(&mut back);
+        for (k, r) in rows.iter().enumerate() {
+            assert_eq!(
+                back.sheet(0).value(k as u32 + 1, 6),
+                Value::Number(*r as f64),
+                "{file}"
+            );
+        }
+        assert_eq!(
+            back.sheet(0).value(rows.len() as u32 + 1, 6),
+            Value::Empty,
+            "{file}"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                vm05::rgb(&out, &back, 0, i + 1, 1),
+                vm05::rgb_for(i as usize)
+            );
+        }
+    }
+}
+
+#[path = "picture_move_tests.rs"]
+mod picture_move_tests;

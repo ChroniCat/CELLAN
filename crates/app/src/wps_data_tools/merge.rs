@@ -2161,3 +2161,663 @@ fn merge_preview_and_output_use_the_same_current_sheet_names() {
         assert_eq!(p.preview_runs(), stable);
     }
 }
+
+// Append to wps_data_tools/merge.rs. Use its private LoadedFileItem and existing
+// panel workers. No production visibility change and no external workbook needed.
+#[cfg(test)]
+mod native_outputs {
+    use super::super::{
+        PayslipOutput, PayslipPanel, PayslipTarget, SplitOutput, SplitPanel, SplitTarget,
+    };
+    use super::{Arc, LoadedFileItem, MergeMode, MergePanel};
+    use crate::{
+        data_reorder::vm05::{self, Seed},
+        test_env::TestEnv,
+    };
+    use sheetcore::{Value, Workbook, xlsx};
+
+    fn merge_case(mode: MergeMode, dedup: bool, same: bool) {
+        let env = TestEnv::new("vm05-merge");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("source.xlsx");
+        let dst = env.path("dest.xlsx");
+        let original = vm05::source(&src, if same { Seed::Repeat } else { Seed::Merge });
+        let limit = if same && dedup { 2u32 } else { 3 };
+        let content = std::fs::read(&src).unwrap();
+        let (_, mut a) = vm05::app(&dst, Seed::Existing);
+        let mut p = MergePanel::new("current".into(), None, &[]);
+        p.options.mode = mode;
+        p.options.include_source_cols = false;
+        p.options.deduplicate_rows = dedup;
+        p.install_loaded_file(LoadedFileItem {
+            path: src.clone(),
+            file_name: "source.xlsx".into(),
+            file_stem: "source".into(),
+            book: Arc::new(original),
+            from_open_tab: false,
+        });
+        p.settle(&a.split_view());
+        let projected = p.preview_result().unwrap().unwrap();
+        assert_eq!(projected.estimated_rows, limit as usize);
+        assert_eq!(projected.skipped_duplicates, usize::from(same && dedup));
+        a.start_merge(&mut p).unwrap();
+        a.commit_merge(a.doc_uid, p.wait_exec().unwrap()).unwrap();
+        let check = |w: &Workbook| {
+            assert_eq!(w.sheets.len(), 2);
+            assert_eq!(w.sheet(1).used_bounds().unwrap().2, limit, "dedup={dedup}");
+            assert_eq!(w.sheet(1).rich_vm.len(), limit as usize);
+            for r in 1..=limit {
+                assert_eq!(w.sheet(1).value(r, 1), Value::text("A"));
+            }
+        };
+        check(&a.wb);
+        xlsx::save_atomic_with_receipt(&dst, &a.wb)
+            .unwrap()
+            .adopt_document(&mut a.wb, &dst, true);
+        let disk = xlsx::load(&dst).unwrap();
+        check(&disk);
+        let media = |path: &std::path::Path| {
+            sheetcore::fixups::parts(path)
+                .into_iter()
+                .filter(|n| n.starts_with("xl/media/"))
+                .count()
+        };
+        assert_eq!(media(&dst), 3 + limit as usize);
+        env.retain_xlsx(&format!("vm-merge-{mode:?}-{dedup}-{same}-initial"), &dst);
+        for r in 1..=3 {
+            assert_eq!(
+                vm05::rgb(&dst, &disk, 0, r, 0),
+                [32 * r as u8; 3],
+                "overwrote destination image"
+            );
+        }
+        for r in 1..=limit {
+            assert_eq!(
+                vm05::rgb(&dst, &disk, 1, r, 0),
+                vm05::rgb_for(r as usize - 1),
+                "aliased vm"
+            );
+        }
+        assert!(a.apply_undo(false));
+        assert_eq!(a.wb.sheets.len(), 1);
+        assert!(a.apply_undo(true));
+        check(&a.wb);
+        let redo = env.path("redo.xlsx");
+        xlsx::save_atomic(&redo, &a.wb).unwrap();
+        env.retain_xlsx(&format!("vm-merge-{mode:?}-{dedup}-{same}-redo"), &redo);
+        let again = xlsx::load(&redo).unwrap();
+        assert_eq!(
+            media(&redo),
+            3 + limit as usize,
+            "a second save duplicated the media"
+        );
+        for i in 0..=1 {
+            assert_eq!(disk.sheet(i).rich_vm, again.sheet(i).rich_vm);
+        }
+        for r in 1..=limit {
+            assert_eq!(
+                vm05::rgb(&redo, &again, 1, r, 0),
+                vm05::rgb_for(r as usize - 1)
+            );
+        }
+        assert_eq!(std::fs::read(&src).unwrap(), content);
+    }
+
+    #[cfg(test)]
+    fn transfer_merged_photo(cut: bool) {
+        use sheetcore::CellRef;
+        let env = TestEnv::new("vm05-cross-after-merge");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("photo-source.xlsx");
+        let input = Arc::new(vm05::source(&src, Seed::Merge));
+        let original = std::fs::read(&src).unwrap();
+        // D2 is empty, A2 already shows an equal error with a different photograph.
+        for col in [3, 0] {
+            let dst = env.path(&format!("cross-{cut}-{col}.xlsx"));
+            let (ctx, mut a) = vm05::app(&dst, Seed::Existing);
+            let mut p = MergePanel::new("current".into(), None, &[]);
+            p.options.mode = MergeMode::ByHeaderName;
+            p.options.include_source_cols = false;
+            p.options.deduplicate_rows = false;
+            p.install_loaded_file(LoadedFileItem {
+                path: src.clone(),
+                file_name: "photo-source.xlsx".into(),
+                file_stem: "photo-source".into(),
+                book: Arc::clone(&input),
+                from_open_tab: false,
+            });
+            p.settle(&a.split_view());
+            assert_eq!(p.preview_result().unwrap().unwrap().estimated_rows, 3);
+            a.start_merge(&mut p).unwrap();
+            a.commit_merge(a.doc_uid, p.wait_exec().unwrap()).unwrap();
+            assert_eq!(a.wb.sheets.len(), 2);
+            assert_eq!(a.wb.sheet(1).rich_vm.len(), 3);
+            assert_eq!(a.wb.sheet(0).rich_vm.len(), 3);
+            assert_eq!(a.wb.sheet(1).value(1, 1), Value::text("A"));
+            let mark = a.undo.depth().0;
+            assert!(a.switch_sheet_view(1));
+            a.sel = (1, 0);
+            a.sel_end = (1, 1);
+            a.clip_copy(cut, &ctx);
+            let stamp = a.clipboard.clip_stamp.clone();
+            assert!(a.switch_sheet_view(0));
+            a.sel = (1, col);
+            a.sel_end = a.sel;
+            a.clip_paste(false, stamp);
+            assert_eq!(
+                a.undo.depth(),
+                (mark + 1, 0),
+                "cut={cut}, col={col}: {}",
+                a.status
+            );
+
+            for step in 0..3 {
+                if step != 0 {
+                    assert!(a.apply_undo(step == 2), "step={step}: {}", a.status);
+                }
+                let moved = step != 1;
+                let cleared = moved && cut;
+                let inspect = |w: &Workbook| {
+                    assert_eq!(w.sheets.len(), 2);
+                    let from = w.sheet(1);
+                    let to = w.sheet(0);
+                    assert_eq!(from.rich_vm.contains_key(&CellRef::new(1, 0)), !cleared);
+                    assert_eq!(from.value(1, 0).is_empty(), cleared);
+                    assert_eq!(
+                        from.value(1, 1),
+                        if cleared {
+                            Value::Empty
+                        } else {
+                            Value::text("A")
+                        }
+                    );
+                    let filled = moved || col == 0;
+                    assert_eq!(to.rich_vm.contains_key(&CellRef::new(1, col)), filled);
+                    assert_eq!(to.value(1, col).is_empty(), !filled);
+                    assert_eq!(
+                        to.value(1, col + 1),
+                        if filled {
+                            Value::text("A")
+                        } else {
+                            Value::Empty
+                        }
+                    );
+                };
+                inspect(&a.wb);
+                xlsx::save_atomic_with_receipt(&dst, &a.wb)
+                    .unwrap_or_else(|e| panic!("cut={cut}, col={col}, step={step}: {e:#}"))
+                    .adopt_document(&mut a.wb, &dst, true);
+                inspect(&a.wb);
+                let disk = xlsx::load(&dst).unwrap();
+                inspect(&disk);
+                if moved {
+                    assert_eq!(vm05::rgb(&dst, &disk, 0, 1, col), vm05::rgb_for(0));
+                }
+                if !cleared {
+                    assert_eq!(vm05::rgb(&dst, &disk, 1, 1, 0), vm05::rgb_for(0));
+                }
+                if col != 0 || !moved {
+                    assert_eq!(vm05::rgb(&dst, &disk, 0, 1, 0), [32; 3]);
+                }
+                for row in 2..=3 {
+                    assert_eq!(vm05::rgb(&dst, &disk, 0, row, 0), [32 * row as u8; 3]);
+                    assert_eq!(
+                        vm05::rgb(&dst, &disk, 1, row, 0),
+                        vm05::rgb_for(row as usize - 1)
+                    );
+                }
+                env.retain_xlsx(&format!("vm-cross-{cut}-{col}-{step}"), &dst);
+            }
+        }
+        assert_eq!(std::fs::read(src).unwrap(), original);
+    }
+
+    #[test]
+    fn adopted_merge_keeps_local_handles_off_the_wire_until_reopen() {
+        use sheetcore::{
+            CellRef,
+            cell_shift_patch::{CellShiftOverlay, CellShiftPatch},
+            structural::CellShift,
+        };
+        let env = TestEnv::new("vm05-merge-open-room");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("photo-source.xlsx");
+        let input = Arc::new(vm05::source(&src, Seed::Merge));
+        let dst = env.path("photo-output.xlsx");
+        let (_, mut a) = vm05::app(&dst, Seed::Existing);
+        let mut p = MergePanel::new("current".into(), None, &[]);
+        p.options.mode = MergeMode::ByHeaderName;
+        p.options.include_source_cols = false;
+        p.options.deduplicate_rows = false;
+        p.install_loaded_file(LoadedFileItem {
+            path: src.clone(),
+            file_name: "photo-source.xlsx".into(),
+            file_stem: "photo-source".into(),
+            book: Arc::clone(&input),
+            from_open_tab: false,
+        });
+        p.settle(&a.split_view());
+        assert_eq!(p.preview_result().unwrap().unwrap().estimated_rows, 3);
+        a.start_merge(&mut p).unwrap();
+        a.commit_merge(a.doc_uid, p.wait_exec().unwrap()).unwrap();
+        assert_eq!(a.wb.sheets.len(), 2);
+        assert_eq!(a.wb.sheet(1).rich_vm.len(), 3);
+        assert_eq!(a.wb.sheet(0).rich_vm.len(), 3);
+        assert_eq!(a.wb.sheet(1).value(1, 1), Value::text("A"));
+        let pos = CellRef::new(1, 0);
+        let handle = a.wb.sheet(1).rich_vm[&pos];
+        assert!(handle >= 1 << 31);
+        xlsx::save_atomic_with_receipt(&dst, &a.wb)
+            .unwrap()
+            .adopt_document(&mut a.wb, &dst, true);
+        let disk = xlsx::load(&dst).unwrap();
+        assert!(disk.shared_disk_digest_for_current_path().is_some());
+        assert_eq!(a.wb.sheet(1).rich_vm[&pos], handle);
+        assert!((1..0x8000_0000u32).contains(&disk.sheet(1).rich_vm[&pos]));
+        assert_eq!(vm05::rgb(&dst, &disk, 1, 1, 0), vm05::rgb_for(0));
+        assert_eq!(vm05::rgb(&dst, &disk, 0, 1, 0), [32; 3]);
+        let high = CellShiftOverlay::capture(&a.wb);
+        let low = CellShiftOverlay::capture(&disk);
+        assert!(low.wire_valid() && low.allows_native_intro(&disk, Some(&disk.sheets)));
+        assert!(!high.wire_valid());
+        assert!(!high.allows_native_intro(&disk, Some(&a.wb.sheets)));
+        assert!(!low.allows_native_intro(&a.wb, Some(&disk.sheets)));
+        let mut peer = disk.clone();
+        let old = peer.sheet(1).rich_vm.clone();
+        assert!(!high.apply_to(&mut peer));
+        assert_eq!(peer.sheet(1).rich_vm, old);
+        assert!(!CellShiftOverlay::native_room_ready(&a.wb));
+        assert!(CellShiftOverlay::native_room_ready(&disk));
+        let op = || CellShift::new((1, 0, 1, 0), sheetcore::cells::Shift::Vertical, true);
+        assert!(CellShiftPatch::prepare(&a.wb, 1, op()).is_none());
+        assert!(CellShiftPatch::prepare(&disk, 1, op()).unwrap().wire_valid());
+
+        // The exact same edit is legal offline. Use real history, not a portable patch.
+        assert!(a.switch_sheet_view(1));
+        a.sel = (1, 0);
+        a.sel_end = a.sel;
+        let depth = a.undo.depth().0;
+        a.shift_cells(true, false);
+        assert_eq!(a.undo.depth(), (depth + 1, 0), "{}", a.status);
+        assert_eq!(a.wb.sheet(1).rich_vm[&CellRef::new(2, 0)], handle);
+        assert!(a.apply_undo(false), "{}", a.status);
+        assert_eq!(a.wb.sheet(1).rich_vm[&pos], handle);
+        xlsx::save_atomic_with_receipt(&dst, &a.wb)
+            .unwrap()
+            .adopt_document(&mut a.wb, &dst, true);
+        let again = xlsx::load(&dst).unwrap();
+        for row in 1..=3 {
+            assert_eq!(vm05::rgb(&dst, &again, 1, row, 0), vm05::rgb_for(row as usize - 1));
+            assert_eq!(vm05::rgb(&dst, &again, 0, row, 0), [32 * row as u8; 3]);
+        }
+    }
+
+    #[test]
+    fn copied_merged_photo_crosses_sheets_and_reopens_after_each_history_step() {
+        transfer_merged_photo(false);
+    }
+
+    #[test]
+    fn cut_merged_photo_crosses_sheets_and_reopens_after_each_history_step() {
+        transfer_merged_photo(true);
+    }
+
+    #[test]
+    fn merge_by_name_keeps_photos_despite_duplicate_placeholders() {
+        for dedup in [true, false] {
+            merge_case(MergeMode::ByHeaderName, dedup, false);
+        }
+    }
+    #[test]
+    fn merge_by_position_allocates_images_in_the_destination_catalog() {
+        for dedup in [false, true] {
+            merge_case(MergeMode::ByColumnPosition, dedup, false);
+        }
+    }
+
+    #[test]
+    fn merge_native_duplicate_still_collapses_the_identical_record_only() {
+        merge_case(MergeMode::ByHeaderName, true, true);
+    }
+
+    fn staff_output(pay: bool) {
+        let env = TestEnv::new("vm05-staff");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("people.xlsx");
+        let (_, a) = vm05::app(&src, Seed::Staff);
+        let content = std::fs::read(&src).unwrap();
+        let id = a.wb.sheet(0).identity;
+        let book = if pay {
+            let mut p = PayslipPanel::new(id, (0, 0), None);
+            p.target = PayslipTarget::NewWorkbook;
+            p.settle(&a.split_view());
+            p.start(&a.split_view()).unwrap();
+            let PayslipOutput::Workbook { book, .. } = p.job.take().unwrap().wait().unwrap() else {
+                panic!("expected payroll workbook")
+            };
+            book
+        } else {
+            let mut p = SplitPanel::new(id, (0, 0), None);
+            p.target = SplitTarget::Workbook;
+            p.settle(&a.split_view());
+            p.start(&a.split_view()).unwrap();
+            let SplitOutput::Workbook { book, .. } = p.job.take().unwrap().wait().unwrap() else {
+                panic!("expected split workbook")
+            };
+            book
+        };
+        let out = env.path("out.xlsx");
+        xlsx::save_atomic(&out, &book).unwrap();
+        let disk = xlsx::load(&out).unwrap();
+        assert_eq!(disk.sheets.len(), if pay { 1 } else { 3 });
+        env.retain_xlsx(&format!("vm-staff-{pay}"), &out);
+        let mut seen = [0u32; 3];
+        for (si, sh) in disk.sheets.iter().enumerate() {
+            let count = if pay { 3 } else { 1 };
+            let end = sh.used_bounds().unwrap().2;
+            assert!(end < 32);
+            let mut rows = 0;
+            for r in 0..=end {
+                let Some(i) = ["A", "B", "C"]
+                    .iter()
+                    .position(|n| sh.value(r, 0) == Value::text(*n))
+                else {
+                    continue;
+                };
+                seen[i] += 1;
+                rows += 1;
+                assert_eq!(sh.value(r, 2), Value::Number((i + 1) as f64));
+                assert_eq!(vm05::rgb(&out, &disk, si, r, 1), vm05::rgb_for(i));
+            }
+            assert_eq!(rows, count);
+            assert_eq!(book.sheet(si).rich_vm.len(), count);
+            assert_eq!(sh.rich_vm.len(), count);
+        }
+        assert_eq!(seen, [1, 1, 1]);
+        assert_eq!(std::fs::read(&src).unwrap(), content);
+    }
+    #[test]
+    fn split_projects_each_persons_native_image_to_their_own_sheet() {
+        staff_output(false);
+    }
+    #[test]
+    fn payslips_keep_native_images_aligned_with_names_and_amounts() {
+        staff_output(true);
+    }
+
+
+    #[test]
+    fn merge_preview_and_result_compare_bytes_across_workbooks_not_local_ids() {
+        use sheetcore::{merge_tables::*, sheet_split::SplitControl};
+        let env = TestEnv::new("vm05-bytes");
+        let ctl = SplitControl::default();
+        let mut books = Vec::new();
+        for (i, kind) in [Seed::Merge, Seed::Existing, Seed::Merge]
+            .into_iter()
+            .enumerate()
+        {
+            let p = env.path(&format!("input-{i}.xlsx"));
+            drop(vm05::source(&p, kind));
+            books.push(load_external_workbook(&p, &ctl).unwrap());
+        }
+        let sources: Vec<_> = books
+            .iter()
+            .enumerate()
+            .map(|(i, book)| MergeSource {
+                book_label: format!("book{i}"),
+                book_stem: format!("book{i}"),
+                book,
+                sheet_index: 0,
+                is_current_book: false,
+            })
+            .collect();
+        for mode in [MergeMode::ByHeaderName, MergeMode::ByColumnPosition] {
+            let opts = MergeOptions {
+                mode,
+                header_mode: HeaderMode::ManualRow(1),
+                target: MergeTarget::NewWorkbook,
+                deduplicate_rows: true,
+                include_source_cols: false,
+                ..Default::default()
+            };
+            let epoch = books[0].date_system;
+            let preview = preview_sources(&sources, epoch, &opts, &ctl).unwrap();
+            assert_eq!((preview.estimated_rows, preview.skipped_duplicates), (6, 3));
+            let result = execute_sources(&sources, epoch, &opts, &ctl).unwrap();
+            assert_eq!((result.total_rows, result.skipped_duplicates), (6, 3));
+            let w = build_detached_workbook(result, epoch, "merged".into());
+            let path = env.path(&format!("{mode:?}.xlsx"));
+            xlsx::save_atomic(&path, &w).unwrap();
+            let back = xlsx::load(&path).unwrap();
+            assert_eq!(back.sheet(0).rich_vm.len(), 6);
+            env.retain_xlsx(&format!("vm-merge-many-{mode:?}"), &path);
+            for i in 0..3 {
+                assert_eq!(
+                    vm05::rgb(&path, &back, 0, 1 + i, 0),
+                    vm05::rgb_for(i as usize)
+                );
+                assert_eq!(
+                    vm05::rgb(&path, &back, 0, 4 + i, 0),
+                    [(1 + i) as u8 * 32; 3]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_dedup_same_bytes_different_media_ids_collapses_only_equal_records() {
+        use sheetcore::{fixups, merge_tables::*, sheet_split::SplitControl};
+        let env = TestEnv::new("vm05-equal-media");
+        let ctl = SplitControl::default();
+        let p = env.path("repeat.xlsx");
+        drop(vm05::source(&p, Seed::Merge));
+        let red = xlsx::read_part(&p, "xl/media/image1.png").unwrap();
+        fixups::write_parts(&p, &[("xl/media/image3.png".into(), red)]).unwrap();
+        let book = load_external_workbook(&p, &ctl).unwrap();
+        assert_ne!(
+            book.sheet(0).rich_vm.get(&sheetcore::CellRef::new(1, 0)),
+            book.sheet(0).rich_vm.get(&sheetcore::CellRef::new(3, 0))
+        );
+        let sources = [MergeSource {
+            book_label: "row".into(),
+            book_stem: "row".into(),
+            book: &book,
+            sheet_index: 0,
+            is_current_book: false,
+        }];
+        for mode in [MergeMode::ByColumnPosition, MergeMode::ByHeaderName] {
+            let opts = MergeOptions {
+                mode,
+                header_mode: HeaderMode::ManualRow(1),
+                deduplicate_rows: true,
+                include_source_cols: false,
+                ..Default::default()
+            };
+            let preview = preview_sources(&sources, book.date_system, &opts, &ctl).unwrap();
+            let result = execute_sources(&sources, book.date_system, &opts, &ctl).unwrap();
+            assert_eq!((preview.estimated_rows, preview.skipped_duplicates), (2, 1));
+            assert_eq!((result.total_rows, result.skipped_duplicates), (2, 1));
+        }
+    }
+
+    #[test]
+    fn merge_refuses_raw_slots_when_the_source_package_is_missing() {
+        use sheetcore::{merge_tables::*, sheet_split::SplitControl};
+        let env = TestEnv::new("vm05-detached");
+        let ctl = SplitControl::default();
+        let p = env.path("input.xlsx");
+        let original = vm05::source(&p, Seed::Merge);
+        let orig = std::fs::read(&p).unwrap();
+        let mut w = Workbook::new_blank();
+        w.sheets = original.sheets;
+        // 有同名磁盘文件和 vm，但这个工作簿缺少经核验的原件。
+        w.path = Some(p.clone());
+        let source = [MergeSource {
+            book_label: "row".into(),
+            book_stem: "row".into(),
+            book: &w,
+            sheet_index: 0,
+            is_current_book: false,
+        }];
+        for mode in [MergeMode::ByColumnPosition, MergeMode::ByHeaderName] {
+            let mut opts = MergeOptions {
+                mode,
+                header_mode: HeaderMode::ManualRow(1),
+                deduplicate_rows: true,
+                include_source_cols: false,
+                ..Default::default()
+            };
+            assert!(preview_sources(&source, w.date_system, &opts, &ctl).is_err());
+            for dedup in [false, true] {
+                opts.deduplicate_rows = dedup;
+                let e = execute_sources(&source, w.date_system, &opts, &ctl)
+                    .err()
+                    .expect("no unverified export");
+                assert!(format!("{e:#}").contains("图片"), "{e:#}");
+            }
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), orig);
+    }
+
+    #[test]
+    fn per_person_and_split_files_contain_only_the_selected_native_photo() {
+        let env = TestEnv::new("vm05-staff-files");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("people.xlsx");
+        let (_, a) = vm05::app(&src, Seed::Staff);
+        let original = std::fs::read(&src).unwrap();
+        let id = a.wb.sheet(0).identity;
+        for person in [true, false] {
+            let folder = env.path(if person { "pay" } else { "split" });
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = if person {
+                let mut p = PayslipPanel::new(id, (0, 0), Some(folder));
+                p.target = PayslipTarget::PerPersonFiles;
+                p.settle(&a.split_view());
+                p.start(&a.split_view()).unwrap();
+                let PayslipOutput::Files { count, folder } = p.job.take().unwrap().wait().unwrap()
+                else {
+                    panic!("expected files")
+                };
+                assert_eq!(count, 3);
+                folder
+            } else {
+                let mut p = SplitPanel::new(id, (0, 0), Some(folder));
+                p.target = SplitTarget::Files;
+                p.settle(&a.split_view());
+                p.start(&a.split_view()).unwrap();
+                let SplitOutput::Files { count, folder } = p.job.take().unwrap().wait().unwrap()
+                else {
+                    panic!("expected files")
+                };
+                assert_eq!(count, 3);
+                folder
+            };
+            let mut seen = [0usize; 3];
+            for item in std::fs::read_dir(folder).unwrap() {
+                let path = item.unwrap().path();
+                if path.extension().and_then(|s| s.to_str()) != Some("xlsx") {
+                    continue;
+                }
+                let back = xlsx::load(&path).unwrap();
+                assert_eq!(back.sheets.len(), 1);
+                assert_eq!(
+                    sheetcore::fixups::parts(&path)
+                        .into_iter()
+                        .filter(|p| p.starts_with("xl/media/") && !p.ends_with('/'))
+                        .count(),
+                    1
+                );
+                let sh = back.sheet(0);
+                assert_eq!(sh.rich_vm.len(), 1);
+                let pos = sh.rich_vm.keys().next().unwrap();
+                assert_eq!(pos.col, 1);
+                let i = ["A", "B", "C"]
+                    .iter()
+                    .position(|name| sh.value(pos.row, 0) == Value::text(*name))
+                    .unwrap();
+                seen[i] += 1;
+                assert_eq!(sh.value(pos.row, 2), Value::Number((i + 1) as f64));
+                assert_eq!(vm05::rgb(&path, &back, 0, pos.row, 1), vm05::rgb_for(i));
+            }
+            assert_eq!(seen, [1, 1, 1]);
+        }
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+
+    #[test]
+    fn projected_native_slots_coexist_with_modern_errors_and_survive_a_late_edit() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{
+            Cell, CellRef, formula::ErrKind, merge_tables::*, sheet_split::SplitControl,
+        };
+        let env = TestEnv::new("vm05-modern");
+        let input = env.path("source.xlsx");
+        let out = env.path("merged.xlsx");
+        let source = vm05::source(&input, Seed::Merge);
+        let src = [MergeSource {
+            book_label: "src".into(),
+            book_stem: "src".into(),
+            book: &source,
+            sheet_index: 0,
+            is_current_book: false,
+        }];
+        let opts = MergeOptions {
+            target: MergeTarget::NewWorkbook,
+            mode: MergeMode::ByHeaderName,
+            header_mode: HeaderMode::ManualRow(1),
+            include_source_cols: false,
+            ..Default::default()
+        };
+        let merged =
+            execute_sources(&src, source.date_system, &opts, &SplitControl::default()).unwrap();
+        let mut book = build_detached_workbook(merged, source.date_system, "images".into());
+        book.fixture_sheet_mut(0).set(
+            0,
+            3,
+            Cell {
+                formula: None,
+                value: Value::Error(ErrKind::Calc),
+            },
+        );
+        let receipt = xlsx::save_atomic_with_receipt(&out, &book).unwrap();
+        let first = xlsx::load(&out).unwrap();
+        let check = |db: &Workbook, active: &[u32]| {
+            let sh = db.sheet(0);
+            assert_eq!(sh.value(0, 3), Value::Error(ErrKind::Calc));
+            let err = sh.rich_vm[&CellRef::new(0, 3)];
+            assert_eq!(sh.rich_vm.len(), active.len() + 1);
+            for &r in active {
+                assert_ne!(sh.rich_vm[&CellRef::new(r, 0)], err);
+                assert_eq!(vm05::rgb(&out, db, 0, r, 0), vm05::rgb_for(r as usize - 1));
+            }
+        };
+        check(&first, &[1, 2, 3]);
+        book.fixture_sheet_mut(0).set(
+            2,
+            0,
+            Cell {
+                formula: None,
+                value: Value::Number(99.),
+            },
+        );
+        receipt.adopt_document(&mut book, &out, false);
+        assert!(!book.sheet(0).rich_vm.contains_key(&CellRef::new(2, 0)));
+        assert!(book.dirty);
+        xlsx::save_atomic_with_receipt(&out, &book)
+            .unwrap()
+            .adopt_document(&mut book, &out, true);
+        let second = xlsx::load(&out).unwrap();
+        check(&second, &[1, 3]);
+        assert_eq!(second.sheet(0).value(2, 0), Value::Number(99.));
+        assert!(!second.sheet(0).rich_vm.contains_key(&CellRef::new(2, 0)));
+        assert_eq!(
+            sheetcore::fixups::parts(&out)
+                .into_iter()
+                .filter(|n| n.starts_with("xl/media/"))
+                .count(),
+            3
+        );
+    }
+
+}

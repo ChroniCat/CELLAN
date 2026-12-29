@@ -13,7 +13,7 @@ mod move_refs;
 #[path = "undo_room_links.rs"]
 mod room_links;
 pub use room_links::CarriedRoomStep;
-pub use move_refs::{MoveReferences, ReportMove, has_row_gaps};
+pub use move_refs::{MoveReferences, PasteResults, ReportMove, has_row_gaps};
 #[path = "undo_structural_history.rs"]
 pub(crate) mod structural_history;
 use crate::model::{Cell, CellRef, Sheet, Workbook};
@@ -1465,7 +1465,7 @@ impl NoteUndoEdit {
 
     /// Bind or release the in-cell pictures. A cell that holds something else by now (its replay
     /// was refused) must not get one: such a picture cell always stores an error value.
-    fn apply_vm(sheet: &mut Sheet, pos: (u32, u32), target: Option<u32>) {
+    pub(crate) fn apply_vm(sheet: &mut Sheet, pos: (u32, u32), target: Option<u32>) {
         let key = CellRef::new(pos.0, pos.1);
         sheet.overwritten_vm.remove(&key);
         let old = sheet.rich_vm.get(&key).copied();
@@ -2378,6 +2378,35 @@ pub struct ArrayEdit {
 }
 
 impl ArrayEdit {
+    /// Plan replacing all enclosed fixed arrays with one new CSE or TABLE area.
+    /// The caller captures cell history first and installs after writing results.
+    pub fn plan_registration(
+        sheet: usize,
+        sh: &Sheet,
+        rect: crate::transfer::Rect,
+    ) -> Result<Self, &'static str> {
+        let (r, c, end_r, end_c) = rect;
+        if r > end_r
+            || c > end_c
+            || end_r >= crate::sync::MAX_ROWS
+            || end_c >= crate::sync::MAX_COLS
+        {
+            return Err("数组公式范围无效");
+        }
+        let mut plan = Self::plan_overwrite(sheet, sh, &[], &[rect])?.unwrap_or_else(|| Self {
+            sheet,
+            before: sh.arrays.clone(),
+            after: sh.arrays.clone(),
+        });
+        plan.after.push((CellRef::new(r, c), rect));
+        plan.after
+            .sort_unstable_by_key(|&(a, bounds)| (a.row, a.col, bounds));
+        if crate::peer_meta::canonical_legacy_arrays(&plan.before) == plan.after {
+            plan.after.clone_from(&plan.before);
+        }
+        Ok(plan)
+    }
+
     /// A write owns the complete input footprint, including explicit blanks
     /// and equal values. Call this before mutating cells, never on a delta.
     pub fn plan_overwrite(
@@ -3203,6 +3232,7 @@ impl CompactPivotAction {
             label: self.label,
             focus: self.focus,
             by_site: self.by_site,
+            retired_spills: Vec::new(),
             delta: crate::tx::TxDelta::Pivot(Box::new(PivotUndoEdit {
                 relocation: self.relocation,
                 target_sheet: self.target_sheet,
@@ -3493,8 +3523,15 @@ impl ChartDiffAction {
     }
 }
 
+fn was_inherited(before: &[(usize, crate::model::CellJournal)], d: &CellDelta) -> bool {
+    d.before_style != d.after_style && before.iter().any(|(si, mask)| {
+        *si == d.sheet && mask.contains(&CellRef::new(d.row, d.col))
+    })
+}
+
 struct CellsEntry {
     action: Action,
+    inherited_before: Vec<(usize, crate::model::CellJournal)>,
     permutation: Option<crate::data_tools::LinePermutation>,
     arrays: Vec<ArrayEdit>,
     notes: Option<NoteUndoEdit>,
@@ -3666,6 +3703,7 @@ impl Entry {
         Self::Cells(
             stamp,
             Box::new(CellsEntry {
+                inherited_before: Vec::new(),
                 action,
                 permutation,
                 arrays,
@@ -3756,10 +3794,32 @@ impl Entry {
     /// Moving workbook references and their cells is one edit. Check the entire
     /// input before undoing the first cell or removing the history entry.
     fn can_replay_move(&self, wb: &Workbook, redo: bool, guard: &mut impl FnMut(usize,u32,u32,&Cell) -> bool) -> bool {
+        // A later manual pin may look identical to the original inherited
+        // style. Redo must not silently overwrite that intervening edit.
+        if redo
+            && let Self::Cells(_, cells) = self
+            && !cells.inherited_before.is_empty()
+            && cells.action.deltas.iter().any(|d| {
+                was_inherited(&cells.inherited_before, d)
+                    && wb
+                        .sheets
+                        .get(d.sheet)
+                        .is_none_or(|s| s.explicit_style_of(d.row, d.col).is_some())
+            })
+        {
+            return false;
+        }
         let Some(refs) = &self.stamp().move_refs else { return true };
         let Self::Cells(_, cell_entry) = self else { return false };
-        refs.matches(wb, redo) && cell_entry.action.deltas.iter().all(|d|
-            wb.sheets.get(d.sheet).is_some_and(|sh| d.can_replay(sh,redo,guard)))
+        if refs.has_paste_results() && cell_entry.notes.as_ref()
+            .is_some_and(|n| !vm_conflicts(&n.vm, &wb.sheets, redo).is_empty())
+        {
+            return false;
+        }
+        refs.matches(wb, redo)
+            && refs.allows_paste_results(wb, redo, &cell_entry.action.deltas, guard)
+            && cell_entry.action.deltas.iter().all(|d|
+                wb.sheets.get(d.sheet).is_some_and(|sh| d.can_replay(sh,redo,guard)))
     }
 
     fn simple_cells(&self) -> Option<Box<dyn Iterator<Item = (usize, u32, u32)> + '_>> {
@@ -4548,6 +4608,7 @@ pub(crate) fn estimate_tx_patch_bytes(patch: &crate::tx::TxPatch) -> usize {
             size_of::<crate::tx::DeleteBandRowsPatch>()
                 + p.sheet_names.iter().map(|(_, n)| size_of::<(usize, String)>() + n.len()).sum::<usize>()
                 + p.bands.iter().map(|b| size_of_val(b) + size_of_val(&b.rows[..])).sum::<usize>()
+                + p.removed_vm.capacity() * size_of::<(u32, u32, u32)>()
                 + p.label.len()
                 + p.style_palette
                     .iter()
@@ -4590,6 +4651,7 @@ struct TxAction {
     label: String,
     focus: (usize, u32, u32),
     by_site: u32,
+    retired_spills: Vec<crate::tx::RetiredSpill>,
     delta: crate::tx::TxDelta,
 }
 
@@ -4606,6 +4668,7 @@ impl TxAction {
             deltas,
             sheet_ids,
             focus_sheet,
+            manual_ray,
         } = &self.delta
         else {
             return None;
@@ -4637,6 +4700,19 @@ impl TxAction {
         }
         for delta in deltas.iter() {
             delta.replay(&mut sheets[delta.sheet], redo, &mut applied.style_changes);
+            // Only a manual movement owns equal-input cache changes. Formatting
+            // history and ordinary automatic recalculation keep their current results.
+            if delta.sheet == *focus_sheet
+                && delta.before.formula.is_some()
+                && delta.before.formula == delta.after.formula
+                && manual_ray.is_some_and(|(r1, c1, r2, c2)| {
+                    (r1..=r2).contains(&delta.row) && (c1..=c2).contains(&delta.col)
+                })
+                && !undo_values_eq(&delta.before.value, &delta.after.value)
+            {
+                let target = if redo { &delta.after } else { &delta.before };
+                sheets[delta.sheet].set_formula_cache(delta.row, delta.col, target.value.clone());
+            }
             applied.touched.push((delta.sheet, delta.row, delta.col));
         }
         applied.total_touched = applied.touched.len();
@@ -4681,11 +4757,7 @@ impl TxAction {
                 .find(|&&(idx, _)| idx == sheet_idx)
                 .is_none_or(|&(_, id)| sh.identity == id)
         };
-        let was_inherited = |d: &CellDelta| {
-            d.before_style != d.after_style && inherited_before.iter().any(|(si, mask)| {
-                *si == d.sheet && mask.contains(&CellRef::new(d.row, d.col))
-            })
-        };
+        let was_inherited = |d: &CellDelta| was_inherited(inherited_before, d);
         let rich_by_coord: std::collections::HashMap<(usize, u32, u32), usize> = rich
             .iter()
             .enumerate()
@@ -4712,9 +4784,28 @@ impl TxAction {
                 (b != a).then_some(ai)
             })
             .collect();
-        if !changed_arrays.is_empty() {
-            let mut array_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
-            let mut array_conflict = false;
+        // An anchor can retire every generated tail as a side effect of set().
+        // Decide ownership, conflicts and the caller's guard on one pre-state.
+        let mut groups = std::collections::HashMap::<_, RetiredMask>::new();
+        for owner in &self.retired_spills {
+            groups
+                .entry(owner.sheet)
+                .or_default()
+                .add(owner.anchor, owner.shape);
+        }
+        let owned = |d: &CellDelta| {
+            !groups.is_empty()
+                && groups
+                    .get(&d.sheet)
+                    .is_some_and(|mask| mask.cells.contains(&CellRef::new(d.row, d.col)))
+        };
+        let mut array_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
+        if !changed_arrays.is_empty() || !groups.is_empty() {
+            let mut array_conflict = self.retired_spills.iter().any(|owner| {
+                sheets.get(owner.sheet).is_none_or(|sh| {
+                    sh.spill_shapes.get(&owner.anchor).copied() != redo.then_some(owner.shape)
+                })
+            });
             for &ai in &changed_arrays {
                 let arr = &arrays[ai];
                 array_sheets.insert(arr.sheet);
@@ -4732,6 +4823,13 @@ impl TxAction {
                     break;
                 }
             }
+            // A formerly dynamic group must not turn a peer's new fixed
+            // declaration into part of this history entry.
+            array_conflict |= groups.iter().any(|(si, mask)| {
+                !array_sheets.contains(si) && sheets.get(*si).is_some_and(|sh| {
+                    mask.intersects_fixed(sh)
+                })
+            });
             if array_conflict {
                 return Some((
                     Applied {
@@ -4755,12 +4853,14 @@ impl TxAction {
                     true,
                 ));
             }
-            // Atomic pre-check of all deltas and rich entries on sheets whose CSE array registry changes.
+            // Preserve the existing whole-sheet precheck for changed CSE
+            // registries. Dynamic groups require just their own members.
             let mut precheck_skipped = 0usize;
             let mut delta_coords_on_arr = std::collections::HashSet::new();
             let blank_guard = Cell::default();
             for d in deltas.iter() {
-                if !array_sheets.contains(&d.sheet) {
+                let protected = owned(d);
+                if !array_sheets.contains(&d.sheet) && !protected {
                     continue;
                 }
                 delta_coords_on_arr.insert((d.sheet, d.row, d.col));
@@ -4770,7 +4870,15 @@ impl TxAction {
                 };
                 let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
+                if protected && (live_spill != (redo && was_spill)
+                    || sheet.is_declared_dynamic_formula(d.row, d.col)
+                        != d.dynamic.is_some_and(|(b, a)| if redo { b } else { a }))
+                {
+                    precheck_skipped += 1;
+                    continue;
+                }
                 let is_cse_tail = redo
+                    && !protected
                     && live_spill
                     && changed_arrays
                         .iter()
@@ -4858,15 +4966,18 @@ impl TxAction {
                 };
                 let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
-                let manual_blank_spill_redo = was_spill
+                let frozen = owned(d) || array_sheets.contains(&d.sheet);
+                let manual_blank_spill_redo = !frozen && was_spill
                     && !live_spill
                     && sheet.get(d.row, d.col).is_none_or(|c| c.is_blank())
                     && sheet_spill_tail_is_orphaned(sheet, d.row, d.col);
-                let is_cse_tail = live_spill
+                let is_cse_tail = !was_spill && live_spill
                     && changed_arrays
                         .iter()
                         .any(|&ai| arrays[ai].sheet == d.sheet && is_cse_array_tail(&arrays[ai].before, d.row, d.col));
-                let can_replay_cell = if is_cse_tail {
+                let can_replay_cell = if frozen {
+                    true
+                } else if is_cse_tail {
                     !sheet.rich.contains_key(&(d.row, d.col))
                         && (d.before_style == d.after_style
                             || sheet.style_of(d.row, d.col) == d.before_style)
@@ -4874,12 +4985,12 @@ impl TxAction {
                 } else {
                     d.can_replay_with_spill(sheet, true, was_spill, guard)
                 };
-                if !id_matches(d.sheet, sheet)
+                if !frozen && (!id_matches(d.sheet, sheet)
                     || (was_spill && !live_spill && !manual_blank_spill_redo)
                     // An intervening explicit pin can have the same ID as the inherited style.
                     || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_some())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
-                    || !can_replay_cell
+                    || !can_replay_cell)
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
@@ -4912,11 +5023,12 @@ impl TxAction {
                 };
                 let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
                 let was_spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
-                if !id_matches(d.sheet, sheet)
+                let restoring = owned(d);
+                if !restoring && !array_sheets.contains(&d.sheet) && (!id_matches(d.sheet, sheet)
                     || (was_spill && live_spill)
                     || (was_inherited(d) && sheet.explicit_style_of(d.row, d.col).is_none())
                     || !rich_matches_expected(d.sheet, sheet, d.row, d.col)
-                    || !d.can_replay(sheet, false, guard)
+                    || !d.can_replay(sheet, false, guard))
                 {
                     excluded.insert(i);
                     skipped_coords.insert((d.sheet, d.row, d.col));
@@ -4928,7 +5040,7 @@ impl TxAction {
                 if crate::tx::delta_changes_input(d, was_spill) {
                     any_input_changed = true;
                 }
-                if was_spill && sheet_spill_tail_is_orphaned(sheet, d.row, d.col) {
+                if was_spill && !restoring && sheet_spill_tail_is_orphaned(sheet, d.row, d.col) {
                     // Anchor is blocked (`#SPILL!` / `(0,0)`) or shrunk (e.g. manual calc):
                     // restore blank rather than resurrecting an orphan spilled value.
                     sheet.restore_cell_from_history(d.row, d.col, Some(Cell::default()), Some(false));
@@ -5038,6 +5150,13 @@ impl TxAction {
         }
 
         let skipped = excluded.len() + standalone_rich_skipped;
+        if !redo {
+            for owner in &self.retired_spills {
+                sheets[owner.sheet]
+                    .spill_shapes
+                    .insert(owner.anchor, owner.shape);
+            }
+        }
         if !excluded.is_empty() {
             overwritten_spills.retain(|pos| applied_coords.contains(pos));
             for (si, mask) in inherited_before {
@@ -6177,6 +6296,42 @@ impl PreparedCowBatch {
     }
 }
 
+// Each rectangle here was proved complete by RetiredSpill::capture. Its
+// area is bounded by the number of actual edits. Keep page masks for O(1)
+// membership even when thousands of independent owners were overwritten.
+#[derive(Default)]
+struct RetiredMask {
+    cells: crate::model::CellJournal,
+    rects: Vec<crate::transfer::Rect>,
+}
+
+impl RetiredMask {
+    fn add(&mut self, anchor: CellRef, (h, w): (u32, u32)) {
+        self.rects.push((
+            anchor.row,
+            anchor.col,
+            anchor.row + h - 1,
+            anchor.col + w - 1,
+        ));
+        for col in anchor.col..anchor.col + w {
+            for row in anchor.row..anchor.row + h {
+                self.cells.insert(CellRef::new(row, col));
+            }
+        }
+    }
+
+    fn intersects_fixed(&self, sheet: &Sheet) -> bool {
+        use crate::transfer::{RegionCoverage, region_coverage};
+        if sheet.arrays.is_empty() {
+            return false;
+        }
+        let fixed: Vec<_> = sheet.arrays.iter().map(|&(_, rect)| rect).collect();
+        region_coverage(&self.rects, &[], &fixed)
+            .iter()
+            .any(|&v| v != RegionCoverage::Disjoint)
+    }
+}
+
 /// Snapshot edits can retire an anchor and its cached results together. Retain
 /// only the affected shapes so replay never overwrites unrelated recalculations.
 struct SpillShapeChange {
@@ -6222,6 +6377,20 @@ impl SpillShapeChange {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OwnerCheck {
+    #[default]
+    Now,
+    Preview,
+    Checked,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CowReplayPass<'a> {
+    conflicts: Option<&'a HashSet<(usize, (u32, u32))>>,
+    owners: OwnerCheck,
+}
+
 struct CowBatchAction {
     shape_changes: Vec<SpillShapeChange>,
     // Unchanged styles are normally dropped. A tail becoming an authored input
@@ -6229,8 +6398,7 @@ struct CowBatchAction {
     spill_styles: std::collections::HashMap<CellRef, u16>,
     before_spilled: crate::model::CellSet<CellRef>,
     after_spilled: crate::model::CellSet<CellRef>,
-    /// Coords whose `before_style` came from an inherited row/col default (only tracked
-    /// for `TxDelta::CellBatch` style changes so undo restores inheritance via `None`).
+    /// Before the batch or paste, these cells inherited their row/column format.
     inherited_before: crate::model::CellJournal,
     /// Per-cell rich-text deltas carried from `TxDelta::CellBatch`.
     cell_rich: Vec<crate::tx::CellRichDelta>,
@@ -7650,6 +7818,87 @@ impl CowBatchAction {
         }
     }
 
+    // Normal recalculation can change the value of a tail without
+    // changing its owner. A move which crosses its own old footprint can
+    // also change the owner without changing the cached value.
+    fn index_moved_tails(
+        changes: &[SpillShapeChange],
+        before: &Sheet,
+        after: &Sheet,
+        cells: &mut crate::model::CellJournal,
+        styles: &mut std::collections::HashMap<CellRef, u16>,
+    ) {
+        if before.spilled.is_empty()
+            || after.spilled.is_empty()
+            || !changes
+                .iter()
+                .any(|g| g.before.is_none() && g.after.is_some())
+        {
+            return;
+        }
+        let bounds = |a: CellRef, (h, w): (u32, u32)| {
+            (
+                a.row,
+                a.col,
+                a.row.saturating_add(h.saturating_sub(1)),
+                a.col.saturating_add(w.saturating_sub(1)),
+            )
+        };
+        let mut left = crate::model::CellJournal::default();
+        for change in changes {
+            let (Some(shape), None) = (change.before, change.after) else { continue };
+            for (k, _) in before.iter_rect(bounds(change.anchor, shape)) {
+                if k != change.anchor && before.spilled.contains(&k) && after.spilled.contains(&k) {
+                    left.insert(k);
+                }
+            }
+        }
+        if left.is_empty() {
+            return;
+        }
+        for change in changes {
+            let (None, Some(shape)) = (change.before, change.after) else { continue };
+            for (k, _) in after.iter_rect(bounds(change.anchor, shape)) {
+                if k != change.anchor && left.contains(&k) {
+                    cells.insert(k);
+                    styles.insert(k, before.style_of(k.row, k.col));
+                }
+            }
+        }
+    }
+
+    // Once the old owner is gone, restore only the tails which changed
+    // ownership. Never restore unrelated cells on the same source sheet.
+    fn restore_moved_tails(&self, sheet: &mut Sheet, redo: bool) {
+        if !self.from_snapshots
+            || self.shape_changes.len() < 2
+            || self.before_spilled.is_empty()
+            || self.after_spilled.is_empty()
+        {
+            return;
+        }
+        let target = if redo {
+            &self.after_cells
+        } else {
+            &self.before_cells
+        };
+        for k in self.cell_mask.iter() {
+            if !self.before_spilled.contains(&k) || !self.after_spilled.contains(&k) {
+                continue;
+            }
+            if sheet.spilled.contains(&k)
+                && same_input_views(sheet.get_view(k.row, k.col), target.get_view(k.row, k.col))
+            {
+                continue;
+            }
+            let value = target
+                .get(k.row, k.col)
+                .map(|v| v.into_owned())
+                .unwrap_or_default();
+            sheet.restore_cell_from_history(k.row, k.col, Some(value), Some(true));
+        }
+    }
+
     fn from_sheets_with(
         label: String,
         sheet_idx: usize,
@@ -7683,6 +7932,8 @@ impl CowBatchAction {
         } else if !cell_mask.is_empty() {
             cell_mask.retain(|k| !before.spilled.contains(k) || !after.spilled.contains(k));
         }
+        let shape_changes = SpillShapeChange::capture(before, after, &cell_mask);
+        Self::index_moved_tails(&shape_changes, before, after, &mut cell_mask, &mut spill_styles);
         let mut style_mask = crate::model::CellJournal::default();
         before.styles.diff_into_journal(&after.styles, &mut style_mask);
 
@@ -7860,7 +8111,6 @@ impl CowBatchAction {
                 + b.iter().chain(a).map(|(s, _, _)| s.capacity()).sum::<usize>()
         });
         let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-        let shape_changes = SpillShapeChange::capture(before, after, &cell_mask);
         let dynamic_bytes = if before.declared_dynamic_formulas.ptr_eq(&after.declared_dynamic_formulas) {
             0
         } else {
@@ -7961,7 +8211,7 @@ impl CowBatchAction {
         if self.extra_sheets.is_empty()
             && self.notes.as_ref().is_none_or(|n| n.all_on_sheet(self.sheet))
         {
-            return self.apply_single(site, stamp, sheets, redo, &mut guard, None);
+            return self.apply_single(site, stamp, sheets, redo, &mut guard, CowReplayPass::default());
         }
         let mut combined = Applied {
             touched: Vec::new(),
@@ -8057,11 +8307,39 @@ impl CowBatchAction {
             .iter()
             .map(|e| (sheet_part_bytes(e), e.excluded.payload_bytes()))
             .collect();
+        let mut pass = CowReplayPass {
+            conflicts: extra_rc,
+            owners: OwnerCheck::Now,
+        };
+        // execute_cell_batches contributes at most one part per sheet. A
+        // later owner conflict must not leave an earlier part installed.
+        if !self.extra_sheets.is_empty()
+            && self
+                .iter_sheets()
+                .any(|part| !part.from_snapshots && !part.shape_changes.is_empty())
+        {
+            let preview = CowReplayPass {
+                owners: OwnerCheck::Preview,
+                ..pass
+            };
+            let mut permitted = |part: &mut Self| {
+                part.from_snapshots
+                    || (part.shape_changes.is_empty() && part.arrays.is_none())
+                    || part
+                        .apply_single(site, stamp, sheets, redo, &mut guard, preview)
+                        .is_some()
+            };
+            if !permitted(self) || !self.extra_sheets.iter_mut().all(permitted) {
+                self.notes = batch_notes;
+                return None;
+            }
+            pass.owners = OwnerCheck::Checked;
+        }
         let mut failed_live_sheets = HashSet::new();
         let apply_result = if redo {
             let mut flags = Vec::with_capacity(self.extra_sheets.len());
             if let Some((part, sk, syncs, sp)) =
-                self.apply_single(site, stamp, sheets, true, &mut guard, extra_rc)
+                self.apply_single(site, stamp, sheets, true, &mut guard, pass)
             {
                 if !dead_sheets.contains(&self.sheet) && part.skipped > 0 && part.touched.is_empty() {
                     failed_live_sheets.insert(self.sheet);
@@ -8070,7 +8348,7 @@ impl CowBatchAction {
                 let mut ok = true;
                 for extra in &mut self.extra_sheets {
                     if let Some((part, keep, syncs, sp)) =
-                        extra.apply_single(site, stamp, sheets, true, &mut guard, extra_rc)
+                        extra.apply_single(site, stamp, sheets, true, &mut guard, pass)
                     {
                         if !dead_sheets.contains(&extra.sheet) && part.skipped > 0 && part.touched.is_empty() {
                             failed_live_sheets.insert(extra.sheet);
@@ -8091,7 +8369,7 @@ impl CowBatchAction {
             let mut ok = true;
             for idx in (0..self.extra_sheets.len()).rev() {
                 if let Some((part, keep, syncs, sp)) =
-                    self.extra_sheets[idx].apply_single(site, stamp, sheets, false, &mut guard, extra_rc)
+                    self.extra_sheets[idx].apply_single(site, stamp, sheets, false, &mut guard, pass)
                 {
                     let extra_si = self.extra_sheets[idx].sheet;
                     if !dead_sheets.contains(&extra_si) && part.skipped > 0 && part.touched.is_empty() {
@@ -8106,7 +8384,7 @@ impl CowBatchAction {
             }
             if ok {
                 if let Some((part, sk, syncs, sp)) =
-                    self.apply_single(site, stamp, sheets, false, &mut guard, extra_rc)
+                    self.apply_single(site, stamp, sheets, false, &mut guard, pass)
                 {
                     if !dead_sheets.contains(&self.sheet) && part.skipped > 0 && part.touched.is_empty() {
                         failed_live_sheets.insert(self.sheet);
@@ -8281,8 +8559,9 @@ impl CowBatchAction {
         sheets: &mut [Sheet],
         redo: bool,
         guard: &mut impl FnMut(usize, u32, u32, &Cell) -> bool,
-        extra_rich_conflicts: Option<&HashSet<(usize, (u32, u32))>>,
+        pass: CowReplayPass<'_>,
     ) -> Option<(Applied, bool, Vec<(usize, crate::sync::SheetMetaKind)>, bool)> {
+        let extra_rich_conflicts = pass.conflicts;
         let prev_excl_bytes = self.excluded.payload_bytes();
         let mut applied = Applied {
             touched: Vec::new(),
@@ -8304,7 +8583,17 @@ impl CowBatchAction {
                 != crate::peer_meta::canonical_legacy_arrays(&arr.after)
         });
         let atomic_paste = self.dv.is_some() || self.paste_widths.is_some()
-            || arrays_changed || !self.shape_changes.is_empty();
+            || arrays_changed || (self.from_snapshots && !self.shape_changes.is_empty());
+        let has_groups = !self.from_snapshots && !self.shape_changes.is_empty();
+        let owner_cells = has_groups.then(|| {
+            let mut mask = RetiredMask::default();
+            for change in &self.shape_changes {
+                if let Some(shape) = change.before {
+                    mask.add(change.anchor, shape);
+                }
+            }
+            mask
+        });
         let standalone_rich_count = |all_mask: &crate::model::CellJournal,
                                      rich: &[crate::tx::CellRichDelta]|
          -> usize {
@@ -8313,7 +8602,7 @@ impl CowBatchAction {
                 .count()
         };
         let Some(sheet) = sheets.get(self.sheet) else {
-            if atomic_paste { return None; }
+            if atomic_paste || has_groups || pass.owners == OwnerCheck::Preview { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
                 + standalone_rich_count(&self.all_mask, &self.cell_rich);
             self.cell_rich.clear();
@@ -8325,11 +8614,16 @@ impl CowBatchAction {
             return None;
         }
         if !self.from_snapshots && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
-            if atomic_paste { return None; }
+            if atomic_paste || has_groups || pass.owners == OwnerCheck::Preview { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
                 + standalone_rich_count(&self.all_mask, &self.cell_rich);
             self.cell_rich.clear();
             return Some((applied, false, Vec::new(), false));
+        }
+        if !arrays_changed && owner_cells.as_ref().is_some_and(|mask| {
+            mask.intersects_fixed(sheet)
+        }) {
+            return None;
         }
         if let Some(arr) = &self.arrays
             && arrays_changed
@@ -8498,6 +8792,16 @@ impl CowBatchAction {
             && ((self.style_mask.is_empty() && self.col_style_deltas.is_empty())
                 || sheet.col_styles == *exp_col_styles);
         if offline_untouched {
+            // Store versions cannot certify a caller-provided per-cell guard.
+            if !self.shape_changes.is_empty() {
+                let blank = Cell::default();
+                for k in self.all_mask.iter() {
+                    let input = sheet.authored_input(k.row, k.col);
+                    if !guard(self.sheet, k.row, k.col, input.as_deref().unwrap_or(&blank)) {
+                        return None;
+                    }
+                }
+            }
             if let Some(merge_edit) = &self.merges {
                 let Some(changes) = merge_edit.apply(sheets, redo) else {
                     applied.merge_conflict = true;
@@ -8656,6 +8960,7 @@ impl CowBatchAction {
                     }
                 }
             }
+            self.restore_moved_tails(&mut sheets[self.sheet], redo);
             if !touched_spilled && self.tables.is_none() && !arrays_changed {
                 applied.recalc_journal = Some((self.sheet, self.cell_mask.clone()));
             }
@@ -8675,13 +8980,16 @@ impl CowBatchAction {
             return Some((applied, true, meta_sync, touched_spilled));
         }
 
-        // An offline snapshot that also changes row/column defaults must preserve
-        // the difference between inheriting a format and explicitly pinning its ID.
-        let restore_explicit = site == 0 && self.from_snapshots
-            && (!self.row_style_deltas.is_empty() || !self.col_style_deltas.is_empty());
+        // Offline snapshots retain both sides of each explicit binding. Even when
+        // the axis itself is unchanged, a later pin to its current ID is a new edit.
+        let restore_explicit = site == 0 && self.from_snapshots;
         // 1) Validate per-cell changes before mutating inherited row/col styles or merges.
-        let mut accepted: Vec<(CellRef, bool, bool)> =
-            Vec::with_capacity(self.all_mask.len().saturating_sub(self.excluded.len()));
+        let preview = pass.owners == OwnerCheck::Preview;
+        let mut accepted: Vec<(CellRef, bool, bool)> = if preview {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.all_mask.len().saturating_sub(self.excluded.len()))
+        };
         let mut accepted_cell_slabs: Vec<(u32, u32, [u64; 4])> = Vec::new();
         let mut accepted_cell_count = 0usize;
         let mut newly_excluded: Vec<CellRef> = Vec::new();
@@ -8758,9 +9066,19 @@ impl CowBatchAction {
                     let k = CellRef::new(row, col);
                     let has_cell = (cell_bits[w] & bit) != 0;
                     let has_style = (style_bits[w] & bit) != 0;
+                    let protected = owner_cells.as_ref().is_some_and(|mask| mask.cells.contains(&k));
+                    let checked_together = protected || (!self.from_snapshots && arrays_changed);
+                    if preview && !checked_together { continue; }
                     let live_is_spill = has_any_spill && sheet.spilled.contains(&k);
                     let exp_is_spill = expected_spilled.contains(&k);
                     let tgt_is_spill = target_spilled.contains(&k);
+                    if protected
+                        && (live_is_spill != exp_is_spill
+                            || sheet.is_declared_dynamic_formula(row, col)
+                                != expected_dynamic.contains(&k))
+                    {
+                        return None;
+                    }
                     let raw_cur_view = sheet_slab.and_then(|s| s.get_view(ro));
                     let exp_view = has_cell.then(|| exp_slab.and_then(|s| s.get_view(ro))).flatten();
                     let ok_cell = if !has_cell {
@@ -8882,6 +9200,8 @@ impl CowBatchAction {
                         || (has_rich_conflicts && rich_conflicts.contains(&(self.sheet, (row, col))))
                     {
                         false
+                    } else if pass.owners == OwnerCheck::Checked && checked_together {
+                        true
                     } else {
                         match cur_view_for_guard {
                             None => guard(self.sheet, row, col, &blank),
@@ -8907,7 +9227,7 @@ impl CowBatchAction {
                         }
                     };
                     if !guard_ok {
-                        if atomic_paste {
+                        if atomic_paste || protected {
                             return None;
                         }
                         if self.merges.is_some() {
@@ -8917,6 +9237,7 @@ impl CowBatchAction {
                         newly_excluded.push(k);
                         continue;
                     }
+                    if preview { continue; }
                     if has_cell {
                         acc_cell_bits[w] |= bit;
                         accepted_cell_count += 1;
@@ -8946,6 +9267,9 @@ impl CowBatchAction {
                 applied.merge_conflict = true;
                 return Some((applied, true, Vec::new(), false));
             }
+        }
+        if preview {
+            return Some((applied, true, Vec::new(), false));
         }
         if let Some(merge_edit) = &self.merges {
             let Some(changes) = merge_edit.apply(sheets, redo) else {
@@ -9269,7 +9593,9 @@ impl CowBatchAction {
         } else {
             applied.touched.reserve(accepted.len());
             for (k, has_cell, has_style) in accepted {
-                if has_cell && !bulk_cells_applied {
+                let moved_tail = self.from_snapshots && !self.shape_changes.is_empty()
+                    && expected_spilled.contains(&k) && target_spilled.contains(&k);
+                if has_cell && !bulk_cells_applied && !moved_tail {
                     let exp_sp = expected_spilled.contains(&k);
                     let tgt_sp = target_spilled.contains(&k);
                     let restore_spilled = if exp_sp != tgt_sp {
@@ -9289,8 +9615,9 @@ impl CowBatchAction {
                     };
                     if !redo
                         && restore_spilled == Some(true)
+                        && !owner_cells.as_ref().is_some_and(|mask| mask.cells.contains(&k))
                         && sheet_spill_tail_is_orphaned(sheet, k.row, k.col)
-                        && !self.shape_changes.iter().any(|change| change.covers(k, redo))
+                        && !(self.from_snapshots && self.shape_changes.iter().any(|change| change.covers(k, redo)))
                     {
                         sheet.restore_cell_from_history(
                             k.row,
@@ -9323,20 +9650,7 @@ impl CowBatchAction {
                 }
                 if has_style {
                     if !can_fast_styles && restore_explicit {
-                        let target = tgt_styles.get(&k).copied();
-                        if sheet.explicit_style_of(k.row, k.col) != target {
-                            if let Some(id) = target {
-                                sheet.styles.insert(k, id);
-                            } else {
-                                sheet.styles.remove(&k);
-                            }
-                            sheet.style_edits.insert(k);
-                            sheet.bump_display_style_revision();
-                            if !sheet.loading {
-                                sheet.edited = true;
-                                sheet.styles_dirty = true;
-                            }
-                        }
+                        sheet.set_explicit_style(k.row, k.col, tgt_styles.get(&k).copied());
                     } else if !can_fast_styles {
                         if !redo && has_inherited && self.inherited_before.contains(&k) {
                             sheet.set_explicit_style(k.row, k.col, None);
@@ -9492,6 +9806,7 @@ impl CowBatchAction {
                 }
             }
         }
+        self.restore_moved_tails(&mut sheets[self.sheet], redo);
         applied.style_only = accepted_cell_count == 0
             && !touched_spilled
             && self.cell_mask.is_empty()
@@ -10941,6 +11256,9 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.page == b.page && chart_refs_match(&a.charts, &b.charts, true) && a.tab_color == b.tab_color
         && a.protection == b.protection && a.protected_ranges == b.protected_ranges
         && a.rich == b.rich && a.hyperlinks == b.hyperlinks
+        // Equal #VALUE! cells can point at different native images. A structural
+        // restore installs the entire target map, so check its entire preimage.
+        && a.rich_vm == b.rich_vm
         && a.sparklines == b.sparklines && a.textboxes == b.textboxes
         && a.display_shapes == b.display_shapes && a.foreign_anchors == b.foreign_anchors
         && a.hidden == b.hidden && a.very_hidden == b.very_hidden
@@ -11851,6 +12169,32 @@ impl UndoStack {
                 commit.by_site,
             )
         {
+            let retired = commit.changes.meta.retired_spills;
+            if !retired.is_empty() {
+                let mut by_sheet = std::collections::HashMap::<_, Vec<_>>::new();
+                for group in retired {
+                    by_sheet
+                        .entry(group.sheet)
+                        .or_default()
+                        .push(SpillShapeChange {
+                            anchor: group.anchor,
+                            before: Some(group.shape),
+                            after: None,
+                        });
+                }
+                let mut attach = |part: &mut CowBatchAction| {
+                    if let Some(shapes) = by_sheet.remove(&part.sheet) {
+                        cow_bytes = cow_bytes
+                            .saturating_add(shapes.capacity() * size_of::<SpillShapeChange>());
+                        part.shape_changes = shapes;
+                    }
+                };
+                attach(&mut cow);
+                for part in &mut cow.extra_sheets {
+                    attach(part);
+                }
+                debug_assert!(by_sheet.is_empty());
+            }
             if !vm.is_empty() {
                 cow_bytes = cow_bytes.saturating_add(std::mem::size_of_val(vm.as_slice()));
                 cow.notes.get_or_insert_with(NoteUndoEdit::default).vm.clone_from(vm);
@@ -11903,7 +12247,9 @@ impl UndoStack {
             self.trim_history(HISTORY_PAYLOAD_BUDGET);
             return id;
         }
-        let bytes = self.tx_delta_bytes(&commit.delta);
+        let bytes = self.tx_delta_bytes(&commit.delta).saturating_add(
+            commit.changes.meta.retired_spills.capacity() * size_of::<crate::tx::RetiredSpill>(),
+        );
         if let crate::tx::TxDelta::Structure(history) = &commit.delta {
             self.pending_compaction |= history.is_pending();
         }
@@ -11915,6 +12261,7 @@ impl UndoStack {
                 label: commit.label,
                 focus: commit.focus,
                 by_site: commit.by_site,
+                retired_spills: commit.changes.meta.retired_spills,
                 delta: commit.delta,
             }),
         ));
@@ -12136,6 +12483,7 @@ impl UndoStack {
                 deltas: std::sync::Arc::new(deltas),
                 sheet_ids,
                 focus_sheet: focus.0,
+                manual_ray: None,
             },
         );
     }
@@ -12167,6 +12515,23 @@ impl UndoStack {
         // The regular cell history owns the declarations. The reference
         // stamp remains reserved for formula / validation / link rewrites.
         let arrays = std::mem::take(&mut refs.array_edits);
+        let before = std::mem::take(&mut refs.inherited_before);
+        let mut inherited = Vec::new();
+        for (si, mask) in before {
+            let mut changes = crate::model::CellJournal::default();
+            for d in &action.deltas {
+                if d.sheet == si && d.before_style != d.after_style {
+                    let key = CellRef::new(d.row, d.col);
+                    if mask.contains(&key) {
+                        changes.insert(key);
+                    }
+                }
+            }
+            if !changes.is_empty() {
+                inherited.push((si, changes));
+            }
+        }
+        let inheritance_bytes = inherited.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>();
         let array_bytes: usize = arrays.iter().map(|a| (a.before.len() + a.after.len()) * 32).sum();
         if refs.is_empty()
             && arrays.len() <= 1
@@ -12174,14 +12539,31 @@ impl UndoStack {
             && let Some((mut cow, cow_bytes)) = CowBatchAction::from_action_with_notes(&action, notes.clone())
         {
             cow.arrays = arrays.into_iter().next();
-            self.push_done(Entry::CowBatch(next_entry(cow_bytes + array_bytes), Box::new(cow)));
+            // from_action_with_notes requires every delta to be on one sheet.
+            if let Some((_, mask)) = inherited.pop() {
+                cow.inherited_before = mask;
+            }
+            self.push_done(Entry::CowBatch(
+                next_entry(cow_bytes + array_bytes + inheritance_bytes),
+                Box::new(cow),
+            ));
         } else if refs.is_empty() && arrays.is_empty() && notes.is_none()
             && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action)
         {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
             let bytes = action.payload_bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes) + array_bytes;
-            self.push_done(Entry::cells_with_arrays(next_entry(bytes), action, None, arrays, notes));
+            let mut entry = Entry::cells_with_arrays(
+                next_entry(bytes + inheritance_bytes),
+                action,
+                None,
+                arrays,
+                notes,
+            );
+            if let Entry::Cells(_, cells) = &mut entry {
+                cells.inherited_before = inherited;
+            }
+            self.push_done(entry);
         }
         if !refs.is_empty() {
             let stamp = self.done.last_mut().unwrap().stamp_mut();
@@ -14090,6 +14472,9 @@ impl UndoStack {
         // Names, chart references and rule formulas only follow the moved cells, so just rules
         // that were themselves pasted or cut need the permission their forward edit needed.
         let check_move_refs = |refs: &MoveReferences| -> Result<(), String> {
+            for (si, rect) in refs.pasted_result_rects() {
+                check_locked_rect(si, rect, "还原数组公式结果")?;
+            }
             let sheet_of = |id: u64| wb.sheets.iter().position(|s| s.identity == id);
             for si in refs.sheets_with_pasted_cf().filter_map(sheet_of) {
                 check_sheet_op(wb, si, ProtOp::FormatCells, "更改条件格式")?;
@@ -15733,7 +16118,7 @@ impl UndoStack {
             return Some(applied);
         }
         let Entry::Cells(id, mut cell_entry) = self.pop_done()? else { unreachable!() };
-        let CellsEntry { action, permutation, arrays, notes } = &mut *cell_entry;
+        let CellsEntry { action, permutation, arrays, notes, inherited_before } = &mut *cell_entry;
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -15900,7 +16285,9 @@ impl UndoStack {
             if crate::tx::delta_changes_input(d, false) {
                 any_input_changed = true;
             }
-            d.replay(sheet, false, &mut style_changes);
+            d.replay_with_spill(
+                sheet, false, None, was_inherited(inherited_before, d), &mut style_changes,
+            );
             touched.push((d.sheet,d.row,d.col));
         }
         if touched_spilled && !touched.is_empty() {
@@ -16127,7 +16514,7 @@ impl UndoStack {
             return Some(applied);
         }
         let Entry::Cells(id, mut cell_entry) = self.pop_undone()? else { unreachable!() };
-        let CellsEntry { action, permutation, arrays, notes } = &mut *cell_entry;
+        let CellsEntry { action, permutation, arrays, notes, inherited_before } = &mut *cell_entry;
         let mut touched = Vec::new();
         let mut skipped = 0;
         let mut merge_changes = Vec::new();
@@ -16308,7 +16695,11 @@ impl UndoStack {
                     arrays[ai].sheet == d.sheet
                         && is_cse_array_tail(&arrays[ai].before, d.row, d.col)
                 });
-            let can_replay_cell = if action.merges.is_some() {
+            let can_replay_cell = if was_inherited(inherited_before, d)
+                && sheet.explicit_style_of(d.row, d.col).is_some()
+            {
+                false
+            } else if action.merges.is_some() {
                 true
             } else if is_cse_tail {
                 !sheet.rich.contains_key(&(d.row, d.col))
@@ -19346,6 +19737,7 @@ mod array_edit_tests {
                 label: "p2".into(),
                 focus: (0, 0, 0),
                 by_site: 0,
+                retired_spills: Vec::new(),
                 delta: crate::tx::TxDelta::Pivot(Box::new(p_new)),
             }),
         );

@@ -647,6 +647,9 @@ pub(crate) enum EditSpot {
 #[derive(Default, Clone)]
 pub(crate) struct EditState {
     buf: String,
+    /// Only a passive F2 / formula-bar session starts with this snapshot.
+    /// An explicit replacement can contain exactly the same displayed text.
+    opened_text: Option<String>,
     rich: std::cell::RefCell<Option<Vec<sheetcore::richtext::RichRun>>>,
     rich_color: [u8; 3],
     rich_format_changed: bool,
@@ -750,6 +753,7 @@ impl EditState {
         Self {
             buf,
             spot: EditSpot::Grid,
+            opened_text: None,
             skip_unchanged_formula: false,
             rich: Default::default(),
             rich_color: [0; 3],
@@ -1114,6 +1118,7 @@ pub(crate) struct RichDlg {
     coordinates: u64,
     source_cell: Option<sheetcore::Cell>,
     source_runs: Option<Vec<sheetcore::richtext::RichRun>>,
+    opened_runs: Vec<sheetcore::richtext::RichRun>,
     r: u32,
     c: u32,
     runs: Vec<sheetcore::richtext::RichRun>,
@@ -7249,15 +7254,7 @@ impl SheetApp {
         sheet: &sheetcore::model::Sheet,
         rect: (u32, u32, u32, u32),
     ) -> bool {
-        let (r1, c1, r2, c2) = rect;
-        let overlaps = |a: (u32, u32, u32, u32)| a.0 <= r2 && r1 <= a.2 && a.1 <= c2 && c1 <= a.3;
-        let contains = |a: (u32, u32, u32, u32)| r1 <= a.0 && c1 <= a.1 && r2 >= a.2 && c2 >= a.3;
-        for &(_, arr_rect) in &sheet.arrays {
-            if overlaps(arr_rect) && !contains(arr_rect) {
-                return true;
-            }
-        }
-        false
+        sheetcore::tx::partially_covers_legacy_array(sheet, rect)
     }
 
     /// 校验目标矩形的协作编辑锁与工作表保护（无需稠密展开 `rect_keys`）。
@@ -19689,7 +19686,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn ctx_mut(&mut self) -> small_dialogs::what_if_formula::WhatIfFormulaCtx<'_> {
         small_dialogs::what_if_formula::WhatIfFormulaCtx {
             wb: &mut self.wb,
-            undo: &mut self.undo,
             sheet_idx: &mut self.sheet_idx,
             doc_uid: self.doc_uid,
             wb_epoch: self.workspace.wb_epoch,
@@ -19703,7 +19699,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
             formula_dlg: &mut self.dialogs.formula,
             what_if: &mut self.dialogs.what_if,
             has_net: self.net.is_some(),
-            room_lost: self.doc.collab.room_lost,
         }
     }
     fn sel_rect(&self) -> (u32, u32, u32, u32) {
@@ -19773,12 +19768,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]) {
         SheetApp::recalc_and_broadcast(self, keys);
     }
-    fn recalc_all_and_deps_adaptive(&mut self) {
-        SheetApp::recalc_all_and_deps_adaptive(self);
-    }
-    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]) {
-        SheetApp::broadcast_cells(self, keys);
-    }
     fn switch_sheet_view(&mut self, idx: usize) -> bool {
         SheetApp::switch_sheet_view(self, idx)
     }
@@ -19825,31 +19814,6 @@ impl small_dialogs::what_if_formula::WhatIfFormulaHost for SheetApp {
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String> {
         SheetApp::commit_peer_eq_meta(self, sheet, label, kind)
-    }
-    fn only_shared_cell_edits(&self) -> bool {
-        SheetApp::only_shared_cell_edits(self)
-    }
-    fn preserve_shared_gen_after_doc_gen_bump(&mut self, prev_gen: u64) {
-        if self.doc.collab.shared_cell_generation == Some((self.doc_uid, prev_gen))
-            && self.wb.dirty
-        {
-            self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
-        }
-        self.doc
-            .collab
-            .outbox
-            .advance_pending_delegated_coverage_gen(self.doc_uid, prev_gen, self.doc_gen);
-    }
-    fn sync_legacy_arrays_meta(
-        &mut self,
-        sheet: usize,
-        before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
-        was_shared_only: bool,
-    ) {
-        let _ = SheetApp::sync_legacy_arrays_meta(self, sheet, before, was_shared_only);
-    }
-    fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects) {
-        SheetApp::apply_tx_effects(self, label, effects);
     }
     fn fresh_deps_for_worker(&mut self) -> Option<std::sync::Arc<sheetcore::formula::deps::Deps>> {
         crate::recalc_sched::fresh_deps_for_worker(self)

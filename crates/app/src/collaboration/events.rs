@@ -90,6 +90,7 @@ fn saved_sheet_core_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet
         && cached.coordinate_revision() == live.coordinate_revision()
         && cached.display_style_revision() == live.display_style_revision()
         && cached.formula_revision() == live.formula_revision()
+        && cell_meta_unchanged(&cached.rich_vm, &live.rich_vm)
         && cell_set_unchanged(
             cached.dynamic_formula_declarations(),
             live.dynamic_formula_declarations(),
@@ -1204,6 +1205,7 @@ impl SheetApp {
             self.tasks.member_join = None;
             if let Some(n) = self.net.as_mut() {
                 n.takeover.intro.clear();
+                n.takeover.native_intro_epoch = None;
             }
             *event = NetEvent::Denied("文档、编辑状态或主持会话已变化，已保留本地内容。请重新确认。".into());
         } else if done {
@@ -1344,10 +1346,22 @@ impl SheetApp {
                                 || self.doc.collab.peer.as_ref().is_some_and(|p| {
                                     p.cells.values().any(|op| op.site == p.site && op.ts > 1)
                                 })))));
+            use sheetcore::cell_shift_patch::CellShiftOverlay as Overlay;
+            // Reuse the takeover staging queue. A full snapshot may contain images even
+            // if this window is blank. Old deltas can never establish a local binding.
+            let stage_for_native = matches!(e, NetEvent::Welcome { .. })
+                && self.net.as_ref().is_some_and(|n| !n.hosting &&
+                    (Overlay::needs_native_state(&self.wb)
+                        || (matches!(e, NetEvent::Welcome { delta_sync: false, .. })
+                            && n.supports_native_shift())));
+            let current_epoch = (self.doc_uid, self.doc_gen);
             if let Some(n) = self.net.as_mut()
-                && (verify_takeover || !n.takeover.intro.is_empty()
+                && (stage_for_native || verify_takeover || !n.takeover.intro.is_empty()
                     || (first_file_join && !n.hosting && matches!(e, NetEvent::Welcome { .. })))
             {
+                if stage_for_native && !verify_takeover && !first_file_join && n.takeover.intro.is_empty() {
+                    n.takeover.native_intro_epoch = Some(current_epoch);
+                }
                 // 增量快照的后台构建器可在收取期间请求当前基线，回复不修改工作簿。
                 if let NetEvent::CaptureDeltaBase(reply) = &e
                     && matches!(n.takeover.intro.first(), Some(NetEvent::Welcome { delta_sync: true, .. }))
@@ -1365,7 +1379,28 @@ impl SheetApp {
                     continue;
                 }
                 let mut pending = std::mem::take(&mut n.takeover.intro);
-                let accepted = if first_file_join {
+                let staged_only = n.takeover.native_intro_epoch.take();
+                let incoming = match pending.last() {
+                    Some(NetEvent::PreparedSnapshotDone(s)) => Some(s.sheets.as_slice()),
+                    _ => None,
+                };
+                let images_ok = pending
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match ev {
+                        NetEvent::CellShiftOverlay { overlay, .. } => Some(overlay),
+                        _ => None,
+                    })
+                    .map_or_else(
+                        || !Overlay::needs_native_state(&self.wb),
+                        |o| {
+                            (!o.has_native_state() || n.supports_native_shift())
+                                && o.allows_native_intro(&self.wb, incoming)
+                        },
+                    );
+                let accepted = if let Some(epoch) = staged_only {
+                    complete && epoch == current_epoch
+                } else if first_file_join {
                     complete
                 } else if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last() {
                     pending.iter().rev().find_map(|ev| match ev {
@@ -1381,14 +1416,16 @@ impl SheetApp {
                 } else {
                     false
                 };
-                if accepted {
+                if complete && !images_ok {
+                    e = NetEvent::Denied(net::UNCONFIRMED_NATIVE_SOURCE.into());
+                } else if accepted {
                     // 收齐后从清表到装入快照不能跨帧。此间手动退出会连同原连接
                     // 丢掉 frame_tail，导致清空的工作簿永远等不到终结事件。
                     replaying_intro = true;
                     let mut intro = pending.into_iter();
                     e = intro.next().expect("pending Welcome");
                     events_iter = intro.chain(events_iter).collect::<Vec<_>>().into_iter().peekable();
-                } else if first_file_join && failed {
+                } else if (first_file_join || staged_only.is_some()) && failed {
                     // 首次握手失败保留原来的断线重试、协议升级和拒绝原因处理。
                     e = pending.pop().expect("pending join failure");
                 } else if failed && self.can_keep_guest_rejoin() {
@@ -1759,7 +1796,8 @@ impl SheetApp {
                         self.doc.collab.lock_renew = std::time::Instant::now();
                         if let Some(initial) = self.doc.collab.pending_edit.take() {
                             let (r, c) = (row, col);
-                            let buf = if initial.is_empty() {
+                            let from_cell = initial.is_empty();
+                            let buf = if from_cell {
                                 let sh = self.wb.sheet(sheet);
                                 match sh.get(r, c) {
                                     Some(cell) => cell
@@ -1783,6 +1821,7 @@ impl SheetApp {
                             };
                             let caret = buf.chars().count();
                             self.editing = Some(EditState {
+                                opened_text: from_cell.then(|| buf.clone()),
                                 buf,
                                 spot: self.doc.collab.pending_spot,
                                 complete_idx: 0,
@@ -3999,17 +4038,21 @@ impl SheetApp {
                             self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
                         }
                     }
+                    let source_unconfirmed = matches!(
+                        reason.as_str(),
+                        net::UNCONFIRMED_TAKEOVER | net::UNCONFIRMED_NATIVE_SOURCE
+                    );
                     let is_protocol_rejection = self
                         .net
                         .as_ref()
                         .and_then(|n| n.protocol_negotiation())
                         .is_some_and(|n| n.is_rejected())
-                        || sheetcore::sync::is_protocol_upgrade_message(&reason);
+                        || (!source_unconfirmed && sheetcore::sync::is_protocol_upgrade_message(&reason));
                     if is_protocol_rejection {
                         self.handle_protocol_mismatch_rejection(reason);
                     } else {
                         // 核对不通过说明接任者缺少本机修改，重试没有意义。其余原因可能只是连到了旧地址。
-                        let retrying = if reason == net::UNCONFIRMED_TAKEOVER {
+                        let retrying = if source_unconfirmed {
                             self.doc.collab.guest_rejoin = None;
                             false
                         } else {

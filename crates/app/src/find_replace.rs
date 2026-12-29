@@ -546,6 +546,15 @@ pub(crate) fn replace_current(host: &mut impl FindReplaceHost) {
                 Err(_) => {}
             }
         }
+        SingleReplacePlan::FormatLiteral => {
+            host.ctx_mut().find.record_history();
+            host.find_next(false);
+            *host.ctx_mut().status = crate::i18n::pick(
+                "匹配涉及显示格式，已保留原内容",
+                "The match includes formatting. The original cell was preserved.",
+            )
+            .into();
+        }
         SingleReplacePlan::FormulaResultProtected => {
             host.ctx_mut().find.record_history();
             let addr = cell_name(r, c);

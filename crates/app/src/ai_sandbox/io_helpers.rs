@@ -2211,6 +2211,36 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
         super::filtered_formulas::ExportRows::new(&sheet_name, &kept_rows, &src_to_dst)
     });
     let mut formulas_as_values = 0usize;
+    let mut retained_outputs = Vec::new();
+    let mut fixed = std::collections::HashMap::new();
+    if !values_only {
+        for &(key, (top, left, bottom, right)) in &src_sh.arrays {
+            let shape = if key.row == top
+                && key.col == left
+                && bottom >= top
+                && right >= left
+                && bottom < sheetcore::sync::MAX_ROWS
+                && right < sheetcore::sync::MAX_COLS
+            {
+                (bottom - top + 1, right - left + 1)
+            } else {
+                (0, 0)
+            };
+            fixed
+                .entry(key)
+                .and_modify(|prior| {
+                    if *prior != shape {
+                        *prior = (0, 0);
+                    }
+                })
+                .or_insert(shape);
+        }
+    }
+    let shape = |key| fixed.get(&key).copied().or_else(|| src_sh.formula_output_shape(key));
+    let limit_error = || guard_err(
+        HostExcType::ValueError,
+        format!("export_filtered_xlsx exceeds maximum cell limit ({MAX_XLSX_EXPORT_CELLS})"),
+    );
     let mut copied_cells = 0usize;
     let mut scanned_cells = 0usize;
 
@@ -2237,12 +2267,7 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
             let c = pos.col;
             copied_cells += 1;
             if copied_cells > MAX_XLSX_EXPORT_CELLS {
-                return Err(guard_err(
-                    HostExcType::ValueError,
-                    format!(
-                        "export_filtered_xlsx exceeds maximum cell limit ({MAX_XLSX_EXPORT_CELLS})"
-                    ),
-                ));
+                return Err(limit_error());
             }
             let cell = view.to_cell();
             let local_dispimg = cell
@@ -2276,8 +2301,14 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                 }
             } else if !src_wb.is_formula_hidden(sheet_idx, pos.row, c)
                 && let Some(src) = cell.formula.as_deref()
-                && let Some(mapped) = formula_rows.as_ref().and_then(|rows| rows.rewrite(src))
+                && !sheetcore::formula::is_table_formula(src)
+                && let Some(rows) = formula_rows.as_ref()
+                && shape(pos).is_none_or(|area| rows.keeps_output(src_sh, pos, area))
+                && let Some(mapped) = rows.rewrite(src)
             {
+                if let Some(shape) = shape(pos) {
+                    retained_outputs.push((pos, dst_r, shape));
+                }
                 Cell { value: cell.value.clone(), formula: Some(mapped.into()) }
             } else if cell.formula.is_some() {
                 // An omitted dependency must never silently bind to a different row in the export.
@@ -2307,20 +2338,61 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
         src_sh
             .styles
             .visit_rect_style_runs((band_lo, 0, band_hi, 16_383), |c, run_lo, run_hi, sid| {
-                if sid == 0 {
-                    return std::ops::ControlFlow::Continue(());
-                }
                 let start = page_rows.partition_point(|&(src_r, _)| src_r < run_lo);
                 for &(src_r, dst_r) in &page_rows[start..] {
                     if src_r > run_hi {
                         break;
                     }
+                    // Empty, explicitly formatted cells are physical output cells,
+                    // including General over an inherited column/row format.
+                    if !src_sh.contains(src_r, c) {
+                        copied_cells += 1;
+                        if copied_cells > MAX_XLSX_EXPORT_CELLS {
+                            return std::ops::ControlFlow::Break(());
+                        }
+                    }
+                    if copied_cells & 2047 == 0 && is_cancelled(cancel) {
+                        return std::ops::ControlFlow::Break(());
+                    }
                     projected.push_style(dst_r, c, sid);
                 }
                 std::ops::ControlFlow::Continue(())
             });
+        if is_cancelled(cancel) { return Err(cancelled_guard_error()); }
+        if copied_cells > MAX_XLSX_EXPORT_CELLS { return Err(limit_error()); }
+    }
+    for (src, dst_r, shape) in retained_outputs {
+        if is_cancelled(cancel) {
+            return Err(cancelled_guard_error());
+        }
+        projected.push_formula_output(src_sh, src, dst_r, shape, fixed.contains_key(&src));
     }
     let mut dst_sh = projected.finish();
+    let native_copied = if include_images {
+        src_wb
+            .project_native_images(
+                sheet_idx,
+                &mut dst_sh,
+                |at| {
+                    src_to_dst
+                        .get(&at.row)
+                        .map(|&r| sheetcore::CellRef::new(r, at.col))
+                },
+                || is_cancelled(cancel),
+            )
+            .map_err(|_| {
+                if is_cancelled(cancel) {
+                    cancelled_guard_error()
+                } else {
+                    guard_err(
+                        HostExcType::RuntimeError,
+                        "格内图片来源或格式无法核实，未导出。请重新打开源工作簿或明确排除图片",
+                    )
+                }
+            })?
+    } else {
+        0
+    };
 
     // Preserve merged cell ranges lying wholly within header or a contiguous block of kept rows.
     // Sort candidate merges and sweep with an active-row set to avoid O(M^2) overlap checks.
@@ -2481,7 +2553,7 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
     }
     touch_progress(progress);
     let created = output_dir.write_new_file_from_path(rel_path, tmp.path())?;
-    let images_copied = floating_copied + out_wb.cell_images.len();
+    let images_copied = floating_copied + out_wb.cell_images.len() + native_copied;
 
     Ok(FilteredXlsxExportReceipt {
         created,
@@ -2908,6 +2980,356 @@ mod perf_tests {
             }
         }
         assert_eq!(json!(joined), all["rows"]);
+    }
+
+    #[test]
+    fn filtered_export_47_counts_style_only_cells_once_even_when_the_format_is_general() {
+        use crate::test_env::FixtureSheets as _;
+        let env = TestEnv::new("filter-sparse-limit");
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out.clone())).unwrap();
+        let mut w = Workbook::new_blank();
+        let percent = w.styles.intern(sheetcore::style::CellStyle {
+            format: "0%".into(),
+            ..Default::default()
+        });
+        let sh = w.fixture_sheet_mut(0);
+        const COLS: u32 = 200;
+        let h = MAX_XLSX_EXPORT_CELLS as u32 / COLS;
+        assert_eq!(h * COLS, MAX_XLSX_EXPORT_CELLS as u32);
+        for r in 0..h {
+            sh.row_styles.insert(r, percent);
+            for c in 0..COLS {
+                sh.set_style(r, c, 0);
+            }
+        }
+        sh.row_styles_dirty = true;
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(0.5),
+                formula: None,
+            },
+        );
+        let rows = (2..=h).collect::<Vec<_>>();
+        let accepted = "at-limit.xlsx";
+        export_filtered_xlsx_file_cancelable(
+            &mut guard,
+            &w,
+            0,
+            std::iter::empty(),
+            accepted,
+            &rows,
+            1,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let disk = sheetcore::xlsx::load(&out.join(accepted)).unwrap();
+        for (row, col) in [(0, 0), (h - 1, COLS - 1)] {
+            let id = disk.sheet(0).explicit_style_of(row, col).expect("General");
+            assert!(
+                disk.styles.get(id).format.is_empty()
+                    || sheetcore::style::is_general_format_code(&disk.styles.get(id).format)
+            );
+        }
+        assert_eq!(
+            disk.styles
+                .get(disk.sheet(0).style_of(h - 1, COLS + 1))
+                .format,
+            "0%"
+        );
+        assert_eq!(disk.display_cell(0, 0, 0), "0.5");
+        assert_eq!(disk.sheet(0).value(0, 0), Value::Number(0.5));
+        w.fixture_sheet_mut(0).set_style(h - 1, COLS, 0);
+        let error = export_filtered_xlsx_file_cancelable(
+            &mut guard,
+            &w,
+            0,
+            std::iter::empty(),
+            "too-many.xlsx",
+            &rows,
+            1,
+            false,
+            false,
+            None,
+            None,
+        )
+        .err()
+        .expect("style-only cell must count");
+        assert!(
+            error.message.contains("maximum cell limit"),
+            "{}",
+            error.message
+        );
+        assert!(!out.join("too-many.xlsx").exists());
+    }
+
+    #[test]
+    fn filtered_export_46_freezes_a_selected_table_tail_before_recalculation() {
+        use crate::test_env::FixtureSheets as _;
+        let env = TestEnv::new("table-tail-filter");
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out.clone())).unwrap();
+        let mut w = Workbook::new_blank();
+        let sh = w.fixture_sheet_mut(0);
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(1.),
+                formula: None,
+            },
+        );
+        sh.set(
+            0,
+            3,
+            Cell {
+                value: Value::Number(10.),
+                formula: Some("=A1*10".into()),
+            },
+        );
+        for r in 1..=2 {
+            sh.set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(3. * r as f64),
+                    formula: None,
+                },
+            );
+            sh.set(
+                r,
+                3,
+                Cell {
+                    value: Value::Number(30. * r as f64),
+                    formula: Some("=TABLE(,A1)".into()),
+                },
+            );
+        }
+        sh.arrays
+            .push((sheetcore::CellRef::new(1, 3), (1, 3, 2, 3)));
+        for (name, rows) in [("tail", &[3][..]), ("both", &[2, 3][..])] {
+            let file = format!("table46-{name}.xlsx");
+            let receipt = export_filtered_xlsx_file_cancelable(
+                &mut guard,
+                &w,
+                0,
+                std::iter::empty(),
+                &file,
+                rows,
+                1,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(receipt.formulas_as_values, rows.len());
+            let path = out.join(file);
+            let mut copy = sheetcore::xlsx::load(&path).unwrap();
+            sheetcore::formula::recalc_all_force(&mut copy);
+            let s = copy.sheet(0);
+            assert!(s.arrays.is_empty());
+            for (i, &r) in rows.iter().enumerate() {
+                let at = i as u32 + 1;
+                assert_eq!(s.value(at, 3), Value::Number(30. * (r - 1) as f64));
+                assert!(s.formula_of(at, 3).is_none());
+            }
+            env.retain_xlsx(&format!("table46-{name}"), &path);
+        }
+    }
+
+    #[test]
+    fn filtered_export_46_47_keeps_full_outputs_and_explicit_general() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{CellRef, formula::recalc_all_force, style::CellStyle};
+        let env = TestEnv::new("filtered-46-47");
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out.clone())).unwrap();
+        for axis in ["row", "col"] {
+            let mut w = Workbook::new_blank();
+            let percent = w.styles.intern(CellStyle {
+                format: "0%".into(),
+                ..Default::default()
+            });
+            let sh = w.fixture_sheet_mut(0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::text("amount"),
+                    formula: None,
+                },
+            );
+            sh.set(
+                1,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(2)".into()),
+                },
+            );
+            if axis == "row" {
+                sh.row_styles.insert(1, percent);
+                sh.row_styles_dirty = true;
+            } else {
+                sh.col_styles.insert(1, percent);
+                sh.col_styles_dirty = true;
+            }
+            sh.set(
+                1,
+                1,
+                Cell {
+                    value: Value::Number(2.0),
+                    formula: None,
+                },
+            );
+            sh.set_style(1, 1, 0);
+            recalc_all_force(&mut w);
+            assert!(w.sheet(0).input_state(2, 0).is_spill_tail());
+            for (id, rows, keep, snapshot) in [
+                ("both", &[2, 3][..], true, false),
+                ("anchor", &[2][..], false, false),
+                ("tail", &[3][..], false, false),
+                ("reordered", &[3, 2][..], false, false),
+                ("gap", &[2, 4, 3][..], false, false),
+                ("values", &[2, 3][..], false, true),
+            ] {
+                let key = format!("filtered46-{axis}-{id}");
+                let name = format!("{key}.xlsx");
+                let receipt = export_filtered_xlsx_file_cancelable(
+                    &mut guard,
+                    &w,
+                    0,
+                    std::iter::empty(),
+                    &name,
+                    rows,
+                    1,
+                    false,
+                    snapshot,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(receipt.rows_written, rows.len() + 1);
+                assert_eq!(
+                    receipt.formulas_as_values,
+                    usize::from(!keep && !snapshot && rows.contains(&2))
+                );
+                let path = out.join(&name);
+                let mut disk = sheetcore::xlsx::load(&path).unwrap();
+                let check = |disk: &Workbook| {
+                    let sh = disk.sheet(0);
+                    for (index, &src) in rows.iter().enumerate() {
+                        let r = index as u32 + 1;
+                        let expected = if src == 4 {
+                            Value::Empty
+                        } else {
+                            Value::Number((src - 1) as f64)
+                        };
+                        assert_eq!(sh.value(r, 0), expected, "{key} A{}", r + 1);
+                        assert_eq!(sh.formula_of(r, 0).is_some(), keep && src == 2);
+                        assert_eq!(sh.spilled.contains(&CellRef::new(r, 0)), keep && src == 3);
+                        if src == 2 {
+                            let id = sh
+                                .explicit_style_of(r, 1)
+                                .expect("B must override the axis");
+                            assert!(
+                                disk.styles.get(id).format.is_empty()
+                                    || sheetcore::style::is_general_format_code(
+                                        &disk.styles.get(id).format
+                                    ),
+                                "{key}"
+                            );
+                            assert_eq!(sh.value(r, 1), Value::Number(2.0));
+                            assert_eq!(disk.display_cell(0, r, 1), "2");
+                        }
+                    }
+                    assert!(sh.value(rows.len() as u32 + 1, 0).is_empty(), "{key}");
+                };
+                check(&disk);
+                recalc_all_force(&mut disk);
+                check(&disk);
+                env.retain_xlsx(&key, &path);
+            }
+            assert_eq!(w.sheet(0).explicit_style_of(1, 1), Some(0));
+            assert!(w.sheet(0).input_state(2, 0).is_spill_tail());
+        }
+    }
+
+    #[test]
+    fn filtered_export_46_preserves_the_written_extent_of_a_clipped_fixed_array() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{CellRef, formula::recalc_all_force};
+        let env = TestEnv::new("filtered-46-legacy");
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut guard = CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out.clone())).unwrap();
+        for height in [1u32, 2] {
+            let mut w = Workbook::new_blank();
+            let sh = w.fixture_sheet_mut(0);
+            sh.set(
+                0,
+                0,
+                Cell {
+                    value: Value::text("amount"),
+                    formula: None,
+                },
+            );
+            sh.set(
+                2,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(4)".into()),
+                },
+            );
+            sh.arrays.push((CellRef::new(2, 0), (2, 0, 1 + height, 0)));
+            recalc_all_force(&mut w);
+            for rows in [&[3][..], &[3, 4][..]] {
+                let name = format!("old{height}-{}.xlsx", rows.len());
+                let retained = height as usize <= rows.len();
+                let receipt = export_filtered_xlsx_file_cancelable(
+                    &mut guard,
+                    &w,
+                    0,
+                    std::iter::empty(),
+                    &name,
+                    rows,
+                    1,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(receipt.formulas_as_values, usize::from(!retained));
+                let mut disk = sheetcore::xlsx::load(&out.join(&name)).unwrap();
+                env.retain_xlsx(
+                    &format!("fixed46-{height}-{}", rows.len()),
+                    &out.join(&name),
+                );
+                recalc_all_force(&mut disk);
+                let s = disk.sheet(0);
+                assert_eq!(s.value(1, 0), Value::Number(1.));
+                assert_eq!(s.formula_of(1, 0).is_some(), retained);
+                assert_eq!(
+                    s.arrays.contains(&(CellRef::new(1, 0), (1, 0, height, 0))),
+                    retained
+                );
+                assert!(s.value(height + 1, 0).is_empty());
+                if !retained {
+                    assert!(s.value(2, 0).is_empty());
+                }
+            }
+        }
     }
 
     #[test]

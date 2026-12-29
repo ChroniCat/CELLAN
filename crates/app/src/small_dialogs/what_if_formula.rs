@@ -13,10 +13,9 @@ use sheetcore::model::{cell_name, Cell, Value, Workbook};
 use std::path::Path;
 use std::sync::Arc;
 
-/// 短生命周期窄状态视图（保留 `wb` 与 `undo` 原始字段名，与 M1 裸写棘轮 1:1 对齐）。
+/// 假设分析和公式窗口的短生命周期状态。模拟运算表由宿主通过工作簿事务提交。
 pub(crate) struct WhatIfFormulaCtx<'a> {
     pub(crate) wb: &'a mut Workbook,
-    pub(crate) undo: &'a mut sheetcore::undo::UndoStack,
     pub(crate) sheet_idx: &'a mut usize,
     pub(crate) doc_uid: u64,
     pub(crate) wb_epoch: u64,
@@ -30,7 +29,6 @@ pub(crate) struct WhatIfFormulaCtx<'a> {
     pub(crate) formula_dlg: &'a mut FormulaDialogsState,
     pub(crate) what_if: &'a mut WhatIfDialogsState,
     pub(crate) has_net: bool,
-    pub(crate) room_lost: bool,
 }
 
 /// 假设分析与公式弹窗窄接口宿主（所有写后/重算/协同钩子均在释放 `ctx_mut()` 后调用）。
@@ -62,8 +60,6 @@ pub(crate) trait WhatIfFormulaHost {
     fn txn_begin(&self, keys: &[(u32, u32)]) -> Vec<sheetcore::undo::CellDelta>;
     fn record_deltas(&mut self, label: &str, deltas: Vec<sheetcore::undo::CellDelta>);
     fn recalc_and_broadcast(&mut self, keys: &[(usize, u32, u32)]);
-    fn recalc_all_and_deps_adaptive(&mut self);
-    fn broadcast_cells(&mut self, keys: &[(usize, u32, u32)]);
     fn switch_sheet_view(&mut self, idx: usize) -> bool;
     fn ensure_visible(&mut self);
     fn valid_defined_name_and_refers(&self, name: &str, refers: &str) -> bool;
@@ -86,18 +82,6 @@ pub(crate) trait WhatIfFormulaHost {
         label: &str,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> Result<bool, String>;
-    fn only_shared_cell_edits(&self) -> bool {
-        false
-    }
-    fn preserve_shared_gen_after_doc_gen_bump(&mut self, _prev_gen: u64) {}
-    fn sync_legacy_arrays_meta(
-        &mut self,
-        _sheet: usize,
-        _before: Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
-        _was_shared_only: bool,
-    ) {
-    }
-    fn apply_tx_effects(&mut self, label: &str, effects: &sheetcore::tx::TxEffects);
     fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>>;
     fn execute_data_table_tx(
         &mut self,
@@ -1135,7 +1119,7 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
         let sheet = ctx.wb.sheet_mut(sheet_index);
         for ((row, col), v) in &sc.cells {
             let cell = sheetcore::Cell {
-                value: sheetcore::scenarios::apply_value(v),
+                value: sc.input_value((*row, *col), v),
                 formula: None,
             };
             if sheet
@@ -1510,31 +1494,31 @@ fn preflight_data_table_target<H: WhatIfFormulaHost>(
         *ctx.status = msg.clone();
         return Err(msg);
     }
-    for &(_, (ar1, ac1, ar2, ac2)) in &sh.arrays {
-        let (r1, r2) = (ar1.min(ar2), ar1.max(ar2));
-        let (c1, c2) = (ac1.min(ac2), ac1.max(ac2));
-        let overlaps = r1 <= or2 && or1 <= r2 && c1 <= oc2 && oc1 <= c2;
-        let fully_covered = r1 >= or1 && r2 <= or2 && c1 >= oc1 && c2 <= oc2;
-        if overlaps && !fully_covered {
-            let msg = tr(
-                "不能只修改数组公式的一部分，不能创建模拟运算表",
-                "Cannot change part of an array formula when creating a Data Table",
-            )
-            .to_string();
-            *ctx.status = msg.clone();
-            return Err(msg);
-        }
+    if sheetcore::tx::partially_covers_legacy_array(sh, out_rect) {
+        let msg = tr(
+            "不能只修改数组公式的一部分，不能创建模拟运算表",
+            "Cannot change part of an array formula when creating a Data Table",
+        )
+        .to_string();
+        *ctx.status = msg.clone();
+        return Err(msg);
     }
     Ok(())
 }
 
-/// 模拟运算表：列式单变量 / 行式单变量 / 双变量三种版式，按选区形状自动判断。
-/// 末尾经 `apply_tx_effects` 触发自适应异步重算与依赖图刷新，取消 UI 线程无条件同步 `Deps::build_after_recalc`。
-pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
+struct DataTablePlan {
+    mode: &'static str,
+    out_rect: sheetcore::transfer::Rect,
+    si: usize,
+    table_formula: String,
+}
+
+/// Both foreground and background calculations use the same layout and write preflight.
+fn plan_data_table<H: WhatIfFormulaHost>(
     host: &mut H,
     row_in: Option<(u32, u32)>,
     col_in: Option<(u32, u32)>,
-) -> Result<(String, usize), String> {
+) -> Result<DataTablePlan, String> {
     let tr = crate::i18n::pick;
     let (r1, c1, r2, c2) = host.sel_rect();
     let (mode, out_rect, si, out_keys, table_formula) = {
@@ -1609,95 +1593,38 @@ pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
         &out_keys,
         tr("创建模拟运算表", "Create Data Table"),
     )?;
-    let was_shared_only = host.only_shared_cell_edits();
-    let (done, should_broadcast, before_arrays_canonical) = {
-        let ctx = host.ctx_mut();
-        let (or1, oc1, or2, oc2) = out_rect;
-        let before_cells = sheetcore::undo::capture(ctx.wb.sheet(si), si, &out_keys);
-        let before_arrays = ctx.wb.sheet(si).arrays.clone();
-        let before_arrays_canonical = ctx.wb.capture_legacy_arrays_canonical(si);
-        let mut done = 0usize;
-        let f_arc: Arc<str> = table_formula.into();
-        {
-            let sh = ctx.wb.sheet_mut(si);
-            for r in or1..=or2 {
-                for c in oc1..=oc2 {
-                    sh.set(
-                        r,
-                        c,
-                        Cell {
-                            value: Value::Empty,
-                            formula: Some(f_arc.clone()),
-                        },
-                    );
-                    done += 1;
-                }
-            }
-            let anchor = sheetcore::model::CellRef::new(or1, oc1);
-            sh.arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
-                if a == anchor {
-                    return false;
-                }
-                let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
-                let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
-                !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
-            });
-            sh.arrays.push((anchor, out_rect));
-        }
-        sheetcore::formula::eval_data_tables_in_workbook(ctx.wb, None);
-        let after_arrays = ctx.wb.sheet(si).arrays.clone();
-        let deltas = sheetcore::undo::finish(before_cells, ctx.wb.sheet(si));
-        ctx.undo.push_with_arrays(
-            sheetcore::undo::Action {
-                label: "模拟运算表".into(),
-                merges: None,
-                deltas,
-                focus: (si, or1, oc1),
-                snap_before: None,
-                snap_after: None,
-                by_site: 0,
-                pictures: None,
-                shapes: None,
-                refresh_sizes: None,
-            },
-            Some(sheetcore::undo::ArrayEdit {
-                sheet: si,
-                before: before_arrays,
-                after: after_arrays,
-            }),
-        );
-        let should_broadcast = ctx.has_net || ctx.room_lost;
-        ctx.wb.dirty = true;
-        *ctx.doc_gen = ctx.doc_gen.wrapping_add(1);
-        (done, should_broadcast, before_arrays_canonical)
-    };
-    host.apply_tx_effects(
-        "模拟运算表",
-        &sheetcore::tx::TxEffects {
-            recalc: sheetcore::tx::RecalcScope::Full,
-            invalidate_deps: true,
-            touched_sheets: vec![si],
-            ..sheetcore::tx::TxEffects::default()
-        },
+    Ok(DataTablePlan {
+        mode,
+        out_rect,
+        si,
+        table_formula,
+    })
+}
+
+pub(crate) fn data_table_run<H: WhatIfFormulaHost>(
+    host: &mut H,
+    row_in: Option<(u32, u32)>,
+    col_in: Option<(u32, u32)>,
+) -> Result<(String, usize), String> {
+    let DataTablePlan {
+        mode,
+        out_rect,
+        si,
+        table_formula,
+    } = plan_data_table(host, row_in, col_in)?;
+    let cells = sheetcore::formula::compute_data_table_snapshot(
+        host.ctx_mut().wb,
+        si,
+        out_rect,
+        &table_formula,
     );
-    if should_broadcast {
-        let broadcast_keys: Vec<(usize, u32, u32)> =
-            out_keys.iter().map(|&(r, c)| (si, r, c)).collect();
-        host.broadcast_cells(&broadcast_keys);
-        if let Some(before_arr) = before_arrays_canonical {
-            host.sync_legacy_arrays_meta(si, before_arr, was_shared_only);
-        }
-    }
-    let label = match mode {
-        "two" => tr("双变量动态模拟运算表", "Two-variable dynamic data table"),
-        "col" => tr("单变量（列）动态模拟运算表", "One-variable (column) dynamic data table"),
-        _ => tr("单变量（行）动态模拟运算表", "One-variable (row) dynamic data table"),
-    };
-    Ok((label.to_string(), done))
+    let done = cells.len();
+    host.execute_data_table_tx(si, out_rect, cells, "模拟运算表")?;
+    Ok((data_table_mode_label(mode), done))
 }
 
 /// 模拟运算表（支持大工作簿后台求值）：
-/// - 小簿（`<= 2_000` 格）或同步调用：走 `data_table_run` 原地求值并经自适应调度刷新依赖图；
+/// - 小簿（`<= 2_000` 格）或同步调用：走 `data_table_run` 在快照上求值后通过同一事务提交；
 /// - 大簿（`> 2_000` 格）且带 `egui_ctx`：将 `compute_data_table_snapshot` 卸载至后台线程，
 ///   算完回 UI 线程校验文档/工作表版本与权限后经统一事务提交。
 pub(crate) fn data_table_run_with_ctx<H: WhatIfFormulaHost>(
@@ -1718,77 +1645,7 @@ pub(crate) fn data_table_run_with_ctx<H: WhatIfFormulaHost>(
     };
 
     let tr = crate::i18n::pick;
-    let (r1, c1, r2, c2) = host.sel_rect();
-    let (mode, out_rect, si, out_keys, table_formula) = {
-        let ctx = host.ctx_mut();
-        let si = *ctx.sheet_idx;
-        let sh = ctx.wb.sheet(si);
-        if c1 == c2 || r1 == r2 {
-            return Err(tr(
-                "请选中输入值、公式及结果区域",
-                "Select the input values, formula, and result range",
-            )
-            .into());
-        }
-        let (mode, out_rect) = match (row_in, col_in) {
-            (Some(_), Some(_)) if sh.formula_of(r1, c1).is_some() => ("two", (r1 + 1, c1 + 1, r2, c2)),
-            (Some(_), None) if (r1 + 1..=r2).all(|r| sh.formula_of(r, c1).is_some()) => {
-                ("row", (r1 + 1, c1 + 1, r2, c2))
-            }
-            (None, Some(_)) if (c1 + 1..=c2).all(|c| sh.formula_of(r1, c).is_some()) => {
-                ("col", (r1 + 1, c1 + 1, r2, c2))
-            }
-            (None, Some(_)) if r1 > 0 && (c1 + 1..=c2).all(|c| sh.formula_of(r1 - 1, c).is_some()) => {
-                ("col", (r1, c1 + 1, r2, c2))
-            }
-            (None, None) => {
-                return Err(tr(
-                    "请指定行输入或列输入单元格",
-                    "Specify a row input cell and/or column input cell",
-                )
-                .into());
-            }
-            _ => {
-                return Err(tr(
-                    "请检查公式位置：双变量公式位于左上角，单变量公式位于输入列右上方或输入行左下方",
-                    "Check formula position: top-left corner for a two-variable table, top of result columns for a column-input table, or left of result rows for a row-input table",
-                )
-                .into());
-            }
-        };
-        let (top, left, bottom, right) = out_rect;
-        if u64::from(bottom - top + 1) * u64::from(right - left + 1) > 5000 {
-            return Err(tr(
-                "模拟运算表输出区域超过 5000 个单元格上限，请缩小选区范围",
-                "Data table output exceeds the 5,000-cell limit. Please select a smaller range.",
-            )
-            .into());
-        }
-        if row_in.is_some() && row_in == col_in
-            || [row_in, col_in]
-                .into_iter()
-                .flatten()
-                .any(|(r, c)| r >= r1 && r <= r2 && c >= c1 && c <= c2)
-        {
-            return Err(tr(
-                "行、列输入应为选区外的不同单元格",
-                "Row and column input cells must be distinct cells outside the selection",
-            )
-            .into());
-        }
-        let a1 = |pos: Option<(u32, u32)>| pos.map(|(r, c)| cell_name(r, c)).unwrap_or_default();
-        let table_formula = format!("=TABLE({},{})", a1(row_in), a1(col_in));
-        let (or1, oc1, or2, oc2) = out_rect;
-        let out_keys = sheetcore::undo::rect_keys(or1, oc1, or2, oc2);
-        (mode, out_rect, si, out_keys, table_formula)
-    };
-    preflight_data_table_target(
-        host,
-        si,
-        out_rect,
-        &out_keys,
-        tr("创建模拟运算表", "Create Data Table"),
-    )?;
+    let DataTablePlan { mode, out_rect, si, table_formula } = plan_data_table(host, row_in, col_in)?;
     let ctx = host.ctx_mut();
     let doc_uid = ctx.doc_uid;
     let wb_epoch = ctx.wb_epoch;
@@ -3189,7 +3046,6 @@ mod tests {
         fn ctx_mut(&mut self) -> WhatIfFormulaCtx<'_> {
             WhatIfFormulaCtx {
                 wb: &mut self.wb,
-                undo: &mut self.undo,
                 sheet_idx: &mut self.sheet_idx,
                 doc_uid: self.doc_uid,
                 wb_epoch: self.wb_epoch,
@@ -3203,7 +3059,6 @@ mod tests {
                 formula_dlg: &mut self.formula_dlg,
                 what_if: &mut self.what_if,
                 has_net: false,
-                room_lost: false,
             }
         }
         fn sel_rect(&self) -> (u32, u32, u32, u32) {
@@ -3272,10 +3127,6 @@ mod tests {
             }
         }
         fn recalc_and_broadcast(&mut self, _keys: &[(usize, u32, u32)]) {}
-        fn recalc_all_and_deps_adaptive(&mut self) {
-            self.adaptive_recalc_calls += 1;
-        }
-        fn broadcast_cells(&mut self, _keys: &[(usize, u32, u32)]) {}
         fn switch_sheet_view(&mut self, idx: usize) -> bool {
             if !self.switch_sheet_ok {
                 return false;
@@ -3331,14 +3182,6 @@ mod tests {
             }
             Ok(changed)
         }
-        fn apply_tx_effects(&mut self, _label: &str, effects: &sheetcore::tx::TxEffects) {
-            if matches!(effects.recalc, sheetcore::tx::RecalcScope::Full) {
-                self.adaptive_recalc_calls += 1;
-                if self.wb.calc_manual {
-                    self.calc.deps_built = false;
-                }
-            }
-        }
         fn fresh_deps_for_worker(&mut self) -> Option<Arc<sheetcore::formula::deps::Deps>> {
             (self.calc.deps_built && self.calc.pending_dep_updates.is_empty())
                 .then(|| Arc::clone(&self.calc.deps))
@@ -3366,7 +3209,12 @@ mod tests {
                     self.undo.push_tx(commit);
                     self.wb.dirty = true;
                     self.doc_gen = self.doc_gen.wrapping_add(1);
-                    self.apply_tx_effects(label, &effects);
+                    if matches!(effects.recalc, sheetcore::tx::RecalcScope::Full) {
+                        self.adaptive_recalc_calls += 1;
+                        if self.wb.calc_manual {
+                            self.calc.deps_built = false;
+                        }
+                    }
                     Ok(true)
                 }
                 Err(sheetcore::tx::TxError::NoOp) => Ok(false),
@@ -4129,6 +3977,100 @@ mod tests {
         assert_eq!(host.sheet_idx, 0, "sheet_idx unchanged when switch_sheet_view refuses");
         assert_eq!(host.sel, (4, 3), "sel must not be reset when switch_sheet_view returns false");
         assert_eq!(host.sel_end, (6, 5), "sel_end must not be reset when switch_sheet_view returns false");
+    }
+
+    #[test]
+    fn simulated_table_checks_only_outputs_and_replaces_all_fixed_anchors_in_either_mode() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("table-fixed-areas");
+        env.sc("SC_AUTO_SHARE", "0");
+        for large in [false, true] {
+            let mut host = MockWhatIfHost::new();
+            let sh = host.wb.fixture_sheet_mut(0);
+            let number = |n| Cell {
+                value: Value::Number(n),
+                formula: None,
+            };
+            let expr = |s: &'static str| Cell {
+                value: Value::Empty,
+                formula: Some(s.into()),
+            };
+            sh.set(0, 0, number(3.));
+            sh.set(0, 3, expr("=A1*3"));
+            for r in 1..=4 {
+                sh.set(r, 2, number(r as f64 * 10.));
+            }
+            if large {
+                for r in 1..=(crate::recalc_sched::SYNC_RECALC_CELL_THRESHOLD as u32 + 3) {
+                    sh.set(r, 7, number(r as f64));
+                }
+            }
+            let key = sheetcore::model::CellRef::new;
+            let neighbor = (key(1, 4), (1, 4, 2, 4));
+            let original = [
+                (key(1, 3), (1, 3, 2, 3)),
+                neighbor,
+                (key(3, 3), (3, 3, 4, 3)),
+            ];
+            sh.set(1, 3, expr("=C2:C3*2"));
+            sh.set(3, 3, expr("=C4:C5*4"));
+            sh.set(1, 4, expr("=C2:C3*6"));
+            sh.arrays.extend(original);
+            sheetcore::formula::recalc_all_force(&mut host.wb);
+            host.wb.dirty = false;
+            let generation = host.doc_gen;
+            let ctx = egui::Context::default();
+            host.sel = (0, 2);
+            host.sel_end = (3, 3);
+            let err =
+                data_table_run_with_ctx(&mut host, Some(&ctx), None, Some((0, 0))).unwrap_err();
+            assert_eq!(
+                err,
+                crate::i18n::pick(
+                    "不能只修改数组公式的一部分，不能创建模拟运算表",
+                    "Cannot change part of an array formula when creating a Data Table"
+                )
+            );
+            assert_eq!(host.status, err);
+            assert!(host.calc.bg_data_table_rx.is_none());
+            assert_eq!(host.doc_gen, generation);
+            assert!(!host.wb.dirty);
+            assert_eq!(host.undo.depth(), (0, 0));
+            assert_eq!(host.wb.sheet(0).arrays, original);
+            assert_eq!(host.wb.sheet(0).value(4, 3), Value::Number(160.));
+            host.sel_end = (4, 3);
+            let result =
+                data_table_run_with_ctx(&mut host, Some(&ctx), None, Some((0, 0))).unwrap();
+            assert_eq!(matches!(result, DataTableOutcome::RunningBg), large);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while host.calc.bg_data_table_rx.is_some() {
+                poll_bg_data_table(&mut host);
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let after = [(key(1, 3), (1, 3, 4, 3)), neighbor];
+            let areas =
+                |w: &sheetcore::Workbook| sheetcore::tx::canonical_legacy_arrays(&w.sheet(0).arrays);
+            assert_eq!(areas(&host.wb), after);
+            assert_eq!(host.undo.depth(), (1, 0));
+            assert_eq!(
+                [1, 2, 3, 4].map(|r| host.wb.sheet(0).value(r, 3)),
+                [30., 60., 90., 120.].map(Value::Number)
+            );
+            assert_eq!(host.wb.sheet(0).value(2, 4), Value::Number(120.));
+            host.undo
+                .undo(&mut host.wb.sheets, |_, _, _, _| true)
+                .unwrap();
+            sheetcore::formula::recalc_all_force(&mut host.wb);
+            assert_eq!(areas(&host.wb), original);
+            assert_eq!(host.wb.sheet(0).value(4, 3), Value::Number(160.));
+            host.undo
+                .redo(&mut host.wb.sheets, |_, _, _, _| true)
+                .unwrap();
+            sheetcore::formula::recalc_all_force(&mut host.wb);
+            assert_eq!(areas(&host.wb), after);
+            assert_eq!(host.wb.sheet(0).value(4, 3), Value::Number(120.));
+        }
     }
 
     #[test]

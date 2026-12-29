@@ -5254,19 +5254,27 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         }
         (styles, runs, links)
     };
-    let mut req = AccessRequirements::for_sheet(si).with_content_rect((nr1, nc1, nr2, nc2));
-    if styles_change || runs_change || merges_change {
-        req = req.with_format_rect((nr1, nc1, nr2, nc2));
-    }
-    if !host.preflight_access(&req, "复制单元格") {
-        return;
-    }
     let Some(transfer_plan) =
         CellTransferPlan::for_rect_transfer(policy, si, (r1, c1, r2, c2), (nr1, nc1))
     else {
         *host.ctx_mut().status = "复制目标超出工作表边界".into();
         return;
     };
+    let native = match transfer_plan.same_sheet_native_drag(host.ctx_mut().wb) {
+        Ok(p) => p,
+        Err(message) => {
+            *host.ctx_mut().status = message.into();
+            return;
+        }
+    };
+    let mut req = AccessRequirements::for_sheet(si).with_content_rect((nr1, nc1, nr2, nc2));
+    if styles_change || runs_change || merges_change {
+        req = req.with_format_rect((nr1, nc1, nr2, nc2));
+    }
+    if native.assigns_picture() { req = req.with_edit_objects(); }
+    if !host.preflight_access(&req, "复制单元格") {
+        return;
+    }
     let (copied_dv, carry_dv, copied_cf, carry_cf) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
@@ -5287,8 +5295,8 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
         return;
     }
     let room_original = host
-        .room_paste_original(carry_dv || carry_cf || runs_change || links_change || merges_change);
-    let before_metadata = (room_original.is_none() && (runs_change || links_change))
+        .room_paste_original(native.changed() || carry_dv || carry_cf || runs_change || links_change || merges_change);
+    let before_metadata = (room_original.is_none() && (native.changed() || runs_change || links_change))
         .then(|| host.ctx_mut().wb.sheet(si).clone());
     let dst_keys = sheetcore::undo::rect_keys(nr1, nc1, nr2, nc2);
     let (before_dv, before_cf, before_merges, txn, annotations, rich_or_links_changed) = {
@@ -5404,6 +5412,8 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
                     }
                 }
             }
+            native.install(sh);
+            rich_or_links_changed |= native.changed();
             if carry_dv {
                 copied_dv.paste_plan(sh, &transfer_plan);
             }

@@ -273,10 +273,6 @@ pub(super) fn deferred_styles_change(
         rows.into_iter().map(|(r, sid)| (r, canon(sid))).collect();
     let mut count = inherited_changes(dest, plan, &columns, &rows, canon);
     for (k, sid) in src.styles.iter_rect(rect) {
-        // Only the partial-range streaming writer skips explicit zero overrides.
-        if clear_to_default && !full_column_styles && sid == 0 {
-            continue;
-        }
         let Some(i) = plan.src_rows.index_of(k.row) else {
             continue;
         };
@@ -289,13 +285,8 @@ pub(super) fn deferred_styles_change(
             .or_else(|| dest.col_styles.get(&c))
             .copied()
             .map_or_else(|| canon(0), canon);
-        let after = if sid != 0 {
-            map(sid)
-        } else if full_column_styles {
-            canon(0)
-        } else {
-            inherited
-        };
+        // This iterator visits only explicit entries. Zero explicitly resets to General.
+        let after = if sid == 0 { canon(0) } else { map(sid) };
         if old != after {
             return true;
         }

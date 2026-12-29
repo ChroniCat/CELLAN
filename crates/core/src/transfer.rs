@@ -19,14 +19,333 @@ use crate::layout::HiddenIndices;
 use crate::model::{Cell, Sheet};
 use crate::sync::{MAX_COLS, MAX_ROWS};
 
+mod axis;
+pub use axis::{AxisCopy, AxisInputs};
 mod coverage;
 pub use coverage::{RegionCoverage, region_coverage};
+mod native;
+pub(crate) use native::NativeAssets;
+pub use native::{CopiedNative, NativePlacement};
 
 /// Inclusive 0-based rectangle `(top_row, left_col, bottom_row, right_col)`.
 pub type Rect = (u32, u32, u32, u32);
 
 /// Copy-time character runs keyed by compact clipboard offsets (after filtering).
 pub type CopiedRuns = crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>;
+
+/// Physical shape retained with the internal clipboard. Cached numbers
+/// remain in the original cell stream, including for a later Paste Values.
+#[derive(Clone, Debug, Default)]
+pub struct CopiedSpills(pub(crate) Vec<CopiedGroup>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CopiedGroup {
+    pub(crate) rect: Rect,
+    pub(crate) fixed: bool,
+    // An uncalculated fixed formula (or a one-cell CSE) still owns its
+    // rectangle, but has no derived cells to bind or restore.
+    pub(crate) cached: bool,
+}
+
+impl CopiedGroup {
+    pub(crate) fn anchor(self) -> crate::model::CellRef {
+        crate::model::CellRef::new(self.rect.0, self.rect.1)
+    }
+
+    pub(crate) fn shape(self) -> (u32, u32) {
+        (self.rect.2 - self.rect.0 + 1, self.rect.3 - self.rect.1 + 1)
+    }
+
+    pub(crate) fn tails(self) -> impl Iterator<Item = crate::model::CellRef> {
+        let (r, c, b, d) = self.rect;
+        (r..=b)
+            .flat_map(move |y| (c..=d).map(move |x| crate::model::CellRef::new(y, x)))
+            .skip(1)
+            .take(if self.cached { usize::MAX } else { 0 })
+    }
+}
+
+impl CopiedSpills {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The caller supplies the actual formula-export decision. An unowned
+    /// literal of the same amount must never become a generated result.
+    pub fn capture(
+        sheet: &Sheet,
+        (r1, c1, r2, c2): Rect,
+        mut copied_formula: impl FnMut(u32, u32) -> bool,
+    ) -> Self {
+        use crate::model::CellRef;
+        if r1 > r2
+            || c1 > c2
+            || r2 >= MAX_ROWS
+            || c2 >= MAX_COLS
+            || sheet.spill_shapes.is_empty()
+            || sheet.spilled.is_empty()
+        {
+            return Self::default();
+        }
+        let mut groups = Vec::new();
+        let mut inspect = |anchor: CellRef, (h, w): (u32, u32)| {
+            let (r, c) = (anchor.row, anchor.col);
+            if !(r1..=r2).contains(&r)
+                || !(c1..=c2).contains(&c)
+                || h == 0
+                || w == 0
+                || (h == 1 && w == 1)
+                || h - 1 > r2 - r
+                || w - 1 > c2 - c
+                || u64::from(h) * u64::from(w) > sheet.spilled.len() as u64 + 1
+                || sheet
+                    .formula_of(r, c)
+                    .is_none_or(crate::formula::is_table_formula)
+                || !copied_formula(r, c)
+            {
+                return;
+            }
+            let group = CopiedGroup {
+                rect: (r, c, r + h - 1, c + w - 1),
+                fixed: false,
+                cached: true,
+            };
+            if group.tails().all(|key| sheet.spilled.contains(&key)) {
+                groups.push(group);
+            }
+        };
+        let area = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+        if area < sheet.spill_shapes.len() as u64 {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    let k = CellRef::new(r, c);
+                    if let Some(&shape) = sheet.spill_shapes.get(&k) {
+                        inspect(k, shape);
+                    }
+                }
+            }
+        } else {
+            for (&anchor, &shape) in sheet.spill_shapes.iter() {
+                inspect(anchor, shape);
+            }
+        }
+        if !groups.is_empty() && !sheet.arrays.is_empty() {
+            // Match only the copied anchors, without a workbook-wide map.
+            let index: std::collections::HashMap<_, _> = groups
+                .iter()
+                .enumerate()
+                .map(|(i, group)| (group.anchor(), i))
+                .collect();
+            for &(anchor, rect) in &sheet.arrays {
+                if let Some(&i) = index.get(&anchor) {
+                    groups[i].fixed = groups[i].rect == rect;
+                }
+            }
+        }
+        Self(groups)
+    }
+
+    /// Include fixed declarations even before the first F9. Cached values
+    /// and the fixed bounds are independent parts of the source.
+    pub fn capture_for_copy(
+        sheet: &Sheet,
+        rect: Rect,
+        mut copied: impl FnMut(u32, u32, u32, u32) -> bool,
+    ) -> Self {
+        let mut clips = Self::capture(sheet, rect, |r, c| {
+            let (h, w) = sheet.spill_shapes[&crate::CellRef::new(r, c)];
+            copied(r, c, h, w)
+        });
+        if sheet.arrays.is_empty() {
+            return clips;
+        }
+        let (r1, c1, r2, c2) = rect;
+        let mut included: std::collections::HashSet<_> =
+            clips.0.iter().map(|g| g.anchor()).collect();
+        for &(a, area @ (r, c, b, d)) in &sheet.arrays {
+            if (a.row, a.col) != (r, c)
+                || r > b
+                || c > d
+                || b >= MAX_ROWS
+                || d >= MAX_COLS
+                || r < r1
+                || c < c1
+                || b > r2
+                || d > c2
+                || included.contains(&a)
+                || sheet
+                    .formula_of(r, c)
+                    .is_none_or(crate::formula::is_table_formula)
+                || !copied(r, c, b - r + 1, d - c + 1)
+            {
+                continue;
+            }
+            if (r, c) != (b, d)
+                && sheet.iter_rect_views(area).any(|(p, _)| {
+                    (p.row, p.col) != (r, c)
+                        && sheet
+                            .authored_input(p.row, p.col)
+                            .is_some_and(|v| !v.is_blank())
+                })
+            {
+                continue;
+            }
+            included.insert(a);
+            clips.0.push(CopiedGroup {
+                rect: area,
+                fixed: true,
+                cached: false,
+            });
+        }
+        clips
+    }
+
+    /// Only intact source rectangles with the same physical shape at the
+    /// destination can carry a cached footprint. No dense transfer matrix.
+    pub fn aligned(&self, plan: &CellTransferPlan) -> Option<PasteSpills> {
+        if !plan.policy.carries_dynamic_declaration() {
+            return Some(PasteSpills::default());
+        }
+        self.aligned_for_paste_option(plan)
+    }
+
+    /// Preserve source proof for a later switch from Values to Formulas.
+    pub fn aligned_for_paste_option(&self, plan: &CellTransferPlan) -> Option<PasteSpills> {
+        let mut result = PasteSpills::default();
+        if self.0.is_empty() {
+            return Some(result);
+        }
+        if plan.transpose
+            || plan.skip_blanks
+            || plan.write_mask.is_some()
+            || plan.repeat_rows == 0
+            || plan.repeat_cols == 0
+            || plan.tile_height != plan.src_rows.len()
+            || plan.tile_width != plan.src_cols.len()
+            || plan.tile_height.checked_mul(plan.repeat_rows)? != plan.dest_height()
+            || plan.tile_width.checked_mul(plan.repeat_cols)? != plan.dest_width()
+            || ((plan.repeat_rows > 1 || plan.repeat_cols > 1)
+                && plan.dest_area() > crate::undo::MAX_DENSE_RECT_KEYS as u64)
+            || plan.dst_col.checked_add(plan.dest_width())? > MAX_COLS
+        {
+            return None;
+        }
+        for axis in [&plan.src_rows, &plan.src_cols] {
+            if let SourceAxis::Explicit(items) = axis
+                && !items.windows(2).all(|w| w[0] < w[1])
+            {
+                return None;
+            }
+        }
+        for &group in &self.0 {
+            let (r, c, b, d) = group.rect;
+            let (i, j) = (plan.src_rows.index_of(r)?, plan.src_cols.index_of(c)?);
+            let (k, l) = (plan.src_rows.index_of(b)?, plan.src_cols.index_of(d)?);
+            if k.checked_sub(i)? != b - r || l.checked_sub(j)? != d - c {
+                return None;
+            }
+            for row in 0..plan.repeat_rows {
+                let base = row * plan.tile_height;
+                let (top, bottom) = (plan.dest_row_at(base + i), plan.dest_row_at(base + k));
+                if bottom.checked_sub(top)? != b - r {
+                    return None;
+                }
+                for col in 0..plan.repeat_cols {
+                    let start = col * plan.tile_width;
+                    let left = plan.dest_col_at(start + j);
+                    let right = plan.dest_col_at(start + l);
+                    result.0.push(CopiedGroup {
+                        rect: (top, left, bottom, right),
+                        ..group
+                    });
+                }
+            }
+        }
+        Some(result)
+    }
+
+    pub fn aligned_tail_clears(
+        &self,
+        plan: &CellTransferPlan,
+    ) -> Option<crate::model::CellJournal> {
+        let mut result = crate::model::CellJournal::default();
+        for group in self.aligned(plan)?.0 {
+            if !group.cached {
+                continue;
+            }
+            let (top, left, bottom, right) = group.rect;
+            if left < right {
+                result.insert_rect(top, left + 1, top, right);
+            }
+            if top < bottom {
+                result.insert_rect(top + 1, left, bottom, right);
+            }
+        }
+        Some(result)
+    }
+}
+
+/// Bound to one accepted internal transfer. A caller must retain every
+/// target coordinate in the write, protection, style and clear sets.
+#[derive(Debug, Default)]
+pub struct PasteSpills(pub(crate) Vec<CopiedGroup>);
+
+impl PasteSpills {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Complete the existing overwrite plan. Never called for a cut: its
+    /// source and destination declarations are owned by ArrayEdit::plan_move.
+    pub fn add_copied_arrays(
+        &self,
+        sheet: usize,
+        target: &Sheet,
+        overwrite: &mut Option<crate::undo::ArrayEdit>,
+        shared: bool,
+    ) -> Result<(), &'static str> {
+        if !self.0.iter().any(|g| g.fixed) {
+            return Ok(());
+        }
+        let edit = overwrite.get_or_insert_with(|| crate::undo::ArrayEdit {
+            sheet,
+            before: target.arrays.clone(),
+            after: target.arrays.clone(),
+        });
+        edit.after.extend(
+            self.0
+                .iter()
+                .filter(|g| g.fixed)
+                .map(|g| (g.anchor(), g.rect)),
+        );
+        edit.after = crate::peer_meta::canonical_legacy_arrays(&edit.after);
+        if crate::peer_meta::canonical_legacy_arrays(&edit.before) == edit.after {
+            *overwrite = None;
+        } else if shared && !crate::peer_meta::valid_legacy_arrays_list(&edit.after, true) {
+            return Err("共享工作表中的数组公式过多，请缩小复制范围");
+        }
+        Ok(())
+    }
+
+    /// The existing writers have already landed all cells (including the
+    /// cached numbers) and removed any prior blockers. Bind those results to
+    /// the new owner before history capture, save or room diff reads inputs.
+    pub fn bind_written_results(&self, sheet: &mut Sheet) {
+        for &group in &self.0 {
+            if !group.cached {
+                continue;
+            }
+            let anchor = group.anchor();
+            if sheet.formula_of(anchor.row, anchor.col).is_none() {
+                continue;
+            }
+            sheet.spill_shapes.insert(anchor, group.shape());
+            for key in group.tails() {
+                sheet.restore_cell_from_history(key.row, key.col, None, Some(true));
+            }
+        }
+    }
+}
 
 // ============================================================================
 // Layer 1: Exhaustive Attribute Contract Matrix
@@ -3840,9 +4159,19 @@ impl crate::Workbook {
                 let st = self.styles.get(old_sid);
                 (st.locked, st.hidden)
             };
-            let final_sid =
-                intern_protected_format_id(&mut self.styles, locked, hidden, 0, &mut prot_cache);
-            updates.push((rr, cc, final_sid));
+            // The sparse reset has already removed explicit formatting. Only overlay
+            // protection when the destination's inherited style differs in those bits.
+            let inherited = self.sheets[dst_si].style_of(rr, cc);
+            let final_sid = intern_protected_format_id(
+                &mut self.styles,
+                locked,
+                hidden,
+                inherited,
+                &mut prot_cache,
+            );
+            if inherited != final_sid {
+                updates.push((rr, cc, final_sid));
+            }
         }
         let dst_sh = &mut self.sheets[dst_si];
         for (rr, cc, final_sid) in updates {

@@ -53,10 +53,16 @@ pub(super) struct Clip {
 /// Source areas of a multi-selection, ordered along its single varying axis.
 #[derive(Default)]
 pub(crate) struct CopyOutline {
+    axis: Option<Box<sheetcore::transfer::AxisCopy>>,
     areas: Vec<(u32, u32, u32, u32)>,
     by_row: bool,
     pub(super) source: Option<(u64, u64)>,
     pub(super) picture: Option<PictureLayout>,
+    // Captured literal inputs have neither workbook-local formats nor formulas.
+    pub(super) values_only: bool,
+    // Captured alongside notes/runs, reset with the rest of this clipboard.
+    pub(super) spills: Option<Box<sheetcore::transfer::CopiedSpills>>,
+    pub(super) native: Option<Box<sheetcore::transfer::CopiedNative>>,
 }
 
 /// The eager cell matrix has the values and style IDs but no geometry.
@@ -86,10 +92,14 @@ impl PictureLayout {
 impl CopyOutline {
     pub(super) fn from_areas(rects: &[(u32, u32, u32, u32)], by_row: bool) -> Self {
         let mut outline = Self {
+            axis: None,
             areas: Vec::new(),
             by_row,
             source: None,
             picture: None,
+            values_only: false,
+            spills: None,
+            native: None,
         };
         for &rect in rects {
             if let Some(last) = outline.areas.last_mut() {
@@ -201,8 +211,14 @@ struct PasteSourceFormulas {
     formulas: Vec<Vec<Option<std::sync::Arc<str>>>>,
 }
 
+pub(crate) struct PasteOptionSpills {
+    pub(crate) incoming: sheetcore::transfer::PasteSpills,
+    pub(crate) original: sheetcore::undo::PasteResults,
+}
+
 #[derive(Clone)]
 pub(crate) struct PasteDeclarations {
+    pub(crate) option_spills: Option<std::sync::Arc<PasteOptionSpills>>,
     anchors: sheetcore::model::CellSet<(u32, u32)>,
     // A badge may outlive the clipboard. Some(empty) means a plain internal
     // source that must clear target runs even when the literal is unchanged.
@@ -244,6 +260,7 @@ impl PasteDeclarations {
             None
         };
         Self {
+            option_spills: None,
             anchors: if internal { app.clipboard.clip_dynamic.clone() } else { Default::default() },
             runs: (internal && app.clipboard.clip_metadata_captured)
                 .then(|| app.clipboard.clip_runs.clone()),
@@ -724,6 +741,13 @@ impl SheetApp {
             && changes(sheet, &self.wb.styles)
     }
 
+    /// If the permission preview allowed a paste only because its formats
+    /// are identical, keep the original bindings. A matching column default
+    /// must not become a pinned cell format on a protected sheet.
+    pub(super) fn write_paste_styles(&self, si: usize, policy: &sheetcore::transfer::CellTransferPolicy) -> bool {
+        policy.writes_styles() && !self.needs_format_cells_permission(si, |_, _| true)
+    }
+
     pub(crate) fn paste_formats_allowed(
         &mut self,
         si: usize,
@@ -734,6 +758,27 @@ impl SheetApp {
         }
         let req = crate::tx_exec::AccessRequirements::for_sheet(si).with_format_cells();
         self.preflight_access(&req, "粘贴单元格格式").is_ok()
+    }
+
+    pub(super) fn native_bindings_for_paste(
+        &self,
+        plan: &CellTransferPlan,
+        internal: bool,
+    ) -> Result<sheetcore::transfer::NativePlacement, &'static str> {
+        if !plan.cut_native_complete(&self.wb) {
+            return Err("剪切的单元格缺少原图，已保留源和目标区域");
+        }
+        if !internal
+            || !self.clipboard.clip_metadata_captured
+            || plan.policy.op != sheetcore::transfer::TransferOpKind::PasteAll
+        {
+            return Ok(Default::default());
+        }
+        let outline = &self.clipboard.clip_outline;
+        if outline.native.is_some() && !outline.source.is_some_and(|(doc, _)| doc == self.doc_uid) {
+            return Err("跨工作簿粘贴暂不能完整保留原生单元格图片，已保留目标区域");
+        }
+        plan.same_book_native_paste(&self.wb, outline.native.as_deref())
     }
 
     pub(super) fn needs_copied_runs_permission(&self, plan: &CellTransferPlan) -> bool {
@@ -839,6 +884,38 @@ impl SheetApp {
             self.editor.last_fill = None;
             Some(lp)
         });
+    }
+
+    /// Only the active internal clipboard may project its spill geometry.
+    /// Arithmetic, metadata, value-only and externally supplied matrices
+    /// must not acquire the clipboard's cached-result ownership.
+    fn projected_clip_spills(
+        &mut self,
+        internal: bool,
+        plan: &CellTransferPlan,
+    ) -> Option<sheetcore::transfer::PasteSpills> {
+        if !internal
+            || !self.clipboard.clip_metadata_captured
+            || !plan.policy.carries_dynamic_declaration()
+            || plan.transpose
+            || plan.skip_blanks
+            || plan.write_mask.is_some()
+            || ((plan.repeat_rows > 1 || plan.repeat_cols > 1)
+                && plan.dest_area() > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64)
+        {
+            return Some(Default::default());
+        }
+        let Some(groups) = &self.clipboard.clip_outline.spills else {
+            return Some(Default::default());
+        };
+        let projection = groups.aligned(plan);
+        if projection.is_none() {
+            self.status = crate::i18n::pick(
+                "数组结果需要连续的目标区域，请改选区域或只粘贴数值",
+                "An array needs a contiguous destination. Select another range or paste values only.",
+            ).into();
+        }
+        projection
     }
 
     pub(super) fn retire_previous_clipboard(&mut self) {
@@ -1053,8 +1130,14 @@ impl SheetApp {
         true
     }
 
-    pub(super) fn is_cross_doc_eager_clip(&self) -> bool {
-        self.clipboard.clip.as_ref().is_some_and(|c| c.deferred.is_none()) && self.is_cross_doc_clip()
+    pub(super) fn eager_paste_needs_external_data(&self) -> bool {
+        !self.clipboard.clip_outline.values_only
+            && self
+                .clipboard
+                .clip
+                .as_ref()
+                .is_some_and(|c| c.deferred.is_none())
+            && self.is_cross_doc_clip()
     }
 
     /// Remap a deferred snapshot's raw `u16` style IDs into the active workbook's
@@ -1092,7 +1175,7 @@ impl SheetApp {
     pub(super) fn system_paste_text(&self) -> Option<String> {
         let seq_now = current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
-            || (!self.is_cross_doc_eager_clip()
+            || (!self.eager_paste_needs_external_data()
                 && self.clipboard.clip.is_some()
                 && self.clipboard.clip_stamp.is_some()
                 && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
@@ -1100,13 +1183,20 @@ impl SheetApp {
     }
 
     pub(super) fn internal_clip_for(&self, text: Option<&str>, trust_unstamped: bool) -> Option<&Clip> {
+        // Link and picture operations require the original workbook context.
+        if self.is_cross_doc_clip() && self.clipboard.clip.as_ref()?.deferred.is_none() {
+            return None;
+        }
+        self.paste_matrix_for(text, trust_unstamped)
+    }
+
+    pub(super) fn paste_matrix_for(
+        &self,
+        text: Option<&str>,
+        trust_unstamped: bool,
+    ) -> Option<&Clip> {
         let clip = self.clipboard.clip.as_ref()?;
-        if clip.deferred.is_none()
-            && self
-                .clipboard.clip_outline
-                .source
-                .is_some_and(|(doc, _)| doc != self.doc_uid)
-        {
+        if self.eager_paste_needs_external_data() {
             return None;
         }
         if let Some(current) = self.deferred_clip_current() {
@@ -1126,13 +1216,7 @@ impl SheetApp {
         let Some(clip) = self.clipboard.clip.as_ref() else {
             return false;
         };
-        if clip.deferred.is_none()
-            && self
-                .clipboard
-                .clip_outline
-                .source
-                .is_some_and(|(doc, _)| doc != self.doc_uid)
-        {
+        if self.eager_paste_needs_external_data() {
             return false;
         }
         if let Some(current) = self.deferred_clip_current() {

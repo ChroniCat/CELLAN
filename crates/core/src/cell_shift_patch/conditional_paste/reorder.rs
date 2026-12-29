@@ -340,6 +340,10 @@ impl ConditionalPastePatch {
     ) -> Option<Self> {
         let mut patch = Self::between(before, after, si, false, false)?;
         patch.carry_manual_formula_values(before, after);
+        // Leave all released baseline bytes unchanged. The native row identities are
+        // checked separately, including a row read by the sort but not rewritten.
+        let page = patch.sheets.iter_mut().find(|s| s.sheet == si)?;
+        page.vm = native::between(before.sheet(si), after.sheet(si), Some(rect))?;
         let hidden_diff = diff_hidden_rows_user_in_range(
             &before.sheet(si).hidden_rows_user,
             &after.sheet(si).hidden_rows_user,
@@ -410,6 +414,7 @@ impl ConditionalPastePatch {
             && only.notes.iter().all(|p| inside(p.row, p.col))
             && only.threads.iter().all(|p| inside(p.row, p.col))
             && only.rich.iter().all(|p| inside(p.row, p.col))
+            && only.vm.iter().all(|p| inside(p.row, p.col))
             && only.hyperlinks.iter().all(|p| inside(p.row, p.col))
             && base.precision_as_displayed == live.precision_as_displayed
             && base.calc_manual == live.calc_manual

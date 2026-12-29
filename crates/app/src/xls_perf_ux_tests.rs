@@ -2527,6 +2527,8 @@ fn xls_p1_biff8_insert_cols_pauses_autosave_immediately_and_itemizes_save_errors
         merges: Vec::new(),
         axis_sizes: vec![(0, 90.0)],
         axis_styles: Vec::new(),
+        inputs: Default::default(),
+        source_styles: Default::default(),
         clear_source: None,
     }));
     let with_cells = TxIntent::StructuralWithCells {

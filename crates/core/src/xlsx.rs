@@ -134,6 +134,7 @@ pub(crate) use fresh::decode_xstring;
 mod dynamic;
 #[path = "xlsx_rich_errors.rs"]
 mod rich_errors;
+pub(crate) use rich_errors::{NativeImage, NativeProjection, transient_native_handle};
 pub(crate) use delta::SourceCells;
 #[path = "xlsx_structure.rs"]
 mod structure;
@@ -7393,6 +7394,7 @@ fn try_save_encrypted_delta_in_memory(
         || wb.cell_images_dirty
         || !wb.save_compaction.is_empty()
         || wb.precision_as_displayed
+        || wb.sheets.iter().any(|sh| !sh.native_images.is_empty())
         || rich_errors::workbook_has_modern_errors(wb)
     {
         return Ok(None);

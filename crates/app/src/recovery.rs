@@ -1508,6 +1508,96 @@ mod tests {
     }
 
     #[test]
+    fn wal_preserves_explicit_general_and_removing_the_override_reveals_the_axis() {
+        use crate::test_env::FixtureSheets as _;
+        let _env = TestEnv::new("general-override-wal");
+        for (i, (row, both)) in [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 5050 + i as u64;
+            let e = RecoveryEntry {
+                token: make_token(0, id),
+                pid: 0,
+                ..build_entry(id, "General", None, false)
+            };
+            let mut w = Workbook::new_blank();
+            let pct = w.styles.intern(sheetcore::style::CellStyle {
+                format: "0.00%".into(),
+                ..Default::default()
+            });
+            let cell = |n| Cell {
+                value: Value::Number(n),
+                formula: None,
+            };
+            let sh = w.fixture_sheet_mut(0);
+            if row {
+                sh.set_row_style(0, pct);
+            } else {
+                sh.set_col_style(0, pct);
+            }
+            if !both {
+                sh.set(0, 0, cell(0.25));
+            }
+            sh.set(1, 1, cell(90.));
+            let mut journals = HashMap::new();
+            let mut seq = 0;
+            let mut save = |w: &Workbook| {
+                write_recovery_checkpoint_owned(&e, w.clone(), &mut journals, &mut seq).unwrap();
+                let LoadRecoveryOutcome::Ready(r) = load_recovery_workbook(&e, None).unwrap()
+                else {
+                    panic!("plain checkpoint")
+                };
+                assert_eq!(r.sheet(0).value(0, 0), w.sheet(0).value(0, 0));
+                assert_eq!(r.display_cell(0, 0, 0), w.display_cell(0, 0, 0));
+                // XLSX writes inherited formats for populated cells. The WAL
+                // must still override that materialized XF with explicit General.
+                if w.sheet(0).explicit_style_of(0, 0) == Some(0) {
+                    assert_eq!(r.sheet(0).explicit_style_of(0, 0), Some(0));
+                } else {
+                    let id = r.sheet(0).style_of(0, 0);
+                    assert_eq!(r.styles.get(id).format, "0.00%");
+                }
+                assert_eq!(r.sheet(0).value(1, 1), Value::Number(90.));
+            };
+            save(&w);
+            assert_eq!(w.display_cell(0, 0, 0), if both { "" } else { "25.00%" });
+            let base = w.clone();
+            w.fixture_sheet_mut(0).set_style(0, 0, 0);
+            assert!(matches!(
+                recovery_wal::compute_wal_delta(&base, &w),
+                DeltaOutcome::Delta(_)
+            ));
+            if both {
+                // In the original case the format-only frame precedes input.
+                save(&w);
+                assert!(e.wal_path().is_file());
+                w.fixture_sheet_mut(0).set(0, 0, cell(0.125));
+            }
+            save(&w);
+            assert!(e.wal_path().is_file());
+            assert_eq!(w.display_cell(0, 0, 0), if both { "0.125" } else { "0.25" });
+            let explicit = w.clone();
+            assert_eq!(
+                w.fixture_sheet_mut(0)
+                    .clear_explicit_styles_in_rect(0, 0, 0, 0),
+                1
+            );
+            assert!(matches!(
+                recovery_wal::compute_wal_delta(&explicit, &w),
+                DeltaOutcome::FullSnapshot
+            ));
+            save(&w);
+            assert_eq!(
+                w.display_cell(0, 0, 0),
+                if both { "12.50%" } else { "25.00%" }
+            );
+            w.fixture_sheet_mut(0).set_style(0, 0, 0);
+            save(&w);
+        }
+    }
+
+    #[test]
     fn incremental_wal_write_replay_torn_tail_structural_fallback_compaction_and_legacy() {
         use std::io::Write;
         use std::time::{Duration, Instant};

@@ -2112,32 +2112,44 @@ impl SheetApp {
             return;
         }
         let sh = self.wb.sheet(self.sheet_idx);
-        let mut lines = Vec::new();
+        let mut encoded = Vec::new();
         let mut cells = Vec::new();
+        let mut source_rows = Vec::new();
         for r in r1..=r2 {
             if sh.hidden_rows.contains(&r) {
                 continue;
             }
-            let mut row_txt = Vec::new();
-            let mut row_cells = Vec::new();
+            source_rows.push(r);
+            let mut row_cells = Vec::with_capacity((c2 - c1 + 1) as usize);
             for c in c1..=c2 {
-                let cell = sh.get(r, c).map(|c| c.into_owned()).unwrap_or_default();
-                let sid = sh.style_of(r, c);
-                let fmt = &self.wb.styles.get(sid).format;
-                let s = sheetcore::style::format_value_in(self.wb.date_system, &cell.value, fmt);
-                row_txt.push(s);
+                let value = sh
+                    .get(r, c)
+                    .map(|cell| cell.value.without_character_formatting())
+                    .unwrap_or(sheetcore::Value::Empty);
+                let fmt = &self.wb.styles.get(sh.style_of(r, c)).format;
+                let field = sheetcore::style::format_value_in(self.wb.date_system, &value, fmt);
+                if c != c1 {
+                    encoded.push(b'\t');
+                }
+                sheetcore::csv::write_csv_escaped_bytes(&mut encoded, &field, '\t');
                 row_cells.push((
                     Cell {
-                        value: cell.value,
+                        value,
                         formula: None,
                     },
                     0u16,
                 ));
             }
-            lines.push(row_txt.join("\t"));
+            encoded.push(b'\n');
             cells.push(row_cells);
         }
-        let tsv = format!("{}\n", lines.join("\n"));
+        if cells.is_empty() {
+            self.status =
+                crate::i18n::pick("选区没有可复制的可见行", "No visible rows to copy").into();
+            return;
+        }
+        let source_rows = (source_rows.len() < (r2 - r1 + 1) as usize).then_some(source_rows);
+        let tsv = String::from_utf8(encoded).expect("UTF-8 delimited fields");
         ctx.copy_text(tsv.clone());
         self.retire_previous_clipboard();
         #[cfg(not(test))]
@@ -2150,8 +2162,13 @@ impl SheetApp {
         self.clipboard.clip_seq_pending_sync = true;
         self.clipboard.clip_outline.set_source(self.doc_uid, self.wb.sheet(self.sheet_idx).identity);
         self.clipboard.clip_copied_at = Some(std::time::Instant::now());
+        self.clipboard.clip_generation = self.clipboard.clip_generation.wrapping_add(1);
+        // Freeze the empty metadata set for this typed copy. Later paste must not
+        // read annotations, styles or character runs back from the live source.
+        self.clipboard.clip_metadata_captured = true;
+        self.clipboard.clip_outline.values_only = true;
         self.clipboard.clip = Some(Clip { deferred: None,
-            source_rows: None,
+            source_rows,
             source_cols: None,
             sheet: self.sheet_idx,
             rect: (r1, c1, r2, c2),
@@ -2373,9 +2390,18 @@ impl SheetApp {
         if mode != PasteMode::Formats && self.edit_blocked() {
             return;
         }
-        let use_internal = self.internal_clip_for(ext_text.as_deref(), true).is_some();
+        let use_internal = self.paste_matrix_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
+        let mode = if use_internal && self.clipboard.clip_outline.values_only {
+            if matches!(mode, PasteMode::Formats | PasteMode::ColWidths) {
+                self.status = "仅复制了数值，没有可粘贴的格式或列宽".into();
+                return;
+            }
+            PasteMode::Values
+        } else {
+            mode
+        };
         let deferred_remap = if self.is_cross_doc_clip() {
             internal.and_then(|clip| clip.deferred.clone())
         } else {
@@ -2430,7 +2456,7 @@ impl SheetApp {
                 coords.push((0..row.len()).map(|j| (clip.source_row(i), clip.source_col(j))).collect());
             }
             let source = clip.deferred.as_ref().map(|range| range.book().sheet(0))
-                .or_else(|| self.wb.sheets.get(clip.sheet));
+                .or_else(|| self.wb.sheets.get(clip.sheet).filter(|_| !self.clipboard.clip_outline.values_only));
             let widths: Vec<f32> = if let Some(source) = source {
                 (0..width).map(|i| source.cols.size(clip.source_col(i))).collect()
             } else {
@@ -2874,7 +2900,7 @@ impl SheetApp {
             declarations.apply_option_runs(&mut self.wb, si, &dst_rows, c0, cols, badge_mode);
         }
         before_runs.complete_deltas(&self.wb,txn.iter());
-        let badge = Some(LastPasteState {
+        let badge = (!(use_internal && self.clipboard.clip_outline.values_only)).then(|| LastPasteState {
             before_runs: before_runs.clone(), declarations,
             before_declarations,
             cf: last_rules,

@@ -1284,6 +1284,9 @@ struct SheetOverlay {
     notes: Vec<((u32, u32), Note)>,
     threads: Vec<((u32, u32), ThreadedComment)>,
     rich: Vec<((u32, u32), Vec<RichRun>)>,
+    // None = legacy/no provenance. Some(empty) explicitly removes prior bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_vm: Option<Vec<((u32, u32), u32)>>,
     links: Vec<((u32, u32), Hyperlink)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ignored_errors: Vec<(u32, u32)>,
@@ -1733,14 +1736,15 @@ impl OverlayStyles {
                         let bit = m.trailing_zeros();
                         m &= m - 1;
                         let r = base_r + (wi as u32) * 64 + bit;
-                        let a = sh.style_of(r, c);
-                        let b = desired
-                            .get(&CellRef::new(r, c))
-                            .copied()
-                            .or_else(|| rows.get(&r).copied())
-                            .or_else(|| cols.get(&c).copied())
-                            .unwrap_or(0);
-                        if !same_effective_style(styles, a, b) {
+                        let key = CellRef::new(r, c);
+                        // An explicit General cell also blocks future row and
+                        // column formats, even when both sides look alike now.
+                        let same = match (sh.styles.get(&key), desired.get(&key)) {
+                            (Some(&a), Some(&b)) => same_effective_style(styles, a, b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same {
                             semantic_diff = true;
                             break 'scan;
                         }
@@ -1908,6 +1912,62 @@ impl CellShiftOverlay {
         self.format_version >= 1 && self.format_version <= CURRENT_OVERLAY_FORMAT_VERSION
     }
 
+    pub fn has_native_state(&self) -> bool {
+        self.sheets.iter().any(|s| s.native_vm.is_some())
+    }
+
+    pub fn needs_native_state(wb: &Workbook) -> bool {
+        wb.sheets.iter().any(|s| !s.rich_vm.is_empty()
+            || !s.overwritten_vm.is_empty()
+            || s.source_cells.as_ref().is_some_and(|src| !src.rich_vm.is_empty()))
+    }
+
+    /// Opening a new room is different from saving locally. Only active
+    /// bindings are sent. Do not reject a cleared sheet for a retired handle.
+    pub fn native_room_ready(wb: &Workbook) -> bool {
+        wb.sheets.iter().all(|s| s.rich_vm.values().copied().all(portable_native_slot))
+    }
+
+    /// Prepared introductions are encoded directly, without wire_valid().
+    /// Keep this check limited to the VM list to avoid rescanning other media.
+    pub fn portable_native_slots(&self) -> bool {
+        self.sheets.iter().all(|s| {
+            s.native_vm.as_ref().is_none_or(|entries| {
+                entries.iter().all(|&(_, id)| portable_native_slot(id))
+            })
+        })
+    }
+
+    /// Called before Welcome consumes any local state. Match package identities,
+    /// not paths or error placeholders. No synchronous hashing on the UI thread.
+    pub fn allows_native_intro(&self, wb: &Workbook, incoming: Option<&[Sheet]>) -> bool {
+        if !self.has_native_state() && !Self::needs_native_state(wb) {
+            return true;
+        }
+        let Some(pages) = incoming else { return false };
+        self.is_full_state()
+            && Self::native_room_ready(wb)
+            && self.ooxml_source.is_some_and(|id| {
+                wb.native_source_revision()
+                    .is_some_and(|(_, current)| current == id)
+            })
+            && self.sheets.iter().enumerate().all(|(si, s)| {
+                s.native_vm.as_ref().is_some_and(|bindings| {
+                    bindings.iter().all(|&((r, c), id)| {
+                        portable_native_slot(id)
+                            && pages.get(si).is_some_and(|page| {
+                                page.formula_of(r, c).is_none()
+                                    && matches!(
+                                        page.value_ref(r, c).as_ref(),
+                                        crate::Value::Error(_)
+                                    )
+                                    && s.spilled.binary_search(&(r, c)).is_err()
+                            })
+                    })
+                })
+            })
+    }
+
     /// Acknowledgement by the old host does not prove that the successor
     /// inherited the unsaved edits. Check the actual cells and final overlay
     /// before installing either. No workbook copy or file access is needed.
@@ -1915,6 +1975,7 @@ impl CellShiftOverlay {
         // A deleted final tab has no surviving local sheet to check below.
         let tabs_unchanged = saved.iter().map(|s| &s.name).eq(wb.sheets.iter().map(|s| &s.name));
         if !self.is_full_state()
+            || !self.allows_native_intro(wb, Some(incoming))
             || (!tabs_unchanged && self.sheets.len() != wb.sheets.len())
             || (wb.names_dirty && self.names != wb.names)
             || (wb.protection_dirty && (!self.has_gen6_metadata || self.wb_protection != wb.protection))
@@ -2022,6 +2083,8 @@ impl CellShiftOverlay {
                 || (sheet.notes_dirty && !covers_entries(&sheet.notes, prior.map(|s| &*s.notes), &remote.notes))
                 || (sheet.threads_dirty && !covers_entries(&sheet.threads, None, &remote.threads))
                 || (sheet.rich_dirty && !covers_entries(&sheet.rich, prior.map(|s| &*s.rich), &remote.rich))
+                || !covers_entries(&sheet.rich_vm, prior.map(|s| &*s.rich_vm),
+                    remote.native_vm.as_deref().unwrap_or_default())
                 || (sheet.hyperlinks_dirty && !covers_entries(&sheet.hyperlinks, prior.map(|s| &*s.hyperlinks), &remote.links))
                 || (sheet.merges_dirty && !sheet.merges.iter().eq(remote.merges.iter()))
                 || (sheet.cf_dirty && sheet.cf != remote.cf)
@@ -2172,12 +2235,20 @@ impl CellShiftOverlay {
         if self.format_version > CURRENT_OVERLAY_FORMAT_VERSION {
             return false;
         }
+        if self.has_native_state()
+            && (!self.is_full_state()
+                || self.ooxml_source.is_none()
+                || self.sheets.iter().any(|s| s.native_vm.is_none()))
+        {
+            return false;
+        }
         let mut count: usize = 0;
         for s in &self.sheets {
             count = count
                 .saturating_add(s.notes.len())
                 .saturating_add(s.threads.len())
                 .saturating_add(s.rich.len())
+                .saturating_add(s.native_vm.as_ref().map_or(0, Vec::len))
                 .saturating_add(s.links.len())
                 .saturating_add(s.ignored_errors.len())
                 .saturating_add(s.merges.len())
@@ -2298,6 +2369,12 @@ impl CellShiftOverlay {
                         .iter()
                         .all(|&((r, c), ref l)| valid_point(r, c) && valid_link(r, c, l))
                     && s.rich.iter().all(|((r, c), _)| valid_point(*r, *c))
+                    && s.native_vm.as_ref().is_none_or(|entries| {
+                        entries.windows(2).all(|w| w[0].0 < w[1].0)
+                            && entries
+                                .iter()
+                                .all(|&((r, c), id)| portable_native_slot(id) && valid_point(r, c))
+                    })
                     && s.ignored_errors.iter().all(|&(r, c)| valid_point(r, c))
                     && s.cf.blocks.iter().flat_map(|b| &b.ranges).all(valid_rect)
                     && s.dv.iter().flat_map(|d| &d.ranges).all(valid_rect)
@@ -2809,6 +2886,7 @@ impl CellShiftOverlay {
                         notes: Vec::new(),
                         threads: Vec::new(),
                         rich: Vec::new(),
+                        native_vm: None,
                         links: Vec::new(),
                         ignored_errors: Vec::new(),
                         merges: Vec::new(),
@@ -2972,7 +3050,11 @@ impl CellShiftOverlay {
                 }
             }
             P::RichAndHyperlinks => {
+                let native = Self::needs_native_state(wb);
                 for (dst, s) in self.sheets.iter_mut().zip(&wb.sheets) {
+                    if native {
+                        dst.native_vm = Some(entries(&s.rich_vm));
+                    }
                     dst.rich = entries(&s.rich)
                         .into_iter()
                         .filter(|&((r, c), _)| valid_point(r, c))
@@ -3321,7 +3403,8 @@ impl CellShiftOverlay {
     fn apply_to_inner(&self, wb: &mut Workbook, adopt_sheets: bool) -> bool {
         use crate::participant::CoordParticipant;
 
-        if !self.wire_valid() || self.sheets.is_empty() {
+        if !self.wire_valid() || self.sheets.is_empty()
+            || !self.allows_native_intro(wb, Some(&wb.sheets)) {
             return false;
         }
         // When both peer and host hold the exact same clean on-disk BIFF8 `.xls`
@@ -3997,6 +4080,15 @@ impl CellShiftOverlay {
             P::RichAndHyperlinks => {
                 for (overlay, sh) in self.sheets.iter().zip(&mut wb.sheets) {
                     let r = replace_entries(&mut sh.rich, &overlay.rich);
+                    if let Some(entries) = &overlay.native_vm {
+                        if replace_entries(&mut sh.rich_vm, entries) {
+                            sh.bump_display_style_revision();
+                            sh.edited = true;
+                            changed = true;
+                        }
+                        // A definitive snapshot ends the legacy replay channel.
+                        sh.overwritten_vm.clear();
+                    }
                     let l = replace_entries(&mut sh.hyperlinks, &overlay.links);
                     sh.rich_dirty |= r;
                     sh.hyperlinks_dirty |= l;

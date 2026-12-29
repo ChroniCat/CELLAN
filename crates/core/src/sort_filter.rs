@@ -7292,12 +7292,26 @@ pub fn plan_advanced_filter_copy_of(
 // 数据行复制与筛选、去重一样取合并锚点，保留原单元格内容和显示样式。表头仍按原列复制。
 fn advanced_filter_copy_cell(
     sheet: &Sheet,
+    fixed: &std::collections::HashSet<crate::CellRef>,
     header_row: u32,
     row: u32,
     col: u32,
 ) -> (crate::model::Cell, u16) {
     let (r, c) = filter_data_merge_anchor(sheet, header_row, row, col);
-    let cell = sheet.get(r, c).map(|cell| cell.into_owned()).unwrap_or_default();
+    let mut cell = sheet
+        .get(r, c)
+        .map(|cell| cell.into_owned())
+        .unwrap_or_default();
+    // An advanced filter copies independent records. Even a retained anchor
+    // must not be allowed to populate rows outside the matched records.
+    let at = crate::CellRef::new(r, c);
+    if cell.formula.as_deref().is_some_and(|f| {
+        fixed.contains(&at)
+            || sheet.formula_output_shape(at).is_some()
+            || crate::formula::is_table_formula(f)
+    }) {
+        cell.formula = None;
+    }
     (cell, sheet.style_of(r, c))
 }
 
@@ -7312,6 +7326,7 @@ pub fn build_advanced_filter_copy_intent(
     let (lr1, lc1, _, lc2) = plan.list_range;
     let (dr, dc) = plan.copy_to;
     let width = lc2 - lc1 + 1;
+    let fixed = sheet.arrays.iter().map(|v| v.0).collect();
     let total_rows = plan.matched_rows.len() + 1;
     let mut intent = crate::tx::SheetPasteIntent::new(sheet_idx);
     intent.writes.reserve(total_rows.saturating_mul(width as usize));
@@ -7323,7 +7338,7 @@ pub fn build_advanced_filter_copy_intent(
         for col_off in 0..width {
             let src_c = lc1 + col_off;
             let dst_c = dc + col_off;
-            let (cell, src_sid) = advanced_filter_copy_cell(sheet, lr1, src_r, src_c);
+            let (cell, src_sid) = advanced_filter_copy_cell(sheet, &fixed, lr1, src_r, src_c);
             let dst_sid = sheet.style_of(dst_r, dst_c);
             let style_changed = src_sid != dst_sid;
             if style_changed {
@@ -7356,11 +7371,12 @@ pub fn apply_advanced_filter_copy(
     let (dr, dc) = plan.copy_to;
     let width = lc2 - lc1 + 1;
     // 先完整快照表头与命中行，避免 copy_to 与源区重叠时读到刚覆写的新值
+    let fixed = sheet.arrays.iter().map(|v| v.0).collect();
     let mut snapshot: Vec<Vec<(crate::model::Cell, u16)>> =
         Vec::with_capacity(plan.matched_rows.len() + 1);
     for src_r in std::iter::once(lr1).chain(plan.matched_rows.iter().copied()) {
         let row_cells: Vec<(crate::model::Cell, u16)> = (0..width)
-            .map(|off| advanced_filter_copy_cell(sheet, lr1, src_r, lc1 + off))
+            .map(|off| advanced_filter_copy_cell(sheet, &fixed, lr1, src_r, lc1 + off))
             .collect();
         snapshot.push(row_cells);
     }

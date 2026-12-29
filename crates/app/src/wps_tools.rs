@@ -3088,10 +3088,55 @@ impl SheetApp {
             self.status = "目标数据验证已更改，请重新粘贴".into();
             return;
         }
+        let groups = lp.declarations.option_spills.clone();
+        let restore_input = matches!(mode, 3 | 9);
+        let keep_formula = matches!(mode, 0 | 2 | 7 | 8);
+        let mut array_edit = None;
+        if let Some(proof) = &groups {
+            // Transposing a result footprint does not transpose its formula.
+            if transpose || lp.mode == 4 {
+                self.status = crate::i18n::pick(
+                    "完整数组不能通过粘贴选项转置，请先复制数值",
+                    "A complete formula array cannot be transposed here. Copy its values first.",
+                )
+                .into();
+                self.editor.last_paste = Some(lp);
+                return;
+            }
+            let sh = self.wb.sheet(si);
+            array_edit = match sheetcore::undo::ArrayEdit::plan_overwrite(si, sh, &affected, &[]) {
+                Ok(edit) => edit,
+                Err(reason) => {
+                    self.status = reason.into();
+                    self.editor.last_paste = Some(lp);
+                    return;
+                }
+            };
+            let shared = self.net.is_some() || self.doc.collab.room_lost;
+            let accepted = if restore_input {
+                proof.original.option_geometry(si).add_copied_arrays(
+                    si,
+                    sh,
+                    &mut array_edit,
+                    shared,
+                )
+            } else if keep_formula {
+                proof
+                    .incoming
+                    .add_copied_arrays(si, sh, &mut array_edit, shared)
+            } else {
+                Ok(())
+            };
+            if let Err(reason) = accepted {
+                self.status = reason.into();
+                self.editor.last_paste = Some(lp);
+                return;
+            }
+        }
         let change_runs = lp.before_runs.has_runs()
             || lp.declarations.touches_runs(self.wb.sheet(si), &affected, matches!(mode, 0 | 4 | 6 | 7 | 8));
-        let room_original = self.room_paste_original(change_cf || change_dv || change_runs);
-        let before_sheet = (change_cf || change_dv || room_original.is_some()).then(|| self.wb.sheet(si).clone());
+        let room_original = self.room_paste_original(change_cf || change_dv || change_runs || groups.is_some());
+        let before_sheet = (change_cf || change_dv || groups.is_some() || room_original.is_some()).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
         let mut undo_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
         // 先恢复粘前原貌
@@ -3178,6 +3223,16 @@ impl SheetApp {
                 }
             }
         }
+        if let Some(proof) = &groups {
+            if let Some(edit) = &array_edit {
+                self.wb.apply_array_edits(std::slice::from_ref(edit));
+            }
+            if restore_input {
+                self.wb.restore_paste_results(si, &proof.original);
+            } else if keep_formula {
+                self.wb.apply_copied_results(si, &proof.incoming);
+            }
+        }
         if change_runs {
             lp.declarations.apply_option_runs(&mut self.wb, si, dst_rows, c0, w as u32, mode);
         }
@@ -3222,9 +3277,16 @@ impl SheetApp {
                 }
                 return;
             }
-            self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),sheetcore::tx::RecalcScope::None,true);
+            let recalc = if groups.is_some() {
+                sheetcore::tx::RecalcScope::Full
+            } else {
+                sheetcore::tx::RecalcScope::None
+            };
+            self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),recalc,true);
         } else { undo_runs.record(self,"更改粘贴方式",deltas); }
-        if self.undo.top_undo_id() != undo_id_before && !touched.is_empty() {
+        // An array option already returned through the room transaction, or
+        // committed locally with full recalculation. It needs no second pass.
+        if groups.is_none() && self.undo.top_undo_id() != undo_id_before && !touched.is_empty() {
             self.recalc_and_broadcast(&touched);
         }
         let new_rect = (r0, c0, dst_rows.at(h as u32 - 1), c0 + w as u32 - 1);

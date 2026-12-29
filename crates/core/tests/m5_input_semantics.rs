@@ -1250,3 +1250,749 @@ fn native_cell_bindings_replay_only_for_the_accepted_cell_deltas() {
         }
     }
 }
+
+#[test]
+fn array_history_preserves_manual_results_and_unrelated_owners_across_compression() {
+    use sheetcore::CellRef;
+    // A and C are different owners. C remains live, and E is another dynamic
+    // owner, so "there are still spill_shapes" cannot decide whether A owns A2.
+    let watch = [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (0, 2),
+        (1, 2),
+        (2, 2),
+        (0, 4),
+        (1, 4),
+        (2, 4),
+    ];
+    for (fixed, manual, count, reverse) in [
+        (true, true, 3, false),
+        (false, true, 3, false),
+        (false, false, 3, true),
+        (true, true, COW_BATCH_THRESHOLD, false),
+        (true, true, COW_BATCH_THRESHOLD + 1, false),
+        (false, false, COW_BATCH_THRESHOLD + 1, false),
+    ] {
+        let mut w = Workbook::new_blank();
+        let style = bold_style(&mut w);
+        let s = w.sheet_mut(0);
+        for r in 0..3 {
+            s.set(r, 3, num(f64::from(r + 1)));
+        }
+        if fixed {
+            s.set(0, 0, formula("=$D$1:$D$3*2"));
+            s.arrays.push((CellRef::new(0, 0), (0, 0, 2, 0)));
+        } else {
+            s.set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
+        }
+        s.set(0, 2, formula("=$D$1:$D$3*10"));
+        s.arrays.push((CellRef::new(0, 2), (0, 2, 2, 2)));
+        s.set(0, 4, formula("=SEQUENCE(3,1,20)"));
+        s.set_style(1, 0, style);
+        recalc_all_force(&mut w);
+        w.calc_manual = manual;
+        let before = snapshot_semantics(w.sheet(0), &watch);
+        let arrays = w.sheet(0).arrays.clone();
+        for c in [0, 2, 4] {
+            assert!(w.sheet(0).input_state(1, c).is_spill_tail());
+        }
+        let mut writes: Vec<_> = (0..3).map(|r| CellWrite::cell(r, 0, num(97.))).collect();
+        if reverse {
+            writes.reverse();
+        }
+        writes.extend((0..(count - 3) as u32).map(|r| CellWrite::cell(r, 8, num(71.))));
+        let mut h = UndoStack::new();
+        let tx =
+            WorkbookTx::execute(&mut w, TxIntent::from_cell_batch(0, writes), (0, 0, 0)).unwrap();
+        assert_ne!(h.push_tx(tx), 0);
+        assert_eq!(
+            h.top_cow_batch_recalc_keys(count).is_some(),
+            count > COW_BATCH_THRESHOLD
+        );
+        if !manual {
+            recalc_all_force(&mut w);
+        }
+        let after = snapshot_semantics(w.sheet(0), &watch);
+        let remaining = [(CellRef::new(0, 2), (0, 2, 2, 2))];
+        assert_eq!(w.sheet(0).arrays, remaining);
+        assert_eq!(after[3..], before[3..]);
+        for r in 0..3 {
+            assert_eq!(w.sheet(0).value(r, 0), Value::Number(97.));
+            assert!(w.sheet(0).input_state(r, 0).is_literal());
+        }
+        let result = h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+        assert_eq!(result.skipped, 0);
+        assert_eq!(h.depth(), (0, 1));
+        if !manual {
+            recalc_all_force(&mut w);
+        }
+        assert_eq!(w.sheet(0).arrays.len(), arrays.len());
+        assert!(arrays.iter().all(|a| w.sheet(0).arrays.contains(a)));
+        assert_eq!(
+            snapshot_semantics(w.sheet(0), &watch),
+            before,
+            "undo fixed={fixed} manual={manual} count={count}"
+        );
+        assert_eq!(w.sheet(0).value(0, 8), Value::Empty);
+        let result = h.redo_workbook(&mut w, |_, _, _, _| true).unwrap();
+        assert_eq!(
+            result.skipped, 0,
+            "redo fixed={fixed} manual={manual} count={count}"
+        );
+        assert_eq!(h.depth(), (1, 0));
+        if !manual {
+            recalc_all_force(&mut w);
+        }
+        assert_eq!(snapshot_semantics(w.sheet(0), &watch), after);
+        assert_eq!(w.sheet(0).arrays, remaining);
+        if count > 3 {
+            assert_eq!(w.sheet(0).value((count - 4) as u32, 8), Value::Number(71.));
+        }
+    }
+}
+
+#[test]
+fn array_history_checks_the_whole_dynamic_group_before_redo_mutates_its_anchor() {
+    let coords = [(0, 0), (1, 0), (2, 0)];
+    for declared in [false, true] {
+        for conflict in ["none", "same-number", "reject-tail"] {
+            let mut w = make_spill_workbook(declared, false);
+            let mut h = UndoStack::new();
+            let writes = (0..3).map(|r| CellWrite::cell(r, 0, num(97.))).collect();
+            h.push_tx(
+                WorkbookTx::execute(&mut w, TxIntent::from_cell_batch(0, writes), (0, 0, 0))
+                    .unwrap(),
+            );
+            assert_eq!(
+                h.undo_workbook(&mut w, |_, _, _, _| true).unwrap().skipped,
+                0
+            );
+            recalc_all_force(&mut w);
+            assert!(w.sheet(0).input_state(1, 0).is_spill_tail());
+            if conflict == "same-number" {
+                // Another write already owns A2. No recalc or second local undo record.
+                w.sheet_mut(0).set(1, 0, num(2.));
+                assert!(w.sheet(0).input_state(1, 0).is_literal());
+            }
+            let prior = snapshot_semantics(w.sheet(0), &coords);
+            let entry = h.top_redo_id().unwrap();
+            let result = h.redo_workbook(&mut w, |_,r,c,_| conflict != "reject-tail" || (r,c) != (2,0));
+            if conflict != "none" {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_none_or(|r| r.skipped != 0 && r.touched.is_empty())
+                );
+                assert_eq!(snapshot_semantics(w.sheet(0), &coords), prior);
+                assert_eq!(h.depth(), (0, 1));
+                assert_eq!(h.top_redo_id(), Some(entry));
+            } else {
+                assert_eq!(result.unwrap().skipped, 0);
+                assert_eq!(h.depth(), (1, 0));
+                for r in 0..3 {
+                    assert!(w.sheet(0).input_state(r, 0).is_literal());
+                    assert_eq!(w.sheet(0).value(r, 0), Value::Number(97.));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_of_one_fixed_array_does_not_rewind_a_recomputed_neighbor() {
+    use sheetcore::CellRef;
+    let mut w = Workbook::new_blank();
+    let s = w.sheet_mut(0);
+    s.set(0, 0, formula("=SEQUENCE(3)"));
+    s.set(0, 2, formula("=SEQUENCE(3)*$F$1"));
+    s.set(0, 5, num(10.));
+    for c in [0, 2] {
+        s.arrays.push((CellRef::new(0, c), (0, c, 2, c)));
+    }
+    recalc_all_force(&mut w);
+    assert_eq!(w.sheet(0).value(2, 2), Value::Number(30.));
+    w.calc_manual = true;
+    let mut h = UndoStack::new();
+    let writes = (0..3).map(|r| CellWrite::cell(r, 0, num(97.))).collect();
+    h.push_tx(
+        WorkbookTx::execute(&mut w, TxIntent::from_cell_batch(0, writes), (0, 0, 0)).unwrap(),
+    );
+    // Independent update to F1 followed by an explicit F9 before invoking Undo.
+    // This intentionally simulates the state, not a second client.
+    w.sheet_mut(0).set(0, 5, num(20.));
+    recalc_all_force(&mut w);
+    assert_eq!(w.sheet(0).value(2, 2), Value::Number(60.));
+    let watch = [(0, 2), (1, 2), (2, 2), (0, 5)];
+    let current = snapshot_semantics(w.sheet(0), &watch);
+    for redo in [false, true] {
+        let r = if redo {
+            h.redo_workbook(&mut w, |_, _, _, _| true)
+        } else {
+            h.undo_workbook(&mut w, |_, _, _, _| true)
+        }
+        .unwrap();
+        assert_eq!(r.skipped, 0);
+        assert_eq!(snapshot_semantics(w.sheet(0), &watch), current);
+        assert_eq!(
+            [0, 1, 2].map(|row| w.sheet(0).value(row, 0)),
+            (if redo { [97.; 3] } else { [1., 2., 3.] }).map(Value::Number)
+        );
+        assert_eq!(w.sheet(0).input_state(1, 0).is_spill_tail(), !redo);
+        assert!(w.calc_manual);
+    }
+}
+
+#[test]
+fn complete_spill_replay_checks_changed_anchor_shape_declaration_and_other_inputs() {
+    use sheetcore::CellRef;
+    let a1 = CellRef::new(0, 0);
+    let watch = [(0, 0), (1, 0), (2, 0), (0, 3), (0, 8)];
+    for n in [4_usize, COW_BATCH_THRESHOLD + 1] {
+        for conflict in ["anchor", "shape", "declaration", "tail", "other"] {
+            let mut w = Workbook::new_blank();
+            let s = w.sheet_mut(0);
+            s.set(0, 3, num(3.));
+            s.set(0, 0, formula("=SEQUENCE(D1)"));
+            recalc_all_force(&mut w);
+            w.calc_manual = true;
+            let mut h = UndoStack::new();
+            let mut writes = vec![
+                CellWrite::cell(0, 0, num(97.)),
+                // Literal and cache have identical numbers. Both must still
+                // switch ownership, even after the anchor clears its tails.
+                CellWrite::cell(1, 0, num(2.)),
+                CellWrite::cell(2, 0, num(3.)),
+            ];
+            writes.extend((0..(n - 3) as u32).map(|r| CellWrite::cell(r, 8, num(71.))));
+            let intent = TxIntent::from_cell_batch(0, writes);
+            let tx = WorkbookTx::execute(&mut w, intent, (0, 0, 0)).unwrap();
+            assert_eq!(tx.collab_sync.overwritten_spills, [(0, 1, 0), (0, 2, 0)]);
+            assert!(tx.collab_sync.wire_invariants_hold());
+            let entry = h.push_tx(tx);
+            assert_ne!(entry, 0);
+            assert_eq!(
+                h.top_cow_batch_recalc_keys(n).is_some(),
+                n > COW_BATCH_THRESHOLD
+            );
+            assert_eq!(
+                h.undo_workbook(&mut w, |_, _, _, _| true).unwrap().skipped,
+                0
+            );
+            assert_eq!(w.sheet(0).spill_shapes.get(&a1), Some(&(3, 1)));
+            for r in 1..3 {
+                assert!(w.sheet(0).input_state(r, 0).is_spill_tail());
+            }
+            match conflict {
+                "anchor" => {
+                    w.sheet_mut(0).set(0, 0, formula("=SEQUENCE(3,1,20)"));
+                    recalc_all_force(&mut w);
+                }
+                "shape" => {
+                    w.sheet_mut(0).set(0, 3, num(2.));
+                    recalc_all_force(&mut w);
+                    assert_eq!(w.sheet(0).spill_shapes.get(&a1), Some(&(2, 1)));
+                }
+                "declaration" => {
+                    w.sheet_mut(0).set_dynamic_formula_declaration(0, 0, true);
+                    assert!(w.sheet(0).input_state(0, 0).declared_dynamic);
+                }
+                "tail" => w.sheet_mut(0).set(1, 0, num(2.)),
+                "other" => w.sheet_mut(0).set(0, 8, num(39.)),
+                _ => unreachable!(),
+            }
+            let before = snapshot_semantics(w.sheet(0), &watch);
+            let shape = w.sheet(0).spill_shapes.get(&a1).copied();
+            let result = h.redo_workbook(&mut w, |_, _, _, _| true);
+            if conflict == "other" {
+                assert_eq!(result.unwrap().skipped, 1);
+                assert_eq!(w.sheet(0).value(0, 8), Value::Number(39.));
+                assert_eq!(w.sheet(0).value(0, 0), Value::Number(97.));
+                for r in 1..3 {
+                    assert!(w.sheet(0).input_state(r, 0).is_literal());
+                    assert_eq!(w.sheet(0).value(r, 0), Value::Number(f64::from(r + 1)));
+                }
+                assert_eq!(w.sheet(0).spill_shapes.get(&a1), None);
+                assert_eq!(h.depth(), (1, 0));
+            } else {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_none_or(|r| r.skipped > 0 && r.touched.is_empty())
+                );
+                assert_eq!(
+                    snapshot_semantics(w.sheet(0), &watch),
+                    before,
+                    "{n}/{conflict}"
+                );
+                assert_eq!(w.sheet(0).spill_shapes.get(&a1).copied(), shape);
+                assert_eq!(h.top_redo_id(), Some(entry));
+                assert_eq!(h.depth(), (0, 1));
+            }
+            assert!(w.calc_manual);
+        }
+    }
+}
+
+#[test]
+fn spill_group_denial_does_not_publish_an_earlier_sheet_or_consume_the_entry() {
+    use sheetcore::tx::CellBatchIntent;
+    for pad in [0_usize, COW_BATCH_THRESHOLD] {
+        for deny_redo in [false, true] {
+            let mut w = Workbook::new_blank();
+            w.sheets.push(Sheet::new("Owner"));
+            w.sheet_mut(1).set(0, 0, formula("=SEQUENCE(3)"));
+            recalc_all_force(&mut w);
+            w.calc_manual = true;
+            let owner =
+                CellBatchIntent::new(1, (0..3).map(|r| CellWrite::cell(r, 0, num(97.))).collect());
+            let other = CellBatchIntent::new(
+                0,
+                (0..=(pad as u32))
+                    .map(|r| CellWrite::cell(r, 8, num(71.)))
+                    .collect(),
+            );
+            // Undo visits sheets in reverse, Redo visits them forwards.
+            let batches = if deny_redo {
+                vec![other, owner]
+            } else {
+                vec![owner, other]
+            };
+            let tx =
+                WorkbookTx::execute_cell_batches(&mut w, batches, "two sheets".into(), (1, 0, 0))
+                    .unwrap();
+            assert_eq!(tx.collab_sync.overwritten_spills, [(1, 1, 0), (1, 2, 0)]);
+            let mut h = UndoStack::new();
+            let id = h.push_tx(tx);
+            assert_eq!(h.top_cow_batch_recalc_keys(pad + 4).is_some(), pad > 0);
+            if deny_redo {
+                assert_eq!(
+                    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap().skipped,
+                    0
+                );
+                recalc_all_force(&mut w);
+            }
+            let sheet0 = snapshot_semantics(w.sheet(0), &[(0, 8), (pad as u32, 8)]);
+            let sheet1 = snapshot_semantics(w.sheet(1), &[(0, 0), (1, 0), (2, 0)]);
+            let depth = h.depth();
+            let reject = |si: usize, r: u32, c: u32, _: &Cell| (si, r, c) != (1, 2, 0);
+            let refused = if deny_redo {
+                h.redo_workbook(&mut w, reject)
+            } else {
+                h.undo_workbook(&mut w, reject)
+            };
+            assert!(
+                refused
+                    .as_ref()
+                    .is_none_or(|r| r.skipped > 0 && r.touched.is_empty())
+            );
+            assert_eq!(h.depth(), depth);
+            assert_eq!(
+                if deny_redo {
+                    h.top_redo_id()
+                } else {
+                    h.top_undo_id()
+                },
+                Some(id)
+            );
+            assert_eq!(
+                snapshot_semantics(w.sheet(0), &[(0, 8), (pad as u32, 8)]),
+                sheet0
+            );
+            assert_eq!(
+                snapshot_semantics(w.sheet(1), &[(0, 0), (1, 0), (2, 0)]),
+                sheet1
+            );
+            let mut seen = [0usize; 3];
+            let mut accept = |si: usize, r: u32, _: u32, _: &Cell| {
+                if si == 1 {
+                    seen[r as usize] += 1;
+                }
+                true
+            };
+            let accepted = if deny_redo {
+                h.redo_workbook(&mut w, &mut accept)
+            } else {
+                h.undo_workbook(&mut w, &mut accept)
+            }
+            .unwrap();
+            assert_eq!(accepted.skipped, 0);
+            assert_eq!(
+                seen, [1; 3],
+                "a preview must not re-enter the owner's guard"
+            );
+            assert_eq!(
+                w.sheet(0).value(0, 8),
+                if deny_redo {
+                    Value::Number(71.)
+                } else {
+                    Value::Empty
+                }
+            );
+            assert_eq!(
+                [0, 1, 2].map(|r| w.sheet(1).value(r, 0)),
+                (if deny_redo { [97.; 3] } else { [1., 2., 3.] }).map(Value::Number)
+            );
+            assert_eq!(w.sheet(1).input_state(1, 0).is_spill_tail(), !deny_redo);
+        }
+    }
+}
+
+#[test]
+fn overlapping_array_snapshots_restore_shared_tails_only_when_the_owner_moved() {
+    use sheetcore::CellRef;
+    let watch = [(0, 0), (1, 0), (2, 0), (3, 0)];
+    for fixed in [false, true] {
+        for (source, target) in [(0u32, 1u32), (1, 0)] {
+            for (expr, diverged) in [
+                ("=SEQUENCE(3)", false),
+                ("=SEQUENCE(3)", true),
+                ("=SEQUENCE(3)*0+5", true),
+            ] {
+                let mut w = Workbook::new_blank();
+                let bold = bold_style(&mut w);
+                let s = w.sheet_mut(0);
+                s.set(source, 0, formula(expr));
+                if fixed {
+                    s.arrays
+                        .push((CellRef::new(source, 0), (source, 0, source + 2, 0)));
+                }
+                s.set_style(2, 0, bold);
+                s.set(0, 2, formula("=SEQUENCE(3,1,F1)"));
+                s.set(0, 5, num(11.));
+                recalc_all_force(&mut w);
+                let old = w.sheet(0).clone();
+                let initial = snapshot_semantics(&old, &watch);
+                let edit = undo::ArrayEdit::plan_move(
+                    0,
+                    &old,
+                    (source, 0, source + 2, 0),
+                    (target, 0, target + 2, 0),
+                )
+                .unwrap();
+                assert_eq!(edit.is_some(), fixed);
+                if let Some(edit) = edit {
+                    edit.install(w.sheet_mut(0));
+                }
+                w.sheet_mut(0).set(source, 0, Cell::default());
+                w.sheet_mut(0).set(target, 0, formula(expr));
+                recalc_all_force(&mut w);
+                let moved = snapshot_semantics(w.sheet(0), &watch);
+                for s in [&old, w.sheet(0)] {
+                    assert!(s.input_state(2, 0).is_spill_tail());
+                    assert_eq!(s.style_of(2, 0), bold);
+                }
+                let mut h = UndoStack::new();
+                h.push_cow_batch("move snapshot", 0, &old, w.sheet(0), (0, source, 0));
+                let id = h.top_undo_id().unwrap();
+                let mask = h.top_cow_batch_recalc_keys(8).unwrap();
+                // A3 is a generated value on both sides, but now has a different owner.
+                assert!(mask.contains(&(0, 2, 0)), "{source}->{target}, {expr}");
+                assert!(!mask.iter().any(|&(_, _, col)| col == 2));
+                w.calc_manual = true;
+                if diverged {
+                    // Force selective replay. Preserving the current C tails proves
+                    // that undo is not just substituting the entire old sheet.
+                    w.sheet_mut(0).set(0, 5, num(33.));
+                    recalc_all_force(&mut w);
+                }
+                let independent = snapshot_semantics(w.sheet(0), &[(0, 2), (1, 2), (2, 2), (0, 5)]);
+                let denied = h.undo_workbook(&mut w, |_, r, c, _| (r, c) != (2, 0));
+                assert!(
+                    denied
+                        .as_ref()
+                        .is_none_or(|a| a.skipped > 0 && a.touched.is_empty())
+                );
+                assert_eq!(h.top_undo_id(), Some(id));
+                assert_eq!(snapshot_semantics(w.sheet(0), &watch), moved);
+                for redo in [false, true] {
+                    let outcome = if redo {
+                        h.redo_workbook(&mut w, |_, _, _, _| true)
+                    } else {
+                        h.undo_workbook(&mut w, |_, _, _, _| true)
+                    }
+                    .unwrap();
+                    assert_eq!(outcome.skipped, 0);
+                    let anchor = if redo { target } else { source };
+                    let s = w.sheet(0);
+                    assert_eq!(s.spill_shapes.get(&CellRef::new(anchor, 0)), Some(&(3, 1)));
+                    assert!(!s.spill_shapes.contains_key(&CellRef::new(1 - anchor, 0)));
+                    assert_eq!(
+                        s.arrays
+                            .contains(&(CellRef::new(anchor, 0), (anchor, 0, anchor + 2, 0))),
+                        fixed
+                    );
+                    assert_eq!(s.arrays.len(), usize::from(fixed));
+                    assert_eq!(
+                        &snapshot_semantics(s, &watch),
+                        if redo { &moved } else { &initial },
+                        "fixed={fixed}, from={source}, redo={redo}, slow={diverged}"
+                    );
+                    assert_eq!(
+                        snapshot_semantics(s, &[(0, 2), (1, 2), (2, 2), (0, 5)]),
+                        independent
+                    );
+                    assert!(w.calc_manual); // No forced recalc after either replay.
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn projected_formula_paste_clears_existing_tail_blockers_and_values_only_stays_literal() {
+    use sheetcore::tx::{PasteCellWrite, PasteRichWrite, SheetPasteIntent};
+    for declared in [false, true] {
+        for values_only in [false, true] {
+            let mut w = make_spill_workbook(declared, false);
+            w.sheet_mut(0).set(1, 2, num(81.));
+            let coords = [(0, 2), (1, 2), (2, 2)];
+            let old = snapshot_semantics(w.sheet(0), &coords);
+            let mut paste = SheetPasteIntent::new(0);
+            for r in 0..3 {
+                // This is a contract on the INPUT to WorkbookTx. The application
+                // must have classified this as a whole-group formula paste.
+                let cell = if values_only {
+                    num(f64::from(r + 1))
+                } else {
+                    w.sheet(0)
+                        .authored_input(r, 0)
+                        .map(|v| v.into_owned())
+                        .unwrap_or_default()
+                };
+                paste.writes.push(PasteCellWrite {
+                    row: r,
+                    col: 2,
+                    cell: Some(cell),
+                    dynamic: (!values_only && declared && r == 0).then_some(true),
+                    style: None,
+                    rich: PasteRichWrite::Clear,
+                });
+            }
+            let tx = WorkbookTx::execute(&mut w, TxIntent::SheetPaste(Box::new(paste)), (0, 0, 2))
+                .unwrap();
+            let mut h = UndoStack::new();
+            assert_ne!(h.push_tx(tx), 0);
+            for step in [0, 1, 2] {
+                if step == 1 {
+                    assert_eq!(
+                        h.undo_workbook(&mut w, |_, _, _, _| true).unwrap().skipped,
+                        0
+                    );
+                } else if step == 2 {
+                    assert_eq!(
+                        h.redo_workbook(&mut w, |_, _, _, _| true).unwrap().skipped,
+                        0
+                    );
+                }
+                recalc_all_force(&mut w);
+                let s = w.sheet(0);
+                if step == 1 {
+                    assert_eq!(snapshot_semantics(s, &coords), old);
+                } else {
+                    assert_eq!(s.formula_of(0, 2).is_some(), !values_only);
+                    assert_eq!(
+                        s.input_state(0, 2).declared_dynamic,
+                        !values_only && declared
+                    );
+                    for r in 0..3 {
+                        assert_eq!(s.value(r, 2), Value::Number(f64::from(r + 1)));
+                        assert_eq!(s.input_state(r, 2).is_spill_tail(), !values_only && r > 0);
+                        if values_only {
+                            assert!(s.input_state(r, 2).is_literal());
+                        }
+                    }
+                }
+                assert!(s.input_state(1, 0).is_spill_tail());
+                assert_eq!(s.value(1, 0), Value::Number(2.));
+            }
+        }
+    }
+}
+
+#[test]
+fn clipboard_spill_geometry_uses_copy_time_ownership_and_preserves_value_modes() {
+    use sheetcore::{
+        CellRef,
+        transfer::{CellTransferPlan, CellTransferPolicy, CopiedSpills, SourceAxis,
+            TransferOpKind::{CutMove, PasteAll, PasteValues, PasteFormats}},
+    };
+    let mut w = make_spill_workbook(false, true);
+    let source = (0, 0, 2, 0);
+    let plan = |op| CellTransferPlan::for_rect_transfer(
+        CellTransferPolicy::for_op(op), 0, source, (1,2),
+    ).unwrap();
+    let original = CopiedSpills::capture(w.sheet(0), source, |_,_| true);
+    let hidden = CopiedSpills::capture(w.sheet(0), source, |_,_| false);
+    let single = CopiedSpills::capture(w.sheet(0), (1,0,1,0), |_,_| true);
+    w.sheet_mut(0).set(1, 0, num(2.));
+    assert!(w.sheet(0).input_state(1, 0).is_literal());
+    let blocked = CopiedSpills::capture(w.sheet(0), source, |_, _| true);
+    for clip in [&hidden, &single, &blocked] {
+        assert!(
+            clip.aligned_tail_clears(&plan(PasteAll))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for op in [PasteAll, CutMove] {
+        let targets = original.aligned_tail_clears(&plan(op)).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(!targets.contains(&CellRef::new(1, 2)));
+        assert!(targets.contains(&CellRef::new(2, 2)));
+        assert!(targets.contains(&CellRef::new(3, 2)));
+    }
+    for op in [PasteValues, PasteFormats] {
+        assert!(original.aligned_tail_clears(&plan(op)).unwrap().is_empty());
+    }
+    let mut gap = CellTransferPlan::for_rect_transfer(
+        CellTransferPolicy::for_op(PasteAll),
+        0,
+        (0, 0, 1, 0),
+        (1, 2),
+    )
+    .unwrap();
+    gap.src_rows = SourceAxis::Explicit(vec![0, 2]);
+    assert!(original.aligned_tail_clears(&gap).is_none());
+    let mut rotated = plan(PasteAll);
+    rotated.transpose = true;
+    assert!(original.aligned_tail_clears(&rotated).is_none());
+}
+
+#[test]
+fn paste_owner_replay_rejects_a_new_equal_literal_and_a_guarded_missing_delta() {
+    use sheetcore::{
+        CellRef,
+        transfer::{CellTransferPlan, CellTransferPolicy, CopiedSpills, TransferOpKind},
+    };
+    let target = [(0, 2), (1, 2), (2, 2)];
+    for fixed in [false, true] {
+        let mut wb = make_spill_workbook(!fixed, true);
+        if fixed {
+            wb.sheet_mut(0)
+                .arrays
+                .push((CellRef::new(0, 0), (0, 0, 2, 0)));
+            recalc_all_force(&mut wb);
+        }
+        wb.sheet_mut(0).set(1, 2, num(81.));
+        let old = snapshot_semantics(wb.sheet(0), &target);
+        let clip = CopiedSpills::capture(wb.sheet(0), (0, 0, 2, 0), |_, _| true);
+        let plan = CellTransferPlan::for_rect_transfer(
+            CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+            0,
+            (0, 0, 2, 0),
+            (0, 2),
+        )
+        .unwrap();
+        let landed = clip.aligned(&plan).unwrap();
+        assert!(!landed.is_empty());
+        let mut edit = undo::ArrayEdit::plan_overwrite(0, wb.sheet(0), &target, &[]).unwrap();
+        landed
+            .add_copied_arrays(0, wb.sheet(0), &mut edit, false)
+            .unwrap();
+        assert_eq!(edit.is_some(), fixed);
+        let before = vec![(0, undo::capture(wb.sheet(0), 0, &target))];
+        let previous = undo::PasteResults::capture(&wb, &before);
+        for &(row, col) in &target {
+            let cell = wb.sheet(0).get(row, 0).unwrap().into_owned();
+            wb.sheet_mut(0).set_with_dynamic_declaration(row, col, cell, !fixed && row == 0);
+        }
+        if let Some(array) = &edit { array.install(wb.sheet_mut(0)); }
+        landed.bind_written_results(wb.sheet_mut(0));
+        let pasted = snapshot_semantics(wb.sheet(0), &target);
+        assert_eq!(pasted[1].display_value, Value::Number(2.));
+        assert!(pasted[1].authored_input.is_none() && pasted[2].authored_input.is_none());
+        let mut refs = undo::MoveReferences::default();
+        refs.record_arrays(edit);
+        refs.record_paste_results(previous, undo::PasteResults::capture(&wb, &before));
+        let delta = undo::finish(before.into_iter().next().unwrap().1, wb.sheet(0));
+        assert!(
+            delta
+                .iter()
+                .any(|d| d.row == 1 && d.before == num(81.) && d.after.is_blank())
+        );
+        assert!(!delta.iter().any(|d| d.row == 2)); // generated on one side, empty on the other
+        let mut stack = UndoStack::new();
+        stack.push_with_move_references(make_action("paste owner", delta, (0, 0, 2)), None, refs);
+        let id = stack.top_undo_id().unwrap();
+        assert!(
+            stack
+                .undo_workbook(&mut wb, |_, r, c, _| (r, c) != (2, 2))
+                .is_none()
+        );
+        assert_eq!(stack.top_undo_id(), Some(id));
+        assert_eq!(snapshot_semantics(wb.sheet(0), &target), pasted);
+        assert_eq!(
+            stack
+                .undo_workbook(&mut wb, |_, _, _, _| true)
+                .unwrap()
+                .skipped,
+            0
+        );
+        assert_eq!(snapshot_semantics(wb.sheet(0), &target), old);
+        let depth = stack.depth();
+        wb.sheet_mut(0).set(2, 2, num(3.));
+        assert!(stack.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+        assert_eq!(stack.depth(), depth);
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(81.));
+        assert!(wb.sheet(0).input_state(2, 2).is_literal());
+        wb.sheet_mut(0).set(2, 2, Cell::default());
+        assert_eq!(
+            stack
+                .redo_workbook(&mut wb, |_, _, _, _| true)
+                .unwrap()
+                .skipped,
+            0
+        );
+        assert_eq!(snapshot_semantics(wb.sheet(0), &target), pasted);
+        assert_eq!(wb.sheet(0).arrays.len(), if fixed { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn tiled_fixed_copy_checks_the_final_shared_declaration_count_before_writing() {
+    use sheetcore::{
+        CellRef,
+        transfer::{
+            CellTransferPlan, CellTransferPolicy, CopiedSpills, MappedRows, TransferOpKind,
+        },
+    };
+    let mut w = make_spill_workbook(false, false);
+    w.sheet_mut(0)
+        .arrays
+        .push((CellRef::new(0, 0), (0, 0, 2, 0)));
+    recalc_all_force(&mut w);
+    let sh = w.sheet(0);
+    let copied = CopiedSpills::capture(sh, (0, 0, 2, 0), |_, _| true);
+    let mut plan = CellTransferPlan::for_rect_transfer(
+        CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+        0,
+        (0, 0, 2, 0),
+        (0, 2),
+    )
+    .unwrap();
+    for (n, shared, allowed) in [
+        (9_999u32, true, true),
+        (10_000, true, false),
+        (10_000, false, true),
+    ] {
+        plan.repeat_rows = n;
+        plan.dst_rows = MappedRows::contiguous(0, n * 3).unwrap();
+        let groups = copied.aligned(&plan).unwrap();
+        let mut edit = None;
+        let outcome = groups.add_copied_arrays(0, sh, &mut edit, shared);
+        assert_eq!(outcome.is_ok(), allowed);
+        if allowed {
+            let prepared = edit.unwrap();
+            assert_eq!(prepared.after.len(), 1 + n as usize);
+            assert!(
+                prepared
+                    .after
+                    .contains(&(CellRef::new(3 * n - 3, 2), (3 * n - 3, 2, 3 * n - 1, 2)))
+            );
+        }
+        assert_eq!(sh.arrays.len(), 1);
+        assert_eq!(sh.value(0, 2), Value::Empty);
+    }
+}

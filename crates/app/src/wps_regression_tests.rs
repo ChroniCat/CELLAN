@@ -10,6 +10,286 @@ fn wps_app(ctx: &egui::Context) -> Box<SheetApp> {
     app
 }
 
+mod copied_values {
+    use super::*;
+    use sheetcore::{
+        Cell, CellRef, Sheet, Value, Workbook, formula::recalc_all_force, notes::Note,
+        sort_filter::Filter, xlsx,
+    };
+
+    fn num(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+
+    fn ready(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut app = wps_app(ctx);
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.local_history = false;
+        app
+    }
+
+    #[test]
+    fn copy_values_975_preserves_literal_fields_and_neighbours_across_books() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("values-only-975");
+        let ctx = egui::Context::default();
+        for (id, raw) in [
+            "甲\n乙",
+            "甲\t乙",
+            "甲\"乙",
+            "=1+2",
+            "0000000000000000123",
+            "TRUE",
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let mut app = ready(&ctx);
+            let src = app.doc_uid;
+            app.wb.sheets.push(Sheet::new("Other"));
+            app.switch_sheet_view(1);
+            app.wb.fixture_sheet_mut(1).set(
+                0,
+                0,
+                Cell {
+                    value: Value::text(raw),
+                    formula: None,
+                },
+            );
+            app.sel = (0, 0);
+            app.sel_end = app.sel;
+            app.ribbon_action("CopyValuesText", &ctx);
+            let tsv = app.clipboard.clip_stamp.clone().unwrap();
+            assert_eq!(
+                sheetcore::csv::parse_strict(&tsv, '\t').unwrap(),
+                vec![vec![raw.to_owned()]]
+            );
+            app.open_in_new_tab(std::path::PathBuf::new());
+            assert_ne!(src, app.doc_uid);
+            app.sel = (0, 3);
+            app.sel_end = app.sel;
+            let out = app.wb.fixture_sheet_mut(0);
+            out.set(1, 3, num(441.0));
+            out.set(0, 4, num(442.0));
+            crate::set_test_clipboard(&tsv);
+            app.paste_link();
+            assert!(app.wb.sheet(0).value(0, 3).is_empty());
+            app.clip_paste(false, Some(tsv));
+            assert!(
+                app.editor.last_paste.is_none(),
+                "纯值来源不能提供源格式切换"
+            );
+            let check = |w: &Workbook| {
+                let s = w.sheet(0);
+                assert_eq!(s.value(0, 3), Value::text(raw));
+                assert!(s.get(0, 3).unwrap().formula.is_none());
+                assert_eq!(s.value(1, 3), Value::Number(441.0));
+                assert_eq!(s.value(0, 4), Value::Number(442.0));
+            };
+            check(&app.wb);
+            app.do_undo(false);
+            assert!(app.wb.sheet(0).value(0, 3).is_empty());
+            app.do_undo(true);
+            check(&app.wb);
+            let key = format!("values975-{id}");
+            let path = env.path(&format!("{key}.xlsx"));
+            xlsx::save_atomic(&path, &app.wb).unwrap();
+            let mut disk = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut disk);
+            check(&disk);
+            env.retain_xlsx(&key, &path);
+        }
+        crate::clear_test_clipboard();
+    }
+
+    #[test]
+    fn values_only_975_never_replaces_destination_format_or_notes_with_an_empty_template() {
+        use crate::test_env::FixtureSheets as _;
+        use crate::wps_menus::PasteMode;
+        let _env = crate::test_env::TestEnv::new("values-only-975-style");
+        let ctx = egui::Context::default();
+        for (mode, rejected) in [
+            (None, false),
+            (Some(PasteMode::ValuesSourceFmt), false),
+            (Some(PasteMode::NoBorders), false),
+            (Some(PasteMode::ValuesNumFmt), false),
+            (Some(PasteMode::Formats), true),
+            (Some(PasteMode::ColWidths), true),
+        ] {
+            let mut app = ready(&ctx);
+            let percent = app.wb.styles.intern(sheetcore::style::CellStyle {
+                format: "0%".into(),
+                ..Default::default()
+            });
+            let sh = app.wb.fixture_sheet_mut(0);
+            sh.set(0, 0, num(12.));
+            sh.set(0, 1, num(13.));
+            sh.set(0, 3, num(7.));
+            sh.set_style(0, 3, percent);
+            sh.set(1, 4, num(89.));
+            sh.notes.insert(
+                CellRef::new(0, 3),
+                Note {
+                    r: 0,
+                    c: 3,
+                    text: "keep".into(),
+                    author: "test".into(),
+                },
+            );
+            app.sel = (0, 0);
+            app.sel_end = (0, 1);
+            let generation = app.clipboard.clip_generation;
+            app.ribbon_action("CopyValuesText", &ctx);
+            assert_ne!(generation, app.clipboard.clip_generation);
+            assert!(app.clipboard.clip_metadata_captured);
+            app.sel = (0, 3);
+            app.sel_end = app.sel;
+            let stamp = app.clipboard.clip_stamp.clone();
+            let before = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+            if let Some(kind) = mode {
+                app.apply_wps_paste_variant_rich(kind, stamp, None);
+            } else {
+                app.dialogs.cell_sheet.ps_kind = 0;
+                app.dialogs.cell_sheet.ps_transpose = true;
+                app.paste_special_apply_text(&ctx, stamp);
+            }
+            let s = app.wb.sheet(0);
+            assert!(app.editor.last_paste.is_none());
+            assert_eq!(s.style_of(0, 3), percent);
+            assert_eq!(s.notes.get(&CellRef::new(0, 3)).unwrap().text, "keep");
+            assert_eq!(s.value(1, 4), Value::Number(89.));
+            if rejected {
+                assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+                assert!(app.status.contains("仅复制了数值"), "{}", app.status);
+            } else {
+                assert_eq!(s.value(0, 3), Value::Number(12.));
+                let next = if mode.is_none() { (1, 3) } else { (0, 4) };
+                assert_eq!(s.value(next.0, next.1), Value::Number(13.));
+                assert!(app.apply_undo(false));
+            }
+            assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(7.));
+            assert_eq!(app.wb.sheet(0).style_of(0, 3), percent);
+        }
+    }
+
+    #[test]
+    fn copy_values_975_replaced_os_sequence_expires_even_an_identical_stamp() {
+        use crate::test_env::FixtureSheets as _;
+        let _env = crate::test_env::TestEnv::new("values-only-expire-975");
+        let seq = crate::clipboard::TestOsClipSeqGuard::set(Some(51));
+        let ctx = egui::Context::default();
+        let mut app = ready(&ctx);
+        app.wb.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::text("=10+1"),
+                formula: None,
+            },
+        );
+        app.sel = (0, 0);
+        app.sel_end = app.sel;
+        app.copy_values_text_only(&ctx);
+        let stamp = app.clipboard.clip_stamp.clone().unwrap();
+        let words = stamp.encode_utf16().collect::<Vec<_>>();
+        app.open_in_new_tab(std::path::PathBuf::new());
+        assert!(app.is_cross_doc_clip());
+        assert!(app.paste_matrix_for(Some(&stamp), false).is_some());
+        assert!(app.internal_clip_matches_utf16(&words));
+        seq.update(Some(52));
+        assert!(app.paste_matrix_for(Some(&stamp), false).is_none());
+        assert!(!app.internal_clip_matches_utf16(&words));
+        app.sel = (0, 2);
+        app.sel_end = app.sel;
+        app.clip_paste(false, Some("93".into()));
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(93.0));
+    }
+
+    #[test]
+    fn copy_values_599_never_reads_late_notes_and_links_to_filtered_source_rows() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("values-only-599");
+        let ctx = egui::Context::default();
+        let mut app = ready(&ctx);
+        let sh = app.wb.fixture_sheet_mut(0);
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::text("Amount"),
+                formula: None,
+            },
+        );
+        for (r, amount) in [(1, 11.0), (2, 22.0), (3, 33.0)] {
+            sh.set(r, 0, num(amount));
+        }
+        let note = |r, text: &str| Note {
+            r,
+            c: 0,
+            text: text.into(),
+            author: "test".into(),
+        };
+        sh.notes.insert(CellRef::new(2, 0), note(2, "hidden"));
+        sh.notes.insert(CellRef::new(3, 0), note(3, "original"));
+        sh.notes_dirty = true;
+        let mut filter = Filter::new(0, 0, 3, 0);
+        filter
+            .allows
+            .insert(0, ["11".into(), "33".into()].into_iter().collect());
+        sh.filter = Some(filter);
+        app.recalc_filter_hidden_on(0);
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        app.wb.sheets.push(Sheet::new("Dst"));
+        app.sel = (1, 0);
+        app.sel_end = (3, 0);
+        app.ribbon_action("CopyValuesText", &ctx);
+        let tsv = app.clipboard.clip_stamp.clone().unwrap();
+        app.wb
+            .fixture_sheet_mut(0)
+            .notes
+            .insert(CellRef::new(1, 0), note(1, "late"));
+        app.wb
+            .fixture_sheet_mut(0)
+            .notes
+            .insert(CellRef::new(3, 0), note(3, "changed"));
+        app.switch_sheet_view(1);
+        app.sel = (0, 3);
+        app.sel_end = app.sel;
+        crate::set_test_clipboard(&tsv);
+        app.clip_paste(false, Some(tsv));
+        app.sel = (0, 5);
+        app.sel_end = app.sel;
+        app.ribbon_action("PasteLink", &ctx);
+        let check = |w: &Workbook| {
+            let s = w.sheet(1);
+            for (r, amount) in [(0, 11.0), (1, 33.0)] {
+                assert_eq!(s.value(r, 3), Value::Number(amount));
+                assert_eq!(s.value(r, 5), Value::Number(amount));
+                assert!(s.get(r, 5).unwrap().formula.is_some());
+            }
+            assert!(s.notes.is_empty() && s.threads.is_empty());
+            assert_eq!(w.sheet(0).notes.len(), 3);
+        };
+        recalc_all_force(&mut app.wb);
+        check(&app.wb);
+        let path = env.path("values599.xlsx");
+        xlsx::save_atomic(&path, &app.wb).unwrap();
+        let mut disk = xlsx::load(&path).unwrap();
+        recalc_all_force(&mut disk);
+        check(&disk);
+        env.retain_xlsx("values599", &path);
+        crate::clear_test_clipboard();
+    }
+}
+
 fn compact_dialog_frame(
     app: &mut SheetApp, ctx: &egui::Context, dialog: fn(&mut SheetApp, &egui::Context),
     screen: Rect, events: Vec<egui::Event>,
@@ -2869,6 +3149,222 @@ fn audit_fixes_ai_config_dpapi_redaction_and_html_rowspan_paste() {
     assert_eq!(app.wb.sheet(0).value(1, 1).display(), "B2");
     assert!(app.wb.sheet(0).merges.contains(&(0, 0, 1, 0)));
     drop(env);
+}
+
+mod large_paste_comments {
+    use super::*;
+    use sheetcore::{Cell, CellRef, Sheet, Value, Workbook, xlsx, notes::Note, sync::MAX_ROWS};
+
+    fn mark(sh: &mut Sheet, r: u32, c: u32, text: &str) {
+        sh.notes.insert(
+            CellRef::new(r, c),
+            Note {
+                r,
+                c,
+                text: text.into(),
+                author: "test".into(),
+            },
+        );
+        sh.notes_dirty = true;
+    }
+
+    fn thread(sh: &mut Sheet, r: u32, c: u32, text: &str) {
+        sh.threads
+            .insert(CellRef::new(r, c), mk_test_thread(r, c, "member", text));
+        sh.threads_dirty = true;
+    }
+
+    fn n(x: f64) -> Cell {
+        Cell {
+            value: Value::Number(x),
+            formula: None,
+        }
+    }
+
+    fn note(s: &Sheet, r: u32, c: u32) -> Option<&str> {
+        s.notes
+            .get(&CellRef::new(r, c))
+            .map(|entry| entry.text.as_str())
+    }
+
+    fn discussion(s: &Sheet, r: u32, c: u32) -> Option<&str> {
+        s.threads
+            .get(&CellRef::new(r, c))
+            .map(|entry| entry.entries[0].text.as_str())
+    }
+
+    #[test]
+    fn columns_562_replace_only_copied_comments_with_history_and_preserve_on_values() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("columns-comments-562");
+        for values in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(0, 0, n(33.));
+            sh.set(0, 2, n(99.));
+            mark(sh, 0, 0, "source");
+            mark(sh, 0, 2, "prior");
+            mark(sh, 1, 2, "clear");
+            thread(sh, 8, 0, "discussion");
+            thread(sh, 8, 2, "obsolete");
+            thread(sh, 27, 2, "remove");
+            mark(sh, 5, 3, "side");
+            a.sel = (0, 0);
+            a.sel_end = (MAX_ROWS - 1, 0);
+            a.clip_copy(false, &ctx);
+            mark(a.wb.fixture_sheet_mut(0), 0, 0, "late");
+            a.sel = (0, 2);
+            a.sel_end = a.sel;
+            a.clip_paste(values, None);
+            let check = |book: &Workbook| {
+                let s = book.sheet(0);
+                assert_eq!(s.value(0, 2), Value::Number(33.));
+                assert_eq!(note(s, 0, 0), Some("late"));
+                assert_eq!(note(s, 0, 2), Some(if values { "prior" } else { "source" }));
+                assert_eq!(note(s, 1, 2), values.then_some("clear"));
+                assert_eq!(
+                    discussion(s, 8, 2),
+                    Some(if values { "obsolete" } else { "discussion" })
+                );
+                assert_eq!(discussion(s, 27, 2), values.then_some("remove"));
+                assert_eq!(note(s, 5, 3), Some("side"));
+            };
+            check(&a.wb);
+            assert!(a.apply_undo(false));
+            assert_eq!(note(a.wb.sheet(0), 0, 2), Some("prior"));
+            assert_eq!(discussion(a.wb.sheet(0), 27, 2), Some("remove"));
+            assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(99.));
+            assert!(a.apply_undo(true));
+            check(&a.wb);
+            let key = format!("col562-{values}");
+            let path = env.path(&format!("{key}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            check(&xlsx::load(&path).unwrap());
+            env.retain_xlsx(&key, &path);
+        }
+    }
+
+    #[test]
+    fn large_tile_601_clears_only_visible_comments_and_keeps_values_mode() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("comments-tile-601");
+        for (height, values, filter) in [
+            (500_001, false, false),
+            (MAX_ROWS, false, true),
+            (MAX_ROWS, true, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(49, 0, n(333.));
+            mark(sh, 49, 0, "333");
+            mark(sh, 50, 0, "hidden");
+            thread(sh, 99, 0, "reply");
+            mark(sh, 49, 1, "side");
+            if filter {
+                sh.hidden_rows.insert(50);
+            }
+            a.sel = (0, 3);
+            a.sel_end = a.sel;
+            a.clip_copy(false, &ctx);
+            a.sel = (0, 0);
+            a.sel_end = (height - 1, 0);
+            a.clip_paste(values, a.clipboard.clip_stamp.clone());
+            let check = |s: &Sheet| {
+                assert!(s.value(49, 0).is_empty());
+                assert_eq!(note(s, 49, 0), values.then_some("333"));
+                assert_eq!(note(s, 50, 0), (values || filter).then_some("hidden"));
+                assert_eq!(discussion(s, 99, 0), values.then_some("reply"));
+                assert_eq!(note(s, 49, 1), Some("side"));
+            };
+            check(a.wb.sheet(0));
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).value(49, 0), Value::Number(333.));
+            assert_eq!(note(a.wb.sheet(0), 49, 0), Some("333"));
+            assert_eq!(discussion(a.wb.sheet(0), 99, 0), Some("reply"));
+            assert!(a.apply_undo(true));
+            check(a.wb.sheet(0));
+            let key = format!("tile601-{height}-{values}");
+            let path = env.path(&format!("{key}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            check(xlsx::load(&path).unwrap().sheet(0));
+            env.retain_xlsx(&key, &path);
+        }
+    }
+
+    #[test]
+    fn large_paste_562_601_needs_edit_objects_before_removing_any_comment() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{
+            protection::{ProtPerms, SheetProtection},
+            style::CellStyle,
+        };
+        let _env = crate::test_env::TestEnv::new("large-comments-denied");
+        for columns in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            let id = a.wb.styles.intern(CellStyle {
+                locked: false,
+                ..Default::default()
+            });
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set_col_style(2, id);
+            sh.set_col_style(4, id);
+            mark(sh, 4, 2, "keep");
+            sh.set(4, 2, n(33.));
+            sh.protection = Some(SheetProtection {
+                sheet: true,
+                objects: true,
+                perms: ProtPerms {
+                    edit_objects: false,
+                    format_cells: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            a.sel = (0, 4);
+            a.sel_end = (if columns { MAX_ROWS - 1 } else { 0 }, 4);
+            a.clip_copy(false, &ctx);
+            assert!(a.clipboard.clip.is_some());
+            let before = (a.undo.depth(), a.wb.dirty, a.doc_gen);
+            a.sel = (0, 2);
+            a.sel_end = (if columns { 0 } else { 500_000 }, 2);
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+            assert_eq!(before, (a.undo.depth(), a.wb.dirty, a.doc_gen));
+            assert_eq!(a.wb.sheet(0).value(4, 2), Value::Number(33.));
+            assert_eq!(note(a.wb.sheet(0), 4, 2), Some("keep"));
+        }
+    }
+
+    #[test]
+    fn large_tile_601_sparse_comment_only_room_edit_and_undo_reach_both_clients() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("large-comments-room");
+        let (mut host, mut guest) = crate::data_reorder::sort_apps_with_baseline(&env, |book| {
+            mark(book.fixture_sheet_mut(0), 49, 3, "remove");
+            mark(book.fixture_sheet_mut(0), 49, 4, "adjacent");
+        });
+        assert_eq!(note(guest.wb.sheet(0), 49, 3), Some("remove"));
+        let ctx = egui::Context::default();
+        host.sel = (0, 5);
+        host.sel_end = host.sel;
+        host.clip_copy(false, &ctx);
+        host.sel = (0, 3);
+        host.sel_end = (500_000, 3);
+        let stamp = host.clipboard.clip_stamp.clone();
+        host.clip_paste(false, stamp);
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            [h, g].iter().all(|a| note(a.wb.sheet(0), 49, 3).is_none())
+        });
+        assert!(host.apply_undo(false));
+        crate::data_reorder::until(&mut host, &mut guest, |h, g| {
+            [h, g]
+                .iter()
+                .all(|a| note(a.wb.sheet(0), 49, 3) == Some("remove"))
+        });
+        assert_eq!(note(guest.wb.sheet(0), 49, 4), Some("adjacent"));
+    }
 }
 
 fn mk_test_thread(r: u32, c: u32, author: &str, text: &str) -> sheetcore::notes::ThreadedComment {

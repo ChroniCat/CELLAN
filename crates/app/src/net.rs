@@ -22,6 +22,7 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
+    NATIVE_SHIFT_NEEDS_UPGRADE,
     BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
@@ -109,6 +110,8 @@ pub(crate) fn join_denial_may_clear(reason: &str) -> bool {
 
 pub(crate) const UNCONFIRMED_TAKEOVER: &str =
     "无法确认新主持人已同步本地修改，已保留当前工作簿。请先另存副本，再加入新主持人的会话。";
+pub(crate) const UNCONFIRMED_NATIVE_SOURCE: &str =
+    "无法核对单元格图片与本地原件，已保留当前工作簿。请确认双方使用同一版工作簿后重试。";
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -5375,6 +5378,9 @@ pub(crate) struct GuestTakeover {
     // Retain only one verified shared-file baseline, with CoW cell and style pages.
     pub(crate) saved: Vec<sheetcore::Sheet>,
     pub(crate) intro: Vec<NetEvent>,
+    // Extra staging for a full replacement that would otherwise clear local
+    // content before its native-image lineage had arrived. Never cross sockets.
+    pub(crate) native_intro_epoch: Option<(u64, u64)>,
     pub(crate) replacing_connection: bool,
     // The network reader can reset its watermark to zero on a verified
     // change of room before the UI sees Welcome. Remember local authorship
@@ -5397,6 +5403,7 @@ impl GuestTakeover {
             replacing_connection: true,
             local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
             intro: Vec::new(),
+            native_intro_epoch: None,
             #[cfg(test)]
             saved_rebuilds: self.saved_rebuilds,
             #[cfg(test)]
@@ -11076,6 +11083,18 @@ impl Net {
             })
         }
     }
+    pub(crate) fn supports_native_shift(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_native_shift())
+            })
+        } else {
+            self.supports_room_tx()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT
+                })
+        }
+    }
     pub(crate) fn supports_band_delete_tx(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_none_or(|host| {
@@ -11087,6 +11106,19 @@ impl Net {
             })
         }
     }
+    /// Test the older post-admission refusal in isolation. This never amends
+    /// live negotiation and cannot admit a retired participant.
+    #[cfg(test)]
+    pub(crate) fn simulate_retired_link_reader_for_test(&self, site: u32) {
+        let mut roster = lock_unpoison(&self.shift_host.as_ref().unwrap().roster);
+        let (_, caps) = roster.peer_caps.get_mut(&site).unwrap();
+        assert_eq!(
+            caps.protocol_gen,
+            sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS
+        );
+        caps.protocol_gen = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+    }
+
     pub(crate) fn supports_paste_arrays_links(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_none_or(|host| {
@@ -15651,7 +15683,11 @@ fn host_initialized(
                                 let struct_base_rev = hist.base_rev();
                                 let wm_snapshot = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 let current_wm = wm_snapshot.seq;
-                                let can_resume = !resume_room.is_empty()
+                                // Legacy deltas carry no cell-image lineage. Always pair the current
+                                // VM overlay with its exact full snapshot, even on reconnect.
+                                let native_full = shift_intro.needs_native_snapshot();
+                                let can_resume = !native_full
+                                    && !resume_room.is_empty()
                                     && resume_room == room_session_id
                                     && resume_watermark >= 1
                                     && resume_watermark >= wm_snapshot.min_delta_wm
@@ -15667,7 +15703,7 @@ fn host_initialized(
                                                 &wm_snapshot.sheet_meta,
                                                 |(s, ..)| *s <= resume_watermark,
                                             ) == wm_snapshot.sheet_meta.len()));
-                                let checkpoint_match = (!can_resume && !client_hash.is_empty())
+                                let checkpoint_match = (!native_full && !can_resume && !client_hash.is_empty())
                                     .then(|| wm_snapshot.find_checkpoint(&client_hash))
                                     .flatten();
                                 let can_checkpoint_delta = !can_resume
@@ -15688,7 +15724,7 @@ fn host_initialized(
                                                         |(s, ..)| *s <= cp_wm,
                                                     ) == wm_snapshot.sheet_meta.len()))
                                     });
-                                let can_legacy_hash_delta = !can_resume
+                                let can_legacy_hash_delta = !native_full && !can_resume
                                     && !can_checkpoint_delta
                                     && !client_hash.is_empty()
                                     && hist.is_empty()
@@ -25519,12 +25555,23 @@ mod integrity_tests {
             let _ = srv.join();
         }
 
-        // 3. Reconnect path: Guest joins valid Gen 3 host, disconnects, then reconnects to the same address
-        //    after host restarts on incompatible Gen 5 (min=4) -> guest cleanly emits Denied and stops reconnecting.
+        // Reconnect the same guest after a successful session. Exercise
+        // both an incompatible upgrade and a downgrade past our minimum.
+        let current = sheetcore::sync::PROTOCOL_GEN_CURRENT;
+        let oldest = sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED;
+        for (generation, minimum, expected, who) in [
+            (current + 2, current + 1, current + 1, "升级客户端"),
+            (oldest - 1, oldest - 2, oldest - 1, "升级宿主"),
+        ] {
+            check_reconnect_rejected(generation, minimum, expected, who);
+        }
+    }
+
+    fn check_reconnect_rejected(generation: u16, minimum: u16, expected: u16, who: &str) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let reconn_port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            // Connection #1: valid Gen 3 handshake + empty snapshot, then drop connection to force reconnect.
+            // Accept the first connection on the current generation.
             {
                 let (stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -25585,15 +25632,15 @@ mod integrity_tests {
                 // Wait briefly for guest to finish reading SnapshotDone, then sever connection.
                 std::thread::sleep(Duration::from_millis(120));
             }
-            // Connection #2 (reconnect): restarted host now requires min_protocol_gen = 4.
+            // The same endpoint now hosts the incompatible generation.
             {
                 let (mut stream, _) = listener.accept().unwrap();
                 let ch = Msg::ChallengeSalt {
                     nonce: 200,
                     salt: sheetcore::wire::b64_encode(&[8u8; 16]),
                     room_salt: sheetcore::wire::b64_encode(&[9u8; 16]),
-                    protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 2,
-                    min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT + 1,
+                    protocol_gen: generation,
+                    min_protocol_gen: minimum,
                     room_tag: String::new(),
                 };
                 let _ = write_line(&mut stream, &serde_json::to_string(&ch).unwrap());
@@ -25611,15 +25658,21 @@ mod integrity_tests {
         .unwrap();
         assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::SnapshotDone)).is_some());
         assert!(wait_event(&guest, 5000, |e| matches!(e, NetEvent::Disconnected(_))).is_some());
-        let reconn_denied = wait_event(&guest, 6000, |e| matches!(e, NetEvent::Denied(_)));
-        let expected_gen_label = format!("第 {} 代", sheetcore::sync::PROTOCOL_GEN_CURRENT + 1);
+        let reconn_denied = wait_event(&guest, 6000, |e| {
+            matches!(
+                e,
+                NetEvent::Denied(_) | NetEvent::Welcome { .. } | NetEvent::SnapshotDone
+            )
+        });
+        let expected_gen_label = format!("第 {expected} 代");
         assert!(
-            matches!(reconn_denied, Some(NetEvent::Denied(ref r)) if r.contains("升级客户端") && r.contains(&expected_gen_label)),
+            matches!(reconn_denied, Some(NetEvent::Denied(ref r)) if r.contains(who) && r.contains(&expected_gen_label)),
             "reconnect to incompatible host must emit Denied with upgrade guidance, got {reconn_denied:?}"
         );
         assert!(guest.protocol_negotiation().is_some_and(|n| n.is_rejected()));
+        assert!(!guest.pending_structure());
         guest.shutdown();
-        let _ = server.join();
+        server.join().unwrap();
     }
 
     #[test]
@@ -27426,7 +27479,7 @@ mod integrity_tests {
             let hello: Msg = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
             assert!(hello.effective_capabilities().unwrap().supports_axis_spans());
             // Literal old Welcome deliberately has no knowledge of the new field.
-            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":12,"min_protocol_gen":11}"#;
+            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":13,"min_protocol_gen":12}"#;
             write_line(&mut w, &session.seal(welcome)).unwrap();
             write_line(&mut w, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
             let mut cols = 0;

@@ -74,6 +74,8 @@ pub(crate) const CELL_FLOAT_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请改用「提取为浮动图片（保留原格）」，或等所有成员升级后再转换";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
+pub(crate) const NATIVE_SHIFT_NEEDS_UPGRADE: &str =
+    "本次操作涉及单元格图片、手动计算结果或动态数组声明，请所有成员升级客户端后再试";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
     "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
 const LEGACY_PIVOT_SYNC_NEEDS_UPGRADE: &str =
@@ -132,6 +134,9 @@ pub(super) struct ShiftJournal {
     used_subtotal_tx: bool,
     used_band_delete_tx: bool,
     used_paste_arrays_links: bool,
+    // Not a Hello flag. The maximum generation required by committed document state
+    // survives eviction of individual receipts (including an undo of the last image).
+    min_content_gen: u16,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
     #[cfg(test)]
@@ -344,7 +349,9 @@ impl PendingMediaIndex {
 
 pub(super) struct PreparedOverlayIntro {
     pub(super) key: OverlayCacheKey,
+    portable_native_slots: bool,
     pub(super) has_cell_images: bool,
+    min_content_gen: u16,
     pub(super) has_chart_filters: bool,
     pub(super) legacy_v190_err: Option<&'static str>,
     pending_media_index: Option<Arc<PendingMediaIndex>>,
@@ -367,13 +374,18 @@ impl PreparedOverlayIntro {
     ) -> Self {
         let has_cell_images = overlay.has_cell_images();
         let has_chart_filters = overlay.has_chart_filters();
+        let min_content_gen = if overlay.has_native_state() {
+            sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT
+        } else { 0 };
         let legacy_v190_err = overlay.check_legacy_v190_compatibility().err();
         Self {
             key,
             has_cell_images,
             has_chart_filters,
+            min_content_gen,
             legacy_v190_err,
             pending_media_index,
+            portable_native_slots: overlay.portable_native_slots(),
             body: Mutex::new(PreparedOverlayBody::Pending(Box::new(overlay))),
             #[cfg(test)]
             encode_calls: AtomicU64::new(0),
@@ -386,6 +398,9 @@ impl PreparedOverlayIntro {
         &self,
         use_compact_v8: bool,
     ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
+        if !self.portable_native_slots {
+            return None;
+        }
         loop {
             let mut guard = lock_unpoison(&self.body);
             if let PreparedOverlayBody::Encoded(parts_opt) = &mut *guard {
@@ -709,6 +724,7 @@ pub(super) fn workbook_overlay_hash(
             || sh.notes.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.threads.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.rich.len() > MAX_FP_COLLECTION_ENTRIES
+            || sh.rich_vm.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.hyperlinks.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.ignored_errors.len() > MAX_FP_COLLECTION_ENTRIES
             || sh.row_levels.len() > MAX_FP_COLLECTION_ENTRIES
@@ -835,6 +851,18 @@ pub(super) fn workbook_overlay_hash(
                 s = s.wrapping_add(val);
             }
             (x, s).hash(&mut h);
+        }
+        sh.rich_vm.len().hash(&mut h);
+        if !sh.rich_vm.is_empty() {
+            let (mut xor, mut sum) = (0u64, 0u64);
+            for (k, v) in sh.rich_vm.iter() {
+                let mut eh = DefaultHasher::new();
+                (k, v).hash(&mut eh);
+                let val = eh.finish();
+                xor ^= val;
+                sum = sum.wrapping_add(val);
+            }
+            (xor, sum).hash(&mut h);
         }
         sh.hyperlinks.len().hash(&mut h);
         if !sh.hyperlinks.is_empty() {
@@ -1177,6 +1205,7 @@ fn workbook_fast_sync_stamp(
         sh.notes.len().hash(&mut h);
         sh.threads.len().hash(&mut h);
         sh.rich.len().hash(&mut h);
+        sh.rich_vm.len().hash(&mut h);
         sh.hyperlinks.len().hash(&mut h);
         sh.ignored_errors.len().hash(&mut h);
         sh.row_levels.len().hash(&mut h);
@@ -2195,6 +2224,9 @@ impl CellShiftHost {
         {
             return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
         }
+        if patch.needs_native_shift() && !roster.all_peers_have_cap(|c| c.supports_native_shift()) {
+            return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_sheet_tab_sync() && !roster.all_peers_have_cap(|c| c.supports_sheet_tab_tx()) {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级后再增删、改名、移动、复制或隐藏工作表".into(),
@@ -2521,6 +2553,11 @@ impl CellShiftHost {
         phase: CellShiftPhase,
         patch: &CellShiftPatch,
     ) -> Result<(), String> {
+        if patch.needs_native_shift()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_native_shift())
+        {
+            return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
+        }
         let locks = lock_unpoison(&self.locks);
         let now = self.t0.elapsed().as_millis() as u64;
         let cells = lock_unpoison(&self.state);
@@ -2741,6 +2778,9 @@ impl CellShiftHost {
         let seq = wm.bump();
         let mut journal = lock_unpoison(&self.transactions);
         journal.record_entry((site, id), canonical_digest, (phase, first_ts, seq));
+        if canonical.needs_native_shift() {
+            journal.min_content_gen = journal.min_content_gen.max(sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT);
+        }
         journal.seq = seq;
         journal.coord_ack_seq = seq;
         journal.record_latest(
@@ -3377,6 +3417,9 @@ impl CellShiftHost {
         journal.used_subtotal_tx |= matches!(*canonical, RoomTxPatch::Subtotal(_));
         journal.used_band_delete_tx |= canonical.needs_band_delete_gen10();
         journal.used_paste_arrays_links |= canonical.needs_arrays_links_gen13();
+        if canonical.needs_native_shift() {
+            journal.min_content_gen = journal.min_content_gen.max(sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT);
+        }
         if canonical_requires_full_overlay {
             journal.used_full_overlay_tx = true;
         }
@@ -4748,6 +4791,9 @@ impl CellShiftHost {
                 if j.used_paste_arrays_links && !caps.supports_paste_arrays_links() {
                     return Err("该房间已同步数组公式覆盖或断开外部链接，请升级客户端后加入".into());
                 }
+                if j.min_content_gen >= sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT && !caps.supports_native_shift() {
+                    return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
+                }
                 if j.used_pivot_sheet_or_recompute && !caps.pivot_sync {
                     return Err("该房间已同步增删工作表或超大透视表，请升级客户端后加入".into());
                 }
@@ -4798,6 +4844,12 @@ impl CellShiftHost {
             let uncacheable = self.app_overlay_uncacheable.load(Ordering::Acquire);
 
             let check_prepared = |prepared: &PreparedOverlayIntro| -> Result<(), String> {
+                if !prepared.portable_native_slots {
+                    return Err("主持人新导入的单元格图片尚未就绪，请在对方保存并重新打开后再加入".into());
+                }
+                if prepared.min_content_gen >= sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT && !caps.supports_native_shift() {
+                    return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
+                }
                 if !caps.table_image_sync && prepared.has_cell_images {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
                 }
@@ -5042,6 +5094,12 @@ pub(super) struct ShiftIntro {
     receipt: Option<Msg>,
 }
 impl ShiftIntro {
+    pub(super) fn needs_native_snapshot(&self) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|o| o.min_content_gen >= sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT)
+    }
+
     pub(super) fn send(
         &self,
         tx: &std::sync::mpsc::SyncSender<IntroFrame>,
@@ -5158,6 +5216,9 @@ impl Net {
         }
         if id == 0 || !patch.wire_valid() {
             return Err("无效的单元格移动操作".into());
+        }
+        if patch.needs_native_shift() && !self.supports_native_shift() {
+            return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
         if let Some(host) = self.shift_host.clone() {
             if self.pending_structure.swap(true, Ordering::AcqRel) {
@@ -5304,6 +5365,9 @@ impl Net {
         }
         if patch.needs_arrays_links_gen13() && !self.supports_paste_arrays_links() {
             return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_native_shift() && !self.supports_native_shift() {
+            return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
         if let Some(host) = self.shift_host.clone() {
             if self.pending_structure.swap(true, Ordering::AcqRel) {
@@ -6126,6 +6190,40 @@ mod shift_journal_tests {
 
         guest.shutdown();
         host.shutdown();
+    }
+
+    #[test]
+    fn prepared_overlay_refuses_local_vm_before_compact_or_legacy_encoding() {
+        use crate::{data_reorder::vm05, test_env::TestEnv};
+        let env = TestEnv::new("vm05-no-ephemeral-intro");
+        let book = vm05::source(&env.path("vm.xlsx"), vm05::Seed::Rows);
+        assert!(book.shared_disk_digest_for_current_path().is_some());
+        let good = CellShiftOverlay::capture_deferred_media(&book, &BTreeMap::new());
+        assert!(good.wire_valid() && good.allows_native_intro(&book, Some(&book.sheets)));
+        let key = OverlayCacheKey {
+            overlay_rev: 3,
+            save_gen: 1,
+            app_overlay_rev: 2,
+            coord_ack_seq: 42,
+        };
+        // Keep the *same* document digest and the same error cell. Change one slot.
+        let mut doc = serde_json::to_value(&good).unwrap();
+        let first = &mut doc["sheets"][0]["native_vm"][0][1];
+        assert_eq!(first.as_u64(), Some(1));
+        *first = serde_json::json!(0x8000_0001u32);
+        let bad: CellShiftOverlay = serde_json::from_value(doc).unwrap();
+        assert!(!bad.wire_valid());
+        assert!(!bad.allows_native_intro(&book, Some(&book.sheets)));
+        let pending = PreparedOverlayIntro::from_overlay(key, bad);
+        for compact in [false, true] {
+            assert!(pending.encoded_parts(compact).is_none());
+        }
+        assert_eq!(pending.encode_calls(), 0);
+        let ok = PreparedOverlayIntro::from_overlay(key, good);
+        for compact in [true, false] {
+            assert!(ok.encoded_parts(compact).is_some());
+        }
+        assert_eq!(ok.encode_calls(), 1);
     }
 
     #[test]

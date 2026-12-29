@@ -293,6 +293,10 @@ fn verified_previous(wb: &Workbook) -> Option<RetainedZip> {
     Some(RetainedZip { package: Arc::downgrade(&source.preserved), zip })
 }
 
+pub(super) fn verified_native_zip(wb: &Workbook) -> Option<ZipArchive<BufReader<File>>> {
+    verified_previous(wb).map(|source| source.zip)
+}
+
 fn previous_zip(wb: &Workbook) -> Option<RetainedZip> {
     let source = wb
         .package_revision

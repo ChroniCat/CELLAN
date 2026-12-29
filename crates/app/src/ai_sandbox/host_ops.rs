@@ -1300,7 +1300,7 @@ impl WorkbookBridge {
     }
 
     pub(crate) fn capture_workbook(wb: &Workbook, live: &Workbook) -> Workbook {
-        let mut working_wb = sheetcore::sync::calc_snapshot_workbook(wb);
+        let mut working_wb = wb.calc_snapshot_for_export(live);
         working_wb.decrypted = live.decrypted.clone();
         working_wb.encryption = live.encryption.clone().or_else(|| wb.encryption.clone());
         working_wb.source_encryption = live
@@ -3320,6 +3320,272 @@ names
             assert_eq!(image["row"], 7 + i);
         }
         assert_eq!(bridge.stats().images_inserted, 15);
+    }
+
+    // Insert inside ai_sandbox/host_ops.rs mod unit_tests, beside the existing
+    // filtered_export_borrows_staged_pictures_and_respects_image_switch test.
+    #[test]
+    fn filtered_export_projects_native_image_by_selected_row_and_image_switch() {
+        use crate::data_reorder::vm05::{self, Seed};
+        let env = crate::test_env::TestEnv::new("vm05-export");
+        let src = env.path("records.xlsx");
+        let book = vm05::source(&src, Seed::Band);
+        let original = std::fs::read(&src).unwrap();
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut bridge =
+            WorkbookBridge::from_workbook(&book, 0, &[], Some(OutputDirSpec::new(out.clone())))
+                .unwrap();
+        assert_eq!(bridge.working_wb.sheet(0).rich_vm.len(), 3);
+        for (name, row, include) in [
+            ("plain.xlsx", 4, true),
+            ("off.xlsx", 2, false),
+            ("filtered.xlsx", 2, true),
+            ("first.xlsx", 1, true),
+        ] {
+            let res = unwrap_ok(bridge.handle_call(req(
+                "export_filtered_xlsx",
+                vec![json!(name), json!([row])],
+                vec![
+                    ("header_rows", json!(0)),
+                    ("values_only", json!(false)),
+                    ("include_images", json!(include)),
+                ],
+            )));
+            let file = out.join(name);
+            let disk = sheetcore::xlsx::load(&file).unwrap();
+            let s = disk.sheet(0);
+            let keep = row != 4 && include;
+            if row == 4 {
+                assert_eq!(s.value(0, 0), sheetcore::Value::Number(88.));
+            } else {
+                assert_eq!(
+                    s.value(0, 1),
+                    sheetcore::Value::Number(if row == 2 { 10. } else { 20. })
+                );
+            }
+            assert_eq!(s.rich_vm.len(), usize::from(keep), "{name}");
+            if keep {
+                assert_eq!(vm05::rgb(&file, &disk, 0, 0, 0), vm05::rgb_for(row - 1));
+            }
+            assert_eq!(res["images"], usize::from(keep), "{name}");
+            env.retain_xlsx(&format!("vm-export-{row}-{include}"), &file);
+            assert_eq!(res["rows"], 1);
+            assert_eq!(std::fs::read(&src).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn filtered_export_rejects_only_selected_broken_native_links_without_publishing() {
+        use crate::data_reorder::vm05::{self, Seed};
+        use sheetcore::{fixups, xlsx};
+        let env = crate::test_env::TestEnv::new("vm05-broken");
+        for (case, part, old, new) in [
+            (
+                "absent",
+                "xl/richData/_rels/richValueRel.xml.rels",
+                "../media/image2.png",
+                "../media/missing.png",
+            ),
+            (
+                "foreign",
+                "xl/richData/richValueRel.xml",
+                r#"r:id="rId2""#,
+                r#"xmlns:f="urn:example" f:id="rId2""#,
+            ),
+            (
+                "unknown",
+                "xl/richData/rdrichvaluestructure.xml",
+                r#"t="_localImage""#,
+                r#"t="_unknown""#,
+            ),
+            (
+                "wrong-slot",
+                "xl/richData/rdrichvalue.xml",
+                "<v>1</v><v>5</v>",
+                "<v>19</v><v>5</v>",
+            ),
+        ] {
+            let src = env.path(&format!("{case}.xlsx"));
+            drop(vm05::source(&src, Seed::Band));
+            let xml = String::from_utf8(xlsx::read_part(&src, part).unwrap()).unwrap();
+            assert_eq!(xml.matches(old).count(), 1);
+            fixups::write_parts(&src, &[(part.into(), xml.replace(old, new).into_bytes())])
+                .unwrap();
+            let bytes = std::fs::read(&src).unwrap();
+            let wb = xlsx::load(&src).unwrap();
+            assert_eq!(wb.sheet(0).rich_vm.len(), 3);
+            let out = env.path(case);
+            std::fs::create_dir_all(&out).unwrap();
+            let mut bridge =
+                WorkbookBridge::from_workbook(&wb, 0, &[], Some(OutputDirSpec::new(out.clone())))
+                    .unwrap();
+            let mut export = |name: &str, row: usize, images: bool| {
+                bridge.handle_call(req(
+                    "export_filtered_xlsx",
+                    vec![json!(name), json!([row])],
+                    vec![
+                        ("header_rows", json!(0)),
+                        ("values_only", json!(true)),
+                        ("include_images", json!(images)),
+                    ],
+                ))
+            };
+            let (_, why) = unwrap_err(export("fail.xlsx", 2, true));
+            assert!(why.contains("图片"), "{case}: {why}");
+            assert!(std::fs::read_dir(&out).unwrap().next().is_none());
+            let masked = unwrap_ok(export("no-images.xlsx", 2, false));
+            assert_eq!(masked["images"], 0);
+            assert!(
+                xlsx::load(&out.join("no-images.xlsx"))
+                    .unwrap()
+                    .sheet(0)
+                    .rich_vm
+                    .is_empty()
+            );
+            if case != "unknown" {
+                let ok = unwrap_ok(export("first.xlsx", 1, true));
+                let p = out.join("first.xlsx");
+                assert_eq!(ok["images"], 1);
+                assert_eq!(
+                    vm05::rgb(&p, &xlsx::load(&p).unwrap(), 0, 0, 0),
+                    vm05::rgb_for(0)
+                );
+                assert_eq!(
+                    fixups::parts(&p)
+                        .iter()
+                        .filter(|n| n.starts_with("xl/media/"))
+                        .count(),
+                    1
+                );
+            }
+            assert_eq!(std::fs::read(&src).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn filtered_native_image_uses_the_real_relationship_with_a_foreign_attribute_before_it() {
+        use crate::data_reorder::vm05::{self, Seed};
+        use sheetcore::{fixups, xlsx};
+        let env = crate::test_env::TestEnv::new("vm05-owned");
+        let src = env.path("owned.xlsx");
+        drop(vm05::source(&src, Seed::Rows));
+        let part = "xl/richData/richValueRel.xml";
+        let raw = String::from_utf8(xlsx::read_part(&src, part).unwrap()).unwrap();
+        let tag = r#"<rel r:id="rId2"/>"#;
+        assert_eq!(raw.matches(tag).count(), 1);
+        // 关系次序保留。别名指向蓝色图，名称相同的外来属性为红色，旧的数字索引对应绿色。
+        let new=raw.replace(tag, r#"<rel xmlns:f="urn:other" xmlns:o="http://schemas.openxmlformats.org/officeDocument/2006/relationships" f:id="rId1" o:id="rId3"/>"#);
+        fixups::write_parts(&src, &[(part.into(), new.into_bytes())]).unwrap();
+        let wb = xlsx::load(&src).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut bridge =
+            WorkbookBridge::from_workbook(&wb, 0, &[], Some(OutputDirSpec::new(out.clone())))
+                .unwrap();
+        let response = unwrap_ok(bridge.handle_call(req(
+            "export_filtered_xlsx",
+            vec![json!("second.xlsx"), json!([2])],
+            vec![("header_rows", json!(0)), ("include_images", json!(true))],
+        )));
+        assert_eq!(response["images"], 1);
+        let p = out.join("second.xlsx");
+        let disk = xlsx::load(&p).unwrap();
+        assert_eq!(vm05::rgb(&p, &disk, 0, 0, 0), vm05::rgb_for(2));
+        assert_eq!(disk.sheet(0).value(0, 1), sheetcore::Value::Number(10.));
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+
+    #[test]
+    fn filtered_spill_selection_and_native_pictures_share_one_final_row_map() {
+        use crate::test_env::FixtureSheets as _;
+        use crate::data_reorder::vm05::{self, Seed};
+        use sheetcore::{Cell, CellRef, Value, formula::recalc_all_force as recalc, xlsx};
+        let env = crate::test_env::TestEnv::new("vm05-array-map");
+        let source = env.path("input.xlsx");
+        let mut w = vm05::source(&source, Seed::Rows);
+        w.fixture_sheet_mut(0).set(
+            1,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(2)".into()),
+            },
+        );
+        recalc(&mut w);
+        assert_eq!(w.sheet(0).value(2, 2), Value::Number(2.));
+        assert!(w.sheet(0).spilled.contains(&CellRef::new(2, 2)));
+        let out = env.path("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut bridge =
+            WorkbookBridge::from_workbook(&w, 0, &[], Some(OutputDirSpec::new(out.clone())))
+                .unwrap();
+        for (case, rows, values_only, images, conversions) in [
+            ("full", vec![2usize, 3], false, true, 0),
+            ("full-no-images", vec![2, 3], false, false, 0),
+            ("head", vec![2], false, true, 1),
+            ("tail", vec![3], false, true, 0),
+            ("reverse", vec![3, 2], false, true, 1),
+            ("values", vec![2, 3], true, true, 0),
+            ("values-off", vec![2, 3], true, false, 0),
+        ] {
+            let name = format!("{case}.xlsx");
+            let reply = unwrap_ok(bridge.handle_call(req(
+                "export_filtered_xlsx",
+                vec![json!(name), json!(rows)],
+                vec![
+                    ("header_rows", json!(1)),
+                    ("include_images", json!(images)),
+                    ("values_only", json!(values_only)),
+                ],
+            )));
+            let expected = if images { rows.len() + 1 } else { 0 };
+            assert_eq!(reply["images"], expected, "{case}");
+            assert_eq!(reply["rows"], rows.len() + 1, "{case}");
+            assert_eq!(reply["formulas_as_values"], conversions, "{case}");
+            let p = out.join(name);
+            let mut back = xlsx::load(&p).unwrap();
+            let keep = !values_only && rows == [2, 3];
+            env.retain_xlsx(&format!("vm-filter-{case}"), &p);
+            for round in 0..2 {
+                if round == 1 {
+                    recalc(&mut back);
+                }
+                let sheet = back.sheet(0);
+                assert_eq!(sheet.rich_vm.len(), expected, "{case}/{round}");
+                assert_eq!(sheet.formula_of(1, 2).is_some(), keep, "{case}/{round}");
+                assert_eq!(
+                    sheet.spilled.contains(&CellRef::new(2, 2)),
+                    keep,
+                    "{case}/{round}"
+                );
+                assert_eq!(
+                    sheet.value((rows.len() + 1) as u32, 2),
+                    Value::Empty,
+                    "{case}/{round}"
+                );
+                for (dst, &row) in rows.iter().enumerate() {
+                    let r = dst as u32 + 1;
+                    assert_eq!(
+                        sheet.value(r, 2),
+                        Value::Number((row - 1) as f64),
+                        "{case}/{round}"
+                    );
+                    assert_eq!(
+                        sheet.value(r, 1),
+                        Value::Number(if row == 2 { 10. } else { 30. })
+                    );
+                    if images {
+                        assert_eq!(
+                            vm05::rgb(&p, &back, 0, r, 0),
+                            vm05::rgb_for(row - 1),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1220,7 +1220,7 @@ impl SplitWork {
                     &mut HashSet::new(),
                 );
                 let sheets = sheet_split::build_sheets(&source, &plan, &parts, ctl)?;
-                let mut out = sheet_split::detached_workbook(&book, sheets);
+                let mut out = sheet_split::detached_split_workbook(&book, &source, sheets, ctl)?;
                 out.draft_title = Some(format!("{} 拆分结果", self.source));
                 Ok(SplitOutput::Workbook { book: Box::new(out), rows })
             }

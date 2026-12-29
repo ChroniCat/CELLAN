@@ -4313,6 +4313,181 @@ mod selection_edit_ui_tests {
     }
 
     #[test]
+    fn advanced_filter_392_snapshots_only_the_matched_data_table_output() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{
+            Cell, Value,
+            formula::recalc_all_force,
+            tx::{TxIntent, WorkbookTx},
+            xlsx,
+        };
+        let env = crate::test_env::TestEnv::new("filter-table-tail-392");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+        let num = |v| Cell {
+            value: Value::Number(v),
+            formula: None,
+        };
+        let text = |s: &str| Cell {
+            value: Value::text(s),
+            formula: None,
+        };
+        let sh = app.wb.fixture_sheet_mut(0);
+        sh.set(0, 0, num(1.));
+        sh.set(0, 3, text("Amount"));
+        sh.set(
+            1,
+            3,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=A1*10".into()),
+            },
+        );
+        sh.set(2, 2, num(3.));
+        sh.set(3, 2, num(6.));
+        sh.set(0, 5, text("Amount"));
+        sh.set(1, 5, text(">40"));
+        sh.set(2, 7, num(77.));
+        recalc_all_force(&mut app.wb);
+        let rect = (2, 3, 3, 3);
+        let cells =
+            sheetcore::formula::compute_data_table_snapshot(&app.wb, 0, rect, "=TABLE(,A1)");
+        WorkbookTx::execute(
+            &mut app.wb,
+            TxIntent::DataTable {
+                sheet: 0,
+                out_rect: rect,
+                cells,
+            },
+            (0, 2, 3),
+        )
+        .unwrap();
+        recalc_all_force(&mut app.wb);
+        assert_eq!(app.wb.sheet(0).value(3, 3), Value::Number(60.));
+        app.apply_adv_filter_dlg(&AdvFilterDlg {
+            list_range: "D1:D4".into(),
+            criteria_range: "F1:F2".into(),
+            copy_to: "H1".into(),
+            in_place: false,
+            unique_only: false,
+            msg: String::new(),
+        })
+        .unwrap();
+        let check = |w: &sheetcore::Workbook| {
+            let s = w.sheet(0);
+            assert_eq!(s.value(1, 7), Value::Number(60.));
+            assert!(s.formula_of(1, 7).is_none());
+            assert_eq!(s.value(2, 7), Value::Number(77.));
+            assert!(
+                s.formula_of(3, 3)
+                    .is_some_and(sheetcore::formula::is_table_formula)
+            );
+        };
+        check(&app.wb);
+        assert!(app.apply_undo(false));
+        assert!(app.wb.sheet(0).value(1, 7).is_empty());
+        assert!(app.apply_undo(true));
+        recalc_all_force(&mut app.wb);
+        check(&app.wb);
+        let p = env.path("adv-table-392.xlsx");
+        xlsx::save_atomic(&p, &app.wb).unwrap();
+        let mut reopened = xlsx::load(&p).unwrap();
+        recalc_all_force(&mut reopened);
+        check(&reopened);
+        env.retain_xlsx("adv-table-392", &p);
+    }
+
+    #[test]
+    fn advanced_filter_392_only_selected_results_survive_recalc_and_redo() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{Cell, Value, Workbook, formula::recalc_all_force, xlsx};
+        let env = crate::test_env::TestEnv::new("adv-filter-392");
+        let ctx = egui::Context::default();
+        for (case, rule, items) in [
+            ("all", ">0", &[1., 2.][..]),
+            ("first", "<2", &[1.]),
+            ("last", ">1", &[2.]),
+            ("fixed", ">0", &[1.]),
+        ] {
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            let sh = app.wb.fixture_sheet_mut(0);
+            for col in [0, 5] {
+                sh.set(
+                    0,
+                    col,
+                    Cell {
+                        value: Value::text("Amount"),
+                        formula: None,
+                    },
+                );
+            }
+            sh.set(
+                1,
+                5,
+                Cell {
+                    value: Value::text(rule),
+                    formula: None,
+                },
+            );
+            sh.set(
+                1,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=SEQUENCE(2)".into()),
+                },
+            );
+            if case == "fixed" {
+                sh.arrays
+                    .push((sheetcore::CellRef::new(1, 0), (1, 0, 1, 0)));
+            }
+            sh.set(
+                3,
+                3,
+                Cell {
+                    value: Value::Number(77.0),
+                    formula: None,
+                },
+            );
+            recalc_all_force(&mut app.wb);
+            app.apply_adv_filter_dlg(&AdvFilterDlg {
+                list_range: "A1:A3".into(),
+                criteria_range: "F1:F2".into(),
+                copy_to: "D1".into(),
+                in_place: false,
+                unique_only: false,
+                msg: String::new(),
+            })
+            .unwrap();
+            let check = |w: &Workbook| {
+                let s = w.sheet(0);
+                assert_eq!(s.input_state(2, 0).is_spill_tail(), case != "fixed");
+                for (i, &amount) in items.iter().enumerate() {
+                    assert_eq!(s.value(i as u32 + 1, 3), Value::Number(amount));
+                    assert!(s.formula_of(i as u32 + 1, 3).is_none());
+                }
+                if items.len() == 1 {
+                    assert!(s.value(2, 3).is_empty());
+                }
+                assert_eq!(s.value(3, 3), Value::Number(77.0));
+            };
+            check(&app.wb);
+            assert!(app.apply_undo(false));
+            assert!(app.wb.sheet(0).value(1, 3).is_empty());
+            assert!(app.apply_undo(true));
+            recalc_all_force(&mut app.wb);
+            check(&app.wb);
+            let key = format!("adv392-{case}");
+            let path = env.path(&format!("{key}.xlsx"));
+            xlsx::save_atomic(&path, &app.wb).unwrap();
+            let mut disk = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut disk);
+            check(&disk);
+            env.retain_xlsx(&key, &path);
+        }
+    }
+
+    #[test]
     fn c3_copy_to_adv_filter_preflight_rich_undo_noop_and_collab_broadcast() {
         use sheetcore::protection::{ProtPerms, SheetProtection};
         use sheetcore::richtext::RichRun;

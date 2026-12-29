@@ -31,6 +31,26 @@ impl<'a> ExportRows<'a> {
         }
     }
 
+    pub(super) fn keeps_output(
+        &self,
+        source: &sheetcore::Sheet,
+        at: sheetcore::CellRef,
+        extent: (u32, u32),
+    ) -> bool {
+        let (h, w) = extent;
+        if h == 0 || w == 0 { return false; }
+        let Some(&dest) = self.dest.get(&at.row) else { return false };
+        let Some(last) = at.row.checked_add(h - 1) else { return false };
+        let Some(end) = at.col.checked_add(w - 1) else { return false };
+        if self.run_end[dest as usize] < last || end >= sheetcore::sync::MAX_COLS {
+            return false;
+        }
+        !source.has_pending_spill_invalidation()
+            || !source
+                .iter_rect_views((at.row, at.col, last, end))
+                .any(|(cell, _)| cell != at && !source.spilled.contains(&cell))
+    }
+
     fn map_ref(&self, r: &mut RefExpr) -> Option<()> {
         if r.book.is_some()
             || r.sheet2.is_some()

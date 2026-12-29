@@ -782,7 +782,10 @@ impl Range {
                 c.formula = None;
             }
             let style = sh.style_of(src_r, src_c);
-            if cell.as_ref().is_some_and(|c| !c.is_blank()) || style != 0 {
+            if cell.as_ref().is_some_and(|c| !c.is_blank())
+                || style != 0
+                || sh.explicit_style_of(src_r, src_c).is_some()
+            {
                 out.push((rel_r, rel_c, src_r, cell, style));
             }
         }

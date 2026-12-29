@@ -1049,6 +1049,7 @@ struct PartExtras {
     rich: Vec<((u32, u32), (u32, u32))>,
     links: Vec<((u32, u32), (u32, u32))>,
     notes: Vec<(CellRef, CellRef)>,
+    native: Vec<(u32, CellRef)>,
 }
 
 struct PartBuilder<'a> {
@@ -1089,6 +1090,7 @@ impl<'a> PartBuilder<'a> {
         let src = self.src;
         if src.merges.is_empty()
             && src.rich.is_empty()
+            && src.rich_vm.is_empty()
             && src.hyperlinks.is_empty()
             && src.notes.is_empty()
         {
@@ -1178,6 +1180,9 @@ impl<'a> PartBuilder<'a> {
                 put(&mut self.extras[part as usize], dst);
             }
         };
+        for (&p, &id) in src.rich_vm.iter() {
+            spread(p.row, p.col, &mut |e, dst| e.native.push((id, CellRef::new(dst, p.col))));
+        }
         for &(r, c) in src.rich.keys() {
             spread(r, c, &mut |e, dst| e.rich.push(((r, c), (dst, c))));
         }
@@ -1403,10 +1408,18 @@ impl<'a> PartBuilder<'a> {
         sh.edited = true;
         sh.styles_dirty = true;
 
+        for &(id, to) in &extra.native {
+            sh.copy_native_slot(src, id, to);
+        }
         for &(row, col, (r, c)) in &extra.fills {
             if let Some(view) = src.get_view(r, c) {
                 let formula = view.formula_cow().filter(|f| is_image_formula(f)).map(|f| (*f).into());
                 sh.set(row, col, Cell { value: view.value_owned(), formula });
+                let to = CellRef::new(row, col);
+                sh.rich_vm.remove_if_present(&to);
+                if let Some(&id) = src.rich_vm.get(&CellRef::new(r, c)) {
+                    sh.copy_native_slot(src, id, to);
+                }
             }
             if let Some(id) = src.explicit_style_of(r, c)
                 && sh.explicit_style_of(row, col).is_none()
@@ -1850,6 +1863,21 @@ pub fn detached_workbook(book: &Workbook, mut sheets: Vec<Sheet>) -> Workbook {
     out
 }
 
+/// 拆分至新簿前只迁移入选的格内图片，使用已验证来源。
+pub fn detached_split_workbook(
+    book: &Workbook,
+    src: &Sheet,
+    mut sheets: Vec<Sheet>,
+    ctl: &SplitControl,
+) -> Result<Workbook> {
+    let mut native = crate::xlsx::NativeProjection::default();
+    for sheet in &mut sheets {
+        ctl.check()?;
+        native.detach(book, src, sheet)?;
+    }
+    Ok(detached_workbook(book, sheets))
+}
+
 /// 每组写成一个 XLSX。逐个生成、写完即释放，内存不随文件数增长。
 pub fn export_files(
     book: &Workbook,
@@ -1864,11 +1892,25 @@ pub fn export_files(
     let builder = PartBuilder::new(src, plan, parts);
     ctl.begin(parts.len());
     let failed = Mutex::new(None);
+    let native = Mutex::new(crate::xlsx::NativeProjection::default());
     parallel_map(parts.len(), ctl, |i| {
         if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return;
         }
-        let out = detached_workbook(book, vec![builder.build(i)]);
+        let mut result = builder.build(i);
+        if !result.rich_vm.is_empty()
+            && let Err(e) = native
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detach_file(book, src, &mut result)
+        {
+            failed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(e);
+            return;
+        }
+        let out = detached_workbook(book, vec![result]);
         let path = dir.join(format!("{}.xlsx", stems[i]));
         match crate::xlsx::save(&path, &out) {
             Ok(()) => ctl.step(),

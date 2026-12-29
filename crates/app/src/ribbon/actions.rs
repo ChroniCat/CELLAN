@@ -1996,10 +1996,22 @@ impl SheetApp {
                     .get(self.wb.sheet(self.sheet_idx).style_of(r, c))
                     .clone();
                 let sh = self.wb.sheet(self.sheet_idx);
+                let input = sh.input_state(r, c);
+                let text = match input.input.as_deref().map(|cell| &cell.value) {
+                    Some(sheetcore::model::Value::Text(t)) if input.is_literal() => t.as_ref(),
+                    None if input.is_empty() => "",
+                    _ => {
+                        self.status = crate::i18n::pick(
+                            "富文本只能编辑文字或空白单元格。请选择其他单元格。",
+                            "Rich Text is available only for text or blank cells.",
+                        )
+                        .into();
+                        return;
+                    }
+                };
                 let source_runs = sh.rich.get(&(r, c)).cloned();
                 let runs = source_runs.clone().unwrap_or_else(|| {
-                    let t = self.wb.display_cell(self.sheet_idx, r, c);
-                    vec![sheetcore::richtext::base_run_from_style(t, &cell_st)]
+                    vec![sheetcore::richtext::base_run_from_style(text.to_owned(), &cell_st)]
                 });
                 self.dialogs.cell_sheet.rich_dlg = Some(crate::RichDlg {
                     doc_uid: self.doc_uid,
@@ -2007,6 +2019,7 @@ impl SheetApp {
                     coordinates: sh.coordinate_revision(),
                     source_cell: sh.get(r, c).map(|cell| cell.into_owned()),
                     source_runs,
+                    opened_runs: runs.clone(),
                     r,
                     c,
                     runs,

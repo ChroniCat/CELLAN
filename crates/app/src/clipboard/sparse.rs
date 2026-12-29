@@ -570,6 +570,7 @@ impl SheetApp {
             false,
             None,
         );
+        let Some(spills) = self.projected_clip_spills(true, &plan) else { return };
         let target_rect = (r, c, dest_rows.at(h - 1), c + w - 1);
         if self.rect_overlaps_any_pivot(si, target_rect) {
             self.status = "不能粘贴覆盖数据透视表区域".into();
@@ -578,6 +579,13 @@ impl SheetApp {
         let movement = self.clipboard.clip.as_ref().filter(|clip| clip.cut)
             .map(|clip| super::cut::CutRange::new(clip, &self.wb, si, (r,c),
                 dest_rows.filtered.then(|| (0..h).map(|i|dest_rows.at(i)).collect())));
+        let native = match self.native_bindings_for_paste(&plan, !clip_cut) {
+            Ok(p) => p,
+            Err(message) => {
+                self.status = message.into();
+                return;
+            }
+        };
         if policy.writes_comments() {
             let (clip_notes, clip_threads) = self
                 .clipboard
@@ -586,12 +594,9 @@ impl SheetApp {
                 .map(|clip| self.resolve_clip_notes_for_paste(clip))
                 .unwrap_or_default();
             let dst_sh = self.wb.sheet(si);
-            let dst_has_comments = dest_rows.rects(c, target_rect.3).any(|rect| {
-                let in_rect = |k: &sheetcore::model::CellRef| {
-                    (rect.0..=rect.2).contains(&k.row) && (rect.1..=rect.3).contains(&k.col)
-                };
-                dst_sh.notes.keys().any(in_rect) || dst_sh.threads.keys().any(in_rect)
-            });
+            let dst_has_comments = super::notes::comment_targets(
+                dst_sh, Some(dest_rows.as_mapped()), c, target_rect.3,
+            ).next().is_some();
             let src_has_comments = clip_cut && {
                 let src_sh = self.wb.sheet(clip_sheet);
                 let in_src = |k: &sheetcore::model::CellRef| {
@@ -658,6 +663,7 @@ impl SheetApp {
                         dest, styles, range.book(), clip_rect, &plan, streaming_cow,
                     )
                 }));
+        let write_target_styles = self.write_paste_styles(si, &policy);
         let preserve_protection_flags = policy.writes_styles()
             && self
                 .wb
@@ -680,12 +686,14 @@ impl SheetApp {
             if target_format_needed {
                 req = req.with_format_cells();
             }
+            if native.assigns_picture() { req = req.with_edit_objects(); }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
-            let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
+            let Ok(mut array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
                 return;
             };
+            if let Err(msg) = spills.add_copied_arrays(si, self.wb.sheet(si), &mut array_edit, in_room) { self.status = msg.into(); return; }
             let (sr1, sc1, sr2, sc2) = clip_rect;
             let dr = r as i64 - sr1 as i64;
             let dc = c as i64 - sc1 as i64;
@@ -767,7 +775,7 @@ impl SheetApp {
                 && !policy.evaluates_formulas_to_values()
                 && self.is_cross_doc_clip()
                 && !range.cell_images().is_empty();
-            let room_original = self.room_paste_original(room_columns || carries_cell_images || array_edit.is_some());
+            let room_original = self.room_paste_original(native.changed() || room_columns || carries_cell_images || array_edit.is_some());
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -810,6 +818,16 @@ impl SheetApp {
                         dst_sh.clear_cells_rect(r, c, target_rect.2, target_rect.3);
                     }
                 } else if !preserve_protection_flags {
+                    if policy.writes_styles()
+                        && !in_room
+                        && c == 0
+                        && w == sheetcore::sync::MAX_COLS
+                    {
+                        // Drop old whole-row defaults before the reset creates explicit masks.
+                        for run in dest_rows.as_mapped().runs() {
+                            dst_sh.set_row_style_range(run.phys_start, run.phys_end, 0);
+                        }
+                    }
                     dest_rows.clear(dst_sh, c, target_rect.3, &policy);
                 } else if policy.writes_cells() {
                     for run in dest_rows.as_mapped().runs() {
@@ -881,7 +899,7 @@ impl SheetApp {
             }
             if full_column_styles {
                 self.wb.copy_full_column_styles_from(si, c, src_sh, &range.book().styles, sc1, sc2);
-            } else if policy.writes_styles() && preserve_protection_flags {
+            } else if write_target_styles && preserve_protection_flags {
                 self.wb.paste_protected_deferred_format_runs(
                     si,
                     &before_sheet,
@@ -895,7 +913,7 @@ impl SheetApp {
                     range.visible_rows(),
                     &map_row,
                 );
-            } else if policy.writes_styles() {
+            } else if write_target_styles {
                 let src_styles = &range.book().styles;
                 let mut style_map: Vec<u16> = vec![u16::MAX; src_styles.len()];
                 let mut map_sid = |wb_styles: &mut sheetcore::style::StyleTable, src_sid: u16| -> u16 {
@@ -937,28 +955,28 @@ impl SheetApp {
                         }
                     }
                 }
-                for (&src_r, &rsid) in &src_sh.row_styles {
-                    if rsid == 0 {
-                        continue;
-                    }
-                    let Some(rel_r) = map_row(src_r) else {
+                // In source order a row overrides column defaults. Map runs, not individual
+                // cells. Explicit cell overrides (including General) are copied last.
+                for span in src_sh.row_styles.spans_in_range(sr1, sr2) {
+                    let Some((lo, hi)) = sheetcore::transfer::compact_axis_range(
+                        span.start,
+                        span.end,
+                        (sr1, sr2),
+                        range.visible_rows(),
+                    ) else {
                         continue;
                     };
-                    let mapped = map_sid(&mut self.wb.styles, rsid);
-                    let rr = dest_rows.at(rel_r);
+                    let mapped = map_sid(&mut self.wb.styles, span.style_id);
                     let dst_sh = self.wb.sheet_mut(si);
-                    if c == 0 && w == sheetcore::sync::MAX_COLS {
-                        dst_sh.row_styles.insert(rr, mapped);
-                    } else if mapped != 0 {
-                        dst_sh.set_style_rect(rr, c, rr, c + w - 1, mapped);
-                    } else {
-                        for rel_c in 0..w {
-                            dst_sh.set_style(rr, c + rel_c, mapped);
+                    for (first, last) in dest_rows.as_mapped().physical_runs(lo, hi) {
+                        if !in_room && c == 0 && w == sheetcore::sync::MAX_COLS {
+                            dst_sh.clear_explicit_styles_in_rect(first, c, last, target_rect.3);
+                            dst_sh.set_row_style_range(first, last, mapped);
+                        } else {
+                            dst_sh.set_style_rect(first, c, last, target_rect.3, mapped);
                         }
                     }
                 }
-                // Column-major slab-level style transfer via `visit_rect_style_runs` inside sheetcore:
-                // zero per-cell heap allocations and preserves `StyleColumn::Uniform` slabs.
                 drop(map_sid);
                 let vis_rows_slice = range.visible_rows();
                 self.wb.paste_deferred_style_runs_from(
@@ -974,9 +992,7 @@ impl SheetApp {
                     &mut style_map,
                 );
             }
-            if self.clipboard.clip_metadata_captured {
-                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
-            }
+            self.install_copied_character_data(&plan, self.clipboard.clip_metadata_captured, &native);
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(
@@ -998,9 +1014,7 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
-            if let Some(edit) = &array_edit {
-                self.wb.apply_array_edits(std::slice::from_ref(edit));
-            }
+            self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             if let Some(original) = room_original {
                 if let Some(cb) = cross_book.as_ref() {
                     let _ = self.stage_cross_book_cell_images(cb);
@@ -1072,12 +1086,14 @@ impl SheetApp {
             if target_format_needed {
                 req = req.with_format_cells();
             }
+            if native.assigns_picture() { req = req.with_edit_objects(); }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
-            let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
+            let Ok(mut array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
                 return;
             };
+            if let Err(msg) = spills.add_copied_arrays(si, self.wb.sheet(si), &mut array_edit, in_room) { self.status = msg.into(); return; }
             let (sr1, sc1, _, _) = clip_rect;
             let dr = r as i64 - sr1 as i64;
             let dc = c as i64 - sc1 as i64;
@@ -1202,9 +1218,7 @@ impl SheetApp {
                     self.wb.sheet_mut(si).set_style(rr, cc, mapped_sid);
                 }
             }
-            if self.clipboard.clip_metadata_captured {
-                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
-            }
+            self.install_copied_character_data(&plan, self.clipboard.clip_metadata_captured, &native);
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
@@ -1216,9 +1230,7 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
-            if let Some(edit) = &array_edit {
-                self.wb.apply_array_edits(std::slice::from_ref(edit));
-            }
+            self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             let img_stage = cross_book
                 .as_ref()
                 .and_then(|cb| self.stage_cross_book_cell_images(cb));
@@ -1270,9 +1282,18 @@ impl SheetApp {
 
         let max_keys = sheetcore::undo::MAX_DENSE_RECT_KEYS;
         let mut target_coord_set: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for (rel_r, rel_c, _, cell_opt, src_sid) in &sparse_entries {
+        let transfers_style = |source_row: u32, rel_col: u32, id: u16| {
+            write_target_styles
+                && (id != 0
+                    || range
+                        .book()
+                        .sheet(0)
+                        .explicit_style_of(source_row, clip_rect.1 + rel_col)
+                        .is_some())
+        };
+        for (rel_r, rel_c, src_r, cell_opt, src_sid) in &sparse_entries {
             if (policy.writes_cells() && cell_opt.is_some())
-                || (policy.writes_styles() && *src_sid != 0)
+                || transfers_style(*src_r, *rel_c, *src_sid)
             {
                 target_coord_set.insert((dest_rows.at(*rel_r), c + *rel_c));
             }
@@ -1352,12 +1373,13 @@ impl SheetApp {
             let src_rects = if !clip_filtered { vec![clip_rect] } else { Vec::new() };
             req = req.with_source_clear(src_si, src_keys.clone(), src_rects, src_fmt_needed);
         }
+        if native.assigns_picture() { req = req.with_edit_objects(); }
         let preflight_label = if cut_keys.is_some() { "剪切粘贴" } else { "粘贴" };
         if !self.preflight_paste_access(&req, preflight_label) {
             return;
         }
         let array_plan = match super::cut::ArrayPaste::plan(
-            &self.wb, si, movement.as_ref(), &policy, &[], &req.content_rects,
+            &self.wb, si, movement.as_ref(), &policy, &spills, in_room, &[], &req.content_rects,
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -1438,7 +1460,7 @@ impl SheetApp {
             && self.is_cross_doc_clip()
             && !range.cell_images().is_empty();
         let room_original = self.room_paste_original(
-            clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
+            native.changed() || clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
         );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -1465,6 +1487,14 @@ impl SheetApp {
             .iter()
             .map(|(&sheet, keys)| (sheet, sheetcore::undo::capture(self.wb.sheet(sheet), sheet, keys)))
             .collect();
+        let cache_results = !in_room
+            && self.wb.calc_manual
+            && (movement.is_some() || !spills.is_empty() || arrays_changed);
+        let results_before =
+            cache_results.then(|| sheetcore::undo::PasteResults::capture(&self.wb, &before));
+        if write_target_styles || clip_cut {
+            move_refs.capture_inherited_styles(&self.wb, &before);
+        }
         let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
 
         if let Some((src_si, ref src_keys)) = cut_keys {
@@ -1476,6 +1506,10 @@ impl SheetApp {
                 .is_some_and(|p| p.sheet);
             let mut src_prot_cache: HashMap<(bool, bool, u16), u16> = HashMap::new();
             for &(rr, cc) in src_keys {
+                if src_si == si && policy.writes_styles() && target_coord_set.contains(&(rr, cc)) {
+                    // Destination clearing below preserves inherited bindings.
+                    continue;
+                }
                 if src_protected {
                     self.wb
                         .clear_cell_preserving_protection(src_si, rr, cc, &mut src_prot_cache);
@@ -1485,7 +1519,7 @@ impl SheetApp {
                 self.wb.sheet_mut(src_si).set_style(rr, cc, 0);
             }
         }
-        let old_styles_for_prot: HashMap<(u32, u32), u16> = if preserve_protection_flags {
+        let old_styles_for_prot: HashMap<(u32, u32), u16> = if write_target_styles && preserve_protection_flags {
             let dst_sh = self.wb.sheet(si);
             target_coord_set
                 .iter()
@@ -1499,9 +1533,9 @@ impl SheetApp {
             si,
             &target_coord_set,
             policy.writes_cells(),
-            policy.writes_styles(),
+            write_target_styles,
         );
-        if preserve_protection_flags {
+        if !old_styles_for_prot.is_empty() {
             self.wb.apply_protected_format_reset_cells(si, &old_styles_for_prot);
         }
 
@@ -1547,8 +1581,11 @@ impl SheetApp {
                     self.wb.sheet_mut(si).set_with_dynamic_declaration(rr, cc, cell, declared);
                 }
             }
-            if policy.writes_styles() && src_sid != 0 {
+            if transfers_style(src_r, rel_c, src_sid) {
                 let mapped_sid = *style_map.entry(src_sid).or_insert_with(|| {
+                    if src_sid == 0 {
+                        return 0;
+                    }
                     let src_styles = &range.book().styles;
                     self.wb
                         .styles
@@ -1563,15 +1600,13 @@ impl SheetApp {
                 } else {
                     mapped_sid
                 };
-                self.wb.sheet_mut(si).set_style(rr, cc, mapped_sid);
+                self.wb.apply_paste_style(si, rr, cc, mapped_sid, &move_refs);
             }
         }
 
         self.wb.apply_move_formula_rewrites(&rewrites);
         let names_changed = move_refs.replay(&mut self.wb, true);
-        if copy_runs {
-            plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
-        }
+        self.install_copied_character_data(&plan, copy_runs, &native);
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
@@ -1606,8 +1641,9 @@ impl SheetApp {
         deferred_note_edit.links = cut_links;
         if movement.is_none() {
             deferred_note_edit.vm.extend(before_runs.finish_native(&self.wb));
+            native.record_new(&mut deferred_note_edit);
         }
-        self.install_paste_arrays(si, array_plan, &mut move_refs);
+        self.install_paste_arrays(si, array_plan, &spills, &mut move_refs);
         if let Some(original) = room_original {
             if let Some(cb) = cross_book.as_ref() {
                 let _ = self.stage_cross_book_cell_images(cb);
@@ -1636,6 +1672,7 @@ impl SheetApp {
         };
         let mut deltas = Vec::new();
         let mut touched = Vec::new();
+        let result_pair = results_before.map(|old| (old, sheetcore::undo::PasteResults::capture(&self.wb, &before)));
         for (sheet, captured) in before {
             let changes = sheetcore::undo::finish(captured, self.wb.sheet(sheet));
             if !changes.is_empty() {
@@ -1644,6 +1681,9 @@ impl SheetApp {
                 }
                 deltas.extend(changes);
             }
+        }
+        if (!deltas.is_empty() || arrays_changed) && let Some((old, new)) = result_pair {
+            move_refs.record_paste_results(old, new);
         }
         let img_stage = (!deltas.is_empty())
             .then(|| {

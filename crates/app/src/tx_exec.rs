@@ -2303,6 +2303,59 @@ impl SheetApp {
         self.finish_post_mutation_effects(&scope, false, true, false, None);
     }
 
+    /// Check the exact metadata transition before installing a CSE or a data table.
+    /// A formula-only replacement at the same registration needs no metadata packet.
+    pub(crate) fn preflight_array_registration(
+        &mut self,
+        registration: &sheetcore::undo::ArrayEdit,
+        feature: &str,
+    ) -> Result<Vec<(sheetcore::CellRef, sheetcore::transfer::Rect)>, String> {
+        let sheet = registration.sheet;
+        let before = sheetcore::tx::canonical_legacy_arrays(&registration.before);
+        let after = sheetcore::tx::canonical_legacy_arrays(&registration.after);
+        if before == after {
+            return Ok(before);
+        }
+        let kind = SheetMetaKind::LegacyArrays { before: before.clone(), after };
+        if self.doc.collab.room_lost
+            || self.net.as_ref().is_some_and(|net| !net.is_live() || (!net.hosting && !self.doc.collab.joined_doc))
+        {
+            let msg = format!("协作连接尚未就绪或已中断，暂无法同步{feature}");
+            self.set_status_warn(msg.clone());
+            return Err(msg);
+        }
+        if let Some(net) = self.net.as_ref() {
+            if !net.supports_peer_eq_meta() {
+                let msg = format!("当前协作房间存在旧版客户端，暂不支持实时同步{feature}，请升级客户端后再试");
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+            if !net.can_send_peer_eq_meta(sheet, &kind) {
+                let msg = format!("{feature}数组区域超出协作同步单帧限制或连接不可用，已取消修改");
+                self.set_status_warn(msg.clone());
+                return Err(msg);
+            }
+        }
+        if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
+            self.set_status_warn(err);
+            return Err(err.to_owned());
+        }
+        Ok(before)
+    }
+
+    /// The editor evaluates the formula before sending its room operations,
+    /// sharing the interactive deadline with the dependency refresh.
+    pub(crate) fn commit_editor_array_tx(
+        &mut self,
+        action: sheetcore::undo::Action,
+        refs: sheetcore::undo::MoveReferences,
+        runs: sheetcore::undo::NoteUndoEdit,
+    ) {
+        self.commit_action_with_refs_and_sync(
+            action, Some(runs), refs, true, RecalcScope::None, true, &[], false,
+        );
+    }
+
     pub(crate) fn sync_legacy_arrays_meta(
         &mut self,
         sheet: usize,
@@ -2388,54 +2441,12 @@ impl SheetApp {
                 return Err(msg);
             }
         }
-        let before_arrays = self
-            .wb
-            .capture_legacy_arrays_canonical(sheet)
-            .ok_or_else(|| "目标工作表不存在".to_string())?;
-        let mut after_arrays = before_arrays.clone();
-        let anchor = sheetcore::model::CellRef::new(or1, oc1);
-        after_arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
-            if a == anchor {
-                return false;
-            }
-            let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
-            let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
-            !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
-        });
-        after_arrays.push((anchor, out_rect));
-        after_arrays.sort_unstable_by_key(|&(a, rect)| (a.row, a.col, rect));
-        if before_arrays != after_arrays {
-            let kind = SheetMetaKind::LegacyArrays {
-                before: before_arrays.clone(),
-                after: after_arrays,
-            };
-            if let Some(net) = self.net.as_ref() {
-                if self.doc.collab.room_lost
-                    || !net.is_live()
-                    || (!net.hosting && !self.doc.collab.joined_doc)
-                {
-                    let msg = "协作连接尚未就绪或已中断，暂无法同步模拟运算表".to_string();
-                    self.set_status_warn(msg.clone());
-                    return Err(msg);
-                }
-                if !net.supports_peer_eq_meta() {
-                    let msg = "当前协作房间存在旧版客户端，暂不支持实时同步模拟运算表，请升级客户端后再试"
-                        .to_string();
-                    self.set_status_warn(msg.clone());
-                    return Err(msg);
-                }
-                if !net.can_send_peer_eq_meta(sheet, &kind) {
-                    let msg = "模拟运算表数组区域超出协作同步单帧限制或连接不可用，已取消修改"
-                        .to_string();
-                    self.set_status_warn(msg.clone());
-                    return Err(msg);
-                }
-            }
-            if let Err(err) = self.wb.sheet_meta_admission(sheet, &kind) {
-                self.set_status_warn(err);
-                return Err(err.to_owned());
-            }
-        }
+        let registration = sheetcore::undo::ArrayEdit::plan_registration(sheet, self.wb.sheet(sheet), out_rect)
+            .map_err(|why| {
+                self.status = format!("{why}，不能{label}");
+                self.status.clone()
+            })?;
+        let before_arrays = self.preflight_array_registration(&registration, "模拟运算表")?;
         let was_shared_only = self.only_shared_cell_edits();
         let intent = TxIntent::DataTable {
             sheet,
@@ -4403,8 +4414,7 @@ impl SheetApp {
             return None;
         }
         let mut action = action;
-        let precision_changed = self.wb.normalize_displayed_delta_inputs(&mut action.deltas);
-        let recalc = if refs.changes_arrays() || precision_changed {
+        let recalc = if self.wb.normalize_displayed_delta_inputs(&mut action.deltas) {
             RecalcScope::Full
         } else {
             recalc
@@ -4423,7 +4433,7 @@ impl SheetApp {
             .unwrap_or_default();
         let note_sync = if broadcast_notes { notes.clone() } else { None };
         let before_id = self.undo.top_undo_id();
-        if !refs.is_empty() || notes.is_some() {
+        if !refs.is_empty() || refs.has_inherited_styles() || notes.is_some() {
             self.undo.push_with_move_references(action, notes, refs);
         } else {
             self.undo.push(action);
@@ -4496,6 +4506,7 @@ impl SheetApp {
         recalc: RecalcScope,
         invalidate_render_caches: bool,
     ) -> Option<u64> {
+        let recalc = if refs.changes_arrays() { RecalcScope::Full } else { recalc };
         self.commit_action_with_refs_and_sync(
             action,
             notes,
@@ -4522,6 +4533,7 @@ impl SheetApp {
         broadcast_cells: &[(usize, u32, u32)],
         broadcast_notes: bool,
     ) -> Option<u64> {
+        let recalc = if refs.changes_arrays() { RecalcScope::Full } else { recalc };
         self.commit_action_with_refs_and_sync(
             action,
             notes,

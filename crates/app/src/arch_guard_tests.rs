@@ -2115,19 +2115,17 @@ const SHEET_GET_MUT_2ARG_BASELINE: &[(&str, usize)] = &[];
 /// 注：`push_structure`、`push_chart_edit`、`push_pivot_edit`、`push_meta` 在所有非 `tx_exec.rs` 文件中
 /// 始终保持全局 0 容忍，不受本表放行。
 const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/cell_edit.rs", 1),
     ("crates/app/src/cell_shift.rs", 2),
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/headless_probes.rs", 2),
-    ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/table_growth.rs", 1),
 ];
 
 /// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（M5 收官压降至 122 处；
 /// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
-    ("crates/app/src/cell_edit.rs", 2),
+    ("crates/app/src/cell_edit.rs", 1),
     ("crates/app/src/cell_edit_ops.rs", 3),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/collaboration/events.rs", 4),
@@ -2140,7 +2138,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/pivot_ui/slicer_ui.rs", 1),
     ("crates/app/src/recovery/panel.rs", 1), // RestoreWorker::load 恢复快照标记 dirty
     ("crates/app/src/small_dialogs/cell_sheet.rs", 2),
-    ("crates/app/src/small_dialogs/what_if_formula.rs", 2),
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/structural_ops.rs", 2),
     ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 1),
@@ -2159,10 +2157,10 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/chart_ui.rs", 5),
     ("crates/app/src/clipboard/notes.rs", 5),
     ("crates/app/src/clipboard/office.rs", 4),
-    ("crates/app/src/clipboard/paste.rs", 11),
+    ("crates/app/src/clipboard/paste.rs", 10),
     ("crates/app/src/clipboard/rules.rs", 2),
     ("crates/app/src/clipboard/run_history.rs", 1),
-    ("crates/app/src/clipboard/sparse.rs", 19),
+    ("crates/app/src/clipboard/sparse.rs", 18),
     ("crates/app/src/clipboard/special.rs", 5),
     ("crates/app/src/collaboration/events.rs", 10),
     ("crates/app/src/collaboration/rejoin.rs", 2),
@@ -2184,7 +2182,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/recalc_sched.rs", 1),
     ("crates/app/src/small_dialogs/cell_sheet.rs", 6),
     ("crates/app/src/small_dialogs/review_security.rs", 2),
-    ("crates/app/src/small_dialogs/what_if_formula.rs", 4), // 含 1 处后台单变量求解闭包参数 |wb|
+    ("crates/app/src/small_dialogs/what_if_formula.rs", 3), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/structural_ops.rs", 3),
     ("crates/app/src/validation.rs", 2),

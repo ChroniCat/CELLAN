@@ -3,6 +3,7 @@ mod conditional_paste;
 pub use conditional_paste::{ConditionalPastePatch, PortableMoveRange};
 mod merge_history;
 mod overlay;
+mod native;
 use merge_history::MergeHistory;
 pub use overlay::{
     CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES,
@@ -39,6 +40,12 @@ type Rect = (u32, u32, u32, u32);
 const MAX_ENTRIES: usize = 200_000;
 /// Maximum number of cell entries permitted in a single `ConditionalPastePatch` room transaction.
 pub const MAX_CONDITIONAL_PASTE_ENTRIES: usize = MAX_ENTRIES;
+
+/// VM positions on the wire must refer to the shared OOXML catalogue.
+/// Local handles remain valid for offline editing, undo and saving only.
+pub(crate) fn portable_native_slot(id: u32) -> bool {
+    id != 0 && !crate::xlsx::transient_native_handle(id)
+}
 
 pub(crate) fn valid_point(r: u32, c: u32) -> bool {
     r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS
@@ -100,6 +107,18 @@ impl ShiftValue {
             .filter(|_| formula.is_none())
             .map_or(ValueWire::Empty, |c| (&c.value).into());
         Self { value, formula }
+    }
+
+    // Resolve a portable formula against the book whose retained result it moves.
+    // Automatic calculation stays independent of each client's evaluation schedule.
+    fn carry_manual_result(&mut self, sh: &Sheet, row: u32, col: u32) {
+        if self.formula.is_some() {
+            self.value = ValueWire::from(&sh.value(row, col));
+        }
+    }
+
+    fn same_authored(&self, other: &Self) -> bool {
+        self.formula == other.formula && (self.formula.is_some() || self.value == other.value)
     }
 
     pub(crate) fn read_authored(sheet: &Sheet, row: u32, col: u32) -> Self {
@@ -669,9 +688,7 @@ impl ShiftCell {
         };
         let actual = ShiftValue::read_authored(sh, self.row, self.col);
         let expected = pick(&self.before, &self.after, !forward);
-        if !(actual.formula == expected.formula
-            && (actual.formula.is_some() || actual.value == expected.value))
-        {
+        if !actual.same_authored(expected) {
             return false;
         }
         let id = sh.explicit_style_of(self.row, self.col);
@@ -1327,6 +1344,8 @@ pub struct CellShiftPatch {
     pub merges: Vec<ShiftPoint<Option<Rect>>>,
     merge_history: MergeHistory,
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vm: Vec<native::Binding>,
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     foreign_links: Vec<ForeignLinkChange>,
@@ -1334,6 +1353,9 @@ pub struct CellShiftPatch {
     ignored_errors: Vec<ShiftPoint<bool>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_dynamic: Vec<ShiftPoint<bool>>,
+    // Cell ordinals for in-place rewrites (including other sheets), not another copy of formulas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stationary_dynamic: Vec<u32>,
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1367,6 +1389,8 @@ struct CellShiftPatchWire {
     merges: Vec<ShiftPoint<Option<Rect>>>,
     merge_history: MergeHistory,
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
+    #[serde(default)]
+    vm: Vec<native::Binding>,
     links: Vec<ShiftPoint<Option<Hyperlink>>>,
     #[serde(default)]
     foreign_links: Vec<ForeignLinkChange>,
@@ -1374,6 +1398,8 @@ struct CellShiftPatchWire {
     ignored_errors: Vec<ShiftPoint<bool>>,
     #[serde(default)]
     declared_dynamic: Vec<ShiftPoint<bool>>,
+    #[serde(default)]
+    stationary_dynamic: Vec<u32>,
     cf: Vec<RuleChange<crate::cf::CfBlock>>,
     dv: Vec<RuleChange<DataValidation>>,
     #[serde(default)]
@@ -1408,10 +1434,12 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             merges: w.merges,
             merge_history: w.merge_history,
             rich: w.rich,
+            vm: w.vm,
             links: w.links,
             foreign_links: w.foreign_links,
             ignored_errors: w.ignored_errors,
             declared_dynamic: w.declared_dynamic,
+            stationary_dynamic: w.stationary_dynamic,
             cf: w.cf,
             dv: w.dv,
             target_cf: w.target_cf,
@@ -1424,6 +1452,12 @@ impl From<CellShiftPatchWire> for CellShiftPatch {
             names: w.names,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShiftRequestError {
+    Changed,
+    NeedsUpgrade,
 }
 
 impl CellShiftPatch {
@@ -1447,6 +1481,49 @@ impl CellShiftPatch {
         CellShift::new(self.rect, direction, self.insert)
     }
 
+    pub fn needs_native_shift(&self) -> bool {
+        !self.vm.is_empty() || !self.stationary_dynamic.is_empty() || self.carries_formula_values()
+    }
+
+    /// A legacy host may omit a same-text movement, all manual caches,
+    /// or the unchanged declaration of a formula outside the moving band.
+    /// An incoming commit is already ordered, so it cannot be fixed locally.
+    pub fn incomplete_legacy_replay(&self, wb: &Workbook) -> bool {
+        if self.needs_native_shift() {
+            return true;
+        }
+        if self.cells.iter().any(|c| {
+            self.stationary_rewrite(c) && wb.sheets.get(c.sheet).is_some_and(|sh| {
+                sh.is_declared_dynamic_formula(c.row, c.col)
+            })
+        }) {
+            return true;
+        }
+        let (Some(sh), Some(ray)) = (wb.sheets.get(self.sheet), self.operation().moving_ray())
+        else {
+            return true;
+        };
+        if !sh.rich_vm.is_empty() && sh.rich_vm.keys().any(|k| native::inside(ray, k.row, k.col)) {
+            return true;
+        }
+        wb.calc_manual
+            && (self
+                .cells
+                .iter()
+                .any(|c| c.before.formula.is_some() || c.after.formula.is_some())
+                || sh.iter_rect_views(ray).any(|(_, v)| v.has_formula()))
+    }
+
+    fn stationary_rewrite(&self, c: &ShiftCell) -> bool {
+        c.before.formula.is_some()
+            && c.after.formula.is_some()
+            && (self.sheet != c.sheet
+                || self
+                    .operation()
+                    .moving_ray()
+                    .is_none_or(|rect| !native::inside(rect, c.row, c.col)))
+    }
+
     pub fn referenced_sheets(&self) -> Vec<usize> {
         let mut sheets = BTreeSet::new();
         sheets.insert(self.sheet);
@@ -1460,6 +1537,13 @@ impl CellShiftPatch {
         sheets.extend(self.foreign_links.iter().map(|l| l.sheet));
         sheets.extend(self.names.iter().filter_map(|n| n.scope));
         sheets.into_iter().collect()
+    }
+
+    /// The wire carries formula caches only on manual shifts. Older peers reject
+    /// a ShiftValue containing a formula together with its nonempty result.
+    pub fn carries_formula_values(&self) -> bool {
+        self.cells.iter().any(|c| [&c.before, &c.after].into_iter()
+            .any(|v| v.formula.is_some() && !matches!(v.value, ValueWire::Empty)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1502,6 +1586,8 @@ impl CellShiftPatch {
                 .sum::<usize>()
             + self.merges.capacity() * size_of::<ShiftPoint<Option<Rect>>>()
             + self.merge_history.estimated_bytes()
+            + self.stationary_dynamic.capacity() * size_of::<u32>()
+            + self.vm.capacity() * size_of::<native::Binding>()
             + self.rich.capacity() * size_of::<ShiftPoint<Option<Vec<RichRun>>>>()
             + self
                 .rich
@@ -1619,6 +1705,8 @@ impl CellShiftPatch {
             + self.merges.len()
             + self.merge_history.extra_entries()
             + self.rich.len()
+            + self.stationary_dynamic.len()
+            + self.vm.len()
             + self.links.len()
             + self.foreign_links.len()
             + self.ignored_errors.len()
@@ -1650,7 +1738,7 @@ impl CellShiftPatch {
             && valid_style_palette(&self.style_palette)
             && self.cells.iter().all(|c| {
                 c.sheet < max_sheet
-                    && conditional_paste::valid_cell_with_palette(c, &self.style_palette, false)
+                    && conditional_paste::valid_cell_with_palette(c, &self.style_palette, true)
             })
             && valid_changes(&self.notes, valid_note)
             && valid_changes(&self.threads, valid_thread)
@@ -1671,6 +1759,9 @@ impl CellShiftPatch {
                 })
             }
             && valid_changes(&self.rich, |_, _, _| true)
+            && self.stationary_dynamic.windows(2).all(|w| w[0] < w[1])
+            && self.stationary_dynamic.iter().all(|&i| self.cells.get(i as usize).is_some_and(|c| self.stationary_rewrite(c)))
+            && native::valid(self.sheet, &self.vm, &self.cells, self.operation().moving_ray())
             && self
                 .ignored_errors
                 .iter()
@@ -1789,11 +1880,13 @@ impl CellShiftPatch {
             return None;
         }
         let rich = changes(&wb.sheets[sheet].rich, &result.sheets[sheet].rich);
+        let vm = native::between(&wb.sheets[sheet], &result.sheets[sheet], op.moving_ray())?;
         // A shift can replace only the runs of two equal text values. Carry
         // their cell clocks as well so an optimistic later edit wins on replicas.
         let rich_keys: BTreeSet<_> = rich
             .iter()
             .map(|p| CellRef::new(p.row, p.col))
+            .chain(vm.iter().filter(|p| p.before != p.after).map(|p| CellRef::new(p.row, p.col)))
             .collect();
         let fwd_tx = crate::transform::CoordTransform::from_cell_shift(sheet, &op);
         let declared_dynamic = {
@@ -1831,10 +1924,12 @@ impl CellShiftPatch {
             notes: Vec::new(),
             threads: Vec::new(),
             rich,
+            vm,
             links: Vec::new(),
             foreign_links: Vec::new(),
             ignored_errors: Vec::new(),
             declared_dynamic,
+            stationary_dynamic: Vec::new(),
             merges: Vec::new(),
             cf: Vec::new(),
             dv: Vec::new(),
@@ -1851,6 +1946,10 @@ impl CellShiftPatch {
         for participant in CoordParticipant::ALL {
             patch.diff_participant(participant, wb, &result, sheet, &rich_keys)?;
         }
+        patch.stationary_dynamic = patch.cells.iter().enumerate()
+            .filter(|(_, c)| patch.stationary_rewrite(c)
+                && wb.sheet(c.sheet).is_declared_dynamic_formula(c.row, c.col))
+            .map(|(i, _)| i as u32).collect();
         patch.sheet_names = patch
             .referenced_sheets()
             .into_iter()
@@ -1878,6 +1977,18 @@ impl CellShiftPatch {
                     a.cells().diff_into_journal(b.cells(), &mut touched);
                     a.styles.diff_into_journal(&b.styles, &mut touched);
                     if idx == sheet {
+                        if wb.calc_manual {
+                            for key in crate::structural::CellShift::shifted_manual_results(
+                                a.cells(),
+                                b,
+                                self.operation().moving_ray()?,
+                            ) {
+                                touched.insert(key);
+                                if touched.len() > MAX_ENTRIES {
+                                    return None;
+                                }
+                            }
+                        }
                         for &key in rich_keys {
                             touched.insert(key);
                         }
@@ -1903,8 +2014,12 @@ impl CellShiftPatch {
                     coords.sort_unstable();
                     for key in coords {
                         let (row, col) = (key.row, key.col);
-                        let (before, after) =
+                        let (mut before, mut after) =
                             (ShiftValue::read(a, row, col), ShiftValue::read(b, row, col));
+                        if wb.calc_manual {
+                            before.carry_manual_result(a, row, col);
+                            after.carry_manual_result(b, row, col);
+                        }
                         let (old_id, new_id) =
                             (a.explicit_style_of(row, col), b.explicit_style_of(row, col));
                         if before == after
@@ -2159,10 +2274,24 @@ impl CellShiftPatch {
     /// A guest may lack the host's private source configuration, names, or base-file charts.
     /// Derive those changes on the host, and verify every other field byte-for-byte.
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
+        self.canonical_forward_for_room(wb, true).ok()
+    }
+
+    /// A previous-generation sender cannot advertise fields it never wrote.
+    /// Check what the host actually needs, before comparing the two payloads.
+    pub fn canonical_forward_for_room(
+        &self,
+        wb: &Workbook,
+        native_shift: bool,
+    ) -> Result<Self, ShiftRequestError> {
+        use ShiftRequestError::{Changed, NeedsUpgrade};
         if !self.wire_valid() {
-            return None;
+            return Err(Changed);
         }
-        let mut canonical = Self::prepare(wb, self.sheet, self.operation())?;
+        let mut canonical = Self::prepare(wb, self.sheet, self.operation()).ok_or(Changed)?;
+        if !native_shift && canonical.needs_native_shift() {
+            return Err(NeedsUpgrade);
+        }
         let host_sources: HashMap<_, _> = canonical.sources.iter().map(|s| (&s.name, s)).collect();
         if self.sources.len() > host_sources.len()
             || self
@@ -2170,7 +2299,7 @@ impl CellShiftPatch {
                 .iter()
                 .any(|s| host_sources.get(&s.name) != Some(&s))
         {
-            return None;
+            return Err(Changed);
         }
         // A guest joining without the base file may only know a subset of names or charts.
         let host_names: HashMap<_, _> = canonical
@@ -2184,7 +2313,7 @@ impl CellShiftPatch {
                 .iter()
                 .any(|n| host_names.get(&(n.scope, &n.name)) != Some(&n))
         {
-            return None;
+            return Err(Changed);
         }
         let host_charts: HashMap<_, _> = canonical
             .charts
@@ -2199,7 +2328,7 @@ impl CellShiftPatch {
                     host_charts.get(&(c.sheet, c.index)).is_none_or(|host| !c.is_known_part_of(host))
                 })
         {
-            return None;
+            return Err(Changed);
         }
         let host_tb_links: HashMap<_, _> = canonical
             .textbox_links
@@ -2212,13 +2341,13 @@ impl CellShiftPatch {
                 .iter()
                 .any(|t| host_tb_links.get(&(t.sheet, t.index)) != Some(&t))
         {
-            return None;
+            return Err(Changed);
         }
         let expected_sheet_names = self
             .referenced_sheets()
             .into_iter()
             .map(|idx| wb.sheets.get(idx).map(|s| (idx, s.name.clone())))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>().ok_or(Changed)?;
         let sheet_names = std::mem::replace(&mut canonical.sheet_names, expected_sheet_names);
         let names = std::mem::replace(&mut canonical.names, self.names.clone());
         let sources = std::mem::replace(&mut canonical.sources, self.sources.clone());
@@ -2229,7 +2358,7 @@ impl CellShiftPatch {
         // order of the palette itself has no bearing on the request.
         let palette = std::mem::replace(&mut canonical.style_palette, self.style_palette.clone());
         if canonical != *self {
-            return None;
+            return Err(Changed);
         }
         canonical.style_palette = palette;
         canonical.sheet_names = sheet_names;
@@ -2237,7 +2366,7 @@ impl CellShiftPatch {
         canonical.names = names;
         canonical.charts = charts;
         canonical.textbox_links = textbox_links;
-        Some(canonical)
+        Ok(canonical)
     }
 
     pub fn can_install(&self, wb: &Workbook) -> bool {
@@ -2383,8 +2512,17 @@ impl CellShiftPatch {
         let sheet = &wb.sheets[self.sheet];
         match participant {
             P::CellsAndStyles => {
-                let cells_ok = self.cells.iter().all(|c| {
+                let cells_ok = self.cells.iter().enumerate().all(|(index,c)| {
                     let sh = &wb.sheets[c.sheet];
+                    if self.stationary_rewrite(c)
+                        && sh.is_declared_dynamic_formula(c.row, c.col)
+                            != self
+                                .stationary_dynamic
+                                .binary_search(&(index as u32))
+                                .is_ok()
+                    {
+                        return false;
+                    }
                     let id = sh.explicit_style_of(c.row, c.col);
                     let extras = id
                         .map(|id| StyleExtras::read(wb, id))
@@ -2394,7 +2532,7 @@ impl CellShiftPatch {
                         && (c.sheet != self.sheet || !rich_changes.contains(&(c.row, c.col)));
                     let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
                     !new_rich
-                        && ShiftValue::read(sh, c.row, c.col) == *pick(&c.before, &c.after, !forward)
+                        && ShiftValue::read(sh, c.row, c.col).same_authored(pick(&c.before, &c.after, !forward))
                         && id.map(|i| wb.styles.get(i)) == exp_st
                         && extras.as_ref() == exp_ex
                 });
@@ -2442,6 +2580,7 @@ impl CellShiftPatch {
             }
             P::RichAndHyperlinks => {
                 if !map_matches(&sheet.rich, &self.rich, forward)
+                    || !native::matches(sheet, &self.vm, forward, effective_op.moving_ray())
                     || !map_matches(&sheet.hyperlinks, &self.links, forward)
                 {
                     return false;
@@ -2913,6 +3052,43 @@ impl CellShiftPatch {
         allow_missing || existing.is_empty()
     }
 
+    /// Apply a winning write. References on other sheets and outside the moving
+    /// band change text in place. Their declarations do not move with the ray.
+    /// The moving target's declarations are replayed by replay_metadata_for_cells.
+    pub fn install_cell_input(
+        &self,
+        sh: &mut Sheet,
+        c: &ShiftCell,
+        next: Cell,
+        carries_results: bool,
+    ) -> bool {
+        if sh.get(c.row, c.col).map_or_else(
+            || next.is_blank(),
+            |old| {
+                old.same_input(&next)
+                    && (!carries_results || next.formula.is_none() || old.value == next.value)
+            },
+        ) {
+            return false;
+        }
+        let moves = c.sheet == self.sheet
+            && self
+                .operation()
+                .moving_ray()
+                .is_some_and(|(r1, c1, r2, c2)| {
+                    (r1..=r2).contains(&c.row) && (c1..=c2).contains(&c.col)
+                });
+        let keep = !moves
+            && c.before.formula.is_some()
+            && c.after.formula.is_some()
+            && sh.is_declared_dynamic_formula(c.row, c.col);
+        sh.set(c.row, c.col, next);
+        if keep {
+            sh.set_dynamic_formula_declaration(c.row, c.col, true);
+        }
+        true
+    }
+
     pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
         self.matches(wb, forward) && self.apply_committed(wb, forward)
     }
@@ -2922,13 +3098,12 @@ impl CellShiftPatch {
         if !self.can_install(wb) {
             return false;
         }
+        let carries_results = self.carries_formula_values();
         let mut interned_palette = vec![None; self.style_palette.len()];
         for c in &self.cells {
             let sh = &mut wb.sheets[c.sheet];
             let desired = pick(&c.before, &c.after, forward);
-            if ShiftValue::read(sh, c.row, c.col) != *desired {
-                sh.set(c.row, c.col, desired.to_cell());
-            }
+            self.install_cell_input(sh, c, desired.to_cell(), carries_results);
             c.apply_style_with_palette(wb, forward, &self.style_palette, Some(&mut interned_palette));
         }
         self.replay_metadata(wb, forward)
@@ -2998,6 +3173,7 @@ impl CellShiftPatch {
             }
             P::RichAndHyperlinks => {
                 let sh = &mut wb.sheets[self.sheet];
+                native::install(sh, &self.vm, forward, accepts_rich);
                 for p in self.rich.iter().filter(|p| accepts_rich(p.row, p.col)) {
                     apply_map(&mut sh.rich, std::slice::from_ref(p), forward);
                     sh.rich_dirty = true;
@@ -3159,6 +3335,9 @@ impl CellShiftPatch {
         }
     }
 }
+
+#[cfg(test)]
+mod movement_tests;
 
 #[cfg(test)]
 mod palette_perf_tests {

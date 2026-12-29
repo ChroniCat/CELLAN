@@ -31,6 +31,105 @@ fn row_in_intervals(r: u32, intervals: &[(u32, u32)]) -> bool {
     i > 0 && r <= intervals[i - 1].1
 }
 
+/// Count each address once, even if it has a value, a note and an explicit style.
+/// A room needs individual addresses but a blank area can be nearly a full sheet.
+fn room_clear_addresses(
+    sh: &sheetcore::Sheet,
+    intervals: &[(u32, u32)],
+    (first, last): (u32, u32),
+    source_styles: Option<&[(Cell, u16)]>,
+    mut keys: std::collections::HashSet<(u32, u32)>,
+) -> Option<Vec<(u32, u32)>> {
+    use std::ops::ControlFlow;
+    if keys.len() > MAX_ROOM_PASTE_ENTRIES {
+        return None;
+    }
+    let mut add = |key| {
+        keys.insert(key);
+        (keys.len() <= MAX_ROOM_PASTE_ENTRIES).then_some(())
+    };
+    for &(r1, r2) in intervals {
+        for (key, _) in sh.iter_rect((r1, first, r2, last)) {
+            add((key.row, key.col))?;
+        }
+        let Some(styles) = source_styles else { continue };
+        let width = styles.len();
+        if width == 0 {
+            return None;
+        }
+        let source = |col: u32| styles[(col - first) as usize % width].1;
+        let mut exceeded = false;
+        sh.styles.visit_rect_style_runs((r1, first, r2, last), |col, lo, hi, id| {
+            if id != source(col) {
+                for row in lo..=hi {
+                    if add((row, col)).is_none() {
+                        exceeded = true;
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        if exceeded {
+            return None;
+        }
+        for span in sh.row_styles.spans_in_range(r1, r2) {
+            for col in first..=last {
+                if span.style_id != source(col) {
+                    for row in span.start.max(r1)..=span.end.min(r2) {
+                        if sh.explicit_style_of(row, col).is_none() {
+                            add((row, col))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &(row, col) in sh.rich.keys() {
+        if (first..=last).contains(&col) && row_in_intervals(row, intervals) {
+            add((row, col))?;
+        }
+    }
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_unstable();
+    Some(keys)
+}
+
+#[cfg(test)]
+mod room_clear_tests {
+    use super::*;
+
+    #[test]
+    fn comment_value_and_style_count_once_at_the_room_limit() {
+        use crate::test_env::FixtureSheets as _;
+        let mut wb = sheetcore::Workbook::new_blank();
+        let sh = wb.fixture_sheet_mut(0);
+        let limit = MAX_ROOM_PASTE_ENTRIES as u32;
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: sheetcore::Value::Number(10.),
+                formula: None,
+            },
+        );
+        let source = [(Cell::default(), 1)];
+        let visible = [(0, 500_000)];
+        let keys = || (0..limit).map(|r| (r, 0)).collect();
+        sh.set_style(0, 0, 2);
+        let result = room_clear_addresses(sh, &visible, (0, 0), Some(&source), keys()).unwrap();
+        assert!(result.into_iter().eq((0..limit).map(|r| (r, 0))));
+        sh.set_style(limit, 0, 2);
+        assert!(room_clear_addresses(sh, &visible, (0, 0), Some(&source), keys()).is_none());
+        assert_eq!(
+            room_clear_addresses(sh, &visible, (0, 0), None, keys())
+                .unwrap()
+                .len(),
+            MAX_ROOM_PASTE_ENTRIES
+        );
+    }
+}
+
 fn apply_col_style_intervals(
     sh: &mut sheetcore::Sheet,
     styles: &mut sheetcore::style::StyleTable,
@@ -118,13 +217,39 @@ impl SheetApp {
             .map_err(|message| self.status = message.into())
     }
 
+    /// Restore character runs before native image bindings. Writing a cell
+    /// invalidates its old binding even when both images have the same id.
+    pub(super) fn install_copied_character_data(
+        &mut self,
+        plan: &CellTransferPlan,
+        copy_runs: bool,
+        native: &sheetcore::transfer::NativePlacement,
+    ) {
+        self.wb
+            .apply_copy_bindings(plan, copy_runs.then_some(&self.clipboard.clip_runs), native);
+    }
+
+    pub(super) fn install_overwrite_arrays(
+        &mut self,
+        si: usize,
+        edit: Option<&sheetcore::undo::ArrayEdit>,
+        spills: &sheetcore::transfer::PasteSpills,
+    ) {
+        if let Some(edit) = edit {
+            self.wb.apply_array_edits(std::slice::from_ref(edit));
+        }
+        self.wb.apply_copied_results(si, spills);
+    }
+
     pub(super) fn install_paste_arrays(
-        &mut self, si: usize, plan: super::cut::ArrayPaste, refs: &mut sheetcore::undo::MoveReferences,
+        &mut self, si: usize, plan: super::cut::ArrayPaste,
+        spills: &sheetcore::transfer::PasteSpills, refs: &mut sheetcore::undo::MoveReferences,
     ) {
         self.wb.apply_array_edits(&plan.edits);
         if let Some((source, rect, dest)) = plan.moved {
             self.wb.apply_array_move(si, &source, rect, dest);
         }
+        self.wb.apply_copied_results(si, spills);
         refs.record_arrays(plan.edits);
     }
 
@@ -303,7 +428,14 @@ impl SheetApp {
                             }
                     })
                 };
+                let touches_comments = !self.clipboard.clip_notes.is_empty()
+                    || !self.clipboard.clip_threads.is_empty()
+                    || super::notes::comment_targets(target, None, dest, dest_last).next().is_some();
+                let touches_native = self.clipboard.clip_outline.native.is_some()
+                    || target.rich_vm.keys().any(|k| (dest..=dest_last).contains(&k.col));
                 if (clip_has_merges
+                    || touches_comments
+                    || touches_native
                     || target_has_merges
                     || col_defaults_differ
                     || self.is_cross_doc_clip())
@@ -337,7 +469,7 @@ impl SheetApp {
             let seq_now = current_os_clipboard_seq();
             let seq_changed = deferred_current != Some(true)
                 && self.clipboard_seq_changed_now(seq_now);
-            let cross_doc_eager = self.is_cross_doc_eager_clip();
+            let cross_doc_eager = self.eager_paste_needs_external_data();
             let seq_unchanged = !cross_doc_eager
                 && self.clipboard.clip.is_some()
                 && self.clipboard.clip_stamp.is_some()
@@ -433,7 +565,7 @@ impl SheetApp {
             // 三个入口（Ribbon/右键/Ctrl+V）共用这一份判断：系统剪贴板比内部 clip 新时，
             // 富格式走 Office XMLSS/HTML，纯文本才退回 TSV。
             let use_internal =
-                matched_internal_utf16 || self.internal_clip_for(text.as_deref(), false).is_some();
+                matched_internal_utf16 || self.paste_matrix_for(text.as_deref(), false).is_some();
             if !use_internal && (!values_only || office_clipboard::has_xml_spreadsheet()) {
                 let allow_bg = std::env::var_os("SC_CLIP_LOG").is_none();
                 if self.try_paste_external_rich(values_only, text.clone(), allow_bg) {
@@ -442,6 +574,7 @@ impl SheetApp {
             }
             (text, use_internal)
         };
+        let values_only = values_only || (use_internal && self.clipboard.clip_outline.values_only);
         let (r, c) = self.sel;
         let si = self.sheet_idx;
         if use_internal {
@@ -497,7 +630,7 @@ impl SheetApp {
             }
             let init_policy =
                 CellTransferPolicy::for_op(TransferOpKind::for_paste(clip.cut, values_only, false));
-            src_sheet_opt = Some(clip.sheet);
+            src_sheet_opt = (!self.clipboard.clip_outline.values_only).then_some(clip.sheet);
             src_rows_axis = Some(SourceAxis::from_bounds_and_explicit(
                 clip.rect.0,
                 clip.rect.2,
@@ -753,6 +886,13 @@ impl SheetApp {
                 };
                 edit
             };
+            let native = match self.native_bindings_for_paste(&oversized_plan, use_internal) {
+                Ok(p) => p,
+                Err(message) => {
+                    self.status = message.into();
+                    return;
+                }
+            };
             let carry_dv = use_internal
                 && self.clipboard.clip_metadata_captured
                 && policy.writes_data_validation()
@@ -789,99 +929,56 @@ impl SheetApp {
                             canon,
                         ) != 0
                     }));
-            let mut sparse_keys: Vec<(u32, u32)> = Vec::new();
-            if all_blank && in_room {
-                // Only collab rooms need enumerated `sparse_keys` (capped at MAX_ROOM_PASTE_ENTRIES);
-                // abort early during run scanning so a wide selection with row_styles never OOMs.
-                let sh = self.wb.sheet(si);
-                let mut exceeded = false;
-                'collect_room: for &(vr1, vr2) in &vis_intervals {
-                    for (k, _) in sh.iter_rect((vr1, sel_c1, vr2, sel_c2)) {
-                        sparse_keys.push((k.row, k.col));
-                        if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
-                            exceeded = true;
-                            break 'collect_room;
+            // Large fills already reject any copied comments above. An empty
+            // source must still clear existing comments in the written rows.
+            let write_target_styles = self.write_paste_styles(si, &policy);
+            let mut room_notes = std::collections::HashSet::new();
+            let mut clear_comments = false;
+            let mut clear_threads = false;
+            if policy.writes_comments() {
+                for (key, thread) in super::notes::comment_targets(
+                    self.wb.sheet(si),
+                    Some(&oversized_plan.dst_rows),
+                    sel_c1,
+                    sel_c2,
+                ) {
+                    clear_comments = true;
+                    clear_threads |= thread;
+                    if in_room {
+                        room_notes.insert((key.row, key.col));
+                        if room_notes.len() > MAX_ROOM_PASTE_ENTRIES {
+                            self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
+                            return;
                         }
+                    } else {
+                        break;
                     }
-                    if policy.writes_styles() {
-                        sh.styles.visit_rect_style_runs(
-                            (vr1, sel_c1, vr2, sel_c2),
-                            |col, r_lo, r_hi, st| {
-                                let src_st = rows[0]
-                                    .get(((col - sel_c1) % clip_base_w) as usize)
-                                    .map_or(0, |&(_, s)| s);
-                                if st != src_st {
-                                    let run_len = (r_hi - r_lo + 1) as usize;
-                                    if sparse_keys.len().saturating_add(run_len)
-                                        > MAX_ROOM_PASTE_ENTRIES
-                                    {
-                                        exceeded = true;
-                                        return std::ops::ControlFlow::Break(());
-                                    }
-                                    for rr in r_lo..=r_hi {
-                                        sparse_keys.push((rr, col));
-                                    }
-                                }
-                                std::ops::ControlFlow::Continue(())
-                            },
-                        );
-                        if exceeded {
-                            break 'collect_room;
-                        }
-                    }
-                }
-                if !exceeded && policy.writes_styles() && !sh.row_styles.is_empty() {
-                    'row_styles_room: for &(vr1, vr2) in &vis_intervals {
-                        for span in sh.row_styles.spans_in_range(vr1, vr2) {
-                            let rst = span.style_id;
-                            let r_lo = span.start.max(vr1);
-                            let r_hi = span.end.min(vr2);
-                            for j in 0..sel_w {
-                                let cc = sel_c1 + j;
-                                let src_st = rows[0]
-                                    .get((j % clip_base_w) as usize)
-                                    .map_or(0, |&(_, s)| s);
-                                if rst != src_st {
-                                    for rr in r_lo..=r_hi {
-                                        if sh.explicit_style_of(rr, cc).is_none() {
-                                            sparse_keys.push((rr, cc));
-                                            if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
-                                                exceeded = true;
-                                                break 'row_styles_room;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !exceeded && !sh.rich.is_empty() {
-                    for &(rr, cc) in sh.rich.keys() {
-                        if (sel_c1..=sel_c2).contains(&cc)
-                            && row_in_intervals(rr, &vis_intervals)
-                        {
-                            sparse_keys.push((rr, cc));
-                            if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
-                                exceeded = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if exceeded {
-                    self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
-                    return;
-                }
-                sparse_keys.sort_unstable();
-                sparse_keys.dedup();
-                if sparse_keys.len() > MAX_ROOM_PASTE_ENTRIES {
-                    self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
-                    return;
                 }
             }
+            if clear_threads && !self.thread_change_allowed(true) {
+                return;
+            }
+            let sparse_keys = if in_room {
+                let styles = write_target_styles.then_some(rows[0].as_slice());
+                let Some(keys) = room_clear_addresses(
+                    self.wb.sheet(si),
+                    &vis_intervals,
+                    (sel_c1, sel_c2),
+                    styles,
+                    room_notes,
+                ) else {
+                    self.status = "粘贴内容过大（单次最多支持 20 万个单元格）".into();
+                    return;
+                };
+                keys
+            } else {
+                Vec::new()
+            };
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
             req.content_cells = sparse_keys.clone();
+            if clear_comments {
+                req = req.with_edit_objects();
+            }
             if !in_room {
                 if vis_intervals.len() == 1
                     || (vis_intervals.len() > 256 && self.wb.sheet(si).arrays.is_empty())
@@ -896,6 +993,7 @@ impl SheetApp {
             if needs_fmt {
                 req = req.with_format_cells();
             }
+            if native.assigns_picture() { req = req.with_edit_objects(); }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
@@ -907,7 +1005,7 @@ impl SheetApp {
                 edit
             };
             let room_original = self.room_paste_original(
-                carry_cf || carry_dv || merge_edit.is_some() || !sparse_keys.is_empty() || array_edit.is_some(),
+                native.changed() || carry_cf || carry_dv || merge_edit.is_some() || !sparse_keys.is_empty() || array_edit.is_some(),
             );
             let before_sheet = (!in_room).then(|| self.wb.sheet(si).clone());
             if let Some(edit) = &merge_edit {
@@ -947,7 +1045,7 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|p| p.sheet);
             let mut protected_axis_done = false;
-            if all_blank && !in_room && policy.writes_styles() && dst_protected {
+            if all_blank && !in_room && write_target_styles && dst_protected {
                 let full_cols = vis_intervals.len() == 1
                     && vis_intervals[0].0 == 0
                     && vis_intervals[0].1 >= 1_000_000;
@@ -1005,7 +1103,7 @@ impl SheetApp {
                         if rich_removed {
                             sh.bump_display_style_revision();
                         }
-                        if policy.writes_styles() {
+                        if write_target_styles {
                             for j in 0..sel_w {
                                 let cc = sel_c1 + j;
                                 let src_st = rows[0]
@@ -1031,7 +1129,7 @@ impl SheetApp {
                         if sh.rich.len() != rich_before {
                             sh.bump_display_style_revision();
                         }
-                        if policy.writes_styles() && !protected_axis_done {
+                        if write_target_styles && !protected_axis_done {
                             let max_r = sheetcore::sync::MAX_ROWS - 1;
                             let max_c = sheetcore::sync::MAX_COLS - 1;
                             let full_cols = vis_intervals.len() == 1
@@ -1168,7 +1266,7 @@ impl SheetApp {
                                     .unwrap_or_else(|| (Cell::default(), 0));
                                 (r, c + src_j as u32, cell, st)
                             };
-                        let src_st = if policy.writes_styles() { raw_st } else { 0 };
+                        let src_st = if write_target_styles { raw_st } else { 0 };
                         if policy.evaluates_formulas_to_values() {
                             src_cell.value = src_cell.value.without_character_formatting();
                             src_cell.formula = None;
@@ -1222,7 +1320,7 @@ impl SheetApp {
                                 }
                             }
                         }
-                        if policy.writes_styles() {
+                        if write_target_styles {
                             apply_col_style_intervals(
                                 sh,
                                 &mut styles,
@@ -1268,8 +1366,26 @@ impl SheetApp {
                 }
             }
             self.wb.styles = styles;
-            if use_internal && self.clipboard.clip_metadata_captured {
-                oversized_plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
+            self.install_copied_character_data(
+                &oversized_plan,
+                use_internal && self.clipboard.clip_metadata_captured,
+                &native,
+            );
+            if clear_comments {
+                let visible = super::PasteRows::from_mapped(oversized_plan.dst_rows.clone());
+                let height = total_vis_rows as u32;
+                self.apply_pasted_notes(
+                    si,
+                    (sel_r1, sel_c1),
+                    Some(super::notes::NoteRows::Sparse(&visible)),
+                    height,
+                    sel_w,
+                    height,
+                    sel_w,
+                    &[],
+                    &[],
+                    None,
+                );
             }
             if let Some(edit) = &array_edit {
                 self.wb.apply_array_edits(std::slice::from_ref(edit));
@@ -1529,6 +1645,7 @@ impl SheetApp {
             false,
             None,
         );
+        let Some(spills) = self.projected_clip_spills(use_internal, &plan) else { return };
         let carry_cf = use_internal
             && policy.writes_conditional_format()
             && self.clipboard.clip_cf.touches_plan(&self.wb.sheet(si).cf, &plan);
@@ -1537,10 +1654,18 @@ impl SheetApp {
             && self.clipboard.clip_metadata_captured
             && policy.writes_data_validation()
             && self.clipboard.clip_dv.touches_plan(self.wb.sheet(si), &plan);
+        let native = match self.native_bindings_for_paste(&plan, use_internal) {
+            Ok(p) => p,
+            Err(message) => {
+                self.status = message.into();
+                return;
+            }
+        };
         if !self.can_move_validations(carry_dv, cut_src.as_ref().map(|src| src.0)) { return; }
-        let declarations = super::PasteDeclarations::new(self, use_internal, tile);
+        let mut declarations = super::PasteDeclarations::new(self, use_internal, tile);
         if carry_cf && !self.can_cut_rules(cut_src.as_ref().map(|src| src.0)) { return; }
         if !self.can_paste_rules(carry_cf) { return; }
+        let write_target_styles = self.write_paste_styles(si, &policy);
         let target_format_needed = (use_internal
             && cut_src.is_none()
             && self.needs_copied_runs_permission(&plan))
@@ -1573,6 +1698,7 @@ impl SheetApp {
             if target_format_needed {
                 req = req.with_format_cells();
             }
+            if native.assigns_picture() { req = req.with_edit_objects(); }
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
@@ -1612,7 +1738,7 @@ impl SheetApp {
                 };
                 edit
             };
-            let array_edit = if self.wb.sheet(si).arrays.is_empty() {
+            let mut array_edit = if self.wb.sheet(si).arrays.is_empty() {
                 None
             } else {
                 let mut spans: Vec<sheetcore::transfer::Rect> = Vec::new();
@@ -1629,6 +1755,7 @@ impl SheetApp {
                 let Ok(edit) = self.paste_array_edit(si, &[], &spans) else { return };
                 edit
             };
+            if let Err(msg) = spills.add_copied_arrays(si, self.wb.sheet(si), &mut array_edit, in_room) { self.status = msg.into(); return; }
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -1640,7 +1767,7 @@ impl SheetApp {
             let target = sheetcore::matrix_write::MatrixTarget {
                 sheet: si,
                 at: (r, c),
-                writes_styles: policy.writes_styles(),
+                writes_styles: write_target_styles,
                 settles: tsv_paste,
             };
             if tsv_paste
@@ -1678,13 +1805,9 @@ impl SheetApp {
                 }
             }
             self.wb.styles = styles;
-            if let Some(edit) = &array_edit {
-                self.wb.apply_array_edits(std::slice::from_ref(edit));
-            }
+            self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             crate::recalc_sched::dispose_large_value(rows);
-            if use_internal && self.clipboard.clip_metadata_captured {
-                plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
-            }
+            self.install_copied_character_data(&plan, use_internal && self.clipboard.clip_metadata_captured, &native);
             if policy.writes_comments() {
                 let _ = self.apply_pasted_notes(
                     si,
@@ -1766,7 +1889,7 @@ impl SheetApp {
             Vec::new()
         };
         let array_plan = match super::cut::ArrayPaste::plan(
-            &self.wb, si, cut_move.as_ref(), &policy, &written, &[],
+            &self.wb, si, cut_move.as_ref(), &policy, &spills, in_room, &written, &[],
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -1898,6 +2021,7 @@ impl SheetApp {
                 || (cut_rich_src && self.needs_format_cells_permission(*source, |_, _| true));
             req = req.with_source_clear(*source, keys.clone(), Vec::new(), src_fmt_needed);
         }
+        if native.assigns_picture() { req = req.with_edit_objects(); }
         let preflight_label = if cut_src.is_some() { "剪切粘贴" } else { "粘贴" };
         if !self.preflight_paste_access(&req, preflight_label) {
             return;
@@ -1979,7 +2103,7 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|cb| cb.has_staged_cell_images());
         let room_original = self.room_paste_original(
-            cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
+            native.changed() || cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
         );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -1991,6 +2115,28 @@ impl SheetApp {
         let before: Vec<_> = transactions.into_iter().map(|(sheet, keys)| {
             (sheet, sheetcore::undo::capture(self.wb.sheet(sheet), sheet, &keys))
         }).collect();
+        let cache_results = !in_room && self.wb.calc_manual
+            && (cut_move.is_some() || !spills.is_empty() || arrays_changed);
+        let results_before =
+            cache_results.then(|| sheetcore::undo::PasteResults::capture(&self.wb, &before));
+        if cut_src.is_none()
+            && merge_edit.is_none()
+            && use_internal
+            && let Some(source) = &self.clipboard.clip_outline.spills
+            && let Some(incoming) = source.aligned_for_paste_option(&plan)
+            && !incoming.is_empty()
+        {
+            let original = results_before
+                .clone()
+                .unwrap_or_else(|| sheetcore::undo::PasteResults::capture(&self.wb, &before));
+            declarations.option_spills = Some(std::sync::Arc::new(super::PasteOptionSpills {
+                incoming,
+                original,
+            }));
+        }
+        if write_target_styles || cut_src.is_some() {
+            move_refs.capture_inherited_styles(&self.wb, &before);
+        }
         let mut before_runs = super::PasteRunHistory::capture(&self.wb, before.iter().flat_map(|(_, cells)| cells));
         let before_declarations = self.wb.sheet(si).dynamic_formula_declarations().clone();
         let paste_before = if cut_src.is_some() {
@@ -2011,6 +2157,16 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|p| p.sheet);
             for &(rr, cc) in keys {
+                // The copied matrix is immutable. Let the landing write replace
+                // an overlapping source once, without pinning a temporary XF 0.
+                if *source == si && policy.writes_styles()
+                    && let Some(i) = plan.dst_rows.logical_of(rr)
+                    && cc.checked_sub(c).is_some_and(|j| {
+                        rows.get(i as usize).is_some_and(|row| (j as usize) < row.len())
+                    })
+                {
+                    continue;
+                }
                 if src_protected {
                     self.wb
                         .clear_cell_preserving_protection(*source, rr, cc, &mut prot_cache);
@@ -2030,7 +2186,7 @@ impl SheetApp {
             let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
             for (j, (cell, st)) in row.iter().enumerate() {
                 let cc = c + j as u32;
-                let eff_st = if policy.writes_styles() && dst_protected {
+                let eff_st = if write_target_styles && dst_protected {
                     let old_sid = self.wb.sheet(si).style_of(rr, cc);
                     self.wb.protected_format_id(old_sid, *st, &mut prot_cache)
                 } else {
@@ -2052,16 +2208,14 @@ impl SheetApp {
                     cell.clone(),
                     policy.carries_dynamic_declaration() && declarations.at(i, j),
                 );
-                if policy.writes_styles() || text_style.is_some() {
-                    self.wb.sheet_mut(si).set_style(rr, cc, *st);
+                if write_target_styles || text_style.is_some() {
+                    self.wb.apply_paste_style(si, rr, cc, *st, &move_refs);
                 }
             }
         }
         self.wb.apply_move_formula_rewrites(&cut_rewrites);
         let names_changed = move_refs.replay(&mut self.wb, true);
-        if copy_runs {
-            plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
-        }
+        self.install_copied_character_data(&plan, copy_runs, &native);
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
@@ -2093,8 +2247,11 @@ impl SheetApp {
         };
         if cut_move.is_none() {
             paste_note_edit.vm.extend(before_runs.finish_native(&self.wb));
+            native.record_new(&mut paste_note_edit);
         }
-        let badge = if cut_src.is_none() && merge_edit.is_none() && h > 0 && w > 0 {
+        let badge = if !(use_internal && self.clipboard.clip_outline.values_only)
+            && cut_src.is_none() && merge_edit.is_none() && h > 0 && w > 0
+        {
             if carry_cf && let Some(rules) = &mut last_rules {
                 rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
             }
@@ -2136,7 +2293,7 @@ impl SheetApp {
         } else { None };
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         paste_note_edit.links = cut_links;
-        self.install_paste_arrays(si, array_plan, &mut move_refs);
+        self.install_paste_arrays(si, array_plan, &spills, &mut move_refs);
         if let Some(original) = room_original {
             if let Some(cb) = cross_book.as_ref() {
                 let _ = self.stage_cross_book_cell_images(cb);
@@ -2155,11 +2312,15 @@ impl SheetApp {
         }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };
         let mut deltas = Vec::new();
+        let result_pair = results_before.map(|old| (old, sheetcore::undo::PasteResults::capture(&self.wb, &before)));
         for (sheet, captured) in before {
             let changes = sheetcore::undo::finish(captured, self.wb.sheet(sheet));
             if !changes.is_empty() {
                 deltas.extend(changes);
             }
+        }
+        if (!deltas.is_empty() || arrays_changed) && let Some((old, new)) = result_pair {
+            move_refs.record_paste_results(old, new);
         }
         let img_stage = (!deltas.is_empty())
             .then(|| {
@@ -2224,7 +2385,7 @@ impl SheetApp {
             move_refs,
             true,
             recalc,
-            false,
+            native.changed(),
         );
         if let Some(stage) = img_stage {
             if let Some(entry_id) = committed {
@@ -2505,7 +2666,7 @@ impl SheetApp {
             && self.clipboard_seq_changed_now(current_os_clipboard_seq());
         let use_internal = ext_rich.is_none()
             && !os_seq_changed
-            && self.internal_clip_for(ext_text.as_deref(), true).is_some();
+            && self.paste_matrix_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() {
             return;
         }
@@ -3711,7 +3872,11 @@ impl SheetApp {
             (
                 clip.rect,
                 clip.cut,
-                clip.live_sheet_index(&self.wb),
+                if self.clipboard.clip_outline.values_only {
+                    None
+                } else {
+                    clip.live_sheet_index(&self.wb)
+                },
                 clip.source_rows.is_some() || clip.source_cols.is_some(),
                 n,
             )
@@ -3810,7 +3975,7 @@ impl SheetApp {
             return;
         }
         let target_sheet_name = self.wb.sheet(si).name.clone();
-        let (cells, style_runs, merges, axis_sizes, axis_styles, clear_source) = {
+        let (cells, inputs, source_styles, style_runs, merges, axis_sizes, axis_styles, clear_source) = {
             let Some(clip) = self.clipboard.clip.as_ref() else {
                 return;
             };
@@ -3830,17 +3995,59 @@ impl SheetApp {
                 .map(|(off, &src)| (src, target + off as u32))
                 .collect();
 
+            let outline = &self.clipboard.clip_outline;
+            let axis = outline
+                .axis
+                .as_deref()
+                .filter(|_| self.clipboard.clip_metadata_captured);
+            if axis.is_some_and(|a| !a.can_insert(clip_cut)) {
+                self.status = "数组结果不完整，请重新计算并选择完整数组后再试".into();
+                return;
+            }
+            let inputs = if axis.is_some() {
+                let Some(inputs) = sheetcore::transfer::AxisInputs::project(
+                    outline.spills.as_deref(),
+                    &self.clipboard.clip_dynamic,
+                    src_sheet_opt,
+                    si,
+                    clip_cut,
+                    clip_rect,
+                    clip.source_rows.as_deref(),
+                    clip.source_cols.as_deref(),
+                    is_col,
+                    target,
+                ) else {
+                    self.status = "无法完整插入数组，请改选连续的整行或整列".into();
+                    return;
+                };
+                inputs
+            } else {
+                Default::default()
+            };
+            let source_styles = axis.map_or_else(
+                || clip.deferred.as_ref().map_or(&self.wb.styles, |r| &r.book().styles),
+                |a| &a.styles,
+            ).clone();
             let mut out_cells: Vec<sheetcore::tx::StyledCellWrite> = Vec::new();
-            let mut out_style_runs: Vec<(u32, u32, u32, u32, sheetcore::style::CellStyle)> =
+            let mut out_style_runs: Vec<(u32, u32, u32, u32, u16)> =
                 Vec::new();
             let mut out_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
             let mut out_sizes: Vec<(u32, f32)> = Vec::new();
-            let mut out_axis_styles: Vec<(u32, sheetcore::style::CellStyle)> = Vec::new();
+            let mut out_axis_styles: Vec<(u32, u16)> = Vec::new();
 
             if let Some(range) = clip.deferred.as_ref() {
                 let src_book = range.book();
                 let src_sh = src_book.sheet(0);
-                let src_styles = &src_book.styles;
+                // The compact multi-area clipboard can have a smaller rect
+                // than the last physical source row. Read using source bounds.
+                let mut bounds = clip_rect;
+                if let Some(&last) = src_indices.last() {
+                    if is_col {
+                        bounds.3 = last;
+                    } else {
+                        bounds.2 = last;
+                    }
+                }
                 // 1) 行高/列宽与整行/整列默认样式
                 for &src in &src_indices {
                     let dst = idx_map[&src];
@@ -3852,7 +4059,7 @@ impl SheetApp {
                         if let Some(&sid) = src_sh.col_styles.get(&src)
                             && sid != 0
                         {
-                            out_axis_styles.push((dst, src_styles.get(sid).clone()));
+                            out_axis_styles.push((dst, sid));
                         }
                     } else {
                         let h = src_sh.rows.size(src);
@@ -3862,7 +4069,7 @@ impl SheetApp {
                         if let Some(&sid) = src_sh.row_styles.get(&src)
                             && sid != 0
                         {
-                            out_axis_styles.push((dst, src_styles.get(sid).clone()));
+                            out_axis_styles.push((dst, sid));
                         }
                     }
                 }
@@ -3871,9 +4078,9 @@ impl SheetApp {
                     std::collections::BTreeMap::new();
                 if let Some((ur1, uc1, ur2, uc2)) = src_sh.used_bounds() {
                     let r_lo = ur1.max(clip_rect.0);
-                    let r_hi = ur2.min(clip_rect.2);
+                    let r_hi = ur2.min(bounds.2);
                     let c_lo = uc1.max(clip_rect.1);
-                    let c_hi = uc2.min(clip_rect.3);
+                    let c_hi = uc2.min(bounds.3);
                     if r_lo <= r_hi && c_lo <= c_hi {
                         for (cr, view) in src_sh.iter_rect_views((r_lo, c_lo, r_hi, c_hi)) {
                             let (dst_r, dst_c) = if is_col {
@@ -3884,6 +4091,12 @@ impl SheetApp {
                                 (dr, cr.col)
                             };
                             let mut cell = view.to_cell();
+                            if cell.formula.is_some()
+                                && (src_book.is_formula_hidden(0, cr.row, cr.col)
+                                    || axis.is_some_and(|a| a.value_only(cr.row, cr.col)))
+                            {
+                                cell.formula = None;
+                            }
                             if !clip_cut
                                 && let Some(ref f) = cell.formula
                             {
@@ -3896,15 +4109,33 @@ impl SheetApp {
                                     );
                                 }
                             }
-                            let sid = src_sh.style_of(cr.row, cr.col);
-                            let style = (sid != 0).then(|| src_styles.get(sid).clone());
+                            // Explicit styles are already copied in the run pass below.
+                            // Don't materialize inherited defaults on every value.
+                            if src_sh.explicit_style_of(cr.row, cr.col).is_none() {
+                                let sid = src_sh.style_of(cr.row, cr.col);
+                                let inherited = if is_col {
+                                    self.wb
+                                        .sheet(si)
+                                        .row_styles
+                                        .get(&dst_r)
+                                        .or_else(|| src_sh.col_styles.get(&cr.col))
+                                } else {
+                                    src_sh
+                                        .row_styles
+                                        .get(&cr.row)
+                                        .or_else(|| self.wb.sheet(si).col_styles.get(&dst_c))
+                                };
+                                if sid != 0 && Some(&sid) != inherited {
+                                    out_style_runs.push((dst_r, dst_c, dst_r, dst_c, sid));
+                                }
+                            }
                             cell_map.insert(
                                 (dst_r, dst_c),
                                 sheetcore::tx::StyledCellWrite {
                                     row: dst_r,
                                     col: dst_c,
                                     cell: Some(cell),
-                                    style,
+                                    style: None,
                                 },
                             );
                         }
@@ -3913,20 +4144,17 @@ impl SheetApp {
                 // Carry explicit/uniform styles as slab-level runs (`visit_rect_style_runs`)
                 // instead of decompressing millions of uniform styled cells into `cell_map`.
                 let mut raw_runs: Vec<(u32, u32, u32, u16)> = Vec::new(); // (dst_col, r1, r2, sid)
-                src_sh.styles.visit_rect_style_runs(clip_rect, |src_c, r_lo, r_hi, sid| {
-                    if sid == 0 {
-                        return std::ops::ControlFlow::Continue(());
-                    }
+                src_sh.styles.visit_rect_style_runs(bounds, |src_c, r_lo, r_hi, sid| {
                     if is_col {
                         let Some(&dc) = idx_map.get(&src_c) else {
                             return std::ops::ControlFlow::Continue(());
                         };
                         raw_runs.push((dc, r_lo, r_hi, sid));
                     } else {
-                        for src_r in r_lo..=r_hi {
-                            if let Some(&dr) = idx_map.get(&src_r) {
-                                raw_runs.push((src_c, dr, dr, sid));
-                            }
+                        let first = src_indices.partition_point(|&r| r < r_lo);
+                        let end = src_indices.partition_point(|&r| r <= r_hi);
+                        if first < end {
+                            raw_runs.push((src_c, target + first as u32, target + (end-1) as u32, sid));
                         }
                     }
                     std::ops::ControlFlow::Continue(())
@@ -3946,7 +4174,7 @@ impl SheetApp {
                         }
                     }
                     for (col, r1, r2, sid) in coalesced {
-                        out_style_runs.push((r1, col, r2, col, src_styles.get(sid).clone()));
+                        out_style_runs.push((r1, col, r2, col, sid));
                     }
                 }
                 out_cells.extend(cell_map.into_values());
@@ -3976,20 +4204,20 @@ impl SheetApp {
                             if w > 0.0 && (w - src_sh.cols.default_size()).abs() > 0.01 {
                                 out_sizes.push((dst, w));
                             }
-                            if let Some(&sid) = src_sh.col_styles.get(&src)
+                            if let Some(&sid) = axis.map_or(&src_sh.col_styles, |a| &a.cols).get(&src)
                                 && sid != 0
                             {
-                                out_axis_styles.push((dst, self.wb.styles.get(sid).clone()));
+                                out_axis_styles.push((dst, sid));
                             }
                         } else {
                             let h = src_sh.rows.size(src);
                             if h > 0.0 && (h - src_sh.rows.default_size()).abs() > 0.01 {
                                 out_sizes.push((dst, h));
                             }
-                            if let Some(&sid) = src_sh.row_styles.get(&src)
+                            if let Some(&sid) = axis.map_or(&src_sh.row_styles, |a| &a.rows).get(&src)
                                 && sid != 0
                             {
-                                out_axis_styles.push((dst, self.wb.styles.get(sid).clone()));
+                                out_axis_styles.push((dst, sid));
                             }
                         }
                     }
@@ -4001,9 +4229,6 @@ impl SheetApp {
                         .and_then(|v| v.get(r_off).copied())
                         .unwrap_or(clip_rect.0 + r_off as u32);
                     for (c_off, (raw_cell, sid)) in row_vec.iter().enumerate() {
-                        if raw_cell.is_blank() && *sid == 0 {
-                            continue;
-                        }
                         let src_c = clip
                             .source_cols
                             .as_ref()
@@ -4016,7 +4241,23 @@ impl SheetApp {
                             let Some(&dr) = idx_map.get(&src_r) else { continue };
                             (dr, src_c)
                         };
+                        let inherited =
+                            axis.and_then(|a| a.rows.get(&src_r).or_else(|| a.cols.get(&src_c)));
+                        let carry_style = match axis.and_then(|a| a.eager_explicit.as_ref()) {
+                            Some(keys) => {
+                                keys.contains(&sheetcore::CellRef::new(src_r, src_c))
+                                    || (axis.is_some_and(|a| !a.rows.contains_key(&src_r))
+                                        && *sid != 0)
+                            }
+                            None => *sid != 0 || inherited.is_some(),
+                        };
+                        if raw_cell.is_blank() && !carry_style {
+                            continue;
+                        }
                         let mut cell = raw_cell.clone();
+                        if axis.is_some_and(|a| a.value_only(src_r, src_c)) {
+                            cell.formula = None;
+                        }
                         if !clip_cut
                             && let Some(ref f) = cell.formula
                         {
@@ -4028,12 +4269,17 @@ impl SheetApp {
                                 );
                             }
                         }
-                        out_cells.push(sheetcore::tx::StyledCellWrite {
-                            row: dst_r,
-                            col: dst_c,
-                            cell: (!cell.is_blank()).then_some(cell),
-                            style: (*sid != 0).then(|| self.wb.styles.get(*sid).clone()),
-                        });
+                        if carry_style {
+                            out_style_runs.push((dst_r, dst_c, dst_r, dst_c, *sid));
+                        }
+                        if !cell.is_blank() {
+                            out_cells.push(sheetcore::tx::StyledCellWrite {
+                                row: dst_r,
+                                col: dst_c,
+                                cell: Some(cell),
+                                style: None,
+                            });
+                        }
                     }
                 }
                 let resolve_row = |v: u32| -> Option<u32> {
@@ -4084,7 +4330,7 @@ impl SheetApp {
             } else {
                 None
             };
-            (out_cells, out_style_runs, out_merges, out_sizes, out_axis_styles, clear_src)
+            (out_cells, inputs, source_styles, out_style_runs, out_merges, out_sizes, out_axis_styles, clear_src)
         };
 
         let label = match kind {
@@ -4113,6 +4359,8 @@ impl SheetApp {
                 target,
                 count,
                 cells,
+                inputs,
+                source_styles,
                 style_runs,
                 merges,
                 axis_sizes,
@@ -4138,7 +4386,19 @@ impl SheetApp {
             self.clipboard.clip_outline = Default::default();
         }
         self.editor.last_paste = None;
-        self.status = format!("已{label}（可 Ctrl+Z 撤销）");
+        self.status = if !clip_cut
+            && self.clipboard.clip_metadata_captured
+            && self
+                .clipboard
+                .clip_outline
+                .axis
+                .as_deref()
+                .is_some_and(|a| a.partial_copy())
+        {
+            format!("已{label}，不完整的数组仅保留选中的数值（可 Ctrl+Z 撤销）")
+        } else {
+            format!("已{label}（可 Ctrl+Z 撤销）")
+        };
     }
 }
 

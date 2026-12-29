@@ -418,6 +418,7 @@ impl SheetApp {
             EditMode::Edit
         };
         let rich = initial.is_none().then(|| self.wb.sheet(self.sheet_idx).rich.get(&(r, c)).cloned()).flatten();
+        let from_cell = initial.is_none();
         let buf = initial.unwrap_or_else(|| {
             let sh = self.wb.sheet(self.sheet_idx);
             let fx_hidden = sh.protection.as_ref().is_some_and(|p| p.sheet)
@@ -431,6 +432,7 @@ impl SheetApp {
         });
         let caret = buf.chars().count();
         self.editing = Some(EditState {
+            opened_text: from_cell.then(|| buf.clone()),
             buf,
             rich: std::cell::RefCell::new(rich),
             spot,
@@ -1073,6 +1075,16 @@ impl SheetApp {
             && self.wb.sheet(self.sheet_idx).input_state(self.sel.0, self.sel.1).is_empty())
             .then_some(self.sel);
         if let Some(mut ed) = self.editing.take() {
+            // Resolve passive confirmation before parsing the projection, DV,
+            // secondary sheets, formula ownership or any other write intent.
+            if !cse_requested && !ed.rich_format_changed && !force
+                && self.editor.edit_picked_books.is_empty()
+                && ed.opened_text.as_deref() == Some(ed.buf.as_str())
+            {
+                self.release_lock();
+                if let Some((dr, dc)) = advance { self.advance_active(dr, dc); }
+                return true;
+            }
             let skip_unchanged_formula = std::mem::take(&mut ed.skip_unchanged_formula);
             let (r, c) = self.sel;
             if let Err(msg) =
@@ -1283,6 +1295,8 @@ impl SheetApp {
                 return false;
             }
             // 成组多表写入与 CSE 数组写入都必须在修改前通过保护与协作锁门禁
+            let mut registration = None;
+            let mut before_arrays_canonical = None;
             if is_cse {
                 if let Err(msg) = crate::doc_io::xls_bounds_guard::check_rect_target(
                     &self.wb,
@@ -1345,6 +1359,25 @@ impl SheetApp {
                     self.restore_edit_origin_markers();
                     return false;
                 }
+                registration = match sheetcore::undo::ArrayEdit::plan_registration(
+                    self.sheet_idx, self.wb.sheet(self.sheet_idx), (cse_r1, cse_c1, cse_r2, cse_c2),
+                ) {
+                    Ok(plan) => {
+                        let Ok(before) = self.preflight_array_registration(&plan, "数组公式") else {
+                            self.editing = Some(ed);
+                            self.restore_edit_origin_markers();
+                            return false;
+                        };
+                        before_arrays_canonical = Some(before);
+                        Some(plan)
+                    }
+                    Err(why) => {
+                        self.status = format!("{why}，不能写入数组公式");
+                        self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
+                        return false;
+                    }
+                };
             } else {
                 if !self.wb.sheet(self.sheet_idx).arrays.is_empty()
                     && self.preflight_cell_write_access(
@@ -1772,10 +1805,10 @@ impl SheetApp {
                     self.wb.sheet(d.sheet), d.sheet, d.row, d.col,
                 ))
                 .collect::<Vec<_>>();
-            let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
-            let before_arrays_canonical = is_cse
-                .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
-                .flatten();
+            let retired = (is_cse && self.doc.calc.manual_calc && !submit_via_room)
+                .then(|| sheetcore::undo::PasteResults::for_registration(
+                    self.sheet_idx, self.wb.sheet(self.sheet_idx), (cse_r1,cse_c1,cse_r2,cse_c2),
+                ));
             let cse_before_rich: Vec<((u32, u32), Vec<sheetcore::richtext::RichRun>)> = if is_cse {
                 let sh = self.wb.sheet(self.sheet_idx);
                 if sh.rich.is_empty() {
@@ -1796,22 +1829,13 @@ impl SheetApp {
                 Vec::new()
             };
 
-            if is_cse {
+            if let Some(plan) = &registration {
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                // Clear complete pages in bulk, leaving the anchor for Sheet::set.
-                // The two disjoint rectangles cover exactly the non-anchor cells.
-                if cse_r1 < cse_r2 {
-                    sheet.clear_cells_rect(cse_r1 + 1, cse_c1, cse_r2, cse_c2);
-                }
-                if cse_c1 < cse_c2 {
-                    sheet.clear_cells_rect(cse_r1, cse_c1 + 1, cse_r1, cse_c2);
-                }
+                // Re-entering the same expression as a fixed array changes its owner.
+                // Clear its dynamic declaration and derived tails before registration.
+                sheet.clear_cells_rect(cse_r1, cse_c1, cse_r2, cse_c2);
                 sheet.set(cse_r1, cse_c1, cell);
-                sheet.arrays.retain(|(a, _)| *a != sheetcore::model::CellRef::new(cse_r1, cse_c1));
-                sheet.arrays.push((
-                    sheetcore::model::CellRef::new(cse_r1, cse_c1),
-                    (cse_r1, cse_c1, cse_r2, cse_c2),
-                ));
+                plan.install(sheet);
             } else {
                 self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
             }
@@ -1871,10 +1895,25 @@ impl SheetApp {
             for (si, b) in before_extras {
                 all_deltas.extend(sheetcore::undo::finish(b, self.wb.sheet(si)));
             }
-            if let Some(prev_arrays) = before_arrays {
-                let after_arrays = self.wb.sheet(self.sheet_idx).arrays.clone();
-                self.record_revision("写入数组公式", &all_deltas);
-                self.undo.push_with_arrays(
+            if let Some(plan) = registration {
+                let mut refs = sheetcore::undo::MoveReferences::default();
+                refs.record_arrays([plan]);
+                if let Some(before) = retired {
+                    let after = sheetcore::undo::PasteResults::for_registration(
+                        self.sheet_idx, self.wb.sheet(self.sheet_idx), (cse_r1,cse_c1,cse_r2,cse_c2),
+                    );
+                    refs.record_paste_results(before, after);
+                }
+                let mut rich_edit = sheetcore::undo::NoteUndoEdit::default();
+                let si = self.sheet_idx;
+                let sh = self.wb.sheet(si);
+                for (pos, before_runs) in cse_before_rich {
+                    let after_runs = sh.rich.get(&pos).cloned();
+                    if Some(&before_runs) != after_runs.as_ref() {
+                        rich_edit.rich.push((si, pos, Some(before_runs), after_runs));
+                    }
+                }
+                self.commit_editor_array_tx(
                     sheetcore::undo::Action {
                         label: "写入数组公式".into(),
                         merges: None,
@@ -1887,26 +1926,9 @@ impl SheetApp {
                         shapes: None,
                         refresh_sizes: None,
                     },
-                    Some(sheetcore::undo::ArrayEdit {
-                        sheet: self.sheet_idx,
-                        before: prev_arrays,
-                        after: after_arrays,
-                    }),
+                    refs,
+                    rich_edit,
                 );
-                if !cse_before_rich.is_empty() {
-                    let si = self.sheet_idx;
-                    let sh = self.wb.sheet(si);
-                    let mut rich_edit = sheetcore::undo::NoteUndoEdit::default();
-                    for (pos, before_runs) in cse_before_rich {
-                        let after_runs = sh.rich.get(&pos).cloned();
-                        if Some(&before_runs) != after_runs.as_ref() {
-                            rich_edit.rich.push((si, pos, Some(before_runs), after_runs));
-                        }
-                    }
-                    if !rich_edit.is_empty() {
-                        self.undo.attach_notes_to_last(rich_edit);
-                    }
-                }
                 self.status = format!(
                     "已按数组公式写入 {}{}:{}{}",
                     sheetcore::model::col_label(cse_c1),
@@ -1935,7 +1957,11 @@ impl SheetApp {
                     let _ = self.enqueue_collab_styles(e.sheet, vec![(e.row, e.col, st.clone())]);
                 }
             }
-            self.wb.dirty = true;
+            if !is_cse {
+                self.finish_post_mutation_effects(
+                    &sheetcore::tx::RecalcScope::None, false, false, false, None,
+                );
+            }
             let key = (self.sheet_idx, r, c);
             let mut touched_keys = vec![key];
             touched_keys.extend(fill_keys.iter().map(|&(row,col)| (self.sheet_idx,row,col)));
@@ -1943,9 +1969,7 @@ impl SheetApp {
                 touched_keys.push((self.sheet_idx, cse_r1, cse_c1));
             }
             touched_keys.extend(extra_edits.iter().map(|e| (e.sheet, e.row, e.col)));
-            self.doc_gen = self.doc_gen.wrapping_add(1);
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
-            self.tasks.last_edit = Some(std::time::Instant::now());
             if has_ext_formula {
                 self.sync_external_links_after_formula_write();
             }
@@ -1988,8 +2012,8 @@ impl SheetApp {
             };
             let seeds_already_evaluated =
                 pre_broadcast_eval && seed_ok && (!self.doc.calc.deps_built || pre_eval_deps_ready);
-            if is_cse && !self.doc.calc.manual_calc {
-                // 先更新数组锚点和溢出归属，避免把派生结果作为独立输入广播。
+            if is_cse {
+                // 自动计算先更新锚点和溢出归属。手动模式只登记依赖和待算标记。
                 self.fast_recalc_cells_with_deadline(
                     &touched_keys,
                     recalc_deadline,

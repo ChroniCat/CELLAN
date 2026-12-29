@@ -611,9 +611,6 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
         }
         if p.styles.version() != c.styles.version() {
             let style_op = |id: u16| -> Option<Option<(Box<CellStyle>, bool)>> {
-                if id == 0 {
-                    return Some(None);
-                }
                 let theme = cur.styles.theme_of(id);
                 if theme.font.is_some()
                     || theme.fill.is_some()
@@ -629,9 +626,8 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
             // Page/slab-level Arc::ptr_eq diff: skips unchanged style pages in O(1)
             // even on sheets with >16,384 styled cells, bounded only by `MAX_WAL_DELTA_OPS`.
             for k in c.styles.changed_keys(&p.styles) {
-                let old_id = p.styles.get(&k).copied().unwrap_or(0);
-                let new_id = c.styles.get(&k).copied().unwrap_or(0);
-                if old_id != new_id {
+                let Some(&new_id) = c.styles.get(&k) else { continue };
+                if p.styles.get(&k).copied() != Some(new_id) {
                     let Some(style) = style_op(new_id) else {
                         return DeltaOutcome::FullSnapshot;
                     };
@@ -647,18 +643,21 @@ pub fn compute_wal_delta(prev: &Workbook, cur: &Workbook) -> DeltaOutcome {
                 }
             }
             for k in p.styles.changed_keys(&c.styles) {
-                if c.styles.get(&k).is_none() {
-                    let old_id = p.styles.get(&k).copied().unwrap_or(0);
-                    if old_id != 0 {
-                        ops.push(WalOp::SetCellStyle {
-                            sheet_idx: si_u32,
-                            row: k.row,
-                            col: k.col,
-                            style: None,
-                        });
-                        if ops.len() > MAX_WAL_DELTA_OPS {
-                            return DeltaOutcome::FullSnapshot;
-                        }
+                if c.styles.get(&k).is_none() && p.styles.get(&k).is_some() {
+                    // Legacy None applies set_style(0), which creates an
+                    // explicit override under an axis style. Keep old frames
+                    // readable and snapshot an unrepresentable removal.
+                    if c.row_styles.contains_key(&k.row) || c.col_styles.contains_key(&k.col) {
+                        return DeltaOutcome::FullSnapshot;
+                    }
+                    ops.push(WalOp::SetCellStyle {
+                        sheet_idx: si_u32,
+                        row: k.row,
+                        col: k.col,
+                        style: None,
+                    });
+                    if ops.len() > MAX_WAL_DELTA_OPS {
+                        return DeltaOutcome::FullSnapshot;
                     }
                 }
             }
@@ -772,13 +771,12 @@ pub fn replay_wal_onto_workbook(
                     col,
                     style,
                 } => {
-                    let style_id = match style {
-                        None => 0,
-                        Some((cell_style, quote)) => {
-                            wb.styles.intern_with_quote(*cell_style, quote)
-                        }
-                    };
-                    wb.sheets[sheet_idx as usize].set_style(row, col, style_id);
+                    if let Some((cell_style, quote)) = style {
+                        let id = wb.styles.intern_with_quote(*cell_style, quote);
+                        wb.sheets[sheet_idx as usize].set_explicit_style(row, col, Some(id));
+                    } else {
+                        wb.sheets[sheet_idx as usize].set_style(row, col, 0);
+                    }
                 }
             }
         }

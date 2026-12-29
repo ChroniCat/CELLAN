@@ -25,6 +25,8 @@ pub struct PasteSheet {
     pub threads: Vec<ShiftPoint<Option<ThreadedComment>>>,
     rich: Vec<ShiftPoint<Option<Vec<RichRun>>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vm: Vec<native::Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperlinks: Vec<ShiftPoint<Option<Hyperlink>>>,
     pub widths: Vec<(u32, f32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -517,6 +519,17 @@ fn resolve_image_ids(
 }
 
 impl PasteSheet {
+    pub fn assigns_native_binding(&self) -> bool {
+        self.vm
+            .iter()
+            .any(|p| p.before != p.after && p.after.is_some())
+    }
+    pub fn changes_native_binding(&self, r: u32, c: u32) -> bool {
+        self.vm
+            .binary_search_by_key(&(r, c), |p| (p.row, p.col))
+            .is_ok_and(|i| self.vm[i].before != self.vm[i].after)
+    }
+
     pub fn changes_rich_text(&self) -> bool {
         !self.rich.is_empty()
     }
@@ -588,6 +601,7 @@ impl PasteSheet {
                             .map_or(0, crate::undo::estimate_thread_bytes)
                 })
                 .sum::<usize>()
+            + self.vm.capacity() * size_of::<native::Binding>()
             + self.rich.capacity() * size_of::<ShiftPoint<Option<Vec<RichRun>>>>()
             + self
                 .rich
@@ -842,6 +856,7 @@ impl ConditionalPastePatch {
                 })
             };
             let rich = changes(&a.rich, &b.rich);
+            let vm = native::between(a, b, None)?;
             let hyperlinks = changes(&a.hyperlinks, &b.hyperlinks);
             let mut touched = if sheet == destination {
                 std::mem::take(&mut target_cells)
@@ -865,6 +880,9 @@ impl ConditionalPastePatch {
                 }
             }
             for p in &rich {
+                touched.insert(CellRef::new(p.row, p.col));
+            }
+            for p in &vm {
                 touched.insert(CellRef::new(p.row, p.col));
             }
             if touched.len().saturating_add(cells.len()) > MAX_ENTRIES {
@@ -962,6 +980,7 @@ impl ConditionalPastePatch {
                     notes,
                     threads,
                     rich,
+                    vm,
                     hyperlinks,
                     widths,
                     hidden_rows_user: Vec::new(),
@@ -1022,9 +1041,7 @@ impl ConditionalPastePatch {
         if before.calc_manual {
             for cell in &mut self.cells {
                 for (input, book) in [(&mut cell.before, before), (&mut cell.after, after)] {
-                    if input.formula.is_some() {
-                        input.value = ValueWire::from(&book.sheet(cell.sheet).value(cell.row, cell.col));
-                    }
+                    input.carry_manual_result(book.sheet(cell.sheet), cell.row, cell.col);
                 }
             }
         }
@@ -1082,6 +1099,17 @@ impl ConditionalPastePatch {
     /// a part of this patch.
     pub fn needs_arrays_links_gen13(&self) -> bool {
         self.broken_link.is_some() || self.sheets.iter().any(|s| s.arrays.is_some())
+    }
+
+    pub fn needs_native_shift(&self) -> bool {
+        self.sheets.iter().any(|s| !s.vm.is_empty())
+    }
+
+    fn native_guard(&self, si: usize) -> Option<Rect> {
+        self.reorder
+            .as_ref()
+            .filter(|_| self.destination == si)
+            .map(|g| g.rect)
     }
 
     pub fn breaks_link(&self) -> bool {
@@ -1151,6 +1179,7 @@ impl ConditionalPastePatch {
             .is_some_and(|t| covers(&t.before.range) || covers(&t.after.range))
             || s.notes.iter().any(|p| (p.row, p.col) == (r, c))
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
+            || s.vm.iter().any(|p| (p.row, p.col) == (r, c))
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.hidden_rows_user.iter().any(|&(row, ..)| row == r)
             || s.row_heights.iter().any(|&(row, ..)| row == r)
@@ -1209,7 +1238,7 @@ impl ConditionalPastePatch {
                 .all(|si| self.sheets.binary_search_by_key(&si, |s| s.sheet).is_ok())
             && self.sheets.len() <= crate::sync::MAX_SHEET_INDEX + 1
             && self.sheets.iter().any(|s| s.sheet == self.destination)
-            && self.cells.len() <= MAX_ENTRIES
+            && self.sheets.iter().fold(self.cells.len(), |n, s| n.saturating_add(s.vm.len())) <= MAX_ENTRIES
             && self.declared_inputs().len() <= self.cells.len()
             && self.declared_inputs().windows(2).all(|pair| pair[0].0 < pair[1].0)
             && self.declared_inputs().iter().all(|&(i, before, after)| {
@@ -1251,6 +1280,7 @@ impl ConditionalPastePatch {
                     && valid_changes(&s.hyperlinks, valid_link)
                     && valid_changes(&s.notes, valid_note)
                     && valid_changes(&s.threads, valid_thread)
+                    && native::valid(s.sheet, &s.vm, &self.cells, self.native_guard(s.sheet))
                     && s.rich
                         .windows(2)
                         .all(|v| (v[0].row, v[0].col) < (v[1].row, v[1].col))
@@ -1342,7 +1372,37 @@ impl ConditionalPastePatch {
                 {
                     return false;
                 }
-                let id = wb.sheet(c.sheet).explicit_style_of(c.row, c.col);
+                if c.before != c.after
+                    && wb
+                        .sheet(c.sheet)
+                        .rich_vm
+                        .contains_key(&CellRef::new(c.row, c.col))
+                    && !self
+                        .sheets
+                        .binary_search_by_key(&c.sheet, |s| s.sheet)
+                        .is_ok_and(|i| self.sheets[i].changes_native_binding(c.row, c.col))
+                {
+                    return false; // newer local picture over the same error value
+                }
+                let sh = wb.sheet(c.sheet);
+                // An input replacement drops old rich runs. Missing patch
+                // metadata means that the old input was plain in both directions.
+                // Explicit rich edits are compared by map_matches below.
+                if c.changes_input()
+                    && sh.rich.contains_key(&(c.row, c.col))
+                    && !self
+                        .sheets
+                        .binary_search_by_key(&c.sheet, |s| s.sheet)
+                        .is_ok_and(|idx| {
+                            self.sheets[idx]
+                                .rich
+                                .binary_search_by_key(&(c.row, c.col), |p| (p.row, p.col))
+                                .is_ok()
+                        })
+                {
+                    return false;
+                }
+                let id = sh.explicit_style_of(c.row, c.col);
                 let (exp_st, exp_ex) = c.resolve_style(!forward, &self.style_palette);
                 let actual = ShiftValue::read_authored(wb.sheet(c.sheet), c.row, c.col);
                 let expected = pick(&c.before, &c.after, !forward);
@@ -1372,6 +1432,7 @@ impl ConditionalPastePatch {
                     && map_matches(&sh.notes, &s.notes, forward)
                     && map_matches(&sh.threads, &s.threads, forward)
                     && map_matches(&sh.rich, &s.rich, forward)
+                    && native::matches(sh, &s.vm, forward, self.native_guard(s.sheet))
                     && s.widths
                         .iter()
                         .all(|(c, a, b)| sh.cols.size(*c) == *pick(a, b, !forward))
@@ -1386,6 +1447,27 @@ impl ConditionalPastePatch {
             })
     }
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
+        // Reject bindings absent from the shared book. Inverse replay can restore
+        // the only occurrence from the original transaction, so check only Forward.
+        let mut unverified: BTreeSet<u32> = self
+            .sheets
+            .iter()
+            .flat_map(|s| &s.vm)
+            .filter(|p| p.before != p.after)
+            .filter_map(|p| p.after)
+            .collect();
+        if !unverified.is_empty() {
+            for sh in &wb.sheets {
+                for id in sh.rich_vm.values() {
+                    unverified.remove(id);
+                    if unverified.is_empty() { break; }
+                }
+                if unverified.is_empty() { break; }
+            }
+            if !unverified.is_empty() {
+                return None;
+            }
+        }
         self.matches(wb, true).then(|| {
             let mut accepted = self.clone();
             accepted.added_images = accepted.images.keys().filter(|id| !wb.cell_image_catalog.contains(*id)).cloned().collect();
@@ -1498,6 +1580,7 @@ impl ConditionalPastePatch {
                 apply_map(&mut sh.rich, std::slice::from_ref(p), forward);
                 sh.rich_dirty = true;
             }
+            native::install(sh, &s.vm, forward, |r, c| accepts(s.sheet, r, c));
             if !s.widths.is_empty() {
                 sh.cols
                     .set_many(s.widths.iter().map(|(c, a, b)| (*c, *pick(a, b, forward))));
@@ -1561,6 +1644,7 @@ impl ConditionalPastePatch {
                     && s.threads.is_empty()
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
+                    && s.vm.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
                     && s.row_heights.is_empty()
@@ -1588,6 +1672,7 @@ impl ConditionalPastePatch {
                     && s.threads.is_empty()
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
+                    && s.vm.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
                     && s.row_heights.is_empty()
@@ -1603,6 +1688,7 @@ impl ConditionalPastePatch {
                     && s.threads.is_empty()
                     && s.hyperlinks.is_empty()
                     && s.rich.is_empty()
+                    && s.vm.is_empty()
                     && s.widths.is_empty()
                     && s.hidden_rows_user.is_empty()
                     && s.row_heights.is_empty()
@@ -1618,6 +1704,105 @@ impl ConditionalPastePatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_input_replacement_cannot_overwrite_new_or_changed_character_runs_in_either_direction()
+    {
+        use crate::Value;
+        let text = |s: &str| Cell {
+            value: Value::text(s),
+            formula: None,
+        };
+        let runs = |a: &str, b: &str, bold: bool| {
+            vec![
+                RichRun {
+                    bold,
+                    italic: !bold,
+                    ..RichRun::plain(a)
+                },
+                RichRun::plain(b),
+            ]
+        };
+        for original_rich in [false, true] {
+            let mut before = Workbook::new_blank();
+            let sh = before.sheet_mut(0);
+            sh.set(0, 0, text("甲乙"));
+            sh.set(0, 1, text("unchanged"));
+            if original_rich {
+                sh.rich.insert((0, 0), runs("甲", "乙", false));
+            }
+            let mut after = before.clone();
+            let sh = after.sheet_mut(0);
+            sh.set(0, 0, text("乙丙"));
+            sh.set(0, 1, text("changed"));
+            sh.rich.remove(&(0, 0));
+            let made = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+            let bytes = serde_json::to_vec(&made).unwrap();
+            let patch: ConditionalPastePatch = serde_json::from_slice(&bytes).unwrap();
+            let mut copy = before.clone();
+            for forward in [true, false, true] {
+                let clean = if forward { &before } else { &after };
+                let matching = if forward { &after } else { &before };
+                let mut conflict = clean.clone();
+                let styled = if forward {
+                    runs("甲", "乙", true)
+                } else {
+                    runs("乙", "丙", true)
+                };
+                conflict.sheet_mut(0).rich.insert((0, 0), styled.clone());
+                conflict.dirty = false;
+                assert!(!patch.matches(&conflict, forward));
+                assert!(!patch.matches_replica(&conflict, forward));
+                if forward {
+                    assert!(patch.canonical_forward(&conflict).is_none());
+                }
+                assert!(!patch.apply(&mut conflict, forward));
+                assert_eq!(conflict.sheet(0).value(0, 0), clean.sheet(0).value(0, 0));
+                assert_eq!(conflict.sheet(0).value(0, 1), clean.sheet(0).value(0, 1));
+                assert_eq!(conflict.sheet(0).rich.get(&(0, 0)), Some(&styled));
+                assert!(!conflict.dirty);
+                assert!(patch.matches(&copy, forward));
+                assert!(patch.apply(&mut copy, forward));
+                assert_eq!(copy.sheet(0).value(0, 0), matching.sheet(0).value(0, 0));
+                assert_eq!(copy.sheet(0).value(0, 1), matching.sheet(0).value(0, 1));
+                assert_eq!(copy.sheet(0).rich, matching.sheet(0).rich);
+            }
+        }
+    }
+
+    #[test]
+    fn style_only_paste_preserves_concurrent_character_runs_without_requiring_plain_text() {
+        let mut before = Workbook::new_blank();
+        before.sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: crate::Value::text("甲乙"),
+                formula: None,
+            },
+        );
+        let mut after = before.clone();
+        let style = after.styles.intern(crate::style::CellStyle {
+            wrap: true,
+            ..Default::default()
+        });
+        after.sheet_mut(0).set_style(0, 0, style);
+        let patch = ConditionalPastePatch::between(&before, &after, 0, false, false).unwrap();
+        let rich = vec![
+            RichRun {
+                bold: true,
+                ..RichRun::plain("甲")
+            },
+            RichRun::plain("乙"),
+        ];
+        let mut copy = before;
+        copy.sheet_mut(0).rich.insert((0, 0), rich.clone());
+        for apply in [true, false] {
+            assert!(patch.apply(&mut copy, apply));
+            assert_eq!(copy.sheet(0).rich.get(&(0, 0)), Some(&rich));
+            assert_eq!(copy.styles.get(copy.sheet(0).style_of(0, 0)).wrap, apply);
+        }
+    }
+
     #[test]
     fn declared_inputs_round_trip_and_reject_invalid_or_stale_declarations() {
         let mut before = Workbook::new_blank();
@@ -2177,6 +2362,7 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         notes: Vec::new(),
         threads: Vec::new(),
         rich: Vec::new(),
+        vm: Vec::new(),
         hyperlinks: Vec::new(),
         widths: Vec::new(),
         hidden_rows_user: Vec::new(),

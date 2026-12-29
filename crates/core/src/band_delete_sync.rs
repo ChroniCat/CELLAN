@@ -41,6 +41,9 @@ pub struct DeleteBandRowsPatch {
     pub style_palette: Vec<(CellStyle, StyleExtras)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<Box<PortableStructuralUndoDelta>>,
+    /// Only deleted positions. Surviving bindings move by StructuralBatch in both directions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_vm: Vec<(u32, u32, u32)>,
 }
 
 impl DeleteBandRowsPatch {
@@ -54,6 +57,7 @@ impl DeleteBandRowsPatch {
             return Err("选区的行列分布过于零散，请缩小选区后再删除单元格".into());
         }
         band_delete::preflight(wb, sheet, &bands).map_err(|err| err.message().to_string())?;
+        let removed_vm = removed_bindings(&wb.sheets[sheet], &bands)?;
         let (undo, style_palette) = match capture_undo(wb, sheet, &bands) {
             Some((delta, palette)) => (Some(Box::new(delta)), palette),
             None => (None, Vec::new()),
@@ -66,10 +70,14 @@ impl DeleteBandRowsPatch {
             label: label.to_string(),
             style_palette,
             undo,
+            removed_vm,
         };
         if patch.undo.is_some() && !patch.fits_wire_limit() {
             patch.undo = None;
             patch.style_palette.clear();
+        }
+        if patch.undo.is_none() && !patch.removed_vm.is_empty() {
+            return Err("无法完整保留单元格图片的撤销记录，请缩小删除选区".into());
         }
         if !patch.fits_wire_limit() || !patch.can_install(wb) {
             return Err("删除区域过于零散，超过单条协作事务上限，请缩小选区".into());
@@ -134,11 +142,45 @@ impl DeleteBandRowsPatch {
         StructuralBatch::from_band_rows(&self.bands, forward)
     }
 
+    pub fn needs_native_shift(&self) -> bool {
+        !self.removed_vm.is_empty()
+    }
+
+    fn bindings_valid(&self) -> bool {
+        if self.removed_vm.is_empty() { return true; }
+        let Some(undo) = self.undo.as_deref() else { return false };
+        if self.removed_vm.len() > MAX_STRUCTURAL_UNDO_CELLS
+            || !self
+                .removed_vm
+                .windows(2)
+                .all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1))
+        {
+            return false;
+        }
+        // restored_cells are generated in sheet/row/column order. Check the
+        // same carrier input before allowing the inverse to move any cells.
+        let mut cursor = undo.restored_cells.iter().peekable();
+        self.removed_vm.iter().all(|&(r, c, vm)| {
+            let dest = (self.sheet, r, c);
+            while cursor
+                .peek()
+                .is_some_and(|x| (x.sheet, x.row, x.col) < dest)
+            {
+                cursor.next();
+            }
+            crate::cell_shift_patch::portable_native_slot(vm) && deleted_at(&self.bands, r, c)
+                && cursor.next().is_some_and(|x| (x.sheet, x.row, x.col) == dest
+                    && x.changes_input && x.value.formula.is_none()
+                    && matches!(x.value.value, ValueWire::Error(_)))
+        })
+    }
+
     pub fn wire_valid(&self) -> bool {
         valid_sheet_name_table(&self.sheet_names)
             && self.sheet_names.iter().any(|(i, _)| *i == self.sheet)
             && self.label.len() <= MAX_SHORT_TEXT
             && valid_bands(&self.bands)
+            && self.bindings_valid()
             && self.style_palette.len() <= u16::MAX as usize + 1
             && self
                 .undo
@@ -179,7 +221,9 @@ impl DeleteBandRowsPatch {
         self.check_conflicts(wb, forward).is_ok()
             && self.undo.as_deref().is_none_or(undo_matches)
             && (!forward
-                || deleted_digest(&wb.sheets[self.sheet], &self.bands) == self.deleted_digest)
+                || (deleted_digest(&wb.sheets[self.sheet], &self.bands) == self.deleted_digest
+                    && removed_bindings(&wb.sheets[self.sheet], &self.bands)
+                        .is_ok_and(|bindings| bindings == self.removed_vm)))
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
@@ -210,6 +254,10 @@ impl DeleteBandRowsPatch {
             };
             band_delete::restore_blank(wb, self.sheet, &self.bands);
             undo.apply(wb, self.sheet, &self.style_palette);
+            let sh = wb.sheet_mut(self.sheet);
+            for &(r, c, vm) in &self.removed_vm {
+                crate::undo::NoteUndoEdit::apply_vm(sh, (r, c), Some(vm));
+            }
         }
         wb.dirty = true;
         true
@@ -318,6 +366,45 @@ fn capture_undo(
     .ok()?;
     delta.capture_post_op_meta_digests(sheet, &after);
     Some((delta, palette.finish()))
+}
+
+fn deleted_at(bands: &[BandRowIntervals], row: u32, col: u32) -> bool {
+    bands
+        .get(bands.partition_point(|b| b.cols.1 < col))
+        .is_some_and(|b| {
+            b.cols.0 <= col
+                && b.rows
+                    .get(b.rows.partition_point(|&(_, end)| end < row))
+                    .is_some_and(|&(start, _)| start <= row)
+        })
+}
+
+fn removed_bindings(
+    sheet: &Sheet,
+    bands: &[BandRowIntervals],
+) -> Result<Vec<(u32, u32, u32)>, String> {
+    let mut removed = Vec::new();
+    for (&k, &vm) in sheet.rich_vm.iter() {
+        if !deleted_at(bands, k.row, k.col) {
+            continue;
+        }
+        if !crate::cell_shift_patch::portable_native_slot(vm)
+            || sheet.formula_of(k.row, k.col).is_some()
+            || sheet.spilled.contains(&k)
+            || !matches!(
+                sheet.value_ref(k.row, k.col).as_ref(),
+                crate::Value::Error(_)
+            )
+        {
+            return Err("删除区含暂不支持恢复的单元格富值，请先保留原件".into());
+        }
+        if removed.len() == MAX_STRUCTURAL_UNDO_CELLS {
+            return Err("单元格图片过多，请缩小删除选区".into());
+        }
+        removed.push((k.row, k.col, vm));
+    }
+    removed.sort_unstable();
+    Ok(removed)
 }
 
 fn deleted_cells<'a>(

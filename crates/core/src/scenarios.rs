@@ -57,8 +57,40 @@ impl Scenario {
             .retain(|k, _| captured.cells.iter().any(|(key, _)| key == k));
         self.comment = captured.comment;
         self.cells = captured.cells;
+        self.input_properties.retain(|key, attrs| {
+            if !self.cells.iter().any(|(k, _)| k == key) {
+                return false;
+            }
+            // Replacing the inputs can change the type at the same address.
+            // Inherit unrelated source properties such as deleted and undone.
+            attrs.retain(|(name, value)| name != "numFmtId"
+                || (value != "49" && !captured.input_properties.contains_key(key)));
+            !attrs.is_empty()
+        });
+        for (key, mut attrs) in captured.input_properties {
+            if let Some(old) = self.input_properties.remove(&key) {
+                attrs.extend(old.into_iter().filter(|(k, _)| k != "numFmtId"));
+            }
+            self.input_properties.insert(key, attrs);
+        }
+    }
+
+    fn input_number_format(&self, key: (u32, u32)) -> Option<&str> {
         self.input_properties
-            .retain(|key, _| self.cells.iter().any(|(k, _)| k == key));
+            .get(&key)?
+            .iter()
+            .find(|(k, _)| k == "numFmtId")
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Use the scenario input's text format for ambiguous literal strings.
+    /// A missing format preserves interpretation of older numeric scenarios.
+    pub fn input_value(&self, key: (u32, u32), text: &str) -> Value {
+        if self.input_number_format(key) == Some("49") {
+            Value::Text(text.into())
+        } else {
+            apply_value(text)
+        }
     }
 
     pub(crate) fn user(&self) -> Option<&str> {
@@ -272,7 +304,7 @@ pub fn evaluate_summary_rows(
                 *r,
                 *c,
                 crate::model::Cell {
-                    value: apply_value(v),
+                    value: sc.input_value((*r, *c), v),
                     formula: None,
                 },
             );
@@ -332,7 +364,7 @@ pub fn build_summary_sheet(
             let j = keys
                 .binary_search(key)
                 .expect("scenario input is in the summary columns");
-            put(&mut sh, row, j as u32 + 1, apply_value(text));
+            put(&mut sh, row, j as u32 + 1, sc.input_value(*key, text));
         }
         for (j, v) in rows.get(i).into_iter().flatten().enumerate() {
             put(&mut sh, row, keys.len() as u32 + j as u32 + 1, v.clone());
@@ -504,6 +536,9 @@ pub fn capture(
     for r in r1..=r2 {
         for c in c1..=c2 {
             let v = sheet.value_ref(r, c);
+            if matches!(v.as_ref(), Value::Text(_)) {
+                sc.input_properties.insert((r, c), vec![("numFmtId".into(), "49".into())]);
+            }
             sc.cells.push(((r, c), value_text(v.as_ref())));
         }
     }
@@ -1005,6 +1040,10 @@ fn existing_record(
                 != val.as_str()
             {
                 updates.push(("val".into(), Some(val.clone())));
+            }
+            let format = sc.input_number_format(*key);
+            if input.attribute("numFmtId") != format {
+                updates.push(("numFmtId".into(), format.map(str::to_owned)));
             }
             values.push(patch_element(source, input, updates, Vec::new(), ""));
         } else {

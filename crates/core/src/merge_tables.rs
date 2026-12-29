@@ -19,6 +19,7 @@ use crate::sheet_split::{
 };
 use crate::sort_filter::FxHashMap;
 use crate::store::CellView;
+use crate::xlsx::NativeProjection;
 use crate::style::{CellStyle, StyleTable, format_cell_display, is_calendar_format};
 use crate::wps_data::{image_live_sheet, image_value_sheet, remap_sheet_styles_into, text_cell, unique_sheet_name};
 use anyhow::{Result, bail, ensure};
@@ -921,7 +922,7 @@ fn parse_numeric_text(raw: &str) -> Option<f64> {
 }
 
 /// 计算单行数据指纹（128 位双种子哈希，排除来源列），用于高效去重预览和快速初筛。
-fn row_fingerprint_128<S: AsRef<str>>(values: &[(u32, Value, Option<S>)]) -> [u64; 2] {
+fn row_fingerprint_128<S: AsRef<str>>(values: &[(u32, Value, Option<S>, Option<u32>)]) -> [u64; 2] {
     struct Hasher128(u64, u64);
     impl Hasher128 {
         fn mix(&mut self, v: u64) {
@@ -947,7 +948,7 @@ fn row_fingerprint_128<S: AsRef<str>>(values: &[(u32, Value, Option<S>)]) -> [u6
         }
     }
     let mut h = Hasher128(0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
-    for (col, val, img_formula) in values {
+    for (col, val, img_formula, native_id) in values {
         if matches!(val, Value::Empty) && img_formula.is_none() {
             continue;
         }
@@ -975,6 +976,10 @@ fn row_fingerprint_128<S: AsRef<str>>(values: &[(u32, Value, Option<S>)]) -> [u6
         if let Some(f) = img_formula {
             h.mix(5);
             h.mix_bytes(f.as_ref().as_bytes());
+        }
+        if let Some(id) = native_id {
+            h.mix(6);
+            h.mix(u64::from(*id));
         }
     }
     h.0 ^= h.0 >> 33;
@@ -1188,11 +1193,12 @@ fn preview_by_position(
     }
 
     let mut seen_hashes: HashSet<[u64; 2]> = HashSet::new();
+    let mut native = NativeProjection::default();
     let mut photos = Assets::new();
     let mut non_empty_cells = 0usize;
     for (src, layout) in layouts {
         let sh = image_value_sheet(src.book, src.sheet_index, &mut photos);
-        let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+        let mut row_buf: Vec<(u32, Value, Option<&str>, Option<u32>)> = Vec::new();
         let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         preview.skipped_totals += scanned.skipped_totals;
         preview.skipped_hidden += scanned.skipped_hidden;
@@ -1220,7 +1226,7 @@ fn preview_by_position(
                     );
                     let img = sh.formula_of(ar, ac).filter(|f| is_image_formula(f));
                     if !matches!(val, Value::Empty) || img.is_some() {
-                        row_buf.push((col - min_c1, val, img));
+                        row_buf.push((col - min_c1, val, img, native.at(src.book, &sh, ar, ac)?));
                     }
                 }
                 if !seen_hashes.insert(row_fingerprint_128(&row_buf)) {
@@ -1259,6 +1265,7 @@ fn preview_by_header(
     let mut preview = MergePreview::default();
     let mut col_map: HashMap<String, usize> = HashMap::new();
     let mut seen_hashes: HashSet<[u64; 2]> = HashSet::new();
+    let mut native = NativeProjection::default();
     let mut photos = Assets::new();
 
     for src in sources {
@@ -1274,7 +1281,7 @@ fn preview_by_header(
             continue;
         }
         let sh = image_value_sheet(src.book, src.sheet_index, &mut photos);
-        let mut row_buf: Vec<(u32, Value, Option<&str>)> = Vec::new();
+        let mut row_buf: Vec<(u32, Value, Option<&str>, Option<u32>)> = Vec::new();
         let scanned = scan_data_rows(&sh, &layout, opts.skip_totals, opts.visible_only, ctl)?;
         preview.skipped_totals += scanned.skipped_totals;
         preview.skipped_hidden += scanned.skipped_hidden;
@@ -1323,10 +1330,10 @@ fn preview_by_header(
                     );
                     let img = sh.formula_of(ar, ac).filter(|f| is_image_formula(f));
                     if !matches!(val, Value::Empty) || img.is_some() {
-                        row_buf.push((dc, val, img));
+                        row_buf.push((dc, val, img, native.at(src.book, &sh, ar, ac)?));
                     }
                 }
-                row_buf.sort_unstable_by_key(|(c, _, _)| *c);
+                row_buf.sort_unstable_by_key(|item| item.0);
                 if !seen_hashes.insert(row_fingerprint_128(&row_buf)) {
                     preview.skipped_duplicates += 1;
                     continue;
@@ -1800,7 +1807,8 @@ fn execute_by_header(
     let mut col_map: HashMap<String, u32> = HashMap::new();
     let mut col_widths: HashMap<u32, f32> = HashMap::new();
     let mut dedup_index: FxHashMap<u64, Vec<u32>> = Default::default();
-    let mut row_sig_buf: Vec<(u32, Value, Option<String>)> = Vec::new();
+    let mut native = NativeProjection::default();
+    let mut row_sig_buf: Vec<(u32, Value, Option<String>, Option<u32>)> = Vec::new();
     let mut out_row = 1u32;
     let mut source_tables = 0usize;
     let mut skipped_totals = 0usize;
@@ -1892,11 +1900,11 @@ fn execute_by_header(
                             .filter(|f| is_image_formula(f))
                             .map(str::to_owned);
                         if !matches!(val, Value::Empty) || img.is_some() {
-                            row_sig_buf.push((dc, val, img));
+                            row_sig_buf.push((dc, val, img, native.at(src.book, &sh, ar, ac)?));
                         }
                     }
                 }
-                row_sig_buf.sort_unstable_by_key(|(c, _, _)| *c);
+                row_sig_buf.sort_unstable_by_key(|item| item.0);
                 let hash = row_fingerprint_128(&row_sig_buf)[0];
                 let mut dup = false;
                 if let Some(bucket) = dedup_index.get(&hash) {
@@ -1905,14 +1913,16 @@ fn execute_by_header(
                         let mut same = true;
                         let mut sig_i = 0usize;
                         for dc in src_offset..max_data_col {
-                            let (bv, bf) = if sig_i < row_sig_buf.len() && row_sig_buf[sig_i].0 == dc {
+                            let (bv, bf, photo) = if sig_i < row_sig_buf.len() && row_sig_buf[sig_i].0 == dc {
                                 let item = &row_sig_buf[sig_i];
                                 sig_i += 1;
-                                (&item.1, item.2.as_deref())
+                                (&item.1, item.2.as_deref(), item.3)
                             } else {
-                                (&Value::Empty, None)
+                                (&Value::Empty, None, None)
                             };
-                            if !cell_equals_for_dedup(out.get(prev_row, dc), bv, bf) {
+                            if photo != out.rich_vm.get(&crate::CellRef::new(prev_row, dc)).copied()
+                                || !cell_equals_for_dedup(out.get(prev_row, dc), bv, bf)
+                            {
                                 same = false;
                                 break;
                             }
@@ -1947,6 +1957,9 @@ fn execute_by_header(
                     dest_styles,
                     (src.book.date_system, dest_epoch),
                 );
+                if let Some(handle) = native.at(src.book, &sh, from.0, from.1)? {
+                    native.put(&mut out, crate::CellRef::new(out_row, dc), handle);
+                }
             }
             out_row += 1;
             wrote_any = true;
@@ -2079,7 +2092,8 @@ fn execute_by_position(
 
     let mut col_widths: HashMap<u32, f32> = HashMap::new();
     let mut dedup_index: FxHashMap<u64, Vec<u32>> = Default::default();
-    let mut row_sig_buf: Vec<(u32, Value, Option<String>)> = Vec::new();
+    let mut native = NativeProjection::default();
+    let mut row_sig_buf: Vec<(u32, Value, Option<String>, Option<u32>)> = Vec::new();
     let mut source_tables = 0usize;
     let mut skipped_totals = 0usize;
     let mut skipped_hidden = 0usize;
@@ -2135,7 +2149,7 @@ fn execute_by_position(
                             .filter(|f| is_image_formula(f))
                             .map(str::to_owned);
                         if !matches!(val, Value::Empty) || img.is_some() {
-                            row_sig_buf.push((dc, val, img));
+                            row_sig_buf.push((dc, val, img, native.at(src.book, &sh, ar, ac)?));
                         }
                     }
                 }
@@ -2146,14 +2160,16 @@ fn execute_by_position(
                         let mut same = true;
                         let mut sig_i = 0usize;
                         for dc in src_offset..total_cols {
-                            let (bv, bf) = if sig_i < row_sig_buf.len() && row_sig_buf[sig_i].0 == dc {
+                            let (bv, bf, photo) = if sig_i < row_sig_buf.len() && row_sig_buf[sig_i].0 == dc {
                                 let item = &row_sig_buf[sig_i];
                                 sig_i += 1;
-                                (&item.1, item.2.as_deref())
+                                (&item.1, item.2.as_deref(), item.3)
                             } else {
-                                (&Value::Empty, None)
+                                (&Value::Empty, None, None)
                             };
-                            if !cell_equals_for_dedup(out.get(prev_row, dc), bv, bf) {
+                            if photo != out.rich_vm.get(&crate::CellRef::new(prev_row, dc)).copied()
+                                || !cell_equals_for_dedup(out.get(prev_row, dc), bv, bf)
+                            {
                                 same = false;
                                 break;
                             }
@@ -2189,6 +2205,9 @@ fn execute_by_position(
                     dest_styles,
                     (src.book.date_system, dest_epoch),
                 );
+                if let Some(handle) = native.at(src.book, &sh, from.0, from.1)? {
+                    native.put(&mut out, crate::CellRef::new(out_row, dc), handle);
+                }
             }
             out_row += 1;
             data_rows_written += 1;
@@ -2672,6 +2691,7 @@ fn execute_combine_as_sheets(
     let mut warnings = Vec::new();
     let mut media_sources: HashMap<usize, Option<crate::pic::MediaZipSource>> = HashMap::new();
 
+    let mut native = NativeProjection::default();
     for src in sources {
         ensure!(!ctl.is_cancelled(), "已取消合并");
         let orig_name = src.book.sheets[src.sheet_index].name.clone();
@@ -2680,6 +2700,7 @@ fn execute_combine_as_sheets(
         let keep = |f: &str| !has_foreign_formula_ref(f, &orig_name);
         let mut sheet = image_live_sheet(src.book, src.sheet_index, dest_assets, &keep).into_owned();
         // 显式清空全部原包/旧工作簿溯源字段，确保合入已保存 .xlsx 后增量保存绝不引用外来 ZIP 部件
+        native.detach(src.book, &src.book.sheets[src.sheet_index], &mut sheet)?;
         sheet.renew_identity();
         sheet.source_part = None;
         sheet.source_cells = None;

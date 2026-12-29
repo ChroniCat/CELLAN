@@ -1,5 +1,8 @@
 //! Modern SpreadsheetML errors store a legacy fallback plus a value-metadata index.
 //! Append to existing tables: their indexes also belong to images and linked data.
+#[path = "xlsx_native_projection.rs"]
+mod native;
+pub(crate) use native::{NativeImage, NativeProjection, transient as transient_native_handle};
 use crate::formula::ErrKind;
 use crate::xml_scope::UnqualifiedAttrs;
 use anyhow::{Context, Result, ensure};
@@ -82,6 +85,7 @@ fn children<'a>(
 #[derive(Default)]
 struct Indices {
     known: HashMap<u32, ErrKind>,
+    projected: HashMap<u32, u32>,
     generic: HashMap<ErrKind, u32>,
 }
 
@@ -253,6 +257,18 @@ fn append_record(
     entry: &str,
     fragment: String,
 ) -> Result<usize> {
+    append_records(xml, ns, container, group, entry, fragment, 1)
+}
+
+fn append_records(
+    xml: &mut String,
+    ns: &str,
+    container: &str,
+    group: Option<&str>,
+    entry: &str,
+    fragment: String,
+    added: usize,
+) -> Result<usize> {
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
     let node = if root.has_tag_name((ns, container)) {
@@ -271,7 +287,7 @@ fn append_record(
             .children()
             .find(|n| n.has_tag_name((ns, "extLst")))
             .map(|n| n.range().start);
-        (len, insert(xml, node, before, fragment, Some(len + 1)))
+        (len, insert(xml, node, before, fragment, Some(len + added)))
     } else {
         ensure!(
             root.has_tag_name((MAIN, "metadata")),
@@ -294,7 +310,7 @@ fn append_record(
             .map(|n| n.range().start);
         let name = group.map(|g| format!(" name=\"{g}\"")).unwrap_or_default();
         let fragment =
-            format!("<{container} xmlns=\"{ns}\"{name} count=\"1\">{fragment}</{container}>");
+            format!("<{container} xmlns=\"{ns}\"{name} count=\"{added}\">{fragment}</{container}>");
         (0, insert(xml, root, before, fragment, None))
     };
     apply(xml, edits);
@@ -308,16 +324,7 @@ struct Tables {
     indices: Indices,
 }
 impl Tables {
-    fn vm(&mut self, kind: ErrKind) -> Result<u32> {
-        if let Some(&vm) = self.indices.generic.get(&kind) {
-            return Ok(vm);
-        }
-        let (code, fields): (&str, &[(&str, &str, &str)]) = match kind {
-            ErrKind::Calc => ("13", &[]),
-            ErrKind::Spill => ("8", &[("colOffset", "i", "0"), ("rwOffset", "i", "0")]),
-            ErrKind::Field => ("12", &[("field", "s", "")]),
-            _ => anyhow::bail!("普通错误不需要富值记录"),
-        };
+    fn rich_type(&mut self) -> Result<usize> {
         let document = Document::parse(&self.meta)?;
         let existing_type = document
             .root_element()
@@ -343,6 +350,20 @@ impl Tables {
                 )? + 1
             }
         };
+        Ok(t)
+    }
+
+    fn vm(&mut self, kind: ErrKind) -> Result<u32> {
+        if let Some(&vm) = self.indices.generic.get(&kind) {
+            return Ok(vm);
+        }
+        let (code, fields): (&str, &[(&str, &str, &str)]) = match kind {
+            ErrKind::Calc => ("13", &[]),
+            ErrKind::Spill => ("8", &[("colOffset", "i", "0"), ("rwOffset", "i", "0")]),
+            ErrKind::Field => ("12", &[("field", "s", "")]),
+            _ => anyhow::bail!("普通错误不需要富值记录"),
+        };
+        let t = self.rich_type()?;
         let keys: Vec<_> = std::iter::once(("errorType", "i"))
             .chain(fields.iter().map(|(k, t, _)| (*k, *t)))
             .collect();
@@ -496,6 +517,9 @@ fn patch_cells(
 ) -> Result<Option<String>> {
     let doc = Document::parse(xml)?;
     let mut edits = Vec::new();
+    let mut remaining = if sheet.native_images.is_empty() { 0 } else {
+        sheet.rich_vm.values().filter(|id| sheet.native_images.contains_key(*id)).count()
+    };
     for cell in worksheet_cells(&doc) {
         let Some((r, c)) = cell.unqualified_attr("r").and_then(crate::sparse::parse_ref) else {
             continue;
@@ -526,6 +550,27 @@ fn patch_cells(
                     Some(i) => i,
                     None => tables.vm(kind)?,
                 })
+            }
+            None if tracked.is_some_and(native::transient) => {
+                ensure!(
+                    cell.unqualified_attr("t") == Some("e")
+                        && children(cell, MAIN, "v").next().and_then(|n| n.text())
+                            == Some("#VALUE!"),
+                    "目标工作表没有相符的图片占位单元格"
+                );
+                ensure!(
+                    sheet.native_images.contains_key(&tracked.unwrap()),
+                    "格内图片原件与引用不匹配"
+                );
+                remaining = remaining.checked_sub(1).context("图片格重复")?;
+                let id = tracked.unwrap();
+                Some(
+                    *tables
+                        .indices
+                        .projected
+                        .get(&id)
+                        .context("格内图片未写入目标包")?,
+                )
             }
             None => preserve_non_error_vm
                 .then(|| tracked.filter(|i| !tables.indices.known.contains_key(i)))
@@ -558,6 +603,7 @@ fn patch_cells(
             }
         }
     }
+    ensure!(remaining == 0, "有格内图片未落到目标单元格");
     if edits.is_empty() {
         return Ok(None);
     }
@@ -625,8 +671,9 @@ pub(super) fn sync(
     let original_rels = part(&mut zip, RELS)?;
     let mut rels = original_rels.clone();
     let existing = part_paths(&rels)?;
+    let images = native::pending(wb)?;
     let has_rich_package = has_base_rich || existing[1].is_some();
-    if !has_rich_package && !has_modern.iter().any(|v| *v) {
+    if !has_rich_package && images.is_empty() && !has_modern.iter().any(|v| *v) {
         return Ok(Vec::new());
     }
     let preserve_non_error_vm = has_rich_package || existing[0].is_some();
@@ -669,8 +716,22 @@ pub(super) fn sync(
             .is_some_and(|s| s.contains("XLRICHVALUE"))
         && files[1].0.is_some();
     let mut changes = BTreeMap::new();
+    let original_types = part(&mut zip, TYPES)?;
+    let mut types = original_types.clone();
+    if !images.is_empty() {
+        native::validate_incoming(wb, &tables.meta)?;
+    }
+    let assigned = native::assign(
+        &mut zip,
+        &images,
+        &mut tables,
+        &mut rels,
+        &mut types,
+        &mut changes,
+    )?;
+    tables.indices.projected = assigned;
     for (sheet, has_modern) in wb.sheets.iter().zip(has_modern) {
-        if !has_modern && !preserve_non_error_vm {
+        if !has_modern && !preserve_non_error_vm && sheet.native_images.is_empty() {
             continue;
         }
         let name = targets.get(&sheet.name).context("无法定位富值工作表")?;
@@ -678,7 +739,7 @@ pub(super) fn sync(
             .source_cells
             .as_ref()
             .map_or(sheet.rich_vm.is_empty(), |s| s.rich_vm == sheet.rich_vm);
-        let can_skip_unchanged = rich_vm_unchanged
+        let can_skip_unchanged = sheet.native_images.is_empty() && rich_vm_unchanged
             && (!has_modern || (output_has_base_rich && !sheet.cell_data_needs_save()));
         if can_skip_unchanged
             && let (Some(src), Some(p)) = (&mut base, &sheet.source_part)
@@ -705,8 +766,6 @@ pub(super) fn sync(
             changes.insert(name.clone(), patched.into_bytes());
         }
     }
-    let original_types = part(&mut zip, TYPES)?;
-    let mut types = original_types.clone();
     register(&mut rels, &mut types, &existing, &paths)?;
     files[0].1 = tables.meta;
     files[1].1 = tables.values;

@@ -24,6 +24,22 @@ impl NoteRows<'_> {
     }
 }
 
+/// Only cells which actually have a comment are visited, even on a full axis.
+/// The flag distinguishes a discussion (subject to room compatibility checks).
+pub(super) fn comment_targets<'a>(
+    sh: &'a sheetcore::Sheet,
+    rows: Option<&'a sheetcore::transfer::MappedRows>,
+    left: u32,
+    right: u32,
+) -> impl Iterator<Item = (sheetcore::CellRef, bool)> + 'a {
+    sh.notes
+        .keys()
+        .map(|key| (*key, false))
+        .chain(sh.threads.keys().map(|key| (*key, true)))
+        .filter(move |(key, _)| (left..=right).contains(&key.col)
+            && rows.is_none_or(|rows| rows.contains(key.row)))
+}
+
 impl SheetApp {
     pub(crate) fn move_range_comments(
         &mut self, source: usize, rect: (u32, u32, u32, u32), destination: usize, anchor: (u32, u32),
@@ -55,7 +71,52 @@ impl SheetApp {
         self.clipboard.clip_dv = super::CopiedValidations::capture(sh, rect, source_rows, source_cols);
         self.clipboard.clip_dynamic = Default::default();
         self.clipboard.clip_runs.clear();
-        if sh.notes.is_empty() && sh.threads.is_empty() && sh.rich.is_empty() && sh.dynamic_formula_declarations().is_empty() {
+        // Capture before the metadata fast exit: a plain SEQUENCE can have
+        // generated cells without any explicit dynamic formula declarations.
+        self.clipboard.clip_outline.spills = None;
+        if !sh.arrays.is_empty() || (!sh.spill_shapes.is_empty() && !sh.spilled.is_empty()) {
+            let mut bounds = rect;
+            if let Some(rows) = source_rows {
+                if let Some(&row) = rows.last() {
+                    bounds.2 = row;
+                }
+            }
+            if let Some(cols) = source_cols {
+                if let Some(&col) = cols.last() {
+                    bounds.3 = col;
+                }
+            }
+            let complete = |axis: Option<&[u32]>, start: u32, extent: u32| {
+                axis.is_none_or(|items| {
+                    items.binary_search(&start).ok().is_some_and(|first| {
+                        items.get(first + extent as usize - 1) == Some(&(start + extent - 1))
+                    })
+                })
+            };
+            let groups =
+                sheetcore::transfer::CopiedSpills::capture_for_copy(sh, bounds, |r, c, h, w| {
+                    complete(source_rows, r, h)
+                        && complete(source_cols, c, w)
+                        && !self.wb.is_formula_hidden(si, r, c)
+                });
+            self.clipboard.clip_outline.spills = (!groups.is_empty()).then(|| Box::new(groups));
+        }
+        self.clipboard.clip_outline.axis = sheetcore::transfer::AxisCopy::capture(
+            sh,
+            &self.wb.styles,
+            rect,
+            source_rows,
+            source_cols,
+            self.clipboard.clip_outline.spills.as_deref(),
+            !self.clipboard.clip_outline.areas.is_empty(),
+        );
+        self.clipboard.clip_outline.native = None;
+        if sh.notes.is_empty()
+            && sh.threads.is_empty()
+            && sh.rich.is_empty()
+            && sh.rich_vm.is_empty()
+            && sh.dynamic_formula_declarations().is_empty()
+        {
             return;
         }
         let (r1, c1, r2, c2) = rect;
@@ -92,6 +153,8 @@ impl SheetApp {
             };
             Some((ri, ci))
         };
+        self.clipboard.clip_outline.native =
+            sheetcore::transfer::CopiedNative::capture(&self.wb, si, &map_coord);
         self.clipboard.clip_runs = sh.rich.iter()
             .filter_map(|(&(r, c), runs)| map_coord(r, c).map(|key| (key, runs.clone())))
             .collect();
@@ -119,6 +182,9 @@ impl SheetApp {
         Vec<(u32, u32, sheetcore::notes::Note)>,
         Vec<(u32, u32, sheetcore::notes::ThreadedComment)>,
     ) {
+        if self.clipboard.clip_outline.values_only {
+            return (Vec::new(), Vec::new());
+        }
         if self.clipboard.clip_metadata_captured {
             return (self.clipboard.clip_notes.clone(), self.clipboard.clip_threads.clone());
         }

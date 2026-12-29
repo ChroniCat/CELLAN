@@ -5,6 +5,8 @@
 mod integrity_tests;
 #[cfg(test)]
 mod picture_tests;
+#[cfg(test)]
+pub(crate) use picture_tests::vm05;
 
 use super::SheetApp;
 use sheetcore::{Sheet, data_tools, sort_filter};
@@ -58,6 +60,113 @@ pub(crate) fn until(h: &mut SheetApp,g: &mut SheetApp,mut done: impl FnMut(&Shee
         h.poll_net(); g.poll_net();
         assert!(start.elapsed().as_secs()<10, "H={} G={}",h.status,g.status);
         std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn room_overlay_and_delta_reconnect_preserve_explicit_general_when_axis_style_changes() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{Cell, Value, Workbook, cell_shift_patch::CellShiftOverlay};
+    let env = crate::test_env::TestEnv::new("axis-general-overlay");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let setup = |w: &mut Workbook, row: bool| {
+        let mut st = w.styles.get(0).clone();
+        st.format = "0%".into();
+        let pct = w.styles.intern(st);
+        let sh = w.fixture_sheet_mut(0);
+        if row {
+            sh.set_row_style(0, pct);
+        } else {
+            sh.set_col_style(0, pct);
+        }
+        sh.set_style(0, 0, 0);
+    };
+    let verify = |w: &Workbook, row: bool| {
+        let s = w.sheet(0);
+        let (r, c) = if row { (0, 1) } else { (1, 0) };
+        assert_eq!(w.styles.get(s.style_of(r, c)).format, "0%");
+        let explicit = s.explicit_style_of(0, 0).expect("A1 overrides the default");
+        assert!(
+            w.styles.get(explicit).format.is_empty()
+                || sheetcore::style::is_general_format_code(&w.styles.get(explicit).format)
+        );
+        assert_eq!(s.value(0, 0), Value::Number(2.));
+        assert_eq!(w.display_cell(0, 0, 0), "2");
+    };
+    for row in [false, true] {
+        let mut old = Workbook::new_blank();
+        old.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(2.),
+                formula: None,
+            },
+        );
+        let mut new = old.clone();
+        setup(&mut new, row);
+        let ov = CellShiftOverlay::capture_for_media_channel(&new);
+        for adopt in [true, false] {
+            let mut copy = old.clone();
+            if adopt {
+                ov.apply_to_adopting_sheets(&mut copy);
+            } else {
+                ov.apply_to(&mut copy);
+            }
+            verify(&copy, row);
+            let mut inherit = new.clone();
+            assert_eq!(
+                inherit
+                    .fixture_sheet_mut(0)
+                    .clear_explicit_styles_in_rect(0, 0, 0, 0),
+                1
+            );
+            let back = CellShiftOverlay::capture_for_media_channel(&inherit);
+            back.apply_to(&mut copy);
+            assert_eq!(copy.sheet(0).explicit_style_of(0, 0), None);
+            assert_eq!(copy.display_cell(0, 0, 0), "200%");
+            ov.apply_to(&mut copy);
+            verify(&copy, row);
+        }
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
+            if w.sheet(0).value(0, 0) == Value::Number(2.) {
+                setup(w, row);
+            }
+        });
+        verify(&host.wb, row);
+        verify(&guest.wb, row);
+        host.poll_net();
+        guest.poll_net();
+        drop((host, guest));
+        let (mut h, mut g) =
+            sort_apps_with_baseline(&env, |w| w.fixture_sheet_mut(0).set_style(0, 0, 0));
+        assert_eq!(g.wb.sheet(0).explicit_style_of(0, 0), None);
+        g.net.as_ref().unwrap().disconnect_socket_for_test();
+        until(&mut h, &mut g, |_, g| g.doc.collab.room_lost);
+        setup(&mut h.wb, row);
+        h.sel = (1, 0);
+        h.sel_end = h.sel;
+        h.begin_edit(Some(if row { "3" } else { "300%" }.into()));
+        assert!(h.commit_edit(None), "{}", h.status);
+        assert_eq!(h.wb.sheet(0).value(1, 0), Value::Number(3.), "{}", h.status);
+        until(&mut h, &mut g, |_, g| {
+            g.doc.collab.joined_doc
+                && !g.doc.collab.room_lost
+                && !g.doc.collab.in_snapshot
+                && g.wb.sheet(0).value(1, 0) == Value::Number(3.)
+        });
+        assert!(g.doc.collab.snapshot_is_delta);
+        verify(&h.wb, row);
+        verify(&g.wb, row);
+        for (host, book) in [(true, &h.wb), (false, &g.wb)] {
+            let key = format!("axis450-{row}-{host}");
+            let p = env.path(&format!("{key}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, book).unwrap();
+            env.retain_xlsx(&key, &p);
+            let reopened = sheetcore::xlsx::load(&p).unwrap();
+            verify(&reopened, row);
+            assert_eq!(reopened.sheet(0).value(1, 0), Value::Number(3.));
+        }
     }
 }
 

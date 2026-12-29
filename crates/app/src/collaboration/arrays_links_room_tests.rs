@@ -308,11 +308,20 @@ fn v217_older_members_keep_arrays_and_links_out_of_one_paste() {
     poll_until(&mut [&mut host, &mut guest], WAIT, "older member handshake", |_| {
         joining.is_finished()
     });
-    let (_stream, _session, reply) = joining.join().unwrap();
+    let (_, _, denied) = joining.join().unwrap();
+    assert_eq!(denied["t"], "Denied", "{denied}");
+    assert!(denied["reason"].as_str().unwrap().contains("升级"));
+    let joining = std::thread::spawn(move || handshake_peer(port,"links.xlsx",8,PROTOCOL_GEN_PASTE_ARRAYS_LINKS,true));
+    poll_until(&mut [&mut host, &mut guest],WAIT,"minimum supported member",|_| joining.is_finished());
+    let (_stream,_session,reply) = joining.join().unwrap();
     assert_eq!(reply["t"], "Welcome", "{reply}");
-    poll_until(&mut [&mut host, &mut guest], WAIT, "older member counted", |p| {
-        !p[0].net.as_ref().unwrap().supports_paste_arrays_links()
-    });
+    assert!(host.net.as_ref().unwrap().supports_paste_arrays_links());
+    // Separate the now-retired Gen12 roster fixture from real admission above.
+    host.net
+        .as_ref()
+        .unwrap()
+        .simulate_retired_link_reader_for_test(8);
+    assert!(!host.net.as_ref().unwrap().supports_paste_arrays_links());
 
     let before = link_texts(&host.wb);
     assert!(host.execute_break_link_tx(0).is_none());

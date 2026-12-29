@@ -52,6 +52,8 @@ pub(super) fn make_app(wb: Workbook, name: &str) -> Box<SheetApp> {
     app
 }
 
+mod native_copy_tests;
+
 pub(super) fn poll_until(
     peers: &mut [&mut SheetApp],
     timeout_ms: u64,
@@ -77,10 +79,41 @@ pub(super) fn poll_until(
     }
 }
 
+mod native_guard_tests;
+
 pub(super) fn connect_room(
     wb: Workbook,
     doc_title: &str,
     guest_shared_path: Option<std::path::PathBuf>,
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
+    let (mut host, mut guest, port) = begin_room(wb, doc_title, guest_shared_path, false);
+    wait_for_room(&mut host, &mut guest);
+    (host, guest, port)
+}
+
+fn connect_native_room(
+    wb: Workbook,
+    title: &str,
+    peer_file: Option<std::path::PathBuf>,
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
+    let (mut h, mut g, port) = begin_native_room(wb, title, peer_file);
+    wait_for_room(&mut h, &mut g);
+    (h, g, port)
+}
+
+fn begin_native_room(
+    wb: Workbook,
+    title: &str,
+    peer_file: Option<std::path::PathBuf>,
+) -> (Box<SheetApp>, Box<SheetApp>, u16) {
+    begin_room(wb, title, peer_file, true)
+}
+
+fn begin_room(
+    wb: Workbook,
+    doc_title: &str,
+    guest_shared_path: Option<std::path::PathBuf>,
+    prepared: bool,
 ) -> (Box<SheetApp>, Box<SheetApp>, u16) {
     let mut host = make_app(wb, "Host");
     let (host_net, port) = net::host_for_test(1, "Host", doc_title, "b3pw");
@@ -114,6 +147,13 @@ pub(super) fn connect_room(
     if let Some(p) = guest_shared_path {
         guest.wb.path = Some(p.clone());
         guest.doc.collab.shared_client_source = Some((guest.doc_uid, p));
+        if prepared {
+            // Match the ordinary background open before joining a shared workbook.
+            guest
+                .wb
+                .shared_disk_digest_for_current_path()
+                .expect("retained file");
+        }
     }
     guest.net = Some(
         net::join(
@@ -125,17 +165,22 @@ pub(super) fn connect_room(
         )
         .expect("guest join"),
     );
+    if prepared {
+        guest.net.as_ref().unwrap().enable_fast_snapshot_handoff_with_styles(&guest.wb.styles);
+    }
     guest.doc.collab.peer = Some(Peer::new(2));
     guest.doc.collab.in_snapshot = true;
     guest.undo.set_site(2);
+    (host,guest,port)
+}
 
+fn wait_for_room(host: &mut SheetApp, guest: &mut SheetApp) {
     poll_until(
-        &mut [&mut host, &mut guest],
+        &mut [host,guest],
         8000,
         "guest joins room and completes initial snapshot",
         |p| p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot,
     );
-    (host, guest, port)
 }
 
 pub(super) fn join_late_current(port: u16, doc_title: &str, site: u32, name: &str, host: &mut SheetApp) -> Box<SheetApp> {
@@ -962,10 +1007,28 @@ fn room_break_link_refuses_names_and_rules_and_syncs_plain_formulas() {
     let older = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
     let joining =
         std::thread::spawn(move || handshake_peer(port, "room_break.xlsx", 7, older, true));
-    poll_until(&mut [&mut host, &mut guest], 6000, "older member joins", |p| {
-        joining.is_finished() && !p[0].net.as_ref().unwrap().supports_paste_arrays_links()
-    });
-    let _older_member = joining.join().unwrap();
+    poll_until(
+        &mut [&mut host, &mut guest],
+        6000,
+        "retired member denied",
+        |_| joining.is_finished(),
+    );
+    let (_, _, reply) = joining.join().unwrap();
+    assert_eq!(reply["t"], "Denied", "{reply}");
+    assert!(reply["reason"].as_str().unwrap().contains("升级"));
+    let joining = std::thread::spawn(move || handshake_peer(port, "room_break.xlsx", 8,
+        sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS, true));
+    poll_until(&mut [&mut host, &mut guest], 6000, "minimum member joins", |_| joining.is_finished());
+    let (_stream,_session,welcome) = joining.join().unwrap();
+    assert_eq!(welcome["t"],"Welcome","{welcome}");
+    assert!(host.net.as_ref().unwrap().supports_paste_arrays_links());
+    // Gen12 no longer negotiates. Keep the refusal path under an explicit
+    // historical roster fixture after the real Gen13 handshake above.
+    host.net
+        .as_ref()
+        .unwrap()
+        .simulate_retired_link_reader_for_test(8);
+    assert!(!host.net.as_ref().unwrap().supports_paste_arrays_links());
 
     // Breaking [1] renumbers the name on [2], which the older member would not receive.
     let names = host.wb.names.clone();
@@ -2680,5 +2743,48 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
             assert_eq!(a.doc_uid, uid);
             assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(88.));
         }
+    }
+}
+
+mod native_room_tests;
+
+#[test]
+fn shared_cse_rejects_an_oversized_array_update_before_editing_either_peer() {
+    use crate::test_env::FixtureSheets as _;
+    let _env = crate::test_env::TestEnv::new("cse-metadata-limit");
+    let (mut host, mut guest, _) = connect_room(Workbook::new_blank(), "limits.xlsx", None);
+    let prior = (1..=10_000u32)
+        .map(|r| (CellRef::new(r, 7), (r, 7, r, 7)))
+        .collect::<Vec<_>>();
+    for a in [&mut host, &mut guest] {
+        let sh = a.wb.fixture_sheet_mut(0);
+        sh.arrays = prior.clone();
+        sh.set(0, 3, cell_num(100.0));
+        sh.set(1, 3, cell_num(200.0));
+        a.wb.dirty = false;
+    }
+    let gen_before = guest.doc_gen;
+    guest.sel = (0, 3);
+    guest.sel_end = (1, 3);
+    let input = "=A1:A2+1";
+    guest.editing = Some(EditState {
+        buf: input.into(),
+        spot: EditSpot::Grid,
+        caret: input.len(),
+        ..Default::default()
+    });
+    guest.editor.cse_pending = true;
+    assert!(!guest.commit_edit(None), "{}", guest.status);
+    assert!(guest.status.contains("单帧限制"), "{}", guest.status);
+    assert_eq!(guest.editing.as_ref().unwrap().buf, input);
+    assert_eq!(guest.doc_gen, gen_before);
+    for a in [&host, &guest] {
+        assert_eq!(a.undo.depth(), (0, 0));
+        assert!(!a.wb.dirty);
+        let sh = a.wb.sheet(0);
+        assert_eq!(sh.arrays.len(), prior.len());
+        assert_eq!(sh.arrays, prior);
+        assert_eq!(sh.value(0, 3), Value::Number(100.0));
+        assert_eq!(sh.value(1, 3), Value::Number(200.0));
     }
 }

@@ -269,12 +269,19 @@ pub(super) enum SingleReplacePlan {
     Comment,
     /// 值模式命中公式计算结果且未勾选“将匹配的公式改为固定值”。
     FormulaResultProtected,
+    FormatLiteral,
     /// 命中但替换后文本无变化。
     NoChange,
     /// 命中数据透视表结果区。
     PivotProtected,
     /// 通过查询命中与基础替换资格校验，待写前门禁（受保护单元格/协作锁）后写入。
     Ready(Cell),
+}
+
+#[derive(Debug)]
+pub(super) enum ReplacementSkip {
+    Unchanged,
+    FormatLiteral,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,18 +295,49 @@ fn replacement_with_compiled(
     replacer: &search::CompiledReplace,
     scratch: &mut search::ReplaceScratch,
     replace_results: bool,
-) -> Option<Cell> {
-    if !opts.in_formula && cell.formula.is_some() && !replace_results { return None; }
-    let text = search::cell_text_at(wb, si, r, c, cell, opts.in_formula)?;
-    let next = replacer.replace_if_changed(&text, scratch)?;
+) -> Result<Cell, ReplacementSkip> {
+    if !opts.in_formula && cell.formula.is_some() && !replace_results {
+        return Err(ReplacementSkip::Unchanged);
+    }
+    let text = search::cell_text_at(wb, si, r, c, cell, opts.in_formula)
+        .ok_or(ReplacementSkip::Unchanged)?;
+    let next = replacer
+        .replace_if_changed(&text, scratch)
+        .ok_or(ReplacementSkip::Unchanged)?;
     if opts.in_formula {
-        Some(Cell { formula: Some(next.into()), value: cell.value.clone() })
+        if next.is_empty() { return Ok(Cell::default()); }
+        Ok(Cell { formula: Some(next.into()), value: cell.value.clone() })
     } else {
         let existing_format = wb.styles.get(wb.sheet(si).style_of(r, c)).format.as_str();
         let is_text_fmt = existing_format.trim() == "@";
+        // Match the displayed text, but replace the body only. A match that
+        // changes decoration cannot be represented by editing that body.
+        let next = if let Value::Text(raw) = &cell.value
+            && !existing_format.trim().is_empty()
+            && !is_text_fmt
+            && !existing_format.trim().eq_ignore_ascii_case("general")
+        {
+            let body = replacer
+                .replace_if_changed(raw, scratch)
+                .ok_or(ReplacementSkip::FormatLiteral)?;
+            let preview = Value::text(body.as_str());
+            if sheetcore::style::format_value_in(wb.date_system, &preview, existing_format) != next
+            {
+                return Err(ReplacementSkip::FormatLiteral);
+            }
+            body
+        } else {
+            next
+        };
+        if replace_results && cell.formula.is_some() && next.starts_with('=') {
+            return Ok(Cell {
+                value: Value::text(next),
+                formula: None,
+            });
+        }
         if !is_text_fmt && next.starts_with('=') {
             let formula: std::sync::Arc<str> = next.into();
-            Some(Cell { value: Value::Text(formula.clone().into()), formula: Some(formula) })
+            Ok(Cell { value: Value::Text(formula.clone().into()), formula: Some(formula) })
         } else {
             // The preview and the committed value must use the source workbook's date system
             // and the target cell's existing number format (preserving Text '@' & '%' scaling).
@@ -318,14 +356,14 @@ fn replacement_with_compiled(
                 }
                 _ => parsed.value,
             };
-            Some(Cell { value, formula: None })
+            Ok(Cell { value, formula: None })
         }
     }
 }
 
 pub(super) fn replacement(wb: &Workbook, si: usize, r: u32, c: u32, cell: &Cell, needle: &str,
-    opts: &SearchOpts, replace: &str, replace_results: bool) -> Option<Cell> {
-    if needle.is_empty() { return None; }
+    opts: &SearchOpts, replace: &str, replace_results: bool) -> Result<Cell, ReplacementSkip> {
+    if needle.is_empty() { return Err(ReplacementSkip::Unchanged); }
     let replacer = search::CompiledReplace::new(needle, replace, opts);
     let mut scratch = search::ReplaceScratch::default();
     replacement_with_compiled(wb, si, r, c, cell, opts, &replacer, &mut scratch, replace_results)
@@ -340,6 +378,7 @@ struct ReplacementPlan {
     changes: usize,
     conflicts: usize,
     formulas: usize,
+    format_literals: usize,
     overwrite: Option<FormulaImpact>,
     formula_edit: bool,
 }
@@ -348,7 +387,7 @@ impl ReplacementPlan {
     fn build(baseline: &Workbook, before: Arc<Workbook>, hits: &[Hit], needle: &str,
         opts: &SearchOpts, replace: &str, replace_results: bool, cancelled: &AtomicBool) -> Option<Self> {
         let mut result = Self { before, sheets: Default::default(), history: None, sample: Vec::new(),
-            hits: hits.len(), changes: 0, conflicts: 0, formulas: 0, overwrite: None, formula_edit: false };
+            hits: hits.len(), changes: 0, conflicts: 0, formulas: 0, format_literals: 0, overwrite: None, formula_edit: false };
         if needle.is_empty() {
             return Some(result);
         }
@@ -382,9 +421,16 @@ impl ReplacementPlan {
                 continue;
             }
             if !opts.in_formula && !replace_results && cell.formula.is_some() { result.formulas += 1; continue; }
-            let Some(after) = replacement_with_compiled(
+            let after = match replacement_with_compiled(
                 &result.before, si, row, col, cell.as_ref(), opts, &replacer, &mut replace_scratch, replace_results,
-            ) else { continue };
+            ) {
+                Ok(cell) => cell,
+                Err(ReplacementSkip::Unchanged) => continue,
+                Err(ReplacementSkip::FormatLiteral) => {
+                    result.format_literals += 1;
+                    continue;
+                }
+            };
             // Match the displayed value, but undo the input. A generated tail has
             // no literal to restore, and clearing an absent input is a no-op.
             let before = input.input.map(|v| v.into_owned()).unwrap_or_default();
@@ -445,7 +491,13 @@ impl ReplacementPlan {
             }
         }
         if self.conflicts != 0 { status.push_str(&format!("；跳过扫描后已更改的 {} 处", self.conflicts)); }
-        if self.formulas == 0 && self.conflicts == 0 {
+        if self.format_literals > 0 {
+            status.push_str(&format!(
+                "，跳过 {} 处涉及显示格式的匹配",
+                self.format_literals
+            ));
+        }
+        if self.formulas == 0 && self.conflicts == 0 && self.format_literals == 0 {
             if self.changes == self.hits { status.push_str("（全部成功）"); }
             else { status.push_str("（其余替换后没有变化）"); }
         }
@@ -541,7 +593,7 @@ impl SheetApp {
         {
             return SingleReplacePlan::FormulaResultProtected;
         }
-        let Some(new_cell) = replacement(
+        let new_cell = match replacement(
             &self.wb,
             si,
             r,
@@ -551,8 +603,10 @@ impl SheetApp {
             query.opts(),
             &self.find.replace,
             self.find.replace_formula_results,
-        ) else {
-            return SingleReplacePlan::NoChange;
+        ) {
+            Ok(cell) => cell,
+            Err(ReplacementSkip::Unchanged) => return SingleReplacePlan::NoChange,
+            Err(ReplacementSkip::FormatLiteral) => return SingleReplacePlan::FormatLiteral,
         };
         if self.cell_in_any_pivot(si, r, c) {
             return SingleReplacePlan::PivotProtected;
@@ -1477,6 +1531,163 @@ impl SheetApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_text_replacement_roundtrips_the_body_without_its_format_literals() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("m2-replace-rendered");
+        let _lang = env.chinese_controls();
+        for all in [false, true] {
+            for (find, replace, stored) in [
+                ("TAG", "NEW", Some("NEW")),
+                ("TAG", "名称", Some("名称")),
+                ("PRE", "prefix", None),
+                ("E-T", "XX", None),
+            ] {
+                let ctx = egui::Context::default();
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                let format = a.wb.styles.intern(sheetcore::style::CellStyle {
+                    format: r#"0.00;-0.00;0;"PRE-"@"-件""#.into(),
+                    ..Default::default()
+                });
+                let s = a.wb.fixture_sheet_mut(0);
+                s.set(
+                    0,
+                    0,
+                    Cell {
+                        value: Value::text("TAG"),
+                        formula: None,
+                    },
+                );
+                s.set_style(0, 0, format);
+                a.wb.dirty = false;
+                a.find.open = true;
+                a.find.tab = 1;
+                a.find.find = find.into();
+                a.find.replace = replace.into();
+                assert_eq!(a.wb.display_cell(0, 0, 0), "PRE-TAG-件");
+                if all {
+                    a.replace_all();
+                } else {
+                    a.replace_current();
+                }
+                let wanted = stored.unwrap_or("TAG");
+                let check = |w: &Workbook| {
+                    assert_eq!(w.sheet(0).value(0, 0), Value::text(wanted));
+                    assert_eq!(w.display_cell(0, 0, 0), format!("PRE-{wanted}-件"));
+                };
+                assert_eq!(a.undo.depth(), (usize::from(stored.is_some()), 0));
+                assert_eq!(a.wb.dirty, stored.is_some());
+                check(&a.wb);
+                if stored.is_none() {
+                    assert!(a.status.contains("显示格式"), "{}", a.status);
+                    continue;
+                }
+                let path = env.path(&format!("decorated-{replace}-{all}.xlsx"));
+                let choice = if replace.is_ascii() { replace } else { "cn" };
+                sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+                env.retain_xlsx(&format!("render462-{all}-{choice}"), &path);
+                check(&sheetcore::xlsx::load(&path).unwrap());
+                assert!(a.apply_undo(false));
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("TAG"));
+                assert!(a.apply_undo(true));
+                check(&a.wb);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_complete_expression_with_nothing_removes_its_cached_value() {
+        let env = crate::test_env::TestEnv::new("m2-replace-clear");
+        for all in [false, true] {
+            for manual in [true, false] {
+                let ctx = egui::Context::default();
+                let mut a = formula_review_app(&ctx, 0);
+                a.wb.calc_manual = manual;
+                a.doc.calc.manual_calc = manual;
+                a.find.in_formula = true;
+                a.find.replace_formula_results = false;
+                a.find.find = "=2+2".into();
+                a.find.replace.clear();
+                if all {
+                    a.replace_all();
+                    await_formula_review(&mut a, 1);
+                    let job = a.find_jobs.find_scan.as_mut().unwrap();
+                    assert_eq!(job.formula_review().unwrap().1.cleared, 1);
+                    job.confirm_formula_review();
+                    a.poll_find_scan();
+                } else {
+                    a.replace_current();
+                }
+                let check = |w: &Workbook| {
+                    assert_eq!(w.sheet(0).value(0, 0), Value::Empty);
+                    assert!(w.sheet(0).authored_input(0, 0).is_none());
+                    assert_eq!(w.sheet(0).formula_of(0, 1), Some("=2+2"));
+                };
+                check(&a.wb);
+                assert_eq!(a.undo.depth(), (1, 0));
+                let path = env.path(&format!("cleared-{all}-{manual}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+                env.retain_xlsx(&format!("clear501-{all}-{manual}"), &path);
+                check(&sheetcore::xlsx::load(&path).unwrap());
+                assert!(a.apply_undo(false));
+                assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some("=2+2"));
+                assert!(a.apply_undo(true));
+                check(&a.wb);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_formula_result_with_an_equals_sign_keeps_the_confirmed_value_literal() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("m2-replace-fixed");
+        for all in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = formula_review_app(&ctx, 0);
+            a.find.replace = "=C1".into();
+            if all {
+                a.replace_all();
+                await_formula_review(&mut a, 1);
+                let job = a.find_jobs.find_scan.as_mut().unwrap();
+                assert!(
+                    job.formula_review()
+                        .unwrap()
+                        .1
+                        .example
+                        .after
+                        .formula
+                        .is_none()
+                );
+                job.confirm_formula_review();
+                a.poll_find_scan();
+            } else {
+                a.replace_current();
+            }
+            let check = |w: &Workbook| {
+                assert_eq!(w.sheet(0).value(0, 0), Value::text("=C1"));
+                assert!(w.sheet(0).formula_of(0, 0).is_none());
+            };
+            check(&a.wb);
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some("=2+2"));
+            assert!(a.apply_undo(true));
+            a.wb.fixture_sheet_mut(0).set(
+                0,
+                2,
+                Cell {
+                    value: Value::Number(81.),
+                    formula: None,
+                },
+            );
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            check(&a.wb);
+            let path = env.path(&format!("literal-{all}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            env.retain_xlsx(&format!("literal534-{all}"), &path);
+            check(&sheetcore::xlsx::load(&path).unwrap());
+        }
+    }
 
     fn formula_review_app(ctx: &egui::Context, literals: usize) -> Box<SheetApp> {
         let mut app = SheetApp::new_with_context(ctx, None);

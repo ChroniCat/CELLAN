@@ -1065,6 +1065,7 @@ struct HeaderCellEntry {
     cell: Cell,
     style: Option<u16>,
     rich: Option<Vec<RichRun>>,
+    native: Option<u32>,
 }
 
 struct PayslipTemplate {
@@ -1177,6 +1178,7 @@ impl PayslipTemplate {
                         cell: cell.unwrap_or_default(),
                         style,
                         rich,
+                        native: src.rich_vm.get(&CellRef::new(eff_r, eff_c)).copied(),
                     });
                 }
             }
@@ -1258,6 +1260,7 @@ impl PayslipTemplate {
         styles_builder: &mut LoadedStylesBuilder,
         merges: &mut Vec<MergeRect>,
         rich_out: &mut HashMap<(u32, u32), Vec<RichRun>>,
+        native_out: &mut Vec<(u32, CellRef)>,
         row_heights: &mut Vec<(u32, f32)>,
         row_styles: &mut Vec<StyleSpan>,
     ) -> u32 {
@@ -1288,6 +1291,9 @@ impl PayslipTemplate {
             }
             if let Some(sid) = entry.style {
                 styles_builder.set(CellRef::new(dst_r, entry.dst_col), sid);
+            }
+            if let Some(id) = entry.native {
+                native_out.push((id, CellRef::new(dst_r, entry.dst_col)));
             }
             if let Some(runs) = &entry.rich {
                 rich_out.insert((dst_r, entry.dst_col), runs.clone());
@@ -1370,6 +1376,9 @@ impl PayslipTemplate {
                 let cell = Cell { value, formula };
                 if !cell.is_blank() {
                     cells.set(rec_dst, dst_c, cell);
+                }
+                if let Some(&id) = src.rich_vm.get(&CellRef::new(eff_r, eff_c)) {
+                    native_out.push((id, CellRef::new(rec_dst, dst_c)));
                 }
                 if let Some(runs) = src.rich.get(&(eff_r, eff_c)) {
                     rich_out.insert((rec_dst, dst_c), runs.clone());
@@ -1474,6 +1483,7 @@ pub fn build_payslip_sheet(
     let mut styles_builder = LoadedStylesBuilder::new(hint_rows);
     let mut merges = Vec::new();
     let mut rich_out = HashMap::new();
+    let mut native_out = Vec::new();
     let mut row_heights = Vec::new();
     let mut row_styles = Vec::new();
     let mut row_breaks = Vec::new();
@@ -1496,7 +1506,7 @@ pub fn build_payslip_sheet(
             &mut cells,
             &mut styles_builder,
             &mut merges,
-            &mut rich_out,
+            &mut rich_out, &mut native_out,
             &mut row_heights,
             &mut row_styles,
         );
@@ -1531,6 +1541,9 @@ pub fn build_payslip_sheet(
     if !merges.is_empty() {
         sh.merges_dirty = sh.merges.merge_ranges(merges);
     }
+    for (id, to) in native_out {
+        sh.copy_native_slot(src, id, to);
+    }
     if !rich_out.is_empty() {
         sh.rich = rich_out.into();
         sh.rich_dirty = true;
@@ -1551,6 +1564,7 @@ fn build_single_person_sheet(
     let mut styles_builder = LoadedStylesBuilder::new((template.header_len + 2) as usize);
     let mut merges = Vec::new();
     let mut rich_out = HashMap::new();
+    let mut native_out = Vec::new();
     let mut row_heights = Vec::new();
     let mut row_styles = Vec::new();
     let first_data = req.layout.first_data_row();
@@ -1564,7 +1578,7 @@ fn build_single_person_sheet(
         &mut cells,
         &mut styles_builder,
         &mut merges,
-        &mut rich_out,
+        &mut rich_out, &mut native_out,
         &mut row_heights,
         &mut row_styles,
     );
@@ -1585,6 +1599,9 @@ fn build_single_person_sheet(
     }
     if !merges.is_empty() {
         sh.merges_dirty = sh.merges.merge_ranges(merges);
+    }
+    for (id, to) in native_out {
+        sh.copy_native_slot(src, id, to);
     }
     if !rich_out.is_empty() {
         sh.rich = rich_out.into();
@@ -1618,6 +1635,7 @@ pub fn export_per_person_files(
 
     let next = AtomicUsize::new(0);
     let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let native = Mutex::new(crate::xlsx::NativeProjection::default());
     data_pool::run_parallel(data_pool::max_workers().min(count), |_| {
         loop {
             if ctl.is_cancelled()
@@ -1636,13 +1654,25 @@ pub fn export_per_person_files(
             };
             let mut single_taken = HashSet::new();
             let sheet_name = unique_sheet_name(raw_sheet_name, &mut single_taken);
-            let person_sheet = build_single_person_sheet(
+            let mut person_sheet = build_single_person_sheet(
                 src,
                 &template,
                 &plan.request,
                 plan.record_rows[i],
                 &sheet_name,
             );
+            if !person_sheet.rich_vm.is_empty()
+                && let Err(e) = native
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .detach_file(book, src, &mut person_sheet)
+            {
+                failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(e);
+                break;
+            }
             let out_book = sheet_split::detached_workbook(&working_book, vec![person_sheet]);
             let path = dir.join(format!("{}.xlsx", stems[i]));
             match crate::xlsx::save(&path, &out_book) {
@@ -1673,7 +1703,8 @@ pub fn build_payslip_workbook(
     ctl: &PayslipControl,
 ) -> Result<Workbook> {
     let mut working_book = book.clone();
-    let sheet = build_payslip_sheet(src, &mut working_book.styles, plan, DEFAULT_SHEET_NAME, ctl)?;
+    let mut sheet = build_payslip_sheet(src, &mut working_book.styles, plan, DEFAULT_SHEET_NAME, ctl)?;
+    crate::xlsx::NativeProjection::default().detach(book, src, &mut sheet)?;
     let mut out = sheet_split::detached_workbook(&working_book, vec![sheet]);
     out.draft_title = Some(format!("{} 工资条", src.name));
     Ok(out)

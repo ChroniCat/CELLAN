@@ -13,8 +13,8 @@ pub(crate) struct CutRange {
     pivot_report: bool,
 }
 
-/// A cut can move a complete fixed array, whereas ordinary clipboard input
-/// can only replace one. Keep the source snapshot until all cell writes land.
+/// A cut moves existing declarations. An aligned internal copy can create
+/// a new declaration only after an independent destination overwrite check.
 pub(super) struct ArrayPaste {
     pub(super) edits: Vec<sheetcore::undo::ArrayEdit>,
     pub(super) moved: Option<(sheetcore::Sheet, sheetcore::transfer::Rect, (u32, u32))>,
@@ -26,6 +26,8 @@ impl ArrayPaste {
         dst: usize,
         movement: Option<&CutRange>,
         policy: &sheetcore::transfer::CellTransferPolicy,
+        spills: &sheetcore::transfer::PasteSpills,
+        shared: bool,
         keys: &[(u32, u32)],
         ranges: &[sheetcore::transfer::Rect],
     ) -> Result<Self, &'static str> {
@@ -72,8 +74,12 @@ impl ArrayPaste {
                 return Ok(Self { edits, moved: Some((source.clone(), mv.rect, mv.dest)) });
             }
         }
+        let mut edit = ArrayEdit::plan_overwrite(dst, wb.sheet(dst), keys, ranges)?;
+        if movement.is_none() {
+            spills.add_copied_arrays(dst, wb.sheet(dst), &mut edit, shared)?;
+        }
         Ok(Self {
-            edits: ArrayEdit::plan_overwrite(dst, wb.sheet(dst), keys, ranges)?.into_iter().collect(),
+            edits: edit.into_iter().collect(),
             moved: None,
         })
     }

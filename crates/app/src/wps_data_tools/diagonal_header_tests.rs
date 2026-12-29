@@ -296,3 +296,110 @@ fn diagonal_header_single_double_merged_xlsx_and_print_roundtrip() {
     assert_eq!(d2.line_color, [37, 99, 235]);
     assert_eq!(d2.line_weight, DiagonalLineWeight::Medium);
 }
+
+#[test]
+fn diagonal_line_and_clear_preserve_literals_formula_and_whitespace_through_history() {
+    use crate::test_env::FixtureSheets as _;
+    let env = TestEnv::new("m2-diagonal-format-only");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _lang = env.chinese_controls();
+    let ctx = egui::Context::default();
+    let mut a = crate::SheetApp::new_with_context(&ctx, None);
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.doc.collab.auto_share = false;
+    a.app.autosave = false;
+    let sh = a.wb.fixture_sheet_mut(0);
+    sh.set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: Value::Number(123.456789),
+            formula: None,
+        },
+    );
+    sh.set(
+        1,
+        0,
+        sheetcore::Cell {
+            value: Value::Empty,
+            formula: Some("=A1*2".into()),
+        },
+    );
+    sh.set(
+        2,
+        0,
+        sheetcore::Cell {
+            value: Value::text("  "),
+            formula: None,
+        },
+    );
+    sh.set(
+        3,
+        0,
+        sheetcore::Cell {
+            value: Value::text("plain"),
+            formula: None,
+        },
+    );
+    sheetcore::formula::recalc_all_force(&mut a.wb);
+    let check = |w: &Workbook| {
+        let sh = w.sheet(0);
+        assert_eq!(sh.value(0, 0), Value::Number(123.456789));
+        assert_eq!(sh.formula_of(1, 0), Some("=A1*2"));
+        assert_eq!(sh.value(1, 0), Value::Number(246.913578));
+        assert_eq!(sh.value(2, 0), Value::text("  "));
+        assert_eq!(sh.value(3, 0), Value::text("plain"));
+        assert!(sh.input_state(4, 0).is_empty());
+    };
+    for r in 0..5 {
+        a.sel = (r, 0);
+        a.sel_end = a.sel;
+        let depth = a.undo.depth().0;
+        for stage in 0..3 {
+            a.ribbon_action("DiagonalHeader", &ctx);
+            let mut dlg = a.dialogs.data.wps_data_dialog.take().unwrap();
+            let panel = dlg.diagonal.as_mut().unwrap();
+            panel.spec.line_color = if stage == 0 {
+                [20, 50, 80]
+            } else {
+                [180, 0, 0]
+            };
+            let clear = stage == 2;
+            if stage == 1 {
+                assert!(panel.has_existing);
+            }
+            a.commit_diagonal_panel(panel, clear).unwrap();
+            check(&a.wb);
+            assert_eq!(a.undo.depth().0, depth + stage + 1);
+            let style = a.wb.sheet(0).style_of(r, 0);
+            assert_eq!(a.wb.styles.get(style).diagonal.is_some(), !clear);
+            assert!(a.apply_undo(false), "{}", a.status);
+            check(&a.wb);
+            assert!(a.apply_undo(true), "{}", a.status);
+            check(&a.wb);
+        }
+    }
+    let p = env.path("lines.xlsx");
+    sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+    env.retain_xlsx("lines421", &p);
+    let mut copy = sheetcore::xlsx::load(&p).unwrap();
+    sheetcore::formula::recalc_all_force(&mut copy);
+    check(&copy);
+    a.sel = (1, 0);
+    a.sel_end = a.sel;
+    let view = SplitView {
+        book: &a.wb,
+        recalc: false,
+        room: false,
+    };
+    let mut panel = DiagonalHeaderPanel::new(&view, 0, (1, 0));
+    panel.spec.top_right = "季度".into();
+    panel.spec.bottom_left = "项目".into();
+    let (_, labels) = settle_panel(&ctx, &mut panel, &a.wb, 0, Vec2::new(1024., 768.));
+    assert!(labels.iter().any(|(t, _)| t == "应用并替换原内容"));
+    a.commit_diagonal_panel(&panel, false).unwrap();
+    assert!(a.wb.sheet(0).formula_of(1, 0).is_none());
+    assert!(a.apply_undo(false), "{}", a.status);
+    check(&a.wb);
+}

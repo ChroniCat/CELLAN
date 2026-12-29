@@ -458,6 +458,8 @@ impl SheetApp {
     ) -> Result<()> {
         ensure!(self.can_change_sheets(), "{}", self.status);
         let sheets = if self.net.is_some() {
+            ensure!(sheets.iter().all(|s| s.rich_vm.is_empty()),
+                "协作新增工作表暂不能携带原生富值，请改为新工作簿或独立文件");
             sheetcore::room_tx::prepare_sheets_for_room(sheets)?
         } else {
             sheets

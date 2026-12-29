@@ -1433,7 +1433,8 @@ pub fn records(text: &str, delim: char) -> Vec<Vec<String>> {
         .expect("permissive CSV parsing without cancellation cannot fail")
 }
 
-fn write_csv_escaped_bytes(out: &mut Vec<u8>, s: &str, delim: char) {
+/// Append one quoted or unquoted field, without its delimiter or line ending.
+pub fn write_csv_escaped_bytes(out: &mut Vec<u8>, s: &str, delim: char) {
     let bytes = s.as_bytes();
     let need_quote = if delim.is_ascii() {
         let db = delim as u8;

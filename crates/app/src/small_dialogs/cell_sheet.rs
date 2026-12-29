@@ -1940,6 +1940,9 @@ pub(crate) fn rich_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             ).into();
             return;
         }
+        if d.runs == d.opened_runs {
+            return;
+        }
         if host.prot_denied(
             sheetcore::protection::ProtOp::FormatCells,
             tr("设置文字格式", "Format text"),

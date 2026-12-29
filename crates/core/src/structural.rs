@@ -3436,6 +3436,23 @@ impl CellShift {
         })
     }
 
+    /// Equal formula text can hide different cached amounts in manual mode.
+    /// CoW diffs ignore those results. Both histories need the occupied cells
+    /// whose results travelled with the contents of the moving band.
+    pub(crate) fn shifted_manual_results<'a>(
+        before: &'a crate::store::Store,
+        after: &'a Sheet,
+        ray: (u32, u32, u32, u32),
+    ) -> impl Iterator<Item = crate::CellRef> + 'a {
+        before.iter_rect_views(ray).filter_map(move |(key, old)| {
+            (old.has_formula()
+                && after.get_view(key.row, key.col).is_some_and(|now| {
+                    old.same_input(&now) && old.value().as_ref() != now.value().as_ref()
+                }))
+            .then_some(key)
+        })
+    }
+
     pub(crate) fn preflight_objects(
         &self,
         wb: &crate::Workbook,

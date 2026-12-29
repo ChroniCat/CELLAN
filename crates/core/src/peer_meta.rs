@@ -236,7 +236,9 @@ pub(crate) fn install_legacy_arrays_on_sheet(
     for &(anchor, (r1, c1, r2, c2)) in &prev {
         if !next_set.contains(&(anchor, (r1, c1, r2, c2))) {
             sh.spill_shapes.remove(&anchor);
-            let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
+            let (r1, r2) = (r1.min(r2), r1.max(r2));
+            let (c1, c2) = (c1.min(c2), c1.max(c2));
+            let area = (u64::from(r2 - r1) + 1).saturating_mul(u64::from(c2 - c1) + 1);
             if area <= 4_096 {
                 for r in r1..=r2 {
                     for c in c1..=c2 {

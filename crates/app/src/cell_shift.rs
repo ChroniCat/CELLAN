@@ -84,7 +84,9 @@ pub(crate) const MAX_CANCELLED_OFFLINE_DRAFTS: usize = 10_000;
 
 /// Value-level intent recorded in a cancelled offline edit draft.
 /// Distinguishes explicit cell clearing from style/merge-only edits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[serde(tag = "edit")]
 pub(crate) enum CancelledDraftValue {
     /// Style-only or merge-only edit; did not modify cell value or formula.
     Unchanged,
@@ -92,7 +94,7 @@ pub(crate) enum CancelledDraftValue {
     Cleared,
     /// Explicit value and/or formula write.
     Value {
-        display: String,
+        raw: sheetcore::sync::ValueWire,
         formula: Option<String>,
     },
 }
@@ -123,7 +125,7 @@ pub(crate) type CancelledDraftKey = (String, CoordEpoch, usize, u32, u32);
 
 /// Local recovery record for unacknowledged offline edits that were safely
 /// cancelled (rather than mis-replayed to shifted coordinates or a different room).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CancelledOfflineDraft {
     pub room_id: String,
     pub coord_epoch: CoordEpoch,
@@ -139,12 +141,18 @@ pub(crate) struct CancelledOfflineDraft {
 }
 
 fn sanitize_tsv_field(s: &str) -> String {
-    s.chars()
+    let line: String = s.chars()
         .map(|ch| match ch {
-            '\t' | '\r' | '\n' => ' ',
+            '\t' | '\r' | '\n' | '\0' => ' ',
             other => other,
         })
-        .collect()
+        .collect();
+    if !line.contains('"') {
+        return line;
+    }
+    let mut bytes = Vec::with_capacity(line.len() + 2);
+    sheetcore::csv::write_csv_escaped_bytes(&mut bytes, &line, '\t');
+    String::from_utf8(bytes).expect("escaping UTF-8 changes only quotes")
 }
 
 /// A completed save rewrites which package parts the host's pivots live in, so the host's
@@ -554,13 +562,12 @@ impl SheetApp {
         reason: String,
     ) -> DraftArchiveOutcome {
         let sheet_name = self.draft_sheet_name(op.sheet);
-        let val = sheetcore::Value::from(&op.value);
         let formula = op.formula.as_deref().map(str::to_string);
-        let value = if matches!(val, sheetcore::Value::Empty) && formula.is_none() {
+        let value = if matches!(op.value, sheetcore::sync::ValueWire::Empty) && formula.is_none() {
             CancelledDraftValue::Cleared
         } else {
             CancelledDraftValue::Value {
-                display: val.display(),
+                raw: op.value.clone(),
                 formula,
             }
         };
@@ -616,7 +623,7 @@ impl SheetApp {
         }
         use std::fmt::Write as _;
         let mut out =
-            String::from("房间\t坐标纪元\t工作表\t单元格\t原值\t公式\t样式变更\t合并区域\t原因");
+            String::from("房间\t坐标纪元\t工作表\t单元格\t原值\t公式\t样式变更\t合并区域\t原因\t原始输入(JSON)");
         for d in &self.doc.collab.cancelled_offline_drafts {
             let cell = sheetcore::cell_name(d.row, d.col);
             let epoch = format!("s{}/m{}", d.coord_epoch.struct_rev, d.coord_epoch.shift_seq);
@@ -639,14 +646,24 @@ impl SheetApp {
             let (value_col, formula_col) = match &d.value {
                 CancelledDraftValue::Unchanged => ("[仅样式/合并]".to_string(), String::new()),
                 CancelledDraftValue::Cleared => ("[清空]".to_string(), String::new()),
-                CancelledDraftValue::Value { display, formula } => (
-                    sanitize_tsv_field(display),
+                CancelledDraftValue::Value { raw, formula } => (
+                    match raw {
+                        sheetcore::sync::ValueWire::Number(n) => n.to_string(),
+                        sheetcore::sync::ValueWire::Empty => String::new(),
+                        sheetcore::sync::ValueWire::Text(s) => sanitize_tsv_field(s),
+                        sheetcore::sync::ValueWire::Bool(v) => if *v { "TRUE" } else { "FALSE" }.into(),
+                        sheetcore::sync::ValueWire::Error(e) => sanitize_tsv_field(e),
+                    },
                     sanitize_tsv_field(formula.as_deref().unwrap_or("")),
                 ),
             };
+            // The existing nine columns remain suitable for single-line previews.
+            // JSON also preserves the input type, embedded delimiters and formula.
+            let raw = serde_json::to_string(&d.value).expect("serializable draft value");
+            let input = sanitize_tsv_field(&raw);
             let _ = write!(
                 out,
-                "\n{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "\n{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{input}",
                 sanitize_tsv_field(&d.room_id),
                 epoch,
                 sanitize_tsv_field(&d.sheet_name),
@@ -661,7 +678,7 @@ impl SheetApp {
         if self.doc.collab.cancelled_offline_drafts_dropped > 0 {
             let _ = write!(
                 out,
-                "\n# 截断提示\t\t\t\t\t\t\t\t已保留 {} 条本地冲突草稿，超出上限 {} 条，已丢弃 {} 条",
+                "\n# 截断提示\t\t\t\t\t\t\t\t已保留 {} 条本地冲突草稿，超出上限 {} 条，已丢弃 {} 条\t",
                 self.doc.collab.cancelled_offline_drafts.len(),
                 MAX_CANCELLED_OFFLINE_DRAFTS,
                 self.doc.collab.cancelled_offline_drafts_dropped,
@@ -1547,11 +1564,17 @@ impl SheetApp {
             }
         }
         let canonical = if matches!(phase, CellShiftPhase::Forward) {
-            Arc::new(
-                patch
-                    .canonical_forward(&self.wb)
-                    .ok_or("目标区域已更改，请重新执行插删操作")?,
-            )
+            use sheetcore::cell_shift_patch::ShiftRequestError;
+            let native = self
+                .net
+                .as_ref()
+                .is_none_or(|net| net.supports_native_shift());
+            Arc::new(patch.canonical_forward_for_room(&self.wb, native).map_err(
+                |err| match err {
+                    ShiftRequestError::Changed => "目标区域已更改，请重新执行插删操作",
+                    ShiftRequestError::NeedsUpgrade => crate::net::NATIVE_SHIFT_NEEDS_UPGRADE,
+                },
+            )?)
         } else {
             patch
         };
@@ -1574,6 +1597,9 @@ impl SheetApp {
             .ok_or("目标工作表已更改，已保留历史记录")?;
         if self.doc.calc.deps_pending {
             return Err("工作簿正在建立依赖关系，请稍后重试".into());
+        }
+        if patch.needs_native_shift() && self.net.as_ref().is_some_and(|n| !n.supports_native_shift()) {
+            return Err(crate::net::NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
         if !patch.declared_dynamic.is_empty()
             && self.net.as_ref().is_some_and(|n| !n.supports_dynamic_array_tx())
@@ -1716,6 +1742,15 @@ impl SheetApp {
             self.resync_room_cell_shift();
             return false;
         }
+        if self
+            .net
+            .as_ref()
+            .is_some_and(|n| !n.hosting && !n.supports_native_shift())
+            && patch.incomplete_legacy_replay(&self.wb)
+        {
+            self.handle_protocol_mismatch_rejection(crate::net::NATIVE_SHIFT_NEEDS_UPGRADE.into());
+            return false;
+        }
         let local = self.net.as_ref().is_some_and(|n| n.site == site);
         let sheet = patch.target_sheet();
         let label = if patch.insert {
@@ -1731,6 +1766,9 @@ impl SheetApp {
                 captured.push((si, sheetcore::undo::capture(self.wb.sheet(si), si, &keys)));
             }
         }
+        let coverage = self.capture_pre_structural_coverage();
+        let mut all_applied = true;
+        let carries_results = patch.carries_formula_values();
         let ops = crate::net::cell_shift_ops(site, first_ts, &patch, phase);
         let mut newer_on_target = std::collections::HashSet::new();
         let mut changed = Vec::new();
@@ -1741,16 +1779,15 @@ impl SheetApp {
             };
             if self.doc.collab.peer.as_mut().is_none_or(|p| p.apply(op)) {
                 let sheet = self.wb.sheet_mut(cell.sheet);
-                if !sheet
-                    .get(cell.row, cell.col)
-                    .map_or_else(|| value.is_blank(), |old| old.same_input(&value))
-                {
-                    sheet.set(cell.row, cell.col, value);
+                if patch.install_cell_input(sheet, cell, value, carries_results) {
                     changed.push((cell.sheet, cell.row, cell.col));
                 }
                 cell.apply_style(&mut self.wb, forward);
-            } else if cell.sheet == sheet {
-                newer_on_target.insert((cell.row, cell.col));
+            } else {
+                all_applied = false;
+                if cell.sheet == sheet {
+                    newer_on_target.insert((cell.row, cell.col));
+                }
             }
         }
         patch.replay_metadata_for_cells(&mut self.wb, forward, |row, col| {
@@ -1763,6 +1800,9 @@ impl SheetApp {
                 .into_iter()
                 .collect();
         self.apply_room_tx_external_ref_changes(id, phase, &ext_changes);
+        if all_applied {
+            self.record_post_structural_coverage(coverage);
+        }
         if local {
             if let Some(net) = &self.net {
                 net.finish_structure();
@@ -2706,6 +2746,9 @@ impl SheetApp {
         if patch.needs_arrays_links_gen13() && !net.supports_paste_arrays_links() {
             return Err(crate::net::PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
         }
+        if patch.needs_native_shift() && !net.supports_native_shift() {
+            return Err(crate::net::NATIVE_SHIFT_NEEDS_UPGRADE.into());
+        }
         self.check_room_tx_inner(net.site, CellShiftPhase::Forward, &patch, skip_wb_matches)?;
         let Ok(id) = getrandom::u64() else {
             return Err("无法创建本次协作操作，请重试".into());
@@ -3262,8 +3305,7 @@ impl SheetApp {
                 if s.validations.is_some() {
                     return Err("工作表受保护，无法更改数据验证".into());
                 }
-                if p.adds_images()
-                    && s.sheet == p.destination
+                if ((p.adds_images() && s.sheet == p.destination) || (p.move_range().is_none() && p.reorder_rect().is_none() && s.assigns_native_binding()))
                     && !protection.can(sheetcore::protection::ProtOp::EditObjects)
                 {
                     return Err("工作表受保护，不能插入单元格图片".into());
@@ -3358,6 +3400,7 @@ impl SheetApp {
                     .filter(|(_, c)| c.sheet == s.sheet)
                     .any(|(idx, c)| {
                         (c.before != c.after
+                            || s.changes_native_binding(c.row, c.col)
                             || p.declaration_at(idx, false) != p.declaration_at(idx, true))
                             && self.cell_locked_for_site(site, c.sheet, c.row, c.col)
                     })
@@ -4137,7 +4180,9 @@ impl SheetApp {
                 // Grouped typing and formatting use the same ordered cell
                 // transaction. Advance coverage only from a fully shared version.
                 let plain_cells = !record_move && p.is_plain_cell_edit();
+                let carries_native = p.needs_native_shift();
                 let previously_shared = (plain_cells
+                    || carries_native
                     || p.uses_table_or_image()
                     || p.uses_validations()
                     || p.uses_cf()
@@ -4249,7 +4294,7 @@ impl SheetApp {
                 }
                 // A newer local operation can win on one sheet. In that case
                 // this cell transaction alone cannot certify the new generation.
-                if previously_shared && (!plain_cells || newer.is_empty()) {
+                if previously_shared && (!(plain_cells || carries_native) || newer.is_empty()) {
                     for s in &p.sheets {
                         if record_move {
                             let sh = self.wb.sheet(s.sheet);
@@ -4281,7 +4326,7 @@ impl SheetApp {
                     }
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
-                if let Some(pre) = coverage {
+                if let Some(pre) = coverage.filter(|_| !carries_native || newer.is_empty()) {
                     self.record_post_structural_coverage(pre);
                 }
                 self.status = format!(

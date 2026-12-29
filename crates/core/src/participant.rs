@@ -1025,7 +1025,9 @@ impl CoordParticipant {
         match self {
             Self::CellNotesAndThreads => !target.notes.is_empty() || !target.threads.is_empty(),
             Self::RichAndHyperlinks => {
-                !target.rich.is_empty() || wb.sheets.iter().any(|sh| !sh.hyperlinks.is_empty())
+                !target.rich.is_empty()
+                    || !target.rich_vm.is_empty()
+                    || wb.sheets.iter().any(|sh| !sh.hyperlinks.is_empty())
             }
             Self::Merges => !target.merges.is_empty(),
             Self::IgnoredErrors => !target.ignored_errors.is_empty(),
@@ -1067,6 +1069,7 @@ impl CoordParticipant {
             }
             Self::RichAndHyperlinks => {
                 view.target_before.rich != view.target_after.rich
+                    || view.target_before.rich_vm != view.target_after.rich_vm
                     || view.target_before.hyperlinks != view.target_after.hyperlinks
                     || view.foreign_hyperlinks_changed
             }

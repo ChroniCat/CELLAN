@@ -2,6 +2,23 @@
 use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}, pivot_sync::MovedSheetRules};
 
 impl Workbook {
+    /// A delta records a change in effective style. Do not silently pin an
+    /// identical inherited format after clearing the destination for pasting.
+    pub fn apply_paste_style(
+        &mut self, sheet: usize, row: u32, col: u32, style: u16, refs: &MoveReferences,
+    ) {
+        if style != 0
+            && !refs.inherited_before.is_empty()
+            && refs.inherited_before.iter().any(|(si, cells)| {
+                *si == sheet && cells.contains(&crate::CellRef::new(row, col))
+            })
+            && self.sheet(sheet).style_of(row, col) == style
+        {
+            return;
+        }
+        self.sheet_mut(sheet).set_style(row, col, style);
+    }
+
     /// Apply the dependents already checked and captured by a cut or drag transaction.
     /// Keep each formula's cached result and declaration while invalidating old spill tails.
     pub fn apply_move_formula_rewrites(&mut self, rewrites: &[(usize, u32, u32, String)]) {
@@ -253,13 +270,163 @@ impl ReportMove {
     }
 }
 
+/// Authored deltas intentionally omit generated values. Remember the
+/// actual (not bounding-box) participants for a manual-calc cell action.
+/// Large snapshot pastes use the existing CoW representation instead.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PasteResults(Vec<PasteOwner>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct PasteOwner {
+    si: usize,
+    identity: u64,
+    group: crate::transfer::CopiedGroup,
+    declared: bool,
+    input: crate::model::Cell,
+    tails: Vec<crate::model::Value>,
+}
+
+impl PasteResults {
+    pub fn capture(wb: &Workbook, written: &[(usize, Vec<super::CellDelta>)]) -> Self {
+        let mut saved = Self::default();
+        for (si, cells) in written {
+            let sheet = wb.sheet(*si);
+            if cells.len() < 2 || sheet.spill_shapes.is_empty() || sheet.spilled.is_empty() {
+                continue;
+            }
+            let mut keys = crate::model::CellJournal::default();
+            let mut bounds = (u32::MAX, u32::MAX, 0, 0);
+            for delta in cells {
+                let (r, c) = (delta.row, delta.col);
+                keys.insert(crate::CellRef::new(r, c));
+                bounds = (
+                    bounds.0.min(r),
+                    bounds.1.min(c),
+                    bounds.2.max(r),
+                    bounds.3.max(c),
+                );
+            }
+            let groups = crate::transfer::CopiedSpills::capture(sheet, bounds, |r, c| {
+                let k = crate::CellRef::new(r, c);
+                if !keys.contains(&k) {
+                    return false;
+                }
+                let (h, w) = sheet.spill_shapes[&k];
+                u64::from(h) * u64::from(w) <= cells.len() as u64
+            });
+            for group in groups.0 {
+                if !group.tails().all(|k| keys.contains(&k)) {
+                    continue;
+                }
+                saved.save(*si, sheet, group);
+            }
+        }
+        saved
+    }
+
+    fn save(&mut self, si: usize, sheet: &Sheet, group: crate::transfer::CopiedGroup) {
+        let a = group.anchor();
+        let Some(input) = sheet.get(a.row, a.col) else { return };
+        self.0.push(PasteOwner {
+            si,
+            identity: sheet.identity,
+            group,
+            declared: sheet.is_declared_dynamic_formula(a.row, a.col),
+            input: input.into_owned(),
+            tails: group.tails().map(|k| sheet.value(k.row, k.col)).collect(),
+        });
+    }
+
+    /// Replacing an anchor can retire its derived cells *outside* the edit.
+    /// Keep the old cache for manual calculation without synthesizing inputs.
+    pub fn for_registration(si: usize, sh: &Sheet, rect: crate::transfer::Rect) -> Self {
+        let mut saved = Self::default();
+        if sh.spill_shapes.is_empty() && sh.arrays.is_empty() {
+            return saved;
+        }
+        let (r, c, b, d) = rect;
+        let groups = crate::transfer::CopiedSpills::capture_for_copy(
+            sh,
+            (r, c, crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1),
+            |y, x, _, _| y <= b && x <= d,
+        );
+        for group in groups.0 {
+            saved.save(si, sh, group);
+        }
+        saved
+    }
+
+    fn bytes(&self, arcs: &mut super::ArcHeapCounter) -> usize {
+        let mut total = self.0.capacity() * std::mem::size_of::<PasteOwner>();
+        for owner in &self.0 {
+            total += owner.tails.capacity() * std::mem::size_of::<crate::model::Value>();
+            arcs.add_cell(&owner.input);
+            for value in &owner.tails {
+                arcs.add_value(value);
+            }
+        }
+        total
+    }
+
+    pub fn option_geometry(&self, si: usize) -> crate::transfer::PasteSpills {
+        crate::transfer::PasteSpills(
+            self.0.iter().filter(|o| o.si == si).map(|o| o.group).collect()
+        )
+    }
+
+    pub fn restore_option_results(&self, si: usize, sheet: &mut Sheet) {
+        for owner in &self.0 {
+            if owner.si == si {
+                owner.restore(sheet);
+            }
+        }
+    }
+
+    fn restore(&self, wb: &mut Workbook) {
+        for owner in &self.0 {
+            owner.restore(wb.sheet_mut(owner.si));
+        }
+    }
+}
+
+impl PasteOwner {
+    fn restore(&self, sh: &mut Sheet) {
+        if !self.group.cached {
+            return;
+        }
+        let anchor = self.group.anchor();
+        // Never recreate a result over a newer authored input.
+        if sh.identity != self.identity
+            || sh.formula_of(anchor.row, anchor.col) != self.input.formula.as_deref()
+            || !self.group.tails().all(|k| sh.authored_input(k.row, k.col)
+                .as_deref().is_none_or(crate::model::Cell::is_blank))
+        {
+            return;
+        }
+        if sh.value(anchor.row, anchor.col) != self.input.value {
+            sh.restore_cell_from_history(anchor.row, anchor.col, Some(self.input.clone()), None);
+        }
+        for (key, value) in self.group.tails().zip(&self.tails) {
+            let cell = crate::model::Cell {
+                value: value.clone(),
+                formula: None,
+            };
+            sh.restore_cell_from_history(key.row, key.col, Some(cell), Some(true));
+        }
+        sh.spill_shapes.insert(anchor, self.group.shape());
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MoveReferences {
     pub(super) array_edits: Vec<super::ArrayEdit>,
+    pub(super) inherited_before: Vec<(usize, crate::model::CellJournal)>,
+    cached_paste: Option<Box<(PasteResults, PasteResults)>>,
     names: Vec<(String, Option<usize>, String, String)>,
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
     /// `(sheet, cell, before, after)` for pictures placed in cells.
     cut_vm: Vec<(u64, (u32, u32), Option<u32>, Option<u32>)>,
+    cut_assets: crate::transfer::NativeAssets,
     table: Option<(u64, crate::table::Table, crate::table::Table, bool)>,
     table_calc_cols: Vec<(u64, String, String, String, String)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
@@ -269,6 +436,152 @@ pub struct MoveReferences {
 }
 
 impl MoveReferences {
+    /// CellDelta stores effective styles. Remember which nonzero IDs came
+    /// from an axis, so undo can restore inheritance instead of pinning the ID.
+    /// Value-only changes are filtered out when committing the actual deltas.
+    pub fn capture_inherited_styles(
+        &mut self,
+        wb: &Workbook,
+        before: &[(usize, Vec<super::CellDelta>)],
+    ) {
+        for (si, cells) in before {
+            let sheet = wb.sheet(*si);
+            if sheet.row_styles.is_empty() && sheet.col_styles.is_empty() {
+                continue;
+            }
+            let mut inherited = crate::model::CellJournal::default();
+            for d in cells {
+                if d.before_style != 0 && sheet.explicit_style_of(d.row, d.col).is_none() {
+                    inherited.insert(crate::CellRef::new(d.row, d.col));
+                }
+            }
+            if !inherited.is_empty() {
+                self.inherited_before.push((*si, inherited));
+            }
+        }
+    }
+
+    pub fn has_inherited_styles(&self) -> bool {
+        !self.inherited_before.is_empty()
+    }
+
+    pub fn record_paste_results(&mut self, before: PasteResults, after: PasteResults) {
+        if before != after {
+            self.cached_paste = Some(Box::new((before, after)));
+        }
+    }
+
+    pub(super) fn has_paste_results(&self) -> bool {
+        self.cached_paste.is_some()
+    }
+
+    pub(super) fn pasted_result_rects(
+        &self,
+    ) -> impl Iterator<Item = (usize, crate::transfer::Rect)> + '_ {
+        self.cached_paste.iter().flat_map(|pair| {
+            pair.0
+                .0
+                .iter()
+                .chain(&pair.1.0)
+                .map(|o| (o.si, o.group.rect))
+        })
+    }
+
+    /// Run from Entry::can_replay_move, before changing the first input.
+    /// Neither a newly authored equal number nor a different spill may be
+    /// erased just because the original destination had no input there.
+    pub(super) fn allows_paste_results(
+        &self,
+        wb: &Workbook,
+        redo: bool,
+        deltas: &[super::CellDelta],
+        guard: &mut impl FnMut(usize, u32, u32, &crate::model::Cell) -> bool,
+    ) -> bool {
+        use crate::model::{Cell, CellJournal};
+        use crate::transfer::{RegionCoverage, region_coverage};
+        use std::collections::{HashMap, HashSet};
+        let Some(pair) = self.cached_paste.as_deref() else { return true };
+        let (live, wanted) = if redo { (&pair.0, &pair.1) } else { (&pair.1, &pair.0) };
+        let mut changed = HashMap::<usize, CellJournal>::new();
+        let mut expected = HashMap::<usize, CellJournal>::new();
+        let mut bounds = HashMap::<usize, Vec<crate::transfer::Rect>>::new();
+        let mut declarations = HashSet::new();
+        for delta in deltas {
+            changed
+                .entry(delta.sheet)
+                .or_default()
+                .insert(crate::CellRef::new(delta.row, delta.col));
+        }
+        for o in &live.0 {
+            let Some(sh) = wb.sheets.get(o.si) else { return false };
+            let a = o.group.anchor();
+            if sh.identity != o.identity
+                || sh.formula_of(a.row, a.col) != o.input.formula.as_deref()
+                || sh.is_declared_dynamic_formula(a.row, a.col) != o.declared
+                || (o.group.cached && sh.spill_shapes.get(&a) != Some(&o.group.shape()))
+                || (!o.group.cached
+                    && sh
+                        .spill_shapes
+                        .get(&a)
+                        .is_some_and(|shape| *shape != o.group.shape()))
+                || !o.group.tails().all(|k| sh.spilled.contains(&k))
+            {
+                return false;
+            }
+            if o.group.fixed {
+                declarations.insert((o.si, a, o.group.rect));
+            }
+            let (r, c, b, d) = o.group.rect;
+            let mask = expected.entry(o.si).or_default();
+            if o.group.cached || sh.spill_shapes.contains_key(&a) {
+                mask.insert_rect(r, c, b, d);
+            } else {
+                mask.insert(a);
+            }
+        }
+        let blank = Cell::default();
+        for o in live.0.iter().chain(&wanted.0) {
+            let Some(sh) = wb.sheets.get(o.si) else { return false };
+            if sh.identity != o.identity { return false; }
+            bounds.entry(o.si).or_default().push(o.group.rect);
+            let seen = changed.entry(o.si).or_default();
+            let current = expected.get(&o.si);
+            for k in std::iter::once(o.group.anchor()).chain(o.group.tails()) {
+                let old_owner = current.is_some_and(|mask| mask.contains(&k));
+                if !old_owner && (sh.spilled.contains(&k) || sh.spill_shapes.contains_key(&k)) {
+                    return false;
+                }
+                // Deltas have their own exact input and permission guard.
+                if !seen.insert(k) {
+                    continue;
+                }
+                let input = sh.authored_input(k.row, k.col);
+                let cell = input.as_deref().unwrap_or(&blank);
+                if (!old_owner && !cell.is_blank())
+                    || sh.rich.contains_key(&(k.row, k.col))
+                    || sh.rich_vm.contains_key(&k)
+                    || !guard(o.si, k.row, k.col, cell)
+                {
+                    return false;
+                }
+            }
+        }
+        for (si, ranges) in bounds {
+            let arrays = &wb.sheet(si).arrays;
+            if arrays.is_empty() {
+                continue;
+            }
+            let rects: Vec<_> = arrays.iter().map(|&(_, rect)| rect).collect();
+            let hits = region_coverage(&rects, &[], &ranges);
+            for (&(anchor, rect), hit) in arrays.iter().zip(hits) {
+                if hit != RegionCoverage::Disjoint && !declarations.remove(&(si, anchor, rect)) {
+                    return false;
+                }
+            }
+        }
+        declarations.is_empty()
+    }
+
     /// Carry the fixed-array region changes through the same transfer commit.
     pub fn record_arrays(&mut self, edits: impl IntoIterator<Item = super::ArrayEdit>) {
         self.array_edits.extend(edits);
@@ -586,6 +899,9 @@ impl MoveReferences {
         for (key, &vm) in source.rich_vm.iter() {
             if let Some(to) = dest(key.row, key.col) {
                 after.insert((source.identity, (key.row, key.col)), None);
+                if source.identity != destination.identity {
+                    self.cut_assets.capture(source, vm);
+                }
                 incoming.push(((destination.identity, to), Some(vm)));
             }
         }
@@ -644,6 +960,7 @@ impl MoveReferences {
     }
     pub fn is_empty(&self) -> bool {
         self.array_edits.is_empty()
+            && self.cached_paste.is_none()
             && self.table.is_none()
             && self.table_calc_cols.is_empty()
             && self.names.is_empty()
@@ -677,7 +994,11 @@ impl MoveReferences {
                 .saturating_add(super::estimate_rich_runs_opt_bytes(&d.before_runs))
                 .saturating_add(super::estimate_rich_runs_opt_bytes(&d.after_runs));
         }
+        let cached = self.cached_paste.as_deref().map_or(0, |pair| {
+            std::mem::size_of_val(pair) + pair.0.bytes(&mut arcs) + pair.1.bytes(&mut arcs)
+        });
         table_bytes
+            + cached
             + cf_bytes
             + cut_rich_runs
             + arcs.bytes()
@@ -773,6 +1094,11 @@ impl MoveReferences {
             wb.sheets.iter().find(|sh| sh.identity == *id).is_some_and(|sh|
                 sh.tables.iter().any(|t| t == expected)
                     && (!*filter || sh.filter.as_ref().is_some_and(|f| f.range == expected.range)))
+        }) && self.cut_vm.iter().all(|&(id, pos, before, after)| {
+            wb.sheets.iter().find(|sh| sh.identity == id).is_some_and(|sh| {
+                sh.rich_vm.get(&crate::CellRef::new(pos.0, pos.1)).copied()
+                    == if redo { before } else { after }
+            })
         }) && self.cut_rich.iter().all(|(id,d)| {
             let Some(sh)=wb.sheets.iter().find(|sh|sh.identity==*id) else { return false; };
             let cell=sh.get(d.row,d.col);
@@ -884,9 +1210,14 @@ impl MoveReferences {
                 Self::set_runs(sh,d,redo);
             }
         }
+        // Both sheets retain assets for undo/redo. Only the live binding is
+        // serialized, so the history entry need not keep a third copy.
+        let assets = std::mem::take(&mut self.cut_assets);
         for &(id, pos, before, after) in &self.cut_vm {
             if let Some(sh) = wb.sheets.iter_mut().find(|sh| sh.identity == id) {
-                super::NoteUndoEdit::apply_vm(sh, pos, if redo { after } else { before });
+                let slot = if redo { after } else { before };
+                assets.install(sh, slot);
+                super::NoteUndoEdit::apply_vm(sh, pos, slot);
             }
         }
         for (id, table, col, before, after) in &self.table_calc_cols {
@@ -925,7 +1256,17 @@ impl MoveReferences {
                 }
             }
         }
-        self.names_changed() || self.table.is_some() || !self.table_calc_cols.is_empty()
+        if let Some(pair) = self.cached_paste.as_deref() {
+            if redo {
+                pair.1.restore(wb);
+            } else {
+                pair.0.restore(wb);
+            }
+        }
+        self.cached_paste.is_some()
+            || self.names_changed()
+            || self.table.is_some()
+            || !self.table_calc_cols.is_empty()
     }
 }
 

@@ -1921,6 +1921,8 @@ pub struct Sheet {
     pub rich_dirty: bool,
     /// 单元格富值元数据索引（OOXML `<c vm="N">`，覆盖 Place-in-Cell 图片、联动数据类型与现代错误子类型）
     pub rich_vm: CellMetadata<CellRef, u32>,
+    /// 由显式跨簿转移带来的原生图片。索引跟随 rich_vm 移动，媒体按引用共享。
+    pub(crate) native_images: CellMetadata<u32, crate::xlsx::NativeImage>,
     /// Only the legacy room delta replay path may pair two consecutive
     /// operations. Ordinary edits and history never infer an image from an error.
     pub(crate) overwritten_vm: HashMap<CellRef, (u32, Cell)>,
@@ -2022,8 +2024,51 @@ impl FilteredSheetBuilder {
         }
     }
 
+    /// Restore only an entire output whose rows survived filtering in order.
+    pub fn push_formula_output(
+        &mut self,
+        source: &Sheet,
+        anchor: CellRef,
+        row: u32,
+        shape: (u32, u32),
+        fixed: bool,
+    ) {
+        let target = CellRef::new(row, anchor.col);
+        let (h, w) = shape;
+        if fixed {
+            self.0
+                .arrays
+                .push((target, (row, anchor.col, row + h - 1, anchor.col + w - 1)));
+            if shape == (1, 1) || source.formula_output_shape(anchor) != Some(shape) {
+                return;
+            }
+        } else {
+            self.0.set_dynamic_formula_declaration(
+                row,
+                anchor.col,
+                source.is_declared_dynamic_formula(anchor.row, anchor.col),
+            );
+        }
+        self.0.spill_shapes.insert(target, shape);
+        if shape != (1, 1) {
+            let bounds = (
+                anchor.row,
+                anchor.col,
+                anchor.row + h - 1,
+                anchor.col + w - 1,
+            );
+            for (cell, _) in source.iter_rect_views(bounds) {
+                if source.spilled.contains(&cell) {
+                    self.0
+                        .spilled
+                        .insert(CellRef::new(row + (cell.row - anchor.row), cell.col));
+                }
+            }
+        }
+    }
+
     pub fn push_style(&mut self, row: u32, col: u32, sid: u16) {
-        self.0.set_style(row, col, sid);
+        self.0.set_explicit_style(row, col, Some(sid));
         self.0.styles_dirty = true;
     }
 
@@ -2140,6 +2185,7 @@ impl Sheet {
             rich: Default::default(),
             rich_dirty: false,
             rich_vm: Default::default(),
+            native_images: Default::default(),
             overwritten_vm: Default::default(),
             biff8_source_rich: Default::default(),
             hyperlinks: Default::default(),
@@ -2333,6 +2379,14 @@ impl Sheet {
             }
         }
         shapes
+    }
+
+    /// Known extent of an array result, including an explicitly dynamic scalar.
+    /// The extent alone does not distinguish fixed arrays from dynamic outputs.
+    /// Callers preserving the formula must also check the array registration.
+    pub fn formula_output_shape(&self, at: CellRef) -> Option<(u32, u32)> {
+        self.spill_shapes.get(&at).copied()
+            .or_else(|| self.declared_dynamic_formulas.contains(&at).then_some((1, 1)))
     }
 
     pub fn dynamic_formula_declarations(&self) -> &CellSet<CellRef> {
@@ -3892,6 +3946,7 @@ impl Sheet {
         let mut snapshot = Self::new(&self.name);
         snapshot.cells = self.cells.clone();
         snapshot.rich_vm = self.rich_vm.clone();
+        snapshot.native_images = self.native_images.clone();
         snapshot.spilled = self.spilled.clone();
         snapshot.declared_dynamic_formulas = self.declared_dynamic_formulas.clone();
         snapshot.spill_tail_overwritten = self.spill_tail_overwritten;
@@ -4824,6 +4879,12 @@ impl Sheet {
             self.clear_styles_in_row_runs(c1, c2, &[(r1,r2)]);
             return;
         }
+        self.set_explicit_style_rect(r1, c1, r2, c2, id);
+    }
+
+    // A normalized explicit source run includes General (0), even when
+    // no current row or column default would otherwise require an override.
+    pub(crate) fn set_explicit_style_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32, id: u16) {
         self.display_style_revision = next_sheet_identity();
         if !self.loading { self.edited = true; self.styles_dirty = true; }
         self.styles.insert_rect(r1, c1, r2, c2, id);
@@ -6087,6 +6148,9 @@ pub(crate) struct DelegatedPackage {
     /// `digest` on disk, preserves unmodeled OOXML parts from `digest`, and rewrites all
     /// live sheets/metadata so no newer edits can ever be skipped.
     pub full_rewrite: bool,
+    /// Every step from the retained template was a covering host save.
+    /// A snapshot-only rebase never establishes native media provenance.
+    native_lineage: bool,
 }
 
 fn same_path_lexically(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -6860,6 +6924,29 @@ impl Workbook {
             == Some(digest)
     }
 
+    /// Native image indices refer to the retained rich-data parts. An exact
+    /// host-save receipt advances the file revision without changing those parts.
+    /// Bind copies to both versions. Never consult the disk on the UI thread.
+    pub(crate) fn native_source_revision(&self) -> Option<([u8; 32], [u8; 32])> {
+        let path = self.path.as_ref()?;
+        let template = self.package_revision.template(None)?;
+        let source = self.package_revision.snapshot(None)?;
+        if &template.path != path || &source.path != path {
+            return None;
+        }
+        let base = template.try_digest()?;
+        if source.try_digest() != Some(base) {
+            return None;
+        }
+        match source.delegated.as_deref() {
+            None => Some((base, base)),
+            Some(d) if d.native_lineage && !d.full_rewrite && source.ooxml_template => {
+                Some((base, d.digest))
+            }
+            Some(_) => None,
+        }
+    }
+
     /// Non-blocking expected digest for the current path (safe on the UI thread).
     pub fn try_package_digest_for_current_path(&self) -> Option<[u8; 32]> {
         let source = self.package_revision.snapshot(None)?;
@@ -6997,6 +7084,7 @@ impl Workbook {
                 digest: revision.saved,
                 sheets: std::collections::HashMap::new(),
                 full_rewrite: true,
+                native_lineage: false,
             }));
             return true;
         }
@@ -7008,6 +7096,7 @@ impl Workbook {
                 (s.identity, (s.name.clone(), s.cell_version().clone()))
             }).collect(),
             full_rewrite: false,
+            native_lineage: source.delegated.as_ref().is_none_or(|d| d.native_lineage),
         }));
         true
     }
@@ -7124,6 +7213,7 @@ impl Workbook {
             digest,
             sheets: std::collections::HashMap::new(),
             full_rewrite: true,
+            native_lineage: false,
         }));
         true
     }
@@ -10840,13 +10930,7 @@ impl Workbook {
                 sh.set(rr, cc, Cell::default());
             }
             if clear_styles {
-                let inherited = sh
-                    .row_styles
-                    .get(&rr)
-                    .or_else(|| sh.col_styles.get(&cc))
-                    .copied()
-                    .unwrap_or(0);
-                sh.set_style(rr, cc, inherited);
+                sh.set_explicit_style(rr, cc, None);
             }
         }
     }
@@ -10906,10 +10990,9 @@ impl Workbook {
         };
         let mut pending: Option<(u32, u32, u32, u16)> = None;
         src_sh.styles.visit_rect_style_runs(src_rect, |src_col, r_lo, r_hi, csid| {
-            if csid == 0 {
-                return std::ops::ControlFlow::Continue(());
-            }
-            let mapped = map_sid(csid);
+            // An explicit General overrides an inherited style. Let set_style_rect
+            // remove any earlier materialized defaults and mask the destination axes.
+            let mapped = if csid == 0 { 0 } else { map_sid(csid) };
             let cc = dst_c + (src_col - sc1);
             if unfiltered_contiguous {
                 let dr1 = dst_r + (r_lo - sr1);

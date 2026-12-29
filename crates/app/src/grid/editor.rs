@@ -1,6 +1,32 @@
 use super::*;
 use crate::cell_prediction::popup as prediction_popup;
 
+impl EditState {
+    /// TextEdit also reports candidate insertion and removal as changes. Keep
+    /// the original projection until authored input, so a cancelled candidate
+    /// does not reparse visible text (or a protected formula's empty preview).
+    pub(crate) fn note_editor_text_change(&mut self, ctx: &egui::Context, menu_open: bool) {
+        if self.opened_text.is_none() {
+            return;
+        }
+        let candidate_only = !menu_open && ctx.input(|i| {
+            let mut marked = false;
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit(_)) => marked = true,
+                    egui::Event::Ime(egui::ImeEvent::Commit(s)) if s.is_empty() => marked = true,
+                    _ if crate::edit_input::edits_text(event) => return false,
+                    _ => {}
+                }
+            }
+            marked
+        });
+        if !candidate_only {
+            self.opened_text = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GridEditorRectCache {
     pass: u64,
@@ -728,6 +754,7 @@ impl SheetApp {
                 ed.sync_help_dismissed();
                 // 用户输入新运算符或非方向字符时退出旧 pick_span，以便后续再次按方向键选取新引用
                 if out.response.changed() {
+                    ed.note_editor_text_change(ctx, menu_was_open);
                     // Empty Preedit also changes TextEdit. Only an actual
                     // menu edit may bypass the normal input event checks.
                     if menu_was_open {

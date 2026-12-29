@@ -2607,6 +2607,16 @@ impl RoomTxPatch {
         }
     }
 
+    /// Must be negotiated before publication and rechecked under the room's order lock.
+    pub fn needs_native_shift(&self) -> bool {
+        match self {
+            Self::ConditionalPaste(p) => p.needs_native_shift(),
+            Self::CellShift(p) => p.needs_native_shift(),
+            Self::DeleteBandRows(p) => p.needs_native_shift(),
+            _ => false,
+        }
+    }
+
     /// Number of per-cell LWW op timestamps consumed by this patch on commit.
     pub fn cell_op_count(&self) -> usize {
         self.cell_op_count_for_phase(true)

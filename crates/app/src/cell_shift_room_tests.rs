@@ -1075,7 +1075,7 @@ fn check_room_change(env: &crate::test_env::TestEnv, mode: RoomChange) {
         assert_eq!(drafts.len(), 2, "{drafts:?}");
         assert!(drafts.iter().all(|d| d.room_id == old_room && d.reason == "协作会话已切换"));
         let c6 = drafts.iter().find(|d| (d.sheet, d.row, d.col) == (0, 5, 2)).unwrap();
-        assert_eq!(c6.value, CancelledDraftValue::Value { display: "88".into(), formula: None });
+        assert_eq!(c6.value, CancelledDraftValue::Value { raw: sheetcore::sync::ValueWire::Number(88.0), formula: None });
         assert!(c6.style_changed);
         assert!(drafts.iter().any(|d| {
             d.sheet == 0 && d.merge_rect == Some((8, 1, 8, 2)) && d.merge_on == Some(true)
@@ -2470,7 +2470,7 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     assert_eq!(
         b7.value,
         crate::cell_shift::CancelledDraftValue::Value {
-            display: "77".into(),
+            raw: sheetcore::sync::ValueWire::Number(77.0),
             formula: None,
         }
     );
@@ -2485,7 +2485,7 @@ fn phase6_p2a_cancelled_offline_edits_preserved_in_local_conflict_draft() {
     assert_eq!(
         c7.value,
         crate::cell_shift::CancelledDraftValue::Value {
-            display: "4".into(),
+            raw: sheetcore::sync::ValueWire::Number(4.0),
             formula: Some("=A1*2".into()),
         }
     );
@@ -3161,6 +3161,83 @@ fn phase7_r1_full_rejoin_after_structural_and_axis_permute_plus_live_structural_
 }
 
 #[test]
+fn conflict_draft_709_preserves_one_cent_and_exact_typed_multiline_input() {
+    use crate::cell_shift::{CancelledDraftValue, DraftArchiveOutcome};
+    use crate::net::CoordEpoch;
+    use sheetcore::sync::{Op, ValueWire};
+
+    let _env = crate::test_env::TestEnv::new("conflict-709-exact-input");
+    let mut app = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+    let ep = CoordEpoch {
+        struct_rev: 4,
+        shift_seq: 3,
+    };
+    let writes = [
+        (ValueWire::Number(12345678912345.67), None),
+        (ValueWire::Number(12345678912345.68), None),
+        (ValueWire::Number(1000000000000000.0), None),
+        (ValueWire::Number(1000000000000001.0), None),
+        (ValueWire::Text("00001234567890123456789".into()), None),
+        (ValueWire::Text("一\t\"二\"\r\n三\n四\0五".into()), None),
+        (ValueWire::Number(4.0), Some("=1+\n3")),
+        (ValueWire::Bool(false), None),
+        (ValueWire::Error("#VALUE!".into()), None),
+        (ValueWire::Empty, None),
+        (ValueWire::Empty, Some("=C2")),
+        (ValueWire::Text("[清空]".into()), None),
+        (ValueWire::Text("\"开头\"".into()), Some("=\"开头\"")),
+    ];
+    for (row, (raw, formula)) in writes.iter().enumerate() {
+        let op = Op {
+            site: 2,
+            sheet: 0,
+            row: row as u32,
+            col: 0,
+            ts: 10,
+            value: raw.clone(),
+            formula: formula.map(Into::into),
+        };
+        assert_eq!(
+            app.archive_cancelled_offline_op("r".into(), ep, &op, "冲突".into()),
+            DraftArchiveOutcome::Stored
+        );
+    }
+    let tsv = app.export_cancelled_offline_drafts_tsv();
+    assert!(!tsv.contains('\0'));
+    let parsed = sheetcore::csv::parse_strict(&tsv, '\t').unwrap();
+    assert_eq!(parsed[0].len(), 10);
+    let rows = &parsed[1..];
+    assert_eq!(rows.len(), writes.len());
+    assert_eq!(rows[0][4], "12345678912345.67");
+    assert_eq!(rows[1][4], "12345678912345.68");
+    assert_eq!(rows[2][4], "1000000000000000");
+    assert_eq!(rows[3][4], "1000000000000001");
+    let imported = SheetApp::parse_clip_text(&tsv, app.wb.date_system).into_source_text();
+    assert_eq!(imported.len(), rows.len() + 1);
+    for (i, (row, (raw, formula))) in rows.iter().zip(writes).enumerate() {
+        assert_eq!(imported[i + 1].len(), 10);
+        assert_eq!(
+            imported[i + 1][9].0.value,
+            sheetcore::Value::text(row[9].as_str())
+        );
+        assert_eq!(row.len(), 10);
+        let payload: CancelledDraftValue = serde_json::from_str(&row[9]).unwrap();
+        let expected = if matches!(raw, ValueWire::Empty) && formula.is_none() {
+            CancelledDraftValue::Cleared
+        } else {
+            CancelledDraftValue::Value {
+                raw,
+                formula: formula.map(String::from),
+            }
+        };
+        assert_eq!(payload, expected);
+    }
+    assert!(app.copy_cancelled_offline_drafts_to_clipboard());
+    assert_eq!(crate::clipboard::read_system_clip().text, tsv);
+    crate::clipboard::clear_test_clipboard();
+}
+
+#[test]
 fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
     use crate::cell_shift::{
         CancelledDraftValue, CancelledOfflineDraft, DraftArchiveOutcome,
@@ -3249,7 +3326,7 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
             row: 1,
             col: 0,
             value: CancelledDraftValue::Value {
-                display: "42".into(),
+                raw: sheetcore::sync::ValueWire::Number(42.0),
                 formula: Some("=21*2".into()),
             },
             style_changed: false,
@@ -3278,7 +3355,7 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
     assert_eq!(
         app.doc.collab.cancelled_offline_drafts[1].value,
         CancelledDraftValue::Value {
-            display: "42".into(),
+            raw: sheetcore::sync::ValueWire::Number(42.0),
             formula: Some("=21*2".into()),
         }
     );
@@ -3316,7 +3393,7 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
             row: 0,
             col: 0,
             value: CancelledDraftValue::Value {
-                display: "epoch2-edit".into(),
+                raw: sheetcore::sync::ValueWire::Text("epoch2-edit".into()),
                 formula: None,
             },
             style_changed: false,
@@ -3368,7 +3445,7 @@ fn phase7_r4_conflict_drafts_clear_style_cross_epoch_and_10001_truncation() {
             row: (i / 100) as u32,
             col: (i % 100) as u32,
             value: CancelledDraftValue::Value {
-                display: format!("v{i}"),
+                raw: sheetcore::sync::ValueWire::Text(format!("v{i}").into()),
                 formula: None,
             },
             style_changed: false,
@@ -6355,7 +6432,7 @@ fn parked_conflicts_keep_multiline_body_dropped_count_and_dedup_index() {
     let draft = |display: &str| CancelledOfflineDraft {
         room_id: "demo".into(), coord_epoch: CoordEpoch { struct_rev: 1, shift_seq: 2 },
         sheet: 0, sheet_name: "Sheet1".into(), row: 8, col: 1,
-        value: CancelledDraftValue::Value { display: display.into(), formula: None },
+        value: CancelledDraftValue::Value { raw: sheetcore::sync::ValueWire::Text(display.into()), formula: None },
         style_changed: false, merge_rect: None, merge_on: None, reason: "工作表坐标已改变".into(),
     };
     let text = "一\n二\t三";
@@ -6380,4 +6457,75 @@ fn parked_conflicts_keep_multiline_body_dropped_count_and_dedup_index() {
     assert_eq!(app.doc.collab.cancelled_offline_drafts_dropped, 0);
     assert_eq!(app.doc.collab.cancelled_offline_drafts[0].value, draft("乙").value);
     assert_eq!(app.wb.sheet(0).value(8, 1), sheetcore::Value::Empty);
+}
+
+#[test]
+fn reconnect_709_keeps_offline_amounts_exact_in_the_actual_guest_clipboard() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{Cell, Value};
+    let env = crate::test_env::TestEnv::new("draft-709-rejoin");
+    let (mut host, mut guest) = sort_apps(&env);
+    let inputs = [
+        Value::Number(12345678912345.67),
+        Value::Number(12345678912345.68),
+        Value::Number(1_000_000_000_000_000.0),
+        Value::Number(1_000_000_000_000_001.0),
+        Value::text("0000321\t中文\n下一行"),
+    ];
+    guest.net.as_ref().unwrap().disconnect_socket_for_test();
+    until(&mut host, &mut guest, |_, g| g.doc.collab.room_lost);
+    for (i, v) in inputs.iter().cloned().enumerate() {
+        let cell = Cell {
+            value: v,
+            formula: None,
+        };
+        let r = 20 + i as u32;
+        let _ = guest
+            .doc
+            .collab
+            .peer
+            .as_mut()
+            .unwrap()
+            .local_set(0, r, 4, &cell);
+        guest.wb.fixture_sheet_mut(0).set(r, 4, cell);
+    }
+    host.sel = (1, 0);
+    host.sel_end = host.sel;
+    host.shift_cells(true, false);
+    until(&mut host, &mut guest, |h, g| {
+        h.doc.collab.shift_intro.applied_seq > 0
+            && g.doc.collab.joined_doc
+            && !g.doc.collab.in_snapshot
+            && !g.doc.collab.room_lost
+            && g.doc.collab.shift_intro.applied_seq > 0
+            && g.doc.collab.cancelled_offline_drafts.len() >= 5
+    });
+    assert_eq!(guest.doc.collab.cancelled_offline_drafts.len(), 5);
+    assert!(guest.copy_cancelled_offline_drafts_to_clipboard());
+    let tsv = crate::clipboard::read_system_clip().text;
+    let rows = SheetApp::parse_clip_text(&tsv, guest.wb.date_system).into_source_text();
+    assert_eq!(rows.len(), 6);
+    for (i, v) in inputs.iter().enumerate() {
+        let r = 20 + i as u32;
+        let at = format!("E{}", r + 1);
+        for app in [&host, &guest] {
+            assert!(app.wb.sheet(0).value(r, 4).is_empty());
+        }
+        let row = rows[1..]
+            .iter()
+            .find(|row| row[3].0.value == Value::text(at.as_str()))
+            .unwrap();
+        assert_eq!(row.len(), 10);
+        if let Value::Number(n) = v {
+            assert_eq!(row[4].0.value, Value::text(n.to_string()));
+        }
+        let Value::Text(text) = &row[9].0.value else {
+            panic!("missing typed draft")
+        };
+        let obj: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(obj["edit"], "Value");
+        let raw: sheetcore::sync::ValueWire = serde_json::from_value(obj["raw"].clone()).unwrap();
+        assert_eq!(Value::from(&raw), *v);
+    }
+    crate::clipboard::clear_test_clipboard();
 }

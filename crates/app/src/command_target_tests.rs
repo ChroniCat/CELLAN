@@ -3234,7 +3234,7 @@ mod input_command_gestures {
             room_id: "demo".into(),
             coord_epoch: crate::net::CoordEpoch { struct_rev: 1, shift_seq: 2 },
             sheet: 0, sheet_name: "Sheet1".into(), row: 8, col: 1,
-            value: CancelledDraftValue::Value { display: text.into(), formula: None },
+            value: CancelledDraftValue::Value { raw: sheetcore::sync::ValueWire::Text(text.into()), formula: None },
             style_changed: false, merge_rect: None, merge_on: None, reason: "工作表坐标已改变".into(),
         });
     }

@@ -7677,3 +7677,370 @@ fn several_areas_pasted_as_a_picture_show_the_copied_columns() {
     let shown = image::load_from_memory(picture.data.as_ref().unwrap()).unwrap();
     assert!(shown.width() > plain.0 + 100, "{} vs {}", shown.width(), plain.0);
 }
+
+mod default_precedence {
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn deferred_paste_general_over_percent_survives_thresholds_undo_and_file() {
+        use sheetcore::style::CellStyle;
+        let env = TestEnv::new("deferred-general");
+        for height in [1_024, 1_025, 4_096, 4_097, 16_384, 16_385, 25_000] {
+            for dest_percent in [false, true] {
+                let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+                let percent = app.wb.styles.intern(CellStyle {
+                    format: "0%".into(),
+                    ..Default::default()
+                });
+                let sh = app.wb.fixture_sheet_mut(0);
+                sh.set_col_style(0, percent);
+                if dest_percent {
+                    sh.set_col_style(2, percent);
+                }
+                sh.set_style(0, 0, 0);
+                sh.set(0, 0, number(2.));
+                sh.set(1, 0, number(2.));
+                sh.set(height, 2, number(3.));
+                assert_eq!(sh.explicit_style_of(0, 0), Some(0));
+                paste(&mut app, (0, 0, height - 1, 0), 0, (0, 2), false);
+                let check = |wb: &sheetcore::Workbook| {
+                    assert_eq!(
+                        wb.display_cell(0, 0, 2),
+                        "2",
+                        "height={height}, inherited={dest_percent}"
+                    );
+                    assert_eq!(wb.display_cell(0, 1, 2), "200%");
+                    assert_eq!(
+                        wb.display_cell(0, height, 2),
+                        if dest_percent { "300%" } else { "3" }
+                    );
+                    for row in 0..2 {
+                        assert_eq!(wb.sheet(0).value(row, 2), Value::Number(2.));
+                    }
+                };
+                check(&app.wb);
+                assert!(app.apply_undo(false));
+                assert!(app.wb.sheet(0).value(0, 2).is_empty());
+                assert_eq!(app.wb.sheet(0).explicit_style_of(0, 2), None);
+                assert!(app.apply_undo(true));
+                check(&app.wb);
+                let path = env.path(&format!("general-{height}-{dest_percent}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+                env.retain_xlsx(&format!("deferred63-{height}-{dest_percent}"), &path);
+                check(&sheetcore::xlsx::load(&path).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn an_equal_format_paste_does_not_pin_an_unlocked_inherited_style() {
+        use sheetcore::style::CellStyle;
+        let env = TestEnv::new("paste-equal-inherited");
+        env.sc("SC_AUTO_SHARE", "0");
+        for protected in [false, true] {
+            for height in [1, 1_024, 1_025, 16_384, 16_385] {
+                let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+                let pct = a.wb.styles.intern(CellStyle {
+                    format: "0%".into(),
+                    locked: false,
+                    ..Default::default()
+                });
+                let sh = a.wb.fixture_sheet_mut(0);
+                sh.set_col_style(0, pct);
+                sh.set_col_style(2, pct);
+                sh.set(0, 0, number(2.));
+                sh.set(0, 2, number(0.5));
+                if protected {
+                    sh.protection = Some(Default::default());
+                }
+                paste(&mut a, (0, 0, height - 1, 0), 0, (0, 2), false);
+                assert_eq!(a.wb.display_cell(0, 0, 2), "200%", "{height} {}", a.status);
+                if protected || height <= 16_384 {
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(0, 2), None, "{height}");
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(height - 1, 2), None);
+                }
+                assert!(a.apply_undo(false), "{height} protected={protected}: {}", a.status);
+                assert_eq!(a.wb.display_cell(0, 0, 2), "50%");
+                assert_eq!(a.wb.sheet(0).explicit_style_of(0, 2), None);
+                a.wb.fixture_sheet_mut(0).set_col_style(2, 0);
+                assert_eq!(a.wb.display_cell(0, 0, 2), "0.5");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_style_overlapping_cut_and_undo_keep_inheritance_on_the_intersection() {
+        use sheetcore::style::CellStyle;
+        let env = TestEnv::new("cut-keep-inherited-intersection");
+        env.sc("SC_AUTO_SHARE", "0");
+        for height in [2, 4097] {
+            let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+            let pct = a.wb.styles.intern(CellStyle {
+                format: "0%".into(),
+                ..Default::default()
+            });
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set_col_style(0, pct);
+            sh.set(0, 0, number(2.));
+            sh.set(1, 0, number(0.5));
+            // The same inherited percentage at A2 occurs on both sides of the move.
+            paste(&mut a, (0, 0, height - 1, 0), 0, (1, 0), true);
+            assert_eq!(a.wb.display_cell(0, 1, 0), "200%", "{height}: {}", a.status);
+            assert_eq!(a.wb.display_cell(0, 2, 0), "50%");
+            assert!(a.wb.sheet(0).value(0, 0).is_empty());
+            assert!(a.apply_undo(false), "{height}: {}", a.status);
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(0.5));
+            assert_eq!(a.wb.sheet(0).explicit_style_of(0, 0), None, "{height}");
+            assert_eq!(a.wb.sheet(0).explicit_style_of(1, 0), None, "{height}");
+            assert!(a.apply_undo(true), "{height}: {}", a.status);
+            assert_eq!(a.wb.sheet(0).explicit_style_of(1, 0), None, "{height}");
+            a.wb.fixture_sheet_mut(0).set_col_style(0, 0);
+            assert_eq!(a.wb.display_cell(0, 1, 0), "2");
+        }
+    }
+
+    #[test]
+    fn paste_undo_restores_axis_inheritance_and_redo_respects_an_intervening_pin() {
+        use sheetcore::style::CellStyle;
+        let _env = TestEnv::new("paste-inherited-history");
+        for height in [1, 1025, 4097, 16385] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            let pct = app.wb.styles.intern(CellStyle {
+                format: "0%".into(),
+                ..Default::default()
+            });
+            let plain = app.wb.styles.intern(CellStyle {
+                format: "0.00".into(),
+                ..Default::default()
+            });
+            let sh = app.wb.fixture_sheet_mut(0);
+            sh.set_col_style(0, pct);
+            sh.set_col_style(2, pct);
+            sh.set_style(0, 0, 0);
+            sh.set(0, 0, number(2.));
+            sh.set(0, 2, number(0.5));
+            paste(&mut app, (0, 0, height - 1, 0), 0, (0, 2), false);
+            assert_eq!(
+                app.wb.display_cell(0, 0, 2),
+                "2",
+                "{height}: {}",
+                app.status
+            );
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).explicit_style_of(0, 2), None, "{height}");
+            app.wb.fixture_sheet_mut(0).set_col_style(2, plain);
+            assert_eq!(app.wb.display_cell(0, 0, 2), "0.50");
+            // Same effective ID, but a peer has explicitly set this cell.
+            let sh = app.wb.fixture_sheet_mut(0);
+            sh.set_col_style(2, pct);
+            sh.set_style(0, 2, pct);
+            let _ = app.apply_undo(true);
+            assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(0.5), "{height}");
+            assert_eq!(app.wb.sheet(0).explicit_style_of(0, 2), Some(pct));
+        }
+    }
+
+    #[test]
+    fn deferred_paste_explicit_general_matches_permission_prediction() {
+        use sheetcore::style::CellStyle;
+        use sheetcore::transfer::{CellTransferPlan, CellTransferPolicy, TransferOpKind};
+        let _env = TestEnv::new("deferred-general-predict");
+        let mut wb = sheetcore::Workbook::new_blank();
+        let percent = wb.styles.intern(CellStyle {
+            format: "0%".into(),
+            ..Default::default()
+        });
+        let sh = wb.fixture_sheet_mut(0);
+        sh.set_col_style(0, percent);
+        sh.set_style(0, 0, 0);
+        sh.set_col_style(2, percent);
+        let rect = (0, 0, 16_384, 0);
+        let plan = CellTransferPlan::for_rect_transfer(
+            CellTransferPolicy::for_op(TransferOpKind::PasteAll),
+            0,
+            rect,
+            (0, 2),
+        )
+        .unwrap();
+        let changes = |book: &sheetcore::Workbook| {
+            super::super::format_access::deferred_styles_change(
+                book.sheet(0),
+                &book.styles,
+                book,
+                rect,
+                &plan,
+                true,
+            )
+        };
+        assert!(changes(&wb));
+        wb.fixture_sheet_mut(0).set_style(0, 2, 0);
+        assert!(!changes(&wb));
+    }
+
+    #[test]
+    fn deferred_full_rows_reapply_defaults_before_explicit_cells_and_roundtrip() {
+        use sheetcore::style::CellStyle;
+        let env = TestEnv::new("deferred-whole-rows");
+        let source = [100, 110, 120];
+        let prior = [20, 30, 40];
+        let other = [160, 170, 180];
+        for (h, row, col) in [
+            (1, true, true),
+            (2, true, false),
+            (2, false, true),
+            (2, true, true),
+            (2, false, false),
+        ] {
+            let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
+            let [src, old, column] = [source, prior, other].map(|fill| {
+                app.wb.styles.intern(CellStyle {
+                    fill: Some(fill),
+                    ..Default::default()
+                })
+            });
+            let sh = app.wb.fixture_sheet_mut(0);
+            sh.set_row_style(0, src);
+            if row {
+                sh.set_row_style(4, old);
+            }
+            if col {
+                sh.set_col_style(12, column);
+            }
+            sh.set_style(0, 1, 0);
+            sh.set_style(0, 2, column);
+            sh.set(0, 0, number(5.));
+            sh.set(0, 12, number(7.));
+            sh.set(4, 0, number(13.));
+            sh.set_style(4, 3, old);
+            let fill = |book: &sheetcore::Workbook, r, c| {
+                book.styles.get(book.sheet(0).style_of(r, c)).fill
+            };
+            let check = |book: &sheetcore::Workbook| {
+                for r in 0..h {
+                    for c in [0, 1, 2, 3, 12, 13, sheetcore::sync::MAX_COLS - 1] {
+                        assert_eq!(
+                            fill(book, r + 4, c),
+                            fill(book, r, c),
+                            "h={h},row={row},col={col} @ {r},{c}"
+                        );
+                    }
+                }
+                assert_eq!(fill(book, 4, 0), Some(source));
+                assert_eq!(fill(book, 4, 12), Some(source));
+                assert_eq!(fill(book, 4, 1), None);
+                assert_eq!(fill(book, 4, 2), Some(other));
+                assert_eq!(book.sheet(0).value(4, 0), Value::Number(5.));
+            };
+            paste(
+                &mut app,
+                (0, 0, h - 1, sheetcore::sync::MAX_COLS - 1),
+                0,
+                (4, 0),
+                false,
+            );
+            check(&app.wb);
+            assert!(app.apply_undo(false));
+            assert_eq!(app.wb.sheet(0).value(4, 0), Value::Number(13.));
+            assert_eq!(fill(&app.wb, 4, 0), row.then_some(prior));
+            assert_eq!(fill(&app.wb, 4, 3), Some(prior));
+            assert!(app.apply_undo(true));
+            check(&app.wb);
+            let path = env.path(&format!("wide-{h}-{row}-{col}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            env.retain_xlsx(&format!("deferred621-{h}-{row}-{col}"), &path);
+            check(&sheetcore::xlsx::load(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn deferred_cross_tab_explicit_general_keeps_empty_cells_and_protection() {
+        use sheetcore::style::CellStyle;
+        let _env = TestEnv::new("deferred-cross-general");
+        let ctx = egui::Context::default();
+        for height in [1_025, 4_097, 16_384, 16_385] {
+            for same in [true, false] {
+                crate::clear_test_clipboard();
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                let sid = a.wb.styles.intern(CellStyle {
+                    format: "0%".into(),
+                    ..Default::default()
+                });
+                let sh = a.wb.fixture_sheet_mut(0);
+                sh.set_col_style(0, sid);
+                sh.set_style(0, 0, 0);
+                sh.set_style(1, 0, 0);
+                sh.set(0, 0, number(2.));
+                sh.set(2, 0, number(3.));
+                a.sel = (0, 0);
+                a.sel_end = (height - 1, 0);
+                a.clip_copy(false, &ctx);
+                assert!(a.clipboard.clip.as_ref().unwrap().deferred.is_some());
+                let stamp = a.clipboard.clip_stamp.clone();
+                a.doc_uid = a.doc_uid.wrapping_add(1);
+                a.wb = sheetcore::Workbook::new_blank();
+                // Match the source's Normal font and size; only protection differs.
+                let general = a.wb.styles.intern(CellStyle {
+                    locked: false,
+                    hidden: true,
+                    ..a.wb.styles.get(0).clone()
+                });
+                let percent = a.wb.styles.intern(CellStyle {
+                    locked: false,
+                    hidden: true,
+                    format: "0%".into(),
+                    ..Default::default()
+                });
+                let sh = a.wb.fixture_sheet_mut(0);
+                sh.set_col_style(2, percent);
+                sh.set(0, 2, number(77.));
+                sh.set_style(0, 2, general);
+                if same {
+                    sh.set_style(1, 2, general);
+                }
+                sh.protection = Some(Default::default());
+                a.sel = (0, 2);
+                a.sel_end = a.sel;
+                let before = (a.undo.depth(), a.wb.dirty);
+                a.clip_paste(false, stamp.clone());
+                if !same {
+                    assert!(a.status.contains("受保护"), "{height}: {}", a.status);
+                    assert_eq!((a.undo.depth(), a.wb.dirty), before);
+                    assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(77.));
+                    assert_eq!(a.wb.sheet(0).style_of(1, 2), percent);
+                    a.wb.fixture_sheet_mut(0)
+                        .protection
+                        .as_mut()
+                        .unwrap()
+                        .perms
+                        .format_cells = true;
+                    a.clip_paste(false, stamp);
+                }
+                assert_eq!(
+                    a.wb.display_cell(0, 0, 2),
+                    "2",
+                    "{height}, same={same}: {}",
+                    a.status
+                );
+                assert_eq!(a.wb.display_cell(0, 2, 2), "300%");
+                assert_eq!(a.wb.sheet(0).style_of(1, 2), general);
+                for row in 0..=2 {
+                    let st = a.wb.styles.get(a.wb.sheet(0).style_of(row, 2));
+                    assert!(!st.locked && st.hidden);
+                }
+                if same {
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(2, 2), None, "{height}");
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(height - 1, 2), None);
+                }
+                assert!(a.apply_undo(false), "{height} same={same}: {}", a.status);
+                assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(77.));
+                assert_eq!(
+                    a.wb.sheet(0).style_of(1, 2),
+                    if same { general } else { percent }
+                );
+                assert!(a.apply_undo(true));
+                assert_eq!(a.wb.sheet(0).style_of(1, 2), general);
+            }
+        }
+    }
+}

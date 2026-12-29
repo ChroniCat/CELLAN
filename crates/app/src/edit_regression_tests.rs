@@ -28533,6 +28533,8 @@ mod output_receipts {
 
 mod array_ownership;
 
+mod copied_axis;
+
 mod rich_ownership;
 
 mod import_size_cases {
@@ -30548,4 +30550,263 @@ fn an_empty_accessibility_result_cannot_explain_a_new_default_sheet_as_clean() {
             .any(|v| v.sheet == 1 && v.kind == sheetcore::a11y::IssueKind::DefaultSheetName)
     );
     assert_eq!(a.undo.depth(), depth);
+}
+
+mod passive_editor {
+    use super::*;
+    use sheetcore::{formula::recalc_all_force, protection::SheetProtection, style::CellStyle};
+
+    #[test]
+    fn confirming_an_untouched_editor_keeps_raw_inputs_and_secondary_sheets() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::dv::DvStyle;
+        let env = crate::test_env::TestEnv::new("m2-unchanged-edit");
+        for (name, raw) in [
+            ("identifier", text("00123")),
+            ("hidden", formula("=33+44")),
+            ("literal", text("=1+2")),
+            ("group", number(20.)),
+            ("formula", formula("=2+2")),
+            ("spill", formula("=SEQUENCE(3)")),
+            ("fixed", formula("={1;2;3}")),
+            ("stop", number(88.)),
+            ("time", number(0.125 + 0.123456 / 86400.)),
+        ] {
+            for via in ["grid", "bar", "escape"] {
+                let ctx = egui::Context::default();
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                a.wb.fixture_sheet_mut(0).set(0, 0, raw.clone());
+                match name {
+                    "hidden" => {
+                        let k = a.wb.styles.intern(CellStyle {
+                            locked: false,
+                            hidden: true,
+                            ..Default::default()
+                        });
+                        let sh = a.wb.fixture_sheet_mut(0);
+                        sh.set_style(0, 0, k);
+                        sh.protection = Some(SheetProtection {
+                            sheet: true,
+                            ..Default::default()
+                        });
+                    }
+                    "time" => {
+                        let k = a.wb.styles.intern(CellStyle {
+                            format: "hh:mm:ss.000".into(),
+                            ..Default::default()
+                        });
+                        a.wb.fixture_sheet_mut(0).set_style(0, 0, k);
+                    }
+                    "group" | "formula" | "stop" => {
+                        a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+                        a.interaction.selected_sheets.extend([0, 1]);
+                        a.wb.fixture_sheet_mut(1).set(0, 0, number(9.));
+                        if name == "stop" {
+                            let mut dv = dv_rule(DvStyle::Stop, true);
+                            dv.ranges = vec![(0, 0, 0, 0)];
+                            a.wb.fixture_sheet_mut(1).dv.push(dv);
+                        }
+                    }
+                    "fixed" => {
+                        a.wb.fixture_sheet_mut(0)
+                            .arrays
+                            .push((sheetcore::CellRef::new(0, 0), (0, 0, 2, 0)))
+                    }
+                    _ => {}
+                }
+                recalc_all_force(&mut a.wb);
+                a.wb.dirty = false;
+                let tail = matches!(name, "spill" | "fixed");
+                if tail {
+                    a.sel = (1, 0);
+                    a.sel_end = a.sel;
+                }
+                ui_frame(&mut a, &ctx, vec![]);
+                ui_frame(&mut a, &ctx, vec![]);
+                let before = a.wb.sheet(0).value(0, 0);
+                let mark = (a.doc_gen, a.wb.dirty, a.undo.depth());
+                let check = |w: &sheetcore::Workbook| {
+                    let s = w.sheet(0);
+                    assert_eq!(s.value(0, 0), before, "{name} via {via}");
+                    assert_eq!(
+                        s.formula_of(0, 0),
+                        raw.formula.as_deref(),
+                        "{name} via {via}"
+                    );
+                    if tail {
+                        assert_eq!(s.value(1, 0), Value::Number(2.));
+                        assert!(s.authored_input(1, 0).is_none());
+                        assert_eq!(s.value(2, 0), Value::Number(3.));
+                    }
+                    if matches!(name, "group" | "formula" | "stop") {
+                        assert_eq!(w.sheet(1).value(0, 0), Value::Number(9.));
+                        assert!(w.sheet(1).formula_of(0, 0).is_none());
+                    }
+                };
+                check(&a.wb);
+                if via == "bar" {
+                    let pos = formula_bar_point(&a);
+                    click(&mut a, &ctx, pos);
+                } else {
+                    ui_frame(&mut a, &ctx, vec![key_event(egui::Key::F2, false)]);
+                }
+                ui_frame(&mut a, &ctx, vec![]);
+                assert!(a.editing.is_some(), "{name} via {via}");
+                let key = if via == "escape" {
+                    egui::Key::Escape
+                } else {
+                    egui::Key::Enter
+                };
+                ui_frame(&mut a, &ctx, vec![key_event(key, false)]);
+                ui_frame(&mut a, &ctx, vec![]);
+                assert!(
+                    a.editing.is_none() && a.editor.dv_alert.is_none(),
+                    "{name} via {via}"
+                );
+                assert_eq!(
+                    (a.doc_gen, a.wb.dirty, a.undo.depth()),
+                    mark,
+                    "{name} via {via}"
+                );
+                check(&a.wb);
+                recalc_all_force(&mut a.wb);
+                check(&a.wb);
+                if via != "escape" {
+                    let p = env.path(&format!("passive-edit-{name}-{via}.xlsx"));
+                    sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+                    env.retain_xlsx(&format!("edit58-{name}-{via}"), &p);
+                    let mut again = sheetcore::xlsx::load(&p).unwrap();
+                    recalc_all_force(&mut again);
+                    check(&again);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_composition_in_an_open_editor_preserves_the_authored_value() {
+        use crate::test_env::FixtureSheets as _;
+        use egui::{Event::Ime, ImeEvent};
+        let env = crate::test_env::TestEnv::new("m2-passive-ime");
+        env.sc("SC_AUTO_SHARE", "0");
+        for via in ["grid", "bar"] {
+            for mode in ["disabled", "clear", "hidden", "commit", "replace"] {
+                let ctx = egui::Context::default();
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                let hidden = mode == "hidden";
+                let raw = if hidden {
+                    formula("=33+44")
+                } else {
+                    text("00123")
+                };
+                a.wb.fixture_sheet_mut(0).set(0, 0, raw.clone());
+                if hidden {
+                    let k = a.wb.styles.intern(CellStyle {
+                        locked: false,
+                        hidden: true,
+                        ..Default::default()
+                    });
+                    let sh = a.wb.fixture_sheet_mut(0);
+                    sh.set_style(0, 0, k);
+                    sh.protection = Some(SheetProtection {
+                        sheet: true,
+                        ..Default::default()
+                    });
+                }
+                recalc_all_force(&mut a.wb);
+                a.wb.dirty = false;
+                for _ in 0..2 {
+                    ui_frame(&mut a, &ctx, vec![]);
+                }
+                let mark = (a.doc_gen, a.wb.dirty, a.undo.depth());
+                let original = a.wb.sheet(0).value(0, 0);
+                if via == "bar" {
+                    let pos = formula_bar_point(&a);
+                    click(&mut a, &ctx, pos);
+                } else {
+                    ui_frame(&mut a, &ctx, vec![key_event(egui::Key::F2, false)]);
+                }
+                ui_frame(&mut a, &ctx, vec![]);
+                let draft = |a: &SheetApp| a.editing.as_ref().unwrap().buf.clone();
+                let opened = if hidden { "" } else { "00123" };
+                assert_eq!(draft(&a), opened, "{via}/{mode}");
+                if mode == "replace" {
+                    ui_frame(&mut a, &ctx, vec![ctrl_key_event(egui::Key::A)]);
+                }
+                ui_frame(
+                    &mut a,
+                    &ctx,
+                    vec![Ime(ImeEvent::Enabled), Ime(ImeEvent::Preedit("ke".into()))],
+                );
+                let prefix = if mode == "replace" { "" } else { opened };
+                assert_eq!(draft(&a), format!("{prefix}ke"), "{via}/{mode}");
+                let mut end = match mode {
+                    "clear" => vec![Ime(ImeEvent::Preedit(String::new()))],
+                    "commit" => vec![Ime(ImeEvent::Commit("科".into()))],
+                    "replace" => vec![Ime(ImeEvent::Commit("00123".into()))],
+                    _ => Vec::new(),
+                };
+                end.push(Ime(ImeEvent::Disabled));
+                ui_frame(&mut a, &ctx, end);
+                ui_frame(&mut a, &ctx, vec![]);
+                let settled = if mode == "commit" { "00123科" } else { opened };
+                assert_eq!(draft(&a), settled, "{via}/{mode}");
+                assert_eq!(
+                    (a.doc_gen, a.wb.dirty, a.undo.depth()),
+                    mark,
+                    "{via}/{mode}"
+                );
+                ui_frame(&mut a, &ctx, vec![key_event(egui::Key::Enter, false)]);
+                ui_frame(&mut a, &ctx, vec![]);
+                assert!(a.editing.is_none(), "{via}/{mode}: {}", a.status);
+                if matches!(mode, "commit" | "replace") {
+                    let expected = if mode == "commit" {
+                        Value::text("00123科")
+                    } else {
+                        Value::Number(123.)
+                    };
+                    assert_eq!(a.wb.sheet(0).value(0, 0), expected, "{via}/{mode}");
+                    assert_eq!(a.undo.depth(), (1, 0));
+                    a.do_undo(false);
+                    assert_eq!(a.wb.sheet(0).value(0, 0), original);
+                } else {
+                    assert_eq!(a.wb.sheet(0).value(0, 0), original, "{via}/{mode}");
+                    assert_eq!(a.wb.sheet(0).formula_of(0, 0), raw.formula.as_deref());
+                    assert_eq!(
+                        (a.doc_gen, a.wb.dirty, a.undo.depth()),
+                        mark,
+                        "{via}/{mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_replacement_or_clear_is_not_a_passive_edit() {
+        use crate::test_env::FixtureSheets as _;
+        let _env = crate::test_env::TestEnv::new("m2-explicit-edit");
+        let mut a = app();
+        a.wb.fixture_sheet_mut(0).set(0, 0, text("00123"));
+        a.begin_edit(None);
+        assert!(a.finish_pending_edit());
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Text("00123".into()));
+        assert_eq!(a.undo.depth(), (0, 0));
+        a.begin_edit(Some("00123".into()));
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(123.));
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Text("00123".into()));
+        a.begin_edit(None);
+        a.editing.as_mut().unwrap().buf.clear();
+        assert!(a.commit_edit(None));
+        assert!(a.wb.sheet(0).authored_input(0, 0).is_none());
+        a.do_undo(false);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Text("00123".into()));
+        a.begin_edit(Some("=3+4".into()));
+        a.editor.cse_pending = true;
+        assert!(a.commit_edit(None));
+        assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some("=3+4"));
+        assert_eq!(a.wb.sheet(0).arrays.len(), 1);
+    }
 }

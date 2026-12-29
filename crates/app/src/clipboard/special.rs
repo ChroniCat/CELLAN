@@ -21,7 +21,7 @@ impl SheetApp {
     pub(crate) fn paste_special_apply(&mut self, ctx: &egui::Context) {
         let seq_now = super::current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
-            || (!self.is_cross_doc_eager_clip()
+            || (!self.eager_paste_needs_external_data()
                 && self.clipboard.clip.is_some()
                 && self.clipboard.clip_stamp.is_some()
                 && self.clipboard.clip_seq.is_some_and(|saved| seq_now == Some(saved)));
@@ -43,7 +43,7 @@ impl SheetApp {
         // internal clip as current. Verify bounded OS clipboard text first before falling back.
         let needs_stamp_verify = self.clipboard.clip.is_some()
             && self.deferred_clip_current().is_none()
-            && !self.is_cross_doc_eager_clip()
+            && !self.eager_paste_needs_external_data()
             && !self.clipboard_seq_changed_now(seq_now);
         if !needs_stamp_verify {
             self.paste_special_apply_impl(ctx, None, None, true);
@@ -203,11 +203,14 @@ impl SheetApp {
         let use_internal = !force_external
             && pre_parsed_tsv.is_none()
             && ext_rich.is_none()
-            && self.internal_clip_for(ext_text.as_deref(), true).is_some();
+            && self.paste_matrix_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
         let Some(op) = op else {
-            let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
+            let Some(clip) = internal.filter(|_| !self.clipboard.clip_outline.values_only) else {
+                self.status = "剪贴板不含源列宽信息".into();
+                return;
+            };
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
                 self.status = crate::i18n::pick(
                     "剪切内容不支持粘贴到多个不连续区域",
@@ -324,6 +327,15 @@ impl SheetApp {
             self.status = format!("已粘贴 {width} 列宽");
             return;
         };
+        let op = if use_internal && self.clipboard.clip_outline.values_only {
+            if !CellTransferPolicy::for_op(op).writes_cells() {
+                self.status = "仅复制了数值，没有可粘贴的格式、批注或数据验证".into();
+                return;
+            }
+            TransferOpKind::PasteValues
+        } else {
+            op
+        };
         let policy = CellTransferPolicy::for_op(op);
         if let Some(clip) = internal {
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
@@ -439,7 +451,9 @@ impl SheetApp {
                 return;
             }
         }
-        let src_sheet_idx = internal.and_then(|clip| clip.live_sheet_index(&self.wb));
+        let src_sheet_idx = internal
+            .filter(|_| !self.clipboard.clip_outline.values_only)
+            .and_then(|clip| clip.live_sheet_index(&self.wb));
         let src_rows_axis = internal.map(|clip| {
             SourceAxis::from_bounds_and_explicit(clip.rect.0, clip.rect.2, clip.source_rows.as_deref())
         });
@@ -460,7 +474,7 @@ impl SheetApp {
         let ps_cfg = self.paste_special_options();
         let (mut matrix, mut coords) = if let Some(clip) = internal {
             src_sheet_name = clip.deferred.as_ref().map(|range| range.book().sheet(0).name.clone())
-                .or_else(|| self.wb.sheets.get(clip.sheet).map(|sh| sh.name.clone()));
+                .or_else(|| src_sheet_idx.and_then(|si| self.wb.sheets.get(si)).map(|sh| sh.name.clone()));
             let mut coords: Vec<Vec<(u32, u32)>> = Vec::new();
             for (i, row) in clip.cells().iter().enumerate() {
                 coords.push(
@@ -1437,13 +1451,15 @@ impl SheetApp {
             }
             "选择性粘贴"
         };
-        let array_edit = if policy.writes_cells() && !self.wb.sheet(si_cur).arrays.is_empty() {
+        let Some(spills) = self.projected_clip_spills(use_internal && !arithmetic, &plan) else { return };
+        let mut array_edit = if policy.writes_cells() && !self.wb.sheet(si_cur).arrays.is_empty() {
             let content = if arithmetic { &req.content_cells } else { &keys };
             let Ok(edit) = self.paste_array_edit(si_cur, content, &[]) else { return };
             edit
         } else {
             None
         };
+        if let Err(msg) = spills.add_copied_arrays(si_cur, self.wb.sheet(si_cur), &mut array_edit, self.net.is_some() || self.doc.collab.room_lost) { self.status = msg.into(); return; }
         if !self.preflight_paste_access(&req, preflight_label) {
             return;
         }
@@ -1526,8 +1542,8 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|r| !r.cell_images().is_empty());
         let room_original =
-            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images || array_edit.is_some());
-        let before_rules = (carry_cf || carry_dv || array_edit.is_some() || room_original.is_some())
+            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images || array_edit.is_some() || !spills.is_empty());
+        let before_rules = (carry_cf || carry_dv || array_edit.is_some() || !spills.is_empty() || room_original.is_some())
             .then(|| self.wb.sheet(si_cur).clone());
         if policy.writes_styles() && (!arithmetic || arithmetic_format_changed) {
             self.wb.styles = paste_styles;
@@ -1745,7 +1761,7 @@ impl SheetApp {
             Vec::new()
         };
         let full_cow_recalc = before_rules.is_some()
-            && (array_edit.is_some() || (arithmetic_format_changed && self.wb.precision_as_displayed));
+            && (array_edit.is_some() || !spills.is_empty() || (arithmetic_format_changed && self.wb.precision_as_displayed));
         let undo_id_before = self.undo.top_undo_id();
         let mut cell_images_finalized = false;
         if comments_only {
@@ -1774,6 +1790,7 @@ impl SheetApp {
             if let Some(edit) = &array_edit {
                 edit.install(sh);
             }
+            spills.bind_written_results(sh);
             if carry_cf {
                 self.clipboard.clip_cf.paste_plan(sh, &plan);
             }
@@ -1870,7 +1887,9 @@ impl SheetApp {
             }
             // The transaction already scheduled the full recalculation. Send
             // each accepted cell once, without another incremental evaluation.
-            if arithmetic && (full_cow_recalc || precision_format_changed) {
+            if (arithmetic && (full_cow_recalc || precision_format_changed))
+                || (full_cow_recalc && !spills.is_empty())
+            {
                 if owners.is_empty() {
                     owners = std::mem::take(&mut touched);
                 } else {

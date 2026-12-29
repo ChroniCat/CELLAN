@@ -123,6 +123,16 @@ impl DiagonalHeaderPanel {
         Ok(sh)
     }
 
+    fn titles_edited(&self) -> bool {
+        let spec = &self.spec;
+        match self.original.as_ref().and_then(|(_, h)| h.as_ref()) {
+            Some(old) => old.top_right != spec.top_right || old.bottom_left != spec.bottom_left
+                || (spec.kind == DiagonalKind::Double && old.middle != spec.middle),
+            None => !spec.top_right.trim().is_empty() || !spec.bottom_left.trim().is_empty()
+                || (spec.kind == DiagonalKind::Double && !spec.middle.trim().is_empty()),
+        }
+    }
+
     /// 按最新工作表状态生成应用方案（绝不使用过时的行高/列宽或图形快照）。
     pub(super) fn build_apply_plan(
         &self,
@@ -130,13 +140,17 @@ impl DiagonalHeaderPanel {
         sheet_idx: usize,
     ) -> Result<DiagonalHeaderPlan, String> {
         let sh = self.checked_sheet(view, sheet_idx)?;
-        Ok(diagonal_header::plan_diagonal_header(
+        let mut plan = diagonal_header::plan_diagonal_header(
             sh,
             &view.book.styles,
             self.anchor.0,
             self.anchor.1,
             &self.spec,
-        ))
+        );
+        if !self.titles_edited() {
+            plan.cell_text = None;
+        }
+        Ok(plan)
     }
 
     /// 按最新工作表状态生成清除方案。
@@ -146,13 +160,34 @@ impl DiagonalHeaderPanel {
         sheet_idx: usize,
     ) -> Result<DiagonalHeaderPlan, String> {
         let sh = self.checked_sheet(view, sheet_idx)?;
-        diagonal_header::plan_clear_diagonal_header(
+        let mut plan = diagonal_header::plan_clear_diagonal_header(
             sh,
             &view.book.styles,
             self.anchor.0,
             self.anchor.1,
         )
-        .ok_or_else(|| pick("当前单元格没有可清除的斜线表头", "No diagonal header to clear on this cell").to_owned())
+        .ok_or_else(|| pick("当前单元格没有可清除的斜线表头", "No diagonal header to clear on this cell").to_owned())?;
+        // Only remove text matching the actual generated layout. Preserve
+        // an arbitrary label under a diagonal, including spaces and runs.
+        if plan.cell_text.is_some() {
+            let (row, col) = self.anchor;
+            let size = diagonal_header::rect_size_px(sh, plan.rect);
+            let styled = view.book.styles.get(sh.style_of(row, col));
+            let generated = self
+                .original
+                .as_ref()
+                .and_then(|(_, h)| h.as_ref())
+                .is_some_and(|spec| {
+                    let text =
+                        diagonal_header::format_diagonal_text(spec, size.0, size.1, styled.size);
+                    !text.is_empty()
+                        && sh.value(row, col) == sheetcore::model::Value::text(text.as_str())
+                });
+            if !generated || sh.rich.contains_key(&self.anchor) {
+                plan.cell_text = None;
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn show(
@@ -387,6 +422,15 @@ impl DiagonalHeaderPanel {
                 );
             }
 
+            let apply_label = if self.titles_edited()
+                && self.resolve_live_sheet(view, sheet_idx).is_ok_and(|(_, sheet)| {
+                    sheet.input_state(self.anchor.0, self.anchor.1).is_authored()
+                })
+            {
+                pick("应用并替换原内容", "Apply and replace contents")
+            } else {
+                pick("应用", "Apply")
+            };
             if self.has_existing {
                 ui_kit::footer_split(
                     ui,
@@ -407,7 +451,7 @@ impl DiagonalHeaderPanel {
                             do_cancel = true;
                         }
                         let ok_btn = ui.add_enabled_ui(live_info.is_some(), |ui| {
-                            ui_kit::primary_button(ui, pick("应用", "Apply"))
+                            ui_kit::primary_button(ui, apply_label)
                         });
                         if ok_btn.inner.clicked() {
                             do_commit = true;
@@ -417,7 +461,7 @@ impl DiagonalHeaderPanel {
             } else {
                 let (ok, cancel) = ui_kit::footer_ok_cancel(
                     ui,
-                    pick("应用", "Apply"),
+                    apply_label,
                     live_info.is_some(),
                     pick("取消", "Cancel"),
                 );

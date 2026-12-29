@@ -235,10 +235,14 @@ pub struct InsertCopiedAxisIntent {
     pub target: u32,
     pub count: u32,
     pub cells: Vec<StyledCellWrite>,
-    pub style_runs: Vec<(u32, u32, u32, u32, crate::style::CellStyle)>,
+    pub inputs: crate::transfer::AxisInputs,
+    /// Style IDs are relative to this immutable source table. Missing runs are
+    /// inherited; a present run with ID 0 is an explicit General exception.
+    pub source_styles: crate::style::StyleTable,
+    pub style_runs: Vec<(u32, u32, u32, u32, u16)>,
     pub merges: Vec<(u32, u32, u32, u32)>,
     pub axis_sizes: Vec<(u32, f32)>,
-    pub axis_styles: Vec<(u32, crate::style::CellStyle)>,
+    pub axis_styles: Vec<(u32, u16)>,
     pub clear_source: Option<(usize, Vec<u32>)>,
 }
 
@@ -895,6 +899,68 @@ pub struct TxStyleChange {
     pub after_style: u16,
 }
 
+/// A formula and all of its materialized tails were replaced together.
+/// Only the cell-batch producer, which has access to the original sheet,
+/// can prove ownership. CellDelta::before already carries the cached values.
+/// Never infer a rectangle from neighboring numbers or transmit this metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct RetiredSpill {
+    pub(crate) sheet: usize,
+    pub(crate) anchor: CellRef,
+    pub(crate) shape: (u32, u32),
+}
+
+impl RetiredSpill {
+    fn capture(
+        sheet: usize,
+        sh: &Sheet,
+        keys: &[(u32, u32)],
+        overwritten: &[(u32, u32)],
+    ) -> Vec<Self> {
+        if overwritten.is_empty() || sh.spill_shapes.is_empty() {
+            return Vec::new();
+        }
+        use crate::transfer::{RegionCoverage, region_coverage};
+        let mut groups = Vec::new();
+        let mut tails = Vec::new();
+        for &(r, c) in keys {
+            let anchor = CellRef::new(r, c);
+            let Some(&(h, w)) = sh.spill_shapes.get(&anchor) else { continue };
+            let area = u64::from(h) * u64::from(w);
+            // A partial selection of an entire axis must not expand the footprint.
+            if area <= 1
+                || area - 1 > overwritten.len() as u64
+                || h > crate::sync::MAX_ROWS.saturating_sub(r)
+                || w > crate::sync::MAX_COLS.saturating_sub(c)
+                || sh.formula_of(r, c).is_none()
+            {
+                continue;
+            }
+            // Verify the row to the right and the rows below independently.
+            // Neither a bounding box nor a count can establish ownership.
+            if w > 1 {
+                tails.push((r, c + 1, r, c + w - 1));
+            }
+            if h > 1 {
+                tails.push((r + 1, c, r + h - 1, c + w - 1));
+            }
+            groups.push(Self {
+                sheet,
+                anchor,
+                shape: (h, w),
+            });
+        }
+        let mut covered = region_coverage(&tails, overwritten, &[]).into_iter();
+        groups.retain(|group| {
+            let (h, w) = group.shape;
+            let right = w == 1 || covered.next() == Some(RegionCoverage::Full);
+            let below = h == 1 || covered.next() == Some(RegionCoverage::Full);
+            right && below
+        });
+        groups
+    }
+}
+
 /// Metadata changes produced by a transaction (sheet metadata items, rich-text runs,
 /// overwritten dynamic-array spill ownership records, and defined-name changes).
 #[derive(Clone, Debug, Default)]
@@ -902,6 +968,8 @@ pub struct TxMetaChanges {
     pub sheet_meta: Vec<(usize, crate::sync::SheetMetaKind)>,
     pub rich: Vec<CellRichDelta>,
     pub overwritten_spills: Vec<(usize, u32, u32)>,
+    /// Local-only, moved into history before the commit is dropped.
+    pub retired_spills: Vec<RetiredSpill>,
     pub defined_names_changed: bool,
 }
 
@@ -910,6 +978,7 @@ impl TxMetaChanges {
         self.sheet_meta.is_empty()
             && self.rich.is_empty()
             && self.overwritten_spills.is_empty()
+            && self.retired_spills.is_empty()
             && !self.defined_names_changed
     }
 }
@@ -1754,6 +1823,7 @@ pub enum TxDelta {
         deltas: Arc<Vec<CellDelta>>,
         sheet_ids: Vec<(usize, u64)>,
         focus_sheet: usize,
+        manual_ray: Option<(u32, u32, u32, u32)>,
     },
     Structure(StructureHistory),
     RoomPatch {
@@ -2078,6 +2148,7 @@ impl TxCommit {
                             rich: rich.clone(),
                             overwritten_spills: overwritten_spills.clone(),
                             defined_names_changed: false,
+                            retired_spills: Vec::new(),
                         },
                     },
                     TxCollabSync {
@@ -2101,6 +2172,7 @@ impl TxCommit {
                             rich: rich.clone(),
                             overwritten_spills: Vec::new(),
                             defined_names_changed: false,
+                            retired_spills: Vec::new(),
                         },
                     },
                     TxCollabSync {
@@ -2182,6 +2254,7 @@ impl TxCommit {
                 rich: rich.clone(),
                 overwritten_spills: overwritten_spills.clone(),
                 defined_names_changed: false,
+                retired_spills: Vec::new(),
             },
         };
         let collab_sync = TxCollabSync {
@@ -2284,6 +2357,7 @@ impl TxCommit {
                 rich: rich_changes.clone(),
                 overwritten_spills: Vec::new(),
                 defined_names_changed,
+                retired_spills: Vec::new(),
             },
         };
         let mut sync_cells = Vec::new();
@@ -2706,6 +2780,29 @@ impl Workbook {
         for edit in edits {
             edit.install(self.sheet_mut(edit.sheet));
         }
+    }
+
+    /// Apply attributes stored outside Cell only after the destination inputs are in place.
+    pub fn apply_copy_bindings(
+        &mut self,
+        plan: &crate::transfer::CellTransferPlan,
+        runs: Option<&crate::transfer::CopiedRuns>,
+        images: &crate::transfer::NativePlacement,
+    ) {
+        if let Some(runs) = runs {
+            plan.apply_copied_runs(self, runs);
+        }
+        images.install(self.sheet_mut(plan.dst_sheet));
+    }
+
+    pub fn apply_copied_results(&mut self, sheet: usize, groups: &crate::transfer::PasteSpills) {
+        if !groups.is_empty() {
+            groups.bind_written_results(self.sheet_mut(sheet));
+        }
+    }
+
+    pub fn restore_paste_results(&mut self, sheet: usize, original: &crate::undo::PasteResults) {
+        original.restore_option_results(sheet, self.sheet_mut(sheet));
     }
 
     pub fn apply_array_move(
@@ -3963,22 +4060,11 @@ impl WorkbookTx {
                         .collect();
                     extra_cells.sort_unstable();
                     extra_cells.dedup();
-                    let extra = legacy_array_coverage(&sh.arrays, &extra_cells);
-                    for (&(_, raw_arr), hit) in sh.arrays.iter().zip(extra) {
-                        let (ar1, ac1, ar2, ac2) = (
-                            raw_arr.0.min(raw_arr.2),
-                            raw_arr.1.min(raw_arr.3),
-                            raw_arr.0.max(raw_arr.2),
-                            raw_arr.1.max(raw_arr.3),
-                        );
-                        let overlaps_out = ar1 <= *r2 && *r1 <= ar2 && ac1 <= *c2 && *c1 <= ac2;
-                        let covered_by_out = ar1 >= *r1 && ar2 <= *r2 && ac1 >= *c1 && ac2 <= *c2;
-                        if overlaps_out && !covered_by_out {
-                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
-                        }
-                        if !overlaps_out && hit == crate::transfer::RegionCoverage::Partial {
-                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
-                        }
+                    if partially_covers_legacy_array(sh, out_rect)
+                        || (!extra_cells.is_empty()
+                            && has_partial_array_coverage(&sh.arrays, &extra_cells))
+                    {
+                        return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
                     }
                 }
                 Ok(())
@@ -4097,6 +4183,9 @@ impl WorkbookTx {
                 };
                 CoordTransform::from_structural(intent.sheet, &op).preflight(wb)?;
                 axis_insert_splits_merge_or_array(sh, intent.is_col, intent.target)?;
+                if !intent.inputs.fits(intent.is_col, intent.target, intent.count) {
+                    return Err(TxError::InvalidCellCoord);
+                }
                 for w in &intent.cells {
                     if w.row >= crate::sync::MAX_ROWS || w.col >= crate::sync::MAX_COLS {
                         return Err(TxError::InvalidCellCoord);
@@ -4166,6 +4255,15 @@ impl WorkbookTx {
                             if idx_set.iter().any(|&x| x >= lo && x <= hi) {
                                 return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
                             }
+                        }
+                        if !intent.inputs.cut_still_owned(
+                            src_sh,
+                            intent.is_col,
+                            intent.target,
+                            src_indices,
+                            &idx_set,
+                        ) {
+                            return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
                         }
                         // Reject if clear_source partially slices a merge extending outside src_indices.
                         for &(mr1, mc1, mr2, mc2) in src_sh.merges.iter() {
@@ -4919,7 +5017,8 @@ impl WorkbookTx {
         let sheet_id = sh_ro.identity;
         let keys: Vec<(u32, u32)> = cells.iter().map(|&(pos, _)| pos).collect();
         let before_cells = crate::undo::capture(sh_ro, sheet, &keys);
-        let before_arrays = sh_ro.arrays.clone();
+        let arrays = crate::undo::ArrayEdit::plan_registration(sheet, sh_ro, out_rect)
+            .map_err(|_| TxError::Conflict(CellShiftConflict::ArrayOrSpill))?;
         let mut before_rich: Vec<((u32, u32), Cell, Option<Vec<crate::richtext::RichRun>>)> =
             Vec::new();
         if !sh_ro.rich.is_empty() {
@@ -4936,7 +5035,6 @@ impl WorkbookTx {
                 }
             }
         }
-        let (or1, oc1, or2, oc2) = out_rect;
         {
             let sh = wb.sheet_mut(sheet);
             for ((r, c), cell) in cells {
@@ -4946,20 +5044,9 @@ impl WorkbookTx {
                     sh.bump_display_style_revision();
                 }
             }
-            let anchor = crate::model::CellRef::new(or1, oc1);
-            // Drop any legacy CSE array replaced at the same anchor OR fully covered by `out_rect`.
-            sh.arrays.retain(|&(a, (ar1, ac1, ar2, ac2))| {
-                if a == anchor {
-                    return false;
-                }
-                let (nr1, nr2) = (ar1.min(ar2), ar1.max(ar2));
-                let (nc1, nc2) = (ac1.min(ac2), ac1.max(ac2));
-                !(nr1 >= or1 && nr2 <= or2 && nc1 >= oc1 && nc2 <= oc2)
-            });
-            sh.arrays.push((anchor, out_rect));
+            arrays.install(sh);
         }
         let sh_after = wb.sheet(sheet);
-        let after_arrays = sh_after.arrays.clone();
         let deltas = crate::undo::finish(before_cells, sh_after);
         let mut rich = Vec::new();
         for (pos, before_cell, prev) in before_rich {
@@ -4980,7 +5067,7 @@ impl WorkbookTx {
                 });
             }
         }
-        if deltas.is_empty() && rich.is_empty() && before_arrays == after_arrays {
+        if deltas.is_empty() && rich.is_empty() && arrays.before == arrays.after {
             wb.sheets[sheet] = before_sheet;
             return Err(TxError::NoOp);
         }
@@ -5003,11 +5090,7 @@ impl WorkbookTx {
             sheet_id,
             deltas: deltas_arc,
             rich,
-            arrays: crate::undo::ArrayEdit {
-                sheet,
-                before: before_arrays,
-                after: after_arrays,
-            },
+            arrays,
         };
         Ok(TxCommit::from_delta(label, focus, delta, effects, 0))
     }
@@ -5575,6 +5658,8 @@ impl WorkbookTx {
             target,
             count,
             cells,
+            inputs,
+            source_styles,
             style_runs,
             merges,
             axis_sizes,
@@ -5601,11 +5686,11 @@ impl WorkbookTx {
         crate::structural::apply_structural_wb(wb, sheet_idx, &op);
         let interned_axis_styles: Vec<(u32, u16)> = axis_styles
             .into_iter()
-            .map(|(idx, st)| (idx, wb.styles.intern(st)))
+            .map(|(idx, sid)| (idx, wb.styles.import_sparse_style(&source_styles, sid)))
             .collect();
         let interned_style_runs: Vec<(u32, u32, u32, u32, u16)> = style_runs
             .into_iter()
-            .map(|(r1, c1, r2, c2, st)| (r1, c1, r2, c2, wb.styles.intern(st)))
+            .map(|(r1, c1, r2, c2, sid)| (r1, c1, r2, c2, wb.styles.import_sparse_style(&source_styles, sid)))
             .collect();
         let interned_cells: Vec<(u32, u32, Option<Cell>, Option<u16>)> = cells
             .into_iter()
@@ -5617,19 +5702,10 @@ impl WorkbookTx {
         {
             let sh = wb.sheet_mut(sheet_idx);
             for (idx, sid) in interned_axis_styles {
-                if sid != 0 {
-                    if is_col {
-                        sh.col_styles.insert(idx, sid);
-                    } else {
-                        sh.row_styles.insert(idx, sid);
-                    }
-                    sh.styles_dirty = true;
-                }
+                if is_col { sh.set_col_style(idx, sid); } else { sh.set_row_style(idx, sid); }
             }
             for (r1, c1, r2, c2, sid) in interned_style_runs {
-                if sid != 0 {
-                    sh.set_style_rect(r1, c1, r2, c2, sid);
-                }
+                sh.set_explicit_style_rect(r1, c1, r2, c2, sid);
             }
             for (r, c, cell_opt, sid_opt) in interned_cells {
                 if let Some(cell) = cell_opt {
@@ -5649,6 +5725,9 @@ impl WorkbookTx {
                     sh.merge_range(r1, c1, r2, c2);
                 }
             }
+            // After the structural shift and all cell writes, before the undo
+            // snapshot and any recalculation can see cached results as inputs.
+            inputs.install(sh);
         }
         crate::structural::apply_axis_sizes(wb, sheet_idx, is_col, &axis_sizes);
 
@@ -5680,14 +5759,23 @@ impl WorkbookTx {
                 }
                 for (r, c) in to_clear {
                     src_sh.remove(r, c);
-                    src_sh.set_style(r, c, 0);
+                }
+            }
+            // Clear the exact selected axis runs, including styled empty cells
+            // outside used_bounds. A clear is inheritance, never a new zero.
+            for run in src_indices.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+                let (first, last) = (run[0], run[run.len() - 1]);
+                if is_col {
+                    src_sh.clear_explicit_styles_in_rect(0, first, crate::sync::MAX_ROWS-1, last);
+                } else {
+                    src_sh.clear_explicit_styles_in_rect(first, 0, last, crate::sync::MAX_COLS - 1);
                 }
             }
             for &idx in &src_indices {
-                if is_col {
-                    src_sh.col_styles.remove(&idx);
-                } else {
-                    src_sh.row_styles.remove(&idx);
+                if is_col && src_sh.col_styles.contains_key(&idx) {
+                    src_sh.set_col_style(idx, 0);
+                } else if !is_col && src_sh.row_styles.contains_key(&idx) {
+                    src_sh.set_row_style(idx, 0);
                 }
             }
             let prev_merges = src_sh.merges.len();
@@ -6166,6 +6254,7 @@ impl WorkbookTx {
         //    `CellShift::apply`.
         let target_name = wb.sheets[sheet_idx].name.as_str();
         let before_dynamic = wb.sheets[sheet_idx].dynamic_formula_declarations().clone();
+        let manual_ray = if wb.calc_manual { op.moving_ray() } else { None };
         let before_stores: Vec<_> = wb
             .sheets
             .iter()
@@ -6221,6 +6310,11 @@ impl WorkbookTx {
             let mut touched = CellJournal::default();
             if before_cells.version != after_sheet.cells().version {
                 before_cells.diff_into_journal(after_sheet.cells(), &mut touched);
+                if let Some(ray) = manual_ray.filter(|_| idx == sheet_idx) {
+                    for key in CellShift::shifted_manual_results(before_cells, after_sheet, ray) {
+                        touched.insert(key);
+                    }
+                }
             }
             if let Some(bs) = before_styles.as_ref().filter(|_| styles_changed) {
                 bs.diff_into_journal(&after_sheet.styles, &mut touched);
@@ -6259,13 +6353,13 @@ impl WorkbookTx {
                     ),
                     None => after_style,
                 };
-                let (was_dyn, now_dyn) = if idx == sheet_idx {
-                    (
-                        before_dynamic.contains(&key),
-                        after_sheet.is_declared_dynamic_formula(r, c),
-                    )
+                let now_dyn = after_sheet.is_declared_dynamic_formula(r, c);
+                // On other sheets references are rewritten in place. Replacing
+                // the input during replay would otherwise drop that declaration.
+                let was_dyn = if idx == sheet_idx {
+                    before_dynamic.contains(&key)
                 } else {
-                    (false, false)
+                    now_dyn
                 };
                 if crate::undo::undo_values_eq(&before.value, &after.value)
                     && before.formula == after.formula
@@ -6276,7 +6370,8 @@ impl WorkbookTx {
                 }
                 sheet_had_delta = true;
                 deltas.push(CellDelta {
-                    dynamic: (was_dyn || now_dyn).then_some((was_dyn, now_dyn)),
+                    dynamic: (was_dyn || now_dyn || before.formula.is_some() || after.formula.is_some())
+                        .then_some((was_dyn, now_dyn)),
                     sheet: idx,
                     row: r,
                     col: c,
@@ -6383,6 +6478,7 @@ impl WorkbookTx {
                     deltas: Arc::clone(&deltas),
                     sheet_ids,
                     focus_sheet: sheet_idx,
+                    manual_ray,
                 },
                 changes,
                 collab_sync,
@@ -7273,6 +7369,7 @@ impl WorkbookTx {
         let mut sheet_ids = Vec::new();
         let mut rich = Vec::new();
         let mut spills = Vec::new();
+        let mut retired_spills = Vec::new();
         let mut inherited = Vec::new();
         let mut arrays = Vec::new();
         let mut vm = Vec::new();
@@ -7291,6 +7388,7 @@ impl WorkbookTx {
                 inherited_before,
                 arrays: arr_edits,
             } = commit.delta else { unreachable!() };
+            retired_spills.extend(commit.changes.meta.retired_spills);
             drop(commit.effects);
             deltas.extend(Arc::unwrap_or_clone(part));
             sheet_ids.extend(ids);
@@ -7307,6 +7405,8 @@ impl WorkbookTx {
             *inherited_before = inherited;
             *bindings = vm;
         }
+        retired_spills.shrink_to_fit();
+        commit.changes.meta.retired_spills = retired_spills;
         attach_cell_batch_arrays(&mut commit, arrays);
         Ok(commit)
     }
@@ -7800,6 +7900,7 @@ impl WorkbookTx {
             was_spilled.sort_unstable();
             was_spilled.dedup();
         }
+        let mut retired_spills = RetiredSpill::capture(sheet_idx, sh, &keys, &was_spilled);
         // Blank and style-only writes have no input at a spill tail, even when
         // an ordinary formula keeps the cache alive until the next recalc.
         // Only a real overwrite needs its old cached value for ownership replay.
@@ -7983,6 +8084,12 @@ impl WorkbookTx {
                 }
             }
         }
+        // Keep only retirements. A style change, a tail-only edit or a new
+        // formula at the same anchor must not adopt a stale cached rectangle.
+        retired_spills.retain(|group| {
+            !sh.spill_shapes.contains_key(&group.anchor)
+                && sh.formula_of(group.anchor.row, group.anchor.col).is_none()
+        });
         let vm = crate::undo::NoteUndoEdit::finish_vm(before_vm, sh);
         let mut commit = Self::finish_cell_batch(
             wb,
@@ -7995,6 +8102,8 @@ impl WorkbookTx {
             inherited_before,
             array_edit,
         );
+        retired_spills.shrink_to_fit();
+        commit.changes.meta.retired_spills = retired_spills;
         if let TxDelta::CellBatch { vm: bindings, .. } = &mut commit.delta {
             *bindings = vm;
         }
@@ -8426,6 +8535,7 @@ impl WorkbookTx {
                 rich: rich_changes.clone(),
                 overwritten_spills: overwritten_spills.clone(),
                 defined_names_changed: false,
+                retired_spills: Vec::new(),
             },
         };
         let has_changes = !changes.is_empty();
@@ -8554,6 +8664,17 @@ fn axis_insert_splits_merge_or_array(sh: &Sheet, is_col: bool, target: u32) -> R
         }
     }
     Ok(())
+}
+
+/// Check just the output rectangle. Extra writes outside a simulated table
+/// cannot make a partially covered output area valid.
+pub fn partially_covers_legacy_array(sheet: &Sheet, rect: crate::transfer::Rect) -> bool {
+    if sheet.arrays.is_empty() {
+        return false;
+    }
+    let targets: Vec<_> = sheet.arrays.iter().map(|&(_, area)| area).collect();
+    crate::transfer::region_coverage(&targets, &[], &[rect])
+        .contains(&crate::transfer::RegionCoverage::Partial)
 }
 
 fn legacy_array_coverage(
@@ -9829,6 +9950,8 @@ mod tests {
             merges: vec![(0, 1, 0, 2)],
             axis_sizes: vec![(0, 36.0)],
             axis_styles: Vec::new(),
+            inputs: Default::default(),
+            source_styles: Default::default(),
             style_runs: Vec::new(),
             clear_source: Some((0, vec![0])),
         }));
@@ -10145,6 +10268,8 @@ mod tests {
             merges: Vec::new(),
             axis_sizes: Vec::new(),
             axis_styles: Vec::new(),
+            inputs: Default::default(),
+            source_styles: Default::default(),
             clear_source: None,
         }));
         assert_eq!(
@@ -10165,6 +10290,8 @@ mod tests {
             merges: Vec::new(),
             axis_sizes: Vec::new(),
             axis_styles: Vec::new(),
+            inputs: Default::default(),
+            source_styles: Default::default(),
             clear_source: Some((0, vec![1])),
         };
         wb.external_pivots.push(

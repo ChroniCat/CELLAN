@@ -27790,6 +27790,10 @@ pub fn compute_data_table_snapshot(
     out_rect: (u32, u32, u32, u32),
     table_formula: &str,
 ) -> Vec<((u32, u32), Cell)> {
+    let Some(source) = wb.sheets.get(si) else { return Vec::new() };
+    let Ok(registration) = crate::undo::ArrayEdit::plan_registration(si, source, out_rect) else {
+        return Vec::new();
+    };
     let mut wb_bg = wb.clone_for_calc();
     let (or1, oc1, or2, oc2) = out_rect;
     let f_arc: std::sync::Arc<str> = table_formula.into();
@@ -27807,9 +27811,7 @@ pub fn compute_data_table_snapshot(
                 );
             }
         }
-        let anchor = crate::model::CellRef::new(or1, oc1);
-        sh.arrays.retain(|(a, _)| *a != anchor);
-        sh.arrays.push((anchor, out_rect));
+        registration.install(sh);
     }
     eval_data_tables_in_workbook(&mut wb_bg, None);
     let sh = wb_bg.sheet(si);

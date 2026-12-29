@@ -1769,7 +1769,6 @@ impl SheetApp {
         self.doc.collab.delegated_save_pending = None;
         self.tasks.pending_save_requesters.clear();
         self.tasks.queued_save_requesters.clear();
-        self.doc.collab.media.clear();
         self.doc.collab.outbox.clear();
         self.discard_room_peer();
         self.doc.collab.remote.clear();
@@ -1792,7 +1791,9 @@ impl SheetApp {
         self.reset_struct_history();
         self.doc.collab.shift_intro.baseline_struct_rev = 0;
         self.doc.collab.shift_intro.overlay = None;
-        self.doc.collab.media.clear();
+        // The session is over, but a referenced DISPIMG may still be missing.
+        // Keep the same save guard as a manual room departure.
+        self.doc.collab.media.clear_keeping_unhydrated_remote_dispimg();
         self.doc.collab.auto_share = false;
         self.doc.collab.last_host_saved_hhmm = None;
         let err_msg = format!("协作协议版本不兼容：{reason}");
@@ -2584,6 +2585,19 @@ impl SheetApp {
     pub(crate) fn start_host_with_options(&mut self, takeover_from: Option<&str>, allow_auto_join: bool) {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             self.doc.collab.ready_host_start = None;
+            return;
+        }
+        // Also reached after asynchronous preflight. A save receipt can leave
+        // process-only handles live even after the file itself has real slots.
+        if !sheetcore::cell_shift_patch::CellShiftOverlay::native_room_ready(&self.wb) {
+            self.cancel_pending_host_start();
+            self.doc.collab.ready_host_start = None;
+            self.doc.collab.awaiting_initial_discovery = false;
+            self.delay_host_resume();
+            if allow_auto_join {
+                self.doc.collab.auto_join_tried = self.wb.path.clone();
+            }
+            self.status = "请先保存并重新打开工作簿，再共享新导入的单元格图片".into();
             return;
         }
         let Some(ReadyHostStart {

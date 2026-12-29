@@ -1507,3 +1507,962 @@ fn multi_arithmetic_retires_a_whole_fixed_array_with_its_other_targets() {
     assert_eq!(three(&copy, 0), [3., 5., 7.].map(Value::Number));
     assert!(copy.sheet(0).arrays.is_empty());
 }
+
+#[test]
+fn manual_array_undo_keeps_the_other_owner_and_the_saved_cache_before_f9() {
+    let env = TestEnv::new("array-history-361");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for manual in [true, false] {
+        let mut a = fixed();
+        a.sel = (1, 2);
+        a.sel_end = (3, 2);
+        a.begin_edit_at(Some("=$D$2:$D$4*10".into()), EditSpot::Grid);
+        a.editor.cse_pending = true;
+        assert!(a.commit_edit(None));
+        a.wb.fixture_sheet_mut(0).set(1, 6, number(5.));
+        a.wb.fixture_sheet_mut(0).set(1, 7, formula("=G2*2"));
+        recalc_all_force(&mut a.wb);
+        if manual {
+            a.ribbon_action("CalcManual", &ctx);
+            assert!(a.doc.calc.manual_calc && a.wb.calc_manual);
+            a.sel = (1, 6);
+            a.sel_end = a.sel;
+            a.begin_edit_at(Some("9".into()), EditSpot::Grid);
+            assert!(a.commit_edit(None));
+            // This unrelated stale formula would expose a full recalc used to hide a lost cache.
+            assert_eq!(a.wb.sheet(0).value(1, 7), Value::Number(10.));
+        }
+        let depth = a.undo.depth().0;
+        let check = |w: &Workbook, covered: bool, live: bool, forced: bool| {
+            let s = w.sheet(0);
+            assert_eq!(w.calc_manual, manual);
+            assert_eq!(
+                s.value(1, 7),
+                Value::Number(if manual && forced { 18. } else { 10. })
+            );
+            assert_eq!(three(w, 2), [10., 20., 30.].map(Value::Number));
+            assert!(s.arrays.contains(&(CellRef::new(1, 2), (1, 2, 3, 2))));
+            assert_eq!(
+                s.arrays.contains(&(CellRef::new(1, 0), (1, 0, 3, 0))),
+                !covered
+            );
+            assert_eq!(s.arrays.len(), if covered { 1 } else { 2 });
+            assert_eq!(
+                three(w, 0),
+                (if covered { [97.; 3] } else { [2., 4., 6.] }).map(Value::Number)
+            );
+            for r in 2..=3 {
+                if live || forced {
+                    assert!(s.input_state(r, 2).is_spill_tail());
+                    assert_eq!(s.input_state(r, 0).is_spill_tail(), !covered);
+                }
+                if covered {
+                    assert!(s.input_state(r, 0).is_literal());
+                }
+            }
+        };
+        check(&a.wb, false, true, false);
+        a.sel = (1, 0);
+        a.sel_end = (3, 0);
+        a.begin_edit_at(Some("97".into()), EditSpot::Grid);
+        assert!(a.commit_edit_fill_selection());
+        for (i, covered) in [true, false, true].into_iter().enumerate() {
+            if i > 0 {
+                assert!(a.apply_undo(covered), "{}", a.status);
+            }
+            if !manual {
+                finish_spill_recalc(&mut a);
+            }
+            check(&a.wb, covered, true, false);
+            assert_eq!(
+                a.undo.depth(),
+                (depth + usize::from(covered), usize::from(!covered))
+            );
+            let p = env.path(&format!("cse-{manual}-{i}.xlsx"));
+            xlsx::save_atomic(&p, &a.wb).unwrap();
+            env.retain_xlsx(&format!("fixed361-{manual}-{i}"), &p);
+            let mut file = xlsx::load(&p).unwrap();
+            check(&file, covered, false, false);
+            recalc_all_force(&mut file);
+            check(&file, covered, false, true);
+        }
+    }
+}
+
+#[test]
+fn dynamic_array_redo_writes_every_selected_cell_in_both_orders() {
+    let env = TestEnv::new("array-history-616");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for op in ["ctrl", "reverse", "visible", "manual"] {
+        let mut a = ready();
+        a.sel = (1, 0);
+        a.sel_end = a.sel;
+        a.begin_edit_at(Some("=SEQUENCE(3)".into()), EditSpot::Grid);
+        assert!(a.commit_edit(None));
+        recalc_all_force(&mut a.wb);
+        if op == "manual" {
+            a.ribbon_action("CalcManual", &ctx);
+        }
+        let depth = a.undo.depth().0;
+        a.sel = (if op == "reverse" { 3 } else { 1 }, 0);
+        a.sel_end = (if op == "reverse" { 1 } else { 3 }, 0);
+        let expected = if op == "visible" {
+            a.paste_values_visible_ext(Some("47\n48\n49".into()), None);
+            [47., 48., 49.]
+        } else {
+            a.begin_edit_at(Some("97".into()), EditSpot::Grid);
+            assert!(a.commit_edit_fill_selection());
+            [97.; 3]
+        }
+        .map(Value::Number);
+        for (i, covered) in [true, false, true].into_iter().enumerate() {
+            if i > 0 {
+                assert!(a.apply_undo(covered), "{op}: {}", a.status);
+            }
+            if op != "manual" {
+                finish_spill_recalc(&mut a);
+            }
+            assert_eq!(
+                a.undo.depth(),
+                (depth + usize::from(covered), usize::from(!covered))
+            );
+            if !covered {
+                assert_eq!(three(&a.wb, 0), [1., 2., 3.].map(Value::Number));
+                assert!(a.wb.sheet(0).input_state(2, 0).is_spill_tail());
+                continue;
+            }
+            assert_eq!(three(&a.wb, 0), expected, "{op}/{i}: {}", a.status);
+            for r in 1..=3 {
+                assert!(a.wb.sheet(0).input_state(r, 0).is_literal());
+            }
+        }
+        let p = env.path(&format!("redo-{op}.xlsx"));
+        xlsx::save_atomic(&p, &a.wb).unwrap();
+        env.retain_xlsx(&format!("dynamic616-{op}"), &p);
+        let mut file = xlsx::load(&p).unwrap();
+        assert_eq!(three(&file, 0), expected);
+        recalc_all_force(&mut file);
+        assert_eq!(three(&file, 0), expected);
+    }
+}
+
+#[test]
+fn array_clipboard_distinguishes_intact_owners_from_results_and_values_only() {
+    let env = TestEnv::new("array-copy-576");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for (legacy, op) in [
+        (true, "copy"),
+        (true, "special"),
+        (true, "values"),
+        (false, "copy"),
+        (false, "cut"),
+        (false, "special"),
+        (false, "sparse"),
+        (false, "head"),
+        (false, "tail"),
+        (false, "values"),
+    ] {
+        let mut a = if legacy { fixed() } else { ready() };
+        if !legacy {
+            a.sel = (1, 0);
+            a.sel_end = a.sel;
+            a.begin_edit_at(Some("=SEQUENCE(3)".into()), EditSpot::Grid);
+            assert!(a.commit_edit(None));
+            recalc_all_force(&mut a.wb);
+        }
+        let src = three(&a.wb, 0);
+        let full = !matches!(op, "head" | "tail");
+        // A pre-existing value in the destination must not survive if a derived
+        // result should occupy that coordinate. Test the vacant case separately.
+        if op == "copy" {
+            a.wb.fixture_sheet_mut(0).set(2, 2, number(81.));
+        }
+        let old_dst = three(&a.wb, 2);
+        let depth = a.undo.depth().0;
+        a.sel = (if op == "tail" { 2 } else { 1 }, 0);
+        a.sel_end = if full {
+            (if op == "sparse" { 5001 } else { 3 }, 0)
+        } else {
+            a.sel
+        };
+        a.clip_copy(op == "cut", &ctx);
+        a.sel = (1, 2);
+        a.sel_end = a.sel;
+        if op == "special" {
+            a.dialogs.cell_sheet.ps_kind = 0;
+            a.paste_special_apply_text(&ctx, a.clipboard.clip_stamp.clone());
+        } else {
+            a.clip_paste(op == "values", a.clipboard.clip_stamp.clone());
+        }
+        let check = |w: &Workbook, ownership| {
+            let sh = w.sheet(0);
+            assert_eq!(
+                three(w, 0),
+                if op == "cut" {
+                    [Value::Empty, Value::Empty, Value::Empty]
+                } else {
+                    src.clone()
+                }
+            );
+            if op == "tail" {
+                assert_eq!(three(w, 2), [src[1].clone(), Value::Empty, Value::Empty]);
+                assert!(sh.input_state(1, 2).is_literal());
+            } else {
+                assert_eq!(three(w, 2), src, "{legacy}/{op}");
+                if op == "values" {
+                    for r in 1..=3 {
+                        assert!(sh.input_state(r, 2).is_literal());
+                    }
+                } else {
+                    assert!(sh.formula_of(1, 2).is_some());
+                    if legacy {
+                        assert!(sh.arrays.contains(&(CellRef::new(1, 2), (1, 2, 3, 2))));
+                    }
+                    if ownership {
+                        for r in 2..=3 {
+                            assert!(sh.input_state(r, 2).is_spill_tail());
+                            assert!(sh.authored_input(r, 2).is_none());
+                        }
+                    }
+                }
+            }
+        };
+        finish_spill_recalc(&mut a);
+        assert_eq!(a.undo.depth().0, depth + 1, "{legacy}/{op}: {}", a.status);
+        check(&a.wb, true);
+        assert!(a.apply_undo(false), "{}", a.status);
+        finish_spill_recalc(&mut a);
+        assert_eq!(three(&a.wb, 0), src);
+        assert_eq!(three(&a.wb, 2), old_dst);
+        assert!(a.apply_undo(true), "{}", a.status);
+        finish_spill_recalc(&mut a);
+        check(&a.wb, true);
+        let p = env.path(&format!("paste-{legacy}-{op}.xlsx"));
+        xlsx::save_atomic(&p, &a.wb).unwrap();
+        env.retain_xlsx(&format!("copy576-{legacy}-{op}"), &p);
+        let mut file = xlsx::load(&p).unwrap();
+        check(&file, false);
+        recalc_all_force(&mut file);
+        check(&file, true);
+    }
+}
+
+#[test]
+fn overlapping_fixed_array_cut_replays_cache_without_f9() {
+    let env = TestEnv::new("manual-overlap-history");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for height in [4096_u32, 4097] {
+        for values_only in [false, true] {
+            let mut a = fixed();
+            a.wb.fixture_sheet_mut(0).set(height, 0, number(913.));
+            a.wb.fixture_sheet_mut(0).set(1, 6, number(5.));
+            a.wb.fixture_sheet_mut(0).set(1, 7, formula("=G2*2"));
+            recalc_all_force(&mut a.wb);
+            a.ribbon_action("CalcManual", &ctx);
+            assert!(a.doc.calc.manual_calc && a.wb.calc_manual);
+            a.sel = (1, 6);
+            a.sel_end = a.sel;
+            a.begin_edit_at(Some("9".into()), EditSpot::Grid);
+            assert!(a.commit_edit(None));
+            assert_eq!(a.wb.sheet(0).value(1, 7), Value::Number(10.));
+            a.sel = (1, 0);
+            a.interaction.nav_rect = None;
+            a.sel_end = (height, 0); // A2:A4097 or A2:A4098
+            assert_eq!(a.sel_rect(), (1, 0, height, 0));
+            let before = a.undo.depth().0;
+            a.clip_copy(true, &ctx);
+            let clip = a.clipboard.clip.as_ref().expect("internal cut");
+            assert!(clip.cut);
+            assert_eq!(clip.matrix_dimensions(), (height, 1));
+            a.sel = (2, 0); // A3 overlaps the old tail but the entire array is moving.
+            a.sel_end = a.sel;
+            a.clip_paste(values_only, a.clipboard.clip_stamp.clone());
+            let check = |w: &Workbook, moved: bool, live: bool, forced: bool| {
+                assert!(w.calc_manual);
+                assert_eq!(
+                    w.sheet(0).value(1, 7),
+                    Value::Number(if forced { 18. } else { 10. })
+                );
+                let s = w.sheet(0);
+                let top = if moved { 2 } else { 1 };
+                let literal = moved && values_only;
+                assert_eq!(s.value(0, 0), Value::Number(47.));
+                assert_eq!(s.value(if moved { 1 } else { 4 }, 0), Value::Empty);
+                assert_eq!(s.value(height + u32::from(moved), 0), Value::Number(913.));
+                assert_eq!(s.value(height + u32::from(!moved), 0), Value::Empty);
+                if literal {
+                    assert!(s.arrays.is_empty());
+                } else {
+                    assert_eq!(s.arrays, [(CellRef::new(top, 0), (top, 0, top + 2, 0))]);
+                    assert!(s.formula_of(top, 0).is_some());
+                }
+                for (r, result) in [(top, 2.), (top + 1, 4.), (top + 2, 6.)] {
+                    assert_eq!(s.value(r, 0), Value::Number(result));
+                    if live || forced {
+                        assert_eq!(s.input_state(r, 0).is_spill_tail(), !literal && r != top);
+                    }
+                    if literal {
+                        assert_eq!(s.authored_input(r, 0).as_deref(), Some(&number(result)));
+                    } else if r != top && (live || forced) {
+                        assert!(s.authored_input(r, 0).is_none());
+                    }
+                }
+            };
+            for (step, moved) in [true, false, true].into_iter().enumerate() {
+                if step != 0 {
+                    a.do_undo_now(moved);
+                }
+                assert!(a.doc.calc.manual_calc);
+                assert_eq!(
+                    a.undo.depth().0,
+                    before + usize::from(moved),
+                    "{height} rows, values_only={values_only}, step={step}: {}",
+                    a.status
+                );
+                check(&a.wb, moved, true, false);
+                let path = env.path(&format!("manual-move-{height}-{values_only}-{step}.xlsx"));
+                xlsx::save_atomic(&path, &a.wb).unwrap();
+                env.retain_xlsx(&format!("fixed576-{height}-{values_only}-{step}"), &path);
+                let mut reopened = xlsx::load(&path).unwrap();
+                check(&reopened, moved, false, false);
+                recalc_all_force(&mut reopened);
+                check(&reopened, moved, false, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_dynamic_cut_replays_source_ownership_without_a_fixed_array_declaration() {
+    let env = TestEnv::new("manual-dynamic-cut");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for (height, declared) in [(3u32, false), (4096, true), (4097, false), (5001, true)] {
+        let mut a = ready();
+        a.wb.fixture_sheet_mut(0).set_with_dynamic_declaration(
+            1,
+            0,
+            formula("=SEQUENCE(3)"),
+            declared,
+        );
+        a.wb.fixture_sheet_mut(0).set(2, 2, number(81.));
+        a.wb.fixture_sheet_mut(0).set(1, 6, number(5.));
+        a.wb.fixture_sheet_mut(0).set(1, 7, formula("=G2*2"));
+        recalc_all_force(&mut a.wb);
+        a.ribbon_action("CalcManual", &ctx);
+        a.sel = (1, 6);
+        a.sel_end = a.sel;
+        a.begin_edit_at(Some("9".into()), EditSpot::Grid);
+        assert!(a.commit_edit(None));
+        let check = |w: &Workbook, moved: bool, live: bool| {
+            let sh = w.sheet(0);
+            assert!(w.calc_manual);
+            assert_eq!(sh.value(1, 7), Value::Number(10.));
+            let owner = if moved { 2 } else { 0 };
+            assert_eq!(three(w, owner), [1., 2., 3.].map(Value::Number));
+            assert!(sh.formula_of(1, owner).is_some());
+            assert!(sh.arrays.is_empty());
+            if moved {
+                assert_eq!(three(w, 0), [Value::Empty, Value::Empty, Value::Empty]);
+            } else {
+                assert_eq!(
+                    three(w, 2),
+                    [Value::Empty, Value::Number(81.), Value::Empty]
+                );
+            }
+            if live {
+                assert_eq!(sh.is_declared_dynamic_formula(1, owner), declared);
+                for row in 2..=3 {
+                    assert!(sh.input_state(row, owner).is_spill_tail());
+                    assert!(sh.authored_input(row, owner).is_none());
+                }
+            }
+        };
+        check(&a.wb, false, true);
+        a.sel = (1, 0);
+        a.sel_end = (height, 0);
+        a.clip_copy(true, &ctx);
+        a.sel = (1, 2);
+        a.sel_end = a.sel;
+        let depth = a.undo.depth().0;
+        a.clip_paste(false, a.clipboard.clip_stamp.clone());
+        for (step, moved) in [true, false, true].into_iter().enumerate() {
+            if step > 0 {
+                a.do_undo_now(moved);
+            }
+            assert_eq!(
+                a.undo.depth().0,
+                depth + usize::from(moved),
+                "h={height}, {step}: {}",
+                a.status
+            );
+            check(&a.wb, moved, true);
+            let p = env.path(&format!("dynamic-cut-{height}-{step}.xlsx"));
+            xlsx::save_atomic(&p, &a.wb).unwrap();
+            env.retain_xlsx(&format!("cut576-{height}-{step}"), &p);
+            let mut file = xlsx::load(&p).unwrap();
+            check(&file, moved, false);
+            recalc_all_force(&mut file);
+            assert_eq!(file.sheet(0).value(1, 7), Value::Number(18.));
+            assert_eq!(
+                three(&file, if moved { 2 } else { 0 }),
+                [1., 2., 3.].map(Value::Number)
+            );
+        }
+    }
+}
+
+#[test]
+fn copied_groups_survive_source_edits_while_formulas_and_values_remain_distinct() {
+    let env = TestEnv::new("copy-owner-provenance");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for legacy in [false, true] {
+        for (height, kind) in [
+            (3u32, 2u8),
+            (3, 0),
+            (4096, 0),
+            (4097, 0),
+            (16385, 0),
+            (4097, 1),
+        ] {
+            let mut a = if legacy { fixed() } else { ready() };
+            if !legacy {
+                a.wb.fixture_sheet_mut(0).set_with_dynamic_declaration(
+                    1,
+                    0,
+                    formula("=SEQUENCE(3)"),
+                    true,
+                );
+            }
+            a.wb.fixture_sheet_mut(0).set(2, 2, number(81.));
+            let bold = a.wb.styles.intern(sheetcore::style::CellStyle {
+                bold: true,
+                ..Default::default()
+            });
+            a.wb.fixture_sheet_mut(0).set_style(2, 0, bold);
+            if height > 3 {
+                a.wb.fixture_sheet_mut(0).set(height, 0, number(913.));
+            }
+            recalc_all_force(&mut a.wb);
+            let src = three(&a.wb, 0);
+            assert!(a.wb.sheet(0).input_state(3, 0).is_spill_tail());
+            assert!(a.apply_selection_span((1, 0), (height, 0), false));
+            assert_eq!(a.sel_rect(), (1, 0, height, 0));
+            a.clip_copy(false, &ctx);
+            let clip = a.clipboard.clip.as_ref().unwrap();
+            assert_eq!(clip.matrix_dimensions(), (height, 1));
+            if height > 1024 {
+                assert!(clip.deferred.is_some());
+            }
+            if !legacy {
+                // This deliberately changes the live source only after copying.
+                // A paste that now queries the live spill map must fail the test.
+                a.wb.fixture_sheet_mut(0).set(1, 0, number(777.));
+                assert!(!a.wb.sheet(0).input_state(3, 0).is_spill_tail());
+            }
+            let depth = a.undo.depth().0;
+            a.sel = (1, 2);
+            a.sel_end = a.sel;
+            let stamp = a.clipboard.clip_stamp.clone();
+            if kind == 2 {
+                a.dialogs.cell_sheet.ps_kind = 2;
+                a.paste_special_apply_text(&ctx, stamp);
+            } else {
+                a.clip_paste(kind == 1, stamp);
+            }
+            let check = |w: &Workbook, present: bool, ownership: bool| {
+                let sh = w.sheet(0);
+                if legacy {
+                    assert_eq!(three(w, 0), src);
+                } else {
+                    assert_eq!(sh.value(1, 0), Value::Number(777.));
+                }
+                let array = sh.arrays.contains(&(CellRef::new(1, 2), (1, 2, 3, 2)));
+                assert_eq!(array, present && legacy && kind != 1);
+                assert_eq!(w.styles.get(sh.style_of(2, 2)).bold, present && kind == 0);
+                if height > 3 {
+                    assert_eq!(
+                        sh.value(height, 2),
+                        if present {
+                            Value::Number(913.)
+                        } else {
+                            Value::Empty
+                        }
+                    );
+                }
+                if !present {
+                    assert_eq!(
+                        three(w, 2),
+                        [Value::Empty, Value::Number(81.), Value::Empty]
+                    );
+                    return;
+                }
+                assert_eq!(
+                    three(w, 2),
+                    src,
+                    "legacy={legacy} height={height} kind={kind}"
+                );
+                assert_eq!(sh.formula_of(1, 2).is_some(), kind != 1);
+                if ownership {
+                    assert_eq!(sh.is_declared_dynamic_formula(1, 2), !legacy && kind != 1);
+                    for r in 2..=3 {
+                        assert_eq!(sh.input_state(r, 2).is_spill_tail(), kind != 1);
+                        assert_eq!(sh.authored_input(r, 2).is_some(), kind == 1);
+                    }
+                }
+            };
+            for (step, present) in [true, false, true].into_iter().enumerate() {
+                if step > 0 {
+                    a.do_undo_now(present);
+                }
+                finish_spill_recalc(&mut a);
+                assert_eq!(
+                    a.undo.depth().0,
+                    depth + usize::from(present),
+                    "{}",
+                    a.status
+                );
+                check(&a.wb, present, true);
+            }
+            let p = env.path(&format!("projection-{legacy}-{height}-{kind}.xlsx"));
+            xlsx::save_atomic(&p, &a.wb).unwrap();
+            env.retain_xlsx(&format!("immutable576-{legacy}-{height}-{kind}"), &p);
+            let mut loaded = xlsx::load(&p).unwrap();
+            check(&loaded, true, false);
+            recalc_all_force(&mut loaded);
+            check(&loaded, true, true);
+        }
+    }
+}
+
+#[test]
+fn complete_array_cannot_be_pasted_over_a_filtered_gap_but_plain_values_can() {
+    let env = TestEnv::new("copy-owner-hidden-gap");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for cut in [false, true] {
+        let mut a = fixed();
+        a.wb.fixture_sheet_mut(0).set(10, 2, number(81.));
+        a.wb.fixture_sheet_mut(0).hidden_rows.insert_range(10, 10);
+        a.sel = (1, 0);
+        a.sel_end = (3, 0);
+        a.clip_copy(cut, &ctx);
+        a.sel = (9, 2);
+        a.sel_end = a.sel;
+        let state = |a: &SheetApp| {
+            let sh = a.wb.sheet(0);
+            (
+                a.doc_gen,
+                a.undo.depth(),
+                a.wb.dirty,
+                sh.cell_version().clone(),
+                sh.arrays.clone(),
+            )
+        };
+        let old = state(&a);
+        a.clip_paste(false, a.clipboard.clip_stamp.clone());
+        assert_eq!(state(&a), old);
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+        assert!(a.clipboard.clip.is_some());
+        assert_eq!(a.wb.sheet(0).value(10, 2), Value::Number(81.));
+        assert_eq!(a.wb.sheet(0).value(9, 2), Value::Empty);
+        if !cut {
+            a.clip_paste(true, a.clipboard.clip_stamp.clone());
+            let s = a.wb.sheet(0);
+            assert_eq!(
+                [9, 10, 11, 12].map(|r| s.value(r, 2)),
+                [2., 81., 4., 6.].map(Value::Number)
+            );
+            for row in [9, 11, 12] {
+                assert!(s.input_state(row, 2).is_literal());
+            }
+        }
+    }
+}
+
+#[test]
+fn tiling_an_intact_fixed_array_creates_independent_owners_only_inside_the_grid() {
+    let env = TestEnv::new("copy-tiled-fixed");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = fixed();
+    a.wb.fixture_sheet_mut(0).set(7, 7, number(81.));
+    let depth = a.undo.depth().0;
+    a.clip_copy(false, &ctx);
+    a.sel = (1, 6);
+    a.sel_end = (6, 7);
+    a.clip_paste(false, a.clipboard.clip_stamp.clone());
+    for (step, applied) in [true, false, true].into_iter().enumerate() {
+        if step != 0 {
+            a.do_undo_now(applied);
+        }
+        finish_spill_recalc(&mut a);
+        let sh = a.wb.sheet(0);
+        assert_eq!(
+            a.undo.depth().0,
+            depth + usize::from(applied),
+            "{}",
+            a.status
+        );
+        assert_eq!(sh.arrays.len(), if applied { 5 } else { 1 });
+        for col in [6, 7] {
+            for start in [1, 4] {
+                assert_eq!(
+                    sh.arrays
+                        .contains(&(CellRef::new(start, col), (start, col, start + 2, col))),
+                    applied
+                );
+                assert_eq!(sh.formula_of(start, col).is_some(), applied);
+                for index in 0..3 {
+                    let r = start + index;
+                    assert_eq!(
+                        sh.value(r, col),
+                        if applied {
+                            Value::Number(2. * f64::from(index + 1))
+                        } else {
+                            Value::Empty
+                        }
+                    );
+                    assert_eq!(
+                        sh.input_state(r, col).is_spill_tail(),
+                        applied && index != 0
+                    );
+                }
+            }
+        }
+        assert_eq!(sh.value(7, 7), Value::Number(81.));
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+    }
+}
+
+#[test]
+fn paste_badge_reuses_original_owner_after_values_and_restores_a_displaced_group_for_formats() {
+    let env = TestEnv::new("copy-array-paste-option");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for values_first in [true, false] {
+        let mut a = fixed();
+        a.wb.fixture_sheet_mut(0).set_with_dynamic_declaration(
+            1,
+            2,
+            formula("=SEQUENCE(3,1,10,10)"),
+            true,
+        );
+        recalc_all_force(&mut a.wb);
+        a.sel = (1, 0);
+        a.sel_end = (3, 0);
+        a.clip_copy(false, &ctx);
+        a.sel = (1, 2);
+        a.sel_end = a.sel;
+        a.clip_paste(values_first, a.clipboard.clip_stamp.clone());
+        finish_spill_recalc(&mut a);
+        assert!(a.editor.last_paste.is_some());
+        let check = |a: &SheetApp, mode: u8| {
+            let sh = a.wb.sheet(0);
+            let input = matches!(mode, 0 | 2);
+            assert_eq!(
+                sh.arrays.contains(&(CellRef::new(1, 2), (1, 2, 3, 2))),
+                input
+            );
+            assert!(sh.arrays.contains(&(CellRef::new(1, 0), (1, 0, 3, 0))));
+            assert_eq!(
+                three(&a.wb, 2),
+                (if mode == 3 {
+                    [10., 20., 30.]
+                } else {
+                    [2., 4., 6.]
+                })
+                .map(Value::Number)
+            );
+            assert_eq!(sh.is_declared_dynamic_formula(1, 2), mode == 3);
+            assert_eq!(sh.formula_of(1, 2).is_some(), mode != 1);
+            for r in 2..=3 {
+                assert_eq!(sh.input_state(r, 2).is_spill_tail(), mode != 1);
+                assert_eq!(sh.authored_input(r, 2).is_some(), mode == 1);
+            }
+        };
+        check(&a, u8::from(values_first));
+        let order = if values_first {
+            [0, 1, 2, 3, 0]
+        } else {
+            [1, 0, 1, 3, 0]
+        };
+        for mode in order {
+            let depth = a.undo.depth().0;
+            a.reapply_last_paste(mode);
+            finish_spill_recalc(&mut a);
+            assert_eq!(a.undo.depth().0, depth + 1, "mode={mode}: {}", a.status);
+            check(&a, mode);
+        }
+        a.do_undo_now(false);
+        finish_spill_recalc(&mut a);
+        check(&a, 3);
+        a.do_undo_now(true);
+        finish_spill_recalc(&mut a);
+        check(&a, 0);
+    }
+}
+
+#[test]
+fn sparse_preflight_checks_fixed_arrays_without_expanding_the_whole_sheet() {
+    let env = TestEnv::new("sparse-fixed");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = ready();
+    let last_r = sheetcore::sync::MAX_ROWS - 1;
+    let last_c = sheetcore::sync::MAX_COLS - 1;
+    let original = (CellRef::new(2, 1), (4, 2, 2, 1));
+    a.wb.fixture_sheet_mut(0).arrays.push(original);
+    a.wb.dirty = false;
+    let generation = a.doc_gen;
+    for (rect, permitted) in [
+        ((0, 0, last_r, 0), true),
+        ((0, 0, last_r, 1), false),
+        ((2, 1, 4, 2), true),
+        ((4, 2, 4, 2), false),
+        ((5, 0, last_r, last_c), true),
+        ((0, 0, last_r, last_c), true),
+    ] {
+        assert_eq!(
+            a.check_sparse_rect_preflight(0, rect, &[], "删除单元格"),
+            permitted,
+            "{rect:?}"
+        );
+        if !permitted {
+            assert_eq!(a.status, "不能只修改数组公式的一部分，不能删除单元格");
+        }
+    }
+    let now = a.lock_now();
+    a.doc.collab.locks.request(0, 4, 2, 2, "Li", now);
+    assert!(!a.check_sparse_rect_preflight(0, (4, 2, 4, 2), &[], "删除单元格"));
+    assert_eq!(a.status, "Li 正在编辑 C5，不能删除单元格");
+    assert_eq!(a.doc_gen, generation);
+    assert_eq!(a.undo.depth(), (0, 0));
+    assert!(!a.wb.dirty);
+    assert_eq!(a.wb.sheet(0).arrays, [original]);
+}
+
+#[test]
+fn cse_rejects_a_sliced_tail_and_keeps_the_edit_and_prior_registration() {
+    let env = TestEnv::new("cse-sliced");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = fixed();
+    let gen_before = a.doc_gen;
+    let depth = a.undo.depth();
+    assert!(a.apply_selection_span((3, 0), (5, 0), false));
+    a.begin_edit_at(Some("=$D$2:$D$4*3".into()), EditSpot::Grid);
+    assert_eq!(a.sel_rect(), (3, 0, 5, 0));
+    a.editor.cse_pending = true;
+    assert!(!a.commit_edit(None));
+    assert_eq!(a.status, "不能只修改数组公式的一部分，不能写入数组公式");
+    assert_eq!(a.editing.as_ref().unwrap().buf, "=$D$2:$D$4*3");
+    assert_eq!(a.doc_gen, gen_before);
+    assert_eq!(a.undo.depth(), depth);
+    assert!(!a.wb.dirty);
+    assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+    assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+}
+
+#[test]
+fn cse_reregistration_replaces_all_enclosed_anchors_and_roundtrips_one_step() {
+    let env = TestEnv::new("cse-full");
+    env.sc("SC_AUTO_SHARE", "0");
+    for manual in [false, true] {
+        let mut a = ready();
+        let adjacent = (CellRef::new(1, 1), (1, 1, 2, 1));
+        let original = [
+            (CellRef::new(1, 0), (1, 0, 2, 0)),
+            adjacent,
+            (CellRef::new(3, 0), (3, 0, 4, 0)),
+        ];
+        let after = [(CellRef::new(0, 0), (0, 0, 5, 0)), adjacent];
+        let sh = a.wb.fixture_sheet_mut(0);
+        for r in 0..6 {
+            sh.set(r, 3, number((r + 1) as f64));
+        }
+        for ((anchor, rect), source) in
+            original
+                .into_iter()
+                .zip(["=$D$2:$D$3*2", "=$D$2:$D$3*10", "=$D$4:$D$5*3"])
+        {
+            sh.arrays.push((anchor, rect));
+            sh.set(anchor.row, anchor.col, formula(source));
+        }
+        recalc_all_force(&mut a.wb);
+        a.wb.calc_manual = manual;
+        a.doc.calc.manual_calc = manual;
+        let check_old = |w: &Workbook| {
+            assert_eq!(
+                sheetcore::tx::canonical_legacy_arrays(&w.sheet(0).arrays),
+                original
+            );
+            assert_eq!(
+                [1, 2, 3, 4].map(|r| w.sheet(0).value(r, 0)),
+                [4., 6., 12., 15.].map(Value::Number)
+            );
+            assert_eq!(w.sheet(0).value(2, 1), Value::Number(30.));
+        };
+        let check_new = |w: &Workbook, multiplier: f64| {
+            assert_eq!(
+                sheetcore::tx::canonical_legacy_arrays(&w.sheet(0).arrays),
+                after
+            );
+            for r in 0..6 {
+                assert_eq!(
+                    w.sheet(0).value(r, 0),
+                    Value::Number((r + 1) as f64 * multiplier)
+                );
+                if r > 0 {
+                    assert!(w.sheet(0).authored_input(r, 0).is_none());
+                }
+            }
+            assert_eq!(w.sheet(0).value(2, 1), Value::Number(30.));
+        };
+        check_old(&a.wb);
+        for (pass, expr) in ["=$D$1:$D$6*4", "=$D$1:$D$6*5"].into_iter().enumerate() {
+            a.sel = (0, 0);
+            a.sel_end = (5, 0);
+            a.begin_edit_at(Some(expr.into()), EditSpot::Grid);
+            a.editor.cse_pending = true;
+            assert!(a.commit_edit(None), "{}", a.status);
+            assert_eq!(a.undo.depth(), (pass + 1, 0));
+            assert_eq!(
+                sheetcore::tx::canonical_legacy_arrays(&a.wb.sheet(0).arrays),
+                after
+            );
+            recalc_all_force(&mut a.wb);
+            check_new(&a.wb, 4. + pass as f64);
+            assert!(a.apply_undo(false), "{}", a.status);
+            recalc_all_force(&mut a.wb);
+            if pass == 0 {
+                check_old(&a.wb);
+            } else {
+                check_new(&a.wb, 4.);
+            }
+            assert!(a.apply_undo(true), "{}", a.status);
+            recalc_all_force(&mut a.wb);
+            check_new(&a.wb, 4. + pass as f64);
+            let path = env.path(&format!("cse-{manual}-{pass}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut reopened = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut reopened);
+            check_new(&reopened, 4. + pass as f64);
+            env.retain_xlsx(&format!("registration-{manual}-{pass}"), &path);
+        }
+    }
+}
+
+#[test]
+fn cse_claims_a_dynamic_anchor_in_manual_mode_without_leaving_old_tails() {
+    let env = TestEnv::new("fixed-after-dynamic");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (id, new_formula) in ["=SEQUENCE(1,2)", "=SEQUENCE(3)"].into_iter().enumerate() {
+        let mut a = ready();
+        let origin = CellRef::new(1, 0);
+        let old = Cell {
+            value: Value::Empty,
+            formula: Some("=SEQUENCE(3)".into()),
+        };
+        a.wb.fixture_sheet_mut(0)
+            .set_with_dynamic_declaration(1, 0, old, true);
+        a.wb.fixture_sheet_mut(0).set(4, 0, number(92.));
+        recalc_all_force(&mut a.wb);
+        assert_eq!(three(&a.wb, 0), [1., 2., 3.].map(Value::Number));
+        assert!(a.wb.sheet(0).input_state(3, 0).is_spill_tail());
+        a.wb.calc_manual = true;
+        a.doc.calc.manual_calc = true;
+        a.sel = (1, 0);
+        a.sel_end = (1, 1);
+        assert!(!a.wb.calc_pending);
+        a.begin_edit_at(Some(new_formula.into()), EditSpot::Grid);
+        a.editor.cse_pending = true;
+        assert!(a.commit_edit(None), "{}", a.status);
+        assert!(a.wb.calc_pending && a.wb.calc_pending_sheets.contains(&0));
+        let inspect = |book: &Workbook| {
+            let s = book.sheet(0);
+            assert_eq!(s.arrays, [(origin, (1, 0, 1, 1))]);
+            assert!(!s.is_declared_dynamic_formula(1, 0));
+            for r in 2..=3 {
+                assert!(s.value(r, 0).is_empty());
+                assert!(!s.input_state(r, 0).is_spill_tail());
+            }
+            assert_eq!(s.value(4, 0), Value::Number(92.));
+            assert_ne!(s.spill_shapes.get(&origin), Some(&(3, 1)));
+        };
+        inspect(&a.wb);
+        let key = format!("fixed-takes-anchor-{id}");
+        let p = env.path(&format!("{key}.xlsx"));
+        xlsx::save_atomic(&p, &a.wb).unwrap();
+        let mut disk = xlsx::load(&p).unwrap();
+        inspect(&disk);
+        recalc_all_force(&mut disk);
+        inspect(&disk);
+        env.retain_xlsx(&key, &p);
+        a.do_undo_now(false);
+        assert!(a.wb.sheet(0).arrays.is_empty());
+        assert_eq!(three(&a.wb, 0), [1., 2., 3.].map(Value::Number));
+        a.do_undo_now(true);
+        inspect(&a.wb);
+    }
+}
+
+#[test]
+fn manual_copy_keeps_a_one_cell_or_pending_fixed_array_inside_its_declared_bounds() {
+    let env = TestEnv::new("pending-fixed-copy");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for (end, calc_first) in [(2, false), (2, true), (4, false)] {
+        let mut a = ready();
+        a.doc.calc.manual_calc = true;
+        a.wb.calc_manual = true;
+        let s = a.wb.fixture_sheet_mut(0);
+        s.set(2, 0, formula("=SEQUENCE(4)"));
+        s.arrays.push((CellRef::new(2, 0), (2, 0, end, 0)));
+        if calc_first {
+            recalc_all_force(&mut a.wb);
+        }
+        let new_area = (CellRef::new(2, 3), (2, 3, end, 3));
+        a.sel = (2, 0);
+        a.sel_end = (end, 0);
+        a.clip_copy(false, &ctx);
+        a.sel = (2, 3);
+        a.sel_end = a.sel;
+        a.clip_paste(false, a.clipboard.clip_stamp.clone());
+        assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+        assert!(
+            a.wb.sheet(0).arrays.contains(&new_area),
+            "end {end}, calc {calc_first}"
+        );
+        for step in 0..3 {
+            if step > 0 {
+                a.do_undo_now(step == 2);
+            }
+            recalc_all_force(&mut a.wb);
+            let sh = a.wb.sheet(0);
+            assert_eq!(sh.arrays.contains(&new_area), step != 1);
+            assert_eq!(
+                sh.value(2, 3),
+                if step == 1 {
+                    Value::Empty
+                } else {
+                    Value::Number(1.)
+                }
+            );
+            assert_eq!(sh.value(end + 1, 3), Value::Empty);
+            assert!(!sh.input_state(end + 1, 3).is_spill_tail());
+            assert_eq!(sh.value(2, 0), Value::Number(1.));
+        }
+        let key = format!("pending-{end}-{calc_first}");
+        let path = env.path(&format!("{key}.xlsx"));
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        let mut reopened = xlsx::load(&path).unwrap();
+        recalc_all_force(&mut reopened);
+        assert!(reopened.sheet(0).arrays.contains(&new_area));
+        assert_eq!(reopened.sheet(0).value(end + 1, 3), Value::Empty);
+        env.retain_xlsx(&key, &path);
+    }
+}

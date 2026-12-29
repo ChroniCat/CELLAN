@@ -6141,6 +6141,7 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                     node.set_label("编辑栏".to_string());
                                 });
                                 if te.changed() {
+                                    ed.note_editor_text_change(ui.ctx(), menu_open);
                                     clear_pick = true;
                                     ed.help_dismissed_at = None;
                                     ed.dv_error = None;
