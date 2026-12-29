@@ -697,20 +697,32 @@ fn h3_offline_blocked_and_demotion_paths_record_foreign_host_and_inhibit_backgro
         let monitor = app.app.session_monitor.as_mut().unwrap();
         let (tx, rx) = mpsc::channel();
         monitor.evt_rx = rx;
-        tx.send((
-            monitor_cfg(active_uid, &active_path, true),
-            SessionMonitorEvent::ProbeFailed {
-                disp: "192.168.10.8:7878".into(),
-            },
-        ))
-        .unwrap();
-        tx.send((
-            monitor_cfg(parked_uid, &parked_path, true),
-            SessionMonitorEvent::ProbeFailed {
-                disp: "192.168.10.9:7878".into(),
-            },
-        ))
-        .unwrap();
+        let active = monitor.last_cfg.clone();
+        let parked = monitor.last_parked.iter().find(|p| p.doc_uid == parked_uid).unwrap().clone();
+        assert_eq!(active.doc_uid, active_uid);
+        assert_eq!(active.path.as_deref(), Some(active_path.as_path()));
+        assert_eq!(parked.path.as_deref(), Some(parked_path.as_path()));
+        assert_eq!(active.editor.name.as_deref(), Some("Echo"));
+        for (snapshot, user, host) in [
+            (active, "Echo", "192.168.10.8:7878"),
+            (parked, "Bravo", "192.168.10.9:7878"),
+        ] {
+            let ed = crate::collab_session::ObservedEditor {
+                host: host.into(), user: user.into(), session: format!("room-{user}"),
+            };
+            tx.send((snapshot.clone(), SessionMonitorEvent::ProbeFailed(ed.clone()))).unwrap();
+            // A single check can also report the name. Do not rely on a
+            // second message to complete an already-installed protection.
+            if snapshot.doc_uid == active_uid {
+                tx.send((snapshot.clone(), SessionMonitorEvent::RemoteEditor(Some(ed)))).unwrap();
+            }
+            for stale in [
+                SessionMonitorEvent::InitialDiscoveryDone,
+                SessionMonitorEvent::AutoHost { prev_expired: None },
+            ] {
+                tx.send((snapshot.clone(), stale)).unwrap();
+            }
+        }
         app.tick_session_monitor(&ctx);
 
         let active_block = app
@@ -720,6 +732,9 @@ fn h3_offline_blocked_and_demotion_paths_record_foreign_host_and_inhibit_backgro
             .expect("active ProbeFailed must record foreign_host_block");
         assert_eq!(active_block.reason, ForeignHostBlockReason::Firewalled);
         assert_eq!(active_block.host, "192.168.10.8:7878");
+        assert_eq!(active_block.user, "Echo");
+        assert_eq!(active_block.session, "room-Echo");
+        assert!(app.doc.collab.pending_host_start.is_none());
         let fw_banner = app
             .doc
             .load
@@ -749,6 +764,11 @@ fn h3_offline_blocked_and_demotion_paths_record_foreign_host_and_inhibit_backgro
             .expect("parked ProbeFailed must record foreign_host_block");
         assert_eq!(parked_block.reason, ForeignHostBlockReason::Firewalled);
         assert_eq!(parked_block.host, "192.168.10.9:7878");
+        assert_eq!(parked_block.user, "Bravo");
+        assert_eq!(parked_block.session, "room-Bravo");
+        assert_eq!(parked_doc.state.collab.remote_editor.as_deref(), Some("Bravo"));
+        assert!(!parked_doc.state.collab.awaiting_initial_discovery);
+        assert!(parked_doc.state.collab.pending_host_start.is_none());
 
         // Neither active nor parked tab may dispatch background autosave!
         app.tasks.last_edit = Some(Instant::now() - Duration::from_secs(10));
@@ -1551,10 +1571,32 @@ fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
     });
 
     // Same display name, file and address. Only the session has changed.
+    edit_cell_commit(app, 0, 0, "56");
     block(app, "second");
+    let first = session_lock::LockInfo {
+        legacy_path: false,
+        file: "sample.xlsx".into(),
+        host: "127.0.0.1:7878".into(),
+        hosts: vec![],
+        user: "Echo".into(),
+        machine: "PC".into(),
+        pid: 42,
+        beat: session_lock::now_secs(),
+        session: "first".into(),
+        started_ms: 1,
+        secret: String::new(),
+        peer_count: Some(1),
+        protocol_gen: None,
+        min_protocol_gen: None,
+    };
+    let old = crate::collab_session::ObservedEditor {
+        user: "old response".into(), host: "127.0.0.1:7898".into(), session: "first".into(),
+    };
     for event in [
         SessionMonitorEvent::RemoteEditor(None),
-        SessionMonitorEvent::RemoteEditor(Some("old response".into())),
+        SessionMonitorEvent::RemoteEditor(Some(old.clone())),
+        SessionMonitorEvent::JoinDiscovered(first),
+        SessionMonitorEvent::ProbeFailed(old),
         SessionMonitorEvent::InitialDiscoveryDone,
         SessionMonitorEvent::AutoHost { prev_expired: None },
     ] {
@@ -1564,6 +1606,11 @@ fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
     assert_eq!(app.doc.collab.remote_editor.as_deref(), Some("Echo"));
     assert_eq!(app.doc.collab.foreign_host_for_path(Some(&path)).unwrap().session, "second");
     assert!(app.net.is_none());
+    assert_eq!(
+        app.doc.collab.observed_member_room(&path, "127.0.0.1:7878").as_deref(),
+        Some("second"),
+    );
+    assert!(app.dialogs.collab_chart_app.join_addr.trim().is_empty());
     let second = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
     assert!(second.editor.matches(&app.doc.collab, &app.tasks));
 
@@ -1579,12 +1626,73 @@ fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
     assert_eq!(app.doc.collab.foreign_host_for_path(Some(&path)).unwrap().session, "second");
     assert_eq!(app.doc.collab.remote_editor.as_deref(), Some("Echo"));
 
+    // A real takeover must update title, save status and room together.
+    let current = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+    let bravo = crate::collab_session::ObservedEditor {
+        user: "Bravo".into(), host: "127.0.0.1:7899".into(), session: "third".into(),
+    };
+    tx.send((current.clone(), SessionMonitorEvent::RemoteEditor(Some(bravo)))).unwrap();
+    tx.send((current, SessionMonitorEvent::RemoteEditor(None))).unwrap();
+    app.tick_session_monitor(&h.ctx);
+    app.update_window_title(&h.ctx);
+    assert!(app.app.last_title.contains("Bravo"));
+    assert!(!app.app.last_title.contains("Echo"));
+    assert_eq!(
+        compute_collab_save_status(
+            app.doc_uid, app.doc_gen, &app.wb, app.net.as_ref(), &app.tasks, &app.doc.collab,
+        ),
+        CollabSaveStatus::BlockedByForeignHost {
+            user: "Bravo".into(), host: "127.0.0.1:7899".into(), dirty: true, firewalled: false,
+        }
+    );
+    assert_eq!(
+        app.doc.collab.observed_member_room(&path, "127.0.0.1:7899").as_deref(),
+        Some("third"),
+    );
+    assert!(app.doc.collab.observed_member_room(&path, "127.0.0.1:7878").is_none());
+    assert_eq!(app.tasks.autosave_paused_for_foreign_host.as_ref().unwrap().user, "Echo");
+    app.tick_session_monitor(&h.ctx);
     let current = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
     tx.send((current, SessionMonitorEvent::RemoteEditor(None))).unwrap();
     app.tick_session_monitor(&h.ctx);
     assert!(app.doc.collab.remote_editor.is_none());
     assert!(app.doc.collab.foreign_host_for_path(Some(&path)).is_none());
     assert!(!app.tasks.foreign_host_autosave_paused_for(Some(&path)));
+    app.app.session_monitor.take().unwrap().stop();
+}
+
+#[test]
+fn monitor_rechecks_local_completion_after_a_new_guard() {
+    let env = TestEnv::new("monitor-rearm-idle");
+    let path = env.path("local.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book_with_num(51.)).unwrap();
+    let mut app = new_app();
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.doc.collab.auto_share = true;
+    app.doc.collab.awaiting_initial_discovery = true;
+    let ctx = egui::Context::default();
+    app.tick_session_monitor(&ctx);
+    let mon = app.app.session_monitor.as_ref().unwrap();
+    let first = mon.evt_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(matches!(first.1, SessionMonitorEvent::InitialDiscoveryDone));
+    assert!(first.0.editor.matches(&app.doc.collab, &app.tasks));
+    app.doc.collab.set_foreign_host_block(
+        path.clone(), "127.0.0.1:7878".into(), "Echo".into(), "first".into(),
+        ForeignHostBlockReason::SaveIntercepted,
+    );
+    let (tx, rx) = mpsc::channel();
+    let real = std::mem::replace(&mut app.app.session_monitor.as_mut().unwrap().evt_rx, rx);
+    tx.send(first).unwrap();
+    app.tick_session_monitor(&ctx);
+    app.app.session_monitor.as_mut().unwrap().evt_rx = real;
+    assert!(app.doc.collab.foreign_host_for_path(Some(&path)).is_some());
+    assert!(app.doc.collab.awaiting_initial_discovery);
+    wait_until(5_000, "new local discovery result", || {
+        app.tick_session_monitor(&ctx);
+        !app.doc.collab.awaiting_initial_discovery
+    });
+    assert!(app.doc.collab.foreign_host_for_path(Some(&path)).is_none());
+    assert!(app.net.is_none());
     app.app.session_monitor.take().unwrap().stop();
 }
 

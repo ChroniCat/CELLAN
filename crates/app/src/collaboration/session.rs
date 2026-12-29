@@ -770,6 +770,7 @@ impl SheetApp {
         if self.net.is_some() {
             return;
         }
+        self.doc.collab.remote_editor = None;
         self.doc.collab.clear_foreign_host_block();
         self.tasks.clear_foreign_host_autosave_pause();
         self.clear_notice_tag("collab_fw_blocked");
@@ -3740,7 +3741,9 @@ impl SheetApp {
                 let awaits_rejoin = crate::collab_session::parked_tab_awaits_rejoin(doc);
                 Some(SessionMonitorConfig {
                     doc_uid: doc.core.doc_uid,
-                    editor: Default::default(),
+                    editor: crate::collab_session::EditorSnapshot::capture(
+                        &doc.state.collab, &doc.core.tasks,
+                    ),
                     path: doc.core.wb.path.clone(),
                     auto_share: doc.state.collab.auto_share,
                     auto_share_forced: forced,
@@ -3789,7 +3792,7 @@ impl SheetApp {
         }
 
         let mut active_events = Vec::new();
-        let mut parked_events: Vec<(u64, SessionMonitorEvent)> = Vec::new();
+        let mut parked_events = Vec::new();
         if let Some(mon) = self.app.session_monitor.as_mut() {
             let same_active = mon.last_cfg.doc_uid == self.doc_uid
                 && mon.last_cfg.editor.matches(&self.doc.collab, &self.tasks)
@@ -3839,267 +3842,22 @@ impl SheetApp {
                     .iter()
                     .any(|p| source.matches_session_context(p))
                 {
-                    parked_events.push((source.doc_uid, ev));
+                    parked_events.push((source.doc_uid, source.editor, ev));
                 }
             }
         }
         for (editor, ev) in active_events {
-            // Check again at delivery. An earlier event in this same frame can
-            // have installed a new host block after the worker read the file.
-            let current = editor.matches(&self.doc.collab, &self.tasks);
-            match ev {
-                SessionMonitorEvent::RemoteEditor(ed) => {
-                    if self.net.is_none() && current {
-                        let cleared = ed.is_none();
-                        self.doc.collab.remote_editor = ed.clone();
-                        if cleared {
-                            self.clear_foreign_host_gone_state();
-                        } else if let Some(user) = ed
-                            && let Some(block) = self.doc.collab.foreign_host_block.as_deref_mut()
-                            && self.wb.path.as_deref().is_some_and(|p| {
-                                crate::single_instance::same_path_text(&block.path, p)
-                            })
-                            && block.user.is_empty()
-                        {
-                            block.user = user;
-                        }
-                    }
-                }
-                SessionMonitorEvent::FailoverPromote { expected_dead } => {
-                    if self.doc.collab.room_lost && self.net.is_some() && self.doc.collab.auto_share {
-                        let graceful = self.doc.collab.host_closed_gracefully;
-                        self.promote_to_host_with_takeover(
-                            expected_dead,
-                            graceful,
-                            Some(ctx.clone()),
-                        );
-                    }
-                }
-                SessionMonitorEvent::FailoverJoin(info) => {
-                    if self.doc.collab.room_lost && self.net.is_some() && self.doc.collab.auto_share {
-                        let cur_addr = self.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
-                        let cur_room = self
-                            .net
-                            .as_ref()
-                            .map(|n| n.connected_room_id())
-                            .unwrap_or_default();
-                        let different_room = (!info.session.is_empty() && info.session != cur_room)
-                            || info.addr_changed_from(&cur_addr);
-                        if different_room {
-                            self.join_lock(&info);
-                        }
-                    }
-                }
-                SessionMonitorEvent::JoinDiscovered(info) => {
-                    self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() {
-                        if self.doc.collab.auto_share && self.auto_join_due(&info) {
-                            self.join_lock(&info);
-                        }
-                        if self.net.is_none()
-                            && let Some(path) = self.wb.path.clone()
-                        {
-                            let who = if info.user.is_empty() {
-                                info.machine.clone()
-                            } else {
-                                info.user.clone()
-                            };
-                            self.doc.collab.remote_editor = Some(who.clone());
-                            let reason = self
-                                .doc
-                                .collab
-                                .foreign_host_for_path(Some(&path))
-                                .map(|b| b.reason)
-                                .unwrap_or(
-                                    if self.wb.dirty && !self.can_retry_guest_rejoin(&info) {
-                                        ForeignHostBlockReason::DirtyAutoJoinBlocked
-                                    } else {
-                                        ForeignHostBlockReason::SaveIntercepted
-                                    },
-                                );
-                            self.doc.collab.set_foreign_host_block(
-                                path,
-                                info.host.clone(),
-                                who,
-                                info.session.clone(),
-                                reason,
-                            );
-                        }
-                    }
-                }
-                SessionMonitorEvent::ProbeFailed { disp } => {
-                    self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() {
-                        if let Some(path) = self.wb.path.clone() {
-                            let existing = self.doc.collab.foreign_host_for_path(Some(&path));
-                            let prev_user = existing
-                                .map(|b| b.user.clone())
-                                .filter(|u| !u.is_empty())
-                                .or_else(|| self.doc.collab.remote_editor.clone())
-                                .unwrap_or_default();
-                            let prev_session =
-                                existing.map(|b| b.session.clone()).unwrap_or_default();
-                            self.doc.collab.set_foreign_host_block(
-                                path,
-                                disp.clone(),
-                                prev_user,
-                                prev_session,
-                                ForeignHostBlockReason::Firewalled,
-                            );
-                        }
-                        if self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
-                            self.dialogs.collab_chart_app.join_addr = disp.clone();
-                        }
-                        if self.announce_blocked_host("collab_fw_blocked", &disp) {
-                            let who = self.doc.collab.remote_editor.clone().unwrap_or_default();
-                            self.status = format!(
-                                "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
-                            );
-                            self.set_collab_fw_blocked_notice(&who, &disp);
-                        }
-                    }
-                }
-                SessionMonitorEvent::AutoHost { prev_expired } => {
-                    self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && current {
-                        self.clear_foreign_host_gone_state();
-                        if self.doc.collab.auto_share {
-                            self.start_host_with_options_and_ctx(
-                                prev_expired.as_deref(),
-                                true,
-                                HostStartKind::AutoHost,
-                                Some(ctx.clone()),
-                            );
-                        }
-                    }
-                }
-                SessionMonitorEvent::InitialDiscoveryDone => {
-                    self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() && current {
-                        self.clear_foreign_host_gone_state();
-                    }
-                }
-            }
+            self.apply_session_monitor_event(&editor, ev, ctx, false);
         }
-        for (target_uid, ev) in parked_events {
+        for (target_uid, editor, ev) in parked_events {
             let Some(idx) = self.find_tab_by_uid(target_uid) else {
                 continue;
             };
             if idx == self.workspace.active_tab {
                 continue;
             }
-            let _ = self.with_parked_doc_shielded(idx, |app| match ev {
-                SessionMonitorEvent::FailoverPromote { expected_dead } => {
-                    if app.doc.collab.room_lost && app.net.is_some() && app.doc.collab.auto_share {
-                        let graceful = app.doc.collab.host_closed_gracefully;
-                        app.promote_to_host_with_takeover(
-                            expected_dead,
-                            graceful,
-                            Some(ctx.clone()),
-                        );
-                    }
-                }
-                SessionMonitorEvent::FailoverJoin(info) => {
-                    if app.net.is_none() && app.doc.collab.guest_rejoin.is_some() && app.doc.collab.auto_share {
-                        app.join_lock(&info);
-                    } else if app.doc.collab.room_lost && app.net.is_some() && app.doc.collab.auto_share {
-                        let cur_addr = app.net.as_ref().map(|n| n.addr.clone()).unwrap_or_default();
-                        let cur_room = app
-                            .net
-                            .as_ref()
-                            .map(|n| n.connected_room_id())
-                            .unwrap_or_default();
-                        let different_room = (!info.session.is_empty() && info.session != cur_room)
-                            || info.addr_changed_from(&cur_addr);
-                        if different_room {
-                            app.join_lock(&info);
-                        }
-                    }
-                }
-                SessionMonitorEvent::JoinDiscovered(info) => {
-                    app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() {
-                        if app.doc.collab.auto_share && app.auto_join_due(&info) {
-                            app.join_lock(&info);
-                        }
-                        if app.net.is_none()
-                            && let Some(path) = app.wb.path.clone()
-                        {
-                            let who = if info.user.is_empty() {
-                                info.machine.clone()
-                            } else {
-                                info.user.clone()
-                            };
-                            app.doc.collab.remote_editor = Some(who.clone());
-                            let reason = app
-                                .doc
-                                .collab
-                                .foreign_host_for_path(Some(&path))
-                                .map(|b| b.reason)
-                                .unwrap_or(
-                                    if app.wb.dirty && !app.can_retry_guest_rejoin(&info) {
-                                        ForeignHostBlockReason::DirtyAutoJoinBlocked
-                                    } else {
-                                        ForeignHostBlockReason::SaveIntercepted
-                                    },
-                                );
-                            app.doc.collab.set_foreign_host_block(
-                                path,
-                                info.host.clone(),
-                                who,
-                                info.session.clone(),
-                                reason,
-                            );
-                        }
-                    }
-                }
-                SessionMonitorEvent::ProbeFailed { disp } => {
-                    app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() {
-                        if let Some(path) = app.wb.path.clone() {
-                            let existing = app.doc.collab.foreign_host_for_path(Some(&path));
-                            let prev_user = existing
-                                .map(|b| b.user.clone())
-                                .filter(|u| !u.is_empty())
-                                .or_else(|| app.doc.collab.remote_editor.clone())
-                                .unwrap_or_default();
-                            let prev_session =
-                                existing.map(|b| b.session.clone()).unwrap_or_default();
-                            app.doc.collab.set_foreign_host_block(
-                                path,
-                                disp.clone(),
-                                prev_user,
-                                prev_session,
-                                ForeignHostBlockReason::Firewalled,
-                            );
-                        }
-                        if app.announce_blocked_host("collab_fw_blocked", &disp) {
-                            let who = app.doc.collab.remote_editor.clone().unwrap_or_default();
-                            app.set_collab_fw_blocked_notice(&who, &disp);
-                        }
-                    }
-                }
-                SessionMonitorEvent::AutoHost { prev_expired } => {
-                    app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() {
-                        app.clear_foreign_host_gone_state();
-                        if app.doc.collab.auto_share {
-                            app.start_host_with_options_and_ctx(
-                                prev_expired.as_deref(),
-                                true,
-                                HostStartKind::AutoHost,
-                                Some(ctx.clone()),
-                            );
-                        }
-                    }
-                }
-                SessionMonitorEvent::InitialDiscoveryDone => {
-                    app.doc.collab.awaiting_initial_discovery = false;
-                    if app.net.is_none() {
-                        app.clear_foreign_host_gone_state();
-                    }
-                }
-                _ => {}
+            let _ = self.with_parked_doc_shielded(idx, |app| {
+                app.apply_session_monitor_event(&editor, ev, ctx, true);
             });
         }
         // 若本轮事件刚刚通过 AutoHost / FailoverPromote 新建了 HostHeartbeat，立即绑定 wake_ctx 以便空闲窗口被及时唤醒
@@ -4111,6 +3869,128 @@ impl SheetApp {
                 if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
                     hb.set_wake_ctx(ctx);
                 }
+            }
+        }
+    }
+
+    fn apply_session_monitor_event(
+        &mut self,
+        editor: &crate::collab_session::EditorSnapshot,
+        event: SessionMonitorEvent,
+        ctx: &egui::Context,
+        parked: bool,
+    ) {
+        // A failover belongs to the connected room. Discovery on an unconnected
+        // document also depends on its editor and save state at delivery time.
+        match event {
+            SessionMonitorEvent::FailoverPromote { expected_dead } => {
+                if self.doc.collab.room_lost && self.net.is_some() && self.doc.collab.auto_share {
+                    self.promote_to_host_with_takeover(
+                        expected_dead,
+                        self.doc.collab.host_closed_gracefully,
+                        Some(ctx.clone()),
+                    );
+                }
+            }
+            SessionMonitorEvent::FailoverJoin(info) => {
+                if parked && self.net.is_none() && self.doc.collab.guest_rejoin.is_some()
+                    && self.doc.collab.auto_share
+                {
+                    self.join_lock(&info);
+                } else if let Some(net) = self.net.as_ref()
+                    && self.doc.collab.room_lost && self.doc.collab.auto_share
+                    && ((!info.session.is_empty() && info.session != net.connected_room_id())
+                        || info.addr_changed_from(&net.addr))
+                {
+                    self.join_lock(&info);
+                }
+            }
+            // Recheck inside the parked swap and between events in the same
+            // frame. An obsolete result cannot even complete initial discovery.
+            _ if self.net.is_some() || !editor.matches(&self.doc.collab, &self.tasks) => {}
+            SessionMonitorEvent::RemoteEditor(ed) => {
+                if parked {
+                    return;
+                }
+                let Some(ed) = ed else {
+                    self.clear_foreign_host_gone_state();
+                    return;
+                };
+                self.doc.collab.remote_editor = Some(ed.user.clone());
+                if let Some(path) = self.wb.path.as_ref()
+                    && crate::collab_session::doc_foreign_host_blocks_direct_save(
+                        Some(path), self.net.as_ref(), &self.tasks, &self.doc.collab,
+                    )
+                {
+                    // A different owner can take over while auto-share is off.
+                    // Keep the refusal and the original failed-save receipt.
+                    let reason = self.doc.collab.foreign_host_for_path(Some(path))
+                        .map(|b| b.reason)
+                        .unwrap_or(ForeignHostBlockReason::SaveIntercepted);
+                    self.doc.collab.set_foreign_host_block(
+                        path.clone(), ed.host, ed.user, ed.session, reason,
+                    );
+                }
+            }
+            SessionMonitorEvent::JoinDiscovered(info) => {
+                self.doc.collab.awaiting_initial_discovery = false;
+                if self.doc.collab.auto_share && self.auto_join_due(&info) {
+                    self.join_lock(&info);
+                }
+                if self.net.is_none() && let Some(path) = self.wb.path.clone() {
+                    let ed = crate::collab_session::ObservedEditor::from(&info);
+                    self.doc.collab.remote_editor = Some(ed.user.clone());
+                    let reason = self.doc.collab.foreign_host_for_path(Some(&path))
+                        .map(|b| b.reason)
+                        .unwrap_or_else(|| {
+                            if self.wb.dirty && !self.can_retry_guest_rejoin(&info) {
+                                ForeignHostBlockReason::DirtyAutoJoinBlocked
+                            } else {
+                                ForeignHostBlockReason::SaveIntercepted
+                            }
+                        });
+                    self.doc.collab.set_foreign_host_block(
+                        path, ed.host, ed.user, ed.session, reason,
+                    );
+                }
+            }
+            SessionMonitorEvent::ProbeFailed(ed) => {
+                self.doc.collab.awaiting_initial_discovery = false;
+                let disp = ed.host;
+                self.doc.collab.remote_editor = Some(ed.user.clone());
+                if let Some(path) = self.wb.path.clone() {
+                    self.doc.collab.set_foreign_host_block(
+                        path, disp.clone(), ed.user.clone(), ed.session,
+                        ForeignHostBlockReason::Firewalled,
+                    );
+                }
+                if !parked && self.dialogs.collab_chart_app.join_addr.trim().is_empty() {
+                    self.dialogs.collab_chart_app.join_addr = disp.clone();
+                }
+                if self.announce_blocked_host("collab_fw_blocked", &disp) {
+                    if !parked {
+                        self.status = format!(
+                            "检测到其他用户正在打开此文件，但无法连接 {disp}（请提醒对方点击「放行防火墙」）"
+                        );
+                    }
+                    self.set_collab_fw_blocked_notice(&ed.user, &disp);
+                }
+            }
+            SessionMonitorEvent::AutoHost { prev_expired } => {
+                self.doc.collab.awaiting_initial_discovery = false;
+                self.clear_foreign_host_gone_state();
+                if self.doc.collab.auto_share {
+                    self.start_host_with_options_and_ctx(
+                        prev_expired.as_deref(),
+                        true,
+                        HostStartKind::AutoHost,
+                        Some(ctx.clone()),
+                    );
+                }
+            }
+            SessionMonitorEvent::InitialDiscoveryDone => {
+                self.doc.collab.awaiting_initial_discovery = false;
+                self.clear_foreign_host_gone_state();
             }
         }
     }

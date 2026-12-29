@@ -11,7 +11,32 @@ use crate::doc_session::{DocCollabState, DocSession, ForeignHostBlockReason};
 use crate::document_tasks::DocumentTasks;
 use crate::net;
 
-/// What the active document knew before a background editor check. The same user
+/// Display and room identity always come from the same observation. No
+/// credentials or heartbeat timestamps are needed to track editor changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedEditor {
+    pub(crate) user: String,
+    pub(crate) host: String,
+    pub(crate) session: String,
+}
+
+impl From<&crate::session_lock::LockInfo> for ObservedEditor {
+    fn from(info: &crate::session_lock::LockInfo) -> Self {
+        let user = if info.user.is_empty() { &info.machine } else { &info.user };
+        let host = std::iter::once(&info.host)
+            .chain(&info.hosts)
+            .map(|s| s.trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+        Self {
+            user: user.clone(),
+            host: host.to_owned(),
+            session: info.session.clone(),
+        }
+    }
+}
+
+/// What this document knew before a background editor check. The same user
 /// can start another room, and a failed save can install its own pause meanwhile.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct EditorSnapshot {
@@ -21,6 +46,16 @@ pub(crate) struct EditorSnapshot {
 }
 
 impl EditorSnapshot {
+    // A save refusal alone is not a previously observed presence. An empty
+    // first card read must not turn it into an apparent departure.
+    pub(crate) fn observed(&self) -> Option<ObservedEditor> {
+        self.name.as_ref().map(|name| ObservedEditor {
+            user: name.clone(),
+            host: self.block.as_ref().map(|b| b.host.clone()).unwrap_or_default(),
+            session: self.block.as_ref().map(|b| b.session.clone()).unwrap_or_default(),
+        })
+    }
+
     pub(crate) fn capture(collab: &DocCollabState, tasks: &DocumentTasks) -> Self {
         Self {
             name: collab.remote_editor.clone(),

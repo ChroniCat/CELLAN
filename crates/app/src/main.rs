@@ -17557,11 +17557,11 @@ enum SessionMonitorCmd {
 }
 
 enum SessionMonitorEvent {
-    RemoteEditor(Option<String>),
+    RemoteEditor(Option<collab_session::ObservedEditor>),
     FailoverPromote { expected_dead: Option<String> },
     FailoverJoin(session_lock::LockInfo),
     JoinDiscovered(session_lock::LockInfo),
-    ProbeFailed { disp: String },
+    ProbeFailed(collab_session::ObservedEditor),
     AutoHost { prev_expired: Option<String> },
     InitialDiscoveryDone,
 }
@@ -17627,7 +17627,7 @@ impl SessionMonitor {
             let mut parked = worker_parked;
             // Seed from this document. An empty first read can retire an old
             // displayed name, but is not by itself a host departure.
-            let mut last_editor = cfg.editor.name.clone();
+            let mut last_editor = cfg.editor.observed();
             let mut active_discovery_settled: Option<(u64, PathBuf)> = None;
             // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
             let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
@@ -17635,11 +17635,13 @@ impl SessionMonitor {
                                 parked: &mut Vec<SessionMonitorConfig>,
                                 timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
                                 active_discovery_settled: &mut Option<(u64, PathBuf)>,
-                                last_editor: &mut Option<String>,
+                                last_editor: &mut Option<collab_session::ObservedEditor>,
                                 next_active: SessionMonitorConfig,
                                 next_parked: Vec<SessionMonitorConfig>| {
                 if !cfg.matches_session_context(&next_active) || cfg.editor != next_active.editor {
-                    *last_editor = next_active.editor.name.clone();
+                    *last_editor = next_active.editor.observed();
+                    // An earlier completion may have been refused as stale.
+                    *active_discovery_settled = None;
                 }
                 if cfg.doc_uid != next_active.doc_uid
                     || cfg.reset_needed(&next_active)
@@ -17755,16 +17757,12 @@ impl SessionMonitor {
                                         session_lock::HostLiveness::UnreachableButFresh => {
                                             active_discovery_settled = None;
                                             let spec = i.join_spec();
-                                            let disp =
-                                                spec.split(',').next().unwrap_or(&spec).to_string();
                                             session_lock::write_join_blocked_hint(
                                                 path,
                                                 &cfg.my_name,
                                             );
                                             eprintln!("[net] 探测失败 {spec}");
-                                            if send_event(SessionMonitorEvent::ProbeFailed {
-                                                disp,
-                                            })
+                                            if send_event(SessionMonitorEvent::ProbeFailed(i.into()))
                                             .is_err()
                                             {
                                                 break;
@@ -17831,7 +17829,7 @@ impl SessionMonitor {
                         }
 
                         if !cfg.connected {
-                            let ed_update: Option<Option<String>> = match foreign_info {
+                            let ed_update: Option<Option<collab_session::ObservedEditor>> = match foreign_info {
                                 None => Some(None),
                                 Some(i) => {
                                     let live = match probed_liveness {
@@ -17851,15 +17849,7 @@ impl SessionMonitor {
                                         // 防止刚崩溃或端口复用的旧卡在 150ms 唤醒时闪出假 `RemoteEditor(Some)`。
                                         None => None,
                                     };
-                                    live.map(|is_live| {
-                                        if !is_live {
-                                            None
-                                        } else if i.user.is_empty() {
-                                            Some(i.machine.clone())
-                                        } else {
-                                            Some(i.user.clone())
-                                        }
-                                    })
+                                    live.map(|is_live| is_live.then(|| i.into()))
                                 }
                             };
                             if let Some(ed) = ed_update && last_editor != ed {
@@ -17926,11 +17916,8 @@ impl SessionMonitor {
                                         (Some(SessionMonitorEvent::JoinDiscovered(i.clone())), false)
                                     }
                                     session_lock::HostLiveness::UnreachableButFresh => {
-                                        let spec = i.join_spec();
-                                        let disp =
-                                            spec.split(',').next().unwrap_or(&spec).to_string();
                                         session_lock::write_join_blocked_hint(path, &p_cfg.my_name);
-                                        (Some(SessionMonitorEvent::ProbeFailed { disp }), false)
+                                        (Some(SessionMonitorEvent::ProbeFailed(i.into())), false)
                                     }
                                     session_lock::HostLiveness::Dead => {
                                         if can_auto {
@@ -23645,7 +23632,7 @@ mod lock_host_ocr_tests {
                 mon.evt_rx.recv_timeout(Duration::from_millis(50))
             {
                 mon.stop();
-                panic!("dead skewed card on reused port must not report RemoteEditor({who})");
+                panic!("dead skewed card on reused port must not report RemoteEditor({who:?})");
             }
         }
 
@@ -23677,7 +23664,7 @@ mod lock_host_ocr_tests {
                 mon.evt_rx.recv_timeout(Duration::from_millis(40))
             {
                 mon.stop();
-                panic!("!auto_due wake must NOT flap RemoteEditor({who}) for dead fresh card");
+                panic!("!auto_due wake must NOT flap RemoteEditor({who:?}) for dead fresh card");
             }
         }
         mon.stop();
