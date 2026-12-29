@@ -853,6 +853,7 @@ impl InternalizedSliceRunner {
         let mut total_host_calls = 0usize;
         let mut total_host_elapsed_ms = 0u64;
         let mut committed_undo_ids: Vec<u64> = Vec::new();
+        let mut any_mutation = false;
         let mut all_exports: Vec<ExportedFileRecord> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         let mut last_value = JsonValue::Null;
@@ -982,21 +983,6 @@ impl InternalizedSliceRunner {
                 .and_then(JsonValue::as_bool)
                 == Some(false);
 
-            if let Some(v) = attempt.exec.extra_metadata.get("business_check")
-                && !v.is_null()
-            {
-                last_business_check = Some(v.clone());
-            }
-            if let Some(v) = attempt.exec.extra_metadata.get("ledger_check")
-                && !v.is_null()
-            {
-                last_ledger_check = Some(v.clone());
-            }
-            if let Some(v) = attempt.exec.extra_metadata.get("combine_check")
-                && !v.is_null()
-            {
-                last_combine_check = Some(v.clone());
-            }
             if let Some(v) = attempt
                 .exec
                 .extra_metadata
@@ -1079,7 +1065,41 @@ impl InternalizedSliceRunner {
                         }
                     }
                 }
-                let _ = slice_mutated;
+                any_mutation |= slice_mutated;
+                // Retire prior results only after the current batch was acknowledged.
+                // Same-batch checks already reflect their read/write order in WorkbookBridge.
+                if slice_mutated {
+                    for check in [
+                        &mut last_business_check,
+                        &mut last_ledger_check,
+                        &mut last_combine_check,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if check["workbook"] == true && check["stale"] != true {
+                            check["stale"] = json!(true);
+                            if let Some(review) = check["needs_review"].as_u64() {
+                                check["needs_review"] = json!(review.saturating_add(1));
+                            }
+                        }
+                    }
+                }
+                if let Some(v) = attempt.exec.extra_metadata.get("business_check")
+                    && !v.is_null()
+                {
+                    last_business_check = Some(v.clone());
+                }
+                if let Some(v) = attempt.exec.extra_metadata.get("ledger_check")
+                    && !v.is_null()
+                {
+                    last_ledger_check = Some(v.clone());
+                }
+                if let Some(v) = attempt.exec.extra_metadata.get("combine_check")
+                    && !v.is_null()
+                {
+                    last_combine_check = Some(v.clone());
+                }
                 all_exports.extend(attempt.exec.exported_files);
                 total_cells = total_cells.saturating_add(attempt.cells_written);
                 total_images = total_images.saturating_add(attempt.images_inserted);
@@ -1177,6 +1197,19 @@ impl InternalizedSliceRunner {
         }
 
         let completed_all = cursor >= validated.spec.total && last_error.is_none();
+        if !completed_all && (any_mutation || !committed_undo_ids.is_empty()) {
+            check_partial_effects = true;
+            let mut hint = format!(
+                "分批执行已停止，已完成 {cursor}/{} {}，已有批次写入工作簿，撤销记录 {} 条。请先核对先前结果，勿从头重试。",
+                validated.spec.total,
+                validated.unit_label,
+                committed_undo_ids.len()
+            );
+            if uncertain_export || !all_exports.is_empty() {
+                hint.push_str("另请核对已有导出文件。");
+            }
+            last_steering = Some(hint);
+        }
         let total_elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         on_progress(SandboxProgressEvent {
@@ -1215,6 +1248,7 @@ impl InternalizedSliceRunner {
             "elapsed_ms": total_elapsed_ms,
             "peak_memory_bytes": peak_seen,
             "committed_undo_ids": committed_undo_ids,
+            "mutated_workbook": any_mutation,
             "already_committed": true,
             "check_partial_effects": check_partial_effects,
             "uncertain_export": uncertain_export,
@@ -1258,6 +1292,7 @@ impl InternalizedSliceRunner {
             extra_metadata: json!({
                 "already_committed": true,
                 "committed_undo_ids": committed_undo_ids,
+                "mutated_workbook": any_mutation,
                 "slice_report": slice_report,
                 "stats": stats_json,
                 "business_check": last_business_check,
@@ -3136,4 +3171,124 @@ if batch_start == 1:
         // A1, D1, F1, G1, and H1 remain cleared non-blank cells (B1 style-only, C1 rewritten, E1/I1 originally blank).
         assert_eq!(host.cleared_non_blank_cells(&wb), 5);
     }
+}
+
+// Real runner, workbook bridge and host receipts. Local callback sets the cancellation
+// boundary deterministically. No file mounts, provider, Python worker or Office.
+#[cfg(test)]
+pub(crate) fn m2x04_two_slices(
+    host: &dyn WorkbookHostPort,
+    case: &str,
+) -> Result<CodeExecOutcome, String> {
+    let cancel = CancelToken::new();
+    let spec = SliceSpec {
+        total: 2,
+        batch_size: 1,
+        mode: SliceMode::Workbook,
+        unit: Some("rows".into()),
+        bytes_per_item: 0,
+    };
+    let req = CodeExecRequest {
+        expected_revision: Some(host.current_revision()?),
+        code: "interval = [batch_start, batch_end]".into(),
+        summary: "two local batches".into(),
+        backend: SandboxBackendKind::Monty,
+        mounts: vec![],
+        output_dir: None,
+        slice: Some(spec.clone()),
+        warm_session: true,
+        allow_workbook_writes: true,
+        allow_disk_exports: false,
+        timeout_ms: Some(8000),
+        max_memory_bytes: None,
+    };
+    InternalizedSliceRunner::execute(
+        &req,
+        &spec,
+        host,
+        &cancel,
+        &mut |_| {},
+        |slice, start, _, cb| {
+            let snap = slice.capture_snapshot(host, &cancel)?;
+            let wb = workbook_from_snapshot(&snap)?;
+            let b = bridge_from_snapshot(&snap, &[], None)?;
+            if (case == "cancel" && start == 1) || (case == "early" && start == 0) {
+                return Ok(classify_monty_error(
+                    SandboxError::Cancelled,
+                    b,
+                    snap.revision,
+                    false,
+                    Instant::now(),
+                ));
+            }
+            let mut guard = GuardedSandboxHost::new(
+                b,
+                wb,
+                snap.active_sheet_idx,
+                true,
+                false,
+                Arc::new(SandboxProgress::new()),
+                "test",
+                None,
+                None,
+                cb,
+            );
+            let mut call = |name: &str, args: Vec<JsonValue>| -> Result<JsonValue, String> {
+                match guard.handle_call(HostRequest {
+                    name: name.into(),
+                    args,
+                    kwargs: Default::default(),
+                }) {
+                    HostResponse::Ok { value } => Ok(value),
+                    HostResponse::RangeData(v) => Ok(v.into_json()),
+                    HostResponse::Err { message, .. } => Err(message),
+                }
+            };
+            let mut result = JsonValue::Null;
+            if (matches!(case, "normal" | "within" | "later") && start == 0) || case == "repeat" {
+                let src = |sheet: &str| json!({"sheet":sheet,"range":"A1:B2","key_col":"A","amount_col":"B"});
+                result = call(
+                    "analyze_tables",
+                    vec![src("Left"), src("Right"), json!(true)],
+                )?;
+                let ledger = call("reconcile_ledgers", vec![src("Left"), src("Right")])?;
+                assert_eq!(result["matched"], json!(start == 0));
+                assert_eq!(ledger["matched"], json!(start == 0));
+            }
+            if (case == "later" && start == 1)
+                || (matches!(case, "within" | "cancel" | "repeat") && start == 0)
+            {
+                call("wb_set_cell", vec![json!(2), json!(2), json!(80)])?;
+            }
+            guard.record_reads(host, snap.revision, &cancel)?;
+            let bridge = guard.into_bridge();
+            let [ledger, combine] = bridge.job_receipts();
+            let meta = json!({"backend":"monty","business_check":bridge.business_receipt(),"ledger_check":ledger,"combine_check":combine});
+            let n = bridge.stats().cells_written;
+            let stage = box_staged_patch(bridge.into_patch(), wb, 0);
+            Ok(SliceAttemptOutcome {
+                exec: CodeExecOutcome {
+                    ok: true,
+                    value: result,
+                    stdout: String::new(),
+                    error: None,
+                    error_code: None,
+                    steering_hint: None,
+                    elapsed_ms: 0,
+                    host_elapsed_ms: 0,
+                    session_reset: false,
+                    staged_patch: stage,
+                    exported_files: Vec::new(),
+                    slice_report: None,
+                    extra_metadata: meta,
+                },
+                snapshot_revision: Some(snap.revision),
+                peak_memory_bytes: 0,
+                image_payload_bytes: 0,
+                cells_written: n,
+                images_inserted: 0,
+                host_calls: 0,
+            })
+        },
+    )
 }

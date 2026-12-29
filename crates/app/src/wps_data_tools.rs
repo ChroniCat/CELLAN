@@ -697,6 +697,11 @@ impl SheetApp {
                 status_msg,
             } => {
                 ensure!(self.can_change_sheets(), "{}", self.status);
+                if let Some(idx) = replace_index {
+                    panel
+                        .approve_replacement(&self.wb, self.doc_uid, self.doc_gen, idx)
+                        .map_err(|message| anyhow::anyhow!(message))?;
+                }
                 if replace_index.is_none() && self.net.is_some() {
                     let mut validated = sheetcore::room_tx::prepare_sheets_for_room(vec![sheet])?;
                     sheet = validated
@@ -1115,7 +1120,12 @@ impl SheetApp {
             return Err(e);
         }
         if let Some(prepared) = prepared {
-            self.commit_sheet_batches(prepared, LABEL, focus).map_err(|e| explain(self, e))?;
+            let outcome = self
+                .commit_sheet_batches(prepared, LABEL, focus)
+                .map_err(|e| explain(self, e))?;
+            if outcome.entry_id != 0 {
+                self.wb.acknowledge_local_marks(&plan, work.sheets);
+            }
         }
         self.status = done;
         Ok(())

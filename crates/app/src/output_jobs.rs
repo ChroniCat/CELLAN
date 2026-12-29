@@ -9,6 +9,7 @@ use std::{
 
 pub(crate) enum PdfScope {
     Sheet(usize, Option<Vec<usize>>),
+    Selection(usize, Option<Vec<usize>>, Vec<sheetcore::print::PrintRect>),
     Workbook,
 }
 
@@ -106,6 +107,17 @@ impl OutputJobs {
                                 pack,
                                 wb.path.as_deref(),
                                 pages.as_deref(),
+                            )
+                        }
+                        PdfScope::Selection(index, pages, regions) => {
+                            sheetcore::print::export_pdf_areas_with_pack(
+                                &wb,
+                                index,
+                                stage,
+                                pack,
+                                wb.path.as_deref(),
+                                pages.as_deref(),
+                                &regions,
                             )
                         }
                         PdfScope::Workbook => sheetcore::print::export_workbook_pdf_with_pack(

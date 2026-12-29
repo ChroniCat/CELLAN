@@ -764,3 +764,393 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
         assert_eq!(h.app.wb.sheet(1).hidden_rows.len(), 2);
     }
 }
+
+#[test] // #1547
+fn dropped_cell_images_follow_actual_visible_rows_and_preserve_hidden_formulas() {
+    use sheetcore::{Cell, Value, Workbook, cell_images::resolve, xlsx};
+    let env = TestEnv::new("m2x04-drop");
+    env.sc("SC_AUTO_SHARE", "0");
+    let paths = [env.path("red.png"), env.path("green.png")];
+    let colors = [[250u8, 60, 10, 255], [20, 125, 31, 255]];
+    for (path, color) in paths.iter().zip(colors) {
+        image::RgbaImage::from_pixel(80, 40, image::Rgba(color))
+            .save(path)
+            .unwrap();
+    }
+    for mode in ["normal", "manual", "filter", "zero", "merge", "floating"] {
+        let mut h = Harness::new();
+        h.app.workspace.has_open_workbook = true;
+        h.app.workspace.show_start = false;
+        h.app.app.autosave = false;
+        h.app.app.prefs.autorecover = false;
+        h.app.app.prefs.backup_enabled = false;
+        h.app.doc.collab.auto_share = false;
+        let sh = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut h.app.wb, 0);
+        sh.cols.set(1, 125.);
+        for r in 1..=4 {
+            sh.rows.set(r, 72.);
+            sh.set(
+                r,
+                0,
+                Cell {
+                    value: Value::Number(r as f64),
+                    formula: None,
+                },
+            );
+        }
+        let keep = matches!(mode, "manual" | "filter" | "zero" | "floating");
+        if keep {
+            sh.set(
+                2,
+                1,
+                Cell {
+                    value: Value::Number(875.),
+                    formula: Some("=5*175".into()),
+                },
+            );
+        }
+        match mode {
+            "manual" => {
+                sh.hidden_rows_user.insert(2);
+            }
+            "filter" => {
+                use sheetcore::sort_filter::{CmpOp, Criterion, Filter};
+                let mut f = Filter::new(0, 0, 4, 1);
+                f.criteria.insert(0, Criterion::new(CmpOp::Ne, "2"));
+                sh.hidden_rows = f.hidden_rows(sh).into();
+                sh.filter = Some(f);
+            }
+            "zero" => {
+                sh.rows.set(2, 0.);
+            }
+            "merge" => {
+                sh.merge_range(1, 1, 2, 1);
+            }
+            _ => {}
+        }
+        crate::cell_shift_band_tests::select(&mut h.app, (1, 1, 1, 1));
+        for j in 0..4 {
+            let _ = h.run(1. + 0.05 * j as f64, vec![]);
+        }
+        let mut raw = egui::RawInput {
+            time: Some(1.5),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 760.))),
+            ..Default::default()
+        };
+        raw.modifiers.shift = mode != "floating";
+        for path in &paths {
+            raw.dropped_files.push(egui::DroppedFile {
+                path: Some(path.clone()),
+                ..Default::default()
+            });
+        }
+        let _ = h.ctx.run(raw, |c| {
+            eframe::App::update(h.app.as_mut(), c, &mut h.frame)
+        });
+        for j in 0..3 {
+            let _ = h.run(1.6 + 0.05 * j as f64, vec![]);
+        }
+        let verify = |w: &Workbook| {
+            let sh = w.sheet(0);
+            if keep {
+                assert_eq!(
+                    sh.formula_of(2, 1).unwrap().trim_start_matches('='),
+                    "5*175",
+                    "{mode}"
+                );
+                assert_eq!(sh.value(2, 1), Value::Number(875.));
+            }
+            if mode == "floating" {
+                assert_eq!(sh.pictures.len(), 2);
+                assert!(sh.formula_of(1, 1).is_none());
+                return;
+            }
+            let second = if mode == "normal" { 2 } else { 3 };
+            for (r, expected) in [1, second].into_iter().zip(colors) {
+                let f = sh.formula_of(r, 1).unwrap();
+                let id = resolve(w, 0, r, 1, f).unwrap().source;
+                let img = image::load_from_memory(&w.cell_images[&id].data)
+                    .unwrap()
+                    .to_rgba8();
+                assert_eq!(img.get_pixel(0, 0).0, expected, "{mode} r={r}");
+            }
+        };
+        verify(&h.app.wb);
+        let path = env.path(&format!("drop-{mode}.xlsx"));
+        xlsx::save_atomic(&path, &h.app.wb).unwrap();
+        env.retain_xlsx(
+            &format!("04-{}", path.file_stem().unwrap().to_str().unwrap()),
+            &path,
+        );
+        verify(&xlsx::load(&path).unwrap());
+        if mode != "floating" {
+            assert_eq!(h.app.undo.depth(), (1, 0));
+            assert!(h.app.apply_undo(false));
+            assert!(h.app.wb.sheet(0).formula_of(1, 1).is_none());
+            if keep {
+                assert_eq!(h.app.wb.sheet(0).value(2, 1), Value::Number(875.));
+            }
+        }
+    }
+}
+
+#[test] // #1576
+fn rotated_embed_preflights_the_visual_cell_before_consuming_the_picture() {
+    use sheetcore::{Cell, Value};
+    let env = TestEnv::new("m2x04-embed");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _language = env.chinese_controls();
+    let path = env.path("banner.png");
+    image::RgbaImage::from_pixel(80, 20, image::Rgba([0u8, 150, 220, 255]))
+        .save(&path)
+        .unwrap();
+    for (rotated, occupied) in [(false, false), (true, false), (true, true)] {
+        let mut h = Harness::new();
+        let a = &mut h.app;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let r = if rotated { 6 } else { 8 };
+        if occupied {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                r,
+                2,
+                Cell {
+                    value: Value::Number(42.),
+                    formula: Some("=6*7".into()),
+                },
+            );
+        }
+        crate::cell_shift_band_tests::select(a, (8, 2, 8, 2));
+        a.insert_picture_file(&path);
+        if rotated {
+            a.pic_rotate_90(0);
+        }
+        let sh = a.wb.sheet(0);
+        let shown = sh.pictures[0].shown_cells(sh);
+        assert_eq!((shown.0, shown.1), (r, 2));
+        let before = (a.undo.depth(), a.doc_gen, a.wb.cell_images.len());
+        if !rotated {
+            // Preserve a deterministic direct command control. The overlay can occlude its own
+            // unrotated button at this geometry, so do not count an inert frame as a rejection.
+            a.pic_embed_in_cell(0);
+        } else {
+            let mut t = 0.;
+            let mut draw = |h: &mut Harness, ev| {
+                t += 0.06;
+                h.run(t, ev)
+            };
+            for _ in 0..5 {
+                let _ = draw(&mut h, vec![]);
+            }
+            let labels = |out: &egui::FullOutput| {
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(text) => Some((
+                            text.galley.text().to_owned(),
+                            text.pos + text.galley.size() * 0.5,
+                        )),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let pos = labels(&draw(&mut h, vec![]))
+                .into_iter()
+                .filter(|(s, _)| s == "嵌入单元格")
+                .map(|(_, p)| p)
+                .last()
+                .unwrap();
+            let _ = draw(&mut h, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = draw(
+                    &mut h,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            if occupied {
+                for _ in 0..4 {
+                    let _ = draw(&mut h, vec![]);
+                }
+                let rendered = labels(&draw(&mut h, vec![]));
+                let msg = rendered
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    msg.contains("C7") && msg.contains("6*7"),
+                    "no evidence of an overwrite prompt: {msg}"
+                );
+                let cancel = rendered.iter().find(|(s, _)| s == "取消").unwrap().1;
+                let _ = draw(&mut h, vec![egui::Event::PointerMoved(cancel)]);
+                for pressed in [true, false] {
+                    let _ = draw(
+                        &mut h,
+                        vec![egui::Event::PointerButton {
+                            pos: cancel,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+                let after = labels(&draw(&mut h, vec![]));
+                assert!(!after.iter().any(|(s, _)| s == "取消"));
+            }
+        }
+        let a = &mut h.app;
+        if occupied {
+            assert_eq!((a.undo.depth(), a.doc_gen, a.wb.cell_images.len()), before);
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            assert_eq!(
+                a.wb.sheet(0)
+                    .formula_of(r, 2)
+                    .unwrap()
+                    .trim_start_matches('='),
+                "6*7"
+            );
+        } else {
+            assert!(a.wb.sheet(0).pictures.is_empty());
+            assert!(
+                a.wb.sheet(0)
+                    .formula_of(r, 2)
+                    .is_some_and(|f| f.contains("DISPIMG"))
+            );
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            assert_eq!(a.wb.sheet(0).value(r, 2), Value::Empty);
+        }
+    }
+}
+
+#[test]
+fn picture_acceptance_uses_only_the_unchanged_visual_anchor_and_rechecks_the_picture() {
+    use sheetcore::{Cell, Value};
+    let env = TestEnv::new("m2x04-picture-accept");
+    let _language = env.chinese_controls();
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("band.png");
+    image::RgbaImage::from_pixel(80, 20, image::Rgba([0u8, 150, 220, 255]))
+        .save(&path)
+        .unwrap();
+    for change in ["none", "new-input", "new-picture"] {
+        let mut h = Harness::new();
+        let a = &mut h.app;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+            6,
+            2,
+            Cell {
+                value: Value::Number(42.),
+                formula: Some("=6*7".into()),
+            },
+        );
+        crate::cell_shift_band_tests::select(a, (8, 2, 8, 2));
+        a.insert_picture_file(&path);
+        a.pic_rotate_90(0);
+        let prior = (a.undo.depth(), a.doc_gen, a.wb.cell_images.len());
+        a.request_pic_embed(0);
+        assert!(a.dialogs.collab_chart_app.embed_prompt.is_some());
+        let mut t = 0.;
+        let mut frame = |h: &mut Harness, events| {
+            t += 0.06;
+            h.run(t, events)
+        };
+        for _ in 0..5 {
+            let _ = frame(&mut h, vec![]);
+        }
+        let accept = frame(&mut h, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "覆盖" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("occupied target requires explicit acceptance");
+        let _ = frame(&mut h, vec![egui::Event::PointerMoved(accept)]);
+        let _ = frame(
+            &mut h,
+            vec![egui::Event::PointerButton {
+                pos: accept,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Fixture change between press/release without an artificial generation bump.
+        if change == "new-input" {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut h.app.wb, 0).set(
+                6,
+                2,
+                Cell {
+                    value: Value::Number(91.),
+                    formula: None,
+                },
+            );
+        }
+        if change == "new-picture" {
+            let mut pictures = h.app.wb.sheet(0).pictures.clone();
+            pictures[0].name.push_str(" changed");
+            h.app.wb.preview_sheet_pictures(0, pictures);
+        }
+        let _ = frame(
+            &mut h,
+            vec![egui::Event::PointerButton {
+                pos: accept,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let a = &mut h.app;
+        assert!(a.dialogs.collab_chart_app.embed_prompt.is_none());
+        if change == "none" {
+            assert_eq!(a.undo.depth().0, prior.0.0 + 1);
+            assert!(a.wb.sheet(0).pictures.is_empty());
+            assert!(
+                a.wb.sheet(0)
+                    .formula_of(6, 2)
+                    .is_some_and(|f| f.contains("DISPIMG"))
+            );
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            assert_eq!(
+                a.wb.sheet(0)
+                    .formula_of(6, 2)
+                    .unwrap()
+                    .trim_start_matches('='),
+                "6*7"
+            );
+        } else {
+            assert_eq!((a.undo.depth(), a.doc_gen, a.wb.cell_images.len()), prior);
+            assert_eq!(a.wb.sheet(0).pictures.len(), 1);
+            if change == "new-input" {
+                assert_eq!(a.wb.sheet(0).value(6, 2), Value::Number(91.));
+            } else {
+                assert!(a.wb.sheet(0).pictures[0].name.ends_with(" changed"));
+                assert_eq!(
+                    a.wb.sheet(0)
+                        .formula_of(6, 2)
+                        .unwrap()
+                        .trim_start_matches('='),
+                    "6*7"
+                );
+            }
+        }
+    }
+}

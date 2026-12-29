@@ -1200,7 +1200,9 @@ impl SheetApp {
             return;
         }
         let mut keys = sheetcore::undo::rect_keys(r1, c1, last_row, last_col);
-        keys.extend(op.affected_formula_positions(sh, &sh.name));
+        let affected = op.affected_formula_positions(sh, &sh.name);
+        let rewrites_local_formula = !affected.is_empty();
+        keys.extend(affected);
         keys.sort_unstable();
         keys.dedup();
         let label = if insert {
@@ -1213,6 +1215,14 @@ impl SheetApp {
         }
         if self.net.is_some() {
             self.request_room_shift(si, op);
+            return;
+        }
+        if !self.doc.collab.room_lost
+            && !self.has_external_ref_candidates()
+            && !rewrites_local_formula
+            && op.has_empty_ray_and_no_foreign_targets(&self.wb, si)
+        {
+            self.status = "所选方向没有需要移动的内容或引用".into();
             return;
         }
         let focus = (si, self.sel.0, self.sel.1);

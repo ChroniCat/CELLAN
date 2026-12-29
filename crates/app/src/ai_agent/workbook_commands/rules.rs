@@ -287,7 +287,15 @@ impl RulePlan {
             }
             Self::Validation(rule) => {
                 let describe = |d: &DataValidation| {
-                    format!("{} {} {} {}", d.kind.label(), d.op.label(), d.f1, d.f2)
+                    format!(
+                        "{}，多选：{}，允许空白：{}，{} {} {}",
+                        d.kind.label(),
+                        if d.multi_select { "是" } else { "否" },
+                        if d.allow_blank { "是" } else { "否" },
+                        d.op.label(),
+                        d.f1,
+                        d.f2
+                    )
                 };
                 let rules: Vec<_> = sh
                     .dv

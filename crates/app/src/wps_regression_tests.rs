@@ -9792,3 +9792,111 @@ fn autosum_protected_sheet_allows_locked_source_into_unlocked_dest_and_blocks_lo
     assert_eq!(app_deps.wb.sheet(0).formula_of(5, 0), None);
     assert!(app_deps.status.contains("依赖图"), "status={}", app_deps.status);
 }
+
+#[test] // #1206
+fn split_checked_delimiters_and_execution_use_the_same_set() {
+    use egui::{
+        Event as E, Modifiers as M,
+        accesskit::{Role, Toggled},
+    };
+    let env = crate::test_env::TestEnv::new("m2x04-split");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _language = env.chinese_controls();
+    for (n, (primary, extra, comma)) in [
+        ("", ";", false),
+        (";", "", false),
+        (",;", "", true),
+        (",", ";", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut a = wps_app(&ctx);
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.app.prefs.backup_enabled = false;
+        crate::cell_shift_band_tests::select(&mut a, (0, 0, 0, 0));
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+            0,
+            0,
+            sheetcore::wps_data::text_cell("x,y;z"),
+        );
+        a.dialogs.data.data_dlg = Some(DataDlg {
+            tab: 1,
+            header: false,
+            delim: primary.into(),
+            extra_delims: extra.into(),
+            destination: "D1".into(),
+            ..Default::default()
+        });
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut render = |a: &mut SheetApp, events: Vec<E>| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut frame),
+            )
+        };
+        for _ in 0..8 {
+            let _ = render(&mut a, vec![]);
+        }
+        let out = render(&mut a, vec![]);
+        for (delim, on) in [("分号", true), ("逗号", comma)] {
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let item = nodes
+                .iter()
+                .find(|(_, v)| {
+                    v.role() == Role::CheckBox && v.label().is_some_and(|s| s.contains(delim))
+                })
+                .unwrap();
+            assert_eq!(
+                item.1.toggled(),
+                Some(if on { Toggled::True } else { Toggled::False })
+            );
+        }
+        let pos = dialog_control(&out, Role::Button, "执行").center();
+        let _ = render(&mut a, vec![E::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = render(
+                &mut a,
+                vec![
+                    E::PointerMoved(pos),
+                    E::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: M::NONE,
+                    },
+                ],
+            );
+        }
+        for _ in 0..12 {
+            let _ = render(&mut a, vec![]);
+        }
+        let read = |w: &sheetcore::Workbook| [3, 4, 5].map(|c| w.display_cell(0, 0, c).to_string());
+        let want = if comma {
+            ["x", "y", "z"]
+        } else {
+            ["x,y", "z", ""]
+        };
+        assert_eq!(read(&a.wb), want);
+        let file = env.path(&format!("split-{n}.xlsx"));
+        sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+        env.retain_xlsx(
+            &format!("04-{}", file.file_stem().unwrap().to_str().unwrap()),
+            &file,
+        );
+        assert_eq!(read(&sheetcore::xlsx::load(&file).unwrap()), want);
+        assert!(a.apply_undo(false));
+        assert_eq!(read(&a.wb), ["", "", ""]);
+    }
+}

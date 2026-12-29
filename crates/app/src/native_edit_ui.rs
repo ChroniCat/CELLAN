@@ -4,6 +4,15 @@ use sheetcore::structural::Structural;
 pub(super) enum AxisEdit {
     Structural(Structural),
     DeleteVisibleRows(u32, u32),
+    DeleteIntervals {
+        is_col: bool,
+        intervals: Vec<(u32, u32)>,
+    },
+    InsertPositions {
+        is_col: bool,
+        positions: Vec<u32>,
+        label: String,
+    },
 }
 
 pub(super) struct PrivatePartEdit {
@@ -87,6 +96,16 @@ impl SheetApp {
         match pending.action {
             AxisEdit::Structural(op) => self.structural(op),
             AxisEdit::DeleteVisibleRows(first, last) => self.delete_rows_range(first, last),
+            AxisEdit::DeleteIntervals { is_col, intervals } => {
+                crate::structural_ops::delete_axis_intervals(self, is_col, intervals);
+            }
+            AxisEdit::InsertPositions {
+                is_col,
+                positions,
+                label,
+            } => {
+                crate::structural_ops::execute_multi_insert_axis(self, is_col, positions, label);
+            }
         }
     }
 }
@@ -101,6 +120,76 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn confirmed_disjoint_axis_edit_uses_the_frozen_bands_only_in_its_current_owner() {
+        use crate::test_env::{FixtureSheets, TestEnv};
+        use sheetcore::{Cell, Value};
+        let env = TestEnv::new("axis-edit-confirmation");
+        env.sc("SC_AUTO_SHARE", "0");
+        for stale in ["owner", "sheet", "generation", ""] {
+            for insert in [true, false] {
+                let ctx = egui::Context::default();
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                a.workspace.has_open_workbook = true;
+                a.workspace.show_start = false;
+                a.app.autosave = false;
+                a.app.prefs.backup_enabled = false;
+                a.doc.collab.auto_share = false;
+                a.wb.fixture_sheet_mut(0).set(
+                    5,
+                    5,
+                    Cell {
+                        value: Value::Number(91.),
+                        formula: None,
+                    },
+                );
+                let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+                let pending = PrivatePartEdit {
+                    owner: a.doc_uid.wrapping_add(u64::from(stale == "owner")),
+                    sheet: a
+                        .wb
+                        .sheet(0)
+                        .identity
+                        .wrapping_add(u64::from(stale == "sheet")),
+                    generation: a.doc_gen.wrapping_add(u64::from(stale == "generation")),
+                    action: if insert {
+                        AxisEdit::InsertPositions {
+                            is_col: false,
+                            positions: vec![1, 3],
+                            label: "插入行".into(),
+                        }
+                    } else {
+                        AxisEdit::DeleteIntervals {
+                            is_col: false,
+                            intervals: vec![(1, 1), (3, 3)],
+                        }
+                    },
+                };
+                crate::cell_shift_band_tests::select(
+                    &mut a,
+                    (8, 0, 8, sheetcore::sync::MAX_COLS - 1),
+                );
+                if stale.is_empty() {
+                    a.apply_confirmed_native_edit(pending);
+                    assert_eq!(
+                        a.wb.sheet(0).value(if insert { 7 } else { 3 }, 5),
+                        Value::Number(91.),
+                        "{}",
+                        a.status
+                    );
+                    assert_eq!(a.undo.depth(), (before.0.0 + 1, 0));
+                } else {
+                    a.dialogs.security.native_edit_dialog = Some(pending);
+                    let _ = ctx.run(Default::default(), |ctx| a.draw_native_edit_dialog(ctx));
+                    assert!(a.dialogs.security.native_edit_dialog.is_none());
+                    assert!(a.tasks.private_part_edit_consent.is_none());
+                    assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+                    assert_eq!(a.wb.sheet(0).value(5, 5), Value::Number(91.));
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires a private WPS automation instance"]
@@ -123,6 +212,7 @@ mod tests {
         office_compat::enable();
         let mut app = SheetApp::new_with_context(&egui::Context::default(), None);
         app.wb = xlsx::load(&path).unwrap();
+        check_first_native_axis_commands(&app.wb);
         let old = app.wb.sheet(0).value(0, 0);
         assert!(!matches!(old, sheetcore::Value::Empty));
         app.structural(Structural::InsertRows { at: 0, n: 1 });
@@ -154,6 +244,90 @@ mod tests {
         assert_eq!(bytes, data);
         if has_named_streams {
             assert_eq!(std::fs::read(metadata_stream).unwrap(), b"archive id");
+        }
+    }
+
+    // Reuse the workbook with the original container and a synthetic private attachment.
+    fn check_first_native_axis_commands(w: &sheetcore::Workbook) {
+        use sheetcore::{
+            Cell, Value,
+            sync::{MAX_COLS, MAX_ROWS},
+        };
+        assert!(
+            w.office_source
+                .as_ref()
+                .is_some_and(|s| s.has_private_parts())
+        );
+        for cols in [false, true] {
+            for delete in [false, true] {
+                for multi in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut a = SheetApp::new_with_context(&ctx, None);
+                    a.workspace.has_open_workbook = true;
+                    a.workspace.show_start = false;
+                    a.app.autosave = false;
+                    a.app.prefs.backup_enabled = false;
+                    a.doc.collab.auto_share = false;
+                    a.wb = w.clone();
+                    let band = |i| {
+                        if cols {
+                            (0, i, MAX_ROWS - 1, i)
+                        } else {
+                            (i, 0, i, MAX_COLS - 1)
+                        }
+                    };
+                    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                        5,
+                        5,
+                        Cell {
+                            value: Value::Number(91.),
+                            formula: None,
+                        },
+                    );
+                    crate::cell_shift_band_tests::select(&mut a, band(1));
+                    if multi {
+                        a.doc.view.extra_sel.push(band(3));
+                        a.doc.view.bump_extra_sel_rev();
+                    }
+                    let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+                    let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+                    let key = if delete {
+                        egui::Key::Minus
+                    } else {
+                        egui::Key::Plus
+                    };
+                    let input = egui::RawInput {
+                        modifiers,
+                        events: vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                        }],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| a.handle_keys(ctx));
+                    assert!(a.tasks.private_part_edit_consent.is_none());
+                    assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+                    assert_eq!(a.wb.sheet(0).value(5, 5), Value::Number(91.));
+                    let pending=a.dialogs.security.native_edit_dialog.take()
+                        .unwrap_or_else(||panic!("missing native warning cols={cols}, delete={delete}, multi={multi}, {}",a.status));
+                    // Change what is selected before consuming the original, frozen command.
+                    crate::cell_shift_band_tests::select(&mut a, band(8));
+                    a.apply_confirmed_native_edit(pending);
+                    let n = if multi { 2 } else { 1 };
+                    let i = if delete { 5 - n } else { 5 + n };
+                    let (r, c) = if cols { (5, i) } else { (i, 5) };
+                    assert_eq!(
+                        a.wb.sheet(0).value(r, c),
+                        Value::Number(91.),
+                        "{}",
+                        a.status
+                    );
+                    assert_eq!(a.undo.depth(), (before.0.0 + 1, 0));
+                }
+            }
         }
     }
 }

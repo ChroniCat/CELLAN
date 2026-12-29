@@ -41,7 +41,7 @@ pub enum Issue {
 impl Issue {
     pub const ALL: [Self; 4] = [Self::Differ, Self::Single, Self::Duplicate, Self::NoKey];
 
-    /// 原表标色和结果表共用的底色。特意避开常用色板，再次核对时才认得出上次标的颜色。
+    /// 原表标色和结果表共用底色。颜色只用于显示，不能单独证明本格由工具写入。
     pub fn fill(self) -> [u8; 3] {
         match self {
             Self::Differ => [255, 224, 158],
@@ -74,6 +74,78 @@ pub struct Mark {
     pub issue: Option<Issue>,
 }
 
+/// One immutable local receipt per sheet. Coordinates use the same ordering as
+/// the final mark list. Never claim an unchanged fill merely because it matches.
+#[derive(Debug)]
+pub(crate) struct OwnedFills {
+    identity: u64,
+    coords: u64,
+    merges: u64,
+    styles: u64,
+    points: std::sync::Arc<Vec<(u32, u32)>>,
+}
+
+impl OwnedFills {
+    fn live(sheet: &Sheet) -> Option<&Self> {
+        sheet.reconciliation.as_deref().filter(|p| {
+            p.identity == sheet.identity
+                && p.coords == sheet.coordinate_revision()
+                && p.merges == sheet.merges_revision()
+                && p.styles == sheet.display_style_revision()
+        })
+    }
+
+    fn install(sheet: &mut Sheet, points: std::sync::Arc<Vec<(u32, u32)>>) {
+        sheet.reconciliation = (!points.is_empty()).then(|| {
+            std::sync::Arc::new(OwnedFills {
+                identity: sheet.identity,
+                coords: sheet.coordinate_revision(),
+                merges: sheet.merges_revision(),
+                styles: sheet.display_style_revision(),
+                points,
+            })
+        });
+    }
+
+    fn next(
+        sheet: &Sheet,
+        marks: &[Mark],
+        check: &dyn Fn(usize) -> Result<()>,
+    ) -> Result<Option<std::sync::Arc<Vec<(u32, u32)>>>> {
+        let old = Self::live(sheet).map_or(&[][..], |p| p.points.as_slice());
+        // Both inputs are sorted and unique by (col,row). Keep existing
+        // owned highlights for cells whose correct color was already present.
+        let mut next = Vec::with_capacity((old.len() + marks.len()).min(MAX_MARKS));
+        let mut cursor = 0;
+        for (i, m) in marks.iter().enumerate() {
+            check(i)?;
+            let key = (m.col, m.row);
+            while cursor < old.len() && old[cursor] < key {
+                check(cursor)?;
+                if next.len() == MAX_MARKS {
+                    return Ok(None);
+                }
+                next.push(old[cursor]);
+                cursor += 1;
+            }
+            if old.get(cursor) == Some(&key) {
+                cursor += 1;
+            }
+            if m.issue.is_some() {
+                if next.len() == MAX_MARKS {
+                    return Ok(None);
+                }
+                next.push(key);
+            }
+        }
+        if old.len() - cursor > MAX_MARKS - next.len() {
+            return Ok(None);
+        }
+        next.extend_from_slice(&old[cursor..]);
+        Ok(Some(std::sync::Arc::new(next)))
+    }
+}
+
 /// 下标 0 是左表，1 是右表。
 #[derive(Clone, Debug, Default)]
 pub struct ReconcilePlan {
@@ -104,6 +176,24 @@ pub struct ReconcilePlan {
     pub reports_error: Option<String>,
     /// `reports` 使用的样式表
     pub styles: StyleTable,
+    // Prepared in the existing background task. Not bound to a sheet until
+    // the actual style batch is accepted. Foreign and unchanged sides carry none.
+    pending: [Option<(u64, std::sync::Arc<Vec<(u32, u32)>>)>; 2],
+}
+
+impl Workbook {
+    /// Attach after the matching, nonempty, fully applied LOCAL transaction.
+    /// Receipts are not inferred from remote palette identifiers.
+    pub fn acknowledge_local_marks(&mut self, plan: &ReconcilePlan, sheets: [usize; 2]) {
+        for (side, index) in sheets.into_iter().enumerate() {
+            if let Some((identity, points)) = &plan.pending[side]
+                && let Some(sh) = self.sheets.get_mut(index)
+                && *identity == sh.identity
+            {
+                OwnedFills::install(sh, points.clone());
+            }
+        }
+    }
 }
 
 impl ReconcilePlan {
@@ -295,6 +385,7 @@ fn plan_with_marks(
     // 也要记住这个锚点，不能在后面的步骤将它改色或清空。每个 8×8 块只需一个位图。
     let mut seen: [FxHashMap<(u32, u32), u64>; 2] = Default::default();
     let ours = Issue::ALL.map(Issue::fill);
+    let owned = sides.map(OwnedFills::live);
     let mut mark = |side: usize, row: u32, col: u32, issue: Option<Issue>| {
         if !writable[side] {
             return true;
@@ -302,7 +393,10 @@ fn plan_with_marks(
         let (row, col) = anchor(sides[side], row, col);
         let base = sides[side].style_of(row, col);
         let old = book.styles.get(base).fill;
-        if issue.is_none() && !old.is_some_and(|f| ours.contains(&f)) {
+        if issue.is_none()
+            && (!old.is_some_and(|f| ours.contains(&f))
+                || !owned[side].is_some_and(|p| p.points.binary_search(&(col, row)).is_ok()))
+        {
             return true;
         }
         let block = seen[side].entry((row / 8, col / 8)).or_default();
@@ -413,11 +507,9 @@ fn plan_with_marks(
                 break;
             }
         }
-        if fits && (0..book.styles.len()).any(|i| {
-            book.styles.get(i as u16).fill.is_some_and(|f| ours.contains(&f))
-        }) {
+        if fits && owned.iter().any(Option::is_some) {
             'stale: for side in 0..2 {
-                if !writable[side] || rows[side].is_empty() {
+                if !writable[side] || owned[side].is_none() || rows[side].is_empty() {
                     continue;
                 }
                 let (first, last) = req.layouts[side].cols;
@@ -437,7 +529,18 @@ fn plan_with_marks(
         for marks in &mut plan.marks {
             marks.sort_unstable_by_key(|m| (m.col, m.row));
         }
-    } else {
+        for (side, marks) in plan.marks.iter().enumerate() {
+            if !marks.is_empty() {
+                let Some(next) = OwnedFills::next(sides[side], marks, &check)? else {
+                    fits = false;
+                    break;
+                };
+                plan.pending[side] = Some((sides[side].identity, next));
+            }
+        }
+    }
+    if !fits {
+        plan.pending = Default::default();
         plan.marks_overflow = true;
         plan.marks = Default::default();
     }
@@ -893,6 +996,7 @@ mod tests {
                     wb.sheets[side].set_style(m.row, m.col, id);
                 }
             }
+            wb.acknowledge_local_marks(&plan, [0, 1]);
         };
         let plan = run(&wb, &req);
         assert_eq!(plan.mark_count(), 2);
@@ -987,6 +1091,8 @@ mod tests {
         assert_eq!(marks(&plan1, 0), [(1, 2, Some(Issue::Differ))]);
         let marked_sid = mark_style(&mut wb.styles, 0, Some(Issue::Differ)).unwrap();
         wb.sheets[0].set_style(1, 2, marked_sid);
+        // Only the left side was painted in this fixture.
+        wb.acknowledge_local_marks(&plan1, [0, usize::MAX]);
 
         // Re-reconcile while still differing: anchor already has Differ fill -> no-op (must NOT emit stale clear for slave (2, 2)).
         let plan_same = run(&wb, &req);
@@ -1067,6 +1173,13 @@ mod final_mark_tests {
         for sh in &mut w.sheets {
             sh.row_styles.set_range(1, 5, sid);
         }
+        // Matching inherited color alone cannot authorize any erasure.
+        let (unowned, _) = plan(&w, 120);
+        assert_eq!((unowned.mark_count(), unowned.marks_overflow), (0, false));
+        for sh in &mut w.sheets {
+            let previous = (0..12).flat_map(|c| (1..=5).map(move |r| (c, r))).collect();
+            OwnedFills::install(sh, std::sync::Arc::new(previous));
+        }
         let (exact, recorded) = plan(&w, 120);
         assert_eq!((exact.issues(), exact.mark_count(), exact.marks_overflow), (0, 120, false));
         assert_eq!(recorded, 120);
@@ -1087,6 +1200,12 @@ mod final_mark_tests {
         let sid = w.styles.intern(CellStyle { fill: Some(Issue::Differ.fill()), ..Default::default() });
         w.sheets[0].merges.push((2, 3, 2, 6));
         w.sheets[0].set_style(2, 3, sid);
+        assert_eq!(
+            plan(&w, 1).0.mark_count(),
+            0,
+            "an unowned matching tint is kept"
+        );
+        OwnedFills::install(&mut w.sheets[0], std::sync::Arc::new(vec![(3, 2)]));
         let (merged, _) = plan(&w, 1);
         assert_eq!((merged.mark_count(), merged.marks_overflow), (1, false));
         let mark = &merged.marks[0][0];

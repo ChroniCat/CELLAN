@@ -1012,3 +1012,63 @@ fn embedding_with_transforms_keeps_the_mirror_image() {
     let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
     assert_eq!([first_pixel("图1"), first_pixel("图4"), first_pixel("图7")], [blue, red, blue]);
 }
+
+#[test] // #1361
+fn match_images_rechecks_header_and_visibility_after_anchor_resolution() {
+    let env = TestEnv::new("m2x04-match");
+    env.sc("SC_AUTO_SHARE", "0");
+    let dir = env.path("photo");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_test_file(&dir, "sku.png", &make_png(2, 2, [27, 45, 82, 255]));
+    for mode in ["plain", "manual", "filter", "header"] {
+        let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let sh = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+        sh.set(0, 0, text_cell("编号"));
+        sh.set(2, 0, text_cell("sku"));
+        if mode != "plain" {
+            sh.merge_range(if mode == "header" { 0 } else { 1 }, 1, 2, 1);
+        }
+        if mode == "manual" {
+            sh.hidden_rows_user.insert(1);
+        }
+        if mode == "filter" {
+            sh.hidden_rows.insert(1);
+        }
+        let opts = MatchInsertOptions {
+            folder: dir.clone(),
+            auto_fit_row_height: false,
+            skip_totals: false,
+            key_col: 0,
+            target_col: 1,
+            header_row: Some(0),
+            skip_header: true,
+            ..Default::default()
+        };
+        let before = (a.doc_gen, a.undo.depth(), a.wb.cell_images.len());
+        let p = spawn_match_preview_job(&a.wb, false, 0, opts.clone())
+            .wait()
+            .unwrap();
+        if mode == "plain" {
+            assert_eq!(p.matched_count, 1);
+            let stamp =
+                SheetCommitStamp::capture(a.doc_uid, a.workspace.wb_epoch, &a.wb, 0).unwrap();
+            let ready = spawn_match_decode_job(&a.wb, stamp, &p, opts, false)
+                .wait()
+                .unwrap();
+            a.commit_prepared_match_images(ready).unwrap();
+            assert!(a.wb.sheet(0).formula_of(2, 1).is_some());
+            assert!(a.apply_undo(false));
+        } else {
+            assert_eq!(p.matched_count, 0, "{mode}");
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.cell_images.len()), before);
+        }
+        for r in 0..3 {
+            assert!(a.wb.sheet(0).formula_of(r, 1).is_none());
+        }
+    }
+}

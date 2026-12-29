@@ -353,6 +353,17 @@ pub fn plan_lookup(
         };
         plan.matched += 1;
         for (i, &(from, col, fresh)) in columns.iter().enumerate() {
+            // A physical key may live in an output column if both share a
+            // merged anchor. "Overwrite" never grants writes to the key.
+            if !dst.merges.is_empty()
+                && req
+                    .keys
+                    .iter()
+                    .any(|&(key_col, _)| anchor(dst, row, key_col) == (row, col))
+            {
+                plan.kept += 1;
+                continue;
+            }
             let (sr, sc) = anchor(src, from_row, from);
             let value = src.value(sr, sc);
             if is_blank(&value) {

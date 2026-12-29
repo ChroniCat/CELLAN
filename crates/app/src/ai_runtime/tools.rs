@@ -174,21 +174,7 @@ pub fn register_builtin_tools(router: &ToolRouter, skills: Arc<SkillRegistry>) {
     router.register(Arc::new(LoadSkillTool { skills }));
 
     // 3. Unified apply_workbook_patch + 12 thin compatibility adapters (13)
-    for kind in [
-        PatchToolKind::ApplyWorkbookPatch,
-        PatchToolKind::SetCells,
-        PatchToolKind::FillFormulaRange,
-        PatchToolKind::StyleRange,
-        PatchToolKind::ManageSheet,
-        PatchToolKind::DataOperation,
-        PatchToolKind::ManageComments,
-        PatchToolKind::ManageChart,
-        PatchToolKind::ManagePivot,
-        PatchToolKind::SetFilter,
-        PatchToolKind::SetConditionalFormat,
-        PatchToolKind::SetValidation,
-        PatchToolKind::EditStructure,
-    ] {
+    for kind in PATCH_TOOLS {
         router.register(Arc::new(PatchTool { kind }));
     }
 
@@ -625,6 +611,61 @@ enum PatchToolKind {
     SetConditionalFormat,
     SetValidation,
     EditStructure,
+}
+
+const PATCH_TOOLS: [PatchToolKind; 13] = [
+    PatchToolKind::ApplyWorkbookPatch,
+    PatchToolKind::SetCells,
+    PatchToolKind::FillFormulaRange,
+    PatchToolKind::StyleRange,
+    PatchToolKind::ManageSheet,
+    PatchToolKind::DataOperation,
+    PatchToolKind::ManageComments,
+    PatchToolKind::ManageChart,
+    PatchToolKind::ManagePivot,
+    PatchToolKind::SetFilter,
+    PatchToolKind::SetConditionalFormat,
+    PatchToolKind::SetValidation,
+    PatchToolKind::EditStructure,
+];
+
+#[derive(Default)]
+pub(super) struct BatchSheetUse {
+    pub switches_sheet: bool,
+    pub needs_previous_sheet: bool,
+}
+
+// Do not clone large edit arrays. Only the batch-local dependency is interesting;
+// the normal typed parser still decides whether a command is valid.
+pub(super) fn batch_sheet_use(tool: &str, args: &JsonValue) -> BatchSheetUse {
+    let mut uses = BatchSheetUse::default();
+    let Some(kind) = PATCH_TOOLS
+        .into_iter()
+        .find(|&kind| (PatchTool { kind }).name() == tool)
+    else {
+        return uses;
+    };
+    let mut observe = |management: bool, args: &JsonValue| {
+        let text = |key: &str| args.get(key).and_then(JsonValue::as_str).map(str::trim);
+        if management {
+            uses.switches_sheet |= text("action").or_else(|| text("op")) == Some("switch");
+        } else if !uses.switches_sheet && text("sheet").is_none_or(str::is_empty) {
+            uses.needs_previous_sheet = true;
+        }
+    };
+    if kind == PatchToolKind::ApplyWorkbookPatch {
+        if let Some(ops) = args.get("ops").and_then(JsonValue::as_array) {
+            for op in ops {
+                observe(
+                    op.get("op").and_then(JsonValue::as_str).map(str::trim) == Some("manage_sheet"),
+                    op,
+                );
+            }
+        }
+    } else {
+        observe(kind == PatchToolKind::ManageSheet, args);
+    }
+    uses
 }
 
 struct PatchTool {
@@ -1073,6 +1114,9 @@ fn patch_clears_existing_non_blank_cells(
     patch: &WorkbookPatch,
     preview: &PatchPreview,
 ) -> bool {
+    if let Some(clear) = preview.clears_non_blank {
+        return clear;
+    }
     if preview.overwritten_non_blank_cells == 0 {
         return false;
     }
@@ -1126,7 +1170,6 @@ fn patch_clears_existing_non_blank_cells(
                 entry.row == r
                     && entry.col == c
                     && !entry.before.is_empty()
-                    && !entry.before.starts_with(" [")
             }) {
                 return true;
             }
@@ -2031,7 +2074,11 @@ impl RunPythonTool {
                     .and_then(JsonValue::as_array)
                 {
                     undo_ids = ids.iter().filter_map(JsonValue::as_u64).collect();
-                    mutated_workbook = !undo_ids.is_empty();
+                    mutated_workbook = !undo_ids.is_empty()
+                        || outcome
+                            .slice_report
+                            .as_ref()
+                            .is_some_and(|report| report["mutated_workbook"] == true);
                 }
             }
             (false, Some(_)) => {}
@@ -2039,6 +2086,11 @@ impl RunPythonTool {
 
         let summary = if outcome.ok {
             format!("Python 脚本执行完成：{summary_label}")
+        } else if mutated_workbook {
+            format!(
+                "Python 部分已写入，执行中止：{}",
+                outcome.error.as_deref().unwrap_or(&summary_label)
+            )
         } else if let Some(ref err) = outcome.error {
             format!("Python 脚本执行失败：{err}")
         } else {
@@ -3086,6 +3138,7 @@ mod tests {
                 summary: patch.summary.clone(),
                 risk: patch.max_risk_hint(),
                 overwritten_non_blank_cells: self.overwritten_cells,
+                clears_non_blank: None,
                 requires_private_parts_consent: self.requires_private_parts_consent,
                 sheet_previews: vec![SheetPatchPreview {
                     sheet_idx: 0,

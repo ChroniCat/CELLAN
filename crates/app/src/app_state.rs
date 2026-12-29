@@ -809,6 +809,8 @@ pub(crate) struct EditorSessionState {
     pub(crate) wiz_pick_armed: bool,
     /// Ctrl+Shift+Enter 的下一次提交按数组公式处理
     pub(crate) cse_pending: bool,
+    /// Taken on entry to the same synchronous confirmation, including its early returns.
+    pub(crate) reviewed_array: Option<Box<crate::cell_edit::CseReview>>,
     /// 编辑栏展开与自定义高度（点击展开默认自动适配公式全部内容，底边拖拽则锁定手动高度）
     pub(crate) fx_expanded: bool,
     pub(crate) fx_bar_height: f32,
@@ -1599,6 +1601,7 @@ pub(crate) struct CollabChartAppDialogsState {
     pub(crate) options_dlg_tab: u8,
     pub(crate) name_onboarding: Option<NameOnboardingDialog>,
     pub(crate) delete_sheet_confirm: Option<DeleteSheetConfirm>,
+    pub(crate) embed_prompt: Option<Box<crate::canvas_objects::EmbedPrompt>>,
 }
 
 /// 8. 全部对话框状态集合（10 子域，合计 157 字段）。
@@ -1734,6 +1737,7 @@ impl DialogsState {
         self.collab_chart_app.members_join_error = None;
         self.collab_chart_app.name_onboarding = None;
         self.collab_chart_app.delete_sheet_confirm = None;
+        self.collab_chart_app.embed_prompt = None;
     }
 }
 

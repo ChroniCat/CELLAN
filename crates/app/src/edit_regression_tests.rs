@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod m204_validation;
+mod m204_visible;
+mod m2x04;
+
 fn app() -> Box<SheetApp> {
     // Start with an empty thread-local clipboard for each case.
     crate::clear_test_clipboard();
@@ -17584,7 +17588,6 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     app.sel_end = (3, 2);
     let s1_id = app.wb.sheets[0].identity;
 
-    // 1) Append Sheet2
     app.add_sheet();
     assert_eq!(app.wb.sheets.len(), 2);
     assert_eq!(app.sheet_idx, 1);
@@ -17668,12 +17671,10 @@ fn phase3_tx_sheet_tab_rename_move_copy_delete_undo_redo_preserves_views_and_for
     );
     assert_eq!(app.wb.sheet(1).value(0, 0), Value::Number(84.0));
 
-    // Undo Append -> back to single sheet, sheet_idx clamped to 0.
     assert!(app.apply_undo(false), "{}", app.status);
     assert_eq!(app.wb.sheets.len(), 1);
     assert_eq!(app.sheet_idx, 0);
 
-    // Redo full chain (Append -> Rename -> Move -> Copy -> Delete).
     for step in 0..5 {
         assert!(app.apply_undo(true), "redo step {step} failed: {}", app.status);
     }
@@ -30548,4 +30549,16 @@ fn an_empty_accessibility_result_cannot_explain_a_new_default_sheet_as_clean() {
             .any(|v| v.sheet == 1 && v.kind == sheetcore::a11y::IssueKind::DefaultSheetName)
     );
     assert_eq!(a.undo.depth(), depth);
+}
+
+// Retain additional sentinel stages at the exact moment under test.
+// This helper is part of edit_regression_tests.rs only. An ordinary non-export
+// run preserves the original script's cost, in particular for the million rows.
+pub(crate) fn m204_probe_file(env: &crate::test_env::TestEnv, w: &sheetcore::Workbook, key: &str) {
+    if std::env::var_os("CELLAN_TEST_XLSX_PACK").is_none() {
+        return;
+    }
+    let p = env.path(&format!("extra-{key}.xlsx"));
+    sheetcore::xlsx::save_atomic(&p, w).expect("retained synthetic workbook");
+    env.retain_xlsx(&format!("04-{key}"), &p);
 }

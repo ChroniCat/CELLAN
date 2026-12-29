@@ -1166,38 +1166,13 @@ impl SheetApp {
         rect: (u32, u32, u32, u32),
         rule: Option<dv::DataValidation>,
     ) -> Result<bool, String> {
-        if !self.can_paste_validations(true) {
-            return Err(if self.status.is_empty() {
+        self.try_replace_validation_rules(&[rect], rule, "设置数据验证").map_err(|()| {
+            if self.status.is_empty() {
                 "无法更改数据验证".into()
             } else {
                 self.status.clone()
-            });
-        }
-        if rule.is_none() {
-            let norm = (
-                rect.0.min(rect.2),
-                rect.1.min(rect.3),
-                rect.0.max(rect.2),
-                rect.1.max(rect.3),
-            );
-            let has_intersecting = self.wb.sheet(self.sheet_idx).dv.iter().any(|d| {
-                d.ranges.iter().any(|&(r1, c1, r2, c2)| {
-                    r1 <= norm.2 && norm.0 <= r2 && c1 <= norm.3 && norm.1 <= c2
-                })
-            });
-            if !has_intersecting {
-                return Ok(false);
             }
-        }
-        if self.replace_validation_rule(rect, rule) {
-            Ok(true)
-        } else {
-            Err(if self.status.is_empty() {
-                "无法更改数据验证".into()
-            } else {
-                self.status.clone()
-            })
-        }
+        })
     }
 
     pub(crate) fn replace_validation_rule_labeled(
@@ -1220,55 +1195,57 @@ impl SheetApp {
         rule: Option<dv::DataValidation>,
         set_label: &str,
     ) -> bool {
+        // An accepted unchanged rule still permits an explicitly requested
+        // multiselect export. The checked caller needs the actual change bit.
+        let setting = rule.is_some();
+        self.try_replace_validation_rules(rects, rule, set_label)
+            .is_ok_and(|changed| changed || setting)
+    }
+
+    fn try_replace_validation_rules(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        rule: Option<dv::DataValidation>,
+        set_label: &str,
+    ) -> Result<bool, ()> {
         let clean_rects = disjoint_rects(rects);
-        if clean_rects.is_empty() {
-            return false;
-        }
-        if !self.can_paste_validations(true) {
-            return false;
+        if clean_rects.is_empty() || !self.can_paste_validations(true) {
+            return Err(());
         }
         let room_original = self.room_paste_original(true);
         let si = self.sheet_idx;
-        let before_dv = self.wb.sheet(si).dv.clone();
-        let sheet = self.wb.sheet_mut(si);
-        for &rect in &clean_rects {
-            crate::clipboard::CopiedValidations::remove_from_source(sheet, rect, None, None);
-        }
-        let carved_any = before_dv != sheet.dv;
+        let mut after_dv =
+            crate::clipboard::CopiedValidations::outside_selection(self.wb.sheet(si), &clean_rects);
         let label = if let Some(mut rule) = rule {
             rule.ranges = clean_rects.clone();
-            sheet.dv.push(rule);
+            after_dv.push(rule);
             set_label
-        } else if !carved_any {
-            return false;
         } else {
             "清除数据验证"
         };
-        sheet.dv_dirty = true;
+        let edit = self.wb.replace_rule_sets(si, None, Some(after_dv));
+        if edit.dv.is_none() {
+            return Ok(false);
+        }
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
                 self.editor.last_fill = None;
             }
-            return submitted;
+            return if submitted { Ok(true) } else { Err(()) };
         }
-        let after_dv = sheet.dv.clone();
         self.editor.last_fill = None;
         self.caches.invalid_gen = u64::MAX;
         self.commit_meta_tx(
             label,
             (si, clean_rects[0].0, clean_rects[0].1),
-            sheetcore::undo::MetaEdit {
-                sheet: si,
-                dv: Some((before_dv, after_dv)),
-                ..Default::default()
-            },
+            edit,
             sheetcore::tx::RecalcScope::None,
             false,
             Vec::new(),
         );
         self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::DV);
-        true
+        Ok(true)
     }
 
     pub(crate) fn clear_validation_rects(&mut self, rects: &[(u32, u32, u32, u32)]) -> bool {
@@ -1315,6 +1292,79 @@ impl SheetApp {
         );
         self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::DV);
         true
+    }
+
+    /// Resolve the affected metadata before authorizing either change. Single-kind
+    /// selections keep the existing room and compatibility paths.
+    pub(crate) fn clear_selected_rules(&mut self) {
+        let rects = disjoint_rects(&self.sel_rects());
+        let si = self.sheet_idx;
+        let intersects = |&(r, c, s, t): &(u32, u32, u32, u32)| {
+            rects
+                .iter()
+                .any(|&(a, b, x, y)| r <= x && c <= y && s >= a && t >= b)
+        };
+        let sh = self.wb.sheet(si);
+        let cf = sh.cf.blocks.iter().any(|b| b.ranges.iter().any(intersects));
+        let dv = sh.dv.iter().any(|b| b.ranges.iter().any(intersects));
+        match (cf, dv) {
+            (false, false) => {
+                self.status = "所选范围没有条件格式或数据验证".into();
+                return;
+            }
+            (true, false) => {
+                self.clear_cf();
+                return;
+            }
+            (false, true) => {
+                if self.clear_validation_rects(&rects) && self.net.is_none() {
+                    self.status = "已清除所选范围的数据验证".into();
+                }
+                return;
+            }
+            (true, true) => {}
+        }
+        let label = "清除条件格式与数据验证";
+        if self.waiting_for_shared_snapshot()
+            || self.prot_denied(sheetcore::protection::ProtOp::FormatCells, label)
+            || !self.can_paste_validations(true)
+        {
+            return;
+        }
+        if self.doc.collab.room_lost
+            || self
+                .net
+                .as_ref()
+                .is_some_and(|net| !net.supports_conditional_paste())
+        {
+            self.set_status_warn("当前协作会话不支持同时清除两类规则，未修改");
+            return;
+        }
+        let original = self.room_paste_original(true);
+        let sheet = self.wb.sheet(si);
+        let mut cf = sheet.cf.clone();
+        Self::subtract_cf_selection(&mut cf, &rects);
+        let dv = crate::clipboard::CopiedValidations::outside_selection(sheet, &rects);
+        let edit = self.wb.replace_rule_sets(si, Some(cf), Some(dv));
+        if let Some(original) = original {
+            if self.submit_room_paste(original, false, false) {
+                self.editor.last_fill = None;
+            }
+            return;
+        }
+        self.editor.last_fill = None;
+        self.caches.invalid_gen = u64::MAX;
+        self.commit_meta_tx(
+            label,
+            (si, self.sel.0, self.sel.1),
+            edit,
+            sheetcore::tx::RecalcScope::None,
+            false,
+            Vec::new(),
+        );
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::DV);
+        self.invalidate_render_caches_with(crate::grid_render_cache::RenderCacheInvalidation::CF);
+        self.status = "已清除所选范围的条件格式与数据验证".into();
     }
 
     pub(super) fn validation_generation(&mut self) -> u64 {
@@ -1559,6 +1609,27 @@ impl SheetApp {
             && dv::cached_list_set_wb(&self.wb, si, rule, r, c).is_some_and(|set| set.contains(raw))
     }
 
+    fn plan_cascade_clear(
+        &mut self,
+        si: usize,
+        changes: &[(u32, u32, Value)],
+        label: &str,
+    ) -> (Vec<(u32, u32)>, usize) {
+        use sheetcore::cascade_dv::{CascadePreview, ParentChanges};
+        let Some(preview) = CascadePreview::new(&self.wb, si, ParentChanges::Values(changes))
+        else {
+            return Default::default();
+        };
+        let status = self.status.clone();
+        let planned = preview.plan(|r, c| {
+            let req =
+                crate::tx_exec::AccessRequirements::for_sheet(si).with_content_rect((r, c, r, c));
+            self.preflight_access(&req, label).is_ok()
+        });
+        self.status = status;
+        planned
+    }
+
     /// Commit a single cell edit together with auto-clearing any stale downstream cascade cells
     /// in ONE atomic single-step transaction (preserving sheet protection & collab locks).
     /// `style` is the format derived from the typed input, which needs no format permission.
@@ -1572,29 +1643,18 @@ impl SheetApp {
         label: &str,
     ) -> Result<(usize, usize), ()> {
         let si = self.sheet_idx;
-        let stale = sheetcore::cascade_dv::preview_cell_value_for_cascade(&self.wb, si, r, c, &cell)
-            .map(|v| sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &[(r, c, v)]))
+        let new_parent =
+            sheetcore::cascade_dv::preview_cell_value_for_cascade(&self.wb, si, r, c, &cell);
+        let (stale, skipped_locked) = new_parent
+            .map(|v| self.plan_cascade_clear(si, &[(r, c, v)], label))
             .unwrap_or_default();
         let mut writes = vec![sheetcore::tx::CellWrite::cell(r, c, cell)];
-        let mut cleared = 0usize;
-        let mut skipped_locked = 0usize;
-        for (sr, sc) in stale {
-            let saved_status = self.status.clone();
-            let req = crate::tx_exec::AccessRequirements::for_sheet(si)
-                .with_content_rect((sr, sc, sr, sc));
-            let ok = self.preflight_access(&req, label).is_ok();
-            self.status = saved_status;
-            if ok {
-                writes.push(sheetcore::tx::CellWrite::cell(
-                    sr,
-                    sc,
-                    sheetcore::Cell::default(),
-                ));
-                cleared += 1;
-            } else {
-                skipped_locked += 1;
-            }
-        }
+        let cleared = stale.len();
+        writes.extend(
+            stale
+                .into_iter()
+                .map(|(sr, sc)| sheetcore::tx::CellWrite::cell(sr, sc, sheetcore::Cell::default())),
+        );
         let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
         match self.execute_typed_cell_batch(intent, style, label, (si, r, c)) {
             Ok(_) => Ok((cleared, skipped_locked)),
@@ -1620,33 +1680,20 @@ impl SheetApp {
             .iter()
             .map(|&(r, c)| (r, c, Value::Empty))
             .collect();
-        let stale = sheetcore::cascade_dv::find_stale_cascade_children(&self.wb, si, &proposed);
-        if stale.is_empty() {
+        let (stale, skipped_locked) = self.plan_cascade_clear(si, &proposed, "清除单元格");
+        if stale.is_empty() && skipped_locked == 0 {
             return false;
         }
         let mut writes: Vec<sheetcore::tx::CellWrite> = coords
             .iter()
             .map(|&(r, c)| sheetcore::tx::CellWrite::cell(r, c, sheetcore::Cell::default()))
             .collect();
-        let mut cleared_children = 0usize;
-        let mut skipped_locked = 0usize;
-        for (sr, sc) in stale {
-            let saved_status = self.status.clone();
-            let req = crate::tx_exec::AccessRequirements::for_sheet(si)
-                .with_content_rect((sr, sc, sr, sc));
-            let ok = self.preflight_access(&req, "清除单元格").is_ok();
-            self.status = saved_status;
-            if ok {
-                writes.push(sheetcore::tx::CellWrite::cell(
-                    sr,
-                    sc,
-                    sheetcore::Cell::default(),
-                ));
-                cleared_children += 1;
-            } else {
-                skipped_locked += 1;
-            }
-        }
+        let cleared_children = stale.len();
+        writes.extend(
+            stale
+                .into_iter()
+                .map(|(sr, sc)| sheetcore::tx::CellWrite::cell(sr, sc, sheetcore::Cell::default())),
+        );
         let anchor = coords[0];
         let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
         if self

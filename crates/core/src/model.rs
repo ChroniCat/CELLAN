@@ -1784,6 +1784,8 @@ pub struct Sheet {
     pub(crate) coordinate_revision: u64,
     /// Pending internal-link resize evidence is local to this sheet and this session.
     pub(crate) link_projections: Option<std::sync::Arc<Vec<crate::external::LinkProjection>>>,
+    /// Local proof of successful reconciliation highlights. Not a serialized style.
+    pub(crate) reconciliation: Option<std::sync::Arc<crate::reconcile::OwnedFills>>,
     /// Monotonic revision bumped whenever formula text on this sheet may have been added,
     /// modified, removed, or remapped; unaffected by plain-value edits or formula cache updates.
     pub(crate) formula_revision: u64,
@@ -2072,6 +2074,7 @@ impl Sheet {
             displayed_precision_rev: None,
             coordinate_revision: 0,
             link_projections: None,
+            reconciliation: None,
             formula_revision: 0,
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
@@ -2246,6 +2249,12 @@ impl Sheet {
     #[inline]
     pub fn get(&self, r: u32, c: u32) -> Option<Cow<'_, Cell>> {
         self.cells.get(r, c)
+    }
+
+    /// Summary results must not replace authored inputs or projected content.
+    /// A style on an otherwise empty cell is not user data.
+    pub fn occupied_for_summary(&self, r: u32, c: u32) -> bool {
+        !self.input_state(r, c).is_empty() || self.rich_vm.contains_key(&CellRef::new(r, c))
     }
 
     /// 统一单元格输入状态读取：一次判清真实作者输入、归属（`Empty`/`Literal`/`Formula`/`SpillTail`）
@@ -3849,6 +3858,7 @@ impl Sheet {
         self.coordinate_revision = next_sheet_identity();
         self.display_style_revision = self.coordinate_revision;
         self.overwritten_vm.clear();
+        self.reconciliation = None;
     }
 
     pub(crate) fn stored_cells(&self) -> impl Iterator<Item = (CellRef, CellView<'_>)> {
@@ -4710,6 +4720,54 @@ impl Sheet {
         }
     }
 
+    pub const MAX_PAINTER_TILED_MERGES: usize = 100_000;
+    pub const MAX_PAINTER_MERGE_CHECKS: usize = 200_000;
+
+    /// Check the same candidate rectangles as the writer, without collecting them.
+    /// If there are overlapping merges, only count actual additions.
+    pub fn painter_merges_fit(
+        &self,
+        merges: &[(u32, u32, u32, u32)],
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+        sh: u32,
+        sw: u32,
+    ) -> bool {
+        if merges.is_empty() {
+            return true;
+        }
+        if sh == 0 || sw == 0 || r2 < r1 || c2 < c1 {
+            return false;
+        }
+        let nr = ((r2 - r1) / sh + 1) as usize;
+        let nc = ((c2 - c1) / sw + 1) as usize;
+        let checks = nr.saturating_mul(nc).saturating_mul(merges.len());
+        if checks > Self::MAX_PAINTER_MERGE_CHECKS {
+            return false;
+        }
+        if checks <= Self::MAX_PAINTER_TILED_MERGES {
+            return true;
+        }
+        let mut n = 0;
+        for r in (r1..=r2).step_by(sh as usize) {
+            for c in (c1..=c2).step_by(sw as usize) {
+                for &(dr1, dc1, dr2, dc2) in merges {
+                    if dr2 <= r2 - r
+                        && dc2 <= c2 - c
+                        && !self
+                            .merges
+                            .any_overlapping_rect(r + dr1, c + dc1, r + dr2, c + dc2)
+                    {
+                        n += 1;
+                        if n > Self::MAX_PAINTER_TILED_MERGES {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Tile relative format-painter merge rects inside `target` without overlapping existing merges.
     pub fn apply_painter_merges(
         &mut self,
@@ -4718,8 +4776,6 @@ impl Sheet {
         sh: u32,
         sw: u32,
     ) {
-        const MAX_PAINTER_TILED_MERGES: usize = 100_000;
-        const MAX_PAINTER_MERGE_CHECKS: usize = 200_000;
         if merges.is_empty() || sh == 0 || sw == 0 {
             return;
         }
@@ -4732,7 +4788,7 @@ impl Sheet {
             while tc1.saturating_add(tc_off) <= tc2 {
                 for &(dr1, dc1, dr2, dc2) in merges {
                     checks += 1;
-                    if checks > MAX_PAINTER_MERGE_CHECKS {
+                    if checks > Self::MAX_PAINTER_MERGE_CHECKS {
                         break 'merges_outer;
                     }
                     let nr1 = tr1 + tr_off + dr1;
@@ -4744,7 +4800,7 @@ impl Sheet {
                         && !self.merges.any_overlapping_rect(nr1, nc1, nr2, nc2)
                     {
                         to_add.push((nr1, nc1, nr2, nc2));
-                        if to_add.len() >= MAX_PAINTER_TILED_MERGES {
+                        if to_add.len() >= Self::MAX_PAINTER_TILED_MERGES {
                             break 'merges_outer;
                         }
                     }
@@ -8309,6 +8365,31 @@ impl Workbook {
         })
     }
 
+    /// Apply an XY edit to normalized disjoint rectangles with a bounded scratch buffer.
+    /// Do not use this offline helper when wire entries are needed.
+    pub fn apply_disjoint_style_rects_xy(
+        &mut self,
+        sheet_idx: usize,
+        rects: &[crate::transfer::Rect],
+        f: &dyn Fn(&mut crate::style::CellStyle, u32, u32),
+    ) {
+        let mut keys = Vec::with_capacity(4096);
+        for &(r1, c1, r2, c2) in rects {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    keys.push((r, c));
+                    if keys.len() == 4096 {
+                        self.apply_style_coords_xy(sheet_idx, &keys, false, f);
+                        keys.clear();
+                    }
+                }
+            }
+        }
+        if !keys.is_empty() {
+            self.apply_style_coords_xy(sheet_idx, &keys, false, f);
+        }
+    }
+
     /// Coordinate-aware cell style update across explicit `keys` on `sheet_idx`, returning
     /// `(row, col, before_style, after_style)` wire items when `collect_wire` is true.
     /// Preserves `(locked, hidden)` bits automatically when the target sheet is protected.
@@ -8583,6 +8664,22 @@ impl Workbook {
         pattern: &[Vec<u16>],
         merges: &[(u32, u32, u32, u32)],
         targets: &[((u32, u32, u32, u32), bool)],
+        apply_cf: impl FnMut(&mut crate::cf::CfSheet, &str, (u32, u32, u32, u32)) -> bool,
+    ) -> bool {
+        let projected: Vec<_> = targets
+            .iter()
+            .map(|&(rect, allow)| (rect, (rect.0, rect.1), allow))
+            .collect();
+        self.apply_format_painter_cow_projected(sheet_idx, pattern, merges, &projected, apply_cf)
+    }
+
+    /// visible span, phase origin from the original selection, merge permission.
+    pub fn apply_format_painter_cow_projected(
+        &mut self,
+        sheet_idx: usize,
+        pattern: &[Vec<u16>],
+        merges: &[(u32, u32, u32, u32)],
+        targets: &[((u32, u32, u32, u32), (u32, u32), bool)],
         mut apply_cf: impl FnMut(&mut crate::cf::CfSheet, &str, (u32, u32, u32, u32)) -> bool,
     ) -> bool {
         let sh = pattern.len() as u32;
@@ -8615,12 +8712,12 @@ impl Workbook {
                 .max()
         };
 
-        for &((tr1, tc1, tr2, tc2), allow_merges) in targets {
+        for &((tr1, tc1, tr2, tc2), (orig_r, orig_c), allow_merges) in targets {
             if tr1 > tr2 || tc1 > tc2 {
                 continue;
             }
-            let full_cols = tr1 == 0 && tr2 >= 1_000_000;
-            let full_rows = tc1 == 0 && tc2 >= 16_000;
+            let full_cols = crate::transfer::covers_all_rows(tr1, tr2);
+            let full_rows = crate::transfer::covers_all_columns(tc1, tc2);
             let full_sheet = full_cols && full_rows;
             let mut eff_target = (tr1, tc1, tr2, tc2);
             if preserve_bits {
@@ -8640,7 +8737,7 @@ impl Workbook {
                         tc1,
                         tc2,
                         max_r,
-                        &mut |c| pattern[0][((c - tc1) % sw) as usize],
+                        &mut |c| pattern[0][((c.saturating_sub(orig_c)) % sw) as usize],
                         &mut prot_cache,
                     );
                 } else if full_rows && !full_cols && all_uniform {
@@ -8679,7 +8776,7 @@ impl Workbook {
                     };
                     eff_target.3 = eff_c2;
                     for col in tc1..=eff_c2 {
-                        let src_sid = pattern[0][((col - tc1) % sw) as usize];
+                        let src_sid = pattern[0][((col.saturating_sub(orig_c)) % sw) as usize];
                         sheet.remap_style_rect(tr1, col, tr2, col, |old_id| {
                             let old_st = styles.get(old_id);
                             crate::transfer::intern_protected_format_id(
@@ -8695,13 +8792,13 @@ impl Workbook {
                     const MAX_PAINTER_PERIODIC_CELLS: u64 = 2_000_000;
                     let mut eff_r2 = tr2;
                     let mut eff_c2 = tc2;
-                    if tr2 >= 1_000_000 {
+                    if full_cols {
                         let max_used_r = effective_max_row(sheet)
                             .unwrap_or(0)
                             .max(tr1.saturating_add(sh.saturating_sub(1)));
                         eff_r2 = eff_r2.min(max_used_r);
                     }
-                    if tc2 >= 16_000 {
+                    if full_rows {
                         let max_used_c = sheet
                             .used_bounds()
                             .map(|b| b.3)
@@ -8722,7 +8819,7 @@ impl Workbook {
                     }
                     eff_target = (tr1, tc1, eff_r2, eff_c2);
                     for col in tc1..=eff_c2 {
-                        let pat_c = ((col - tc1) % sw) as usize;
+                        let pat_c = ((col.saturating_sub(orig_c)) % sw) as usize;
                         let first_sid = pattern[0][pat_c];
                         if (1..sh as usize).all(|pr| pattern[pr][pat_c] == first_sid) {
                             sheet.remap_style_rect(tr1, col, eff_r2, col, |old_id| {
@@ -8738,10 +8835,13 @@ impl Workbook {
                         } else {
                             let mut row = tr1;
                             while row <= eff_r2 {
-                                let src_sid = pattern[((row - tr1) % sh) as usize][pat_c];
+                                let src_sid =
+                                    pattern[((row.saturating_sub(orig_r)) % sh) as usize][pat_c];
                                 let mut run_end = row;
                                 while run_end < eff_r2
-                                    && pattern[((run_end + 1 - tr1) % sh) as usize][pat_c]
+                                    && pattern
+                                        [(((run_end + 1).saturating_sub(orig_r)) % sh) as usize]
+                                        [pat_c]
                                         == src_sid
                                 {
                                     run_end += 1;
@@ -8894,7 +8994,8 @@ impl Workbook {
                     sheet.set_col_style_range(tc1, tc2, pattern[0][0]);
                 } else {
                     sheet.set_col_styles_batch(
-                        (tc1..=tc2).map(|c| (c, pattern[0][((c - tc1) % sw) as usize])),
+                        (tc1..=tc2)
+                            .map(|c| (c, pattern[0][((c.saturating_sub(orig_c)) % sw) as usize])),
                         (tc2 - tc1 + 1) as usize,
                     );
                 }
@@ -8907,7 +9008,7 @@ impl Workbook {
                             }
                         } else {
                             for c in tc1..=tc2 {
-                                let sid = pattern[0][((c - tc1) % sw) as usize];
+                                let sid = pattern[0][((c.saturating_sub(orig_c)) % sw) as usize];
                                 if sp.style_id != sid {
                                     sheet.set_style_rect(sp.start, c, sp.end, c, sid);
                                 }
@@ -8939,7 +9040,7 @@ impl Workbook {
                 };
                 eff_target.3 = eff_c2;
                 for col in tc1..=eff_c2 {
-                    let sid = pattern[0][((col - tc1) % sw) as usize];
+                    let sid = pattern[0][((col.saturating_sub(orig_c)) % sw) as usize];
                     sheet.set_style_rect(tr1, col, tr2, col, sid);
                 }
             } else if full_rows
@@ -8949,20 +9050,21 @@ impl Workbook {
             {
                 sheet.clear_explicit_styles_in_rect(tr1, 0, tr2, max_c);
                 sheet.set_row_styles_batch(
-                    (tr1..=tr2).map(|r| (r, pattern[((r - tr1) % sh) as usize][0])),
+                    (tr1..=tr2)
+                        .map(|r| (r, pattern[((r.saturating_sub(orig_r)) % sh) as usize][0])),
                     (tr2 - tr1 + 1) as usize,
                 );
             } else {
                 const MAX_PAINTER_PERIODIC_CELLS: u64 = 2_000_000;
                 let mut eff_r2 = tr2;
                 let mut eff_c2 = tc2;
-                if tr2 >= 1_000_000 {
+                if full_cols {
                     let max_used_r = effective_max_row(sheet)
                         .unwrap_or(0)
                         .max(tr1.saturating_add(sh.saturating_sub(1)));
                     eff_r2 = eff_r2.min(max_used_r);
                 }
-                if tc2 >= 16_000 {
+                if full_rows {
                     let max_used_c = sheet
                         .used_bounds()
                         .map(|b| b.3)
@@ -8983,17 +9085,19 @@ impl Workbook {
                 }
                 eff_target = (tr1, tc1, eff_r2, eff_c2);
                 for col in tc1..=eff_c2 {
-                    let pat_c = ((col - tc1) % sw) as usize;
+                    let pat_c = ((col.saturating_sub(orig_c)) % sw) as usize;
                     let first_sid = pattern[0][pat_c];
                     if (1..sh as usize).all(|pr| pattern[pr][pat_c] == first_sid) {
                         sheet.set_style_rect(tr1, col, eff_r2, col, first_sid);
                     } else {
                         let mut row = tr1;
                         while row <= eff_r2 {
-                            let sid = pattern[((row - tr1) % sh) as usize][pat_c];
+                            let sid = pattern[((row.saturating_sub(orig_r)) % sh) as usize][pat_c];
                             let mut run_end = row;
                             while run_end < eff_r2
-                                && pattern[((run_end + 1 - tr1) % sh) as usize][pat_c] == sid
+                                && pattern[(((run_end + 1).saturating_sub(orig_r)) % sh) as usize]
+                                    [pat_c]
+                                    == sid
                             {
                                 run_end += 1;
                             }

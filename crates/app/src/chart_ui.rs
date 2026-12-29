@@ -2540,6 +2540,15 @@ impl SheetApp {
                 return false;
             }
         };
+        self.submit_prepared_chart_move(patch, target_sheet, focus)
+    }
+
+    fn submit_prepared_chart_move(
+        &mut self,
+        patch: sheetcore::canvas_sync::CanvasObjectsPatch,
+        target_sheet: usize,
+        focus: (usize, u32, u32),
+    ) -> bool {
         if self.net.is_some() && !self.doc.collab.room_lost {
             match self.submit_canvas_objects_in_room(patch) {
                 Ok(tx_id) => {
@@ -2637,10 +2646,22 @@ impl SheetApp {
             }
             n += 1;
         };
+        let sheet = Box::new(sheetcore::model::Sheet::new(&name));
+        let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart_to_append(
+            &self.wb,
+            src_sheet,
+            ci,
+            &sheet,
+            "移动图表",
+        ) {
+            Ok(patch) => patch,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                return false;
+            }
+        };
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append {
-                sheet: Box::new(sheetcore::model::Sheet::new(&name)),
-            },
+            sheetcore::tx::SheetTabIntent::Append { sheet },
         );
         if self
             .execute_local_tx(intent, Some(format!("新建工作表「{name}」")), prev_focus)
@@ -2650,7 +2671,7 @@ impl SheetApp {
             return false;
         }
         let target_sheet = self.wb.sheets.len().saturating_sub(1);
-        self.move_chart_from_sheet(src_sheet, ci, target_sheet, prev_focus)
+        self.submit_prepared_chart_move(patch, target_sheet, prev_focus)
     }
 
     /// 立即从源工作表引用刷新指定图表的系列缓存。
@@ -3136,10 +3157,20 @@ impl SheetApp {
         }
         let sw = draft.style.switch_row_col;
         let n_ser = draft.series.len();
-        self.mutate_chart_at(ci, "图表行列互换", |ch| {
+        if !self.mutate_chart_at(ci, "图表行列互换", |ch| {
             *ch = draft;
             true
-        });
+        }) {
+            return;
+        }
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            self.status = pick(
+                "已请求图表行列互换，等待确认",
+                "Requested chart switch; waiting for confirmation",
+            )
+            .into();
+            return;
+        }
         self.status = if is_en() {
             format!(
                 "Switched to {} ({} series)",

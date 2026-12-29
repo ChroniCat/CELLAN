@@ -1458,3 +1458,137 @@ fn sidebar_slots_allow_only_ai_plus_one_other_sidebar() {
     assert!(!app.enforce_sidebar_slots());
     assert!(app.is_non_ai_sidebar_open(RightSidebarSlot::Recovery));
 }
+
+// Same overlap as delete_unrelated_column_preserves_advanced_filter_with_table_and_manual_hiding.
+// A and G must both survive if G cannot move. H is the success sentinel after deleting A and G.
+#[test]
+fn m204_columns_preflight_each_step_before_any_unrelated_delete() {
+    use sheetcore::{sync::MAX_ROWS, xlsx};
+    let env = crate::test_env::TestEnv::new("m204-delete-cols");
+    env.sc("SC_AUTO_SHARE", "0");
+    for blocked in [false, true] {
+        for reverse in [false, true] {
+            let (mut a, ctx) = new_test_app();
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            let sh = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+            let t = |v: &str| Cell {
+                value: Value::text(v),
+                formula: None,
+            };
+            for (c, v) in [
+                (0, "Unrelated"),
+                (1, "Area"),
+                (2, "Amount"),
+                (4, "Area"),
+                (7, "Keep"),
+            ] {
+                sh.set(0, c, t(v));
+            }
+            sh.set(1, 4, t("East"));
+            for (r, area) in [(1, "East"), (2, "West"), (3, "West"), (4, "East")] {
+                sh.set(r, 1, t(area));
+                sh.set(
+                    r,
+                    2,
+                    Cell {
+                        value: Value::Number(f64::from(r)),
+                        formula: None,
+                    },
+                );
+            }
+            sh.hidden_rows_user.insert(7);
+            sh.layout_dirty = true;
+            for (r, tag) in [
+                (0, "Tag"),
+                (1, "skip"),
+                (2, "keep"),
+                (3, "skip"),
+                (4, "keep"),
+            ] {
+                sh.set(r, 6, t(tag));
+            }
+            if blocked {
+                let mut filter = sheetcore::sort_filter::Filter::new(0, 6, 4, 6);
+                filter
+                    .allows
+                    .insert(6, ["keep".to_owned()].into_iter().collect());
+                sh.tables.push(sheetcore::table::Table {
+                    name: "SideTable".into(),
+                    display: "SideTable".into(),
+                    range: filter.range,
+                    columns: vec!["Tag".into()],
+                    column_ids: vec![1],
+                    header_row: true,
+                    filter: Some(Box::new(filter)),
+                    ..Default::default()
+                });
+                sh.tables_dirty = true;
+                a.wb.refresh_table_filter_rows(0);
+            }
+            a.apply_adv_filter_dlg(&AdvFilterDlg {
+                list_range: "B1:C5".into(),
+                criteria_range: "E1:E2".into(),
+                copy_to: String::new(),
+                in_place: true,
+                unique_only: false,
+                msg: String::new(),
+            })
+            .unwrap();
+            let check = |w: &sheetcore::Workbook, deleted: bool| {
+                let s = w.sheet(0);
+                if !deleted {
+                    assert_eq!(s.value(0, 0), Value::text("Unrelated"));
+                    assert_eq!(s.value(0, 6), Value::text("Tag"));
+                }
+                assert_eq!(s.value(0, u32::from(!deleted)), Value::text("Area"));
+                assert_eq!(s.value(0, if deleted { 5 } else { 7 }), Value::text("Keep"));
+                assert_eq!(s.hidden_rows.contains(&1), blocked);
+                assert!(s.hidden_rows.contains(&2) && s.hidden_rows.contains(&3));
+                assert!(s.hidden_rows_user.contains(&7));
+                assert!(w.has_in_place_advanced_filter(0));
+                if blocked {
+                    assert!(s.filter_for_range((0, 6, 4, 6)).unwrap().has_col(6));
+                }
+            };
+            check(&a.wb, false);
+            let initial = (a.doc_gen, a.wb.dirty, a.undo.depth());
+            let (active, extra) = if reverse { (6, 0) } else { (0, 6) };
+            a.sel = (0, active);
+            a.sel_end = (MAX_ROWS - 1, active);
+            a.doc.view.extra_sel = vec![(0, extra, MAX_ROWS - 1, extra)];
+            a.doc.view.bump_extra_sel_rev();
+            assert_eq!(a.sel_rects().len(), 2);
+            a.ctx_menu_run(CtxAct::DeleteCols, 0, &ctx);
+            if blocked {
+                assert_eq!(
+                    (a.doc_gen, a.wb.dirty, a.undo.depth()),
+                    initial,
+                    "{}",
+                    a.status
+                );
+                assert!(
+                    a.status.contains("筛选") || a.status.to_lowercase().contains("filter"),
+                    "{}",
+                    a.status
+                );
+            } else {
+                assert_eq!(a.undo.depth(), (initial.2.0 + 1, 0), "{}", a.status);
+                check(&a.wb, true);
+                a.do_undo(false);
+                check(&a.wb, false);
+                a.do_undo(true);
+            }
+            check(&a.wb, !blocked);
+            let dest = env.path(&format!("delete-{blocked}-{reverse}.xlsx"));
+            xlsx::save_atomic(&dest, &a.wb).unwrap();
+            env.retain_xlsx(
+                &format!("04-{}", dest.file_stem().unwrap().to_str().unwrap()),
+                &dest,
+            );
+            check(&xlsx::load(&dest).unwrap(), !blocked);
+        }
+    }
+}

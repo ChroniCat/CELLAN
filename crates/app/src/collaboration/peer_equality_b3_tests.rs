@@ -2682,3 +2682,114 @@ fn in_flight_sheet_transfer_keeps_newer_source_content_on_confirm_or_reject() {
         }
     }
 }
+
+// TEST-ONLY. At file scope near connect_room in collaboration/peer_equality_b3_tests.rs.
+// Uses a fresh synthetic workbook and the existing room helper on 127.0.0.1.
+#[test]
+fn comments_fan_in_roundtrips_the_preexisting_anchor_through_one_room_undo() {
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    use sheetcore::{notes::Note, xlsx};
+    let env = TestEnv::new("m2x04-b3-fan-in");
+    env.sc("SC_AUTO_SHARE", "0");
+    for guest_writes in [false, true] {
+        crate::clear_test_clipboard();
+        let ctx = egui::Context::default();
+        let name = format!("merge598-{guest_writes}.xlsx");
+        let path = env.path(&name);
+        let mut book = Workbook::new_blank();
+        let sh = book.fixture_sheet_mut(0);
+        for &(r, c, text, v) in &[
+            (0, 0, "first", 33.),
+            (0, 1, "winner", 34.),
+            (4, 0, "prior", 77.),
+        ] {
+            sh.set(r, c, cell_num(v));
+            sh.notes.insert(
+                CellRef::new(r, c),
+                Note {
+                    r,
+                    c,
+                    text: text.into(),
+                    author: "demo".into(),
+                },
+            );
+        }
+        sh.notes_dirty = true;
+        sh.merge_range(4, 0, 4, 1);
+        xlsx::save_atomic(&path, &book).unwrap();
+        let initial = xlsx::load(&path).unwrap();
+        let (mut host, mut guest, _port) = connect_room(initial, &name, Some(path.clone()));
+        let same = |b: &Workbook, text: &str| {
+            let sh = b.sheet(0);
+            let note = |r, c| {
+                sh.notes
+                    .get(&CellRef::new(r, c))
+                    .map(|n| (n.r, n.c, n.text.as_str()))
+            };
+            note(4, 0) == Some((4, 0, text))
+                && note(4, 1).is_none()
+                && note(0, 0) == Some((0, 0, "first"))
+                && note(0, 1) == Some((0, 1, "winner"))
+                && sh.value(4, 0) == Value::Number(77.)
+                && sh
+                    .merges
+                    .overlapping_rect(4, 0, 4, 1)
+                    .into_iter()
+                    .any(|r| r == (4, 0, 4, 1))
+        };
+        for app in [&mut *host, &mut *guest] {
+            assert!(same(&app.wb, "prior"));
+            assert!(app.net.as_ref().unwrap().supports_conditional_paste());
+            app.app.autosave = false;
+            app.app.prefs.backup_enabled = false;
+            app.app.prefs.autorecover = false;
+        }
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        let before = writer.undo.depth().0;
+        crate::cell_shift_band_tests::select(writer, (0, 0, 0, 1));
+        writer.clip_copy(false, &ctx);
+        let stamp = writer.clipboard.clip_stamp.clone();
+        crate::cell_shift_band_tests::select(writer, (4, 0, 4, 1));
+        writer.dialogs.cell_sheet.ps_kind = 8;
+        writer.paste_special_apply_text(&ctx, stamp);
+        poll_until(&mut [&mut host, &mut guest], 8000, "paste B1 as A5", |p| {
+            p.iter().all(|a| same(&a.wb, "winner"))
+        });
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        assert_eq!(writer.undo.depth(), (before + 1, 0), "{}", writer.status);
+        assert!(crate::structural_ops::apply_undo(writer, false));
+        poll_until(
+            &mut [&mut host, &mut guest],
+            8000,
+            "restore prior A5 once",
+            |p| p.iter().all(|a| same(&a.wb, "prior")),
+        );
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        assert!(crate::structural_ops::apply_undo(writer, true));
+        poll_until(&mut [&mut host, &mut guest], 8000, "redo B1 as A5", |p| {
+            p.iter().all(|a| same(&a.wb, "winner"))
+        });
+        assert_eq!(host.wb.path.as_deref(), Some(path.as_path()));
+        host.save(false);
+        assert!(host.has_pending_save());
+        poll_until(&mut [&mut host, &mut guest], 8000, "host persisted", |p| {
+            !p[0].has_pending_save() && !p[0].wb.dirty
+        });
+        assert!(same(&xlsx::load(&path).unwrap(), "winner"));
+        env.retain_xlsx(&format!("04-merge598-{guest_writes}"), &path);
+        host.leave_session();
+        guest.leave_session();
+    }
+}

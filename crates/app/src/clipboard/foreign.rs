@@ -599,6 +599,85 @@ mod tests {
         assert!(app.clipboard.bg_paste.is_none());
         assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(9.0));
     }
+
+    #[test] // #623
+    fn xml_values_paste_checks_merges_for_dense_and_sparse_table_dimensions() {
+        let env = TestEnv::new("m2x04-xml");
+        env.sc("SC_AUTO_SHARE", "0");
+        for count in [1, 20_000] {
+            for merged in [false, true] {
+                crate::clear_test_clipboard();
+                let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+                a.workspace.show_start = false;
+                a.workspace.has_open_workbook = true;
+                a.app.autosave = false;
+                a.app.prefs.backup_enabled = false;
+                a.doc.collab.auto_share = false;
+                let sh = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+                sh.set(
+                    4,
+                    0,
+                    sheetcore::Cell {
+                        value: Value::Number(99.),
+                        formula: None,
+                    },
+                );
+                if merged {
+                    sh.merge_range(4, 0, 4, 1);
+                }
+                crate::cell_shift_band_tests::select(&mut a, (4, 0, 4, 0));
+                let xml = format!(
+                    r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet><Table ss:ExpandedRowCount="{count}"><Row><Cell><Data ss:Type="Number">11</Data></Cell><Cell><Data ss:Type="Number">22</Data></Cell></Row></Table></Worksheet></Workbook>"#
+                );
+                let _hold = Hold::new(Copied {
+                    has_xml: true,
+                    xml: Some(Some(xml.into_bytes())),
+                    ..Default::default()
+                });
+                let stamp = |a: &SheetApp| {
+                    (
+                        a.undo.depth(),
+                        a.doc_gen,
+                        a.wb.dirty,
+                        a.doc.collab.outbox.is_empty(),
+                    )
+                };
+                let before = stamp(&a);
+                let status = a.status.clone();
+                a.clip_paste(true, None);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while a.clipboard.bg_paste.is_some() {
+                    assert!(Instant::now() < deadline, "{}", a.status);
+                    a.poll_background_paste();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let both = |a: &SheetApp| [0, 1].map(|c| a.wb.sheet(0).value(4, c));
+                let prior = [Value::Number(99.), Value::Empty];
+                crate::edit_regression_tests::m204_probe_file(
+                    &env,
+                    &a.wb,
+                    &format!("xml-{count}-{merged}"),
+                );
+                if merged {
+                    assert_eq!(both(&a), prior);
+                    assert!(a.wb.sheet(0).get(4, 1).is_none());
+                    assert!(a.wb.sheet(0).merge_at(4, 1).is_some());
+                    assert_eq!(stamp(&a), before);
+                    assert!(!a.status.is_empty() && a.status != status);
+                } else {
+                    assert_eq!(
+                        both(&a),
+                        [Value::Number(11.), Value::Number(22.)],
+                        "count={count} {}",
+                        a.status
+                    );
+                    assert_eq!(a.undo.depth(), (1, 0));
+                    assert!(a.apply_undo(false));
+                    assert_eq!(both(&a), prior);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

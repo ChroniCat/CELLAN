@@ -4285,6 +4285,26 @@ pub struct SplitReport {
     pub formatted_cells: Vec<(u32, u32, String)>,
 }
 
+/// Preview and execution both split the stored scalar. The displayed value
+/// may be a formatted date or amount; it must not change the input grammar.
+pub fn split_source_fields(
+    value: &Value,
+    has_formula: bool,
+    in_place: bool,
+    opts: &SplitOpts,
+) -> Option<Vec<String>> {
+    value.with_display_str(|text| {
+        if text.is_empty() {
+            return None;
+        }
+        let fields = split_fields(text, opts);
+        if in_place && has_formula && fields.len() <= 1 {
+            return None;
+        }
+        Some(fields)
+    })
+}
+
 /// 按选项拆一行文本
 pub fn split_fields(line: &str, opts: &SplitOpts) -> Vec<String> {
     if let Some(widths) = &opts.fixed_widths {
@@ -5207,13 +5227,7 @@ pub fn plan_text_to_columns(
         if has_hidden_src && sheet.hidden_rows.contains(&k.row) {
             continue;
         }
-        let fields = cell.value().with_display_str(|text| {
-            if text.is_empty() {
-                None
-            } else {
-                Some(split_fields(text, opts))
-            }
-        });
+        let fields = split_source_fields(cell.value().as_ref(), cell.has_formula(), in_place, opts);
         let Some(fields) = fields else {
             continue;
         };
@@ -5412,6 +5426,10 @@ pub fn plan_text_to_columns(
             let out_idx = kept_idx;
             kept_idx += 1;
             if out_idx < skip_n {
+                // Converting a formula result to constants is a real overwrite.
+                if sheet.formula_of(dr, dst_c0).is_some() {
+                    report.overwritten += 1;
+                }
                 continue;
             }
             let c = dst_c0.saturating_add(out_idx as u32);

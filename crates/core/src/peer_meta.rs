@@ -6,6 +6,7 @@
 
 use crate::{
     Workbook,
+    axis_structural_sync::rect_has_any_locked_cell,
     cell_shift_patch::PortableScenario,
     external::{Kind as ExternalKind, Source as ExternalSource},
     model::{CellRef, DateSystem, Sheet, Value},
@@ -175,52 +176,6 @@ fn cell_is_locked_on_sheet(wb: &Workbook, sh: &Sheet, r: u32, c: u32) -> bool {
     !sh.protected_ranges
         .iter()
         .any(|pr| !pr.has_password() && pr.contains(r, c))
-}
-
-fn rect_has_any_locked_cell(wb: &Workbook, sh: &Sheet, rect: (u32, u32, u32, u32)) -> bool {
-    if sh.protection.as_ref().is_none_or(|p| !p.sheet) {
-        return false;
-    }
-    let (r1, c1, r2, c2) = rect;
-    let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
-    if area <= 4_096 {
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                if cell_is_locked_on_sheet(wb, sh, r, c) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    // Large rectangle fast path: check corners, explicit style overrides in rect, and default/axis locks.
-    for (r, c) in [(r1, c1), (r1, c2), (r2, c1), (r2, c2)] {
-        if cell_is_locked_on_sheet(wb, sh, r, c) {
-            return true;
-        }
-    }
-    if sh
-        .styles
-        .iter_rect(rect)
-        .any(|(k, sid)| wb.styles.get(sid).locked && cell_is_locked_on_sheet(wb, sh, k.row, k.col))
-    {
-        return true;
-    }
-    let default_locked = wb.styles.get(0).locked;
-    if default_locked {
-        // Unless an open protected range covers the entire rect, unstyled cells inherit default locked.
-        let fully_open = sh.protected_ranges.iter().any(|pr| {
-            !pr.has_password()
-                && pr
-                    .sqref
-                    .iter()
-                    .any(|&(a, b, d, e)| a <= r1 && b <= c1 && d >= r2 && e >= c2)
-        });
-        if !fully_open {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn install_legacy_arrays_on_sheet(

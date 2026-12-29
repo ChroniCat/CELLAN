@@ -930,6 +930,35 @@ pub(crate) fn delete_sheet_confirm_window(
     choice
 }
 
+pub(crate) fn embed_confirm_window(ctx: &egui::Context, target: &str) -> Option<bool> {
+    let tr = crate::i18n::pick;
+    let mut open = true;
+    let mut confirmed = None;
+    ui_kit::window(ctx, tr("嵌入单元格", "Embed Picture"), 420.0)
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.label(tr(
+                "嵌入图片将覆盖此单元格的原有内容。",
+                "Embedding this picture replaces the cell's contents.",
+            ));
+            ui.add(egui::Label::new(target).wrap());
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                confirmed = Some(false);
+            }
+            ui_kit::footer(ui, |ui| {
+                if ui_kit::secondary_button(ui, tr("取消", "Cancel")).clicked() {
+                    confirmed = Some(false);
+                }
+                if ui_kit::danger_button(ui, tr("覆盖", "Replace"), true).clicked()
+                    && confirmed.is_none()
+                {
+                    confirmed = Some(true);
+                }
+            });
+        });
+    if open { confirmed } else { Some(false) }
+}
+
 /// 首次「设置协作显示名」引导弹窗的用户选择。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NameOnboardingChoice {

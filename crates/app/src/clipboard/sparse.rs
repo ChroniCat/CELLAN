@@ -251,6 +251,7 @@ impl SheetApp {
         &mut self,
         table: super::text::ClipTable,
         target: sheetcore::matrix_write::MatrixTarget,
+        mapping: Option<MappedRows>,
         values_only: bool,
     ) {
         let (before, styles) = (self.wb.sheet(target.sheet).clone(), self.wb.styles.clone());
@@ -261,7 +262,9 @@ impl SheetApp {
         )
         .into();
         crate::bg_gate::spawn_named("cellan-clipboard-land", move || {
-            let landed = Box::new(super::landing::Landed::write(&table, target, before, styles));
+            let landed = Box::new(super::landing::Landed::write(
+                &table, target, mapping, before, styles,
+            ));
             let _ = tx.send(Ok(BackgroundPastePayload::Landed(table, landed)));
         });
     }
@@ -1972,6 +1975,40 @@ impl SheetApp {
         }
 
         let merge_edit = if !policy.writes_merges() {
+            let sh = self.wb.sheet(si);
+            if let Err(reason) = super::validate_intact_destination_merges(
+                sh,
+                &req.content_rects,
+                policy.writes_cells(),
+                || {
+                    block.cells.iter().any(|src| {
+                        if !super::is_merge_slave(sh, dest_rows.at(src.row), c0 + src.col) {
+                            return false;
+                        }
+                        let format = block
+                            .styles
+                            .get(src.style_idx as usize)
+                            .map_or("", |style| style.num_format.as_str());
+                        let formula =
+                            !policy.evaluates_formulas_to_values() && src.r1c1_formula.is_some();
+                        formula
+                            || !matches!(
+                                super::text::clip_value(
+                                    Some(src.kind),
+                                    &src.text,
+                                    format,
+                                    false,
+                                    self.wb.date_system,
+                                )
+                                .0,
+                                Value::Empty
+                            )
+                    })
+                },
+            ) {
+                self.status = reason.into();
+                return true;
+            }
             None
         } else {
             let mut incoming_merges = Vec::new();

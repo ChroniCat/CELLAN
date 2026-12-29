@@ -220,31 +220,7 @@ pub(crate) fn rect_has_any_locked_cell(wb: &Workbook, sh: &Sheet, rect: Rect) ->
         }
         return false;
     }
-    for (r, c) in [(r1, c1), (r1, c2), (r2, c1), (r2, c2)] {
-        if cell_is_locked(wb, sh, r, c) {
-            return true;
-        }
-    }
-    if sh
-        .styles
-        .iter_rect(rect)
-        .any(|(k, sid)| wb.styles.get(sid).locked && cell_is_locked(wb, sh, k.row, k.col))
-    {
-        return true;
-    }
-    if wb.styles.get(0).locked {
-        let fully_open = sh.protected_ranges.iter().any(|pr| {
-            !pr.has_password()
-                && pr
-                    .sqref
-                    .iter()
-                    .any(|&(a, b, d, e)| a <= r1 && b <= c1 && d >= r2 && e >= c2)
-        });
-        if !fully_open {
-            return true;
-        }
-    }
-    false
+    crate::style::regions::rect_has_any_locked_with_ranges(wb, sh, rect, |pr| !pr.has_password())
 }
 
 /// Portable cell entry inside `AxisStructuralPatch` / `SubtotalPatch`, referencing the

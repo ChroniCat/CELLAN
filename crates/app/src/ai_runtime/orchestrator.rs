@@ -243,6 +243,7 @@ impl ToolOrchestrator {
         let runs = partition_execution_runs(invocations, router, enable_parallel_reads);
         let mut outcomes = Vec::with_capacity(invocations.len());
         let mut room_rejected_reason: Option<String> = None;
+        let mut missing_default_target = false;
 
         for run in runs {
             if let Some(ref reason) = room_rejected_reason {
@@ -264,7 +265,25 @@ impl ToolOrchestrator {
             match run {
                 ExecutionRun::Serial(idx) => {
                     let inv = &invocations[idx];
+                    let scope = super::tools::batch_sheet_use(&inv.name, &inv.arguments);
+                    if missing_default_target && scope.needs_previous_sheet {
+                        outcomes.push(OrchestratedCallOutcome {
+                            call_id: inv.call_id.clone(),
+                            tool_name: inv.name.clone(),
+                            is_denied: false,
+                            duration_ms: 0,
+                            result: ToolExecutionResult::failure(
+                                "前一次切换工作表失败，请明确指定工作表后再试".to_owned(),
+                                "missing_batch_sheet",
+                                "目标工作表未确定，未写入",
+                            ),
+                        });
+                        continue;
+                    }
                     let outcome = self.execute_single(inv, router, ctx, prompter);
+                    if scope.switches_sheet {
+                        missing_default_target = !outcome.result.ok;
+                    }
                     if !outcome.result.ok
                         && outcome
                             .result
@@ -916,6 +935,7 @@ mod tests {
                 summary: patch.summary.clone(),
                 risk: patch.max_risk_hint(),
                 overwritten_non_blank_cells: 0,
+                clears_non_blank: None,
                 requires_private_parts_consent: false,
                 sheet_previews: Vec::new(),
                 captured_revision: *self.revision.lock().unwrap(),

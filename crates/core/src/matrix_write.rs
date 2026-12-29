@@ -3,6 +3,7 @@
 
 use crate::model::{Cell, Sheet};
 use crate::style::StyleTable;
+use crate::transfer::MappedRows;
 use crate::undo::CellDelta;
 
 /// Where the matrix goes and what it replaces there.
@@ -36,6 +37,21 @@ pub fn write_matrix(
     settle: impl Fn((usize, usize), &mut Cell, u16, &mut StyleTable) -> Option<u16>,
     declared: impl Fn(usize, usize) -> bool,
 ) -> MatrixChanges {
+    write_matrix_mapped(sh, styles, target, None, rows, settle, declared)
+}
+
+/// Use the same compact physical row map as the validated transfer plan.
+/// The source offsets passed to settle and declared remain logical.
+pub fn write_matrix_mapped(
+    sh: &mut Sheet,
+    styles: &mut StyleTable,
+    target: &MatrixTarget,
+    mapping: Option<&MappedRows>,
+    rows: &[Vec<(Cell, u16)>],
+    settle: impl Fn((usize, usize), &mut Cell, u16, &mut StyleTable) -> Option<u16>,
+    declared: impl Fn(usize, usize) -> bool,
+) -> MatrixChanges {
+    debug_assert!(mapping.is_none_or(|m| m.len() as usize == rows.len()));
     let (r, c) = target.at;
     let mut out = MatrixChanges {
         sample: Vec::with_capacity(crate::revision::MAX_CELLS),
@@ -44,7 +60,7 @@ pub fn write_matrix(
     let keeps_protection = target.writes_styles && is_protected(sh);
     let mut prot_cache = std::collections::HashMap::new();
     for (i, row) in rows.iter().enumerate() {
-        let rr = r + i as u32;
+        let rr = mapping.map_or_else(|| r + i as u32, |m| m.at(i as u32));
         for (j, (cell, st)) in row.iter().enumerate() {
             let cc = c + j as u32;
             let sampled = out.sample.len() < crate::revision::MAX_CELLS;
@@ -106,6 +122,7 @@ fn is_protected(sh: &Sheet) -> bool {
 
 /// A matrix written into a snapshot of its sheet.
 pub struct StagedMatrix {
+    mapping: Option<MappedRows>,
     target: MatrixTarget,
     before: Sheet,
     before_styles: StyleTable,
@@ -124,14 +141,54 @@ impl StagedMatrix {
         settle: impl Fn((usize, usize), &mut Cell, u16, &mut StyleTable) -> Option<u16>,
         declared: impl Fn(usize, usize) -> bool,
     ) -> Self {
+        Self::write_mapped(before, before_styles, target, None, rows, settle, declared)
+    }
+
+    /// Move the physical row map into the receipt for the installation check.
+    pub fn write_mapped(
+        before: Sheet,
+        before_styles: StyleTable,
+        target: MatrixTarget,
+        mapping: Option<MappedRows>,
+        rows: &[Vec<(Cell, u16)>],
+        settle: impl Fn((usize, usize), &mut Cell, u16, &mut StyleTable) -> Option<u16>,
+        declared: impl Fn(usize, usize) -> bool,
+    ) -> Self {
         let (mut sheet, mut styles) = (before.clone(), before_styles.clone());
-        let changes = write_matrix(&mut sheet, &mut styles, &target, rows, settle, declared);
-        Self { target, before, before_styles, sheet, styles, changes }
+        let changes = write_matrix_mapped(
+            &mut sheet,
+            &mut styles,
+            &target,
+            mapping.as_ref(),
+            rows,
+            settle,
+            declared,
+        );
+        Self {
+            mapping,
+            target,
+            before,
+            before_styles,
+            sheet,
+            styles,
+            changes,
+        }
     }
 
     /// Whether writing into `sh` now would give the same cells.
     pub fn fits(&self, sh: &Sheet, styles: &StyleTable, target: &MatrixTarget) -> bool {
+        self.fits_mapped(sh, styles, target, None)
+    }
+
+    pub fn fits_mapped(
+        &self,
+        sh: &Sheet,
+        styles: &StyleTable,
+        target: &MatrixTarget,
+        mapping: Option<&MappedRows>,
+    ) -> bool {
         self.target == *target
+            && self.mapping.as_ref() == mapping
             && styles.ptr_eq(&self.before_styles)
             && is_protected(sh) == is_protected(&self.before)
             && sh.matches_reorder_source(&self.before)

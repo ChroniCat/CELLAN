@@ -474,6 +474,58 @@ impl<'a> ArithmeticTargets<'a> {
     }
 }
 
+/// Resolve Paste Comments in source order. A merged destination receives
+/// one complete (legacy summary, discussion) pair, even if a previous source
+/// had a discussion and the last one only carries a traditional note.
+#[derive(Default)]
+pub(super) struct CommentTargets<'a> {
+    pub(super) merged_inputs: bool,
+    cells: BTreeMap<(u32, u32), (Option<&'a Note>, Option<&'a ThreadedComment>)>,
+}
+
+impl<'a> CommentTargets<'a> {
+    pub(super) fn project(
+        &mut self,
+        pos: (u32, u32),
+        note: Option<&'a Note>,
+        thread: Option<&'a ThreadedComment>,
+    ) {
+        if note.is_some() || thread.is_some() {
+            self.merged_inputs |= self.cells.insert(pos, (note, thread)).is_some();
+        }
+    }
+
+    pub(super) fn finish(self, sheet: usize, sh: &Sheet) -> sheetcore::undo::MetaEdit {
+        let mut change = sheetcore::undo::MetaEdit {
+            sheet,
+            ..Default::default()
+        };
+        for ((r, c), (note, thread)) in self.cells {
+            let key = CellRef::new(r, c);
+            let before_note = sh.notes.get(&key);
+            let before_thread = sh.threads.get(&key);
+            let after_note = note.cloned().map(|n| Note { r, c, ..n });
+            let after_thread = thread.cloned().map(|t| ThreadedComment { r, c, ..t });
+            if before_note == after_note.as_ref() && before_thread == after_thread.as_ref() {
+                continue;
+            }
+            // A thread transition also needs its legacy baseline when the
+            // visible text is identical (undo::apply_thread_change).
+            if before_note.is_some() || after_note.is_some() {
+                change
+                    .notes
+                    .push(((r, c), before_note.cloned(), after_note));
+            }
+            if before_thread.is_some() || after_thread.is_some() {
+                change
+                    .threads
+                    .push(((r, c), before_thread.cloned(), after_thread));
+            }
+        }
+        change
+    }
+}
+
 /// Build an atomic [`SheetPasteIntent`] and exact [`AccessRequirements`] for pasting
 /// `source` onto a resolved [`MultiPasteTarget`].
 pub(super) fn build_multi_paste(
@@ -650,6 +702,7 @@ pub(super) fn build_multi_paste(
 
     let mut note_updates: BTreeMap<(u32, u32), Option<Note>> = BTreeMap::new();
     let mut thread_updates: BTreeMap<(u32, u32), Option<ThreadedComment>> = BTreeMap::new();
+    let mut comment_targets = CommentTargets::default();
     let mut affects_threads = false;
 
     if carry_all_comments {
@@ -723,23 +776,7 @@ pub(super) fn build_multi_paste(
                 if (ar, ac) != (rr, cc) {
                     redirected_comment_anchors.push((ar, ac));
                 }
-                if let Some(n) = src_note {
-                    let mut cloned = n.clone();
-                    cloned.r = ar;
-                    cloned.c = ac;
-                    note_updates.insert((ar, ac), Some(cloned));
-                    if src_thread.is_none() && sh.threads.contains_key(&CellRef::new(ar, ac)) {
-                        thread_updates.insert((ar, ac), None);
-                        affects_threads = true;
-                    }
-                }
-                if let Some(tc) = src_thread {
-                    let mut cloned = tc.clone();
-                    cloned.r = ar;
-                    cloned.c = ac;
-                    thread_updates.insert((ar, ac), Some(cloned));
-                    affects_threads = true;
-                }
+                comment_targets.project((ar, ac), src_note, src_thread);
             }
             return;
         }
@@ -1057,6 +1094,22 @@ pub(super) fn build_multi_paste(
     target_coords.dedup();
 
     // 4. Filter note & thread updates to actual changes.
+    if comments_only {
+        let projected = comment_targets.finish(si, sh);
+        affects_threads = !projected.threads.is_empty();
+        intent.notes.extend(
+            projected
+                .notes
+                .into_iter()
+                .filter_map(|(pos, old, new)| (old != new).then_some((pos, new))),
+        );
+        intent.threads.extend(
+            projected
+                .threads
+                .into_iter()
+                .filter_map(|(pos, old, new)| (old != new).then_some((pos, new))),
+        );
+    }
     for ((ar, ac), after) in note_updates {
         if sh.notes.get(&CellRef::new(ar, ac)) != after.as_ref() {
             intent.notes.push(((ar, ac), after));

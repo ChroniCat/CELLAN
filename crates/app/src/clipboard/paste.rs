@@ -946,12 +946,11 @@ impl SheetApp {
                 .protection
                 .as_ref()
                 .is_some_and(|p| p.sheet);
+            let full_cols = vis_intervals.len() == 1
+                && sheetcore::transfer::covers_all_rows(vis_intervals[0].0, vis_intervals[0].1);
+            let full_rows = sheetcore::transfer::covers_all_columns(sel_c1, sel_c2);
             let mut protected_axis_done = false;
             if all_blank && !in_room && policy.writes_styles() && dst_protected {
-                let full_cols = vis_intervals.len() == 1
-                    && vis_intervals[0].0 == 0
-                    && vis_intervals[0].1 >= 1_000_000;
-                let full_rows = sel_c1 == 0 && sel_c2 >= 16_000;
                 let full_sheet = full_cols && full_rows;
                 let first_st = rows[0].first().map_or(0, |&(_, st)| st);
                 let all_same_st = rows[0].iter().all(|&(_, st)| st == first_st);
@@ -1034,10 +1033,6 @@ impl SheetApp {
                         if policy.writes_styles() && !protected_axis_done {
                             let max_r = sheetcore::sync::MAX_ROWS - 1;
                             let max_c = sheetcore::sync::MAX_COLS - 1;
-                            let full_cols = vis_intervals.len() == 1
-                                && vis_intervals[0].0 == 0
-                                && vis_intervals[0].1 >= 1_000_000;
-                            let full_rows = sel_c1 == 0 && sel_c2 >= 16_000;
                             let full_sheet = full_cols && full_rows;
                             let first_st = rows[0].first().map_or(0, |&(_, st)| st);
                             let all_same_st = rows[0].iter().all(|&(_, st)| st == first_st);
@@ -1313,12 +1308,9 @@ impl SheetApp {
         // 选区平铺粘贴与筛选可见行映射（复用 sheetcore::transfer::resolve_tiling）
         let (r, c, final_mapped_rows, dst_rows) = match tiling {
             TilingOutcome::NoVisibleCells => {
-                if !tsv_paste
-                    && cut_src.is_none()
-                    && clip_base_w > 0
-                    && (sel_c2 - sel_c1 + 1) % clip_base_w == 0
-                    && sel_area > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-                {
+                // A single anchor can advance to the next visible row.
+                // A bounded, explicitly selected empty destination cannot.
+                if sel_area > 1 || clip_base_h == 0 || clip_base_w == 0 {
                     self.status = "所选区域内没有可粘贴的可见单元格".into();
                     return;
                 }
@@ -1397,33 +1389,21 @@ impl SheetApp {
                 dst_col: sel_c1,
             } => {
                 let extra_dc = sel_c1 as i64 - c as i64;
-                if vis_mapped.is_filtered() {
-                    let vrows = vis_mapped
-                        .to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS)
-                        .unwrap_or_default();
-                    for (top, left, bottom, right) in &mut pasted_merges {
-                        let dr = i64::from(vrows[0]) - i64::from(r);
-                        *top = (i64::from(*top) + dr) as u32;
-                        *bottom = (i64::from(*bottom) + dr) as u32;
-                        *left = (i64::from(*left) + extra_dc) as u32;
-                        *right = (i64::from(*right) + extra_dc) as u32;
-                    }
-                    (vrows[0], sel_c1, vis_mapped, Some(vrows))
-                } else {
-                    let start_r = vis_mapped.first_row().unwrap_or(sel_r1);
-                    if start_r != r || sel_c1 != c {
-                        let extra_dr = start_r as i64 - r as i64;
-                        if !pasted_merges.is_empty() {
-                            for (a, b, c2, d) in &mut pasted_merges {
-                                *a = (*a as i64 + extra_dr).max(0) as u32;
-                                *b = (*b as i64 + extra_dc).max(0) as u32;
-                                *c2 = (*c2 as i64 + extra_dr).max(0) as u32;
-                                *d = (*d as i64 + extra_dc).max(0) as u32;
-                            }
-                        }
-                    }
-                    (start_r, sel_c1, vis_mapped, None)
+                // Dense offsets are an optional optimization. A large exact
+                // selection can be filtered and still have no dense offsets.
+                let start_r = vis_mapped.first_row().unwrap_or(sel_r1);
+                let extra_dr = i64::from(start_r) - i64::from(r);
+                for (top, left, bottom, right) in &mut pasted_merges {
+                    *top = (i64::from(*top) + extra_dr).max(0) as u32;
+                    *bottom = (i64::from(*bottom) + extra_dr).max(0) as u32;
+                    *left = (i64::from(*left) + extra_dc).max(0) as u32;
+                    *right = (i64::from(*right) + extra_dc).max(0) as u32;
                 }
+                let dense = vis_mapped
+                    .is_filtered()
+                    .then(|| vis_mapped.to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS))
+                    .flatten();
+                (start_r, sel_c1, vis_mapped, dense)
             }
             TilingOutcome::AnchorOnly {
                 dst_rows: mapped,
@@ -1458,7 +1438,7 @@ impl SheetApp {
             let target_sheet_name = self.wb.sheet(si).name.clone();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
             for (i, row) in rows.iter_mut().enumerate() {
-                let final_r = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
+                let final_r = final_mapped_rows.at(i as u32);
                 let src_r = src_rows[i % src_rows.len()];
                 let dr = i64::from(final_r) - i64::from(src_r);
                 for (j, (cell, _)) in row.iter_mut().enumerate() {
@@ -1487,7 +1467,7 @@ impl SheetApp {
             super::blank_merge_slaves(
                 self.wb.sheet(si),
                 &mut rows,
-                |i| dst_rows.as_ref().map_or(r + i as u32, |v| v[i]),
+                |i| final_mapped_rows.at(i as u32),
                 c,
             );
         }
@@ -1505,11 +1485,16 @@ impl SheetApp {
             self.status = "粘贴区域超出工作表行列边界".into();
             return;
         }
-        let target_last_row = dst_rows
-            .as_ref()
-            .and_then(|v| v.last().copied())
-            .unwrap_or_else(|| r.saturating_add(h.saturating_sub(1)));
-        if h > 0 && w > 0 && self.rect_overlaps_any_pivot(si, (r, c, target_last_row, c + w - 1)) {
+        let target_last_row = final_mapped_rows.last_row().unwrap_or(r);
+        if h != final_mapped_rows.len() || w == 0 {
+            self.status = crate::i18n::pick("粘贴范围无效", "The paste range is invalid.").into();
+            return;
+        }
+        if self.rect_overlaps_any_pivot(si, (r, c, target_last_row, c + w - 1))
+            && final_mapped_rows
+                .rects(c, c + w - 1)
+                .any(|part| self.rect_overlaps_any_pivot(si, part))
+        {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
@@ -1567,9 +1552,15 @@ impl SheetApp {
                 false,
             ) == TransferExecutionStrategy::CowBatch
         {
-            let target_rect = (r, c, r + h - 1, c + w - 1);
-            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si)
-                .with_content_rect(target_rect);
+            let target_rect = (r, c, target_last_row, c + w - 1);
+            let mapped = plan
+                .dst_rows
+                .is_filtered()
+                .then(|| super::PasteRows::from_mapped(plan.dst_rows.clone()));
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
+            for rect in plan.dst_rows.rects(c, c + w - 1) {
+                req = req.with_content_rect(rect);
+            }
             if target_format_needed {
                 req = req.with_format_cells();
             }
@@ -1579,13 +1570,14 @@ impl SheetApp {
             let merge_edit = if !policy.writes_merges() {
                 if !self.wb.sheet(si).merges.is_empty() {
                     let sh = self.wb.sheet(si);
+                    let cuts: Vec<_> = plan.dst_rows.rects(c, c + w - 1).collect();
                     if let Err(msg) = super::validate_intact_destination_merges(
                         sh,
-                        &[target_rect],
+                        &cuts,
                         policy.writes_cells(),
                         || {
                             for (i, row) in rows.iter().enumerate() {
-                                let rr = r + i as u32;
+                                let rr = plan.dst_rows.at(i as u32);
                                 for (j, (cell, _)) in row.iter().enumerate() {
                                     if cell.is_blank() {
                                         continue;
@@ -1607,7 +1599,9 @@ impl SheetApp {
                 }
                 None
             } else {
-                let Some(edit) = self.paste_merge_edit(target_rect, &pasted_merges, None, None) else {
+                let Some(edit) =
+                    self.paste_merge_edit(target_rect, &pasted_merges, None, mapped.as_ref())
+                else {
                     return;
                 };
                 edit
@@ -1618,7 +1612,7 @@ impl SheetApp {
                 let mut spans: Vec<sheetcore::transfer::Rect> = Vec::new();
                 for (offset, row) in rows.iter().enumerate() {
                     if row.is_empty() { continue; }
-                    let y = r + offset as u32;
+                    let y = plan.dst_rows.at(offset as u32);
                     let end = c + row.len() as u32 - 1;
                     if let Some(last) = spans.last_mut() && last.2 + 1 == y && last.3 == end {
                         last.2 = y;
@@ -1649,7 +1643,8 @@ impl SheetApp {
                 && super::landing::is_large(area)
             {
                 let table = super::text::ClipTable { rows, text: clip_text };
-                self.write_text_in_background(table, target, values_only);
+                let mapping = plan.dst_rows.is_filtered().then_some(plan.dst_rows);
+                self.write_text_in_background(table, target, mapping, values_only);
                 return;
             }
             let mut styles =
@@ -1657,8 +1652,11 @@ impl SheetApp {
             let changes;
             {
                 let sh = self.wb.sheet_mut(si);
+                let mapping = mapped.as_ref().map(super::PasteRows::as_mapped);
                 match landed {
-                    Some(mut landed) if landed.fits(sh, &styles, &target, clip_text.formats_locked) => {
+                    Some(mut landed)
+                        if landed.fits(sh, &styles, &target, mapping, clip_text.formats_locked) =>
+                    {
                         changes = landed.cells.install(sh, &mut styles);
                         crate::recalc_sched::dispose_large_value(landed);
                     }
@@ -1666,10 +1664,11 @@ impl SheetApp {
                         if let Some(stale) = stale {
                             crate::recalc_sched::dispose_large_value(stale);
                         }
-                        changes = sheetcore::matrix_write::write_matrix(
+                        changes = sheetcore::matrix_write::write_matrix_mapped(
                             sh,
                             &mut styles,
                             &target,
+                            mapping,
                             &rows,
                             |at, cell, base, styles| clip_text.land(at, cell, base, styles),
                             |i, j| policy.carries_dynamic_declaration() && declarations.at(i, j),
@@ -1689,7 +1688,7 @@ impl SheetApp {
                 let _ = self.apply_pasted_notes(
                     si,
                     (r, c),
-                    None,
+                    mapped.as_ref().map(super::notes::NoteRows::Sparse),
                     h,
                     w,
                     clip_base_h,
@@ -1736,9 +1735,7 @@ impl SheetApp {
                 }
             }
             if committed.is_some() && h > 0 && w > 0 {
-                let r2 = r.saturating_add(h.saturating_sub(1) as u32);
-                let c2 = c.saturating_add(w.saturating_sub(1) as u32);
-                self.sync_rect_for_wrap((r, c, r2, c2), committed);
+                self.sync_rect_for_wrap(target_rect, committed);
             }
             let inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
                 carry_cf,
@@ -1751,6 +1748,11 @@ impl SheetApp {
             self.editor.last_paste = None;
             self.status = format!("已粘贴 {h} 行 × {w} 列");
             crate::recalc_sched::dispose_large_value(before_sheet);
+            return;
+        }
+        if plan.dst_rows.is_filtered() && dst_rows.is_none() {
+            // A dense-only consumer must never reinterpret an omitted map as contiguous.
+            self.status = "粘贴内容过大（单次最多支持 50 万个单元格）".into();
             return;
         }
         let mut last_rules = self.last_paste_rules(use_internal && cut_src.is_none(),(clip_base_h,clip_base_w));
@@ -2519,8 +2521,8 @@ impl SheetApp {
                 self.status = "整列源区域超出可见单元格粘贴上限，请先选中具体数据区域后再复制".into();
                 return;
             }
-            if let Some(range) = &clip.deferred {
-                let (h, w) = range.dimensions();
+            {
+                let (h, w) = clip.matrix_dimensions();
                 if h == 0 || w == 0 {
                     self.status = "剪贴板是空的".into();
                     return;
@@ -3179,8 +3181,8 @@ impl SheetApp {
         } else {
             sheetcore::undo::MAX_DENSE_RECT_KEYS
         };
-        if let Some(range) = clip.deferred.as_ref() {
-            let (h, w) = range.dimensions();
+        {
+            let (h, w) = clip.matrix_dimensions();
             if h == 0 || w == 0 {
                 self.status = "剪贴板是空的".into();
                 return;

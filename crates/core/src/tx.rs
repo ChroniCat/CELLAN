@@ -2627,6 +2627,75 @@ impl TxCommit {
     }
 }
 
+fn replace_sheet_rules(
+    sh: &mut Sheet,
+    cf: Option<crate::cf::CfSheet>,
+    dv: Option<Vec<crate::dv::DataValidation>>,
+) -> (
+    Option<crate::cf::CfSheet>,
+    Option<Vec<crate::dv::DataValidation>>,
+) {
+    let old_cf = cf.filter(|after| sh.cf != *after).map(|after| {
+        sh.cf_dirty = true;
+        sh.bump_display_style_revision();
+        std::mem::replace(&mut sh.cf, after)
+    });
+    let old_dv = dv.filter(|after| sh.dv != *after).map(|after| {
+        sh.dv_dirty = true;
+        std::mem::replace(&mut sh.dv, after)
+    });
+    (old_cf, old_dv)
+}
+
+fn install_comments(
+    sh: &mut Sheet,
+    notes: impl IntoIterator<Item = ((u32, u32), Option<crate::notes::Note>)>,
+    threads: impl IntoIterator<Item = ((u32, u32), Option<crate::notes::ThreadedComment>)>,
+) {
+    let mut notes_changed = false;
+    for ((r, c), note_opt) in notes {
+        let cref = CellRef::new(r, c);
+        if sh.notes.get(&cref) != note_opt.as_ref() {
+            match note_opt {
+                Some(mut n) => {
+                    n.r = r;
+                    n.c = c;
+                    sh.notes.insert(cref, n);
+                }
+                None => {
+                    sh.notes.remove(&cref);
+                }
+            }
+            notes_changed = true;
+        }
+    }
+    if notes_changed {
+        sh.notes_dirty = true;
+        sh.bump_display_style_revision();
+    }
+    let mut threads_changed = false;
+    for ((r, c), thread_opt) in threads {
+        let cref = CellRef::new(r, c);
+        if sh.threads.get(&cref) != thread_opt.as_ref() {
+            match thread_opt {
+                Some(mut t) => {
+                    t.r = r;
+                    t.c = c;
+                    sh.threads.insert(cref, t);
+                }
+                None => {
+                    sh.threads.remove(&cref);
+                }
+            }
+            threads_changed = true;
+        }
+    }
+    if threads_changed {
+        sh.threads_dirty = true;
+        sh.bump_display_style_revision();
+    }
+}
+
 impl Workbook {
     /// Display precision can change a literal when only its format was edited.
     /// Settle it before history, audit and collaboration take their after-state.
@@ -2698,6 +2767,51 @@ impl Workbook {
         }
         crate::formula::normalize_displayed_style_changes(self, si, before);
         true
+    }
+
+    /// Install only the note/thread pairs accepted by the ordered metadata
+    /// channel. The caller commits this exact delta to history.
+    pub fn apply_accepted_comments(&mut self, edit: &MetaEdit) {
+        install_comments(
+            &mut self.sheets[edit.sheet],
+            edit.notes.iter().map(|(pos, _, new)| (*pos, new.clone())),
+            edit.threads.iter().map(|(pos, _, new)| (*pos, new.clone())),
+        );
+    }
+
+    /// Apply the projected ordered rule lists together. None leaves a rule
+    /// family untouched. Do not dirty an unchanged replacement.
+    pub fn replace_rule_sets(
+        &mut self,
+        sheet: usize,
+        cf: Option<crate::cf::CfSheet>,
+        dv: Option<Vec<crate::dv::DataValidation>>,
+    ) -> MetaEdit {
+        let sh = &mut self.sheets[sheet];
+        let (cf, dv) = replace_sheet_rules(sh, cf, dv);
+        MetaEdit {
+            sheet,
+            cf: cf.map(|before| (before, sh.cf.clone())),
+            dv: dv.map(|before| (before, sh.dv.clone())),
+            ..Default::default()
+        }
+    }
+
+    /// Apply an approved array registration to its exact sheet. A validation
+    /// preview can include the staged format here. The normal transaction
+    /// records and applies its styles together with the other style updates.
+    pub fn apply_cse_entry(
+        &mut self,
+        plan: &crate::undo::ArrayEdit,
+        area: crate::transfer::Rect,
+        cell: Cell,
+        style: Option<((u32, u32), u16)>,
+    ) {
+        let sheet = &mut self.sheets[plan.sheet];
+        plan.write_cse(sheet, area, cell);
+        if let Some(((r, c), id)) = style {
+            sheet.set_style(r, c, id);
+        }
     }
 
     /// Install a preflighted array plan after the cell writes and before the
@@ -7229,11 +7343,24 @@ impl WorkbookTx {
     /// Taking ownership keeps both the proposed formats and the calculation
     /// effects (including a manual workbook's pending caches) off the live book.
     pub fn preview_cell_batches(
-        mut snapshot: Workbook,
+        snapshot: Workbook,
         batches: Vec<CellBatchIntent>,
         focus: (usize, u32, u32),
         refresh_list_sources: bool,
     ) -> Result<Workbook, TxError> {
+        Self::preview_cell_batches_bounded(snapshot, batches, focus, refresh_list_sources, None)?
+            .ok_or(TxError::NoOp)
+    }
+
+    /// None means the private calculation did not finish within its allowance.
+    /// Discard it without validating any partially populated cells.
+    pub fn preview_cell_batches_bounded(
+        mut snapshot: Workbook,
+        batches: Vec<CellBatchIntent>,
+        focus: (usize, u32, u32),
+        refresh_list_sources: bool,
+        budget: Option<std::time::Duration>,
+    ) -> Result<Option<Workbook>, TxError> {
         let seeds: Vec<_> = batches.iter().flat_map(|batch| {
             batch.writes.iter().filter_map(move |write| {
                 write.cell.as_ref()?.formula.as_ref()?;
@@ -7243,12 +7370,14 @@ impl WorkbookTx {
         Self::execute_cell_batches(&mut snapshot, batches, "数据验证".into(), focus)?;
         // Custom bounds use fresh formula evaluation. Computed list sources
         // can also depend on previously cached cells outside the input batch.
-        if refresh_list_sources || (!seeds.is_empty()
-            && !crate::formula::evaluate_proposed_formulas(&mut snapshot, &seeds))
-        {
-            crate::formula::recalc_all_force(&mut snapshot);
-        }
-        Ok(snapshot)
+        let deadline = budget.and_then(|limit| std::time::Instant::now().checked_add(limit));
+        let complete = crate::formula::evaluate_proposed_formulas(
+            &mut snapshot,
+            &seeds,
+            refresh_list_sources,
+            deadline,
+        );
+        Ok(complete.then_some(snapshot))
     }
 
     /// Combine disjoint sheet batches into a single history, revision and sync receipt.
@@ -7513,61 +7642,8 @@ impl WorkbookTx {
                 }
             }
 
-            if let Some(after_cf) = intent.cf
-                && sh.cf != after_cf
-            {
-                sh.cf = after_cf;
-                sh.cf_dirty = true;
-                sh.bump_display_style_revision();
-            }
-            if let Some(after_dv) = intent.dv
-                && sh.dv != after_dv
-            {
-                sh.dv = after_dv;
-                sh.dv_dirty = true;
-            }
-            let mut notes_changed = false;
-            for ((r, c), note_opt) in intent.notes {
-                let cref = CellRef::new(r, c);
-                if sh.notes.get(&cref) != note_opt.as_ref() {
-                    match note_opt {
-                        Some(mut n) => {
-                            n.r = r;
-                            n.c = c;
-                            sh.notes.insert(cref, n);
-                        }
-                        None => {
-                            sh.notes.remove(&cref);
-                        }
-                    }
-                    notes_changed = true;
-                }
-            }
-            if notes_changed {
-                sh.notes_dirty = true;
-                sh.bump_display_style_revision();
-            }
-            let mut threads_changed = false;
-            for ((r, c), thread_opt) in intent.threads {
-                let cref = CellRef::new(r, c);
-                if sh.threads.get(&cref) != thread_opt.as_ref() {
-                    match thread_opt {
-                        Some(mut t) => {
-                            t.r = r;
-                            t.c = c;
-                            sh.threads.insert(cref, t);
-                        }
-                        None => {
-                            sh.threads.remove(&cref);
-                        }
-                    }
-                    threads_changed = true;
-                }
-            }
-            if threads_changed {
-                sh.threads_dirty = true;
-                sh.bump_display_style_revision();
-            }
+            replace_sheet_rules(sh, intent.cf, intent.dv);
+            install_comments(sh, intent.notes, intent.threads);
             let mut links_changed = false;
             for ((r, c), link_opt) in intent.hyperlinks {
                 if sh.hyperlinks.get(&(r, c)) != link_opt.as_ref() {

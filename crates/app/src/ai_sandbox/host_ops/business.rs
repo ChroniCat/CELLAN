@@ -4,7 +4,10 @@ use crate::ai_agent::business::{self, Source, Table};
 
 impl WorkbookBridge {
     pub(crate) fn business_receipt(&self) -> Option<JsonValue> {
-        self.business.summary()
+        self.business.summary().map(|mut v| {
+            v["workbook"] = json!(self.analyzed_workbook);
+            v
+        })
     }
 
     pub(super) fn business_source(

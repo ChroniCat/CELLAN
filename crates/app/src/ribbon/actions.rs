@@ -1315,9 +1315,9 @@ impl SheetApp {
             }
             "NumberFormatApply" => {}
             "NumberFormat:General" => {
-                self.apply_style(|s| s.format.clear());
-                self.set_repeat_action(crate::RepeatAction::NumberFormat(String::new()));
-                self.status = "已应用常规数字格式".into();
+                if self.apply_repeatable_number_format(String::new()) {
+                    self.status = "已应用常规数字格式".into();
+                }
             }
             "CurrencyStyle" => {
                 self.apply_style(|s| s.format = "¥#,##0.00".into());
@@ -1424,34 +1424,7 @@ impl SheetApp {
             "ClearContent" => self.clear_all(),
             "ClearComments" => self.clear_comments_in_sel(),
             "ClearHyperlinks" => self.clear_hyperlinks_in_sel(),
-            "ClearCfAndDv" => {
-                self.clear_cf();
-                let cf_status = self.status.clone();
-                let cf_cleared = cf_status == "已清除所选范围的条件格式";
-                let cf_failed = cf_status != "所选范围没有条件格式" && !cf_cleared;
-                let rects = self.sel_rects();
-                let dv_cleared = self.clear_validation_rects(&rects);
-                if dv_cleared {
-                    if self.net.is_none() {
-                        self.status = if cf_cleared {
-                            "已清除所选范围的条件格式与数据验证".into()
-                        } else {
-                            "已清除所选范围的数据验证".into()
-                        };
-                    }
-                } else {
-                    let dv_failed = self.status != cf_status;
-                    if !dv_failed {
-                        if cf_cleared {
-                            self.status = "已清除所选范围的条件格式".into();
-                        } else if cf_failed {
-                            self.status = cf_status;
-                        } else {
-                            self.status = "所选范围没有条件格式或数据验证".into();
-                        }
-                    }
-                }
-            }
+            "ClearCfAndDv" => self.clear_selected_rules(),
             "SortFilter" => self.start_filter(),
             "FilterByCell" => self.filter_by_cell_value(),
             "FindReplace" => self.find_open_new_session(),
@@ -2574,9 +2547,7 @@ impl SheetApp {
             "TextRotateDown" => self.apply_style(|s| s.rotation = -45),
             "AccountingStyle" => {
                 let fmt = sheetcore::currency::quick_accounting_format_by_code("CNY");
-                let fmt_apply = fmt.clone();
-                self.apply_style(move |s| s.format = fmt_apply.clone());
-                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
+                self.apply_repeatable_number_format(fmt);
             }
             "MoreAccountingFormats" => self.open_format_dialog_on_cat(3),
             "MoreCurrencyFormats" => self.open_format_dialog_on_cat(2),
@@ -2682,10 +2653,9 @@ impl SheetApp {
             _ if action.starts_with("AccountingCur:") => {
                 let code = &action["AccountingCur:".len()..];
                 let fmt = sheetcore::currency::quick_accounting_format_by_code(code);
-                let fmt_apply = fmt.clone();
-                self.apply_style(move |s| s.format = fmt_apply.clone());
-                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
-                if let Some(idx) = sheetcore::currency::find_by_code(code) {
+                if self.apply_repeatable_number_format(fmt)
+                    && let Some(idx) = sheetcore::currency::find_by_code(code)
+                {
                     let spec = sheetcore::currency::get(idx);
                     self.status = if spec.is_none() {
                         "已应用无符号会计格式".into()
@@ -2698,10 +2668,9 @@ impl SheetApp {
             _ if action.starts_with("CurrencyCur:") => {
                 let code = &action["CurrencyCur:".len()..];
                 let fmt = sheetcore::currency::quick_currency_format_by_code(code);
-                let fmt_apply = fmt.clone();
-                self.apply_style(move |s| s.format = fmt_apply.clone());
-                self.set_repeat_action(crate::RepeatAction::NumberFormat(fmt));
-                if let Some(idx) = sheetcore::currency::find_by_code(code) {
+                if self.apply_repeatable_number_format(fmt)
+                    && let Some(idx) = sheetcore::currency::find_by_code(code)
+                {
                     let spec = sheetcore::currency::get(idx);
                     self.status = format!("已应用货币格式：{} ({})", spec.zh_name, spec.code);
                 }

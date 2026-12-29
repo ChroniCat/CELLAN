@@ -4497,6 +4497,10 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     }
                 }
             }
+            if diffs.is_empty() && unhide_cols.is_empty() {
+                ctx.cell_sheet.size_dlg = None;
+                return;
+            }
             let sh = ctx.wb.sheet_mut(si);
             sh.cols.set_many(
                 targets
@@ -4585,6 +4589,22 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 if aborted {
                     None
                 } else {
+                    if diffs.is_empty() && unhide_rows.is_empty() {
+                        let sh = ctx.wb.sheet(si);
+                        // 大型本地选区原入口不保留逐行差量。此处仍须查明实际变化，
+                        // 不以空历史向量代表没有调整行高。
+                        let needs_change = targets.intervals().iter().any(|&(lo, hi)| {
+                            sh.auto_row_heights.intersects_range(lo, hi)
+                                || sh.hidden_rows_user.intersects_range(lo, hi)
+                                || (total_len > 200_000
+                                    && ctx.net.is_none()
+                                    && (lo..=hi).any(|r| (sh.rows.size(r) - value).abs() > 0.01))
+                        });
+                        if !needs_change {
+                            ctx.cell_sheet.size_dlg = None;
+                            return;
+                        }
+                    }
                     let sh = ctx.wb.sheet_mut(si);
                     sh.rows.set_many(
                         targets

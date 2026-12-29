@@ -475,6 +475,26 @@ impl SheetApp {
         Ok(Plan::build(self, &call.name, &call.arguments)?.preview(self))
     }
 
+    /// Only a preflight / readback. A real edit still goes through the command port.
+    pub(super) fn project_ai_axis_for_cell_preview(
+        &self,
+        call: &ToolCallSpec,
+    ) -> Result<sheetcore::Workbook, String> {
+        let plan = Plan::build(self, &call.name, &call.arguments)?;
+        let Command::Structure(ref op) = plan.command else {
+            return Err("无法预演此结构变化，请分步操作".into());
+        };
+        let mut copy = self.wb.clone();
+        let intent = if self.net.is_some() {
+            TxIntent::from_structural(plan.sheet, op)
+        } else {
+            TxIntent::from_structural_with_inserted_borders(plan.sheet, op)
+        };
+        let _ = WorkbookTx::execute(&mut copy, intent, (plan.sheet, 0, 0))
+            .map_err(|err| err.message().to_owned())?;
+        Ok(copy)
+    }
+
     pub(super) fn ai_edit_structure_needs_native_consent(&self) -> bool {
         native_consent_needed(self)
     }

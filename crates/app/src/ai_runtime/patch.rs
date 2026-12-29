@@ -562,6 +562,9 @@ pub struct PatchPreview {
     pub summary: String,
     pub risk: RiskLevel,
     pub overwritten_non_blank_cells: usize,
+    /// None for older preview implementations without typed content deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clears_non_blank: Option<bool>,
     pub requires_private_parts_consent: bool,
     pub sheet_previews: Vec<SheetPatchPreview>,
     pub captured_revision: WorkbookRevision,
