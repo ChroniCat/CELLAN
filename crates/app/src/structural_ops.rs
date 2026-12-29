@@ -6607,6 +6607,23 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             .peer
             .as_ref()
             .map_or(0, |p| p.clock);
+        let mut all_meta_sent = true;
+        let mut any_meta_sent = false;
+        // No additions here. A removed CSE must leave the receiver's registry
+        // before either an ordinary formula or a literal can occupy its range.
+        let (retired, meta_sync): (Vec<_>, Vec<_>) = meta_sync.into_iter()
+            .partition(|(_, kind)| kind.retires_arrays_before_cells());
+        for (sheet, kind) in retired {
+            let ctx = host.ctx_mut();
+            if ctx.net.is_some_and(|net| {
+                ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, sheet, kind.clone())
+            }) {
+                any_meta_sent = true;
+                host.mark_peer_eq_meta_synced(sheet, &kind, true);
+            } else {
+                all_meta_sent = false;
+            }
+        }
         let mut used_sort_perm = false;
         let had_direct_broadcast = !applied.touched.is_empty()
             || !applied.style_changes.is_empty()
@@ -6654,8 +6671,6 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 }
             }
         }
-        let mut all_meta_sent = true;
-        let mut any_meta_sent = false;
         let mut any_layout_meta_sent = false;
         for (sheet, kind) in meta_sync {
             if matches!(&kind, SheetMetaKind::CalcSettings { .. }) {

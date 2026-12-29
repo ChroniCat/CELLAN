@@ -1277,10 +1277,24 @@ impl NoteUndoEdit {
     /// Keep the sparse preimage for changed positions only.
     pub fn capture_vm(sh: &Sheet, si: usize, coords: &[(u32, u32)]) -> Vec<VmChange> {
         if sh.rich_vm.is_empty() { return Vec::new(); }
-        coords.iter().filter_map(|&(r, c)| {
-            let &vm = sh.rich_vm.get(&CellRef::new(r, c))?;
-            Some((si, (r, c), Some(vm), None))
-        }).collect()
+        coords.iter().filter_map(|&(r, c)| Self::vm_before(sh, si, r, c)).collect()
+    }
+
+    pub fn vm_before(sh: &Sheet, si: usize, r: u32, c: u32) -> Option<VmChange> {
+        if sh.rich_vm.is_empty() { return None; }
+        let &vm = sh.rich_vm.get(&CellRef::new(r, c))?;
+        Some((si, (r, c), Some(vm), None))
+    }
+
+    /// Finish only the captured bindings. Later edits to other cells must not
+    /// participate in this undo record, even if their error values are equal.
+    pub fn finish_vm_in(mut captured: Vec<VmChange>, wb: &Workbook) -> Vec<VmChange> {
+        captured.retain_mut(|(si, (r, c), old, new)| {
+            let Some(sh) = wb.sheets.get(*si) else { return false };
+            *new = sh.rich_vm.get(&CellRef::new(*r, *c)).copied();
+            old != new
+        });
+        captured
     }
 
     pub fn finish_vm(mut captured: Vec<VmChange>, sh: &Sheet) -> Vec<VmChange> {
@@ -12427,6 +12441,14 @@ impl UndoStack {
         }
         let add_bytes = edit.payload_bytes();
         match self.done.last_mut() {
+            Some(Entry::Tx(stamp, tx)) if !edit.vm.is_empty() && edit.rich.is_empty()
+                && edit.notes.is_empty() && edit.threads.is_empty() && edit.links.is_empty() =>
+            {
+                let crate::tx::TxDelta::CellBatch { vm, .. } = &mut tx.delta else { return };
+                let before = vm.capacity();
+                vm.extend(edit.vm);
+                stamp.payload_bytes += (vm.capacity() - before) * size_of::<VmChange>();
+            }
             Some(Entry::Cells(stamp, cell_entry)) => {
                 stamp.payload_bytes += add_bytes;
                 match &mut cell_entry.notes {
@@ -13787,7 +13809,11 @@ impl UndoStack {
     pub fn next_changes_peer_eq_meta(&self, redo: bool) -> bool {
         let next = if redo { self.undone.last() } else { self.done.last() };
         match next {
+            Some(Entry::Cells(_, cells)) => !cells.arrays.is_empty(),
+            Some(Entry::CowBatch(_, batch)) => batch.iter_sheets().any(|part| part.arrays.is_some()),
             Some(Entry::Tx(_, tx)) => match &tx.delta {
+                crate::tx::TxDelta::CellBatch { arrays, .. } => !arrays.is_empty(),
+                crate::tx::TxDelta::DataTable { arrays, .. } => arrays.before != arrays.after,
                 crate::tx::TxDelta::BreakLink(_) | crate::tx::TxDelta::FileSharing(_) => true,
                 crate::tx::TxDelta::Meta(edit) => {
                     !edit.kinds.is_empty()

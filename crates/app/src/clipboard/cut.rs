@@ -25,6 +25,7 @@ impl ArrayPaste {
         wb: &Workbook,
         dst: usize,
         movement: Option<&CutRange>,
+        policy: &sheetcore::transfer::CellTransferPolicy,
         keys: &[(u32, u32)],
         ranges: &[sheetcore::transfer::Rect],
     ) -> Result<Self, &'static str> {
@@ -33,7 +34,13 @@ impl ArrayPaste {
         if let Some(mv) = movement {
             let source = wb.sheet(mv.sheet);
             let (r, c, r2, c2) = mv.rect;
-            if source.arrays.iter().any(|&(_, (t, l, b, y))| t <= r2 && l <= c2 && b >= r && y >= c) {
+            let touches_array = source.arrays.iter().any(|&(_, (t, l, b, y))| {
+                t <= r2 && l <= c2 && b >= r && y >= c
+                    && mv.rows.as_ref().is_none_or(|rows| {
+                        rows.get(rows.partition_point(|&row| row < t)).is_some_and(|&row| row <= b)
+                    })
+            });
+            if touches_array {
                 let (dr, dc) = mv.dest;
                 let contiguous = |rows: &Option<Vec<u32>>, start: u32| {
                     rows.as_ref().is_none_or(|rows| rows.len() as u32 == r2 - r + 1
@@ -44,6 +51,20 @@ impl ArrayPaste {
                     || region_coverage(&[target], keys, ranges) != [RegionCoverage::Full]
                 {
                     return Err("不能将数组公式剪切到不连续的区域");
+                }
+                if !policy.carries_dynamic_declaration() {
+                    // Cut and paste values consumes the source array. The
+                    // destination receives independent literals, including tails.
+                    let removed = ArrayEdit::plan_overwrite(mv.sheet, source, &[], &[mv.rect])?;
+                    let edits = if mv.sheet == dst {
+                        ArrayEdit::plan_overwrite(dst, source, &[], &[mv.rect, target])?
+                            .into_iter().collect()
+                    } else {
+                        removed.into_iter()
+                            .chain(ArrayEdit::plan_overwrite(dst, wb.sheet(dst), keys, ranges)?)
+                            .collect()
+                    };
+                    return Ok(Self { edits, moved: None });
                 }
                 let edits = ArrayEdit::plan_between_sheets(
                     mv.sheet, source, mv.rect, dst, wb.sheet(dst), target,

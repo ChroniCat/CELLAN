@@ -1458,6 +1458,12 @@ impl SheetApp {
                     .collect();
                 (before_main, before_extras)
             };
+            let prior_history = self.undo.top_undo_id();
+            let native = before_main.iter().chain(before_extras.iter().flat_map(|(_, v)| v))
+                .filter_map(|d| sheetcore::undo::NoteUndoEdit::vm_before(
+                    self.wb.sheet(d.sheet), d.sheet, d.row, d.col,
+                ))
+                .collect::<Vec<_>>();
             let before_arrays = is_cse.then(|| self.wb.sheet(self.sheet_idx).arrays.clone());
             let before_arrays_canonical = is_cse
                 .then(|| self.wb.capture_legacy_arrays_canonical(self.sheet_idx))
@@ -1603,6 +1609,12 @@ impl SheetApp {
                 self.record_rich_edit("编辑富文本", all_deltas, rich_changes);
             } else {
                 self.record_deltas("编辑单元格", all_deltas);
+            }
+            if !native.is_empty() && self.undo.top_undo_id() != prior_history {
+                let vm = sheetcore::undo::NoteUndoEdit::finish_vm_in(native, &self.wb);
+                self.undo.attach_notes_to_last(sheetcore::undo::NoteUndoEdit {
+                    vm, ..Default::default()
+                });
             }
             if let Some((_, st)) = &style_update {
                 let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(r, c, st.clone())]);

@@ -1142,6 +1142,32 @@ fn sparse_clear_protects_the_derived_mask_without_hiding_authored_cells() {
 }
 
 #[test]
+fn a_retiring_array_without_its_formula_cannot_reclassify_written_values_as_cached_results() {
+    use sheetcore::CellRef;
+    for warm in [false, true] {
+        let mut wb = Workbook::new_blank();
+        let sh = wb.sheet_mut(0);
+        sh.set(0, 2, formula("=SEQUENCE(2)"));
+        sh.arrays.push((CellRef::new(0, 2), (0, 2, 1, 2)));
+        if warm {
+            recalc_all_force(&mut wb);
+            assert!(wb.sheet(0).input_state(1, 2).is_spill_tail());
+        }
+        // Gen 6 delivers cell inputs before the separate array registry update.
+        wb.sheet_mut(0).set(0, 2, num(7.));
+        wb.sheet_mut(0).set(1, 2, num(8.));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(8.), "warm={warm}");
+        assert!(!wb.sheet(0).input_state(1, 2).is_spill_tail());
+        let plan = undo::ArrayEdit::plan_overwrite(0, wb.sheet(0), &[], &[(0, 2, 1, 2)])
+            .unwrap().unwrap();
+        plan.install(wb.sheet_mut(0));
+        recalc_all_force(&mut wb);
+        assert_eq!(wb.sheet(0).value(1, 2), Value::Number(8.));
+    }
+}
+
+#[test]
 fn a_fixed_array_plan_counts_holes_moves_and_untouched_arrays_independently() {
     use sheetcore::{CellRef, undo::ArrayEdit};
     let mut w = Workbook::new_blank();

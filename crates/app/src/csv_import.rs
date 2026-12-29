@@ -1355,11 +1355,13 @@ impl SheetApp {
                 );
             }
         }
-        self.broadcast_cells(&update.broadcast);
         if retires_arrays {
+            // Import only removes arrays, so the peer can retire them before
+            // any replacement formula or literal is recalculated in the old box.
             let before = sheetcore::tx::canonical_legacy_arrays(&update.before.arrays);
             self.sync_legacy_arrays_meta(idx, before, was_shared_only);
         }
+        self.broadcast_cells(&update.broadcast);
         self.sync_external_sources_meta(before_sources, was_shared_only);
         if update.changed != 0 {
             self.wb.calc_manual |= self.doc.calc.manual_calc;

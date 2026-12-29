@@ -268,6 +268,97 @@ fn undoing_clear_recovers_its_own_native_image_after_interleaved_changes() {
     }
 }
 
+fn replace_native_cell_and_undo(mode: &str) {
+    let env = TestEnv::new("native-image-edit");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path(&format!("direct-{mode}.xlsx"));
+    let (ctx, mut a) = image_edit_app(&path);
+    check(&a.wb, [1, 2, 3, 0], false);
+    let depth = a.undo.depth();
+    if mode == "type" {
+        a.begin_edit(Some("7".into()));
+        assert!(a.commit_edit(None), "{}", a.status);
+    } else {
+        a.wb.sheet_mut(0).set(4, 4, number(7));
+        a.sel = (4, 4);
+        a.sel_end = a.sel;
+        a.clip_copy(mode == "cut", &ctx);
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        if mode == "special" {
+            a.dialogs.cell_sheet.ps_kind = 1;
+            a.paste_special_apply_text(&ctx, None);
+        } else {
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+        }
+    }
+    assert_eq!(a.undo.depth().0, depth.0 + 1, "{mode} {}", a.status);
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(7.), "{mode} {}", a.status);
+    check(&save_current_images(&mut a, &path), [0, 2, 3, 0], false);
+    for round in 0..3 {
+        let redo = round == 1;
+        assert!(a.apply_undo(redo), "{mode} {}", a.status);
+        let expected = [if redo { 0 } else { 1 }, 2, 3, 0];
+        check(&a.wb, expected, false);
+        check(&save_current_images(&mut a, &path), expected, false);
+        if mode == "cut" {
+            assert_eq!(a.wb.sheet(0).value(4, 4), if redo { Value::Empty } else { Value::Number(7.) });
+        }
+    }
+}
+
+#[test]
+fn filling_over_native_cells_restores_each_bound_image_on_undo() {
+    let env = TestEnv::new("native-image-fill");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("native-fill.xlsx");
+    let (_ctx, mut a) = image_edit_app(&path);
+    // D1 contains a third native image. Fill only D1 from a plain C1.
+    a.wb.sheet_mut(0).set(0, 2, number(7));
+    a.sel = (0, 2);
+    a.sel_end = (0, 3);
+    let before = a.undo.depth();
+    a.fill_cmd(false);
+    assert_eq!(a.undo.depth().0, before.0 + 1, "{}", a.status);
+    for phase in 0..4 {
+        let overwritten = phase % 2 == 0;
+        if phase != 0 {
+            assert!(a.apply_undo(overwritten), "{}", a.status);
+        }
+        let disk = save_current_images(&mut a, &path);
+        for w in [&a.wb, &disk] {
+            if overwritten {
+                let sh = w.sheet(0);
+                assert_eq!(sh.value(0, 3), Value::Number(7.));
+                assert!(!sh.rich_vm.contains_key(&CellRef::new(0, 3)));
+                assert_eq!(sh.rich_vm.len(), 2);
+            } else {
+                check(w, [1, 2, 3, 0], false);
+            }
+        }
+    }
+}
+
+#[test]
+fn typing_into_native_cell_restores_the_bound_image_on_undo() {
+    replace_native_cell_and_undo("type");
+}
+
+#[test]
+fn pasting_onto_native_cell_restores_the_bound_image_on_undo() {
+    replace_native_cell_and_undo("paste");
+}
+
+#[test]
+fn pasting_values_onto_native_cell_restores_the_bound_image_on_undo() {
+    replace_native_cell_and_undo("special");
+}
+
+#[test]
+fn cutting_over_native_cell_restores_the_bound_image_on_undo() {
+    replace_native_cell_and_undo("cut");
+}
+
 #[test]
 fn paste_values_cannot_resurrect_the_image_behind_an_old_error() {
     let env = TestEnv::new("native-image-error");

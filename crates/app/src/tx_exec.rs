@@ -1172,6 +1172,12 @@ impl SheetApp {
             }
         }
 
+        if self.net.is_some() {
+            for (si, kind) in meta.iter().filter(|(_, k)| k.retires_arrays_before_cells()) {
+                self.enqueue_collab_sheet_meta(*si, kind.clone());
+            }
+        }
+
         // 2. Cell value/formula inputs plus explicit handling of `overwritten_spills` and `rich`.
         //    - Every overwritten spill coordinate must be sent as an authored cell op so peers
         //      evict the derived spill tail; merge any coordinate missing from `cells`.
@@ -1213,7 +1219,7 @@ impl SheetApp {
 
         // 3. Sheet metadata updates (`Msg::SheetMeta`) routed through CollabOutbox to preserve FIFO order.
         if !meta.is_empty() && self.net.is_some() {
-            for (si, kind) in meta {
+            for (si, kind) in meta.iter().filter(|(_, k)| !k.retires_arrays_before_cells()) {
                 self.enqueue_collab_sheet_meta(*si, kind.clone());
             }
         }
@@ -2927,7 +2933,11 @@ impl SheetApp {
         // Check the source independently. Only a complete, verified source
         // may overlap its own destination. Pivots and locks still apply to both.
         let cleared = match req.source_clear_rects.as_slice() {
-            &[rect] if source == req.sheet && req.source_clear_cells.is_empty() => Some(rect),
+            // Sparse cuts can list the nonempty keys in addition to the
+            // complete, independently checked source rectangle.
+            &[rect] if source == req.sheet && req.source_clear_cells.iter().all(|&(r, c)| {
+                (rect.0..=rect.2).contains(&r) && (rect.1..=rect.3).contains(&c)
+            }) => Some(rect),
             _ => None,
         };
         self.check_transfer_coverage(req.sheet, &req.content_cells, &req.content_rects, cleared, label)?;
@@ -5025,7 +5035,7 @@ impl SheetApp {
         let collect_keys = !prepared.large || (self.net.is_some() && self.doc.collab.peer.is_some());
         let mut all_keys = Vec::with_capacity(if collect_keys { prepared.changes } else { 0 });
         let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
-        let array_edits = prepared.array_edits;
+        let array_edits = std::mem::take(&mut prepared.array_edits);
         let mut synced_array_sheets: Vec<(
             usize,
             Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
@@ -5138,13 +5148,13 @@ impl SheetApp {
                 RecalcScope::Cells(all_keys.clone())
             };
             self.finish_post_mutation_effects(&recalc, cleared_any_arrays, true, false, None);
-            if !all_keys.is_empty() {
-                self.enqueue_collab_cell_ops(&all_keys);
-            }
             if (self.net.is_some() || self.doc.collab.room_lost) && !synced_array_sheets.is_empty() {
                 for (si, before_canonical) in synced_array_sheets {
                     let _ = self.sync_legacy_arrays_meta(si, before_canonical, was_shared_only);
                 }
+            }
+            if !all_keys.is_empty() {
+                self.enqueue_collab_cell_ops(&all_keys);
             }
             if let Some(sid) = prepared.replace_style {
                 let style = self.wb.styles.get(sid).clone();

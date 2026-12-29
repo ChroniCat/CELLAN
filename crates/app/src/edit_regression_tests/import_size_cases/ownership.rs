@@ -489,3 +489,141 @@ fn import_rechecks_changed_spill_dimensions_and_rebases_only_foreign_inputs() {
         }
     }
 }
+
+#[test]
+fn import_does_not_orphan_a_late_run_or_reject_it_in_a_ragged_hole() {
+    use sheetcore::richtext::RichRun;
+    let env = TestEnv::new("csv-late-rich");
+    env.sc("SC_AUTO_SHARE", "0");
+    let src = env.path("rich.csv");
+    for extra in [0, 16_385] {
+        std::fs::write(&src, format!("12,13\n14\n{}", "7\n".repeat(extra))).unwrap();
+        for pos in [(0, 0), (1, 1)] {
+            let mut a = local();
+            a.wb.sheet_mut(0).set(pos.0, pos.1, text("旧值"));
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            let depth = a.undo.depth();
+            a.import_csv_choice(&src, ',', false, None, '"', &[]);
+            assert!(a.app.csv_job.is_some());
+            let runs = vec![
+                RichRun {
+                    bold: true,
+                    ..RichRun::plain("旧")
+                },
+                RichRun::plain("值"),
+            ];
+            let s = a.wb.sheet_mut(0);
+            s.rich.insert(pos, runs.clone());
+            s.rich_dirty = true;
+            a.finish_csv_probe();
+            let check = |w: &Workbook| {
+                assert_eq!(w.sheet(0).value(pos.0, pos.1), Value::Text("旧值".into()));
+                assert_eq!(w.sheet(0).rich.get(&pos), Some(&runs));
+            };
+            check(&a.wb);
+            if pos == (0, 0) {
+                assert_eq!(a.undo.depth(), depth);
+                assert!(a.wb.sources.is_empty());
+                assert_eq!(a.wb.sheet(0).value(1, 0), Value::Empty);
+                continue;
+            }
+            assert_eq!(a.undo.depth().0, depth.0 + 1, "{}", a.status);
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(14.));
+            let out = env.path(&format!("kept-{extra}.xlsx"));
+            xlsx::save_atomic(&out, &a.wb).unwrap();
+            check(&xlsx::load(&out).unwrap());
+            a.do_undo_now(false);
+            check(&a.wb);
+            a.do_undo_now(true);
+            check(&a.wb);
+        }
+    }
+}
+
+#[test]
+fn fixed_csv_room_keeps_partial_import_and_undo_atomic_on_both_peers() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::{CellRef, formula::recalc_all_force};
+    let env = TestEnv::new("csv-array-room");
+    let src = env.path("source.csv");
+    let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
+        let s = w.sheet_mut(0);
+        s.set(0, 2, formula("=SEQUENCE(2)"));
+        s.arrays.push((CellRef::new(0, 2), (0, 2, 1, 2)));
+        recalc_all_force(w);
+    });
+    for a in [&mut host, &mut guest] {
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+    }
+    let before = host.undo.depth();
+    std::fs::write(&src, "7").unwrap();
+    import(&mut host, &src, (0, 2), '"');
+    assert_eq!(before, host.undo.depth());
+    assert!(host.wb.sources.is_empty());
+    let original = |a: &SheetApp| {
+        a.wb.sheet(0).arrays == [(CellRef::new(0, 2), (0, 2, 1, 2))]
+            && a.wb.sheet(0).formula_of(0, 2) == Some("=SEQUENCE(2)")
+    };
+    assert!(original(&host) && original(&guest));
+    let replaced = |a: &SheetApp| {
+        let s = a.wb.sheet(0);
+        s.arrays.is_empty()
+            && s.value(0, 2) == Value::Number(7.)
+            && s.value(1, 2) == Value::Number(8.)
+            && !s.input_state(1, 2).is_spill_tail()
+    };
+    std::fs::write(&src, "7\n8").unwrap();
+    import(&mut host, &src, (0, 2), '"');
+    assert_eq!(before.0 + 1, host.undo.depth().0, "{}", host.status);
+    for round in 0..3 {
+        if round > 0 {
+            let history = host.undo.depth();
+            host.doc.collab.room_lost = true;
+            assert!(!host.apply_undo(round == 2));
+            assert_eq!(host.undo.depth(), history);
+            assert!(if round == 2 {
+                original(&host)
+            } else {
+                replaced(&host)
+            });
+            host.doc.collab.room_lost = false;
+            assert!(host.apply_undo(round == 2), "{}", host.status);
+        }
+        let inspect = |a: &SheetApp| {
+            let s = a.wb.sheet(0);
+            (
+                s.arrays.to_vec(),
+                s.get(0, 2).map(|cell| cell.into_owned()),
+                s.value(1, 2),
+                s.input_state(1, 2).is_spill_tail(),
+            )
+        };
+        let matches = |a: &SheetApp| if round == 1 { original(a) } else { replaced(a) };
+        assert!(matches(&host), "round {round} host {:?}", inspect(&host));
+        let start = std::time::Instant::now();
+        until(&mut host, &mut guest, |h, g| {
+            assert!(
+                start.elapsed().as_secs() < 9,
+                "round {round} host {:?}, guest {:?}, H={} G={}",
+                inspect(h),
+                inspect(g),
+                h.status,
+                g.status,
+            );
+            matches(h) && matches(g)
+        });
+        for a in [&host, &guest] {
+            let mut w = a.wb.clone();
+            recalc_all_force(&mut w);
+            assert_eq!(
+                w.sheet(0).value(1, 2),
+                Value::Number(if round == 1 { 2. } else { 8. })
+            );
+            assert_eq!(w.sheet(0).input_state(1, 2).is_spill_tail(), round == 1);
+        }
+    }
+}

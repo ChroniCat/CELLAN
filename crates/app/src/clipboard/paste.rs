@@ -1765,7 +1765,9 @@ impl SheetApp {
         } else {
             Vec::new()
         };
-        let array_plan = match super::cut::ArrayPaste::plan(&self.wb, si, cut_move.as_ref(), &written, &[]) {
+        let array_plan = match super::cut::ArrayPaste::plan(
+            &self.wb, si, cut_move.as_ref(), &policy, &written, &[],
+        ) {
             Ok(plan) => plan,
             Err(reason) => {
                 self.status = reason.into();
@@ -2089,6 +2091,9 @@ impl SheetApp {
         } else {
             sheetcore::undo::NoteUndoEdit::default()
         };
+        if cut_move.is_none() {
+            paste_note_edit.vm.extend(before_runs.finish_native(&self.wb));
+        }
         let badge = if cut_src.is_none() && merge_edit.is_none() && h > 0 && w > 0 {
             if carry_cf && let Some(rules) = &mut last_rules {
                 rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());

@@ -202,13 +202,14 @@ fn capture_sheet_txn(
 pub(crate) struct RichBeforeCoords<'a> {
     coords: &'a [(u32, u32)],
     runs: sheetcore::model::CellMetadata<(u32, u32), Vec<sheetcore::richtext::RichRun>>,
+    native: sheetcore::model::CellMetadata<sheetcore::CellRef, u32>,
 }
 
 pub(crate) fn capture_rich_before_coords<'a>(
     sh: &sheetcore::Sheet,
     coords: &'a [(u32, u32)],
 ) -> RichBeforeCoords<'a> {
-    RichBeforeCoords { coords, runs: sh.rich.clone() }
+    RichBeforeCoords { coords, runs: sh.rich.clone(), native: sh.rich_vm.clone() }
 }
 
 pub(crate) fn finish_rich_note_edit(
@@ -216,11 +217,19 @@ pub(crate) fn finish_rich_note_edit(
     sh: &sheetcore::Sheet,
     before: RichBeforeCoords<'_>,
 ) -> Option<sheetcore::undo::NoteUndoEdit> {
-    if before.runs.is_empty() && sh.rich.is_empty() {
+    let bindings_changed = !before.native.ptr_eq(&sh.rich_vm);
+    if !bindings_changed && before.runs.is_empty() && sh.rich.is_empty() {
         return None;
     }
     let mut edit = sheetcore::undo::NoteUndoEdit::default();
     for &pos in before.coords {
+        if bindings_changed {
+            let key = sheetcore::CellRef::new(pos.0, pos.1);
+            let (old, new) = (before.native.get(&key), sh.rich_vm.get(&key));
+            if old != new {
+                edit.vm.push((si, pos, old.copied(), new.copied()));
+            }
+        }
         let (old, new) = (before.runs.get(&pos), sh.rich.get(&pos));
         if old != new {
             edit.rich.push((si, pos, old.cloned(), new.cloned()));

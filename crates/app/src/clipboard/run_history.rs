@@ -6,6 +6,7 @@ use sheetcore::{Cell, Workbook};
 #[derive(Clone, Default)]
 pub(crate) struct PasteRunHistory {
     cells: Vec<sheetcore::tx::CellRichDelta>,
+    native: Vec<sheetcore::undo::VmChange>,
     original_runs: std::collections::HashMap<
         usize,
         sheetcore::model::CellMetadata<(u32, u32), Vec<sheetcore::richtext::RichRun>>,
@@ -28,6 +29,9 @@ impl PasteRunHistory {
         let mut history = Self::default();
         for (si, row, col) in cells {
             let sheet = wb.sheet(si);
+            if let Some(vm) = sheetcore::undo::NoteUndoEdit::vm_before(sheet, si, row, col) {
+                history.native.push(vm);
+            }
             if !sheet.rich.is_empty() {
                 history
                     .original_runs
@@ -126,6 +130,10 @@ impl PasteRunHistory {
             .collect()
     }
 
+    pub(super) fn finish_native(&mut self, wb: &Workbook) -> Vec<sheetcore::undo::VmChange> {
+        sheetcore::undo::NoteUndoEdit::finish_vm_in(std::mem::take(&mut self.native), wb)
+    }
+
     pub(crate) fn attach(
         &self,
         wb: &mut Workbook,
@@ -186,9 +194,10 @@ impl PasteRunHistory {
     ) {
         self.complete_deltas(&app.wb, deltas.iter());
         let changes = self.changes(&app.wb);
-        if changes.is_empty() {
+        let vm = self.finish_native(&app.wb);
+        if changes.is_empty() && vm.is_empty() {
             app.record_deltas_and_merges(label, deltas, merges);
-        } else if merges.is_none() {
+        } else if merges.is_none() && vm.is_empty() {
             app.record_rich_edit(label, deltas, changes);
         } else {
             let mut refs = sheetcore::undo::MoveReferences::default();
@@ -206,7 +215,7 @@ impl PasteRunHistory {
                     shapes: None,
                     refresh_sizes: None,
                 },
-                None,
+                (!vm.is_empty()).then_some(sheetcore::undo::NoteUndoEdit { vm, ..Default::default() }),
                 refs,
                 true,
                 sheetcore::tx::RecalcScope::None,

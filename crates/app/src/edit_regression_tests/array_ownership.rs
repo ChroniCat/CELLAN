@@ -399,7 +399,10 @@ fn cut_moves_the_fixed_array_as_one_unit_inside_and_across_sheets() {
                 }
                 let s = w.sheet(dst);
                 assert_eq!(s.arrays, [(CellRef::new(3, 2), (3, 2, 5, 2))]);
-                assert_eq!([3, 4, 5].map(|r| s.value(r, 2)), [2., 4., 6.].map(Value::Number));
+                assert_eq!(
+                    [3, 4, 5].map(|r| s.value(r, 2)),
+                    [2., 4., 6.].map(Value::Number)
+                );
                 assert!(s.input_state(4, 2).is_spill_tail());
                 assert!(s.authored_input(4, 2).is_none());
             };
@@ -460,11 +463,258 @@ fn office_paste_checks_placed_cells_instead_of_claiming_the_ragged_holes() {
         } else {
             assert_eq!(a.undo.depth().0, depth.0 + 1, "{}", a.status);
             assert!(a.wb.sheet(0).arrays.is_empty());
-            assert_eq!(three(&a.wb, 0), ["A", "B", "C"].map(|s| Value::Text(s.into())));
+            assert_eq!(
+                three(&a.wb, 0),
+                ["A", "B", "C"].map(|s| Value::Text(s.into()))
+            );
             a.do_undo_now(false);
             recalc_all_force(&mut a.wb);
         }
         assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
         assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+    }
+}
+
+#[test]
+fn cut_paste_values_retires_the_source_without_attaching_an_array_to_numbers() {
+    let env = TestEnv::new("cut-array-values");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for dst in [0, 1] {
+        let mut a = fixed();
+        if a.wb.sheets.len() < 2 {
+            a.wb.sheets.push(sheetcore::Sheet::new("Second"));
+        }
+        a.clip_copy(true, &ctx);
+        a.sheet_idx = dst;
+        a.sel = (3, 2);
+        a.sel_end = a.sel;
+        a.clip_paste(true, a.clipboard.clip_stamp.clone());
+        let check = |w: &Workbook| {
+            assert!(w.sheet(0).arrays.is_empty() && w.sheet(dst).arrays.is_empty());
+            assert_eq!(three(w, 0), [Value::Empty, Value::Empty, Value::Empty]);
+            let s = w.sheet(dst);
+            for (r, expected) in [(3, 2.), (4, 4.), (5, 6.)] {
+                assert_eq!(s.authored_input(r, 2).as_deref(), Some(&number(expected)));
+                assert!(!s.input_state(r, 2).is_spill_tail());
+            }
+        };
+        recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        a.do_undo_now(false);
+        recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+        a.do_undo_now(true);
+        recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        let path = env.path(&format!("cut-values-{dst}.xlsx"));
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        check(&xlsx::load(&path).unwrap());
+    }
+}
+
+#[test]
+fn overlapping_fixed_array_cut_agrees_across_the_sparse_boundary() {
+    let env = TestEnv::new("cut-fixed-overlap");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for height in [4096_u32, 4097] {
+        for values_only in [false, true] {
+            let mut a = fixed();
+            a.wb.sheet_mut(0).set(height, 0, number(913.));
+            a.interaction.nav_rect = None;
+            a.sel_end = (height, 0); // A2:A4097 or A2:A4098
+            assert_eq!(a.sel_rect(), (1, 0, height, 0));
+            let before = a.undo.depth().0;
+            a.clip_copy(true, &ctx);
+            let clip = a.clipboard.clip.as_ref().expect("internal cut");
+            assert!(clip.cut);
+            assert_eq!(clip.matrix_dimensions(), (height, 1));
+            a.sel = (2, 0); // A3 overlaps the old tail but the entire array is moving.
+            a.sel_end = a.sel;
+            a.clip_paste(values_only, a.clipboard.clip_stamp.clone());
+            let check = |w: &Workbook, moved: bool| {
+                let s = w.sheet(0);
+                let top = if moved { 2 } else { 1 };
+                let literal = moved && values_only;
+                assert_eq!(s.value(0, 0), Value::Number(47.));
+                assert_eq!(s.value(if moved { 1 } else { 4 }, 0), Value::Empty);
+                assert_eq!(s.value(height + u32::from(moved), 0), Value::Number(913.));
+                assert_eq!(s.value(height + u32::from(!moved), 0), Value::Empty);
+                if literal {
+                    assert!(s.arrays.is_empty());
+                } else {
+                    assert_eq!(s.arrays, [(CellRef::new(top, 0), (top, 0, top + 2, 0))]);
+                    assert!(s.formula_of(top, 0).is_some());
+                }
+                for (r, result) in [(top, 2.), (top + 1, 4.), (top + 2, 6.)] {
+                    assert_eq!(s.value(r, 0), Value::Number(result));
+                    assert_eq!(s.input_state(r, 0).is_spill_tail(), !literal && r != top);
+                    if literal {
+                        assert_eq!(s.authored_input(r, 0).as_deref(), Some(&number(result)));
+                    } else if r != top {
+                        assert!(s.authored_input(r, 0).is_none());
+                    }
+                }
+            };
+            for (step, moved) in [true, false, true].into_iter().enumerate() {
+                if step != 0 {
+                    a.do_undo_now(moved);
+                }
+                finish_spill_recalc(&mut a);
+                assert_eq!(
+                    a.undo.depth().0,
+                    before + usize::from(moved),
+                    "{height} rows, values_only={values_only}, step={step}: {}",
+                    a.status
+                );
+                check(&a.wb, moved);
+            }
+            let path = env.path(&format!("overlap-{height}-{values_only}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut reopened = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut reopened);
+            check(&reopened, true);
+        }
+    }
+}
+
+#[test]
+fn filtered_cut_ignores_an_entire_hidden_array_but_rejects_an_exposed_slice() {
+    let env = TestEnv::new("cut-fixed-filter");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for visible in [Some(1_u32), Some(2), None] {
+        let mut a = fixed();
+        let sh = a.wb.sheet_mut(0);
+        sh.set(4, 0, number(81.));
+        sh.hidden_rows.insert_range(1, 3);
+        if let Some(r) = visible {
+            sh.hidden_rows.remove(&r);
+        }
+        a.sel = (0, 0);
+        a.sel_end = (4, 0);
+        a.clip_copy(true, &ctx);
+        let clip = a.clipboard.clip.as_ref().expect("filtered cut");
+        assert!(clip.cut);
+        let expected = visible.map_or_else(|| vec![0, 4], |r| vec![0, r, 4]);
+        assert_eq!(clip.source_rows.as_deref(), Some(expected.as_slice()));
+        a.sel = (9, 5);
+        a.sel_end = a.sel;
+        let state = |a: &SheetApp| {
+            (
+                a.undo.depth(),
+                a.doc_gen,
+                a.wb.dirty,
+                a.wb.sheet(0).cell_version().clone(),
+            )
+        };
+        let before = state(&a);
+        a.clip_paste(false, a.clipboard.clip_stamp.clone());
+        let check = |w: &Workbook, moved: bool| {
+            let sh = w.sheet(0);
+            assert_eq!(sh.arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+            assert_eq!(three(w, 0), [2., 4., 6.].map(Value::Number));
+            assert!(sh.formula_of(1, 0).is_some());
+            assert!(sh.input_state(2, 0).is_spill_tail());
+            assert!(sh.authored_input(2, 0).is_none());
+            for (source, dest, amount) in [(0, 9, 47.), (4, 10, 81.)] {
+                let value = Value::Number(amount);
+                assert_eq!(
+                    sh.value(source, 0),
+                    if moved { Value::Empty } else { value.clone() }
+                );
+                assert_eq!(sh.value(dest, 5), if moved { value } else { Value::Empty });
+            }
+            assert_eq!(sh.value(11, 5), Value::Empty);
+        };
+        if visible.is_some() {
+            assert_eq!(state(&a), before, "{}", a.status);
+            check(&a.wb, false);
+            continue;
+        }
+        for (step, moved) in [true, false, true].into_iter().enumerate() {
+            if step != 0 {
+                a.do_undo_now(moved);
+            }
+            finish_spill_recalc(&mut a);
+            assert_eq!(
+                a.undo.depth().0,
+                before.0.0 + usize::from(moved),
+                "{}",
+                a.status
+            );
+            check(&a.wb, moved);
+        }
+    }
+}
+
+#[test]
+fn fixed_array_axis_room_refuses_slices_and_commits_a_whole_delete_on_both_peers() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("fixed-delete-room");
+    env.sc("SC_AUTO_SHARE", "0");
+    for cols in [false, true] {
+        let rect = if cols { (4, 4, 4, 6) } else { (4, 4, 6, 4) };
+        let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
+            let s = w.sheet_mut(0);
+            s.set(
+                4,
+                4,
+                formula(if cols {
+                    "=SEQUENCE(1,3)"
+                } else {
+                    "=SEQUENCE(3)"
+                }),
+            );
+            s.arrays.push((CellRef::new(4, 4), rect));
+            s.set(12, 12, number(71.));
+            recalc_all_force(w);
+        });
+        for a in [&mut host, &mut guest] {
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+        }
+        let intact = |a: &SheetApp| {
+            let s = a.wb.sheet(0);
+            assert_eq!(s.arrays, [(CellRef::new(4, 4), rect)]);
+            assert_eq!(s.value(12, 12), Value::Number(71.));
+            assert!(s.formula_of(4, 4).is_some());
+        };
+        let state = |a: &SheetApp| (a.undo.depth(), a.wb.sheet(0).coordinate_revision());
+        let before = (state(&host), state(&guest));
+        for intervals in [
+            vec![(4, 4)],
+            vec![(5, 5)],
+            vec![(6, 6)],
+            vec![(4, 4), (8, 9)],
+        ] {
+            crate::structural_ops::delete_axis_intervals(&mut *host, cols, intervals);
+            host.poll_net();
+            guest.poll_net();
+            assert_eq!(before, (state(&host), state(&guest)));
+            intact(&host);
+            intact(&guest);
+        }
+        let deleted = |a: &SheetApp| {
+            let s = a.wb.sheet(0);
+            s.arrays.is_empty()
+                && s.value(if cols { 12 } else { 9 }, if cols { 9 } else { 12 })
+                    == Value::Number(71.)
+        };
+        crate::structural_ops::delete_axis_intervals(&mut *host, cols, vec![(4, 6)]);
+        until(&mut host, &mut guest, |h, g| deleted(h) && deleted(g));
+        assert_eq!(host.undo.depth().0, before.0.0.0 + 1);
+        assert!(host.apply_undo(false), "{}", host.status);
+        until(&mut host, &mut guest, |_, g| {
+            !g.wb.sheet(0).arrays.is_empty()
+        });
+        intact(&host);
+        intact(&guest);
+        assert!(host.apply_undo(true), "{}", host.status);
+        until(&mut host, &mut guest, |h, g| deleted(h) && deleted(g));
     }
 }

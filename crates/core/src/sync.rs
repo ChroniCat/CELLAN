@@ -701,6 +701,19 @@ impl SheetMetaKind {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
     }
 
+    /// Pure CSE removals must arrive before the replacement inputs. Otherwise
+    /// an intervening recalc can treat an ordinary new formula as an array
+    /// anchor and erase the other writes. Additions still follow their inputs.
+    pub fn retires_arrays_before_cells(&self) -> bool {
+        let Self::LegacyArrays { before, after } = self else { return false };
+        // Outbound registries are canonical (row, column, rectangle).
+        before.len() > after.len() && after.iter().all(|&(anchor, rect)| {
+            before.binary_search_by_key(&(anchor.row, anchor.col, rect), |&(key, span)| {
+                (key.row, key.col, span)
+            }).is_ok()
+        })
+    }
+
     /// True for all Gen 6 peer-equality metadata variants (`PageSetup` through `LegacyArrays`).
     #[inline]
     pub fn is_peer_eq_meta(&self) -> bool {

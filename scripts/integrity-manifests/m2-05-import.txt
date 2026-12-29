@@ -1,2 +1,3 @@
 app-bin m2_targets::internal_refresh::array_coverage::array_coverage_unions_only_successful_sources_and_counts_existing_tail_retirement
 app-bin edit_regression_tests::import_size_cases::ownership::import_rechecks_changed_spill_dimensions_and_rebases_only_foreign_inputs
+app-bin edit_regression_tests::import_size_cases::ownership::import_does_not_orphan_a_late_run_or_reject_it_in_a_ragged_hole

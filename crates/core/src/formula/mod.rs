@@ -26929,6 +26929,11 @@ fn recalc_selected(
     for (_, sheet) in wb.sheets.iter_mut().enumerate().filter(|(i, _)| selected.is_none_or(|s| s[*i])) {
         let mut mark_spilled = Vec::new();
         for &(anchor, (r1, c1, r2, c2)) in &sheet.arrays {
+            // A cell update can precede the registry change from a Gen 6 peer.
+            // A retired formula cannot own fresh authored values in its old box.
+            if sheet.formula_ref_of(anchor.row, anchor.col).is_none() {
+                continue;
+            }
             for (k, view) in sheet.iter_rect_views((r1, c1, r2, c2)) {
                 if k != anchor && !view.has_formula() {
                     mark_spilled.push(k);

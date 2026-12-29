@@ -1357,7 +1357,7 @@ impl SheetApp {
             return;
         }
         let array_plan = match super::cut::ArrayPaste::plan(
-            &self.wb, si, movement.as_ref(), &[], &req.content_rects,
+            &self.wb, si, movement.as_ref(), &policy, &[], &req.content_rects,
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -1604,6 +1604,9 @@ impl SheetApp {
         };
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         deferred_note_edit.links = cut_links;
+        if movement.is_none() {
+            deferred_note_edit.vm.extend(before_runs.finish_native(&self.wb));
+        }
         self.install_paste_arrays(si, array_plan, &mut move_refs);
         if let Some(original) = room_original {
             if let Some(cb) = cross_book.as_ref() {

@@ -4081,6 +4081,13 @@ impl Sheet {
                 }
             }
         }
+        if !self.rich.ptr_eq(&before.rich) {
+            for &(r, c) in self.rich.keys().chain(before.rich.keys()) {
+                if self.rich.get(&(r, c)) != before.rich.get(&(r, c)) {
+                    point(&CellRef::new(r, c));
+                }
+            }
+        }
         if !self.rich_vm.ptr_eq(&before.rich_vm) {
             for k in self.rich_vm.keys().chain(before.rich_vm.keys()) {
                 if self.rich_vm.get(k) != before.rich_vm.get(k) {
