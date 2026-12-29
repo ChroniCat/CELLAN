@@ -1224,6 +1224,7 @@ mod image_batch_tests;
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
 pub struct WorkbookBridge {
     working_wb: Workbook,
+    reads: sheetcore::formula::deps::SnapshotReads,
     range_reads: BTreeMap<(usize, (u32, u32, u32, u32)), u64>,
     active_sheet_idx: usize,
     orig_sheet_ids: Vec<u64>,
@@ -1344,6 +1345,7 @@ impl WorkbookBridge {
         };
         Ok(Self {
             working_wb,
+            reads: Default::default(),
             range_reads: Default::default(),
             active_sheet_idx,
             orig_sheet_ids,
@@ -1626,6 +1628,9 @@ impl WorkbookBridge {
     }
 
     fn apply_staged_cell(&mut self, si: usize, r: u32, c: u32, edit: StagedCellEdit) {
+        if edit.cell.is_some() || (self.working_wb.precision_as_displayed && edit.has_style()) {
+            self.reads.record((si, r, c));
+        }
         if let Some(ref cell) = edit.cell {
             self.working_wb.sheet_mut(si).set(r, c, cell.clone());
             self.file_usage.remove_embedded((si, r, c));
@@ -2328,6 +2333,7 @@ impl WorkbookBridge {
                 let new_idx = self.working_wb.sheets.len() - 1;
                 self.active_sheet_idx = new_idx;
                 self.final_active_sheet = Some(new_idx);
+                self.reads.invalidate();
                 self.sheet_ops.push(StagedSheetOp::Create {
                     name: name.to_owned(),
                 });
@@ -2379,6 +2385,7 @@ impl WorkbookBridge {
                 ) {
                     return HostResponse::value_error(e.message());
                 }
+                self.reads.invalidate();
                 self.sheet_ops.push(StagedSheetOp::Rename {
                     sheet_idx: si,
                     old_name,
@@ -3026,6 +3033,18 @@ impl SandboxHost for WorkbookBridge {
         {
             return HostResponse::permission_error(reason);
         }
+        // An image addressed by cell can depend on a formula. Looking up a
+        // floating picture by its integer index never consumes a cell value.
+        let reads_values = matches!(req.name.as_str(), "wb_read_range" | "export_filtered_xlsx")
+            || (req.name == "export_sheet_image"
+                && req.param(1, "index_or_cell").is_some_and(|v| v.as_i64().is_none()));
+        if reads_values {
+            let running = std::sync::atomic::AtomicBool::new(false);
+            let cancel = self.cancel.as_ref().map_or(&running, |c| c.0.as_ref());
+            if !self.reads.prepare(&mut self.working_wb, cancel) {
+                return HostResponse::runtime_error("operation cancelled");
+            }
+        }
         let response = match req.name.as_str() {
             "list_files" | "list_files_page" => self.op_list_files(&req),
             "plan_image_batches" | "verify_files" => self.op_file_workflow(&req),
@@ -3083,6 +3102,8 @@ pub(crate) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
 
 #[cfg(test)]
 mod unit_tests {
+    mod staged_readiness;
+
     use super::*;
     use crate::ai_sandbox::fs_guard::mount_specs_from_paths;
     use eframe::egui;

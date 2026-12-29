@@ -2563,6 +2563,112 @@ fn monty_slices_recalculate_before_the_next_batch_reads_formulas() {
 }
 
 #[test]
+fn monty_one_call_observes_its_own_formula_inputs_before_publishing_literals() {
+    use crate::open_formula_tests::recalc_receipts::{
+        assert_cache, finish_calculation, finish_save, offline_open,
+    };
+    let mut chat = Conversation::new();
+    chat._env.sc("SC_AUTO_SHARE", "0");
+    chat.app.app.autosave = false;
+    chat.app.app.prefs.backup_enabled = false;
+    chat.app.doc.collab.auto_share = false;
+    chat.app.workspace.show_start = false;
+    chat.app.workspace.has_open_workbook = true;
+    chat.app.ai.cfg.enable_rollout = false;
+    chat.app.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+    chat.app.ai.cfg.code_backend = crate::ai_runtime::traits::SandboxBackendKind::Monty;
+    crate::install_fonts(&chat.ctx);
+    let sheet = chat.app.wb.sheet_mut(0);
+    sheet.set(
+        0,
+        0,
+        Cell {
+            value: Value::Number(2.),
+            formula: None,
+        },
+    );
+    sheet.set(
+        0,
+        1,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=A1*5".into()),
+        },
+    );
+    chat.app.recalc_all_and_deps_adaptive();
+    finish_calculation(&mut chat.app, &chat.ctx);
+    let depth = chat.app.undo.depth().0;
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Number(10.));
+    chat.app.start_ai_prompt(
+        "把 B1 的原结果抄到 D1，再将 A1 改成 12，把新的 B1 结果记录为 C1 的常量。".into(),
+    );
+    let (first, _, _) = chat.request_no_auto_confirm();
+    respond(
+        first,
+        tool_event(
+            "run_python",
+            json!({
+                "summary": "在同一次运行里保留调整前后的金额",
+                "allow_workbook_writes": true,
+                "allow_disk_exports": false,
+                "code": r#"before = wb_read_range('B1:B1')['values'][0][0]
+wb_set_cell(1, 4, before)
+wb_set_cell(1, 1, 12)
+after = wb_read_range('B1:B1')['values'][0][0]
+wb_set_cell(1, 3, after)
+[before, after]"#,
+            }),
+        ),
+    );
+    chat.poll_until(|a| a.ai.confirmation_label.is_some());
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Number(2.));
+    for c in [2, 3] {
+        assert_eq!(chat.app.wb.sheet(0).value(0, c), Value::Empty);
+    }
+    assert_eq!(chat.app.undo.depth().0, depth);
+    chat.app.answer_ai_confirmation(true, &chat.ctx);
+    let (last, _, body) = chat.request_no_auto_confirm();
+    let outcome = sheet_observation(&body, "call_unit");
+    assert_eq!(outcome["ok"], true, "{outcome}");
+    assert!(chat.app.ai.confirmation_label.is_none());
+    respond(
+        last,
+        json!({"choices":[{"delta":{"content":"已记录两次结果。"}}]}),
+    );
+    chat.poll_until(|a| !a.ai.busy);
+    finish_calculation(&mut chat.app, &chat.ctx);
+    let check = |wb: &sheetcore::Workbook| {
+        let s = wb.sheet(0);
+        assert_eq!(s.value(0, 0), Value::Number(12.));
+        assert_eq!(s.value(0, 1), Value::Number(60.));
+        assert_eq!(s.formula_of(0, 1).unwrap().trim_start_matches('='), "A1*5");
+        assert_eq!(s.value(0, 3), Value::Number(10.), "D1 records the pre-edit read");
+        assert_eq!(s.value(0, 2), Value::Number(60.), "C1 records the post-edit read");
+        assert!(s.formula_of(0, 2).is_none() && s.formula_of(0, 3).is_none());
+    };
+    check(&chat.app.wb);
+    assert_eq!(chat.app.undo.depth().0, depth + 1);
+    let path = chat._env.path("amounts.xlsx");
+    chat._env.sc("SC_SAVE_AS", path.to_str().unwrap());
+    assert!(chat.app.command_exec("FileSaveAs", &chat.ctx));
+    assert!(chat.app.has_pending_save(), "{}", chat.app.status);
+    finish_save(&mut chat.app, &chat.ctx, &path);
+    assert_cache(&path, &[("A1", 12.), ("B1", 60.), ("C1", 60.), ("D1", 10.)]);
+    let (fresh, _) = offline_open(&path);
+    check(&fresh.wb);
+    drop(fresh);
+    chat.app.do_undo(false);
+    finish_calculation(&mut chat.app, &chat.ctx);
+    assert_eq!(chat.app.undo.depth().0, depth);
+    assert_eq!(chat.app.wb.sheet(0).value(0, 0), Value::Number(2.));
+    assert_eq!(chat.app.wb.sheet(0).value(0, 1), Value::Number(10.));
+    for c in [2, 3] {
+        assert_eq!(chat.app.wb.sheet(0).value(0, c), Value::Empty);
+    }
+}
+
+
+#[test]
 fn codex_internalized_slice_batching_and_rollout_resume_e2e() {
     let mut chat = Conversation::new();
     chat.app.ai.cfg.enable_rollout = true;

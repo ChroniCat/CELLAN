@@ -574,8 +574,12 @@ pub(crate) fn apply_recalculated_workbook(wb: &mut Workbook, mut calculated: Wor
     wb.adopt_runtime_cycles(&calculated);
     let old_sheets: Vec<_> = wb.sheets.drain(..).collect();
     wb.sheets = calculated.sheets;
-    // The open worker also refreshes external link caches before evaluation.
-    wb.links = calculated.links;
+    // An open worker also refreshes external caches. F9 can finish after a
+    // successful Save As with the same document generation but an old base path.
+    // In that case the live document already owns the rebased links and caches.
+    if wb.path == calculated.path {
+        wb.links = calculated.links;
+    }
     wb.calc_pending = calculated.calc_pending;
     wb.calc_pending_sheets = calculated.calc_pending_sheets;
     if let Some(staged) = staged_cycles {
@@ -793,7 +797,7 @@ pub(crate) const INCREMENTAL_RECALC_MAX_KEYS: usize = 500_000;
 
 /// Edits tracked while an open-time calculation or a recalculating save is in flight; up to
 /// this many are replayed into the worker's dependency graph instead of discarding its result.
-pub(crate) const CONCURRENT_EDIT_REPLAY_MAX_KEYS: usize = 16_384;
+pub(crate) const CONCURRENT_EDIT_REPLAY_MAX_KEYS: usize = sheetcore::formula::deps::SnapshotReads::MAX_EDIT_KEYS;
 
 /// Observe `tasks.last_edit` transitions for edits that defer to background recalculation.
 /// An isolated edit (gap >= 250ms since prior bg-recalc edit/dispatch) dispatches immediately;
@@ -872,13 +876,7 @@ pub(crate) fn catch_up_graph(
     wb: &Workbook,
     edits: impl IntoIterator<Item = CellKey>,
 ) {
-    let mut keys: Vec<CellKey> = edits
-        .into_iter()
-        .filter(|&k| deps.cell_needs_update(wb, k))
-        .collect();
-    keys.sort_unstable();
-    keys.dedup();
-    deps_update_cells_batch(deps, wb, &keys);
+    deps.catch_up(wb, edits);
 }
 
 /// Batched counterpart of [`update_dependency`] for multi-cell edits (paste, fill, Ctrl+Enter,
@@ -959,6 +957,7 @@ pub(crate) fn cancel_silent_recalc(host: &mut impl RecalcSchedHost) {
 }
 
 pub(crate) fn cancel_document_recalc(calc: &mut DocCalcState) {
+    calc.bg_recalc_concurrent_edits.clear();
     if let Some(c) = calc.bg_recalc_cancel.take() {
         workers::cancel_queued(&c);
     }
@@ -1164,10 +1163,14 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
                 .or_else(|| ctx.calc.deps_built.then_some(ctx.calc.deps.as_ref()));
             let outcome = calculated.apply_with_deps_and_edits(ctx.wb, graph_ref, &concurrent);
             if let Some(mut d) = d {
-                let pending = std::mem::take(&mut ctx.calc.pending_dep_updates);
-                catch_up_graph(&mut d, ctx.wb, concurrent.iter().copied().chain(pending));
-                replace_deps(&mut ctx.calc.deps, d.into());
-                ctx.calc.deps_built = true;
+                if matches!(outcome, ApplyOutcome::FullySynced | ApplyOutcome::PartialUntaintedAdopted) {
+                    let pending = std::mem::take(&mut ctx.calc.pending_dep_updates);
+                    catch_up_graph(&mut d, ctx.wb, concurrent.iter().copied().chain(pending));
+                    replace_deps(&mut ctx.calc.deps, d.into());
+                    ctx.calc.deps_built = true;
+                } else {
+                    drop_large_deps_and_collect(d.into());
+                }
             } else if let Some(before) = spill_before_apply {
                 refresh_changed_spill_watches(ctx.calc, ctx.wb, &before, &[]);
             }
@@ -1501,7 +1504,7 @@ pub(crate) fn spawn_silent_recalc_worker(
         let mut worker_is_full = true;
         let mut worker_seeds: Vec<CellKey> = Vec::new();
         let rebuilt = if let Some((deps, mut deferred_deps, seeds)) = incremental {
-            if deferred_deps.is_empty() {
+            if deferred_deps.is_empty() && !deps.has_dynamic_references() {
                 if !sheetcore::formula::recalc_dirty_cancelable(&mut wb2, &deps, &seeds, &cancel) {
                     return;
                 }
@@ -1509,7 +1512,9 @@ pub(crate) fn spawn_silent_recalc_worker(
                 worker_seeds = seeds;
                 None
             } else {
-                let mut deps_owned = (*deps).clone();
+                // The change set may itself introduce the first dynamic formula.
+                // Never let a discarded evaluation mutate the live watch table.
+                let mut deps_owned = deps.fork_isolated();
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1731,6 +1736,66 @@ pub(crate) fn fast_recalc_cells(host: &mut impl RecalcSchedHost, keys: &[(usize,
     );
 }
 
+/// A later tracked edit must never certify a sheet after an earlier untracked
+/// write. Keep open/save revision checks and their replay cap in one place.
+fn record_snapshot_edits(
+    wb: &Workbook,
+    keys: &[CellKey],
+    revisions: &mut [u64],
+    edits: &mut Vec<CellKey>,
+    overflow: &mut bool,
+) {
+    if *overflow {
+        return;
+    }
+    if revisions.len() == wb.sheets.len()
+        && edits.len().saturating_add(keys.len()) <= CONCURRENT_EDIT_REPLAY_MAX_KEYS
+    {
+        let touched: std::collections::HashSet<_> = keys.iter().map(|key| key.0).collect();
+        if wb.sheets.iter().enumerate().all(|(si, sh)| {
+            touched.contains(&si) || sh.cell_revision() == revisions[si]
+        }) {
+            edits.extend_from_slice(keys);
+            for si in touched {
+                if let Some(sh) = wb.sheets.get(si) {
+                    revisions[si] = sh.cell_revision();
+                }
+            }
+            return;
+        }
+    }
+    edits.clear();
+    *overflow = true;
+}
+
+/// Register every committed input before choosing synchronous or deferred
+/// calculation. Even a fully synchronous edit can race an older snapshot.
+pub(crate) fn record_concurrent_inputs(host: &mut impl RecalcSchedHost, keys: &[CellKey]) {
+    let ctx = host.ctx_mut();
+    if ctx.tasks.open_rx.is_some() && !ctx.calc.deps_built && !ctx.joined_doc && !ctx.in_snapshot {
+        record_snapshot_edits(
+            ctx.wb, keys, &mut ctx.tasks.open_tracked_revs,
+            &mut ctx.calc.open_edited_keys, &mut ctx.calc.open_edited_keys_overflow,
+        );
+    }
+    if ctx.tasks.saving.is_some() && ctx.tasks.save_recalculating {
+        record_snapshot_edits(
+            ctx.wb, keys, &mut ctx.tasks.save_tracked_revs,
+            &mut ctx.tasks.save_concurrent_edits, &mut ctx.tasks.save_concurrent_edits_overflow,
+        );
+    }
+    if ctx.calc.bg_recalc_rx.is_some() {
+        let edits = &mut ctx.calc.bg_recalc_concurrent_edits;
+        if keys.len() <= 64 && edits.len().saturating_add(keys.len()) <= CONCURRENT_EDIT_REPLAY_MAX_KEYS {
+            edits.extend_from_slice(keys);
+        } else {
+            // The dispatched seeds are still pending. Retry them against current
+            // inputs instead of adopting the old result with an incomplete log.
+            cancel_document_recalc(ctx.calc);
+        }
+    }
+}
+
 pub(crate) fn fast_recalc_cells_with_deadline(
     host: &mut impl RecalcSchedHost,
     keys: &[(usize, u32, u32)],
@@ -1748,69 +1813,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
     if has_links {
         let _ = host.sync_xlinks_from_open_tabs_inline();
     }
-    {
-        let ctx = host.ctx_mut();
-        if ctx.tasks.open_rx.is_some()
-            && !ctx.calc.deps_built
-            && !ctx.joined_doc
-            && !ctx.in_snapshot
-            && !ctx.calc.open_edited_keys_overflow
-        {
-            // Verify no untracked mutation occurred on any sheet outside `keys`, then advance
-            // `open_tracked_revs` for the sheets touched by this `fast_recalc_cells` call.
-            let too_many = ctx.calc.open_edited_keys.len().saturating_add(keys.len())
-                > CONCURRENT_EDIT_REPLAY_MAX_KEYS;
-            let mut touched_sheets = std::collections::HashSet::new();
-            if !too_many {
-                touched_sheets.extend(keys.iter().map(|key| key.0));
-            }
-            let other_sheets_clean = !too_many
-                && ctx.tasks.open_tracked_revs.len() == ctx.wb.sheets.len()
-                && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
-                    touched_sheets.contains(&si)
-                        || sh.cell_revision() == ctx.tasks.open_tracked_revs[si]
-                });
-            if !other_sheets_clean {
-                ctx.calc.open_edited_keys.clear();
-                ctx.calc.open_edited_keys_overflow = true;
-            } else {
-                ctx.calc.open_edited_keys.extend(keys.iter().copied());
-                for si in touched_sheets {
-                    if let Some(sh) = ctx.wb.sheets.get(si) {
-                        ctx.tasks.open_tracked_revs[si] = sh.cell_revision();
-                    }
-                }
-            }
-        }
-        if ctx.tasks.saving.is_some()
-            && ctx.tasks.save_recalculating
-            && !ctx.tasks.save_concurrent_edits_overflow
-        {
-            let too_many = ctx.tasks.save_concurrent_edits.len().saturating_add(keys.len())
-                > CONCURRENT_EDIT_REPLAY_MAX_KEYS;
-            let mut touched_sheets = std::collections::HashSet::new();
-            if !too_many {
-                touched_sheets.extend(keys.iter().map(|key| key.0));
-            }
-            let other_sheets_clean = !too_many
-                && ctx.tasks.save_tracked_revs.len() == ctx.wb.sheets.len()
-                && ctx.wb.sheets.iter().enumerate().all(|(si, sh)| {
-                    touched_sheets.contains(&si)
-                        || sh.cell_revision() == ctx.tasks.save_tracked_revs[si]
-                });
-            if !other_sheets_clean {
-                ctx.tasks.save_concurrent_edits.clear();
-                ctx.tasks.save_concurrent_edits_overflow = true;
-            } else {
-                ctx.tasks.save_concurrent_edits.extend(keys.iter().copied());
-                for si in touched_sheets {
-                    if let Some(sh) = ctx.wb.sheets.get(si) {
-                        ctx.tasks.save_tracked_revs[si] = sh.cell_revision();
-                    }
-                }
-            }
-        }
-    }
+    record_concurrent_inputs(host, keys);
     let _ = flush_pending_dep_updates(host);
     let mut seeds_already_evaluated = seeds_already_evaluated;
     let mut deps_already_updated = deps_already_updated;
@@ -1953,12 +1956,7 @@ pub(crate) fn fast_recalc_cells_with_deadline(
         } else if !ctx.calc.pending_dep_updates.is_empty() {
             // If a background worker still holds `Arc<Deps>` and formula dependencies are queued in
             // `pending_dep_updates`, avoid mutating/cloning `Deps` on UI thread: defer to incremental BG dirty recalc.
-            let need_cancel = if ctx.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
-                ctx.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
-                false
-            } else {
-                true
-            };
+            let need_cancel = ctx.calc.bg_recalc_rx.is_none();
             if !ctx.tasks.needs_full {
                 ctx.tasks.dirty_recalc_seeds.extend(keys.iter().copied());
                 ctx.wb.calc_pending = true;
@@ -2018,10 +2016,6 @@ pub(crate) fn fast_recalc_cells_with_deadline(
     }
     let action = {
         let ctx = host.ctx_mut();
-        // 后台重算进行中遇到小批量编辑：记录并发编辑坐标以供返回时增量部分采纳，不再立刻取消并浪费已有进度
-        if ctx.calc.bg_recalc_rx.is_some() && keys.len() <= 64 {
-            ctx.calc.bg_recalc_concurrent_edits.extend(keys.iter().copied());
-        }
         let today_serial = (ctx.calc.deps_built && ctx.calc.deps.today_refresh_due(ctx.wb))
             .then(|| Deps::today_clock_serial(ctx.wb));
         let viewport = active_viewport_hint(&ctx);
@@ -2912,6 +2906,8 @@ pub(crate) fn trace_dependents(host: &mut impl RecalcSchedHost) {
 
 #[cfg(test)]
 mod tests {
+    mod dynamic_receipts;
+
     use super::*;
     use sheetcore::model::{Cell, Sheet, Value};
     use sheetcore::sort_filter::{CmpOp, Criterion, Filter};

@@ -1718,11 +1718,7 @@ impl SheetApp {
                     }
                     self.tasks.dirty_recalc_seeds.extend(touched_keys.iter().copied());
                     self.wb.calc_pending = true;
-                    if self.doc.calc.bg_recalc_rx.is_some() && touched_keys.len() <= 64 {
-                        self.doc.calc.bg_recalc_concurrent_edits.extend(touched_keys.iter().copied());
-                    } else {
-                        self.cancel_silent_recalc();
-                    }
+                    crate::recalc_sched::record_concurrent_inputs(self, &touched_keys);
                 } else {
                     if self.tasks.open_rx.is_some() {
                         self.doc.calc.open_edited_keys_overflow = true;
