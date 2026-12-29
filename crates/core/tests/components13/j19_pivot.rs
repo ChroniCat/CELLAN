@@ -323,10 +323,10 @@ fn layers(xml: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn restore_controls(p: &Path, order: [usize; 3]) -> (Workbook, Vec<(String, String)>) {
+fn native_controls(p: &Path) -> std::path::PathBuf {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/pivot-review/native-pivot-controls.xlsx");
-    fs::copy(fixture, p).unwrap();
+    fs::copy(&fixture, p).unwrap();
     let src = xml(p, DEF);
     let from = src.find("<cacheSource ").unwrap();
     let to = src.find("</cacheSource>").unwrap() + "</cacheSource>".len();
@@ -337,6 +337,11 @@ fn restore_controls(p: &Path, order: [usize; 3]) -> (Workbook, Vec<(String, Stri
         r#"<cacheSource type="external" connectionId="96"/>"#,
     );
 
+    fixture
+}
+
+fn restore_controls(p: &Path, order: [usize; 3]) -> (Workbook, Vec<(String, String)>) {
+    native_controls(p);
     let part = drawing(p, "Report");
     let body = xml(p, &part);
     let initial = layers(&body);
@@ -441,8 +446,7 @@ fn pivot_469_undo_preserves_a_later_chart_move_and_a_new_chart_in_front() {
     assert_eq!(charts[1].rotation, 600000);
     let actual = layers(&xml(&p, &drawing(&p, "Report")));
     let chart = one(actual.iter().filter(|e| e.0 == "4"), "pivot chart");
-    assert_eq!(chart.1.matches("<xdr:colOff>0</xdr:colOff>").count(), 2);
-    assert_eq!(chart.1.matches("<xdr:rowOff>0</xdr:rowOff>").count(), 2);
+    zero_offsets(&chart.1);
 }
 
 // Core identity control: reuse the part, anchor and source but replace the
@@ -463,6 +467,296 @@ fn pivot_469_same_part_and_cells_do_not_transfer_markers_to_another_chart_instan
     assert_eq!(back.sheet(0).charts[0].anchor, (7, 0, 23, 8));
     let actual = layers(&xml(&p, &drawing(&p, "Report")));
     let chart = one(actual.iter().filter(|e| e.0 == "4"), "pivot chart");
-    assert_eq!(chart.1.matches("<xdr:colOff>0</xdr:colOff>").count(), 2);
-    assert_eq!(chart.1.matches("<xdr:rowOff>0</xdr:rowOff>").count(), 2);
+    zero_offsets(&chart.1);
+}
+
+const CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+const C1: &str = "xl/charts/chart1.xml";
+const C2: &str = "xl/charts/chart2.xml";
+
+// Two different chart parts can legitimately point to the same pivot source.
+// Give the second a distinct ID, relationship, start column and four offsets.
+fn paired_chart(p: &Path, part: &str) {
+    let first = layers(&xml(p, part)).pop().unwrap().1;
+    let second = first
+        .replace(r#"id="4" name="图表 3""#, r#"id="5" name="图表 4""#)
+        .replace(
+            "2A3E08D5-FB3A-F000-F78A-034DFE001D6B",
+            "2A3E08D5-FB3A-F000-F78A-034DFE001D6C",
+        )
+        .replace(r#"r:id="rId1""#, r#"r:id="rId2""#)
+        .replace("<xdr:col>0<", "<xdr:col>18<")
+        .replace("<xdr:col>8<", "<xdr:col>26<")
+        .replace(">152400<", ">152500<")
+        .replace(">3175<", ">3199<")
+        .replace(">546100<", ">546200<")
+        .replace(">155575<", ">155576<");
+    replace(p, part, "</xdr:wsDr>", &format!("{second}</xdr:wsDr>"));
+    append_entry(p, C2, &read_part_file(p, C1).unwrap()).unwrap();
+    declare(p, C2, CHART);
+    replace(
+        p,
+        &rels(part),
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rId2" Type="{REL}/chart" Target="../charts/chart2.xml"/></Relationships>"#
+        ),
+    );
+}
+
+fn charts_fixture(p: &Path, controls: bool, pair: bool) -> String {
+    let source = native_controls(p);
+    let part = drawing(p, "Report");
+    if !controls {
+        // Reuse the external report with an explicit connection and no controls.
+        let original = xml(p, &part);
+        let list = layers(&original);
+        assert_eq!(list.len(), 3);
+        let frame = original.replace(&list[0].1, "").replace(&list[1].1, "");
+        make(p, false);
+        let tab = named_sheet(p, "Report");
+        replace(
+            p,
+            &tab,
+            "</worksheet>",
+            &format!(r#"<drawing xmlns:r="{REL}" r:id="rId2"/></worksheet>"#),
+        );
+        replace(
+            p,
+            &rels(&tab),
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="rId2" Type="{REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#
+            ),
+        );
+        append_entry(p, &part, frame.as_bytes()).unwrap();
+        declare(
+            p,
+            &part,
+            "application/vnd.openxmlformats-officedocument.drawing+xml",
+        );
+        append_entry(p, C1, &read_part_file(&source, C1).unwrap()).unwrap();
+        declare(p, C1, CHART);
+        bind(p, &part, "chart", "../charts/chart1.xml");
+    }
+    if pair {
+        paired_chart(p, &part);
+    }
+    assert_eq!(drawing(p, "Report"), part);
+    part
+}
+
+fn recover_charts(p: &Path, controls: bool, pair: bool) -> Workbook {
+    let mut w = checked_load(p);
+    let count = 1 + usize::from(pair);
+    assert_eq!(w.external_pivots.len(), 1);
+    assert_eq!(
+        w.external_pivots[0].controls.len(),
+        if controls { 2 } else { 0 }
+    );
+    assert_eq!(w.sheet(0).charts.len(), count);
+    for chart in &w.sheet(0).charts {
+        assert!(chart.pivot_source.ends_with("]Report!SalesPivot"));
+    }
+    undo_deleted_rows(p, &mut w);
+    w
+}
+
+fn undo_deleted_rows(p: &Path, w: &mut Workbook) {
+    let mut undo = UndoStack::new();
+    let count = w.sheet(0).charts.len();
+    let cells = report_values(w);
+    let delete = TxIntent::from_structural(0, &Structural::DeleteRows { at: 4, n: 5 });
+    undo.push_tx(WorkbookTx::execute(w, delete, (0, 4, 1)).unwrap());
+    save(p, w);
+    let gone = checked_load(p);
+    assert!(gone.external_pivots.is_empty());
+    assert_eq!(gone.sheet(0).charts.len(), count);
+    assert_eq!(gone.sheet(0).charts[0].anchor, (4, 0, 18, 8));
+    undo.undo_workbook(w, |_, _, _, _| true).unwrap();
+    assert_eq!(report_values(w), cells);
+}
+
+fn prove_markers(controls: bool, pair: bool) {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("chart-recovery.xlsx");
+    let dr = charts_fixture(&p, controls, pair);
+    let original = xml(&p, &dr);
+    let mut w = recover_charts(&p, controls, pair);
+    save(&p, &mut w);
+    let loaded = checked_load(&p);
+    assert_eq!(loaded.external_pivots.len(), 1);
+    assert_eq!(
+        loaded.external_pivots[0].controls.len(),
+        if controls { 2 } else { 0 }
+    );
+    assert_eq!(loaded.sheet(0).value(8, 5), Value::Number(140.));
+    assert_eq!(loaded.sheet(0).charts.len(), 1 + usize::from(pair));
+    assert_eq!(related(&p, &dr, "chart", Some("rId1")), C1);
+    if pair {
+        assert_eq!(related(&p, &dr, "chart", Some("rId2")), C2);
+    }
+    assert_eq!(xml(&p, &dr), original);
+}
+
+#[test]
+fn pivot_469_layout_chart_and_controls_keep_exact_drawing() {
+    prove_markers(true, false);
+}
+#[test]
+fn pivot_469_layout_chart_without_controls_preserves_all_four_offsets() {
+    prove_markers(false, false);
+}
+#[test]
+fn pivot_469_layout_two_charts_with_controls_keep_independent_markers() {
+    prove_markers(true, true);
+}
+#[test]
+fn pivot_469_layout_two_charts_without_controls_keep_independent_markers() {
+    prove_markers(false, true);
+}
+
+fn zero_offsets(layer: &str) {
+    assert_eq!(layer.matches("<xdr:colOff>0</xdr:colOff>").count(), 2);
+    assert_eq!(layer.matches("<xdr:rowOff>0</xdr:rowOff>").count(), 2);
+}
+
+#[test]
+fn pivot_469_layout_reordered_pair_keeps_only_the_unmoved_chart_markers() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("reordered.xlsx");
+    let dr = charts_fixture(&p, false, true);
+    let old = layers(&xml(&p, &dr));
+    let mut w = recover_charts(&p, false, true);
+    let mut charts = w.sheet(0).charts.clone();
+    charts[0].anchor = (30, 14, 46, 22);
+    charts[0].rotation = 600000;
+    charts.swap(0, 1);
+    w.apply_sheet_charts(0, charts);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots.len(), 1);
+    let live = back.sheet(0).charts();
+    assert_eq!(live.len(), 2);
+    assert_eq!((live[0].part.as_str(), live[1].part.as_str()), (C2, C1));
+    assert_eq!(live[1].anchor, (30, 14, 46, 22));
+    assert_eq!(live[1].rotation, 600000);
+    let got = layers(&xml(&p, &dr));
+    assert_eq!(got[0], old[1]);
+    assert_eq!(got[1].0, old[0].0);
+    zero_offsets(&got[1].1);
+}
+
+#[test]
+fn pivot_469_layout_replacement_before_delete_cannot_inherit_the_original_markers() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("replacement.xlsx");
+    let dr = charts_fixture(&p, false, true);
+    let old = layers(&xml(&p, &dr));
+    let mut w = checked_load(&p);
+    let mut live = w.sheet(0).charts.clone();
+    live[0].uid = sheetcore::charts::ChartUid::next();
+    w.apply_sheet_charts(0, live);
+    undo_deleted_rows(&p, &mut w);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots.len(), 1);
+    assert_eq!(back.sheet(0).charts.len(), 2);
+    let got = layers(&xml(&p, &dr));
+    assert_eq!(got[1], old[1]);
+    zero_offsets(&got[0].1);
+}
+
+#[test]
+fn pivot_469_layout_duplicate_relation_target_cannot_lend_offsets_to_a_neighbor() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("duplicate-target.xlsx");
+    let dr = charts_fixture(&p, false, true);
+    let old = layers(&xml(&p, &dr));
+    // A second ID for the same target. Only the first relationship is
+    // referenced by a chart. Preserve the other chart's independent offsets.
+    replace(
+        &p,
+        &rels(&dr),
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rId77" Type="{REL}/chart" Target="../charts/./chart1.xml"/></Relationships>"#
+        ),
+    );
+    let mut w = recover_charts(&p, false, true);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots.len(), 1);
+    assert_eq!(back.sheet(0).charts.len(), 2);
+    let got = layers(&xml(&p, &dr));
+    zero_offsets(&got[0].1);
+    assert_eq!(got[1], old[1]);
+}
+
+#[test]
+fn pivot_469_layout_two_reports_share_one_drawing_without_overwriting_controls() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("same-tab.xlsx");
+    let dr = charts_fixture(&p, true, true);
+    let before = xml(&p, &dr);
+    let second = "xl/pivotTables/pivotTable2.xml";
+    let definition = xml(&p, "xl/pivotTables/pivotTable1.xml")
+        .replace("SalesPivot", "PeerPivot")
+        .replace("B5:F9", "H5:L9")
+        .replace(
+            "D624661D-DF67-417A-BB94-D84EF7479040",
+            "EE24661D-DF67-417A-BB94-D84EF7479041",
+        );
+    append_entry(&p, second, definition.as_bytes()).unwrap();
+    declare(&p, second, TABLE);
+    bind(
+        &p,
+        second,
+        "pivotCacheDefinition",
+        "../pivotCache/pivotCacheDefinition1.xml",
+    );
+    replace(
+        &p,
+        &rels(&named_sheet(&p, "Report")),
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rId77" Type="{REL}/pivotTable" Target="../pivotTables/pivotTable2.xml"/></Relationships>"#
+        ),
+    );
+    replace(&p, C2, "]Report!SalesPivot", "]Report!PeerPivot");
+    let mut w = checked_load(&p);
+    assert_eq!(w.external_pivots.len(), 2);
+    for r in 4..9 {
+        for c in 1..6 {
+            let cell = w.sheet(0).value(r, c);
+            if cell != Value::Empty {
+                w.sheet_mut(0).set(
+                    r,
+                    c + 6,
+                    Cell {
+                        value: cell,
+                        formula: None,
+                    },
+                );
+            }
+        }
+    }
+    undo_deleted_rows(&p, &mut w);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots.len(), 2);
+    let report = |name: &str| {
+        one(back.external_pivots.iter().filter(|x| x.name == name), name)
+            .controls
+            .len()
+    };
+    assert_eq!((report("SalesPivot"), report("PeerPivot")), (2, 0));
+    assert_eq!(back.sheet(0).value(8, 5), Value::Number(140.));
+    assert_eq!(back.sheet(0).value(8, 11), Value::Number(140.));
+    assert!(
+        back.sheet(0).charts[1]
+            .pivot_source
+            .ends_with("]Report!PeerPivot")
+    );
+    assert_eq!(xml(&p, &dr), before);
 }

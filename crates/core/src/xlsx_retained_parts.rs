@@ -16,6 +16,8 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter};
 
+#[path = "xlsx_retained_charts.rs"]
+mod charts;
 #[path = "xlsx_retained_controls.rs"]
 mod controls;
 
@@ -82,6 +84,7 @@ pub(super) struct PivotOwner {
     generation: Weak<Generation>,
     retired: bool,
     controls: Vec<String>,
+    charts: Vec<charts::Original>,
     archive: Option<Retained>,
 }
 
@@ -130,6 +133,7 @@ struct PivotSlot {
     cache: rels::Rel,
     cache_id: u32,
     controls: controls::Controls,
+    markers: Vec<charts::Markers>,
     connection: Option<(String, (u32, u64))>,
 }
 #[derive(Debug)]
@@ -250,6 +254,7 @@ impl PivotSlot {
         part: &str,
         owner: &PivotOwner,
         rows: Option<&Sheet>,
+        charts: &mut charts::Capture,
     ) -> Result<Self> {
         let name = owner.name.as_str();
         let sheet_rels = rels::part_for(sheet_part);
@@ -307,8 +312,11 @@ impl PivotSlot {
                 &binding(&wr, rels::WORKBOOK, "worksheet", sheet_part)?.id,
                 name,
                 &owner.controls,
-                rows,
+                rows.is_some(),
             )?,
+            markers: rows
+                .map(|s| charts.take(zip, sheet_part, s, owner))
+                .unwrap_or_default(),
             connection,
         })
     }
@@ -478,7 +486,8 @@ pub(super) fn capture_sheet(zip: &mut Reader, sheet: &Origin) -> Result<Retained
 }
 
 pub(super) fn active_pivots(wb: &Workbook) -> HashMap<String, PivotOwner> {
-    wb.external_pivots
+    let mut active = wb
+        .external_pivots
         .iter()
         .map(|p| {
             (
@@ -490,10 +499,13 @@ pub(super) fn active_pivots(wb: &Workbook) -> HashMap<String, PivotOwner> {
                     archive: None,
                     retired: false,
                     controls: p.controls.iter().map(|c| c.name.clone()).collect(),
+                    charts: Vec::new(),
                 },
             )
         })
-        .collect()
+        .collect();
+    charts::remember(wb, &mut active);
+    active
 }
 
 pub(super) fn saved_pivots<R: Read + Seek>(
@@ -502,6 +514,7 @@ pub(super) fn saved_pivots<R: Read + Seek>(
     old: &mut Option<Option<RetainedZip>>,
 ) -> HashMap<String, PivotOwner> {
     let mut next = active_pivots(wb);
+    let mut charts = charts::Capture::default();
     let prior = &wb.package_revision.sheet_origins;
     for (part, p) in &prior.pivots {
         if next.contains_key(part)
@@ -524,11 +537,13 @@ pub(super) fn saved_pivots<R: Read + Seek>(
                 } else {
                     None
                 },
+                &mut charts,
             )
         {
             stored.archive =
                 Archive::capture(&mut original.zip, part, Owner::Pivot(slot), &p.generation).ok();
         }
+        stored.charts = Vec::new();
         stored.retired = true;
         next.insert(part.clone(), stored);
     }
@@ -664,13 +679,13 @@ impl Plan {
         self.include(zip, a)
     }
 
-    fn attach_pivot(
+    fn attach_pivot<'a>(
         &mut self,
         zip: &mut Reader,
         sheet: &Sheet,
         table: &str,
-        a: &Archive,
-    ) -> Result<()> {
+        a: &'a Archive,
+    ) -> Result<&'a [charts::Markers]> {
         let part = sheet
             .source_part
             .as_deref()
@@ -700,7 +715,7 @@ impl Plan {
             }
             add_link(self.patches.get_mut(&rels_part).unwrap(), &slot.table)?;
         }
-        slot.controls.attach(self, zip, part, sheet)?;
+        slot.controls.attach(self, zip, part)?;
         add_link(&mut self.links, &slot.cache)?;
         if !cache_registered(&Document::parse(&self.book)?, slot.cache_id, &slot.cache.id)? {
             self.book = String::from_utf8(crate::pivot_xml::add_cache_registration(
@@ -709,7 +724,8 @@ impl Plan {
                 &slot.cache.id,
             )?)?;
         }
-        self.include(zip, a)
+        self.include(zip, a)?;
+        Ok(&slot.markers)
     }
 
     fn finish(mut self, mut zip: Reader) -> Result<RestoredBase> {
@@ -869,9 +885,22 @@ impl SheetOrigins {
                 )
             })?;
         }
+        let mut drawings = HashMap::new();
         for (sheet, table, a) in &pivots {
-            plan.attach_pivot(&mut zip, sheet, table, a)
+            let markers = plan
+                .attach_pivot(&mut zip, sheet, table, a)
                 .context("不能完整还原外部透视表，文件未覆盖")?;
+            if !markers.is_empty() {
+                drawings
+                    .entry(sheet.identity())
+                    .or_insert_with(|| (*sheet, Vec::new()))
+                    .1
+                    .extend(markers);
+            }
+        }
+        for (_, (sheet, markers)) in drawings {
+            charts::restore(&mut plan, &mut zip, sheet, markers)
+                .context("不能完整还原透视图位置，文件未覆盖")?;
         }
         plan.finish(zip).map(Some)
     }

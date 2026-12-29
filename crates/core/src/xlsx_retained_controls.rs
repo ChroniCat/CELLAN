@@ -3,7 +3,6 @@
 //! never the whole workbook directory, an earlier grid or the surviving chart.
 use super::{BOOK, Plan, Reader, add_link, delta, links, native, read_zip_text, rels, xml_scope};
 use crate::xml_scope::UnqualifiedAttrs;
-use crate::{Sheet, charts::ChartPlacement};
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet};
@@ -100,10 +99,6 @@ fn attach_items(xml: &str, items: &[Item]) -> Result<String> {
     Ok(joined)
 }
 
-// The structural snapshot has the cell coordinates, but CellFit stores no
-// sub-cell offsets. Keep the markers only for an identified pivot chart.
-// A later layout edit must still win over the original file.
-type Marker = (u32, i64, u32, i64);
 type Stamp = [u8; 32];
 
 fn stamp(s: &str) -> Stamp {
@@ -123,128 +118,6 @@ fn sibling(xml: &str, node: Node<'_, '_>) -> Stamp {
 }
 
 #[derive(Debug)]
-struct ChartMarkers {
-    uid: u64,
-    source: String,
-    link: rels::Rel,
-    projected: Stamp,
-    from: Marker,
-    to: Marker,
-}
-
-impl ChartMarkers {
-    fn capture(
-        zip: &mut Reader,
-        drawing: &str,
-        xml: &str,
-        sheet: &Sheet,
-        name: &str,
-        root: Node<'_, '_>,
-    ) -> Option<Self> {
-        use crate::chart_write::{cell_marker, edit_chart_geometry};
-        let suffix = format!("]{}!{name}", sheet.name());
-        let mut matches = sheet.charts.iter().filter(|ch| {
-            ch.drawing == drawing
-                && ch.placement == ChartPlacement::CellFit
-                && ch.pivot_source.ends_with(&suffix)
-        });
-        let chart = matches.next()?;
-        // Do not infer a pairing between multiple charts of the same report.
-        if matches.next().is_some() {
-            return None;
-        }
-        let rp = rels::part_for(drawing);
-        let link = super::binding(&links(zip, &rp).ok()?, &rp, "chart", &chart.part).ok()?;
-        let node = pivot_anchor(root, &link.id)?;
-        let from = cell_marker(node, "from")?;
-        let to = cell_marker(node, "to")?;
-        if (from.1, from.3, to.1, to.3) == (0, 0, 0, 0) {
-            return None;
-        }
-        // Use exactly the writer's geometry, preserving the surrounding frame,
-        // namespace declarations and extensions as part of the comparison.
-        let mut edits = vec![];
-        edit_chart_geometry(xml, node, chart.anchor, chart.placement, &mut edits).ok()?;
-        if edits.is_empty() {
-            return None;
-        }
-        let projected = stamp(&xml_scope::edited_fragment(xml, node.range(), edits).ok()?);
-        Some(Self {
-            uid: chart.uid.raw(),
-            source: chart.pivot_source.clone(),
-            link,
-            projected,
-            from,
-            to,
-        })
-    }
-
-    fn restore(
-        &self,
-        zip: &mut Reader,
-        drawing: &str,
-        xml: &str,
-        sheet: &Sheet,
-        root: Node<'_, '_>,
-        edits: &mut Vec<xml_scope::Edit>,
-    ) -> Result<()> {
-        let Some(chart) = sheet.charts.iter().find(|c| c.uid.raw() == self.uid) else {
-            return Ok(());
-        };
-        let (c1, _, r1, _) = self.from;
-        let (c2, _, r2, _) = self.to;
-        let rp = rels::part_for(drawing);
-        if chart.drawing != drawing
-            || chart.pivot_source != self.source
-            || chart.placement != ChartPlacement::CellFit
-            || chart.anchor
-                != (
-                    r1,
-                    c1,
-                    r2.max(r1.saturating_add(1)),
-                    c2.max(c1.saturating_add(1)),
-                )
-            || super::binding(&links(zip, &rp)?, &rp, "chart", &chart.part)
-                .ok()
-                .as_ref()
-                != Some(&self.link)
-        {
-            return Ok(());
-        }
-        if let Some(anchor) = pivot_anchor(root, &self.link.id)
-            && stamp(&xml[anchor.range()]) == self.projected
-        {
-            crate::pic::edit_point(xml, anchor, "from", self.from, edits)?;
-            crate::pic::edit_point(xml, anchor, "to", self.to, edits)?;
-        }
-        Ok(())
-    }
-}
-
-fn pivot_anchor<'a, 'i>(root: Node<'a, 'i>, rid: &str) -> Option<Node<'a, 'i>> {
-    let mut anchors = root.children().filter(|n| {
-        n.has_tag_name((xml_scope::XDR, "twoCellAnchor")) && chart_relationship(*n) == Some(rid)
-    });
-    let node = anchors.next()?;
-    anchors.next().is_none().then_some(node)
-}
-
-fn chart_relationship<'a>(node: Node<'a, '_>) -> Option<&'a str> {
-    let frame = xml_scope::child(node, "graphicFrame")?;
-    let graphic = frame
-        .children()
-        .find(|n| n.has_tag_name((xml_scope::DRAWING, "graphic")))?;
-    let data = xml_scope::child(graphic, "graphicData")?;
-    let chart = data.children().find(|n| {
-        n.has_tag_name((
-            "http://schemas.openxmlformats.org/drawingml/2006/chart",
-            "chart",
-        ))
-    })?;
-    xml_scope::sheet_rid(chart)
-}
-
-#[derive(Debug)]
 struct SavedDrawing {
     part: String,
     link: rels::Rel,
@@ -252,11 +125,10 @@ struct SavedDrawing {
     ids: HashSet<String>,
     before: HashMap<Stamp, String>,
     tail: String,
-    markers: Option<ChartMarkers>,
 }
 
 impl SavedDrawing {
-    fn restore(&self, zip: &mut Reader, sheet: &Sheet) -> Result<String> {
+    fn restore(&self, zip: &mut Reader) -> Result<String> {
         let base = read_zip_text(zip, &self.part)?;
         let doc = Document::parse(&base)?;
         let root = doc.root_element();
@@ -293,9 +165,6 @@ impl SavedDrawing {
             }
             ensure!(seen.len() == self.before.len(), "无法定位原控件的相邻对象");
         }
-        if let Some(chart) = &self.markers {
-            chart.restore(zip, &self.part, &base, sheet, root, &mut edits)?;
-        }
         let out = xml_scope::edited_fragment(&base, 0..base.len(), edits)?;
         let check = Document::parse(&out)?;
         if self.tail.is_empty() {
@@ -329,7 +198,7 @@ impl Controls {
         rid: &str,
         name: &str,
         names: &[String],
-        rows: Option<&Sheet>,
+        rows: bool,
     ) -> Result<Self> {
         let mut out = Self::default();
         if names.is_empty() {
@@ -385,9 +254,9 @@ impl Controls {
         }
         ensure!(expected.is_empty(), "无法确定原控件缓存归属");
         // A restored tab already includes its own relationships and drawing.
-        let Some(live) = rows else {
+        if !rows {
             return Ok(out);
-        };
+        }
         let rel_path = rels::part_for(sheet);
         let sheet_links = links(zip, &rel_path)?;
         let shell =
@@ -463,7 +332,6 @@ impl Controls {
             }
         }
         ensure!(anchors.is_empty(), "未找到原控件锚点");
-        let markers = ChartMarkers::capture(zip, &drawing, &xml, live, name, root);
         out.drawing = Some(SavedDrawing {
             part: drawing,
             link,
@@ -474,18 +342,11 @@ impl Controls {
             ids,
             before,
             tail: pending,
-            markers,
         });
         Ok(out)
     }
 
-    pub(super) fn attach(
-        &self,
-        plan: &mut Plan,
-        zip: &mut Reader,
-        sheet: &str,
-        live: &Sheet,
-    ) -> Result<()> {
+    pub(super) fn attach(&self, plan: &mut Plan, zip: &mut Reader, sheet: &str) -> Result<()> {
         if self.caches.is_empty() {
             return Ok(());
         }
@@ -522,7 +383,7 @@ impl Controls {
                 super::binding(&links(zip, &rp)?, &rp, "drawing", &drawing.part)? == drawing.link,
                 "控件绘图归属已变化"
             );
-            let restored = drawing.restore(zip, live)?;
+            let restored = drawing.restore(zip)?;
             ensure!(
                 plan.patches
                     .insert(drawing.part.clone(), restored)
