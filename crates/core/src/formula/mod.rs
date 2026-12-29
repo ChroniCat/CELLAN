@@ -25939,6 +25939,23 @@ pub fn eval_formula_seeds_immediate(wb: &mut Workbook, seeds: &[deps::CellKey]) 
     eval_formula_seeds_until(wb, seeds, None, None).unwrap_or(false)
 }
 
+/// Evaluate a private candidate even in manual mode. Its precedents may
+/// themselves depend on other cells in the batch, so the normal fast scope
+/// (which trusts cached values outside the seed set) is inappropriate here.
+pub(crate) fn evaluate_proposed_formulas(
+    snapshot: &mut Workbook,
+    targets: &[deps::CellKey],
+) -> bool {
+    reset_cycle_cells();
+    let results = {
+        let mut calc = Calc::new(snapshot);
+        targets.iter().map(|&(si, row, col)| {
+            (si, row, col, calc.cell_value(si, row, col))
+        }).collect()
+    };
+    write_dirty_results(snapshot, results)
+}
+
 /// 带帧预算的即时公式种子求值（供 UI 主线程提交编辑时防止长区间公式阻塞渲染帧）：
 /// 超时时不会把残缺中断值写回工作表，而是安全返回 `false` 交给后台线程完成。
 pub fn eval_formula_seeds_budgeted(

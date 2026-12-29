@@ -26,6 +26,7 @@ fn grouped_destination(sh: &sheetcore::Sheet, pos: (u32, u32)) -> ((u32, u32), b
 }
 
 type EditStyle = Option<(u16, sheetcore::style::CellStyle)>;
+type PlannedInputStyle = Option<(sheetcore::style::CellStyle, bool)>;
 
 struct SecondaryEdit {
     sheet: usize,
@@ -896,6 +897,74 @@ impl SheetApp {
         })
     }
 
+    // Validation and commit parse the same proposed input. Keep proposed
+    // formats out of the live style table until all stop rules have passed.
+    pub(crate) fn plan_input_for_cell(
+        &self,
+        sheet_idx: usize,
+        r: u32,
+        c: u32,
+        raw: &str,
+    ) -> (Value, PlannedInputStyle) {
+        let old_sid = self.wb.sheet(sheet_idx).style_of(r, c);
+        let old_st = self.wb.styles.get(old_sid).clone();
+        let old_quote = self.wb.styles.quote_of(old_sid);
+        let parsed = sheetcore::input_parse::parse_cell_input(raw, &old_st.format, self.wb.date_system);
+        let wants_fmt = parsed.auto_format.filter(|_| {
+            old_st.format.is_empty() || old_st.format.eq_ignore_ascii_case("General")
+        });
+        let quote_changed = parsed.quote_prefix != old_quote;
+        let style_update = if wants_fmt.is_some() || quote_changed {
+            let mut next_st = old_st;
+            if let Some(fmt) = wants_fmt {
+                next_st.format = fmt.into();
+            }
+            Some((next_st, parsed.quote_prefix))
+        } else {
+            None
+        };
+        (parsed.value, style_update)
+    }
+
+    /// A cross-sheet rule can observe every proposed change, even on an
+    /// unvalidated sheet. Do no preview work for ordinary grouped entry.
+    fn grouped_validation_preview<'a>(
+        &self,
+        ed: &EditState,
+        targets: impl Clone + Iterator<Item = (usize, u32, u32, Option<&'a str>, bool)>,
+    ) -> Result<Option<Workbook>, String> {
+        use sheetcore::tx::{CellBatchIntent, CellWrite, WorkbookTx};
+        let mut need_preview = false;
+        let mut refresh_sources = false;
+        for (si, row, col, formula, option) in targets.clone() {
+            if !option && let Some(dv) = sheetcore::dv::find(&self.wb.sheet(si).dv, row, col) {
+                let list_source = dv.kind == sheetcore::dv::DvKind::List
+                    && sheetcore::dv::inline_list_literal(&dv.f1).is_none();
+                if list_source && !refresh_sources {
+                    refresh_sources = parse_static_dv_list_range(&self.wb, si, &dv.f1)
+                        .is_none_or(|(src, rect)| !sheet_rect_has_no_formulas(self.wb.sheet(src), rect));
+                }
+                need_preview |= self.wb.precision_as_displayed || formula.is_some()
+                    || list_source || dv.needs_formula_eval(self.wb.date_system);
+            }
+        }
+        if !need_preview {
+            return Ok(None);
+        }
+        let mut preview = self.wb.clone();
+        let mut batches = Vec::new();
+        for (si, row, col, formula, option) in targets {
+            let (cell, style, _) =
+                self.plan_edit_target(si, (row, col), ed, formula.map(str::to_owned), option);
+            let mut write = CellWrite::cell(row, col, cell);
+            write.style = style.map(|(st, quote)| preview.styles.intern_with_quote(st, quote));
+            batches.push(CellBatchIntent::new(si, vec![write]));
+        }
+        WorkbookTx::preview_cell_batches(
+            preview, batches, (self.sheet_idx, self.sel.0, self.sel.1), refresh_sources,
+        ).map(Some).map_err(|e| e.message().to_owned())
+    }
+
     fn parse_edit_target(
         &mut self,
         si: usize,
@@ -904,8 +973,22 @@ impl SheetApp {
         normalized_formula: Option<String>,
         cascade_option: bool,
     ) -> (Cell, EditStyle, Option<String>) {
+        let (cell, style, external) =
+            self.plan_edit_target(si, (r, c), ed, normalized_formula, cascade_option);
+        let style = style.map(|(st, quote)| (self.wb.styles.intern_with_quote(st.clone(), quote), st));
+        (cell, style, external)
+    }
+
+    fn plan_edit_target(
+        &self,
+        si: usize,
+        (r, c): (u32, u32),
+        ed: &EditState,
+        normalized_formula: Option<String>,
+        cascade_option: bool,
+    ) -> (Cell, PlannedInputStyle, Option<String>) {
         let old_sid_for_fmt = self.wb.sheet(si).style_of(r, c);
-        let mut style_update: EditStyle = None;
+        let mut style_update: PlannedInputStyle = None;
         let mut pending_ext_formula: Option<String> = None;
         let cell_st_for_rich = self.wb.styles.get(old_sid_for_fmt).clone();
         let cell = if let Some(mut text) = normalized_formula {
@@ -917,11 +1000,7 @@ impl SheetApp {
             }
             let old_sid = self.wb.sheet(si).style_of(r, c);
             if self.wb.styles.quote_of(old_sid) {
-                let st = self.wb.styles.get(old_sid).clone();
-                let new_sid = self.wb.styles.intern_with_quote(st.clone(), false);
-                if new_sid != old_sid {
-                    style_update = Some((new_sid, st));
-                }
+                style_update = Some((self.wb.styles.get(old_sid).clone(), false));
             }
             Cell {
                 value: Value::Text(text.as_str().into()),
@@ -931,7 +1010,7 @@ impl SheetApp {
             let (mut val, mut st_upd) = if cascade_option {
                 (Value::Text(ed.buf.as_str().into()), None)
             } else {
-                self.parse_input_for_cell(si, r, c, &ed.buf)
+                self.plan_input_for_cell(si, r, c, &ed.buf)
             };
             if ed.resolved_runs(&ed.buf, &cell_st_for_rich).is_some()
                 && !ed.buf.is_empty()
@@ -942,20 +1021,20 @@ impl SheetApp {
             }
             // Alt+Enter 多行文本自动开启自动换行（随后自动撑高行高）
             if ed.buf.contains('\n') {
-                let cur_sid = st_upd
-                    .as_ref()
-                    .map(|(sid, _)| *sid)
-                    .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
-                let cur_quote = self.wb.styles.quote_of(cur_sid);
-                let mut st = st_upd
-                    .as_ref()
-                    .map(|(_, s)| s.clone())
-                    .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
+                let (mut st, quote) = st_upd.clone().unwrap_or_else(|| {
+                    (cell_st_for_rich, self.wb.styles.quote_of(old_sid_for_fmt))
+                });
                 if !st.wrap {
                     st.wrap = true;
-                    let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
-                    st_upd = Some((new_sid, st));
+                    st_upd = Some((st, quote));
                 }
+            }
+            if self.wb.precision_as_displayed && let Value::Number(n) = &mut val {
+                let format = st_upd.as_ref().map_or_else(
+                    || self.wb.styles.get(old_sid_for_fmt).format.as_str(),
+                    |(style, _)| style.format.as_str(),
+                );
+                *n = sheetcore::style::displayed_precision(*n, format);
             }
             style_update = st_upd;
             Cell {
@@ -1107,12 +1186,30 @@ impl SheetApp {
             let others = extra_sheets
                 .iter()
                 .map(|(si, row, col, f, opt)| (*si, *row, *col, f.as_deref(), *opt));
-            for (si, row, col, formula, option) in std::iter::once(primary).chain(others) {
-                if si != self.sheet_idx && !self.picked_sources_ready(formula, false) {
+            let targets = std::iter::once(primary).chain(others);
+            for (_, _, _, formula, _) in targets.clone().skip(1) {
+                if !self.picked_sources_ready(formula, false) {
                     self.editing = Some(ed);
                     self.restore_edit_origin_markers();
                     return false;
                 }
+            }
+            let preview = if grouped || (!is_cse && self.wb.precision_as_displayed) {
+                match self.grouped_validation_preview(&ed, targets.clone()) {
+                    Ok(preview) => preview,
+                    Err(msg) => {
+                        self.status = msg.clone();
+                        ed.dv_error = Some(msg);
+                        ed.focus_requested = true;
+                        self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
+                        return false;
+                    }
+                }
+            } else {
+                None
+            };
+            for (si, row, col, formula, option) in targets {
                 if option {
                     continue;
                 }
@@ -1122,8 +1219,19 @@ impl SheetApp {
                 } else {
                     &ed.buf
                 });
+                let proposed = preview.as_ref().and_then(|book| {
+                    let sh = book.sheet(si);
+                    let rule = sheetcore::dv::find(&sh.dv, row, col)?;
+                    // Preserve exact typed list labels (including leading zeroes).
+                    if rule.kind == sheetcore::dv::DvKind::List && formula.is_none() {
+                        None
+                    } else {
+                        Some(sh.value(row, col))
+                    }
+                });
                 let result = Self::check_dv_for_cell_in(
-                    &self.wb, si, row, col, probe, false, None, &mut note,
+                    preview.as_ref().unwrap_or(&self.wb), si, row, col, probe,
+                    false, proposed, &mut note,
                 );
                 if let Some(msg) = note {
                     self.status = msg;
@@ -1160,6 +1268,9 @@ impl SheetApp {
                         }
                     }
                 }
+            }
+            if let Some(book) = preview {
+                crate::drop_large_workbook_and_collect(book);
             }
             if let Some(mut alert) = warning {
                 // The draft and its selection belong to the primary. The secondary

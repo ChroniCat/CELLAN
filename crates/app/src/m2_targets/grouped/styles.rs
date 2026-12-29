@@ -492,3 +492,101 @@ fn grouped_percent_replays_normalized_literals_without_rounding_their_neighbors(
         }
     }
 }
+
+#[test]
+fn grouped_precision_keeps_tail_ownership_across_manual_and_late_calculation() {
+    use crate::open_formula_tests::recalc_receipts::{
+        finish_calculation, wait_step, wait_without_delivering,
+    };
+    let env = fixture("m2-grp-spill-recalc");
+    for (manual, delayed) in [(false, false), (false, true), (true, false)] {
+        let (ctx, mut a) = grouped(&env);
+        a.wb.precision_as_displayed = true;
+        a.wb.sheet_mut(0).set_with_dynamic_declaration(
+            6,
+            3,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=SEQUENCE(2)/3".into()),
+            },
+            true,
+        );
+        a.wb.sheet_mut(1).set(7, 3, number(0.2356));
+        for si in 0..2 {
+            a.wb.sheet_mut(si).set(
+                3,
+                4,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=D8*100".into()),
+                },
+            );
+        }
+        a.recalc_all_and_deps_adaptive();
+        finish_calculation(&mut a, &ctx);
+        let check = |w: &Workbook, styled: bool, fresh: bool| {
+            for (si, raw, rounded) in [(0, 2. / 3., 0.67), (1, 0.2356, 0.24)] {
+                let sh = w.sheet(si);
+                assert_eq!(percent(w, si, 7, 3), styled);
+                let expected = if styled { rounded } else { raw };
+                if si == 0 {
+                    assert!(sh.input_state(7, 3).is_spill_tail());
+                    assert!(sh.authored_input(7, 3).is_none());
+                    assert!(sh.formula_of(6, 3).is_some());
+                } else {
+                    assert!(sh.input_state(7, 3).is_literal());
+                }
+                if fresh || si == 1 {
+                    let Value::Number(v) = sh.value(7, 3) else {
+                        panic!("bad D8")
+                    };
+                    assert!((v - expected).abs() < 1e-10, "{si} {styled} {v}");
+                }
+                if fresh {
+                    let Value::Number(v) = sh.value(3, 4) else {
+                        panic!("bad E4")
+                    };
+                    assert!((v - expected * 100.).abs() < 1e-9, "{si} {styled} {v}");
+                }
+            }
+        };
+        check(&a.wb, false, true);
+        a.doc.calc.manual_calc = manual;
+        a.wb.calc_manual = manual;
+        let old = delayed.then(|| {
+            a.request_silent_bg_recalc();
+            let t = std::time::Instant::now();
+            while a.doc.calc.bg_recalc_rx.is_none() {
+                a.start_silent_recalc(&ctx);
+                wait_step(t);
+            }
+            let captured = wait_without_delivering(a.doc.calc.bg_recalc_rx.as_mut().unwrap());
+            check(&captured.1.3.workbook, false, true);
+            captured
+        });
+        a.sel = (7, 3);
+        a.sel_end = a.sel;
+        a.ribbon_action("PercentStyle", &ctx);
+        if let Some((sender, receipt)) = old {
+            // Cancellation may have removed the old receiver. If still present the late result must be rejected.
+            let sent = sender.send(receipt).is_ok();
+            if sent {
+                assert!(a.doc.calc.bg_recalc_rx.is_some());
+            }
+        }
+        for (step, styled) in [true, false, true].into_iter().enumerate() {
+            if step != 0 {
+                a.do_undo(styled);
+            }
+            if !manual {
+                finish_calculation(&mut a, &ctx);
+            }
+            assert_eq!((a.doc.calc.manual_calc, a.wb.calc_manual), (manual, manual));
+            assert_eq!(a.undo.depth(), if styled { (1, 0) } else { (0, 1) });
+            check(&a.wb, styled, !manual);
+            let mut copy = a.wb.clone();
+            sheetcore::formula::recalc_all_force(&mut copy);
+            check(&copy, styled, true);
+        }
+    }
+}

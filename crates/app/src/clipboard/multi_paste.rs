@@ -209,7 +209,7 @@ fn cols_to_runs(cols: &[u32]) -> Vec<(u32, u32)> {
 }
 
 #[inline]
-fn styles_visually_equal(
+pub(super) fn styles_visually_equal(
     wb_styles: &StyleTable,
     dst_sid: u16,
     src_styles: &StyleTable,
@@ -369,6 +369,43 @@ impl<'a> PasteArithmetic<'a> {
     }
 }
 
+/// Resolve operands against the original sheet, before any anchor can clear
+/// its spill. A multi-cell CSE owns one expression for the entire rectangle:
+/// when the whole rectangle is replaced, operate on its individual results.
+/// The common coverage check rejects a missing operand anywhere in it.
+pub(super) struct ArithmeticTargets<'a> {
+    sheet: &'a Sheet,
+    fixed: std::collections::HashSet<CellRef>,
+}
+
+impl<'a> ArithmeticTargets<'a> {
+    pub(super) fn new(sheet: &'a Sheet) -> Self {
+        let fixed = sheet.arrays.iter().filter_map(|&(key, (r1, c1, r2, c2))| {
+            (r1 != r2 || c1 != c2).then_some(key)
+        }).collect();
+        Self { sheet, fixed }
+    }
+
+    pub(super) fn result(&self, r: u32, c: u32, src: &Cell, op: u8) -> Option<Cell> {
+        if !matches!(src.value, Value::Number(_)) {
+            return None;
+        }
+        let mut target = self.sheet.get(r, c);
+        if let Some(cell) = target.as_mut()
+            && let Some(formula) = cell.formula.as_deref()
+            // Data tables store the same TABLE formula in every output cell.
+            && (self.fixed.contains(&CellRef::new(r, c))
+                || sheetcore::formula::is_table_formula(formula))
+        {
+            if !matches!(cell.value, Value::Number(_)) {
+                return None;
+            }
+            cell.to_mut().formula = None;
+        }
+        PasteArithmetic::plan(src, target.as_deref()).map(|plan| plan.apply(op))
+    }
+}
+
 /// Build an atomic [`SheetPasteIntent`] and exact [`AccessRequirements`] for pasting
 /// `source` onto a resolved [`MultiPasteTarget`].
 pub(super) fn build_multi_paste(
@@ -379,6 +416,7 @@ pub(super) fn build_multi_paste(
 ) -> Result<BuiltMultiPaste, MultiPasteBuildError> {
     let si = source.sheet;
     let sh = wb.sheet(si);
+    let arithmetic_targets = (source.ps_op != 0).then(|| ArithmeticTargets::new(sh));
     let policy = source.policy;
     let base_h = source.matrix.len() as u32;
     let base_w = source.matrix.iter().map(Vec::len).max().unwrap_or(0) as u32;
@@ -678,9 +716,8 @@ pub(super) fn build_multi_paste(
 
         // 3a. Cell value / formula transform.
         let mut cell_write = if policy.writes_cells() {
-            if source.ps_op != 0 {
-                let target = sh.get(rr, cc);
-                PasteArithmetic::plan(src_cell, target.as_deref()).map(|plan| plan.apply(source.ps_op))
+            if let Some(operands) = &arithmetic_targets {
+                operands.result(rr, cc, src_cell, source.ps_op)
             } else if policy.evaluates_formulas_to_values() && !policy.strips_rich_text() {
                 // `ValuesSourceFmt`: flatten formula to value while preserving rich text value.
                 Some(Cell {
@@ -744,7 +781,10 @@ pub(super) fn build_multi_paste(
         // 3b. Dynamic array declaration flag.
         let dynamic = if policy.writes_cells() {
             if source.ps_op != 0 {
-                None
+                // Arithmetic wraps the existing formula; keep the target's
+                // explicit dynamic declaration, not the operand's declaration.
+                (cell_write.as_ref().is_some_and(|cell| cell.formula.is_some())
+                    && sh.is_declared_dynamic_formula(rr, cc)).then_some(true)
             } else if !policy.carries_dynamic_declaration() {
                 Some(false)
             } else {
@@ -1046,7 +1086,27 @@ pub(super) fn build_multi_paste(
         target_coords.dedup();
     }
     let mut req = AccessRequirements::for_sheet(si);
-    if policy.op == TransferOpKind::PasteFormats {
+    let arithmetic = source.ps_op != 0 && policy.writes_cells() && !merges_changed;
+    if arithmetic {
+        // Skip-blank CF/DV masks refer to all source positions. Only actual
+        // content participates in fixed-array coverage and locked-cell checks.
+        if carry_cf || carry_dv {
+            req.format_cell_coords = target_coords;
+        } else {
+            target_coords.clear();
+            req.content_cells = target_coords;
+        }
+        for w in &intent.writes {
+            if w.cell.is_some() {
+                req.content_cells.push((w.row, w.col));
+            } else if w.style.is_some() && !carry_cf && !carry_dv {
+                req.format_cell_coords.push((w.row, w.col));
+            }
+        }
+        if any_style_changed {
+            req = req.with_format_cells();
+        }
+    } else if policy.op == TransferOpKind::PasteFormats {
         req.format_cell_coords = target_coords;
     } else if any_cell_written || policy.writes_cells() || policy.is_metadata_only() {
         req.content_cells = target_coords;
@@ -1064,6 +1124,11 @@ pub(super) fn build_multi_paste(
         req = req.with_edit_objects();
     }
 
+    let written_cells = if arithmetic && !carry_cf && !carry_dv {
+        intent.writes.len()
+    } else {
+        written_cells
+    };
     Ok(BuiltMultiPaste {
         intent,
         req,

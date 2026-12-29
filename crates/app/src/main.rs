@@ -5817,25 +5817,9 @@ impl SheetApp {
         c: u32,
         raw: &str,
     ) -> (Value, Option<(u16, sheetcore::style::CellStyle)>) {
-        let old_sid = self.wb.sheet(sheet_idx).style_of(r, c);
-        let old_st = self.wb.styles.get(old_sid).clone();
-        let old_quote = self.wb.styles.quote_of(old_sid);
-        let parsed = sheetcore::input_parse::parse_cell_input(raw, &old_st.format, self.wb.date_system);
-        let wants_fmt = parsed.auto_format.filter(|_| {
-            old_st.format.is_empty() || old_st.format.eq_ignore_ascii_case("General")
-        });
-        let quote_changed = parsed.quote_prefix != old_quote;
-        let style_update = if wants_fmt.is_some() || quote_changed {
-            let mut next_st = old_st;
-            if let Some(fmt) = wants_fmt {
-                next_st.format = fmt.into();
-            }
-            let new_sid = self.wb.styles.intern_with_quote(next_st.clone(), parsed.quote_prefix);
-            (new_sid != old_sid).then_some((new_sid, next_st))
-        } else {
-            None
-        };
-        (parsed.value, style_update)
+        let (value, style) = self.plan_input_for_cell(sheet_idx, r, c, raw);
+        let style = style.map(|(st, quote)| (self.wb.styles.intern_with_quote(st.clone(), quote), st));
+        (value, style)
     }
 
     /// 编辑结束/放弃，立即交还已确认及在途申请的编辑租约（消除快速回车切格时的孤儿锁残留）

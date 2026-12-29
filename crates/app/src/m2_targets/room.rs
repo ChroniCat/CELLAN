@@ -375,3 +375,105 @@ fn link_room_rejected_growth_never_overwrites_either_members_999() {
     g.leave_session();
     h.leave_session();
 }
+
+#[cfg(test)]
+fn precision_room_replay(with_dependants: bool, manual: bool) {
+    let env = TestEnv::new("m2-room-precision-history");
+    let (ctx, mut h, mut g) = connected(&env, |w| {
+        w.precision_as_displayed = true;
+        for (si, n) in [(0, 0.126), (1, 0.2356)] {
+            let sh = w.sheet_mut(si);
+            sh.set(7, 3, number(n));
+            sh.set(6, 2, number(0.1444));
+            if with_dependants {
+                sh.set(
+                    3,
+                    4,
+                    Cell {
+                        formula: Some("=D8*100".into()),
+                        value: Value::Empty,
+                    },
+                );
+            }
+        }
+        sheetcore::formula::recalc_all_force(w);
+        w.calc_manual = manual;
+    });
+    let verify = |w: &Workbook, styled: bool| {
+        assert!(w.precision_as_displayed);
+        for (si, raw, rounded) in [(0, 0.126, 0.13), (1, 0.2356, 0.24)] {
+            assert_eq!(percent(w, si, 7, 3), styled);
+            let expected = if styled { rounded } else { raw };
+            let sh = w.sheet(si);
+            assert_eq!(
+                sh.value(7, 3),
+                Value::Number(expected),
+                "{si} {styled} {manual} {with_dependants}"
+            );
+            assert_eq!(sh.value(6, 2), Value::Number(0.1444));
+            if with_dependants {
+                assert!(sh.formula_of(3, 4).is_some());
+                if !manual {
+                    let Value::Number(v) = sh.value(3, 4) else {
+                        panic!("E4 is not numeric")
+                    };
+                    assert!((v - expected * 100.).abs() < 1e-10, "sheet={si} {v}");
+                }
+                let mut copy = w.clone();
+                sheetcore::formula::recalc_all_force(&mut copy);
+                let Value::Number(v) = copy.sheet(si).value(3, 4) else {
+                    panic!("F9 copy E4")
+                };
+                assert!(
+                    (v - expected * 100.).abs() < 1e-10,
+                    "after recalculation sheet={si} {v}"
+                );
+            }
+        }
+    };
+    for a in [&mut *h, &mut *g] {
+        // Pin the calculation option on both application documents, as in the core control.
+        a.doc.calc.manual_calc = manual;
+        a.wb.calc_manual = manual;
+        verify(&a.wb, false);
+    }
+    select_all_sheets(&mut h, &ctx);
+    h.sel = (7, 3);
+    h.sel_end = h.sel;
+    let depth = h.undo.depth().0;
+    h.ribbon_action("PercentStyle", &ctx);
+    for (step, title) in ["forward D8", "undo D8", "redo D8"].into_iter().enumerate() {
+        let styled = step != 1;
+        if step > 0 {
+            h.do_undo(styled);
+        }
+        settle(&mut h, &mut g, title, |w| {
+            (0..2).all(|si| percent(w, si, 7, 3) == styled)
+        });
+        assert_eq!(
+            h.undo.depth(),
+            if styled { (depth + 1, 0) } else { (depth, 1) }
+        );
+        verify(&h.wb, styled);
+        verify(&g.wb, styled);
+        let snapshot = reopen(&env, &format!("post-{step}.xlsx"), &h.wb);
+        verify(&snapshot, styled);
+    }
+    g.leave_session();
+    h.leave_session();
+}
+
+#[test]
+fn grouped_room_percent_and_dependants_undo_against_the_settled_literal() {
+    precision_room_replay(true, false);
+}
+
+#[test]
+fn grouped_room_percent_without_formulas_still_rounds_the_authored_values() {
+    precision_room_replay(false, false);
+}
+
+#[test]
+fn grouped_room_percent_in_manual_mode_keeps_history_replayable() {
+    precision_room_replay(true, true);
+}

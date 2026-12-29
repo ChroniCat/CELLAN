@@ -2659,7 +2659,7 @@ fn format_sections(fmt: &str) -> std::rc::Rc<[FormatSection]> {
 }
 
 /// Numeric value consumed by dependent formulas in an Excel precision-as-displayed workbook.
-pub(crate) fn displayed_precision(n: f64, fmt: &str) -> f64 {
+pub fn displayed_precision(n: f64, fmt: &str) -> f64 {
     let n = crate::formula::functions::round_sig15(n);
     if n == 0.0 || !n.is_finite() || fmt.is_empty() || is_general_format_code(fmt.trim()) {
         return n;

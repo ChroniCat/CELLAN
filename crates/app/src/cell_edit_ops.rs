@@ -1296,6 +1296,12 @@ struct StylePlan {
 }
 
 impl StylePlan {
+    fn finite_cells(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.finite.iter().flat_map(|&(a, b, c, d)| {
+            (a..=c).flat_map(move |r| (b..=d).map(move |col| (r, col)))
+        })
+    }
+
     fn new(sheet: usize, rects: Vec<StyleRect>, grouped: bool) -> Self {
         let (full_sheet, full_cols, full_rows, mut finite) = classify_axis_rects(&rects, grouped);
         if grouped && !finite.is_empty() && (!full_rows.is_empty() || !full_cols.is_empty()) {
@@ -2376,6 +2382,13 @@ pub(crate) fn apply_grouped_styles(
         let original = host.ctx_mut().wb.clone();
         for plan in &plans {
             plan.apply(host, f, uniform);
+            // An ordered room transaction checks the saved after-state again on undo.
+            // Settle just this finite projection before recording that state.
+            host.ctx_mut().wb.normalize_displayed_format_targets(
+                plan.sheet,
+                original.sheet(plan.sheet),
+                plan.finite_cells(),
+            );
         }
         return host.submit_room_paste(original, false, false);
     }
@@ -2383,9 +2396,7 @@ pub(crate) fn apply_grouped_styles(
         let mut deltas = Vec::new();
         for plan in &plans {
             let si = plan.sheet;
-            let keys: Vec<_> = plan.finite.iter().flat_map(|&(a, b, c, d)| {
-                (a..=c).flat_map(move |r| (b..=d).map(move |col| (r, col)))
-            }).collect();
+            let keys: Vec<_> = plan.finite_cells().collect();
             let before = sheetcore::undo::capture(host.ctx_mut().wb.sheet(si), si, &keys);
             plan.apply(host, f, uniform);
             deltas.extend(sheetcore::undo::finish(before, host.ctx_mut().wb.sheet(si)));

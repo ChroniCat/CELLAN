@@ -718,3 +718,791 @@ fn fixed_array_axis_room_refuses_slices_and_commits_a_whole_delete_on_both_peers
         until(&mut host, &mut guest, |h, g| deleted(h) && deleted(g));
     }
 }
+
+#[cfg(test)]
+fn arithmetic_text_sample(w: &mut Workbook) {
+    let style = w.styles.intern(sheetcore::style::CellStyle {
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let s = w.sheet_mut(0);
+    s.set(0, 1, text("备注"));
+    s.set_style(0, 1, style);
+    spill_precision_sample(w);
+}
+
+#[cfg(test)]
+fn paste_text_over_tail(a: &mut SheetApp, include_format: bool, multi: bool) {
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+    a.sel = (0, 1);
+    a.sel_end = a.sel;
+    a.clip_copy(false, &ctx);
+    assert!(a.clipboard.clip.is_some(), "{}", a.status);
+    a.sel = (1, 2);
+    a.sel_end = a.sel;
+    if multi {
+        a.doc.view.extra_sel = vec![(3, 6, 3, 6)]; // also format the empty G4
+        a.doc.view.bump_extra_sel_rev();
+    }
+    a.dialogs.cell_sheet.ps_kind = if include_format { 6 } else { 1 };
+    a.dialogs.cell_sheet.ps_op = 1; // Add: the operand is text, so there is no content edit.
+    let stamp = a.clipboard.clip_stamp.clone();
+    a.paste_special_apply_text(&ctx, stamp);
+}
+
+#[test]
+fn arithmetic_text_paste_recalculates_a_display_precision_tail_only_when_format_changes() {
+    let env = TestEnv::new("math-format-tail");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (include_format, multi) in [(false, false), (true, false), (true, true)] {
+        let mut a = ready();
+        arithmetic_text_sample(&mut a.wb);
+        a.wb.dirty = false;
+        let before = (a.undo.depth(), a.doc_gen);
+        check_spill_precision(&a.wb, false);
+        paste_text_over_tail(&mut a, include_format, multi);
+        if !include_format {
+            finish_spill_recalc(&mut a);
+            assert_eq!((a.undo.depth(), a.doc_gen), before);
+            assert!(!a.wb.dirty, "{}", a.status);
+            check_spill_precision(&a.wb, false);
+            continue;
+        }
+        for (step, styled) in [true, false, true].into_iter().enumerate() {
+            if step != 0 {
+                assert!(a.apply_undo(styled), "{}", a.status);
+            }
+            // Only poll work already scheduled by the edit. Never inject F9 or force
+            // calculation before inspecting the live result and its dependent.
+            finish_spill_recalc(&mut a);
+            assert_eq!(
+                a.undo.depth().0,
+                before.0.0 + usize::from(styled),
+                "multi={multi}, step={step}: {}",
+                a.status
+            );
+            let sh = a.wb.sheet(0);
+            assert_eq!(
+                a.wb.styles.get(sh.style_of(1, 2)).format == "#,##0.00",
+                styled
+            );
+            assert_eq!(
+                a.wb.styles.get(sh.style_of(3, 6)).format == "#,##0.00",
+                multi && styled
+            );
+            assert!(sh.authored_input(3, 6).is_none());
+            assert_eq!(sh.value(0, 1), Value::Text("备注".into()));
+            check_spill_precision(&a.wb, styled);
+        }
+        let path = env.path(&format!("math-style-{multi}.xlsx"));
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        let mut w = xlsx::load(&path).unwrap();
+        check_spill_precision(&w, true);
+        recalc_all_force(&mut w);
+        check_spill_precision(&w, true);
+    }
+}
+
+#[test]
+fn a_format_only_arithmetic_paste_recalculates_the_tail_on_both_peers() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("math-format-room");
+    env.sc("SC_AUTO_SHARE", "0");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, arithmetic_text_sample);
+    for a in [&mut h, &mut g] {
+        finish_spill_recalc(a);
+        check_spill_precision(&a.wb, false);
+    }
+    let host_depth = h.undo.depth().0;
+    paste_text_over_tail(&mut h, true, false);
+    for (step, styled) in [true, false, true].into_iter().enumerate() {
+        if step != 0 {
+            assert!(h.apply_undo(styled), "{}", h.status);
+        }
+        // Check the sender before polling remote events. An incoming echo must
+        // not be allowed to repair an unscheduled local computation.
+        finish_spill_recalc(&mut h);
+        assert_eq!(
+            h.undo.depth().0,
+            host_depth + usize::from(styled),
+            "{}",
+            h.status
+        );
+        check_spill_precision(&h.wb, styled);
+        until(&mut h, &mut g, |_, peer| {
+            let sh = peer.wb.sheet(0);
+            (peer.wb.styles.get(sh.style_of(1, 2)).format == "#,##0.00") == styled
+        });
+        for a in [&mut h, &mut g] {
+            finish_spill_recalc(a);
+            check_spill_precision(&a.wb, styled);
+        }
+    }
+}
+
+#[cfg(test)]
+fn add_clip_to_destinations(
+    a: &mut SheetApp,
+    last: u32,
+    to: (u32, u32),
+    kind: u8,
+    other: Option<(u32, u32)>,
+) {
+    let ctx = egui::Context::default();
+    crate::clear_test_clipboard();
+    a.sel = (0, 1);
+    a.sel_end = (last, 1);
+    a.clip_copy(false, &ctx);
+    assert!(a.clipboard.clip.is_some(), "{}", a.status);
+    // A fresh pointer selection replaces the range retained after CSE entry.
+    a.interaction.nav_rect = None;
+    a.sel = to;
+    a.sel_end = to;
+    assert_eq!(a.sel_rect(), (to.0, to.1, to.0, to.1));
+    if let Some((r, c)) = other {
+        a.doc.view.extra_sel = vec![(r, c, r, c)];
+        a.doc.view.bump_extra_sel_rev();
+    }
+    a.dialogs.cell_sheet.ps_kind = kind;
+    a.dialogs.cell_sheet.ps_op = 1;
+    let stamp = a.clipboard.clip_stamp.clone();
+    a.paste_special_apply_text(&ctx, stamp);
+}
+
+#[cfg(test)]
+fn formatted_memo_sample(w: &mut Workbook) {
+    let fmt = w.styles.intern(sheetcore::style::CellStyle {
+        format: "#,##0.00".into(),
+        ..Default::default()
+    });
+    let s = w.sheet_mut(0);
+    s.set(0, 1, text("备注"));
+    s.set_style(0, 1, fmt);
+}
+
+// Force the COW history path via a copied validation rule. No content seed.
+// A direct Action-only fix does not reach this commit.
+#[test]
+fn arithmetic_format_with_dv_recalculates_spill_and_preserves_manual_results() {
+    use sheetcore::dv::{DataValidation, DvKind, find};
+    let env = TestEnv::new("arith-dv-precision");
+    env.sc("SC_AUTO_SHARE", "0");
+    for manual in [false, true] {
+        let mut a = ready();
+        formatted_memo_sample(&mut a.wb);
+        a.wb.sheet_mut(0).dv.push(DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: DvKind::List,
+            f1: r#""备注,合计""#.into(),
+            ..Default::default()
+        });
+        spill_precision_sample(&mut a.wb);
+        if manual {
+            a.ribbon_action("CalcManual", &egui::Context::default());
+        }
+        check_spill_precision(&a.wb, false);
+        let depth = a.undo.depth().0;
+        add_clip_to_destinations(&mut a, 0, (1, 2), 0, None);
+        for (i, pasted) in [true, false, true].into_iter().enumerate() {
+            if i != 0 {
+                assert!(a.apply_undo(pasted), "{}", a.status);
+            }
+            if !manual {
+                finish_spill_recalc(&mut a);
+            }
+            assert_eq!(a.undo.depth().0, depth + usize::from(pasted));
+            let sh = a.wb.sheet(0);
+            assert_eq!(
+                find(&sh.dv, 1, 2).is_some(),
+                pasted,
+                "the test must use the DV path"
+            );
+            assert!(find(&sh.dv, 0, 1).is_some());
+            assert_eq!(
+                a.wb.styles.get(sh.style_of(1, 2)).format == "#,##0.00",
+                pasted
+            );
+            assert!(sh.input_state(1, 2).is_spill_tail());
+            if manual {
+                assert!(a.wb.calc_manual && a.doc.calc.manual_calc);
+                if pasted {
+                    assert!(a.wb.calc_pending);
+                }
+                let Value::Number(x) = sh.value(0, 3) else {
+                    panic!()
+                };
+                assert!(
+                    (x - 200. / 3.).abs() < 1e-10,
+                    "editing must not calculate D1 in manual mode"
+                );
+            } else {
+                check_spill_precision(&a.wb, pasted);
+            }
+        }
+        let mut after_f9 = a.wb.clone();
+        recalc_all_force(&mut after_f9);
+        check_spill_precision(&after_f9, true);
+    }
+}
+
+// Full recalculation normalizes genuine literals. Undo must compare with the
+// post-normalization input and restore the pre-edit literal, including style.
+#[test]
+fn arithmetic_displayed_precision_stores_the_normalized_literal_in_history() {
+    let env = TestEnv::new("arith-literal-precision");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (manual, other) in [
+        (false, None),
+        (true, None),
+        (false, Some((4, 6))),
+        (true, Some((4, 6))),
+    ] {
+        let mut a = ready();
+        formatted_memo_sample(&mut a.wb);
+        a.wb.precision_as_displayed = true;
+        a.wb.sheet_mut(0).set(1, 2, number(1.236));
+        a.wb.sheet_mut(0).set(0, 3, formula("=C2*100"));
+        recalc_all_force(&mut a.wb);
+        if manual {
+            a.ribbon_action("CalcManual", &egui::Context::default());
+        }
+        let depth = a.undo.depth().0;
+        add_clip_to_destinations(&mut a, 0, (1, 2), 6, other);
+        for (i, pasted) in [true, false, true].into_iter().enumerate() {
+            if i != 0 {
+                assert!(a.apply_undo(pasted), "{manual}/{i}: {}", a.status);
+            }
+            if !manual {
+                finish_spill_recalc(&mut a);
+            }
+            assert_eq!(a.undo.depth().0, depth + usize::from(pasted));
+            let sh = a.wb.sheet(0);
+            assert_eq!(
+                a.wb.styles.get(sh.style_of(1, 2)).format == "#,##0.00",
+                pasted
+            );
+            assert_eq!(
+                sh.value(1, 2),
+                Value::Number(if pasted { 1.24 } else { 1.236 })
+            );
+            let Value::Number(d) = sh.value(0, 3) else {
+                panic!()
+            };
+            let expected = if pasted && !manual { 124. } else { 123.6 };
+            assert!((d - expected).abs() < 1e-10, "{manual}/{i}: D1={d}");
+        }
+    }
+}
+
+// One text operand, two targets. A3 is only a tail of A2:A4. It may have
+// its number format changed but not its content. The numeric control must refuse.
+#[test]
+fn multi_arithmetic_validates_content_only_for_actual_operands() {
+    let env = TestEnv::new("arith-cse-multi");
+    env.sc("SC_AUTO_SHARE", "0");
+    for numeric in [true, false] {
+        let mut a = fixed();
+        formatted_memo_sample(&mut a.wb);
+        if numeric {
+            a.wb.sheet_mut(0).set(0, 1, number(1.));
+        }
+        let depth = a.undo.depth().0;
+        add_clip_to_destinations(&mut a, 0, (2, 0), 6, Some((3, 6)));
+        finish_spill_recalc(&mut a);
+        assert_eq!(
+            a.undo.depth().0,
+            depth + usize::from(!numeric),
+            "{}",
+            a.status
+        );
+        let sh = a.wb.sheet(0);
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+        assert!(sh.input_state(2, 0).is_spill_tail());
+        assert_eq!(sh.arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+        assert!(sh.authored_input(3, 6).is_none());
+        for (r, c) in [(2, 0), (3, 6)] {
+            assert_eq!(
+                a.wb.styles.get(sh.style_of(r, c)).format == "#,##0.00",
+                !numeric
+            );
+        }
+        if !numeric {
+            assert!(a.apply_undo(false), "{}", a.status);
+            assert_eq!(a.wb.sheet(0).style_of(2, 0), 0);
+            assert_eq!(a.wb.sheet(0).style_of(3, 6), 0);
+        }
+    }
+}
+
+// Applying an unchanged effective format cannot silently pin a row-inherited
+// style on an untouched blank cell. No visual or historical delta exists.
+#[test]
+fn arithmetic_skipped_blank_with_same_format_keeps_row_inheritance() {
+    let env = TestEnv::new("arith-inherited-blank");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = ready();
+    formatted_memo_sample(&mut a.wb);
+    let fmt = a.wb.sheet(0).style_of(0, 1);
+    a.wb.sheet_mut(0).set_row_style(1, fmt);
+    assert_eq!(a.wb.sheet(0).explicit_style_of(1, 2), None);
+    let state = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+    add_clip_to_destinations(&mut a, 0, (1, 2), 6, None);
+    assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), state);
+    assert_eq!(a.wb.sheet(0).explicit_style_of(1, 2), None);
+    assert!(a.wb.sheet(0).authored_input(1, 2).is_none());
+}
+
+// The second numeric cell commits a real edit. C1 was neither written nor
+// reformatted. Check the local overlay even before waiting for an incoming echo.
+#[test]
+fn arithmetic_mixed_batch_never_stamps_the_skipped_blank_in_a_room() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("arith-no-owner");
+    env.sc("SC_AUTO_SHARE", "0");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, |w| {
+        let sh = w.sheet_mut(0);
+        sh.set(0, 1, text("备注"));
+        sh.set(1, 1, number(2.));
+        sh.set(1, 2, number(10.));
+    });
+    let untouched = |a: &SheetApp| {
+        assert!(a.wb.sheet(0).authored_input(0, 2).is_none());
+        assert_eq!(a.wb.sheet(0).explicit_style_of(0, 2), None);
+        assert!(
+            a.doc
+                .collab
+                .peer
+                .as_ref()
+                .unwrap()
+                .cells
+                .get_overlay(&(0, 0, 2))
+                .is_none()
+        );
+    };
+    untouched(&h);
+    add_clip_to_destinations(&mut h, 1, (0, 2), 6, None);
+    assert_eq!(
+        h.wb.sheet(0).value(1, 2),
+        Value::Number(12.),
+        "{}",
+        h.status
+    );
+    untouched(&h);
+    until(&mut h, &mut g, |_, g| {
+        g.wb.sheet(0).value(1, 2) == Value::Number(12.)
+    });
+    untouched(&g);
+}
+
+// A changed anchor can clear its former spill tail immediately. The text
+// result was not an eligible numeric operand when the target was checked.
+#[test]
+fn arithmetic_never_reclassifies_a_skipped_tail_after_rewriting_the_anchor() {
+    let env = TestEnv::new("arith-tail-input");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = ready();
+    let s = a.wb.sheet_mut(0);
+    s.set(0, 1, number(1.));
+    s.set(1, 1, number(8.));
+    s.set_with_dynamic_declaration(0, 2, formula(r#"=VSTACK(2,"memo")"#), true);
+    recalc_all_force(&mut a.wb);
+    assert_eq!(a.wb.sheet(0).value(1, 2), Value::text("memo"));
+    assert!(a.wb.sheet(0).input_state(1, 2).is_spill_tail());
+    add_clip_to_destinations(&mut a, 1, (0, 2), 1, None);
+    finish_spill_recalc(&mut a);
+    // A conservative refusal is also safe only if the entire edit is rejected.
+    assert!(
+        a.wb.sheet(0).authored_input(1, 2).is_none(),
+        "an unchecked 8 was installed"
+    );
+    if a.undo.depth().0 == 0 {
+        assert_eq!(a.wb.sheet(0).value(1, 2), Value::text("memo"));
+        assert_eq!(a.wb.sheet(0).formula_of(0, 2), Some(r#"=VSTACK(2,"memo")"#));
+    } else {
+        assert_eq!(a.undo.depth(), (1, 0));
+        assert!(a.apply_undo(false), "{}", a.status);
+        finish_spill_recalc(&mut a);
+        assert_eq!(a.wb.sheet(0).value(1, 2), Value::text("memo"));
+        assert!(a.wb.sheet(0).input_state(1, 2).is_spill_tail());
+    }
+}
+
+#[test]
+fn arithmetic_preserves_the_dynamic_declaration_of_the_destination_formula() {
+    let env = TestEnv::new("arith-keep-declaration");
+    env.sc("SC_AUTO_SHARE", "0");
+    for other in [None, Some((5, 5))] {
+        let mut a = ready();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 1, number(2.));
+        s.set_with_dynamic_declaration(0, 2, formula("=3"), true);
+        recalc_all_force(&mut a.wb);
+        add_clip_to_destinations(&mut a, 0, (0, 2), 1, other);
+        for (i, changed) in [true, false, true].into_iter().enumerate() {
+            if i > 0 {
+                assert!(a.apply_undo(changed), "{}", a.status);
+            }
+            finish_spill_recalc(&mut a);
+            let s = a.wb.sheet(0);
+            assert_eq!(s.value(0, 2), Value::Number(if changed { 5. } else { 3. }));
+            assert!(s.is_declared_dynamic_formula(0, 2), "{other:?} step {i}");
+        }
+    }
+}
+
+#[test]
+fn numeric_arithmetic_uses_original_spill_operands_and_rejects_fixed_array_holes() {
+    let env = TestEnv::new("arithmetic-spill-screen");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = ready();
+    let s = a.wb.sheet_mut(0);
+    s.set(0, 1, number(1.));
+    s.set(1, 1, number(8.));
+    s.set(0, 2, formula("=SEQUENCE(2)"));
+    recalc_all_force(&mut a.wb);
+    assert_eq!(a.wb.sheet(0).value(1, 2), Value::Number(2.));
+    add_clip_to_destinations(&mut a, 1, (0, 2), 1, None);
+    for (i, pasted) in [true, false, true].into_iter().enumerate() {
+        if i != 0 {
+            assert!(a.apply_undo(pasted), "{}", a.status);
+        }
+        finish_spill_recalc(&mut a);
+        let sh = a.wb.sheet(0);
+        assert_eq!(
+            sh.value(1, 2),
+            Value::Number(if pasted { 10. } else { 2. }),
+            "step {i}"
+        );
+        assert_eq!(sh.authored_input(1, 2).is_some(), pasted);
+    }
+    for numeric in [false, true] {
+        let mut a = fixed();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 1, number(1.));
+        s.set(1, 1, if numeric { number(0.) } else { text("memo") });
+        s.set(2, 1, number(3.));
+        let depth = a.undo.depth().0;
+        add_clip_to_destinations(&mut a, 2, (1, 0), 1, None);
+        assert_eq!(
+            a.undo.depth().0,
+            depth + usize::from(numeric),
+            "{}",
+            a.status
+        );
+        if numeric {
+            assert!(a.wb.sheet(0).arrays.is_empty());
+            finish_spill_recalc(&mut a);
+            assert_eq!(three(&a.wb, 0), [3., 4., 9.].map(Value::Number));
+            assert!(
+                a.apply_undo(false),
+                "failed to undo fixed-array paste: {} {:?}",
+                a.status,
+                three(&a.wb, 0)
+            );
+            finish_spill_recalc(&mut a);
+        }
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+        assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+        if numeric {
+            assert!(a.apply_undo(true), "{}", a.status);
+            finish_spill_recalc(&mut a);
+            assert_eq!(three(&a.wb, 0), [3., 4., 9.].map(Value::Number));
+            let path = env.path("arithmetic-array.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            env.retain_xlsx("604-arithmetic", &path);
+            let mut copy = sheetcore::xlsx::load(&path).unwrap();
+            recalc_all_force(&mut copy);
+            assert_eq!(three(&copy, 0), [3., 4., 9.].map(Value::Number));
+            assert!(copy.sheet(0).arrays.is_empty());
+        }
+    }
+}
+
+#[test]
+fn arithmetic_format_only_honors_format_permission_without_unlocking_content() {
+    use sheetcore::protection::SheetProtection;
+    let env = TestEnv::new("arithmetic-format-permission");
+    env.sc("SC_AUTO_SHARE", "0");
+    for other in [None, Some((4, 6))] {
+        for (allowed, numeric) in [(true, false), (false, false), (true, true)] {
+            let mut a = ready();
+            formatted_memo_sample(&mut a.wb);
+            let s = a.wb.sheet_mut(0);
+            if numeric {
+                s.set(0, 1, number(3.));
+            }
+            s.set(1, 2, number(12.));
+            let mut guard = SheetProtection {
+                sheet: true,
+                ..Default::default()
+            };
+            guard.perms.format_cells = allowed;
+            s.protection = Some(guard);
+            let ok = allowed && !numeric;
+            let depth = a.undo.depth();
+            add_clip_to_destinations(&mut a, 0, (1, 2), 6, other);
+            assert_eq!(
+                a.undo.depth().0,
+                depth.0 + usize::from(ok),
+                "{other:?}/{allowed}/{numeric}: {}",
+                a.status
+            );
+            let sh = a.wb.sheet(0);
+            assert_eq!(sh.value(1, 2), Value::Number(12.));
+            assert!(sh.authored_input(4, 6).is_none());
+            let st = a.wb.styles.get(sh.style_of(1, 2));
+            assert!(st.locked);
+            assert_eq!(st.format == "#,##0.00", ok);
+            if other.is_some() {
+                let st = a.wb.styles.get(sh.style_of(4, 6));
+                assert!(st.locked);
+                assert_eq!(st.format == "#,##0.00", ok);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn fractional_operand_sample(w: &mut Workbook) {
+    w.precision_as_displayed = true;
+    let sid = w.styles.intern(sheetcore::style::CellStyle {
+        format: "0.00".into(),
+        ..Default::default()
+    });
+    let s = w.sheet_mut(0);
+    s.set(0, 1, number(0.006));
+    s.set(1, 2, number(1.23));
+    s.set_style(1, 2, sid);
+    s.set(0, 3, formula("=C2*100"));
+    recalc_all_force(w);
+}
+
+#[test]
+fn arithmetic_input_on_an_existing_fractional_format_preserves_manual_history() {
+    let env = TestEnv::new("arith-edit-round");
+    env.sc("SC_AUTO_SHARE", "0");
+    for other in [None, Some((4, 6))] {
+        for manual in [false, true] {
+            let mut a = ready();
+            fractional_operand_sample(&mut a.wb);
+            a.recalc_all_and_deps_adaptive();
+            if manual {
+                a.ribbon_action("CalcManual", &egui::Context::default());
+            }
+            let depth = a.undo.depth().0;
+            add_clip_to_destinations(&mut a, 0, (1, 2), 1, other);
+            for (i, changed) in [true, false, true].into_iter().enumerate() {
+                if i != 0 {
+                    assert!(
+                        a.apply_undo(changed),
+                        "{manual}/{other:?} {i}: {}",
+                        a.status
+                    );
+                }
+                if !manual {
+                    finish_spill_recalc(&mut a);
+                }
+                assert_eq!(a.undo.depth().0, depth + usize::from(changed));
+                let s = a.wb.sheet(0);
+                assert_eq!(
+                    s.value(1, 2),
+                    Value::Number(if changed { 1.24 } else { 1.23 }),
+                    "{manual}/{other:?}/{i}"
+                );
+                assert_eq!(s.value(0, 1), Value::Number(0.006));
+                let Value::Number(dep) = s.value(0, 3) else {
+                    panic!("dependent")
+                };
+                let expected = if changed && !manual { 124. } else { 123. };
+                assert!(
+                    (dep - expected).abs() < 1e-10,
+                    "{manual}/{other:?}/{i}: {dep}"
+                );
+                if other.is_some() {
+                    assert_eq!(
+                        s.value(4, 6),
+                        if changed {
+                            Value::Number(0.006)
+                        } else {
+                            Value::Empty
+                        }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn arithmetic_format_and_list_paste_undo_matches_both_peer_values() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    use sheetcore::dv::{DataValidation, DvKind};
+    let env = TestEnv::new("arith-meta-room");
+    env.sc("SC_AUTO_SHARE", "0");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, |w| {
+        w.precision_as_displayed = true;
+        formatted_memo_sample(w);
+        let s = w.sheet_mut(0);
+        s.set(1, 2, number(1.236));
+        s.set(0, 3, formula("=C2*100"));
+        s.dv.push(DataValidation {
+            ranges: vec![(0, 1, 0, 1)],
+            kind: DvKind::List,
+            f1: r#""备注,合计""#.into(),
+            ..Default::default()
+        });
+        s.dv_dirty = true;
+        recalc_all_force(w);
+    });
+    let depth = h.undo.depth().0;
+    add_clip_to_destinations(&mut h, 0, (1, 2), 0, None);
+    for (i, pasted) in [true, false, true].into_iter().enumerate() {
+        if i != 0 {
+            assert!(h.apply_undo(pasted), "{}", h.status);
+        }
+        until(&mut h, &mut g, |_, peer| {
+            let s = peer.wb.sheet(0);
+            (peer.wb.styles.get(s.style_of(1, 2)).format == "#,##0.00") == pasted
+        });
+        for a in [&mut h, &mut g] {
+            finish_spill_recalc(a);
+            let s = a.wb.sheet(0);
+            assert_eq!(sheetcore::dv::find(&s.dv, 1, 2).is_some(), pasted);
+            assert_eq!(
+                s.value(1, 2),
+                Value::Number(if pasted { 1.24 } else { 1.236 })
+            );
+        }
+        assert_eq!(h.undo.depth().0, depth + usize::from(pasted));
+    }
+}
+
+#[test]
+fn arithmetic_replaces_both_what_if_table_results_and_restores_their_registration() {
+    use sheetcore::tx::{TxIntent, WorkbookTx};
+    let env = TestEnv::new("what-if-table-arithmetic");
+    env.sc("SC_AUTO_SHARE", "0");
+    for complete in [true, false] {
+        let mut a = ready();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 0, number(5.)); // A1 is the scenario input, never the paste target.
+        s.set(0, 1, number(1.));
+        s.set(1, 1, if complete { number(2.) } else { text("skip") });
+        s.set(0, 4, formula("=A1+100")); // E1 is the master formula.
+        s.set(1, 3, number(10.));
+        s.set(2, 3, number(20.));
+        recalc_all_force(&mut a.wb);
+        let out_rect = (1, 4, 2, 4);
+        let table = "=TABLE(,A1)";
+        let cells = sheetcore::formula::compute_data_table_snapshot(&a.wb, 0, out_rect, table);
+        assert_eq!(cells.len(), 2);
+        WorkbookTx::execute(
+            &mut a.wb,
+            TxIntent::DataTable {
+                sheet: 0,
+                out_rect,
+                cells,
+            },
+            (0, 1, 4),
+        )
+        .expect("register real one-variable TABLE outputs");
+        recalc_all_force(&mut a.wb);
+        let check = |w: &Workbook, pasted: bool| {
+            let sh = w.sheet(0);
+            assert_eq!(sh.value(0, 0), Value::Number(5.));
+            assert_eq!(sh.value(0, 4), Value::Number(105.));
+            let want = if pasted { [111., 122.] } else { [110., 120.] };
+            assert_eq!([1, 2].map(|r| sh.value(r, 4)), want.map(Value::Number));
+            for r in [1, 2] {
+                assert_eq!(sh.formula_of(r, 4), (!pasted).then_some(table));
+            }
+            if pasted {
+                assert!(sh.arrays.is_empty());
+            } else {
+                assert_eq!(sh.arrays, [(CellRef::new(1, 4), out_rect)]);
+            }
+        };
+        check(&a.wb, false);
+        let depth = a.undo.depth();
+        add_clip_to_destinations(&mut a, 1, (1, 4), 1, None);
+        finish_spill_recalc(&mut a);
+        if !complete {
+            assert_eq!(a.undo.depth(), depth, "{}", a.status);
+            check(&a.wb, false);
+            continue;
+        }
+        assert_eq!(a.undo.depth().0, depth.0 + 1, "{}", a.status);
+        check(&a.wb, true);
+        for redo in [false, true] {
+            assert!(a.apply_undo(redo), "redo={redo}: {}", a.status);
+            finish_spill_recalc(&mut a);
+            check(&a.wb, redo);
+        }
+        let path = env.path("after-table-arithmetic.xlsx");
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        env.retain_xlsx("604-table", &path);
+        let mut disk = xlsx::load(&path).unwrap();
+        check(&disk, true);
+        recalc_all_force(&mut disk);
+        check(&disk, true);
+    }
+}
+
+#[test]
+fn multi_arithmetic_retires_a_whole_fixed_array_with_its_other_targets() {
+    let env = TestEnv::new("arithmetic-cse-both");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = fixed();
+    let ctx = egui::Context::default();
+    a.wb.sheet_mut(0).set(0, 1, number(1.));
+    crate::clear_test_clipboard();
+    a.interaction.nav_rect = None;
+    a.sel = (0, 1);
+    a.sel_end = a.sel;
+    a.clip_copy(false, &ctx);
+    assert!(a.clipboard.clip.is_some());
+    a.sel = (1, 0);
+    a.sel_end = (3, 0);
+    a.doc.view.extra_sel = vec![(5, 6, 7, 6)];
+    a.doc.view.bump_extra_sel_rev();
+    a.dialogs.cell_sheet.ps_kind = 1;
+    a.dialogs.cell_sheet.ps_op = 1;
+    let stamp = a.clipboard.clip_stamp.clone();
+    let depth = a.undo.depth().0;
+    a.paste_special_apply_text(&ctx, stamp);
+    for (i, paste) in [true, false, true].into_iter().enumerate() {
+        if i != 0 {
+            assert!(a.apply_undo(paste), "{i} {}", a.status);
+        }
+        finish_spill_recalc(&mut a);
+        assert_eq!(a.undo.depth().0, depth + usize::from(paste), "{}", a.status);
+        let sh = a.wb.sheet(0);
+        let vals = if paste { [3., 5., 7.] } else { [2., 4., 6.] };
+        assert_eq!(three(&a.wb, 0), vals.map(Value::Number), "{i}");
+        if paste {
+            assert!(sh.arrays.is_empty());
+            assert!(sh.formula_of(1, 0).is_none());
+        } else {
+            assert_eq!(sh.arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+            assert!(sh.formula_of(1, 0).is_some());
+        }
+        for r in 5..=7 {
+            assert_eq!(
+                sh.value(r, 6),
+                if paste {
+                    Value::Number(1.)
+                } else {
+                    Value::Empty
+                }
+            );
+        }
+    }
+    let path = env.path("after-multi-arithmetic.xlsx");
+    xlsx::save_atomic(&path, &a.wb).unwrap();
+    env.retain_xlsx("604-multi", &path);
+    let mut copy = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut copy);
+    assert_eq!(three(&copy, 0), [3., 5., 7.].map(Value::Number));
+    assert!(copy.sheet(0).arrays.is_empty());
+}

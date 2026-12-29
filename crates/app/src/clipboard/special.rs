@@ -182,16 +182,13 @@ impl SheetApp {
             .map(|(table, _)| table);
         let force_external = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);
         let allow_bg = pre_parsed_tsv.is_none() && ext_rich.is_none();
-        if matches!(self.dialogs.cell_sheet.ps_kind, 3 | 5) {
-            if self.waiting_for_shared_snapshot() {
-                return;
-            }
-            if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
-                self.status = "正在等待宿主确认插删操作".into();
-                return;
-            }
-            if self.doc.calc.deps_pending {
-                self.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
+        let op = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind);
+        let ps_op = self.dialogs.cell_sheet.ps_op;
+        let arithmetic = ps_op != 0 && op.is_some_and(|op| CellTransferPolicy::for_op(op).writes_cells());
+        // A skipped operand can still transfer just its format. Defer cell locks
+        // to the content and format coordinates of the actual transfer below.
+        if arithmetic || matches!(self.dialogs.cell_sheet.ps_kind, 3 | 5) {
+            if self.edit_blocked_non_lock() {
                 return;
             }
         } else if self.edit_blocked() {
@@ -209,7 +206,7 @@ impl SheetApp {
             && self.internal_clip_for(ext_text.as_deref(), true).is_some();
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
-        let Some(op) = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind) else {
+        let Some(op) = op else {
             let Some(clip) = internal else { self.status = "外部剪贴板不含源列宽信息".into(); return };
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
                 self.status = crate::i18n::pick(
@@ -760,7 +757,6 @@ impl SheetApp {
         }
         if !self.doc.view.extra_sel.is_empty() {
             let comments_only = policy.op == TransferOpKind::PasteComments;
-            let ps_op = self.dialogs.cell_sheet.ps_op;
             let ps_transpose = self.dialogs.cell_sheet.ps_transpose;
             let ps_skip_blanks = self.dialogs.cell_sheet.ps_skip_blanks;
             let (clip_notes, clip_threads) = if use_internal
@@ -821,7 +817,7 @@ impl SheetApp {
                 } else {
                     None
                 };
-            let cross_book = if policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+            let cross_book = if !arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values() {
                 deferred_remap
                     .as_ref()
                     .and_then(|range| self.cross_book_session_for_deferred(range))
@@ -1092,7 +1088,11 @@ impl SheetApp {
                 c0,
             );
         }
-        let mut keys = mapped_rows.keys(c0, c0 + cols - 1);
+        let mut keys = if arithmetic {
+            Vec::new()
+        } else {
+            mapped_rows.keys(c0, c0 + cols - 1)
+        };
         let skip_blanks = self.dialogs.cell_sheet.ps_skip_blanks;
         if skip_blanks {
             keys.retain(|&(r, c)| {
@@ -1101,23 +1101,6 @@ impl SheetApp {
             });
         }
         let sh = self.wb.sheet(si_cur);
-        // Arithmetic can leave the content intact while a separate formatting
-        // or validation operation still applies at the same coordinate.
-        let arithmetic = policy.writes_cells() && self.dialogs.cell_sheet.ps_op != 0;
-        let arithmetic_keys = arithmetic.then(|| {
-            let mut writes = Vec::new();
-            for (i, row) in matrix.iter().enumerate() {
-                let r = mapped_rows.at(i as u32);
-                for (j, (src, _)) in row.iter().enumerate() {
-                    if skip_blanks && src.is_blank() { continue; }
-                    let c = c0 + j as u32;
-                    if super::multi_paste::PasteArithmetic::plan(src, sh.get(r, c).as_deref()).is_some() {
-                        writes.push((r, c));
-                    }
-                }
-            }
-            writes
-        });
         let source_cf = use_internal
             && policy.writes_conditional_format()
             && (!self.clipboard.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
@@ -1324,9 +1307,84 @@ impl SheetApp {
                 return;
             }
         }
+        let destination_row = |i: usize| {
+            dst_rows.as_ref().and_then(|rows| rows.get(i).copied()).unwrap_or(r0 + i as u32)
+        };
+        let mut no_border_cache = std::collections::HashMap::new();
+        let mut fmt_merge_cache = std::collections::HashMap::new();
+        let mut project = |styles: &mut sheetcore::style::StyleTable, old: u16, sid: u16| {
+            if policy.strips_style_borders() {
+                *no_border_cache.entry(sid).or_insert_with(|| {
+                    super::paste_style(styles, policy.style, old, sid)
+                })
+            } else if policy.copies_number_format_only() {
+                *fmt_merge_cache.entry((old, sid)).or_insert_with(|| {
+                    super::paste_style(styles, policy.style, old, sid)
+                })
+            } else {
+                sid
+            }
+        };
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si_cur);
+        let mut arithmetic_format_changed = false;
+        let mut precision_format_changed = false;
         let has_extra_comment_anchors = !extra_comment_anchors.is_empty();
-        let preflight_label = if policy.op == TransferOpKind::PasteFormats {
+        let preflight_label = if arithmetic {
+            // Freeze against one destination snapshot. Writing an array anchor can
+            // immediately remove the values below it. Reuse the owned matrix for
+            // results; the ordered content keys identify which entries to consume.
+            let sh = self.wb.sheet(si_cur);
+            let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+            let operands = super::multi_paste::ArithmeticTargets::new(sh);
+            let copy_style = policy.writes_styles() && !clip_text.plain;
+            for (i, row) in matrix.iter_mut().enumerate() {
+                let r = destination_row(i);
+                for (j, (src, sid)) in row.iter_mut().enumerate() {
+                    if skip_blanks && src.is_blank() {
+                        continue;
+                    }
+                    let c = c0 + j as u32;
+                    let result = operands.result(r, c, src, ps_op);
+                    let style_changed = if copy_style {
+                        let old = sh.style_of(r, c);
+                        let raw = project(&mut paste_styles, old, *sid);
+                        let same = if protected {
+                            paste_styles.same_except_protection(old, raw)
+                        } else {
+                            super::multi_paste::styles_visually_equal(
+                                &paste_styles, old, &paste_styles, raw, true,
+                            )
+                        };
+                        *sid = if same { old } else { raw };
+                        if self.wb.precision_as_displayed && !same {
+                            precision_format_changed |= paste_styles.get(old).format != paste_styles.get(raw).format;
+                        }
+                        !same
+                    } else {
+                        false
+                    };
+                    arithmetic_format_changed |= style_changed;
+                    if let Some(cell) = result {
+                        // Only numeric operands yield results, all non-blank.
+                        // Skip-blank and intact-merge tests retain the source mask.
+                        *src = cell;
+                        req.content_cells.push((r, c));
+                    } else {
+                        if style_changed || carry_cf || carry_dv {
+                            req.format_cell_coords.push((r, c));
+                        }
+                        if !style_changed {
+                            continue;
+                        }
+                    }
+                    keys.push((r, c));
+                }
+            }
+            if arithmetic_format_changed {
+                req = req.with_format_cells();
+            }
+            "选择性粘贴"
+        } else if policy.op == TransferOpKind::PasteFormats {
             req.format_cell_coords = keys.clone();
             "粘贴单元格格式"
         } else {
@@ -1374,7 +1432,8 @@ impl SheetApp {
             "选择性粘贴"
         };
         let array_edit = if policy.writes_cells() && !self.wb.sheet(si_cur).arrays.is_empty() {
-            let Ok(edit) = self.paste_array_edit(si_cur, &keys, &[]) else { return };
+            let content = if arithmetic { &req.content_cells } else { &keys };
+            let Ok(edit) = self.paste_array_edit(si_cur, content, &[]) else { return };
             edit
         } else {
             None
@@ -1450,7 +1509,12 @@ impl SheetApp {
                 return;
             }
         }
-        let carries_cell_images = policy.writes_cells()
+        if arithmetic && keys.is_empty() && !carry_cf && !carry_dv {
+            self.editor.last_paste = None;
+            self.status = crate::i18n::pick("所选单元格内容无变化", "Selected cells unchanged").into();
+            return;
+        }
+        let carries_cell_images = !arithmetic && policy.writes_cells()
             && !policy.evaluates_formulas_to_values()
             && deferred_remap
                 .as_ref()
@@ -1459,17 +1523,15 @@ impl SheetApp {
             self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images || array_edit.is_some());
         let before_rules = (carry_cf || carry_dv || array_edit.is_some() || room_original.is_some())
             .then(|| self.wb.sheet(si_cur).clone());
-        if policy.writes_styles() {
+        if policy.writes_styles() && (!arithmetic || arithmetic_format_changed) {
             self.wb.styles = paste_styles;
         }
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
-        let txn = if policy.is_metadata_only() {
+        let txn = if policy.is_metadata_only() || (arithmetic && before_rules.is_some()) {
             Vec::new()
-        } else if policy.writes_styles() {
-            self.txn_begin(&keys)
         } else {
-            self.txn_begin(arithmetic_keys.as_deref().unwrap_or(&keys))
+            self.txn_begin(&keys)
         };
         let mut before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
@@ -1479,11 +1541,9 @@ impl SheetApp {
         let collect_wrap_cells = !policy.is_metadata_only()
             && (dst_rows.is_some() || self.dialogs.cell_sheet.ps_skip_blanks);
         let mut wrap_cells: Vec<(u32, u32)> = Vec::new();
-        let mut no_border_cache: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
-        let mut fmt_merge_cache: std::collections::HashMap<(u16, u16), u16> = std::collections::HashMap::new();
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
-        let mut cross_book = if policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+        let mut cross_book = if !arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values() {
             deferred_remap
                 .as_ref()
                 .and_then(|range| self.cross_book_session_for_deferred(range))
@@ -1492,13 +1552,11 @@ impl SheetApp {
             None
         };
         let mut fill_cache = sheetcore::refs::FillFormulas::default();
-        for (i, row) in matrix.iter().enumerate() {
-            let r = dst_rows
-                .as_ref()
-                .and_then(|vr| vr.get(i).copied())
-                .unwrap_or_else(|| r0 + i as u32);
-            for (j, (src, sid)) in row.iter().enumerate() {
-                if self.dialogs.cell_sheet.ps_skip_blanks && src.is_blank() {
+        let mut arithmetic_cells = req.content_cells.iter().copied().peekable();
+        for (i, row) in matrix.iter_mut().enumerate() {
+            let r = destination_row(i);
+            for (j, (src, sid)) in row.iter_mut().enumerate() {
+                if skip_blanks && src.is_blank() {
                     continue;
                 }
                 let c = c0 + j as u32;
@@ -1546,10 +1604,15 @@ impl SheetApp {
                 if policy.is_metadata_only() {
                     continue;
                 }
+                let dst_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
+                let write_operand = arithmetic && arithmetic_cells.next_if_eq(&(r, c)).is_some();
+                let write_format = policy.writes_styles() && !clip_text.plain && *sid != dst_sid;
+                if arithmetic && !write_operand && !write_format {
+                    continue;
+                }
                 if collect_wrap_cells && wrap_cells.len() < 65_536 {
                     wrap_cells.push((r, c));
                 }
-                let dst_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 // 公式按“目标位置 - 源绝对坐标”平移；负偏移由 refs::translate 产出 #REF!
                 let mut shifted_formula = |f: &str| -> String {
                     match (&coords, &src_sheet_name) {
@@ -1583,25 +1646,21 @@ impl SheetApp {
                     }
                 };
                 let mut cell = if arithmetic {
-                    let target = self.wb.sheet(si_cur).get(r, c);
-                    super::multi_paste::PasteArithmetic::plan(src, target.as_deref())
-                        .map(|plan| plan.apply(self.dialogs.cell_sheet.ps_op))
+                    write_operand.then(|| std::mem::take(src))
                 } else {
                     policy.transform_cell(src, &mut shifted_formula)
                 };
-                let style = if policy.op == TransferOpKind::PasteFormats {
-                    self.paste_only_format_id(dst_sid, *sid)
-                } else if policy.strips_style_borders() {
-                    let raw = *no_border_cache.entry(*sid).or_insert_with(|| {
-                        super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
-                    });
-                    self.paste_only_format_id(dst_sid, raw)
-                } else if policy.copies_number_format_only() {
-                    *fmt_merge_cache.entry((dst_sid, *sid)).or_insert_with(|| {
-                        super::paste_style(&mut self.wb.styles, policy.style, dst_sid, *sid)
-                    })
+                let style = if arithmetic {
+                    // Already projected during preflight. A skipped or identical
+                    // format must not pin an inherited style or claim wire ownership.
+                    write_format.then(|| self.paste_only_format_id(dst_sid, *sid))
                 } else {
-                    self.paste_only_format_id(dst_sid, *sid)
+                    let raw = project(&mut self.wb.styles, dst_sid, *sid);
+                    Some(if policy.copies_number_format_only() {
+                        raw
+                    } else {
+                        self.paste_only_format_id(dst_sid, raw)
+                    })
                 };
                 let plain_cell = clip_text.plain && policy.writes_cells();
                 let text_style = (self.dialogs.cell_sheet.ps_op == 0
@@ -1627,7 +1686,7 @@ impl SheetApp {
                     sheet.set_with_dynamic_declaration(r, c, cell, declared);
                     touched.push((si_cur, r, c));
                 }
-                let style = if plain_cell || !policy.writes_styles() { text_style } else { Some(style) };
+                let style = if plain_cell || !policy.writes_styles() { text_style } else { style };
                 if let Some(style) = style {
                     sheet.set_style(r, c, style);
                     if self.net.is_some() || self.doc.collab.room_lost {
@@ -1638,6 +1697,10 @@ impl SheetApp {
                     }
                 }
             }
+        }
+        debug_assert!(!arithmetic || arithmetic_cells.next().is_none());
+        if arithmetic {
+            self.wb.normalize_displayed_paste_inputs(si_cur, &keys);
         }
         if carry_runs && let Some(runs) = &declarations.runs {
             plan.apply_copied_runs(&mut self.wb, runs);
@@ -1675,6 +1738,8 @@ impl SheetApp {
         } else {
             Vec::new()
         };
+        let full_cow_recalc = before_rules.is_some()
+            && (array_edit.is_some() || (arithmetic_format_changed && self.wb.precision_as_displayed));
         let undo_id_before = self.undo.top_undo_id();
         let mut cell_images_finalized = false;
         if comments_only {
@@ -1727,7 +1792,7 @@ impl SheetApp {
                 si_cur,
                 &before,
                 (si_cur, r0, c0),
-                if array_edit.is_some() { sheetcore::tx::RecalcScope::Full } else { sheetcore::tx::RecalcScope::None },
+                if full_cow_recalc { sheetcore::tx::RecalcScope::Full } else { sheetcore::tx::RecalcScope::None },
                 true,
             );
             if let Some(stage) = img_stage {
@@ -1797,6 +1862,15 @@ impl SheetApp {
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
+            // The transaction already scheduled the full recalculation. Send
+            // each accepted cell once, without another incremental evaluation.
+            if arithmetic && (full_cow_recalc || precision_format_changed) {
+                if owners.is_empty() {
+                    owners = std::mem::take(&mut touched);
+                } else {
+                    owners.append(&mut touched);
+                }
+            }
             let sent_owners = !owners.is_empty();
             if sent_owners {
                 self.broadcast_cells(&owners);
@@ -1813,7 +1887,13 @@ impl SheetApp {
             }
             if !policy.is_metadata_only() && rows > 0 && cols > 0 {
                 let undo_id = self.undo.top_undo_id();
-                if collect_wrap_cells {
+                if arithmetic && !collect_wrap_cells && keys.len() < rows as usize * cols as usize {
+                    // Some untouched rows may already contain wrapped text. Use the
+                    // same bounded set of actual edits as multi-selection paste.
+                    if !keys.is_empty() && keys.len() <= 65_536 {
+                        let _ = self.sync_edited_cells_for_wrap(&keys, None, undo_id);
+                    }
+                } else if collect_wrap_cells {
                     if !wrap_cells.is_empty() {
                         let _ = self.sync_edited_cells_for_wrap(&wrap_cells, None, undo_id);
                     }

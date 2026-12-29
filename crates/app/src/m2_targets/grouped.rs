@@ -381,3 +381,260 @@ fn grouped_enter_rejects_a_secondary_fixed_array_tail_before_changing_primary() 
         check(&a.wb, 1.);
     }
 }
+
+#[test]
+fn grouped_stop_formula_sees_both_pending_inputs_in_either_direction() {
+    let env = fixture("m2-group-cross-dv");
+    for manual in [false, true] {
+        for (constraint, pass) in [
+            ("=Data!$A$2<10", false),
+            ("=Data!$A$2>=10", true),
+            ("=Data!$A$2=Report!$A$2", true),
+            ("=Data!$A$2=1", false),
+        ] {
+            let mut a = table(&env);
+            a.wb.calc_manual = manual;
+            a.doc.calc.manual_calc = manual;
+            let s = a.wb.sheet_mut(1);
+            s.dv = vec![DataValidation {
+                ranges: vec![(1, 0, 1, 0)],
+                kind: DvKind::Custom,
+                f1: constraint.into(),
+                show_error: true,
+                error_style: DvStyle::Stop,
+                ..Default::default()
+            }];
+            s.dv_dirty = true;
+            let prior = (a.doc_gen, a.wb.dirty, a.undo.depth());
+            let accepted = input(&mut a, "88");
+            assert_eq!(
+                accepted, pass,
+                "manual={manual} {constraint} status={}",
+                a.status
+            );
+            assert_eq!((a.doc.calc.manual_calc, a.wb.calc_manual), (manual, manual));
+            if pass {
+                check_amounts(&a.wb, 88., 88.);
+                assert_eq!(a.undo.depth(), (1, 0));
+                a.do_undo(false);
+                check_amounts(&a.wb, 1., 1.);
+                a.do_undo(true);
+                check_amounts(&a.wb, 88., 88.);
+            } else {
+                expect_preserved(&a);
+                assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), prior);
+                assert!(
+                    a.status.contains("Report") && a.status.contains("A2"),
+                    "{}",
+                    a.status
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_stop_and_history_agree_on_the_literal_after_display_precision() {
+    let env = fixture("m2-grp-post-round");
+    for manual in [false, true] {
+        for (precision, stop, allow) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut a = table(&env);
+            a.wb.precision_as_displayed = precision;
+            let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+                format: "0".into(),
+                ..Default::default()
+            });
+            let s = a.wb.sheet_mut(1);
+            s.set(1, 0, number(10.));
+            s.set_style(1, 0, sid);
+            s.set(
+                0,
+                2,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("=A2*10".into()),
+                },
+            );
+            if stop {
+                s.dv.push(DataValidation {
+                    kind: DvKind::Decimal,
+                    op: DvOp::Greater,
+                    f1: "9".into(),
+                    ranges: vec![(1, 0, 1, 0)],
+                    show_error: true,
+                    error_style: DvStyle::Stop,
+                    ..Default::default()
+                });
+            }
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            a.recalc_all_and_deps_adaptive();
+            a.wb.calc_manual = manual;
+            a.doc.calc.manual_calc = manual;
+            let stamp = (a.doc_gen, a.wb.dirty, a.undo.depth());
+            let ok = input(&mut a, "9.24");
+            assert_eq!(ok, allow, "{manual} {precision} {stop} {}", a.status);
+            if !ok {
+                check_amounts(&a.wb, 1., 10.);
+                assert_eq!(stamp, (a.doc_gen, a.wb.dirty, a.undo.depth()));
+                assert_eq!(a.editing.as_ref().map(|ed| ed.buf.as_str()), Some("9.24"));
+                continue;
+            }
+            let b = if precision { 9. } else { 9.24 };
+            check_amounts(&a.wb, 9.24, b);
+            if manual {
+                assert_eq!(a.wb.sheet(1).value(0, 2), Value::Number(100.));
+            }
+            let mut snap = a.wb.clone();
+            sheetcore::formula::recalc_all_force(&mut snap);
+            check_amounts(&snap, 9.24, b);
+            let Value::Number(v) = snap.sheet(1).value(0, 2) else {
+                panic!()
+            };
+            assert!((v - b * 10.).abs() < 1e-9);
+            a.do_undo(false);
+            check_amounts(&a.wb, 1., 10.);
+            assert_eq!(a.undo.depth(), (0, 1));
+            a.do_undo(true);
+            check_amounts(&a.wb, 9.24, b);
+        }
+    }
+}
+
+#[test]
+fn grouped_stop_rechecks_the_only_visible_member_with_displayed_precision() {
+    let env = fixture("m2-filtered-precision");
+    for grouped in [true, false] {
+        let mut a = table(&env);
+        if grouped {
+            let s = a.wb.sheet_mut(1);
+            let mut f = Filter::new(0, 0, 2, 1);
+            f.allows
+                .insert(1, std::iter::once("Show".to_owned()).collect());
+            s.hidden_rows = f.hidden_rows(s).into();
+            s.filter = Some(f);
+            s.filter_dirty = true;
+            assert!(s.hidden_rows.contains(&1));
+        } else {
+            a.interaction.selected_sheets.clear();
+        }
+        a.wb.precision_as_displayed = true;
+        let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "0".into(),
+            ..Default::default()
+        });
+        let s = a.wb.sheet_mut(0);
+        s.set_style(1, 0, sid);
+        s.set(1, 0, number(10.));
+        s.dv.push(DataValidation {
+            ranges: vec![(1, 0, 1, 0)],
+            kind: DvKind::Decimal,
+            op: DvOp::Greater,
+            f1: "9".into(),
+            show_error: true,
+            error_style: DvStyle::Stop,
+            ..Default::default()
+        });
+        let prior = (a.doc_gen, a.wb.dirty, a.undo.depth());
+        assert!(!input(&mut a, "9.24"), "grouped={grouped} {}", a.status);
+        check_amounts(&a.wb, 10., 1.);
+        assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), prior);
+        assert_eq!(a.editing.as_ref().map(|ed| ed.buf.as_str()), Some("9.24"));
+        a.editing.as_mut().unwrap().buf = "10.75".into();
+        assert!(a.commit_edit(None), "{}", a.status);
+        check_amounts(&a.wb, 11., 1.);
+        a.do_undo(false);
+        check_amounts(&a.wb, 10., 1.);
+    }
+}
+
+#[test]
+fn grouped_formula_stop_uses_fresh_precedents_without_settling_manual_caches() {
+    let env = fixture("m2-grouped-formula-manual");
+    for second in [5., 88.] {
+        for stale in [false, true] {
+            let mut a = table(&env);
+            let cached = if second == 5. { 88. } else { 5. };
+            for (si, n) in [(0, 4.), (1, second)] {
+                let s = a.wb.sheet_mut(si);
+                s.set(1, 3, number(n - 1.));
+                let precedent = if stale {
+                    Cell { value: Value::Number(cached), formula: Some("=D2+1".into()) }
+                } else {
+                    number(n)
+                };
+                s.set(1, 2, precedent);
+            }
+            limit(a.wb.sheet_mut(1), DvStyle::Stop);
+            a.wb.calc_manual = true;
+            a.doc.calc.manual_calc = true;
+            a.wb.calc_pending = stale;
+            let before = (a.doc_gen, a.wb.dirty, a.undo.depth());
+            let ok = input(&mut a, "=C2");
+            assert_eq!(ok, second == 5., "{second}/{stale} {}", a.status);
+            assert!(a.wb.calc_manual && a.doc.calc.manual_calc);
+            if stale {
+                assert_eq!(a.wb.sheet(1).value(1, 2), Value::Number(cached));
+                assert!(a.wb.calc_pending);
+            }
+            if ok {
+                let mut check = a.wb.clone();
+                sheetcore::formula::recalc_all_force(&mut check);
+                for (si, n) in [(0, 4.), (1, second)] {
+                    assert_eq!(check.sheet(si).formula_of(1, 0), Some("=C2"));
+                    assert_eq!(check.sheet(si).value(1, 0), Value::Number(n));
+                }
+                a.do_undo(false);
+            } else {
+                assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), before);
+                assert_eq!(a.editing.as_ref().map(|ed| ed.buf.as_str()), Some("=C2"));
+            }
+            check_amounts(&a.wb, 1., 1.);
+        }
+    }
+}
+
+#[test]
+fn grouped_formula_stop_evaluates_the_cross_sheet_predecessor_after_both_inputs() {
+    let env = fixture("m2-grp-stop-chain");
+    for manual in [false, true] {
+        for (before, after, accept) in [(1., 88., false), (88., 5., true)] {
+            let mut a = table(&env);
+            assert_eq!(a.wb.sheet(0).name, "Data");
+            a.wb.sheet_mut(0).set(1, 0, number(before));
+            a.wb.sheet_mut(0).set(1, 2, number(after));
+            a.wb.sheet_mut(1).set(1, 2, Cell {
+                value: Value::Empty,
+                formula: Some("=Data!A2".into()),
+            });
+            limit(a.wb.sheet_mut(1), DvStyle::Stop);
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            a.recalc_all_and_deps_adaptive();
+            assert_eq!(a.wb.sheet(1).value(1, 2), Value::Number(before));
+            a.wb.calc_manual = manual;
+            a.doc.calc.manual_calc = manual;
+            let old = (a.doc_gen, a.wb.dirty, a.undo.depth());
+            assert_eq!(input(&mut a, "=C2"), accept, "{manual}, {before} -> {after}, {}", a.status);
+            assert_eq!((a.wb.calc_manual, a.doc.calc.manual_calc), (manual, manual));
+            if accept {
+                assert_eq!(a.undo.depth(), (1, 0));
+                let mut w = reopen(&env, &format!("chain-{manual}.xlsx"), &a.wb);
+                sheetcore::formula::recalc_all_force(&mut w);
+                for si in 0..2 {
+                    assert_eq!(w.sheet(si).formula_of(1, 0), Some("=C2"));
+                    assert_eq!(w.sheet(si).value(1, 0), Value::Number(after));
+                }
+                a.do_undo(false);
+            } else {
+                assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), old);
+                assert_eq!(a.wb.sheet(1).value(1, 2), Value::Number(before));
+                assert_eq!(a.editing.as_ref().map(|e| e.buf.as_str()), Some("=C2"));
+            }
+            check_amounts(&a.wb, before, 1.);
+            assert_eq!(a.wb.sheet(1).formula_of(1, 2), Some("=Data!A2"));
+        }
+    }
+}

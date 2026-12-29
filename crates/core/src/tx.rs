@@ -2654,6 +2654,41 @@ impl Workbook {
         changed
     }
 
+    /// Settle actual arithmetic-paste destinations before creating an undo
+    /// entry or a conditional room patch. Omit skipped operands and preserve
+    /// the distinction between numbers and projections of an array.
+    pub fn normalize_displayed_paste_inputs(&mut self, si: usize, keys: &[(u32, u32)]) {
+        if !self.precision_as_displayed { return; }
+        let sheet = &mut self.sheets[si];
+        for &(r, c) in keys {
+            crate::formula::normalize_displayed_literal(sheet, &self.styles, r, c);
+        }
+    }
+
+    /// Settle a bounded style-only projection against the original sheet.
+    /// The old and new style IDs use this workbook's shared style table.
+    /// Never walk unrelated cells or turn a cached formula result into input.
+    pub fn normalize_displayed_format_targets(
+        &mut self,
+        si: usize,
+        before: &Sheet,
+        targets: impl IntoIterator<Item = (u32, u32)>,
+    ) {
+        if !self.precision_as_displayed
+            || before.display_style_revision() == self.sheet(si).display_style_revision()
+        {
+            return;
+        }
+        let sh = &mut self.sheets[si];
+        for (r, c) in targets {
+            let previous = before.style_of(r, c);
+            let next = sh.style_of(r, c);
+            if previous != next && self.styles.get(previous).format != self.styles.get(next).format {
+                crate::formula::normalize_displayed_literal(sh, &self.styles, r, c);
+            }
+        }
+    }
+
     /// Settle inherited formats for a sheet snapshot before recording its diff.
     pub fn normalize_displayed_sheet_formats(&mut self, si: usize, before: &crate::Sheet) -> bool {
         if !self.precision_as_displayed
@@ -7190,6 +7225,32 @@ impl WorkbookTx {
         })
     }
 
+    /// Apply every proposed input to one private snapshot before validation.
+    /// Taking ownership keeps both the proposed formats and the calculation
+    /// effects (including a manual workbook's pending caches) off the live book.
+    pub fn preview_cell_batches(
+        mut snapshot: Workbook,
+        batches: Vec<CellBatchIntent>,
+        focus: (usize, u32, u32),
+        refresh_list_sources: bool,
+    ) -> Result<Workbook, TxError> {
+        let seeds: Vec<_> = batches.iter().flat_map(|batch| {
+            batch.writes.iter().filter_map(move |write| {
+                write.cell.as_ref()?.formula.as_ref()?;
+                Some((batch.sheet, write.row, write.col))
+            })
+        }).collect();
+        Self::execute_cell_batches(&mut snapshot, batches, "数据验证".into(), focus)?;
+        // Custom bounds use fresh formula evaluation. Computed list sources
+        // can also depend on previously cached cells outside the input batch.
+        if refresh_list_sources || (!seeds.is_empty()
+            && !crate::formula::evaluate_proposed_formulas(&mut snapshot, &seeds))
+        {
+            crate::formula::recalc_all_force(&mut snapshot);
+        }
+        Ok(snapshot)
+    }
+
     /// Combine disjoint sheet batches into a single history, revision and sync receipt.
     /// Validate every coordinate before the first write. The same sheet cannot appear
     /// twice because the replay journal must capture each input exactly once.
@@ -7393,6 +7454,7 @@ impl WorkbookTx {
         {
             let sh = &mut wb.sheets[si];
             for (w, sid_opt) in intent.writes.into_iter().zip(resolved_styles) {
+                let mut settle = w.cell.is_some();
                 if let Some(cell) = w.cell {
                     let key = CellRef::new(w.row, w.col);
                     let is_spilled = sh.spilled.contains(&key);
@@ -7418,6 +7480,10 @@ impl WorkbookTx {
                     && sh.style_of(w.row, w.col) != sid
                 {
                     sh.set_style(w.row, w.col, sid);
+                    settle = true;
+                }
+                if wb.precision_as_displayed && settle {
+                    crate::formula::normalize_displayed_literal(sh, &wb.styles, w.row, w.col);
                 }
                 match w.rich {
                     PasteRichWrite::Preserve => {}
@@ -7691,9 +7757,16 @@ impl WorkbookTx {
             let sh = &mut wb.sheets[sheet_idx];
             let mut deltas = Vec::with_capacity(batch.writes.len());
             for w in batch.writes {
-                let after = w.cell.expect("verified nonempty literal");
+                let mut after = w.cell.expect("verified nonempty literal");
                 let style = sh.style_of(w.row, w.col);
                 sh.set(w.row, w.col, after.clone());
+                if wb.precision_as_displayed
+                    && let Some(n) = crate::formula::normalize_displayed_literal(
+                        sh, &wb.styles, w.row, w.col,
+                    )
+                {
+                    after.value = crate::Value::Number(n);
+                }
                 deltas.push(CellDelta {
                     sheet: sheet_idx,
                     row: w.row,
@@ -7800,6 +7873,7 @@ impl WorkbookTx {
         {
             let sh = &mut wb.sheets[sheet_idx];
             for w in batch.writes {
+                let mut settle = false;
                 if let Some(cell) = w.cell {
                     let key = CellRef::new(w.row, w.col);
                     let is_spilled = sh.spilled.contains(&key);
@@ -7816,6 +7890,7 @@ impl WorkbookTx {
                         };
                         if changed || is_spilled {
                             sh.set(w.row, w.col, cell);
+                            settle = true;
                         }
                         if strip_rich
                             && !sh.rich.is_empty()
@@ -7836,6 +7911,10 @@ impl WorkbookTx {
                             .insert(CellRef::new(w.row, w.col));
                     }
                     sh.set_style(w.row, w.col, style);
+                    settle = true;
+                }
+                if wb.precision_as_displayed && settle {
+                    crate::formula::normalize_displayed_literal(sh, &wb.styles, w.row, w.col);
                 }
             }
             for (r, c, runs_opt) in rich_updates {
