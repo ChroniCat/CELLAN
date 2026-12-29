@@ -178,6 +178,54 @@ impl TestEnv {
         self.0.root.join(rel)
     }
 
+    /// 仅显式请求留样时，将本次守卫内的合成工作簿复制到当前工作树的独立批次。
+    pub(crate) fn retain_xlsx(&self, key: &str, file: &Path) {
+        use std::fs;
+        let Some(value) = std::env::var_os("CELLAN_TEST_XLSX_PACK") else { return };
+        let token = value.to_str().expect("CELLAN_TEST_XLSX_PACK must be ASCII");
+        assert!(
+            token.len() == 12 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected a 12-character lowercase hex pack token",
+        );
+        assert!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid retained workbook key",
+        );
+
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().canonicalize().unwrap();
+        let target = workspace.join("target");
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert!(exe.starts_with(&target), "use this workspace's test binary");
+        let private = self.root().canonicalize().unwrap();
+        assert_eq!(private.parent().unwrap(), target.join("test-tmp"));
+        let source = file.canonicalize().unwrap();
+        assert!(source.starts_with(&private) && source.is_file());
+        assert_eq!(source.extension().and_then(|s| s.to_str()), Some("xlsx"));
+
+        let pack = target.join("test-xlsx").join(format!("t{token}"));
+        let id = pack.join("run.id");
+        let folder = pack.join("candidate");
+        assert_eq!(id.canonicalize().unwrap(), id);
+        assert_eq!(folder.canonicalize().unwrap(), folder);
+        assert_eq!(fs::read_to_string(id).unwrap(), token);
+        assert!(
+            matches!(fs::symlink_metadata(pack.join("seal.json")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "sealed or unavailable capture directory",
+        );
+        let revision = option_env!("CELLAN_BUILD_COMMIT").expect("test build needs a commit");
+        let mut input = fs::File::open(source).unwrap();
+        let size = input.metadata().unwrap().len();
+        assert_ne!(size, 0);
+        let mut output = fs::OpenOptions::new().write(true).create_new(true)
+            .open(folder.join(format!("{key}.xlsx"))).unwrap();
+        assert_eq!(std::io::copy(&mut input, &mut output).unwrap(), size);
+        assert_eq!(input.metadata().unwrap().len(), size);
+        output.sync_all().unwrap();
+        println!("\n[xlsx-pack] {token} {revision} {key} {size}");
+    }
+
     /// 进入测试前的环境快照（测试要核对「Drop 后是否还原」，必须用这份，
     /// 不能在锁外自己读——锁外读到的可能是别的测试正在用的临时根）。
     pub fn entry_value(&self, key: &str) -> Option<OsString> {
@@ -308,6 +356,37 @@ mod tests {
                 }
                 bump_env_gen();
             }
+        }
+    }
+
+    #[test]
+    fn retain_xlsx_without_pack_ignores_even_a_missing_source() {
+        const KEY: &str = "CELLAN_TEST_XLSX_PACK";
+        let guard = EnvTxn::begin(&[KEY]);
+        // SAFETY: EnvTxn holds ENV_LOCK and restores the saved value after the guard.
+        unsafe { std::env::remove_var(KEY) };
+        let env = guard.env("xlsx-disabled", &[]);
+        let missing = env.path("never-created.xlsx");
+        env.retain_xlsx("unused", &missing);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn retain_xlsx_rejects_paths_as_tokens_or_output_keys() {
+        const KEY: &str = "CELLAN_TEST_XLSX_PACK";
+        for (token, key, reason) in [
+            ("../bad/token", "good", "expected a 12-character lowercase hex pack token"),
+            ("0123456789ab", "bad/key", "invalid retained workbook key"),
+        ] {
+            let guard = EnvTxn::begin(&[KEY]);
+            guard.set(KEY, token);
+            let env = guard.env("xlsx-invalid", &[]);
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                env.retain_xlsx(key, &env.path("never-read.xlsx"));
+            })).expect_err("a path must be rejected before any IO");
+            let message = err.downcast_ref::<&str>().copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str)).unwrap();
+            assert!(message.contains(reason), "{message}");
         }
     }
 
