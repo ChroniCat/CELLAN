@@ -393,6 +393,91 @@ fn offline_links_keep_slots_cache_and_iferror_after_utf16_roundtrip() {
     }
 }
 
+// #266: only the second offline source changes representation. F9 may replace the
+// worksheet's original correct <v>72</v> before an ordinary B1 edit is saved.
+#[test]
+fn offline_link_266_f9_and_resave_read_only_native_values_from_the_second_part() {
+    let env = sandbox("xml12-offline-values");
+    let base = env.path("model.xlsx");
+    let mut w = Book::new_blank();
+    external(&mut w, 1, "Rates.xlsx", 28.);
+    external(&mut w, 2, "FutureRates.xlsx", 72.);
+    w.sheet_mut(0).set(0, 1, number(90.));
+    for (col, formula, value) in [
+        (0, "=IFERROR([1]Sheet1!A1,0)+B1", 118.),
+        (2, "=[1]Sheet1!A1", 28.),
+        (3, "=[2]Sheet1!A1", 72.),
+    ] {
+        w.sheet_mut(0).set(0, col, Cell {
+            formula: Some(formula.into()),
+            value: Value::Number(value),
+        });
+    }
+    xlsx::save_atomic(&base, &w).unwrap();
+    let target = "xl/externalLinks/externalLink2.xml";
+    let original = part(&base, target);
+    assert_eq!(original.matches("<v>72</v>").count(), 1);
+    assert_eq!(original.matches("</externalLink>").count(), 1);
+    let extension = r#"<extLst><ext uri="urn:other"><v:sheetData xmlns:v="urn:vendor" sheetId="0"><v:cell r="A1"><v:v>999</v:v></v:cell></v:sheetData></ext></extLst>"#;
+    let mut rows = Vec::new();
+    for (name, body, suffix) in [
+        ("plain", "72", ""),
+        ("cdata", "<![CDATA[72]]>", ""),
+        ("extension", "72", extension),
+        ("mixed", "7<!--interrupted--><![CDATA[2]]>", extension),
+    ] {
+        let file = env.path(&format!("offline-{name}.xlsx"));
+        std::fs::copy(&base, &file).unwrap();
+        let raw = original
+            .replace("<v>72</v>", &format!("<v>{body}</v>"))
+            .replace("</externalLink>", &format!("{suffix}</externalLink>"));
+        if name == "mixed" {
+            let body = raw.split_once("?>").map_or(raw.as_str(), |(_, body)| body);
+            let bytes = format!("\u{feff}<?xml version='1.0' encoding='UTF-16'?>{body}")
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect();
+            write_parts(&file, &[(target.into(), bytes)]).unwrap();
+        } else {
+            write(&file, target, &raw);
+        }
+        let untouched = read_part_file(&file, target).unwrap();
+        if name == "mixed" {
+            assert!(untouched.starts_with(&[0xfe, 0xff]));
+        }
+        assert!(part(&file, target).contains(&format!("<v>{body}</v>")));
+        assert!(part(&file, target).contains(&format!("{suffix}</externalLink>")));
+        assert_eq!(direct_value(&file, "D1").1, "72");
+        let mut a = open_sheet(&file);
+        assert_eq!(a.wb.links.len(), 2);
+        assert_eq!(a.wb.links[1].file_name(), "FutureRates.xlsx");
+        let cache = a.wb.links[1].cache.get(&(0, 0, 0)).cloned();
+        full(&mut a);
+        let forced = a.wb.sheet(0).value(0, 3);
+        type_here(&mut a, 0, 1, "98");
+        commit(&mut a);
+        drop(a);
+        assert_eq!(direct_value(&file, "A1").1, "126");
+        assert_eq!(direct_value(&file, "C1").1, "28");
+        assert_eq!(read_part_file(&file, target).unwrap(), untouched, "{name}");
+        let (kind, disk) = direct_value(&file, "D1");
+        assert!(kind.as_deref().is_none_or(|t| t == "n"), "{kind:?}");
+        let mut b = open_sheet(&file);
+        assert_eq!(b.wb.sheet(0).value(0, 1), Value::Number(98.));
+        let reopened = b.wb.sheet(0).value(0, 3);
+        full(&mut b);
+        assert_eq!(b.wb.sheet(0).value(0, 2), Value::Number(28.));
+        rows.push((name, cache, forced, disk, reopened, b.wb.sheet(0).value(0, 3)));
+    }
+    eprintln!("case, link A1, F9 D1, disk D1, reopened D1, F9 D1 = {rows:?}");
+    let expected: Vec<_> = ["plain", "cdata", "extension", "mixed"].into_iter().map(|name| {
+        let amount = Value::Number(72.);
+        (name, Some(amount.clone()), amount.clone(), "72".to_owned(), amount.clone(), amount)
+    }).collect();
+    assert_eq!(rows, expected, "case, link A1, F9 D1, disk D1, reopened D1, F9 D1");
+    assert!(!env.path("FutureRates.xlsx").exists());
+}
+
 // #1312
 #[test]
 fn live_chart_with_ampersand_keeps_its_own_amounts_after_modal_and_ctrl_s() {
