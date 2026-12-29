@@ -253,6 +253,8 @@ mod ui_prefs;
 mod command;
 #[cfg(test)]
 mod command_target_tests;
+#[cfg(test)]
+mod m2_targets;
 mod key_dispatch;
 mod frame_pipeline;
 mod slow_frame;

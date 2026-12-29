@@ -1782,6 +1782,8 @@ pub struct Sheet {
     /// rounded by a full displayed-precision calculation.
     pub(crate) displayed_precision_rev: Option<u64>,
     pub(crate) coordinate_revision: u64,
+    /// Pending internal-link resize evidence is local to this sheet and this session.
+    pub(crate) link_projections: Option<std::sync::Arc<Vec<crate::external::LinkProjection>>>,
     /// Monotonic revision bumped whenever formula text on this sheet may have been added,
     /// modified, removed, or remapped; unaffected by plain-value edits or formula cache updates.
     pub(crate) formula_revision: u64,
@@ -2069,6 +2071,7 @@ impl Sheet {
             display_style_revision: 0,
             displayed_precision_rev: None,
             coordinate_revision: 0,
+            link_projections: None,
             formula_revision: 0,
             cleared: CellJournal::default(),
             spilled: CellSet::default(),
@@ -3991,6 +3994,7 @@ impl Sheet {
     pub fn reorder_snapshot(&self) -> Self {
         let mut snapshot = self.search_snapshot();
         snapshot.identity = self.identity;
+        snapshot.link_projections = self.link_projections.clone();
         snapshot.merges = self.merges.clone();
         snapshot.arrays = self.arrays.clone();
         snapshot.spilled = self.spilled.clone();

@@ -34,6 +34,10 @@ mod docx_style_extra;
 mod error_persistence;
 #[path = "external_data.rs"]
 mod external_data;
+#[path = "internal_refresh_core.rs"]
+mod internal_refresh_core;
+#[path = "internal_refresh_matrix.rs"]
+mod internal_refresh_matrix;
 #[path = "external_links.rs"]
 mod external_links;
 #[path = "format_audit_roundtrip.rs"]

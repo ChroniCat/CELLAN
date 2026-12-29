@@ -7,6 +7,10 @@
 //! 数据源信息存在工作簿的自定义名称里（`_sc_src_1` …），文本是一个字符串常量，
 //! Excel 打开时只会看到几个名字，不影响任何计算。
 
+mod internal_link;
+pub use internal_link::plan_internal_refresh;
+pub(crate) use internal_link::{LinkProjection, project_links_before_rewrite};
+
 use crate::xml_scope::UnqualifiedAttrs;
 use crate::model::{Cell, DateSystem, Sheet, Value};
 use crate::style::StyleTable;
@@ -218,6 +222,13 @@ fn parse_source_v2(name: &str, text: &str) -> Option<Source> {
 }
 
 impl Source {
+    /// Existing claims on this target before the first source in a refresh is staged.
+    pub fn prior_output(&self, target: &str) -> Option<(u32, u32, u32, u32)> {
+        (self.rows > 0 && self.cols > 0 && !matches!(self.kind, Kind::Unbound(_))
+            && self.target_sheet.as_ref().is_none_or(|name| name.eq_ignore_ascii_case(target)))
+            .then(|| self.destination_rect())
+    }
+
     pub(crate) fn destination_rect(&self) -> (u32, u32, u32, u32) {
         let (r, c) = self.at;
         (r, c, r.saturating_add(self.rows.saturating_sub(1)), c.saturating_add(self.cols.saturating_sub(1)))
@@ -980,11 +991,99 @@ impl CellFormats {
     }
 }
 
+/// 实际写入以逻辑记录为准。显式空字段是输入，缺列只在上次输出范围内清旧。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportWrite {
+    Input,
+    Clear,
+}
+
+#[derive(Default)]
+struct RowWidths(Vec<(u32, u32)>);
+
+impl RowWidths {
+    fn push(&mut self, rows: u32, width: u32) {
+        if rows == 0 {
+            return;
+        }
+        if let Some((n, last)) = self.0.last_mut()
+            && *last == width
+        {
+            *n += rows;
+        } else {
+            self.0.push((rows, width));
+        }
+    }
+}
+
+/// 只对已经通过行列界限检查的结果构造。常规等宽表只保留一个行段，
+/// 不齐行和跨解析块的空字段不依赖 keys 或结果表中是否存有值。
+pub struct ImportFootprint {
+    at: (u32, u32),
+    old: (u32, u32),
+    widths: RowWidths,
+}
+
+impl ImportFootprint {
+    /// 来源提供的格和清理旧输出的格分别列出，绝对闭区间。同一来源内互不重叠。
+    pub fn writes(&self) -> impl Iterator<Item = (ImportWrite, (u32, u32, u32, u32))> + '_ {
+        let (r, c) = self.at;
+        let (old_rows, old_cols) = self.old;
+        let mut next = r;
+        self.widths.0.iter().copied()
+            .chain(std::iter::once((old_rows, 0)))
+            .flat_map(move |(rows, cols)| {
+                let start = next;
+                next += rows;
+                let end = next.min(r + old_rows);
+                let input = (cols > 0).then(|| (ImportWrite::Input, (start, c, next - 1, c + cols - 1)));
+                let clear = (start < end && cols < old_cols)
+                    .then(|| (ImportWrite::Clear, (start, c + cols, end - 1, c + old_cols - 1)));
+                input.into_iter().chain(clear)
+            })
+    }
+
+    /// Copy a preflighted internal source and clear only its retired cells.
+    /// A fallible visitor is for private draft sheets: discard that draft on error.
+    pub fn apply_internal<E>(
+        &self,
+        source: &Sheet,
+        rect: (u32, u32, u32, u32),
+        draft: &mut Sheet,
+        mut visit: impl FnMut(u32, u32) -> Result<(), E>,
+    ) -> Result<(u32, u32), E> {
+        let mut write = |r, c, cell| {
+            visit(r, c)?;
+            draft.set(r, c, cell);
+            Ok::<_, E>(())
+        };
+        let copied = visit_source_sheet(source, rect, self.at, &mut write)?;
+        self.clear_old(|r, c| write(r, c, Cell::default()))?;
+        Ok(copied)
+    }
+
+    fn clear_old<E>(&self, mut write: impl FnMut(u32, u32) -> Result<(), E>) -> Result<(), E> {
+        if self.old.0 != 0 && self.old.1 != 0 {
+            for (kind, (r1, c1, r2, c2)) in self.writes() {
+                if kind == ImportWrite::Clear {
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            write(r, c)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Output of [`import_csv_str_parallel_with_key_limit`].
 /// When `key_limit` is exceeded, `keys` is omitted (`None`) so large CoW imports
 /// never allocate tens/hundreds of MB of throwaway `(row, col)` tuples while still
 /// reporting the exact `total_cells` count.
 pub struct CsvParallelImport {
+    pub footprint: ImportFootprint,
     pub rows: u32,
     pub cols: u32,
     pub total_cells: usize,
@@ -994,6 +1093,7 @@ pub struct CsvParallelImport {
 }
 
 struct CsvChunk {
+    widths: RowWidths,
     rows: usize,
     cols: u32,
     cells: usize,
@@ -1037,6 +1137,7 @@ fn parse_csv_slice_chunk<'a>(
         }
     };
 
+    let mut widths = RowWidths::default();
     let mut col_batches: Vec<Vec<(u32, Cell)>> = Vec::new();
     let mut keys: Vec<(u32, u32)> = Vec::new();
     let mut collect_keys = key_limit != Some(0);
@@ -1109,6 +1210,7 @@ fn parse_csv_slice_chunk<'a>(
         if at.1.saturating_add(row_len) > grid.1 {
             return Err("数据超出工作表边界".into());
         }
+        widths.push(1, row_len);
         max_cols = max_cols.max(row_len);
         if col_batches.len() < row_cells.len() {
             col_batches.resize_with(row_cells.len(), Vec::new);
@@ -1303,6 +1405,7 @@ fn parse_csv_slice_chunk<'a>(
     }
 
     Ok(CsvChunk {
+        widths,
         rows: ri - start_row,
         cols: max_cols,
         cells: cell_count,
@@ -1409,9 +1512,10 @@ pub fn import_csv_str_parallel_bounded(
             }
             Ok(())
         };
-        let (rows, cols) =
+        let (rows, cols, footprint) =
             visit_csv_records(records, header, text_cols, old, at, date_system, write)?;
         return Ok(CsvParallelImport {
+            footprint,
             rows,
             cols,
             total_cells,
@@ -1503,6 +1607,7 @@ pub fn import_csv_str_parallel_bounded(
     let mut all_chunks_kept_keys = key_limit != Some(0);
     let mut unpacked = Vec::with_capacity(chunk_results.len());
     let mut formats = CellFormats::default();
+    let mut widths = RowWidths::default();
     for res in chunk_results {
         let chunk = res?;
         total_rows = total_rows.saturating_add(chunk.rows as u32);
@@ -1511,14 +1616,14 @@ pub fn import_csv_str_parallel_bounded(
         if chunk.keys.is_none() {
             all_chunks_kept_keys = false;
         }
+        for (rows, cols) in chunk.widths.0 {
+            widths.push(rows, cols);
+        }
         formats.append(chunk.formats);
         unpacked.push((chunk.columns, chunk.keys));
     }
 
-    let Some((at, old_rows, old_cols)) = clamp_source_bounds(at, old.0, old.1) else {
-        return Err("目标起始坐标超出工作表边界".into());
-    };
-    let old = (old_rows, old_cols);
+    let footprint = ImportFootprint { at, old, widths };
     let mut collect_keys = all_chunks_kept_keys && key_limit.is_none_or(|lim| total_cells <= lim);
     if !collect_keys {
         for (_, k) in &mut unpacked {
@@ -1530,60 +1635,22 @@ pub fn import_csv_str_parallel_bounded(
     } else {
         Vec::new()
     };
-    let mut record_cleared = |r_abs: u32, c_abs: u32, all_keys: &mut Vec<(u32, u32)>| {
-        total_cells = total_cells.saturating_add(1);
+    footprint.clear_old(|r, c| {
+        if (total_cells & 1023) == 0 && !keep_going() {
+            return Err(String::from("已取消"));
+        }
+        sheet.set(r, c, Cell::default());
+        total_cells += 1;
         if collect_keys {
-            if let Some(lim) = key_limit
-                && total_cells > lim
-            {
-                *all_keys = Vec::new();
+            if key_limit.is_some_and(|lim| total_cells > lim) {
+                all_keys = Vec::new();
                 collect_keys = false;
             } else {
-                all_keys.push((r_abs, c_abs));
+                all_keys.push((r, c));
             }
         }
-    };
-    for r in 0..old.0 {
-        if (r & 1023) == 0 && !keep_going() {
-            return Err("已取消".into());
-        }
-        let Some(r_abs) = at.0.checked_add(r).filter(|&v| v < MAX_SRC_ROWS) else {
-            break;
-        };
-        for c in (if r >= total_rows { 0 } else { max_cols.min(old.1) })..old.1 {
-            let Some(c_abs) = at.1.checked_add(c).filter(|&v| v < MAX_SRC_COLS) else {
-                break;
-            };
-            sheet.set(r_abs, c_abs, Cell::default());
-            record_cleared(r_abs, c_abs, &mut all_keys);
-        }
-    }
-
-    if old.0 > 0 {
-        let mut row_lens = vec![0u32; (total_rows.min(old.0)) as usize];
-        for (batches, _) in &unpacked {
-            for (ci, col_vec) in batches.iter().enumerate() {
-                for &(r_abs, _) in col_vec {
-                    let rel_r = (r_abs.saturating_sub(at.0)) as usize;
-                    if rel_r < row_lens.len() {
-                        row_lens[rel_r] = row_lens[rel_r].max((ci + 1) as u32);
-                    }
-                }
-            }
-        }
-        for (ri, &rlen) in row_lens.iter().enumerate() {
-            let Some(r_abs) = at.0.checked_add(ri as u32).filter(|&v| v < MAX_SRC_ROWS) else {
-                break;
-            };
-            for ci in rlen..max_cols.min(old.1) {
-                let Some(c_abs) = at.1.checked_add(ci).filter(|&v| v < MAX_SRC_COLS) else {
-                    break;
-                };
-                sheet.set(r_abs, c_abs, Cell::default());
-                record_cleared(r_abs, c_abs, &mut all_keys);
-            }
-        }
-    }
+        Ok(())
+    })?;
 
     for ci in 0..(max_cols as usize) {
         if !keep_going() {
@@ -1612,6 +1679,7 @@ pub fn import_csv_str_parallel_bounded(
     }
 
     Ok(CsvParallelImport {
+        footprint,
         rows: total_rows,
         cols: max_cols,
         total_cells,
@@ -1630,32 +1698,20 @@ fn visit_csv_records<E>(
     at: (u32, u32),
     date_system: Option<DateSystem>,
     mut write: impl FnMut(u32, u32, Cell, Option<FieldFormat>) -> Result<(), E>,
-) -> Result<(u32, u32), E> {
-    let Some((at, old_rows, old_cols)) = clamp_source_bounds(at, old.0, old.1) else {
-        return Ok((0, 0));
-    };
-    let old = (old_rows, old_cols);
-    let max_r = (MAX_SRC_ROWS - at.0) as usize;
-    let max_c = (MAX_SRC_COLS - at.1) as usize;
-    let rows = records.len().min(max_r) as u32;
-    let cols = records.iter().take(max_r).map(|r| r.len().min(max_c) as u32).max().unwrap_or(0);
-    // 旧区域里超出新数据的部分要清掉（只清自己上次写的那块）
-    for r in 0..old.0 {
-        for c in (if r >= rows { 0 } else { cols.min(old.1) })..old.1 {
-            write(at.0 + r, at.1 + c, Cell::default(), None)?;
-        }
+) -> Result<(u32, u32, ImportFootprint), E> {
+    let rows = records.len() as u32;
+    let mut cols = 0;
+    let mut widths = RowWidths::default();
+    for row in &records {
+        let width = row.len() as u32;
+        cols = cols.max(width);
+        widths.push(1, width);
     }
-    for (ri, row) in records.into_iter().take(max_r).enumerate() {
+    let footprint = ImportFootprint { at, old, widths };
+    footprint.clear_old(|r, c| write(r, c, Cell::default(), None))?;
+    for (ri, row) in records.into_iter().enumerate() {
         let r_abs = at.0 + ri as u32;
-        if (ri as u32) < old.0 {
-            // 短行补齐：新矩形里这一行没有的列要清空，才能和首次导入一致
-            for ci in row.len()..cols as usize {
-                if (ci as u32) < old.1 {
-                    write(r_abs, at.1 + ci as u32, Cell::default(), None)?;
-                }
-            }
-        }
-        for (ci, field) in row.into_iter().take(max_c).enumerate() {
+        for (ci, field) in row.into_iter().enumerate() {
             let as_text = (header && ri == 0)
                 || (text_cols.contains(&(ci as u32)) && !field.is_empty());
             let (value, format) = if as_text {
@@ -1668,7 +1724,7 @@ fn visit_csv_records<E>(
             write(r_abs, at.1 + ci as u32, Cell { value, formula: None }, format)?;
         }
     }
-    Ok((rows, cols))
+    Ok((rows, cols, footprint))
 }
 
 /// 一个已去掉首尾空格的非空字段，按外来文字的公共规则转换。返回值和建议的数字格式。
@@ -1722,11 +1778,7 @@ pub fn visit_source_sheet<E>(
     let mut rows = 0;
     let mut cols = 0;
     // 表名含空格、特殊字符、数字开头、类单元格名或布尔关键字时按 Excel 规则加单引号
-    let quoted = if crate::charts::needs_sheet_quotes(&src.name) {
-        format!("'{}'", src.name.replace('\'', "''"))
-    } else {
-        src.name.clone()
-    };
+    let quoted = internal_link::quoted_sheet(&src.name);
     for r in r1..=r2 {
         let Some(dst_r) = at.0.checked_add(r - r1) else { break };
         for c in c1..=c2 {
@@ -1781,27 +1833,23 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
             let Some(si) = wb.sheets.iter().position(|s| &s.name == sheet) else {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "找不到来源表"));
             };
-            if si == sheet_idx {
-                let mut staged = Vec::new();
-                let copied = visit_source_sheet(&wb.sheets[si], *rect, src.at, |r, c, cell| {
-                    staged.push((r, c, cell));
-                    Ok::<_, std::convert::Infallible>(())
-                })
-                .unwrap();
-                let dst = &mut wb.sheets[sheet_idx];
-                for (r, c, cell) in staged {
-                    dst.set(r, c, cell);
-                }
-                return Ok(copied);
-            }
-            let (lo, hi) = (si.min(sheet_idx), si.max(sheet_idx));
-            let (left, right) = wb.sheets.split_at_mut(hi);
-            let copied = if si == lo {
-                copy_from_sheet(&left[lo], *rect, &mut right[0], src.at)
-            } else {
-                copy_from_sheet(&right[0], *rect, &mut left[lo], src.at)
+            let target = &wb.sheets[sheet_idx];
+            let prior = wb.sources.iter().filter_map(|s| s.prior_output(&target.name));
+            let plan = plan_internal_refresh(src, &wb.sheets[si], target, prior, || true)
+                .map_err(std::io::Error::other)?;
+            let apply = |source: &Sheet, dst: &mut Sheet| {
+                plan.apply_internal(source, *rect, dst, |_, _| Ok(()))
             };
-            Ok(copied)
+            if si == sheet_idx {
+                let snapshot = wb.sheets[si].search_snapshot();
+                apply(&snapshot, &mut wb.sheets[si])
+            } else if si < sheet_idx {
+                let (left, right) = wb.sheets.split_at_mut(sheet_idx);
+                apply(&left[si], &mut right[0])
+            } else {
+                let (left, right) = wb.sheets.split_at_mut(si);
+                apply(&right[0], &mut left[sheet_idx])
+            }
         }
     }
 }
