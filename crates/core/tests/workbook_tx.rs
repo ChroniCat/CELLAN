@@ -1616,6 +1616,93 @@ fn cell_batch_intent_values_formulas_styles_noop_and_guarded_undo_redo() {
 }
 
 #[test]
+fn chart_history_replays_only_its_explicit_queue_delta_across_receipts() {
+    use sheetcore::sync::OoxmlChartSaveReceipt;
+    let pair = |d: u8, p: u8| (format!("xl/drawings/drawing{d}.xml"), format!("xl/charts/chart{p}.xml"));
+    let cleared = pair(1, 1);
+    let old = pair(2, 2);
+    let new = pair(3, 3);
+    let extra = [pair(3, 4), pair(4, 3)];
+    // One insertion takes ChartDiffKind::Append. Two insertions retain the full edit.
+    for count in [1usize, 2] {
+        let mut wb = Workbook::new_blank();
+        let mut undo = UndoStack::new();
+        let sh = &mut wb.sheets[0];
+        let before = sh.charts.clone();
+        sh.deleted_charts = vec![cleared.clone(), old.clone()];
+        let deleted_before = sh.deleted_charts.clone();
+        for i in 0..count {
+            sh.charts.push(Chart { title: format!("New {i}"), ..Default::default() });
+        }
+        sh.deleted_charts = vec![cleared.clone(), new.clone()];
+        let edit = ChartUndoEdit {
+            sheet: 0,
+            charts_before: before,
+            charts_after: sh.charts.clone(),
+            deleted_before,
+            deleted_after: sh.deleted_charts.clone(),
+        };
+        assert_ne!(undo.push_tx(TxCommit::from_chart("insert", (0, 0, 0), edit)), 0);
+        let receipt = OoxmlChartSaveReceipt {
+            assigned_parts: Vec::new(),
+            cleared_deleted: vec![(sh.name.clone(), cleared.0.clone(), cleared.1.clone())],
+        };
+        assert!(wb.apply_ooxml_chart_save_receipt(&receipt, true));
+        // Independent markers sharing just a drawing or a part must survive both directions.
+        wb.sheets[0].deleted_charts.extend(extra.clone());
+        for _ in 0..3 {
+            undo.undo_workbook(&mut wb, allow_all).unwrap();
+            assert!(wb.sheets[0].charts.is_empty());
+            assert_eq!(wb.sheets[0].deleted_charts, [old.clone(), extra[0].clone(), extra[1].clone()]);
+            undo.redo_workbook(&mut wb, allow_all).unwrap();
+            assert_eq!(wb.sheets[0].charts.len(), count);
+            assert_eq!(wb.sheets[0].deleted_charts, [new.clone(), extra[0].clone(), extra[1].clone()]);
+        }
+    }
+}
+
+#[test]
+fn chart_history_redelete_tracks_the_live_part_instead_of_a_retired_name() {
+    use sheetcore::sync::OoxmlChartSaveReceipt;
+    let mut wb = Workbook::new_blank();
+    let mut undo = UndoStack::new();
+    let old = ("xl/drawings/drawing1.xml".to_owned(), "xl/charts/chart1.xml".to_owned());
+    let new = ("xl/drawings/drawing2.xml".to_owned(), "xl/charts/chart2.xml".to_owned());
+    let sh = &mut wb.sheets[0];
+    sh.charts.push(Chart { drawing: old.0.clone(), part: old.1.clone(), ..Default::default() });
+    let before = sh.charts.clone();
+    sh.charts.clear();
+    sh.deleted_charts.push(old.clone());
+    let edit = ChartUndoEdit {
+        sheet: 0,
+        charts_before: before,
+        charts_after: sh.charts.clone(),
+        deleted_before: Vec::new(),
+        deleted_after: sh.deleted_charts.clone(),
+    };
+    assert_ne!(undo.push_tx(TxCommit::from_chart("delete", (0, 0, 0), edit)), 0);
+    let name = sh.name.clone();
+    let purge = OoxmlChartSaveReceipt {
+        assigned_parts: Vec::new(),
+        cleared_deleted: vec![(name.clone(), old.0, old.1)],
+    };
+    assert!(wb.apply_ooxml_chart_save_receipt(&purge, true));
+    undo.undo_workbook(&mut wb, allow_all).unwrap();
+    // Model re-materialization under a new part, then use the normal delegated receipt.
+    let restored = &mut wb.sheets[0].charts[0];
+    restored.part.clear();
+    restored.drawing.clear();
+    let assignment = OoxmlChartSaveReceipt {
+        assigned_parts: vec![(name, 0, new.1.clone(), new.0.clone())],
+        cleared_deleted: Vec::new(),
+    };
+    assert!(wb.apply_ooxml_chart_save_receipt(&assignment, true));
+    undo.redo_workbook(&mut wb, allow_all).unwrap();
+    assert!(wb.sheets[0].charts.is_empty());
+    assert_eq!(wb.sheets[0].deleted_charts, [new]);
+}
+
+#[test]
 fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     use sheetcore::pivot::Agg;
     use sheetcore::pivot_engine::PivotTableModel;

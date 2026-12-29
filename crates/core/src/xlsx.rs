@@ -2921,9 +2921,8 @@ impl SavedGallery {
         })
     }
 
-    fn matches(&self, wb: &Workbook) -> bool {
-        self.retired == wb.retired_cell_images
-            && self.catalog == wb.cell_image_catalog
+    fn matches_assets(&self, wb: &Workbook) -> bool {
+        self.catalog == wb.cell_image_catalog
             && self.assets.len() == wb.cell_images.len()
             && self
                 .assets
@@ -2937,6 +2936,30 @@ impl SavedGallery {
                         && a.height == b.height
                         && std::sync::Arc::ptr_eq(&a.data, &b.data)
                 })
+    }
+
+    fn acknowledge(&self, wb: &mut Workbook) {
+        // The package has already removed these exact IDs. A later retirement
+        // is a separate operation, even when the two sets overlap. A restored
+        // ID or a replacement image still needs to be written to that package.
+        let mut unchanged = self.matches_assets(wb);
+        if self.retired == wb.retired_cell_images {
+            wb.retired_cell_images.clear();
+        } else {
+            for id in &self.retired {
+                if !wb.retired_cell_images.remove(id) {
+                    unchanged = false;
+                }
+            }
+        }
+        if unchanged {
+            if self.rebuilt {
+                wb.cell_images_dirty = false;
+            }
+        } else {
+            wb.cell_images_dirty |= self.rebuilt;
+            wb.dirty = true;
+        }
     }
 }
 
@@ -3509,17 +3532,7 @@ impl SaveReceipt {
                 wb.save_compaction.sheets = false;
             }
             if let Some(saved) = &self.committed_gallery {
-                if saved.matches(wb) {
-                    if saved.rebuilt {
-                        wb.cell_images_dirty = false;
-                    }
-                    wb.retired_cell_images.clear();
-                } else {
-                    // Applying the receipt still advances the package baseline. Keep any
-                    // intervening undo and its media clean-up for the next write.
-                    wb.cell_images_dirty |= saved.rebuilt;
-                    wb.dirty = true;
-                }
+                saved.acknowledge(wb);
             }
             if self.ooxml_committed_compaction.media
                 && !wb.cell_images_dirty

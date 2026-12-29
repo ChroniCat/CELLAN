@@ -2848,18 +2848,34 @@ pub struct ChartUndoEdit {
     pub deleted_after: Vec<(String, String)>,
 }
 
+type ChartPartPair = (String, String);
+
 /// A saved drawing and its content flag belong to the latest adopted part, not to an old
 /// history snapshot. Compact actions pass only their touched charts, never clone other series.
 fn reconcile_chart_history<'a>(
     sh: &mut Sheet,
-    outgoing: impl Iterator<Item = &'a crate::charts::Chart>,
+    outgoing: impl Iterator<Item = (&'a crate::charts::Chart, Option<&'a crate::charts::Chart>)>,
     changed: impl Iterator<Item = usize>,
-    requested: Option<&[(String, String)]>,
+    deletion: Option<(&'a [ChartPartPair], &'a [ChartPartPair])>,
 ) {
     use std::collections::HashMap;
+    let (source, target) = deletion.unwrap_or_default();
+    let source: HashSet<_> = source.iter().collect();
+    let order: HashMap<_, _> = target.iter().enumerate().map(|(i, pair)| (pair, i)).collect();
+    // Replay explicit queue changes only. A shared marker may already have been
+    // retired by a save receipt, and unrelated pending removals must survive.
+    let mut added: HashSet<_> = target.iter()
+        .filter(|p| !source.contains(*p))
+        .map(|(d, p)| (d.as_str(), p.as_str()))
+        .collect();
     let mut previous = HashMap::new();
     let mut removed = Vec::new();
-    for ch in outgoing {
+    for (ch, recorded) in outgoing {
+        // A chart in the history snapshot may now own a different file part.
+        // The live removal below is authoritative for that chart.
+        if !added.is_empty() && let Some(old) = recorded {
+            added.remove(&(old.drawing.as_str(), old.part.as_str()));
+        }
         if ch.uid.raw() != 0 {
             previous
                 .entry(ch.uid.raw())
@@ -2893,23 +2909,18 @@ fn reconcile_chart_history<'a>(
         next.drawing.clone_from(&prev.drawing);
         next.content_dirty = dirty;
     }
-    // Only append records for a part this action actually removes. Replay must neither
-    // resurrect obsolete tombstones from another save nor erase other pending removals.
     let occupied: HashSet<_> = sh.charts.iter().map(|ch| ch.part.as_str()).collect();
-    sh.deleted_charts
-        .retain(|(_, part)| !occupied.contains(part.as_str()));
+    sh.deleted_charts.retain(|pair| {
+        !occupied.contains(pair.1.as_str()) && (!source.contains(pair) || order.contains_key(pair))
+    });
+    removed.extend(added.into_iter().map(|(d, p)| (d.to_owned(), p.to_owned())));
     let mut queued: HashSet<_> = sh.deleted_charts.iter().cloned().collect();
     for pair in removed {
         if !occupied.contains(pair.1.as_str()) && queued.insert(pair.clone()) {
             sh.deleted_charts.push(pair);
         }
     }
-    if let Some(desired) = requested {
-        let order: HashMap<_, _> = desired
-            .iter()
-            .enumerate()
-            .map(|(i, pair)| (pair, i))
-            .collect();
+    if !order.is_empty() {
         sh.deleted_charts
             .sort_by_key(|x| order.get(x).copied().unwrap_or(usize::MAX));
     }
@@ -2924,13 +2935,14 @@ impl ChartUndoEdit {
         redo: bool,
     ) -> Applied {
         if let Some(sh) = wb.sheets.get_mut(self.sheet) {
-            let (desired, requested) = if redo {
-                (&self.charts_after, &self.deleted_after)
+            let (recorded, desired, from, to) = if redo {
+                (&self.charts_before, &self.charts_after, &self.deleted_before, &self.deleted_after)
             } else {
-                (&self.charts_before, &self.deleted_before)
+                (&self.charts_after, &self.charts_before, &self.deleted_after, &self.deleted_before)
             };
             let previous = std::mem::replace(&mut sh.charts, desired.clone());
-            reconcile_chart_history(sh, previous.iter(), 0..desired.len(), Some(requested));
+            let outgoing = previous.iter().enumerate().map(|(i, ch)| (ch, recorded.get(i)));
+            reconcile_chart_history(sh, outgoing, 0..desired.len(), Some((from.as_slice(), to.as_slice())));
             sh.charts_dirty = true;
         }
         wb.dirty = true;
@@ -3543,8 +3555,8 @@ impl ChartDiffAction {
                 ChartDiffKind::Replace(diffs) => {
                     for (idx, cb, ca) in diffs {
                         if let Some(slot) = sh.charts.get_mut(*idx) {
-                            let target = if redo { ca } else { cb };
-                            previous.push(std::mem::replace(slot, target.clone()));
+                            let (source, target) = if redo { (cb, ca) } else { (ca, cb) };
+                            previous.push((std::mem::replace(slot, target.clone()), source));
                             changed.push(*idx);
                         }
                     }
@@ -3554,15 +3566,16 @@ impl ChartDiffAction {
                         changed.push(sh.charts.len());
                         sh.charts.push(ch.clone());
                     } else if let Some(value) = sh.charts.pop() {
-                        previous.push(value);
+                        previous.push((value, ch));
                     }
                 }
             }
-            let requested = self
-                .deleted
-                .as_ref()
-                .map(|(db, da)| if redo { da.as_slice() } else { db.as_slice() });
-            reconcile_chart_history(sh, previous.iter(), changed.into_iter(), requested);
+            let deletion = self.deleted.as_ref().map(|(db, da)| {
+                let (from, to) = if redo { (db, da) } else { (da, db) };
+                (from.as_slice(), to.as_slice())
+            });
+            let outgoing = previous.iter().map(|(ch, source)| (ch, Some(*source)));
+            reconcile_chart_history(sh, outgoing, changed.into_iter(), deletion);
             sh.charts_dirty = true;
         }
         wb.dirty = true;

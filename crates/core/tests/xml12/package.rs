@@ -484,6 +484,64 @@ fn pixels(red: u8) -> Vec<u8> {
     out
 }
 
+#[test]
+fn receipt_215_acknowledges_only_committed_removals_while_a_picture_is_restored() {
+    use sheetcore::cell_images::CellImage;
+    let dir = tempfile::tempdir().unwrap();
+    for rebuild in [false, true] {
+        let path = dir.path().join(format!("gallery-{rebuild}.xlsx"));
+        let mut b = Workbook::new_blank();
+        for (id, red) in [("ID_REMOVE", 11), ("ID_BACK", 66), ("ID_NEXT", 221)] {
+            b.cell_image_catalog.insert(id.into());
+            b.cell_images.insert(id.into(), CellImage {
+                data: std::sync::Arc::new(pixels(red)),
+                ext: "png".into(),
+                alt: id.into(),
+                width: 2, height: 1,
+            });
+        }
+        let read = || {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            sheetcore::cell_images::read(&mut zip).unwrap()
+        };
+        let retire = |b: &mut Workbook, id: &str| {
+            assert!(b.cell_image_catalog.remove(id));
+            assert!(b.retired_cell_images.insert(id.to_string()));
+            b.cell_images.remove(id).unwrap()
+        };
+        let first = xlsx::save_atomic_with_receipt(&path, &b).unwrap();
+        first.adopt_document(&mut b, &path, true);
+        assert_eq!(read().len(), 3);
+
+        retire(&mut b, "ID_REMOVE");
+        let back = retire(&mut b, "ID_BACK");
+        b.cell_images_dirty = rebuild;
+        let receipt = xlsx::save_atomic_with_receipt(&path, &b).unwrap();
+        let on_disk = read();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk["ID_NEXT"].data.as_slice(), pixels(221));
+
+        // Only one of the two removals is still wanted when the receipt arrives.
+        b.retired_cell_images.remove("ID_BACK");
+        b.cell_images.insert("ID_BACK".into(), back);
+        b.cell_image_catalog.insert("ID_BACK".into());
+        retire(&mut b, "ID_NEXT");
+        b.cell_images_dirty = true;
+        b.dirty = false;
+        receipt.adopt_document(&mut b, &path, true);
+        assert!(b.dirty && b.cell_images_dirty);
+        assert_eq!(b.retired_cell_images, ["ID_NEXT".to_owned()].into());
+
+        let next = xlsx::save_atomic_with_receipt(&path, &b).unwrap();
+        b.dirty = false;
+        next.adopt_document(&mut b, &path, true);
+        assert!(b.retired_cell_images.is_empty() && !b.dirty && !b.cell_images_dirty);
+        let on_disk = read();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk["ID_BACK"].data.as_slice(), pixels(66));
+    }
+}
+
 // #1393
 #[test]
 fn moving_the_second_picture_keeps_the_shape_fill_relationship_and_its_own_bytes() {

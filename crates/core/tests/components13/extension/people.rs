@@ -291,3 +291,69 @@ fn adjacent_446_note_change_preserves_the_original_run_and_its_vml_anchor() {
         assert_eq!(saved.sheet(0).notes[&CellRef::new(k, k)].text, "changed");
     }
 }
+
+// #445 / #446. Moving a note removes an old slot even if the count stays
+// constant. A package-level index may refer to it from outside that note.
+#[test]
+fn relocating_446_one_note_checks_extensions_outside_the_removed_slot() {
+    use sheetcore::notes::Note;
+    let dir = tempfile::tempdir().unwrap();
+    for case in ["plain", "extension", "sibling-attribute"] {
+        let p = dir.path().join(format!("relocate-{case}.xlsx"));
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).name = "Data".into();
+        for (k, text) in [(0, "keep"), (2, "move")] {
+            seed.sheet_mut(0).notes.insert(
+                CellRef::new(k, k),
+                Note { r: k, c: k, author: "Author".into(), text: text.into() },
+            );
+        }
+        seed.sheet_mut(0).notes_dirty = true;
+        xlsx::save_atomic(&p, &seed).unwrap();
+        let sheet = named_sheet(&p, "Data");
+        let part = related(&p, &sheet, "comments", None);
+        let original = xml(&p, &part).replacen("<rPr>", "<rPr><b/>", 1);
+        assert!(original.contains("<rPr><b/>"));
+        let raw = match case {
+            "plain" => original.clone(),
+            "extension" => original.replacen(
+                "</comments>",
+                r#"<extLst><ext uri="urn:note-slot"><v:index xmlns:v="urn:notes" ref="C3"/></ext></extLst></comments>"#,
+                1,
+            ),
+            _ => original.replacen(
+                r#"<comment ref="A1""#,
+                r#"<comment xmlns:v="urn:notes" v:peer="C3" ref="A1""#,
+                1,
+            ),
+        };
+        assert_eq!(raw == original, case == "plain");
+        append_entry(&p, &part, raw.as_bytes()).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let mut w = checked_load(&p);
+        let sh = w.sheet_mut(0);
+        let mut moved = sh.notes.remove(&CellRef::new(2, 2)).unwrap();
+        moved.r = 1;
+        moved.c = 1;
+        sh.notes.insert(CellRef::new(1, 1), moved);
+        sh.notes_dirty = true;
+        w.dirty = true;
+        if case == "plain" {
+            save(&p, &mut w);
+            let saved = checked_load(&p);
+            let sh = saved.sheet(0);
+            assert_eq!(sh.notes.len(), 2);
+            assert_eq!(sh.notes[&CellRef::new(0, 0)].text, "keep");
+            assert_eq!(sh.notes[&CellRef::new(1, 1)].text, "move");
+            assert!(xml(&p, &part).contains("<rPr><b/>"));
+        } else {
+            let result = xlsx::save_snapshot_with_receipt(&p, w.clone());
+            let err = result.err().expect("a foreign note index must prevent relocation");
+            assert!(format!("{err:#}").contains("批注含有扩展数据"), "{case}: {err:#}");
+            assert_eq!(std::fs::read(&p).unwrap(), before);
+            assert!(w.dirty && w.sheet(0).notes_dirty);
+            assert_eq!(w.sheet(0).notes[&CellRef::new(1, 1)].text, "move");
+            assert_eq!(checked_load(&p).sheet(0).notes[&CellRef::new(2, 2)].text, "move");
+        }
+    }
+}

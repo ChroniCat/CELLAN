@@ -132,16 +132,20 @@ pub(super) fn preserve_source(
     {
         return Ok(Some(text));
     }
-    let ns = root.tag_name().namespace();
     anyhow::ensure!(
-        !root.descendants().filter(Node::is_element).any(|n| {
-            n.tag_name().namespace() != ns || n.has_tag_name("extLst")
-                || n.attributes().any(|a| a.namespace().is_some_and(|u|
-                    u != "http://www.w3.org/XML/1998/namespace" && u != crate::xml_scope::MC))
-        }),
+        !has_extensions(root),
         "批注含有扩展数据，无法安全重建或删除批注部件"
     );
     Ok(None)
+}
+
+fn has_extensions(root: Node<'_, '_>) -> bool {
+    let ns = root.tag_name().namespace();
+    root.descendants().filter(Node::is_element).any(|n| {
+        n.tag_name().namespace() != ns || n.has_tag_name("extLst")
+            || n.attributes().any(|a| a.namespace().is_some_and(|u|
+                u != "http://www.w3.org/XML/1998/namespace" && u != crate::xml_scope::MC))
+    })
 }
 
 fn edit_existing(
@@ -178,6 +182,7 @@ fn edit_existing(
     if !with_vml && old_notes.len() != live.len() {
         return None;
     }
+    let mut removed = false;
     let mut seen = HashSet::new();
     let mut new_authors = String::new();
     let mut changes: Vec<(Range<usize>, String)> = Vec::new();
@@ -201,6 +206,7 @@ fn edit_existing(
             {
                 return None;
             }
+            removed = true;
             changes.push((comment.range(), String::new()));
             continue;
         };
@@ -236,7 +242,9 @@ fn edit_existing(
             )?;
         }
     }
-    if seen.len() != old_notes.len() {
+    // An extension anywhere in this part may refer to a deleted slot.
+    // A same-count relocation is a removal too. Check once per batch.
+    if seen.len() != old_notes.len() || (removed && has_extensions(root)) {
         return None;
     }
     let mut additions: Vec<_> = live
