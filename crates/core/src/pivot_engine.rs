@@ -3952,33 +3952,6 @@ impl CalcVal {
     }
 }
 
-fn calc_round_decimal(n: f64, digits: f64, mode: i8) -> Result<f64, crate::formula::ErrKind> {
-    if !n.is_finite() || !digits.is_finite() {
-        return Err(crate::formula::ErrKind::Num);
-    }
-    let d = digits.trunc().clamp(-308.0, 308.0) as i32;
-    let factor = 10f64.powi(d);
-    if !factor.is_finite() || factor == 0.0 {
-        return Ok(0.0);
-    }
-    let scaled = n * factor;
-    if !scaled.is_finite() {
-        return Ok(n);
-    }
-    let rounded = match mode {
-        0 => scaled.round(),
-        1 => {
-            if scaled >= 0.0 {
-                scaled.ceil()
-            } else {
-                scaled.floor()
-            }
-        }
-        _ => scaled.trunc(),
-    };
-    Ok(rounded / factor)
-}
-
 fn eval_calc_expr(expr: &CalcExpr, sums: &[CalcSumAcc], prev_vals: &[CalcVal]) -> CalcVal {
     use crate::formula::ErrKind;
     match expr {
@@ -4173,12 +4146,16 @@ fn eval_calc_expr(expr: &CalcExpr, sums: &[CalcSumAcc], prev_vals: &[CalcVal]) -
                     },
                     None => 0.0,
                 };
-                let mode = match func {
-                    CalcFunc::Round => 0,
-                    CalcFunc::RoundUp => 1,
-                    _ => -1,
+                // Calculated fields and ordinary formulas must agree at decimal
+                // boundaries, including amounts such as 1.005 and 0.29.
+                use crate::formula::functions::{round_decimal, truncate_decimal};
+                let result = match func {
+                    CalcFunc::Round => round_decimal(x, d, false),
+                    CalcFunc::RoundUp => round_decimal(x, d, true),
+                    _ if x.is_finite() && d.is_finite() => Ok(truncate_decimal(x, d)),
+                    _ => Err(ErrKind::Num),
                 };
-                match calc_round_decimal(x, d, mode) {
+                match result {
                     Ok(v) => CalcVal::num(v),
                     Err(e) => CalcVal::Err(e),
                 }

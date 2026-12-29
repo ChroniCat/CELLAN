@@ -310,51 +310,63 @@ fn plan_multi_merges(
     Ok((change, final_merges))
 }
 
-/// Apply Excel Paste Special arithmetic operation (`1=+, 2=-, 3=*, 4=/`) to one cell.
-fn apply_paste_special_op(ps_op: u8, src: &Cell, target_cell: Option<&Cell>) -> Cell {
-    let target_before = target_cell
-        .map(|c| c.value.clone())
-        .unwrap_or(Value::Empty);
-    if let Value::Number(b) = src.value {
-        if let Some(orig_f) = target_cell.and_then(|c| c.formula.as_deref()) {
-            let op_ch = match ps_op {
-                1 => "+",
-                2 => "-",
-                3 => "*",
-                _ => "/",
-            };
-            let rhs = sheetcore::model::format_number(b);
-            let body = orig_f.trim_start_matches('=');
-            return Cell {
-                value: Value::Empty,
-                formula: Some(format!("=({body}){op_ch}{rhs}").into()),
-            };
-        }
-        let a_opt = match target_before {
-            Value::Number(a) => Some(a),
-            Value::Empty => Some(0.0),
-            _ => None,
+/// Resolved against the original destination. A non-numeric source never
+/// becomes content, including on a previously absent destination.
+pub(super) struct PasteArithmetic<'a> {
+    left: ArithmeticTarget<'a>,
+    operand: f64,
+}
+
+enum ArithmeticTarget<'a> {
+    Number(f64),
+    Formula(&'a str),
+}
+
+impl<'a> PasteArithmetic<'a> {
+    pub(super) fn plan(src: &Cell, destination: Option<&'a Cell>) -> Option<Self> {
+        let Value::Number(operand) = src.value else { return None };
+        let left = if let Some(formula) = destination.and_then(|cell| cell.formula.as_deref()) {
+            ArithmeticTarget::Formula(formula)
+        } else {
+            ArithmeticTarget::Number(match destination.map(|cell| &cell.value) {
+                Some(Value::Number(n)) => *n,
+                Some(Value::Empty) | None => 0.0,
+                _ => return None,
+            })
         };
-        if let Some(a) = a_opt {
-            let val = match ps_op {
-                1 => Value::Number(a + b),
-                2 => Value::Number(a - b),
-                3 => Value::Number(a * b),
-                _ => {
-                    if b == 0.0 {
-                        Value::Error(sheetcore::formula::ErrKind::Div0)
-                    } else {
-                        Value::Number(a / b)
-                    }
-                }
-            };
-            return Cell {
-                value: val,
-                formula: None,
-            };
-        }
+        Some(Self { left, operand })
     }
-    target_cell.cloned().unwrap_or_default()
+
+    pub(super) fn apply(self, op: u8) -> Cell {
+        use sheetcore::formula::ErrKind;
+        let b = self.operand;
+        let a = match self.left {
+            ArithmeticTarget::Formula(original) => {
+                let body = original.trim_start_matches('=');
+                let symbol = match op { 1 => '+', 2 => '-', 3 => '*', _ => '/' };
+                // Use a round-tripping numeric token. Formatting it for display
+                // rounds away digits needed e.g. by =INT(3 * (1/3)).
+                let formula = if !b.is_finite() {
+                    format!("=({body}){symbol}#NUM!")
+                } else if b != 0. && !(1e-10..1e17).contains(&b.abs()) {
+                    format!("=({body}){symbol}{b:E}")
+                } else {
+                    format!("=({body}){symbol}{b}")
+                };
+                return Cell { value: Value::Empty, formula: Some(formula.into()) };
+            }
+            ArithmeticTarget::Number(a) => a,
+        };
+        let value = if !a.is_finite() || !b.is_finite() {
+            Value::Error(ErrKind::Num)
+        } else if op == 4 && b == 0.0 {
+            Value::Error(ErrKind::Div0)
+        } else {
+            let n = match op { 1 => a + b, 2 => a - b, 3 => a * b, _ => a / b };
+            if n.is_finite() { Value::Number(n) } else { Value::Error(ErrKind::Num) }
+        };
+        Cell { value, formula: None }
+    }
 }
 
 /// Build an atomic [`SheetPasteIntent`] and exact [`AccessRequirements`] for pasting
@@ -666,14 +678,9 @@ pub(super) fn build_multi_paste(
 
         // 3a. Cell value / formula transform.
         let mut cell_write = if policy.writes_cells() {
-            any_cell_written = true;
             if source.ps_op != 0 {
-                let target_owned = sh.get(rr, cc).map(|c| c.into_owned());
-                Some(apply_paste_special_op(
-                    source.ps_op,
-                    src_cell,
-                    target_owned.as_ref(),
-                ))
+                let target = sh.get(rr, cc);
+                PasteArithmetic::plan(src_cell, target.as_deref()).map(|plan| plan.apply(source.ps_op))
             } else if policy.evaluates_formulas_to_values() && !policy.strips_rich_text() {
                 // `ValuesSourceFmt`: flatten formula to value while preserving rich text value.
                 Some(Cell {
@@ -724,6 +731,7 @@ pub(super) fn build_multi_paste(
             None
         };
 
+        any_cell_written |= cell_write.is_some();
         let text_format = source
             .text
             .filter(|text| source.ps_op == 0 && (text.plain || !policy.writes_styles()))

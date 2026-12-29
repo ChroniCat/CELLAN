@@ -1101,6 +1101,23 @@ impl SheetApp {
             });
         }
         let sh = self.wb.sheet(si_cur);
+        // Arithmetic can leave the content intact while a separate formatting
+        // or validation operation still applies at the same coordinate.
+        let arithmetic = policy.writes_cells() && self.dialogs.cell_sheet.ps_op != 0;
+        let arithmetic_keys = arithmetic.then(|| {
+            let mut writes = Vec::new();
+            for (i, row) in matrix.iter().enumerate() {
+                let r = mapped_rows.at(i as u32);
+                for (j, (src, _)) in row.iter().enumerate() {
+                    if skip_blanks && src.is_blank() { continue; }
+                    let c = c0 + j as u32;
+                    if super::multi_paste::PasteArithmetic::plan(src, sh.get(r, c).as_deref()).is_some() {
+                        writes.push((r, c));
+                    }
+                }
+            }
+            writes
+        });
         let source_cf = use_internal
             && policy.writes_conditional_format()
             && (!self.clipboard.clip_cf.is_empty() || !sh.cf.blocks.is_empty());
@@ -1440,9 +1457,17 @@ impl SheetApp {
         }
         let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
         let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
-        let txn = if policy.is_metadata_only() { Vec::new() } else { self.txn_begin(&keys) };
+        let txn = if policy.is_metadata_only() {
+            Vec::new()
+        } else if policy.writes_styles() {
+            self.txn_begin(&keys)
+        } else {
+            self.txn_begin(arithmetic_keys.as_deref().unwrap_or(&keys))
+        };
         let mut before_runs = super::PasteRunHistory::capture(&self.wb,txn.iter());
         let mut wire_styles = Vec::new();
+        // Style-only edits need wire ownership if no value was written.
+        let mut owners = Vec::new();
         let mut touched = Vec::new();
         let collect_wrap_cells = !policy.is_metadata_only()
             && (dst_rows.is_some() || self.dialogs.cell_sheet.ps_skip_blanks);
@@ -1517,15 +1542,6 @@ impl SheetApp {
                 if collect_wrap_cells && wrap_cells.len() < 65_536 {
                     wrap_cells.push((r, c));
                 }
-                let mut cell = self
-                    .wb
-                    .sheet(self.sheet_idx)
-                    .get(r, c)
-                    .map(|c| c.into_owned())
-                    .unwrap_or(sheetcore::model::Cell {
-                        value: sheetcore::model::Value::Empty,
-                        formula: None,
-                    });
                 let dst_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
                 // 公式按“目标位置 - 源绝对坐标”平移；负偏移由 refs::translate 产出 #REF!
                 let mut shifted_formula = |f: &str| -> String {
@@ -1559,9 +1575,13 @@ impl SheetApp {
                         _ => f.to_string(),
                     }
                 };
-                if let Some(transformed) = policy.transform_cell(src, &mut shifted_formula) {
-                    cell = transformed;
-                }
+                let mut cell = if arithmetic {
+                    let target = self.wb.sheet(si_cur).get(r, c);
+                    super::multi_paste::PasteArithmetic::plan(src, target.as_deref())
+                        .map(|plan| plan.apply(self.dialogs.cell_sheet.ps_op))
+                } else {
+                    policy.transform_cell(src, &mut shifted_formula)
+                };
                 let style = if policy.op == TransferOpKind::PasteFormats {
                     self.paste_only_format_id(dst_sid, *sid)
                 } else if policy.strips_style_borders() {
@@ -1576,79 +1596,18 @@ impl SheetApp {
                 } else {
                     self.paste_only_format_id(dst_sid, *sid)
                 };
-                if self.dialogs.cell_sheet.ps_op != 0 && policy.writes_cells() {
-                    // Excel 的“运算”语义：目标原值 op 剪贴板值；
-                    // 目标已有公式时包裹原公式 `=(orig) op b` 保留动态公式；目标为空按 0 参与运算；文本目标保持不变。
-                    let target_cell = self
-                        .wb
-                        .sheet(self.sheet_idx)
-                        .get(r, c)
-                        .map(|x| x.into_owned());
-                    let target_before = target_cell
-                        .as_ref()
-                        .map(|x| x.value.clone())
-                        .unwrap_or(sheetcore::model::Value::Empty);
-                    if let sheetcore::model::Value::Number(b) = src.value {
-                        if let Some(orig_f) = target_cell.as_ref().and_then(|x| x.formula.as_deref()) {
-                            let op_ch = match self.dialogs.cell_sheet.ps_op {
-                                1 => "+",
-                                2 => "-",
-                                3 => "*",
-                                _ => "/",
-                            };
-                            let rhs = sheetcore::model::format_number(b);
-                            let body = orig_f.trim_start_matches('=');
-                            cell.formula = Some(format!("=({body}){op_ch}{rhs}").into());
-                            cell.value = sheetcore::model::Value::Empty;
-                        } else {
-                            let a_opt = match target_before {
-                                sheetcore::model::Value::Number(a) => Some(a),
-                                sheetcore::model::Value::Empty => Some(0.0),
-                                _ => None,
-                            };
-                            if let Some(a) = a_opt {
-                                let v = match self.dialogs.cell_sheet.ps_op {
-                                    1 => Some(a + b),
-                                    2 => Some(a - b),
-                                    3 => Some(a * b),
-                                    _ => {
-                                        if b == 0.0 {
-                                            None
-                                        } else {
-                                            Some(a / b)
-                                        }
-                                    }
-                                };
-                                match v {
-                                    Some(v) => {
-                                        cell.value = sheetcore::model::Value::Number(v);
-                                    }
-                                    None => {
-                                        cell.value = sheetcore::model::Value::Error(
-                                            sheetcore::formula::ErrKind::Div0,
-                                        );
-                                    }
-                                }
-                                cell.formula = None;
-                            } else if let Some(orig) = target_cell {
-                                cell = orig;
-                            }
-                        }
-                    } else if let Some(orig) = target_cell {
-                        cell = orig;
-                    }
-                }
                 let plain_cell = clip_text.plain && policy.writes_cells();
                 let text_style = (self.dialogs.cell_sheet.ps_op == 0
                     && policy.writes_cells()
                     && (plain_cell || !policy.writes_styles()))
                 .then(|| {
                     let source = if self.dialogs.cell_sheet.ps_transpose { (j, i) } else { (i, j) };
-                    clip_text.land(source, &mut cell, dst_sid, &mut self.wb.styles)
+                    clip_text.land(source, cell.as_mut()?, dst_sid, &mut self.wb.styles)
                 })
                 .flatten();
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
-                if policy.writes_cells() {
+                let writes_cell = cell.is_some();
+                if let Some(cell) = cell {
                     let declared = if self.dialogs.cell_sheet.ps_op != 0 {
                         sheet.is_declared_dynamic_formula(r, c)
                     } else if !policy.carries_dynamic_declaration() {
@@ -1666,6 +1625,9 @@ impl SheetApp {
                     sheet.set_style(r, c, style);
                     if self.net.is_some() || self.doc.collab.room_lost {
                         wire_styles.push((r, c, self.wb.styles.get(style).clone()));
+                        if !writes_cell {
+                            owners.push((si_cur, r, c));
+                        }
                     }
                 }
             }
@@ -1825,10 +1787,8 @@ impl SheetApp {
             if let Some(cb) = cross_book {
                 self.commit_cross_book_links(cb, before_links, was_shared_links);
             }
-            let sent_owners = !policy.writes_cells() && policy.writes_styles() && !wire_styles.is_empty();
+            let sent_owners = !owners.is_empty();
             if sent_owners {
-                // Per-cell undo ownership follows the cell operation, including format-only edits.
-                let owners: Vec<_> = wire_styles.iter().map(|(r, c, _)| (si_cur, *r, *c)).collect();
                 self.broadcast_cells(&owners);
             }
             self.queue_or_broadcast_style(si_cur, wire_styles);

@@ -255,9 +255,11 @@ impl SheetApp {
             let raw = sheetcore::style::format_value(&cell.value, "");
             let result = match action {
                 "RmbText" => match cell.value {
-                    Value::Number(n) if n.is_finite() => {
-                        Some(sheetcore::dbnum::format_rmb_upper(n))
-                    }
+                    Value::Number(n) => Some(sheetcore::dbnum::try_format_rmb_upper(n)
+                        .ok_or_else(|| anyhow::anyhow!(crate::i18n::pick(
+                            "选区内有金额超出人民币大写转换范围，未转换任何单元格",
+                            "An amount is out of range. No cells were converted."
+                        )))?),
                     _ => None,
                 },
                 "MaskPhone" => wps_data::mask(&raw, true),

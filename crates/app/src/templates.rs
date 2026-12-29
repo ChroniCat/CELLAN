@@ -436,7 +436,16 @@ fn expense_claim() -> Workbook {
     }
     set_txt(&mut book, 6, 0, "合计", st.total_label);
     book.sheets[0].merges.push((6, 1, 6, 3));
-    set_fx(&mut book, 6, 1, "=\"人民币大写：\"&NUMBERSTRING(INT(H7),2)&\"元整\"", st.total_label);
+    // Split one rounded total into yuan, jiao and fen. Keep B7 live with
+    // ordinary worksheet functions understood by both spreadsheet hosts.
+    let cents = "ROUND(ABS(H7)*100,0)";
+    let yuan = format!("INT({cents}/100)");
+    let jiao = format!("MOD(INT({cents}/10),10)");
+    let fen = format!("MOD({cents},10)");
+    let upper = format!(
+        r#"="人民币大写："&IF(ROUND(H7,2)<0,"负","")&IF({yuan}>0,NUMBERSTRING({yuan},2)&"元",IF({cents}=0,"零元",""))&IF({jiao}>0,NUMBERSTRING({jiao},2)&"角",IF(AND({yuan}>0,{fen}>0),"零",""))&IF({fen}=0,"整",NUMBERSTRING({fen},2)&"分")"#
+    );
+    set_fx(&mut book, 6, 1, &upper, st.total_label);
     set_fx(&mut book, 6, 4, "=SUM(E3:E6)", st.total_money);
     set_txt(&mut book, 6, 5, "", st.total_label);
     set_fx(&mut book, 6, 6, "=SUM(G3:G6)", st.total_money);

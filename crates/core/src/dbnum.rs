@@ -147,7 +147,7 @@ fn to_fullwidth(text: &str) -> String {
         .collect()
 }
 
-/// 将非负整数转换为中文数字（`0`..=`9_999_999_999_999_999`）。
+/// 五组四位中文单位（至京）足以覆盖 u64。
 fn uint_to_chinese(n: u64, upper: bool) -> String {
     let digits = if upper { &DIGITS_UPPER } else { &DIGITS_LOWER };
     let units = if upper { &UNITS_UPPER } else { &UNITS_LOWER };
@@ -267,16 +267,24 @@ pub fn format_chinese_number(val: f64, upper: bool, fixed_decimals: Option<usize
 
 /// 按财务人民币大写规则格式化金额：`12345.67` -> `壹万贰仟叁佰肆拾伍元陆角柒分`。
 pub fn format_rmb_upper(val: f64) -> String {
-    let total_fen = (val.abs() * 100.0).round() as u64;
-    if total_fen == 0 {
-        return "零元整".to_string();
+    try_format_rmb_upper(val).unwrap_or_else(|| "#NUM!".to_owned())
+}
+
+/// Round like ROUND(value, 2). Convert yuan and the fractional part separately
+/// so an amount that fits in yuan cannot overflow a total measured in fen.
+pub fn try_format_rmb_upper(val: f64) -> Option<String> {
+    let rounded = crate::formula::functions::round_decimal(val.abs(), 2.0, false).ok()?;
+    if rounded >= u64::MAX as f64 {
+        return None;
     }
-
+    let cents = (rounded.fract() * 100.0).round() as usize;
+    let yuan = (rounded as u64).checked_add((cents / 100) as u64)?;
+    let jiao = (cents / 10) % 10;
+    let fen = cents % 10;
+    if yuan == 0 && jiao == 0 && fen == 0 {
+        return Some("零元整".to_owned());
+    }
     let negative = val < 0.0;
-    let yuan = total_fen / 100;
-    let jiao = ((total_fen / 10) % 10) as usize;
-    let fen = (total_fen % 10) as usize;
-
     let mut out = String::new();
     if negative {
         out.push('负');
@@ -287,7 +295,7 @@ pub fn format_rmb_upper(val: f64) -> String {
         out.push('元');
         if jiao == 0 && fen == 0 {
             out.push('整');
-            return out;
+            return Some(out);
         }
         if jiao == 0 {
             // 如 1005.05 -> 壹仟零伍元零伍分
@@ -321,7 +329,7 @@ pub fn format_rmb_upper(val: f64) -> String {
         }
     }
 
-    out
+    Some(out)
 }
 
 fn replace_date_numbers(text: &str, upper: bool) -> String {
@@ -383,6 +391,23 @@ mod tests {
         assert_eq!(format_rmb_upper(-88.08), "负捌拾捌元零捌分");
         assert_eq!(format_rmb_upper(0.5), "伍角整");
         assert_eq!(format_rmb_upper(0.05), "伍分");
+    }
+
+    #[test]
+    fn rmb_midpoints_step_to_the_next_cent_and_large_amounts_remain_distinct() {
+        let mut previous = format_rmb_upper(0.);
+        for i in 0..10_000 {
+            // Integer thousandths locate half a cent without chaining binary additions.
+            let half = f64::from(i * 10 + 5) / 1_000.;
+            let next = format_rmb_upper(f64::from(i + 1) / 100.);
+            assert_ne!(previous, next, "adjacent cents at {i}");
+            assert_eq!(format_rmb_upper(half), next, "{half}");
+            assert_eq!(format_rmb_upper(-half), format!("负{next}"), "-{half}");
+            previous = next;
+        }
+        assert_eq!(format_rmb_upper(2e17), "贰拾京元整");
+        assert_eq!(format_rmb_upper(1e18), "壹佰京元整");
+        assert_eq!(try_format_rmb_upper(2e19), None);
     }
 
     #[test]
