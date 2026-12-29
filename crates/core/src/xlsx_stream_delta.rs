@@ -1164,12 +1164,12 @@ fn worksheet_inner(
     } = changes;
     let mut shared_state = SharedFormulaState::default();
     let mut axis_rows = std::mem::take(&mut styles.rows);
-    let (mut layout_rows, layout_cols) = match layout {
+    let (mut layout_rows, mut layout_cols) = match layout {
         Some(l) => (l.rows, l.cols),
         None => (BTreeMap::new(), BTreeMap::new()),
     };
-    let need_header_patch =
-        !styles.cols.is_empty() || !layout_cols.is_empty() || freeze_edit || page_edit;
+    crate::patch::layout_xml::merge_column_styles(&mut layout_cols, &styles.cols);
+    let need_header_patch = !layout_cols.is_empty() || freeze_edit || page_edit;
     let need_suffix_patch = sheet.merges_dirty || filter_xml.is_some() || page_edit;
     let mut additions: Option<(u32, u32, u32, u32)> = None;
     let merge_corners = sheet
@@ -1297,16 +1297,6 @@ fn worksheet_inner(
                 if let Some(header_bytes) = header.take() {
                     let mut hdr = std::str::from_utf8(&header_bytes)?.to_owned();
                     let root_qname = format!("{prefix}worksheet");
-                    if !styles.cols.is_empty() {
-                        let Ok(styled) = crate::patch::layout_xml::styled_columns_root(
-                            &hdr,
-                            &root_qname,
-                            &styles.cols,
-                        ) else {
-                            return Ok(false);
-                        };
-                        hdr = styled;
-                    }
                     if !layout_cols.is_empty() {
                         let Ok(updated) = crate::patch::layout_xml::apply_header_root(
                             &hdr,

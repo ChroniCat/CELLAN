@@ -3,6 +3,7 @@
 use crate::{
     Sheet,
     layout::{Axis, HiddenIndices},
+    xml_scope::UnqualifiedAttrs,
 };
 use anyhow::{Context, Result, ensure};
 use quick_xml::{NsReader, events::Event, name::ResolveResult};
@@ -43,6 +44,8 @@ pub(crate) struct Change {
     pub(crate) hidden: Option<bool>,
     pub(crate) level: Option<u8>,
     pub(crate) style: Option<Option<u16>>,
+    /// A size reset can retain a styled column without rewriting its native XF.
+    pub(crate) retain_styled_width: bool,
 }
 type Attrs = Vec<(&'static str, Option<String>)>;
 
@@ -174,7 +177,9 @@ impl Changes {
                 };
                 if let Some(size) = size {
                     for c in lo..=hi {
-                        out.cols.entry(c).or_default().size = Some(size);
+                        let col = out.cols.entry(c).or_default();
+                        col.size = Some(size);
+                        col.retain_styled_width = size.is_none() && s.col_styles.contains_key(&c);
                     }
                 }
             });
@@ -545,15 +550,6 @@ fn update_tag(raw: &str, attrs: &Attrs) -> Result<String> {
     Ok(out)
 }
 
-fn new_record(name: &str, row: bool, first: u32, last: u32, change: &Change) -> Result<String> {
-    let id = if row {
-        format!("r=\"{}\"", first + 1)
-    } else {
-        format!("min=\"{}\" max=\"{}\"", first + 1, last + 1)
-    };
-    update_tag(&format!("<{name} {id}/>"), &change.attrs(row))
-}
-
 type Edit = (Range<usize>, String);
 fn render(xml: &str, mut edits: Vec<Edit>) -> Result<String> {
     edits.sort_by_key(|(r, _)| (r.start, r.end));
@@ -584,19 +580,21 @@ pub(crate) fn styled_columns_root(
     root_name: &str,
     updates: &BTreeMap<u32, Option<u16>>,
 ) -> Result<String> {
-    let changes = updates
-        .iter()
-        .map(|(&col, &style)| {
-            (
-                col,
-                Change {
-                    style: Some(style),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect();
+    let mut changes = BTreeMap::new();
+    merge_column_styles(&mut changes, updates);
     columns(header, root_name, &changes)
+}
+
+/// Apply styles and dimensions in one pass. Resetting a custom width after
+/// writing the style separately can otherwise turn the visible column into
+/// a zero-width column in Excel.
+pub(crate) fn merge_column_styles(
+    changes: &mut BTreeMap<u32, Change>,
+    styles: &BTreeMap<u32, Option<u16>>,
+) {
+    for (&col, &style) in styles {
+        changes.entry(col).or_default().style = Some(style);
+    }
 }
 
 /// Remove non-standard child elements inside `<col ...>...</col>` (e.g. `<extLst/>`)
@@ -673,7 +671,7 @@ pub(crate) fn repair_column_bounds(header: &str) -> Result<String> {
         let mut retained = false;
         for col in group.children().filter(|n| named(*n, "col")) {
             let index = |name| {
-                col.attribute(name)
+                col.unqualified_attr(name)
                     .and_then(|v| v.parse::<u32>().ok())
                     .unwrap_or(0)
             };
@@ -685,7 +683,7 @@ pub(crate) fn repair_column_bounds(header: &str) -> Result<String> {
             retained = true;
             if last > crate::sync::MAX_COLS {
                 group_edits.push((
-                    col.attribute_node("max").unwrap().range_value(),
+                    col.unqualified_attr_node("max").unwrap().range_value(),
                     crate::sync::MAX_COLS.to_string(),
                 ));
             }
@@ -704,6 +702,14 @@ pub(crate) fn repair_column_bounds(header: &str) -> Result<String> {
 
 fn columns(header: &str, root_name: &str, changes: &BTreeMap<u32, Change>) -> Result<String> {
     patch_columns(header, root_name, changes, false)
+}
+
+fn set_inherited_width(attrs: &mut Attrs, default_width: &str) {
+    // A width reset already supplied a deletion. Replace it instead of
+    // appending a duplicate instruction for the same attribute.
+    attrs.retain(|(name, _)| *name != "width" && *name != "customWidth");
+    attrs.push(("width", Some(default_width.to_owned())));
+    attrs.push(("customWidth", None));
 }
 
 fn patch_columns(
@@ -725,7 +731,47 @@ fn patch_columns(
             && node.tag_name().namespace() == root.tag_name().namespace()
             && node.tag_name().name() == local
     };
+    // Excel interprets a style-only <col> with omitted width as hidden. Use
+    // the sheet's *declared* default, not a width inferred from nearby spans.
+    // 8.43 is the standard width recognized by the loader (72 logical px).
+    let mut default_width = root
+        .children()
+        .find(|n| name(*n, "sheetFormatPr"))
+        .and_then(|n| n.unqualified_attr("defaultColWidth"))
+        .filter(|s| s.parse::<f32>().is_ok_and(|w| w.is_finite() && w > 0.0))
+        .unwrap_or("8.43");
     let groups: Vec<_> = root.children().filter(|n| name(*n, "cols")).collect();
+    // A style-only overlay can overlap earlier dimensions. On this uncommon
+    // path use the loader's half-open runs, without expanding whole columns.
+    let mut widths = crate::merges::ColumnRuns::default();
+    if unordered {
+        for group in &groups {
+            for col in group.children().filter(|n| name(*n, "col")) {
+                let Some(width) = col.unqualified_attr("width")
+                    .filter(|s| s.parse::<f32>().is_ok_and(|w| w.is_finite() && w > 0.0))
+                else {
+                    continue;
+                };
+                let first = col.unqualified_attr("min").context("列区间缺少编号")?.parse::<u32>()?;
+                let last = col.unqualified_attr("max").context("列区间缺少编号")?.parse::<u32>()?;
+                ensure!(first > 0 && first <= last && last <= crate::sync::MAX_COLS, "无效的列区间");
+                if first == 1 && last == crate::sync::MAX_COLS {
+                    default_width = width;
+                } else {
+                    widths.assign(first - 1, last, width);
+                }
+            }
+        }
+    }
+    let width_at = |c| widths.at(c).unwrap_or(default_width);
+    let new_column = |name: &str, c: u32, ch: &Change| {
+        let mut attrs = ch.attrs(false);
+        if ch.style.flatten().is_some() && ch.size.flatten().is_none() && ch.hidden != Some(true) {
+            set_inherited_width(&mut attrs, default_width);
+        }
+        let number = c + 1;
+        update_tag(&format!(r#"<{name} min="{number}" max="{number}"/>"#), &attrs)
+    };
     let mut todo = changes.iter().peekable();
     let mut edits = Vec::new();
     let mut previous = None;
@@ -740,9 +786,11 @@ fn patch_columns(
             .next()
             .unwrap();
         let col_name = qualified(group_name, "col");
+        let group_start = edits.len();
+        let mut kept_column = false;
         for col in group.children().filter(|n| name(*n, "col")) {
             let index = |attr: &str| -> Result<u32> {
-                col.attribute(attr)
+                col.unqualified_attr(attr)
                     .context("列区间缺少编号")?
                     .parse::<u32>()?
                     .checked_sub(1)
@@ -759,10 +807,11 @@ fn patch_columns(
             let mut before = String::new();
             while let Some((&c, ch)) = todo.next_if(|(c, _)| !unordered && **c < first) {
                 if ch.needs_record() {
-                    before.push_str(&new_record(&col_name, false, c, c, ch)?);
+                    before.push_str(&new_column(&col_name, c, ch)?);
                 }
             }
             if !before.is_empty() {
+                kept_column = true;
                 edits.push((range.start..range.start, before));
             }
             let mut pieces: Vec<(u32, u32, Option<&Change>)> = Vec::new();
@@ -779,6 +828,7 @@ fn patch_columns(
                 if let Some((_, end, Some(prior))) = pieces.last_mut()
                     && *end + 1 == c
                     && *prior == ch
+                    && (!unordered || width_at(*end) == width_at(c))
                 {
                     *end = c;
                 } else {
@@ -787,6 +837,7 @@ fn patch_columns(
                 next = c + 1;
             }
             if pieces.is_empty() {
+                kept_column = true;
                 continue;
             }
             if next <= last {
@@ -810,8 +861,9 @@ fn patch_columns(
                 // binary export. A vacated column should inherit the sheet width.
                 let clearing_width = ch.is_some_and(|v| v.size == Some(None));
                 let unhiding_zero = ch.is_some_and(|v| v.hidden == Some(false) && v.size.is_none())
-                    && col.attribute("width").and_then(|v| v.parse::<f32>().ok()) == Some(0.0);
-                if clearing_width || unhiding_zero {
+                    && col.unqualified_attr("width").and_then(|v| v.parse::<f32>().ok()) == Some(0.0);
+                let clearing_style = ch.is_some_and(|v| v.style == Some(None));
+                if clearing_width || unhiding_zero || clearing_style {
                     if unhiding_zero {
                         attrs.push(("width", None));
                         attrs.push(("customWidth", None));
@@ -826,15 +878,19 @@ fn patch_columns(
                     {
                         continue;
                     }
-                    // Clearing a visible, styled column's explicit size preserves the
-                    // ordinary OOXML inheritance. A truly zero-width hidden column
-                    // needs a visible width when the user explicitly unhides it.
-                    if unhiding_zero
-                        && let Some((_, width)) = attrs.iter_mut().find(|(key, _)| *key == "width")
-                    {
-                        *width = root.children().find(|n| name(*n, "sheetFormatPr"))
-                            .and_then(|n| n.attribute("defaultColWidth")).map(str::to_owned);
-                    }
+                }
+                let missing_width = clearing_width
+                    || (col.unqualified_attr("width").is_none() && ch.is_some_and(|v| v.size.is_none()));
+                if unhiding_zero
+                    || (missing_width && ch.is_some_and(|v| {
+                        let hidden = v.hidden.unwrap_or_else(|| {
+                            matches!(col.unqualified_attr("hidden"), Some("1" | "true"))
+                        });
+                        !hidden && (v.retain_styled_width || v.style.is_some() || v.hidden == Some(false))
+                    }))
+                {
+                    let inherited = if clearing_width { default_width } else { width_at(a) };
+                    set_inherited_width(&mut attrs, inherited);
                 }
                 if a != first {
                     attrs.push(("min", Some((a + 1).to_string())));
@@ -845,9 +901,17 @@ fn patch_columns(
                 text.push_str(&update_tag(tag, &attrs)?);
                 text.push_str(tail);
             }
+            kept_column |= !text.is_empty();
             if text != header[range.clone()] {
                 edits.push((range, text));
             }
+        }
+        if !kept_column && edits.len() > group_start && group.attributes().len() == 0
+            && group.children().all(|n| name(n, "col") || (n.is_text() && n.text().is_none_or(|s| s.trim().is_empty())))
+        {
+            edits.truncate(group_start);
+            edits.push((gr, String::new()));
+            continue;
         }
         final_group = Some((gr, open_end, group_name, col_name));
     }
@@ -858,7 +922,7 @@ fn patch_columns(
         .unwrap_or_else(|| qualified(root_name, "col"));
     for (&c, ch) in todo {
         if !covered.contains(&c) && ch.needs_record() {
-            append.push_str(&new_record(&col_name, false, c, c, ch)?);
+            append.push_str(&new_column(&col_name, c, ch)?);
         }
     }
     if !append.is_empty() {
@@ -909,7 +973,7 @@ pub(crate) fn update_row_tag(tag: &str, change: &Change) -> Result<String> {
 }
 
 pub(crate) fn new_row_record(row_name: &str, r: u32, change: &Change) -> Result<String> {
-    new_record(row_name, true, r, r, change)
+    update_tag(&format!("<{row_name} r=\"{}\"/>", r + 1), &change.attrs(true))
 }
 
 pub(super) fn apply(xml: &str, changes: &Changes) -> Result<String> {
@@ -968,7 +1032,7 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
                         let mut body = String::new();
                         for (&r, ch) in rows {
                             if ch.needs_record() {
-                                body.push_str(&new_record(&row_name, true, r, r, ch)?);
+                                body.push_str(&new_row_record(&row_name, r, ch)?);
                             }
                         }
                         if body.is_empty() {
@@ -1013,7 +1077,7 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
                     pos = end;
                     while let Some((&i, ch)) = rows.next_if(|(i, _)| !unordered && **i < r) {
                         if ch.needs_record() {
-                            out.push_str(&new_record(row_name, true, i, i, ch)?);
+                            out.push_str(&new_row_record(row_name, i, ch)?);
                         }
                     }
                     let change = if unordered {
@@ -1040,7 +1104,7 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
                 let row_name = data.as_ref().unwrap();
                 for (&r, ch) in rows {
                     if !covered.contains(&r) && ch.needs_record() {
-                        out.push_str(&new_record(row_name, true, r, r, ch)?);
+                        out.push_str(&new_row_record(row_name, r, ch)?);
                     }
                 }
                 out.push_str(&xml[start..]);
@@ -1177,6 +1241,191 @@ pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8
 mod tests {
     use super::*;
     const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+    #[test]
+    fn column_styles_keep_visible_standard_width_and_preserve_neighbor_dimensions() {
+        // Excel reads an absent width as zero on a styled col, even with hidden unset.
+        let fresh =
+            styled_columns("<worksheet>", &BTreeMap::from([(3, Some(1))])).unwrap() + "</worksheet>";
+        let doc = roxmltree::Document::parse(&fresh).unwrap();
+        let col = doc.descendants().find(|n| n.has_tag_name("col")).unwrap();
+        let width = col.unqualified_attr("width").unwrap().parse().unwrap();
+        assert_eq!(
+            crate::layout::col_width_to_px(width),
+            crate::layout::DEFAULT_COL_W
+        );
+        assert!(col.unqualified_attr("customWidth").is_none());
+
+        let header = r#"<x:worksheet xmlns:x="urn:s" xmlns:e="urn:other"><e:sheetFormatPr defaultColWidth="40"/><x:sheetFormatPr e:defaultColWidth="32" defaultColWidth="11.75"/><x:cols><x:col min="2" max="4" style="3" e:width="54"/><x:col min="5" max="5" width="19.5" customWidth="1"/><x:col min="6" max="6" width="0" hidden="1"/><x:col min="7" max="7" style="2"/></x:cols>"#;
+        let updates = BTreeMap::from([
+            (0, Some(1)),
+            (2, Some(1)),
+            (4, Some(1)),
+            (5, Some(1)),
+            (6, None),
+            (7, Some(1)),
+        ]);
+        let xml = styled_columns_root(header, "x:worksheet", &updates).unwrap() + "</x:worksheet>";
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let cols: BTreeMap<_, _> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name(("urn:s", "col")))
+            .map(|n| (n.unqualified_attr("min").unwrap(), n))
+            .collect();
+        assert_eq!(cols.len(), 7);
+        for id in ["1", "3", "8"] {
+            assert_eq!(cols[id].unqualified_attr("width"), Some("11.75"));
+            assert!(cols[id].unqualified_attr("customWidth").is_none());
+        }
+        for id in ["2", "3", "4"] {
+            assert_eq!(cols[id].attribute(("urn:other", "width")), Some("54"));
+        }
+        for id in ["2", "4"] {
+            assert_eq!(cols[id].unqualified_attr("width"), None);
+            assert_eq!(cols[id].unqualified_attr("style"), Some("3"));
+        }
+        assert_eq!(cols["5"].unqualified_attr("width"), Some("19.5"));
+        assert_eq!(cols["5"].unqualified_attr("customWidth"), Some("1"));
+        assert_eq!(cols["6"].unqualified_attr("width"), Some("0"));
+        assert_eq!(cols["6"].unqualified_attr("hidden"), Some("1"));
+        assert!(!cols.contains_key("7"));
+    }
+
+    #[test]
+    fn simultaneous_style_and_default_width_survive_native_save_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("styled-width.xlsx");
+        let mut wb = crate::Workbook::new_blank();
+        wb.sheets[0].cols.set(4, 165.0);
+        wb.sheets[0].layout_dirty = true;
+        wb.sheets[0].set(
+            1,
+            4,
+            crate::Cell {
+                formula: None,
+                value: crate::Value::Number(0.32),
+            },
+        );
+        crate::xlsx::save(&path, &wb).unwrap();
+        let part = crate::patch::sheet_targets(&path).unwrap()["Sheet1"].clone();
+        let mut wb = crate::xlsx::load(&path).unwrap();
+        assert_eq!(wb.sheets[0].cols.size(4), 165.0);
+        let mut bold = wb.styles.get(0).clone();
+        bold.bold = true;
+        let sid = wb.styles.intern(bold);
+        wb.sheets[0].cols.set(4, crate::layout::DEFAULT_COL_W);
+        wb.sheets[0].layout_dirty = true;
+        wb.sheets[0].col_styles.insert(4, sid);
+        wb.sheets[0].col_styles_dirty = true;
+        for pass in 0..4 {
+            if pass == 1 || pass == 2 {
+                wb.sheets[0].cols.set(
+                    4,
+                    if pass == 1 {
+                        165.0
+                    } else {
+                        crate::layout::DEFAULT_COL_W
+                    },
+                );
+                wb.sheets[0].layout_dirty = true;
+            }
+            let expected = if pass == 1 {
+                165.0
+            } else {
+                crate::layout::DEFAULT_COL_W
+            };
+            let receipt = crate::xlsx::save_atomic_with_receipt(&path, &wb).unwrap();
+            receipt.adopt_document(&mut wb, &path, true);
+            let raw = String::from_utf8(crate::xlsx::read_part(&path, &part).unwrap()).unwrap();
+            let doc = roxmltree::Document::parse(&raw).unwrap();
+            let col = doc
+                .descendants()
+                .find(|n| n.has_tag_name((NS, "col")) && n.unqualified_attr("min") == Some("5"))
+                .unwrap();
+            assert!(
+                col.unqualified_attr("style")
+                    .unwrap()
+                    .parse::<u16>()
+                    .unwrap()
+                    > 0
+            );
+            let width = col
+                .unqualified_attr("width")
+                .unwrap()
+                .parse::<f32>()
+                .unwrap();
+            assert_eq!(crate::layout::col_width_to_px(width), expected);
+            assert_eq!(col.unqualified_attr("customWidth") == Some("1"), pass == 1);
+            assert_ne!(col.unqualified_attr("hidden"), Some("1"));
+            let (back, diag) = crate::xlsx::load_diag(&path).unwrap();
+            assert!(diag.is_complete(), "{:?}", diag.problems);
+            assert_eq!(back.sheets[0].cols.size(4), expected);
+            assert!(back.styles.get(back.sheets[0].col_styles[&4]).bold);
+            wb = back;
+            wb.sheets[0].set(
+                2,
+                4,
+                crate::Cell {
+                    formula: None,
+                    value: crate::Value::Number(f64::from(pass)),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn styled_column_overlaps_keep_native_width_and_last_style_removal_has_no_empty_group() {
+        let header = r#"<worksheet xmlns:e="urn:vendor"><sheetFormatPr defaultColWidth="12" e:defaultColWidth="42"/><cols><col min="1" max="16384" width="20" customWidth="1"/><col min="6" max="6" width="16" e:width="34" e:min="2"/><col min="5" max="6" style="1"/></cols>"#;
+        let styled = styled_columns(header, &BTreeMap::from([(4, Some(2)), (5, Some(2))])).unwrap()
+            + "</worksheet>";
+        let doc = roxmltree::Document::parse(&styled).unwrap();
+        let cols: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("col"))
+            .collect();
+        for (key, width) in [("5", "20"), ("6", "16")] {
+            let last = cols
+                .iter()
+                .rev()
+                .find(|c| c.unqualified_attr("min") == Some(key))
+                .unwrap();
+            assert_eq!(last.unqualified_attr("max"), Some(key));
+            assert_eq!(last.unqualified_attr("width"), Some(width));
+            assert_eq!(last.unqualified_attr("style"), Some("2"));
+        }
+        let layout = crate::merges::parse_layout_with_dxfs(
+            r#"<worksheet xmlns:e="urn:vendor"><sheetFormatPr defaultColWidth="12" e:defaultColWidth="42"/><cols><col min="6" max="6" width="16" e:width="34" e:min="2"/></cols><sheetData/></worksheet>"#,
+            &[],
+        );
+        assert_eq!(
+            layout.col_default,
+            Some(crate::layout::col_width_to_px(12.0))
+        );
+        assert_eq!(
+            layout.col_widths,
+            vec![(5, crate::layout::col_width_to_px(16.0))]
+        );
+
+        let only = r#"<worksheet><cols><col min="1" max="1" style="2"/></cols>"#;
+        assert_eq!(
+            styled_columns(only, &BTreeMap::from([(0, None)])).unwrap(),
+            "<worksheet>"
+        );
+        let replaced =
+            styled_columns(only, &BTreeMap::from([(0, None), (1, Some(3))])).unwrap() + "</worksheet>";
+        let doc = roxmltree::Document::parse(&replaced).unwrap();
+        assert_eq!(
+            doc.descendants().filter(|n| n.has_tag_name("cols")).count(),
+            1
+        );
+        let cols: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("col"))
+            .collect();
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].unqualified_attr("min"), Some("2"));
+        assert_eq!(cols[0].unqualified_attr("style"), Some("3"));
+    }
 
     #[test]
     fn wide_outline_layout_diff_only_emits_changed_columns() {

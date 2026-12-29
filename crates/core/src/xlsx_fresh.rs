@@ -8283,6 +8283,12 @@ fn try_parallel_rebuild_from_clean_shell(
     let mut header = cached_shell[..sd_pos].to_owned();
     let mut footer = cached_shell[sd_pos + sd_empty.len()..].to_owned();
 
+    let handled_layout = sheet.layout_dirty;
+    let mut layout_cols = if handled_layout {
+        crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &src.layout).cols
+    } else {
+        BTreeMap::new()
+    };
     if sheet.col_styles_dirty {
         header = crate::patch::layout_xml::repair_column_bounds(&header)?;
         header = crate::patch::layout_xml::strip_col_children(&header)?;
@@ -8305,21 +8311,10 @@ fn try_parallel_rebuild_from_clean_shell(
                 col_updates.insert(c, Some(xf));
             }
         }
-        if !col_updates.is_empty() {
-            header = crate::patch::layout_xml::styled_columns_root(&header, root_qname, &col_updates)?;
-        }
+        crate::patch::layout_xml::merge_column_styles(&mut layout_cols, &col_updates);
     }
-
-    let handled_layout = sheet.layout_dirty;
-    if sheet.layout_dirty {
-        let layout_changes = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &src.layout);
-        if !layout_changes.cols.is_empty() {
-            header = crate::patch::layout_xml::apply_header_root(
-                &header,
-                root_qname,
-                &layout_changes.cols,
-            )?;
-        }
+    if !layout_cols.is_empty() {
+        header = crate::patch::layout_xml::apply_header_root(&header, root_qname, &layout_cols)?;
     }
 
     header = update_dimension_in_header(&header, root_qname, sheet_styled_bounds(sheet));
@@ -8554,15 +8549,11 @@ fn write_rebuilt_sheet(
         };
         col_xf_map.insert(c, xf);
     }
-    if !col_updates.is_empty() {
-        header =
-            crate::patch::layout_xml::styled_columns_root(&header, &scanned.root_qname, &col_updates)?;
-    }
 
     let has_color_filter = super::worksheet_filter(sheet).is_some_and(|f| f.has_any_color_filter());
     let handled_filter = sheet.filter_dirty && !has_color_filter;
     let handled_layout = sheet.layout_dirty;
-    let layout_changes = if handled_layout || handled_filter {
+    let mut layout_changes = if handled_layout || handled_filter {
         if let Some(s) = src {
             crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &s.layout)
         } else {
@@ -8571,6 +8562,7 @@ fn write_rebuilt_sheet(
     } else {
         crate::patch::layout_xml::Changes::default()
     };
+    crate::patch::layout_xml::merge_column_styles(&mut layout_changes.cols, &col_updates);
     if !layout_changes.cols.is_empty() {
         header = crate::patch::layout_xml::apply_header_root(
             &header,

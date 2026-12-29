@@ -251,11 +251,15 @@ pub(crate) fn parse_layout_with_filter_range(
 
 /// 先按属性合并半开列区间。每个边界最多保存一次，重叠的整表定义不会逐条展开。
 #[derive(Default)]
-struct ColumnRuns<T>(std::collections::BTreeMap<u32, Option<T>>);
+pub(crate) struct ColumnRuns<T>(std::collections::BTreeMap<u32, Option<T>>);
 
 impl<T: Copy> ColumnRuns<T> {
-    fn assign(&mut self, start: u32, end: u32, value: T) {
-        let rest = self.0.range(..=end).next_back().and_then(|(_, v)| *v);
+    pub(crate) fn at(&self, index: u32) -> Option<T> {
+        self.0.range(..=index).next_back().and_then(|(_, v)| *v)
+    }
+
+    pub(crate) fn assign(&mut self, start: u32, end: u32, value: T) {
+        let rest = self.at(end);
         while let Some((&at, _)) = self.0.range(start..end).next() {
             self.0.remove(&at);
         }
@@ -547,12 +551,12 @@ pub(crate) fn parse_layout_with_palettes(
                         let key = a.key.as_ref();
                         let val = attr_cow(a.value.as_ref());
                         match key {
-                            k if k == "min" || k.ends_with(":min") => min = val.parse().unwrap_or(0),
-                            k if k == "max" || k.ends_with(":max") => max = val.parse().unwrap_or(0),
-                            k if k == "width" || k.ends_with(":width") => {
+                            "min" => min = val.parse().unwrap_or(0),
+                            "max" => max = val.parse().unwrap_or(0),
+                            "width" => {
                                 width = val.parse().unwrap_or(0.0);
                             }
-                            k if k == "customWidth" || k.ends_with(":customWidth") => {
+                            "customWidth" => {
                                 custom = val == "1" || val.eq_ignore_ascii_case("true");
                             }
                             "hidden" => hidden = val == "1" || val.eq_ignore_ascii_case("true"),
@@ -609,7 +613,7 @@ pub(crate) fn parse_layout_with_palettes(
                                 default_row_ht = pt;
                                 out.row_default = Some(crate::layout::pt_to_px(pt));
                             }
-                        } else if key == "defaultColWidth" || key.ends_with(":defaultColWidth") {
+                        } else if key == "defaultColWidth" {
                             let v = attr_cow(a.value.as_ref());
                             if let Ok(w) = v.parse::<f32>()
                                 && w.is_finite()
