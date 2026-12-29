@@ -12387,6 +12387,57 @@ impl UndoStack {
         }
     }
 
+    /// Keep each sheet’s sparse axis defaults and exact style masks in one
+    /// history entry. A no-op on the active sheet must not mask a changed sibling.
+    pub fn commit_grouped_styles(
+        &mut self,
+        label: &str,
+        before: &[(usize, Sheet)],
+        after: &crate::Workbook,
+        focus: (usize, u32, u32),
+    ) -> Option<(u64, crate::tx::TxEffects)> {
+        let mut changed = Vec::new();
+        let mut bytes = 0usize;
+        let mut parts = Vec::new();
+        for (si, sheet) in before {
+            if let Some((part, size)) = CowBatchAction::from_sheets_with(
+                label.into(),
+                *si,
+                sheet,
+                &after.sheets[*si],
+                focus,
+                self.site,
+                None,
+            ) {
+                changed.push(*si);
+                bytes = bytes.saturating_add(size);
+                parts.push(part);
+            }
+        }
+        if !parts.is_empty() {
+            let mut action = Box::new(parts.remove(0));
+            if !parts.is_empty() {
+                bytes =
+                    bytes.saturating_add(parts.capacity() * std::mem::size_of::<CowBatchAction>());
+                action.extra_sheets = parts;
+            }
+            self.push_prepared_cow_batch(PreparedCowBatch { action, bytes });
+        }
+        let id = self.top_undo_id().filter(|_| !changed.is_empty())?;
+        let recalc = if after.precision_as_displayed {
+            crate::tx::RecalcScope::Full
+        } else {
+            crate::tx::RecalcScope::None
+        };
+        let effects = crate::tx::TxEffects {
+            invalidate_deps: after.precision_as_displayed,
+            recalc,
+            touched_sheets: changed,
+            ..Default::default()
+        };
+        Some((id, effects))
+    }
+
     /// Push a `PreparedCowBatch` whose CoW diff and forked-page accounting were built off-thread.
     pub fn push_prepared_cow_batch(&mut self, mut batch: PreparedCowBatch) {
         if batch.action.by_site == 0 {

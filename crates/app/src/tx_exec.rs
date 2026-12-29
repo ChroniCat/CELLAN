@@ -2609,6 +2609,21 @@ impl SheetApp {
         )
     }
 
+    /// An offline grouped style change can contain row/column defaults as
+    /// well as sparse explicit overrides. Record only the sheets that changed.
+    pub(crate) fn commit_grouped_styles_tx(
+        &mut self,
+        label: &str,
+        before: &[(usize, sheetcore::Sheet)],
+        focus: (usize, u32, u32),
+    ) -> Option<(u64, Vec<usize>)> {
+        let (id, effects) = self
+            .undo
+            .commit_grouped_styles(label, before, &self.wb, focus)?;
+        self.apply_tx_effects(label, &effects);
+        Some((id, effects.touched_sheets))
+    }
+
     /// Commit a large single-sheet CoW batch (`before_sheet` vs live `self.wb.sheet(sheet_idx)`)
     /// through the unified app commit funnel, returning `None` with zero side effects when
     /// `before_sheet` and the live sheet have no differences.

@@ -11777,6 +11777,15 @@ impl cell_edit_ops::CellStyleHost for SheetApp {
         SheetApp::record_deltas(self, label, deltas);
     }
 
+    fn commit_grouped_styles_tx(
+        &mut self,
+        label: &str,
+        before: &[(usize, sheetcore::Sheet)],
+        focus: (usize, u32, u32),
+    ) -> Option<(u64, Vec<usize>)> {
+        SheetApp::commit_grouped_styles_tx(self, label, before, focus)
+    }
+
     fn commit_cow_batch_tx(
         &mut self,
         label: &str,

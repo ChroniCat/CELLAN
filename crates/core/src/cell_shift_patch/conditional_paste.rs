@@ -1533,10 +1533,25 @@ impl ConditionalPastePatch {
         wb.dirty = true;
     }
     pub fn is_empty(&self) -> bool {
+        self.cells.is_empty() && self.no_metadata_changes()
+    }
+
+    /// Only ordinary cell values, formulas or cell styles. A cut, reorder,
+    /// declaration or object update has its own acknowledgement requirements.
+    pub fn is_plain_cell_edit(&self) -> bool {
+        !self.cells.is_empty()
+            && !self.cut
+            && !self.rich_edit
+            && self.reorder.is_none()
+            && self.move_range.is_none()
+            && !self.needs_dynamic_array_sync()
+            && self.no_metadata_changes()
+    }
+
+    fn no_metadata_changes(&self) -> bool {
         self.images.is_empty()
             && !self.needs_arrays_links_gen13()
             && self.references.is_empty()
-            && self.cells.is_empty()
             && self.sheets.iter().all(|s| {
                 s.table_edit.is_none()
                     && s.rules.is_none()

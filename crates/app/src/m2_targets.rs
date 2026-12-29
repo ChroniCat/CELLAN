@@ -4,8 +4,37 @@ use crate::{SheetApp, test_env::TestEnv};
 use eframe::egui;
 use sheetcore::{Cell, Sheet, Value, Workbook, xlsx};
 
+mod grouped;
 mod internal_refresh;
 mod room;
+
+#[cfg(test)]
+fn select_all_sheets(a: &mut SheetApp, ctx: &egui::Context) {
+    use crate::ctx_menu_ops::CtxAct;
+    let visible: Vec<_> =
+        a.wb.sheets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, sh)| (!sh.is_hidden()).then_some(i))
+            .collect();
+    assert!(visible.len() > 1);
+    let current = a.sheet_idx;
+    assert!(
+        a.tab_ctx_menu_rows(current)
+            .iter()
+            .any(|item| item.act == Some(CtxAct::SelectAllSheets) && item.enabled)
+    );
+    a.ctx_menu_run(CtxAct::SelectAllSheets, current, ctx);
+    assert_eq!(a.sheet_idx, current);
+    assert_eq!(
+        a.interaction
+            .selected_sheets
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        visible
+    );
+}
 
 #[cfg(test)]
 fn fixture(tag: &str) -> TestEnv {

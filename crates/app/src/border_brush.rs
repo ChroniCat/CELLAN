@@ -57,39 +57,35 @@ impl SheetApp {
         let top = r1.checked_sub(1);
         let bottom = (r2 < 1_048_575).then_some(r2 + 1);
         // Both adjoining cells can carry a shared edge. Erase it in one undo transaction.
-        let previous = (
-            self.sel,
-            self.sel_end,
-            self.interaction.nav_rect.take(),
-            std::mem::take(&mut self.doc.view.extra_sel),
-        );
-        self.sel = (r1, c1);
-        self.sel_end = (r2, c2);
-        for (i, strip) in [
-            left.map(|c| (r1, c, r2, c)),
-            right.map(|c| (r1, c, r2, c)),
-            top.map(|r| (r, c1, r, c2)),
-            bottom.map(|r| (r, c1, r, c2)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if side.is_some_and(|selected| selected != i) {
-                continue;
-            }
-            if let Some((top, left, bottom, right)) = strip {
-                let sh = self.wb.sheet(self.sheet_idx);
-                for r in top..=bottom {
-                    for c in left..=right {
-                        let opposing = self.wb.styles.get(sh.style_of(r, c)).border[i ^ 1];
-                        if opposing.style != 0 && opposing != pen {
-                            self.doc.view.extra_sel.push((r, c, r, c));
+        let project = |wb: &sheetcore::Workbook, sheet: usize| {
+            let mut rects = vec![(r1, c1, r2, c2)];
+            for (i, strip) in [
+                left.map(|c| (r1, c, r2, c)),
+                right.map(|c| (r1, c, r2, c)),
+                top.map(|r| (r, c1, r, c2)),
+                bottom.map(|r| (r, c1, r, c2)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if side.is_some_and(|selected| selected != i) {
+                    continue;
+                }
+                if let Some((top, left, bottom, right)) = strip {
+                    let sh = wb.sheet(sheet);
+                    for r in top..=bottom {
+                        for c in left..=right {
+                            let opposing = wb.styles.get(sh.style_of(r, c)).border[i ^ 1];
+                            if opposing.style != 0 && opposing != pen {
+                                rects.push((r, c, r, c));
+                            }
                         }
                     }
                 }
             }
-        }
-        self.apply_style_xy(move |st, r, c| {
+            rects
+        };
+        let paint = move |st: &mut sheetcore::style::CellStyle, r: u32, c: u32| {
             if c < c1 {
                 st.border[1] = pen;
             } else if c > c2 {
@@ -110,7 +106,25 @@ impl SheetApp {
                     }
                 }
             }
-        });
+        };
+        let grouped = crate::cell_edit_ops::grouped_extra_sheets(
+            &self.wb, &self.interaction.selected_sheets, self.sheet_idx,
+        ).next().is_some();
+        if grouped {
+            crate::cell_edit_ops::apply_grouped_styles(self, &paint, None, Some(&project));
+            return;
+        }
+        // Preserve the existing single-sheet transaction and room protocol.
+        let mut rects = project(&self.wb, self.sheet_idx);
+        let previous = (
+            self.sel,
+            self.sel_end,
+            self.interaction.nav_rect.take(),
+            std::mem::replace(&mut self.doc.view.extra_sel, rects.split_off(1)),
+        );
+        self.sel = (r1, c1);
+        self.sel_end = (r2, c2);
+        self.apply_style_xy(paint);
         (self.sel, self.sel_end, self.interaction.nav_rect, self.doc.view.extra_sel) = previous;
     }
 }
