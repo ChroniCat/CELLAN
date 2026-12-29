@@ -1107,7 +1107,9 @@ fn rewrite_anchorarray_to_spill(text: &str) -> std::borrow::Cow<'_, str> {
                     if !inner.is_empty() {
                         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
                         buf.push_str(&text[copied..i]);
-                        buf.push_str(inner);
+                        // The formula grammar accepts a direct reference before '#'.
+                        // Keep the definition itself intact when an Office save drops hints.
+                        buf.push_str(&refs::name_reference_targets(inner));
                         buf.push('#');
                         copied = j + 1;
                         i = j + 1;

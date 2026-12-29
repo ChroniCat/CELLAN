@@ -674,7 +674,7 @@ fn build_fresh_package_xmls(
             }
             crate::patch::append_user_name_xml(
                 &mut defs, "", name, *local, text, wb.is_name_hidden(name, *local), &formula_names,
-            );
+            )?;
         }
         let manual_hidden: BTreeMap<String, Vec<(u32, u32)>> = crate::patch::manual_hidden_payload(wb);
         if !manual_hidden.is_empty() {

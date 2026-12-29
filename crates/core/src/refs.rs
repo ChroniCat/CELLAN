@@ -5437,10 +5437,74 @@ fn name_missing_anchor(reference: &[u8], index: usize) -> bool {
 }
 
 pub(crate) enum NameAnchors<'a> {
-    /// Byte positions of the dollar signs added to the serialized expression.
+    /// Byte positions of generated caller qualifiers and inserted dollar signs.
     Save(&'a mut Vec<usize>),
     /// Positions validated against the exact serialized expression.
     Load(&'a [usize]),
+    /// Resolve a complete, fixed pair for consumers which require an address.
+    Address,
+}
+
+// Excel 16 can resolve a bare !$A$1 in the active sheet or return #REF! until
+// a full rebuild. INDIRECT uses the caller, but WPS 12 needs the direct
+// reference as a dependency when another sheet is edited. CHOOSE returns the
+// first reference without coercing ranges or blank cells into scalar values.
+const CALLER_PREFIX: &str = "CHOOSE(1,INDIRECT(\"";
+const CALLER_SEPARATOR: &[u8] = b"\"),";
+
+/// Match only an exact reference pair around the argument the scanner located.
+/// An external save may have removed our hint. Preserve such a CHOOSE as an
+/// ordinary formula and avoid nesting another one on subsequent writes.
+fn caller_choice_start(bytes: &[u8], separator_end: usize, address: &[u8], end: usize) -> Option<usize> {
+    let start = separator_end.checked_sub(CALLER_PREFIX.len() + address.len() + CALLER_SEPARATOR.len())?;
+    let text = &bytes[start..separator_end];
+    (bytes.get(end) == Some(&b')')
+        && !is_ident_before(bytes, start)
+        && text.strip_prefix(CALLER_PREFIX.as_bytes())?.strip_suffix(CALLER_SEPARATOR)? == address)
+        .then_some(start)
+}
+
+fn write_caller_reference(
+    bytes: &[u8], start: usize, end: usize, out: &mut Vec<u8>, added: &mut Vec<usize>,
+) {
+    let address = &bytes[start..end];
+    let existing = caller_choice_start(bytes, start, address, end).is_some()
+        && !(0..address.len()).any(|j| name_missing_anchor(address, j));
+    if !existing {
+        out.extend_from_slice(CALLER_PREFIX.as_bytes());
+        for (j, &byte) in address.iter().enumerate() {
+            if name_missing_anchor(address, j) {
+                out.push(b'$');
+            }
+            out.push(byte);
+        }
+        out.extend_from_slice(CALLER_SEPARATOR);
+        added.push(out.len());
+    }
+    out.push(b'!');
+    for (j, &byte) in address.iter().enumerate() {
+        if name_missing_anchor(address, j) {
+            added.push(out.len());
+            out.push(b'$');
+        }
+        out.push(byte);
+    }
+    if !existing {
+        out.push(b')');
+    }
+}
+
+/// F5 and spill syntax need an address, not the original expression. A host
+/// can retain the reference pair but drop the attributes which identify the
+/// authored formula. Never apply this projection to the stored definition.
+pub fn name_reference_targets(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if text.contains(CALLER_PREFIX)
+        && let Some(body) = defined_name_refs(text, NameAnchors::Address)
+    {
+        return Cow::Owned(body);
+    }
+    Cow::Borrowed(text)
 }
 
 /// OOXML defined names use an empty sheet qualifier for references
@@ -5592,22 +5656,31 @@ fn rewrite_references(
                         let reference = &b[i..r.end];
                         if let NameAnchors::Save(added) = anchors && !marked {
                             out.extend_from_slice(&b[copied_until..i]);
-                            out.push(b'!');
-                            for (j, &byte) in reference.iter().enumerate() {
-                                if name_missing_anchor(reference, j) {
-                                    added.push(out.len());
-                                    out.push(b'$');
-                                }
-                                out.push(byte);
-                            }
+                            write_caller_reference(b, i, r.end, out, added);
                             copied_until = r.end;
+                            changed = true;
+                        } else if let NameAnchors::Address = anchors
+                            && !(0..reference.len()).any(|j| name_missing_anchor(reference, j))
+                            && let Some(start) = caller_choice_start(b, i - usize::from(marked), reference, r.end)
+                            && start >= copied_until
+                        {
+                            out.extend_from_slice(&b[copied_until..start]);
+                            out.extend_from_slice(reference);
+                            copied_until = r.end + 1;
                             changed = true;
                         } else if let NameAnchors::Load(added) = anchors && marked
                             && !(0..reference.len()).any(|j| name_missing_anchor(reference, j))
                         {
                             // Only remove the empty sheet qualifier for a fixed
                             // address. Preserve imported Excel-relative names.
-                            out.extend_from_slice(&b[copied_until..i - 1]);
+                            let wrapper = if added.first() == Some(&(i - 1)) {
+                                *added = &added[1..];
+                                caller_choice_start(b, i - 1, reference, r.end)
+                                    .filter(|&start| start >= copied_until)
+                            } else {
+                                None
+                            };
+                            out.extend_from_slice(&b[copied_until..wrapper.unwrap_or(i - 1)]);
                             copied_until = i;
                             while let Some((&pos, rest)) = added.split_first()
                                 && (i..r.end).contains(&pos) && b[pos] == b'$'
@@ -5615,6 +5688,10 @@ fn rewrite_references(
                                 out.extend_from_slice(&b[copied_until..pos]);
                                 copied_until = pos + 1;
                                 *added = rest;
+                            }
+                            if wrapper.is_some() {
+                                out.extend_from_slice(&b[copied_until..r.end]);
+                                copied_until = r.end + 1;
                             }
                             changed = true;
                         }

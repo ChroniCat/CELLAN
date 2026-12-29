@@ -396,6 +396,7 @@ mod ui_png;
 
 use ui_icons::Icon;
 use files::FileTree;
+use sheetcore::refs::name_reference_targets;
 use sheetcore::sync::{Cursor, Peer};
 use egui::{Align2, Color32, FontId, Key, Rect, Sense, Stroke, Vec2};
 use sheetcore::{cell_name, col_label, Cell, Value, Workbook};
@@ -8753,7 +8754,7 @@ impl SheetApp {
             return Ok(());
         }
         if let Some((sh, body)) = self.resolve_defined_name_for_goto(&text) {
-            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&name_reference_targets(&body)) {
                 self.apply_goto_ranges(sheet_opt.or(sh), &ranges)?;
                 self.status = format!("已定位到名称「{text}」");
                 return Ok(());
@@ -8807,7 +8808,7 @@ impl SheetApp {
                 if sh.is_some() != local {
                     continue;
                 }
-                let Some((target_sh, a, b)) = self.parse_goto_target(body) else {
+                let Some((target_sh, a, b)) = self.parse_goto_target(&name_reference_targets(body)) else {
                     continue;
                 };
                 if target_sh.or(*sh).unwrap_or(self.sheet_idx) != self.sheet_idx {
@@ -8843,7 +8844,7 @@ impl SheetApp {
         }
         match pick {
             frame_pipeline::NameBoxPick::DefinedName { name, scope, body } => {
-                if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+                if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&name_reference_targets(&body)) {
                     if let Err(err) = self.apply_goto_ranges(sheet_opt.or(scope), &ranges) {
                         self.status = err;
                     } else {
@@ -8883,7 +8884,7 @@ impl SheetApp {
             return;
         }
         if let Some((sh, body)) = self.resolve_defined_name_for_goto(&text) {
-            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&body) {
+            if let Some((sheet_opt, ranges)) = self.parse_goto_targets(&name_reference_targets(&body)) {
                 let _ = self.apply_goto_ranges(sheet_opt.or(sh), &ranges);
                 return;
             }

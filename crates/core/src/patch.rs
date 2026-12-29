@@ -5789,8 +5789,8 @@ pub(crate) fn write_user_names_with_tables(
 
 // A workbook name such as A1 always uses row/column 1 in CELLAN cell formulas,
 // whereas list validation translates its unlocked axes from each rule's anchor.
-// Excel requires !$A$1 for the former. Keep only the positions of inserted '$'
-// characters, never a second copy of the formula. Ignore the hint whenever a
+// Store the positions of generated caller references ('!') and inserted '$'
+// characters, never a second copy of the expression. Ignore the hint whenever a
 // different writer changed the name, scope, body or positions.
 const NAME_ANCHORS_NS: &str = "urn:cellan:defined-name:1";
 
@@ -5817,7 +5817,9 @@ fn name_anchor_positions(node: roxmltree::Node<'_, '_>, name: &str, body: &str) 
     let mut positions = Vec::new();
     for s in list.split(',') {
         let pos = s.parse::<usize>().ok()?;
-        if body.as_bytes().get(pos) != Some(&b'$') || positions.last().is_some_and(|p| *p >= pos) {
+        if !matches!(body.as_bytes().get(pos), Some(b'$' | b'!'))
+            || positions.last().is_some_and(|p| *p >= pos)
+        {
             return None;
         }
         positions.push(pos);
@@ -5829,7 +5831,7 @@ fn name_anchor_positions(node: roxmltree::Node<'_, '_>, name: &str, body: &str) 
 pub(crate) fn append_user_name_xml(
     defs: &mut String, pfx: &str, name: &str, local: Option<usize>, text: &str,
     hidden: bool, names: &crate::FormulaNames,
-) {
+) -> Result<()> {
     use std::fmt::Write as _;
     let _ = write!(defs, "<{pfx}definedName name=\"{}\"", crate::xml_text::attr(name));
     if let Some(si) = local {
@@ -5846,6 +5848,12 @@ pub(crate) fn append_user_name_xml(
         &body, crate::refs::NameAnchors::Save(&mut added),
     ) {
         body = std::borrow::Cow::Owned(stored);
+        // Excel 16 opens 8,191 UTF-16 units of name text and refuses 8,192.
+        // Check the exported expression, including the caller references.
+        anyhow::ensure!(
+            body.len() < 8192 || body.encode_utf16().take(8192).count() < 8192,
+            "工作簿名称“{name}”转换后的公式超过 8191 个字符，无法兼容 Excel。请缩短公式后再保存"
+        );
     }
     if !added.is_empty() {
         let mut list = String::new();
@@ -5863,6 +5871,7 @@ pub(crate) fn append_user_name_xml(
         );
     }
     let _ = write!(defs, ">{}</{pfx}definedName>", crate::xml_text::text(&body));
+    Ok(())
 }
 
 pub(crate) fn write_user_names_with_tables_and_hidden(
@@ -5874,20 +5883,18 @@ pub(crate) fn write_user_names_with_tables_and_hidden(
     let previous = read_defined_names(path);
     let prev_names: std::collections::HashSet<&str> =
         previous.iter().map(|(name, _, _)| name.as_str()).collect();
-    rewrite_zip_where(path, |n| n == "xl/workbook.xml", |n, buf| {
-        if n != "xl/workbook.xml" {
-            return buf;
-        }
-        let Ok(xml) = crate::xlsx::patch_xml_text(&buf, "xl/workbook.xml") else { return buf };
+    rewrite_zip_borrowed(path, |n| n == "xl/workbook.xml", |n, buf| {
+        let xml = crate::xlsx::patch_xml_text(buf, n)?;
         let x = strip_defined_names_where(&xml, |name, _, _| prev_names.contains(name));
         let pfx = workbook_ns_prefix(&x);
         let mut defs = String::new();
         for (name, local, text) in names {
             let hidden = crate::model::Workbook::is_solver_hidden_name(name, *local)
                 || hidden_names.contains(&(name.to_ascii_lowercase(), *local));
-            append_user_name_xml(&mut defs, &pfx, name, *local, text, hidden, formula_names);
+            append_user_name_xml(&mut defs, &pfx, name, *local, text, hidden, formula_names)?;
         }
-        insert_defined_names_xml(&x, &defs).into_bytes()
+        let updated = insert_defined_names_xml(&x, &defs).into_bytes();
+        Ok((updated != buf).then_some(updated))
     })
 }
 
@@ -8792,10 +8799,123 @@ mod scmh2_tests {
 
 #[cfg(test)]
 #[test]
+fn caller_names_keep_explicit_choices_and_do_not_grow_when_an_office_save_drops_hints() {
+    const CHOICE: &str = r#"CHOOSE(1,INDIRECT("$A$1"),$A$1)"#;
+    let write = |text: &str| {
+        let mut xml = String::from("<workbook><definedNames>");
+        append_user_name_xml(
+            &mut xml, "", "Amount", None, text, false, &crate::FormulaNames::default(),
+        ).unwrap();
+        xml.push_str("</definedNames></workbook>");
+        xml
+    };
+    for text in [
+        CHOICE, r#"CHOOSE(1,INDIRECT("$A$1"),$B$2)"#, r#"INDIRECT("B2")"#,
+        r#"SUM(A1:B2,$D4,F$5,First!$G$1,INDIRECT("A1"))"#,
+        r#"IF("A1"="A1",OFFSET($B1,0,0),First!D5)"#, "SUM(A:A)+SUM(1:2)",
+    ] {
+        let xml = write(text);
+        let roundtrip = &defined_names_xml(&xml)[0].2;
+        assert_eq!(roundtrip, text);
+        assert_eq!(write(roundtrip), xml);
+    }
+    let original = write("A1");
+    let other = original.replace(NAME_ANCHORS_NS, "urn:foreign");
+    let mut read = defined_names_xml(&other).remove(0).2;
+    assert_eq!(read, CHOICE);
+    for _ in 0..3 {
+        let xml = write(&read);
+        assert_eq!(xml.matches("CHOOSE(").count(), 1);
+        assert!(!xml.contains(NAME_ANCHORS_NS));
+        read = defined_names_xml(&xml).remove(0).2;
+        assert_eq!(read, CHOICE);
+    }
+    // Older records only described the dollar signs, without a wrapper.
+    let stamp = name_anchor_stamp("Amount", "!$B$2", "1,3");
+    let old = format!(
+        r#"<workbook><definedNames><definedName name="Amount" xmlns:c="{NAME_ANCHORS_NS}" c:relative="{stamp}:1,3">!$B$2</definedName></definedNames></workbook>"#
+    );
+    assert_eq!(defined_names_xml(&old)[0].2, "B2");
+}
+
+#[cfg(test)]
+#[test]
+fn caller_spill_name_without_hints_uses_the_same_fixed_cells_after_reopen() {
+    use crate::{Sheet, Value, Workbook, formula, xlsx};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("caller-spill.xlsx");
+    let mut wb = Workbook::new_blank();
+    wb.sheets.push(Sheet::new("Other"));
+    let raw = r#"SUM(_xlfn.ANCHORARRAY(CHOOSE(1,INDIRECT("$A$1"),$A$1)))"#;
+    assert_eq!(crate::formula_from_ooxml(raw), "SUM($A$1#)");
+    wb.names.push(("Amount".into(), None, raw.into()));
+    wb.names_dirty = true;
+    for (i, sheet) in wb.sheets.iter_mut().enumerate() {
+        let f = format!("=SEQUENCE({})", i + 2);
+        formula::set_formula(sheet, 0, 0, &f, formula::FValue::Empty);
+        formula::set_formula(sheet, 3, 1, "=Amount", formula::FValue::Empty);
+    }
+    for step in 0..3 {
+        if step == 1 {
+            xlsx::save_atomic(&path, &wb).unwrap();
+            wb = xlsx::load(&path).unwrap();
+        } else {
+            formula::recalc_all_force(&mut wb);
+        }
+        assert_eq!(wb.names[0].2, raw);
+        assert_eq!(wb.sheet(0).value(3, 1), Value::Number(3.));
+        assert_eq!(wb.sheet(1).value(3, 1), Value::Number(6.));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn caller_name_size_is_checked_after_export_before_either_save_can_replace_the_file() {
+    use crate::{xlsx, Workbook};
+    let root = tempfile::tempdir().unwrap();
+    let base = std::iter::repeat_n("A1", 247).collect::<Vec<_>>().join("+");
+    let emitted = std::iter::repeat_n(r#"CHOOSE(1,INDIRECT("$A$1"),!$A$1)"#, 247)
+        .collect::<Vec<_>>().join("+");
+    // An external save can drop the hints but keep every CHOOSE. Restoring
+    // just the empty sheet qualifiers also counts toward the export limit.
+    let dropped = std::iter::repeat_n(r#"CHOOSE(1,INDIRECT("$A$1"),$A$1)"#, 249)
+        .collect::<Vec<_>>().join("+");
+    assert_eq!(dropped.len(), 7967);
+    for patch in [false, true] {
+        for length in [8191usize, 8192, 8216] {
+            let path = root.path().join(format!("caller-{patch}-{length}.xlsx"));
+            let mut w = Workbook::new_blank();
+            xlsx::save_atomic(&path, &w).unwrap();
+            if patch { w = xlsx::load(&path).unwrap(); }
+            let before = std::fs::read(&path).unwrap();
+            let text = if length == dropped.len() + 249 {
+                dropped.clone()
+            } else {
+                format!("{base}+0.{}", "0".repeat(length - emitted.len() - 3))
+            };
+            w.names.push(("Amount".into(), None, text.clone()));
+            w.names_dirty = true;
+            w.dirty = true;
+            let result = xlsx::save_atomic(&path, &w);
+            if length == 8191 {
+                result.unwrap();
+                assert_eq!(xlsx::load(&path).unwrap().names[0].2, text);
+            } else {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains("8191") && err.contains("Amount"), "{err}");
+                assert!(w.dirty && w.names_dirty && w.names[0].2 == text);
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn workbook_name_anchor_hints_are_local_and_require_an_exact_formula() {
     use crate::FormulaNames;
     let body = r#"IF("A1"="A1",SUM($A1:B$2),SUM('A1'!B1:C2))"#;
-    let fixed = r#"IF("A1"="A1",SUM($A$1:$B$2),SUM('A1'!B1:C2))"#;
+    let fixed = r#"IF("A1"="A1",SUM(CHOOSE(1,INDIRECT("$A$1:$B$2"),$A$1:$B$2)),SUM('A1'!B1:C2))"#;
     let names = FormulaNames::default();
     for pfx in ["", "cln:", "mc:"] {
         let mut xml = if pfx.is_empty() {
@@ -8804,10 +8924,10 @@ fn workbook_name_anchor_hints_are_local_and_require_an_exact_formula() {
             format!(r#"<{pfx}workbook xmlns:{}="urn:ss">"#, pfx.trim_end_matches(':'))
         };
         xml.push_str(&format!("<{pfx}definedNames>"));
-        append_user_name_xml(&mut xml, pfx, "Mixed", None, body, false, &names);
-        append_user_name_xml(&mut xml, pfx, "Native", None, "SUM(!$A1:B$2)+!A1", false, &names);
-        append_user_name_xml(&mut xml, pfx, "Local", Some(0), "SUM(A1:B2)", false, &names);
-        append_user_name_xml(&mut xml, pfx, "Fixed", None, "SUM($A$1:$B$2)", true, &names);
+        append_user_name_xml(&mut xml, pfx, "Mixed", None, body, false, &names).unwrap();
+        append_user_name_xml(&mut xml, pfx, "Native", None, "SUM(!$A1:B$2)+!A1", false, &names).unwrap();
+        append_user_name_xml(&mut xml, pfx, "Local", Some(0), "SUM(A1:B2)", false, &names).unwrap();
+        append_user_name_xml(&mut xml, pfx, "Fixed", None, "SUM($A$1:$B$2)", true, &names).unwrap();
         xml.push_str(&format!("</{pfx}definedNames></{pfx}workbook>"));
         let (read, hidden) = defined_names_with_hidden_xml(&xml);
         assert_eq!(read.len(), 4, "{xml}");
@@ -8820,7 +8940,7 @@ fn workbook_name_anchor_hints_are_local_and_require_an_exact_formula() {
         let attributed: Vec<_> = name_entries(doc.root_element()).filter_map(|n|
             n.attributes().find(|a| a.namespace() == Some(NAME_ANCHORS_NS) && a.name() == "relative")
         ).collect();
-        assert_eq!(attributed.len(), 1);
+        assert_eq!(attributed.len(), 2);
         let attr = attributed[0];
         let mut removed = xml.clone();
         removed.replace_range(attr.range(), "");
@@ -8833,7 +8953,9 @@ fn workbook_name_anchor_hints_are_local_and_require_an_exact_formula() {
         ] {
             assert_eq!(defined_names_xml(&other)[0].2, fixed, "{other}");
         }
-        let changed = xml.replace("!$A$1", "!$D$4");
+        let changed = xml.replace("$A$1", "$D$4");
         assert_eq!(defined_names_xml(&changed)[0].2, fixed.replace("$A$1", "$D$4"));
+        let half = xml.replace("!$A$1", "!$D$4");
+        assert_eq!(defined_names_xml(&half)[0].2, fixed.replace(",$A$1", ",$D$4"));
     }
 }

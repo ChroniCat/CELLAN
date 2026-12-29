@@ -27090,6 +27090,54 @@ mod formula_checkpoint_tests {
 }
 
 #[test]
+fn caller_name_without_hints_still_navigates_only_matching_reference_pairs() {
+    let env = crate::test_env::TestEnv::new("caller-name-location");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    a.wb.sheets.push(sheetcore::Sheet::new("Other"));
+    let cell = r#"CHOOSE(1,INDIRECT("$D$5"),$D$5)"#;
+    let area = r#"CHOOSE(1,INDIRECT("$B$2:$C$3"),$B$2:$C$3)"#;
+    let bad = r#"CHOOSE(1,INDIRECT("$A$1"),$B$2)"#;
+    let relative = r#"CHOOSE(1,INDIRECT("A1"),A1)"#;
+    a.wb.names.extend([
+        ("Place".into(), None, cell.into()),
+        ("BlockHere".into(), None, area.into()),
+        ("Pair".into(), None, format!("{area},{cell}")),
+        ("Different".into(), None, bad.into()),
+        ("Unlocked".into(), None, relative.into()),
+        ("Total".into(), None, format!("SUM({area})")),
+    ]);
+    let path = env.path("no-hints.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+    a.wb = sheetcore::xlsx::load(&path).unwrap();
+    let names = a.wb.names.clone();
+    assert_eq!(names[0].2, cell);
+    assert_eq!(names[1].2, area);
+    a.goto_ref_from_dialog("Other!F6").unwrap();
+    a.goto_ref_from_dialog("Place").unwrap();
+    assert_eq!((a.sheet_idx,a.sel_rect()), (1,(4,3,4,3)));
+    assert_eq!(a.matching_defined_name_for_sel().as_deref(), Some("Place"));
+    a.editor.name_buf = "BlockHere".into();
+    a.goto_name();
+    assert_eq!((a.sheet_idx,a.sel_rect()), (1,(1,1,2,2)));
+    assert_eq!(a.matching_defined_name_for_sel().as_deref(), Some("BlockHere"));
+    a.goto_name_box_pick(frame_pipeline::NameBoxPick::DefinedName {
+        name: "Place".into(), scope: None, body: names[0].2.clone(),
+    });
+    assert_eq!((a.sheet_idx,a.sel_rect()), (1,(4,3,4,3)));
+    a.goto_ref_from_dialog("Pair").unwrap();
+    let rects = a.sel_rects();
+    assert_eq!(rects.len(), 2);
+    assert!(rects.contains(&(1,1,2,2)) && rects.contains(&(4,3,4,3)));
+    for name in ["Different","Unlocked","Total"] {
+        assert!(a.goto_ref_from_dialog(name).is_err());
+        assert_eq!(a.sel_rects(), rects);
+    }
+    assert_eq!(a.wb.names, names);
+    assert!(!a.wb.dirty);
+}
+
+#[test]
 fn defined_name_preserves_calling_sheet_and_fixed_sheet_on_xlsx_writes() {
     use sheetcore::{Sheet, Workbook, formula, xlsx};
     let env = crate::test_env::TestEnv::new("bare-calling-sheet");
@@ -27170,15 +27218,15 @@ fn defined_name_preserves_calling_sheet_and_fixed_sheet_on_xlsx_writes() {
             .unwrap();
             let tail = xml.split_once("name=\"TotalPrice\"").unwrap().1;
             let body = tail.split_once('>').unwrap().1.split_once("</").unwrap().0;
-            // !A1 alone is a relative offset in Excel. From B2 it returns #REF!
-            // even though the corresponding CELLAN name always denotes A1.
+            // Excel must resolve the caller even before a full rebuild, and WPS
+            // must retain the reference for edits on a non-active sheet.
             let encoded = match i {
-                0 | 1 => "!$A$1",
-                2 => "!$A$1:$A$2",
-                3 | 4 => "SUM(!$A$1:$A$2)",
+                0 | 1 => r#"CHOOSE(1,INDIRECT("$A$1"),!$A$1)"#,
+                2 => r#"CHOOSE(1,INDIRECT("$A$1:$A$2"),!$A$1:$A$2)"#,
+                3 | 4 => r#"SUM(CHOOSE(1,INDIRECT("$A$1:$A$2"),!$A$1:$A$2))"#,
                 _ => raw.trim_start_matches('='),
             };
-            assert_eq!(body, encoded, "{raw} {via}");
+            assert_eq!(body.replace("&quot;", "\""), encoded, "{raw} {via}");
             let mut read = xlsx::load(&p).unwrap();
             check(&read);
             formula::recalc_all_force(&mut read);

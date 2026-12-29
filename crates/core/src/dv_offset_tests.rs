@@ -500,7 +500,9 @@ fn list_name_relative_axes_survive_fresh_and_patched_xlsx_with_fixed_cell_calls(
             }
             xlsx::save_atomic(&path, &wb).unwrap();
             let xml = String::from_utf8(crate::fixups::read_part_file(&path, "xl/workbook.xml").unwrap()).unwrap();
-            assert!(xml.contains("OFFSET(!$A$1,0,0)"), "{xml}");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            assert!(doc.descendants().any(|n| n.is_element() && n.tag_name().name() == "definedName"
+                && n.text() == Some(r#"OFFSET(CHOOSE(1,INDIRECT("$A$1"),!$A$1),0,0)"#)), "{xml}");
             wb = xlsx::load(&path).unwrap();
             assert_eq!(wb.names.len(), 5 + step);
         }
