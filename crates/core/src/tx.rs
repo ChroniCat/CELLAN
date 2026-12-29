@@ -1785,6 +1785,8 @@ pub enum TxDelta {
         deltas: Arc<Vec<CellDelta>>,
         sheet_ids: Vec<(usize, u64)>,
         rich: Vec<CellRichDelta>,
+        /// Native rich-value bindings are local to the source workbook.
+        vm: Vec<crate::undo::VmChange>,
         /// Sorted coordinates whose cached spill output was replaced by a user input.
         overwritten_spills: Vec<(usize, u32, u32)>,
         /// Only changed styles inherited from an axis default need an ownership mask.
@@ -2213,6 +2215,7 @@ impl TxCommit {
                 rich,
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             changes,
@@ -2625,6 +2628,26 @@ impl TxCommit {
 }
 
 impl Workbook {
+    /// Install a preflighted array plan after the cell writes and before the
+    /// transaction takes its final history and collaboration snapshots.
+    pub fn apply_array_edits(&mut self, edits: &[crate::undo::ArrayEdit]) {
+        for edit in edits {
+            edit.install(self.sheet_mut(edit.sheet));
+        }
+    }
+
+    pub fn apply_array_move(
+        &mut self,
+        destination: usize,
+        before: &Sheet,
+        source: crate::transfer::Rect,
+        origin: (u32, u32),
+    ) {
+        crate::undo::ArrayEdit::move_cached_results(
+            before, self.sheet_mut(destination), source, origin,
+        );
+    }
+
     /// Apply final DISPIMG writes through the ordinary multi-sheet transaction,
     /// retaining only newly introduced assets for the corresponding undo entry.
     pub fn apply_cell_image_batches(
@@ -3438,6 +3461,15 @@ impl WorkbookTx {
                     return Err(TxError::NoOp);
                 }
                 tx.preflight(wb)?;
+                if let CoordTransform::AxisShift {
+                    axis, at, n, delete: true, band: None, ..
+                } = *tx
+                    && crate::structural::RowDeleteMap::single_delete_slices_array(
+                        wb.sheet(sheet_idx), axis, at, n,
+                    )
+                {
+                    return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
+                }
                 Ok(())
             }
             TxIntent::SheetTab(tab) => match tab {
@@ -3859,7 +3891,8 @@ impl WorkbookTx {
                         .collect();
                     extra_cells.sort_unstable();
                     extra_cells.dedup();
-                    for &(_, raw_arr) in &sh.arrays {
+                    let extra = legacy_array_coverage(&sh.arrays, &extra_cells);
+                    for (&(_, raw_arr), hit) in sh.arrays.iter().zip(extra) {
                         let (ar1, ac1, ar2, ac2) = (
                             raw_arr.0.min(raw_arr.2),
                             raw_arr.1.min(raw_arr.3),
@@ -3871,10 +3904,7 @@ impl WorkbookTx {
                         if overlaps_out && !covered_by_out {
                             return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
                         }
-                        if !overlaps_out
-                            && !extra_cells.is_empty()
-                            && array_coverage_kind(raw_arr, &extra_cells) == 1
-                        {
+                        if !overlaps_out && hit == crate::transfer::RegionCoverage::Partial {
                             return Err(TxError::Conflict(CellShiftConflict::ArrayOrSpill));
                         }
                     }
@@ -7147,6 +7177,7 @@ impl WorkbookTx {
         let mut spills = Vec::new();
         let mut inherited = Vec::new();
         let mut arrays = Vec::new();
+        let mut vm = Vec::new();
         for intent in intents {
             let TxIntent::CellBatch(batch) = intent else { unreachable!() };
             let commit = Self::execute_cell_batch(wb, batch, label.clone(), focus)?;
@@ -7157,6 +7188,7 @@ impl WorkbookTx {
                 deltas: part,
                 sheet_ids: ids,
                 rich: runs,
+                vm: bindings,
                 overwritten_spills,
                 inherited_before,
                 arrays: arr_edits,
@@ -7165,6 +7197,7 @@ impl WorkbookTx {
             deltas.extend(Arc::unwrap_or_clone(part));
             sheet_ids.extend(ids);
             rich.extend(runs);
+            vm.extend(bindings);
             spills.extend(overwritten_spills);
             inherited.extend(inherited_before);
             arrays.extend(arr_edits);
@@ -7172,8 +7205,9 @@ impl WorkbookTx {
         let mut commit = TxCommit::from_cell_batch(
             label, focus, deltas, sheet_ids, rich, spills, wb.precision_as_displayed,
         );
-        if let TxDelta::CellBatch { inherited_before, .. } = &mut commit.delta {
+        if let TxDelta::CellBatch { inherited_before, vm: bindings, .. } = &mut commit.delta {
             *inherited_before = inherited;
+            *bindings = vm;
         }
         attach_cell_batch_arrays(&mut commit, arrays);
         Ok(commit)
@@ -7450,7 +7484,10 @@ impl WorkbookTx {
                 sh.bump_display_style_revision();
             }
             if !content_coords_for_arrays.is_empty() && !sh.arrays.is_empty() {
-                remove_fully_covered_arrays(&mut sh.arrays, &content_coords_for_arrays);
+                let mut desired = sh.arrays.clone();
+                if remove_fully_covered_arrays(&mut desired, &content_coords_for_arrays) {
+                    crate::peer_meta::install_legacy_arrays_on_sheet(sh, &desired);
+                }
             }
         }
 
@@ -7562,6 +7599,7 @@ impl WorkbookTx {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             changes: TxChangeSet::default(),
@@ -7706,6 +7744,7 @@ impl WorkbookTx {
             }
         }
         let mut inherited_before = None;
+        let before_vm = crate::undo::NoteUndoEdit::capture_vm(sh, sheet_idx, &keys);
         let before_arrays = (!wb.sheets[sheet_idx].arrays.is_empty())
             .then(|| wb.sheets[sheet_idx].arrays.clone());
         let mut content_coords_for_arrays: Vec<(u32, u32)> = if before_arrays.is_some() {
@@ -7781,7 +7820,10 @@ impl WorkbookTx {
                 }
             }
             if !content_coords_for_arrays.is_empty() && !sh.arrays.is_empty() {
-                remove_fully_covered_arrays(&mut sh.arrays, &content_coords_for_arrays);
+                let mut desired = sh.arrays.clone();
+                if remove_fully_covered_arrays(&mut desired, &content_coords_for_arrays) {
+                    crate::peer_meta::install_legacy_arrays_on_sheet(sh, &desired);
+                }
             }
         }
         content_coords_for_arrays.clear();
@@ -7825,7 +7867,8 @@ impl WorkbookTx {
                 }
             }
         }
-        Ok(Self::finish_cell_batch(
+        let vm = crate::undo::NoteUndoEdit::finish_vm(before_vm, sh);
+        let mut commit = Self::finish_cell_batch(
             wb,
             sheet_idx,
             label,
@@ -7835,7 +7878,11 @@ impl WorkbookTx {
             overwritten_spills,
             inherited_before,
             array_edit,
-        ))
+        );
+        if let TxDelta::CellBatch { vm: bindings, .. } = &mut commit.delta {
+            *bindings = vm;
+        }
+        Ok(commit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8302,6 +8349,7 @@ impl WorkbookTx {
                 rich: rich_changes,
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             changes,
@@ -8392,39 +8440,19 @@ fn axis_insert_splits_merge_or_array(sh: &Sheet, is_col: bool, target: u32) -> R
     Ok(())
 }
 
-/// Count how many distinct sorted-dedup `(row, col)` coords fall inside normalized `raw_rect`
-/// and compare against its cell area.
-fn array_coverage_kind(
-    raw_rect: (u32, u32, u32, u32),
-    sorted_dedup_coords: &[(u32, u32)],
-) -> u8 {
-    let (r1, c1, r2, c2) = (
-        raw_rect.0.min(raw_rect.2),
-        raw_rect.1.min(raw_rect.3),
-        raw_rect.0.max(raw_rect.2),
-        raw_rect.1.max(raw_rect.3),
-    );
-    let lo = sorted_dedup_coords.partition_point(|&(r, _)| r < r1);
-    let hi = lo + sorted_dedup_coords[lo..].partition_point(|&(r, _)| r <= r2);
-    let hits = sorted_dedup_coords[lo..hi]
-        .iter()
-        .filter(|&&(_, c)| c >= c1 && c <= c2)
-        .count() as u64;
-    if hits == 0 {
-        0 // Disjoint
-    } else {
-        let area = u64::from(r2 - r1 + 1).saturating_mul(u64::from(c2 - c1 + 1));
-        if hits == area { 2 } else { 1 } // 2 = Full, 1 = Partial
-    }
+fn legacy_array_coverage(
+    arrays: &[(CellRef, crate::transfer::Rect)],
+    coords: &[(u32, u32)],
+) -> Vec<crate::transfer::RegionCoverage> {
+    let targets: Vec<_> = arrays.iter().map(|&(_, rect)| rect).collect();
+    crate::transfer::region_coverage(&targets, coords, &[])
 }
 
 fn has_partial_array_coverage(
-    arrays: &[(CellRef, (u32, u32, u32, u32))],
-    sorted_dedup_coords: &[(u32, u32)],
+    arrays: &[(CellRef, crate::transfer::Rect)],
+    coords: &[(u32, u32)],
 ) -> bool {
-    arrays
-        .iter()
-        .any(|&(_, rect)| array_coverage_kind(rect, sorted_dedup_coords) == 1)
+    legacy_array_coverage(arrays, coords).contains(&crate::transfer::RegionCoverage::Partial)
 }
 
 /// Canonicalize legacy CSE array entries (`(anchor, rect)`) into deterministic sorted order.
@@ -8440,8 +8468,14 @@ pub fn remove_fully_covered_arrays(
     arrays: &mut Vec<(CellRef, (u32, u32, u32, u32))>,
     sorted_dedup_coords: &[(u32, u32)],
 ) -> bool {
+    use crate::transfer::RegionCoverage;
+    if arrays.is_empty() || sorted_dedup_coords.is_empty() {
+        return false;
+    }
+    let coverage = legacy_array_coverage(arrays, sorted_dedup_coords);
     let prev = arrays.len();
-    arrays.retain(|&(_, rect)| array_coverage_kind(rect, sorted_dedup_coords) != 2);
+    let mut hits = coverage.into_iter();
+    arrays.retain(|_| hits.next() != Some(RegionCoverage::Full));
     arrays.len() != prev
 }
 

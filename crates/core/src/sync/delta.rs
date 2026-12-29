@@ -121,7 +121,7 @@ impl PreparedDelta {
                 saw_biff_rich = true;
                 break;
             }
-            page.grid.apply_collab_cell(r, c, cell);
+            page.grid.apply_legacy_delta_cell(r, c, cell);
             page.touched = true;
             keys.push((si, r, c));
         }
@@ -148,7 +148,7 @@ impl PreparedDelta {
             for op in self.cells.values() {
                 if peer.apply_shared(op.clone()) {
                     if let Some(sh) = wb.sheets.get_mut(op.sheet) {
-                        sh.apply_collab_cell(
+                        sh.apply_legacy_delta_cell(
                             op.row,
                             op.col,
                             Cell {
@@ -224,6 +224,30 @@ impl Workbook {
     }
 }
 
+impl crate::Sheet {
+    // Legacy delta pages have no image field. Only an uninterrupted pair
+    // on this replay channel can restore a binding from its own prior state.
+    fn apply_legacy_delta_cell(&mut self, r: u32, c: u32, cell: Cell) {
+        if self.rich_vm.is_empty() && self.overwritten_vm.is_empty() {
+            self.apply_collab_cell(r, c, cell);
+            return;
+        }
+        let k = CellRef::new(r, c);
+        let detached = self.rich_vm.get(&k).copied().map(|vm| {
+            (vm, self.get(r, c).map(|v| v.into_owned()).unwrap_or_default())
+        });
+        let restore = self.overwritten_vm.remove(&k).filter(|(_, original)| *original == cell);
+        self.apply_collab_cell(r, c, cell);
+        if let Some(prior) = detached {
+            if !self.rich_vm.contains_key(&k) {
+                self.overwritten_vm.insert(k, prior);
+            }
+        } else if let Some((vm, _)) = restore {
+            self.rich_vm.insert(k, vm);
+        }
+    }
+}
+
 impl Peer {
     /// Same semantics as apply_list_to_workbook over all overlay keys, without
     /// looking each key up again in the peer's tree.
@@ -232,7 +256,7 @@ impl Peer {
             .iter()
             .map(|(&(si, r, c), op)| {
                 if let Some(sh) = wb.sheets.get_mut(si) {
-                    sh.apply_collab_cell(
+                    sh.apply_legacy_delta_cell(
                         r,
                         c,
                         Cell {

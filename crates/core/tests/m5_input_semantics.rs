@@ -1107,3 +1107,120 @@ fn displayed_precision_recomputes_each_spill_result_without_authoring_a_literal(
         }
     }
 }
+
+// #493. Preserve only protected rows, including at 64-bit word and page edges.
+#[test]
+fn sparse_clear_protects_the_derived_mask_without_hiding_authored_cells() {
+    let mut w = Workbook::new_blank();
+    let sh = w.sheet_mut(0);
+    sh.set(0, 0, formula("=SEQUENCE(520)"));
+    for i in 0..520 {
+        sh.set(i, 1, num(i as f64 + 1.));
+    }
+    recalc_all_force(&mut w);
+    let sh = w.sheet_mut(0);
+    assert!(sh.input_state(519, 0).is_spill_tail());
+    let old = sh.cell_version().clone();
+    assert_eq!(sh.clear_inputs_in_rects(&[(519, 0, 1, 0)]), 0);
+    assert_eq!(sh.cell_version(), &old);
+    for i in (0..520).filter(|&i| i == 63 || i == 192 || (256..=319).contains(&i) || i == 511) {
+        sh.set(i, 0, num(-5.));
+    }
+    assert_eq!(sh.clear_inputs_in_rects(&[(256, 1, 511, 0), (75, 0, 1, 0), (170, 0, 400, 0)]), 256 + 67);
+    for i in 1..520 {
+        let cleared = i == 63 || i == 192 || (256..=319).contains(&i) || i == 511;
+        assert_eq!(sh.input_state(i, 0).is_spill_tail(), !cleared, "row {i}");
+        assert_eq!(sh.value(i, 0), if cleared { Value::Empty } else { Value::Number(i as f64 + 1.) });
+        assert_eq!(sh.value(i, 1), if (256..=511).contains(&i) { Value::Empty } else { Value::Number(i as f64 + 1.) });
+    }
+    sh.set(1, 0, num(45.));
+    assert_eq!(sh.clear_inputs_in_rects(&[(2, 0, 33, 0), (0, 0, 0, 0)]), 1);
+    assert_eq!(sh.value(1, 0), Value::Number(45.));
+    assert!(sh.spilled.is_empty() && sh.spill_shapes.is_empty());
+    assert_eq!(sh.len(), 520 - 256 + 1);
+    assert_eq!(sh.formula_count(), 0);
+}
+
+#[test]
+fn a_fixed_array_plan_counts_holes_moves_and_untouched_arrays_independently() {
+    use sheetcore::{CellRef, undo::ArrayEdit};
+    let mut w = Workbook::new_blank();
+    let sh = w.sheet_mut(0);
+    let fixed = (CellRef::new(0, 0), (0, 0, 2, 0));
+    let other = (CellRef::new(7, 4), (7, 4, 8, 4));
+    sh.arrays = vec![fixed, other];
+    sh.set(0, 0, formula("=SEQUENCE(3)"));
+    sh.set(7, 4, formula("=SEQUENCE(2)"));
+    recalc_all_force(&mut w);
+    let sh = w.sheet_mut(0);
+    assert!(ArrayEdit::plan_overwrite(0, sh, &[(0, 0)], &[(2, 0, 2, 0)]).is_err());
+    assert!(ArrayEdit::plan_move(0, sh, (0, 0, 1, 0), (1, 0, 2, 0)).is_err());
+    assert!(ArrayEdit::plan_move(0, sh, fixed.1, (5, 4, 7, 4)).is_err());
+    let edit = ArrayEdit::plan_move(0, sh, fixed.1, (1, 0, 3, 0)).unwrap().unwrap();
+    assert_eq!(edit.after, [(CellRef::new(1, 0), (1, 0, 3, 0)), other]);
+    let edit = ArrayEdit::plan_overwrite(0, sh, &[(1, 0)], &[(0, 0, 0, 0), (2, 0, 2, 0)]).unwrap().unwrap();
+    sh.set(0, 0, num(1.));
+    sh.set(2, 0, num(3.));
+    edit.install(sh);
+    assert_eq!(sh.arrays, [other]);
+    assert_eq!(sh.value(1, 0), Value::Empty);
+    assert_eq!(sh.value(2, 0), Value::Number(3.));
+    assert!(sh.input_state(2, 0).is_literal());
+    assert!(!sh.spill_shapes.contains_key(&fixed.0));
+    assert_eq!(sh.value(8, 4), Value::Number(2.));
+    assert!(sh.input_state(8, 4).is_spill_tail());
+}
+
+// #365 / #464. Native image metadata must follow the exact accepted delta,
+// even if another edit keeps the error text or the history becomes compact.
+#[test]
+fn native_cell_bindings_replay_only_for_the_accepted_cell_deltas() {
+    use sheetcore::{CellRef, formula::ErrKind};
+    let error = || Cell { value: Value::Error(ErrKind::Value), formula: None };
+    for count in [2, COW_BATCH_THRESHOLD as u32 + 1] {
+        for replacement in ["error", "image", "same-on-redo", "clean"] {
+            let mut w = Workbook::new_blank();
+            let mut h = UndoStack::new();
+            let sh = w.sheet_mut(0);
+            let k = CellRef::new(0, 0);
+            let next = CellRef::new(1, 0);
+            let mut writes = Vec::new();
+            for row in 0..count {
+                sh.set(row, 0, error());
+                if row < 2 {
+                    sh.rich_vm.insert(CellRef::new(row, 0), 10 + row);
+                }
+                writes.push(CellWrite::cell(row, 0, Cell::default()));
+            }
+            let tx = WorkbookTx::execute(
+                &mut w, TxIntent::from_cell_batch(0, writes), (0, 0, 0),
+            ).unwrap();
+            h.push_tx(tx);
+            let sh = w.sheet_mut(0);
+            assert!(sh.rich_vm.is_empty());
+            let skip = matches!(replacement, "error" | "image");
+            if skip {
+                sh.set(0, 0, error());
+                assert!(sh.rich_vm.is_empty());
+                if replacement == "image" { sh.rich_vm.insert(k, 99); }
+            }
+            let undo = h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+            assert_eq!(undo.skipped, usize::from(skip), "{count} {replacement}");
+            let sh = w.sheet_mut(0);
+            assert_eq!(sh.rich_vm.get(&next), Some(&11));
+            let expected = match replacement { "image" => Some(99), "error" => None, _ => Some(10) };
+            assert_eq!(sh.rich_vm.get(&k).copied(), expected);
+            if replacement == "same-on-redo" {
+                sh.rich_vm.insert(k, 98);
+            }
+            let redo = h.redo_workbook(&mut w, |_, _, _, _| true).unwrap();
+            assert_eq!(redo.skipped, usize::from(replacement == "same-on-redo"), "{count} {replacement}");
+            let sh = w.sheet(0);
+            assert!(!sh.rich_vm.contains_key(&next));
+            assert_eq!(sh.value(1, 0), Value::Empty);
+            assert_eq!(sh.rich_vm.get(&k).copied(),
+                match replacement { "image" => Some(99), "same-on-redo" => Some(98), _ => None });
+            assert_eq!(sh.value(0, 0), if replacement == "clean" { Value::Empty } else { error().value });
+        }
+    }
+}

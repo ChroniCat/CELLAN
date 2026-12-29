@@ -491,8 +491,22 @@ impl SheetApp {
         let Some(merge_edit) = self.paste_merge_edit(logical_target, &incoming, None, Some(&dest_rows)) else {
             return true;
         };
-        let room_original = self.room_paste_original(change_runs);
-        let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
+        let array_edit = if self.wb.sheet(si).arrays.is_empty() {
+            None
+        } else {
+            // Ragged HTML has holes. Only actual placements and the members
+            // cleared by newly added merges participate in array coverage.
+            let written: Vec<_> = placements.iter().map(|&(_, _, row, col)| {
+                (dest_rows.at(row), c0 + col)
+            }).collect();
+            let cleared: Vec<_> = merge_edit.iter()
+                .flat_map(|edit| edit.added_rects_on_sheet(si))
+                .collect();
+            let Ok(edit) = self.paste_array_edit(si, &written, &cleared) else { return true };
+            edit
+        };
+        let room_original = self.room_paste_original(change_runs || array_edit.is_some());
+        let before_cow = (use_cow || array_edit.is_some()).then(|| self.wb.sheet(si).clone());
         let mut added_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -633,6 +647,9 @@ impl SheetApp {
                 }
         }
 
+        if let Some(edit) = &array_edit {
+            self.wb.apply_array_edits(std::slice::from_ref(edit));
+        }
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted {
@@ -649,7 +666,7 @@ impl SheetApp {
                 &before_sheet,
                 (si, r0, c0),
                 sheetcore::tx::RecalcScope::Full,
-                merge_edit.is_some(),
+                merge_edit.is_some() || array_edit.is_some(),
             );
             if committed.is_some() {
                 self.sync_rect_for_wrap(target_rect, committed);

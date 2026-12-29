@@ -15823,6 +15823,17 @@ impl Store {
         c2: u32,
         cleared: &mut CellJournal,
     ) -> usize {
+        self.clear_rect_except((r1, c1, r2, c2), cleared, None)
+    }
+
+    /// Like clear_rect, with optional protected rows in individual column pages.
+    /// Untouched pages and columns still use the compact whole-slab path.
+    pub(crate) fn clear_rect_except(
+        &mut self,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+        cleared: &mut CellJournal,
+        keep: Option<&CellJournal>,
+    ) -> usize {
         self.finish_cell_edit();
         if r1 > r2 || c1 > c2 || self.len == 0 {
             return 0;
@@ -15850,7 +15861,8 @@ impl Store {
             let cols: Vec<u32> = page.iter_nonempty_cols(c1, c2).collect();
             let mut page_changed = false;
             for col in cols {
-                if full_page {
+                let keep_mask = keep.and_then(|k| k.page_masks().get(&(pi, col)));
+                if full_page && keep_mask.is_none() {
                     if let Some(slab) = page.cols.remove(col) {
                         if matches!(slab.as_ref(), ColSlab::Mixed(m) if m.has_formulas()) {
                             cleared_mixed = true;
@@ -15870,14 +15882,38 @@ impl Store {
                     }
                     let had_formulas =
                         matches!(slot.as_ref(), ColSlab::Mixed(m) if m.has_formulas());
-                    let slab = Arc::make_mut(slot);
-                    let (rem, mask) = slab.clear_range(lo, hi);
+                    let (rem, mask) = if let Some(keep) = keep_mask {
+                        let mut mask = slot.row_mask();
+                        let selected = row_range_mask(lo as u32, hi as u32);
+                        for i in 0..4 {
+                            mask[i] &= selected[i] & !keep[i];
+                        }
+                        let n = popcount_mask(&mask);
+                        if n == 0 {
+                            continue;
+                        }
+                        let slab = Arc::make_mut(slot);
+                        // Each selected run is wholly inside this 256-row page.
+                        for (i, &word) in mask.iter().enumerate() {
+                            let mut bits = word;
+                            while bits != 0 {
+                                let start = bits.trailing_zeros();
+                                let len = (bits >> start).trailing_ones();
+                                let a = i * 64 + start as usize;
+                                slab.clear_range(a, a + len as usize - 1);
+                                bits &= !(u64::MAX >> (64 - len) << start);
+                            }
+                        }
+                        (n, mask)
+                    } else {
+                        Arc::make_mut(slot).clear_range(lo, hi)
+                    };
                     if rem > 0 {
                         removed += rem;
                         cleared_mixed |= had_formulas;
                         cleared.or_page_mask(pi, col, mask);
                     }
-                    if slab.is_empty() {
+                    if slot.is_empty() {
                         page.cols.remove(col);
                     }
                     page_changed = true;

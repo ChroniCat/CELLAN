@@ -6697,60 +6697,27 @@ impl SheetApp {
             value,
             formula: None,
         };
-        if !sheetcore::cascade_dv::find_stale_cascade_children(
-            &self.wb,
-            self.sheet_idx,
-            &[(dr, dc, cell.value.clone())],
-        )
-        .is_empty()
-        {
-            return match self.commit_single_cell_with_cascade_clear(
-                dr,
-                dc,
-                cell,
-                style_update.map(|(sid, _)| sid),
-                "选择验证下拉值",
-            ) {
-                Ok((cleared, skipped)) => {
-                    self.status = if skipped > 0 {
-                        format!(
-                            "已选择 {v}，已自动清空 {cleared} 个失效下级（另有 {skipped} 个下级受保护或被他人锁定未清空）"
-                        )
-                    } else if cleared > 0 {
-                        format!("已选择 {v}，已自动清空 {cleared} 个失效下级")
-                    } else {
-                        format!("已选择 {v}")
-                    };
-                    true
-                }
-                Err(()) => false,
-            };
-        }
-        let key = (self.sheet_idx, dr, dc);
-        let delegated_eligible = self.tasks.saving.is_none()
-            && self.room_gets_edit(false)
-            && self.only_shared_or_pending_outbox_edits();
-        let txn = self.txn_begin(&[(dr, dc)]);
-        self.wb.sheet_mut(self.sheet_idx).set(dr, dc, cell.clone());
-        if let Some((new_sid, _)) = &style_update {
-            self.wb.sheet_mut(self.sheet_idx).set_style(dr, dc, *new_sid);
-        }
-        self.caches.cf_inputs.grid.mark_cells_dirty([(dr, dc)]);
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
-        self.txn_end("选择验证下拉值", txn);
-        self.fast_recalc_cells(&[key]);
-        if self.doc.collab.peer.is_some() && self.net.is_some() {
-            let _ = self.enqueue_collab_cell_ops(&[key]);
-            if let Some((_, st)) = style_update {
-                let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(dr, dc, st)]);
+        match self.commit_single_cell_with_cascade_clear(
+            dr,
+            dc,
+            cell,
+            style_update.map(|(sid, _)| sid),
+            "选择验证下拉值",
+        ) {
+            Ok((cleared, skipped)) => {
+                self.status = if skipped > 0 {
+                    format!(
+                        "已选择 {v}，已自动清空 {cleared} 个失效下级（另有 {skipped} 个下级受保护或被他人锁定未清空）"
+                    )
+                } else if cleared > 0 {
+                    format!("已选择 {v}，已自动清空 {cleared} 个失效下级")
+                } else {
+                    format!("已选择 {v}")
+                };
+                true
             }
-            if delegated_eligible {
-                let _ = self.certify_delegated_edit(true);
-            }
+            Err(()) => false,
         }
-        self.status = format!("已选择 {v}");
-        true
     }
 
     /// 填充柄：委托给 4 向智能填充引擎（保留原有签名）

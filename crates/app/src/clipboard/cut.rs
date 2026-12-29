@@ -13,6 +13,55 @@ pub(crate) struct CutRange {
     pivot_report: bool,
 }
 
+/// A cut can move a complete fixed array, whereas ordinary clipboard input
+/// can only replace one. Keep the source snapshot until all cell writes land.
+pub(super) struct ArrayPaste {
+    pub(super) edits: Vec<sheetcore::undo::ArrayEdit>,
+    pub(super) moved: Option<(sheetcore::Sheet, sheetcore::transfer::Rect, (u32, u32))>,
+}
+
+impl ArrayPaste {
+    pub(super) fn plan(
+        wb: &Workbook,
+        dst: usize,
+        movement: Option<&CutRange>,
+        keys: &[(u32, u32)],
+        ranges: &[sheetcore::transfer::Rect],
+    ) -> Result<Self, &'static str> {
+        use sheetcore::transfer::{RegionCoverage, region_coverage};
+        use sheetcore::undo::ArrayEdit;
+        if let Some(mv) = movement {
+            let source = wb.sheet(mv.sheet);
+            let (r, c, r2, c2) = mv.rect;
+            if source.arrays.iter().any(|&(_, (t, l, b, y))| t <= r2 && l <= c2 && b >= r && y >= c) {
+                let (dr, dc) = mv.dest;
+                let contiguous = |rows: &Option<Vec<u32>>, start: u32| {
+                    rows.as_ref().is_none_or(|rows| rows.len() as u32 == r2 - r + 1
+                        && rows.iter().copied().eq(start..=start + (r2 - r)))
+                };
+                let target = (dr, dc, dr + (r2 - r), dc + (c2 - c));
+                if !contiguous(&mv.rows, r) || !contiguous(&mv.dest_rows, dr)
+                    || region_coverage(&[target], keys, ranges) != [RegionCoverage::Full]
+                {
+                    return Err("不能将数组公式剪切到不连续的区域");
+                }
+                let edits = ArrayEdit::plan_between_sheets(
+                    mv.sheet, source, mv.rect, dst, wb.sheet(dst), target,
+                )?;
+                return Ok(Self { edits, moved: Some((source.clone(), mv.rect, mv.dest)) });
+            }
+        }
+        Ok(Self {
+            edits: ArrayEdit::plan_overwrite(dst, wb.sheet(dst), keys, ranges)?.into_iter().collect(),
+            moved: None,
+        })
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        !self.edits.is_empty()
+    }
+}
+
 impl CutRange {
     pub(crate) fn drag(wb: &Workbook, sheet: usize, rect: (u32,u32,u32,u32), dest: (u32,u32)) -> Self {
         Self::between(wb, sheet, rect, &wb.sheet(sheet).name, dest)

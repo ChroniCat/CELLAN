@@ -368,7 +368,9 @@ impl ReplacementPlan {
             let old = prior.get(row,col);
             let input = live.input_state(row, col);
             let old_input = prior.input_state(row, col);
-            let conflict = input.origin != old_input.origin
+            let key = sheetcore::CellRef::new(row, col);
+            let conflict = live.rich_vm.get(&key) != prior.rich_vm.get(&key)
+                || input.origin != old_input.origin
                 || input.declared_dynamic != old_input.declared_dynamic
                 || if opts.in_formula { old.as_deref().and_then(|c| c.formula.as_ref()) != cell.formula.as_ref() }
                 else { old.as_deref() != Some(cell.as_ref()) || baseline.styles.get(prior.style_of(row,col)).format
@@ -460,6 +462,7 @@ impl Navigation {
             let prior = self.snapshot.sheet(i);
             let live = app.wb.sheet(i);
             prior.spilled.ptr_eq(&live.spilled)
+                && prior.rich_vm.ptr_eq(&live.rich_vm)
                 && prior.dynamic_formula_declarations().ptr_eq(live.dynamic_formula_declarations())
         }) {
             self.snapshot.clone()
@@ -633,6 +636,10 @@ impl SheetApp {
                     let live = self.wb.sheet(si);
                     let before = review.plan.before.sheet(si);
                     !live.spilled.ptr_eq(&before.spilled)
+                        || (!live.rich_vm.ptr_eq(&before.rich_vm) && review.plan.sheets[&si].1.iter().any(|&(r, c)| {
+                        let k = sheetcore::CellRef::new(r, c);
+                        live.rich_vm.get(&k) != before.rich_vm.get(&k)
+                    }))
                         || !live.dynamic_formula_declarations().ptr_eq(before.dynamic_formula_declarations())
                 })
             {

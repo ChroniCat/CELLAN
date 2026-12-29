@@ -2087,8 +2087,7 @@ impl SheetApp {
                         }
                     }
                     if !snapshot && applied_count > 0 {
-                        self.tasks.last_edit = Some(std::time::Instant::now());
-                        self.wb.dirty = true;
+                        self.finish_remote_style_batch();
                         if let Some(sh) = first_sheet {
                             let summary = format!("格式变更（{applied_count} 格）");
                             self.audit_note_remote_bulk(site, sh, "格式变更", summary.clone());
@@ -2100,7 +2099,7 @@ impl SheetApp {
                             );
                         }
                     }
-                    if snapshot || applied_count > 0 {
+                    if snapshot {
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                     }
                     if (snapshot || applied_count > 0) && shared_cells_only {
@@ -2440,8 +2439,7 @@ impl SheetApp {
                             );
                         }
                         if !snapshot && applied > 0 {
-                            self.tasks.last_edit = Some(std::time::Instant::now());
-                            self.wb.dirty = true;
+                            self.finish_remote_style_batch();
                             let summary = format!("整行/整列格式变更（{applied} 项）");
                             self.audit_note_remote_bulk(site, sheet, "格式变更", summary.clone());
                             self.record_remote_note_revision(
@@ -2451,7 +2449,7 @@ impl SheetApp {
                                 summary,
                             );
                         }
-                        if snapshot || applied > 0 {
+                        if snapshot {
                             self.doc_gen = self.doc_gen.wrapping_add(1);
                         }
                         if (snapshot || applied > 0) && !hosting {

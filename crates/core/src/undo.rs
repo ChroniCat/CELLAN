@@ -244,6 +244,11 @@ struct SheetMergeDiff {
 }
 
 impl MergeEdit {
+    pub fn added_rects_on_sheet(&self, sheet: usize) -> impl Iterator<Item = crate::transfer::Rect> + '_ {
+        self.sheets.iter().filter(move |diff| diff.sheet == sheet)
+            .flat_map(|diff| diff.added.iter().copied())
+    }
+
     pub fn between(
         sheet: usize,
         before: &[MergeRect],
@@ -1235,13 +1240,28 @@ impl Action {
 }
 
 
+pub type VmChange = (usize, (u32, u32), Option<u32>, Option<u32>);
+
+/// Only an explicit history entry can restore native cell metadata. The
+/// numeric id is scoped to this workbook, not to the displayed error text.
+fn vm_conflicts(
+    vm: &[VmChange], sheets: &[Sheet], redo: bool,
+) -> HashSet<(usize, (u32, u32))> {
+    vm.iter().filter_map(|&(si, pos, before, after)| {
+        let expected = if redo { before } else { after };
+        let key = CellRef::new(pos.0, pos.1);
+        sheets.get(si).is_none_or(|sh| sh.rich_vm.get(&key).copied() != expected)
+            .then_some((si, pos))
+    }).collect()
+}
+
 /// 多表批注与线程会话变更记录：可附着在单元格批量动作（复制/剪切/清除/排序/拖动）上，
 /// 与 `CellDelta` 同步单步原子撤销/重做，并自动产出协作广播载荷。
 #[derive(Clone, Debug, Default)]
 pub struct NoteUndoEdit {
     pub rich: Vec<(usize, (u32,u32), Option<Vec<crate::richtext::RichRun>>, Option<Vec<crate::richtext::RichRun>>)>,
     /// Pictures placed in cells (`Sheet::rich_vm`) that a sort or bulk edit moved.
-    pub vm: Vec<(usize, (u32, u32), Option<u32>, Option<u32>)>,
+    pub vm: Vec<VmChange>,
     pub links: Vec<crate::hyperlinks::LinkChange>,
     pub notes: Vec<(usize, (u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
     pub threads: Vec<(
@@ -1253,6 +1273,38 @@ pub struct NoteUndoEdit {
 }
 
 impl NoteUndoEdit {
+    /// Ordinary input writes can detach a binding but cannot create one.
+    /// Keep the sparse preimage for changed positions only.
+    pub fn capture_vm(sh: &Sheet, si: usize, coords: &[(u32, u32)]) -> Vec<VmChange> {
+        if sh.rich_vm.is_empty() { return Vec::new(); }
+        coords.iter().filter_map(|&(r, c)| {
+            let &vm = sh.rich_vm.get(&CellRef::new(r, c))?;
+            Some((si, (r, c), Some(vm), None))
+        }).collect()
+    }
+
+    pub fn finish_vm(mut captured: Vec<VmChange>, sh: &Sheet) -> Vec<VmChange> {
+        captured.retain_mut(|(_, (r, c), old, new)| {
+            *new = sh.rich_vm.get(&CellRef::new(*r, *c)).copied();
+            old != new
+        });
+        captured
+    }
+
+    fn exclude_skipped_vm(
+        &mut self, deltas: &[CellDelta], skipped: &HashSet<usize>,
+        conflicts: &HashSet<(usize, (u32, u32))>,
+    ) {
+        if self.vm.is_empty() || (skipped.is_empty() && conflicts.is_empty()) { return; }
+        let rejected: HashSet<_> = skipped.iter().map(|&i| {
+            let d = &deltas[i];
+            (d.sheet, (d.row, d.col))
+        }).collect();
+        self.vm.retain(|&(s, pos, ..)| {
+            !rejected.contains(&(s, pos)) && !conflicts.contains(&(s, pos))
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
             && self.vm.is_empty()
@@ -1401,6 +1453,8 @@ impl NoteUndoEdit {
     /// was refused) must not get one: such a picture cell always stores an error value.
     fn apply_vm(sheet: &mut Sheet, pos: (u32, u32), target: Option<u32>) {
         let key = CellRef::new(pos.0, pos.1);
+        sheet.overwritten_vm.remove(&key);
+        let old = sheet.rich_vm.get(&key).copied();
         match target {
             Some(vm) if matches!(sheet.value_ref(pos.0, pos.1).as_ref(), crate::Value::Error(_)) => {
                 sheet.rich_vm.insert(key, vm);
@@ -1408,6 +1462,10 @@ impl NoteUndoEdit {
             _ => {
                 sheet.rich_vm.remove(&key);
             }
+        }
+        if old != sheet.rich_vm.get(&key).copied() {
+            sheet.edited = true;
+            sheet.bump_display_style_revision();
         }
     }
 
@@ -1556,11 +1614,15 @@ impl NoteUndoEdit {
         &mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize,
         checked: Option<&HashSet<(usize, (u32, u32))>>,
     ) {
-        for &(si, pos, before, after) in &self.vm {
-            if let Some(sheet) = sheets.get_mut(si) {
-                Self::apply_vm(sheet, pos, if redo { after } else { before });
+        self.vm.retain(|&(si, pos, before, after)| {
+            if checked.is_some_and(|skip| skip.contains(&(si, pos))) {
+                *skipped += 1;
+                return false;
             }
-        }
+            let Some(sheet) = sheets.get_mut(si) else { *skipped += 1; return false };
+            Self::apply_vm(sheet, pos, if redo { after } else { before });
+            true
+        });
         self.rich.retain(|(si,pos,before,after)| {
             let Some(sheet) = sheets.get_mut(*si) else { *skipped += 1; return false };
             let (expected, target) = if redo { (before,after) } else { (after,before) };
@@ -2302,36 +2364,191 @@ pub struct ArrayEdit {
 }
 
 impl ArrayEdit {
+    /// A write owns the complete input footprint, including explicit blanks
+    /// and equal values. Call this before mutating cells, never on a delta.
+    pub fn plan_overwrite(
+        sheet: usize,
+        sh: &Sheet,
+        points: &[(u32, u32)],
+        rects: &[crate::transfer::Rect],
+    ) -> Result<Option<Self>, &'static str> {
+        Self::plan_transfer(sheet, sh, points, rects, None)
+    }
+
+    /// Move the arrays fully inside the source as units. A partial source
+    /// cannot be made whole by overlapping the destination with it.
+    pub fn plan_move(
+        sheet: usize,
+        sh: &Sheet,
+        source: crate::transfer::Rect,
+        target: crate::transfer::Rect,
+    ) -> Result<Option<Self>, &'static str> {
+        if source.2.checked_sub(source.0) != target.2.checked_sub(target.0)
+            || source.3.checked_sub(source.1) != target.3.checked_sub(target.1)
+            || source.0 > source.2 || source.1 > source.3
+            || target.2 >= crate::sync::MAX_ROWS || target.3 >= crate::sync::MAX_COLS
+        {
+            return Err("数组移动范围无效");
+        }
+        Self::plan_transfer(sheet, sh, &[], &[target], Some(source))
+    }
+
+    /// Move whole fixed arrays to another sheet. Validate each side before the
+    /// first cell changes, including destination arrays that will be retired.
+    pub fn plan_between_sheets(
+        source_sheet: usize,
+        source: &Sheet,
+        src: crate::transfer::Rect,
+        target_sheet: usize,
+        target: &Sheet,
+        dst: crate::transfer::Rect,
+    ) -> Result<Vec<Self>, &'static str> {
+        if source_sheet == target_sheet {
+            return Ok(Self::plan_move(source_sheet, source, src, dst)?.into_iter().collect());
+        }
+        let remove = Self::plan_overwrite(source_sheet, source, &[], &[src])?;
+        let overwrite = Self::plan_overwrite(target_sheet, target, &[], &[dst])?;
+        let Some(remove) = remove else {
+            return Ok(overwrite.into_iter().collect());
+        };
+        if src.2.checked_sub(src.0) != dst.2.checked_sub(dst.0)
+            || src.3.checked_sub(src.1) != dst.3.checked_sub(dst.1)
+            || src.0 > src.2 || src.1 > src.3
+            || dst.2 >= crate::sync::MAX_ROWS || dst.3 >= crate::sync::MAX_COLS
+        {
+            return Err("数组移动范围无效");
+        }
+        let mut put = overwrite.unwrap_or_else(|| Self {
+            sheet: target_sheet,
+            before: target.arrays.clone(),
+            after: target.arrays.clone(),
+        });
+        let retained: HashSet<_> = remove.after.iter().copied().collect();
+        for &(anchor, rect) in &remove.before {
+            if !retained.contains(&(anchor, rect)) {
+                put.after.push(Self::translate(anchor, rect, src, dst)?);
+            }
+        }
+        put.after = crate::peer_meta::canonical_legacy_arrays(&put.after);
+        let mut changes = vec![remove];
+        if crate::peer_meta::canonical_legacy_arrays(&put.before) != put.after {
+            changes.push(put);
+        }
+        Ok(changes)
+    }
+
+    fn translate(
+        anchor: CellRef,
+        rect: crate::transfer::Rect,
+        src: crate::transfer::Rect,
+        dst: crate::transfer::Rect,
+    ) -> Result<(CellRef, crate::transfer::Rect), &'static str> {
+        if !(src.0..=src.2).contains(&anchor.row) || !(src.1..=src.3).contains(&anchor.col) {
+            return Err("数组公式锚点超出移动范围");
+        }
+        let row = |r: u32| dst.0 + (r - src.0);
+        let col = |c: u32| dst.1 + (c - src.1);
+        Ok((
+            CellRef::new(row(anchor.row), col(anchor.col)),
+            (row(rect.0), col(rect.1), row(rect.2), col(rect.3)),
+        ))
+    }
+
+    /// Preserve cached tails for manual calculation. Copy only cells that still
+    /// belonged to a transferred array when the operation began.
+    pub(crate) fn move_cached_results(
+        before: &Sheet,
+        sh: &mut Sheet,
+        (r1, c1, r2, c2): crate::transfer::Rect,
+        (nr1, nc1): (u32, u32),
+    ) {
+        let moved = |r: u32, c: u32| CellRef::new(nr1 + (r - r1), nc1 + (c - c1));
+        for &(anchor, (top, left, bottom, right)) in &before.arrays {
+            if top < r1 || left < c1 || bottom > r2 || right > c2 {
+                continue;
+            }
+            let dest = moved(anchor.row, anchor.col);
+            if let Some(&shape) = before.spill_shapes.get(&anchor) {
+                sh.spill_shapes.insert(dest, shape);
+            }
+            for (key, cell) in before.iter_rect((top, left, bottom, right)) {
+                if before.spilled.contains(&key) {
+                    let k = moved(key.row, key.col);
+                    sh.set(k.row, k.col, cell.into_owned());
+                    sh.spilled.insert(k);
+                }
+            }
+        }
+    }
+
+    fn plan_transfer(
+        sheet: usize,
+        sh: &Sheet,
+        points: &[(u32, u32)],
+        rects: &[crate::transfer::Rect],
+        source: Option<crate::transfer::Rect>,
+    ) -> Result<Option<Self>, &'static str> {
+        use crate::transfer::{RegionCoverage, region_coverage};
+        if sh.arrays.is_empty() || (points.is_empty() && rects.is_empty()) {
+            return Ok(None);
+        }
+        let targets: Vec<_> = sh.arrays.iter().map(|&(_, rect)| rect).collect();
+        let writes = region_coverage(&targets, points, rects);
+        let reads = source.map(|rect| region_coverage(&targets, &[], &[rect]));
+        let mut after = Vec::new();
+        let mut changed = false;
+        for (i, &(anchor, rect)) in sh.arrays.iter().enumerate() {
+            if let (Some(src), Some(hits)) = (source, &reads) {
+                match hits[i] {
+                    RegionCoverage::Partial => return Err("不能只移动数组公式的一部分"),
+                    RegionCoverage::Full => {
+                        after.push(Self::translate(anchor, rect, src, rects[0])?);
+                        changed = true;
+                        continue;
+                    }
+                    RegionCoverage::Disjoint => {}
+                }
+            }
+            match writes[i] {
+                RegionCoverage::Partial => return Err("不能只修改数组公式的一部分"),
+                RegionCoverage::Full => changed = true,
+                RegionCoverage::Disjoint => after.push((anchor, rect)),
+            }
+        }
+        if !changed { return Ok(None); }
+        let after = crate::peer_meta::canonical_legacy_arrays(&after);
+        if crate::peer_meta::canonical_legacy_arrays(&sh.arrays) == after {
+            return Ok(None);
+        }
+        Ok(Some(Self { sheet, before: sh.arrays.clone(), after }))
+    }
+
+    /// Call once, after the approved inputs are in place and before the
+    /// history snapshot or conditional room patch is built.
+    pub fn install(&self, sh: &mut Sheet) {
+        crate::peer_meta::install_legacy_arrays_on_sheet(sh, &self.after);
+    }
+
     fn apply(&self, sheets: &mut [Sheet], redo: bool, touched: &mut Vec<(usize, u32, u32)>) {
         let Some(sheet) = sheets.get_mut(self.sheet) else {
             return;
         };
         let target = if redo { &self.after } else { &self.before };
-        for &(anchor, (r1, c1, r2, c2)) in self.before.iter().chain(&self.after) {
+        let old: HashSet<_> = self.before.iter().copied().collect();
+        let new: HashSet<_> = self.after.iter().copied().collect();
+        for &(anchor, (r1, c1, r2, c2)) in old.symmetric_difference(&new) {
             touched.push((self.sheet, anchor.row, anchor.col));
-            if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 <= 4_096 {
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
+            if (u64::from(r1.abs_diff(r2)) + 1)
+                .saturating_mul(u64::from(c1.abs_diff(c2)) + 1) <= 4_096
+            {
+                for r in r1.min(r2)..=r1.max(r2) {
+                    for c in c1.min(c2)..=c1.max(c2) {
                         touched.push((self.sheet, r, c));
                     }
                 }
             }
         }
-        // 清理原有 CSE 范围的溢出尾格（撤销回到普通公式时避免残留旧数组值）
-        let prev = if redo { &self.before } else { &self.after };
-        for &(anchor, (r1, c1, r2, c2)) in prev {
-            sheet.spill_shapes.remove(&anchor);
-            for r in r1..=r2 {
-                for c in c1..=c2 {
-                    let k = CellRef::new(r, c);
-                    if k != anchor && sheet.spilled.remove_if_present(&k) {
-                        sheet.remove(r, c);
-                    }
-                }
-            }
-        }
-        sheet.arrays = target.clone();
-        sheet.bump_display_style_revision();
+        crate::peer_meta::install_legacy_arrays_on_sheet(sheet, target);
     }
 }
 
@@ -3485,11 +3702,12 @@ impl Entry {
         match self {
             Self::Tx(_, tx) => {
                 let crate::tx::TxDelta::CellBatch {
-                    deltas, sheet_ids, rich, overwritten_spills, inherited_before, arrays,
+                    deltas, sheet_ids, rich, overwritten_spills, inherited_before, vm, arrays,
                 } = &tx.delta else {
                     return true;
                 };
                 sheet_ids.iter().all(|(i, id)| wb.sheets.get(*i).is_some_and(|s| s.identity == *id))
+                    && vm_conflicts(vm, &wb.sheets, redo).is_empty()
                     && arrays.iter().all(|arr| {
                         let before_c = crate::peer_meta::canonical_legacy_arrays(&arr.before);
                         let after_c = crate::peer_meta::canonical_legacy_arrays(&arr.after);
@@ -4426,6 +4644,7 @@ impl TxAction {
             rich,
             overwritten_spills,
             inherited_before,
+            vm,
             arrays,
         } = &mut self.delta
         else {
@@ -4434,7 +4653,8 @@ impl TxAction {
         let mut touched = Vec::with_capacity(deltas.len());
         // These sets only reconcile side metadata with partially replayed cells.
         // Ordinary batches already have an ordered touched list.
-        let track_applied = !rich.is_empty() || !overwritten_spills.is_empty() || !inherited_before.is_empty();
+        let binding_conflicts = vm_conflicts(vm, sheets, redo);
+        let track_applied = !vm.is_empty() || !rich.is_empty() || !overwritten_spills.is_empty() || !inherited_before.is_empty();
         let mut style_changes = Vec::new();
         let mut touched_spilled = false;
         let mut any_input_changed = false;
@@ -4458,6 +4678,9 @@ impl TxAction {
             .map(|(idx, rd)| ((rd.sheet, rd.row, rd.col), idx))
             .collect();
         let rich_matches_expected = |si: usize, sheet: &Sheet, r: u32, c: u32| -> bool {
+            if !binding_conflicts.is_empty() && binding_conflicts.contains(&(si, (r, c))) {
+                return false;
+            }
             let Some(&ri) = rich_by_coord.get(&(si, r, c)) else {
                 return true;
             };
@@ -4717,6 +4940,11 @@ impl TxAction {
         }
 
         // Restore/clear `RichRun`s AFTER `delta.replay` (which calls `Sheet::set` and strips runs).
+        vm.retain(|&(si, pos, before, after)| {
+            if !applied_coords.contains(&(si, pos.0, pos.1)) { return false; }
+            NoteUndoEdit::apply_vm(&mut sheets[si], pos, if redo { after } else { before });
+            true
+        });
         let mut excluded_rich = std::collections::HashSet::new();
         let mut standalone_rich_skipped = 0usize;
         let mut changed_sheets = std::collections::HashSet::new();
@@ -5935,7 +6163,53 @@ impl PreparedCowBatch {
     }
 }
 
+/// Snapshot edits can retire an anchor and its cached results together. Retain
+/// only the affected shapes so replay never overwrites unrelated recalculations.
+struct SpillShapeChange {
+    anchor: CellRef,
+    before: Option<(u32, u32)>,
+    after: Option<(u32, u32)>,
+}
+
+impl SpillShapeChange {
+    fn capture(before: &Sheet, after: &Sheet, cells: &crate::model::CellJournal) -> Vec<Self> {
+        let (old, new) = (&before.spill_shapes, &after.spill_shapes);
+        if old.ptr_eq(new) {
+            return Vec::new();
+        }
+        old.keys().chain(new.keys().filter(|k| !old.contains_key(*k)))
+            .filter(|k| cells.contains(k))
+            .filter_map(|&anchor| {
+                let before = old.get(&anchor).copied();
+                let after = new.get(&anchor).copied();
+                (before != after).then_some(Self { anchor, before, after })
+            })
+            .collect()
+    }
+
+    fn target(&self, redo: bool) -> Option<(u32, u32)> {
+        if redo { self.after } else { self.before }
+    }
+
+    fn covers(&self, key: CellRef, redo: bool) -> bool {
+        self.target(redo).is_some_and(|(h, w)| {
+            key != self.anchor
+                && key.row.checked_sub(self.anchor.row).is_some_and(|r| r < h)
+                && key.col.checked_sub(self.anchor.col).is_some_and(|c| c < w)
+        })
+    }
+
+    fn apply(&self, sheet: &mut Sheet, redo: bool) {
+        if let Some(shape) = self.target(redo) {
+            sheet.spill_shapes.insert(self.anchor, shape);
+        } else {
+            sheet.spill_shapes.remove(&self.anchor);
+        }
+    }
+}
+
 struct CowBatchAction {
+    shape_changes: Vec<SpillShapeChange>,
     // Unchanged styles are normally dropped. A tail becoming an authored input
     // (or the reverse) still needs its effective style for the replay guard.
     spill_styles: std::collections::HashMap<CellRef, u16>,
@@ -7222,6 +7496,7 @@ impl CowBatchAction {
                 snapshot_identity,
                 paste_widths: None,
                 from_snapshots: false,
+                shape_changes: Vec::new(),
                 spill_styles,
                 before_spilled,
                 after_spilled: Default::default(),
@@ -7571,6 +7846,7 @@ impl CowBatchAction {
                 + b.iter().chain(a).map(|(s, _, _)| s.capacity()).sum::<usize>()
         });
         let notes_bytes = notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
+        let shape_changes = SpillShapeChange::capture(before, after, &cell_mask);
         let dynamic_bytes = if before.declared_dynamic_formulas.ptr_eq(&after.declared_dynamic_formulas) {
             0
         } else {
@@ -7592,6 +7868,7 @@ impl CowBatchAction {
                     .sum::<usize>()
         });
         let payload = forked_cell_bytes
+            + shape_changes.capacity() * std::mem::size_of::<SpillShapeChange>()
             + dynamic_bytes
             + spilled_bytes
             + diff_heap
@@ -7617,6 +7894,7 @@ impl CowBatchAction {
                 snapshot_identity: after.identity,
                 paste_widths: None,
                 from_snapshots: true,
+                shape_changes,
                 spill_styles,
                 before_spilled: before.spilled.clone(),
                 after_spilled: after.spilled.clone(),
@@ -7717,7 +7995,7 @@ impl CowBatchAction {
                 is_dead.then_some(part.sheet)
             })
             .collect();
-        let batch_rich_conflicts: HashSet<(usize, (u32, u32))> = batch_notes
+        let mut batch_rich_conflicts: HashSet<(usize, (u32, u32))> = batch_notes
             .iter()
             .flat_map(|n| &n.rich)
             .filter(|(si, ..)| !dead_sheets.contains(si))
@@ -7729,6 +8007,9 @@ impl CowBatchAction {
                 (!matches).then_some((*si, *pos))
             })
             .collect();
+        if let Some(notes) = &batch_notes {
+            batch_rich_conflicts.extend(vm_conflicts(&notes.vm, sheets, redo));
+        }
         let extra_rc = (!batch_rich_conflicts.is_empty()).then_some(&batch_rich_conflicts);
         let sheet_part_bytes = |part: &CowBatchAction| -> usize {
             let mut rich_bytes =
@@ -7742,6 +8023,7 @@ impl CowBatchAction {
                 + part.after_cells.unique_payload_bytes()
                 + (part.before_dynamic.capacity() + part.after_dynamic.capacity())
                     * std::mem::size_of::<CellRef>()
+                + part.shape_changes.capacity() * std::mem::size_of::<SpillShapeChange>()
                 + part.before_spilled.capacity() * std::mem::size_of::<CellRef>()
                 + part.spill_styles.capacity() * std::mem::size_of::<(CellRef, u16)>()
                 + part.before_styles.payload_bytes()
@@ -7961,6 +8243,7 @@ impl CowBatchAction {
             self.after_styles = Default::default();
             self.before_dynamic = Default::default();
             self.after_dynamic = Default::default();
+            self.shape_changes = Vec::new();
             self.before_spilled = Default::default();
             self.after_spilled = Default::default();
             self.spill_styles = Default::default();
@@ -8006,7 +8289,8 @@ impl CowBatchAction {
             crate::peer_meta::canonical_legacy_arrays(&arr.before)
                 != crate::peer_meta::canonical_legacy_arrays(&arr.after)
         });
-        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some() || arrays_changed;
+        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some()
+            || arrays_changed || !self.shape_changes.is_empty();
         let standalone_rich_count = |all_mask: &crate::model::CellJournal,
                                      rich: &[crate::tx::CellRichDelta]|
          -> usize {
@@ -8021,6 +8305,11 @@ impl CowBatchAction {
             self.cell_rich.clear();
             return Some((applied, false, Vec::new(), false));
         };
+        if self.shape_changes.iter().any(|change| {
+            sheet.spill_shapes.get(&change.anchor).copied() != change.target(!redo)
+        }) {
+            return None;
+        }
         if !self.from_snapshots && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
             if atomic_paste { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
@@ -8125,7 +8414,7 @@ impl CowBatchAction {
         // Sheet::set can install the source FONT projection while replaying a
         // literal. Guard the actual authored runs before any cell is changed.
         let blank = Cell::default();
-        let local_rich_conflicts: HashSet<_> = if extra_rich_conflicts.is_some() {
+        let mut local_rich_conflicts: HashSet<_> = if extra_rich_conflicts.is_some() {
             HashSet::new()
         } else {
             self.notes
@@ -8156,6 +8445,9 @@ impl CowBatchAction {
                 })
                 .collect()
         };
+        if let Some(notes) = &self.notes {
+            local_rich_conflicts.extend(vm_conflicts(&notes.vm, sheets, redo));
+        }
         let rich_conflicts = extra_rich_conflicts.unwrap_or(&local_rich_conflicts);
         if !rich_conflicts.is_empty() {
             if atomic_paste { return None; }
@@ -8215,6 +8507,9 @@ impl CowBatchAction {
                         sheet.spill_shapes.remove(&k);
                     }
                     sheet.declared_dynamic_formulas = target_dynamic.clone();
+                }
+                for change in &self.shape_changes {
+                    change.apply(sheet, redo);
                 }
                 let spilled_changed = sheet.spilled != *target_spilled;
                 if spilled_changed {
@@ -8981,6 +9276,7 @@ impl CowBatchAction {
                     if !redo
                         && restore_spilled == Some(true)
                         && sheet_spill_tail_is_orphaned(sheet, k.row, k.col)
+                        && !self.shape_changes.iter().any(|change| change.covers(k, redo))
                     {
                         sheet.restore_cell_from_history(
                             k.row,
@@ -9045,6 +9341,9 @@ impl CowBatchAction {
                 }
                 applied.touched.push((self.sheet, k.row, k.col));
             }
+        }
+        for change in &self.shape_changes {
+            change.apply(sheet, redo);
         }
         applied.total_touched = applied.touched.len();
 
@@ -9139,6 +9438,8 @@ impl CowBatchAction {
             // Coordinates already rejected by the cell/style CAS cannot have
             // their text runs reapplied independently or again on redo.
             note_edit.rich.retain(|(si, pos, ..)| *si != self.sheet
+                || !self.excluded.contains(&CellRef::new(pos.0, pos.1)));
+            note_edit.vm.retain(|(si, pos, ..)| *si != self.sheet
                 || !self.excluded.contains(&CellRef::new(pos.0, pos.1)));
             let replay_other = applied.skipped == 0 || !applied.touched.is_empty() || self.all_mask.is_empty();
             note_edit.apply_rich_history(sheets, redo, &mut applied.skipped, Some(&rich_conflicts));
@@ -11513,10 +11814,11 @@ impl UndoStack {
             ref rich,
             ref overwritten_spills,
             ref inherited_before,
+            ref vm,
             ref arrays,
         } = commit.delta
             && deltas.len() > COW_BATCH_THRESHOLD
-            && let Some((cow, cow_bytes)) = CowBatchAction::from_tx_cell_batch(
+            && let Some((mut cow, mut cow_bytes)) = CowBatchAction::from_tx_cell_batch(
                 deltas,
                 sheet_ids,
                 rich,
@@ -11528,6 +11830,10 @@ impl UndoStack {
                 commit.by_site,
             )
         {
+            if !vm.is_empty() {
+                cow_bytes = cow_bytes.saturating_add(std::mem::size_of_val(vm.as_slice()));
+                cow.notes.get_or_insert_with(NoteUndoEdit::default).vm.clone_from(vm);
+            }
             let stamp = next_entry(cow_bytes);
             let id = stamp.id;
             self.push_done(Entry::CowBatch(stamp, Box::new(cow)));
@@ -11609,7 +11915,7 @@ impl UndoStack {
                 }
                 deltas.capacity() * std::mem::size_of::<CellDelta>() + arcs.bytes()
             }
-            TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, arrays, .. } => {
+            TxDelta::CellBatch { deltas, rich, overwritten_spills, inherited_before, vm, arrays, .. } => {
                 let mut arcs = ArcHeapCounter::default();
                 for d in deltas.iter() {
                     arcs.add_cell_pair(&d.before, &d.after);
@@ -11631,6 +11937,7 @@ impl UndoStack {
                     + arcs.bytes()
                     + rich_bytes
                     + arrays_bytes
+                    + vm.capacity() * size_of::<VmChange>()
                     + overwritten_spills.capacity() * size_of::<(usize, u32, u32)>()
                     + inherited_before.iter().map(|(_, mask)| mask.payload_bytes()).sum::<usize>()
             }
@@ -11828,7 +12135,7 @@ impl UndoStack {
         self.push_with_move_references(action, notes, MoveReferences::default());
     }
 
-    pub fn push_with_move_references(&mut self, mut action: Action, notes: Option<NoteUndoEdit>, refs: MoveReferences) {
+    pub fn push_with_move_references(&mut self, mut action: Action, notes: Option<NoteUndoEdit>, mut refs: MoveReferences) {
         let notes = notes.filter(|n| !n.is_empty());
         if action.is_empty() && notes.is_none() && refs.is_empty() {
             return;
@@ -11836,13 +12143,24 @@ impl UndoStack {
         if action.by_site == 0 {
             action.by_site = self.site;
         }
-        if refs.is_empty() && let Some((cow, cow_bytes)) = CowBatchAction::from_action_with_notes(&action, notes.clone()) {
-            self.push_done(Entry::CowBatch(next_entry(cow_bytes), Box::new(cow)));
-        } else if refs.is_empty() && notes.is_none() && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action) {
+        // The regular cell history owns the declarations. The reference
+        // stamp remains reserved for formula / validation / link rewrites.
+        let arrays = std::mem::take(&mut refs.array_edits);
+        let array_bytes: usize = arrays.iter().map(|a| (a.before.len() + a.after.len()) * 32).sum();
+        if refs.is_empty()
+            && arrays.len() <= 1
+            && arrays.first().is_none_or(|a| action.deltas.first().is_some_and(|d| d.sheet == a.sheet))
+            && let Some((mut cow, cow_bytes)) = CowBatchAction::from_action_with_notes(&action, notes.clone())
+        {
+            cow.arrays = arrays.into_iter().next();
+            self.push_done(Entry::CowBatch(next_entry(cow_bytes + array_bytes), Box::new(cow)));
+        } else if refs.is_empty() && arrays.is_empty() && notes.is_none()
+            && let Some((diff, diff_bytes)) = ShapeDiffAction::from_action(&action)
+        {
             self.push_done(Entry::ShapeDiff(next_entry(diff_bytes), Box::new(diff)));
         } else {
-            let bytes = action.payload_bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes);
-            self.push_done(Entry::cells(next_entry(bytes), action, None, None, notes));
+            let bytes = action.payload_bytes() + notes.as_ref().map_or(0, NoteUndoEdit::payload_bytes) + array_bytes;
+            self.push_done(Entry::cells_with_arrays(next_entry(bytes), action, None, arrays, notes));
         }
         if !refs.is_empty() {
             let stamp = self.done.last_mut().unwrap().stamp_mut();
@@ -14468,6 +14786,11 @@ impl UndoStack {
                     }
                 }
             }
+            for &(si, (r, c), ..) in &notes.vm {
+                if cell_locked(si, r, c) {
+                    return Some((si, r, c));
+                }
+            }
             for &(si, (r, c), ..) in &notes.rich {
                 if cell_locked(si, r, c) {
                     return Some((si, r, c));
@@ -15408,6 +15731,9 @@ impl UndoStack {
             self.commit_undo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
+        let binding_conflicts = notes.as_ref()
+            .map(|note| vm_conflicts(&note.vm, sheets, false))
+            .unwrap_or_default();
         let changed_arrays: Vec<usize> = arrays
             .iter()
             .enumerate()
@@ -15419,7 +15745,8 @@ impl UndoStack {
             .collect();
         if !changed_arrays.is_empty() {
             let mut arr_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
-            let mut arr_conflict = false;
+            let mut arr_conflict = binding_conflicts.iter().any(|(s, _)|
+                changed_arrays.iter().any(|&ai| arrays[ai].sheet == *s));
             for &ai in &changed_arrays {
                 let arr = &arrays[ai];
                 arr_sheets.insert(arr.sheet);
@@ -15474,6 +15801,10 @@ impl UndoStack {
         let mut touched_spilled = false;
         let mut any_input_changed = false;
         for (i, d) in action.deltas.iter().enumerate().rev() {
+            if !binding_conflicts.is_empty() && binding_conflicts.contains(&(d.sheet, (d.row, d.col))) {
+                excluded.insert(i);
+                continue;
+            }
             let Some(sheet) = sheets.get_mut(d.sheet) else { excluded.insert(i); continue };
             if action.merges.is_none() && !d.can_replay(sheet, false, &mut guard) {
                 excluded.insert(i);
@@ -15535,6 +15866,7 @@ impl UndoStack {
         }
         if let Some(note_edit) = notes.as_mut() {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
+                note_edit.exclude_skipped_vm(&action.deltas, &excluded, &binding_conflicts);
                 self.last_meta_sync = note_edit.apply_history(sheets, false, &mut skipped);
             }
         }
@@ -15793,6 +16125,9 @@ impl UndoStack {
             self.commit_redo_entry(Some(Entry::Cells(id, cell_entry)));
             return Some(applied);
         }
+        let binding_conflicts = notes.as_ref()
+            .map(|note| vm_conflicts(&note.vm, sheets, true))
+            .unwrap_or_default();
         let changed_arrays: Vec<usize> = arrays
             .iter()
             .enumerate()
@@ -15804,7 +16139,8 @@ impl UndoStack {
             .collect();
         if !changed_arrays.is_empty() {
             let mut arr_sheets = std::collections::HashSet::with_capacity(changed_arrays.len());
-            let mut arr_conflict = false;
+            let mut arr_conflict = binding_conflicts.iter().any(|(s, _)|
+                changed_arrays.iter().any(|&ai| arrays[ai].sheet == *s));
             for &ai in &changed_arrays {
                 let arr = &arrays[ai];
                 arr_sheets.insert(arr.sheet);
@@ -15877,6 +16213,10 @@ impl UndoStack {
         let mut any_input_changed = false;
         let blank_guard = Cell::default();
         for (i, d) in action.deltas.iter().enumerate() {
+            if !binding_conflicts.is_empty() && binding_conflicts.contains(&(d.sheet, (d.row, d.col))) {
+                excluded.insert(i);
+                continue;
+            }
             let Some(sheet) = sheets.get_mut(d.sheet) else { excluded.insert(i); continue };
             let live_spill = sheet.spilled.contains(&CellRef::new(d.row, d.col));
             let is_cse_tail = live_spill
@@ -15960,6 +16300,7 @@ impl UndoStack {
         }
         if let Some(note_edit) = notes.as_mut() {
             if skipped == 0 || !touched.is_empty() || action.deltas.is_empty() {
+                note_edit.exclude_skipped_vm(&action.deltas, &excluded, &binding_conflicts);
                 self.last_meta_sync = note_edit.apply_history(sheets, true, &mut skipped);
             }
         }
@@ -16231,6 +16572,13 @@ fn check_notes_protection(
     notes: &NoteUndoEdit,
     range_allowed: &impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
 ) -> Result<(), String> {
+    for &(si, (r, c), before, after) in &notes.vm {
+        if before != after && let Some(sh) = wb.sheets.get(si)
+            && prot_cell_locked(wb, sh, r, c, range_allowed)
+        {
+            return Err(format!("工作表「{}」受保护，不能编辑锁定单元格的图片", sh.name));
+        }
+    }
     for (si, (r, c), before, after) in &notes.notes {
         if before == after {
             continue;
@@ -17874,6 +18222,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -18216,6 +18565,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: vec![(0, inherited)],
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -18334,6 +18684,7 @@ mod array_edit_tests {
                 rich,
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -18433,6 +18784,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills,
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -18500,6 +18852,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -18587,6 +18940,7 @@ mod array_edit_tests {
                 rich: Vec::new(),
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -19092,6 +19446,7 @@ mod array_edit_tests {
             rich: Vec::new(),
             overwritten_spills: Vec::new(),
             inherited_before: Vec::new(),
+            vm: Vec::new(),
             arrays: Vec::new(),
         });
         assert!(
@@ -19580,6 +19935,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -19692,6 +20048,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: vec![(0, inh_journal)],
                 rich: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -19793,6 +20150,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -19899,6 +20257,7 @@ mod array_edit_tests {
                 overwritten_spills: Vec::new(),
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),
@@ -20362,6 +20721,7 @@ mod array_edit_tests {
                 overwritten_spills: vec![(0, 4, 0), (0, 5, 0)],
                 inherited_before: Vec::new(),
                 rich: Vec::new(),
+                vm: Vec::new(),
                 arrays: Vec::new(),
             },
             crate::tx::TxEffects::default(),

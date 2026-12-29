@@ -1177,6 +1177,8 @@ impl SheetApp {
         };
 
         let si = self.sheet_idx;
+        let targets = [anchor];
+        let prior_text = crate::fill_ops::capture_rich_before_coords(self.wb.sheet(si), &targets);
         let (before_pics, after_pics, depths, before_cell, before_style, before_dynamic) = {
             let sh = self.wb.sheet_mut(si);
             let mut before_pics = sh.pictures.clone();
@@ -1246,7 +1248,8 @@ impl SheetApp {
             before_style,
             after_style: before_style,
         };
-        let entry_id = self.commit_cell_action_tx(
+        let notes = crate::fill_ops::finish_rich_note_edit(si, self.wb.sheet(si), prior_text);
+        let entry_id = self.commit_fill_notes_tx(
             sheetcore::undo::Action {
                 label: "图片嵌入单元格".into(),
                 merges: None,
@@ -1264,9 +1267,12 @@ impl SheetApp {
                 shapes: None,
                 refresh_sizes: None,
             },
+            notes,
             true,
             sheetcore::tx::RecalcScope::Cells(vec![(si, anchor.0, anchor.1)]),
             true,
+            &[],
+            false,
         );
         if self.wb.cell_image_catalog.insert(id.clone())
             && let Some(eid) = entry_id

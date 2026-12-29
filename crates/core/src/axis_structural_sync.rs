@@ -4378,7 +4378,13 @@ fn check_structural_pivot_and_array_conflicts(
     if pivot_partial {
         return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".into());
     }
-    if sh.arrays.iter().any(|&(_, ar)| rect_sliced(ar)) {
+    let shift = op.reference_shift();
+    let partial = if shift.delete {
+        crate::structural::RowDeleteMap::single_delete_slices_array(sh, shift.axis, shift.at, shift.n)
+    } else {
+        sh.arrays.iter().any(|&(_, rect)| rect_sliced(rect))
+    };
+    if partial {
         return Err("不能更改数组公式的一部分".into());
     }
     Ok(())

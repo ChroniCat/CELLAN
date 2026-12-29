@@ -255,6 +255,7 @@ impl ReportMove {
 
 #[derive(Clone, Debug, Default)]
 pub struct MoveReferences {
+    pub(super) array_edits: Vec<super::ArrayEdit>,
     names: Vec<(String, Option<usize>, String, String)>,
     cut_rich: Vec<(u64,crate::tx::CellRichDelta)>,
     /// `(sheet, cell, before, after)` for pictures placed in cells.
@@ -268,6 +269,15 @@ pub struct MoveReferences {
 }
 
 impl MoveReferences {
+    /// Carry the fixed-array region changes through the same transfer commit.
+    pub fn record_arrays(&mut self, edits: impl IntoIterator<Item = super::ArrayEdit>) {
+        self.array_edits.extend(edits);
+    }
+
+    pub fn changes_arrays(&self) -> bool {
+        !self.array_edits.is_empty()
+    }
+
     /// `split_rows` says that the moved rows do not map as one block (a filtered cut).
     /// Rule and calculated column texts follow the cells on protected sheets too, as in Excel.
     /// `follow_protected` is false only for a room whose host still refuses such a patch.
@@ -633,7 +643,8 @@ impl MoveReferences {
         &self.textboxes
     }
     pub fn is_empty(&self) -> bool {
-        self.table.is_none()
+        self.array_edits.is_empty()
+            && self.table.is_none()
             && self.table_calc_cols.is_empty()
             && self.names.is_empty()
             && self.charts.is_empty()

@@ -25396,13 +25396,8 @@ fn recalc_dirty_impl(
         return Some(0);
     }
     reset_cycle_cells();
-    for &(si, r, c) in seeds {
-        if let Some(sheet) = wb.sheets.get_mut(si)
-            && !sheet.spilled.is_empty()
-        {
-            sheet.spilled.remove(&CellRef::new(r, c));
-        }
-    }
+    // Seeds include style and dependency changes. Only an authored cell
+    // write (Sheet::set / remove) can take ownership from a spill.
     // TABLE reads scenario headers and the master formula implicitly.
     // The parallel evaluators operate on unformatted values. Use the cell evaluator when
     // the workbook quantizes each formula before its dependents can read the result.
@@ -26510,13 +26505,8 @@ fn recalc_interactive_plan_inner(
         return BackgroundFull;
     }
     let spill_seeds = spill_edit_seeds(wb, deps, seeds, deps_ready);
-    for &(si, r, c) in seeds {
-        if let Some(sheet) = wb.sheets.get_mut(si)
-            && !sheet.spilled.is_empty()
-        {
-            sheet.spilled.remove(&CellRef::new(r, c));
-        }
-    }
+    // Seeds include style and dependency changes. Only an authored cell
+    // write (Sheet::set / remove) can take ownership from a spill.
     let can_bg_dirty = deps_ready && !deps.requires_full_recalc() && spill_seeds.is_some();
     // Iterative calculation converges the dirty closure over repeated passes in
     // `recalc_dirty_impl`. The synchronous seed / <=96-cell / viewport paths below evaluate each
@@ -26810,15 +26800,32 @@ fn displayed_precision_can_use_closure(wb: &Workbook, has_tables: bool) -> bool 
     !has_tables && !wb.calc_iterate && wb.displayed_precision_synced()
 }
 
+/// An array tail can be a plain number in storage. Only authored literals may be
+/// written here. The evaluator rounds each result of an array at its own position.
+fn rounded_literal(
+    sh: &Sheet,
+    styles: &crate::style::StyleTable,
+    key: CellRef,
+    cell: crate::store::CellView<'_>,
+) -> Option<f64> {
+    if cell.has_formula() {
+        return None;
+    }
+    let n = cell.as_f64()?;
+    let style = styles.get(sh.style_of(key.row, key.col));
+    let rounded = crate::style::displayed_precision(n, &style.format);
+    // Keep the full pass on borrowed views until a number would actually change.
+    (n != rounded && sh.input_state(key.row, key.col).is_literal())
+        .then_some(rounded)
+}
+
 fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
     if !wb.precision_as_displayed { return; }
     for &(si, r, c) in seeds {
         let Some(sh) = wb.sheets.get_mut(si) else { continue };
-        let Some(cell) = sh.get_view(r, c) else { continue };
-        if cell.has_formula() { continue; }
-        if let Some(n) = cell.as_f64() {
-            let rounded = crate::style::displayed_precision(n, &wb.styles.get(sh.style_of(r,c)).format);
-            if n != rounded { sh.set(r, c, Cell { value: crate::Value::Number(rounded), formula: None }); }
+        let Some(view) = sh.get_view(r, c) else { continue };
+        if let Some(literal) = rounded_literal(sh, &wb.styles, CellRef::new(r, c), view) {
+            sh.set(r, c, Cell { value: crate::Value::Number(literal), formula: None });
         }
     }
 }
@@ -26827,15 +26834,11 @@ fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
 pub fn normalize_displayed_inputs(wb: &mut Workbook) {
     if !wb.precision_as_displayed { return; }
     for sh in &mut wb.sheets {
-        let updates: Vec<_> = sh.iter_views().filter_map(|(key, cell)| {
-            if cell.has_formula() { return None; }
-            let n = cell.as_f64()?;
-            let style = wb.styles.get(sh.style_of(key.row, key.col));
-            let rounded = crate::style::displayed_precision(n, &style.format);
-            (n != rounded).then_some((key, rounded))
+        let updates: Vec<_> = sh.iter_views().filter_map(|(key, view)| {
+            rounded_literal(sh, &wb.styles, key, view).map(|literal| (key, literal))
         }).collect();
-        for (key, rounded) in updates {
-            sh.set(key.row, key.col, Cell { value: crate::Value::Number(rounded), formula: None });
+        for (key, literal) in updates {
+            sh.set(key.row, key.col, Cell { value: crate::Value::Number(literal), formula: None });
         }
     }
 }

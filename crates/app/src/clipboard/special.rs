@@ -1356,6 +1356,12 @@ impl SheetApp {
             }
             "选择性粘贴"
         };
+        let array_edit = if policy.writes_cells() && !self.wb.sheet(si_cur).arrays.is_empty() {
+            let Ok(edit) = self.paste_array_edit(si_cur, &keys, &[]) else { return };
+            edit
+        } else {
+            None
+        };
         if !self.preflight_paste_access(&req, preflight_label) {
             return;
         }
@@ -1433,8 +1439,9 @@ impl SheetApp {
                 .as_ref()
                 .is_some_and(|r| !r.cell_images().is_empty());
         let room_original =
-            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images);
-        let before_rules = (carry_cf || carry_dv || room_original.is_some()).then(|| self.wb.sheet(si_cur).clone());
+            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images || array_edit.is_some());
+        let before_rules = (carry_cf || carry_dv || array_edit.is_some() || room_original.is_some())
+            .then(|| self.wb.sheet(si_cur).clone());
         if policy.writes_styles() {
             self.wb.styles = paste_styles;
         }
@@ -1731,6 +1738,9 @@ impl SheetApp {
             }
         } else if let Some(before) = before_rules {
             let sh = self.wb.sheet_mut(si_cur);
+            if let Some(edit) = &array_edit {
+                edit.install(sh);
+            }
             if carry_cf {
                 self.clipboard.clip_cf.paste_plan(sh, &plan);
             }
@@ -1755,7 +1765,7 @@ impl SheetApp {
                 si_cur,
                 &before,
                 (si_cur, r0, c0),
-                sheetcore::tx::RecalcScope::None,
+                if array_edit.is_some() { sheetcore::tx::RecalcScope::Full } else { sheetcore::tx::RecalcScope::None },
                 true,
             );
             if let Some(stage) = img_stage {

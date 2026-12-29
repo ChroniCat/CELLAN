@@ -156,6 +156,9 @@ fn csv_honours_explicit_blanks_and_never_uses_the_ragged_bounding_box_as_array_c
             let file = env.path(&format!("replaced-{extra}-{}.xlsx", second.len()));
             xlsx::save_atomic(&file, &a.wb).unwrap();
             current(&xlsx::load(&file).unwrap());
+            if quote == '"' {
+                env.retain_xlsx(&format!("314-replaced-{extra}-{}", second.len()), &file);
+            }
         }
     }
 }
@@ -328,6 +331,7 @@ fn csv_rejects_an_array_edge_even_before_the_first_recalculation_after_open() {
             let out = env.path(&format!("unchanged-{n}-{col}.xlsx"));
             xlsx::save_atomic(&out, &a.wb).unwrap();
             check(&xlsx::load(&out).unwrap());
+            env.retain_xlsx(&format!("314-kept-{n}-{col}"), &out);
             sheetcore::formula::recalc_all_force(&mut a.wb);
             check(&a.wb);
         }

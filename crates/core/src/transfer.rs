@@ -19,6 +19,9 @@ use crate::layout::HiddenIndices;
 use crate::model::{Cell, Sheet};
 use crate::sync::{MAX_COLS, MAX_ROWS};
 
+mod coverage;
+pub use coverage::{RegionCoverage, region_coverage};
+
 /// Inclusive 0-based rectangle `(top_row, left_col, bottom_row, right_col)`.
 pub type Rect = (u32, u32, u32, u32);
 
@@ -3855,6 +3858,264 @@ impl crate::Workbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::coverage::COVERAGE_UPDATES;
+
+    fn array_coverage(target: Rect, points: &[(u32, u32)], rects: &[Rect]) -> RegionCoverage {
+        region_coverage(&[target], points, rects)[0]
+    }
+
+    #[test]
+    fn legacy_array_coverage_matches_point_and_rectangle_unions_even_with_holes() {
+        use RegionCoverage::{Disjoint, Full, Partial};
+        // A small independent oracle. Include touching edges, reverse gestures, repeated
+        // ranges, and cells outside the array in the same source.
+        let mut random = 9_u32;
+        let mut next = || {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % 9
+        };
+        for round in 0..4096_u32 {
+            let (r, c, b, d) = (next(), next(), next(), next());
+            let mut points = Vec::new();
+            let mut rects = Vec::new();
+            let mut oracle = [[false; 9]; 9];
+            for _ in 0..((round / 3) % 13) {
+                let (y, x) = (next(), next());
+                points.extend([(y, x); 2]);
+                oracle[y as usize][x as usize] = true;
+            }
+            points.sort_unstable();
+            points.dedup();
+            for _ in 0..(round % 7) {
+                let (a, l, z, t) = (next(), next(), next(), next());
+                rects.extend([(a, l, z, t); 2]);
+                for i in a.min(z)..=a.max(z) {
+                    for j in l.min(t)..=l.max(t) {
+                        oracle[i as usize][j as usize] = true;
+                    }
+                }
+            }
+            let mut present = false;
+            let mut missing = false;
+            for y in r.min(b)..=r.max(b) {
+                for x in c.min(d)..=c.max(d) {
+                    let hit = oracle[y as usize][x as usize];
+                    present |= hit;
+                    missing |= !hit;
+                }
+            }
+            let expect = if !present {
+                Disjoint
+            } else if missing {
+                Partial
+            } else {
+                Full
+            };
+            let found = array_coverage((r, c, b, d), &points, &rects);
+            assert_eq!(found, expect, "{round} {points:?} {rects:?}");
+        }
+    }
+
+    #[test]
+    fn array_coverage_tracks_bands_and_points_without_expanding_whole_axes() {
+        use RegionCoverage::{Disjoint, Full, Partial};
+        const LAST: u32 = 1_048_575;
+        let full = (0, 0, LAST, 16_383);
+        let left = (0, 0, LAST, 16_380);
+        let right = (0, 16_380, LAST - 1, 16_383);
+        let tail = [(LAST, 16_381), (LAST, 16_382), (LAST, 16_383)];
+        let overlap = [left, right, left, right];
+        assert_eq!(array_coverage(full, &tail, &overlap), Full);
+        assert_eq!(array_coverage(full, &tail[1..], &overlap), Partial);
+        assert_eq!(array_coverage((0, 2, LAST, 2), &tail, &[right]), Disjoint);
+        assert_eq!(array_coverage((LAST, 2, 0, 2), &[], &[left]), Full);
+        for height in [16_384_u32, 16_385, LAST + 1] {
+            let target = (0, 5, height - 1, 5);
+            let last_row = (height - 1, 5);
+            let top = (0, 5, height - 2, 5);
+            let end = (height - 1, 5, height - 1, 5);
+            assert_eq!(array_coverage(target, &[], &[end, top]), Full);
+            assert_eq!(array_coverage(target, &[], &[top, top]), Partial);
+            assert_eq!(array_coverage(target, &[last_row], &[top]), Full);
+            assert_eq!(array_coverage(target, &[(0, 5)], &[top]), Partial);
+        }
+        let bands = (0..16_385_u32).map(|r| (r, 1, r, 20)).collect::<Vec<_>>();
+        COVERAGE_UPDATES.set(0);
+        assert_eq!(array_coverage((0, 1, 16_384, 20), &[], &bands), Full);
+        assert!((bands.len()..=bands.len() * 2).contains(&COVERAGE_UPDATES.get()));
+        assert_eq!(
+            array_coverage((0, 1, 16_384, 20), &[], &bands[1..]),
+            Partial
+        );
+    }
+
+    #[test]
+    fn intersecting_whole_columns_and_reordered_bands_never_hide_a_missing_corner() {
+        use RegionCoverage::{Full, Partial};
+        let n = 8192u32;
+        let array = (0, 0, n - 1, n - 1);
+        let stripes = (0..n).step_by(2).map(|col| (0, col, n - 1, col));
+        let rows = (0..n - 1).step_by(2).chain((1..n - 1).step_by(2));
+        let mut rects = stripes
+            .chain(rows.map(|r| (r, 0, r, n - 1)))
+            .collect::<Vec<_>>();
+        rects.extend([(n - 1, 0, n - 1, n - 2); 3]);
+        // 67,108,863 out of 67,108,864. Duplicate rectangles and points fill no holes.
+        let repeated = [(n - 1, n - 2), (n - 1, n - 2)];
+        assert_eq!(array_coverage(array, &repeated, &rects), Partial);
+        COVERAGE_UPDATES.set(0);
+        assert_eq!(array_coverage(array, &[(n - 1, n - 1)], &rects), Full);
+        assert!(COVERAGE_UPDATES.get() > 0);
+        assert!(COVERAGE_UPDATES.get() <= rects.len() * 2 * 60);
+        rects.push((n - 1, n - 1, n - 1, n - 1));
+        assert_eq!(array_coverage(array, &[], &rects), Full);
+    }
+
+    #[test]
+    fn partial_and_full_coverage_follow_overlapping_targets_at_both_sweep_edges() {
+        use RegionCoverage::{Disjoint, Full, Partial};
+        // Independent cell-by-cell reference covering both array and pivot observations.
+        let mut seed = 17u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        let mut checked = 0;
+        for _ in 0..4096 {
+            let width = 1 + random(15);
+            let targets: Vec<_> = (0..1 + random(23))
+                .map(|_| (random(width), random(width), random(width), random(width)))
+                .collect();
+            let rects: Vec<_> = (0..random(18))
+                .map(|_| (random(width), random(width), random(width), random(width)))
+                .collect();
+            let points: Vec<_> = (0..random(35))
+                .map(|_| (random(width), random(width)))
+                .collect();
+            let mut ref_grid = [[false; 15]; 15];
+            for &(a, b, y, x) in &rects {
+                for r in a.min(y)..=a.max(y) {
+                    for c in b.min(x)..=b.max(x) {
+                        ref_grid[r as usize][c as usize] = true;
+                    }
+                }
+            }
+            for &(r, c) in &points {
+                ref_grid[r as usize][c as usize] = true;
+            }
+            let observed = region_coverage(&targets, &points, &rects);
+            assert_eq!(observed.len(), targets.len());
+            for (&rect, &found) in targets.iter().zip(&observed) {
+                let (a, b, y, x) = rect;
+                let (mut seen, mut missed) = (false, false);
+                for r in a.min(y)..=a.max(y) {
+                    for c in b.min(x)..=b.max(x) {
+                        let occupied = ref_grid[r as usize][c as usize];
+                        seen |= occupied;
+                        missed |= !occupied;
+                    }
+                }
+                let expected = if !seen {
+                    Disjoint
+                } else if missed {
+                    Partial
+                } else {
+                    Full
+                };
+                assert_eq!(
+                    found, expected,
+                    "{rect:?}, targets {targets:?}, points {points:?}, ranges {rects:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 49_181);
+        // End + 1 is outside u32. A point covered by both stripes must not hide a hole.
+        let m = u32::MAX;
+        let whole = (0, 0, m, m);
+        let corner = (m, m, m, m);
+        let targets = [whole, (m, m - 1, m, m - 1), corner];
+        let rects = [(0, 0, m, m - 1), (0, 0, m - 1, m)];
+        assert_eq!(
+            region_coverage(&targets, &[(m - 1, m - 1)], &rects),
+            [Partial, Full, Disjoint]
+        );
+        assert_eq!(region_coverage(&targets, &[(m, m); 2], &rects), [Full; 3]);
+    }
+
+    #[test]
+    fn coverage_of_many_disjoint_array_strips_is_not_a_cartesian_product() {
+        use RegionCoverage::{Disjoint, Full, Partial};
+        // Force the index to distinguish arrays that all occupy the same rows.
+        let n = 16_384;
+        let last = 1_048_575;
+        let targets = (0..n).map(|c| (0, c, last, c)).collect::<Vec<_>>();
+        let rects = (0..n)
+            .rev()
+            .filter(|c| c % 3 != 0)
+            .map(|c| (last - 1, c, 0, c))
+            .collect::<Vec<_>>();
+        let points = (0..n)
+            .filter(|c| c % 3 == 2)
+            .map(|c| (last, c))
+            .collect::<Vec<_>>();
+        COVERAGE_UPDATES.set(0);
+        let observed = region_coverage(&targets, &points, &rects);
+        assert_eq!(observed.len(), targets.len());
+        for (i, x) in observed.iter().enumerate() {
+            assert_eq!(*x, [Disjoint, Partial, Full][i % 3]);
+        }
+        let work = COVERAGE_UPDATES.get();
+        assert!(
+            work >= rects.len() && work <= 2 * rects.len() * 60,
+            "{work} rectangle nodes"
+        );
+    }
+
+    #[test]
+    fn nested_writes_keep_child_intervals_that_exceed_parents_and_do_not_double_count_points() {
+        use RegionCoverage::{Disjoint, Full, Partial};
+        let targets = [
+            (0, 0, 8, 3),
+            (0, 1, 8, 1),
+            (1, 0, 5, 3),
+            (6, 1, 7, 2),
+            (8, 2, 8, 2),
+        ];
+        let points = [
+            (0, 0),
+            (0, 0),
+            (1, 1),
+            (5, 2),
+            (6, 1),
+            (6, 0),
+            (7, 3),
+            (8, 1),
+        ];
+        let writes = [(1, 0, 4, 3), (2, 0, 5, 3), (3, 1, 7, 2), (2, 2, 3, 2)];
+        assert_eq!(
+            region_coverage(&targets, &points, &writes),
+            [Partial, Partial, Full, Full, Disjoint]
+        );
+        // Ordered by row, but not ordered within that row.
+        let duplicates = [(0, 1), (0, 0), (0, 1)];
+        assert_eq!(array_coverage((0, 0, 0, 2), &duplicates, &[]), Partial);
+        assert_eq!(
+            array_coverage((0, 0, 0, 2), &duplicates, &[(0, 2, 0, 2)]),
+            Full
+        );
+        // Complete the one missing top cell on column 1 over the same active edges.
+        assert_eq!(
+            region_coverage(
+                &targets,
+                &points,
+                &[writes[0], writes[1], writes[2], writes[3], (0, 1, 0, 1)]
+            )[1],
+            Full
+        );
+    }
+
     use crate::dv::{DataValidation, DvKind};
     use crate::model::Value;
 

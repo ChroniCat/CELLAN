@@ -135,6 +135,7 @@ pub(crate) struct PreparedReplacement {
     doc_uid: u64,
     scoped_sheet: Option<(usize, u64)>,
     guards: Vec<CommitGuard>,
+    array_edits: Vec<sheetcore::undo::ArrayEdit>,
     large: bool,
     before: std::sync::Arc<sheetcore::Workbook>,
     sheets: std::collections::BTreeMap<usize, (sheetcore::Sheet, Vec<(u32, u32)>)>,
@@ -2288,6 +2289,14 @@ impl SheetApp {
         )
     }
 
+    /// Style changes affect cached numeric results at display precision.
+    /// Use the ordinary host effects once, without creating a local undo step
+    /// or sending generated array elements back to the author.
+    pub(crate) fn finish_remote_style_batch(&mut self) {
+        let scope = if self.wb.precision_as_displayed { RecalcScope::Full } else { RecalcScope::None };
+        self.finish_post_mutation_effects(&scope, false, true, false, None);
+    }
+
     pub(crate) fn sync_legacy_arrays_meta(
         &mut self,
         sheet: usize,
@@ -2858,372 +2867,40 @@ impl SheetApp {
     fn check_content_coverage(
         &mut self, sheet: usize, points: &[(u32, u32)], rects: &[crate::grid::CellRect], label: &str,
     ) -> Result<(), TxError> {
-        use crate::grid::normalize_cell_rect;
+        self.check_transfer_coverage(sheet, points, rects, None, label)
+    }
+
+    fn check_transfer_coverage(
+        &mut self, sheet: usize, points: &[(u32, u32)], rects: &[crate::grid::CellRect],
+        cleared: Option<crate::grid::CellRect>, label: &str,
+    ) -> Result<(), TxError> {
+        use sheetcore::transfer::{RegionCoverage, region_coverage};
         if points.is_empty() && rects.is_empty() {
             return Ok(());
         }
-        let mut pivots = self.excluded_pivot_rects_on_sheet(sheet);
-        for p in &mut pivots {
-            *p = normalize_cell_rect((p.0, p.1), (p.2, p.3));
-        }
-        let arrays_empty = self.wb.sheet(sheet).arrays.is_empty();
-        if pivots.is_empty() && arrays_empty {
+        let mut targets = self.excluded_pivot_rects_on_sheet(sheet);
+        let pivot_count = targets.len();
+        targets.extend(self.wb.sheet(sheet).arrays.iter().filter_map(|&(_, rect)| {
+            let moved = cleared.is_some_and(|(r, c, b, d)| {
+                r <= rect.0.min(rect.2) && rect.0.max(rect.2) <= b
+                    && c <= rect.1.min(rect.3) && rect.1.max(rect.3) <= d
+            });
+            (!moved).then_some(rect)
+        }));
+        if targets.is_empty() {
             return Ok(());
         }
-        let norm_rects: Vec<crate::grid::CellRect> = rects
-            .iter()
-            .map(|&(r, c, b, d)| normalize_cell_rect((r, c), (b, d)))
-            .collect();
-        let points_sorted_by_row = points.windows(2).all(|w| w[0].0 <= w[1].0);
-
-        if !pivots.is_empty()
-            && Self::any_rect_overlaps_points_or_rects(
-                &pivots,
-                points,
-                points_sorted_by_row,
-                &norm_rects,
-            )
-        {
+        let coverage = region_coverage(&targets, points, rects);
+        let (pivots, arrays) = coverage.split_at(pivot_count);
+        if pivots.iter().any(|&hit| hit != RegionCoverage::Disjoint) {
             self.status = format!("不能修改数据透视表结果，不能{label}");
             return Err(TxError::WriteBlocked);
         }
-        if arrays_empty {
-            return Ok(());
-        }
-        let arrays: Vec<crate::grid::CellRect> = self
-            .wb
-            .sheet(sheet)
-            .arrays
-            .iter()
-            .map(|&(_, (top, left, bottom, right))| normalize_cell_rect((top, left), (bottom, right)))
-            .collect();
-        if !Self::check_arrays_indivisible(&arrays, points, points_sorted_by_row, &norm_rects) {
+        if arrays.contains(&RegionCoverage::Partial) {
             self.status = format!("不能只修改数组公式的一部分，不能{label}");
             return Err(TxError::WriteBlocked);
         }
         Ok(())
-    }
-
-    fn rects_bbox(rects: &[crate::grid::CellRect]) -> crate::grid::CellRect {
-        let mut min_r = u32::MAX;
-        let mut min_c = u32::MAX;
-        let mut max_r = 0u32;
-        let mut max_c = 0u32;
-        for &(r1, c1, r2, c2) in rects {
-            min_r = min_r.min(r1);
-            min_c = min_c.min(c1);
-            max_r = max_r.max(r2);
-            max_c = max_c.max(c2);
-        }
-        (min_r, min_c, max_r, max_c)
-    }
-
-    fn candidate_points_in_bbox<'a>(
-        points: &'a [(u32, u32)],
-        points_sorted_by_row: bool,
-        bbox: crate::grid::CellRect,
-    ) -> std::borrow::Cow<'a, [(u32, u32)]> {
-        let (min_r, min_c, max_r, max_c) = bbox;
-        if points.is_empty() {
-            return std::borrow::Cow::Borrowed(&[]);
-        }
-        if points_sorted_by_row {
-            let lo = points.partition_point(|pt| pt.0 < min_r);
-            let hi = lo + points[lo..].partition_point(|pt| pt.0 <= max_r);
-            return std::borrow::Cow::Borrowed(&points[lo..hi]);
-        }
-        let mut filtered: Vec<(u32, u32)> = points
-            .iter()
-            .copied()
-            .filter(|&(r, c)| r >= min_r && r <= max_r && c >= min_c && c <= max_c)
-            .collect();
-        filtered.sort_unstable_by_key(|pt| pt.0);
-        std::borrow::Cow::Owned(filtered)
-    }
-
-    fn any_rect_overlaps_points_or_rects(
-        targets: &[crate::grid::CellRect],
-        points: &[(u32, u32)],
-        points_sorted_by_row: bool,
-        norm_rects: &[crate::grid::CellRect],
-    ) -> bool {
-        use crate::grid::rect_contains_cell;
-        if targets.is_empty() {
-            return false;
-        }
-        if targets.len() == 1 {
-            let p = targets[0];
-            if points_sorted_by_row {
-                let lo = points.partition_point(|pt| pt.0 < p.0);
-                let hi = lo + points[lo..].partition_point(|pt| pt.0 <= p.2);
-                if points[lo..hi].iter().any(|&(_, c)| c >= p.1 && c <= p.3) {
-                    return true;
-                }
-            } else if points.iter().any(|&pt| rect_contains_cell(p, pt)) {
-                return true;
-            }
-            return norm_rects
-                .iter()
-                .any(|&r| crate::pivot_ui::rect_overlaps(p, r));
-        }
-
-        let bbox = Self::rects_bbox(targets);
-        let cand_pts = Self::candidate_points_in_bbox(points, points_sorted_by_row, bbox);
-        let mut qrects: Vec<crate::grid::CellRect> = norm_rects
-            .iter()
-            .copied()
-            .filter(|&r| crate::pivot_ui::rect_overlaps(bbox, r))
-            .collect();
-        if cand_pts.is_empty() && qrects.is_empty() {
-            return false;
-        }
-
-        let mut tree = CoverageSweepSegTree::new(targets);
-        let mut enter: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(targets.len());
-        let mut exit: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(targets.len());
-        for (id, &(r1, c1, r2, c2)) in targets.iter().enumerate() {
-            let (ql, qr) = tree.span_of(c1, c2);
-            enter.push((r1, ql, qr, id));
-            exit.push((r2, ql, qr, id));
-        }
-        enter.sort_unstable_by_key(|e| e.0);
-        exit.sort_unstable_by_key(|e| e.0);
-
-        if !cand_pts.is_empty() {
-            let (mut ei, mut xi) = (0usize, 0usize);
-            for &(r, c) in cand_pts.iter() {
-                while ei < enter.len() && enter[ei].0 <= r {
-                    let (_, ql, qr, id) = enter[ei];
-                    tree.update_interval(ql, qr, id, true);
-                    ei += 1;
-                }
-                while xi < exit.len() && exit[xi].0 < r {
-                    let (_, ql, qr, id) = exit[xi];
-                    tree.update_interval(ql, qr, id, false);
-                    xi += 1;
-                }
-                if c >= bbox.1 && c <= bbox.3 && tree.query_point_any(c) {
-                    return true;
-                }
-            }
-        }
-
-        if !qrects.is_empty() {
-            // Pass 1: some target rect is active at qrect.r1 and overlaps [qrect.c1, qrect.c2].
-            tree.clear();
-            qrects.sort_unstable_by_key(|r| r.0);
-            let (mut ei, mut xi) = (0usize, 0usize);
-            for &(qr1, qc1, _, qc2) in &qrects {
-                while ei < enter.len() && enter[ei].0 <= qr1 {
-                    let (_, ql, qr, id) = enter[ei];
-                    tree.update_interval(ql, qr, id, true);
-                    ei += 1;
-                }
-                while xi < exit.len() && exit[xi].0 < qr1 {
-                    let (_, ql, qr, id) = exit[xi];
-                    tree.update_interval(ql, qr, id, false);
-                    xi += 1;
-                }
-                if tree.query_range_any(qc1, qc2) {
-                    return true;
-                }
-            }
-
-            // Pass 2: some qrect is active at target.r1 and overlaps [target.c1, target.c2].
-            let mut qtree = CoverageSweepSegTree::new(&qrects);
-            let mut q_enter: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(qrects.len());
-            let mut q_exit: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(qrects.len());
-            for (id, &(r1, c1, r2, c2)) in qrects.iter().enumerate() {
-                let (ql, qr) = qtree.span_of(c1, c2);
-                q_enter.push((r1, ql, qr, id));
-                q_exit.push((r2, ql, qr, id));
-            }
-            q_enter.sort_unstable_by_key(|e| e.0);
-            q_exit.sort_unstable_by_key(|e| e.0);
-            let (mut ei, mut xi) = (0usize, 0usize);
-            for &(_, _, _, tid) in &enter {
-                let (tr1, tc1, _, tc2) = targets[tid];
-                while ei < q_enter.len() && q_enter[ei].0 <= tr1 {
-                    let (_, ql, qr, id) = q_enter[ei];
-                    qtree.update_interval(ql, qr, id, true);
-                    ei += 1;
-                }
-                while xi < q_exit.len() && q_exit[xi].0 < tr1 {
-                    let (_, ql, qr, id) = q_exit[xi];
-                    qtree.update_interval(ql, qr, id, false);
-                    xi += 1;
-                }
-                if qtree.query_range_any(tc1, tc2) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn check_arrays_indivisible(
-        arrays: &[crate::grid::CellRect],
-        points: &[(u32, u32)],
-        points_sorted_by_row: bool,
-        norm_rects: &[crate::grid::CellRect],
-    ) -> bool {
-        use crate::grid::{rect_contains_cell, subtract_rect_from_all};
-        if arrays.is_empty() {
-            return true;
-        }
-        let bbox = Self::rects_bbox(arrays);
-        let cand_pts = Self::candidate_points_in_bbox(points, points_sorted_by_row, bbox);
-        let qrects: Vec<crate::grid::CellRect> = norm_rects
-            .iter()
-            .copied()
-            .filter(|&r| crate::pivot_ui::rect_overlaps(bbox, r))
-            .collect();
-        if cand_pts.is_empty() && qrects.is_empty() {
-            return true;
-        }
-
-        if arrays.len() == 1 {
-            let array = arrays[0];
-            let mut gaps = vec![array];
-            for &rect in &qrects {
-                if !crate::pivot_ui::rect_overlaps(array, rect) {
-                    continue;
-                }
-                gaps = subtract_rect_from_all(&gaps, rect);
-                if gaps.is_empty() {
-                    return true;
-                }
-            }
-            let remaining: u64 = gaps
-                .iter()
-                .map(|&(r, c, b, d)| (u64::from(b - r) + 1) * (u64::from(d - c) + 1))
-                .sum();
-            let mut hit_pts: Vec<(u32, u32)> = cand_pts
-                .iter()
-                .copied()
-                .filter(|&pos| {
-                    rect_contains_cell(array, pos)
-                        && gaps.iter().any(|&rect| rect_contains_cell(rect, pos))
-                })
-                .collect();
-            hit_pts.sort_unstable();
-            hit_pts.dedup();
-            let covered = hit_pts.len() as u64;
-            return covered == remaining || (covered == 0 && gaps.as_slice() == [array]);
-        }
-
-        let mut array_points: std::collections::HashMap<usize, Vec<(u32, u32)>> =
-            std::collections::HashMap::new();
-        let mut overlap_points: Vec<(u32, u32)> = Vec::new();
-        if !cand_pts.is_empty() {
-            let mut tree = CoverageSweepSegTree::new(arrays);
-            let mut enter: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(arrays.len());
-            let mut exit: Vec<(u32, usize, usize, usize)> = Vec::with_capacity(arrays.len());
-            for (id, &(r1, c1, r2, c2)) in arrays.iter().enumerate() {
-                let (ql, qr) = tree.span_of(c1, c2);
-                enter.push((r1, ql, qr, id));
-                exit.push((r2, ql, qr, id));
-            }
-            enter.sort_unstable_by_key(|e| e.0);
-            exit.sort_unstable_by_key(|e| e.0);
-            let (mut ei, mut xi) = (0usize, 0usize);
-            for &(r, c) in cand_pts.iter() {
-                while ei < enter.len() && enter[ei].0 <= r {
-                    let (_, ql, qr, id) = enter[ei];
-                    tree.update_interval(ql, qr, id, true);
-                    ei += 1;
-                }
-                while xi < exit.len() && exit[xi].0 < r {
-                    let (_, ql, qr, id) = exit[xi];
-                    tree.update_interval(ql, qr, id, false);
-                    xi += 1;
-                }
-                if c < bbox.1 || c > bbox.3 {
-                    continue;
-                }
-                match tree.query_point_id(c) {
-                    CoveragePointHit::None => {}
-                    CoveragePointHit::Single(id) => {
-                        array_points.entry(id).or_default().push((r, c));
-                    }
-                    CoveragePointHit::Multiple => {
-                        overlap_points.push((r, c));
-                    }
-                }
-            }
-        }
-        if !overlap_points.is_empty() {
-            overlap_points.sort_unstable();
-            overlap_points.dedup();
-            for (id, &array) in arrays.iter().enumerate() {
-                let lo = overlap_points.partition_point(|pt| pt.0 < array.0);
-                let hi = lo + overlap_points[lo..].partition_point(|pt| pt.0 <= array.2);
-                for &pt in &overlap_points[lo..hi] {
-                    if pt.1 >= array.1 && pt.1 <= array.3 {
-                        array_points.entry(id).or_default().push(pt);
-                    }
-                }
-            }
-        }
-
-        let rect_index = (!qrects.is_empty()).then(|| CoverageRowRectIndex::new(&qrects));
-        let check_one = |id: usize, pts_opt: Option<&mut Vec<(u32, u32)>>| -> bool {
-            let array = arrays[id];
-            let mut gaps = vec![array];
-            if let Some(ref ridx) = rect_index {
-                ridx.for_each_overlapping(array, |rect| {
-                    if !gaps.is_empty() {
-                        gaps = subtract_rect_from_all(&gaps, rect);
-                    }
-                });
-                if gaps.is_empty() {
-                    return true;
-                }
-            }
-            let remaining: u64 = gaps
-                .iter()
-                .map(|&(r, c, b, d)| (u64::from(b - r) + 1) * (u64::from(d - c) + 1))
-                .sum();
-            let covered = match pts_opt {
-                None => 0u64,
-                Some(pts) => {
-                    pts.sort_unstable();
-                    pts.dedup();
-                    if gaps.len() == 1 && gaps[0] == array {
-                        pts.len() as u64
-                    } else {
-                        pts.iter()
-                            .filter(|&&pos| gaps.iter().any(|&rect| rect_contains_cell(rect, pos)))
-                            .count() as u64
-                    }
-                }
-            };
-            covered == remaining || (covered == 0 && gaps.as_slice() == [array])
-        };
-
-        if rect_index.is_some() {
-            for id in 0..arrays.len() {
-                let pts_opt = array_points.get_mut(&id);
-                if pts_opt.is_none()
-                    && !rect_index
-                        .as_ref()
-                        .unwrap()
-                        .overlaps_any(arrays[id])
-                {
-                    continue;
-                }
-                if !check_one(id, pts_opt) {
-                    return false;
-                }
-            }
-        } else {
-            for (id, pts) in &mut array_points {
-                if !check_one(*id, Some(pts)) {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
     /// Evaluate a lightweight [`AccessRequirements`] declaration against live sheet
@@ -3245,11 +2922,15 @@ impl SheetApp {
         if req.is_empty() {
             return Ok(());
         }
-        self.check_content_coverage(req.sheet, &req.content_cells, &req.content_rects, label)?;
-        self.check_content_coverage(
-            req.source_clear_sheet.unwrap_or(req.sheet), &req.source_clear_cells,
-            &req.source_clear_rects, label,
-        )?;
+        let source = req.source_clear_sheet.unwrap_or(req.sheet);
+        self.check_content_coverage(source, &req.source_clear_cells, &req.source_clear_rects, label)?;
+        // Check the source independently. Only a complete, verified source
+        // may overlap its own destination. Pivots and locks still apply to both.
+        let cleared = match req.source_clear_rects.as_slice() {
+            &[rect] if source == req.sheet && req.source_clear_cells.is_empty() => Some(rect),
+            _ => None,
+        };
+        self.check_transfer_coverage(req.sheet, &req.content_cells, &req.content_rects, cleared, label)?;
 
         // 1. Target content writes (sparse coords + unexpanded rects).
         if !req.content_cells.is_empty() {
@@ -4688,6 +4369,8 @@ impl SheetApp {
         if action.is_empty() && notes.is_none() && refs.is_empty() {
             return None;
         }
+        let recalc = if refs.changes_arrays() { RecalcScope::Full } else { recalc };
+        let invalidate_render_caches = invalidate_render_caches || refs.changes_arrays();
         let label = action.label.clone();
         let revision_deltas = if record_revision && !action.deltas.is_empty() {
             action.deltas.clone()
@@ -5237,6 +4920,7 @@ impl SheetApp {
         }
 
         let mut guards = Vec::with_capacity(sheets.len());
+        let mut array_edits = Vec::new();
         for (&si, (staged, keys)) in &sheets {
             let Some(live_sh) = self.wb.sheets.get(si) else {
                 drop_on_err(large, before, sheets, history);
@@ -5255,7 +4939,20 @@ impl SheetApp {
                 drop_on_err(large, before, sheets, history);
                 return Err(err);
             }
-            let clearing = Self::array_clearing_keys(&self.wb.sheet(si).arrays, staged, keys);
+            let sh = self.wb.sheet(si);
+            if sh.arrays.is_empty() {
+                continue;
+            }
+            let clearing = Self::array_clearing_keys(&sh.arrays, staged, keys);
+            match sheetcore::undo::ArrayEdit::plan_overwrite(si, sh, &clearing, &[]) {
+                Ok(Some(edit)) => array_edits.push(edit),
+                Ok(None) => continue,
+                Err(message) => {
+                    self.status = message.into();
+                    drop_on_err(large, before, sheets, history);
+                    return Err(TxError::WriteBlocked);
+                }
+            }
             if let Err(err) = self.preflight_clear_covered_arrays_in_room(si, &clearing, "全部替换") {
                 drop_on_err(large, before, sheets, history);
                 return Err(err);
@@ -5266,6 +4963,7 @@ impl SheetApp {
             doc_uid: guard.doc_uid,
             scoped_sheet: guard.scoped_sheet,
             guards,
+            array_edits,
             large,
             before,
             sheets,
@@ -5327,7 +5025,7 @@ impl SheetApp {
         let collect_keys = !prepared.large || (self.net.is_some() && self.doc.collab.peer.is_some());
         let mut all_keys = Vec::with_capacity(if collect_keys { prepared.changes } else { 0 });
         let mut rich_notes = sheetcore::undo::NoteUndoEdit::default();
-        let mut array_edits: Vec<sheetcore::undo::ArrayEdit> = Vec::new();
+        let array_edits = prepared.array_edits;
         let mut synced_array_sheets: Vec<(
             usize,
             Vec<(sheetcore::model::CellRef, (u32, u32, u32, u32))>,
@@ -5335,6 +5033,7 @@ impl SheetApp {
         for (&si, (staged, keys)) in &mut prepared.sheets {
             let sh = &mut self.wb.sheets[si];
             let before_rich = crate::fill_ops::capture_rich_before_coords(sh, keys);
+            let before_vm = sheetcore::undo::NoteUndoEdit::capture_vm(sh, si, keys);
             if prepared.large {
                 sh.take_row_changes(staged);
                 // Installing staged column pages bypasses Sheet::set. Retire
@@ -5374,21 +5073,10 @@ impl SheetApp {
                     sh.set(r, c, next);
                 }
             }
-            if !sh.arrays.is_empty() && !keys.is_empty() {
-                let mut sorted_keys = Self::array_clearing_keys(&sh.arrays, sh, keys);
-                sorted_keys.sort_unstable();
-                sorted_keys.dedup();
-                let before_arrays = sh.arrays.clone();
-                if sheetcore::tx::remove_fully_covered_arrays(&mut sh.arrays, &sorted_keys) {
-                    let before_canonical =
-                        sheetcore::tx::canonical_legacy_arrays(&before_arrays);
-                    array_edits.push(sheetcore::undo::ArrayEdit {
-                        sheet: si,
-                        before: before_arrays,
-                        after: sh.arrays.clone(),
-                    });
-                    synced_array_sheets.push((si, before_canonical));
-                }
+            rich_notes.vm.extend(sheetcore::undo::NoteUndoEdit::finish_vm(before_vm, sh));
+            if let Some(edit) = array_edits.iter().find(|a| a.sheet == si) {
+                synced_array_sheets.push((si, sheetcore::tx::canonical_legacy_arrays(&edit.before)));
+                edit.install(sh);
             }
             if let Some(sheet_rich) = crate::fill_ops::finish_rich_note_edit(si, sh, before_rich) {
                 sh.rich_dirty = true;
@@ -5515,297 +5203,6 @@ impl SelectionEditHost for SheetApp {
 
     fn format_numbers(&mut self, label: &str, format: &str) -> EditResult {
         self.start_or_run_selection_plan(label, SelectionPlan::NumberFormat(format.into()), SelectionReport::Edit)
-    }
-}
-
-enum CoveragePointHit {
-    None,
-    Single(usize),
-    Multiple,
-}
-
-/// Coordinate-compressed column segment tree used by `check_content_coverage` for
-/// `O((P + K) log P)` sweep-line point and rectangle overlap queries.
-struct CoverageSweepSegTree {
-    xs: Vec<u64>,
-    len: usize,
-    cover: Vec<u32>,
-    xor_id: Vec<usize>,
-    any: Vec<bool>,
-}
-
-impl CoverageSweepSegTree {
-    fn new(rects: &[crate::grid::CellRect]) -> Self {
-        let mut xs = Vec::with_capacity(rects.len() * 2);
-        for &(_, c1, _, c2) in rects {
-            xs.push(u64::from(c1));
-            xs.push(u64::from(c2) + 1);
-        }
-        xs.sort_unstable();
-        xs.dedup();
-        let len = xs.len().saturating_sub(1);
-        let size = (len * 4).max(4);
-        Self {
-            xs,
-            len,
-            cover: vec![0; size],
-            xor_id: vec![0; size],
-            any: vec![false; size],
-        }
-    }
-
-    fn clear(&mut self) {
-        self.cover.fill(0);
-        self.xor_id.fill(0);
-        self.any.fill(false);
-    }
-
-    #[inline]
-    fn span_of(&self, c1: u32, c2: u32) -> (usize, usize) {
-        let l = self.xs.binary_search(&u64::from(c1)).unwrap();
-        let r = self.xs.binary_search(&(u64::from(c2) + 1)).unwrap();
-        (l, r)
-    }
-
-    #[inline]
-    fn update_interval(&mut self, ql: usize, qr: usize, id: usize, add: bool) {
-        if self.len == 0 || ql >= qr {
-            return;
-        }
-        self.update_node(1, 0, self.len, ql, qr, id, add);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn update_node(
-        &mut self,
-        node: usize,
-        lo: usize,
-        hi: usize,
-        ql: usize,
-        qr: usize,
-        id: usize,
-        add: bool,
-    ) {
-        if ql <= lo && hi <= qr {
-            if add {
-                self.cover[node] += 1;
-            } else {
-                self.cover[node] -= 1;
-            }
-            self.xor_id[node] ^= id;
-        } else {
-            let mid = lo + (hi - lo) / 2;
-            if ql < mid {
-                self.update_node(node * 2, lo, mid, ql, qr, id, add);
-            }
-            if qr > mid {
-                self.update_node(node * 2 + 1, mid, hi, ql, qr, id, add);
-            }
-        }
-        self.any[node] = self.cover[node] > 0
-            || (lo + 1 < hi && (self.any[node * 2] || self.any[node * 2 + 1]));
-    }
-
-    #[inline]
-    fn query_point_any(&self, col: u32) -> bool {
-        if self.len == 0 || !self.any[1] {
-            return false;
-        }
-        let c = u64::from(col);
-        if c < self.xs[0] || c >= self.xs[self.len] {
-            return false;
-        }
-        let idx = self.xs.partition_point(|&x| x <= c) - 1;
-        let (mut node, mut lo, mut hi) = (1usize, 0usize, self.len);
-        loop {
-            if !self.any[node] {
-                return false;
-            }
-            if self.cover[node] > 0 {
-                return true;
-            }
-            if lo + 1 == hi {
-                return false;
-            }
-            let mid = lo + (hi - lo) / 2;
-            if idx < mid {
-                node *= 2;
-                hi = mid;
-            } else {
-                node = node * 2 + 1;
-                lo = mid;
-            }
-        }
-    }
-
-    #[inline]
-    fn query_point_id(&self, col: u32) -> CoveragePointHit {
-        if self.len == 0 || !self.any[1] {
-            return CoveragePointHit::None;
-        }
-        let c = u64::from(col);
-        if c < self.xs[0] || c >= self.xs[self.len] {
-            return CoveragePointHit::None;
-        }
-        let idx = self.xs.partition_point(|&x| x <= c) - 1;
-        let (mut node, mut lo, mut hi) = (1usize, 0usize, self.len);
-        let mut found: Option<usize> = None;
-        loop {
-            if !self.any[node] {
-                break;
-            }
-            if self.cover[node] > 1 {
-                return CoveragePointHit::Multiple;
-            }
-            if self.cover[node] == 1 {
-                if found.is_some() {
-                    return CoveragePointHit::Multiple;
-                }
-                found = Some(self.xor_id[node]);
-            }
-            if lo + 1 == hi {
-                break;
-            }
-            let mid = lo + (hi - lo) / 2;
-            if idx < mid {
-                node *= 2;
-                hi = mid;
-            } else {
-                node = node * 2 + 1;
-                lo = mid;
-            }
-        }
-        match found {
-            None => CoveragePointHit::None,
-            Some(id) => CoveragePointHit::Single(id),
-        }
-    }
-
-    #[inline]
-    fn query_range_any(&self, c1: u32, c2: u32) -> bool {
-        if self.len == 0 || !self.any[1] {
-            return false;
-        }
-        let q1 = u64::from(c1);
-        let q2 = u64::from(c2) + 1;
-        if q2 <= self.xs[0] || q1 >= self.xs[self.len] {
-            return false;
-        }
-        let ql = self.xs.partition_point(|&x| x <= q1).saturating_sub(1);
-        let qr = self.xs.partition_point(|&x| x < q2).min(self.len);
-        if ql >= qr {
-            return false;
-        }
-        self.query_range_node(1, 0, self.len, ql, qr)
-    }
-
-    fn query_range_node(
-        &self,
-        node: usize,
-        lo: usize,
-        hi: usize,
-        ql: usize,
-        qr: usize,
-    ) -> bool {
-        if !self.any[node] {
-            return false;
-        }
-        if self.cover[node] > 0 || (ql <= lo && hi <= qr) {
-            return true;
-        }
-        let mid = lo + (hi - lo) / 2;
-        (ql < mid && self.query_range_node(node * 2, lo, mid, ql, qr))
-            || (qr > mid && self.query_range_node(node * 2 + 1, mid, hi, ql, qr))
-    }
-}
-
-/// Two-tier row-interval binary-search index for querying query-rects overlapping a CSE array.
-struct CoverageRowRectIndex {
-    short: Vec<crate::grid::CellRect>,
-    short_prefix_max_r2: Vec<u32>,
-    tall: Vec<crate::grid::CellRect>,
-    tall_prefix_max_r2: Vec<u32>,
-}
-
-impl CoverageRowRectIndex {
-    const SHORT_MAX_SPAN: u32 = 64;
-
-    fn build_tier(rects: &mut [crate::grid::CellRect]) -> Vec<u32> {
-        rects.sort_unstable_by_key(|&(r1, c1, r2, c2)| (r1, c1, r2, c2));
-        let mut prefix = Vec::with_capacity(rects.len());
-        let mut max_r2 = 0u32;
-        for &(_, _, r2, _) in rects.iter() {
-            max_r2 = max_r2.max(r2);
-            prefix.push(max_r2);
-        }
-        prefix
-    }
-
-    fn new(rects: &[crate::grid::CellRect]) -> Self {
-        let mut short = Vec::new();
-        let mut tall = Vec::new();
-        for &r in rects {
-            if r.2 - r.0 <= Self::SHORT_MAX_SPAN {
-                short.push(r);
-            } else {
-                tall.push(r);
-            }
-        }
-        let short_prefix_max_r2 = Self::build_tier(&mut short);
-        let tall_prefix_max_r2 = Self::build_tier(&mut tall);
-        Self {
-            short,
-            short_prefix_max_r2,
-            tall,
-            tall_prefix_max_r2,
-        }
-    }
-
-    fn tier_overlaps(
-        sorted: &[crate::grid::CellRect],
-        prefix: &[u32],
-        target: crate::grid::CellRect,
-    ) -> bool {
-        if sorted.is_empty() {
-            return false;
-        }
-        let start = prefix.partition_point(|&end| end < target.0);
-        let end = sorted.partition_point(|r| r.0 <= target.2);
-        sorted[start..end]
-            .iter()
-            .any(|&r| crate::pivot_ui::rect_overlaps(target, r))
-    }
-
-    fn tier_for_each(
-        sorted: &[crate::grid::CellRect],
-        prefix: &[u32],
-        target: crate::grid::CellRect,
-        f: &mut impl FnMut(crate::grid::CellRect),
-    ) {
-        if sorted.is_empty() {
-            return;
-        }
-        let start = prefix.partition_point(|&end| end < target.0);
-        let end = sorted.partition_point(|r| r.0 <= target.2);
-        for &r in &sorted[start..end] {
-            if crate::pivot_ui::rect_overlaps(target, r) {
-                f(r);
-            }
-        }
-    }
-
-    fn overlaps_any(&self, target: crate::grid::CellRect) -> bool {
-        Self::tier_overlaps(&self.short, &self.short_prefix_max_r2, target)
-            || Self::tier_overlaps(&self.tall, &self.tall_prefix_max_r2, target)
-    }
-
-    fn for_each_overlapping(
-        &self,
-        target: crate::grid::CellRect,
-        mut f: impl FnMut(crate::grid::CellRect),
-    ) {
-        Self::tier_for_each(&self.short, &self.short_prefix_max_r2, target, &mut f);
-        Self::tier_for_each(&self.tall, &self.tall_prefix_max_r2, target, &mut f);
     }
 }
 

@@ -3931,6 +3931,7 @@ impl SaveReceipt {
                 && !sheet.rich_dirty
                 && saved.source_cells.as_ref().is_some_and(|src| {
                     src.arrays.as_ref() == &sheet.arrays
+                        && src.rich_vm == sheet.rich_vm
                         && src.spilled == sheet.spilled
                         && src.spill_shapes == sheet.saved_spill_shapes()
                         && dirty.declared_dynamic_formulas == sheet.declared_dynamic_formulas

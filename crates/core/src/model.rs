@@ -1919,8 +1919,8 @@ pub struct Sheet {
     pub rich_dirty: bool,
     /// 单元格富值元数据索引（OOXML `<c vm="N">`，覆盖 Place-in-Cell 图片、联动数据类型与现代错误子类型）
     pub rich_vm: CellMetadata<CellRef, u32>,
-    /// Bindings of `rich_vm` cells that were overwritten or cleared, with the cell they belonged
-    /// to. Undo writes that same cell back and gets its picture again. Dropped when cells move.
+    /// Only the legacy room delta replay path may pair two consecutive
+    /// operations. Ordinary edits and history never infer an image from an error.
     pub(crate) overwritten_vm: HashMap<CellRef, (u32, Cell)>,
     /// 原 .xls 里的富文本（读入或保存后更新）。改写格子只会去掉其中的条目，仍可原包写回。
     pub(crate) biff8_source_rich: CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>,
@@ -2702,9 +2702,24 @@ impl Sheet {
     }
 
     fn clear_generated_tails(&mut self, anchor: CellRef, bottom: u32, right: u32) -> bool {
-        let tails: Vec<_> = self.spilled.iter().copied().filter(|k|
-            (anchor.row..=bottom).contains(&k.row) && (anchor.col..=right).contains(&k.col)
-        ).collect();
+        if self.spilled.is_empty() || bottom < anchor.row || right < anchor.col {
+            return false;
+        }
+        // Many small arrays should not rescan all other arrays' tails.
+        let area = (u64::from(bottom - anchor.row) + 1)
+            .saturating_mul(u64::from(right - anchor.col) + 1);
+        let tails: Vec<_> = if area <= self.spilled.len() as u64 {
+            (anchor.row..=bottom)
+                .flat_map(|r| (anchor.col..=right).map(move |c| CellRef::new(r, c)))
+                .filter(|k| *k != anchor && self.spilled.contains(k))
+                .collect()
+        } else {
+            self.spilled.iter().copied().filter(|k| {
+                *k != anchor
+                    && (anchor.row..=bottom).contains(&k.row)
+                    && (anchor.col..=right).contains(&k.col)
+            }).collect()
+        };
         let changed = !tails.is_empty();
         for tail in tails {
             self.spilled.remove_if_present(&tail);
@@ -3162,21 +3177,15 @@ impl Sheet {
         }
     }
 
-    /// Keep `rich_vm` in step with a write of `next` (blank for a removal) to `key`.
-    fn rebind_rich_vm(&mut self, key: CellRef, next: &Cell) {
+    fn detach_changed_vm(&mut self, key: CellRef, next: &Cell) {
         if self.loading || (self.rich_vm.is_empty() && self.overwritten_vm.is_empty()) {
             return;
         }
-        if let Some(&vm) = self.rich_vm.get(&key) {
-            let current = self.get(key.row, key.col).map(Cow::into_owned).unwrap_or_default();
-            if current != *next {
-                self.rich_vm.remove(&key);
-                self.overwritten_vm.insert(key, (vm, current));
-            }
-        } else if self.overwritten_vm.get(&key).is_some_and(|(_, old)| old == next)
-            && let Some((vm, _)) = self.overwritten_vm.remove(&key)
+        self.overwritten_vm.remove(&key);
+        if self.rich_vm.contains_key(&key)
+            && self.get(key.row, key.col).as_deref() != Some(next)
         {
-            self.rich_vm.insert(key, vm);
+            self.rich_vm.remove(&key);
         }
     }
 
@@ -3205,7 +3214,7 @@ impl Sheet {
         if !self.loading && self.spilled.remove_if_present(&key) {
             self.spill_tail_overwritten = true;
         }
-        self.rebind_rich_vm(key, &cell);
+        self.detach_changed_vm(key, &cell);
         if cell.is_blank() {
             if !self.loading && !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
@@ -3251,7 +3260,7 @@ impl Sheet {
             if !self.rich.is_empty() && self.rich.remove(&(r, c)).is_some() {
                 self.rich_dirty = true;
             }
-            self.rebind_rich_vm(key, &Cell::default());
+            self.detach_changed_vm(key, &Cell::default());
             // A clear followed by a write can happen before the next recalculation.
             // Keep checking the cached rectangle even though the tail marker is gone.
             self.spill_tail_overwritten |= self.spilled.remove_if_present(&key);
@@ -3300,7 +3309,7 @@ impl Sheet {
                     .filter(|k| k.row >= r1 && k.row <= r2 && k.col >= c1 && k.col <= c2)
                     .collect();
                 for key in gone {
-                    self.rebind_rich_vm(key, &Cell::default());
+                    self.detach_changed_vm(key, &Cell::default());
                 }
             }
             if !self.spilled.is_empty()
@@ -3994,6 +4003,7 @@ impl Sheet {
         snapshot.merges = self.merges.clone();
         snapshot.arrays = self.arrays.clone();
         snapshot.spilled = self.spilled.clone();
+        snapshot.spill_shapes = self.spill_shapes.clone();
         snapshot.notes = self.notes.clone();
         snapshot.threads = self.threads.clone();
         snapshot.hyperlinks = self.hyperlinks.clone();
@@ -4010,6 +4020,8 @@ impl Sheet {
             && self.merges == source.merges && self.arrays == source.arrays && self.spilled == source.spilled
             && self.notes == source.notes && self.threads == source.threads && self.hyperlinks == source.hyperlinks && self.rich == source.rich
             && self.rich_vm == source.rich_vm
+            && self.spill_shapes == source.spill_shapes
+            && self.declared_dynamic_formulas == source.declared_dynamic_formulas
             && self.hidden_rows == source.hidden_rows && self.hidden_rows_user == source.hidden_rows_user
     }
 
@@ -4023,53 +4035,89 @@ impl Sheet {
     /// CSV writes cells, while a sort also depends on cached values and formats.
     /// Changed storage slabs can be shared with the worker even on very large sheets.
     pub fn csv_inputs_match(&self, before: &Self, keys: &[(u32, u32)]) -> bool {
-        let hit = |k: CellRef| keys.binary_search(&(k.row, k.col)).is_ok();
-        let intersects = |&(r1,c1,r2,c2): &(u32,u32,u32,u32)| {
-            keys[keys.partition_point(|&(r,_)| r < r1)..].iter()
-                .take_while(|&&(r,_)| r <= r2).any(|&(_,c)| (c1..=c2).contains(&c))
-        };
-        self.merges.iter().filter(|r| intersects(r)).eq(before.merges.iter().filter(|r| intersects(r)))
-            && self.arrays.iter().filter(|(_,r)| intersects(r)).eq(before.arrays.iter().filter(|(_,r)| intersects(r)))
-            && !self.spilled.symmetric_difference(&before.spilled).any(|k| hit(*k))
-            && (self.cell_version() == before.cell_version() ||
-                self.changed_cells(before).chain(before.changed_cells(self)).filter(|k| hit(*k)).all(|k| {
-                    self.get_view(k.row,k.col).zip(before.get_view(k.row,k.col)).is_some_and(|(a,b)| a.same_input(&b))
-                }))
+        self.csv_inputs_match_region(before, keys, &[])
     }
 
-    /// Rectangle-based CSV preflight validation: O(merges + arrays + spilled + changed_pages)
-    /// without materializing millions of `(row, col)` coordinates.
-    pub fn csv_inputs_match_rects(&self, before: &Self, rects: &[(u32, u32, u32, u32)]) -> bool {
-        let hit = |k: CellRef| {
-            rects
-                .iter()
-                .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col))
-        };
-        let intersects = |&(a, b, c, d): &(u32, u32, u32, u32)| {
-            rects
-                .iter()
-                .any(|&(r1, c1, r2, c2)| a <= r2 && c >= r1 && b <= c2 && d >= c1)
-        };
-        self.merges
-            .iter()
-            .filter(|r| intersects(r))
-            .eq(before.merges.iter().filter(|r| intersects(r)))
-            && self
-                .arrays
-                .iter()
-                .filter(|(_, r)| intersects(r))
-                .eq(before.arrays.iter().filter(|(_, r)| intersects(r)))
-            && !self.spilled.symmetric_difference(&before.spilled).any(|k| hit(*k))
-            && (self.cell_version() == before.cell_version()
-                || self
-                    .changed_cells(before)
-                    .chain(before.changed_cells(self))
-                    .filter(|k| hit(*k))
-                    .all(|k| {
-                        self.get_view(k.row, k.col)
-                            .zip(before.get_view(k.row, k.col))
-                            .is_some_and(|(a, b)| a.same_input(&b))
-                    }))
+    /// Retain exact ragged writes. Avoid expanding rectangles into individual cells.
+    pub fn csv_inputs_match_rects(&self, before: &Self, rects: &[crate::transfer::Rect]) -> bool {
+        self.csv_inputs_match_region(before, &[], rects)
+    }
+
+    fn csv_inputs_match_region(
+        &self,
+        before: &Self,
+        keys: &[(u32, u32)],
+        rects: &[crate::transfer::Rect],
+    ) -> bool {
+        use crate::transfer::{RegionCoverage, region_coverage};
+        use std::collections::HashSet;
+        let mut conflicts = Vec::new();
+        if self.merges != before.merges {
+            let old: HashSet<_> = before.merges.iter().copied().collect();
+            let new: HashSet<_> = self.merges.iter().copied().collect();
+            conflicts.extend(old.symmetric_difference(&new).copied());
+        }
+        if self.arrays != before.arrays {
+            let old: HashSet<_> = before.arrays.iter().copied().collect();
+            let new: HashSet<_> = self.arrays.iter().copied().collect();
+            conflicts.extend(old.symmetric_difference(&new).map(|&(_, rect)| rect));
+        }
+        let mut point = |k: &CellRef| conflicts.push((k.row, k.col, k.row, k.col));
+        if self.spilled != before.spilled {
+            self.spilled.symmetric_difference(&before.spilled).for_each(&mut point);
+        }
+        if self.declared_dynamic_formulas != before.declared_dynamic_formulas {
+            self.declared_dynamic_formulas.symmetric_difference(&before.declared_dynamic_formulas)
+                .for_each(&mut point);
+        }
+        if !self.spill_shapes.ptr_eq(&before.spill_shapes) {
+            for k in self.spill_shapes.keys().chain(before.spill_shapes.keys()) {
+                if self.spill_shapes.get(k) != before.spill_shapes.get(k) {
+                    point(k);
+                }
+            }
+        }
+        if !self.rich_vm.ptr_eq(&before.rich_vm) {
+            for k in self.rich_vm.keys().chain(before.rich_vm.keys()) {
+                if self.rich_vm.get(k) != before.rich_vm.get(k) {
+                    point(k);
+                }
+            }
+        }
+        if self.cell_version() != before.cell_version() {
+            for k in self.changed_cells(before).chain(before.changed_cells(self)) {
+                if !self.get_view(k.row, k.col).zip(before.get_view(k.row, k.col))
+                    .is_some_and(|(a, b)| a.same_input(&b))
+                {
+                    point(&k);
+                }
+            }
+        }
+        region_coverage(&conflicts, keys, rects).iter().all(|&v| v == RegionCoverage::Disjoint)
+    }
+
+    /// The worker only retires owners. Keep every live owner outside the writes,
+    /// even if another operation changed it while the file was being parsed.
+    pub fn take_import_changes(&mut self, before: &Self, result: &mut Self) {
+        self.take_row_changes(result);
+        if before.arrays != result.arrays {
+            crate::peer_meta::install_legacy_arrays_on_sheet(self, &result.arrays);
+        }
+        if before.declared_dynamic_formulas != result.declared_dynamic_formulas {
+            for k in before.declared_dynamic_formulas.difference(&result.declared_dynamic_formulas) {
+                self.declared_dynamic_formulas.remove_if_present(k);
+            }
+        }
+        if before.spill_shapes != result.spill_shapes {
+            for k in before.spill_shapes.keys() {
+                if !result.spill_shapes.contains_key(k) {
+                    self.spill_shapes.remove(k);
+                }
+            }
+        }
+        if before.formula_revision != result.formula_revision {
+            self.bump_formula_revision();
+        }
     }
 
     pub fn same_sort_region(&self, before: &Self, rect: (u32,u32,u32,u32)) -> bool {
@@ -4109,6 +4157,13 @@ impl Sheet {
     pub fn rebase_row_changes(&self, before: &Sheet, prepared: &mut Sheet, in_target: impl Fn(CellRef) -> bool) {
         if self.cell_version() != before.cell_version() {
             for k in self.changed_cells(before).filter(|k| !in_target(*k)) {
+                // A fresh calculation can change a retired tail's cached value.
+                // Rebase a concurrent user edit here, never the old owner's cache.
+                if before.spilled.contains(&k) && self.spilled.contains(&k)
+                    && !prepared.spilled.contains(&k)
+                {
+                    continue;
+                }
                 if let Some(cell) = self.get_view(k.row, k.col) {
                     prepared.cells.set(k.row, k.col, cell.to_cell());
                 }
@@ -4245,6 +4300,17 @@ impl Sheet {
         old_styles: &crate::style::StyleTable) -> Option<Vec<(u32,u32)>> {
         let hit = |k: CellRef| targets.binary_search(&(k.row, k.col)).is_ok();
         let mut conflicts = Vec::new();
+        if !self.rich_vm.ptr_eq(&before.rich_vm) {
+            // A drag can swap two identical error values but change the
+            // underlying images. Skip just those matches and preserve live data.
+            for &(r, c) in targets {
+                let key = CellRef::new(r, c);
+                if self.rich_vm.get(&key) != before.rich_vm.get(&key) {
+                    conflicts.push((r, c));
+                    result.set(r, c, self.get(r, c).map(Cow::into_owned).unwrap_or_default());
+                }
+            }
+        }
         if value_mode && self.display_style_revision != before.display_style_revision {
             if self.row_styles != before.row_styles || self.col_styles != before.col_styles { return None; }
             for k in self.styles.changed_keys(&before.styles).chain(before.styles.changed_keys(&self.styles)) {
@@ -4286,6 +4352,7 @@ impl Sheet {
     pub fn take_row_changes(&mut self, result: &mut Self) {
         self.spill_tail_overwritten |= result.spill_tail_overwritten;
         std::mem::swap(&mut self.cells, &mut result.cells);
+        self.overwritten_vm.clear();
         if !self.rich_vm.is_empty() {
             // `result` now holds the old pages: a rewritten cell no longer shows its picture.
             let changed: Vec<CellRef> = self
@@ -5153,12 +5220,39 @@ impl Sheet {
         }
     }
 
-    /// 批量清空矩形区域单元格内容（跳过空页并整块释放完整列页），返回被清空的非空格数。
+    /// Clear only user input, even for a multi-area whole-axis selection. Removing
+    /// the anchor retires its own projection. Selecting just its tail is a no-op.
+    pub fn clear_inputs_in_rects(&mut self, rects: &[crate::transfer::Rect]) -> usize {
+        if rects.is_empty() {
+            return 0;
+        }
+        let keep = (!self.spilled.is_empty()).then(|| {
+            let mut masks = CellJournal::default();
+            for &key in self.spilled.iter() {
+                masks.insert(key);
+            }
+            masks
+        });
+        rects.iter().map(|&rect| self.clear_rect_contents(rect, keep.as_ref())).sum()
+    }
+
+    /// 物理清除也会删除派生结果，供覆盖、转移和重建投影的调用方使用。
     pub fn clear_cells_rect(&mut self, r1: u32, c1: u32, r2: u32, c2: u32) -> usize {
+        self.clear_rect_contents((r1, c1, r2, c2), None)
+    }
+
+    fn clear_rect_contents(
+        &mut self,
+        (r1, c1, r2, c2): crate::transfer::Rect,
+        keep: Option<&CellJournal>,
+    ) -> usize {
         let (r1, r2) = (r1.min(r2), r1.max(r2));
         let (c1, c2) = (c1.min(c2), c1.max(c2));
         let had_formulas = self.cells.has_formulas();
-        let removed = self.cells.clear_rect(r1, c1, r2, c2, &mut self.cleared);
+        let removed = match keep {
+            None => self.cells.clear_rect(r1, c1, r2, c2, &mut self.cleared),
+            Some(_) => self.cells.clear_rect_except((r1, c1, r2, c2), &mut self.cleared, keep),
+        };
         if removed > 0 {
             if had_formulas {
                 self.bump_formula_revision();
@@ -5187,7 +5281,12 @@ impl Sheet {
                     .retain(|k, _| !((r1..=r2).contains(&k.row) && (c1..=c2).contains(&k.col)));
                 self.edited = true;
             }
-            if !self.spilled.is_empty()
+            if !self.overwritten_vm.is_empty() {
+                self.overwritten_vm.retain(|k, _| {
+                    !(r1..=r2).contains(&k.row) || !(c1..=c2).contains(&k.col)
+                });
+            }
+            if keep.is_none() && !self.spilled.is_empty()
                 && self
                     .spilled
                     .iter()

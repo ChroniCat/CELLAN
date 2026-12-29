@@ -325,13 +325,38 @@ fn delta_cell_keys(deltas: &[sheetcore::undo::CellDelta]) -> Vec<(usize, u32, u3
         .collect()
 }
 
-fn rect_overlaps_partial_array(sh: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> bool {
-    let (r1, c1, r2, c2) = rect;
-    let overlaps = |a: (u32, u32, u32, u32)| a.0 <= r2 && r1 <= a.2 && a.1 <= c2 && c1 <= a.3;
-    let contains = |a: (u32, u32, u32, u32)| r1 <= a.0 && c1 <= a.1 && r2 >= a.2 && c2 >= a.3;
-    sh.arrays
-        .iter()
-        .any(|&(_, arr_rect)| overlaps(arr_rect) && !contains(arr_rect))
+fn preflight_fill(
+    host: &mut impl FillOpHost,
+    req: &AccessRequirements,
+    label: &str,
+) -> Result<Option<sheetcore::undo::ArrayEdit>, ()> {
+    if !host.preflight_access(req, label) {
+        return Err(());
+    }
+    let ctx = host.ctx_mut();
+    sheetcore::undo::ArrayEdit::plan_overwrite(
+        req.sheet, ctx.wb.sheet(req.sheet), &req.content_cells, &req.content_rects,
+    ).map_err(|msg| *ctx.status = format!("{msg}，不能{label}"))
+}
+
+fn commit_fill_changes(
+    host: &mut impl FillOpHost,
+    action: sheetcore::undo::Action,
+    notes: Option<sheetcore::undo::NoteUndoEdit>,
+    validation: Option<Vec<sheetcore::dv::DataValidation>>,
+    arrays: Option<sheetcore::undo::ArrayEdit>,
+    recalc: sheetcore::tx::RecalcScope,
+    keys: &[(usize, u32, u32)],
+) -> Option<u64> {
+    if validation.is_none() && arrays.is_none() {
+        return host.commit_fill_notes_tx(action, notes, true, recalc, false, keys, false);
+    }
+    let mut refs = sheetcore::undo::MoveReferences::default();
+    if let Some(old) = validation {
+        refs.record_pasted_dv(host.ctx_mut().wb.sheet(action.focus.0), old);
+    }
+    refs.record_arrays(arrays);
+    host.commit_fill_move_references_tx(action, notes, refs, true, recalc, true, keys, false)
 }
 
 fn visible_row_count(vis_rows: &[(u32, u32)]) -> u64 {
@@ -836,24 +861,14 @@ impl ClearRectIndex {
         self.overlaps_rect(r, c, r, c)
     }
 
-    fn any_rect_overlaps_partial_array(&self, sh: &sheetcore::Sheet) -> bool {
+    fn array_edit(
+        &self, si: usize, sh: &sheetcore::Sheet,
+    ) -> Result<Option<sheetcore::undo::ArrayEdit>, &'static str> {
         if sh.arrays.is_empty() {
-            return false;
+            return Ok(None);
         }
-        sh.arrays.iter().any(|&(_, (a, b, c, d))| {
-            let (ar1, ar2) = (a.min(c), a.max(c));
-            let (ac1, ac2) = (b.min(d), b.max(d));
-            if ar1 > self.bbox.2 || ar2 < self.bbox.0 || ac1 > self.bbox.3 || ac2 < self.bbox.1 {
-                return false;
-            }
-            let partial = |(r1, c1, r2, c2)| {
-                let overlaps = ar1 <= r2 && r1 <= ar2 && ac1 <= c2 && c1 <= ac2;
-                let contains = r1 <= ar1 && c1 <= ac1 && r2 >= ar2 && c2 >= ac2;
-                overlaps && !contains
-            };
-            Self::tier_any(&self.short, &self.short_prefix_max_r2, ar1, ar2, partial)
-                || Self::tier_any(&self.tall, &self.tall_prefix_max_r2, ar1, ar2, partial)
-        })
+        let rects: Vec<_> = self.short.iter().chain(&self.tall).copied().collect();
+        sheetcore::undo::ArrayEdit::plan_overwrite(si, sh, &[], &rects)
     }
 }
 
@@ -1133,7 +1148,7 @@ pub(crate) fn fill_validation_mask(
     intervals: &[(u32, u32)],
     vertical: bool,
 ) -> Option<Vec<sheetcore::transfer::Rect>> {
-    if sh.merges.is_empty() || !sh.dv.iter().flat_map(|rule| &rule.ranges).any(|&(a, b, z, d)| {
+    if sh.merges.is_empty() || sh.arrays.is_empty() && !sh.dv.iter().flat_map(|rule| &rule.ranges).any(|&(a, b, z, d)| {
         a <= r2.max(sr2) && z >= r1.min(sr1) && b <= c2.max(sc2) && d >= c1.min(sc1)
     }) {
         return None;
@@ -1262,9 +1277,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 policy.writes_cells(),
                 styles_change,
             );
-            if !host.preflight_access(&req, label) {
-                return;
-            }
+            let Ok(array_edit) = preflight_fill(host, &req, label) else { return };
             let w = c2 - c1 + 1;
             let Some(dv_plan) = CellTransferPlan::for_fill(
                 policy,
@@ -1295,7 +1308,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             if !host.can_paste_validations(carry_dv) {
                 return;
             }
-            let room_original = host.room_paste_original(carry_dv || runs_change);
+            let room_original = host.room_paste_original(carry_dv || runs_change || array_edit.is_some());
             let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -1351,6 +1364,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 ctx.wb.styles = styles;
                 (before_dv, before_rich, txn)
             };
+            if let Some(edit) = &array_edit {
+                host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             if let Some(original) = room_original {
                 if host.submit_room_paste(original, false, false) {
                     host.set_repeat_action(RepeatAction::FillDown);
@@ -1378,39 +1394,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             };
             let action = make_fill_action(label, deltas, focus);
             let delegated_sync_ok = host.has_net()
-                && changed_old_dv.is_none()
+                && array_edit.is_none() && changed_old_dv.is_none()
                 && rich_notes
                     .as_ref()
                     .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
             let _delegated_scope = delegated_sync_ok
                 .then(crate::collab_session::scoped_delegated_post_commit_sync);
-            let committed = if let Some(old_dv) = changed_old_dv {
-                let mut refs = sheetcore::undo::MoveReferences::default();
-                {
-                    let ctx = host.ctx_mut();
-                    refs.record_pasted_dv(ctx.wb.sheet(si), old_dv);
-                }
-                host.commit_fill_move_references_tx(
-                    action,
-                    rich_notes,
-                    refs,
-                    true,
-                    recalc,
-                    true,
-                    &cell_keys,
-                    false,
-                )
-            } else {
-                host.commit_fill_notes_tx(
-                    action,
-                    rich_notes,
-                    true,
-                    recalc,
-                    false,
-                    &cell_keys,
-                    false,
-                )
-            };
+            let committed = commit_fill_changes(
+                host, action, rich_notes, changed_old_dv, array_edit, recalc, &cell_keys,
+            );
             if committed.is_some() {
                 if !style_sids.is_empty() && host.in_room() {
                     let style_wire: Vec<_> = {
@@ -1451,13 +1443,6 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 return;
             }
             if !in_room && row_count > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-                if {
-                    let ctx = host.ctx_mut();
-                    rect_overlaps_partial_array(ctx.wb.sheet(si), (r1, c1, r2, c1))
-                } {
-                    *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{label}");
-                    return;
-                }
                 let (has_hidden, vis_rows, whole_col_copy, src_col_st, dst_col_st) = {
                     let ctx = host.ctx_mut();
                     let sh = ctx.wb.sheet(si);
@@ -1504,9 +1489,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     policy.writes_cells(),
                     styles_change,
                 );
-                if !host.preflight_access(&req, label) {
-                    return;
-                }
+                let Ok(array_edit) = preflight_fill(host, &req, label) else { return };
                 let carry_dv = policy.writes_data_validation() && {
                     let ctx = host.ctx_mut();
                     clipboard::CopiedValidations::touches_horizontal_intervals(
@@ -1649,11 +1632,14 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                     let col_style_changed = before_sheet.col_styles != ctx.wb.sheet(si).col_styles;
                     (before_sheet, changed, sample, has_formula, dv_changed, col_style_changed)
                 };
-                if changed > 0 || dv_changed || col_style_changed {
+                if let Some(edit) = &array_edit {
+                    host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+                }
+                if array_edit.is_some() || changed > 0 || dv_changed || col_style_changed {
                     let (focus, recalc) = {
                         let ctx = host.ctx_mut();
                         ctx.wb.calc_manual |= ctx.manual_calc;
-                        let recalc = if has_formula || ctx.has_deps {
+                        let recalc = if array_edit.is_some() || has_formula || ctx.has_deps {
                             sheetcore::tx::RecalcScope::Full
                         } else {
                             sheetcore::tx::RecalcScope::None
@@ -1661,7 +1647,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                         ((si, ctx.sel.0, ctx.sel.1), recalc)
                     };
                     if host
-                        .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed)
+                        .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed || array_edit.is_some())
                         .is_some()
                     {
                         host.record_cow_batch_revision_and_audit(
@@ -1705,9 +1691,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 policy.writes_cells(),
                 styles_change,
             );
-            if !host.preflight_access(&req, label) {
-                return;
-            }
+            let Ok(array_edit) = preflight_fill(host, &req, label) else { return };
             let vis_rows: Vec<u32> = gate.iter().map(|&(r, _)| r).collect();
             let Some(dv_plan) = CellTransferPlan::for_fill(
                 policy,
@@ -1738,7 +1722,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             if !host.can_paste_validations(carry_dv) {
                 return;
             }
-            let room_original = host.room_paste_original(carry_dv || runs_change);
+            let room_original = host.room_paste_original(carry_dv || runs_change || array_edit.is_some());
             let (before_dv, before_rich, txn) = {
                 let ctx = host.ctx_mut();
                 let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -1792,6 +1776,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 ctx.wb.styles = styles;
                 (before_dv, before_rich, txn)
             };
+            if let Some(edit) = &array_edit {
+                host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             if let Some(original) = room_original {
                 if host.submit_room_paste(original, false, false) {
                     host.set_repeat_action(RepeatAction::FillRight);
@@ -1819,39 +1806,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             };
             let action = make_fill_action(label, deltas, focus);
             let delegated_sync_ok = host.has_net()
-                && changed_old_dv.is_none()
+                && array_edit.is_none() && changed_old_dv.is_none()
                 && rich_notes
                     .as_ref()
                     .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
             let _delegated_scope = delegated_sync_ok
                 .then(crate::collab_session::scoped_delegated_post_commit_sync);
-            let committed = if let Some(old_dv) = changed_old_dv {
-                let mut refs = sheetcore::undo::MoveReferences::default();
-                {
-                    let ctx = host.ctx_mut();
-                    refs.record_pasted_dv(ctx.wb.sheet(si), old_dv);
-                }
-                host.commit_fill_move_references_tx(
-                    action,
-                    rich_notes,
-                    refs,
-                    true,
-                    recalc,
-                    true,
-                    &cell_keys,
-                    false,
-                )
-            } else {
-                host.commit_fill_notes_tx(
-                    action,
-                    rich_notes,
-                    true,
-                    recalc,
-                    false,
-                    &cell_keys,
-                    false,
-                )
-            };
+            let committed = commit_fill_changes(
+                host, action, rich_notes, changed_old_dv, array_edit, recalc, &cell_keys,
+            );
             if committed.is_some() {
                 if !style_sids.is_empty() && host.in_room() {
                     let style_wire: Vec<_> = {
@@ -1917,13 +1880,6 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     }
     if !in_room && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
         let fill_rect = fill_rect_check;
-        if {
-            let ctx = host.ctx_mut();
-            rect_overlaps_partial_array(ctx.wb.sheet(si), fill_rect)
-        } {
-            *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{label}");
-            return;
-        }
         let w = c2 - c1 + 1;
         let (vis_rows, down_dv, down_plan, right_mask, carry_dv, styles_change) = {
             let ctx = host.ctx_mut();
@@ -1996,9 +1952,11 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             policy.writes_cells(),
             styles_change,
         );
-        if !host.preflight_access(&req, label) {
-            return;
+        let mut req = req;
+        if let Some(mask) = down_plan.as_ref().and_then(|p| p.write_mask.as_ref()).or(right_mask.as_ref()) {
+            req.content_rects.clone_from(mask);
         }
+        let Ok(array_edit) = preflight_fill(host, &req, label) else { return };
         if !host.can_paste_validations(carry_dv) {
             return;
         }
@@ -2363,11 +2321,14 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
             let dv_changed = before_sheet.dv != ctx.wb.sheet(si).dv;
             (before_sheet, changed, sample, has_formula, dv_changed)
         };
-        if changed > 0 || dv_changed {
+        if let Some(edit) = &array_edit {
+            host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+        }
+        if array_edit.is_some() || changed > 0 || dv_changed {
             let (focus, recalc) = {
                 let ctx = host.ctx_mut();
                 ctx.wb.calc_manual |= ctx.manual_calc;
-                let recalc = if has_formula || ctx.has_deps {
+                let recalc = if array_edit.is_some() || has_formula || ctx.has_deps {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -2375,7 +2336,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
                 ((si, ctx.sel.0, ctx.sel.1), recalc)
             };
             if host
-                .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed)
+                .commit_fill_cow_batch_tx(label, si, &before_sheet, focus, recalc, dv_changed || array_edit.is_some())
                 .is_some()
             {
                 host.record_cow_batch_revision_and_audit(
@@ -2448,9 +2409,12 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         policy.writes_cells(),
         styles_change,
     );
-    if !host.preflight_access(&req, label) {
-        return;
+    let mut req = req;
+    if has_merges && !host.ctx_mut().wb.sheet(si).arrays.is_empty() {
+        req.content_rects.clear();
+        req.content_cells.clone_from(&gate);
     }
+    let Ok(array_edit) = preflight_fill(host, &req, label) else { return };
     let dst_vis_rows: Option<Vec<u32>> = has_hidden.then(|| {
         mapped_rows
             .to_dense_rows(sheetcore::undo::MAX_DENSE_RECT_KEYS)
@@ -2504,7 +2468,7 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv || runs_change);
+    let room_original = host.room_paste_original(carry_dv || runs_change || array_edit.is_some());
     let (before_dv, before_rich, changes, filled_keys, style_wire) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -2581,6 +2545,9 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
         ctx.wb.styles = styles;
         (before_dv, before_rich, changes, filled_keys, style_wire)
     };
+    if let Some(edit) = &array_edit {
+        host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+    }
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
             host.set_repeat_action(if down {
@@ -2605,39 +2572,15 @@ pub(crate) fn fill_cmd(host: &mut impl FillOpHost, down: bool) {
     };
     let action = make_fill_action(label, changes, focus);
     let delegated_sync_ok = host.has_net()
-        && changed_old_dv.is_none()
+        && array_edit.is_none() && changed_old_dv.is_none()
         && rich_notes
             .as_ref()
             .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
     let _delegated_scope =
         delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
-    let committed = if let Some(old_dv) = changed_old_dv {
-        let mut refs = sheetcore::undo::MoveReferences::default();
-        {
-            let ctx = host.ctx_mut();
-            refs.record_pasted_dv(ctx.wb.sheet(si), old_dv);
-        }
-        host.commit_fill_move_references_tx(
-            action,
-            rich_notes,
-            refs,
-            true,
-            recalc,
-            true,
-            &filled_keys,
-            false,
-        )
-    } else {
-        host.commit_fill_notes_tx(
-            action,
-            rich_notes,
-            true,
-            recalc,
-            false,
-            &filled_keys,
-            false,
-        )
-    };
+    let committed = commit_fill_changes(
+        host, action, rich_notes, changed_old_dv, array_edit, recalc, &filled_keys,
+    );
     if committed.is_some() {
         if !style_wire.is_empty() && host.in_room() {
             let wire: Vec<_> = {
@@ -3441,6 +3384,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     };
 
     let mut change_runs = false;
+    let mut array_edits = Vec::new();
     for (si, ranges) in &targets {
         let target_idx = if *si == si_cur && cur_rect_idx.is_some() {
             None
@@ -3489,6 +3433,14 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         let mut req = AccessRequirements::for_sheet(*si);
         if policy.writes_cells() {
             req.content_rects.clone_from(ranges);
+            match idx_ref.array_edit(*si, host.ctx_mut().wb.sheet(*si)) {
+                Ok(Some(edit)) => array_edits.push(edit),
+                Ok(None) => {}
+                Err(msg) => {
+                    *host.ctx_mut().status = format!("{msg}，不能{what}");
+                    return;
+                }
+            }
         }
         if !extra_comment_anchors.is_empty() {
             req.content_cells.extend(extra_comment_anchors);
@@ -3520,16 +3472,6 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     {
         let si = si_cur;
         let cur_idx = cur_rect_idx.as_ref().expect("non-empty rects for si_cur");
-        if policy.writes_cells()
-            && {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet(si);
-                cur_idx.any_rect_overlaps_partial_array(sh)
-            }
-        {
-            *host.ctx_mut().status = format!("不能只修改数组公式的一部分，不能{what}");
-            return;
-        }
         let carry_dv = policy.writes_data_validation() && {
             let ctx = host.ctx_mut();
             dv_intersects_rects(ctx.wb.sheet(si), &rects)
@@ -3547,11 +3489,13 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 std::mem::replace(&mut ctx.wb.styles, sheetcore::style::StyleTable::new());
             {
                 let sh = ctx.wb.sheet_mut(si);
-                for &(r1, c1, r2, c2) in &rects {
-                    if policy.writes_cells() {
-                        cells_removed += sh.clear_cells_rect(r1, c1, r2, c2);
+                if policy.writes_cells() {
+                    cells_removed = sh.clear_inputs_in_rects(&rects);
+                    if let Some(edit) = array_edits.first() {
+                        edit.install(sh);
                     }
-                    if !policy.writes_cells() && policy.writes_styles() {
+                } else if policy.writes_styles() {
+                    for &(r1, c1, r2, c2) in &rects {
                         rich_cleared |= sh.strip_character_formatting_rect(r1, c1, r2, c2);
                     }
                 }
@@ -3717,7 +3661,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 (si, ctx.sel.0, ctx.sel.1),
             )
         };
-        let recalc = if policy.writes_cells() && cells_removed > 0 {
+        let recalc = if policy.writes_cells() && (cells_removed > 0 || !array_edits.is_empty()) {
             sheetcore::tx::RecalcScope::Full
         } else {
             sheetcore::tx::RecalcScope::None
@@ -3728,7 +3672,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             &before_sheet,
             focus,
             recalc,
-            dv_changed || rich_cleared,
+            dv_changed || rich_cleared || !array_edits.is_empty(),
         );
         if undo_id.is_some() {
             if !policy.writes_cells() && policy.writes_styles() {
@@ -3779,6 +3723,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     if targets.len() == 1
         && targets[0].0 == si_cur
         && let Some(cur_idx) = cur_rect_idx.as_ref()
+        && array_edits.is_empty()
         && (host.in_room() || host.has_net())
         && {
             let ctx = host.ctx_mut();
@@ -3814,7 +3759,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         return;
     }
 
-    let room_original = host.room_paste_original(carry_dv || change_runs);
+    let room_original = host.room_paste_original(carry_dv || change_runs || !array_edits.is_empty());
     let skip_whole_axis_styles = room_original.is_some();
     let style_cap = (host.in_room() || host.has_net()).then_some(COLLAB_STYLE_CLEAR_CAP);
     let mut target_keys: Vec<(usize, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>)> =
@@ -3861,6 +3806,9 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     if let Some(runs) = sh.rich.get(&(r, c)) {
                         clear_note_edit.rich.push((target_si, (r, c), Some(runs.clone()), None));
                     }
+                    if let Some(&vm) = sh.rich_vm.get(&sheetcore::CellRef::new(r, c)) {
+                        clear_note_edit.vm.push((target_si, (r, c), Some(vm), None));
+                    }
                     sh.remove(r, c);
                 }
                 if !policy.writes_cells() && policy.writes_styles() {
@@ -3881,6 +3829,9 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 } else if policy.writes_styles() && sh.style_of(r, c) != 0 {
                     sh.set_style(r, c, 0);
                 }
+            }
+            if let Some(edit) = array_edits.iter().find(|a| a.sheet == target_si) {
+                edit.install(sh);
             }
             all_deltas.extend(sheetcore::undo::finish(before, sh));
             if policy.writes_comments() && (!sh.notes.is_empty() || !sh.threads.is_empty()) {
@@ -3940,7 +3891,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         (before_dvs, all_deltas, clear_note_edit)
     };
     if let Some(original) = room_original {
-        if all_deltas.is_empty() && clear_note_edit.is_empty() && !carry_dv {
+        if all_deltas.is_empty() && clear_note_edit.is_empty() && !carry_dv && array_edits.is_empty() {
             *host.ctx_mut().wb = original;
             return;
         }
@@ -3954,7 +3905,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
     let (dv_refs, dv_changed, focus) = {
         let ctx = host.ctx_mut();
         let mut dv_refs = sheetcore::undo::MoveReferences::default();
-        let mut dv_changed = false;
+        let mut dv_changed = !array_edits.is_empty();
+        dv_refs.record_arrays(array_edits);
         for (target_si, old_dv) in before_dvs {
             if old_dv != ctx.wb.sheet(target_si).dv {
                 dv_refs.record_pasted_dv(ctx.wb.sheet(target_si), old_dv);
@@ -4169,9 +4121,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         policy.writes_cells(),
         styles_change,
     );
-    if !host.preflight_access(&req, "向下填充") {
-        return;
-    }
+    let Ok(array_edit) = preflight_fill(host, &req, "向下填充") else { return };
     let w = c2 - c1 + 1;
     let Some(dv_plan) = CellTransferPlan::for_fill(
         policy,
@@ -4198,7 +4148,7 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
     if !host.can_paste_validations(carry_dv) {
         return;
     }
-    let room_original = host.room_paste_original(carry_dv || runs_change);
+    let room_original = host.room_paste_original(carry_dv || runs_change || array_edit.is_some());
     let (before_dv, before_rich, txn) = {
         let ctx = host.ctx_mut();
         let before_dv = carry_dv.then(|| ctx.wb.sheet(si).dv.clone());
@@ -4256,6 +4206,9 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
         ctx.wb.styles = styles;
         (before_dv, before_rich, txn)
     };
+    if let Some(edit) = &array_edit {
+        host.ctx_mut().wb.apply_array_edits(std::slice::from_ref(edit));
+    }
     if let Some(original) = room_original {
         if host.submit_room_paste(original, false, false) {
             host.set_repeat_action(RepeatAction::FillDown);
@@ -4283,39 +4236,15 @@ pub(crate) fn fill_down(host: &mut impl FillOpHost) {
     };
     let action = make_fill_action("填充", deltas, focus);
     let delegated_sync_ok = host.has_net()
-        && changed_old_dv.is_none()
+        && array_edit.is_none() && changed_old_dv.is_none()
         && rich_notes
             .as_ref()
             .is_none_or(|rn| rn.rich.iter().all(|(_, _, _, a)| a.is_none()));
     let _delegated_scope =
         delegated_sync_ok.then(crate::collab_session::scoped_delegated_post_commit_sync);
-    let committed = if let Some(old_dv) = changed_old_dv {
-        let mut refs = sheetcore::undo::MoveReferences::default();
-        {
-            let ctx = host.ctx_mut();
-            refs.record_pasted_dv(ctx.wb.sheet(si), old_dv);
-        }
-        host.commit_fill_move_references_tx(
-            action,
-            rich_notes,
-            refs,
-            true,
-            recalc,
-            true,
-            &cell_keys,
-            false,
-        )
-    } else {
-        host.commit_fill_notes_tx(
-            action,
-            rich_notes,
-            true,
-            recalc,
-            false,
-            &cell_keys,
-            false,
-        )
-    };
+    let committed = commit_fill_changes(
+        host, action, rich_notes, changed_old_dv, array_edit, recalc, &cell_keys,
+    );
     if committed.is_some() {
         if !style_sids.is_empty() && host.in_room() {
             let style_wire: Vec<_> = {
@@ -4549,6 +4478,17 @@ pub(crate) fn move_selection_with_history(
     let merges_change = !merge_plan.src_merges.is_empty() || !merge_plan.dst_merges.is_empty();
     let eff_dr = nr1 as i64 - r1 as i64;
     let eff_dc = nc1 as i64 - c1 as i64;
+    let array_move = {
+        let ctx = host.ctx_mut();
+        let sh = ctx.wb.sheet(si);
+        match sheetcore::undo::ArrayEdit::plan_move(si, sh, (r1, c1, r2, c2), (nr1, nc1, nr2, nc2)) {
+            Ok(edit) => edit,
+            Err(message) => {
+                *ctx.status = message.into();
+                return false;
+            }
+        }
+    };
     let ext_rewrites = {
         let ctx = host.ctx_mut();
         collect_move_formula_rewrites(
@@ -4690,6 +4630,7 @@ pub(crate) fn move_selection_with_history(
             Vec::new()
         };
         let txn = capture_sheet_txn(ctx.wb, si, &keys);
+        let array_source = array_move.as_ref().map(|_| ctx.wb.sheet(si).clone());
         let src_sheet_name = ctx.wb.sheet(si).name.clone();
         let w = (c2 - c1 + 1) as usize;
         let mut cells: Vec<(u32, u32, Option<Cell>, bool)> = Vec::new();
@@ -4807,6 +4748,11 @@ pub(crate) fn move_selection_with_history(
         }
         ctx.wb.styles = styles;
         sheetcore::undo::NoteUndoEdit::install_links(ctx.wb, &link_changes);
+        if let (Some(edit), Some(before)) = (array_move, array_source) {
+            ctx.wb.apply_array_edits(std::slice::from_ref(&edit));
+            ctx.wb.apply_array_move(si, &before, (r1, c1, r2, c2), (nr1, nc1));
+            refs.record_arrays([edit]);
+        }
         let move_note_edit = annotations.finish_undo_edit(ctx.wb.sheet(si), si, link_changes);
         let move_merge_edit = before_merges
             .and_then(|b| sheetcore::undo::MergeEdit::between(si, &b, &ctx.wb.sheet(si).merges));
@@ -7015,10 +6961,10 @@ mod tests {
         // Partial array overlap with inverted array coords
         let mut sh = sheetcore::Sheet::new("S");
         sh.arrays.push((sheetcore::CellRef::new(10, 0), (15, 0, 10, 0)));
-        assert!(idx.any_rect_overlaps_partial_array(&sh));
+        assert!(idx.array_edit(0, &sh).is_err());
         sh.arrays.clear();
         sh.arrays.push((sheetcore::CellRef::new(10, 0), (12, 0, 10, 0)));
-        assert!(!idx.any_rect_overlaps_partial_array(&sh));
+        assert!(idx.array_edit(0, &sh).unwrap().is_some());
     }
 
     #[test]

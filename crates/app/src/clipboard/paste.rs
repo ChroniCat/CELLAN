@@ -109,6 +109,25 @@ fn apply_col_style_intervals(
 }
 
 impl SheetApp {
+    /// Record the write area before clipped notes, dependencies or a cut's
+    /// source keys are added to the permissions and history checks.
+    pub(super) fn paste_array_edit(
+        &mut self, sheet: usize, keys: &[(u32, u32)], rects: &[sheetcore::transfer::Rect],
+    ) -> Result<Option<sheetcore::undo::ArrayEdit>, ()> {
+        sheetcore::undo::ArrayEdit::plan_overwrite(sheet, self.wb.sheet(sheet), keys, rects)
+            .map_err(|message| self.status = message.into())
+    }
+
+    pub(super) fn install_paste_arrays(
+        &mut self, si: usize, plan: super::cut::ArrayPaste, refs: &mut sheetcore::undo::MoveReferences,
+    ) {
+        self.wb.apply_array_edits(&plan.edits);
+        if let Some((source, rect, dest)) = plan.moved {
+            self.wb.apply_array_move(si, &source, rect, dest);
+        }
+        refs.record_arrays(plan.edits);
+    }
+
     fn can_paste_validations_impl(&mut self, carry: bool, paste_hint: bool) -> bool {
         if !carry {
             return true;
@@ -864,7 +883,9 @@ impl SheetApp {
             let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
             req.content_cells = sparse_keys.clone();
             if !in_room {
-                if vis_intervals.len() == 1 || vis_intervals.len() > 256 {
+                if vis_intervals.len() == 1
+                    || (vis_intervals.len() > 256 && self.wb.sheet(si).arrays.is_empty())
+                {
                     req = req.with_content_rect(target_rect);
                 } else {
                     for &(vr1, vr2) in &vis_intervals {
@@ -878,8 +899,15 @@ impl SheetApp {
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
+            let array_edit = if self.wb.sheet(si).arrays.is_empty() {
+                None
+            } else {
+                let written: Vec<_> = vis_intervals.iter().map(|&(a, b)| (a, sel_c1, b, sel_c2)).collect();
+                let Ok(edit) = self.paste_array_edit(si, &[], &written) else { return };
+                edit
+            };
             let room_original = self.room_paste_original(
-                carry_cf || carry_dv || merge_edit.is_some() || !sparse_keys.is_empty(),
+                carry_cf || carry_dv || merge_edit.is_some() || !sparse_keys.is_empty() || array_edit.is_some(),
             );
             let before_sheet = (!in_room).then(|| self.wb.sheet(si).clone());
             if let Some(edit) = &merge_edit {
@@ -1243,13 +1271,16 @@ impl SheetApp {
             if use_internal && self.clipboard.clip_metadata_captured {
                 oversized_plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
             }
+            if let Some(edit) = &array_edit {
+                self.wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             if let Some(original) = room_original {
                 self.submit_room_paste(original, false, false);
                 return;
             }
             let label = if policy.evaluates_formulas_to_values() { "粘贴数值" } else { "粘贴" };
             if let Some(before) = before_sheet {
-                let recalc = if has_formula || !self.doc.calc.deps.is_empty() {
+                let recalc = if array_edit.is_some() || has_formula || !self.doc.calc.deps.is_empty() {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
@@ -1260,7 +1291,7 @@ impl SheetApp {
                     &before,
                     (si, sel_r1, sel_c1),
                     recalc,
-                    false,
+                    array_edit.is_some(),
                 );
                 let inv = crate::grid_render_cache::RenderCacheInvalidation::for_paste(
                     carry_cf,
@@ -1581,6 +1612,23 @@ impl SheetApp {
                 };
                 edit
             };
+            let array_edit = if self.wb.sheet(si).arrays.is_empty() {
+                None
+            } else {
+                let mut spans: Vec<sheetcore::transfer::Rect> = Vec::new();
+                for (offset, row) in rows.iter().enumerate() {
+                    if row.is_empty() { continue; }
+                    let y = r + offset as u32;
+                    let end = c + row.len() as u32 - 1;
+                    if let Some(last) = spans.last_mut() && last.2 + 1 == y && last.3 == end {
+                        last.2 = y;
+                    } else {
+                        spans.push((y, c, y, end));
+                    }
+                }
+                let Ok(edit) = self.paste_array_edit(si, &[], &spans) else { return };
+                edit
+            };
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -1630,6 +1678,9 @@ impl SheetApp {
                 }
             }
             self.wb.styles = styles;
+            if let Some(edit) = &array_edit {
+                self.wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             crate::recalc_sched::dispose_large_value(rows);
             if use_internal && self.clipboard.clip_metadata_captured {
                 plan.apply_copied_runs(&mut self.wb, &self.clipboard.clip_runs);
@@ -1666,7 +1717,7 @@ impl SheetApp {
                 &before_sheet,
                 (si, r, c),
                 sheetcore::tx::RecalcScope::Full,
-                false,
+                array_edit.is_some(),
             );
             if committed.is_some() || !changes.sample.is_empty() {
                 self.record_cow_batch_revision_and_audit(
@@ -1709,6 +1760,19 @@ impl SheetApp {
             let rr = dst_rows.as_ref().map_or(r + i as u32, |v| v[i]);
             touched.extend((0..row.len()).map(|j| (si, rr, c + j as u32)));
         }
+        let written = if !self.wb.sheet(si).arrays.is_empty() || cut_move.is_some() {
+            touched.iter().map(|&(_, rr, cc)| (rr, cc)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let array_plan = match super::cut::ArrayPaste::plan(&self.wb, si, cut_move.as_ref(), &written, &[]) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.status = reason.into();
+                return;
+            }
+        };
+        let arrays_changed = array_plan.changed();
         if let Some((source, keys)) = &cut_src {
             touched.extend(keys.iter().map(|&(rr, cc)| (*source, rr, cc)));
             touched.sort_unstable();
@@ -1913,7 +1977,7 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|cb| cb.has_staged_cell_images());
         let room_original = self.room_paste_original(
-            cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images,
+            cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
         );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -2067,6 +2131,7 @@ impl SheetApp {
         } else { None };
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         paste_note_edit.links = cut_links;
+        self.install_paste_arrays(si, array_plan, &mut move_refs);
         if let Some(original) = room_original {
             if let Some(cb) = cross_book.as_ref() {
                 let _ = self.stage_cross_book_cell_images(cb);
@@ -2134,7 +2199,7 @@ impl SheetApp {
             self.broadcast_note_undo_edit(&paste_note_edit);
         }
         let has_merge = merge_edit.is_some();
-        let recalc = if names_changed {
+        let recalc = if names_changed || arrays_changed {
             sheetcore::tx::RecalcScope::Full
         } else if !touched.is_empty() {
             sheetcore::tx::RecalcScope::Cells(touched.clone())

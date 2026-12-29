@@ -5,6 +5,7 @@ use crate::{
 };
 use sheetcore::{Workbook, richtext::RichRun, xlsx};
 
+#[cfg(test)]
 fn seed(w: &mut Workbook, first_bold: bool) {
     let (first, last) = if first_bold {
         ("甲", "乙")
@@ -31,6 +32,7 @@ fn seed(w: &mut Workbook, first_bold: bool) {
     sh.set(2, 2, number(123.));
 }
 
+#[cfg(test)]
 fn verify_rich(w: &Workbook, first_bold: bool) {
     let sh = w.sheet(0);
     assert_eq!(
@@ -63,6 +65,7 @@ fn verify_rich(w: &Workbook, first_bold: bool) {
     assert_eq!(sh.value(2, 2), Value::Number(123.));
 }
 
+#[cfg(test)]
 fn exercise_values(gesture: &str) {
     let env = TestEnv::new(&format!("restore-runs-{gesture}"));
     env.sc("SC_AUTO_SHARE", "0");
@@ -141,6 +144,8 @@ fn exercise_values(gesture: &str) {
             xlsx::save_atomic(&p, &a.wb).unwrap();
             check(&xlsx::load(&p).unwrap());
         }
+        let restored = env.path(&format!("snapshot-{fresh}-false.xlsx"));
+        env.retain_xlsx(&format!("974-{gesture}-{fresh}"), &restored);
     }
 }
 
@@ -218,5 +223,6 @@ fn floating_picture_embed_undo_restores_both_picture_and_rich_target_after_save(
             assert!(!a.wb.dirty, "{}", a.status);
             check(&xlsx::load(&p).unwrap(), redo);
         }
+        env.retain_xlsx(&format!("974-embed-{middle}"), &p);
     }
 }

@@ -2084,11 +2084,7 @@ pub(crate) fn validate_row_removal_splits_nothing(
     if pivot_partial {
         return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".to_string());
     }
-    let array_partial = sh
-        .arrays
-        .iter()
-        .any(|&(_, (r1, _, r2, _))| del.partially_slices_span(r1, r2));
-    if array_partial {
+    if del.slices_array(sh, crate::refs::Axis::Row) {
         return Err("不能更改数组公式的一部分".to_string());
     }
     Ok(())

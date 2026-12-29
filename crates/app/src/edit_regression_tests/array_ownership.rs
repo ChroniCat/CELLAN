@@ -2,6 +2,7 @@ use super::*;
 use crate::test_env::TestEnv;
 use sheetcore::{CellRef, Workbook, formula::recalc_all_force, xlsx};
 
+#[cfg(test)]
 fn ready() -> Box<SheetApp> {
     let mut a = app();
     a.workspace.show_start = false;
@@ -14,10 +15,12 @@ fn ready() -> Box<SheetApp> {
     a
 }
 
+#[cfg(test)]
 fn three(w: &Workbook, c: u32) -> [Value; 3] {
     [1, 2, 3].map(|r| w.sheet(0).value(r, c))
 }
 
+#[cfg(test)]
 fn fixed() -> Box<SheetApp> {
     let mut a = ready();
     let s = a.wb.sheet_mut(0);
@@ -166,6 +169,7 @@ fn fixed_move_and_clear_leave_the_source_free_for_stored_input_after_recalculati
                 let reopened = xlsx::load(&path).unwrap();
                 assert_eq!(reopened.sheet(0).value(2, 0), Value::Number(33.));
                 verify(&reopened);
+                env.retain_xlsx(&format!("525-{op}-{manual}-{pass}"), &path);
             }
         }
     }
@@ -223,6 +227,7 @@ fn paste_and_fill_retire_a_replaced_fixed_array_with_its_undo_entry() {
         let path = env.path(&format!("{op}.xlsx"));
         xlsx::save_atomic(&path, &a.wb).unwrap();
         verify(&xlsx::load(&path).unwrap());
+        env.retain_xlsx(&format!("604-{op}"), &path);
     }
 }
 
@@ -247,11 +252,19 @@ fn large_clear_without_the_anchor_leaves_derived_values_and_history_intact() {
             }
         };
         check(a.wb.sheet(0));
-        let state = (a.undo.depth(), a.doc_gen, a.wb.sheet(0).cell_version().clone());
+        let state = (
+            a.undo.depth(),
+            a.doc_gen,
+            a.wb.sheet(0).cell_version().clone(),
+        );
         a.ribbon_action("ClearValues", &ctx);
         check(a.wb.sheet(0));
         assert_eq!(
-            (a.undo.depth(), a.doc_gen, a.wb.sheet(0).cell_version().clone()),
+            (
+                a.undo.depth(),
+                a.doc_gen,
+                a.wb.sheet(0).cell_version().clone()
+            ),
             state
         );
         assert!(!a.wb.dirty);
@@ -264,6 +277,7 @@ fn large_clear_without_the_anchor_leaves_derived_values_and_history_intact() {
     }
 }
 
+#[cfg(test)]
 fn spill_precision_sample(w: &mut Workbook) {
     w.precision_as_displayed = true;
     let sh = w.sheet_mut(0);
@@ -272,6 +286,7 @@ fn spill_precision_sample(w: &mut Workbook) {
     recalc_all_force(w);
 }
 
+#[cfg(test)]
 fn check_spill_precision(w: &Workbook, styled: bool) {
     let sh = w.sheet(0);
     let value = if styled { 0.67 } else { 2.0 / 3.0 };
@@ -285,6 +300,7 @@ fn check_spill_precision(w: &Workbook, styled: bool) {
     }
 }
 
+#[cfg(test)]
 fn finish_spill_recalc(a: &mut SheetApp) {
     let ctx = egui::Context::default();
     crate::audit_history_tests::wait(
@@ -355,5 +371,100 @@ fn display_precision_spill_style_sync_never_sends_a_replacement_constant() {
             finish_spill_recalc(a);
             check_spill_precision(&a.wb, styled);
         }
+    }
+}
+
+#[test]
+fn cut_moves_the_fixed_array_as_one_unit_inside_and_across_sheets() {
+    let env = TestEnv::new("cut-array-ownership");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for manual in [false, true] {
+        for dst in [0, 1] {
+            let mut a = fixed();
+            if a.wb.sheets.len() < 2 {
+                a.wb.sheets.push(sheetcore::Sheet::new("Second"));
+            }
+            a.wb.calc_manual = manual;
+            a.doc.calc.manual_calc = manual;
+            let depth = a.undo.depth().0;
+            a.clip_copy(true, &ctx);
+            a.sheet_idx = dst;
+            a.sel = (3, 2);
+            a.sel_end = a.sel;
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+            let check = |w: &Workbook| {
+                if dst != 0 {
+                    assert!(w.sheet(0).arrays.is_empty());
+                }
+                let s = w.sheet(dst);
+                assert_eq!(s.arrays, [(CellRef::new(3, 2), (3, 2, 5, 2))]);
+                assert_eq!([3, 4, 5].map(|r| s.value(r, 2)), [2., 4., 6.].map(Value::Number));
+                assert!(s.input_state(4, 2).is_spill_tail());
+                assert!(s.authored_input(4, 2).is_none());
+            };
+            assert_eq!(a.undo.depth().0, depth + 1, "{manual}/{dst}: {}", a.status);
+            check(&a.wb);
+            a.do_undo_now(false);
+            recalc_all_force(&mut a.wb);
+            assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+            assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+            assert!(a.wb.sheet(1).arrays.is_empty());
+            a.do_undo_now(true);
+            recalc_all_force(&mut a.wb);
+            check(&a.wb);
+            a.sheet_idx = 0;
+            a.sel = (2, 0);
+            a.sel_end = a.sel;
+            a.begin_edit(Some("33".into()));
+            assert!(a.commit_edit(None));
+            recalc_all_force(&mut a.wb);
+            assert_eq!(a.wb.sheet(0).value(2, 0), Value::Number(33.));
+            let path = env.path(&format!("cut-{manual}-{dst}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut reopened = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut reopened);
+            assert_eq!(reopened.sheet(0).value(2, 0), Value::Number(33.));
+            check(&reopened);
+        }
+    }
+}
+
+#[test]
+fn office_paste_checks_placed_cells_instead_of_claiming_the_ragged_holes() {
+    use crate::office_clipboard::{OfficeBlock, OfficeCell};
+    let env = TestEnv::new("html-array-ownership");
+    env.sc("SC_AUTO_SHARE", "0");
+    let cell = |text: &str| OfficeCell {
+        text: text.into(),
+        kind: 1,
+        colspan: 1,
+        rowspan: 1,
+        ..Default::default()
+    };
+    for hole in [true, false] {
+        let mut a = fixed();
+        let depth = a.undo.depth();
+        a.sel_end = a.sel;
+        let block = OfficeBlock {
+            rows: vec![
+                vec![cell("A")],
+                if hole { vec![] } else { vec![cell("B")] },
+                vec![cell("C")],
+            ],
+        };
+        assert!(a.paste_office_block(&block));
+        recalc_all_force(&mut a.wb);
+        if hole {
+            assert_eq!(a.undo.depth(), depth);
+        } else {
+            assert_eq!(a.undo.depth().0, depth.0 + 1, "{}", a.status);
+            assert!(a.wb.sheet(0).arrays.is_empty());
+            assert_eq!(three(&a.wb, 0), ["A", "B", "C"].map(|s| Value::Text(s.into())));
+            a.do_undo_now(false);
+            recalc_all_force(&mut a.wb);
+        }
+        assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
     }
 }

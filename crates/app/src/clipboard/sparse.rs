@@ -683,6 +683,9 @@ impl SheetApp {
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
+            let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
+                return;
+            };
             let (sr1, sc1, sr2, sc2) = clip_rect;
             let dr = r as i64 - sr1 as i64;
             let dc = c as i64 - sc1 as i64;
@@ -764,7 +767,7 @@ impl SheetApp {
                 && !policy.evaluates_formulas_to_values()
                 && self.is_cross_doc_clip()
                 && !range.cell_images().is_empty();
-            let room_original = self.room_paste_original(room_columns || carries_cell_images);
+            let room_original = self.room_paste_original(room_columns || carries_cell_images || array_edit.is_some());
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -995,6 +998,9 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
+            if let Some(edit) = &array_edit {
+                self.wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             if let Some(original) = room_original {
                 if let Some(cb) = cross_book.as_ref() {
                     let _ = self.stage_cross_book_cell_images(cb);
@@ -1028,7 +1034,7 @@ impl SheetApp {
                 &before_sheet,
                 (si, r, c),
                 recalc,
-                carry_cf || carry_dv || merge_edit.is_some(),
+                carry_cf || carry_dv || merge_edit.is_some() || array_edit.is_some(),
             );
             if let Some(stage) = img_stage {
                 if let Some(entry_id) = committed {
@@ -1069,6 +1075,9 @@ impl SheetApp {
             if !self.preflight_paste_access(&req, "粘贴") {
                 return;
             }
+            let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
+                return;
+            };
             let (sr1, sc1, _, _) = clip_rect;
             let dr = r as i64 - sr1 as i64;
             let dc = c as i64 - sc1 as i64;
@@ -1207,6 +1216,9 @@ impl SheetApp {
             if carry_dv {
                 self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
+            if let Some(edit) = &array_edit {
+                self.wb.apply_array_edits(std::slice::from_ref(edit));
+            }
             let img_stage = cross_book
                 .as_ref()
                 .and_then(|cb| self.stage_cross_book_cell_images(cb));
@@ -1230,7 +1242,7 @@ impl SheetApp {
                 &before_sheet,
                 (si, r, c),
                 recalc,
-                carry_cf || carry_dv || merge_edit.is_some(),
+                carry_cf || carry_dv || merge_edit.is_some() || array_edit.is_some(),
             );
             if let Some(stage) = img_stage {
                 if let Some(entry_id) = committed {
@@ -1344,6 +1356,16 @@ impl SheetApp {
         if !self.preflight_paste_access(&req, preflight_label) {
             return;
         }
+        let array_plan = match super::cut::ArrayPaste::plan(
+            &self.wb, si, movement.as_ref(), &[], &req.content_rects,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.status = reason.into();
+                return;
+            }
+        };
+        let arrays_changed = array_plan.changed();
         let mut ref_keys: BTreeMap<usize, Vec<(u32, u32)>> = BTreeMap::new();
         for &(sheet, row, col, _) in &rewrites {
             ref_keys.entry(sheet).or_default().push((row, col));
@@ -1416,7 +1438,7 @@ impl SheetApp {
             && self.is_cross_doc_clip()
             && !range.cell_images().is_empty();
         let room_original = self.room_paste_original(
-            clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images,
+            clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
         );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -1582,6 +1604,7 @@ impl SheetApp {
         };
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &cut_links);
         deferred_note_edit.links = cut_links;
+        self.install_paste_arrays(si, array_plan, &mut move_refs);
         if let Some(original) = room_original {
             if let Some(cb) = cross_book.as_ref() {
                 let _ = self.stage_cross_book_cell_images(cb);
@@ -1667,7 +1690,7 @@ impl SheetApp {
             self.broadcast_note_undo_edit(&deferred_note_edit);
         }
         let has_merge = merge_edit.is_some();
-        let recalc = if names_changed {
+        let recalc = if names_changed || arrays_changed {
             sheetcore::tx::RecalcScope::Full
         } else if !touched.is_empty() {
             sheetcore::tx::RecalcScope::Cells(touched.clone())
@@ -1966,8 +1989,11 @@ impl SheetApp {
             };
             edit
         };
-        let room_original = self.room_paste_original(change_runs);
-        let before_cow = use_cow.then(|| self.wb.sheet(si).clone());
+        let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
+            return true;
+        };
+        let room_original = self.room_paste_original(change_runs || array_edit.is_some());
+        let before_cow = (use_cow || array_edit.is_some()).then(|| self.wb.sheet(si).clone());
         if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -2160,6 +2186,9 @@ impl SheetApp {
             }
         }
 
+        if let Some(edit) = &array_edit {
+            self.wb.apply_array_edits(std::slice::from_ref(edit));
+        }
         if let Some(original) = room_original {
             let submitted = self.submit_room_paste(original, false, false);
             if submitted && let Some(cb) = xmlss_links {
@@ -2178,7 +2207,7 @@ impl SheetApp {
                 &before_sheet,
                 (si, r0, c0),
                 sheetcore::tx::RecalcScope::Full,
-                merge_edit.is_some(),
+                merge_edit.is_some() || array_edit.is_some(),
             );
             crate::recalc_sched::dispose_large_value(before_sheet);
         } else {

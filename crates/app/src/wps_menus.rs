@@ -7646,33 +7646,18 @@ impl SheetApp {
             self.status = "选区内没有可清除的非公式数据".into();
             return;
         }
-        if !self.write_preflight(&keys, "清除数据(保留公式)") {
-            return;
-        }
-        let before = sheetcore::undo::capture(self.wb.sheet(si), si, &keys);
-        {
-            let sh = self.wb.sheet_mut(si);
-            for &(r, c) in &keys {
-                sh.set(
-                    r,
-                    c,
-                    Cell {
-                        value: Value::Empty,
-                        formula: None,
-                    },
-                );
-            }
-        }
-        let deltas = sheetcore::undo::finish(before, self.wb.sheet(si));
-        let cleared = deltas.len();
-        if cleared > 0 {
-            let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
-            self.record_deltas("清除数据(保留公式)", deltas);
-            let keys3: Vec<(usize, u32, u32)> = keys.iter().map(|&(r, c)| (si, r, c)).collect();
-            self.recalc_and_broadcast(&keys3);
-            self.status = format!("已清除 {cleared} 个数据单元格（保留公式）");
-        } else {
-            self.status = "选区内没有可清除的非公式数据".into();
+        let writes = keys.into_iter()
+            .map(|(row, col)| sheetcore::tx::CellWrite::cell(row, col, Cell::default()))
+            .collect();
+        let intent = sheetcore::tx::CellBatchIntent::new(si, writes);
+        let focus = (si, self.sel.0, self.sel.1);
+        if let Ok(result) = self.execute_cell_batch_edit(intent, "清除数据(保留公式)", focus) {
+            let cleared = result.effects.revision_deltas.len();
+            self.status = if cleared > 0 {
+                format!("已清除 {cleared} 个数据单元格（保留公式）")
+            } else {
+                "选区内没有可清除的非公式数据".into()
+            };
         }
     }
 

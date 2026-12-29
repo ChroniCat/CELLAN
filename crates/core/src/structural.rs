@@ -4250,6 +4250,32 @@ impl RowDeleteMap {
         cur
     }
 
+    /// Whole row and column commands (including room approval) must cover a
+    /// fixed array's entire projection. Physical replay has a separate contract.
+    pub(crate) fn slices_array(&self, sheet: &Sheet, axis: crate::refs::Axis) -> bool {
+        sheet.arrays.iter().any(|&(_, (top, left, bottom, right))| match axis {
+            crate::refs::Axis::Row => self.partially_slices_span(top, bottom),
+            crate::refs::Axis::Col => self.partially_slices_span(left, right),
+        })
+    }
+
+    pub(crate) fn single_delete_slices_array(
+        sheet: &Sheet,
+        axis: crate::refs::Axis,
+        at: u32,
+        n: u32,
+    ) -> bool {
+        if sheet.arrays.is_empty() || n == 0 {
+            return false;
+        }
+        let limit = match axis {
+            crate::refs::Axis::Row => crate::sync::MAX_ROWS,
+            crate::refs::Axis::Col => crate::sync::MAX_COLS,
+        };
+        let end = at.saturating_add(n - 1).min(limit - 1);
+        Self::from_intervals(&[(at, end)]).is_some_and(|del| del.slices_array(sheet, axis))
+    }
+
     /// True iff `[r1, r2]` has some rows deleted and some rows surviving (partial slice).
     pub(crate) fn partially_slices_span(&self, r1: u32, r2: u32) -> bool {
         let (lo, hi) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
@@ -5714,11 +5740,7 @@ pub fn validate_delete_col_intervals_on_workbook(
     if pivot_partial {
         return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".to_string());
     }
-    let array_partial = sh
-        .arrays
-        .iter()
-        .any(|&(_, (_, c1, _, c2))| del.partially_slices_span(c1, c2));
-    if array_partial {
+    if del.slices_array(sh, crate::refs::Axis::Col) {
         return Err("不能更改数组公式的一部分".to_string());
     }
     Ok(coalesced)

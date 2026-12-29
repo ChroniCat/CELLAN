@@ -491,13 +491,11 @@ fn rich_cells(xml: &str) -> Result<HashMap<crate::CellRef, u32>> {
 fn patch_cells(
     xml: &str,
     sheet: &crate::Sheet,
-    previous: &HashMap<crate::CellRef, u32>,
     tables: &mut Tables,
     preserve_non_error_vm: bool,
 ) -> Result<Option<String>> {
     let doc = Document::parse(xml)?;
     let mut edits = Vec::new();
-    let bound: std::collections::HashSet<u32> = sheet.rich_vm.values().copied().collect();
     for cell in worksheet_cells(&doc) {
         let Some((r, c)) = cell.unqualified_attr("r").and_then(crate::sparse::parse_ref) else {
             continue;
@@ -519,18 +517,8 @@ fn patch_cells(
         });
         let attr = cell.unqualified_attr_node("vm");
         let present = attr.and_then(|a| a.value().parse::<u32>().ok());
-        // Tracked per-cell `vm` follows row/col inserts, deletes, shifts, moves, and sorts.
-        // A room undo restores cells without their binding, so an unchanged source cell gets its
-        // own back, unless that picture is known to have moved to another cell.
-        let tracked = sheet.rich_vm.get(&key).copied().or_else(|| {
-            sheet
-                .source_cells
-                .as_ref()
-                .is_some_and(|s| s.same_cell(sheet, key))
-                .then(|| previous.get(&key).copied())
-                .flatten()
-                .filter(|vm| !bound.contains(vm))
-        });
+        // Equal error text cannot establish ownership of a picture.
+        let tracked = sheet.rich_vm.get(&key).copied();
         let vm = match desired {
             Some(kind) => {
                 let preserved = tracked.filter(|i| tables.indices.known.get(i) == Some(&kind));
@@ -712,7 +700,7 @@ pub(super) fn sync(
         }
         let xml = super::read_zip_text(&mut zip, name)?;
         if let Some(patched) =
-            patch_cells(&xml, sheet, &previous, &mut tables, preserve_non_error_vm)?
+            patch_cells(&xml, sheet, &mut tables, preserve_non_error_vm)?
         {
             changes.insert(name.clone(), patched.into_bytes());
         }
@@ -978,7 +966,7 @@ mod tests {
             ),
             MAIN = MAIN
         );
-        let patched = patch_cells(&xml, &sheet, &HashMap::new(), &mut tables, true)
+        let patched = patch_cells(&xml, &sheet, &mut tables, true)
             .expect("omitted blank styled spill cell must not fail with missing type")
             .expect("A1 must be patched");
         assert!(
@@ -994,7 +982,7 @@ mod tests {
             r#"<worksheet xmlns="{MAIN}"><sheetData><row r="2"><c r="B2" s="2" vm="1"/></row></sheetData></worksheet>"#,
             MAIN = MAIN
         );
-        let patched_stale = patch_cells(&xml_stale, &sheet, &HashMap::new(), &mut tables, true)
+        let patched_stale = patch_cells(&xml_stale, &sheet, &mut tables, true)
             .expect("stale vm on blank omitted spill must not fail")
             .expect("stale vm should be removed");
         assert!(!patched_stale.contains("vm="), "{patched_stale}");
