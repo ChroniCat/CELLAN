@@ -2484,7 +2484,10 @@ pub fn auto_filter_xml_with_dxfs(
                     crate::xml_text::attr(&val)
                 ));
             };
-            let is_and = crit.second.as_ref().map(|(a, _, _)| *a).unwrap_or(true);
+            // Only for two conditions: WPS adds `equal ""` to a lone one marked "and",
+            // and reapplying that filter hides every row.
+            let is_and = crit.op == CmpOp::Between
+                || crit.second.as_ref().is_some_and(|(and, _, _)| *and);
             let and_attr = if is_and { " and=\"1\"" } else { "" };
             out.push_str(&format!(
                 "<filterColumn colId=\"{col_id}\"><customFilters{and_attr}>"

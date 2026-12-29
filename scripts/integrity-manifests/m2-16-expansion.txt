@@ -21,3 +21,4 @@ core-lib sort_filter::tests::timed_filter_matches_fractional_seconds_across_inde
 core-lib sync::tests::filter_time_roundtrip_and_generation_preserve_day_contract
 core-lib sync::tests::timed_sheet_and_table_overlays_remain_present_for_join_and_insert
 app-bin net::cell_shift::shift_journal_tests::timed_filter_join_and_mixed_publication_reject_before_watermark
+core-test:core_features gap4_data_tools::single_condition_filter_does_not_claim_a_second_and_condition

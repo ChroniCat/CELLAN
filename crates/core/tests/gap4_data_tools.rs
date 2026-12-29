@@ -134,6 +134,57 @@ fn autofilter_wildcards_compound_top10_dynamic_cascading_and_xlsx_roundtrip() {
     assert_eq!(bf.dynamic_filters.get(&2), Some(&DynamicFilter::AboveAverage));
 }
 
+/// WPS reads `and="1"` as a promise of two conditions. For a lone one it adds
+/// `equal ""` on save, and reapplying that filter hides every row.
+#[test]
+fn single_condition_filter_does_not_claim_a_second_and_condition() {
+    let both = |and, op, val: &str| {
+        let mut crit = Criterion::new(CmpOp::Gt, "5");
+        crit.second = Some((and, op, val.into()));
+        crit
+    };
+    let cases = [
+        (Criterion::new(CmpOp::Eq, "50%"), false, 1),
+        (Criterion::new(CmpOp::Ne, "50%"), false, 1),
+        (Criterion::new(CmpOp::Gt, "5"), false, 1),
+        (Criterion::new(CmpOp::Contains, "a"), false, 1),
+        (Criterion::new(CmpOp::NotContains, "a"), false, 1),
+        (Criterion::between("10", "50"), true, 2),
+        (both(true, CmpOp::Lt, "9"), true, 2),
+        (both(false, CmpOp::Lt, "2"), false, 2),
+    ];
+    let mut wb = Workbook::new_blank();
+    let mut filter = Filter::new(0, 0, 2, cases.len() as u32 - 1);
+    for (col, (crit, ..)) in cases.iter().enumerate() {
+        wb.sheets[0].set(0, col as u32, cell_txt("h"));
+        wb.sheets[0].set(1, col as u32, cell_num(7.0));
+        wb.sheets[0].set(2, col as u32, cell_num(1.0));
+        filter.criteria.insert(col as u32, crit.clone());
+    }
+    wb.sheets[0].filter = Some(filter);
+    wb.sheets[0].filter_dirty = true;
+
+    let tmp = std::env::temp_dir().join(format!("gap4_single_condition_{}.xlsx", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    sheetcore::xlsx::save_atomic(&tmp, &wb).unwrap();
+    let bytes = std::fs::read(&tmp).unwrap();
+    let back = sheetcore::xlsx::load(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+    let columns: Vec<&str> = xml.split("<filterColumn ").skip(1).collect();
+    assert_eq!(columns.len(), cases.len());
+    let loaded = back.sheets[0].filter.as_ref().expect("filter roundtrip");
+    for (col, (crit, and, conditions)) in cases.iter().enumerate() {
+        let part = columns.iter().find(|c| c.starts_with(&format!("colId=\"{col}\""))).unwrap();
+        assert_eq!(part.contains("<customFilters and=\"1\">"), *and, "{crit:?}: {part}");
+        assert_eq!(part.matches("<customFilter ").count(), *conditions, "{crit:?}: {part}");
+        assert_eq!(loaded.criteria.get(&(col as u32)), Some(crit));
+    }
+}
+
 #[test]
 fn advanced_filter_supports_and_or_wildcards_copy_and_unique() {
     let mut wb = Workbook::new_blank();
