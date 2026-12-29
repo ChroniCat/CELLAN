@@ -1344,7 +1344,13 @@ impl SheetApp {
                         continue;
                     }
                     let c = c0 + j as u32;
-                    let result = operands.result(r, c, src, ps_op);
+                    let result = match operands.result(r, c, src, ps_op) {
+                        Ok(result) => result,
+                        Err(err) => {
+                            self.status = err.message().into();
+                            return;
+                        }
+                    };
                     let style_changed = if copy_style {
                         let old = sh.style_of(r, c);
                         let raw = project(&mut paste_styles, old, *sid);

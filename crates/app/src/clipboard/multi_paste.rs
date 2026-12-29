@@ -31,11 +31,15 @@ pub(super) enum MultiPasteBuildError {
     MergeSlaveWrite,
     /// Redirected comment/thread merge anchor lies on a filter-hidden row.
     HiddenMergeAnchor,
+    ArithmeticFormulaTooLong,
 }
 
 impl MultiPasteBuildError {
     pub(super) fn message(self) -> &'static str {
         match self {
+            Self::ArithmeticFormulaTooLong => {
+                "运算后的公式超过 Excel 的 8192 字符限制，未粘贴。请缩短目标公式后重试"
+            }
             Self::PartialMerge => "所选区域包含部分合并单元格，请选择完整区域",
             Self::MergeConflict => "粘贴区域中的合并单元格相互冲突",
             Self::MergeSlaveWrite => "所选区域包含合并单元格，无法向非首格粘贴内容",
@@ -322,6 +326,69 @@ enum ArithmeticTarget<'a> {
     Formula(&'a str),
 }
 
+/// A copied value must stay a constant even when its source formula changes.
+/// Excel and WPS shorten decimal formula literals to 15 significant digits.
+/// Preserve ordinary literals and use exact integer arithmetic for longer ones.
+fn push_formula_operand(out: &mut String, value: f64) {
+    use std::fmt::Write;
+
+    if !value.is_finite() {
+        out.push_str("#NUM!");
+        return;
+    }
+    let start = out.len();
+    if value != 0. && !(1e-10..1e17).contains(&value.abs()) {
+        write!(out, "{value:E}").unwrap();
+    } else {
+        write!(out, "{value}").unwrap();
+    }
+    let literal = &out[start..];
+    let mantissa = literal.split_once('E').map_or(literal, |(m, _)| m);
+    let digits = mantissa.trim_start_matches(['-', '0', '.']).trim_end_matches('0');
+    if digits.len() <= 15 + usize::from(digits.contains('.')) {
+        return;
+    }
+    out.truncate(start);
+    let magnitude = value.abs();
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+
+    // Keep common fractions readable. Never snap an adjacent float to 1/n.
+    let reciprocal = magnitude.recip().round();
+    if (1.0..1e15).contains(&reciprocal) && reciprocal.recip() == magnitude {
+        write!(out, "({sign}1/{reciprocal})").unwrap();
+        return;
+    }
+
+    // A finite binary64 is an integer times a power of two. Strip factors
+    // of two first, keeping the integer exact even if it needs two literals.
+    let bits = magnitude.to_bits();
+    let biased = (bits >> 52) as i32;
+    let mut integer = (bits & ((1 << 52) - 1)) | (u64::from(biased != 0) << 52);
+    let shift = integer.trailing_zeros();
+    integer >>= shift;
+    let mut power = biased.max(1) - 1023 - 52 + shift as i32;
+    write!(out, "({sign}").unwrap();
+    if integer < 1_000_000_000_000_000 {
+        write!(out, "{integer}").unwrap();
+    } else {
+        write!(out, "({}*100+{})", integer / 100, integer % 100).unwrap();
+    }
+    // Avoid an infinite divisor for small normal values.
+    if power < -1022 {
+        out.push_str("/2^52");
+        power += 52;
+    }
+    if power != 0 {
+        let op = if power > 0 { '*' } else { '/' };
+        if power.unsigned_abs() < 50 {
+            write!(out, "{op}{}", 1_u64 << power.unsigned_abs()).unwrap();
+        } else {
+            write!(out, "{op}2^{}", power.unsigned_abs()).unwrap();
+        }
+    }
+    out.push(')');
+}
+
 impl<'a> PasteArithmetic<'a> {
     pub(super) fn plan(src: &Cell, destination: Option<&'a Cell>) -> Option<Self> {
         let Value::Number(operand) = src.value else { return None };
@@ -337,23 +404,22 @@ impl<'a> PasteArithmetic<'a> {
         Some(Self { left, operand })
     }
 
-    pub(super) fn apply(self, op: u8) -> Cell {
+    fn apply(self, op: u8) -> Result<Cell, MultiPasteBuildError> {
         use sheetcore::formula::ErrKind;
         let b = self.operand;
         let a = match self.left {
             ArithmeticTarget::Formula(original) => {
                 let body = original.trim_start_matches('=');
                 let symbol = match op { 1 => '+', 2 => '-', 3 => '*', _ => '/' };
-                // Use a round-tripping numeric token. Formatting it for display
-                // rounds away digits needed e.g. by =INT(3 * (1/3)).
-                let formula = if !b.is_finite() {
-                    format!("=({body}){symbol}#NUM!")
-                } else if b != 0. && !(1e-10..1e17).contains(&b.abs()) {
-                    format!("=({body}){symbol}{b:E}")
-                } else {
-                    format!("=({body}){symbol}{b}")
-                };
-                return Cell { value: Value::Empty, formula: Some(formula.into()) };
+                let mut formula = format!("=({body}){symbol}");
+                push_formula_operand(&mut formula, b);
+                // Excel counts UTF-16 units, including the leading '='. Avoid scanning
+                // ordinary formulas and keep rejection inside the read-only plan.
+                const LIMIT: usize = 8192;
+                if formula.len() > LIMIT && formula.encode_utf16().nth(LIMIT).is_some() {
+                    return Err(MultiPasteBuildError::ArithmeticFormulaTooLong);
+                }
+                return Ok(Cell { value: Value::Empty, formula: Some(formula.into()) });
             }
             ArithmeticTarget::Number(a) => a,
         };
@@ -365,7 +431,7 @@ impl<'a> PasteArithmetic<'a> {
             let n = match op { 1 => a + b, 2 => a - b, 3 => a * b, _ => a / b };
             if n.is_finite() { Value::Number(n) } else { Value::Error(ErrKind::Num) }
         };
-        Cell { value, formula: None }
+        Ok(Cell { value, formula: None })
     }
 }
 
@@ -386,9 +452,11 @@ impl<'a> ArithmeticTargets<'a> {
         Self { sheet, fixed }
     }
 
-    pub(super) fn result(&self, r: u32, c: u32, src: &Cell, op: u8) -> Option<Cell> {
+    pub(super) fn result(
+        &self, r: u32, c: u32, src: &Cell, op: u8,
+    ) -> Result<Option<Cell>, MultiPasteBuildError> {
         if !matches!(src.value, Value::Number(_)) {
-            return None;
+            return Ok(None);
         }
         let mut target = self.sheet.get(r, c);
         if let Some(cell) = target.as_mut()
@@ -398,11 +466,11 @@ impl<'a> ArithmeticTargets<'a> {
                 || sheetcore::formula::is_table_formula(formula))
         {
             if !matches!(cell.value, Value::Number(_)) {
-                return None;
+                return Ok(None);
             }
             cell.to_mut().formula = None;
         }
-        PasteArithmetic::plan(src, target.as_deref()).map(|plan| plan.apply(op))
+        PasteArithmetic::plan(src, target.as_deref()).map(|plan| plan.apply(op)).transpose()
     }
 }
 
@@ -614,11 +682,15 @@ pub(super) fn build_multi_paste(
     let mut any_rich_changed = false;
     let mut any_cell_written = false;
     let mut hidden_comment_anchor_hit = false;
+    let mut arithmetic_error = None;
     let mut redirected_comment_anchors: Vec<(u32, u32)> = Vec::new();
 
     let sheet_protected = sh.protection.is_some();
 
     target.for_each_cell(base_h, base_w, |rr, cc, src_i, src_j| {
+        if arithmetic_error.is_some() {
+            return;
+        }
         let (src_cell, src_sid) = source
             .matrix
             .get(src_i as usize)
@@ -717,7 +789,13 @@ pub(super) fn build_multi_paste(
         // 3a. Cell value / formula transform.
         let mut cell_write = if policy.writes_cells() {
             if let Some(operands) = &arithmetic_targets {
-                operands.result(rr, cc, src_cell, source.ps_op)
+                match operands.result(rr, cc, src_cell, source.ps_op) {
+                    Ok(result) => result,
+                    Err(err) => {
+                        arithmetic_error = Some(err);
+                        return;
+                    }
+                }
             } else if policy.evaluates_formulas_to_values() && !policy.strips_rich_text() {
                 // `ValuesSourceFmt`: flatten formula to value while preserving rich text value.
                 Some(Cell {
@@ -971,6 +1049,9 @@ pub(super) fn build_multi_paste(
         }
     });
 
+    if let Some(err) = arithmetic_error {
+        return Err(err);
+    }
     let written_cells = target_coords.len();
     target_coords.sort_unstable();
     target_coords.dedup();

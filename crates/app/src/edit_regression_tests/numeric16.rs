@@ -107,6 +107,132 @@ fn paste_arithmetic_keeps_expression_and_constant_operands_equivalent() {
 }
 
 #[test]
+fn arithmetic_formula_constants_survive_fifteen_digit_readers() {
+    let env = TestEnv::new("paste-operand-precision");
+    env.sc("SC_AUTO_SHARE", "0");
+    // The reference to A2 must stay live. A1 contributes only its copied value.
+    let mut results = Workbook::new_blank();
+    let third = 1.0_f64 / 3.0;
+    let cases = [
+        (third, 3, 3.0),
+        (1.0 / 6.0, 4, 1.0),
+        (2.0 / 3.0, 3, 3.0),
+        (-1.0 / 3.0, 3, 3.0),
+        (100_000_000_000_000.25, 1, -100_000_000_000_000.0),
+        (1_000_000_000_000_001.0, 2, 999_999_999_999_999.0),
+        (1.0_f64.next_down(), 3, 1.0),
+        (1.0_f64.next_up(), 3, 1.0),
+        (-std::f64::consts::PI, 3, 1.0),
+        (1.234567891234567e-150, 3, 1.0),
+        (1.234567891234567e200, 3, 1.0),
+        (third.next_down(), 3, 1.0),
+        (third.next_up(), 3, 1.0),
+        (0.333333333333333, 3, 1.0),
+        (-1.0 / 6.0, 4, 1.0),
+        (9_007_199_254_740_991.0, 3, 1.0),
+        (f64::MIN_POSITIVE.next_up(), 3, 1.0),
+    ];
+    for (row, (x, op, left)) in cases.into_iter().enumerate() {
+        let mut a = paste(number(x), Some(fx("=A2")), Some(number(left)), op, true);
+        a.wb.sheet_mut(0).set(1, 0, number(left));
+        a.wb.sheet_mut(0).set(0, 0, number(72.));
+        formula::recalc_all_force(&mut a.wb);
+        let sh = a.wb.sheet(0);
+        let f = sh.formula_of(3, 0).unwrap();
+        assert!(f.starts_with("=(A2)"), "{x}: {f}");
+        let rhs = &f["=(A2)*".len()..];
+        if x == third {
+            assert_eq!(rhs, "(1/3)");
+        } else if x == 0.333333333333333 {
+            assert_eq!(rhs, "0.333333333333333");
+        }
+        for token in rhs.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+            assert!(
+                token.trim_start_matches(['0', '.']).bytes().filter(u8::is_ascii_digit).count() <= 15,
+                "reader would shorten {token} in {f}"
+            );
+        }
+        let expected = match op {
+            1 => left + x,
+            2 => left - x,
+            3 => left * x,
+            _ => left / x,
+        };
+        for r in [3, 7] {
+            assert_eq!(sh.value(r, 0), Value::Number(expected), "{f}");
+            assert_eq!(sh.value(r, 1), Value::Number(expected.floor()), "{f}");
+        }
+        let row = row as u32;
+        let s = results.sheet_mut(0);
+        s.set(row, 0, number(left));
+        s.set(row, 1, fx(&f.replace("A2", &format!("A{}", row + 1))));
+        s.set(row, 2, number(expected));
+    }
+    formula::recalc_all_force(&mut results);
+    let path = env.path("expressions.xlsx");
+    xlsx::save_atomic(&path, &results).unwrap();
+    env.retain_xlsx("996-constants", &path);
+    let mut opened = xlsx::load(&path).unwrap();
+    formula::recalc_all_force(&mut opened);
+    let s = opened.sheet(0);
+    for row in 0..cases.len() as u32 {
+        assert_eq!(s.value(row, 1), s.value(row, 2), "{row}");
+    }
+}
+
+#[test]
+fn overlong_arithmetic_formula_rejects_the_entire_paste_before_history() {
+    let env = TestEnv::new("paste-operand-length");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for (multi, ch) in [(false, "金"), (true, "x")] {
+        for length in [8192, 8193] {
+            let mut a = app();
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            // Every string is short. The total length includes the leading '='
+            // and eight additional characters introduced by =(body)*(1/3).
+            let mut original = format!("=1{}", format!("+LEN(\"{}\")", ch.repeat(200)).repeat(39));
+            let rest = length - original.encode_utf16().count() - 8 - 8;
+            original.push_str(&format!("+LEN(\"{}\")", ch.repeat(rest)));
+            let row = if multi { 7 } else { 4 };
+            let s = a.wb.sheet_mut(0);
+            s.set(0, 0, number(1. / 3.));
+            s.set(1, 0, number(1. / 3.));
+            s.set(3, 0, number(9.));
+            s.set(row, 0, fx(&original));
+            formula::recalc_all_force(&mut a.wb);
+            a.sel = (0, 0);
+            a.sel_end = if multi { a.sel } else { (1, 0) };
+            a.clip_copy(false, &ctx);
+            a.sel = (3, 0);
+            a.sel_end = a.sel;
+            if multi {
+                a.doc.view.extra_sel = vec![(row, 0, row, 0)];
+                a.doc.view.bump_extra_sel_rev();
+            }
+            a.dialogs.cell_sheet.ps_kind = 1;
+            a.dialogs.cell_sheet.ps_op = 3;
+            let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+            let stamp = a.clipboard.clip_stamp.clone();
+            a.paste_special_apply_text(&ctx, stamp);
+            if length == 8192 {
+                assert_eq!(a.wb.sheet(0).value(3, 0), Value::Number(3.), "{}", a.status);
+                let f = a.wb.sheet(0).formula_of(row, 0).unwrap();
+                assert_eq!(f.encode_utf16().count(), length);
+                assert_eq!(a.undo.depth().0, before.1.0 + 1);
+                a.do_undo(false);
+            } else {
+                assert!(a.status.contains("8192"), "{}", a.status);
+                assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+            }
+            assert_eq!(a.wb.sheet(0).value(3, 0), Value::Number(9.));
+            assert_eq!(a.wb.sheet(0).formula_of(row, 0), Some(original.as_str()));
+        }
+    }
+}
+
+#[test]
 fn arithmetic_overflow_is_a_typed_error_before_saving_and_in_the_dependent_cache() {
     let env = TestEnv::new("m2-overflow");
     env.sc("SC_AUTO_SHARE", "0");
