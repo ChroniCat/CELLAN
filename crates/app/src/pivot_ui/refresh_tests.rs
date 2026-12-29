@@ -6112,3 +6112,35 @@ fn pivot_date_calculated_field_keeps_epoch_across_two_refreshes() {
         check(&final_book.wb, 2.);
     }
 }
+
+#[test] // #1053
+fn error_badge_conversion_rechecks_current_report_output() {
+    let env = TestEnv::new("m2x04-code");
+    env.sc("SC_AUTO_SHARE", "0");
+    for report in [false, true] {
+        let mut a = report_app(false);
+        a.doc.collab.auto_share = false;
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(1, 0, text("001"));
+        let id = a.wb.pivots[0].id;
+        a.recompute_pivot_by_id(id, "prepare", false);
+        let r = if report { 1 } else { 12 };
+        if !report {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1).set(r, 0, text("001"));
+        }
+        assert_eq!(a.sheet_idx, 1);
+        crate::cell_shift_band_tests::select(&mut a, (r, 0, r, 0));
+        assert_eq!(a.wb.sheet(1).value(r, 0), Value::text("001"));
+        let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+        let count = a.convert_selection_text_to_numbers();
+        if report {
+            assert_eq!(count, 0);
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+        } else {
+            assert_eq!(count, 1);
+            assert_eq!(a.wb.sheet(1).value(r, 0), Value::Number(1.));
+            assert!(a.apply_undo(false));
+        }
+        assert_eq!(a.wb.sheet(1).value(r, 0), Value::text("001"));
+        assert_eq!(a.wb.sheet(0).value(1, 0), Value::text("001"));
+    }
+}

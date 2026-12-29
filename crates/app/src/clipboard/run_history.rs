@@ -130,6 +130,12 @@ impl PasteRunHistory {
             .collect()
     }
 
+    // capture() sees Some -> * bindings only. Include None -> Some here so
+    // even two identical error placeholders can produce a single sparse edit.
+    pub(super) fn include_new_native(&mut self, placement: &sheetcore::transfer::NativePlacement) {
+        self.native.extend(placement.new_bindings());
+    }
+
     pub(super) fn finish_native(&mut self, wb: &Workbook) -> Vec<sheetcore::undo::VmChange> {
         sheetcore::undo::NoteUndoEdit::finish_vm_in(std::mem::take(&mut self.native), wb)
     }

@@ -150,7 +150,7 @@ pub(crate) type PrintPreviewCacheKey = (
     u64,
     u64,
     u64,
-    PageSetup,
+    (PageSetup, Vec<sheetcore::print::PrintRect>),
     Option<std::path::PathBuf>,
 );
 

@@ -2060,152 +2060,235 @@ pub fn find_stale_cascade_children(
     si: usize,
     proposed_edits: &[(u32, u32, Value)],
 ) -> Vec<(u32, u32)> {
-    let Some(sh) = wb.sheets.get(si) else {
+    if proposed_edits.is_empty() {
         return Vec::new();
-    };
-    if proposed_edits.is_empty()
-        || !sh
+    }
+    CascadePreview::new(wb, si, ParentChanges::Values(proposed_edits))
+        .map(|p| p.plan(|_, _| true).0)
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Copy)]
+pub enum ParentChanges<'a> {
+    Values(&'a [(u32, u32, Value)]),
+    Clear(&'a [crate::transfer::Rect]),
+}
+
+/// Own the proposed state, so callers can check each indirect write with the
+/// same live access checks used at commit. No snapshot without applicable rules.
+pub struct CascadePreview<'a> {
+    changes: ParentChanges<'a>,
+    preview: Workbook,
+    sheet: usize,
+}
+
+impl<'a> CascadePreview<'a> {
+    pub fn new(wb: &Workbook, si: usize, changes: ParentChanges<'a>) -> Option<Self> {
+        let sh = wb.sheets.get(si)?;
+        if !sh
             .dv
             .iter()
             .any(|d| d.cascade_clear && d.kind == DvKind::List)
-    {
-        return Vec::new();
-    }
-
-    // Pre-parse each `cascade_clear` rule's anchor AST once so parent -> child mapping is O(1).
-    struct RuleRefPattern<'a> {
-        dv: &'a DataValidation,
-        refs: Vec<crate::formula::RefExpr>,
-    }
-
-    let mut patterns = Vec::new();
-    for dv in &sh.dv {
-        if !dv.cascade_clear || dv.kind != DvKind::List || dv.ranges.is_empty() {
-            continue;
+        {
+            return None;
         }
-        let expr = dv.f1.trim().trim_start_matches('=').trim();
-        let Ok(ast) = crate::formula::parse(expr) else {
-            continue;
+        match changes {
+            ParentChanges::Values([]) | ParentChanges::Clear([]) => return None,
+            ParentChanges::Values([(r, c, _)]) if !is_cascade_parent_cell(wb, si, *r, *c) => {
+                return None;
+            }
+            _ => {}
+        }
+        Some(Self {
+            changes,
+            preview: wb.clone_for_validation_with_pivots(si, true, true),
+            sheet: si,
+        })
+    }
+
+    pub fn plan(self, mut admit: impl FnMut(u32, u32) -> bool) -> (Vec<(u32, u32)>, usize) {
+        let si = self.sheet;
+        let changes = self.changes;
+        let mut preview = self.preview;
+        let original = preview.sheet(si).validation_snapshot(true);
+        let sh = &original;
+
+        // Pre-parse each `cascade_clear` rule's anchor AST once so parent -> child mapping is O(1).
+        struct RuleRefPattern<'rule> {
+            dv: &'rule DataValidation,
+            refs: Vec<crate::formula::RefExpr>,
+        }
+
+        let mut patterns = Vec::new();
+        for dv in &sh.dv {
+            if !dv.cascade_clear || dv.kind != DvKind::List || dv.ranges.is_empty() {
+                continue;
+            }
+            let expr = dv.f1.trim().trim_start_matches('=').trim();
+            let Ok(ast) = crate::formula::parse(expr) else {
+                continue;
+            };
+            let mut refs = Vec::new();
+            collect_same_sheet_refs(&ast, &sh.name, &mut refs);
+            if !refs.is_empty() {
+                patterns.push(RuleRefPattern { dv, refs });
+            }
+        }
+        if patterns.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        let mut direct_edited = HashSet::new();
+        let mut frontier: Box<dyn Iterator<Item = (u32, u32)> + '_> = match changes {
+            ParentChanges::Values(edits) => {
+                for &(r, c, ref value) in edits {
+                    direct_edited.insert((r, c));
+                    preview.sheet_mut(si).set(
+                        r,
+                        c,
+                        Cell {
+                            value: value.clone(),
+                            formula: None,
+                        },
+                    );
+                }
+                Box::new(edits.iter().map(|&(r, c, _)| (r, c)))
+            }
+            ParentChanges::Clear(rects) => {
+                // Snapshot only. Clear the complete physical input set before any
+                // list or dependent formula reads it. Do not cap the first layer.
+                preview.sheet_mut(si).clear_inputs_in_rects(rects);
+                Box::new(
+                    rects
+                        .iter()
+                        .flat_map(|&rect| sh.iter_rect_views(rect))
+                        .filter(|(p, _)| !sh.spilled.contains(p))
+                        .map(|(p, _)| (p.row, p.col)),
+                )
+            }
         };
-        let mut refs = Vec::new();
-        collect_same_sheet_refs(&ast, &sh.name, &mut refs);
-        if !refs.is_empty() {
-            patterns.push(RuleRefPattern { dv, refs });
-        }
-    }
-    if patterns.is_empty() {
-        return Vec::new();
-    }
-
-    let direct_edited: HashSet<(u32, u32)> =
-        proposed_edits.iter().map(|&(r, c, _)| (r, c)).collect();
-    let mut frontier: Vec<(u32, u32)> = proposed_edits.iter().map(|&(r, c, _)| (r, c)).collect();
-    let mut stale: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut preview_wb: Option<Workbook> = None;
-
-    for _depth in 0..8 {
-        if frontier.is_empty() {
-            break;
-        }
-        let mut next_frontier = Vec::new();
-        for &(pr, pc) in &frontier {
-            for pat in &patterns {
-                for &(r1, c1, r2, c2) in &pat.dv.ranges {
-                    let ar = r1 as i64;
-                    let ac = c1 as i64;
-                    for re in &pat.refs {
-                        let cand_rows: Option<(u32, u32)> = if re.row_abs {
-                            if re.row == pr as i64 {
-                                Some((r1, r2))
-                            } else {
-                                None
-                            }
-                        } else {
-                            let dr = re.row - ar;
-                            let cr = pr as i64 - dr;
-                            if cr >= r1 as i64 && cr <= r2 as i64 {
-                                Some((cr as u32, cr as u32))
-                            } else {
-                                None
-                            }
-                        };
-                        let Some((cr_lo, cr_hi)) = cand_rows else {
-                            continue;
-                        };
-                        let cand_cols: Option<(u32, u32)> = if re.col_abs {
-                            if re.col == pc as i64 {
-                                Some((c1, c2))
-                            } else {
-                                None
-                            }
-                        } else {
-                            let dc = re.col - ac;
-                            let cc = pc as i64 - dc;
-                            if cc >= c1 as i64 && cc <= c2 as i64 {
-                                Some((cc as u32, cc as u32))
-                            } else {
-                                None
-                            }
-                        };
-                        let Some((cc_lo, cc_hi)) = cand_cols else {
-                            continue;
-                        };
-
-                        // Cap absolute broadcast fan-out safely, scanning only occupied cells sparsely.
-                        let rect = (cr_lo, cc_lo, cr_hi, cc_hi);
-                        for (pos, view) in sh.iter_rect_views(rect) {
-                            let coord = (pos.row, pos.col);
-                            if direct_edited.contains(&coord) || stale.contains(&coord) {
-                                continue;
-                            }
-                            let cur_val = view.value();
-                            if cur_val.is_empty() {
-                                continue;
-                            }
-                            let pwb = preview_wb.get_or_insert_with(|| {
-                                let mut cloned = wb.clone_for_validation_scoped(si, true);
-                                for &(er, ec, ref nv) in proposed_edits {
-                                    cloned.sheets[si].set(
-                                        er,
-                                        ec,
-                                        Cell {
-                                            value: nv.clone(),
-                                            formula: None,
-                                        },
-                                    );
+        let mut stale = BTreeSet::new();
+        let mut denied = HashSet::new();
+        for _depth in 0..8 {
+            let mut next_frontier = BTreeSet::new();
+            for (pr, pc) in frontier.by_ref() {
+                for pat in &patterns {
+                    for &(r1, c1, r2, c2) in &pat.dv.ranges {
+                        let ar = r1 as i64;
+                        let ac = c1 as i64;
+                        for re in &pat.refs {
+                            let cand_rows: Option<(u32, u32)> = if re.row_abs {
+                                if re.row == pr as i64 {
+                                    Some((r1, r2))
+                                } else {
+                                    None
                                 }
-                                cloned
-                            });
-                            let still_valid = crate::dv::validate_wb(
-                                pwb,
-                                si,
-                                pat.dv,
-                                cur_val.as_ref(),
-                                coord.0,
-                                coord.1,
-                                |_, _, _| crate::formula::FValue::Bool(false),
-                            );
-                            if !still_valid {
-                                stale.insert(coord);
-                                pwb.sheets[si].set(
+                            } else {
+                                let dr = re.row - ar;
+                                let cr = pr as i64 - dr;
+                                if cr >= r1 as i64 && cr <= r2 as i64 {
+                                    Some((cr as u32, cr as u32))
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some((cr_lo, cr_hi)) = cand_rows else {
+                                continue;
+                            };
+                            let cand_cols: Option<(u32, u32)> = if re.col_abs {
+                                if re.col == pc as i64 {
+                                    Some((c1, c2))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let dc = re.col - ac;
+                                let cc = pc as i64 - dc;
+                                if cc >= c1 as i64 && cc <= c2 as i64 {
+                                    Some((cc as u32, cc as u32))
+                                } else {
+                                    None
+                                }
+                            };
+                            let Some((cc_lo, cc_hi)) = cand_cols else {
+                                continue;
+                            };
+
+                            // Cap absolute broadcast fan-out safely, scanning only occupied cells sparsely.
+                            let rect = (cr_lo, cc_lo, cr_hi, cc_hi);
+                            for (pos, view) in sh.iter_rect_views(rect) {
+                                let coord = (pos.row, pos.col);
+                                if direct_edited.contains(&coord)
+                                    || stale.contains(&coord)
+                                    || denied.contains(&coord)
+                                    || sh.spilled.contains(&pos)
+                                    || preview.sheet(si).get_view(pos.row, pos.col).is_none()
+                                {
+                                    continue;
+                                }
+                                let pwb = &mut preview;
+                                // A changed formula cache may itself drive a later list.
+                                // Never clear a formula on the strength of an old cache.
+                                let mut changed_result = false;
+                                let cur_val = if view.has_formula() {
+                                    let result =
+                                        crate::formula::eval_cell(pwb, si, pos.row, pos.col);
+                                    use crate::formula::FValue;
+                                    let value = match result {
+                                        FValue::Number(_) | FValue::Text(_) | FValue::Bool(_) => {
+                                            crate::formula::from_fvalue(&result)
+                                        }
+                                        _ => continue, // defer non-scalar or uncertain projections
+                                    };
+                                    if pwb.sheet(si).value(pos.row, pos.col) != value {
+                                        pwb.sheet_mut(si).set_formula_cache(
+                                            pos.row,
+                                            pos.col,
+                                            value.clone(),
+                                        );
+                                        changed_result = true;
+                                    }
+                                    std::borrow::Cow::Owned(value)
+                                } else {
+                                    view.value()
+                                };
+                                if cur_val.is_empty() {
+                                    continue;
+                                }
+                                let still_valid = crate::dv::validate_wb(
+                                    pwb,
+                                    si,
+                                    pat.dv,
+                                    cur_val.as_ref(),
                                     coord.0,
                                     coord.1,
-                                    Cell {
-                                        value: Value::Empty,
-                                        formula: None,
-                                    },
+                                    |_, _, _| crate::formula::FValue::Bool(false),
                                 );
-                                next_frontier.push(coord);
+                                if !still_valid && admit(pos.row, pos.col) {
+                                    stale.insert(coord);
+                                    pwb.sheet_mut(si).set(pos.row, pos.col, Cell::default());
+                                    next_frontier.insert(coord);
+                                } else {
+                                    if !still_valid {
+                                        denied.insert(coord);
+                                    }
+                                    if changed_result {
+                                        next_frontier.insert(coord);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = Box::new(next_frontier.into_iter());
         }
-        frontier = next_frontier;
-    }
 
-    stale.into_iter().collect()
+        (stale.into_iter().collect(), denied.len())
+    }
 }
 
 #[cfg(test)]

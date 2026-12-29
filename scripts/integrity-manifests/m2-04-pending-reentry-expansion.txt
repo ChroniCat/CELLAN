@@ -1,0 +1,2 @@
+app-bin edit_regression_tests::array_ownership::reverse_pending_cse_keeps_storage_revisions_except_for_a_real_quote_change
+app-bin edit_regression_tests::array_ownership::manual_cse_same_anchor_text_must_distinguish_a_materialized_tail_before_f9

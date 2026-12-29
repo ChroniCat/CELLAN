@@ -2150,7 +2150,7 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
 const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
     ("crates/app/src/canvas_objects.rs", 12),
-    ("crates/app/src/cell_edit.rs", 11), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
+    ("crates/app/src/cell_edit.rs", 10), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
     ("crates/app/src/cell_edit_ops.rs", 3),
     ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/cell_shift.rs", 2),
@@ -2161,16 +2161,15 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/clipboard/rules.rs", 2),
     ("crates/app/src/clipboard/run_history.rs", 1),
     ("crates/app/src/clipboard/sparse.rs", 18),
-    ("crates/app/src/clipboard/special.rs", 5),
+    ("crates/app/src/clipboard/special.rs", 4),
     ("crates/app/src/collaboration/events.rs", 10),
     ("crates/app/src/collaboration/rejoin.rs", 2),
     ("crates/app/src/column_clip.rs", 3),
-    ("crates/app/src/comments_panel.rs", 12),
+    ("crates/app/src/comments_panel.rs", 2),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/doc_io/open.rs", 1),
     ("crates/app/src/fill_ops.rs", 11),
-    ("crates/app/src/find_replace.rs", 2),
     ("crates/app/src/frame_pipeline.rs", 2),
     ("crates/app/src/grid/headers.rs", 1),
     ("crates/app/src/headless_probes.rs", 16),
@@ -2185,7 +2184,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/small_dialogs/what_if_formula.rs", 3), // 含 1 处后台单变量求解闭包参数 |wb|
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/structural_ops.rs", 3),
-    ("crates/app/src/validation.rs", 2),
+    ("crates/app/src/validation.rs", 1),
     ("crates/app/src/wps_menus.rs", 21),
     ("crates/app/src/wps_tools.rs", 11),
 ];

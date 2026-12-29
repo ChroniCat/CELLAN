@@ -2394,6 +2394,7 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (r1, r2) = row_intervals.first().copied().unwrap_or((r1, r2));
                 host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: true }, ctx);
             }
         }
@@ -2408,6 +2409,7 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (r1, r2) = row_intervals.first().copied().unwrap_or((r1, r2));
                 host.exec_op(CtxHostOp::SetRowsHiddenUndoable { r1, r2, hidden: false }, ctx);
             }
         }
@@ -2422,6 +2424,7 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (c1, c2) = col_intervals.first().copied().unwrap_or((c1, c2));
                 host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: true }, ctx);
             }
         }
@@ -2436,6 +2439,7 @@ pub(crate) fn run_ctx_menu_action(
                     ctx,
                 );
             } else {
+                let (c1, c2) = col_intervals.first().copied().unwrap_or((c1, c2));
                 host.exec_op(CtxHostOp::SetColsHiddenUndoable { c1, c2, hidden: false }, ctx);
             }
         }

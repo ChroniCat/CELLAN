@@ -698,6 +698,11 @@ pub fn plan_match_insert(
     let mut claimed_targets: HashMap<(u32, u32), u32> = HashMap::new();
     let mut match_buf: Vec<usize> = Vec::new();
 
+    let is_footer = |row| {
+        footer_bounds.is_some_and(|(first, last)| (first..=last).contains(&row))
+            || is_total_row_label(&wb.display_cell(sheet, row, opts.key_col))
+            || (opts.key_col != 0 && is_total_row_label(&wb.display_cell(sheet, row, 0)))
+    };
     for (idx, row) in candidate_rows.into_iter().enumerate() {
         if idx % 256 == 0 {
             ensure!(!cancelled(), "已取消匹配预览");
@@ -708,18 +713,9 @@ pub fn plan_match_insert(
             plan.skipped_hidden += 1;
             continue;
         }
-        if opts.skip_totals {
-            let in_footer = footer_bounds.is_some_and(|(fr1, fr2)| row >= fr1 && row <= fr2);
-            let key_label = wb.display_cell(sheet, row, opts.key_col);
-            let col0_label = if opts.key_col != 0 {
-                wb.display_cell(sheet, row, 0)
-            } else {
-                String::new()
-            };
-            if in_footer || is_total_row_label(&key_label) || is_total_row_label(&col0_label) {
-                plan.skipped_totals += 1;
-                continue;
-            }
+        if opts.skip_totals && is_footer(row) {
+            plan.skipped_totals += 1;
+            continue;
         }
 
         // Skip error values cleanly.
@@ -741,6 +737,24 @@ pub fn plan_match_insert(
             .merges
             .at(row, opts.target_col)
             .map_or((row, opts.target_col), |m| (m.0, m.1));
+
+        if target_coord.0 != row {
+            let actual = target_coord.0;
+            if actual < first_row {
+                plan.skipped_blocked += 1;
+                continue;
+            }
+            if opts.skip_hidden
+                && (sh.hidden_rows.contains(&actual) || sh.hidden_rows_user.contains(&actual))
+            {
+                plan.skipped_hidden += 1;
+                continue;
+            }
+            if opts.skip_totals && is_footer(actual) {
+                plan.skipped_totals += 1;
+                continue;
+            }
+        }
 
         // Duplicate merge-anchor target check.
         if let Some(&first_r) = claimed_targets.get(&target_coord) {

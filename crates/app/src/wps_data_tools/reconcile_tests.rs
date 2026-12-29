@@ -438,7 +438,9 @@ fn perf_reconcile_large_tables() {
         app.app.prefs.name_onboarded = true;
         app.app.autosave = false;
         seed_large(&mut app.wb, rows, cols, every);
-        (0..6).for_each(|_| drop(main_frame(&mut app, &ctx)));
+        for _ in 0..6 {
+            main_frame(&mut app, &ctx);
+        }
         let t = Instant::now();
         app.ribbon_action("ReconcileTables", &ctx);
         let open = ms(t) + main_frame(&mut app, &ctx);
@@ -567,4 +569,142 @@ fn report_only_draft_cannot_be_reused_after_enabling_highlight() {
     assert!(plain(&a.wb));
     assert!(!stale, "启用标色时不得领取尚未计算标色的纯报告计划");
     assert_eq!(only.plan.mark_count(), 0);
+}
+
+#[test] // #1279
+fn first_reconciliation_never_claims_an_unchecked_cell_by_its_color() {
+    let env = TestEnv::new("m2x04-marks");
+    env.sc("SC_AUTO_SHARE", "0");
+    for color in [Issue::Differ.fill(), [1, 2, 3]] {
+        for equal in [false, true] {
+            let mut a = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            a.wb.sheets.push(Sheet::new("Other"));
+            fill(
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0),
+                0,
+                &[&["单号", "金额", "备注"], &["1", "50", "memo"]],
+            );
+            fill(
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1),
+                0,
+                &[&["单号", "金额"], &["1", if equal { "50" } else { "55" }]],
+            );
+            let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+                fill: Some(color),
+                ..Default::default()
+            });
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set_style(1, 2, sid);
+            a.open_data_tool("ReconcileTables");
+            let d = a.dialogs.data.wps_data_dialog.take().unwrap();
+            let mut p = d.reconcile.unwrap();
+            p.mark = true;
+            p.report = false;
+            p.settle(&a.split_view());
+            assert_eq!(p.chosen(), vec![(1, 1)]);
+            let prepared = p.ready(&a.split_view());
+            // Existing ready() returns Err("") for zero marks and no report.
+            match prepared {
+                Ok(work) => assert_eq!(work.plan.issues() == 0, equal),
+                Err(msg) => assert!(equal && msg.is_empty(), "{msg}"),
+            }
+            let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            let result = a.commit_reconcile(d.document, &p);
+            assert_eq!(fill_of(&a.wb, 0, 1, 2), Some(color));
+            if equal {
+                assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+            } else {
+                result.unwrap();
+                assert_eq!(fill_of(&a.wb, 0, 1, 1), Some(Issue::Differ.fill()));
+                assert!(a.apply_undo(false));
+                assert_eq!(fill_of(&a.wb, 0, 1, 2), Some(color));
+                assert_eq!(fill_of(&a.wb, 0, 1, 1), None);
+            }
+        }
+    }
+}
+
+// Add to crates/app/src/wps_data_tools/reconcile_tests.rs beside
+// reconcile_after_fixing_the_data_clears_old_highlights, reusing run(), app(), fill_of().
+// issue #1279. No formula, external file, host, or network. The manual-edit setup
+// intentionally changes style ID even for the same RGB value.
+#[test]
+fn resolved_highlights_require_ownership_after_manual_restyle_or_reopen() {
+    let env = TestEnv::new("m2x04-stale-tint");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _language = env.chinese_controls();
+    let ctx = egui::Context::default();
+    for mode in ["intact", "restyled-same", "restyled-other", "reopened"] {
+        let mut a = app(&ctx);
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let mark = |p: &mut ReconcilePanel| (p.report, p.mark) = (false, true);
+        let color = Issue::Differ.fill();
+        run(&mut a, mark).unwrap();
+        assert_eq!(
+            (fill_of(&a.wb, 0, 1, 2), fill_of(&a.wb, 1, 1, 0)),
+            (Some(color), Some(color))
+        );
+        let custom = if mode == "restyled-other" {
+            [1, 2, 3]
+        } else {
+            color
+        };
+        if mode.starts_with("restyled-") {
+            let sid = a.wb.sheet(0).style_of(1, 2);
+            let mut style = a.wb.styles.get(sid).clone();
+            style.fill = Some(custom);
+            style.bold = !style.bold;
+            let replacement = a.wb.styles.intern(style);
+            assert_ne!(sid, replacement);
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set_style(
+                1,
+                2,
+                replacement,
+            );
+        }
+        let amount = a.wb.sheet(0).get(1, 2).unwrap().into_owned();
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1).set(1, 0, amount);
+        if mode == "reopened" {
+            let path = env.path("manual-tints.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut reopened = app(&ctx);
+            reopened.app.autosave = false;
+            reopened.app.prefs.backup_enabled = false;
+            reopened.doc.collab.auto_share = false;
+            reopened.wb = sheetcore::xlsx::load(&path).unwrap();
+            let before = reopened.undo.depth();
+            // With no persisted proof, an unchanged fill cannot be a clear intent.
+            assert_eq!(fill_of(&reopened.wb, 0, 1, 2), Some(color));
+            assert_eq!(fill_of(&reopened.wb, 1, 1, 0), Some(color));
+            let result = run(&mut reopened, mark);
+            let note = result.unwrap_err();
+            assert!(
+                note.contains("已经标好"),
+                "the panel must reach the unchanged result: {note}"
+            );
+            assert_eq!(before, reopened.undo.depth());
+            assert_eq!(fill_of(&reopened.wb, 0, 1, 2), Some(color));
+            assert_eq!(fill_of(&reopened.wb, 1, 1, 0), Some(color));
+            continue;
+        }
+        run(&mut a, mark).unwrap();
+        assert_eq!(
+            fill_of(&a.wb, 1, 1, 0),
+            None,
+            "the unchanged other sheet still has a receipt"
+        );
+        assert_eq!(
+            fill_of(&a.wb, 0, 1, 2),
+            (mode != "intact").then_some(custom)
+        );
+        assert!(a.apply_undo(false));
+        assert_eq!(fill_of(&a.wb, 1, 1, 0), Some(color));
+        assert_eq!(fill_of(&a.wb, 0, 1, 2), Some(custom));
+    }
 }

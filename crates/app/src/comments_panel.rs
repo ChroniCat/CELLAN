@@ -1281,65 +1281,40 @@ impl SheetApp {
         if !changed_note && !changed_thread {
             return Ok(false);
         }
-        {
-            let sh = self.wb.sheet_mut(sheet);
-            sh.notes.insert(key, new_note.clone());
-            sh.notes_dirty = true;
-            if let Some(ref tc) = new_thread {
-                sh.threads.insert(key, tc.clone());
-                sh.threads_dirty = true;
-            }
-            sh.bump_display_style_revision();
-        }
         let synced = if changed_thread {
             self.broadcast_thread_change(sheet, r, c, old_thread.as_ref(), new_thread.as_ref(), old_note.as_ref(), None)
         } else {
             self.broadcast_note_meta(sheet, r, c, Some(&new_note))
         };
         if !synced {
-            let sh = self.wb.sheet_mut(sheet);
-            match old_note {
-                Some(n) => {
-                    sh.notes.insert(key, n);
-                }
-                None => {
-                    sh.notes.remove(&key);
-                }
-            }
-            match old_thread {
-                Some(tc) => {
-                    sh.threads.insert(key, tc);
-                }
-                None => {
-                    sh.threads.remove(&key);
-                }
-            }
-            sh.bump_display_style_revision();
-            let err = format!("{} 的批注未能同步到协作成员，已撤回本地修改", cell_name(r, c));
+            let err = format!("{} 的批注未能同步到协作成员，已保留原批注", cell_name(r, c));
             self.status = err.clone();
             return Err(err);
         }
+        let label = if old_note.is_some() || old_thread.is_some() {
+            "编辑批注"
+        } else {
+            "新建批注"
+        };
+        let edit = sheetcore::undo::MetaEdit {
+            sheet,
+            notes: vec![((r, c), old_note, Some(new_note))],
+            threads: if changed_thread {
+                vec![((r, c), old_thread, new_thread)]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        };
+        self.wb.apply_accepted_comments(&edit);
         let _delegated_scope = self
             .net
             .is_some()
             .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
         self.commit_meta_tx(
-            if old_note.is_some() || old_thread.is_some() {
-                "编辑批注"
-            } else {
-                "新建批注"
-            },
+            label,
             (sheet, r, c),
-            sheetcore::undo::MetaEdit {
-                sheet,
-                notes: vec![((r, c), old_note, Some(new_note))],
-                threads: if changed_thread {
-                    vec![((r, c), old_thread, new_thread)]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            },
+            edit,
             sheetcore::tx::RecalcScope::None,
             false,
             Vec::new(),
@@ -1471,62 +1446,31 @@ impl SheetApp {
             text: reply_clean.to_string(),
         };
 
-        let (new_note, new_tc) = {
-            let sh = self.wb.sheet_mut(sheet);
-            let tc = sh.threads.entry(key).or_insert_with(|| {
-                let mut entries = Vec::new();
-                if let Some(ref root) = seed_root {
-                    entries.push(root.clone());
-                }
-                ThreadedComment {
-                    r,
-                    c,
-                    resolved: false,
-                    entries,
-                }
-            });
-            tc.entries.push(new_entry.clone());
-            let new_tc = tc.clone();
-            sh.threads_dirty = true;
-            let n = Note {
-                r,
-                c,
-                text: new_tc.summary_text(),
-                author: new_tc.root_author().to_string(),
-            };
-            sh.notes.insert(key, n.clone());
-            sh.notes_dirty = true;
-            sh.bump_display_style_revision();
-            (n, new_tc)
-        };
+        let mut new_tc = old_thread.clone().unwrap_or_else(|| ThreadedComment {
+            r,
+            c,
+            resolved: false,
+            entries: seed_root.clone().into_iter().collect(),
+        });
+        new_tc.entries.push(new_entry.clone());
         if !self.broadcast_thread_reply_meta(sheet, r, c, seed_root, new_entry) {
-            let sh = self.wb.sheet_mut(sheet);
-            match old_note {
-                Some(n) => {
-                    sh.notes.insert(key, n);
-                }
-                None => {
-                    sh.notes.remove(&key);
-                }
-            }
-            match old_thread {
-                Some(tc) => {
-                    sh.threads.insert(key, tc);
-                }
-                None => {
-                    sh.threads.remove(&key);
-                }
-            }
-            sh.bump_display_style_revision();
             let err = format!(
-                "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
+                "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已保留原批注",
                 cell_name(r, c),
                 sheetcore::sync::MAX_THREAD_ENTRIES
             );
             self.status = err.clone();
             return Err(err);
         }
+        let new_note = new_tc.summary_note();
         let count = new_tc.entries.len();
+        let edit = sheetcore::undo::MetaEdit {
+            sheet,
+            notes: vec![((r, c), old_note, Some(new_note))],
+            threads: vec![((r, c), old_thread, Some(new_tc))],
+            ..Default::default()
+        };
+        self.wb.apply_accepted_comments(&edit);
         let _delegated_scope = self
             .net
             .is_some()
@@ -1534,18 +1478,47 @@ impl SheetApp {
         self.commit_meta_tx(
             "回复批注线程",
             (sheet, r, c),
-            sheetcore::undo::MetaEdit {
-                sheet,
-                notes: vec![((r, c), old_note, Some(new_note))],
-                threads: vec![((r, c), old_thread, Some(new_tc))],
-                ..Default::default()
-            },
+            edit,
             sheetcore::tx::RecalcScope::None,
             false,
             Vec::new(),
         );
         self.status = format!("已在 {} 添加线程回复", cell_name(r, c));
         Ok(count)
+    }
+
+    /// Compute the replacement only for accepted requests. A rejected room
+    /// message must not convert a legacy note, even transiently.
+    fn stage_comment_resolution(
+        &mut self,
+        sheet: usize,
+        r: u32,
+        c: u32,
+        before: Option<&ThreadedComment>,
+        seed_root: Option<ThreadEntry>,
+        resolved: bool,
+    ) -> Option<ThreadedComment> {
+        if self.net.is_some()
+            && !self.send_ordered_sheet_meta(
+                sheet,
+                sheetcore::sync::SheetMetaKind::ThreadResolve {
+                    row: r,
+                    col: c,
+                    seed_root: seed_root.clone().map(Box::new),
+                    resolved,
+                },
+            )
+        {
+            return None;
+        }
+        let mut after = before.cloned().unwrap_or_else(|| ThreadedComment {
+            r,
+            c,
+            resolved,
+            entries: seed_root.into_iter().collect(),
+        });
+        after.resolved = resolved;
+        Some(after)
     }
 
     /// 按批注的存储坐标更新状态。批注面板已给出原键，格编辑器在打开时已定位锚点。
@@ -1596,51 +1569,24 @@ impl SheetApp {
                 return Err(err);
             }
         }
-        let (new_note, new_tc) = {
-            let sh = self.wb.sheet_mut(sheet);
-            let tc = sh.threads.entry(key).or_insert_with(|| ThreadedComment {
-                r,
-                c,
-                resolved,
-                entries: seed_root.clone().into_iter().collect(),
-            });
-            tc.resolved = resolved;
-            let new_tc = tc.clone();
-            sh.threads_dirty = true;
-            let n = Note {
-                r,
-                c,
-                text: new_tc.summary_text(),
-                author: new_tc.root_author().to_string(),
-            };
-            sh.notes.insert(key, n.clone());
-            sh.notes_dirty = true;
-            sh.bump_display_style_revision();
-            (n, new_tc)
-        };
-        if !self.broadcast_thread_resolve_meta(sheet, r, c, seed_root, resolved) {
-            let sh = self.wb.sheet_mut(sheet);
-            match old_note {
-                Some(n) => {
-                    sh.notes.insert(key, n);
-                }
-                None => {
-                    sh.notes.remove(&key);
-                }
-            }
-            match old_thread {
-                Some(tc) => {
-                    sh.threads.insert(key, tc);
-                }
-                None => {
-                    sh.threads.remove(&key);
-                }
-            }
-            sh.bump_display_style_revision();
-            let err = format!("{} 的批注状态未能同步到协作成员，已撤回本地修改", cell_name(r, c));
+        let Some(new_tc) =
+            self.stage_comment_resolution(sheet, r, c, old_thread.as_ref(), seed_root, resolved)
+        else {
+            let err = format!(
+                "{} 的批注状态未能同步到协作成员，已保留原批注",
+                cell_name(r, c)
+            );
             self.status = err.clone();
             return Err(err);
-        }
+        };
+        let new_note = new_tc.summary_note();
+        let edit = sheetcore::undo::MetaEdit {
+            sheet,
+            notes: vec![((r, c), old_note, Some(new_note))],
+            threads: vec![((r, c), old_thread, Some(new_tc))],
+            ..Default::default()
+        };
+        self.wb.apply_accepted_comments(&edit);
         let _delegated_scope = self
             .net
             .is_some()
@@ -1652,12 +1598,7 @@ impl SheetApp {
                 "重新打开批注"
             },
             (sheet, r, c),
-            sheetcore::undo::MetaEdit {
-                sheet,
-                notes: vec![((r, c), old_note, Some(new_note))],
-                threads: vec![((r, c), old_thread, Some(new_tc))],
-                ..Default::default()
-            },
+            edit,
             sheetcore::tx::RecalcScope::None,
             false,
             Vec::new(),
@@ -1689,6 +1630,62 @@ impl SheetApp {
         by_sheet
     }
 
+    fn commit_note_batch(
+        &mut self,
+        label: &str,
+        first_focus: Option<(usize, u32, u32)>,
+        note_edit: sheetcore::undo::NoteUndoEdit,
+        failed: usize,
+        note_cov_before: &[(usize, bool, bool, bool)],
+    ) {
+        let was_delegated_eligible = !note_cov_before.is_empty();
+        if let Some(focus) = first_focus
+            && !note_edit.is_empty()
+        {
+            let _delegated_scope = (self.net.is_some() && failed == 0)
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_cell_action);
+            let note_cov_edit = (was_delegated_eligible && failed == 0).then(|| note_edit.clone());
+            self.commit_fill_notes_tx(
+                sheetcore::undo::Action {
+                    label: label.into(),
+                    deltas: Vec::new(),
+                    focus,
+                    merges: None,
+                    snap_before: None,
+                    snap_after: None,
+                    by_site: 0,
+                    pictures: None,
+                    shapes: None,
+                    refresh_sizes: None,
+                },
+                Some(note_edit),
+                false,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                &[],
+                false,
+            );
+            if let Some(note_cov_edit) = note_cov_edit {
+                self.mark_note_undo_edit_record_metadata_synced(&note_cov_edit, note_cov_before);
+            }
+        }
+    }
+
+    fn apply_comment_batch_sheet(
+        &mut self,
+        edits: sheetcore::undo::MetaEdit,
+        batch: &mut sheetcore::undo::NoteUndoEdit,
+    ) {
+        self.wb.apply_accepted_comments(&edits);
+        let si = edits.sheet;
+        batch
+            .notes
+            .extend(edits.notes.into_iter().map(|(pos, b, a)| (si, pos, b, a)));
+        batch
+            .threads
+            .extend(edits.threads.into_iter().map(|(pos, b, a)| (si, pos, b, a)));
+    }
+
     /// 批量标记一批批注为已解决/未解决（按工作表合并撤销步，同步广播）
     pub(crate) fn batch_set_comments_resolved(
         &mut self,
@@ -1696,99 +1693,90 @@ impl SheetApp {
         resolved: bool,
     ) -> usize {
         let default_author = self.comment_author_default();
-        let mut total_changed = 0usize;
-        for (si, coords) in self.comment_targets_by_sheet(targets) {
-            if !self.preflight_comment_write_on(si, &coords, "批量更新批注状态") {
-                continue;
-            }
-            let mut note_diffs = Vec::new();
-            let mut thread_diffs = Vec::new();
-            let mut bcast_resolves: Vec<(u32, u32, Option<ThreadEntry>)> = Vec::new();
-            let ts = iso_utc_now();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for &(r, c) in &coords {
-                    let key = CellRef::new(r, c);
-                    let old_note = sh.notes.get(&key).cloned();
-                    let old_thread = sh.threads.get(&key).cloned();
-                    if old_note.is_none() && old_thread.is_none() {
-                        continue;
-                    }
-                    if let Some(ref tc) = old_thread
-                        && tc.resolved == resolved
-                    {
-                        continue;
-                    }
-                    let seed_root = if old_thread.is_none() {
-                        let n = old_note.as_ref().unwrap();
-                        Some(ThreadEntry {
-                            id: new_ooxml_guid(),
-                            author: if n.author.trim().is_empty() {
-                                default_author.clone()
-                            } else {
-                                n.author.trim().to_string()
-                            },
-                            timestamp: ts.clone(),
-                            text: n.text.clone(),
-                        })
-                    } else {
-                        None
-                    };
-                    let tc = sh.threads.entry(key).or_insert_with(|| ThreadedComment {
-                        r,
-                        c,
-                        resolved,
-                        entries: seed_root.clone().into_iter().collect(),
-                    });
-                    tc.resolved = resolved;
-                    let new_tc = tc.clone();
-                    let new_note = Note {
-                        r,
-                        c,
-                        text: new_tc.summary_text(),
-                        author: new_tc.root_author().to_string(),
-                    };
-                    sh.notes.insert(key, new_note.clone());
-                    note_diffs.push(((r, c), old_note, Some(new_note)));
-                    thread_diffs.push(((r, c), old_thread, Some(new_tc)));
-                    bcast_resolves.push((r, c, seed_root));
-                }
-                if !thread_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                    sh.threads_dirty = true;
-                    sh.bump_display_style_revision();
-                }
-            }
-            if !thread_diffs.is_empty() {
-                total_changed += thread_diffs.len();
-                let focus = (si, coords[0].0, coords[0].1);
-                let _delegated_scope = self
-                    .net
-                    .is_some()
-                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
-                for (r, c, seed_root) in bcast_resolves {
-                    let _ = self.broadcast_thread_resolve_meta(si, r, c, seed_root, resolved);
-                }
-                self.commit_meta_tx(
-                    if resolved {
-                        "批量标记批注已解决"
-                    } else {
-                        "批量重新打开批注"
-                    },
-                    focus,
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        notes: note_diffs,
-                        threads: thread_diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
-            }
+        let by_sheet = self.comment_targets_by_sheet(targets);
+        let label = if resolved {
+            "批量标记批注已解决"
+        } else {
+            "批量重新打开批注"
+        };
+        if by_sheet
+            .iter()
+            .any(|(&si, coords)| !self.preflight_comment_write_on(si, coords, label))
+        {
+            return 0;
         }
-        if total_changed > 0 {
+        let sheet_indices: Vec<usize> = by_sheet.keys().copied().collect();
+        let was_delegated_eligible = self.net.is_some()
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
+        let note_cov_before = if was_delegated_eligible {
+            self.capture_record_meta_coverage(&sheet_indices)
+        } else {
+            Vec::new()
+        };
+        let mut failed = 0;
+        let mut first = None;
+        let mut edit = sheetcore::undo::NoteUndoEdit::default();
+        let ts = iso_utc_now();
+        for (si, coords) in by_sheet {
+            let mut accepted = sheetcore::undo::MetaEdit {
+                sheet: si,
+                ..Default::default()
+            };
+            for (r, c) in coords {
+                let sh = self.wb.sheet(si);
+                let key = CellRef::new(r, c);
+                let old_note = sh.notes.get(&key).cloned();
+                let old_thread = sh.threads.get(&key).cloned();
+                if old_note.is_none() && old_thread.is_none() {
+                    continue;
+                }
+                if let Some(ref tc) = old_thread
+                    && tc.resolved == resolved
+                {
+                    continue;
+                }
+                let seed_root = if old_thread.is_none() {
+                    let n = old_note.as_ref().unwrap();
+                    Some(ThreadEntry {
+                        id: new_ooxml_guid(),
+                        author: if n.author.trim().is_empty() {
+                            default_author.clone()
+                        } else {
+                            n.author.trim().to_string()
+                        },
+                        timestamp: ts.clone(),
+                        text: n.text.clone(),
+                    })
+                } else {
+                    None
+                };
+                let Some(new_tc) = self.stage_comment_resolution(
+                    si,
+                    r,
+                    c,
+                    old_thread.as_ref(),
+                    seed_root,
+                    resolved,
+                ) else {
+                    failed += 1;
+                    continue;
+                };
+                accepted
+                    .notes
+                    .push(((r, c), old_note, Some(new_tc.summary_note())));
+                accepted.threads.push(((r, c), old_thread, Some(new_tc)));
+                first.get_or_insert((si, r, c));
+            }
+            self.apply_comment_batch_sheet(accepted, &mut edit);
+        }
+        let total_changed = edit.threads.len();
+        self.commit_note_batch(label, first, edit, failed, &note_cov_before);
+        if failed > 0 {
+            self.status =
+                format!("已更新 {total_changed} 条批注，另有 {failed} 条未同步，保留原值");
+        } else if total_changed > 0 {
             self.status = format!(
                 "已批量将 {total_changed} 条批注标记为{}",
                 if resolved { "已解决" } else { "未解决" }
@@ -1807,64 +1795,71 @@ impl SheetApp {
         let changes_thread = by_sheet.iter().any(|(&si, coords)| coords.iter().any(|&(r, c)|
             self.wb.sheet(si).threads.contains_key(&CellRef::new(r, c))));
         if !self.thread_change_allowed(changes_thread) { return 0; }
-        let mut total_deleted = 0usize;
+        if by_sheet.iter().any(|(&si, coords)| !self.preflight_comment_write_on(si, coords, label)) {
+            return 0;
+        }
+        let sheet_indices: Vec<usize> = by_sheet.keys().copied().collect();
+        let was_delegated_eligible = self.net.is_some()
+            && self.tasks.saving.is_none()
+            && self.is_delegated_or_live_remote_guest()
+            && self.only_shared_or_pending_outbox_edits();
+        let note_cov_before = if was_delegated_eligible {
+            self.capture_record_meta_coverage(&sheet_indices)
+        } else {
+            Vec::new()
+        };
+        let mut failed = 0;
+        let mut total_deleted = 0;
+        let mut first = None;
+        let mut edit = sheetcore::undo::NoteUndoEdit::default();
         for (si, coords) in by_sheet {
-            if !self.preflight_comment_write_on(si, &coords, label) {
-                continue;
-            }
-            let sid = self.wb.sheet(si).identity;
+            let sh = self.wb.sheet(si);
+            let sid = sh.identity;
             let mut note_diffs = Vec::new();
             let mut thread_diffs = Vec::new();
-            {
-                let sh = self.wb.sheet_mut(si);
-                for &(r, c) in &coords {
-                    let key = CellRef::new(r, c);
-                    let rm_n = sh.notes.remove(&key);
-                    let rm_t = sh.threads.remove(&key);
-                    if rm_n.is_some() || rm_t.is_some() {
-                        total_deleted += 1;
-                        self.doc.comments.pinned_comments.remove(&(sid, key));
-                        self.doc.comments.comment_card_offsets.remove(&(sid, key));
-                        self.doc.comments.hidden_in_show_all.remove(&(sid, key));
-                        if let Some(old_n) = rm_n {
-                            note_diffs.push(((r, c), Some(old_n), None));
-                        }
-                        if let Some(old_t) = rm_t {
-                            thread_diffs.push(((r, c), Some(old_t), None));
-                        }
-                    }
+            for &(r, c) in &coords {
+                let key = CellRef::new(r, c);
+                if let Some(n) = sh.notes.get(&key) {
+                    note_diffs.push(((r, c), Some(n.clone()), None));
                 }
-                if !note_diffs.is_empty() {
-                    sh.notes_dirty = true;
-                }
-                if !thread_diffs.is_empty() {
-                    sh.threads_dirty = true;
-                }
-                if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                    sh.bump_display_style_revision();
+                if let Some(t) = sh.threads.get(&key) {
+                    thread_diffs.push(((r, c), Some(t.clone()), None));
                 }
             }
-            if !note_diffs.is_empty() || !thread_diffs.is_empty() {
-                let _delegated_scope = self
-                    .net
-                    .is_some()
-                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
-                self.broadcast_comment_diffs(si, &note_diffs, &thread_diffs);
-                let focus = (si, coords[0].0, coords[0].1);
-                self.commit_meta_tx(
-                    label,
-                    focus,
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        notes: note_diffs,
-                        threads: thread_diffs,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
-                );
+            let unsent = self.send_comment_diffs_ordered(si, &note_diffs, &thread_diffs, false);
+            failed += unsent.len();
+            let mut accepted = sheetcore::undo::MetaEdit {
+                sheet: si,
+                ..Default::default()
+            };
+            // Pinned cards are view state. Only discard them for actual
+            // removals confirmed by the room, never for a stale target.
+            for (r, c) in coords {
+                if unsent.contains(&(r, c)) {
+                    continue;
+                }
+                let key = CellRef::new(r, c);
+                let live = self.wb.sheet(si);
+                if !live.notes.contains_key(&key) && !live.threads.contains_key(&key) {
+                    continue;
+                }
+                self.doc.comments.pinned_comments.remove(&(sid, key));
+                self.doc.comments.comment_card_offsets.remove(&(sid, key));
+                self.doc.comments.hidden_in_show_all.remove(&(sid, key));
+                first.get_or_insert((si, r, c));
+                total_deleted += 1;
             }
+            note_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            thread_diffs.retain(|(pos, _, _)| !unsent.contains(pos));
+            accepted.notes = note_diffs;
+            accepted.threads = thread_diffs;
+            self.apply_comment_batch_sheet(accepted, &mut edit);
+        }
+        self.commit_note_batch(label, first, edit, failed, &note_cov_before);
+        if failed > 0 {
+            self.status =
+                format!("已删除 {total_deleted} 条批注，另有 {failed} 条未同步，保留原值");
+            return total_deleted;
         }
         if total_deleted > 0 {
             self.status = format!("已删除 {total_deleted} 条批注");
@@ -1963,52 +1958,30 @@ impl SheetApp {
         if !self.preflight_comment_write_on(sheet, &[(r, c)], "替换批注") {
             return Err(self.status.clone());
         }
-        {
-            let sh = self.wb.sheet_mut(sheet);
-            if let Some(ref n) = new_note
-                && note_changed
-            {
-                sh.notes.insert(key, n.clone());
-                sh.notes_dirty = true;
-            }
-            if let Some(ref tc) = new_thread
-                && thread_changed
-            {
-                sh.threads.insert(key, tc.clone());
-                sh.threads_dirty = true;
-            }
-            sh.bump_display_style_revision();
-        }
-        let synced = if thread_changed {
-            self.broadcast_thread_change(sheet, r, c, old_thread.as_ref(), new_thread.as_ref(), old_note.as_ref(), None)
-        } else if note_changed {
-            self.broadcast_note_meta(sheet, r, c, new_note.as_ref())
-        } else {
-            true
+        let edit = sheetcore::undo::MetaEdit {
+            sheet,
+            notes: if note_changed {
+                vec![((r, c), old_note, new_note)]
+            } else {
+                Vec::new()
+            },
+            threads: if thread_changed {
+                vec![((r, c), old_thread, new_thread)]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
         };
-        if !synced {
-            let sh = self.wb.sheet_mut(sheet);
-            match old_note {
-                Some(n) => {
-                    sh.notes.insert(key, n);
-                }
-                None => {
-                    sh.notes.remove(&key);
-                }
-            }
-            match old_thread {
-                Some(tc) => {
-                    sh.threads.insert(key, tc);
-                }
-                None => {
-                    sh.threads.remove(&key);
-                }
-            }
-            sh.bump_display_style_revision();
-            let err = format!("{} 的批注替换未能同步到协作成员，已撤回本地修改", cell_name(r, c));
+        let unsent = self.send_comment_diffs_ordered(sheet, &edit.notes, &edit.threads, true);
+        if !unsent.is_empty() {
+            let err = format!(
+                "{} 的批注替换未能同步到协作成员，已保留原批注",
+                cell_name(r, c)
+            );
             self.status = err.clone();
             return Err(err);
         }
+        self.wb.apply_accepted_comments(&edit);
         let _delegated_scope = self
             .net
             .is_some()
@@ -2016,20 +1989,7 @@ impl SheetApp {
         self.commit_meta_tx(
             "替换批注",
             (sheet, r, c),
-            sheetcore::undo::MetaEdit {
-                sheet,
-                notes: if note_changed {
-                    vec![((r, c), old_note, new_note)]
-                } else {
-                    Vec::new()
-                },
-                threads: if thread_changed {
-                    vec![((r, c), old_thread, new_thread)]
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            },
+            edit,
             sheetcore::tx::RecalcScope::None,
             false,
             Vec::new(),
@@ -2159,36 +2119,13 @@ impl SheetApp {
                 self.wb.sheet_mut(si).bump_display_style_revision();
             }
         }
-        if let Some(focus) = first_focus
-            && !note_edit.is_empty()
-        {
-            let _delegated_scope = (self.net.is_some() && failed == 0)
-                .then(crate::collab_session::scoped_delegated_pre_broadcast_cell_action);
-            let note_cov_edit = (was_delegated_eligible && failed == 0).then(|| note_edit.clone());
-            self.commit_fill_notes_tx(
-                sheetcore::undo::Action {
-                    label: "全部替换批注".into(),
-                    deltas: Vec::new(),
-                    focus,
-                    merges: None,
-                    snap_before: None,
-                    snap_after: None,
-                    by_site: 0,
-                    pictures: None,
-                    shapes: None,
-                    refresh_sizes: None,
-                },
-                Some(note_edit),
-                false,
-                sheetcore::tx::RecalcScope::None,
-                false,
-                &[],
-                false,
-            );
-            if let Some(note_cov_edit) = note_cov_edit {
-                self.mark_note_undo_edit_record_metadata_synced(&note_cov_edit, &note_cov_before);
-            }
-        }
+        self.commit_note_batch(
+            "全部替换批注",
+            first_focus,
+            note_edit,
+            failed,
+            &note_cov_before,
+        );
         self.status = if failed > 0 {
             format!("已替换 {total} 条批注，另有 {failed} 条未修改（{reason}）")
         } else if total > 0 {

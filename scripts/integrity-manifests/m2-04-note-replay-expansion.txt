@@ -1,0 +1,2 @@
+core-lib data_tools::tests::reordering_equal_summaries_keeps_the_note_when_thread_ownership_changes
+app-bin fill_ops::tests::transferring_equal_summaries_replays_both_comment_kinds

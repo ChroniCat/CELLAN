@@ -84,7 +84,7 @@ fn assert_preview_and_print(app: &mut SheetApp, ctx: &egui::Context, expected: &
     assert_eq!(ops.texts.len(), 1);
     assert_eq!(ops.texts[0].text.to_string(), expected);
     let plan =
-        build_native_print_plan(&app.wb, 0, 0, app.sel_rect(), 0, 0, 1, 1, "", false).unwrap();
+        build_native_print_plan(&app.wb, 0, 0, &[app.sel_rect()], 0, 0, 1, 1, "", false).unwrap();
     let page = NativePrintPageStream::new(&app.wb, plan.sheets)
         .next()
         .unwrap()

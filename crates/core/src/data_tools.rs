@@ -619,6 +619,7 @@ pub fn plan_reorder_notes(
             }
         }
     }
+    out.retain_unchanged_note_baselines(|_, k| sheet.notes.get(&k));
     out
 }
 
@@ -3802,6 +3803,7 @@ fn plan_reorder_notes_visible_dedup(
             }
         }
     }
+    out.retain_unchanged_note_baselines(|_, k| sheet.notes.get(&k));
     out
 }
 
@@ -4283,6 +4285,26 @@ pub struct SplitReport {
     pub width: usize,
     /// 识别出日期、百分比、金额的格子及其建议数字格式
     pub formatted_cells: Vec<(u32, u32, String)>,
+}
+
+/// Preview and execution both split the stored scalar. The displayed value
+/// may be a formatted date or amount; it must not change the input grammar.
+pub fn split_source_fields(
+    value: &Value,
+    has_formula: bool,
+    in_place: bool,
+    opts: &SplitOpts,
+) -> Option<Vec<String>> {
+    value.with_display_str(|text| {
+        if text.is_empty() {
+            return None;
+        }
+        let fields = split_fields(text, opts);
+        if in_place && has_formula && fields.len() <= 1 {
+            return None;
+        }
+        Some(fields)
+    })
 }
 
 /// 按选项拆一行文本
@@ -5207,13 +5229,7 @@ pub fn plan_text_to_columns(
         if has_hidden_src && sheet.hidden_rows.contains(&k.row) {
             continue;
         }
-        let fields = cell.value().with_display_str(|text| {
-            if text.is_empty() {
-                None
-            } else {
-                Some(split_fields(text, opts))
-            }
-        });
+        let fields = split_source_fields(cell.value().as_ref(), cell.has_formula(), in_place, opts);
         let Some(fields) = fields else {
             continue;
         };
@@ -5412,6 +5428,10 @@ pub fn plan_text_to_columns(
             let out_idx = kept_idx;
             kept_idx += 1;
             if out_idx < skip_n {
+                // Converting a formula result to constants is a real overwrite.
+                if sheet.formula_of(dr, dst_c0).is_some() {
+                    report.overwritten += 1;
+                }
                 continue;
             }
             let c = dst_c0.saturating_add(out_idx as u32);
@@ -5474,6 +5494,44 @@ pub fn text_to_columns(sheet: &mut Sheet, region: (u32, u32, u32, u32), delim: c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reordering_equal_summaries_keeps_the_note_when_thread_ownership_changes() {
+        use crate::{CellRef, notes::{Note, ThreadedComment, ThreadEntry}};
+        let discussion = ThreadedComment {
+            r: 1, c: 0, resolved: false,
+            entries: vec![ThreadEntry {
+                id: "{00000000-0000-4000-8000-000000000007}".into(),
+                author: "Dan".into(), timestamp: "2026-11-26T08:00:00Z".into(), text: "same".into(),
+            }],
+        };
+        let a1 = CellRef::new(0, 0);
+        let a2 = CellRef::new(1, 0);
+        let summary = discussion.summary_note();
+        let legacy = Note { r: 0, ..summary.clone() };
+        let mut original = Sheet::new("Transfer");
+        original.notes.insert(a1, legacy.clone());
+        original.notes.insert(a2, summary.clone());
+        original.threads.insert(a2, discussion.clone());
+        for compact in [false, true] {
+            let mut sheet = original.clone();
+            let edit = if compact {
+                plan_reorder_notes_visible_dedup(&sheet, 0, (0, 0, 1, 0), &[0, 1], &[1])
+            } else {
+                plan_reorder_notes(&sheet, 0, (0, 0, 1, 0), &[1, 0], false)
+            };
+            for redo in [true, false, true] {
+                let sent = edit.apply(std::slice::from_mut(&mut sheet), redo);
+                assert_eq!(sent.len(), 2, "compact={compact} redo={redo}");
+                assert_eq!(sheet.notes.get(&a1), Some(&legacy));
+                assert_eq!(sheet.notes.get(&a2), (!redo || !compact).then_some(&summary));
+                let key = if redo { a1 } else { a2 };
+                assert_eq!(sheet.threads.len(), 1);
+                assert_eq!(sheet.threads[&key].entries, discussion.entries);
+                assert_eq!(sheet.threads[&key].r, key.row);
+            }
+        }
+    }
 
     #[test]
     fn sort_moves_dynamic_declarations_even_when_formula_and_cache_match() {

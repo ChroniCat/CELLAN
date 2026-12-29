@@ -372,6 +372,7 @@ pub(crate) enum PngExportSource {
         wb: Workbook,
         sheet_idx: usize,
         setup: sheetcore::page::PageSetup,
+        regions: Vec<sheetcore::print::PrintRect>,
         req_page: usize,
     },
 }
@@ -1520,11 +1521,12 @@ impl DocumentTasks {
                     wb,
                     sheet_idx,
                     setup,
+                    regions,
                     req_page,
                 } => {
                     let render_res = (|| -> anyhow::Result<(PathBuf, u32)> {
                         let sheet = wb.sheet(sheet_idx);
-                        let layout = sheetcore::print::paginate(sheet, &setup);
+                        let layout = sheetcore::print::paginate_regions(sheet, &setup, &regions);
                         let pi = req_page.min(layout.pages.len().saturating_sub(1));
                         let out = sheetcore::print::page_ops_with(
                             &wb,

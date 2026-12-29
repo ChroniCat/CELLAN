@@ -2,6 +2,52 @@
 
 use super::*;
 
+/// Captured only when consent is required. Picture bytes remain Arc-backed.
+pub(crate) struct EmbedPrompt {
+    doc: u64,
+    epoch: u64,
+    generation: u64,
+    sheet: u64,
+    index: usize,
+    picture: sheetcore::pic::Picture,
+    anchor: (u32, u32),
+    old: Option<Cell>,
+    kind: sheetcore::model::InputOrigin,
+    dynamic: bool,
+    native: Option<u32>,
+    label: String,
+}
+
+impl EmbedPrompt {
+    fn live(&self, app: &SheetApp) -> bool {
+        if (self.doc, self.epoch, self.generation)
+            != (app.doc_uid, app.workspace.wb_epoch, app.doc_gen)
+        {
+            return false;
+        }
+        let Some(sh) = app.wb.sheets.get(app.sheet_idx) else {
+            return false;
+        };
+        if sh.identity != self.sheet || sh.pictures.get(self.index) != Some(&self.picture) {
+            return false;
+        }
+        let (r, c, _, _) = self.picture.shown_cells(sh);
+        if app.merge_anchor_at(r, c) != self.anchor {
+            return false;
+        }
+        let (r, c) = self.anchor;
+        let state = sh.input_state(r, c);
+        self.kind == state.origin
+            && self.dynamic == state.declared_dynamic
+            && self.old.as_ref() == state.input.as_deref()
+            && self.native
+                == sh
+                    .rich_vm
+                    .get(&sheetcore::model::CellRef::new(r, c))
+                    .copied()
+    }
+}
+
 pub(crate) const SUPPORTED_IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "ico",
 ];
@@ -1111,6 +1157,82 @@ impl SheetApp {
             "已将图片等比贴合到单元格 {}（可撤销）",
             cell_name(slot.0, slot.1)
         );
+    }
+
+    pub(crate) fn request_pic_embed(&mut self, i: usize) {
+        if self.dialogs.collab_chart_app.embed_prompt.is_some()
+            || !self.object_edit_allowed("图片嵌入单元格")
+        {
+            return;
+        }
+        let sh = self.wb.sheet(self.sheet_idx);
+        let Some(picture) = sh.pictures.get(i).cloned() else {
+            return;
+        };
+        let (row, col, _, _) = picture.shown_cells(sh);
+        let anchor = self.merge_anchor_at(row, col);
+        if !self.write_preflight(&[anchor], "图片嵌入单元格") {
+            return;
+        }
+        let (r, c) = anchor;
+        let sh = self.wb.sheet(self.sheet_idx);
+        // Reuse the occupied destination check from the summary commands.
+        if !sh.occupied_for_summary(r, c) {
+            self.pic_embed_in_cell(i);
+            return;
+        }
+        let state = sh.input_state(r, c);
+        let native = sh
+            .rich_vm
+            .get(&sheetcore::model::CellRef::new(r, c))
+            .copied();
+        let old = state.input.map(|v| v.into_owned());
+        let sample = match old
+            .as_ref()
+            .filter(|_| !self.wb.is_formula_hidden(self.sheet_idx, r, c))
+            .and_then(|v| v.formula.as_deref())
+        {
+            Some(f) => format!("={}", f.trim_start_matches('=')),
+            None if native.is_some() => crate::i18n::pick("单元格图片", "Cell picture").to_owned(),
+            _ => self.wb.display_cell(self.sheet_idx, r, c),
+        };
+        let mut preview: String = sample.chars().take(160).collect();
+        if sample.len() > preview.len() {
+            preview.push('…');
+        }
+        self.dialogs.collab_chart_app.embed_prompt = Some(Box::new(EmbedPrompt {
+            doc: self.doc_uid,
+            epoch: self.workspace.wb_epoch,
+            generation: self.doc_gen,
+            sheet: sh.identity,
+            index: i,
+            picture,
+            anchor,
+            old,
+            kind: state.origin,
+            dynamic: state.declared_dynamic,
+            native,
+            label: format!("{}!{}  {}", sh.name, cell_name(r, c), preview),
+        }));
+    }
+
+    pub(crate) fn embed_prompt_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.dialogs.collab_chart_app.embed_prompt.take() else {
+            return;
+        };
+        self.chrome.dialog_modal = true;
+        if !p.live(self) {
+            self.set_status_warn(crate::i18n::pick(
+                "图片或目标已变化，请重新选择",
+                "Picture or target changed. Select again.",
+            ));
+            return;
+        }
+        match crate::small_dialogs::workspace_info::embed_confirm_window(ctx, &p.label) {
+            Some(true) => self.pic_embed_in_cell(p.index),
+            Some(false) => {}
+            None => self.dialogs.collab_chart_app.embed_prompt = Some(p),
+        }
     }
 
     /// 将选中的浮动图片转为嵌入单元格图片（`DISPIMG`），单步可同时撤销单元格与浮动图。

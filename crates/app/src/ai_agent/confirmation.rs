@@ -676,6 +676,87 @@ impl SheetApp {
         Ok(Some(label))
     }
 
+    pub(super) fn merge_same_preview(
+        &self,
+        idx: usize,
+        rect: CellRect,
+    ) -> Result<(AiPendingPreview, usize), &'static str> {
+        let sheet = self.wb.sheet(idx);
+        let mut rects = Vec::new();
+        let mut cells = Vec::new();
+        let mut removed = 0usize;
+        self.visit_same_cell_runs(idx, rect, |(first, col, last, _)| {
+            removed += (last - first) as usize;
+            if rects.len() < MAX_PREVIEW_RECTS {
+                rects.push((first, col, last, col));
+            }
+            for row in (first + 1..=last).take(DIFF_SAMPLE - cells.len()) {
+                let before = sheet
+                    .get(row, col)
+                    .map(|v| raw_cell_visible(&v, self.wb.is_formula_hidden(idx, row, col)))
+                    .unwrap_or_default();
+                cells.push((
+                    row,
+                    col,
+                    before,
+                    format!("合并至 {}", cell_name(first, col)),
+                ));
+            }
+        })?;
+        Ok((
+            AiPendingPreview {
+                sheet_idx: idx,
+                rects,
+                cells,
+            },
+            removed,
+        ))
+    }
+
+    pub(super) fn preview_cells_in(
+        wb: &sheetcore::Workbook,
+        idx: usize,
+        args: &JsonValue,
+    ) -> Option<AiPendingPreview> {
+        let sheet = wb.sheet(idx);
+        let mut rects = Vec::new();
+        let mut cells = Vec::new();
+        let before = |r, c| {
+            sheet
+                .get(r, c)
+                .map(|cell| raw_cell_visible(&cell, wb.is_formula_hidden(idx, r, c)))
+                .unwrap_or_default()
+        };
+        let mut updates = std::collections::BTreeMap::new();
+        for edit in args["edits"].as_array()? {
+            let edit = ParsedEdit::parse(edit).ok()?;
+            let (r, c) = (edit.row, edit.col);
+            let (cell, style) = updates
+                .entry((r, c))
+                .or_insert_with(|| (before(r, c), wb.styles.get(sheet.style_of(r, c)).clone()));
+            if let Some(value) = &edit.cell {
+                *cell = raw_cell(value);
+            }
+            edit.apply_style(style);
+        }
+        for ((r, c), (mut new, style)) in updates {
+            let mut old = before(r, c);
+            let initial = wb.styles.get(sheet.style_of(r, c));
+            describe_style_change(initial, &style, &mut old, &mut new);
+            if old != new {
+                rects.push((r, c, r, c));
+                if cells.len() < DIFF_SAMPLE {
+                    cells.push((r, c, old, new));
+                }
+            }
+        }
+        Some(AiPendingPreview {
+            sheet_idx: idx,
+            rects: cap_preview_rects(rects),
+            cells,
+        })
+    }
+
     /// 构建待确认 AI 工具调用的网格可视化预览（高亮受影响区域与修改前后值对比）。
     pub(crate) fn build_ai_pending_preview(&self, call: &ToolCallSpec) -> Option<AiPendingPreview> {
         if workbook_commands::TOOLS.contains(&call.name.as_str()) {
@@ -748,34 +829,7 @@ impl SheetApp {
                     rects = vec![(r1, c1, r2, c2)];
                 }
             }
-            "set_cells" => {
-                let mut updates = std::collections::BTreeMap::new();
-                for edit in args["edits"].as_array()? {
-                    let edit = ParsedEdit::parse(edit).ok()?;
-                    let (r, c) = (edit.row, edit.col);
-                    let (cell, style) = updates.entry((r, c)).or_insert_with(|| {
-                        (
-                            before(r, c),
-                            self.wb.styles.get(sheet.style_of(r, c)).clone(),
-                        )
-                    });
-                    if let Some(value) = &edit.cell {
-                        *cell = raw_cell(value);
-                    }
-                    edit.apply_style(style);
-                }
-                for ((r, c), (mut new, style)) in updates {
-                    let mut old = before(r, c);
-                    let initial = self.wb.styles.get(sheet.style_of(r, c));
-                    describe_style_change(initial, &style, &mut old, &mut new);
-                    if old != new {
-                        rects.push((r, c, r, c));
-                        if cells.len() < DIFF_SAMPLE {
-                            cells.push((r, c, old, new));
-                        }
-                    }
-                }
-            }
+            "set_cells" => return Self::preview_cells_in(&self.wb, idx, args),
             "manage_comments" => return comment_plan::preview(self, idx, args),
             "fill_formula_range" => {
                 let rect = checked_ai_range(args["range"].as_str()?)?;
@@ -883,69 +937,7 @@ impl SheetApp {
                             rects = vec![(r1, c1, r2, c2)];
                         }
                     }
-                    "merge_same" => {
-                        if r2 <= r1 || r2 - r1 > 10_000 || c2 - c1 > 200 {
-                            return None;
-                        }
-                        let display = |r, c| {
-                            sheet
-                                .get(r, c)
-                                .map(|cell| {
-                                    sheetcore::style::format_value_in(
-                                        self.wb.date_system,
-                                        &cell.value,
-                                        &self.wb.styles.get(sheet.style_of(r, c)).format,
-                                    )
-                                })
-                                .unwrap_or_default()
-                        };
-                        'cols: for c in c1..=c2 {
-                            let mut r = r1;
-                            let mut cur_val = display(r, c);
-                            while r < r2 {
-                                if rects.len() >= MAX_PREVIEW_RECTS && cells.len() >= DIFF_SAMPLE {
-                                    break 'cols;
-                                }
-                                let mut end = r;
-                                let mut next_val = String::new();
-                                if !cur_val.trim().is_empty() {
-                                    while end < r2 {
-                                        let candidate = display(end + 1, c);
-                                        if candidate == cur_val {
-                                            end += 1;
-                                        } else {
-                                            next_val = candidate;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    next_val = display(r + 1, c);
-                                }
-                                if end > r {
-                                    if rects.len() < MAX_PREVIEW_RECTS {
-                                        rects.push((r, c, end, c));
-                                    }
-                                    for row in (r + 1..=end).take(DIFF_SAMPLE - cells.len()) {
-                                        cells.push((
-                                            row,
-                                            c,
-                                            before(row, c),
-                                            format!("合并至 {}", cell_name(r, c)),
-                                        ));
-                                    }
-                                    if rects.len() >= MAX_PREVIEW_RECTS
-                                        && cells.len() >= DIFF_SAMPLE
-                                    {
-                                        break 'cols;
-                                    }
-                                }
-                                r = end + 1;
-                                if r < r2 {
-                                    cur_val = next_val;
-                                }
-                            }
-                        }
-                    }
+                    "merge_same" => return self.merge_same_preview(idx, rect).ok().map(|x| x.0),
                     _ => return None,
                 }
             }

@@ -1357,7 +1357,7 @@ impl SheetApp {
                 4 => self.pic_zorder(pi, false),
                 5 => self.pic_duplicate(pi),
                 6 => self.pic_delete(pi),
-                7 => self.pic_embed_in_cell(pi),
+                7 => self.request_pic_embed(pi),
                 8 => self.pic_fit_to_cell(pi),
                 9 => self.open_image_viewer_for_floating(self.sheet_idx, pi, ctx.cumulative_pass_nr()),
                 _ => {}
@@ -1573,7 +1573,7 @@ impl SheetApp {
                                 pi,
                                 ctx.cumulative_pass_nr(),
                             ),
-                            PicCtxAction::EmbedInCell => self.pic_embed_in_cell(pi),
+                            PicCtxAction::EmbedInCell => self.request_pic_embed(pi),
                             PicCtxAction::FitToCell => self.pic_fit_to_cell(pi),
                             PicCtxAction::Rotate90 => self.pic_rotate_90(pi),
                             PicCtxAction::OpenCropDialog => {

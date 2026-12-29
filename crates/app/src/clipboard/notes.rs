@@ -417,6 +417,10 @@ impl SheetApp {
         let mut writes_threads: Vec<(u32, u32, sheetcore::notes::ThreadedComment)> = Vec::new();
         {
             let sh = self.wb.sheet(target_sheet);
+            // Join both sparse streams at their physical positions before projecting
+            // onto a retained merge. Keep cut cleanup and ordinary writes unchanged.
+            let pair_merges = cut_src.is_none() && !src_notes.is_empty() && !src_threads.is_empty();
+            let mut merged = BTreeMap::new();
             for tr in 0..tile_r {
                 for tc in 0..tile_c {
                     for (ri, ci, n) in src_notes {
@@ -429,16 +433,18 @@ impl SheetApp {
                             .map(|rows| rows.at(out_r_idx))
                             .unwrap_or(r0 + out_r_idx);
                         let raw_c = c0 + out_c_idx;
-                        let (ar, ac) = sh
-                            .merge_at(raw_r, raw_c)
-                            .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                            .unwrap_or((raw_r, raw_c));
+                        let merge = sh.merge_at(raw_r, raw_c);
+                        let (ar, ac) = merge.map_or((raw_r, raw_c), |m| (m.0, m.1));
                         if sh.hidden_rows.contains(&ar) {
                             continue;
                         }
                         before_notes.entry((target_sheet, ar, ac)).or_insert_with(|| {
                             sh.notes.get(&sheetcore::model::CellRef::new(ar, ac)).cloned()
                         });
+                        if pair_merges && merge.is_some() {
+                            merged.entry((raw_r, raw_c)).or_insert(((ar, ac), None, None)).1 = Some(n);
+                            continue;
+                        }
                         let mut nn = n.clone();
                         nn.r = ar;
                         nn.c = ac;
@@ -454,21 +460,35 @@ impl SheetApp {
                             .map(|rows| rows.at(out_r_idx))
                             .unwrap_or(r0 + out_r_idx);
                         let raw_c = c0 + out_c_idx;
-                        let (ar, ac) = sh
-                            .merge_at(raw_r, raw_c)
-                            .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                            .unwrap_or((raw_r, raw_c));
+                        let merge = sh.merge_at(raw_r, raw_c);
+                        let (ar, ac) = merge.map_or((raw_r, raw_c), |m| (m.0, m.1));
                         if sh.hidden_rows.contains(&ar) {
                             continue;
                         }
                         before_threads.entry((target_sheet, ar, ac)).or_insert_with(|| {
                             sh.threads.get(&sheetcore::model::CellRef::new(ar, ac)).cloned()
                         });
+                        if pair_merges && merge.is_some() {
+                            merged.entry((raw_r, raw_c)).or_insert(((ar, ac), None, None)).2 = Some(thread);
+                            continue;
+                        }
                         let mut nt = thread.clone();
                         nt.r = ar;
                         nt.c = ac;
                         writes_threads.push((ar, ac, nt));
                     }
+                }
+            }
+            let mut targets = super::multi_paste::CommentTargets::default();
+            for (_, (anchor, note, thread)) in merged {
+                targets.project(anchor, note, thread);
+            }
+            for ((r, c), note, thread) in targets.into_writes() {
+                if let Some(n) = note {
+                    writes_notes.push((r, c, n));
+                }
+                if let Some(t) = thread {
+                    writes_threads.push((r, c, t));
                 }
             }
         }
@@ -523,6 +543,7 @@ impl SheetApp {
                 dirty_thread_sheets.insert(si_k);
             }
         }
+        out.retain_unchanged_note_baselines(|si, k| self.wb.sheet(si).notes.get(&k));
         for s in dirty_note_sheets {
             let sh = self.wb.sheet_mut(s);
             sh.notes_dirty = true;

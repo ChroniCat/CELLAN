@@ -626,21 +626,26 @@ impl SheetApp {
 
         // 计算目标连续可见行（尊重合并单元格高度，避免覆盖同一合并区）
         let mut targets = Vec::with_capacity(loaded.len());
-        let mut cur_r = anchor.0.min(1_048_575);
-        let col = anchor.1.min(16_383);
-        for _ in 0..loaded.len() {
-            let (mr1, mc1, mr2, _) = self
-                .merge_rect_at(cur_r, col)
-                .unwrap_or((cur_r, col, cur_r, col));
-            targets.push((mr1, mc1));
-            let next_start = mr2.saturating_add(1);
-            if next_start > 1_048_575 {
+        let (cols, rows) = self.view_axes();
+        let col = anchor.1;
+        let mut start = anchor.0;
+        while targets.len() < loaded.len()
+            && col < sheetcore::sync::MAX_COLS
+            && cols.size(col) > 0.0
+        {
+            let Some(row) = rows
+                .next_visible(start)
+                .filter(|r| *r < sheetcore::sync::MAX_ROWS)
+            else {
                 break;
+            };
+            let (top, left, bottom, _) =
+                self.merge_rect_at(row, col).unwrap_or((row, col, row, col));
+            // An otherwise visible row may belong to a merge with a hidden anchor.
+            if rows.size(top) > 0.0 && cols.size(left) > 0.0 {
+                targets.push((top, left));
             }
-            match self.wb.sheet(self.sheet_idx).rows.next_visible(next_start) {
-                Some(nr) if nr <= 1_048_575 => cur_r = nr,
-                _ => break,
-            }
+            start = bottom.saturating_add(1);
         }
         if targets.is_empty() || !self.write_preflight(&targets, "插入单元格图片") {
             return 0;

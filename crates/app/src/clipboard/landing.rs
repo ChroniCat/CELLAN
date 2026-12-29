@@ -24,6 +24,7 @@ impl Landed {
     pub(super) fn write(
         table: &ClipTable,
         target: MatrixTarget,
+        mapping: Option<sheetcore::transfer::MappedRows>,
         before: Sheet,
         styles: StyleTable,
     ) -> Self {
@@ -32,7 +33,15 @@ impl Landed {
             text.land(at, cell, base, styles)
         };
         Self {
-            cells: StagedMatrix::write(before, styles, target, &table.rows, settle, |_, _| false),
+            cells: StagedMatrix::write_mapped(
+                before,
+                styles,
+                target,
+                mapping,
+                &table.rows,
+                settle,
+                |_, _| false,
+            ),
             formats_locked: text.formats_locked,
         }
     }
@@ -43,9 +52,11 @@ impl Landed {
         sh: &Sheet,
         styles: &StyleTable,
         target: &MatrixTarget,
+        mapping: Option<&sheetcore::transfer::MappedRows>,
         formats_locked: bool,
     ) -> bool {
-        let fits = self.formats_locked == formats_locked && self.cells.fits(sh, styles, target);
+        let fits = self.formats_locked == formats_locked
+            && self.cells.fits_mapped(sh, styles, target, mapping);
         #[cfg(test)]
         TAKEN_OVER.with(|n| n.set(n.get() + u32::from(fits)));
         fits

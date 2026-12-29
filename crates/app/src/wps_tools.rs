@@ -1039,33 +1039,46 @@ impl SheetApp {
         }
     }
 
-    /// WPS：合并相同单元格（按列纵向下扫连续相同非空值并合并）
-    pub(crate) fn merge_same_cells(&mut self) {
-        if self.edit_blocked_non_lock() {
-            return;
+    /// Same displayed-value grouping for the edit and its preview. Invoke once per run.
+    pub(crate) fn visit_same_cell_runs(
+        &self,
+        si: usize,
+        (r1, c1, r2, c2): (u32, u32, u32, u32),
+        mut visit: impl FnMut((u32, u32, u32, u32)),
+    ) -> Result<(), &'static str> {
+        if r2 <= r1 || c2 < c1 || r2 - r1 > 10_000 || c2 - c1 > 200 {
+            return Err("请先选定包含两行以上的连续数据区域");
         }
-        let (r1, c1, r2, c2) = self.sel_rect();
-        if r2 <= r1 || (r2 - r1) > 10_000 || (c2 - c1) > 200 {
-            self.status = "请先选定包含两行以上的连续数据区域".into();
-            return;
+        let sh = self.wb.sheet(si);
+        let vis_intervals = crate::visible_row_intervals_in_range(&sh.hidden_rows, r1, r2);
+        if vis_intervals.is_empty() {
+            return Err("选区内没有可见单元格（筛选隐藏行已保留）");
         }
-        let vis_rects = self.visible_rects_for_filter(&[(r1, c1, r2, c2)]);
-        if vis_rects.is_empty() {
-            self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
-            return;
-        }
-        let mut to_merge: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let mut keys: Vec<(u32, u32)> = Vec::new();
-        {
-            let sh = self.wb.sheet(self.sheet_idx);
-            for c in c1..=c2 {
-                for &(vr1, _, vr2, _) in &vis_rects {
-                    let mut r = vr1;
-                    while r <= vr2 {
-                        let disp = sh
-                            .get(r, c)
+        for c in c1..=c2 {
+            for &(vr1, vr2) in &vis_intervals {
+                let mut r = vr1;
+                while r <= vr2 {
+                    let disp = sh
+                        .get(r, c)
+                        .map(|cell| {
+                            let st = self.wb.styles.get(sh.style_of(r, c));
+                            sheetcore::style::format_value_in(
+                                self.wb.date_system,
+                                &cell.value,
+                                &st.format,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if disp.trim().is_empty() {
+                        r += 1;
+                        continue;
+                    }
+                    let mut end = r;
+                    while end + 1 <= vr2 {
+                        let next_disp = sh
+                            .get(end + 1, c)
                             .map(|cell| {
-                                let st = self.wb.styles.get(sh.style_of(r, c));
+                                let st = self.wb.styles.get(sh.style_of(end + 1, c));
                                 sheetcore::style::format_value_in(
                                     self.wb.date_system,
                                     &cell.value,
@@ -1073,46 +1086,43 @@ impl SheetApp {
                                 )
                             })
                             .unwrap_or_default();
-                        if disp.trim().is_empty() {
-                            r += 1;
-                            continue;
+                        if next_disp == disp {
+                            end += 1;
+                        } else {
+                            break;
                         }
-                        let mut end = r;
-                        while end + 1 <= vr2 {
-                            let next_disp = sh
-                                .get(end + 1, c)
-                                .map(|cell| {
-                                    let st = self.wb.styles.get(sh.style_of(end + 1, c));
-                                    sheetcore::style::format_value_in(
-                                        self.wb.date_system,
-                                        &cell.value,
-                                        &st.format,
-                                    )
-                                })
-                                .unwrap_or_default();
-                            if next_disp == disp {
-                                end += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if end > r {
-                            let crosses_hidden_merge = sh
-                                .merges
-                                .overlapping_rect(r, c, end, c)
-                                .into_iter()
-                                .any(|(mr1, _, mr2, _)| sh.hidden_rows.intersects_range(mr1, mr2));
-                            if !crosses_hidden_merge {
-                                to_merge.push((r, c, end, c));
-                                for rr in (r + 1)..=end {
-                                    keys.push((rr, c));
-                                }
-                            }
-                        }
-                        r = end + 1;
                     }
+                    if end > r {
+                        let crosses_hidden_merge = sh
+                            .merges
+                            .overlapping_rect(r, c, end, c)
+                            .into_iter()
+                            .any(|(mr1, _, mr2, _)| sh.hidden_rows.intersects_range(mr1, mr2));
+                        if !crosses_hidden_merge {
+                            visit((r, c, end, c));
+                        }
+                    }
+                    r = end + 1;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// WPS：合并相同单元格（按列纵向下扫连续相同非空值并合并）
+    pub(crate) fn merge_same_cells(&mut self) {
+        if self.edit_blocked_non_lock() {
+            return;
+        }
+        let (r1, c1, r2, c2) = self.sel_rect();
+        let mut to_merge: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut keys: Vec<(u32, u32)> = Vec::new();
+        if let Err(msg) = self.visit_same_cell_runs(self.sheet_idx, (r1, c1, r2, c2), |rect| {
+            to_merge.push(rect);
+            keys.extend((rect.0 + 1..=rect.2).map(|r| (r, rect.1)));
+        }) {
+            self.status = msg.into();
+            return;
         }
         if to_merge.is_empty() {
             self.status = "选区中没有可合并的连续相同单元格".into();
@@ -1206,6 +1216,28 @@ impl SheetApp {
         let touched: Vec<_> = keys.into_iter().map(|(r, c)| (self.sheet_idx, r, c)).collect();
         self.recalc_and_broadcast(&touched);
         self.status = format!("已合并 {} 组相同单元格", to_merge.len());
+    }
+
+    fn check_summary_destinations(
+        &mut self,
+        si: usize,
+        writes: &[sheetcore::tx::CellWrite],
+    ) -> bool {
+        let sheet = self.wb.sheet(si);
+        if let Some(hit) = writes.iter().find(|w| {
+            sheet.occupied_for_summary(w.row, w.col)
+                || sheet
+                    .merges
+                    .at(w.row, w.col)
+                    .is_some_and(|m| (m.0, m.1) != (w.row, w.col))
+        }) {
+            self.status = format!(
+                "汇总目标 {} 已有数据或属于合并区域，请先移开数据或选择空白区域",
+                sheetcore::cell_name(hit.row, hit.col),
+            );
+            return false;
+        }
+        true
     }
 
     /// WPS：自动求和 / 常用汇总函数（先上探，空则左探；筛选态自动生成 SUBTOTAL，单格进预览编辑模式，多格直填总计）
@@ -1330,6 +1362,9 @@ impl SheetApp {
                         }
                         (target_r, writes)
                     };
+                    if !self.check_summary_destinations(si, &writes) {
+                        return;
+                    }
                     match self.execute_cell_batch_edit(
                         CellBatchIntent { sheet: si, writes },
                         func,
@@ -1377,6 +1412,9 @@ impl SheetApp {
                             formula: Some(formula.into()),
                         },
                     )];
+                    if !self.check_summary_destinations(si, &writes) {
+                        return;
+                    }
                     match self.execute_cell_batch_edit(
                         CellBatchIntent { sheet: si, writes },
                         func,
@@ -1930,6 +1968,10 @@ impl SheetApp {
                         sid,
                     ));
                 }
+                if !self.check_summary_destinations(si, &writes) {
+                    self.wb.styles = styles_before;
+                    return;
+                }
                 let label = format!("右侧添加行汇总（{}）", func.zh_label());
                 let focus = (si, sel_r1, target_c);
                 match self.execute_cell_batch_edit(CellBatchIntent { sheet: si, writes }, &label, focus) {
@@ -2236,6 +2278,10 @@ impl SheetApp {
                         sid,
                     ));
                 }
+                if !self.check_summary_destinations(si, &writes) {
+                    self.wb.styles = styles_before;
+                    return;
+                }
                 let label = format!("底部添加列汇总（{}）", func.zh_label());
                 let focus = (si, target_r, sel_c1);
                 match self.execute_cell_batch_edit(CellBatchIntent { sheet: si, writes }, &label, focus) {
@@ -2377,7 +2423,7 @@ impl SheetApp {
             || if mode == FillMode::ValuesOnly || flash {
                 reapply.is_some_and(|last| last.before.iter().any(|&(r,c,_,sid)| sh.style_of(r,c) != sid))
             } else {
-                crate::fill_ops::take_or_compute_smart_fill_styles_change(
+                crate::fill_ops::smart_fill_styles_change(
                     &self.wb.styles,
                     sh,
                     (r1, c1, r2, c2),

@@ -1,0 +1,2 @@
+core-lib print::wave5_print_tests::saved_286_and_temporary_1478_areas_have_exact_scales_and_end_notes
+app-bin print_studio::print_1478_selection_replaces_286_union_in_preview_native_plan_and_pdf

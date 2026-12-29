@@ -588,3 +588,411 @@ fn native_clipboard_from_before_a_host_save_expires_even_when_the_template_is_re
     g.leave_session();
     h.leave_session();
 }
+
+#[test]
+fn native_multi_copy_tracks_both_equal_error_and_empty_destinations() {
+    use crate::test_env::FixtureSheets as _;
+    let env = TestEnv::new("vm05-multi-copy");
+    env.sc("SC_AUTO_SHARE", "0");
+    for protected in [false, true] {
+        crate::clear_test_clipboard();
+        let path = env.path(&format!("multi-source-{protected}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        if protected {
+            let unlocked = a.wb.styles.intern(CellStyle {
+                locked: false,
+                ..Default::default()
+            });
+            a.wb.fixture_sheet_mut(0).set_col_style(0, unlocked);
+            let mut prot = SheetProtection::default();
+            prot.perms.format_cells = true;
+            prot.perms.edit_objects = false;
+            a.wb.fixture_sheet_mut(0).protection = Some(prot);
+        }
+        let paste = |a: &mut SheetApp| {
+            a.doc.view.extra_sel.clear();
+            a.doc.view.bump_extra_sel_rev();
+            a.interaction.nav_rect = None;
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.clip_copy(false, &ctx);
+            let stamp = a.clipboard.clip_stamp.clone();
+            a.sel = (1, 0);
+            a.sel_end = a.sel;
+            a.doc.view.extra_sel = vec![(3, 0, 3, 0)];
+            a.doc.view.bump_extra_sel_rev();
+            a.clip_paste(false, stamp);
+        };
+        let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+        assert_eq!(observed(&a.wb), OLD);
+        if protected {
+            paste(&mut a);
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before, "{}", a.status);
+            assert_eq!(observed(&a.wb), OLD);
+            assert_eq!(a.wb.sheet(0).value(3, 0), Value::Empty);
+            a.wb.fixture_sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
+        }
+        paste(&mut a);
+        for (step, expected) in [[1, 1, 3, 1], OLD, [1, 1, 3, 1]].into_iter().enumerate() {
+            if step != 0 {
+                a.do_undo(step == 2);
+            }
+            assert_eq!(observed(&a.wb), expected, "{protected}/{step}: {}", a.status);
+            assert_eq!(a.undo.depth().0, before.1.0 + usize::from(step != 1));
+            assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(10.));
+            let out = env.path(&format!("multi-disk-{protected}-{step}.xlsx"));
+            xlsx::save(&out, &a.wb).unwrap();
+            let disk = xlsx::load(&out).unwrap();
+            assert_eq!(observed(&disk), expected);
+            for (r, id) in expected.into_iter().enumerate() {
+                if id != 0 {
+                    assert_eq!(vm05::rgb(&out, &disk, 0, r as u32, 0), vm05::rgb_for(id as usize - 1));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn paste_special_native(
+    app: &mut SheetApp,
+    ctx: &eframe::egui::Context,
+    start: (u32, u32),
+    end: (u32, u32),
+    skip: bool,
+    transpose: bool,
+    op: u8,
+) {
+    let stamp = app.clipboard.clip_stamp.clone();
+    app.sel = start;
+    app.sel_end = end;
+    app.dialogs.cell_sheet.ps_kind = 0;
+    app.dialogs.cell_sheet.ps_transpose = transpose;
+    app.dialogs.cell_sheet.ps_skip_blanks = skip;
+    app.dialogs.cell_sheet.ps_op = op;
+    app.paste_special_apply_text(ctx, stamp);
+}
+
+#[test]
+fn special_native_498_skip_blanks_preserves_the_holes_and_one_history_entry() {
+    let env = TestEnv::new("vm05-special-skip");
+    env.sc("SC_AUTO_SHARE", "0");
+    // Equal placeholder, empty destination, deferred source and an isolated
+    // image-only change with a blank over a populated destination.
+    for (case, (r, h, w, to)) in [(0, 1, 2, 1), (0, 1, 1201, 3), (2, 2, 1, 0)].into_iter().enumerate() {
+        let path = env.path(&format!("source-{case}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        a.sel = (r, 0);
+        a.sel_end = (r + h - 1, w - 1);
+        a.clip_copy(false, &ctx);
+        assert_eq!(a.clipboard.clip.as_ref().unwrap().deferred.is_some(), w > 1024);
+        let n = a.undo.depth().0;
+        paste_special_native(&mut a, &ctx, (to, 0), (to, 0), true, false, 0);
+        if case == 2 {
+            assert_eq!(observed(&a.wb), [3, 2, 3, 0], "{}", a.status);
+            let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+            paste_special_native(&mut a, &ctx, (to, 0), (to, 0), true, false, 0);
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before, "repeat");
+        }
+        for step in 0..3 {
+            if step != 0 {
+                a.do_undo(step == 2);
+            }
+            let mut expected = OLD;
+            let mut amounts = [Value::Number(20.), Value::Number(10.), Value::Number(30.), Value::Empty];
+            if step != 1 {
+                expected[to as usize] = OLD[r as usize];
+                if w > 1 {
+                    amounts[to as usize] = Value::Number(20.);
+                }
+            }
+            assert_eq!(observed(&a.wb), expected, "{case}/{step}: {}", a.status);
+            assert_eq!(a.undo.depth(), (n + usize::from(step != 1), usize::from(step == 1)));
+            let out = env.path(&format!("special-{case}-{step}.xlsx"));
+            xlsx::save(&out, &a.wb).unwrap();
+            let disk = xlsx::load(&out).unwrap();
+            assert_eq!(observed(&disk), expected);
+            for (i, id) in expected.into_iter().enumerate() {
+                let row = i as u32;
+                for book in [&a.wb, &disk] {
+                    assert_eq!(book.sheet(0).value(row, 1), amounts[i]);
+                    if id == 0 {
+                        assert_eq!(book.sheet(0).value(row, 0), Value::Empty);
+                    }
+                }
+                if id != 0 {
+                    assert_eq!(vm05::rgb(&out, &disk, 0, row, 0), vm05::rgb_for(id as usize - 1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn special_native_498_transpose_repeats_the_original_picture_axis() {
+    let env = TestEnv::new("vm05-special-transpose");
+    env.sc("SC_AUTO_SHARE", "0");
+    for skip in [false, true] {
+        let path = env.path(&format!("transpose-{skip}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        a.sel_end = (2, 1);
+        a.clip_copy(false, &ctx);
+        let n = a.undo.depth().0;
+        // A1:B3 -> D4:I5, two horizontal copies of the transposed tile.
+        paste_special_native(&mut a, &ctx, (3, 3), (4, 8), skip, true, 0);
+        for step in 0..3 {
+            if step != 0 {
+                a.do_undo(step == 2);
+            }
+            assert_eq!(a.undo.depth().0, n + usize::from(step != 1), "{}", a.status);
+            let out = env.path(&format!("transpose-{skip}-{step}.xlsx"));
+            xlsx::save(&out, &a.wb).unwrap();
+            let disk = xlsx::load(&out).unwrap();
+            for book in [&a.wb, &disk] {
+                assert_eq!(observed(book), OLD);
+                let sh = book.sheet(0);
+                assert_eq!(sh.rich_vm.len(), if step == 1 { 3 } else { 9 });
+                for col in 3..9 {
+                    let i = (col % 3) as usize;
+                    if step == 1 {
+                        assert_eq!(sh.value(3, col), Value::Empty);
+                        assert_eq!(sh.value(4, col), Value::Empty);
+                    } else {
+                        assert_eq!(sh.rich_vm.get(&CellRef::new(3, col)), Some(&(i as u32 + 1)));
+                        assert_eq!(sh.value(4, col), Value::Number([20., 10., 30.][i]));
+                    }
+                }
+            }
+            if step != 1 {
+                for col in 3..9 {
+                    assert_eq!(vm05::rgb(&out, &disk, 0, 3, col), vm05::rgb_for((col % 3) as usize));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn special_native_498_denied_or_unsupported_never_applies_the_amount_alone() {
+    use crate::test_env::FixtureSheets as _;
+    let env = TestEnv::new("vm05-special-deny");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (case, (cut, op, protected)) in [(true, 0, false), (false, 1, false), (false, 0, true)]
+        .into_iter().enumerate()
+    {
+        let path = env.path(&format!("protected-{case}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        if protected {
+            let unlocked = a.wb.styles.intern(CellStyle { locked: false, ..Default::default() });
+            for col in 0..2 {
+                a.wb.fixture_sheet_mut(0).set_col_style(col, unlocked);
+            }
+            let mut p = SheetProtection::default();
+            p.perms.format_cells = true;
+            p.perms.edit_objects = false;
+            a.wb.fixture_sheet_mut(0).protection = Some(p);
+        }
+        a.sel_end = (0, 1);
+        a.clip_copy(cut, &ctx);
+        assert_eq!(a.clipboard.clip.as_ref().unwrap().cut, cut);
+        let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+        paste_special_native(&mut a, &ctx, (1, 0), (1, 0), true, false, op);
+        assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before, "{case}: {}", a.status);
+        assert_eq!(observed(&a.wb), OLD);
+        assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(20.));
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(10.));
+        assert!(a.doc.collab.outbox.is_empty());
+        if protected {
+            a.wb.fixture_sheet_mut(0).protection.as_mut().unwrap().perms.edit_objects = true;
+            paste_special_native(&mut a, &ctx, (1, 0), (1, 0), true, false, 0);
+            assert_eq!(observed(&a.wb), [1, 1, 3, 0], "{}", a.status);
+            assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(20.));
+            assert_eq!(a.undo.depth().0, before.1.0 + 1);
+        } else {
+            assert!(a.status.contains("图片") || a.status.contains("pictures"), "{}", a.status);
+            assert_eq!(a.clipboard.clip.as_ref().unwrap().cut, cut);
+        }
+    }
+}
+
+#[test]
+fn special_native_498_room_stale_copy_rejects_whole_edit_then_fresh_holes_delegate() {
+    let env = TestEnv::new("vm05-special-room");
+    let (path, mut h, mut g) = same_origin_pair(&env);
+    let ctx = eframe::egui::Context::default();
+    g.sel = (0, 0);
+    g.sel_end = (0, 1);
+    g.clip_copy(false, &ctx);
+    let saved = native_host_changes_amount(&mut h, &mut g, &path);
+    let before = (g.doc_gen, g.undo.depth(), g.wb.dirty);
+    paste_special_native(&mut g, &ctx, (1, 0), (1, 0), true, false, 0);
+    assert!(g.status.contains("重新复制"), "{}", g.status);
+    assert_eq!((g.doc_gen, g.undo.depth(), g.wb.dirty), before);
+    for a in [&*h, &*g] {
+        assert_eq!(observed(&a.wb), OLD);
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(10.));
+        assert!(a.doc.collab.outbox.is_empty());
+        assert!(!a.net.as_ref().unwrap().pending_structure());
+    }
+    assert_eq!(assert_native_disk(&path, OLD, 57.), saved);
+    g.sel = (2, 0);
+    g.sel_end = (3, 0);
+    g.clip_copy(false, &ctx);
+    paste_special_native(&mut g, &ctx, (0, 0), (0, 0), true, false, 0);
+    let ids = [3, 2, 3, 0];
+    for step in 0..3 {
+        if step != 0 {
+            g.do_undo(step == 2);
+        }
+        wait_native_ids(&mut h, &mut g, if step == 1 { OLD } else { ids });
+        assert_eq!(g.undo.depth().0, before.1.0 + usize::from(step != 1));
+        assert!(g.host_receipt_covers_workbook(), "{step}: {}", g.status);
+    }
+    save_shared_native(&mut h, &mut g, &path, true, ids, 57.);
+    g.leave_session();
+    h.leave_session();
+}
+
+#[test]
+fn special_native_498_multi_rejects_mixed_arithmetic_and_keeps_numeric_add() {
+    let env = TestEnv::new("vm05-areas-op");
+    env.sc("SC_AUTO_SHARE", "0");
+    // Same two target rows. B1 alone can be added to both. If A1 is also
+    // selected, the picture and amount must share the same rejection.
+    for with_picture in [false, true] {
+        let path = env.path(&format!("add-{with_picture}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        let col = u32::from(!with_picture);
+        a.sel = (0, col);
+        a.sel_end = (0, 1);
+        a.clip_copy(false, &ctx);
+        a.doc.view.extra_sel = vec![(3, col, 3, 1)];
+        a.doc.view.bump_extra_sel_rev();
+        let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+        let check = |a: &SheetApp, added: bool| {
+            let sh = a.wb.sheet(0);
+            assert_eq!(observed(&a.wb), OLD);
+            assert_eq!(sh.rich_vm.len(), 3);
+            assert_eq!(sh.value(0, 1), Value::Number(20.));
+            assert_eq!(sh.value(2, 1), Value::Number(30.));
+            assert_eq!(sh.value(3, 0), Value::Empty);
+            assert_eq!(sh.value(1, 1), Value::Number(if added { 30. } else { 10. }), "{}", a.status);
+            assert_eq!(sh.value(3, 1), if added { Value::Number(20.) } else { Value::Empty });
+            assert!(a.doc.collab.outbox.is_empty());
+        };
+        paste_special_native(&mut a, &ctx, (1, col), (1, 1), true, false, 1);
+        check(&a, !with_picture);
+        if with_picture {
+            assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+            assert!(a.status.contains("图片") || a.status.contains("pictures"), "{}", a.status);
+        } else {
+            assert_eq!(a.undo.depth(), (before.1.0 + 1, 0));
+            a.do_undo(false);
+            check(&a, false);
+            a.do_undo(true);
+            check(&a, true);
+        }
+    }
+}
+
+#[test]
+fn special_native_498_multi_skip_keeps_prior_picture_and_amount_in_holes() {
+    let env = TestEnv::new("vm05-areas-skip");
+    env.sc("SC_AUTO_SHARE", "0");
+    let (ctx, mut a) = vm05::app(&env.path("skip.xlsx"), Seed::Rows);
+    // A3:B4 contains one picture, one amount and a blank row. A2:B2
+    // must survive the skip even though A1 and D5 both get A3's slot.
+    a.sel = (2, 0);
+    a.sel_end = (3, 1);
+    a.clip_copy(false, &ctx);
+    a.doc.view.extra_sel = vec![(4, 3, 5, 4)];
+    a.doc.view.bump_extra_sel_rev();
+    let n = a.undo.depth().0;
+    paste_special_native(&mut a, &ctx, (0, 0), (1, 1), true, false, 0);
+    for step in 0..3 {
+        if step != 0 {
+            a.do_undo(step == 2);
+        }
+        let pasted = step != 1;
+        assert_eq!(a.undo.depth(), (n + usize::from(pasted), usize::from(!pasted)), "{}", a.status);
+        let path = env.path(&format!("holes-{step}.xlsx"));
+        xlsx::save(&path, &a.wb).unwrap();
+        let disk = xlsx::load(&path).unwrap();
+        for book in [&a.wb, &disk] {
+            let sh = book.sheet(0);
+            assert_eq!(observed(book), if pasted { [3, 2, 3, 0] } else { OLD });
+            assert_eq!(sh.rich_vm.len(), if pasted { 4 } else { 3 });
+            assert_eq!(sh.rich_vm.get(&CellRef::new(4, 3)).copied(), pasted.then_some(3));
+            assert_eq!(sh.value(0, 1), Value::Number(if pasted { 30. } else { 20. }));
+            assert_eq!(sh.value(1, 1), Value::Number(10.));
+            assert_eq!(sh.value(2, 1), Value::Number(30.));
+            assert_eq!(sh.value(4, 4), if pasted { Value::Number(30.) } else { Value::Empty });
+            if !pasted {
+                assert_eq!(sh.value(4, 3), Value::Empty);
+            }
+        }
+        assert_eq!(vm05::rgb(&path, &disk, 0, 1, 0), vm05::rgb_for(1));
+        if pasted {
+            for pos in [(0, 0), (4, 3)] {
+                assert_eq!(vm05::rgb(&path, &disk, 0, pos.0, pos.1), vm05::rgb_for(2));
+            }
+        }
+    }
+}
+
+#[test]
+fn special_native_498_multi_transpose_maps_slots_and_blank_mask_before_history() {
+    use crate::test_env::FixtureSheets as _;
+    let env = TestEnv::new("vm05-areas-transpose");
+    env.sc("SC_AUTO_SHARE", "0");
+    for skip in [false, true] {
+        let path = env.path(&format!("source-{skip}.xlsx"));
+        let (ctx, mut a) = vm05::app(&path, Seed::Rows);
+        // Transpose A2:B4 to two 2x3 blocks. The two source images move
+        // horizontally in each block. F5 sits under the transposed blank row.
+        a.wb.fixture_sheet_mut(0).set(
+            4, 5, sheetcore::Cell { value: Value::Number(88.), formula: None },
+        );
+        a.sel = (1, 0);
+        a.sel_end = (3, 1);
+        a.clip_copy(false, &ctx);
+        a.doc.view.extra_sel = vec![(0, 7, 1, 9)];
+        a.doc.view.bump_extra_sel_rev();
+        let n = a.undo.depth().0;
+        paste_special_native(&mut a, &ctx, (4, 3), (5, 5), skip, true, 0);
+        for step in 0..3 {
+            if step != 0 {
+                a.do_undo(step == 2);
+            }
+            let pasted = step != 1;
+            assert_eq!(a.undo.depth(), (n + usize::from(pasted), usize::from(!pasted)), "{}", a.status);
+            let out = env.path(&format!("transpose-{skip}-{step}.xlsx"));
+            xlsx::save(&out, &a.wb).unwrap();
+            let disk = xlsx::load(&out).unwrap();
+            for book in [&a.wb, &disk] {
+                let sh = book.sheet(0);
+                assert_eq!(observed(book), OLD);
+                assert_eq!(sh.rich_vm.len(), if pasted { 7 } else { 3 });
+                assert_eq!(sh.value(4, 5), if skip || !pasted { Value::Number(88.) } else { Value::Empty });
+                for (r, c) in [(4, 3), (0, 7)] {
+                    for (j, amount) in [(0, 10.), (1, 30.)] {
+                        let id = sh.rich_vm.get(&CellRef::new(r, c + j)).copied();
+                        assert_eq!(id, pasted.then_some(2 + j));
+                        assert_eq!(sh.value(r + 1, c + j), if pasted { Value::Number(amount) } else { Value::Empty });
+                        if !pasted {
+                            assert_eq!(sh.value(r, c + j), Value::Empty);
+                        }
+                    }
+                    assert_eq!(sh.value(r + 1, c + 2), Value::Empty);
+                }
+            }
+            if pasted {
+                for (r, c) in [(4, 3), (0, 7)] {
+                    for j in 0..2 {
+                        assert_eq!(vm05::rgb(&out, &disk, 0, r, c + j), vm05::rgb_for(1 + j as usize));
+                    }
+                }
+            }
+        }
+    }
+}

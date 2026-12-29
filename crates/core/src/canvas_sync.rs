@@ -2380,6 +2380,32 @@ impl CanvasObjectsPatch {
         }
         let src = wb.sheets.get(from_sheet).ok_or(CanvasPatchError::InvalidSheet)?;
         let dst = wb.sheets.get(to_sheet).ok_or(CanvasPatchError::InvalidSheet)?;
+        Self::prepare_chart_pair(src, from_sheet, chart_idx, dst, to_sheet, label)
+    }
+
+    /// Prepare against the exact sheet the caller will append, without touching the live book.
+    pub fn prepare_move_chart_to_append(
+        wb: &Workbook,
+        from_sheet: usize,
+        chart_idx: usize,
+        dst: &Sheet,
+        label: impl Into<String>,
+    ) -> Result<Self, CanvasPatchError> {
+        let src = wb
+            .sheets
+            .get(from_sheet)
+            .ok_or(CanvasPatchError::InvalidSheet)?;
+        Self::prepare_chart_pair(src, from_sheet, chart_idx, dst, wb.sheets.len(), label)
+    }
+
+    fn prepare_chart_pair(
+        src: &Sheet,
+        from_sheet: usize,
+        chart_idx: usize,
+        dst: &Sheet,
+        to_sheet: usize,
+        label: impl Into<String>,
+    ) -> Result<Self, CanvasPatchError> {
         if !sheet_allows_object_edit(src) || !sheet_allows_object_edit(dst) {
             return Err(CanvasPatchError::ProtectedSheet);
         }

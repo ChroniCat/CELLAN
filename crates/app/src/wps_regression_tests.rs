@@ -3393,6 +3393,56 @@ mod large_paste_comments {
     }
 
     #[test]
+    fn ordinary_598_equal_note_and_discussion_summary_survive_undo_and_redo() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("paste-598-baseline");
+        for (copy_thread, amount) in [(true, 33.), (false, 33.), (true, 77.), (false, 77.)] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(0, 0, n(amount));
+            sh.set(0, 2, n(77.));
+            mark(sh, 0, 0, "same");
+            mark(sh, 0, 2, "same");
+            let col = if copy_thread { 0 } else { 2 };
+            let thread = mk_test_thread(0, col, "test", "same");
+            let key = CellRef::new(0, col);
+            assert_eq!(sh.notes.get(&key), Some(&thread.summary_note()));
+            sh.threads.insert(key, thread);
+            sh.threads_dirty = true;
+            let check = |sh: &Sheet, pasted: bool| {
+                assert_eq!(sh.value(0, 0), Value::Number(amount));
+                assert_eq!(sh.value(0, 2), Value::Number(if pasted { amount } else { 77. }));
+                assert_eq!(note(sh, 0, 0), Some("same"));
+                assert_eq!(note(sh, 0, 2), Some("same"));
+                assert_eq!(discussion(sh, 0, 0), copy_thread.then_some("same"));
+                let threaded = if pasted { copy_thread } else { !copy_thread };
+                assert_eq!(discussion(sh, 0, 2), threaded.then_some("same"));
+            };
+            check(a.wb.sheet(0), false);
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.clip_copy(false, &ctx);
+            a.sel = (0, 2);
+            a.sel_end = a.sel;
+            let before = a.undo.depth().0;
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+            assert_eq!(a.undo.depth().0, before + 1);
+            check(a.wb.sheet(0), true);
+            let once = (a.undo.depth(), a.wb.dirty, a.doc_gen);
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+            assert_eq!(once, (a.undo.depth(), a.wb.dirty, a.doc_gen));
+            assert!(a.apply_undo(false));
+            check(a.wb.sheet(0), false);
+            let path = env.path(&format!("undo598-{copy_thread}-{amount}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            check(xlsx::load(&path).unwrap().sheet(0), false);
+            assert!(a.apply_undo(true));
+            check(a.wb.sheet(0), true);
+        }
+    }
+
+    #[test]
     fn columns_562_replace_only_copied_comments_with_history_and_preserve_on_values() {
         use crate::test_env::FixtureSheets as _;
         let env = crate::test_env::TestEnv::new("columns-comments-562");
@@ -3533,6 +3583,135 @@ mod large_paste_comments {
             assert_eq!(before, (a.undo.depth(), a.wb.dirty, a.doc_gen));
             assert_eq!(a.wb.sheet(0).value(4, 2), Value::Number(33.));
             assert_eq!(note(a.wb.sheet(0), 4, 2), Some("keep"));
+        }
+    }
+
+    fn unlocked_comment_columns(a: &mut SheetApp, allow: bool) {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{
+            protection::{ProtPerms, SheetProtection},
+            style::CellStyle,
+        };
+        let id = a.wb.styles.intern(CellStyle {
+            locked: false,
+            ..Default::default()
+        });
+        let sh = a.wb.fixture_sheet_mut(0);
+        sh.set_col_style(2, id);
+        sh.set_col_style(4, id);
+        sh.protection = Some(SheetProtection {
+            sheet: true,
+            objects: !allow,
+            perms: ProtPerms {
+                edit_objects: allow,
+                format_cells: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn cow_601_blank_tile_checks_notes_and_threads_before_changing_amounts() {
+        use crate::test_env::FixtureSheets as _;
+        let _env = crate::test_env::TestEnv::new("cow-comments-601-blank");
+        let edge = sheetcore::undo::COW_BATCH_THRESHOLD as u32;
+        // Dense control, then the same operation one row past the CoW cutoff.
+        for (height, with_note, with_thread, allow, values) in [
+            (edge, true, false, false, false),
+            (edge + 1, true, false, false, false),
+            (edge + 1, false, true, false, false),
+            (edge + 1, true, true, true, false),
+            (edge + 1, true, true, false, true),
+            (edge + 1, false, false, false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            unlocked_comment_columns(&mut a, allow);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(4, 2, n(33.));
+            if with_note {
+                mark(sh, 4, 2, "original");
+            }
+            if with_thread {
+                thread(sh, 5, 2, "prior discussion");
+            }
+            mark(sh, height, 2, "outside");
+            a.sel = (0, 4);
+            a.sel_end = a.sel;
+            a.clip_copy(false, &ctx);
+            assert!(a.clipboard.clip.is_some());
+            let before = (a.undo.depth(), a.wb.dirty, a.doc_gen);
+            a.sel = (0, 2);
+            a.sel_end = (height - 1, 2);
+            a.clip_paste(values, a.clipboard.clip_stamp.clone());
+            let allowed = allow || values || !(with_note || with_thread);
+            if allowed {
+                assert!(a.wb.sheet(0).value(4, 2).is_empty(), "{}", a.status);
+                assert_eq!(a.undo.depth().0, (before.0).0 + 1);
+                assert_eq!(note(a.wb.sheet(0), 4, 2), (values && with_note).then_some("original"));
+                assert_eq!(discussion(a.wb.sheet(0), 5, 2), (values && with_thread).then_some("prior discussion"));
+                assert_eq!(note(a.wb.sheet(0), height, 2), Some("outside"));
+                assert!(a.apply_undo(false));
+            } else {
+                assert_eq!(before, (a.undo.depth(), a.wb.dirty, a.doc_gen), "height={height}");
+            }
+            let sh = a.wb.sheet(0);
+            assert_eq!(sh.value(4, 2), Value::Number(33.));
+            assert_eq!(note(sh, 4, 2), with_note.then_some("original"));
+            assert_eq!(discussion(sh, 5, 2), with_thread.then_some("prior discussion"));
+            assert_eq!(note(sh, height, 2), Some("outside"));
+        }
+    }
+
+    #[test]
+    fn cow_601_incoming_comment_repeat_and_cut_keep_their_own_history() {
+        use crate::test_env::FixtureSheets as _;
+        let _env = crate::test_env::TestEnv::new("cow-comments-601-source");
+        // 129*128 cells select CoW without materializing 16K copies of the same note.
+        let height = 129 * 128;
+        assert!(height > sheetcore::undo::COW_BATCH_THRESHOLD as u32);
+        for (cut, allow) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let mut a = wps_app(&ctx);
+            unlocked_comment_columns(&mut a, allow);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(4, 4, n(17.));
+            mark(sh, 4, 4, "source");
+            sh.set(4, 2, n(33.));
+            a.sel = (0, 4);
+            a.sel_end = (128, 4);
+            a.clip_copy(cut, &ctx);
+            assert!(a.clipboard.clip.is_some());
+            let before = (a.undo.depth(), a.wb.dirty, a.doc_gen);
+            a.sel = (0, 2);
+            a.sel_end = (if cut { 0 } else { height - 1 }, 2);
+            a.clip_paste(false, a.clipboard.clip_stamp.clone());
+            if allow {
+                assert_eq!(a.undo.depth().0, (before.0).0 + 1, "{}", a.status);
+                let sh = a.wb.sheet(0);
+                assert_eq!(sh.value(4, 2), Value::Number(17.));
+                assert_eq!(note(sh, 4, 2), Some("source"));
+                assert_eq!(note(sh, 4, 4), (!cut).then_some("source"));
+                assert_eq!(sh.value(4, 4).is_empty(), cut);
+                if !cut {
+                    assert_eq!(note(sh, 127 * 129 + 4, 2), Some("source"));
+                    let once = (a.undo.depth(), a.wb.dirty, a.doc_gen);
+                    a.sel = (0, 2);
+                    a.sel_end = (height - 1, 2);
+                    a.clip_paste(false, a.clipboard.clip_stamp.clone());
+                    assert_eq!(once, (a.undo.depth(), a.wb.dirty, a.doc_gen));
+                }
+                assert!(a.apply_undo(false));
+            } else {
+                assert_eq!(before, (a.undo.depth(), a.wb.dirty, a.doc_gen), "cut={cut}");
+            }
+            let sh = a.wb.sheet(0);
+            assert_eq!(sh.value(4, 4), Value::Number(17.));
+            assert_eq!(note(sh, 4, 4), Some("source"));
+            assert_eq!(sh.value(4, 2), Value::Number(33.));
+            assert_eq!(note(sh, 4, 2), None);
+            assert_eq!(note(sh, 127 * 129 + 4, 2), None);
         }
     }
 
@@ -10670,5 +10849,113 @@ fn saved_1295_shape_order_follows_explicit_front_then_undo_and_redo() {
             assert!(!a.wb.dirty, "{}", a.status);
             assert_eq!(order(&xlsx::load(&path).unwrap()), want);
         }
+    }
+}
+
+#[test] // #1206
+fn split_checked_delimiters_and_execution_use_the_same_set() {
+    use egui::{
+        Event as E, Modifiers as M,
+        accesskit::{Role, Toggled},
+    };
+    let env = crate::test_env::TestEnv::new("m2x04-split");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _language = env.chinese_controls();
+    for (n, (primary, extra, comma)) in [
+        ("", ";", false),
+        (";", "", false),
+        (",;", "", true),
+        (",", ";", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut a = wps_app(&ctx);
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.app.prefs.backup_enabled = false;
+        crate::cell_shift_band_tests::select(&mut a, (0, 0, 0, 0));
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+            0,
+            0,
+            sheetcore::wps_data::text_cell("x,y;z"),
+        );
+        a.dialogs.data.data_dlg = Some(DataDlg {
+            tab: 1,
+            header: false,
+            delim: primary.into(),
+            extra_delims: extra.into(),
+            destination: "D1".into(),
+            ..Default::default()
+        });
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut render = |a: &mut SheetApp, events: Vec<E>| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(a, ctx, &mut frame),
+            )
+        };
+        for _ in 0..8 {
+            let _ = render(&mut a, vec![]);
+        }
+        let out = render(&mut a, vec![]);
+        for (delim, on) in [("分号", true), ("逗号", comma)] {
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let item = nodes
+                .iter()
+                .find(|(_, v)| {
+                    v.role() == Role::CheckBox && v.label().is_some_and(|s| s.contains(delim))
+                })
+                .unwrap();
+            assert_eq!(
+                item.1.toggled(),
+                Some(if on { Toggled::True } else { Toggled::False })
+            );
+        }
+        let pos = dialog_control(&out, Role::Button, "执行").center();
+        let _ = render(&mut a, vec![E::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = render(
+                &mut a,
+                vec![
+                    E::PointerMoved(pos),
+                    E::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: M::NONE,
+                    },
+                ],
+            );
+        }
+        for _ in 0..12 {
+            let _ = render(&mut a, vec![]);
+        }
+        let read = |w: &sheetcore::Workbook| [3, 4, 5].map(|c| w.display_cell(0, 0, c).to_string());
+        let want = if comma {
+            ["x", "y", "z"]
+        } else {
+            ["x,y", "z", ""]
+        };
+        assert_eq!(read(&a.wb), want);
+        let file = env.path(&format!("split-{n}.xlsx"));
+        sheetcore::xlsx::save_atomic(&file, &a.wb).unwrap();
+        env.retain_xlsx(
+            &format!("04-{}", file.file_stem().unwrap().to_str().unwrap()),
+            &file,
+        );
+        assert_eq!(read(&sheetcore::xlsx::load(&file).unwrap()), want);
+        assert!(a.apply_undo(false));
+        assert_eq!(read(&a.wb), ["", "", ""]);
     }
 }

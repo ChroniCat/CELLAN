@@ -727,22 +727,50 @@ fn build_summarize_selection(
     let selection_a1 = format_rects_a1(sel, sel_rects);
     let clamped = clamp_rects_to_used(sheet, sel, sel_rects);
 
-    let primary = clamped
-        .first()
-        .copied()
-        .or_else(|| sheet.used_bounds());
-
     let mut lines = vec![format!("工作表：{safe_sheet}，分析区域：{selection_a1}")];
-
-    if let Some((r1, c1, r2, c2)) = primary {
-        let total_rows = r2.saturating_sub(r1).saturating_add(1);
-        let total_cols = c2.saturating_sub(c1).saturating_add(1);
-        lines.push(format!("有效范围：{}（共 {total_rows} 行 × {total_cols} 列）", format_rect_a1((r1, c1, r2, c2))));
-
-        let cols_end = c2.min(c1.saturating_add(MAX_SUMMARY_COLS as u32 - 1));
+    if let Some(index) = crate::fill_ops::ClearRectIndex::new(&clamped) {
+        // 只把选区内的列和行放到有限预算中。实际单元格仍按原区域相交判定，
+        // 不能把不连续的行列做成笛卡尔积。
+        let mut rects = clamped.clone();
+        rects.sort_unstable_by_key(|rect| rect.1);
+        let mut columns = Vec::new();
+        for &(_, left, _, right) in &rects {
+            if columns.len() == MAX_SUMMARY_COLS {
+                break;
+            }
+            let next = columns.last().map_or(left, |&col: &u32| left.max(col + 1));
+            columns.extend((next..=right).take(MAX_SUMMARY_COLS - columns.len()));
+        }
+        rects.sort_unstable();
+        let mut rows = Vec::new();
+        let mut next = 0;
+        let mut scanned = 0;
+        'rows: for &(r1, c1, r2, _) in &rects {
+            if c1 > *columns.last().unwrap() {
+                continue;
+            }
+            for r in r1.max(next)..=r2 {
+                if scanned >= MAX_STATS_ROWS {
+                    break 'rows;
+                }
+                scanned += 1;
+                next = r + 1;
+                if !sheet.hidden_rows.contains(&r) {
+                    rows.push(r);
+                }
+            }
+        }
+        lines.push(format!(
+            "仅取选区内前 {MAX_STATS_ROWS} 行的可见单元格、前 {MAX_SUMMARY_COLS} 列，重叠区域只计一次。"
+        ));
         let mut col_names: Vec<(u32, String)> = Vec::new();
-        for c in c1..=cols_end {
-            let top = wb.display_cell(sheet_idx, r1, c);
+        for c in columns {
+            let top = rows
+                .iter()
+                .copied()
+                .find(|&r| index.contains_point(r, c))
+                .map(|r| wb.display_cell(sheet_idx, r, c))
+                .unwrap_or_default();
             let title = if top.trim().is_empty() {
                 format!("{}列", col_label(c))
             } else {
@@ -758,17 +786,17 @@ fn build_summarize_selection(
 
         let mut stats: Vec<NumericColStats> = (0..col_names.len()).map(|_| NumericColStats::default()).collect();
         let mut sample_rows: Vec<String> = Vec::new();
-        let scan_r2 = r2.min(r1.saturating_add(MAX_STATS_ROWS as u32));
-        let mut visible_rows = 0usize;
-
-        for r in r1..=scan_r2 {
-            if sheet.hidden_rows.contains(&r) {
-                continue;
-            }
-            visible_rows += 1;
+        let visible_rows = rows.len();
+        for r in rows {
             let mut row_cells = Vec::new();
             let mut row_has_content = false;
             for (ci, &(c, _)) in col_names.iter().enumerate() {
+                if !index.contains_point(r, c) {
+                    if sample_rows.len() < MAX_SUMMARY_ROWS {
+                        row_cells.push(String::new());
+                    }
+                    continue;
+                }
                 let val = sheet.value(r, c);
                 match val {
                     Value::Number(n) => {
@@ -821,6 +849,8 @@ fn build_summarize_selection(
             lines.push(format!("样本行（前 {} 行）：", sample_rows.len()));
             lines.extend(sample_rows);
         }
+    } else {
+        lines.push("选区内没有可供汇总的数据。请重新选取含有数据的区域。".into());
     }
 
     let wire_text = format!(
@@ -836,7 +866,7 @@ fn build_summarize_selection(
         title: format!("AI 汇总与洞察 · {safe_sheet}!{selection_a1}"),
         display_text: format!("分析 {safe_sheet}!{selection_a1} 的关键指标、异常与图表建议"),
         wire_text,
-        auto_submit: true,
+        auto_submit: !clamped.is_empty(),
         active_sheet: sheet_name,
         selection_a1,
     }

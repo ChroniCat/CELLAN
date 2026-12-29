@@ -32,6 +32,154 @@ fn cell_num(n: f64) -> Cell {
     }
 }
 
+// TEST-ONLY. Compare both peers after delivery, including authors and empty A1.
+fn expect_room_plain_note(
+    host: &mut SheetApp,
+    guest: &mut SheetApp,
+    sheet: usize,
+    note: Option<(&str, &str)>,
+) {
+    poll_until(&mut [host, guest], 8000, "A1 ordinary note", |peers| {
+        peers.iter().all(|app| {
+            let sh = app.wb.sheet(sheet);
+            let key = CellRef::new(0, 0);
+            !sh.threads.contains_key(&key)
+                && sh.notes.get(&key).map(|n| (n.author.as_str(), n.text.as_str())) == note
+        })
+    });
+}
+
+#[test]
+fn comments_batch_undo_preserves_later_note_and_redoes_only_unchanged_sheet() {
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    use sheetcore::{notes::Note, xlsx};
+
+    let env = TestEnv::new("m2x04-note-batch-history");
+    env.sc("SC_AUTO_SHARE", "0");
+    let name = "batch564.xlsx";
+    let path = env.path(name);
+    let mut wb = Workbook::new_blank();
+    wb.sheets.push(Sheet::new("Other"));
+    let at = CellRef::new(0, 0);
+    for (si, text) in [(0, "first"), (1, "second")] {
+        let sh = wb.fixture_sheet_mut(si);
+        sh.set(0, 0, cell_num(42.));
+        sh.notes.insert(at, Note {
+            r: 0, c: 0, author: "seed".into(), text: text.into(),
+        });
+        sh.notes_dirty = true;
+    }
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let (mut host, mut guest, _) = connect_room(xlsx::load(&path).unwrap(), name, Some(path.clone()));
+    for app in [&mut *host, &mut *guest] {
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+    }
+    let check = expect_room_plain_note;
+    check(&mut host, &mut guest, 0, Some(("seed", "first")));
+    check(&mut host, &mut guest, 1, Some(("seed", "second")));
+    let depth = host.undo.depth().0;
+    assert_eq!(host.batch_delete_comments(&[(0, 0, 0), (1, 0, 0)], "batch"), 2);
+    assert_eq!(host.undo.depth(), (depth + 1, 0));
+    check(&mut host, &mut guest, 0, None);
+    check(&mut host, &mut guest, 1, None);
+    assert!(guest.set_comment_cell(0, 0, 0, "later", Some("G"), false).unwrap());
+    let later = Some(("G", "later"));
+    check(&mut host, &mut guest, 0, later);
+    // Partial history reports false with a skip. Only the unaffected page is reversible.
+    assert!(!crate::structural_ops::apply_undo(&mut *host, false));
+    assert!(host.status.contains("已跳过"), "{}", host.status);
+    assert_eq!(host.undo.depth(), (depth, 1));
+    check(&mut host, &mut guest, 1, Some(("seed", "second")));
+    check(&mut host, &mut guest, 0, later);
+
+    // A deliberate new delete makes the old first-page source match again. The skipped
+    // entry must stay out of redo/undo. Retaining that history would resurrect "first".
+    assert_eq!(guest.batch_delete_comments(&[(0, 0, 0)], "remove later"), 1);
+    check(&mut host, &mut guest, 0, None);
+    assert!(crate::structural_ops::apply_undo(&mut *host, true));
+    check(&mut host, &mut guest, 1, None);
+    assert!(crate::structural_ops::apply_undo(&mut *host, false));
+    check(&mut host, &mut guest, 1, Some(("seed", "second")));
+    check(&mut host, &mut guest, 0, None);
+    host.save(false);
+    assert!(host.has_pending_save());
+    poll_until(&mut [&mut host, &mut guest], 8000, "batch persisted", |p| {
+        !p[0].has_pending_save() && !p[0].wb.dirty
+    });
+    let saved = xlsx::load(&path).unwrap();
+    assert!(!saved.sheet(0).notes.contains_key(&at));
+    assert_eq!(saved.sheet(1).notes[&at].text, "second");
+    for sh in &saved.sheets {
+        assert_eq!(sh.value(0, 0), Value::Number(42.));
+    }
+    host.leave_session();
+    guest.leave_session();
+}
+
+#[test]
+fn ordinary_note_history_checks_body_author_and_absence_then_allows_fresh_edit() {
+    use crate::test_env::TestEnv;
+    let env = TestEnv::new("m2x04-note-single-history");
+    env.sc("SC_AUTO_SHARE", "0");
+    let (mut host, mut guest, _) = connect_room(Workbook::new_blank(), "plain368.xlsx", None);
+    for app in [&mut *host, &mut *guest] {
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.app.prefs.autorecover = false;
+    }
+    let check = expect_room_plain_note;
+    let reject = |app: &mut SheetApp, redo| {
+        let stamp = |a: &SheetApp| {
+            let sh = a.wb.sheet(0);
+            (a.doc_gen, a.wb.dirty, sh.notes_dirty, sh.display_style_revision())
+        };
+        let before = stamp(app);
+        assert!(!crate::structural_ops::apply_undo(app, redo));
+        assert!(app.status.contains("已跳过"), "{}", app.status);
+        assert_eq!(stamp(app), before);
+        assert_eq!(app.undo.depth().1, 0);
+    };
+    // Creation on an empty cell, followed by a peer editing only the body.
+    check(&mut host, &mut guest, 0, None);
+    assert!(guest.set_comment_cell(0, 0, 0, "old", Some("G"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("G", "old")));
+    assert!(host.set_comment_cell(0, 0, 0, "new", Some("G"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("G", "new")));
+    reject(&mut guest, false);
+    check(&mut host, &mut guest, 0, Some(("G", "new")));
+
+    // Retry as an explicit edit from the new baseline. Both directions are legal.
+    assert!(guest.set_comment_cell(0, 0, 0, "mine", Some("G"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("G", "mine")));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    check(&mut host, &mut guest, 0, Some(("G", "new")));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
+    check(&mut host, &mut guest, 0, Some(("G", "mine")));
+    assert!(host.set_comment_cell(0, 0, 0, "mine", Some("H"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("H", "mine")));
+    reject(&mut guest, false);
+    check(&mut host, &mut guest, 0, Some(("H", "mine")));
+
+    assert_eq!(host.batch_delete_comments(&[(0, 0, 0)], "remove"), 1);
+    check(&mut host, &mut guest, 0, None);
+    assert!(guest.set_comment_cell(0, 0, 0, "fresh", Some("G"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("G", "fresh")));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    check(&mut host, &mut guest, 0, None);
+    assert!(crate::structural_ops::apply_undo(&mut *guest, true));
+    check(&mut host, &mut guest, 0, Some(("G", "fresh")));
+    assert!(crate::structural_ops::apply_undo(&mut *guest, false));
+    check(&mut host, &mut guest, 0, None);
+    assert!(host.set_comment_cell(0, 0, 0, "post", Some("H"), false).unwrap());
+    check(&mut host, &mut guest, 0, Some(("H", "post")));
+    reject(&mut guest, true);
+    check(&mut host, &mut guest, 0, Some(("H", "post")));
+    host.leave_session();
+    guest.leave_session();
+}
+
 fn cell_formula(f: &str) -> Cell {
     Cell {
         value: Value::Empty,
@@ -2786,5 +2934,116 @@ fn shared_cse_rejects_an_oversized_array_update_before_editing_either_peer() {
         assert_eq!(sh.arrays, prior);
         assert_eq!(sh.value(0, 3), Value::Number(100.0));
         assert_eq!(sh.value(1, 3), Value::Number(200.0));
+    }
+}
+
+// TEST-ONLY. At file scope near connect_room in collaboration/peer_equality_b3_tests.rs.
+// Uses a fresh synthetic workbook and the existing room helper on 127.0.0.1.
+#[test]
+fn comments_fan_in_roundtrips_the_preexisting_anchor_through_one_room_undo() {
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    use sheetcore::{notes::Note, xlsx};
+    let env = TestEnv::new("m2x04-b3-fan-in");
+    env.sc("SC_AUTO_SHARE", "0");
+    for guest_writes in [false, true] {
+        crate::clear_test_clipboard();
+        let ctx = egui::Context::default();
+        let name = format!("merge598-{guest_writes}.xlsx");
+        let path = env.path(&name);
+        let mut book = Workbook::new_blank();
+        let sh = book.fixture_sheet_mut(0);
+        for &(r, c, text, v) in &[
+            (0, 0, "first", 33.),
+            (0, 1, "winner", 34.),
+            (4, 0, "prior", 77.),
+        ] {
+            sh.set(r, c, cell_num(v));
+            sh.notes.insert(
+                CellRef::new(r, c),
+                Note {
+                    r,
+                    c,
+                    text: text.into(),
+                    author: "demo".into(),
+                },
+            );
+        }
+        sh.notes_dirty = true;
+        sh.merge_range(4, 0, 4, 1);
+        xlsx::save_atomic(&path, &book).unwrap();
+        let initial = xlsx::load(&path).unwrap();
+        let (mut host, mut guest, _port) = connect_room(initial, &name, Some(path.clone()));
+        let same = |b: &Workbook, text: &str| {
+            let sh = b.sheet(0);
+            let note = |r, c| {
+                sh.notes
+                    .get(&CellRef::new(r, c))
+                    .map(|n| (n.r, n.c, n.text.as_str()))
+            };
+            note(4, 0) == Some((4, 0, text))
+                && note(4, 1).is_none()
+                && note(0, 0) == Some((0, 0, "first"))
+                && note(0, 1) == Some((0, 1, "winner"))
+                && sh.value(4, 0) == Value::Number(77.)
+                && sh
+                    .merges
+                    .overlapping_rect(4, 0, 4, 1)
+                    .into_iter()
+                    .any(|r| r == (4, 0, 4, 1))
+        };
+        for app in [&mut *host, &mut *guest] {
+            assert!(same(&app.wb, "prior"));
+            assert!(app.net.as_ref().unwrap().supports_conditional_paste());
+            app.app.autosave = false;
+            app.app.prefs.backup_enabled = false;
+            app.app.prefs.autorecover = false;
+        }
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        let before = writer.undo.depth().0;
+        crate::cell_shift_band_tests::select(writer, (0, 0, 0, 1));
+        writer.clip_copy(false, &ctx);
+        let stamp = writer.clipboard.clip_stamp.clone();
+        crate::cell_shift_band_tests::select(writer, (4, 0, 4, 1));
+        writer.dialogs.cell_sheet.ps_kind = 8;
+        writer.paste_special_apply_text(&ctx, stamp);
+        poll_until(&mut [&mut host, &mut guest], 8000, "paste B1 as A5", |p| {
+            p.iter().all(|a| same(&a.wb, "winner"))
+        });
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        assert_eq!(writer.undo.depth(), (before + 1, 0), "{}", writer.status);
+        assert!(crate::structural_ops::apply_undo(writer, false));
+        poll_until(
+            &mut [&mut host, &mut guest],
+            8000,
+            "restore prior A5 once",
+            |p| p.iter().all(|a| same(&a.wb, "prior")),
+        );
+        let writer = if guest_writes {
+            &mut *guest
+        } else {
+            &mut *host
+        };
+        assert!(crate::structural_ops::apply_undo(writer, true));
+        poll_until(&mut [&mut host, &mut guest], 8000, "redo B1 as A5", |p| {
+            p.iter().all(|a| same(&a.wb, "winner"))
+        });
+        assert_eq!(host.wb.path.as_deref(), Some(path.as_path()));
+        host.save(false);
+        assert!(host.has_pending_save());
+        poll_until(&mut [&mut host, &mut guest], 8000, "host persisted", |p| {
+            !p[0].has_pending_save() && !p[0].wb.dirty
+        });
+        assert!(same(&xlsx::load(&path).unwrap(), "winner"));
+        env.retain_xlsx(&format!("04-merge598-{guest_writes}"), &path);
+        host.leave_session();
+        guest.leave_session();
     }
 }

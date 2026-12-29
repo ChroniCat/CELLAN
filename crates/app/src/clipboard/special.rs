@@ -8,6 +8,33 @@ use sheetcore::transfer::{
 };
 
 impl SheetApp {
+    /// Paste Special keeps physical coordinates through tiling and transpose.
+    /// Captured comments are sorted by compact row and column; the copied
+    /// axes are monotonically increasing, including filtered and multi-area copies.
+    fn special_comment_pair(
+        &self, source: usize, sr: u32, sc: u32,
+    ) -> (Option<&sheetcore::notes::Note>, Option<&sheetcore::notes::ThreadedComment>) {
+        fn lookup<'a, T>(
+            items: &'a [(u32, u32, T)], clip: &super::Clip, key: (u32, u32),
+        ) -> Option<&'a T> {
+            let i = items.binary_search_by_key(&key, |(r, c, _)| {
+                (clip.source_row(*r as usize), clip.source_col(*c as usize))
+            }).ok()?;
+            Some(&items[i].2)
+        }
+        if self.clipboard.clip_metadata_captured
+            && let Some(clip) = self.clipboard.clip.as_ref().filter(|c| !c.cut)
+        {
+            return (
+                lookup(&self.clipboard.clip_notes, clip, (sr, sc)),
+                lookup(&self.clipboard.clip_threads, clip, (sr, sc)),
+            );
+        }
+        let sh = self.wb.sheet(source);
+        let key = sheetcore::CellRef::new(sr, sc);
+        (sh.notes.get(&key), sh.threads.get(&key))
+    }
+
     /// 选择性粘贴对话框
     pub(crate) fn paste_special_dialog(&mut self, ctx: &egui::Context) {
         self.draw_paste_special_wps(ctx);
@@ -342,6 +369,17 @@ impl SheetApp {
                 self.status = crate::i18n::pick(
                     "剪切内容不支持粘贴到多个不连续区域",
                     "Cut cells cannot be pasted into multiple non-contiguous selections",
+                )
+                .into();
+                return;
+            }
+            if policy.op == TransferOpKind::PasteAll
+                && self.clipboard.clip_outline.native.is_some()
+                && (clip.cut || arithmetic || !self.clipboard.clip_metadata_captured)
+            {
+                self.status = crate::i18n::pick(
+                    "含单元格图片的全部粘贴仅支持复制且不做运算，请重新复制后再试。源和目标均未更改。",
+                    "Copy the cells with pictures again and use Paste All without arithmetic. No cells changed.",
                 )
                 .into();
                 return;
@@ -785,52 +823,26 @@ impl SheetApp {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let comments_only_notes: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
-                if comments_only
-                    && let (Some(co), Some(ssi)) = (&coords, src_sheet_idx)
-                {
-                    let src_sh = self.wb.sheet(ssi);
-                    Some(
-                        co.iter()
-                            .map(|row_co| {
-                                row_co
-                                    .iter()
-                                    .map(|&(sr, sc)| {
-                                        src_sh
-                                            .notes
-                                            .get(&sheetcore::model::CellRef::new(sr, sc))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
-            let comments_only_threads: Option<Vec<Vec<Option<sheetcore::notes::ThreadedComment>>>> =
-                if comments_only
-                    && let (Some(co), Some(ssi)) = (&coords, src_sheet_idx)
-                {
-                    let src_sh = self.wb.sheet(ssi);
-                    Some(
-                        co.iter()
-                            .map(|row_co| {
-                                row_co
-                                    .iter()
-                                    .map(|&(sr, sc)| {
-                                        src_sh
-                                            .threads
-                                            .get(&sheetcore::model::CellRef::new(sr, sc))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
+            let (comments_only_notes, comments_only_threads) = if comments_only
+                && let (Some(co), Some(si)) = (&coords, src_sheet_idx)
+            {
+                let mut notes = Vec::with_capacity(co.len());
+                let mut threads = Vec::with_capacity(co.len());
+                for row in co {
+                    let mut row_notes = Vec::with_capacity(row.len());
+                    let mut row_threads = Vec::with_capacity(row.len());
+                    for &(sr, sc) in row {
+                        let (note, thread) = self.special_comment_pair(si, sr, sc);
+                        row_notes.push(note.cloned());
+                        row_threads.push(thread.cloned());
+                    }
+                    notes.push(row_notes);
+                    threads.push(row_threads);
+                }
+                (Some(notes), Some(threads))
+            } else {
+                (None, None)
+            };
             let cross_book = if !arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values() {
                 deferred_remap
                     .as_ref()
@@ -1124,7 +1136,13 @@ impl SheetApp {
             && (!self.clipboard.clip_dv.is_empty() || !sh.dv.is_empty());
         let carry_runs = self.dialogs.cell_sheet.ps_op == 0 && policy.writes_cells()
             && declarations.touches_runs(sh, &keys, !policy.strips_rich_text());
-        let mask = (skip_blanks && (source_cf || source_dv || carry_runs)).then(|| {
+        let carry_native = use_internal
+            && self.clipboard.clip_metadata_captured
+            && policy.op == TransferOpKind::PasteAll
+            && !arithmetic
+            && self.clipboard.clip.as_ref().is_some_and(|clip| !clip.cut)
+            && (self.clipboard.clip_outline.native.is_some() || !sh.rich_vm.is_empty());
+        let mask = (skip_blanks && (source_cf || source_dv || carry_runs || carry_native)).then(|| {
             let mut ranges = Vec::new();
             for (i, row) in matrix.iter().enumerate() {
                 let r = mapped_rows.at(i as u32);
@@ -1177,104 +1195,44 @@ impl SheetApp {
         } else {
             (Vec::new(), Vec::new())
         };
-        // Snapshot comments & resolve redirected merge anchors BEFORE preflight so
-        // hidden-anchor rejections, protection, collab locks, and thread sync checks
-        // cover every redirected `(ar, ac)` atomically.
-        let src_notes_snap: Option<Vec<Vec<Option<sheetcore::notes::Note>>>> =
-            if comments_only {
-                if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
-                    let src_sh = self.wb.sheet(ssi);
-                    Some(
-                        co.iter()
-                            .map(|row_co| {
-                                row_co
-                                    .iter()
-                                    .map(|&(sr, sc)| {
-                                        src_sh
-                                            .notes
-                                            .get(&sheetcore::model::CellRef::new(sr, sc))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let src_threads_snap: Option<Vec<Vec<Option<sheetcore::notes::ThreadedComment>>>> =
-            if comments_only {
-                if let (Some(co), Some(ssi)) = (&coords, src_sheet_idx) {
-                    let src_sh = self.wb.sheet(ssi);
-                    Some(
-                        co.iter()
-                            .map(|row_co| {
-                                row_co
-                                    .iter()
-                                    .map(|&(sr, sc)| {
-                                        src_sh
-                                            .threads
-                                            .get(&sheetcore::model::CellRef::new(sr, sc))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let mut extra_comment_anchors: Vec<(u32, u32)> = Vec::new();
-        let mut comments_only_touches_thread = false;
+        // Plan from the immutable source, including overlap with the target.
+        // Retain only the last source row/column pair at each real anchor.
+        let mut extra_comment_anchors = Vec::new();
+        let mut comment_edit = sheetcore::undo::MetaEdit::default();
+        let mut merged_comment_inputs = false;
         let mut carry_all_hits_redirected_thread = false;
         if comments_only {
-            let sh = self.wb.sheet(si_cur);
-            for (i, row) in matrix.iter().enumerate() {
-                let r = dst_rows
-                    .as_ref()
-                    .and_then(|vr| vr.get(i).copied())
-                    .unwrap_or_else(|| r0 + i as u32);
-                for (j, (cell, _)) in row.iter().enumerate() {
-                    if skip_blanks && cell.is_blank() {
-                        continue;
-                    }
-                    let has_note = src_notes_snap
-                        .as_ref()
-                        .and_then(|g| g.get(i))
-                        .and_then(|rn| rn.get(j))
-                        .is_some_and(Option::is_some);
-                    let has_thread = src_threads_snap
-                        .as_ref()
-                        .and_then(|g| g.get(i))
-                        .and_then(|rt| rt.get(j))
-                        .is_some_and(Option::is_some);
-                    if !has_note && !has_thread {
-                        continue;
-                    }
-                    let c = c0 + j as u32;
-                    let (ar, ac) = sh
-                        .merge_at(r, c)
-                        .map(|(mr1, mc1, _, _)| (mr1, mc1))
-                        .unwrap_or((r, c));
-                    if sh.hidden_rows.contains(&ar) {
-                        self.status = "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注".into();
-                        return;
-                    }
-                    if (ar, ac) != (r, c) {
-                        extra_comment_anchors.push((ar, ac));
-                    }
-                    if has_thread
-                        || (has_note && sh.threads.contains_key(&sheetcore::model::CellRef::new(ar, ac)))
-                    {
-                        comments_only_touches_thread = true;
+            if let (Some(co), Some(source)) = (&coords, src_sheet_idx) {
+                let mut projected = super::multi_paste::CommentTargets::default();
+                let sh = self.wb.sheet(si_cur);
+                for (i, row) in matrix.iter().enumerate() {
+                    let r = plan.dst_rows.at(i as u32);
+                    for (j, (cell, _)) in row.iter().enumerate() {
+                        if skip_blanks && cell.is_blank() {
+                            continue;
+                        }
+                        let Some(&(sr, sc)) = co.get(i).and_then(|cols| cols.get(j)) else {
+                            continue;
+                        };
+                        let (note, thread) = self.special_comment_pair(source, sr, sc);
+                        if note.is_none() && thread.is_none() {
+                            continue;
+                        }
+                        let c = c0 + j as u32;
+                        let pos = sh.merge_at(r, c).map_or((r, c), |m| (m.0, m.1));
+                        if sh.hidden_rows.contains(&pos.0) {
+                            self.status =
+                                "目标合并单元格的首行位于筛选隐藏行中，不能粘贴批注".into();
+                            return;
+                        }
+                        if pos != (r, c) {
+                            extra_comment_anchors.push(pos);
+                        }
+                        projected.project(pos, note, thread);
                     }
                 }
+                merged_comment_inputs = projected.merged_inputs;
+                comment_edit = projected.finish(si_cur, sh);
             }
         } else if carry_all_comments {
             match self.plan_pasted_note_anchors(
@@ -1304,7 +1262,7 @@ impl SheetApp {
             extra_comment_anchors.dedup();
         }
         if comments_only && self.net.as_ref().is_some_and(|net| !net.supports_thread_changes()) {
-            if !self.thread_change_allowed(comments_only_touches_thread) {
+            if !self.thread_change_allowed(!comment_edit.threads.is_empty()) {
                 return;
             }
         }
@@ -1451,6 +1409,19 @@ impl SheetApp {
             }
             "选择性粘贴"
         };
+        // Project from the original compact axes exactly once. The plan already
+        // describes the transposed tile, repeated rows and skip-blank holes.
+        let native = match self.native_bindings_for_paste(&plan, carry_native) {
+            Ok(placement) => placement,
+            Err(reason) => {
+                self.status = reason.into();
+                return;
+            }
+        };
+        let assigns_picture = native.assigns_picture();
+        if assigns_picture {
+            req = req.with_edit_objects();
+        }
         let Some(spills) = self.projected_clip_spills(use_internal && !arithmetic, &plan) else { return };
         let mut array_edit = if policy.writes_cells() && !self.wb.sheet(si_cur).arrays.is_empty() {
             let content = if arithmetic { &req.content_cells } else { &keys };
@@ -1541,15 +1512,15 @@ impl SheetApp {
             && deferred_remap
                 .as_ref()
                 .is_some_and(|r| !r.cell_images().is_empty());
-        let room_original =
-            self.room_paste_original(carry_cf || carry_dv || carry_runs || carries_cell_images || array_edit.is_some() || !spills.is_empty());
+        let room_original = self.room_paste_original(
+            native.changed() || carry_cf || carry_dv || carry_runs || carries_cell_images
+                || array_edit.is_some() || !spills.is_empty(),
+        );
         let before_rules = (carry_cf || carry_dv || array_edit.is_some() || !spills.is_empty() || room_original.is_some())
             .then(|| self.wb.sheet(si_cur).clone());
         if policy.writes_styles() && (!arithmetic || arithmetic_format_changed) {
             self.wb.styles = paste_styles;
         }
-        let mut note_undo: Vec<((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)> = Vec::new();
-        let mut thread_undo: Vec<((u32, u32), Option<sheetcore::notes::ThreadedComment>, Option<sheetcore::notes::ThreadedComment>)> = Vec::new();
         let txn = if policy.is_metadata_only() || (arithmetic && before_rules.is_some()) {
             Vec::new()
         } else {
@@ -1582,47 +1553,6 @@ impl SheetApp {
                     continue;
                 }
                 let c = c0 + j as u32;
-                if comments_only {
-                    let src_note = src_notes_snap
-                        .as_ref()
-                        .and_then(|g| g.get(i))
-                        .and_then(|row_n| row_n.get(j))
-                        .and_then(|opt| opt.clone());
-                    let src_thread = src_threads_snap
-                        .as_ref()
-                        .and_then(|g| g.get(i))
-                        .and_then(|row_t| row_t.get(j))
-                        .and_then(|opt| opt.clone());
-                    if src_note.is_some() || src_thread.is_some() {
-                        let sh = self.wb.sheet_mut(si_cur);
-                        let (ar, ac) = sh.merge_at(r, c).map(|(mr1, mc1, _, _)| (mr1, mc1)).unwrap_or((r, c));
-                        if sh.hidden_rows.contains(&ar) {
-                            continue;
-                        }
-                        let cref = sheetcore::model::CellRef::new(ar, ac);
-                        if let Some(mut n) = src_note {
-                            let before_n = sh.notes.get(&cref).cloned();
-                            n.r = ar;
-                            n.c = ac;
-                            sh.notes.insert(cref, n.clone());
-                            sh.notes_dirty = true;
-                            note_undo.push(((ar, ac), before_n, Some(n)));
-                            if src_thread.is_none() && let Some(before) = sh.threads.remove(&cref) {
-                                sh.threads_dirty = true;
-                                thread_undo.push(((ar, ac), Some(before), None));
-                            }
-                        }
-                        if let Some(mut tc) = src_thread {
-                            let before_tc = sh.threads.get(&cref).cloned();
-                            tc.r = ar;
-                            tc.c = ac;
-                            sh.threads.insert(cref, tc.clone());
-                            sh.threads_dirty = true;
-                            thread_undo.push(((ar, ac), before_tc, Some(tc)));
-                        }
-                    }
-                    continue;
-                }
                 if policy.is_metadata_only() {
                     continue;
                 }
@@ -1724,8 +1654,9 @@ impl SheetApp {
         if arithmetic {
             self.wb.normalize_displayed_paste_inputs(si_cur, &keys);
         }
-        if carry_runs && let Some(runs) = &declarations.runs {
-            plan.apply_copied_runs(&mut self.wb, runs);
+        if carry_runs || carry_native {
+            let runs = declarations.runs.as_ref().filter(|_| carry_runs);
+            self.wb.apply_copy_bindings(&plan, runs, &native);
         }
         let pasted_all_note_edit = if carry_all_comments {
             self.apply_pasted_notes(
@@ -1765,25 +1696,86 @@ impl SheetApp {
         let undo_id_before = self.undo.top_undo_id();
         let mut cell_images_finalized = false;
         if comments_only {
-            if !note_undo.is_empty() || !thread_undo.is_empty() {
-                let _delegated_scope = self
+            if comment_edit.notes.is_empty() && comment_edit.threads.is_empty() {
+                self.editor.last_paste = None;
+                self.status = crate::i18n::pick("批注无变化", "Comments unchanged").into();
+                return;
+            }
+            if self.doc.collab.room_lost && self.net.is_none() {
+                self.status = crate::i18n::pick(
+                    "协作已中断，未粘贴批注",
+                    "Disconnected. Comments were not pasted.",
+                )
+                .into();
+                return;
+            }
+            // A conditional room patch carries both members of the pair and
+            // rejects the entire batch on a competing update. Retain legacy
+            // ordered metadata for versions predating conditional paste.
+            if merged_comment_inputs
+                && self
                     .net
-                    .is_some()
-                    .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
-                self.broadcast_comment_diffs(si_cur, &note_undo, &thread_undo);
-                self.commit_meta_tx(
-                    "粘贴批注",
-                    (si_cur, r0, c0),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si_cur,
-                        notes: note_undo,
-                        threads: thread_undo,
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    Vec::new(),
+                    .as_ref()
+                    .is_some_and(|n| n.supports_conditional_paste())
+            {
+                let mut intent = sheetcore::tx::SheetPasteIntent::new(si_cur);
+                intent.notes.extend(
+                    comment_edit
+                        .notes
+                        .into_iter()
+                        .filter_map(|(pos, old, new)| (old != new).then_some((pos, new))),
                 );
+                intent.threads.extend(
+                    comment_edit
+                        .threads
+                        .into_iter()
+                        .filter_map(|(pos, old, new)| (old != new).then_some((pos, new))),
+                );
+                if let Err(e) =
+                    self.execute_sheet_paste_edit(intent, &req, "粘贴批注", (si_cur, r0, c0))
+                    && !matches!(
+                        e,
+                        sheetcore::tx::TxError::CollabRejected
+                            | sheetcore::tx::TxError::WriteBlocked
+                    )
+                {
+                    self.status = e.message().into();
+                }
+                return;
+            }
+            let unsent = self.send_comment_diffs_ordered(
+                si_cur,
+                &comment_edit.notes,
+                &comment_edit.threads,
+                true,
+            );
+            if !unsent.is_empty() {
+                comment_edit
+                    .notes
+                    .retain(|(pos, _, _)| !unsent.contains(pos));
+                comment_edit
+                    .threads
+                    .retain(|(pos, _, _)| !unsent.contains(pos));
+                self.status = format!("另有 {} 格批注未同步，已保留原批注", unsent.len());
+                if comment_edit.notes.is_empty() && comment_edit.threads.is_empty() {
+                    return;
+                }
+            }
+            self.wb.apply_accepted_comments(&comment_edit);
+            let _delegated_scope = self
+                .net
+                .is_some()
+                .then(crate::collab_session::scoped_delegated_pre_broadcast_meta);
+            self.commit_meta_tx(
+                "粘贴批注",
+                (si_cur, r0, c0),
+                comment_edit,
+                sheetcore::tx::RecalcScope::None,
+                false,
+                Vec::new(),
+            );
+            if !unsent.is_empty() {
+                return;
             }
         } else if let Some(before) = before_rules {
             let sh = self.wb.sheet_mut(si_cur);
@@ -1830,6 +1822,9 @@ impl SheetApp {
             let img_stage = cross_book
                 .as_ref()
                 .and_then(|cb| self.stage_cross_book_cell_images(cb));
+            if assigns_picture {
+                before_runs.include_new_native(&native);
+            }
             before_runs.complete_deltas(&self.wb, txn.iter());
             let changes = sheetcore::undo::finish(txn, self.wb.sheet(si_cur));
             before_runs.record(self, "选择性粘贴", changes);

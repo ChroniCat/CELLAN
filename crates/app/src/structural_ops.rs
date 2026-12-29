@@ -1699,6 +1699,14 @@ pub(crate) fn delete_axis_intervals(
                 return;
             }
         }
+        if has_preserved_native_parts(host)
+            && host.confirm_native_edit(native_edit_ui::AxisEdit::DeleteIntervals {
+                is_col: false,
+                intervals: vis_intervals.clone(),
+            })
+        {
+            return;
+        }
         let total: u32 = vis_intervals.iter().map(|&(lo, hi)| hi - lo + 1).sum();
         let label = format!("批量删除 {total} 行");
         let pivots_before = host.ctx_mut().wb.pivots.len();
@@ -1760,6 +1768,14 @@ pub(crate) fn delete_axis_intervals(
             *ctx.status = msg;
             return;
         }
+    }
+    if has_preserved_native_parts(host)
+        && host.confirm_native_edit(native_edit_ui::AxisEdit::DeleteIntervals {
+            is_col: true,
+            intervals: coalesced.clone(),
+        })
+    {
+        return;
     }
     let (idx, sel, pivots_before) = {
         let ctx = host.ctx_mut();
@@ -1887,7 +1903,16 @@ fn reclaim_after_axis_delete(host: &mut impl StructuralOpsHost, idx: usize, is_c
 }
 
 /// 执行批量多位置插行/插列，离线作为一次可撤销的结构编辑。
-fn execute_multi_insert_axis(
+// 避免无须确认的普通簿复制多段坐标。原确认入口仍核本次文档的同意记录。
+fn has_preserved_native_parts(host: &mut impl StructuralOpsHost) -> bool {
+    host.ctx_mut()
+        .wb
+        .office_source
+        .as_ref()
+        .is_some_and(|s| s.has_private_parts())
+}
+
+pub(crate) fn execute_multi_insert_axis(
     host: &mut impl StructuralOpsHost,
     is_col: bool,
     positions: Vec<u32>,
@@ -1925,6 +1950,12 @@ fn execute_multi_insert_axis(
     } else {
         sheetcore::refs::Axis::Row
     };
+    let pending =
+        has_preserved_native_parts(host).then(|| native_edit_ui::AxisEdit::InsertPositions {
+            is_col,
+            positions: positions.clone(),
+            label: label.clone(),
+        });
     let intent = TxIntent::from_multi_insert_with_inserted_borders(idx, axis, positions);
     {
         let ctx = host.ctx_mut();
@@ -1932,6 +1963,9 @@ fn execute_multi_insert_axis(
             *ctx.status = err.message().into();
             return;
         }
+    }
+    if pending.is_some_and(|action| host.confirm_native_edit(action)) {
+        return;
     }
     match host.execute_local_tx(intent, Some(label.clone()), (idx, sel.0, sel.1)) {
         Ok((_entry_id, effects)) => {

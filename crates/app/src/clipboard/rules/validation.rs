@@ -518,6 +518,14 @@ impl CopiedValidations {
         }
     }
 
+    /// Use the same formula-origin translation as paste when preparing
+    /// an ordered list of validations without touching the live sheet.
+    pub(crate) fn outside_selection(sh: &Sheet, cuts: &[Rect]) -> Vec<DataValidation> {
+        let mut rules = sh.dv.clone();
+        subtract_validations(&mut rules, &sh.name, cuts);
+        rules
+    }
+
     pub(crate) fn remove_from_source(
         sh: &mut Sheet,
         rect: Rect,
@@ -574,11 +582,16 @@ impl FormulaArea {
 }
 
 fn remove_validations(sh: &mut Sheet, cuts: &[Rect]) {
-    if cuts.is_empty() || sh.dv.is_empty() {
-        return;
+    sh.dv_dirty |= subtract_validations(&mut sh.dv, &sh.name, cuts);
+}
+
+fn subtract_validations(rules: &mut Vec<DataValidation>, sheet: &str, cuts: &[Rect]) -> bool {
+    if cuts.is_empty() || rules.is_empty() {
+        return false;
     }
-    let mut retained = Vec::with_capacity(sh.dv.len());
-    for mut rule in std::mem::take(&mut sh.dv) {
+    let mut changed = false;
+    let mut retained = Vec::with_capacity(rules.len());
+    for mut rule in std::mem::take(rules) {
         if !rule.ranges.iter().any(|&r| touches_cuts(r, cuts)) {
             retained.push(rule);
             continue;
@@ -586,14 +599,15 @@ fn remove_validations(sh: &mut Sheet, cuts: &[Rect]) {
         let mut pieces = Vec::new();
         for rect in std::mem::take(&mut rule.ranges) {
             for part in remaining_ranges(&[rect], cuts) {
-                let bounds = bounds_at(&rule, (rect.0, rect.1), (part.0, part.1), &sh.name, None);
+                let bounds = bounds_at(&rule, (rect.0, rect.1), (part.0, part.1), sheet, None);
                 push_rule(&mut pieces, &rule, part, bounds);
             }
         }
-        sh.dv_dirty = true;
+        changed = true;
         retained.extend(pieces);
     }
-    sh.dv = retained;
+    *rules = retained;
+    changed
 }
 
 fn translated<'a>(f: &'a str, kind: DvKind, dr: i64, dc: i64, sheet: &str) -> Cow<'a, str> {

@@ -1532,6 +1532,17 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn has_external_ref_candidates(&self) -> bool {
+        self.workspace.tabs.iter().enumerate().any(|(ti, tab)| {
+            ti != self.workspace.active_tab
+                && matches!(
+                    tab,
+                    crate::doc_session::TabSlot::Parked(doc)
+                        if doc.core.tasks.open_rx.is_none() && !doc.core.wb.links.is_empty()
+                )
+        })
+    }
+
     /// 将当前工作簿上发生的结构/工作表/移动变更自动传播到同窗口已打开、且外部链接指向本工作簿的所有下游工作簿。
     pub(crate) fn propagate_external_ref_changes(
         &mut self,
@@ -1552,15 +1563,7 @@ impl SheetApp {
         if changes.is_empty() {
             return;
         }
-        let has_candidate = self.workspace.tabs.iter().enumerate().any(|(ti, tab)| {
-            ti != self.workspace.active_tab
-                && matches!(
-                    tab,
-                    crate::doc_session::TabSlot::Parked(doc)
-                        if doc.core.tasks.open_rx.is_none() && !doc.core.wb.links.is_empty()
-                )
-        });
-        if !has_candidate {
+        if !self.has_external_ref_candidates() {
             return;
         }
 
@@ -3324,6 +3327,39 @@ impl SheetApp {
         )
     }
 
+    /// Derive the exact styles for both validation and commit. The caller owns
+    /// the COW palette until the final transaction is accepted.
+    fn stage_flash_writes(
+        book: &sheetcore::Workbook,
+        si: usize,
+        plans: &[sheetcore::flashfill::FlashFillPlan],
+    ) -> Result<(Vec<CellWrite>, Option<sheetcore::style::StyleTable>), String> {
+        let sheet = book.sheet(si);
+        let mut palette = None;
+        let mut formats = std::collections::HashMap::new();
+        let mut writes = Vec::with_capacity(plans.iter().map(|p| p.writes.len()).sum());
+        for w in plans.iter().flat_map(|p| &p.writes) {
+            if w.text.len() > 32_767 && w.text.encode_utf16().count() > 32_767 {
+                return Err("智能填充结果超过单元格长度限制，未写入数据".into());
+            }
+            let write = if let Some(fmt) = &w.auto_format {
+                let base = sheet.style_of(w.row, w.col);
+                let id = match formats.entry((base, fmt.as_str())) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let styles = palette.get_or_insert_with(|| book.styles.clone());
+                        *entry.insert(styles.derive_format(base, fmt)?)
+                    }
+                };
+                CellWrite::cell_and_style(w.row, w.col, w.cell.clone(), id)
+            } else {
+                CellWrite::cell(w.row, w.col, w.cell.clone())
+            };
+            writes.push(write);
+        }
+        Ok((writes, palette))
+    }
+
     /// Check the typed candidates together. Custom formulas and lists may depend
     /// on another target, and a drag must use the rules from before the drag.
     pub(crate) fn validate_flash_fill(
@@ -3350,6 +3386,7 @@ impl SheetApp {
         }
         let mut preview = None;
         if drag
+            || self.wb.precision_as_displayed
             || targets.iter().any(|(_, dv)| {
                 dv.kind == sheetcore::dv::DvKind::List || dv.needs_formula_eval(self.wb.date_system)
             })
@@ -3359,18 +3396,25 @@ impl SheetApp {
                 draft.sheets[si] = guard.original.as_ref().clone();
                 draft.sheets[si].dv = rules.clone();
             }
-            let writes = plans
-                .iter()
-                .flat_map(|p| &p.writes)
-                .map(|w| CellWrite::cell(w.row, w.col, w.cell.clone()))
-                .collect();
-            WorkbookTx::execute(
-                &mut draft,
-                TxIntent::from_cell_batch(si, writes),
-                (si, self.sel.0, self.sel.1),
-            )
-            .map_err(|e| e.message().to_owned())?;
-            preview = Some(draft);
+            let (writes, palette) = Self::stage_flash_writes(&draft, si, plans)?;
+            if let Some(styles) = palette {
+                draft.styles = styles;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let refresh_sources = targets.iter().any(|(_, dv)| {
+                dv.kind == sheetcore::dv::DvKind::List
+                    && seen.insert(dv.f1.as_str())
+                    && crate::cell_edit::list_requires_refresh(&draft, si, &dv.f1)
+            });
+            preview = Some(
+                WorkbookTx::preview_cell_batches(
+                    draft,
+                    vec![CellBatchIntent::new(si, writes)],
+                    (si, self.sel.0, self.sel.1),
+                    refresh_sources,
+                )
+                .map_err(|e| e.message().to_owned())?,
+            );
         }
         let wb = preview.as_ref().unwrap_or(&self.wb);
         let mut notices = crate::flash_fill::Notices::default();
@@ -3385,7 +3429,11 @@ impl SheetApp {
                 w.col,
                 &w.text,
                 true,
-                Some(w.cell.value.clone()),
+                Some(if preview.is_some() {
+                    wb.sheet(si).value(w.row, w.col)
+                } else {
+                    w.cell.value.clone()
+                }),
                 &mut None,
             ) {
                 if let Some(reason) = msg {
@@ -3413,29 +3461,7 @@ impl SheetApp {
         label: &str,
     ) -> Result<u64, String> {
         let si = self.sheet_idx;
-        let sheet = self.wb.sheet(si);
-        let mut palette = None;
-        let mut formats = std::collections::HashMap::new();
-        let mut writes = Vec::with_capacity(plans.iter().map(|p| p.writes.len()).sum());
-        for w in plans.iter().flat_map(|p| &p.writes) {
-            if w.text.len() > 32_767 && w.text.encode_utf16().count() > 32_767 {
-                return Err("智能填充结果超过单元格长度限制，未写入数据".into());
-            }
-            let write = if let Some(fmt) = &w.auto_format {
-                let base = sheet.style_of(w.row, w.col);
-                let id = match formats.entry((base, fmt.as_str())) {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let styles = palette.get_or_insert_with(|| self.wb.styles.clone());
-                        *entry.insert(styles.derive_format(base, fmt)?)
-                    }
-                };
-                CellWrite::cell_and_style(w.row, w.col, w.cell.clone(), id)
-            } else {
-                CellWrite::cell(w.row, w.col, w.cell.clone())
-            };
-            writes.push(write);
-        }
+        let (writes, palette) = Self::stage_flash_writes(&self.wb, si, plans)?;
         let previous = palette.map(|styles| std::mem::replace(&mut self.wb.styles, styles));
         let focus = (si, self.sel.0, self.sel.1);
         match self.execute_cell_batch_edit(CellBatchIntent::new(si, writes), label, focus) {

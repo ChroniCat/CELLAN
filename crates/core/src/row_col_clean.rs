@@ -430,8 +430,8 @@ fn clamp_fill_rect(
     let mut c2 = raw.1.max(raw.3);
     ensure!(r2 < MAX_ROWS && c2 < MAX_COLS, "选区超出工作表范围");
 
-    let whole_col = r2 == MAX_ROWS - 1;
-    let whole_row = c2 == MAX_COLS - 1;
+    let whole_col = crate::transfer::covers_all_rows(r1, r2);
+    let whole_row = crate::transfer::covers_all_columns(c1, c2);
     let area = (u64::from(r2 - r1) + 1).saturating_mul(u64::from(c2 - c1) + 1);
     let huge_area = area > MAX_FILL_WRITES as u64;
 
@@ -440,7 +440,7 @@ fn clamp_fill_rect(
             return Ok(None);
         };
         if whole_col || huge_area {
-            if r1 == 0 && r2 == MAX_ROWS - 1 {
+            if whole_col {
                 r1 = ur1;
                 r2 = ur2;
             } else {
@@ -448,7 +448,7 @@ fn clamp_fill_rect(
             }
         }
         if whole_row || huge_area {
-            if c1 == 0 && c2 == MAX_COLS - 1 {
+            if whole_row {
                 c1 = uc1;
                 c2 = uc2;
             } else {
@@ -1137,6 +1137,28 @@ pub fn plan_delete_rows(
     req: &DeleteRequest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DeletePlan> {
+    plan_delete_rows_in_intervals(wb, sheet_idx, req, None, cancelled)
+}
+
+/// Intersect an explicit multi-area selection with the inferred row scope.
+/// A present empty set never falls back to the whole current data range.
+pub fn plan_delete_rows_in_intervals(
+    wb: &Workbook,
+    sheet_idx: usize,
+    req: &DeleteRequest,
+    intervals: Option<&[(u32, u32)]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DeletePlan> {
+    if let Some(runs) = intervals {
+        ensure!(
+            runs.iter().all(|&(a, b)| a <= b && b < MAX_ROWS)
+                && runs.windows(2).all(|p| p[0].1 < p[1].0),
+            "待删除行区间无效或相交"
+        );
+        if runs.is_empty() {
+            return Ok(DeletePlan::default());
+        }
+    }
     let sheet = wb
         .sheets
         .get(sheet_idx)
@@ -1193,7 +1215,12 @@ pub fn plan_delete_rows(
     let mut plan = DeletePlan::default();
     let mut scanned = 0usize;
 
-    for r in scan_start..=scan_end {
+    let fallback = [(scan_start, scan_end)];
+    let rows = intervals
+        .unwrap_or(&fallback)
+        .iter()
+        .flat_map(|&(lo, hi)| lo.max(scan_start)..=hi.min(scan_end));
+    for r in rows {
         check_cancelled(&mut scanned, cancelled)?;
         if skip_hidden && row_is_hidden(sheet, r) {
             plan.skipped_hidden += 1;

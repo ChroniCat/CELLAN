@@ -1,0 +1,1 @@
+core-test:core_tx_sync m5_input_semantics::sparse_array_veto_matches_region_coverage_for_reverse_and_full_sheet_gestures

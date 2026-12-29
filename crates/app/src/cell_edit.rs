@@ -5,6 +5,9 @@ use super::*;
 use crate::sheet_edit_target::SheetEditTarget;
 use crate::workbook_views::{DraftSource, WindowReturn};
 
+mod cse_validation;
+pub(crate) use cse_validation::CseReview;
+
 #[derive(Clone)]
 struct ValidationDestination {
     sheet: usize,
@@ -47,6 +50,7 @@ pub(crate) struct ValidationTarget {
     // Ctrl+Enter can fill a large selection. Keep the original projection
     // and a write generation, not a second copy of every cell.
     fill: Option<(u64, Vec<grid::CellRect>)>,
+    cse: Option<Box<CseReview>>,
     pub(crate) window: Option<WindowReturn>,
     pub(crate) moved: bool,
 }
@@ -78,6 +82,7 @@ impl ValidationTarget {
             group,
             rule,
             fill: alert.fill_selection.then(|| (app.doc_gen, app.visible_rects_for_filter(&app.sel_rects()))),
+            cse: None,
             window: None,
             moved: false,
         }
@@ -101,6 +106,7 @@ impl ValidationTarget {
             })
             && self.rule.as_ref() == sheetcore::dv::find(&app.wb.sheet(app.sheet_idx).dv, alert.r, alert.c)
             && self.fill.as_ref().is_none_or(|(gen_before, _)| *gen_before == app.doc_gen)
+            && self.cse.as_ref().is_none_or(|review| review.current(app.doc_gen, app.wb.sheets.get(app.sheet_idx)))
             && self.window.as_ref().is_none_or(|w| w.matches(app, &alert.buf))
     }
 }
@@ -258,6 +264,12 @@ impl SheetApp {
         self.editor.dv_force_once = true;
         let committed = if a.fill_selection {
             self.commit_edit_fill_selection()
+        } else if let Some(review) = target.cse.take() {
+            self.editor.cse_pending = true;
+            self.editor.reviewed_array = Some(review);
+            let committed = self.commit_edit(None);
+            self.editor.cse_pending = false;
+            committed
         } else {
             self.commit_edit(None)
         };
@@ -967,6 +979,61 @@ impl SheetApp {
         ).map(Some).map_err(|e| e.message().to_owned())
     }
 
+    /// A column picker supplies a literal, not an expression. Use the same
+    /// proposed input, style, and live DV rule as a normal single-cell edit.
+    pub(super) fn plan_column_choice(
+        &mut self,
+        r: u32,
+        c: u32,
+        raw: &str,
+    ) -> Option<(Value, PlannedInputStyle)> {
+        let si = self.sheet_idx;
+        let draft = EditState::new(raw.into());
+        let (cell, style, _) = self.plan_edit_target(si, (r, c), &draft, None, false);
+        let preview = match self
+            .grouped_validation_preview(&draft, std::iter::once((si, r, c, None, false)))
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                self.status = msg;
+                return None;
+            }
+        };
+        let mut note = None;
+        let result = Self::check_dv_for_cell_in(
+            preview.as_ref().unwrap_or(&self.wb),
+            si,
+            r,
+            c,
+            raw,
+            false,
+            Some(cell.value.clone()),
+            &mut note,
+        );
+        if let Some(book) = preview {
+            crate::drop_large_workbook_and_collect(book);
+        }
+        if let Err((reason, warning)) = result {
+            if let Some(mut alert) = warning
+                && self.sel == (r, c)
+                && self.interaction.selected_sheets.len() <= 1
+                && self.editing.is_none()
+                && !raw.starts_with('=')
+            {
+                alert.draft = Some(draft);
+                self.interaction.dv_open = None;
+                self.defer_validation(alert);
+            } else {
+                self.status = reason.unwrap_or_else(|| "请在目标单元格中单独编辑并确认该值".into());
+            }
+            return None;
+        }
+        if let Some(note) = note {
+            self.status = note;
+        }
+        Some((cell.value, style))
+    }
+
     fn parse_edit_target(
         &mut self,
         si: usize,
@@ -1048,6 +1115,7 @@ impl SheetApp {
     }
 
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
+        let reviewed = self.editor.reviewed_array.take();
         // Save and pointer commands can reach this point before the grid
         // editor draws. An idle IME candidate has no authored value yet.
         if let Some(ed) = self.editing.as_ref().filter(|ed| ed.preedit_only) {
@@ -1152,6 +1220,16 @@ impl SheetApp {
                 normalized_formula.is_none() && self.typed_cascade_option(r, c, &ed.buf);
             let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
             let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
+            if reviewed.is_some() && !is_cse {
+                self.status = crate::i18n::pick(
+                    "数组输入已变更，已保留草稿。请重新确认。",
+                    "The array input changed. The draft was kept. Review it again.",
+                )
+                .to_owned();
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             // Filtering can hide every projected secondary. The operation is
             // still grouped, so it must not expand a table or clear dependants
             // outside the selected cell on the primary.
@@ -1222,7 +1300,7 @@ impl SheetApp {
                 None
             };
             for (si, row, col, formula, option) in targets {
-                if option {
+                if option || is_cse {
                     continue;
                 }
                 let mut note = None;
@@ -1359,18 +1437,13 @@ impl SheetApp {
                     self.restore_edit_origin_markers();
                     return false;
                 }
-                registration = match sheetcore::undo::ArrayEdit::plan_registration(
-                    self.sheet_idx, self.wb.sheet(self.sheet_idx), (cse_r1, cse_c1, cse_r2, cse_c2),
+                let area = (cse_r1, cse_c1, cse_r2, cse_c2);
+                let plan = match sheetcore::undo::ArrayEdit::plan_registration(
+                    self.sheet_idx,
+                    self.wb.sheet(self.sheet_idx),
+                    area,
                 ) {
-                    Ok(plan) => {
-                        let Ok(before) = self.preflight_array_registration(&plan, "数组公式") else {
-                            self.editing = Some(ed);
-                            self.restore_edit_origin_markers();
-                            return false;
-                        };
-                        before_arrays_canonical = Some(before);
-                        Some(plan)
-                    }
+                    Ok(plan) => plan,
                     Err(why) => {
                         self.status = format!("{why}，不能写入数组公式");
                         self.editing = Some(ed);
@@ -1378,6 +1451,65 @@ impl SheetApp {
                         return false;
                     }
                 };
+                let Ok(before) = self.preflight_array_registration(&plan, "数组公式") else {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                };
+                before_arrays_canonical = Some(before);
+                let Some(formula) = normalized_formula.as_deref() else {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                };
+                let si = self.sheet_idx;
+                let proposed = cse_validation::CseValidation::inspect(
+                    &self.wb,
+                    self.doc_gen,
+                    self.sel,
+                    area,
+                    &plan,
+                    || self.plan_edit_target(si, self.sel, &ed, Some(formula.to_owned()), false),
+                    |book, rule, row, col, value, status| {
+                        Self::check_matched_dv_for_cell_in(
+                            book, si, rule, row, col, formula, false, Some(value), status,
+                        )
+                    },
+                );
+                match proposed {
+                    Err(reason) => {
+                        self.status.clone_from(&reason);
+                        ed.dv_error = Some(reason);
+                        ed.focus_requested = true;
+                        self.editing = Some(ed);
+                        self.restore_edit_origin_markers();
+                        return false;
+                    }
+                    Ok(result) => {
+                        if let Some(note) = result.note {
+                            self.status = note;
+                        }
+                        if let Some((mut alert, review)) = result.warning
+                            && reviewed.as_deref() != Some(review.as_ref())
+                        {
+                            alert.r = r;
+                            alert.c = c;
+                            alert.buf = ed.buf.clone();
+                            alert.draft = Some(ed);
+                            self.defer_validation(alert);
+                            if let Some(target) = self
+                                .editor
+                                .dv_alert
+                                .as_mut()
+                                .and_then(|a| a.target.as_deref_mut())
+                            {
+                                target.cse = Some(review);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                registration = Some(plan);
             } else {
                 if !self.wb.sheet(self.sheet_idx).arrays.is_empty()
                     && self.preflight_cell_write_access(
@@ -1509,8 +1641,21 @@ impl SheetApp {
                 }
             }
             let table_grew = growth.is_some();
-            if predicted && !is_cse && extra_edits.is_empty() && !table_grew && !rich_edit
-                && self.wb.sheet(self.sheet_idx).authored_input(r, c).as_deref() == Some(&cell)
+            let same_pending_cse = registration.as_ref().is_some_and(|plan| {
+                self.doc.calc.manual_calc
+                    && self.wb.calc_pending
+                    && !has_ext_formula
+                    && self.editor.edit_picked_books.is_empty()
+                    && style_update.is_none()
+                    && plan.matches_pending_cse(
+                        self.wb.sheet(self.sheet_idx),
+                        (cse_r1, cse_c1, cse_r2, cse_c2),
+                        &cell,
+                    )
+            });
+            if same_pending_cse || (predicted && !is_cse && extra_edits.is_empty() && !table_grew
+                && !rich_edit
+                && self.wb.sheet(self.sheet_idx).authored_input(r, c).as_deref() == Some(&cell))
             {
                 self.editor.edit_picked_books.clear();
                 self.release_lock();
@@ -1830,12 +1975,8 @@ impl SheetApp {
             };
 
             if let Some(plan) = &registration {
-                let sheet = self.wb.sheet_mut(self.sheet_idx);
-                // Re-entering the same expression as a fixed array changes its owner.
-                // Clear its dynamic declaration and derived tails before registration.
-                sheet.clear_cells_rect(cse_r1, cse_c1, cse_r2, cse_c2);
-                sheet.set(cse_r1, cse_c1, cell);
-                plan.install(sheet);
+                self.wb
+                    .apply_cse_entry(plan, (cse_r1, cse_c1, cse_r2, cse_c2), cell, None);
             } else {
                 self.wb.sheet_mut(self.sheet_idx).set(r, c, cell);
             }
@@ -2327,29 +2468,40 @@ impl SheetApp {
         let possible_rich = fill_runs.is_some()
             || (!source.rich.is_empty() && keys.iter().any(|key| source.rich.contains_key(key)));
         let multiline = ed.buf.contains('\n');
-        let parse_literal = |app: &mut Self, r, c| {
-            let (mut val, mut st_upd) = app.parse_input_for_cell(si, r, c, &ed.buf);
+        let plan_literal = |app: &Self, r, c| {
+            let (mut val, mut st_upd) = app.plan_input_for_cell(si, r, c, &ed.buf);
             if fill_runs.is_some() && !matches!(val, Value::Text(_)) {
                 val = Value::Text(ed.buf.as_str().into());
                 st_upd = None;
             }
             if multiline {
-                let cur_sid = st_upd
-                    .as_ref()
-                    .map(|(sid, _)| *sid)
-                    .unwrap_or_else(|| app.wb.sheet(si).style_of(r, c));
-                let cur_quote = app.wb.styles.quote_of(cur_sid);
-                let mut st = st_upd
-                    .as_ref()
-                    .map(|(_, s)| s.clone())
-                    .unwrap_or_else(|| app.wb.styles.get(cur_sid).clone());
+                let sid = app.wb.sheet(si).style_of(r, c);
+                let (mut st, quote) = st_upd.clone().unwrap_or_else(|| {
+                    (app.wb.styles.get(sid).clone(), app.wb.styles.quote_of(sid))
+                });
                 if !st.wrap {
                     st.wrap = true;
-                    let new_sid = app.wb.styles.intern_with_quote(st.clone(), cur_quote);
-                    st_upd = Some((new_sid, st));
+                    st_upd = Some((st, quote));
                 }
             }
+            if app.wb.precision_as_displayed
+                && let Value::Number(n) = &mut val
+            {
+                let sid = app.wb.sheet(si).style_of(r, c);
+                let fmt = st_upd.as_ref().map_or_else(
+                    || app.wb.styles.get(sid).format.as_str(),
+                    |(style, _)| style.format.as_str(),
+                );
+                *n = sheetcore::style::displayed_precision(*n, fmt);
+            }
             (val, st_upd)
+        };
+        let parse_literal = |app: &mut Self, r, c| {
+            let (value, st) = plan_literal(app, r, c);
+            let update = st.map(|(style, quote)| {
+                (app.wb.styles.intern_with_quote(style.clone(), quote), style)
+            });
+            (value, update)
         };
         // 富文本分支不经过 CellBatchIntent。用同一份输入解析预演实际格式变化，
         // 在数据验证、登记外部链接或写入任一目标前统一检查整组选区。
@@ -2424,11 +2576,15 @@ impl SheetApp {
             && let Some(dv_index) = dv_index.as_ref()
         {
             let dv_list = &self.wb.sheet(si).dv;
-            let rules_safe_no_clone = dv_targets.iter().all(|&(r, c)| {
+            let auto_format = normalized_formula.is_none()
+                && fill_runs.is_none()
+                && sheetcore::input_parse::parse_cell_input(&ed.buf, "", self.wb.date_system)
+                    .auto_format.is_some();
+            let rules_safe_no_clone = !self.wb.precision_as_displayed && dv_targets.iter().all(|&(r, c)| {
                 dv_index.find(dv_list, r, c).is_none_or(|dv| {
                     !dv.needs_formula_eval(self.wb.date_system)
                         && (dv.kind != sheetcore::dv::DvKind::List
-                            || dv_list_source_independent_of_keys(
+                            || !auto_format && dv_list_source_independent_of_keys(
                                 &self.wb, si, dv, &keys, keys_bbox,
                             ))
                 })
@@ -2598,7 +2754,8 @@ impl SheetApp {
         if !dv_targets.is_empty() {
             let mut preview_wb = self.wb.clone();
             let mut preview_formulas = sheetcore::refs::FillFormulas::default();
-            let mut formula_seeds: Vec<(usize, u32, u32)> = Vec::new();
+            use sheetcore::tx::{CellBatchIntent, CellWrite, WorkbookTx};
+            let mut writes = Vec::with_capacity(keys.len());
             let mut preview_inputs: std::collections::HashMap<(u32, u32), String> =
                 std::collections::HashMap::with_capacity(dv_targets.len());
             let dv_target_set: std::collections::HashSet<(u32, u32)> =
@@ -2620,48 +2777,68 @@ impl SheetApp {
                     if dv_target_set.contains(&(r, c)) {
                         preview_inputs.insert((r, c), ftxt.clone());
                     }
-                    preview_wb.sheet_mut(si).set(
+                    writes.push(CellWrite::cell(
                         r,
                         c,
                         Cell {
                             value: Value::Empty,
-                            formula: Some(ftxt.as_str().into()),
+                            formula: Some(ftxt.into()),
                         },
-                    );
-                    formula_seeds.push((si, r, c));
+                    ));
                 } else {
-                    let parsed = sheetcore::input_parse::parse_cell_input(
-                        &ed.buf,
-                        &existing_fmt,
-                        preview_wb.date_system,
-                    );
-                    preview_wb.sheet_mut(si).set(
+                    let (value, style) = plan_literal(self, r, c);
+                    let mut write = CellWrite::cell(
                         r,
                         c,
                         Cell {
-                            value: if fill_runs.is_some() && !matches!(parsed.value, Value::Text(_)) { Value::Text(ed.buf.as_str().into()) } else { parsed.value },
+                            value,
                             formula: None,
                         },
                     );
+                    write.style =
+                        style.map(|(st, quote)| preview_wb.styles.intern_with_quote(st, quote));
+                    writes.push(write);
                 }
             }
-            if !formula_seeds.is_empty() {
-                let total_cells: usize = preview_wb.sheets.iter().map(|s| s.len()).sum();
-                if total_cells <= 4_096 {
-                    if !sheetcore::formula::eval_formula_seeds_immediate(&mut preview_wb, &formula_seeds) {
-                        sheetcore::formula::recalc_all(&mut preview_wb);
-                    }
-                } else if !sheetcore::formula::eval_formula_seeds_budgeted(
-                    &mut preview_wb,
-                    &formula_seeds,
-                    std::time::Duration::from_millis(50),
-                ) && self.doc.calc.deps_built
-                    && self.flush_pending_dep_updates()
-                    && self.doc.calc.deps.edit_closure_limited(&formula_seeds, 128).is_some()
-                {
-                    sheetcore::formula::recalc_dirty(&mut preview_wb, &self.doc.calc.deps, &formula_seeds);
+            let mut seen = std::collections::HashSet::new();
+            let rules = &self.wb.sheet(si).dv;
+            let refresh_sources = dv_targets.iter().any(|&(r, c)| {
+                let Some(id) = dv_index.as_ref().and_then(|idx| idx.find_idx(r, c)) else {
+                    return false;
+                };
+                let dv = &rules[id];
+                dv.kind == sheetcore::dv::DvKind::List
+                    && seen.insert(id)
+                    && list_requires_refresh(&self.wb, si, &dv.f1)
+            });
+            let cells: usize = preview_wb.sheets.iter().map(|s| s.len()).sum();
+            let budget = (cells.saturating_add(keys.len()) > 4_096)
+                .then_some(std::time::Duration::from_millis(50));
+            let preview_wb = match WorkbookTx::preview_cell_batches_bounded(
+                preview_wb,
+                vec![CellBatchIntent::new(si, writes)],
+                (si, ar, ac),
+                refresh_sources,
+                budget,
+            ) {
+                Ok(Some(book)) => book,
+                incomplete => {
+                    let msg = incomplete
+                        .err()
+                        .map_or(
+                            "验证计算尚未完成，未填充。请缩小选区后重试。",
+                            |err| err.message(),
+                        )
+                        .to_owned();
+                    self.status = msg.clone();
+                    let mut again = ed;
+                    again.dv_error = Some(msg);
+                    again.focus_requested = true;
+                    self.editing = Some(again);
+                    self.restore_edit_origin_markers();
+                    return false;
                 }
-            }
+            };
             let mut first_alert: Option<DvAlert> = None;
             let mut status_note: Option<String> = None;
             let mut rejected_msg: Option<String> = None;
@@ -3198,6 +3375,14 @@ fn parse_static_dv_list_range(
         }
     };
     Some((target_si, (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))))
+}
+
+/// Only whole, absolute, formula-free list ranges can use the proposed cells
+/// without recalculating the list's source. Call once per distinct rule.
+pub(crate) fn list_requires_refresh(wb: &Workbook, si: usize, raw: &str) -> bool {
+    sheetcore::dv::inline_list_literal(raw).is_none()
+        && parse_static_dv_list_range(wb, si, raw)
+            .is_none_or(|(src, rect)| !sheet_rect_has_no_formulas(wb.sheet(src), rect))
 }
 
 /// 判断 `DvKind::List` 规则的下拉选项集是否与写入 `keys` 完全无关（无需克隆工作簿）。

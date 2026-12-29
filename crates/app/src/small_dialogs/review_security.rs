@@ -101,9 +101,48 @@ pub(crate) trait ReviewSecurityHost {
 // 1. 中文简繁转换与差异预览
 // ============================================================================
 
+fn review_selection<H: ReviewSecurityHost>(host: &H) -> Vec<(u32, u32, u32, u32)> {
+    let mut rects = host.visible_rects_for_filter(&host.sel_rects());
+    rects.sort_unstable();
+    rects.dedup();
+    rects
+}
+
+// 仅枚举所选区域内实际存在的常量文本。重叠片段出现多次只消费一次。
+fn selected_text_keys<H: ReviewSecurityHost>(host: &mut H) -> Option<Vec<(u32, u32)>> {
+    let rects = review_selection(host);
+    let ctx = host.ctx_mut();
+    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
+    let mut keys = std::collections::BTreeSet::new();
+    for rect in rects {
+        for (p, cell) in sheet.iter_rect(rect) {
+            if cell.formula.is_none() && matches!(&cell.value, Value::Text(_)) {
+                keys.insert((p.row, p.col));
+                if keys.len() > 200_000 {
+                    *ctx.status = crate::i18n::pick(
+                        "选区内文本过多，请缩小范围后再试",
+                        "Too many text cells. Select a smaller range.",
+                    )
+                    .into();
+                    return None;
+                }
+            }
+        }
+    }
+    Some(keys.into_iter().collect())
+}
+
 /// 算一遍简转繁的差异（不动数据），供预览对话框显示。
 pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
-    let sel_rect = host.sel_rect();
+    let selected = if host.ctx_mut().review.zh_preview_all_sheets {
+        Vec::new()
+    } else {
+        let Some(keys) = selected_text_keys(host) else {
+            host.ctx_mut().review.zh_preview.clear();
+            return;
+        };
+        keys
+    };
     let ctx = host.ctx_mut();
     let v = ctx.review.zh_preview_variant;
     let mut rows = Vec::new();
@@ -150,9 +189,8 @@ pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
             }
         }
     } else {
-        let (r1, c1, r2, c2) = sel_rect;
-        if (r2 - r1) as u64 * (c2 - c1) as u64 <= 200_000 {
-            scan_sheet(ctx.wb, *ctx.sheet_idx, r1, c1, r2, c2, &mut rows);
+        for (r, c) in selected {
+            scan_sheet(ctx.wb, *ctx.sheet_idx, r, c, r, c, &mut rows);
         }
     }
     ctx.review.zh_preview = rows;
@@ -512,46 +550,38 @@ pub(crate) fn zh_convert<H: ReviewSecurityHost>(
     if host.edit_blocked() {
         return;
     }
-    let (r1, c1, r2, c2) = host.sel_rect();
-    if (r2 - r1) as u64 * (c2 - c1) as u64 > 200_000 {
-        *host.ctx_mut().status = tr(
-            "所选区域过大，请缩小选区范围后再试",
-            "Selection is too large; please select a smaller range",
-        )
-        .into();
+    let Some(selected) = selected_text_keys(host) else {
         return;
-    }
+    };
     let (sheet_idx, focus, keys, writes) = {
         let ctx = host.ctx_mut();
         let si = *ctx.sheet_idx;
         let mut keys: Vec<(u32, u32)> = Vec::new();
         let mut writes: Vec<sheetcore::tx::CellWrite> = Vec::new();
         let sh = ctx.wb.sheet(si);
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                let Some(cell) = sh.get(r, c) else { continue };
-                if cell.formula.is_some() {
-                    continue;
-                }
-                let Value::Text(t) = &cell.value else {
-                    continue;
-                };
-                let new = if to_trad {
-                    sheetcore::zhconv::to_traditional_with(t, variant)
-                } else {
-                    sheetcore::zhconv::to_simplified(t)
-                };
-                if new.as_str() != t.as_ref() {
-                    keys.push((r, c));
-                    writes.push(sheetcore::tx::CellWrite::cell(
-                        r,
-                        c,
-                        Cell {
-                            value: Value::Text(new.into()),
-                            formula: None,
-                        },
-                    ));
-                }
+        for (r, c) in selected {
+            let Some(cell) = sh.get(r, c) else { continue };
+            if cell.formula.is_some() {
+                continue;
+            }
+            let Value::Text(t) = &cell.value else {
+                continue;
+            };
+            let new = if to_trad {
+                sheetcore::zhconv::to_traditional_with(t, variant)
+            } else {
+                sheetcore::zhconv::to_simplified(t)
+            };
+            if new.as_str() != t.as_ref() {
+                keys.push((r, c));
+                writes.push(sheetcore::tx::CellWrite::cell(
+                    r,
+                    c,
+                    Cell {
+                        value: Value::Text(new.into()),
+                        formula: None,
+                    },
+                ));
             }
         }
         (si, (si, ctx.sel.0, ctx.sel.1), keys, writes)
@@ -633,11 +663,12 @@ pub(crate) struct ProofScope {
     sheet: u64,
     coordinates: u64,
     cells: sheetcore::store::CellVersion,
-    range: Option<(u32, u32, u32, u32)>,
+    range: Option<Vec<(u32, u32, u32, u32)>>,
 }
 
 fn proof_scope<H: ReviewSecurityHost>(host: &mut H) -> ProofScope {
-    let selection = host.sel_rect();
+    let selected = host.ctx_mut().review.proof_only_sel;
+    let selection = selected.then(|| review_selection(host));
     let ctx = host.ctx_mut();
     let sh = ctx.wb.sheet(*ctx.sheet_idx);
     ProofScope {
@@ -645,7 +676,7 @@ fn proof_scope<H: ReviewSecurityHost>(host: &mut H) -> ProofScope {
         sheet: sh.identity,
         coordinates: sh.coordinate_revision(),
         cells: sh.cell_version().clone(),
-        range: ctx.review.proof_only_sel.then_some(selection),
+        range: selection,
     }
 }
 
@@ -654,8 +685,13 @@ pub(crate) fn proof_rescan<H: ReviewSecurityHost>(host: &mut H) {
     let scope = proof_scope(host);
     let ctx = host.ctx_mut();
     let mut issues = sheetcore::proof::scan(ctx.wb.sheet(*ctx.sheet_idx), &ctx.review.proof_rules);
-    if let Some((r1, c1, r2, c2)) = scope.range {
-        issues.retain(|i| i.row >= r1 && i.row <= r2 && i.col >= c1 && i.col <= c2);
+    if let Some(rects) = &scope.range {
+        let index = crate::fill_ops::ClearRectIndex::new(rects);
+        issues.retain(|i| {
+            index
+                .as_ref()
+                .is_some_and(|idx| idx.contains_point(i.row, i.col))
+        });
     }
     ctx.review.proof_list = issues;
     ctx.review.proof_scope = Some(scope);
@@ -1358,6 +1394,15 @@ pub(crate) fn convert_text_cells_to_numbers<H: ReviewSecurityHost>(
     if !host.write_preflight(targets, tr("转换为数字", "Convert to Number")) {
         return 0;
     }
+    let si = *host.ctx_mut().sheet_idx;
+    if host.keys_overlap_any_pivot(si, targets) {
+        *host.ctx_mut().status = tr(
+            "选区包含透视表结果，无法直接转换为数字",
+            "Cannot convert values in PivotTable output.",
+        )
+        .into();
+        return 0;
+    }
     let txn = host.txn_begin(targets);
     let (si, converted, style_wire) = {
         let ctx = host.ctx_mut();
@@ -1861,22 +1906,21 @@ pub(crate) fn draw_error_badge<H: ReviewSecurityHost>(
                 let si = *ctx.sheet_idx;
                 let sel = *ctx.sel;
                 let sh = ctx.wb.sheet(si);
-                let mut seen = std::collections::HashSet::new();
                 let mut items = Vec::new();
-                for (r1, c1, r2, c2) in rects {
-                    if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
-                        continue;
-                    }
-                    for r in r1..=r2 {
-                        for c in c1..=c2 {
-                            if (ctx.caches.error_marks.contains(&(r, c)) || (r, c) == sel)
-                                && seen.insert((r, c))
-                                && !sh.ignored_errors.contains(&(r, c))
-                            {
-                                items.push((r, c, true));
-                            }
+                if let Some(index) = crate::fill_ops::ClearRectIndex::new(&rects) {
+                    // The active cell may have been identified before the sparse
+                    // error-marker cache was populated. Only inspect marked hits.
+                    let marks = &ctx.caches.error_marks;
+                    for (r, c) in marks
+                        .iter()
+                        .copied()
+                        .chain((!marks.contains(&sel)).then_some(sel))
+                    {
+                        if index.contains_point(r, c) && !sh.ignored_errors.contains(&(r, c)) {
+                            items.push((r, c, true));
                         }
                     }
+                    items.sort_unstable();
                 }
                 (si, items)
             };
@@ -2414,6 +2458,14 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             after_ranges,
             password: d.unprotect.then(|| d.pw.clone()),
         };
+        // 同一设置窗内第二项不合格时，第一项也尚未提交。
+        // 提交入口保留实时复核；此处只消除确定可知的预检失败。
+        let verdict = ctx.wb.sheet_meta_admission(si, &sh_kind);
+        if let Err(err) = verdict {
+            d.err = err.to_owned();
+            ctx.security.protect_dlg = Some(d);
+            return;
+        }
         drop(ctx);
         if let Some(wk) = wb_kind
             && let Err(err) = host.commit_peer_eq_meta(

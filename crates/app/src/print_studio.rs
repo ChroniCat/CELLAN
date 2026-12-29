@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::page::{PageSetup, PAPER_SIZES};
 use sheetcore::print::{
-    comment_summary_pages, header_parts_with_ctx, page_ops_with, paginate, parse_page_ranges,
+    comment_summary_pages, header_parts_with_ctx, page_ops_with, paginate_regions, parse_page_ranges,
     HeaderContext, Layout, Out, PdfFontPack,
 };
 
@@ -942,7 +942,7 @@ fn build_native_print_plan(
     wb: &sheetcore::Workbook,
     active_sheet: usize,
     scope: u8,
-    sel_rect: (u32, u32, u32, u32),
+    regions: &[sheetcore::print::PrintRect],
     print_range: u8,
     preview_page: usize,
     print_from: u32,
@@ -966,8 +966,16 @@ fn build_native_print_plan(
     for idx in sheet_indices {
         let sh = &wb.sheets[idx];
         let eff_base = sheetcore::print::effective_page_setup(wb, idx);
-        let setup = effective_setup_for_scope(sh, &eff_base, scope, sel_rect);
-        let layout = paginate(sh, &setup);
+        if scope == 2 && regions.is_empty() {
+            return Err(if en {
+                "Select a print area"
+            } else {
+                "请先选择打印区域"
+            }
+            .into());
+        }
+        let layout = paginate_regions(sh, &eff_base, if scope == 2 { regions } else { &[] });
+        let setup = layout.setup();
         let (pw, ph) = layout.page_size;
         let page_list = if scope == 1 {
             (0..layout.pages.len()).collect::<Vec<_>>()
@@ -1156,6 +1164,20 @@ impl SheetApp {
         (base_setup, eff_setup)
     }
 
+    fn print_regions(&self) -> Vec<sheetcore::print::PrintRect> {
+        if self.print_studio.scope == 2 {
+            let mut regions = self.sel_rects();
+            // The active area comes first, followed by the additional ranges in order.
+            regions.rotate_right(1);
+            // Repeat selections do not print duplicate pages. Keep first occurrence.
+            let mut seen = std::collections::HashSet::new();
+            regions.retain(|r| seen.insert(*r));
+            regions
+        } else {
+            Vec::new()
+        }
+    }
+
     fn preview_cache_key(&self, setup: &PageSetup) -> crate::grid_render_cache::PrintPreviewCacheKey {
         let sheet = self.wb.sheet(self.sheet_idx);
         let extra_fp = sheet_print_objects_fingerprint(sheet)
@@ -1171,7 +1193,7 @@ impl SheetApp {
             sheet.hidden_rows_user.revision(),
             sheet.hidden_cols.revision(),
             sheet.merges_revision() ^ extra_fp,
-            setup.clone(),
+            (setup.clone(), self.print_regions()),
             self.wb.path.clone(),
         )
     }
@@ -1190,7 +1212,11 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|c| c.key == cache_key);
         if !hit {
-            let built = std::sync::Arc::new(paginate(self.wb.sheet(self.sheet_idx), setup));
+            let built = std::sync::Arc::new(paginate_regions(
+                self.wb.sheet(self.sheet_idx),
+                setup,
+                &cache_key.10.1,
+            ));
             let renderer = sheetcore::print::SheetRenderCache::new(&self.wb, self.sheet_idx);
             #[cfg(test)]
             {
@@ -1393,7 +1419,7 @@ impl SheetApp {
         let en = crate::i18n::is_en();
         let opts = self.printer_options();
         let scope = self.print_studio.scope;
-        let sel_rect = self.sel_rect();
+        let regions = self.print_regions();
         let print_range = self.dialogs.page_setup.print_range;
         let preview_page = self.dialogs.page_setup.preview_page;
         let print_from = self.dialogs.page_setup.print_from;
@@ -1408,7 +1434,7 @@ impl SheetApp {
                 &wb_snap,
                 si,
                 scope,
-                sel_rect,
+                &regions,
                 print_range,
                 preview_page,
                 print_from,
@@ -1566,15 +1592,11 @@ impl SheetApp {
         }
         let en = crate::i18n::is_en();
         let path = target.path();
-        let mut wb_snap = self.wb.clone();
+        let wb_snap = self.wb.clone();
         let si = self.sheet_idx;
-        if self.print_studio.scope == 2 {
-            wb_snap.sheets[si]
-                .page
-                .replace_print_area(Some(self.sel_rect()));
-        }
+        let regions = self.print_regions();
         let eff_pdf_page = sheetcore::print::effective_page_setup(&wb_snap, si);
-        let total = paginate(&wb_snap.sheets[si], &eff_pdf_page)
+        let total = paginate_regions(&wb_snap.sheets[si], &eff_pdf_page, &regions)
             .pages
             .len()
             .max(1);
@@ -1611,7 +1633,11 @@ impl SheetApp {
             } else {
                 format!("正在后台导出 PDF {}…", path.display())
             };
-            let scope = crate::output_jobs::PdfScope::Sheet(si, indices);
+            let scope = if regions.is_empty() {
+                crate::output_jobs::PdfScope::Sheet(si, indices)
+            } else {
+                crate::output_jobs::PdfScope::Selection(si, indices, regions)
+            };
             if let Err(msg) = self.app.outputs.start_pdf(self.doc_uid, wb_snap, target, scope, None) {
                 self.status = msg;
             }
@@ -1628,13 +1654,14 @@ impl SheetApp {
                 return;
             }
         };
-        match target.write_export(|stage| sheetcore::print::export_pdf_sheet_with_pack(
+        match target.write_export(|stage| sheetcore::print::export_pdf_areas_with_pack(
             &wb_snap,
             si,
             stage,
             pack,
             wb_snap.path.as_deref(),
             indices.as_deref(),
+            &regions,
         )) {
             Ok(n) => {
                 self.status = if en {
@@ -1715,6 +1742,7 @@ impl SheetApp {
                 wb: self.wb.clone(),
                 sheet_idx: self.sheet_idx,
                 setup: eff_setup,
+                regions: cache_key.10.1,
                 req_page,
             },
         };
@@ -2183,6 +2211,7 @@ impl SheetApp {
         let (layout, ops_cur, total) =
             self.cached_preview_layout_and_ops(&eff_setup, self.dialogs.page_setup.preview_page);
         let page_no = self.dialogs.page_setup.preview_page.min(total - 1);
+        let page_scale = layout.page_scale(page_no);
         let (pw, ph) = layout.page_size;
         let margins = eff_setup.margins;
 
@@ -2297,7 +2326,7 @@ impl SheetApp {
                         });
 
                         // 超越 Excel：智能可读性预警（自动缩放过小时给出友好建议与一键修复）
-                        if layout.scale < 0.65 {
+                        if page_scale < 0.65 {
                             egui::Frame::NONE
                                 .fill(pal.warn_bg)
                                 .stroke(Stroke::new(1.0f32, pal.warn_border()))
@@ -2319,12 +2348,12 @@ impl SheetApp {
                                             egui::RichText::new(if en {
                                                 format!(
                                                     "Scale is {:.0}% — text may be small",
-                                                    layout.scale * 100.0
+                                                    page_scale * 100.0
                                                 )
                                             } else {
                                                 format!(
                                                     "当前缩放 {:.0}%，字号偏小",
-                                                    layout.scale * 100.0
+                                                    page_scale * 100.0
                                                 )
                                             })
                                             .size(12.0)
@@ -3533,14 +3562,14 @@ impl SheetApp {
                             let short_paper = full_paper.split(" (").next().unwrap_or(full_paper);
                             let badge = if left_ui.available_width() >= 180.0 {
                                 if en {
-                                    format!("{full_paper} · Scale {:.0}%", layout.scale * 100.0)
+                                    format!("{full_paper} · Scale {:.0}%", page_scale * 100.0)
                                 } else {
-                                    format!("{full_paper} · 缩放 {:.0}%", layout.scale * 100.0)
+                                    format!("{full_paper} · 缩放 {:.0}%", page_scale * 100.0)
                                 }
                             } else if en {
-                                format!("{short_paper} · Scale {:.0}%", layout.scale * 100.0)
+                                format!("{short_paper} · Scale {:.0}%", page_scale * 100.0)
                             } else {
-                                format!("{short_paper} · 缩放 {:.0}%", layout.scale * 100.0)
+                                format!("{short_paper} · 缩放 {:.0}%", page_scale * 100.0)
                             };
                             left_ui
                                 .add(
@@ -3550,9 +3579,9 @@ impl SheetApp {
                                     .truncate(),
                                 )
                                 .on_hover_text(if en {
-                                    format!("{full_paper} · Print Scale {:.0}%", layout.scale * 100.0)
+                                    format!("{full_paper} · Print Scale {:.0}%", page_scale * 100.0)
                                 } else {
-                                    format!("{full_paper} · 打印缩放 {:.0}%", layout.scale * 100.0)
+                                    format!("{full_paper} · 打印缩放 {:.0}%", page_scale * 100.0)
                                 });
                         }
                         ui.add_space(4.0);
@@ -5539,7 +5568,7 @@ mod tests {
         }
         wb.sheets.push(sh2);
 
-        let plan = build_native_print_plan(&wb, 0, 1, (0, 0, 0, 0), 0, 0, 1, 1, "", false)
+        let plan = build_native_print_plan(&wb, 0, 1, &[], 0, 0, 1, 1, "", false)
             .expect("build plan");
         assert_eq!(plan.media_specs.len(), 2);
         assert_eq!(plan.media_specs[0].paper_code, 9);
@@ -5933,5 +5962,244 @@ mod tests {
                 .header[1],
             "合并利润表"
         );
+    }
+}
+
+// Exercise native page planning and preview without submitting a print job.
+#[cfg(test)]
+#[test] // #1478
+fn print_selection_preview_pages_and_embedded_pdf_keep_both_islands_without_the_gap() {
+    let env = crate::test_env::TestEnv::new("m2x04-print");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, (go, counts)) in [
+        ("A1:B2", [1, 0, 0]),
+        ("A1:F8", [1, 1, 1]),
+        ("A1:B2,E7:F8", [1, 0, 1]),
+        ("E7:F8,A1:B2", [1, 0, 1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut a = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        for (r, c, n) in [(0, 0, 101.), (3, 2, 303.), (6, 4, 505.)] {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                r,
+                c,
+                sheetcore::Cell {
+                    value: sheetcore::Value::Number(n),
+                    formula: None,
+                },
+            );
+        }
+        a.print_studio.printers_requested = true;
+        a.goto_ref_from_dialog(go).unwrap();
+        a.print_studio.scope = 2;
+        let initial = a.wb.sheet(0).page.print_area;
+        let (_, eff) = a.current_studio_effective_setup();
+        let text = |out: &Out| {
+            out.texts
+                .iter()
+                .map(|t| t.text.to_string())
+                .collect::<Vec<_>>()
+        };
+        let (layout, preview, _) = a.cached_preview_layout_and_ops(&eff, 0);
+        let mut seen = text(&preview);
+        for n in 1..layout.pages.len() {
+            seen.extend(text(&a.cached_preview_layout_and_ops(&eff, n).1));
+        }
+        let d = &a.dialogs.page_setup;
+        let plan = build_native_print_plan(
+            &a.wb,
+            a.sheet_idx,
+            a.print_studio.scope,
+            &a.print_regions(),
+            d.print_range,
+            d.preview_page,
+            d.print_from,
+            d.print_to,
+            &a.print_studio.page_range_text,
+            true,
+        )
+        .unwrap();
+        let pages = NativePrintPageStream::new(&a.wb, plan.sheets)
+            .flat_map(|p| text(&p.unwrap().out))
+            .collect::<Vec<_>>();
+        let file = env.path(&format!("areas-{i}.pdf"));
+        a.export_pdf_from_studio_to(&file);
+        let report = sheetcore::pdf_import::inspect_pdf(
+            &std::fs::read(&file).unwrap(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let pdf = report
+            .preview_rows
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for (label, lines) in [("preview", seen), ("pages", pages), ("pdf", pdf)] {
+            let joined = lines.join(" ");
+            let got = ["101", "303", "505"].map(|s| {
+                joined
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|v| *v == s)
+                    .count()
+            });
+            assert_eq!(got, counts, "{go} {label}: {lines:?}");
+        }
+        assert_eq!(a.wb.sheet(0).page.print_area, initial);
+    }
+}
+
+// Exercise native page planning and preview without submitting a print job.
+#[cfg(test)]
+#[test]
+fn changing_only_the_secondary_print_region_invalidates_page_two_but_preserves_page_one() {
+    let env = crate::test_env::TestEnv::new("m2x04-second-page");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.backup_enabled = false;
+    a.doc.collab.auto_share = false;
+    a.print_studio.printers_requested = true;
+    a.print_studio.scope = 2;
+    for (r, c, n) in [(0, 0, 101.), (3, 2, 303.), (6, 4, 505.)] {
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+            r,
+            c,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(n),
+                formula: None,
+            },
+        );
+    }
+    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0)
+        .page
+        .print_area = Some((3, 2, 3, 2));
+    let contains = |out: &Out, n: &str| out.texts.iter().any(|t| t.text.as_str() == n);
+    for (addresses, anchor, other) in [
+        ("A1:B2,E7:F8", "101", "505"),
+        ("A1:B2,C4:D5", "101", "303"),
+        ("C4:D5,A1:B2", "303", "101"),
+        ("E7:F8,A1:B2", "505", "101"),
+    ] {
+        a.goto_ref_from_dialog(addresses).unwrap();
+        let (_, eff) = a.current_studio_effective_setup();
+        let (layout, first, total) = a.cached_preview_layout_and_ops(&eff, 0);
+        assert_eq!(total, 2);
+        let (same, second, _) = a.cached_preview_layout_and_ops(&eff, 1);
+        assert!(std::sync::Arc::ptr_eq(&layout, &same));
+        let regions = a.print_regions();
+        assert_eq!(regions.len(), 2);
+        for (page, area) in regions.iter().enumerate() {
+            let mut single = eff.clone();
+            single.print_area = Some(*area);
+            let single_plan = sheetcore::print::paginate(a.wb.sheet(0), &single);
+            assert_eq!(layout.pages[page], single_plan.pages[0]);
+            assert_eq!(layout.page_scale(page), single_plan.scale);
+        }
+        for needle in ["101", "303", "505"] {
+            assert_eq!(
+                contains(&first, needle),
+                needle == anchor,
+                "{addresses} first"
+            );
+            assert_eq!(
+                contains(&second, needle),
+                needle == other,
+                "{addresses} second"
+            );
+        }
+        let plan = build_native_print_plan(&a.wb, 0, 2, &regions, 2, 0, 1, 1, "2", true).unwrap();
+        let pages = NativePrintPageStream::new(&a.wb, plan.sheets)
+            .map(|p| p.unwrap().out)
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 1);
+        assert!(contains(&pages[0], other));
+        assert!(!contains(&pages[0], anchor));
+        assert_eq!(a.wb.sheet(0).page.print_area, Some((3, 2, 3, 2)));
+    }
+}
+
+// The workbook's primary area can coincide with any of the temporary selections.
+#[cfg(test)]
+#[test]
+fn print_1478_selection_replaces_286_union_in_preview_native_plan_and_pdf() {
+    use crate::test_env::FixtureSheets as _;
+    let env = crate::test_env::TestEnv::new("print-286-1478");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    a.doc.collab.auto_share = false;
+    a.print_studio.printers_requested = true;
+    let sh = a.wb.fixture_sheet_mut(0);
+    for (r, c, amount) in [(0, 0, 101.), (3, 2, 303.), (6, 4, 505.)] {
+        sh.set(r, c, sheetcore::Cell { value: sheetcore::Value::Number(amount), formula: None });
+    }
+    sh.page.replace_print_area(Some((0, 0, 1, 1)));
+    sh.page.print_area_union = vec![(0, 0, 1, 1), (6, 4, 7, 5)];
+    let original = sh.page.clone();
+    let amount = |out: &Out| {
+        let found: Vec<_> = out.texts.iter()
+            .filter_map(|t| t.text.parse::<u32>().ok())
+            .filter(|v| [101, 303, 505].contains(v))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0]
+    };
+    for (i, (scope, address, page, expected)) in [
+        (0, "A1:B2", "", vec![101, 505]),
+        (2, "A1:B2", "", vec![101]),
+        (2, "A1:B2,C4:D5", "", vec![101, 303]),
+        (2, "C4:D5,A1:B2", "2", vec![303, 101]),
+        (0, "A1:B2", "", vec![101, 505]),
+    ].into_iter().enumerate() {
+        a.goto_ref_from_dialog(address).unwrap();
+        a.print_studio.scope = scope;
+        a.dialogs.page_setup.print_range = if page.is_empty() { 0 } else { 2 };
+        a.print_studio.page_range_text = page.to_string();
+        let (_, eff) = a.current_studio_effective_setup();
+        let (_, _, total) = a.cached_preview_layout_and_ops(&eff, 0);
+        let preview: Vec<_> = (0..total)
+            .map(|n| amount(&a.cached_preview_layout_and_ops(&eff, n).1))
+            .collect();
+        assert_eq!(preview, expected, "preview {i}");
+        let plan = build_native_print_plan(
+            &a.wb, 0, scope, &a.print_regions(), a.dialogs.page_setup.print_range,
+            0, 1, 1, page, true,
+        ).unwrap();
+        let native: Vec<_> = NativePrintPageStream::new(&a.wb, plan.sheets)
+            .map(|p| amount(&p.unwrap().out))
+            .collect();
+        let requested = if page.is_empty() { expected } else { vec![101] };
+        assert_eq!(native, requested, "native {i}");
+        let file = env.path(&format!("joint-{i}.pdf"));
+        a.export_pdf_from_studio_to(&file);
+        let report = sheetcore::pdf_import::inspect_pdf(
+            &std::fs::read(&file).unwrap(), &Default::default(), &Default::default(),
+        ).unwrap();
+        assert_eq!(report.total_pages, requested.len(), "PDF page count {i}");
+        assert_eq!(report.pages.len(), requested.len());
+        for (p, wanted) in report.pages.iter().zip(requested) {
+            let found: Vec<_> = p.rows.iter().flatten()
+                .flat_map(|cell| cell.split(|c: char| !c.is_ascii_digit()))
+                .filter_map(|word| word.parse::<u32>().ok())
+                .filter(|v| [101, 303, 505].contains(v))
+                .collect();
+            assert_eq!(found, vec![wanted], "PDF {i} page {}", p.page_index);
+        }
+        assert_eq!(a.wb.sheet(0).page, original);
     }
 }

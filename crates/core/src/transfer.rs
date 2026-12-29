@@ -30,6 +30,18 @@ pub use native::{CopiedNative, NativePlacement};
 /// Inclusive 0-based rectangle `(top_row, left_col, bottom_row, right_col)`.
 pub type Rect = (u32, u32, u32, u32);
 
+/// True only for a complete dimension of a normalized, in-bounds selection.
+/// Row and column work budgets are independent from whole-axis semantics.
+#[inline]
+pub const fn covers_all_rows(top: u32, bottom: u32) -> bool {
+    top == 0 && bottom == MAX_ROWS - 1
+}
+
+#[inline]
+pub const fn covers_all_columns(left: u32, right: u32) -> bool {
+    left == 0 && right == MAX_COLS - 1
+}
+
 /// Copy-time character runs keyed by compact clipboard offsets (after filtering).
 pub type CopiedRuns = crate::model::CellMetadata<(u32, u32), Vec<crate::richtext::RichRun>>;
 
@@ -264,6 +276,65 @@ impl CopiedSpills {
         Some(result)
     }
 
+    /// Project the *same* complete source groups through the already-resolved
+    /// multi-selection. Never bridge a filter gap or merge adjacent replicas.
+    pub fn aligned_multi(
+        &self,
+        target: &MultiPasteTarget,
+        coords: &[Vec<(u32, u32)>],
+    ) -> Option<PasteSpills> {
+        let mut result = PasteSpills::default();
+        if self.is_empty() {
+            return Some(result);
+        }
+        let first = coords.first()?;
+        let (h, w) = (coords.len() as u32, first.len() as u32);
+        if w == 0
+            || target.cell_count() > crate::undo::MAX_DENSE_RECT_KEYS as u64
+            || coords.iter().any(|row| row.len() != first.len())
+            || !coords.windows(2).all(|pair| pair[0][0].0 < pair[1][0].0)
+            || !first.windows(2).all(|pair| pair[0].1 < pair[1].1)
+        {
+            return None;
+        }
+        let copies = target.cell_count() / (u64::from(h) * u64::from(w));
+        if copies == 0 || self.0.len() as u64 * copies > target.cell_count() {
+            return None;
+        }
+        for &group in &self.0 {
+            let (r, c, b, d) = group.rect;
+            let i = coords.binary_search_by_key(&r, |row| row[0].0).ok()?;
+            let j = first.binary_search_by_key(&c, |p| p.1).ok()?;
+            let (dh, dw) = group.shape();
+            let k = i + (dh - 1) as usize;
+            let l = j + (dw - 1) as usize;
+            if coords.get(k)?.get(l)? != &(b, d) {
+                return None;
+            }
+            let compact = (i as u32, j as u32, k as u32, l as u32);
+            let start = result.0.len();
+            for (y, x, end_y, end_x) in target.map_source_rects(&[compact], (h, w), false, None) {
+                // map_source_rects may coalesce a full-height or full-width
+                // tile. Split only on exact multiples of the original shape.
+                if (end_y - y + 1) % dh != 0 || (end_x - x + 1) % dw != 0 {
+                    return None;
+                }
+                for top in (y..=end_y).step_by(dh as usize) {
+                    for left in (x..=end_x).step_by(dw as usize) {
+                        result.0.push(CopiedGroup {
+                            rect: (top, left, top + dh - 1, left + dw - 1),
+                            ..group
+                        });
+                    }
+                }
+            }
+            if (result.0.len() - start) as u64 != copies {
+                return None;
+            }
+        }
+        Some(result)
+    }
+
     pub fn aligned_tail_clears(
         &self,
         plan: &CellTransferPlan,
@@ -287,7 +358,7 @@ impl CopiedSpills {
 
 /// Bound to one accepted internal transfer. A caller must retain every
 /// target coordinate in the write, protection, style and clear sets.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PasteSpills(pub(crate) Vec<CopiedGroup>);
 
 impl PasteSpills {
@@ -1165,7 +1236,7 @@ pub enum RowFilterMode {
     /// `Sheet::hidden_rows` and `Sheet::hidden_rows_user` (Excel/CELLAN paste semantics).
     FilterAndUserWhenFiltered,
     /// Always exclude both `Sheet::hidden_rows` and `Sheet::hidden_rows_user`,
-    /// regardless of whether an AutoFilter is active ("Paste Values to Visible Cells").
+    /// and zero-height rows, even without an active filter ("Paste Values to Visible Cells").
     AllHidden,
 }
 
@@ -1264,53 +1335,82 @@ impl MappedRows {
         None
     }
 
-    /// Map `height` destination rows starting at `start`, ALWAYS skipping both
-    /// filter/outline hidden rows (`sh.hidden_rows`) and manually hidden rows
-    /// (`sh.hidden_rows_user`).
+    /// Map the requested number of visible rows, including explicit and
+    /// default zero-height gaps. A finite selection never expands by itself.
     pub fn from_sheet_anchor_visible(sh: &Sheet, start: u32, height: u32) -> Option<Self> {
         let end = start.checked_add(height.checked_sub(1)?)?;
         if end >= MAX_ROWS {
             return None;
         }
-        if !sh.hidden_rows.intersects_range(start, end)
-            && !sh.hidden_rows_user.intersects_range(start, end)
-        {
-            return Some(Self {
-                runs: vec![RowRun {
-                    logical_start: 0,
-                    phys_start: start,
-                    phys_end: end,
-                }],
-                total_rows: height,
-                filtered: false,
-            });
+        let initial = Self::visible_in_range(sh, start, end, RowFilterMode::AllHidden);
+        if initial.len() == height {
+            return Some(initial);
         }
-        let hidden = HiddenIndices::from_intervals(
-            sh.hidden_rows
-                .intervals()
-                .iter()
-                .chain(sh.hidden_rows_user.intervals())
-                .copied(),
-        );
-        let mut runs = Vec::new();
-        let mut used = 0u32;
-        for (first, last) in hidden.complement_in(start, MAX_ROWS - 1) {
-            let take = (last - first + 1).min(height - used);
-            runs.push(RowRun {
-                logical_start: used,
-                phys_start: first,
-                phys_end: first + take - 1,
-            });
-            used += take;
-            if used == height {
-                return Some(Self {
-                    runs,
-                    total_rows: height,
-                    filtered: true,
-                });
+        let mut rows = Self::visible_in_range(sh, start, MAX_ROWS - 1, RowFilterMode::AllHidden);
+        if rows.len() < height {
+            return None;
+        }
+        let used = rows.runs.partition_point(|run| run.logical_start < height);
+        rows.runs.truncate(used);
+        let last = rows.runs.last_mut()?;
+        last.phys_end = last.phys_start + (height - last.logical_start - 1);
+        rows.total_rows = height;
+        Some(rows)
+    }
+
+    /// Keep positive-height ranges in order. Adjacent positive custom sizes
+    /// describe a single contiguous run even when the physical heights differ.
+    fn sized_rows(sh: &Sheet, first: u32, last: u32) -> Self {
+        if sh.rows.default_size() > 0.0
+            && sh.rows.spans().is_empty()
+            && !sh.hidden_rows.intersects_range(first, last)
+            && !sh.hidden_rows_user.intersects_range(first, last)
+        {
+            return Self::visible_in_range(sh, first, last, RowFilterMode::None);
+        }
+        let mut kept: Vec<(u32, u32)> = Vec::new();
+        let mut add = |lo: u32, hi: u32| {
+            if let Some(prev) = kept.last_mut()
+                && prev.1 + 1 == lo
+            {
+                prev.1 = hi;
+            } else {
+                kept.push((lo, hi));
+            }
+        };
+        let spans = sh.rows.spans();
+        let normal = sh.rows.default_size() > 0.0;
+        let mut collect = |lo: u32, hi: u32| {
+            let mut pos = lo;
+            let i = spans.partition_point(|s| s.end < lo);
+            for span in &spans[i..] {
+                if span.start > hi {
+                    break;
+                }
+                if normal && pos < span.start {
+                    add(pos, span.start - 1);
+                }
+                let end = hi.min(span.end);
+                if span.size > 0.0 {
+                    add(span.start.max(lo), end);
+                }
+                pos = end + 1;
+            }
+            if normal && pos <= hi {
+                add(pos, hi);
+            }
+        };
+        for (a, b) in sh.hidden_rows.complement_in(first, last) {
+            if !sh.hidden_rows_user.intersects_range(a, b) {
+                collect(a, b);
+            } else {
+                for (lo, hi) in sh.hidden_rows_user.complement_in(a, b) {
+                    collect(lo, hi);
+                }
             }
         }
-        None
+        let filtered = kept.as_slice() != [(first, last)];
+        Self::from_intervals_marked(&kept, filtered)
     }
 
     /// Collect all visible physical row intervals within `[r1, r2]` according to `mode`.
@@ -1366,34 +1466,7 @@ impl MappedRows {
                 }
                 Self::from_intervals_marked(&combined, true)
             }
-            RowFilterMode::AllHidden => {
-                let has_filter = sh.hidden_rows.intersects_range(r1, r2);
-                let has_user = sh.hidden_rows_user.intersects_range(r1, r2);
-                if !has_filter && !has_user {
-                    return Self {
-                        runs: vec![RowRun {
-                            logical_start: 0,
-                            phys_start: r1,
-                            phys_end: r2,
-                        }],
-                        total_rows: r2 - r1 + 1,
-                        filtered: false,
-                    };
-                }
-                let filter_vis = if has_filter {
-                    sh.hidden_rows.complement_in(r1, r2)
-                } else {
-                    vec![(r1, r2)]
-                };
-                if !has_user {
-                    return Self::from_intervals_marked(&filter_vis, true);
-                }
-                let mut combined = Vec::with_capacity(filter_vis.len());
-                for (a, b) in filter_vis {
-                    combined.extend(sh.hidden_rows_user.complement_in(a, b));
-                }
-                Self::from_intervals_marked(&combined, true)
-            }
+            RowFilterMode::AllHidden => Self::sized_rows(sh, r1, r2),
         }
     }
 
@@ -2921,6 +2994,19 @@ pub fn resolve_tiling(
     }
     let (sel_r1, sel_c1, sel_r2, sel_c2) = selection;
     let sel_w = sel_c2 - sel_c1 + 1;
+    if !allow_tiling
+        && (sel_r1 != sel_r2 || sel_c1 != sel_c2)
+        && sh.hidden_rows.intersects_range(sel_r1, sel_r2)
+        && MappedRows::visible_in_range(
+            sh,
+            sel_r1,
+            sel_r2,
+            RowFilterMode::FilterAndUserWhenFiltered,
+        )
+        .is_empty()
+    {
+        return TilingOutcome::NoVisibleCells;
+    }
 
     if allow_tiling {
         let vis_sel = MappedRows::visible_in_range(

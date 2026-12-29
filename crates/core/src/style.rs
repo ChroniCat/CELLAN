@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod regions;
+
 /// 单条边的线型和 RGB 颜色。线型编号与 OOXML 名称的映射见 BORDER_NAMES。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct Border {

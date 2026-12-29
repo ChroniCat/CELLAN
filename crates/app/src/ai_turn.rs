@@ -317,6 +317,7 @@ pub(super) struct CompoundPreviewState {
     default_sheet: String,
     sheet_previews: Vec<SheetPatchPreview>,
     overwritten_non_blank_cells: usize,
+    clears_non_blank: bool,
     requires_private_parts_consent: bool,
     risk: RiskLevel,
     summary_parts: Vec<String>,
@@ -6706,6 +6707,7 @@ impl SheetApp {
             default_sheet,
             sheet_previews: Vec::new(),
             overwritten_non_blank_cells: 0,
+            clears_non_blank: false,
             requires_private_parts_consent: false,
             risk,
             summary_parts: Vec::new(),
@@ -6723,6 +6725,8 @@ impl SheetApp {
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
         ctx: &egui::Context,
     ) {
+        // This pair has no wait in between. Do not hold the draft across a background job.
+        let mut projected = None;
         while state.next_op_idx < state.patch.ops.len() {
             let op_idx = state.next_op_idx;
             let op = state.patch.ops[op_idx].clone();
@@ -6736,7 +6740,8 @@ impl SheetApp {
                         let _ = reply.send(Err("单次 edits 数量需在 1..=2000 之间".to_owned()));
                         return;
                     }
-                    let sh = self.wb.sheet(si);
+                    let source = projected.as_ref().unwrap_or(&self.wb);
+                    let sh = source.sheet(si);
                     let mut overwritten = BTreeSet::new();
                     let mut bounds = (u32::MAX, u32::MAX, 0_u32, 0_u32);
                     for edit in edits {
@@ -6754,13 +6759,20 @@ impl SheetApp {
                             && sh.get(r, c).is_some_and(|cell| !cell.is_blank())
                         {
                             overwritten.insert((r, c));
+                            if edit.formula.is_none()
+                                && edit.embed_image_id.is_none()
+                                && (matches!(edit.value, Some(CellInputValue::Empty))
+                                    || matches!(&edit.value, Some(CellInputValue::Text(s)) if s.is_empty()))
+                            {
+                                state.clears_non_blank = true;
+                            }
                         }
                     }
                     state.overwritten_non_blank_cells = state
                         .overwritten_non_blank_cells
                         .saturating_add(overwritten.len());
                     if let Some(spec) = patch_op_to_legacy_tool_spec(&op, Some(&sh.name))
-                        && let Some(prev) = self.build_ai_pending_preview(&spec)
+                        && let Some(prev) = Self::preview_cells_in(source, si, &spec.arguments)
                     {
                         state
                             .sheet_previews
@@ -6937,7 +6949,24 @@ impl SheetApp {
                             });
                         return;
                     }
-                    if let Some(prev) = self.build_ai_pending_preview(&spec) {
+                    if matches!(action, DataOpKind::MergeSame) {
+                        let rect = confirmation::data_bounds(self.wb.sheet(si), rect, "merge_same");
+                        let (preview, removed) = match self.merge_same_preview(si, rect) {
+                            Ok(result) => result,
+                            Err(msg) => {
+                                let _ = reply.send(Err(msg.to_owned()));
+                                return;
+                            }
+                        };
+                        state.overwritten_non_blank_cells =
+                            state.overwritten_non_blank_cells.saturating_add(removed);
+                        state
+                            .summary_parts
+                            .push(format!("按显示值分组，合并将清除 {removed} 个跟随格"));
+                        state
+                            .sheet_previews
+                            .push(ai_pending_preview_to_sheet_patch(preview, sh_name));
+                    } else if let Some(prev) = self.build_ai_pending_preview(&spec) {
                         state
                             .sheet_previews
                             .push(ai_pending_preview_to_sheet_patch(prev, sh_name));
@@ -7054,6 +7083,26 @@ impl SheetApp {
                         state.next_op_idx += 1;
                         continue;
                     };
+                    if matches!(&op, PatchOp::Structure { .. })
+                        && op_idx + 1 < state.patch.ops.len()
+                    {
+                        if !matches!(
+                            state.patch.ops.as_slice(),
+                            [PatchOp::Structure { .. }, PatchOp::SetCells { .. },]
+                        ) {
+                            let _ = reply.send(Err(
+                                "请先单独确认行列调整，再提交后续操作，以核对新的目标区域".into(),
+                            ));
+                            return;
+                        }
+                        match self.project_ai_axis_for_cell_preview(&spec) {
+                            Ok(copy) => projected = Some(copy),
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                                return;
+                            }
+                        }
+                    }
                     match self.stage_ai_workbook_command(&spec) {
                         Ok((lbl, prev)) => {
                             let sh_name = self
@@ -7169,6 +7218,7 @@ impl SheetApp {
             summary,
             risk: state.risk,
             overwritten_non_blank_cells: state.overwritten_non_blank_cells,
+            clears_non_blank: Some(state.clears_non_blank),
             requires_private_parts_consent: state.requires_private_parts_consent,
             sheet_previews: state.sheet_previews,
             captured_revision: WorkbookRevision::from_triple(state.rev_triple),
@@ -7186,7 +7236,7 @@ impl SheetApp {
         &mut self,
         ops: &[&PatchOp],
         label: &str,
-    ) -> Result<(usize, Vec<WrittenCells>), String> {
+    ) -> Result<(usize, JsonValue, Vec<WrittenCells>), String> {
         let mut staged_styles = self.wb.styles.clone();
         let mut pending_styles: std::collections::HashMap<(usize, u32, u32), u16> =
             std::collections::HashMap::new();
@@ -7277,8 +7327,14 @@ impl SheetApp {
             }
         }
 
+        let unique = per_sheet_pos.len();
+        let counts = |n: usize| {
+            json!({
+                "ok": true, "requested": total_cells, "unique_cells": unique, "written": n,
+            })
+        };
         if sheet_order.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok((0, counts(0), Vec::new()));
         }
 
         let mut batches = Vec::with_capacity(sheet_order.len());
@@ -7321,16 +7377,46 @@ impl SheetApp {
             .prepare_sheet_batches(batches, label)
             .map_err(|err| map_tx_err(self, err))?
         else {
-            return Ok((0, Vec::new()));
+            return Ok((0, counts(0), Vec::new()));
         };
         let focus = first_focus.unwrap_or((self.sheet_idx, self.sel.0, self.sel.1));
         // Only swap staged style table after EVERY sheet preflight succeeded.
         let prev_styles = std::mem::replace(&mut self.wb.styles, staged_styles);
-        if let Err(err) = self.commit_sheet_batches(prepared, label, focus) {
-            self.wb.styles = prev_styles;
-            return Err(map_tx_err(self, err));
-        }
-        Ok((total_cells, writtens))
+        let outcome = match self.commit_sheet_batches(prepared, label, focus) {
+            Ok(outcome) if outcome.entry_id != 0 => outcome,
+            Ok(_) => {
+                self.wb.styles = prev_styles;
+                return Ok((0, counts(0), Vec::new()));
+            }
+            Err(err) => {
+                self.wb.styles = prev_styles;
+                return Err(map_tx_err(self, err));
+            }
+        };
+        // Keep only cells changed by this write, not its dependents or retired spill tails.
+        let actual: std::collections::HashSet<_> = outcome
+            .effects
+            .revision_deltas
+            .iter()
+            .map(|d| (d.sheet, d.row, d.col))
+            .chain(
+                outcome
+                    .collab_sync
+                    .rich
+                    .iter()
+                    .map(|d| (d.sheet, d.row, d.col)),
+            )
+            .filter(|key| per_sheet_pos.contains_key(key))
+            .map(|(si, r, c)| (self.wb.sheet(si).identity, r, c))
+            .collect();
+        writtens.retain_mut(|w| {
+            w.keys
+                .retain(|&(r, c)| actual.contains(&(w.sheet_id, r, c)));
+            w.label = format!("写入 {} 个单元格", w.keys.len());
+            w.metadata = counts(w.keys.len());
+            !w.keys.is_empty()
+        });
+        Ok((actual.len(), counts(actual.len()), writtens))
     }
 
     /// Commit `PatchOp::Layout` directly via `MetaEdit` on the live sheet without
@@ -7711,7 +7797,7 @@ impl SheetApp {
                 Err(err) => {
                     let _ = reply.send(Err(err));
                 }
-                Ok((cells_written, mut writtens)) => {
+                Ok((cells_written, counts, mut writtens)) => {
                     let undo_ids = self.undo.ids_since(checkpoint);
                     self.record_confirmed_ai_undo(&undo_ids);
                     for w in &writtens {
@@ -7729,7 +7815,7 @@ impl SheetApp {
                             cells_written,
                             ..Default::default()
                         },
-                        details: json!({"ok": true, "written": cells_written}),
+                        details: counts,
                     };
                     if writtens.len() == 1 {
                         let written = writtens.pop().unwrap();
@@ -7792,7 +7878,21 @@ impl SheetApp {
             orig_turn_view: self.ai.runtime_turn_view,
             suspended_sheet_id: None,
         };
+        // Only the synchronous local part can restore a previous redo
+        // branch. Suspension without a write leaves normal redo available.
+        let origin = (self.doc_uid, self.workspace.wb_epoch);
+        let future = if !single_op && self.net.is_none() && !self.doc.collab.room_lost {
+            self.undo.begin_local_redo_attempt()
+        } else {
+            None
+        };
         self.advance_compound_commit(state, cancel, reply, ctx);
+        if let Some(future) = future {
+            let same = origin == (self.doc_uid, self.workspace.wb_epoch)
+                && self.net.is_none()
+                && !self.doc.collab.room_lost;
+            self.undo.finish_local_redo_attempt(future, same);
+        }
     }
 
     /// Prepares a patch to wait for a background job. Other frames run meanwhile: a colleague's
@@ -7821,12 +7921,12 @@ impl SheetApp {
             match &op {
                 PatchOp::SetCells { .. } => {
                     match self.commit_patch_set_cells_atomic(&[&op], "AI 写入") {
-                        Ok((n, writtens)) => {
+                        Ok((n, counts, writtens)) => {
                             state.stats.cells_written = state.stats.cells_written.saturating_add(n);
                             for w in &writtens {
                                 self.note_ai_written_cells(op_before_rev, w.sheet_id, &w.keys);
                             }
-                            state.last_details = json!({"ok": true, "written": n});
+                            state.last_details = counts;
                         }
                         Err(e) => {
                             let msg = self.fail_compound_patch_state(&state, e);
@@ -8944,6 +9044,10 @@ impl SheetApp {
             state.committed_undo_ids.clone()
         };
         if same_doc && remaining.is_empty() {
+            if state.suspended_sheet_id.is_none() {
+                self.undo
+                    .local_redo_attempt_reverted(&state.committed_undo_ids);
+            }
             self.ai.runtime_turn_view = state.orig_turn_view;
         }
         self.ai.calc_base = None;
@@ -10089,6 +10193,10 @@ mod execution_contract_tests;
 #[cfg(test)]
 #[path = "ai_agent/reorder_receipt_tests.rs"]
 mod reorder_receipt_tests;
+
+#[cfg(test)]
+#[path = "ai_agent/m204_preview.rs"]
+mod m204_preview;
 
 #[cfg(test)]
 mod tests {

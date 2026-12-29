@@ -32,8 +32,15 @@ pub(in crate::ai_sandbox) fn call_args_to_host_request(
             .as_str()
             .ok_or_else(|| format!("keyword argument name must be str, got {}", k.type_name()))?;
         let val = object_ref_to_json(v, true, 0, &mut budget)?;
-        kw_map.insert(key.to_owned(), val);
+        if kw_map.insert(key.to_owned(), val).is_some() {
+            return Err(format!("{name} 重复指定了 {key}"));
+        }
     }
+    super::super::preflight::check_workbook_call(
+        name,
+        pos_args.len(),
+        kw_map.keys().map(String::as_str),
+    )?;
     Ok(HostRequest {
         name: name.to_owned(),
         args: pos_args,

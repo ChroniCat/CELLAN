@@ -1114,6 +1114,19 @@ pub(crate) fn show_scenario<H: WhatIfFormulaHost>(host: &mut H, index: usize) {
         ctx.what_if.scen_msg = ctx.status.clone();
         return;
     }
+    if keys
+        .iter()
+        .any(|&(r, c)| host.cell_in_any_pivot(sheet_index, r, c))
+    {
+        let ctx = host.ctx_mut();
+        *ctx.status = tr(
+            "方案将覆盖透视表结果，未执行",
+            "This scenario would overwrite PivotTable output.",
+        )
+        .into();
+        ctx.what_if.scen_msg = ctx.status.clone();
+        return;
+    }
     let before = host.txn_begin(&keys);
     let deltas = {
         let ctx = host.ctx_mut();

@@ -2998,16 +2998,10 @@ impl SheetApp {
             self.status = tr("源工作表已不存在", "Source worksheet no longer exists").into();
             return;
         };
-        let (_, sc1, _, sc2) = clip.rect;
-        let rows = if let Some(ref sr) = clip.source_rows {
-            sr.len() as u32
-        } else if clip.deferred.is_some() {
-            clip.rect.2 - clip.rect.0 + 1
-        } else {
-            clip.cells.len() as u32
-        };
-        if rows == 0 { return; }
-        let cols = sc2 - sc1 + 1;
+        let (rows, cols) = clip.matrix_dimensions();
+        if rows == 0 || cols == 0 {
+            return;
+        }
         if (rows as u64) * (cols as u64) > 200_000 {
             self.status = "粘贴链接范围过大（最多 20 万格）".into();
             return;
@@ -3054,10 +3048,10 @@ impl SheetApp {
                     return;
                 }
             };
-            if target
-                .physical_rects()
-                .into_iter()
-                .any(|rect| self.rect_overlaps_any_pivot(si, rect))
+            let cuts = target.physical_rects();
+            if cuts
+                .iter()
+                .any(|&rect| self.rect_overlaps_any_pivot(si, rect))
             {
                 self.status = "不能粘贴覆盖数据透视表区域".into();
                 return;
@@ -3098,6 +3092,17 @@ impl SheetApp {
             }
             req.content_cells.sort_unstable();
             req.content_cells.dedup();
+            let dst = self.wb.sheet(si);
+            if let Err(reason) =
+                crate::clipboard::validate_intact_destination_merges(dst, &cuts, true, || {
+                    req.content_cells
+                        .iter()
+                        .any(|&(r, c)| crate::clipboard::is_merge_slave(dst, r, c))
+                })
+            {
+                self.status = reason.into();
+                return;
+            }
             if rich_change {
                 req = req.with_format_cells();
             }
@@ -3161,6 +3166,18 @@ impl SheetApp {
         let keys = dst_rows.keys(c0, c0 + total_cols - 1);
         let mut req = crate::tx_exec::AccessRequirements::for_sheet(si);
         req.content_rects.extend(dst_rows.as_mapped().rects(c0, c0 + total_cols - 1));
+        if let Err(reason) = crate::clipboard::validate_intact_destination_merges(
+            sh,
+            &req.content_rects,
+            true,
+            || {
+                keys.iter()
+                    .any(|&(r, c)| crate::clipboard::is_merge_slave(sh, r, c))
+            },
+        ) {
+            self.status = reason.into();
+            return;
+        }
         let rich_change = !self.wb.sheet(si).rich.is_empty()
             && keys.iter().any(|key| self.wb.sheet(si).rich.contains_key(key));
         req.format_cells = rich_change;
@@ -4097,6 +4114,23 @@ impl SheetApp {
                 c2 = c1 + count.saturating_sub(1);
             } else {
                 r2 = r1 + count.saturating_sub(1);
+                let sh = self.wb.sheet(self.sheet_idx);
+                if count > 0 && sh.hidden_rows.intersects_range(r1, r2) {
+                    let rows = sheetcore::transfer::MappedRows::visible_in_range(
+                        sh,
+                        r1,
+                        sheetcore::sync::MAX_ROWS - 1,
+                        sheetcore::transfer::RowFilterMode::FilterHiddenOnly,
+                    );
+                    if rows.len() < count {
+                        self.set_status_warn(crate::i18n::pick(
+                            "剩余可见行不足，未填充序列。",
+                            "Not enough visible rows to fill the series.",
+                        ));
+                        return;
+                    }
+                    r2 = rows.at(count - 1);
+                }
             }
         }
         let area = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;

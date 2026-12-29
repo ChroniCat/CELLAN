@@ -9912,15 +9912,6 @@ fn save_plain_at(
         .sheets
         .iter()
         .any(|s| s.charts_dirty || !s.deleted_charts.is_empty());
-    if any_chart_edits {
-        anyhow::ensure!(
-            !wb.sheets.iter().any(|s| s.charts.iter().any(|c| {
-                c.part.is_empty() && c.content_dirty
-                    && (c.is_chartex || matches!(c.kind, crate::charts::ChartKind::Unknown))
-            })),
-            "无法完整重建缺少原始文件部件的扩展图表，已保留原件"
-        );
-    }
     // 当绕过 delta（例如仅移动/插入图片、改视图、插单元格图片、或纯改表名）且 Stage 1/2
     // 均无需触碰磁盘包时，推迟 `base -> path` 拷贝：Stage 3 直接透明读取 `restore_base`，
     // 落盘时单遍直接生成 `path`（彻底省去 350+ MiB 先拷贝再重写的双倍写入！）。
@@ -10203,6 +10194,22 @@ fn save_plain_at(
         //   回填的 `ch.part` 并不在 T0 基准包里，必须按新图表插入而非对不存在的部件执行 `replace_chart`。
         if !fresh_base && has_any_charts {
             base_zip_parts = crate::patch::stage_entries(path).into_iter().collect();
+        }
+        // Chart edits always enter this stage. Undo can restore an old part
+        // name even after an adopted deletion removed its XML. Only a real
+        // source can preserve an opaque chart; ordinary charts can be rebuilt.
+        if any_chart_edits {
+            anyhow::ensure!(
+                !wb.sheets.iter().any(|s| s.charts.iter().any(|c| {
+                    (c.is_chartex || matches!(c.kind, crate::charts::ChartKind::Unknown))
+                        && if c.part.is_empty() {
+                            c.content_dirty
+                        } else {
+                            !fresh_base && s.charts_dirty && !base_zip_parts.contains(&c.part)
+                        }
+                })),
+                "无法完整重建缺少原始文件部件的扩展图表，已保留原件"
+            );
         }
 
         // 图表删除、内容改写、锚点移动、引用改写与数据缓存同步（均已阶段感知，与后续表格/CF/DV/外链合并为单次 ZIP 落盘）

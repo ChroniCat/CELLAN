@@ -1,0 +1,2 @@
+app-bin chart_ui::tests::chart_ex_undo_after_saved_delete_refuses_a_missing_original_part
+app-bin chart_ui::tests::unknown_chart_undo_after_saved_delete_refuses_a_missing_original_part

@@ -2538,6 +2538,15 @@ impl SheetApp {
                 return false;
             }
         };
+        self.submit_prepared_chart_move(patch, target_sheet, focus)
+    }
+
+    fn submit_prepared_chart_move(
+        &mut self,
+        patch: sheetcore::canvas_sync::CanvasObjectsPatch,
+        target_sheet: usize,
+        focus: (usize, u32, u32),
+    ) -> bool {
         if self.net.is_some() && !self.doc.collab.room_lost {
             match self.submit_canvas_objects_in_room(patch) {
                 Ok(tx_id) => {
@@ -2635,10 +2644,22 @@ impl SheetApp {
             }
             n += 1;
         };
+        let sheet = Box::new(sheetcore::model::Sheet::new(&name));
+        let patch = match sheetcore::canvas_sync::CanvasObjectsPatch::prepare_move_chart_to_append(
+            &self.wb,
+            src_sheet,
+            ci,
+            &sheet,
+            "移动图表",
+        ) {
+            Ok(patch) => patch,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                return false;
+            }
+        };
         let intent = sheetcore::tx::TxIntent::from_sheet_tab(
-            sheetcore::tx::SheetTabIntent::Append {
-                sheet: Box::new(sheetcore::model::Sheet::new(&name)),
-            },
+            sheetcore::tx::SheetTabIntent::Append { sheet },
         );
         if self
             .execute_local_tx(intent, Some(format!("新建工作表「{name}」")), prev_focus)
@@ -2648,7 +2669,7 @@ impl SheetApp {
             return false;
         }
         let target_sheet = self.wb.sheets.len().saturating_sub(1);
-        self.move_chart_from_sheet(src_sheet, ci, target_sheet, prev_focus)
+        self.submit_prepared_chart_move(patch, target_sheet, prev_focus)
     }
 
     /// 立即从源工作表引用刷新指定图表的系列缓存。
@@ -3134,10 +3155,20 @@ impl SheetApp {
         }
         let sw = draft.style.switch_row_col;
         let n_ser = draft.series.len();
-        self.mutate_chart_at(ci, "图表行列互换", |ch| {
+        if !self.mutate_chart_at(ci, "图表行列互换", |ch| {
             *ch = draft;
             true
-        });
+        }) {
+            return;
+        }
+        if self.net.is_some() && !self.doc.collab.room_lost {
+            self.status = pick(
+                "已请求图表行列互换，等待确认",
+                "Requested chart switch; waiting for confirmation",
+            )
+            .into();
+            return;
+        }
         self.status = if is_en() {
             format!(
                 "Switched to {} ({} series)",
@@ -8621,6 +8652,121 @@ mod tests {
         let disk = xlsx::load(&path).unwrap();
         assert_eq!(disk.sheet(0).charts[0].title, "First");
         assert_eq!(disk.sheet(1).charts[0].title, "Second");
+    }
+
+    // A chart deleted from a saved package and then restored through history
+    // can still carry its original, nonempty part name. Exercise the actual
+    // delete transaction and adopted save, not an artificially detached chart.
+    fn deleted_extension_chart_controls(modern: bool) {
+        use crate::audit_history_tests as h;
+        use sheetcore::xlsx;
+        let env = TestEnv::new("chart-missing-original-part");
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_SAVE_AS", "<cancel>");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures/c19/advanced.xlsx");
+        for save_delete in [false, true] {
+            let path = env.path(&format!("chart-{modern}-{save_delete}.xlsx"));
+            std::fs::copy(&fixture, &path).unwrap();
+            let (idx, part) = if modern {
+                (1usize, "xl/charts/chartEx1.xml")
+            } else {
+                // Only change the plot tag. Keep both the classic external
+                // owner and its companion parts in the original package.
+                let part = "xl/charts/chart1.xml";
+                sheetcore::patch::rewrite_zip_where(
+                    &path,
+                    |entry| entry == part,
+                    |_, bytes| {
+                        let xml = String::from_utf8(bytes).unwrap();
+                        assert!(xml.contains("<c:radarChart>"));
+                        xml.replace("c:radarChart", "c:futureChart").into_bytes()
+                    },
+                ).unwrap();
+                (0, part)
+            };
+            let original = xlsx::read_part(&path, part).unwrap();
+            let sibling = "xl/charts/chartEx2.xml";
+            let other = xlsx::read_part(&path, sibling).unwrap();
+            let mut app = h::open(&path, "Test");
+            app.workspace.has_open_workbook = true;
+            app.workspace.show_start = false;
+            app.app.autosave = false;
+            app.app.prefs.backup_enabled = false;
+            app.app.prefs.autorecover = false;
+            app.doc.collab.auto_share = false;
+            assert!(app.net.is_none());
+            if app.sheet_idx != idx {
+                assert!(app.switch_sheet_view(idx));
+            }
+            let check = |wb: &sheetcore::Workbook| {
+                assert_eq!(wb.sheet(idx).charts.len(), 1);
+                let c = &wb.sheet(idx).charts[0];
+                assert_eq!(c.part, part);
+                assert!(!c.drawing.is_empty());
+                assert_eq!(c.is_chartex, modern);
+                if !modern {
+                    assert!(matches!(c.kind, ChartKind::Unknown));
+                }
+            };
+            check(&app.wb);
+            let depth = app.undo.depth().0;
+            app.delete_chart_at(0);
+            assert!(app.wb.sheet(idx).charts.is_empty(), "{}", app.status);
+            assert_eq!(app.undo.depth().0, depth + 1);
+            if save_delete {
+                h::save(&mut app);
+                assert!(!app.wb.dirty, "{}", app.status);
+                assert!(xlsx::load(&path).unwrap().sheet(idx).charts.is_empty());
+                assert!(xlsx::read_part(&path, part).is_none());
+                assert_eq!(xlsx::read_part(&path, sibling).as_ref(), Some(&other));
+            }
+            let before_undo = std::fs::read(&path).unwrap();
+            assert!(app.apply_undo(false), "{}", app.status);
+            assert_eq!(app.undo.depth().0, depth);
+            check(&app.wb);
+            assert!(app.wb.sheet(idx).charts_dirty);
+            let history = app.undo.depth();
+            h::save(&mut app);
+            let reopened = xlsx::load(&path).unwrap();
+            eprintln!(
+                "part={part}, save_delete={save_delete}, dirty={}, disk={}, status={}",
+                app.wb.dirty, reopened.sheet(idx).charts.len(), app.status,
+            );
+            assert_eq!(app.undo.depth(), history);
+            assert_eq!(xlsx::read_part(&path, sibling).as_ref(), Some(&other));
+            check(&app.wb);
+            if save_delete {
+                assert!(app.wb.dirty, "a missing extension must not be acknowledged");
+                assert!(app.wb.sheet(idx).charts_dirty);
+                assert!(std::fs::read(&path).unwrap() == before_undo);
+                assert!(reopened.sheet(idx).charts.is_empty());
+                assert!(xlsx::read_part(&path, part).is_none());
+                // The rejected write must not consume the user's redo.
+                assert!(app.apply_undo(true), "{}", app.status);
+                assert!(app.wb.sheet(idx).charts.is_empty());
+                assert_eq!(app.undo.depth().0, depth + 1);
+                h::save(&mut app);
+                assert!(!app.wb.dirty, "{}", app.status);
+                assert!(xlsx::load(&path).unwrap().sheet(idx).charts.is_empty());
+                assert!(xlsx::read_part(&path, part).is_none());
+                assert_eq!(xlsx::read_part(&path, sibling).as_ref(), Some(&other));
+            } else {
+                assert!(!app.wb.dirty, "{}", app.status);
+                check(&reopened);
+                assert_eq!(xlsx::read_part(&path, part).as_ref(), Some(&original));
+            }
+        }
+    }
+
+    #[test]
+    fn chart_ex_undo_after_saved_delete_refuses_a_missing_original_part() {
+        deleted_extension_chart_controls(true);
+    }
+
+    #[test]
+    fn unknown_chart_undo_after_saved_delete_refuses_a_missing_original_part() {
+        deleted_extension_chart_controls(false);
     }
 
     fn assert_saved_chart_replay(cross: bool) {

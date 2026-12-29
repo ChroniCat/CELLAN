@@ -597,3 +597,78 @@ fn lookup_rechecks_unmerge_before_submission_and_replans() {
         }
     }
 }
+
+#[test] // #1363
+fn lookup_destination_cannot_be_the_real_anchor_of_the_key() {
+    use sheetcore::Value;
+    let env = TestEnv::new("m2x04-key");
+    env.sc("SC_AUTO_SHARE", "0");
+    for merge in [false, true] {
+        for overwrite in [false, true] {
+            let mut a = SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            a.wb.sheets.push(Sheet::new("Source"));
+            if merge {
+                fill(
+                    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0),
+                    0,
+                    &[&["部门", "工号"], &["E01"], &["", "E02"]],
+                );
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0)
+                    .merge_range(1, 0, 1, 1);
+            } else {
+                fill(
+                    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0),
+                    0,
+                    &[&["部门", "工号"], &["", "E01"], &["", "E02"]],
+                );
+            }
+            fill(
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1),
+                0,
+                &[&["工号", "部门"], &["E01", "财务"], &["E02", "管理"]],
+            );
+            a.open_data_tool("LookupFill");
+            let d = a.dialogs.data.wps_data_dialog.take().unwrap();
+            let mut p = d.lookup.unwrap();
+            p.settle(&a.split_view());
+            p.pair.keys = vec![(1, 0)];
+            p.choose(1, Some(0));
+            p.overwrite = overwrite;
+            p.settle(&a.split_view());
+            let key = if merge { 0 } else { 1 };
+            let before = a.wb.sheet(0).value(1, 0);
+            assert_eq!(a.wb.sheet(0).value(1, key), Value::text("E01"));
+            let expected = if merge { 1 } else { 2 };
+            assert_eq!(
+                p.ready(&a.split_view(), a.wb.sheet(0).identity)
+                    .unwrap()
+                    .filled,
+                expected
+            );
+            a.commit_lookup(d.document, &p).unwrap();
+            assert_eq!(
+                a.wb.sheet(0).value(1, key),
+                Value::text("E01"),
+                "overwrite={overwrite}"
+            );
+            if !merge {
+                assert_eq!(a.wb.sheet(0).value(1, 0), Value::text("财务"));
+            }
+            assert_eq!(a.wb.sheet(0).value(2, 0), Value::text("管理"));
+            assert_eq!(a.undo.depth(), (1, 0));
+            crate::edit_regression_tests::m204_probe_file(
+                &env,
+                &a.wb,
+                &format!("lookup-{merge}-{overwrite}"),
+            );
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).value(1, 0), before);
+            assert_eq!(a.wb.sheet(0).value(1, key), Value::text("E01"));
+        }
+    }
+}

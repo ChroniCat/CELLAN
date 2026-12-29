@@ -25895,21 +25895,133 @@ pub fn eval_formula_seeds_immediate(wb: &mut Workbook, seeds: &[deps::CellKey]) 
     eval_formula_seeds_until(wb, seeds, None, None).unwrap_or(false)
 }
 
+/// A proposed fixed array for data validation. Constant rules only read
+/// their intersections. Formula bounds and computed lists can observe any
+/// other result in the rectangle, so they need the materialized candidate.
+pub struct ProposedCse<'a> {
+    book: &'a Workbook,
+    sheet: usize,
+    area: crate::transfer::Rect,
+    result: Option<FValue>,
+}
+
+impl ProposedCse<'_> {
+    pub fn book(&self) -> &Workbook {
+        self.book
+    }
+
+    pub fn value(&self, r: u32, c: u32) -> Option<crate::Value> {
+        let (top, left, bottom, right) = self.area;
+        if !(top..=bottom).contains(&r) || !(left..=right).contains(&c) {
+            return None;
+        }
+        match &self.result {
+            None => Some(self.book.sheets[self.sheet].value(r, c)),
+            Some(FValue::Array(a)) => Some(store_formula_fvalue(&broadcast_get(
+                &a.data,
+                a.rows,
+                a.cols,
+                (r - top) as usize,
+                (c - left) as usize,
+            ))),
+            Some(scalar) => Some(store_formula_fvalue(scalar)),
+        }
+    }
+}
+
+/// snapshot must already contain the same registered formula as the real
+/// commit. Never pass the live workbook. Incomplete evaluation has no value.
+pub fn preview_proposed_cse(
+    snapshot: &mut Workbook,
+    sheet: usize,
+    area: crate::transfer::Rect,
+    reads_other_cells: bool,
+    deadline: Option<std::time::Instant>,
+) -> Option<ProposedCse<'_>> {
+    let (top, left, bottom, right) = area;
+    let sh = snapshot.sheets.get(sheet)?;
+    if bottom >= crate::sync::MAX_ROWS
+        || right >= crate::sync::MAX_COLS
+        || top > bottom
+        || left > right
+        || !sh.arrays.contains(&(CellRef::new(top, left), area))
+        || sh.formula_of(top, left).is_none_or(is_table_formula)
+    {
+        return None;
+    }
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    if expired() {
+        return None;
+    }
+    let needs_book = reads_other_cells
+        || snapshot.calc_iterate
+        || ((snapshot.calc_pending || snapshot.calc_manual)
+            && snapshot.sheets.iter().any(|s| !s.spill_shapes.is_empty()));
+    let result = if needs_book {
+        // write_back_impl would allocate every tail entry in this rectangle.
+        // A dense projection must stay within the existing interactive cap.
+        let count = (u64::from(bottom - top) + 1) * (u64::from(right - left) + 1);
+        if count > crate::undo::MAX_DENSE_RECT_KEYS as u64
+            || !recalc_selected(snapshot, None, None, deadline, None)
+        {
+            return None;
+        }
+        None
+    } else {
+        normalize_displayed_inputs(snapshot);
+        reset_cycle_cells();
+        let mut calc = Calc::new(snapshot);
+        calc.deadline = deadline;
+        let value = calc.cell_value(sheet, top, left);
+        if calc.aborted {
+            return None;
+        }
+        Some(value)
+    };
+    if expired() {
+        return None;
+    }
+    Some(ProposedCse {
+        book: snapshot,
+        sheet,
+        area,
+        result,
+    })
+}
+
 /// Evaluate a private candidate even in manual mode. Its precedents may
 /// themselves depend on other cells in the batch, so the normal fast scope
 /// (which trusts cached values outside the seed set) is inappropriate here.
 pub(crate) fn evaluate_proposed_formulas(
     snapshot: &mut Workbook,
     targets: &[deps::CellKey],
+    refresh_list_sources: bool,
+    deadline: Option<std::time::Instant>,
 ) -> bool {
+    if refresh_list_sources {
+        return recalc_selected(snapshot, None, None, deadline, None);
+    }
+    if targets.is_empty() {
+        return true;
+    }
     reset_cycle_cells();
-    let results = {
+    let mut results = Vec::with_capacity(targets.len());
+    {
         let mut calc = Calc::new(snapshot);
-        targets.iter().map(|&(si, row, col)| {
-            (si, row, col, calc.cell_value(si, row, col))
-        }).collect()
-    };
+        calc.deadline = deadline;
+        for &(si, r, c) in targets {
+            if calc.check_abort() {
+                return false;
+            }
+            let value = calc.cell_value(si, r, c);
+            if calc.aborted {
+                return false;
+            }
+            results.push((si, r, c, value));
+        }
+    }
     write_dirty_results(snapshot, results)
+        || recalc_selected(snapshot, None, None, deadline, None)
 }
 
 /// 带帧预算的即时公式种子求值（供 UI 主线程提交编辑时防止长区间公式阻塞渲染帧）：

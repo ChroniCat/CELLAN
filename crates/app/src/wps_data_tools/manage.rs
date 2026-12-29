@@ -192,6 +192,19 @@ impl WorkbookStamp {
     }
 }
 
+// Pending only between two clicks. Never infer ownership of a sheet from its name.
+#[derive(PartialEq, Eq)]
+struct DirectoryOverwrite {
+    doc: u64,
+    generation: u64,
+    sheet: u64,
+    revision: u64,
+    hidden: bool,
+    canonical: String,
+    typed: String,
+    sources: Vec<u64>,
+}
+
 /// 「批量管理工作表」弹窗状态。
 pub(super) struct ManagePanel {
     pub tab: ManageTab,
@@ -226,6 +239,7 @@ pub(super) struct ManagePanel {
     // 目录选项
     pub dir_name: String,
     pub dir_replace_existing: bool,
+    overwrite: crate::confirmation::PendingConfirmation<Box<DirectoryOverwrite>>,
     pub dir_insert_first: bool,
     // 缓存与后台导出
     cache_stamp: Option<WorkbookStamp>,
@@ -270,7 +284,8 @@ impl ManagePanel {
             book_title,
             confirm_plaintext_export: false,
             dir_name: DIRECTORY_SHEET_NAME.to_owned(),
-            dir_replace_existing: true,
+            dir_replace_existing: false,
+            overwrite: Default::default(),
             dir_insert_first: true,
             cache_stamp: Some(WorkbookStamp::capture(book)),
             summaries,
@@ -322,6 +337,52 @@ impl ManagePanel {
                 cell_ref: self.cell_ref.clone(),
             },
         }
+    }
+
+    pub(super) fn approve_replacement(
+        &mut self,
+        book: &Workbook,
+        doc: u64,
+        generation: u64,
+        idx: usize,
+    ) -> Result<(), String> {
+        let target = book.sheets.get(idx).ok_or_else(|| {
+            pick(
+                "工作表已变化，请重新预览",
+                "Sheet changed. Review the selection.",
+            )
+            .to_owned()
+        })?;
+        let overwrite = Box::new(DirectoryOverwrite {
+            doc,
+            generation,
+            sheet: target.identity,
+            revision: target.cell_revision(),
+            hidden: target.is_hidden(),
+            canonical: target.name.clone(),
+            typed: self.dir_name.clone(),
+            sources: self.selected_ids_ordered(book),
+        });
+        if self.overwrite.take_matching(&overwrite) {
+            return Ok(());
+        }
+        self.overwrite.request(overwrite);
+        let hidden = if target.is_hidden() {
+            pick("隐藏", "hidden ")
+        } else {
+            ""
+        };
+        Err(if is_en() {
+            format!(
+                "Replace the entire {hidden}sheet “{}”? All existing data will be removed. Click Update again to confirm.",
+                target.name
+            )
+        } else {
+            format!(
+                "将清空并替换整张{hidden}工作表“{}”。确认后请再点一次更新目录。",
+                target.name
+            )
+        })
     }
 
     fn directory_options(&self) -> DirectoryOptions {
@@ -760,6 +821,7 @@ impl ManagePanel {
             ) && next_tab != self.tab
             {
                 self.tab = next_tab;
+                self.overwrite.clear();
                 self.error.clear();
             }
         });
@@ -884,7 +946,8 @@ impl ManagePanel {
         };
 
         let is_destructive =
-            self.tab == ManageTab::Structure && self.structure_action == StructureAction::Delete;
+            self.tab == ManageTab::Structure && self.structure_action == StructureAction::Delete
+                || self.tab == ManageTab::Directory && self.dir_replace_existing;
         let (ok, cancel) = if is_destructive {
             let mut ok_clicked = false;
             let mut cancel_clicked = false;
@@ -2012,7 +2075,10 @@ impl ManagePanel {
                 ui_kit::checkbox(
                     ui,
                     &mut self.dir_replace_existing,
-                    pick("若已存在同名目录表则直接更新", "Update existing directory sheet"),
+                    pick(
+                        "清空同名工作表并重建目录",
+                        "Replace the entire matching sheet with a directory",
+                    ),
                 );
                 ui_kit::checkbox(
                     ui,
@@ -2023,12 +2089,26 @@ impl ManagePanel {
         });
 
         let ids = self.selected_ids_ordered(view.book);
+        if self.overwrite.requested().is_some_and(|x| {
+            !self.dir_replace_existing
+                || x.typed != self.dir_name
+                || x.sources != ids
+                || !view.book.sheets.iter().any(|s| {
+                    s.identity == x.sheet
+                        && s.name == x.canonical
+                        && s.cell_revision() == x.revision
+                        && s.is_hidden() == x.hidden
+                })
+        }) {
+            self.overwrite.clear();
+            self.error.clear();
+        }
         let (rows, replace_index) =
             sheet_manage::preview_directory_rows(view.book, &ids, &self.directory_options());
         let note = if replace_index.is_some() {
             pick(
-                "检测到同名目录表，将在原位置干净重建；包含序号、可点击跳转链接、行列数、非空格数与状态。",
-                "Existing directory sheet will be updated in place with clickable links, dimensions and status.",
+                "替换前请核对实际表名。同名表的现有内容将全部删除。",
+                "Review the final name. Replacement removes all existing data from that sheet.",
             )
         } else {
             pick(
@@ -2257,4 +2337,158 @@ fn paint_color_preset_swatch(
     ui_kit::focus_ring(ui, &resp, rect, 4.0_f32);
     ui_kit::a11y_name(&resp, tip, ui.is_enabled(), Some(active));
     resp.on_hover_text(tip)
+}
+
+#[cfg(test)]
+#[test] // #1447
+fn cleaned_directory_name_is_not_consent_to_replace_existing_sheets() {
+    use sheetcore::{Cell, Sheet, Value, Workbook, formula::recalc_all_force, xlsx};
+    let env = crate::test_env::TestEnv::new("m2x04-index");
+    env.sc("SC_AUTO_SHARE", "0");
+    for hidden in [false, true] {
+        for mode in ["default", "no-replace", "fresh"] {
+            let mut a = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).name = "Detail".into();
+            let mut old = Sheet::new("Index_1");
+            old.hidden = hidden;
+            old.set(
+                6,
+                1,
+                Cell {
+                    value: Value::Number(7100.),
+                    formula: None,
+                },
+            );
+            a.wb.sheets.push(old);
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Empty,
+                    formula: Some("='Index_1'!B7".into()),
+                },
+            );
+            recalc_all_force(&mut a.wb);
+            let mut p = ManagePanel::new(&a.wb, None, "Synthetic".into());
+            p.tab = ManageTab::Directory;
+            p.dir_name = if mode == "fresh" {
+                "Contents".into()
+            } else {
+                "Index/1".into()
+            };
+            if mode == "no-replace" {
+                p.dir_replace_existing = false;
+            }
+            let check = |w: &mut Workbook| {
+                recalc_all_force(w);
+                let old = w.sheets.iter().find(|s| s.name == "Index_1").unwrap();
+                assert_eq!(old.value(6, 1), Value::Number(7100.));
+                assert_eq!(old.hidden, hidden);
+                assert_eq!(
+                    w.sheets
+                        .iter()
+                        .find(|s| s.name == "Detail")
+                        .unwrap()
+                        .value(0, 0),
+                    Value::Number(7100.)
+                );
+            };
+            check(&mut a.wb);
+            let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            let ready = p.readiness(&a.split_view()).is_ok();
+            let result = a.commit_manage(a.doc_uid, &mut p);
+            check(&mut a.wb);
+            if result.is_ok() {
+                assert!(ready);
+                assert_eq!(a.wb.sheets.len(), 3);
+                assert_eq!(a.undo.depth(), (1, 0));
+            } else {
+                assert_ne!(mode, "fresh", "{result:?}");
+                assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+            }
+            let file = env.path(&format!("index-{mode}-{hidden}.xlsx"));
+            xlsx::save_atomic(&file, &a.wb).unwrap();
+            env.retain_xlsx(
+                &format!("04-{}", file.file_stem().unwrap().to_str().unwrap()),
+                &file,
+            );
+            check(&mut xlsx::load(&file).unwrap());
+            if result.is_ok() {
+                assert!(a.apply_undo(false));
+                check(&mut a.wb);
+            }
+        }
+    }
+}
+
+// #1447. Check that a user CAN opt in, but cannot reuse stale consent.
+#[cfg(test)]
+#[test]
+fn directory_overwrite_confirms_the_final_sheet_and_invalidates_old_consent() {
+    use sheetcore::{Cell, Sheet, Value};
+    let env = crate::test_env::TestEnv::new("m2x04-approve-index");
+    env.sc("SC_AUTO_SHARE", "0");
+    for change in ["none", "data", "identity"] {
+        let mut a = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let sample = |n| Cell {
+            value: Value::Number(n),
+            formula: None,
+        };
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).name = "Detail".into();
+        let mut old = Sheet::new("Index_1");
+        old.hidden = true;
+        old.set(6, 1, sample(7100.));
+        a.wb.sheets.push(old);
+        let mut p = ManagePanel::new(&a.wb, None, "Synthetic".into());
+        p.tab = ManageTab::Directory;
+        p.dir_name = "Index/1".into();
+        p.dir_replace_existing = true;
+        let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+        let alert = a.commit_manage(a.doc_uid, &mut p).unwrap_err().to_string();
+        assert!(alert.contains("Index_1"), "{alert}");
+        assert_eq!(a.wb.sheets.len(), 2);
+        assert_eq!(a.wb.sheet(1).value(6, 1), Value::Number(7100.));
+        assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+        if change != "none" {
+            if change == "identity" {
+                let identity = a.wb.sheet(1).identity;
+                let mut another = Sheet::new("Index_1");
+                another.hidden = true;
+                another.set(6, 1, sample(7300.));
+                a.wb.sheets[1] = another;
+                assert_ne!(identity, a.wb.sheet(1).identity);
+            } else {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1).set(
+                    6,
+                    1,
+                    sample(7300.),
+                );
+            }
+            let alert = a.commit_manage(a.doc_uid, &mut p).unwrap_err().to_string();
+            assert!(alert.contains("Index_1"), "{alert}");
+            assert_eq!(a.wb.sheet(1).value(6, 1), Value::Number(7300.));
+            assert_eq!(a.undo.depth(), before.0);
+        }
+        a.commit_manage(a.doc_uid, &mut p).unwrap();
+        assert_eq!(a.wb.sheets.len(), 2);
+        assert_eq!(a.wb.sheet(1).name, "Index_1");
+        assert_eq!(a.wb.sheet(1).value(6, 1), Value::Empty);
+        assert_eq!(a.undo.depth(), (1, 0));
+        assert!(a.apply_undo(false));
+        assert!(a.wb.sheet(1).hidden);
+        assert_eq!(
+            a.wb.sheet(1).value(6, 1),
+            Value::Number(if change == "none" { 7100. } else { 7300. })
+        );
+    }
 }

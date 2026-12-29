@@ -1,0 +1,2 @@
+app-bin edit_regression_tests::m2x04::paste::paste_except_borders_keeps_the_final_merged_comment_pair_single
+app-bin edit_regression_tests::m2x04::paste::paste_except_borders_keeps_the_final_merged_comment_pair_multi

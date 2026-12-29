@@ -770,6 +770,11 @@ fn apply_toggle_totals_on_draft(
         if cell_is_locked(draft, &draft.sheets[sheet], target_row, c) {
             return Err(TablePatchError::LockedCell);
         }
+        if !t.totals_row && draft.sheet(sheet).occupied_for_summary(target_row, c) {
+            return Err(TablePatchError::InvalidRange(
+                "表格下方已有数据，无法追加汇总行，请先移开数据或插入空行",
+            ));
+        }
     }
 
     let sh = &mut draft.sheets[sheet];

@@ -493,6 +493,7 @@ impl std::ops::DerefMut for TrackedEntries {
 pub struct UndoStack {
     done: TrackedEntries,
     undone: Vec<Entry>,
+    pending_local_redo: Option<Box<PendingLocalRedo>>,
     pending_compaction: bool,
     /// 最多保留多少步
     pub limit: usize,
@@ -1379,6 +1380,36 @@ impl NoteUndoEdit {
         self.vm.extend(other.vm);
     }
 
+    /// Call after collecting both sparse diffs. A thread can replace a traditional
+    /// note with exactly the same visible summary, or vice versa. In that case
+    /// the ordinary diff has no entry, but replay still needs the note on both
+    /// sides. Either sheet state supplies it. Never infer it from thread text.
+    pub fn retain_unchanged_note_baselines<'a>(
+        &mut self,
+        mut lookup: impl FnMut(usize, CellRef) -> Option<&'a crate::notes::Note>,
+    ) {
+        let mut needed: HashSet<_> = self.threads.iter()
+            .filter(|(_, _, b, a)| b.is_some() != a.is_some())
+            .map(|(si, pos, ..)| (*si, *pos))
+            .collect();
+        if needed.is_empty() {
+            return;
+        }
+        for &(si, pos, ..) in &self.notes {
+            needed.remove(&(si, pos));
+            if needed.is_empty() {
+                return;
+            }
+        }
+        for &(si, pos, ..) in &self.threads {
+            if needed.remove(&(si, pos))
+                && let Some(note) = lookup(si, CellRef::new(pos.0, pos.1))
+            {
+                self.notes.push((si, pos, Some(note.clone()), Some(note.clone())));
+            }
+        }
+    }
+
     pub fn between_sheet(sheet_idx: usize, before: &Sheet, after: &Sheet) -> Option<Self> {
         if before.notes == after.notes && before.threads == after.threads && before.hyperlinks == after.hyperlinks && before.rich == after.rich
             && before.rich_vm == after.rich_vm {
@@ -1442,6 +1473,7 @@ impl NoteUndoEdit {
                 }
             }
         }
+        out.retain_unchanged_note_baselines(|_, k| before.notes.get(&k));
         (!out.is_empty()).then_some(out)
     }
 
@@ -1589,15 +1621,19 @@ impl NoteUndoEdit {
     pub fn apply(&self, sheets: &mut [Sheet], redo: bool) -> Vec<(usize, crate::sync::SheetMetaKind)> {
         use crate::sync::SheetMetaKind;
         let mut syncs = self.to_meta_sync(redo);
-        let notes: std::collections::HashMap<_, _> = self.notes.iter().map(|(si, pos, before, after)|
-            ((*si, *pos), if redo { after.is_some() } else { before.is_some() })).collect();
+        // One recorded transition per resolved anchor, including an empty source.
+        let notes: std::collections::HashMap<_, _> = self.notes.iter().map(|(si, pos, before, after)| {
+            let (source, target) = if redo { (before, after) } else { (after, before) };
+            ((*si, *pos), (source.as_ref(), target.is_some()))
+        }).collect();
         let mut dirty = std::collections::HashSet::new();
         syncs.retain(|(si, kind)| {
             let Some(sh) = sheets.get_mut(*si) else { return false };
             match kind {
                 SheetMetaKind::Note { row, col, author, text } => {
                     let key = CellRef::new(*row, *col);
-                    if sh.threads.contains_key(&key) { return false; }
+                    let Some(&(source, _)) = notes.get(&(*si, (*row, *col))) else { return false };
+                    if !plain_note_matches(sh, key, source) { return false; }
                     if let Some(text) = text {
                         sh.notes.insert(key, crate::notes::Note { r: *row, c: *col, author: author.clone(), text: text.clone() });
                     } else {
@@ -1607,7 +1643,8 @@ impl NoteUndoEdit {
                 }
                 SheetMetaKind::ThreadChange { row, col, before, after, before_note, legacy_note } => {
                     let key = CellRef::new(*row, *col);
-                    let summary = notes.get(&(*si, (*row, *col))).copied().unwrap_or_else(|| sh.notes.contains_key(&key));
+                    let summary = notes.get(&(*si, (*row, *col)))
+                        .map_or_else(|| sh.notes.contains_key(&key), |&(_, present)| present);
                     if !apply_thread_change(sh, key, before.as_deref(), before_note.as_deref(), after.as_deref(), legacy_note.as_deref(), summary) { return false; }
                 }
                 _ => unreachable!(),
@@ -1689,6 +1726,10 @@ impl NoteUndoEdit {
         *skipped += conflicts.len();
         syncs
     }
+}
+
+fn plain_note_matches(sh: &Sheet, key: CellRef, source: Option<&crate::notes::Note>) -> bool {
+    !sh.threads.contains_key(&key) && sh.notes.get(&key) == source
 }
 
 fn apply_thread_change(
@@ -2016,15 +2057,17 @@ impl MetaEdit {
         let thread_cells: std::collections::HashSet<_> = self.threads.iter().map(|(pos, _, _)| *pos).collect();
         let mut conflicted = std::collections::HashSet::new();
         if !self.notes.is_empty() {
+            let mut applied_plain = false;
             for (pos, before, after) in &self.notes {
                 // A threaded comment and its legacy summary must change together.
                 if thread_cells.contains(pos) { continue; }
-                if sh.threads.contains_key(&CellRef::new(pos.0, pos.1)) {
+                let cref = CellRef::new(pos.0, pos.1);
+                let (source, target) = if redo { (before, after) } else { (after, before) };
+                if !plain_note_matches(sh, cref, source.as_ref()) {
                     conflicted.insert(*pos);
                     continue;
                 }
-                let target = if redo { after } else { before };
-                let cref = CellRef::new(pos.0, pos.1);
+                applied_plain = true;
                 match target {
                     Some(n) => {
                         sh.notes.insert(cref, n.clone());
@@ -2052,8 +2095,10 @@ impl MetaEdit {
                     }
                 }
             }
-            sh.notes_dirty = true;
-            sh.bump_display_style_revision();
+            if applied_plain {
+                sh.notes_dirty = true;
+                sh.bump_display_style_revision();
+            }
         }
         if !self.threads.is_empty() {
             let note_targets: std::collections::HashMap<_, _> = self.notes.iter()
@@ -2402,6 +2447,48 @@ impl ArrayEdit {
             plan.after.clone_from(&plan.before);
         }
         Ok(plan)
+    }
+
+    /// Re-entering an uncalculated array can leave the entire write unchanged.
+    /// Match the stored cache as well as the input. A calculated result, another
+    /// owner, or anything else that clear_cells_rect would retire needs history.
+    pub fn matches_pending_cse(
+        &self,
+        sh: &Sheet,
+        rect: crate::transfer::Rect,
+        cell: &Cell,
+    ) -> bool {
+        let (r, c, bottom, right) = rect;
+        let anchor = CellRef::new(r, c);
+        if self.before != self.after
+            || !self.after.contains(&(anchor, rect))
+            || cell.formula.is_none()
+            || sh.authored_input(r, c).as_deref() != Some(cell)
+            || sh.iter_rect_views(rect).any(|(p, _)| p != anchor)
+        {
+            return false;
+        }
+        let in_area = |y, x| (r..=bottom).contains(&y) && (c..=right).contains(&x);
+        let inside = |k: &CellRef| in_area(k.row, k.col);
+        !sh.rich.keys().any(|&(y, x)| in_area(y, x))
+            && !sh.rich_vm.keys().any(inside)
+            && !sh.overwritten_vm.keys().any(inside)
+            && !sh.declared_dynamic_formulas.iter().any(inside)
+            && !sh.spill_shapes.iter().any(|(key, &shape)| {
+                inside(key) && (*key != anchor || shape != (bottom - r + 1, right - c + 1))
+            })
+            && !sh.spilled.iter().any(inside)
+    }
+
+    /// Install a Ctrl+Shift+Enter edit planned by plan_registration.
+    /// Candidate validation and the live commit share this order. In
+    /// particular, an unchanged dynamic expression still changes owner.
+    pub fn write_cse(&self, sh: &mut Sheet, rect: crate::transfer::Rect, cell: Cell) {
+        debug_assert!(self.after.contains(&(CellRef::new(rect.0, rect.1), rect)));
+        debug_assert!(cell.formula.is_some());
+        sh.clear_cells_rect(rect.0, rect.1, rect.2, rect.3);
+        sh.set(rect.0, rect.1, cell);
+        self.install(sh);
     }
 
     /// A write owns the complete input footprint, including explicit blanks
@@ -9791,6 +9878,10 @@ impl CowBatchAction {
                 }
             }
         }
+        // An array change makes every masked cell/style and axis check atomic.
+        // Later, an independent annotation or standalone run outside that mask
+        // may be skipped. It cannot undo the cells we have already restored.
+        let array_cells_replayed = applied.skipped == 0;
         if !self.cell_rich.is_empty() {
             let mut excluded_rich = std::collections::HashSet::new();
             let mut rich_changed = false;
@@ -9870,7 +9961,7 @@ impl CowBatchAction {
         }
         if let Some(arr) = &self.arrays
             && arrays_changed
-            && applied.skipped == 0
+            && array_cells_replayed
         {
             let before_arr = sheets.get(arr.sheet).map(|s| s.arrays.clone());
             arr.apply(sheets, redo, &mut applied.touched);
@@ -12010,11 +12101,108 @@ fn restore_structure(
     Some((touched, total))
 }
 
+/// A synchronous attempt can roll back by undoing just its own entries.
+/// Keep the former redo entries owned by this stack but out of ordinary replay.
+struct PendingLocalRedo {
+    entries: Vec<Entry>,
+    prefix: Vec<u64>,
+    first_id: u64,
+    before: u64,
+    rolled_back_at: Option<u64>,
+    bytes: u128,
+}
+
+/// The former top ID is process-unique. Do not retain this across a frame,
+/// suspend a background job with it, or attach it to another workbook.
+#[must_use = "finish the local attempt before returning to the event loop"]
+pub struct LocalRedoAttempt(u64);
+
+impl UndoStack {
+    /// Only used for a synchronous compound edit which can roll back normally.
+    /// Moving the vector preserves compact entries, images and group IDs.
+    pub fn begin_local_redo_attempt(&mut self) -> Option<LocalRedoAttempt> {
+        if self.site != 0 || self.pending_local_redo.is_some() {
+            return None;
+        }
+        let top = self.undone.last()?.id();
+        let bytes = self
+            .undone
+            .iter()
+            .map(|e| e.stamp().payload_bytes as u128)
+            .sum();
+        self.pending_local_redo = Some(Box::new(PendingLocalRedo {
+            prefix: self.done.iter().map(Entry::id).collect(),
+            first_id: self.checkpoint(),
+            before: self.recorded_steps,
+            rolled_back_at: None,
+            bytes,
+            entries: std::mem::take(&mut self.undone),
+        }));
+        Some(LocalRedoAttempt(top))
+    }
+
+    /// Call only after rollback_internal_ai_commits fully undid and discarded
+    /// the failed attempt. A later write or a partial rollback invalidates this.
+    pub fn local_redo_attempt_reverted(&mut self, ids: &[u64]) {
+        if self.site != 0 || ids.is_empty() || !self.undone.is_empty() {
+            return;
+        }
+        let Some(old) = self.pending_local_redo.as_mut() else {
+            return;
+        };
+        let count = self.recorded_steps.wrapping_sub(old.before);
+        if count == ids.len() as u64
+            && ids.iter().all(|id| *id >= old.first_id)
+            && ids.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            old.rolled_back_at = Some(self.recorded_steps);
+        }
+    }
+
+    pub fn finish_local_redo_attempt(&mut self, attempt: LocalRedoAttempt, same_local_doc: bool) {
+        if self
+            .pending_local_redo
+            .as_ref()
+            .and_then(|p| p.entries.last())
+            .map(Entry::id)
+            != Some(attempt.0)
+        {
+            return;
+        }
+        let Some(old) = self.pending_local_redo.take() else {
+            return;
+        };
+        if same_local_doc
+            && self.site == 0
+            && self.undone.is_empty()
+            && (old.before == self.recorded_steps
+                || old.rolled_back_at == Some(self.recorded_steps))
+            && self
+                .done
+                .iter()
+                .map(Entry::id)
+                .eq(old.prefix.iter().copied())
+        {
+            self.undone = old.entries;
+            self.enforce_budget(HISTORY_PAYLOAD_BUDGET, BudgetAnchor::UndoneTop);
+        } else {
+            Self::offload_drop_entries(old.entries);
+        }
+    }
+
+    fn discard_pending_local_redo(&mut self) {
+        if let Some(old) = self.pending_local_redo.take() {
+            Self::offload_drop_entries(old.entries);
+        }
+    }
+}
+
 impl Default for UndoStack {
     fn default() -> Self {
         Self {
             done: TrackedEntries::default(),
             undone: Vec::new(),
+            pending_local_redo: None,
             pending_compaction: false,
             limit: 200,
             site: 0,
@@ -13369,12 +13557,16 @@ impl UndoStack {
         }
     }
 
-    /// Total accounted retained payload bytes across both `done` (undo) and `undone` (redo) stacks.
+    /// Retained bytes across undo, redo and a temporarily held redo branch.
     pub fn total_payload_bytes(&self) -> usize {
+        let held = self
+            .pending_local_redo
+            .as_ref()
+            .map_or(0, |p| p.bytes.min(usize::MAX as u128) as usize);
         self.done
             .iter()
             .chain(&self.undone)
-            .fold(0usize, |acc, e| acc.saturating_add(e.stamp().payload_bytes))
+            .fold(held, |acc, e| acc.saturating_add(e.stamp().payload_bytes))
     }
 
     /// Enforce entry-count `limit` and combined `done_bytes + undone_bytes <= budget`.
@@ -13398,6 +13590,14 @@ impl UndoStack {
             .map(|e| u128::from(e.stamp().payload_bytes as u64))
             .sum();
         let cap = u128::from(budget as u64);
+        // History limits still win. A provisional redo branch may not
+        // displace current history or survive an accounting overflow.
+        if self.pending_local_redo.as_ref().is_some_and(|old| {
+            old.entries.len().saturating_add(self.undone.len()) > limit
+                || (total > 0 && total.saturating_add(old.bytes) > cap)
+        }) {
+            self.discard_pending_local_redo();
+        }
         if total <= cap {
             return;
         }
@@ -16940,6 +17140,7 @@ impl UndoStack {
     }
 
     pub fn clear(&mut self) {
+        self.discard_pending_local_redo();
         self.pending_compaction = false;
         self.last_filter_adv_explicit = false;
         self.last_atomic_refused = false;
@@ -17736,6 +17937,128 @@ mod tests {
             assert_eq!(wb.sheets[0].style_of(r, 0), expected_after.sheets[0].style_of(r, 0));
         }
         assert_eq!(wb.sheets[1].get(0, 0), expected_after.sheets[1].get(0, 0));
+    }
+
+    #[test]
+    fn pending_local_redo_charges_budget_and_requires_full_rollback_on_the_same_stack() {
+        for mode in [
+            "noop",
+            "rollback",
+            "partial",
+            "new_edit",
+            "budget",
+            "site",
+            "different",
+            "history_limit",
+        ] {
+            let mut w = wb();
+            // edit() captures an existing input.
+            for row in 1..=3 {
+                w.sheets[0].set(
+                    row,
+                    0,
+                    Cell {
+                        value: crate::Value::Number(row as f64),
+                        formula: None,
+                    },
+                );
+            }
+            let mut h = UndoStack::new();
+            h.push(edit(&mut w, 0, 0, 10.0));
+            h.push(edit(&mut w, 1, 0, 123.0));
+            let prior = h.top_undo_id().unwrap();
+            assert!(h.undo(&mut w.sheets, |_, _, _, _| true).is_some());
+            assert_eq!(h.top_redo_id(), Some(prior));
+            let before = h.total_payload_bytes();
+            assert!(before > 0);
+            let key = h.begin_local_redo_attempt().unwrap();
+            assert!(h.begin_local_redo_attempt().is_none());
+            assert!(!h.can_redo());
+            assert_eq!(h.total_payload_bytes(), before);
+            match mode {
+                "noop" => {}
+                "site" => {
+                    h.set_site(2);
+                    h.set_site(0);
+                }
+                _ => {
+                    if mode == "history_limit" {
+                        h.limit = 1;
+                    }
+                    h.push(edit(&mut w, 2, 0, 8.0));
+                    let step = h.top_undo_id().unwrap();
+                    assert!(h.total_payload_bytes() > before || mode == "history_limit");
+                    if mode == "budget" {
+                        h.enforce_budget(0, BudgetAnchor::DoneTop);
+                        assert!(h.pending_local_redo.is_none());
+                        assert_eq!(h.top_undo_id(), Some(step));
+                    }
+                    assert!(h.undo(&mut w.sheets, |_, _, _, _| true).is_some());
+                    h.discard_redo_entries_by_ids(&[step]);
+                    if mode != "partial" {
+                        h.local_redo_attempt_reverted(&[step]);
+                    }
+                    if mode == "new_edit" {
+                        h.push(edit(&mut w, 3, 0, 99.0));
+                    }
+                }
+            }
+            h.finish_local_redo_attempt(key, mode != "different");
+            assert!(h.pending_local_redo.is_none(), "{mode}");
+            if matches!(mode, "noop" | "rollback") {
+                assert_eq!(h.top_redo_id(), Some(prior), "{mode}");
+                assert_eq!(h.total_payload_bytes(), before);
+                assert!(h.redo(&mut w.sheets, |_, _, _, _| true).is_some());
+                assert_eq!(w.sheet(0).value(1, 0), crate::Value::Number(123.0));
+            } else {
+                assert!(!h.can_redo(), "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_note_and_thread_summary_preserve_the_traditional_side_of_replay() {
+        use crate::notes::{ThreadEntry, ThreadedComment};
+        let key = CellRef::new(4, 0);
+        let thread = ThreadedComment {
+            r: key.row,
+            c: key.col,
+            resolved: false,
+            entries: vec![ThreadEntry {
+                id: "{00231111-7788-4466-9988-444422221111}".into(),
+                author: "demo".into(),
+                timestamp: "2026-01-02T00:00:00Z".into(),
+                text: "winner".into(),
+            }],
+        };
+        let summary = thread.summary_note();
+        let mut plain = wb();
+        plain.sheets[0].notes.insert(key, summary.clone());
+        let mut discussion = plain.clone();
+        discussion.sheets[0].threads.insert(key, thread.clone());
+        for reverse in [false, true] {
+            let (before, after) = if reverse {
+                (&discussion, &plain)
+            } else {
+                (&plain, &discussion)
+            };
+            let edit = NoteUndoEdit::between_sheet(0, &before.sheets[0], &after.sheets[0]).unwrap();
+            let mut live = after.clone();
+            for redo in [false, true] {
+                let sync = edit.apply(&mut live.sheets, redo);
+                assert_eq!(sync.len(), 1);
+                let expected = if redo { after } else { before };
+                assert_eq!(live.sheets[0].notes, expected.sheets[0].notes);
+                assert_eq!(live.sheets[0].threads, expected.sheets[0].threads);
+            }
+            let mut stale = plain.clone();
+            let mut replacement = summary.clone();
+            replacement.text = "edited later".into();
+            stale.sheets[0].notes.insert(key, replacement.clone());
+            assert!(edit.apply(&mut stale.sheets, !reverse).is_empty());
+            assert_eq!(stale.sheets[0].notes.get(&key), Some(&replacement));
+            assert!(stale.sheets[0].threads.is_empty());
+        }
     }
 
     #[test]

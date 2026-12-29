@@ -465,7 +465,15 @@ impl CleanPanel {
                         .map(CleanPlan::InsertRows)
                 }
                 PlanSpec::Delete(req) => {
-                    row_col_clean::plan_delete_rows(&book, sheet, req, &cancelled)
+                    let runs = (rects_owned.len() > 1)
+                        .then(|| crate::ctx_menu_ops::selected_axis_intervals(&rects_owned, false));
+                    row_col_clean::plan_delete_rows_in_intervals(
+                        &book,
+                        sheet,
+                        req,
+                        runs.as_deref(),
+                        &cancelled,
+                    )
                         .map(CleanPlan::DeleteRows)
                 }
             }
@@ -1458,4 +1466,78 @@ fn preview_aba_retries_cancelled_delete_rows() {
     };
     assert_eq!(current.intervals, expected);
     assert_eq!(a.undo.depth(), (0, 0));
+}
+
+#[cfg(test)]
+#[test] // #1439
+fn multi_area_zero_row_cleanup_does_not_fill_the_gap_between_selections() {
+    use sheetcore::{Cell, Value, Workbook, xlsx};
+    let env = crate::test_env::TestEnv::new("m2x04-clean-gap");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (reverse, multi) in [(false, false), (false, true), (true, true)] {
+        let ctx = eframe::egui::Context::default();
+        let mut a = crate::SheetApp::new_with_context(&ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        for i in 1..=22 {
+            let n = |x| Cell {
+                value: Value::Number(x),
+                formula: None,
+            };
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                i,
+                0,
+                n(if matches!(i, 3 | 9 | 11 | 16) { 0. } else { 1. }),
+            );
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                i,
+                1,
+                n(if i == 11 { 7011. } else { 100. + f64::from(i) }),
+            );
+        }
+        let (x, y) = ((1, 0, 7, 0), (14, 0, 19, 0));
+        crate::cell_shift_band_tests::select(&mut a, if reverse { y } else { x });
+        if multi {
+            a.doc.view.extra_sel.push(if reverse { x } else { y });
+            a.doc.view.bump_extra_sel_rev();
+        }
+        a.ribbon_action("RowColClean", &ctx);
+        let mut d = a.dialogs.data.wps_data_dialog.take().unwrap();
+        let p = d.clean.as_mut().unwrap();
+        let rects = a.sel_rects();
+        p.settle(&a.split_view(), 0, a.sel, &rects);
+        p.mode = CleanMode::DeleteRows;
+        p.delete_col = 0;
+        p.delete_cond = DeleteCondKind::ColZero;
+        p.delete_skip_header = false;
+        p.settle(&a.split_view(), 0, a.sel, &rects);
+        let snapshot = |w: &Workbook| (1..=22).map(|r| w.sheet(0).value(r, 1)).collect::<Vec<_>>();
+        let before = snapshot(&a.wb);
+        let mut expected = before.clone();
+        if multi {
+            expected.remove(15);
+        }
+        expected.remove(2);
+        expected.resize(22, Value::Empty);
+        let CleanPlan::DeleteRows(plan) = p.ready(&a.split_view(), 0, a.sel, &rects).unwrap()
+        else {
+            panic!("expected row deletion");
+        };
+        assert_eq!(plan.matched_rows, if multi { 2 } else { 1 });
+        a.commit_clean(d.document, p).unwrap();
+        assert_eq!(snapshot(&a.wb), expected);
+        let file = env.path(&format!("clean-{reverse}-{multi}.xlsx"));
+        xlsx::save_atomic(&file, &a.wb).unwrap();
+        env.retain_xlsx(
+            &format!("04-{}", file.file_stem().unwrap().to_str().unwrap()),
+            &file,
+        );
+        assert_eq!(snapshot(&xlsx::load(&file).unwrap()), expected);
+        assert_eq!(a.undo.depth(), (1, 0));
+        assert!(a.apply_undo(false));
+        assert_eq!(snapshot(&a.wb), before);
+    }
 }

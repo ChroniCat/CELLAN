@@ -705,23 +705,6 @@ pub(crate) fn replace_comment_text_at_opts(
     if !host.comment_write_preflight_on(sheet, &[(r, c)], "替换批注") {
         return Err(host.ctx_mut().status.clone());
     }
-    {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet_mut(sheet);
-        if let Some(ref n) = new_note
-            && note_changed
-        {
-            sh.notes.insert(key, n.clone());
-            sh.notes_dirty = true;
-        }
-        if let Some(ref tc) = new_thread
-            && thread_changed
-        {
-            sh.threads.insert(key, tc.clone());
-            sh.threads_dirty = true;
-        }
-        sh.bump_display_style_revision();
-    }
     let synced = if thread_changed {
         host.broadcast_thread_change(
             sheet,
@@ -738,48 +721,32 @@ pub(crate) fn replace_comment_text_at_opts(
         true
     };
     if !synced {
-        {
-            let ctx = host.ctx_mut();
-            let sh = ctx.wb.sheet_mut(sheet);
-            match old_note {
-                Some(n) => {
-                    sh.notes.insert(key, n);
-                }
-                None => {
-                    sh.notes.remove(&key);
-                }
-            }
-            match old_thread {
-                Some(tc) => {
-                    sh.threads.insert(key, tc);
-                }
-                None => {
-                    sh.threads.remove(&key);
-                }
-            }
-            sh.bump_display_style_revision();
-        }
-        let err = format!("{} 的批注替换未能同步到协作成员，已撤回本地修改", cell_name(r, c));
+        let err = format!(
+            "{} 的批注替换未能同步到协作成员，已保留原批注",
+            cell_name(r, c)
+        );
         *host.ctx_mut().status = err.clone();
         return Err(err);
     }
+    let edit = sheetcore::undo::MetaEdit {
+        sheet,
+        notes: if note_changed {
+            vec![((r, c), old_note, new_note)]
+        } else {
+            Vec::new()
+        },
+        threads: if thread_changed {
+            vec![((r, c), old_thread, new_thread)]
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
+    host.ctx_mut().wb.apply_accepted_comments(&edit);
     host.commit_meta_tx(
         "替换批注",
         (sheet, r, c),
-        sheetcore::undo::MetaEdit {
-            sheet,
-            notes: if note_changed {
-                vec![((r, c), old_note, new_note)]
-            } else {
-                Vec::new()
-            },
-            threads: if thread_changed {
-                vec![((r, c), old_thread, new_thread)]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        },
+        edit,
         sheetcore::tx::RecalcScope::None,
         false,
         Vec::new(),

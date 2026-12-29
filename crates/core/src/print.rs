@@ -33,12 +33,22 @@ pub struct PageSpan {
     pub cols: (u32, u32),
 }
 
+pub type PrintRect = (u32, u32, u32, u32);
+
+#[derive(Clone, Debug)]
+struct RegionScale {
+    first_page: usize,
+    scale: f32,
+}
+
 /// 分页结果
 #[derive(Clone, Debug)]
 pub struct Layout {
     setup: PageSetup,
+    // Only explicit selections may change scale between areas.
+    region_scales: Vec<RegionScale>,
     pub pages: Vec<PageSpan>,
-    /// 实际缩放（1.0 = 100%）
+    /// 首区实际缩放（1.0 = 100%）。指定页面请使用 page_scale。
     pub scale: f32,
     pub printable: (f32, f32),
     pub page_size: (f32, f32),
@@ -47,6 +57,15 @@ pub struct Layout {
 impl Layout {
     pub fn setup(&self) -> &PageSetup {
         &self.setup
+    }
+
+    pub fn page_scale(&self, page: usize) -> f32 {
+        let n = self.region_scales.partition_point(|r| r.first_page <= page);
+        if n == 0 {
+            self.scale
+        } else {
+            self.region_scales[n - 1].scale
+        }
     }
 }
 
@@ -561,6 +580,36 @@ impl PageContentIndex {
     }
 }
 
+/// Region order comes from the selection. Do not form a bounding rectangle:
+/// intervening data is outside the request. An empty slice keeps regular printing.
+pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect]) -> Layout {
+    let Some((first, rest)) = regions.split_first() else {
+        return paginate(sheet, setup);
+    };
+    let mut scoped = setup.clone();
+    // A selection supersedes the complete saved area, even when its
+    // first member is identical to the workbook's primary print area.
+    scoped.replace_print_area(Some(*first));
+    let mut layout = paginate(sheet, &scoped);
+    if rest.is_empty() {
+        return layout;
+    }
+    // Keep one effective list for page consumers and comment summaries.
+    // Each transient selection is fitted independently. The workbook is unchanged.
+    layout.setup.print_area_union.extend_from_slice(regions);
+    layout.region_scales.reserve(rest.len());
+    for &area in rest {
+        scoped.replace_print_area(Some(area));
+        let mut next = paginate(sheet, &scoped);
+        layout.region_scales.push(RegionScale {
+            first_page: layout.pages.len(),
+            scale: next.scale,
+        });
+        layout.pages.append(&mut next.pages);
+    }
+    layout
+}
+
 /// 分页：按列宽/行高累加，超出可打印区就换页。
 ///
 /// 完整支持：fitToWidth=0(自动)/fitToHeight=0(自动)、行列号表头占位、
@@ -619,6 +668,7 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
         pages.extend(paginate_region(sheet, setup, bounds, printable, scale));
     }
     Layout {
+        region_scales: Vec::new(),
         setup: setup.clone(),
         pages,
         scale,
@@ -925,6 +975,7 @@ pub fn continuous_layout(
     let page_h = (content_h + pad * 2.0).max(16.0);
 
     Layout {
+        region_scales: Vec::new(),
         setup: eff,
         pages: vec![PageSpan {
             rows: (r1, r2),
@@ -5611,7 +5662,8 @@ fn render_page<'a>(
     let setup = &layout.setup;
     let (pw, ph) = layout.page_size;
     let (ml, mr, mt, mb) = margins_pt(setup);
-    let px = layout.scale * 0.75;
+    let page_scale = layout.page_scale(page_index);
+    let px = page_scale * 0.75;
     let span = &layout.pages[page_index];
     let mut out = Out::default();
     out.metric = metric;
@@ -5665,7 +5717,7 @@ fn render_page<'a>(
     let hr1 = sheet.hidden_rows.intervals();
     let hr2 = sheet.hidden_rows_user.intervals();
     let hc = sheet.hidden_cols.intervals();
-    let (hdr_w, hdr_h) = headings_reserve(setup, layout.scale);
+    let (hdr_w, hdr_h) = headings_reserve(setup, page_scale);
     let title_rows_h: f32 = match title_rows {
         Some((ta, tb)) => sum_axis_px(&sheet.rows, hr1, hr2, ta, tb) * px,
         None => 0.0,
@@ -5699,7 +5751,7 @@ fn render_page<'a>(
         };
         let hbd = [180, 188, 198];
         let hfg = [51, 65, 85];
-        let fsz = (8.0 * layout.scale.clamp(0.6, 1.3)).max(5.5);
+        let fsz = (8.0 * page_scale.clamp(0.6, 1.3)).max(5.5);
         // 左上角方格
         out.rects.push((origin_x, grid_top, hdr_w, hdr_h, hbg));
         out.lines.push((origin_x, grid_top, origin_x + hdr_w, grid_top, 0.5, hbd));
@@ -5785,14 +5837,44 @@ fn render_page<'a>(
                 let mut x = grid_x0;
                 for_each_visible_index(&sheet.cols, hc, &[], ca, cb, |c, csz| {
                     let w = csz * px;
-                    draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, y - h, w, h, px, layout.scale, &mut out);
+                    draw_cell(
+                        wb,
+                        sheet,
+                        sheet_idx,
+                        setup,
+                        state,
+                        r,
+                        c,
+                        x,
+                        y - h,
+                        w,
+                        h,
+                        px,
+                        page_scale,
+                        &mut out,
+                    );
                     x += w;
                 });
             }
             let mut x = body_x0;
             for_each_visible_index(&sheet.cols, hc, &[], span.cols.0, span.cols.1, |c, csz| {
                 let w = csz * px;
-                draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, y - h, w, h, px, layout.scale, &mut out);
+                draw_cell(
+                    wb,
+                    sheet,
+                    sheet_idx,
+                    setup,
+                    state,
+                    r,
+                    c,
+                    x,
+                    y - h,
+                    w,
+                    h,
+                    px,
+                    page_scale,
+                    &mut out,
+                );
                 x += w;
             });
             y -= h;
@@ -5807,7 +5889,22 @@ fn render_page<'a>(
             let mut yy = y;
             for_each_visible_index(&sheet.rows, hr1, hr2, span.rows.0, span.rows.1, |r, rsz| {
                 let h = rsz * px;
-                draw_cell(wb, sheet, sheet_idx, setup, state, r, c, x, yy - h, w, h, px, layout.scale, &mut out);
+                draw_cell(
+                    wb,
+                    sheet,
+                    sheet_idx,
+                    setup,
+                    state,
+                    r,
+                    c,
+                    x,
+                    yy - h,
+                    w,
+                    h,
+                    px,
+                    page_scale,
+                    &mut out,
+                );
                 yy -= h;
             });
             x += w;
@@ -5928,7 +6025,7 @@ fn render_page<'a>(
                     w,
                     h,
                     px,
-                    layout.scale,
+                    page_scale,
                     &mut out,
                 );
             }
@@ -5942,7 +6039,22 @@ fn render_page<'a>(
             if let Some(&(_, x, w)) = body_cols.iter().find(|col| col.0 == c)
                 && let Some(view) = display::view_with_merge(wb, sheet, label_row, c, None, None, None, None, visual)
             {
-                draw_view(wb, sheet, sheet_idx, setup, label_row, c, x, y - h, w, h, layout.scale, &view, None, &mut out);
+                draw_view(
+                    wb,
+                    sheet,
+                    sheet_idx,
+                    setup,
+                    label_row,
+                    c,
+                    x,
+                    y - h,
+                    w,
+                    h,
+                    page_scale,
+                    &view,
+                    None,
+                    &mut out,
+                );
             }
         }
     }
@@ -6177,11 +6289,23 @@ pub fn export_pdf_sheet_with_pack(
     source: Option<&Path>,
     page_indices: Option<&[usize]>,
 ) -> Result<usize> {
+    export_pdf_areas_with_pack(wb, sheet_idx, path, pack, source, page_indices, &[])
+}
+
+pub fn export_pdf_areas_with_pack(
+    wb: &Workbook,
+    sheet_idx: usize,
+    path: &Path,
+    pack: PdfFontPack,
+    source: Option<&Path>,
+    page_indices: Option<&[usize]>,
+    regions: &[PrintRect],
+) -> Result<usize> {
     let Some(sheet) = wb.sheets.get(sheet_idx) else {
         anyhow::bail!("没有第 {sheet_idx} 张表");
     };
     let eff_setup = effective_page_setup(wb, sheet_idx);
-    let layout = paginate(sheet, &eff_setup);
+    let layout = paginate_regions(sheet, &eff_setup, regions);
     let total = layout.pages.len();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list.iter().copied().filter(|&i| i < total).collect(),
@@ -6335,6 +6459,73 @@ fn nice_max(v: f64) -> f64 {
 mod wave5_print_tests {
     use super::*;
     use crate::model::{Cell, Sheet, Value};
+
+    #[test]
+    fn saved_286_and_temporary_1478_areas_have_exact_scales_and_end_notes() {
+        let mut wb = Workbook::new_blank();
+        let sh = &mut wb.sheets[0];
+        let primary = (0, 0, 1, 1);
+        let wide = (3, 3, 3, 3);
+        let other = (6, 5, 6, 5);
+        sh.cols.set(3, 1600.0);
+        sh.page.replace_print_area(Some(primary));
+        sh.page.print_area_union = vec![primary, wide];
+        sh.page.fit_to_page = true;
+        sh.page.fit_width = 1;
+        sh.page.fit_height = 0;
+        sh.page.print_comments = 1;
+        for (r, c, text) in [
+            (0, 0, "North"),
+            (1, 0, "Hidden"),
+            (3, 3, "East"),
+            (6, 5, "South"),
+            (5, 4, "Gap"),
+        ] {
+            sh.notes.insert(
+                crate::model::CellRef::new(r, c),
+                crate::notes::Note { r, c, text: text.into(), author: String::new() },
+            );
+        }
+        sh.hidden_rows_user.insert(1);
+        let sh = wb.sheet(0);
+        let saved = sh.page.clone();
+        let isolated = |area| {
+            let mut setup = saved.clone();
+            setup.replace_print_area(Some(area));
+            paginate(sh, &setup)
+        };
+        let normal_scale = isolated(primary).scale;
+        let narrow_scale = isolated(wide).scale;
+        assert!(narrow_scale < normal_scale);
+        let check = |requested: &[PrintRect], expected: &[PrintRect], scales: &[f32]| {
+            let layout = paginate_regions(sh, &saved, requested);
+            assert_eq!(layout.pages.len(), expected.len(), "{requested:?}");
+            assert_eq!(layout.setup().print_areas(), expected);
+            for (page, &area) in expected.iter().enumerate() {
+                assert_eq!(layout.pages[page], isolated(area).pages[0]);
+                assert_eq!(layout.page_scale(page), scales[page]);
+            }
+            let summaries = comment_summary_pages(&wb, 0, &layout);
+            assert_eq!(summaries.len(), 1);
+            for (name, needed) in [
+                ("North", expected.contains(&primary)),
+                ("East", expected.contains(&wide)),
+                ("South", expected.contains(&other)),
+                ("Gap", false),
+                ("Hidden", false),
+            ] {
+                let count = summaries[0].texts.iter().filter(|t| t.text.contains(name)).count();
+                assert_eq!(count, usize::from(needed), "{requested:?}: {name}");
+            }
+            assert_eq!(sh.page, saved);
+        };
+        check(&[], &[primary, wide], &[narrow_scale, narrow_scale]);
+        check(&[primary], &[primary], &[normal_scale]);
+        check(&[primary, other], &[primary, other], &[normal_scale, normal_scale]);
+        check(&[wide, primary], &[wide, primary], &[narrow_scale, normal_scale]);
+        check(&[primary, wide], &[primary, wide], &[normal_scale, narrow_scale]);
+        check(&[], &[primary, wide], &[narrow_scale, narrow_scale]);
+    }
 
     #[test]
     fn pdf_amount_and_date_use_actual_glyph_advances_inside_cell_clips() {

@@ -1469,10 +1469,10 @@ impl SheetApp {
         if let Some(ckind) = submitted_count {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
             action = Some(match ckind {
-                CtxInlineCount::Rows => CtxAct::InsertRowsCount(count_buf.parsed(ckind)),
-                CtxInlineCount::RowsBelow => CtxAct::InsertRowsBelowCount(count_buf.parsed(ckind)),
-                CtxInlineCount::Cols => CtxAct::InsertColsCount(count_buf.parsed(ckind)),
-                CtxInlineCount::ColsRight => CtxAct::InsertColsRightCount(count_buf.parsed(ckind)),
+                CtxInlineCount::Rows => CtxAct::InsertRows,
+                CtxInlineCount::RowsBelow => CtxAct::InsertRowsBelow,
+                CtxInlineCount::Cols => CtxAct::InsertCols,
+                CtxInlineCount::ColsRight => CtxAct::InsertColsRight,
             });
         }
         if let Some(a) = action {

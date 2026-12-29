@@ -1,0 +1,2 @@
+app-bin collaboration::peer_equality_b3_tests::comments_batch_undo_preserves_later_note_and_redoes_only_unchanged_sheet
+app-bin collaboration::peer_equality_b3_tests::ordinary_note_history_checks_body_author_and_absence_then_allows_fresh_edit

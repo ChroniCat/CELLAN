@@ -979,9 +979,12 @@ pub(crate) struct FnWizard {
 fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
     use sheetcore::data_tools::ColMode;
     let mut out = Vec::new();
-    for part in s.split([',', '，']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
+    if s.trim().is_empty() {
+        return None;
+    }
+    for part in s.split([',', '，']).map(str::trim) {
         out.push(match part.to_ascii_lowercase().as_str() {
-            "常规" | "常规格式" | "general" => ColMode::General,
+            "" | "常规" | "常规格式" | "general" => ColMode::General,
             "文本" | "text" => ColMode::Text,
             "日期" | "date" => ColMode::Date,
             "跳过" | "不导入" | "skip" => ColMode::Skip,
@@ -989,6 +992,65 @@ fn parse_col_modes(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
         });
     }
     if out.is_empty() { None } else { Some(out) }
+}
+
+fn split_dialog_options(
+    dlg: &DataDlg,
+    date_system: sheetcore::model::DateSystem,
+) -> Result<sheetcore::data_tools::SplitOpts, String> {
+    let fixed_widths = if dlg.split_fixed {
+        Some(
+            sheetcore::data_tools::parse_fixed_widths(&dlg.widths)
+                .ok_or_else(|| "固定宽度要写正整数，逗号分隔，如 10,20,15".to_owned())?,
+        )
+    } else {
+        None
+    };
+    let destination =
+        if dlg.destination.trim().is_empty() {
+            None
+        } else {
+            Some(SheetApp::parse_addr(dlg.destination.trim()).ok_or_else(|| {
+                format!("目标区域「{}」无效，请写成如 D1", dlg.destination.trim())
+            })?)
+        };
+    let mut chars = dlg.delim.chars().chain(dlg.extra_delims.chars());
+    let delim = match chars.next() {
+        Some(first) => first,
+        None if fixed_widths.is_some() => ',',
+        None => {
+            return Err(i18n::pick(
+                "请至少勾选或输入一个分隔符。",
+                "Select or enter at least one delimiter.",
+            )
+            .into());
+        }
+    };
+    let col_modes = parse_col_modes(&dlg.col_modes);
+    if !dlg.col_modes.trim().is_empty() && col_modes.is_none() {
+        let slot = dlg
+            .col_modes
+            .split([',', '，'])
+            .map(str::trim)
+            .position(|s| !s.is_empty() && parse_col_modes(s).is_none())
+            .unwrap_or(0);
+        return Err(if i18n::is_en() {
+            format!("Unknown column format at position {}.", slot + 1)
+        } else {
+            format!("第 {} 个字段的列格式无法识别", slot + 1)
+        });
+    }
+    Ok(sheetcore::data_tools::SplitOpts {
+        delim,
+        extra_delims: chars.collect(),
+        destination,
+        merge_consecutive: dlg.merge_consecutive && fixed_widths.is_none(),
+        quote: dlg.quote && fixed_widths.is_none(),
+        detect_types: dlg.detect_types,
+        date_system,
+        fixed_widths,
+        col_modes,
+    })
 }
 
 /// 数据验证的警告/信息提示框（Excel 的「是/否/取消」与「确定」）。
@@ -3039,6 +3101,7 @@ impl SheetApp {
                 wiz_pick_time: 0.0,
                 wiz_pick_armed: false,
                 cse_pending: false,
+                reviewed_array: None,
                 fx_expanded: false,
                 fx_bar_height: 82.0,
                 fx_bar_height_manual: false,
@@ -3430,6 +3493,7 @@ impl SheetApp {
                     options_dlg_tab: 0,
                     name_onboarding: None,
                     delete_sheet_confirm: None,
+                    embed_prompt: None,
                 },
             }),
         });
@@ -6666,7 +6730,7 @@ impl SheetApp {
                 return false;
             }
             (if text.is_empty() { Value::Empty } else { Value::Text(text.into()) }, None)
-        } else if let Some(rule) = rule.filter(|r| r.kind == sheetcore::dv::DvKind::List) {
+        } else if rule.is_some_and(|r| r.kind == sheetcore::dv::DvKind::List) {
             // 选项与手输同样解析，13%、日期、1,000 都能参与计算。联动上级例外：下级按原文查找，
             // 转成数值后会变样的选项（001、80%、日期）保留文本。
             let is_parent = sheetcore::cascade_dv::is_cascade_parent_cell(
@@ -6675,24 +6739,30 @@ impl SheetApp {
                 dr,
                 dc,
             );
-            let parsed = self.parse_input_for_cell(self.sheet_idx, dr, dc, v);
+            let parsed = self.plan_input_for_cell(self.sheet_idx, dr, dc, v);
             if is_parent && !v.is_empty() && !parsed.0.with_display_str(|s| s == v) {
                 (Value::Text(v.into()), None)
             } else {
                 parsed
             }
+        } else if rule.is_some() {
+            let Some(planned) = self.plan_column_choice(dr, dc, v) else {
+                return false;
+            };
+            planned
         } else {
-            self.parse_input_for_cell(self.sheet_idx, dr, dc, v)
+            self.plan_input_for_cell(self.sheet_idx, dr, dc, v)
         };
         let cell = Cell {
             value,
             formula: None,
         };
+        let style_id = style_update.map(|(st, quote)| self.wb.styles.intern_with_quote(st, quote));
         match self.commit_single_cell_with_cascade_clear(
             dr,
             dc,
             cell,
-            style_update.map(|(sid, _)| sid),
+            style_id,
             "选择验证下拉值",
         ) {
             Ok((cleared, skipped)) => {
@@ -7044,28 +7114,14 @@ impl SheetApp {
             self.status = "选区内没有可分列的数据".into();
             return;
         };
-        let fixed = if dlg.split_fixed {
-            match sheetcore::data_tools::parse_fixed_widths(&dlg.widths) {
-                Some(w) => Some(w),
-                None => {
-                    self.status = "固定宽度要写正整数，逗号分隔，如 10,20,15".into();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let destination = if dlg.destination.trim().is_empty() {
-            None
-        } else {
-            match Self::parse_addr(dlg.destination.trim()) {
-                Some(rc) => Some(rc),
-                None => {
-                    self.status = format!("目标区域「{}」无效，请写成如 D1", dlg.destination.trim());
-                    return;
-                }
+        let opts = match split_dialog_options(dlg, self.wb.date_system) {
+            Ok(options) => options,
+            Err(message) => {
+                self.status = message;
+                return;
             }
         };
+        let destination = opts.destination;
         // 前置快速检查：以 O(pages) 探测源列实际非空行跨度；每一非空行至少输出 1 列，
         // 避免对稀疏大选区误拒，同时在拆分任何行前立即拦截超 20 万格的满列选区。
         let Some((min_row, max_row)) = sheetcore::data_tools::split_column_non_empty_bounds(
@@ -7097,18 +7153,6 @@ impl SheetApp {
             self.status = "分列展开后超过 20 万格，请分批处理".into();
             return;
         }
-        let extra_delims: Vec<char> = dlg.extra_delims.chars().collect();
-        let opts = sheetcore::data_tools::SplitOpts {
-            delim: dlg.delim.chars().next().unwrap_or(','),
-            extra_delims,
-            destination,
-            merge_consecutive: dlg.merge_consecutive && fixed.is_none(),
-            quote: dlg.quote && fixed.is_none(),
-            detect_types: dlg.detect_types,
-            date_system: self.wb.date_system,
-            fixed_widths: fixed,
-            col_modes: parse_col_modes(&dlg.col_modes),
-        };
         let si = self.sheet_idx;
         if self.wb.sheet(si).hidden_rows.intersects_range(r1, r2) {
             self.status = crate::i18n::pick(
@@ -8197,6 +8241,19 @@ impl SheetApp {
         true
     }
 
+    /// Record F4 only after a real number-format transaction. A filtered
+    /// selection or an unchanged style leaves the previous repeat operation alone.
+    fn apply_repeatable_number_format(&mut self, format: String) -> bool {
+        let before = self.undo.top_undo_id();
+        if !cell_edit_ops::apply_style_uniform(self, |style| style.format.clone_from(&format))
+            || self.undo.top_undo_id() == before
+        {
+            return false;
+        }
+        self.set_repeat_action(RepeatAction::NumberFormat(format));
+        true
+    }
+
     /// 登记「上一步可重复操作」并绑定当前 `doc_gen`：一旦后续发生了未登记的编辑使 `doc_gen` 推进，
     /// 旧动作自动失效，杜绝 F4/Ctrl+Y 错把更早的清除等破坏性操作重演一遍。
     pub(crate) fn set_repeat_action(&mut self, act: RepeatAction) {
@@ -8229,9 +8286,7 @@ impl SheetApp {
             RepeatAction::MergeContents => self.merge_contents(),
             RepeatAction::UnmergeFill => self.unmerge_and_fill(),
             RepeatAction::NumberFormat(fmt) => {
-                let fmt2 = fmt.clone();
-                self.apply_style(move |s| s.format = fmt2.clone());
-                self.set_repeat_action(RepeatAction::NumberFormat(fmt));
+                self.apply_repeatable_number_format(fmt);
             }
             RepeatAction::ToggleBold => self.ribbon_action("Bold", ctx),
             RepeatAction::ToggleItalic => self.ribbon_action("Italic", ctx),
@@ -10250,11 +10305,9 @@ impl SheetApp {
                 return;
             }
             GridShortcutIntent::ApplyNumberFormat { format, label } => {
-                let fmt_s = format.to_string();
-                let fmt_apply = fmt_s.clone();
-                self.apply_style(move |s| s.format = fmt_apply.clone());
-                self.set_repeat_action(RepeatAction::NumberFormat(fmt_s));
-                self.status = format!("已应用{label}");
+                if self.apply_repeatable_number_format(format.to_string()) {
+                    self.status = format!("已应用{label}");
+                }
                 return;
             }
             GridShortcutIntent::DeleteSelectedTextbox => {
@@ -12534,25 +12587,6 @@ impl SheetApp {
         )
     }
 
-    fn broadcast_thread_resolve_meta(
-        &mut self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        seed_root: Option<sheetcore::notes::ThreadEntry>,
-        resolved: bool,
-    ) -> bool {
-        self.send_ordered_sheet_meta(
-            sheet,
-            sheetcore::sync::SheetMetaKind::ThreadResolve {
-                row: r,
-                col: c,
-                seed_root: seed_root.map(Box::new),
-                resolved,
-            },
-        )
-    }
-
     pub(crate) fn broadcast_note_undo_edit(&mut self, edit: &sheetcore::undo::NoteUndoEdit) {
         if self.net.is_none() {
             return;
@@ -13118,6 +13152,14 @@ impl SheetApp {
                 xs.push(x);
                 ys.push(y);
             }
+        }
+        if ys
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(periods as usize))
+            .is_none_or(|rows| rows > sheetcore::sync::MAX_ROWS as usize)
+        {
+            return Err("工作表无法容纳表头、全部历史值和预测期数，请缩小范围或减少期数".into());
         }
         let conf = (confidence_pct.clamp(50, 99) as f64) / 100.0;
         let forced_season = (season_len >= 2).then_some(season_len);
@@ -14896,6 +14938,30 @@ impl SheetApp {
         ok
     }
 
+    pub(crate) fn subtract_cf_selection(
+        cf: &mut sheetcore::cf::CfSheet,
+        cuts: &[(u32, u32, u32, u32)],
+    ) -> bool {
+        let mut any = false;
+        let mut next_blocks = Vec::with_capacity(cf.blocks.len());
+        for mut blk in cf.blocks.drain(..) {
+            let before = blk.ranges.clone();
+            let mut rem = blk.ranges;
+            for &cut in cuts {
+                rem = sheetcore::cf::subtract_rect(&rem, cut);
+            }
+            if rem != before {
+                any = true;
+            }
+            blk.ranges = rem;
+            if !blk.ranges.is_empty() {
+                next_blocks.push(blk);
+            }
+        }
+        cf.blocks = next_blocks;
+        any
+    }
+
     /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
     /// Returns `true` on success or harmless no-op (no CF rules in selection), `false` on rejection/submit failure.
     pub(crate) fn clear_cf(&mut self) -> bool {
@@ -14904,22 +14970,7 @@ impl SheetApp {
         let mut any = false;
         let ok = self.mutate_cf("清除条件格式", |cf| {
             ran = true;
-            let mut next_blocks = Vec::with_capacity(cf.blocks.len());
-            for mut blk in cf.blocks.drain(..) {
-                let before = blk.ranges.clone();
-                let mut rem = blk.ranges;
-                for &cut in &cuts {
-                    rem = sheetcore::cf::subtract_rect(&rem, cut);
-                }
-                if rem != before {
-                    any = true;
-                }
-                blk.ranges = rem;
-                if !blk.ranges.is_empty() {
-                    next_blocks.push(blk);
-                }
-            }
-            cf.blocks = next_blocks;
+            any = Self::subtract_cf_selection(cf, &cuts);
             any
         });
         if ok {
@@ -18245,6 +18296,7 @@ impl SheetApp {
             || self.workspace.tab_close_confirm.is_some()
             || self.editor.merge_pending.is_some()
             || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
+            || self.dialogs.collab_chart_app.embed_prompt.is_some()
             || self.dialogs.collab_chart_app.name_onboarding.is_some()
             || self.app.status_history_open
             || self.app.update_ui.dialog_open
@@ -18396,6 +18448,7 @@ impl SheetApp {
             | ((self.dialogs.data.image_viewer.is_some() as u64) << 5)
             | ((self.interaction.pic_ctx_menu.is_some() as u64) << 6);
         mix(bits3);
+        mix(self.dialogs.collab_chart_app.embed_prompt.is_some() as u64);
         mix(self
             .app
             .non_ai_sidebar()
@@ -18770,6 +18823,7 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         self.account_window(ctx);
         self.name_onboarding_dialog(ctx);
         self.merge_confirm_dialog(ctx);
+        self.embed_prompt_dialog(ctx);
         self.delete_sheet_confirm_dialog(ctx);
         self.about_window(ctx);
         self.help_window(ctx);
@@ -21510,6 +21564,7 @@ impl doc_io::DocIoHost for SheetApp {
             || self.editor.flash_pending.is_some()
             || self.editor.merge_pending.is_some()
             || self.dialogs.collab_chart_app.delete_sheet_confirm.is_some()
+            || self.dialogs.collab_chart_app.embed_prompt.is_some()
             || self.dialogs.collab_chart_app.name_onboarding.is_some()
             || self.workspace.tab_close_confirm.is_some()
     }

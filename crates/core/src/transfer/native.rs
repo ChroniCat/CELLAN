@@ -46,7 +46,7 @@ pub struct CopiedNative {
     ids: Vec<((u32, u32), u32)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NativePlacement {
     assets: NativeAssets,
     // Retain equal bindings too: clears preceding an overlapping copy may detach them.
@@ -54,6 +54,13 @@ pub struct NativePlacement {
 }
 
 impl CopiedNative {
+    fn verify_package(&self, book: &Workbook) -> Result<(), &'static str> {
+        if self.package.is_none() || self.package != book.native_source_revision() {
+            return Err("单元格图片的来源工作簿版本已变化，请重新复制");
+        }
+        Ok(())
+    }
+
     pub fn capture(
         book: &Workbook,
         si: usize,
@@ -118,10 +125,8 @@ impl CellTransferPlan {
         if self.policy.op != TransferOpKind::PasteAll {
             return Ok(NativePlacement::default());
         }
-        if let Some(s) = source
-            && (s.package.is_none() || s.package != book.native_source_revision())
-        {
-            return Err("单元格图片的来源工作簿版本已变化，请重新复制");
+        if let Some(s) = source {
+            s.verify_package(book)?;
         }
         self.native_placement(book, source)
     }
@@ -196,6 +201,71 @@ impl CellTransferPlan {
 }
 
 impl NativePlacement {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    /// Both passes follow the immutable target order used to build the intent.
+    /// A skipped blank must leave any prior binding intact. Never infer a slot
+    /// from an error value, nor copy a handle across package revisions.
+    pub fn for_multi(
+        book: &Workbook,
+        sheet: usize,
+        source: Option<&CopiedNative>,
+        target: &super::MultiPasteTarget,
+        (h, w): (u32, u32),
+        transpose: bool,
+        cells: &[crate::tx::PasteCellWrite],
+    ) -> Result<Self, &'static str> {
+        let dst = book.sheet(sheet);
+        if source.is_none() && dst.rich_vm.is_empty() {
+            return Ok(Self::default());
+        }
+        const BAD: &str = "单元格含无法完整复制的富值，已保留目标区域";
+        if h == 0 || w == 0 || target.cell_count() > MAX_DENSE_RECT_KEYS as u64 {
+            return Err(BAD);
+        }
+        let mut ids = std::collections::HashMap::new();
+        if let Some(src) = source {
+            src.verify_package(book)?;
+            for &((i, j), id) in &src.ids {
+                if i >= h || j >= w || id == 0 {
+                    return Err(BAD);
+                }
+                let key = if transpose { (j, i) } else { (i, j) };
+                ids.insert(key, id);
+            }
+        }
+        let (h, w) = if transpose { (w, h) } else { (h, w) };
+        let mut result = Self {
+            assets: source.map(|s| s.assets.clone()).unwrap_or_default(),
+            writes: Vec::new(),
+        };
+        let mut actual = cells.iter().filter(|p| p.cell.is_some()).peekable();
+        let mut invalid = false;
+        target.for_each_cell(h, w, |r, c, i, j| {
+            let incoming = ids.get(&(i, j)).copied();
+            let Some(write) = actual.next_if(|p| (p.row, p.col) == (r, c)) else {
+                invalid |= incoming.is_some();
+                return;
+            };
+            if incoming.is_some() && !write.cell.as_ref().is_some_and(|cell| {
+                cell.formula.is_none() && matches!(cell.value, crate::Value::Error(_))
+            }) {
+                invalid = true;
+                return;
+            }
+            let old = dst.rich_vm.get(&CellRef::new(r, c)).copied();
+            if old.is_some() || incoming.is_some() {
+                result.writes.push((sheet, (r, c), old, incoming));
+            }
+        });
+        if invalid || actual.next().is_some() {
+            return Err(BAD);
+        }
+        Ok(result)
+    }
+
     pub fn changed(&self) -> bool {
         self.writes.iter().any(|p| p.2 != p.3)
     }
@@ -212,14 +282,9 @@ impl NativePlacement {
         }
     }
 
-    pub fn record_new(&self, dest: &mut NoteUndoEdit) {
-        // PasteRunHistory::finish_native already handles Some -> Some / None.
-        // Snapshot CowBatch, drag and room transactions capture the full map diff.
-        dest.vm.extend(
-            self.writes
-                .iter()
-                .filter(|p| p.2.is_none() && p.3.is_some())
-                .copied(),
-        );
+    /// History captured before the paste has no slot for a new binding.
+    /// Replacements and removals are already part of that capture.
+    pub fn new_bindings(&self) -> impl Iterator<Item = VmChange> + '_ {
+        self.writes.iter().filter(|p| p.2.is_none() && p.3.is_some()).copied()
     }
 }

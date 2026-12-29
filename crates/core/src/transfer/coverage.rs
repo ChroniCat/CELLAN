@@ -11,6 +11,20 @@ pub enum RegionCoverage {
 }
 
 impl RegionCoverage {
+    /// Classify against a single write, normalizing the gesture once. Callers
+    /// that only need a veto can short-circuit without building a result vector.
+    pub(crate) fn by_rectangle(write: Rect) -> impl Fn(Rect) -> Self {
+        let write = ordered(write);
+        move |target| {
+            let target = ordered(target);
+            match intersection(target, write) {
+                None => Self::Disjoint,
+                Some(overlap) if overlap == target => Self::Full,
+                Some(_) => Self::Partial,
+            }
+        }
+    }
+
     fn from_area(area: u128, (top, left, bottom, right): Rect) -> Self {
         let total = (u128::from(bottom - top) + 1) * (u128::from(right - left) + 1);
         debug_assert!(area <= total);
@@ -54,28 +68,18 @@ pub fn region_coverage(
     points: &[(u32, u32)],
     rects: &[Rect],
 ) -> Vec<RegionCoverage> {
-    use RegionCoverage::{Disjoint, Full, Partial};
+    use RegionCoverage::{Disjoint, Full};
     if targets.is_empty() || points.is_empty() && rects.is_empty() {
         return vec![Disjoint; targets.len()];
     }
     // Uniform writes and single cells don't need an index.
     let single = match (points, rects) {
-        ([], [r]) => Some(ordered(*r)),
+        ([], [r]) => Some(*r),
         ([(r, c)], []) => Some((*r, *c, *r, *c)),
         _ => None,
     };
     if let Some(rect) = single {
-        return targets
-            .iter()
-            .map(|&raw| {
-                let t = ordered(raw);
-                match intersection(t, rect) {
-                    None => Disjoint,
-                    Some(overlap) if overlap == t => Full,
-                    Some(_) => Partial,
-                }
-            })
-            .collect();
+        return targets.iter().copied().map(RegionCoverage::by_rectangle(rect)).collect();
     }
 
     let targets: Vec<_> = targets.iter().copied().map(ordered).collect();

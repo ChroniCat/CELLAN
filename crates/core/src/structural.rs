@@ -3545,6 +3545,33 @@ impl CellShift {
         }
     }
 
+    /// Offline empty-ray check after preflight. Reuse the current sheet's
+    /// formula scan from the write/lock check. Other workbooks and room
+    /// operations are handled separately by the command owner.
+    pub fn has_empty_ray_and_no_foreign_targets(&self, wb: &crate::Workbook, si: usize) -> bool {
+        let Some(ray) = self.moving_ray() else {
+            return false;
+        };
+        let Some(sheet) = wb.sheets.get(si) else {
+            return false;
+        };
+        if sheet.iter_rect_views(ray).next().is_some()
+            || sheet.styles.iter_rect(ray).next().is_some()
+            || !sheet.arrays.is_empty()
+            || !sheet.spill_shapes.is_empty()
+            || !sheet.rich_vm.is_empty()
+            || crate::participant::CoordParticipant::any_cell_shift_metadata(wb, si)
+        {
+            return false;
+        }
+        wb.sheets.iter().enumerate().all(|(index, candidate)| {
+            index == si
+                || self
+                    .affected_formula_positions(candidate, &sheet.name)
+                    .is_empty()
+        })
+    }
+
     /// Positions whose formula text this edit rewrites, including references outside the moved band.
     pub fn affected_formula_positions(&self, sheet: &Sheet, target_name: &str) -> Vec<(u32, u32)> {
         let transform = crate::transform::CoordTransform::from_cell_shift(0, self);
@@ -5744,6 +5771,39 @@ pub fn validate_delete_col_intervals_on_workbook(
     }
     if del.slices_array(sh, crate::refs::Axis::Col) {
         return Err("不能更改数组公式的一部分".to_string());
+    }
+    // Scalar deletion also checks whether removing a table criterion would
+    // lose the in-place advanced filter mask. Check the complete command
+    // before applying it. Only steps which can change a later such check
+    // need a projection (the right-to-left order preserves left coordinates).
+    if !sh.hidden_rows.is_empty() {
+        let hits_criterion = |&(lo, hi): &(u32, u32)| {
+            sh.filters().any(|filter| {
+                (lo.max(filter.range.1)..=hi.min(filter.range.3)).any(|col| filter.has_col(col))
+            })
+        };
+        if let Some(last) = coalesced.iter().position(hits_criterion) {
+            let mut projected = None;
+            for (i, &(lo, hi)) in coalesced.iter().enumerate().rev() {
+                let op = Structural::DeleteCols {
+                    at: lo,
+                    n: hi - lo + 1,
+                };
+                let book = projected.as_ref().unwrap_or(wb);
+                crate::transform::CoordTransform::from_structural(sheet, &op)
+                    .preflight(book)
+                    .map_err(|e| e.message().to_owned())?;
+                if i == last {
+                    break;
+                }
+                if projected.is_some()
+                    || hits_criterion(&(lo, hi))
+                    || sh.filters().any(|f| lo <= f.range.1 && hi >= f.range.3)
+                {
+                    apply_structural_wb(projected.get_or_insert_with(|| wb.clone()), sheet, &op);
+                }
+            }
+        }
     }
     Ok(coalesced)
 }

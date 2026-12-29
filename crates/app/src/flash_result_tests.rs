@@ -937,3 +937,156 @@ fn retry_selects_only_flash_results_still_owned_by_the_session() {
         assert!(!selected(2, 0) && !selected(4, 1));
     }
 }
+
+// These fixtures call the Ctrl+E handler and Ctrl+Enter commit path without a physical keyboard.
+#[test]
+fn m204_flash_validates_final_list_formula_in_both_directions() {
+    use sheetcore::dv::{DataValidation, DvKind, DvStyle};
+    let env = TestEnv::new("m204-flash-source");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (list, expr, allow) in [
+        ("=$C$1:$C$1", "=B2+30", false),
+        ("=$C$1:$C$1", "=B2+10", true),
+        ("=$B$4:$B$4", "=B2+30", true),
+        ("=$B$2:$B$2", "=B2+30", false),
+    ] {
+        let ctx = Context::default();
+        let mut a = fixture(&ctx, &["5元", "20元", "30元", "30元"], "5");
+        let s = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+        s.set(
+            0,
+            1,
+            Cell {
+                value: Value::Number(5.),
+                formula: None,
+            },
+        );
+        s.set(
+            0,
+            2,
+            Cell {
+                value: Value::Empty,
+                formula: Some(expr.into()),
+            },
+        );
+        s.dv = vec![DataValidation {
+            kind: DvKind::List,
+            ranges: vec![(2, 1, 2, 1)],
+            f1: list.into(),
+            error_style: DvStyle::Stop,
+            show_error: true,
+            ..Default::default()
+        }];
+        a.recalc_all_and_deps_adaptive();
+        let old = if expr.ends_with("30") { 30. } else { 10. };
+        assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(old));
+        let initial = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+        a.flash_fill_from_shortcut();
+        assert!(a.editor.flash_pending.is_none(), "{}", a.status);
+        let values = |sh: &sheetcore::Sheet| [1, 2, 3].map(|r| sh.value(r, 1));
+        let key = match (list, expr) {
+            ("=$C$1:$C$1", "=B2+30") => 0,
+            ("=$C$1:$C$1", _) => 1,
+            ("=$B$4:$B$4", _) => 2,
+            _ => 3,
+        };
+        crate::edit_regression_tests::m204_probe_file(&env, &a.wb, &format!("flash-{key}"));
+        if allow {
+            assert_eq!(
+                values(a.wb.sheet(0)),
+                [20., 30., 30.].map(Value::Number),
+                "{}",
+                a.status
+            );
+            assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(old + 20.));
+            assert_eq!(a.undo.depth(), (1, 0));
+            a.do_undo(false);
+        } else {
+            assert_eq!(
+                (a.undo.depth(), a.doc_gen, a.wb.dirty),
+                initial,
+                "{list} {expr}"
+            );
+        }
+        assert_eq!(
+            values(a.wb.sheet(0)),
+            [Value::Empty, Value::Empty, Value::Empty]
+        );
+        assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(old));
+    }
+}
+
+#[test]
+fn m204_percent_list_uses_the_proposed_format_without_leaking_rejected_styles() {
+    use sheetcore::{
+        dv::{DataValidation, DvKind, DvStyle},
+        style::CellStyle,
+    };
+    let env = TestEnv::new("m204-percent");
+    env.sc("SC_AUTO_SHARE", "0");
+    for flash in [false, true] {
+        for preset in [false, true] {
+            for valid in [true, false] {
+                let ctx = Context::default();
+                let raw = if valid { "13%" } else { "14%" };
+                let label = format!("税率{raw}");
+                let mut a = fixture(&ctx, &["税率12%", &label, "税率15%"], "12%");
+                let sid = a.wb.styles.intern(CellStyle {
+                    format: "0%".into(),
+                    ..Default::default()
+                });
+                let s = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+                s.set(
+                    0,
+                    1,
+                    Cell {
+                        value: Value::Number(0.12),
+                        formula: None,
+                    },
+                );
+                s.set_style(0, 1, sid);
+                if preset {
+                    s.set_style(1, 1, sid);
+                    s.set_style(2, 1, sid);
+                }
+                s.dv = vec![DataValidation {
+                    kind: DvKind::List,
+                    ranges: vec![(1, 1, 2, 1)],
+                    f1: "\"13%,15%\"".into(),
+                    error_style: DvStyle::Stop,
+                    show_error: true,
+                    ..Default::default()
+                }];
+                let before = (a.doc_gen, a.undo.depth(), a.wb.dirty, a.wb.styles.len());
+                if flash {
+                    a.flash_fill_from_shortcut();
+                } else {
+                    a.sel_end = (2, 1);
+                    a.begin_edit(Some(raw.into()));
+                    assert_eq!(a.commit_edit_fill_selection(), valid, "{}", a.status);
+                }
+                if valid {
+                    assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+                    assert_eq!(a.wb.display_cell(0, 1, 1), "13%");
+                    assert_eq!(
+                        a.wb.display_cell(0, 2, 1),
+                        if flash { "15%" } else { "13%" }
+                    );
+                    assert!(
+                        matches!(a.wb.sheet(0).value(1, 1), Value::Number(n) if (n-0.13).abs()<1e-10)
+                    );
+                    a.do_undo(false);
+                } else {
+                    assert_eq!(
+                        (a.doc_gen, a.undo.depth(), a.wb.dirty, a.wb.styles.len()),
+                        before
+                    );
+                }
+                for r in [1, 2] {
+                    assert_eq!(a.wb.sheet(0).value(r, 1), Value::Empty);
+                    assert_eq!(a.wb.sheet(0).style_of(r, 1), if preset { sid } else { 0 });
+                }
+            }
+        }
+    }
+}

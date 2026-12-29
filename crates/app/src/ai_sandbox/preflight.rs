@@ -78,6 +78,66 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize)> {
     })
 }
 
+fn bind_call<'a, T>(
+    name: &str,
+    params: &[&str],
+    required: usize,
+    args: impl IntoIterator<Item = T>,
+    kwargs: impl IntoIterator<Item = (&'a str, T)>,
+) -> Result<Vec<Option<T>>, String> {
+    let hint = || format!("{name}({})", params.join(", "));
+    let mut values: Vec<_> = (0..params.len()).map(|_| None).collect();
+    for (i, arg) in args.into_iter().enumerate() {
+        let Some(slot) = values.get_mut(i) else {
+            return Err(format!("位置参数过多，请核对 {}", hint()));
+        };
+        *slot = Some(arg);
+    }
+    for (key, arg) in kwargs {
+        let key = match (name, key) {
+            ("list_files" | "list_files_page", "path" | "dir") => "virtual_dir",
+            ("list_files" | "list_files_page", "extensions" | "ext") => "exts",
+            _ => key,
+        };
+        let Some(i) = params.iter().position(|&param| param == key) else {
+            return Err(format!("未知参数 {key}，请核对 {}", hint()));
+        };
+        if values[i].replace(arg).is_some() {
+            return Err(format!("{name} 重复指定了 {key}"));
+        }
+    }
+    if let Some(i) = values[..required].iter().position(Option::is_none) {
+        return Err(format!("缺少参数 {}，请核对 {}", params[i], hint()));
+    }
+    Ok(values)
+}
+
+/// The parser cannot always know the final argument list (loops, *args, **kwargs).
+pub(super) fn check_workbook_call<'a>(
+    name: &str,
+    positional: usize,
+    mut keys: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    if !name.starts_with("wb_") {
+        return Ok(());
+    }
+    let Some((params, required)) = signature(name) else {
+        return Ok(());
+    };
+    let first = keys.next();
+    if first.is_none() && (required..=params.len()).contains(&positional) {
+        return Ok(());
+    }
+    bind_call(
+        name,
+        params,
+        required,
+        std::iter::repeat_n((), positional),
+        first.into_iter().chain(keys).map(|key| (key, ())),
+    )?;
+    Ok(())
+}
+
 fn text(expr: &Expr) -> Option<String> {
     if let Expr::StringLiteral(s) = expr {
         Some(s.value.to_string())
@@ -257,31 +317,15 @@ impl Report {
         {
             return Ok(());
         }
-        let hint = || format!("{name}({})", params.join(", "));
-        if a.args.len() > params.len() {
-            return Err(format!("位置参数过多，请核对 {}", hint()));
-        }
-        let mut values = vec![None; params.len()];
-        for (i, e) in a.args.iter().enumerate() {
-            values[i] = Some(e);
-        }
-        for kw in &a.keywords {
-            let key = kw.arg.as_ref().unwrap().as_str();
-            let key = match (name, key) {
-                ("list_files" | "list_files_page", "path" | "dir") => "virtual_dir",
-                ("list_files" | "list_files_page", "extensions" | "ext") => "exts",
-                _ => key,
-            };
-            let Some(i) = params.iter().position(|&param| param == key) else {
-                return Err(format!("未知参数 {key}，请核对 {}", hint()));
-            };
-            if values[i].replace(&kw.value).is_some() {
-                return Err(format!("{name} 重复指定了 {key}"));
-            }
-        }
-        if let Some(i) = values[..required].iter().position(Option::is_none) {
-            return Err(format!("缺少参数 {}，请核对 {}", params[i], hint()));
-        }
+        let values = bind_call(
+            name,
+            params,
+            required,
+            a.args.iter(),
+            a.keywords
+                .iter()
+                .map(|kw| (kw.arg.as_ref().unwrap().as_str(), &kw.value)),
+        )?;
         let arg = |k: &str| params.iter().position(|&p| p == k).and_then(|i| values[i]);
         if matches!(name, "reconcile_ledgers" | "combine_tables") {
             if let Some(mode) = arg("mode").and_then(text)
@@ -697,6 +741,86 @@ mod tests {
                     .unwrap_err()
                     .contains("pandas")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test] // #856
+fn dynamic_cell_calls_use_the_same_sheet_argument_names_as_direct_calls() {
+    use crate::ai_sandbox::{host_ops::WorkbookBridge, run_sandbox_in_process};
+    use sheetcore::{Cell, Value};
+    let env = crate::test_env::TestEnv::new("m2x04-kw");
+    env.sc("SC_AUTO_SHARE", "0");
+    for in_loop in [false, true] {
+        for suffix in [",sheeet='B'", ",sheet='B'", ",'B'", ""] {
+            let bad = suffix.contains("sheeet");
+            let code = if in_loop {
+                format!("for i in [1]:\n    wb_set_cell(i,1,42{suffix})")
+            } else {
+                format!("wb_set_cell(1,1,42{suffix})")
+            };
+            let mut a = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).name = "A".into();
+            a.wb.sheets.push(sheetcore::Sheet::new("B"));
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                0,
+                0,
+                Cell {
+                    value: Value::Number(80.),
+                    formula: None,
+                },
+            );
+            let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+            let static_check = scan(&code, Default::default());
+            let mut b = WorkbookBridge::from_workbook(&a.wb, 0, &[], None).unwrap();
+            let outcome =
+                run_sandbox_in_process(&SandboxConfig::new(&code), &mut b, &SandboxCancel::new());
+            if bad {
+                if !in_loop {
+                    assert!(static_check.is_err());
+                }
+                assert!(outcome.is_err(), "the actual dispatch accepted {code}");
+                assert_eq!(b.stats().cells_written, 0);
+                assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(80.));
+                assert_eq!(a.wb.sheet(1).value(0, 0), Value::Empty);
+                crate::edit_regression_tests::m204_probe_file(
+                    &env,
+                    &a.wb,
+                    &format!("arg-{in_loop}-bad"),
+                );
+            } else {
+                assert!(static_check.is_ok() && outcome.is_ok(), "{code}");
+                assert_eq!(b.stats().cells_written, 1);
+                b.into_patch().commit_to_app(&mut a).unwrap();
+                let want = if suffix.is_empty() {
+                    [Value::Number(42.), Value::Empty]
+                } else {
+                    [Value::Number(80.), Value::Number(42.)]
+                };
+                assert_eq!([0, 1].map(|i| a.wb.sheet(i).value(0, 0)), want);
+                let form = if suffix.is_empty() {
+                    "default"
+                } else if suffix.contains('=') {
+                    "named"
+                } else {
+                    "positional"
+                };
+                crate::edit_regression_tests::m204_probe_file(
+                    &env,
+                    &a.wb,
+                    &format!("arg-{in_loop}-{form}"),
+                );
+                assert!(a.apply_undo(false));
+                assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(80.));
+                assert_eq!(a.wb.sheet(1).value(0, 0), Value::Empty);
+            }
         }
     }
 }

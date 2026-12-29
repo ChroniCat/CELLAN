@@ -1996,3 +1996,28 @@ fn tiled_fixed_copy_checks_the_final_shared_declaration_count_before_writing() {
         assert_eq!(sh.value(0, 2), Value::Empty);
     }
 }
+
+#[test]
+fn sparse_array_veto_matches_region_coverage_for_reverse_and_full_sheet_gestures() {
+    use sheetcore::transfer::{RegionCoverage, region_coverage};
+    use sheetcore::tx::partially_covers_legacy_array;
+    use sheetcore::sync::{MAX_ROWS, MAX_COLS};
+    let mut wb = Workbook::new_blank();
+    let sh = wb.sheet_mut(0);
+    let last = (MAX_ROWS - 1, MAX_COLS - 1);
+    assert!(!partially_covers_legacy_array(sh, (last.0, last.1, 0, 0)));
+    let targets = [(2, 3, 4, 6), (5, 3, last.0, 3), (0, last.1, 0, last.1)];
+    sh.arrays = targets.iter().map(|&rect| (sheetcore::CellRef::new(rect.0, rect.1), rect)).collect();
+    for (rect, want) in [
+        ((0, 0, 1, 6), false), ((2, 3, 4, 6), false), ((4, 6, 4, 6), true),
+        ((2, 3, 5, 6), true), ((2, 3, last.0, 6), false), ((last.0, 3, last.0, 3), true),
+        ((0, 0, last.0, last.1), false),
+    ] {
+        let (r, c, y, x) = rect;
+        for gesture in [rect, (y, x, r, c), (r, x, y, c), (y, c, r, x)] {
+            assert_eq!(partially_covers_legacy_array(sh, gesture), want, "{gesture:?}");
+            assert_eq!(region_coverage(&targets, &[], &[gesture]).contains(&RegionCoverage::Partial), want);
+            assert_eq!(region_coverage(&targets, &[], &[gesture, rect]).contains(&RegionCoverage::Partial), want);
+        }
+    }
+}

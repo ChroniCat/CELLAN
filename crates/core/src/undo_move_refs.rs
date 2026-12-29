@@ -377,21 +377,31 @@ impl PasteResults {
     pub fn restore_option_results(&self, si: usize, sheet: &mut Sheet) {
         for owner in &self.0 {
             if owner.si == si {
-                owner.restore(sheet);
+                owner.restore(sheet, false);
             }
         }
     }
 
-    fn restore(&self, wb: &mut Workbook) {
+    fn restore(&self, wb: &mut Workbook, source: &Self) {
+        // Only remove tails checked by allows_paste_results on the source
+        // side of this operation. Never enumerate an empty pending area.
+        let cached = self.0.iter().any(|o| !o.group.cached).then(|| {
+            source.0.iter()
+                .filter(|o| o.group.cached && o.group.fixed)
+                .map(|o| (o.identity, o.group.rect))
+                .collect::<std::collections::HashSet<_>>()
+        });
         for owner in &self.0 {
-            owner.restore(wb.sheet_mut(owner.si));
+            let clear = !owner.group.cached && owner.group.fixed
+                && cached.as_ref().is_some_and(|set| set.contains(&(owner.identity, owner.group.rect)));
+            owner.restore(wb.sheet_mut(owner.si), clear);
         }
     }
 }
 
 impl PasteOwner {
-    fn restore(&self, sh: &mut Sheet) {
-        if !self.group.cached {
+    fn restore(&self, sh: &mut Sheet, clear: bool) {
+        if !self.group.cached && !clear {
             return;
         }
         let anchor = self.group.anchor();
@@ -405,6 +415,10 @@ impl PasteOwner {
         }
         if sh.value(anchor.row, anchor.col) != self.input.value {
             sh.restore_cell_from_history(anchor.row, anchor.col, Some(self.input.clone()), None);
+        }
+        if clear {
+            sh.restore_pending_array(self.group);
+            return;
         }
         for (key, value) in self.group.tails().zip(&self.tails) {
             let cell = crate::model::Cell {
@@ -1258,9 +1272,9 @@ impl MoveReferences {
         }
         if let Some(pair) = self.cached_paste.as_deref() {
             if redo {
-                pair.1.restore(wb);
+                pair.1.restore(wb, &pair.0);
             } else {
-                pair.0.restore(wb);
+                pair.0.restore(wb, &pair.1);
             }
         }
         self.cached_paste.is_some()

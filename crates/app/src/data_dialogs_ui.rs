@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 use sheetcore::model::{Workbook, cell_name, col_label};
 
-use crate::{DataDlg, SortWarnAction, SortWarnDlg, icons, parse_a1_ref, parse_col_modes, theme, ui_kit};
+use crate::{DataDlg, SortWarnAction, SortWarnDlg, icons, theme, ui_kit};
 
 // ============================================================================
 // 1. Conditional Formatting Manager Dialog
@@ -4148,28 +4148,6 @@ pub(crate) enum DataDialogAction {
     RunSplit,
 }
 
-fn parse_cell_addr(s: &str) -> Option<(u32, u32)> {
-    parse_a1_ref(s.trim().trim_start_matches('$').replace('$', "").as_str())
-}
-
-fn parse_col_modes_preview(s: &str) -> Option<Vec<sheetcore::data_tools::ColMode>> {
-    if let Some(modes) = parse_col_modes(s) {
-        return Some(modes);
-    }
-    use sheetcore::data_tools::ColMode;
-    let mut out = Vec::new();
-    for part in s.split([',', '，']).map(|x| x.trim()).filter(|x| !x.is_empty()) {
-        out.push(match part.to_ascii_lowercase().as_str() {
-            "general" | "常规" | "常规格式" => ColMode::General,
-            "text" | "文本" => ColMode::Text,
-            "date" | "日期" => ColMode::Date,
-            "skip" | "跳过" | "不导入" => ColMode::Skip,
-            _ => return None,
-        });
-    }
-    if out.is_empty() { None } else { Some(out) }
-}
-
 /// 格式化排序列标题文本（若勾选包含标题且首行非空，则附加合并格归属标题）。
 pub(crate) fn sort_column_label(
     wb: &Workbook,
@@ -4261,6 +4239,7 @@ pub(crate) fn show_data_dialog(
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let dlg = &mut *state.dlg;
+            let mut can_run = true;
             if dlg.tab == 0 {
                 ui_kit::dialog_card_frame(pal)
                     .inner_margin(egui::Margin::symmetric(12, 8))
@@ -4723,32 +4702,27 @@ pub(crate) fn show_data_dialog(
                 });
                 let (r1, c1, _, _) = state.sel_rect;
                 let sample = state.wb.display_cell(state.sheet_idx, r1, c1);
-                let has_delim = !dlg.delim.is_empty() || !dlg.extra_delims.is_empty();
-                if !dlg.split_fixed && !has_delim {
-                    ui_kit::state_banner(
-                        ui,
-                        ui_kit::StateKind::Warn,
-                        tr("请至少勾选或输入一个分隔符。", "Select or enter at least one delimiter."),
-                        "",
-                    );
-                } else if !sample.is_empty() {
-                    let fixed = if dlg.split_fixed {
-                        sheetcore::data_tools::parse_fixed_widths(&dlg.widths)
+                let options = crate::split_dialog_options(dlg, state.wb.date_system);
+                if let Err(message) = &options {
+                    can_run = false;
+                    ui_kit::state_banner(ui, ui_kit::StateKind::Warn, message, "");
+                } else if let Ok(opts) = options && !sample.is_empty() {
+                    let source = state.wb.sheet(state.sheet_idx);
+                    let fields = source.get_view(r1, c1).and_then(|cell| {
+                        sheetcore::data_tools::split_source_fields(
+                            cell.value().as_ref(), cell.has_formula(),
+                            opts.destination.is_none_or(|p| p == (r1, c1)), &opts,
+                        )
+                    }).unwrap_or_default();
+                    let output = fields.iter().enumerate().filter_map(|(i, value)| {
+                        let mode = opts.col_modes.as_ref().and_then(|m| m.get(i));
+                        (mode != Some(&sheetcore::data_tools::ColMode::Skip)).then_some(value.as_str())
+                    }).collect::<Vec<_>>();
+                    let preview = if output.is_empty() {
+                        tr("保留原内容", "Keep original input").to_owned()
                     } else {
-                        None
+                        output.join(" | ")
                     };
-                    let opts = sheetcore::data_tools::SplitOpts {
-                        delim: dlg.delim.chars().next().unwrap_or(','),
-                        extra_delims: dlg.extra_delims.chars().collect(),
-                        destination: parse_cell_addr(dlg.destination.trim()),
-                        merge_consecutive: dlg.merge_consecutive && fixed.is_none(),
-                        quote: dlg.quote && fixed.is_none(),
-                        detect_types: dlg.detect_types,
-                        date_system: state.wb.date_system,
-                        fixed_widths: fixed,
-                        col_modes: parse_col_modes_preview(&dlg.col_modes),
-                    };
-                    let fields = sheetcore::data_tools::split_fields(&sample, &opts);
                     egui::Frame::NONE
                         .fill(pal.page_bg)
                         .stroke(Stroke::new(1.0_f32, pal.card_border))
@@ -4759,9 +4733,9 @@ pub(crate) fn show_data_dialog(
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(if en {
-                                        format!("Preview: {} → {}", sample, fields.join(" | "))
+                                        format!("Preview: {} → {}", sample, preview)
                                     } else {
-                                        format!("分列预览：{} → {}", sample, fields.join(" | "))
+                                        format!("分列预览：{} → {}", sample, preview)
                                     })
                                     .size(ui_kit::T_SMALL)
                                     .color(pal.text_weak),
@@ -4771,10 +4745,6 @@ pub(crate) fn show_data_dialog(
                         });
                 }
             }
-            let can_run = dlg.tab == 0
-                || dlg.split_fixed
-                || !dlg.delim.is_empty()
-                || !dlg.extra_delims.is_empty();
             let warning = state.split_warning.filter(|request| &request.options == dlg);
             let ok_lbl = if let Some(request) = warning {
                 let (r1, c1, r2, c2) = request.destination;

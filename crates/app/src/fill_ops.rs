@@ -566,75 +566,6 @@ pub(crate) fn smart_fill_steps(
         })
 }
 
-type SmartFillStylesCacheKey = (
-    u64,
-    sheetcore::store::CellVersion,
-    usize,
-    usize,
-    (u32, u32, u32, u32),
-    (u32, u32, u32, u32),
-    u32,
-    bool,
-);
-
-thread_local! {
-    static SMART_FILL_STYLES_CACHE: std::cell::RefCell<Option<(SmartFillStylesCacheKey, bool)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[inline]
-fn smart_fill_styles_cache_key(
-    sh: &sheetcore::Sheet,
-    src_rect: (u32, u32, u32, u32),
-    fill_rect: (u32, u32, u32, u32),
-    target: u32,
-    vertical: bool,
-) -> SmartFillStylesCacheKey {
-    (
-        sh.identity,
-        sh.styles.version().clone(),
-        sh.row_styles.len(),
-        sh.col_styles.len(),
-        src_rect,
-        fill_rect,
-        target,
-        vertical,
-    )
-}
-
-/// Store a preflighted `smart_fill_styles_change` result for immediate consumption by
-/// `smart_fill_to_mode_impl`, eliminating the redundant second 500k-cell scan.
-pub(crate) fn cache_smart_fill_styles_change(
-    sh: &sheetcore::Sheet,
-    src_rect: (u32, u32, u32, u32),
-    fill_rect: (u32, u32, u32, u32),
-    target: u32,
-    vertical: bool,
-    result: bool,
-) {
-    let key = smart_fill_styles_cache_key(sh, src_rect, fill_rect, target, vertical);
-    SMART_FILL_STYLES_CACHE.with(|c| *c.borrow_mut() = Some((key, result)));
-}
-
-/// Take the one-shot cached `smart_fill_styles_change` result if the sheet and geometry match,
-/// otherwise compute it directly.
-pub(crate) fn take_or_compute_smart_fill_styles_change(
-    styles: &sheetcore::style::StyleTable,
-    sh: &sheetcore::Sheet,
-    src_rect: (u32, u32, u32, u32),
-    fill_rect: (u32, u32, u32, u32),
-    target: u32,
-    vertical: bool,
-) -> bool {
-    let key = smart_fill_styles_cache_key(sh, src_rect, fill_rect, target, vertical);
-    if let Some((cached_key, result)) = SMART_FILL_STYLES_CACHE.with(|c| c.borrow_mut().take())
-        && cached_key == key
-    {
-        return result;
-    }
-    smart_fill_styles_change(styles, sh, src_rect, fill_rect, target, vertical)
-}
-
 /// 判断 4 向智能拖拽填充是否会改变任意目标单元格样式（与智能填充采样窗口和可见行映射一致）。
 pub(crate) fn smart_fill_styles_change(
     styles: &sheetcore::style::StyleTable,
@@ -778,7 +709,7 @@ fn visible_rects_for_filter(
 /// Read-only bbox + two-tier row-interval binary-search index over selection rects for O(log K) clear preflights.
 /// Splits short (`<= 64` rows) and tall (`> 64` rows) rects so combining a whole-column selection
 /// with thousands of single-row selections never saturates the short tier's `prefix_max_r2`.
-struct ClearRectIndex {
+pub(crate) struct ClearRectIndex {
     bbox: (u32, u32, u32, u32),
     short: Vec<(u32, u32, u32, u32)>,
     short_prefix_max_r2: Vec<u32>,
@@ -819,7 +750,7 @@ impl ClearRectIndex {
         sorted[start..end].iter().copied().any(&mut pred)
     }
 
-    fn new(rects: &[(u32, u32, u32, u32)]) -> Option<Self> {
+    pub(crate) fn new(rects: &[(u32, u32, u32, u32)]) -> Option<Self> {
         if rects.is_empty() {
             return None;
         }
@@ -866,7 +797,7 @@ impl ClearRectIndex {
     }
 
     #[inline]
-    fn contains_point(&self, r: u32, c: u32) -> bool {
+    pub(crate) fn contains_point(&self, r: u32, c: u32) -> bool {
         self.overlaps_rect(r, c, r, c)
     }
 
@@ -1046,6 +977,7 @@ impl TransferredAnnotations {
                 edit.threads.push((si, (r, c), before_tc, after_tc));
             }
         }
+        edit.retain_unchanged_note_baselines(|_, k| sh.notes.get(&k));
         edit
     }
 }
@@ -2623,7 +2555,8 @@ pub(crate) fn fill_to_checked(host: &mut impl FillOpHost, target_row: u32, verti
     smart_fill_to_mode_checked(host, target_row, vertical, fill_seq::FillMode::Smart, true)
 }
 
-/// 4 向智能填充统一权限预检入口（区分内容写与格式写，零百万行坐标物化）。
+/// Both handle gestures and direct commands use the same permission check in
+/// the fill engine, after it resolves the actual sample and visible targets.
 pub(crate) fn smart_fill_to_mode_checked(
     host: &mut impl FillOpHost,
     target: u32,
@@ -2631,68 +2564,6 @@ pub(crate) fn smart_fill_to_mode_checked(
     mode: fill_seq::FillMode,
     record_last_fill: bool,
 ) -> bool {
-    if host.edit_blocked() {
-        return false;
-    }
-    let src_rect = host.sel_rect();
-    let (r1, c1, r2, c2) = src_rect;
-    let fill_rect = if vertical {
-        if target > r2 {
-            (r2 + 1, c1, target, c2)
-        } else if target < r1 {
-            (target, c1, r1 - 1, c2)
-        } else {
-            return false;
-        }
-    } else if target > c2 {
-        (r1, c2 + 1, r2, target)
-    } else if target < c1 {
-        (r1, target, r2, c1 - 1)
-    } else {
-        return false;
-    };
-    let (fr1, fc1, fr2, fc2) = fill_rect;
-    let si = host.ctx_mut().sheet_idx;
-    if host.rect_overlaps_any_pivot(si, fill_rect) {
-        *host.ctx_mut().status = "不能在数据透视表区域内进行智能填充".into();
-        return false;
-    }
-    if (fr2 - fr1 + 1) as u64 * (fc2 - fc1 + 1) as u64 > sheetcore::undo::MAX_DENSE_RECT_KEYS as u64
-    {
-        *host.ctx_mut().status = "填充区域超过 50 万格，请缩小拖拽范围".into();
-        return false;
-    }
-    let writes_cells = mode != fill_seq::FillMode::FormatsOnly;
-    let writes_styles = mode != fill_seq::FillMode::ValuesOnly;
-    let (vis_intervals, styles_change) = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(si);
-        let mapped =
-            MappedRows::visible_in_range(sh, fr1, fr2, RowFilterMode::FilterHiddenOnly);
-        let intervals = mapped.intervals();
-        let styles_change = writes_styles
-            && (!writes_cells || {
-                let chg = smart_fill_styles_change(&ctx.wb.styles, sh, src_rect, fill_rect, target, vertical);
-                cache_smart_fill_styles_change(sh, src_rect, fill_rect, target, vertical, chg);
-                chg
-            });
-        (intervals, styles_change)
-    };
-    if vis_intervals.is_empty() {
-        *host.ctx_mut().status = "目标区域没有可填充的可见行（筛选隐藏行已保留）".into();
-        return false;
-    }
-    let req = fill_access_requirements(
-        si,
-        &vis_intervals,
-        fc1,
-        fc2,
-        writes_cells,
-        styles_change,
-    );
-    if !host.preflight_access(&req, "智能填充") {
-        return false;
-    }
     host.smart_fill_to_mode_checked(target, vertical, mode, record_last_fill)
 }
 
@@ -2706,12 +2577,12 @@ const COLLAB_STYLE_CLEAR_TOO_LARGE_MSG: &str =
 
 #[inline]
 fn is_full_col_rect((r1, _c1, r2, _c2): (u32, u32, u32, u32)) -> bool {
-    r1 == 0 && r2 >= 1_000_000
+    sheetcore::transfer::covers_all_rows(r1, r2)
 }
 
 #[inline]
 fn is_full_row_rect((_r1, c1, _r2, c2): (u32, u32, u32, u32)) -> bool {
-    c1 == 0 && c2 >= 16_000
+    sheetcore::transfer::covers_all_columns(c1, c2)
 }
 
 #[inline]
@@ -3211,39 +3082,18 @@ fn stale_cascade_children(
     si: usize,
     ranges: &[(u32, u32, u32, u32)],
 ) -> (Vec<(u32, u32)>, usize) {
-    const MAX_PARENTS: usize = 4_096;
-    let (stale, status) = {
-        let ctx = host.ctx_mut();
-        let sh = ctx.wb.sheet(si);
-        if !sh
-            .dv
-            .iter()
-            .any(|d| d.cascade_clear && d.kind == sheetcore::dv::DvKind::List)
-        {
-            return (Vec::new(), 0);
-        }
-        let proposed: Vec<(u32, u32, sheetcore::model::Value)> = ranges
-            .iter()
-            .flat_map(|&rect| sh.iter_rect_views(rect))
-            .take(MAX_PARENTS)
-            .map(|(pos, _)| (pos.row, pos.col, sheetcore::model::Value::Empty))
-            .collect();
-        let stale = sheetcore::cascade_dv::find_stale_cascade_children(ctx.wb, si, &proposed);
-        (stale, ctx.status.clone())
+    use sheetcore::cascade_dv::{CascadePreview, ParentChanges};
+    let ctx = host.ctx_mut();
+    let Some(preview) = CascadePreview::new(ctx.wb, si, ParentChanges::Clear(ranges)) else {
+        return Default::default();
     };
-    let (allowed, skipped): (Vec<_>, Vec<_>) = stale
-        .into_iter()
-        .filter(|&(r, c)| {
-            !ranges
-                .iter()
-                .any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c))
-        })
-        .partition(|&(r, c)| {
-            let req = AccessRequirements::for_sheet(si).with_content_rect((r, c, r, c));
-            host.preflight_access(&req, "清除内容")
-        });
+    let status = ctx.status.clone();
+    let planned = preview.plan(|r, c| {
+        let req = AccessRequirements::for_sheet(si).with_content_rect((r, c, r, c));
+        host.preflight_access(&req, "清除内容")
+    });
     *host.ctx_mut().status = status;
-    (allowed, skipped.len())
+    planned
 }
 
 /// 统一的 ClearContents/ClearFormats/ClearAll 命令：整列/整行/全表走 O(sparse) 路径避免爆内存。
@@ -3513,12 +3363,13 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     let mut full_width_rows: Vec<(u32, u32)> = Vec::new();
                     let mut full_height_cols: Vec<(u32, u32)> = Vec::new();
                     let mut other_style_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
-                    for &(r1, c1, r2, c2) in &rects {
-                        if r1 == 0 && r2 >= 1_000_000 && c1 == 0 && c2 >= 16_000 {
+                    for &rect in &rects {
+                        let (r1, c1, r2, c2) = rect;
+                        if is_full_sheet_rect(rect) {
                             full_sheet = true;
-                        } else if c1 == 0 && c2 >= 16_000 {
+                        } else if is_full_row_rect(rect) {
                             full_width_rows.push((r1, r2));
-                        } else if r1 == 0 && r2 >= 1_000_000 {
+                        } else if is_full_col_rect(rect) {
                             full_height_cols.push((c1, c2));
                         } else {
                             other_style_rects.push((r1, c1, r2, c2));
@@ -5564,6 +5415,44 @@ pub(crate) fn copy_selection_by(host: &mut impl FillOpHost, dr: i64, dc: i64) {
 mod tests {
     use super::*;
     use sheetcore::model::Value;
+
+    #[test]
+    fn transferring_equal_summaries_replays_both_comment_kinds() {
+        use sheetcore::{CellRef, Sheet, notes::{Note, ThreadedComment, ThreadEntry}};
+        let _env = crate::test_env::TestEnv::new("fill-summary-replay");
+        let discussion = ThreadedComment {
+            r: 1, c: 0, resolved: false,
+            entries: vec![ThreadEntry {
+                id: "{00000000-0000-4000-8000-000000000007}".into(),
+                author: "Dan".into(), timestamp: "2026-11-26T08:00:00Z".into(), text: "same".into(),
+            }],
+        };
+        let a1 = CellRef::new(0, 0);
+        let a2 = CellRef::new(1, 0);
+        let summary = discussion.summary_note();
+        let legacy = Note { r: 0, ..summary.clone() };
+        let mut original = Sheet::new("Transfer");
+        original.notes.insert(a1, legacy.clone());
+        original.notes.insert(a2, summary.clone());
+        original.threads.insert(a2, discussion.clone());
+        for from in [0, 1] {
+            let mut sh = original.clone();
+            let to = 1 - from;
+            let mut run = TransferredAnnotations::capture(
+                &sh, (from, 0, from, 0), (to, 0, to, 0), false,
+            );
+            run.apply_to_sheet(&mut sh, (to, 0));
+            let edit = run.finish_undo_edit(&sh, 0, Vec::new());
+            for redo in [false, true, false] {
+                let sent = edit.apply(std::slice::from_mut(&mut sh), redo);
+                assert_eq!(sent.len(), 1, "from={from} redo={redo}");
+                assert_eq!(sh.notes.get(&a1), Some(&legacy));
+                assert_eq!(sh.notes.get(&a2), Some(&summary));
+                assert_eq!(sh.threads.contains_key(&a1), redo && from == 1);
+                assert_eq!(sh.threads.contains_key(&a2), !redo || from == 1);
+            }
+        }
+    }
 
     struct MockFillHost {
         wb: Workbook,

@@ -1137,7 +1137,7 @@ pub(crate) fn current_style(
 
 #[inline]
 pub(crate) fn is_axis_rect((r1, c1, r2, c2): (u32, u32, u32, u32)) -> bool {
-    (r1 == 0 && r2 >= 1_000_000) || (c1 == 0 && c2 >= 16_000)
+    sheetcore::transfer::covers_all_rows(r1, r2) || sheetcore::transfer::covers_all_columns(c1, c2)
 }
 
 /// Highest row with actual content, styling, filter, table, merge, or filter-hidden marker.
@@ -1156,35 +1156,45 @@ fn sheet_effective_max_row(sh: &sheetcore::Sheet) -> Option<u32> {
     .max()
 }
 
-/// Prevent unbounded visible row tails (`r1 > 0 && r2 >= 1_000_000`, e.g. Ctrl+A or whole-column
-/// split by `visible_rects_for_filter`, or selecting rows `k..=1_048_575`) from expanding into 1M
-/// `row_styles` / explicit style entries and polluting row `1_048_575` (which breaks `InsertRows`
-/// with `CellShiftConflict::Overflow`).
-fn clamp_unbounded_row_tails(
-    sh: &sheetcore::Sheet,
-    rects: &mut Vec<(u32, u32, u32, u32)>,
-) {
-    let has_hidden = !sh.hidden_rows.is_empty();
-    let needs_clamp = rects.iter().any(|&(r1, c1, r2, c2)| {
-        r1 > 0 && r2 >= 1_000_000 && (has_hidden || (c1 == 0 && c2 >= 16_000))
-    });
-    if !needs_clamp {
-        return;
-    }
-    let bound = sheet_effective_max_row(sh);
-    rects.retain_mut(|(r1, c1, r2, c2)| {
-        if *r1 > 0 && *r2 >= 1_000_000 && (has_hidden || (*c1 == 0 && *c2 >= 16_000)) {
-            match bound {
-                Some(mr) if mr >= *r1 => {
-                    *r2 = (*r2).min(mr);
-                    true
+/// The original selection supplies axis intent. A finite tail that only
+/// resembles a split full column must not be clipped to the used range.
+fn visible_style_rects(sh: &sheetcore::Sheet, origins: &[StyleRect]) -> Vec<StyleRect> {
+    let mut result = Vec::with_capacity(origins.len());
+    let mut effective = None;
+    for &(top, left, bottom, right) in origins {
+        let full_column = sheetcore::transfer::covers_all_rows(top, bottom);
+        let long_row_tail = sheetcore::transfer::covers_all_columns(left, right)
+            && bottom == sheetcore::sync::MAX_ROWS - 1
+            && bottom - top >= 1_000_000;
+        let mut append = |mut part: StyleRect| {
+            // Keep the existing sparse tail policy only for true axes.
+            if part.0 > 0 && part.2 >= 1_000_000 && (full_column || long_row_tail) {
+                let Some(bound) = *effective.get_or_insert_with(|| sheet_effective_max_row(sh))
+                else {
+                    return;
+                };
+                if part.0 > bound {
+                    return;
                 }
-                _ => false,
+                part.2 = part.2.min(bound);
+            }
+            result.push(part);
+        };
+        if sh.hidden_rows.intersects_range(top, bottom) {
+            let rows = sheetcore::transfer::MappedRows::visible_in_range(
+                sh,
+                top,
+                bottom,
+                sheetcore::transfer::RowFilterMode::FilterHiddenOnly,
+            );
+            for rect in rows.rects(left, right) {
+                append(rect);
             }
         } else {
-            true
+            append((top, left, bottom, right));
         }
-    });
+    }
+    result
 }
 
 fn merge_inclusive_intervals(intervals: &mut Vec<(u32, u32)>) {
@@ -1207,15 +1217,14 @@ fn merge_inclusive_intervals(intervals: &mut Vec<(u32, u32)>) {
 
 fn classify_axis_rects(
     rects: &[(u32, u32, u32, u32)],
-    exact: bool,
 ) -> (bool, Vec<(u32, u32)>, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>) {
     let mut full_sheet = false;
     let mut full_cols = Vec::new();
     let mut full_rows = Vec::new();
     let mut other_rects = Vec::new();
     for &(r1, c1, r2, c2) in rects {
-        let whole_col = r1 == 0 && r2 >= if exact { sheetcore::sync::MAX_ROWS - 1 } else { 1_000_000 };
-        let whole_row = c1 == 0 && c2 >= if exact { sheetcore::sync::MAX_COLS - 1 } else { 16_000 };
+        let whole_col = sheetcore::transfer::covers_all_rows(r1, r2);
+        let whole_row = sheetcore::transfer::covers_all_columns(c1, c2);
         if whole_col && whole_row {
             full_sheet = true;
         } else if whole_col {
@@ -1287,15 +1296,9 @@ fn rect_area_sum(rects: &[StyleRect]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-fn is_complete_axis((r1, c1, r2, c2): StyleRect) -> bool {
-    (r1 == 0 && r2 >= sheetcore::sync::MAX_ROWS - 1)
-        || (c1 == 0 && c2 >= sheetcore::sync::MAX_COLS - 1)
-}
-
 struct StylePlan {
     sheet: usize,
     rects: Vec<StyleRect>,
-    grouped: bool,
     full_sheet: bool,
     full_cols: Vec<(u32, u32)>,
     full_rows: Vec<(u32, u32)>,
@@ -1311,9 +1314,9 @@ impl StylePlan {
         })
     }
 
-    fn new(sheet: usize, rects: Vec<StyleRect>, grouped: bool) -> Self {
-        let (full_sheet, full_cols, full_rows, mut finite) = classify_axis_rects(&rects, grouped);
-        if grouped && !finite.is_empty() && (!full_rows.is_empty() || !full_cols.is_empty()) {
+    fn new(sheet: usize, rects: Vec<StyleRect>) -> Self {
+        let (full_sheet, full_cols, full_rows, mut finite) = classify_axis_rects(&rects);
+        if !finite.is_empty() && (!full_rows.is_empty() || !full_cols.is_empty()) {
             let mut axes: Vec<_> = full_rows
                 .iter()
                 .map(|&(a, b)| (a, 0, b, sheetcore::sync::MAX_COLS - 1))
@@ -1328,13 +1331,10 @@ impl StylePlan {
                 .flat_map(|rc| subtract_rects_disjoint(rc, &axes))
                 .collect();
         }
-        if grouped {
-            finite = normalize_disjoint_rects(&finite);
-        }
+        finite = normalize_disjoint_rects(&finite);
         Self {
             sheet,
             rects,
-            grouped,
             full_sheet,
             full_cols,
             full_rows,
@@ -1428,19 +1428,13 @@ impl StylePlan {
         let wb = host.ctx_mut().wb;
         let mut corrected = false;
         if self.full_sheet || !self.full_cols.is_empty() || !self.full_rows.is_empty() {
-            // Keep single-sheet mixed selection handling in the existing axis routine.
-            let mixed = if self.grouped {
-                &[][..]
-            } else {
-                &self.finite[..]
-            };
             let applied = if let Some(g) = uniform {
                 wb.apply_axis_style_uniform_to_sheet(
                     si,
                     self.full_sheet,
                     &self.full_cols,
                     &self.full_rows,
-                    mixed,
+                    &[],
                     self.protected,
                     self.protect_rows,
                     false,
@@ -1452,7 +1446,7 @@ impl StylePlan {
                     self.full_sheet,
                     &self.full_cols,
                     &self.full_rows,
-                    mixed,
+                    &[],
                     self.protected,
                     self.protect_rows,
                     false,
@@ -1474,7 +1468,7 @@ impl StylePlan {
             }
             corrected = !intersections.is_empty();
         }
-        if !self.grouped || self.finite.is_empty() {
+        if self.finite.is_empty() {
             return corrected;
         }
         if let Some(mut g) = uniform {
@@ -1483,43 +1477,31 @@ impl StylePlan {
                 wb.remap_sheet_style_rect_cached(si, rect, &mut cache, &mut g);
             }
         } else {
-            let mut keys = Vec::with_capacity(4096);
-            for &(r1, c1, r2, c2) in &self.finite {
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        keys.push((r, c));
-                        if keys.len() == 4096 {
-                            wb.apply_style_coords_xy(si, &keys, false, f);
-                            keys.clear();
-                        }
-                    }
-                }
-            }
-            wb.apply_style_coords_xy(si, &keys, false, f);
+            wb.apply_disjoint_style_rects_xy(si, &self.finite, f);
         }
         corrected
     }
 }
 
-fn apply_axis_style_uniform_offline(
+fn apply_axis_style_offline(
     host: &mut impl CellStyleHost,
     rects: &[StyleRect],
-    f: UniformEdit<'_>,
+    f: StyleEdit<'_>,
+    uniform: Option<UniformEdit<'_>>,
 ) -> bool {
     if host.should_queue_rejoin_outbox() {
         *host.ctx_mut().status = "与宿主的连接已中断，整行或整列格式需要在重连后设置".into();
         return false;
     }
     let si = host.ctx_mut().sheet_idx;
-    let mut plan = StylePlan::new(si, rects.to_vec(), false);
-    let xy = |s: &mut sheetcore::style::CellStyle, _, _| f(s);
-    if !plan.preflight(host, &xy, true) {
+    let mut plan = StylePlan::new(si, rects.to_vec());
+    if !plan.preflight(host, f, uniform.is_some()) {
         return false;
     }
     let (before, corrected, focus, recalc) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si).clone();
-        let corrected = plan.apply(host, &xy, Some(f));
+        let corrected = plan.apply(host, f, uniform);
         let ctx = host.ctx_mut();
         let recalc = if ctx.wb.precision_as_displayed {
             sheetcore::tx::RecalcScope::Full
@@ -1862,11 +1844,10 @@ fn apply_style_cached_dyn(
         return apply_grouped_styles(host, &|st, _, _| f(st), Some(f), None);
     }
     let sel_rects = host.sel_rects();
-    let mut rects = host.visible_rects_for_filter(&sel_rects);
-    {
+    let rects = {
         let ctx = host.ctx_mut();
-        clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
-    }
+        visible_style_rects(ctx.wb.sheet(ctx.sheet_idx), &sel_rects)
+    };
     if rects.is_empty() {
         return false;
     }
@@ -1884,7 +1865,7 @@ fn apply_style_cached_dyn(
         return false;
     }
     if !host.has_net() && rects.iter().any(|&rc| is_axis_rect(rc)) {
-        return apply_axis_style_uniform_offline(host, &rects, f);
+        return apply_axis_style_offline(host, &rects, &|st, _, _| f(st), Some(f));
     }
     let disjoint_rects = if !host.has_net() {
         normalize_disjoint_rects(&rects)
@@ -2012,8 +1993,7 @@ fn visible_edge_outers_for_sheet(
 ) -> Vec<(u32, u32, u32, u32)> {
     let mut out = Vec::with_capacity(sel_rects.len());
     for &(t, l, b, right) in sel_rects {
-        let mut vis = visible_rects_for_sheet(sh, &[(t, l, b, right)]);
-        clamp_unbounded_row_tails(sh, &mut vis);
+        let vis = visible_style_rects(sh, &[(t, l, b, right)]);
         if let (Some(first), Some(last)) = (vis.first(), vis.last()) {
             out.push((first.0, l, last.2, right));
         }
@@ -2064,11 +2044,10 @@ fn apply_style_rect_edges_dyn(
             has_visible_grouped_extra_sheets(&ctx)
         };
         if !has_grouped_extra {
-            let mut rects = host.visible_rects_for_filter(&sel_rects);
-            {
+            let rects = {
                 let ctx = host.ctx_mut();
-                clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut rects);
-            }
+                visible_style_rects(ctx.wb.sheet(ctx.sheet_idx), &sel_rects)
+            };
             if rects.is_empty() {
                 return false;
             }
@@ -2107,11 +2086,10 @@ fn apply_style_rect_edges_dyn(
                 let mut owned_bands: Vec<((u32, u32, u32, u32), [bool; 4])> = Vec::new();
                 let mut claimed: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(sel_rects.len());
                 for &outer in &sel_rects {
-                    let mut vis_list = host.visible_rects_for_filter(&[outer]);
-                    {
+                    let vis_list = {
                         let ctx = host.ctx_mut();
-                        clamp_unbounded_row_tails(ctx.wb.sheet(ctx.sheet_idx), &mut vis_list);
-                    }
+                        visible_style_rects(ctx.wb.sheet(ctx.sheet_idx), &[outer])
+                    };
                     let (Some(first_vis), Some(last_vis)) = (vis_list.first(), vis_list.last())
                     else {
                         continue;
@@ -2210,8 +2188,7 @@ fn apply_style_rect_edges_grouped(
         let mut plans = Vec::with_capacity(sheet_indices.len());
         for s in sheet_indices {
             let sh = ctx.wb.sheet(s);
-            let mut vis = visible_rects_for_sheet(sh, sel_rects);
-            clamp_unbounded_row_tails(sh, &mut vis);
+            let vis = visible_style_rects(sh, sel_rects);
             if vis.is_empty() {
                 continue;
             }
@@ -2346,12 +2323,11 @@ pub(crate) fn apply_grouped_styles(
         let sh = ctx.wb.sheet(si);
         let projected = project.map(|rects| rects(ctx.wb, si));
         let target = projected.as_deref().or(selection.as_deref()).expect("style selection");
-        let mut rects = visible_rects_for_sheet(sh, target);
-        clamp_unbounded_row_tails(sh, &mut rects);
+        let rects = visible_style_rects(sh, target);
         if rects.is_empty() {
             continue;
         }
-        let axis = rects.iter().copied().any(is_complete_axis);
+        let axis = rects.iter().copied().any(is_axis_rect);
         if axis && (shared || disconnected) {
             *host.ctx_mut().status = crate::i18n::pick(
                 "协作时无法一次同步多张表的整行或整列格式，未作修改。请取消工作表组合，逐张设置",
@@ -2366,7 +2342,7 @@ pub(crate) fn apply_grouped_styles(
             ).into();
             return false;
         }
-        let mut plan = StylePlan::new(si, rects, true);
+        let mut plan = StylePlan::new(si, rects);
         has_axis |= axis;
         let count = rect_area_sum(&plan.finite);
         cells = cells.saturating_add(count);
@@ -2464,8 +2440,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         return apply_grouped_styles(host, &f, None, None);
     }
     let sel_rects = host.sel_rects();
-    let mut rects = host.visible_rects_for_filter(&sel_rects);
-    let si = {
+    let (si, rects) = {
         let ctx = host.ctx_mut();
         if ctx.deps_pending {
             *ctx.status = "大型工作簿正在后台构建依赖图，请稍候再编辑".into();
@@ -2473,7 +2448,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         }
         let si = ctx.sheet_idx;
         let sh = ctx.wb.sheet(si);
-        clamp_unbounded_row_tails(sh, &mut rects);
+        let rects = visible_style_rects(sh, &sel_rects);
         if rects.is_empty() {
             return false;
         }
@@ -2484,14 +2459,33 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 "工作表受保护：未授予「设置单元格格式」权限，不能设置单元格格式".into();
             return false;
         }
-        si
+        (si, rects)
     };
     if rects.iter().any(|&rc| is_axis_rect(rc)) {
+        if !host.has_net() {
+            return apply_axis_style_offline(host, &rects, &f, None);
+        }
         if host.should_queue_rejoin_outbox() {
             *host.ctx_mut().status = "与主持人的连接已中断，整行或整列格式需要在重连后设置".into();
             return false;
         }
-        let (full_sheet, full_cols, full_rows, other_rects) = classify_axis_rects(&rects, false);
+        let StylePlan {
+            full_sheet,
+            full_cols,
+            full_rows,
+            finite: other_rects,
+            ..
+        } = StylePlan::new(si, rects.clone());
+        // The existing room protocol carries axis defaults and finite cell styles separately.
+        // Check the exact finite union before changing either part.
+        if rect_area_sum(&other_rects) > 200_000 {
+            *host.ctx_mut().status = crate::i18n::pick(
+                "选区中整行或整列以外的单元格超过 20 万格，未作修改。请缩小选区",
+                "No changes made. Select up to 200,000 cells outside whole rows or columns.",
+            )
+            .into();
+            return false;
+        }
         if !axis_lock_and_preflight(
             host,
             si,
@@ -2659,17 +2653,7 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         let (before_sheet, focus, recalc) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
-            for &(r1, c1, r2, c2) in &disjoint {
-                let mut rect_keys = Vec::with_capacity(((r2 - r1 + 1) * (c2 - c1 + 1)) as usize);
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        rect_keys.push((r, c));
-                    }
-                }
-                let _ = ctx
-                    .wb
-                    .apply_style_coords_xy(si, &rect_keys, false, &f);
-            }
+            ctx.wb.apply_disjoint_style_rects_xy(si, &disjoint, &f);
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
                 sheetcore::tx::RecalcScope::Full
@@ -3831,6 +3815,39 @@ pub(crate) fn translate_cf_rules(
     }
 }
 
+const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
+
+/// Same block-local compression as apply_painter_cf_to_sheet. A full source
+/// dimension costs one span. Partial tiles count only if their start is visible.
+fn painter_cf_fits(
+    p: &FormatPainter,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+    sh: u32,
+    sw: u32,
+) -> bool {
+    fn copies(first: u32, last: u32, period: u32, len: u32) -> usize {
+        if first == 0 && last + 1 >= period {
+            return 1;
+        }
+        if first >= len {
+            return 0;
+        }
+        ((len - 1 - first) / period + 1) as usize
+    }
+    p.cf_blocks.iter().all(|blk| {
+        let mut used = 0usize;
+        for &(dr1, dc1, dr2, dc2) in &blk.ranges {
+            let nr = copies(dr1, dr2, sh, r2 - r1 + 1);
+            let nc = copies(dc1, dc2, sw, c2 - c1 + 1);
+            used = used.saturating_add(nr.saturating_mul(nc));
+            if used > MAX_PAINTER_TILED_CF_RANGES {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 /// 仅向 `CfSheet` 平铺格式刷携带的条件格式块，便于经由统一条件格式事务路径提交并协作同步。
 fn apply_painter_cf_to_sheet(
     cf: &mut sheetcore::cf::CfSheet,
@@ -3840,7 +3857,6 @@ fn apply_painter_cf_to_sheet(
     sh: u32,
     sw: u32,
 ) -> bool {
-    const MAX_PAINTER_TILED_CF_RANGES: usize = 65_536;
     if p.cf_blocks.is_empty() {
         return false;
     }
@@ -3982,10 +3998,8 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
     let mut targets: Vec<((u32, u32, u32, u32), (u32, u32), bool)> = Vec::new();
     let mut visible_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
     for raw_rect in raw_sel_rects {
-        let is_full_sheet = raw_rect.0 == 0
-            && raw_rect.2 >= 1_000_000
-            && raw_rect.1 == 0
-            && raw_rect.3 >= 16_000;
+        let is_full_sheet = sheetcore::transfer::covers_all_rows(raw_rect.0, raw_rect.2)
+            && sheetcore::transfer::covers_all_columns(raw_rect.1, raw_rect.3);
         let preserve_full_sheet_axis = !host.has_net()
             && row_uniform
             && is_full_sheet
@@ -4003,11 +4017,7 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             visible_rects.push(raw_rect);
             continue;
         }
-        let mut vis = host.visible_rects_for_filter(&[raw_rect]);
-        {
-            let ctx = host.ctx_mut();
-            clamp_unbounded_row_tails(ctx.wb.sheet(si), &mut vis);
-        }
+        let vis = visible_style_rects(host.ctx_mut().wb.sheet(si), &[raw_rect]);
         for slice in vis {
             let allow_merges = !host.rect_overlaps_any_pivot(si, slice);
             targets.push((slice, (raw_rect.0, raw_rect.1), allow_merges));
@@ -4048,19 +4058,32 @@ pub(crate) fn apply_format_painter(host: &mut impl CellStyleHost) {
             .protection
             .as_ref()
             .is_none_or(|pr| !pr.sheet || pr.can(sheetcore::protection::ProtOp::FormatCells));
+    for &(rect, _, allow) in &targets {
+        if allow
+            && !p.merges.is_empty()
+            && !host
+                .ctx_mut()
+                .wb
+                .sheet(si)
+                .painter_merges_fit(&p.merges, rect, sh, sw)
+        {
+            *host.ctx_mut().status = "格式刷的合并范围过大，未应用，请缩小选区".into();
+            return;
+        }
+        if can_format_cf && !painter_cf_fits(&p, rect, sh, sw) {
+            *host.ctx_mut().status = "格式刷的条件格式区域过多，未应用，请缩小选区".into();
+            return;
+        }
+    }
     if !host.has_net() && area > sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
-        let cow_targets: Vec<((u32, u32, u32, u32), bool)> = targets
-            .iter()
-            .map(|&(rect, _, allow_merges)| (rect, allow_merges))
-            .collect();
         let (before_sheet, focus, clamped_note) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
-            let clamped_note = ctx.wb.apply_format_painter_cow_rects(
+            let clamped_note = ctx.wb.apply_format_painter_cow_projected(
                 si,
                 &p.styles,
                 &p.merges,
-                &cow_targets,
+                &targets,
                 |cf, name, rect| {
                     can_format_cf && apply_painter_cf_to_sheet(cf, name, &p, rect, sh, sw)
                 },

@@ -1,0 +1,1 @@
+app-bin wps_regression_tests::large_paste_comments::ordinary_598_equal_note_and_discussion_summary_survive_undo_and_redo
