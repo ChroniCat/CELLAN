@@ -869,6 +869,100 @@ mod tests {
             "workbook path change must invalidate CELL(\"filename\") DV"
         );
     }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn named_pivot_validation_matches_foreground_after_background_scan() {
+        use sheetcore::{
+            pivot::Agg,
+            pivot_engine::PivotTableModel,
+            pivot_multi::{AxisField, PivotSpec2, ShowAs, ValueField},
+        };
+        let env = crate::test_env::TestEnv::new("named-pivot-validation");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for padding in [100u32, 2001] {
+            for (f, valid) in [
+                (r#"=GETPIVOTDATA("金额",$A$1)=100"#, true),
+                ("=TotalName=100", true),
+                ("=Alias=100", true),
+                ("=Alias<0", false),
+                ("=NestedSum=100", true),
+            ] {
+                let mut a = SheetApp::new_with_context(&ctx, None);
+                a.workspace.show_start = false;
+                a.workspace.has_open_workbook = true;
+                a.app.autosave = false;
+                a.doc.collab.auto_share = false;
+                let n = |v| Cell {
+                    formula: None,
+                    value: Value::Number(v),
+                };
+                let s = a.wb.fixture_sheet_mut(0);
+                s.name = "Data".into();
+                s.set(0, 0, text("区域"));
+                s.set(0, 1, text("金额"));
+                s.set(1, 0, text("华东"));
+                s.set(1, 1, n(100.));
+                let id = s.identity;
+                a.wb.sheets.push(Sheet::new("Report"));
+                let p = PivotTableModel::new(
+                    "Sales".into(),
+                    "Data".into(),
+                    Some(id),
+                    1,
+                    (0, 0),
+                    PivotSpec2 {
+                        source: (0, 0, 1, 1),
+                        rows: vec![AxisField::plain(0)],
+                        cols: vec![],
+                        values: vec![ValueField {
+                            col: 1,
+                            agg: Agg::Sum,
+                            label: None,
+                            show_as: ShowAs::Normal,
+                            base: None,
+                        }],
+                        filters: vec![],
+                        layout: Default::default(),
+                    },
+                );
+                let pid = p.id;
+                a.wb.pivots.push(p);
+                a.sheet_idx = 1;
+                a.recompute_pivot_by_id(pid, "生成", false);
+                for (key, def) in [
+                    ("TotalName", r#"=GETPIVOTDATA("金额",$A$1)"#),
+                    ("Alias", "=TotalName"),
+                    ("NestedSum", "=SUM(Alias)"),
+                ] {
+                    a.wb.names.push((key.into(), None, def.into()));
+                }
+                let s = a.wb.fixture_sheet_mut(1);
+                s.set(0, 6, n(55.));
+                s.dv.push(dv::DataValidation {
+                    ranges: vec![(0, 6, 0, 6)],
+                    kind: dv::DvKind::Custom,
+                    f1: f.into(),
+                    ..Default::default()
+                });
+                a.wb.sheets.push(Sheet::new("Padding"));
+                for r in 0..padding {
+                    a.wb.fixture_sheet_mut(2).set(r, 0, n(2.));
+                }
+                let full = find_invalid(&a.wb, 1, &AtomicBool::new(false))
+                    .unwrap()
+                    .cells;
+                assert_eq!(full.contains(&(0, 6)), !valid, "{f} foreground");
+                a.show_invalid(&ctx);
+                assert_eq!(a.caches.invalid_job.is_some(), padding > 2000);
+                poll_until_checked(&mut a, &ctx);
+                assert_eq!(a.caches.invalid_cells, full, "{padding}/{f}: {}", a.status);
+                assert_eq!(a.wb.sheet(1).value(0, 6), Value::Number(55.));
+            }
+        }
+    }
 }
 
 fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles> {
@@ -1073,6 +1167,8 @@ pub(super) fn sheet_dv_uses_pivots(wb: &Workbook, si: usize) -> bool {
     let Some(sheet) = wb.sheets.get(si) else {
         return false;
     };
+    let reads =
+        std::cell::LazyCell::new(|| sheetcore::formula::deps::FormulaSnapshotReads::new(wb));
     let expr_uses_pivots = |expr: &str| -> bool {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
@@ -1083,11 +1179,7 @@ pub(super) fn sheet_dv_uses_pivots(wb: &Workbook, si: usize) -> bool {
         {
             return true;
         }
-        wb.names.iter().any(|(name, _, refers)| {
-            expr_contains_ident_ci(trimmed, name)
-                && (expr_contains_ident_ci(refers, "GETPIVOTDATA")
-                    || expr_contains_ident_ci(refers, "INDIRECT"))
-        })
+        !wb.names.is_empty() && reads.may_use_pivot_data(si, trimmed)
     };
     for rule in &sheet.dv {
         match rule.kind {

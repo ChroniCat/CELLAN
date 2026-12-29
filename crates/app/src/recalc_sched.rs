@@ -830,6 +830,16 @@ fn mark_save_concurrent_overflow(tasks: &mut DocumentTasks) {
     }
 }
 
+/// Remote merge runs and corrections have already been journalled. Queue one
+/// calculation for the complete layout, without another dirty/generation bump.
+/// A merge may obstruct or release a spill even if no authored values changed.
+pub(crate) fn queue_merge_refresh(host: &mut impl RecalcSchedHost) {
+    let context = host.ctx_mut();
+    context.wb.calc_manual |= context.calc.manual_calc;
+    context.wb.calc_pending = true;
+    schedule_full_refresh(host, true);
+}
+
 pub(crate) fn request_silent_bg_recalc(host: &mut impl RecalcSchedHost) {
     {
         let ctx = host.ctx_mut();
@@ -2265,6 +2275,12 @@ pub(crate) const SYNC_RECALC_CELL_THRESHOLD: usize = 2_000;
 
 /// Choosing synchronous or background recalculation only reads per-sheet counts.
 pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
+    schedule_full_refresh(host, false);
+}
+
+/// Reuse the same cancellation, receipt and manual-mode rules for a remote
+/// layout change. Defer those jobs past the current network polling frame.
+fn schedule_full_refresh(host: &mut impl RecalcSchedHost, defer: bool) {
     {
         let ctx = host.ctx_mut();
         if ctx.tasks.open_rx.is_some() {
@@ -2302,7 +2318,9 @@ pub(crate) fn recalc_all_and_deps_adaptive(host: &mut impl RecalcSchedHost) {
             );
             return;
         }
-        if ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= SYNC_RECALC_CELL_THRESHOLD {
+        if !defer
+            && ctx.wb.sheets.iter().map(|sh| sh.len()).sum::<usize>() <= SYNC_RECALC_CELL_THRESHOLD
+        {
             let was_manual = ctx.wb.calc_manual;
             sheetcore::formula::recalc_all(ctx.wb);
             let cyc = sheetcore::formula::take_cycle_cells();

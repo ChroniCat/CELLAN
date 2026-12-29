@@ -1178,6 +1178,20 @@ fn chart_is_self_contained(
     })
 }
 
+/// Empty destination for a formula-preserving export. Inherit numerical
+/// semantics, never pending work, the source manual mode, history or paths.
+/// Callers still own sheet projection, styles and the existing save policy.
+pub fn blank_formula_projection(source: &Workbook) -> Workbook {
+    let mut out = Workbook::new_blank();
+    out.date_system = source.date_system;
+    out.compatibility_version = source.compatibility_version;
+    out.precision_as_displayed = source.precision_as_displayed;
+    out.calc_iterate = source.calc_iterate;
+    out.calc_max_iterations = source.calc_max_iterations;
+    out.calc_max_change = source.calc_max_change;
+    out
+}
+
 /// 将单张工作表独立封装为可安全落盘的单表 `Workbook`。
 ///
 /// 主题色展开为确定 RGB、浮动图片与内嵌单元格图片自给自足、跨表/外部公式与断链引用自动固化或清理。
@@ -1404,8 +1418,13 @@ pub fn build_standalone_workbook(
     sh.view_dirty = true;
 
     // 8. 构造独立工作簿，剥离主题色依赖并仅保留本表用到的样式与内嵌图片
-    let mut out = Workbook::new_blank();
-    out.date_system = book.date_system;
+    let mut out = if mode == ExportContentMode::PreserveFormulas {
+        blank_formula_projection(book)
+    } else {
+        let mut out = Workbook::new_blank();
+        out.date_system = book.date_system;
+        out
+    };
     // 与按列拆分一致：原工作簿设了打开密码，拆出的文件不能变成明文。
     out.encryption = book.encryption.clone().filter(|e| !e.is_default());
     out.host_has_open_password = book.host_has_open_password && !out.has_open_password();

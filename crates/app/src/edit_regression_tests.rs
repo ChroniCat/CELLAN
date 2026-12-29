@@ -26386,6 +26386,7 @@ fn c4_protected_sheet_preserves_locked_and_hidden_bits_across_all_style_clear_pa
                 r1c1_formula: None,
                 style_idx: 0,
                 has_explicit_style: true,
+                calendar_number: false,
                 colspan: 1,
                 rowspan: 1,
             },
@@ -26397,6 +26398,7 @@ fn c4_protected_sheet_preserves_locked_and_hidden_bits_across_all_style_clear_pa
                 r1c1_formula: None,
                 style_idx: 1,
                 has_explicit_style: true,
+                calendar_number: false,
                 colspan: 1,
                 rowspan: 1,
             },
@@ -27104,6 +27106,1120 @@ mod formula_checkpoint_tests {
             check(&file, last, value);
             sheetcore::formula::recalc_all_force(&mut file);
             check(&file, last, value);
+        }
+    }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[test]
+    fn table_header_edit_publishes_first_correct_reader_cache_before_any_reopen() {
+        use crate::open_formula_tests::recalc_receipts::assert_cache;
+        use sheetcore::CellRef;
+        let env = TestEnv::new("m2-table-cache-client");
+        env.sc("SC_AUTO_SHARE", "0");
+        for spill in [true, false] {
+            let ctx = egui::Context::default();
+            let mut a = fresh(&ctx);
+            let s = a.wb.fixture_sheet_mut(0);
+            s.set(0, 1, number(10.));
+            s.set(1, 1, number(2.));
+            s.set(0, 2, formula("=B1*B2"));
+            s.set(3, 3, formula("=C1+100"));
+            for i in 0..8u32 {
+                s.set(3, 4 + i, number(10. * f64::from(i + 1)));
+                s.set(4 + i, 3, number(f64::from(i + 1)));
+                for j in 0..8 {
+                    s.set(4 + i, 4 + j, formula("=TABLE(B1,B2)"));
+                }
+            }
+            let decl = (CellRef::new(4, 4), (4, 4, 11, 11));
+            s.arrays.push(decl);
+            s.set(15, 4, formula("=E5*2"));
+            if spill {
+                s.set(0, 7, formula("=SEQUENCE(IF(E5>115,1,2),1,E5,1)"));
+                s.set(0, 8, formula("=H2+1"));
+                s.set(0, 9, formula("=SEQUENCE(2,1,500)"));
+            } else {
+                s.set(0, 23, text("E5"));
+                s.set(0, 24, formula("=INDIRECT(X1)"));
+                s.set(1, 24, formula("=Y1*2"));
+            }
+            // Warm up before editing so pre-existing stale state cannot explain the result.
+            for _ in 0..2 {
+                sheetcore::formula::recalc_all_force(&mut a.wb);
+            }
+            a.recalc_all_and_deps_adaptive();
+            settle(&mut a);
+            let check = |w: &Book, n: f64| {
+                let s = w.sheet(0);
+                let body = 100. + n;
+                assert_eq!(s.value(4, 4), Value::Number(body));
+                assert_eq!(s.value(15, 4), Value::Number(2. * body));
+                if spill {
+                    assert_eq!(s.value(0, 7), Value::Number(body));
+                    assert_eq!(
+                        s.value(1, 7),
+                        if n > 15. {
+                            Value::Empty
+                        } else {
+                            Value::Number(111.)
+                        }
+                    );
+                    assert_eq!(
+                        s.value(0, 8),
+                        Value::Number(if n > 15. { 1. } else { 112. })
+                    );
+                    assert_eq!(s.value(1, 9), Value::Number(501.));
+                } else {
+                    assert_eq!(s.value(0, 24), Value::Number(body));
+                    assert_eq!(s.value(1, 24), Value::Number(2. * body));
+                }
+            };
+            check(&a.wb, 10.);
+            let path = env.path(&format!("table-{spill}.xlsx"));
+            for (n, first) in [(20., true), (10., false)] {
+                put(&mut a, 3, 4, &n.to_string());
+                assert!(a.wb.sheet(0).arrays.contains(&decl));
+                check(&a.wb, n);
+                let disk = save(&mut a, &env, &path, first);
+                if spill {
+                    assert_cache(
+                        &path,
+                        &[("H1", 100. + n), ("I1", if first { 1. } else { 112. })],
+                    );
+                } else {
+                    assert_cache(&path, &[("Y1", 100. + n), ("Y2", 2. * (100. + n))]);
+                }
+                check(&disk, n);
+                check(&a.wb, n);
+            }
+        }
+    }
+
+    #[test]
+    fn merged_spill_blocker_rechecks_the_anchor_tail_and_sum_on_both_edges() {
+        let env = TestEnv::new("merge-spill-edges");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let check = |w: &Book, blocked: bool| {
+            let s = w.sheet(0);
+            assert_eq!(s.merges.len(), usize::from(blocked));
+            if blocked {
+                for c in [0, 3] {
+                    let v = s.value(0, c);
+                    assert!(sheetcore::formula::is_cached_spill_error(&v), "{c}: {v:?}");
+                }
+                for r in [1, 2] {
+                    assert_eq!(s.value(r, 0), Value::Empty);
+                    assert!(!s.input_state(r, 0).is_spill_tail());
+                }
+            } else {
+                for r in 0..3 {
+                    assert_eq!(s.value(r, 0), Value::Number(f64::from(r + 1)));
+                }
+                assert_eq!(s.value(0, 3), Value::Number(6.));
+            }
+        };
+        for action in ["MergeCells", "MergeAcross", "MergeCenter"] {
+            {
+                let mut outside = fresh(&ctx);
+                put(&mut outside, 0, 0, "=SEQUENCE(3)");
+                put(&mut outside, 0, 3, "=SUM(A1:A3)");
+                outside.sel = (5, 0);
+                outside.sel_end = (5, 1);
+                outside.ribbon_action(action, &ctx);
+                settle(&mut outside);
+                assert_eq!(outside.wb.sheet(0).merges.len(), 1);
+                assert_eq!(outside.wb.sheet(0).value(0, 3), Value::Number(6.));
+                assert!(outside.wb.sheet(0).input_state(2, 0).is_spill_tail());
+            }
+            let mut a = fresh(&ctx);
+            put(&mut a, 0, 0, "=SEQUENCE(3)");
+            put(&mut a, 0, 3, "=SUM(A1:A3)");
+            check(&a.wb, false);
+            a.sel = (1, 0);
+            a.sel_end = (1, 1);
+            a.ribbon_action(action, &ctx);
+            settle(&mut a);
+            assert!(a.editor.merge_pending.is_none());
+            check(&a.wb, true);
+            let p = env.path(&format!("{action}.xlsx"));
+            let mut read = save(&mut a, &env, &p, true);
+            check(&read, true);
+            sheetcore::formula::recalc_all_force(&mut read);
+            check(&read, true);
+            if action == "MergeCells" {
+                // 合并居中还包含格式操作，不对它假设历史步数。
+                a.do_undo_now(false);
+                settle(&mut a);
+                check(&a.wb, false);
+                a.do_undo_now(true);
+                settle(&mut a);
+                check(&a.wb, true);
+            }
+            a.sel = (1, 0);
+            a.sel_end = (1, 1);
+            a.ribbon_action("UnmergeCells", &ctx);
+            settle(&mut a);
+            check(&a.wb, false);
+            check(&save(&mut a, &env, &p, false), false);
+        }
+    }
+
+    #[test]
+    fn painter_recomputes_display_precision_before_saving_small_and_bulk_targets() {
+        let env = TestEnv::new("precision-painter-limits");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for precision in [false, true] {
+            for (rows, multi) in [(1u32, false), (1, true), (20_000, false), (20_000, true)] {
+                let mut a = fresh(&ctx);
+                a.wb.precision_as_displayed = precision;
+                let id = a.wb.styles.intern(sheetcore::style::CellStyle {
+                    format: "0.00".into(),
+                    ..Default::default()
+                });
+                a.wb.fixture_sheet_mut(0).set(0, 0, number(1.23456));
+                a.wb.fixture_sheet_mut(0).set(0, 2, formula("=A1*100"));
+                a.wb.fixture_sheet_mut(0).set_style(0, 1, id);
+                a.wb.fixture_sheet_mut(0).set(0, 3, number(1.23456));
+                a.wb.fixture_sheet_mut(0).set(0, 4, number(1.23456));
+                a.wb.fixture_sheet_mut(0).set(0, 5, formula("=E1*100"));
+                a.recalc_all_and_deps_adaptive();
+                settle(&mut a);
+                let check = |w: &Book, expected: f64| {
+                    let extra = if multi { expected } else { 1.23456 };
+                    for (col, value) in [
+                        (0, expected),
+                        (2, expected * 100.),
+                        (3, 1.23456),
+                        (4, extra),
+                        (5, extra * 100.),
+                    ] {
+                        let got = w.sheet(0).value(0, col);
+                        assert!(
+                            matches!(got, Value::Number(v) if (v-value).abs() < 1e-10),
+                            "{precision} rows={rows} col={col} {got:?}"
+                        );
+                    }
+                };
+                check(&a.wb, 1.23456);
+                a.sel = (0, 1);
+                a.sel_end = a.sel;
+                a.ribbon_action("FormatPainter", &ctx);
+                a.sel = (0, 0);
+                a.sel_end = (rows - 1, 0);
+                if multi {
+                    a.doc.view.extra_sel = vec![(0, 4, 0, 4)];
+                    a.doc.view.bump_extra_sel_rev();
+                }
+                a.apply_format_painter();
+                settle(&mut a);
+                assert_eq!(a.wb.sheet(0).style_of(0, 0), id);
+                assert_eq!(a.wb.sheet(0).style_of(0, 3), 0);
+                assert_eq!(a.wb.sheet(0).style_of(0, 4), if multi { id } else { 0 });
+                let want = if precision { 1.23 } else { 1.23456 };
+                check(&a.wb, want); // 旧例在保存时自愈，不能只看磁盘。
+                let p = env.path(&format!("painter-{precision}-{rows}-{multi}.xlsx"));
+                let mut disk = save(&mut a, &env, &p, true);
+                check(&disk, want);
+                sheetcore::formula::recalc_all_force(&mut disk);
+                check(&disk, want);
+                a.do_undo_now(false);
+                settle(&mut a);
+                check(&a.wb, 1.23456);
+                assert_eq!(a.wb.sheet(0).style_of(0, 0), 0);
+                a.do_undo_now(true);
+                settle(&mut a);
+                check(&a.wb, want);
+            }
+        }
+    }
+
+    #[test]
+    fn cell_format_reader_and_downstream_survive_an_older_save_receipt() {
+        let env = TestEnv::new("format-reader-receipt");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for (action, format) in [("IncreaseDecimal", "0.0"), ("PercentStyle", "0%")] {
+            for pending in [false, true] {
+                let mut a = fresh(&ctx);
+                put(&mut a, 0, 0, "12");
+                put(&mut a, 0, 1, r#"=CELL("format",A1)"#);
+                put(&mut a, 0, 2, r#"=IF(B1="G",10,20)"#);
+                let check = |w: &Book, displayed: &str, value: f64| {
+                    assert_eq!(w.sheet(0).value(0, 1), Value::Text(displayed.into()));
+                    assert_eq!(w.sheet(0).value(0, 2), Value::Number(value));
+                };
+                check(&a.wb, "G", 10.);
+                let path = env.path(&format!("{action}-{pending}.xlsx"));
+                if pending {
+                    env.sc("SC_SAVE_AS", path.to_str().unwrap());
+                    a.tasks.needs_full = true;
+                    a.save(true);
+                    assert!(a.has_pending_save());
+                }
+                a.sel = (0, 0);
+                a.sel_end = a.sel;
+                a.ribbon_action(action, &ctx);
+                if pending {
+                    wait_save(&mut a);
+                    check(&xlsx::load(&path).unwrap(), "G", 10.);
+                    crate::open_formula_tests::recalc_receipts::assert_cache(&path, &[("C1", 10.)]);
+                }
+                settle(&mut a);
+                assert!(a.wb.dirty);
+                check(&a.wb, format, 20.);
+                let mut read = save(&mut a, &env, &path, !pending);
+                check(&read, format, 20.);
+                crate::open_formula_tests::recalc_receipts::assert_cache(&path, &[("C1", 20.)]);
+                sheetcore::formula::recalc_all_force(&mut read);
+                check(&read, format, 20.);
+            }
+        }
+    }
+
+    // #802 直接进入后台快照采纳点。此案例只证明内部错误采纳，完整首帧可能已被后续补算纠正。
+    #[test]
+    fn calculated_snapshot_respects_dependency_hits_for_bare_tables_and_untouched_rows() {
+        use crate::document_tasks::CalculatedSnapshot;
+        let _env = TestEnv::new("cached-bare-table");
+        for f in [
+            "=SUM(SalesTbl)",
+            "=SUM(SalesTbl[#Data])",
+            "=SUM(Data!A3:C5)",
+        ] {
+            for row in [3, 8] {
+                let mut w = Book::new_blank();
+                w.fixture_sheet_mut(0).name = "Data".into();
+                w.fixture_sheet_mut(0).tables.push(sheetcore::table::Table {
+                    name: "SalesTbl".into(),
+                    display: "SalesTbl".into(),
+                    range: (1, 0, 5, 2),
+                    columns: vec!["Item".into(), "Qty".into(), "Amt".into()],
+                    header_row: true,
+                    totals_row: true,
+                    ..Default::default()
+                });
+                for r in 2..=4 {
+                    w.fixture_sheet_mut(0).set(r, 2, number(10.));
+                }
+                w.sheets.push(Tab::new("Summary"));
+                w.fixture_sheet_mut(1).set(0, 0, formula(f));
+                let deps = sheetcore::formula::deps::Deps::build(&w);
+                let revisions = w.sheets.iter().map(|s| s.cell_revision()).collect();
+                let mut snapshot = w.clone();
+                sheetcore::formula::recalc_all(&mut snapshot);
+                assert_eq!(snapshot.sheet(1).value(0, 0), Value::Number(30.));
+                w.fixture_sheet_mut(0).set(row, 2, number(55.));
+                let edits = [(0, row, 2)];
+                let hit = deps.edit_closure_limited(&edits, 16_384).unwrap();
+                assert_eq!(hit.contains(&(1, 0, 0)), row == 3, "{f}");
+                let shot = CalculatedSnapshot {
+                    revisions,
+                    workbook: Box::new(snapshot),
+                };
+                let _ = shot.apply_with_deps_and_edits(&mut w, Some(&deps), &edits);
+                let got = w.sheet(1).value(0, 0);
+                if row == 3 {
+                    assert!(
+                        got == Value::Empty || got == Value::Number(75.),
+                        "{f}: {got:?}"
+                    );
+                } else {
+                    assert_eq!(got, Value::Number(30.), "无关行的有效缓存应可复用");
+                }
+                sheetcore::formula::recalc_dirty(&mut w, &deps, &edits);
+                assert_eq!(
+                    w.sheet(1).value(0, 0),
+                    Value::Number(if row == 3 { 75. } else { 30. })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn imported_sheet_rebases_constants_before_recomputing_year_in_destination() {
+        use crate::doc_io::export_import::{poll_bg_import_and_macro, start_import_workbook};
+        use sheetcore::model::DateSystem::{D1900, D1904};
+        let env = TestEnv::new("import-calendar-meaning");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for src in [D1900, D1904] {
+            let input = if src == D1904 { 44196. } else { 45658. };
+            let mut other = Book::new_blank();
+            other.date_system = src;
+            other.fixture_sheet_mut(0).name = "Foreign".into();
+            let fmt = other.styles.intern(sheetcore::style::CellStyle {
+                format: "yyyy-mm-dd".into(),
+                ..Default::default()
+            });
+            other.fixture_sheet_mut(0).set(0, 0, number(input));
+            other.fixture_sheet_mut(0).set_style(0, 0, fmt);
+            other.fixture_sheet_mut(0).set(0, 1, number(input));
+            other.fixture_sheet_mut(0).set(0, 2, formula("=YEAR(A1)"));
+            sheetcore::formula::recalc_all_force(&mut other);
+            let orig = env.path(&format!("source-{src:?}.xlsx"));
+            xlsx::save_atomic(&orig, &other).unwrap();
+            assert_eq!(other.display_cell(0, 0, 0), "2025-01-01");
+            assert_eq!(other.sheet(0).value(0, 2), Value::Number(2025.));
+            for (dst, parked) in [(D1900, false), (D1904, false), (D1900, true), (D1904, true)] {
+                let mut a = fresh(&ctx);
+                a.wb.date_system = dst;
+                start_import_workbook(&mut *a, orig.clone());
+                assert!(a.tasks.import_wb_rx.is_some());
+                if parked {
+                    let uid = a.doc_uid;
+                    a.open_in_new_tab(std::path::PathBuf::new());
+                    assert_ne!(a.doc_uid, uid);
+                    a.wb.date_system = src;
+                    poll_bg_import_and_macro(&mut *a, &ctx);
+                    assert_eq!(a.wb.sheets.len(), 1);
+                    assert!(a.tasks.import_wb_rx.is_none());
+                    a.switch_tab(0);
+                    assert_eq!(a.doc_uid, uid);
+                }
+                let t = std::time::Instant::now();
+                while a.tasks.import_wb_rx.is_some() {
+                    poll_bg_import_and_macro(&mut *a, &ctx);
+                    assert!(t.elapsed().as_secs() < 15, "{}", a.status);
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                settle(&mut a);
+                let check = |w: &Book| {
+                    assert_eq!(w.date_system, dst);
+                    assert_eq!(w.sheets.len(), 2);
+                    let s = w.sheet(1);
+                    assert_eq!(
+                        s.value(0, 0),
+                        Value::Number(if dst == D1904 { 44196. } else { 45658. })
+                    );
+                    assert_eq!(w.display_cell(1, 0, 0), "2025-01-01");
+                    assert_eq!(
+                        s.value(0, 1),
+                        Value::Number(input),
+                        "未套日期格式的同数值不能搬移"
+                    );
+                    assert!(s.formula_of(0, 2).is_some());
+                    assert_eq!(s.value(0, 2), Value::Number(2025.));
+                };
+                check(&a.wb);
+                let p = env.path(&format!("imported-{src:?}-{dst:?}-{parked}.xlsx"));
+                let mut read = save(&mut a, &env, &p, true);
+                check(&read);
+                sheetcore::formula::recalc_all_force(&mut read);
+                check(&read);
+                if parked {
+                    a.switch_tab(1);
+                    assert_eq!(a.wb.sheets.len(), 1);
+                    assert_eq!(a.wb.date_system, src);
+                }
+            }
+        }
+    }
+
+    fn seed_format(a: &mut SheetApp, r: u32, c: u32, n: f64, fmt: &str) {
+        let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+            format: fmt.into(),
+            ..Default::default()
+        });
+        a.wb.fixture_sheet_mut(0).set(r, c, number(n));
+        a.wb.fixture_sheet_mut(0).set_style(r, c, sid);
+    }
+
+    #[test]
+    fn fractions_without_question_marks_keep_display_precision_and_dependent_amounts() {
+        let env = TestEnv::new("m2-fraction-precision");
+        env.sc("SC_AUTO_SHARE", "0");
+        for precision in [false, true] {
+            let mut a = fresh(&egui::Context::default());
+            a.wb.precision_as_displayed = precision;
+            for c in 0..=2 {
+                a.wb.fixture_sheet_mut(0).cols.set(c, 220.0);
+            }
+            let rows = [
+                ("# #/#", 2.5, "2 1/2"),
+                ("# 0/8", 2.5, "2 4/8"),
+                ("# ?/?", 2.5, "2 1/2"),
+                ("# ?/8", 2.5, "2 4/8"),
+                ("# #/#", 3.625, "3 5/8"),
+                ("# 0/8", -3.625, "-3 5/8"),
+                ("# 0/0", 3.625, "3 5/8"),
+            ];
+            for (i, &(fmt, n, _)) in rows.iter().enumerate() {
+                seed_format(&mut a, i as u32, 0, 0., fmt);
+                put(&mut a, i as u32, 0, &n.to_string());
+                put(&mut a, i as u32, 1, &format!("=A{}*2", i + 1));
+                put(&mut a, i as u32, 2, &format!("=TEXT(A{},\"{fmt}\")", i + 1));
+            }
+            seed_format(&mut a, 9, 0, 45292., "yyyy/mm/dd");
+            seed_format(&mut a, 10, 0, 2.5, r"# #\/#");
+            let key = if precision {
+                "15-precision"
+            } else {
+                "15-normal"
+            };
+            let path = env.path(&format!("{key}.xlsx"));
+            let mut b = save(&mut a, &env, &path, true);
+            let check = |w: &Book| {
+                assert_eq!(w.precision_as_displayed, precision);
+                for (i, &(fmt, n, shown)) in rows.iter().enumerate() {
+                    let r = i as u32;
+                    assert_eq!(w.sheet(0).value(r, 0), Value::Number(n), "{fmt}");
+                    assert_eq!(w.display_cell(0, r, 0), shown);
+                    assert_eq!(w.sheet(0).value(r, 1), Value::Number(n * 2.));
+                    assert_eq!(w.sheet(0).value(r, 2), Value::text(shown));
+                }
+                assert_eq!(w.display_cell(0, 9, 0), "2024/01/01");
+                assert_ne!(w.display_cell(0, 10, 0), "2 1/2");
+            };
+            check(&a.wb);
+            check(&b);
+            sheetcore::formula::recalc_all_force(&mut b);
+            check(&b);
+            env.retain_xlsx(key, &path);
+        }
+    }
+
+    #[test]
+    fn dbnum_quotes_and_japanese_currency_do_not_select_rmb_preset() {
+        use sheetcore::dbnum::{DbNumKind, detect_dbnum};
+        let env = TestEnv::new("m2-dbnum-modes");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut a = fresh(&egui::Context::default());
+        a.wb.fixture_sheet_mut(0).cols.set(0, 380.0); // Long DBNum text needs adequate display width.
+        let cases = [
+            (r#"0.00"[DBNum2]""#, None, Some("123.45[DBNum2]")),
+            (r#""[DBNum1]"0.00"#, None, Some("[DBNum1]123.45")),
+            ("[DBNum2][$¥-411]#,##0.00", Some(false), None),
+            ("[DBNum2][$-804]#,##0.00", Some(false), None),
+            (r#"[DBNum2]0.00"RMB""#, Some(false), None),
+            (r#"[DBNum2]0.00"¥""#, Some(false), None),
+            (
+                "[DBNum2][$¥-804]#,##0.00",
+                Some(true),
+                Some("壹佰贰拾叁元肆角伍分"),
+            ),
+        ];
+        for (i, &(fmt, _, _)) in cases.iter().enumerate() {
+            seed_format(&mut a, i as u32, 0, 123.45, fmt);
+        }
+        put(&mut a, 0, 1, "=A1*100");
+        let path = env.path("dbnum.xlsx");
+        let b = save(&mut a, &env, &path, true);
+        for w in [&a.wb, &b] {
+            for (i, &(fmt, rmb, expected)) in cases.iter().enumerate() {
+                let actual = w.display_cell(0, i as u32, 0);
+                assert_eq!(detect_dbnum(fmt), rmb.map(|rmb| DbNumKind::Upper { rmb }));
+                assert_eq!(w.sheet(0).value(i as u32, 0), Value::Number(123.45));
+                if let Some(expected) = expected {
+                    assert_eq!(actual, expected, "{fmt}");
+                } else {
+                    assert!(
+                        !actual.is_empty() && !actual.contains('元'),
+                        "{fmt} {actual}"
+                    );
+                }
+            }
+            assert_eq!(w.sheet(0).value(0, 1), Value::Number(12345.));
+        }
+        env.retain_xlsx("136-dbnum", &path);
+    }
+
+    #[test]
+    fn decimal_commands_target_mantissa_and_leave_unsupported_cells_unchanged() {
+        let env = TestEnv::new("m2-mantissa-select");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (i, (before, inc, after)) in [
+            ("0.00E+00", true, "0.000E+00"),
+            ("0.00E+00", false, "0.0E+00"),
+            ("0E+00", true, "0.0E+00"),
+            ("0E+00", false, "0E+00"),
+            ("# ?/?", true, "# ?/?"),
+            ("@", true, "@"),
+            ("0.00", true, "0.000"),
+            ("0.0%", false, "0%"),
+            (r#"0.0"E+00""#, true, r#"0.00"E+00""#),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for multi in [false, true] {
+                let ctx = egui::Context::default();
+                let mut a = fresh(&ctx);
+                for c in 0..3 {
+                    seed_format(&mut a, 0, c, 12345.67, before);
+                }
+                a.sel = (0, 0);
+                a.sel_end = a.sel;
+                if multi {
+                    a.doc.view.extra_sel = vec![(0, 2, 0, 2)];
+                    a.doc.view.bump_extra_sel_rev();
+                }
+                let history = a.undo.depth();
+                a.ribbon_action(
+                    if inc {
+                        "IncreaseDecimal"
+                    } else {
+                        "DecreaseDecimal"
+                    },
+                    &ctx,
+                );
+                settle(&mut a);
+                let check = |w: &Book, changed| {
+                    for c in 0..3 {
+                        let fmt = &w.styles.get(w.sheet(0).style_of(0, c)).format;
+                        assert_eq!(
+                            fmt,
+                            if changed && (c == 0 || multi && c == 2) {
+                                after
+                            } else {
+                                before
+                            }
+                        );
+                        assert_eq!(w.sheet(0).value(0, c), Value::Number(12345.67));
+                    }
+                };
+                check(&a.wb, true);
+                if before == after {
+                    assert_eq!(a.undo.depth(), history);
+                    assert!(!a.wb.dirty);
+                    continue;
+                }
+                let file = env.path(&format!("decimal-{i}-{multi}.xlsx"));
+                let b = save(&mut a, &env, &file, true);
+                check(&b, true);
+                a.do_undo(false);
+                settle(&mut a);
+                check(&a.wb, false);
+                a.do_undo(true);
+                settle(&mut a);
+                check(&a.wb, true);
+            }
+        }
+    }
+
+    fn size_frame(a: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1760., 660.),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                ui.horizontal(|ui| crate::ribbon::ui::tabs(a, ui));
+                if a.app.prefs.compact_ribbon {
+                    ui.vertical(|ui| crate::ribbon::ui::draw_compact_ribbon_bar(a, ui));
+                } else {
+                    ui.horizontal_top(|ui| crate::ribbon::ui::body(a, ui));
+                }
+            });
+        });
+    }
+
+    fn size_submit(a: &mut SheetApp, ctx: &egui::Context, input: Option<&str>, blur: bool) {
+        let id = egui::Id::new("size_edit");
+        ctx.memory_mut(|m| m.request_focus(id));
+        size_frame(a, ctx, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        if let Some(t) = input {
+            size_frame(
+                a,
+                ctx,
+                vec![
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    },
+                    egui::Event::Text(t.into()),
+                ],
+            );
+            assert_eq!(a.chrome.size_buf, t);
+        }
+        if blur {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        } else {
+            size_frame(a, ctx, vec![key_event(egui::Key::Enter, false)]);
+            size_frame(
+                a,
+                ctx,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        size_frame(a, ctx, vec![]);
+    }
+
+    fn decimal_font_case(compact: bool, ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = fresh(ctx);
+        a.app.prefs.compact_ribbon = compact;
+        a.chrome.ribbon_tab = 1;
+        a.wb.fixture_sheet_mut(0).set(0, 0, text("AB"));
+        let id = a.wb.styles.intern(sheetcore::style::CellStyle {
+            size: 10.5,
+            ..Default::default()
+        });
+        a.wb.fixture_sheet_mut(0).set_style(0, 0, id);
+        for _ in 0..5 {
+            size_frame(&mut a, ctx, vec![]);
+        }
+        a
+    }
+
+    #[test]
+    fn half_point_size_survives_unedited_enter_blur_and_second_commit_in_both_ribbons() {
+        let env = TestEnv::new("m2-font-no-commit");
+        env.sc("SC_AUTO_SHARE", "0");
+        for compact in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = decimal_font_case(compact, &ctx);
+            for want in [10.5, 12.5] {
+                if want == 12.5 {
+                    size_submit(&mut a, &ctx, Some("12.5"), false);
+                }
+                let state = (
+                    a.doc_gen,
+                    a.undo.depth(),
+                    a.wb.dirty,
+                    a.wb.sheet(0).style_of(0, 0),
+                );
+                assert_eq!(a.current_style().size, want);
+                assert_eq!(a.chrome.size_buf, want.to_string());
+                for blur in [false, true] {
+                    size_submit(&mut a, &ctx, None, blur);
+                    assert_eq!(a.current_style().size, want);
+                    assert_eq!(a.chrome.size_buf, want.to_string());
+                    assert_eq!(
+                        (
+                            a.doc_gen,
+                            a.undo.depth(),
+                            a.wb.dirty,
+                            a.wb.sheet(0).style_of(0, 0)
+                        ),
+                        state
+                    );
+                }
+            }
+            let path = env.path(&format!("half-{compact}.xlsx"));
+            let b = save(&mut a, &env, &path, true);
+            assert_eq!(b.styles.get(b.sheet(0).style_of(0, 0)).size, 12.5);
+            a.do_undo(false);
+            assert_eq!(a.current_style().size, 10.5);
+            a.do_undo(true);
+            assert_eq!(a.current_style().size, 12.5);
+        }
+    }
+
+    #[test]
+    fn font_boxes_reject_nonfinite_before_editing_whole_cells_or_inline_runs() {
+        use crate::ribbon::ui::CompactRibbonHost;
+        let env = TestEnv::new("m2-font-finite");
+        env.sc("SC_AUTO_SHARE", "0");
+        for compact in [false, true] {
+            for invalid in ["NaN", "1e309"] {
+                let ctx = egui::Context::default();
+                let mut a = decimal_font_case(compact, &ctx);
+                let start = (
+                    a.doc_gen,
+                    a.undo.depth(),
+                    a.wb.dirty,
+                    a.wb.sheet(0).style_of(0, 0),
+                );
+                size_submit(&mut a, &ctx, Some(invalid), false);
+                assert_eq!(
+                    (
+                        a.doc_gen,
+                        a.undo.depth(),
+                        a.wb.dirty,
+                        a.wb.sheet(0).style_of(0, 0)
+                    ),
+                    start
+                );
+                assert_eq!(a.current_style().size, 10.5);
+                let path = env.path(&format!("reject-{invalid}-{compact}.xlsx"));
+                xlsx::save_atomic(&path, &a.wb).unwrap();
+                let b = xlsx::load(&path).unwrap();
+                assert_eq!(b.styles.get(b.sheet(0).style_of(0, 0)).size, 10.5);
+                size_submit(&mut a, &ctx, Some("12.5"), false);
+                assert_eq!(a.current_style().size, 12.5);
+            }
+        }
+        // Additional host-level check: a selected substring dispatches before whole-cell style.
+        for size in [f32::NAN, f32::INFINITY, 12.5] {
+            let ctx = egui::Context::default();
+            let mut a = decimal_font_case(false, &ctx);
+            ui_frame(&mut a, &ctx, vec![]);
+            a.begin_edit(None);
+            ui_frame(&mut a, &ctx, vec![]);
+            a.editing.as_mut().unwrap().selection_override = Some((0, 1));
+            ui_frame(&mut a, &ctx, vec![]);
+            assert_eq!(a.editing.as_ref().unwrap().text_selection, Some((0, 1)));
+            let before = a.undo.depth();
+            a.compact_set_font_size(size);
+            assert!(a.editing.is_some());
+            assert!(a.commit_edit(None));
+            let rich = a.wb.sheet(0).rich.get(&(0, 0));
+            if size.is_finite() {
+                let runs = rich.unwrap();
+                assert_eq!(runs[0].text, "A");
+                assert_eq!(runs[0].size, Some(size));
+                assert_eq!(runs[1].text, "B");
+            } else {
+                assert_eq!(a.undo.depth(), before);
+                assert!(rich.is_none());
+            }
+            assert_eq!(a.wb.styles.get(a.wb.sheet(0).style_of(0, 0)).size, 10.5);
+        }
+    }
+
+    #[test]
+    fn older_cache_cannot_overwrite_style_readers_or_a_changed_merge_geometry() {
+        use crate::document_tasks::{CalculatedSnapshot, OpenBaselineFingerprint};
+        let env = TestEnv::new("metadata-cache-compare");
+        env.sc("SC_AUTO_SHARE", "0");
+        for which in ["merge", "style", "unused", "unchanged"] {
+            let mut w = Book::new_blank();
+            w.fixture_sheet_mut(0).name = "Data".into();
+            w.fixture_sheet_mut(0).set(0, 0, number(12.));
+            w.sheets.push(Tab::new("Report"));
+            if which == "merge" {
+                w.fixture_sheet_mut(1).set(0, 1, formula("=SEQUENCE(3)"));
+                w.fixture_sheet_mut(0)
+                    .set(0, 2, formula("=SUM(Report!B1:B3)"));
+            } else {
+                let ordinary = which == "unused";
+                if !ordinary {
+                    w.names.push((
+                        "FormatCode".into(),
+                        None,
+                        r#"CELL("format",Data!$A$1)"#.into(),
+                    ));
+                }
+                w.fixture_sheet_mut(1).set(
+                    0,
+                    1,
+                    formula(if ordinary {
+                        "=Data!A1*10"
+                    } else {
+                        "=FormatCode"
+                    }),
+                );
+                w.fixture_sheet_mut(0).set(
+                    0,
+                    2,
+                    formula(if ordinary {
+                        "=Report!B1+1"
+                    } else {
+                        r#"=IF(Report!B1="G",10,20)"#
+                    }),
+                );
+            }
+            sheetcore::formula::recalc_all_force(&mut w);
+            let old = w.sheet(0).value(0, 2);
+            let base = OpenBaselineFingerprint::capture(&w);
+            let revisions: Vec<_> = w.sheets.iter().map(|s| s.cell_revision()).collect();
+            let prev = w.clone();
+            match which {
+                "merge" => {
+                    w.fixture_sheet_mut(1).merge_range(1, 1, 1, 2);
+                }
+                "style" | "unused" => {
+                    let id = w.styles.intern(sheetcore::style::CellStyle {
+                        format: "0.00".into(),
+                        ..Default::default()
+                    });
+                    w.fixture_sheet_mut(0).set_style(0, 0, id);
+                }
+                _ => {}
+            }
+            let allowed = matches!(which, "unused" | "unchanged");
+            assert_eq!(base.matches(&w), allowed, "open {which}");
+            let mut settled = w.clone();
+            sheetcore::formula::recalc_all_force(&mut settled);
+            let expected = settled.sheet(0).value(0, 2);
+            match which {
+                "merge" => {
+                    assert_eq!(old, Value::Number(6.));
+                    assert!(sheetcore::formula::is_cached_spill_error(&expected));
+                }
+                "style" => {
+                    assert_eq!(old, Value::Number(10.));
+                    assert_eq!(expected, Value::Number(20.));
+                }
+                _ => assert_eq!(expected, old),
+            }
+            for strict in [true, false] {
+                let mut live = w.clone();
+                let shot = CalculatedSnapshot {
+                    revisions: revisions.clone(),
+                    workbook: Box::new(prev.clone()),
+                };
+                let adopted = if strict {
+                    shot.apply_all(&mut live)
+                } else {
+                    shot.apply_with_deps(&mut live, None)
+                };
+                assert_eq!(adopted, allowed, "receipt {which}/{strict}");
+                assert_eq!(live.sheet(0).value(0, 2), old);
+                assert_eq!(live.sheet(1).merges.len(), usize::from(which == "merge"));
+                assert_eq!(live.sheet(0).style_of(0, 0), w.sheet(0).style_of(0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn format_reader_named_cross_sheet_and_implicit_target_follow_style_undo() {
+        let env = TestEnv::new("cell-format-replay");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for indexed in [false, true] {
+            for rows in [1, 20_000u32] {
+                let mut a = fresh(&ctx);
+                a.wb.fixture_sheet_mut(0).name = "Data".into();
+                a.wb.sheets.push(Tab::new("Report"));
+                a.wb.names.push((
+                    "CurrentFormat".into(),
+                    None,
+                    r#"CELL("format",Data!$A$1)"#.into(),
+                ));
+                a.wb.fixture_sheet_mut(0).set(0, 0, number(0.12));
+                a.wb.fixture_sheet_mut(0)
+                    .set(1, 0, formula(r#"=CELL("format")"#));
+                a.wb.fixture_sheet_mut(1)
+                    .set(0, 0, formula("=CurrentFormat"));
+                a.wb.fixture_sheet_mut(1)
+                    .set(0, 1, formula(r#"=IF(A1="G",10,20)"#));
+                a.recalc_all_and_deps_adaptive();
+                settle(&mut a);
+                let check = |a: &SheetApp, on: bool| {
+                    let code = if on { "0%" } else { "G" };
+                    let own = if on && rows > 1 { "0%" } else { "G" };
+                    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(0.12));
+                    assert_eq!(
+                        a.wb.sheet(0).value(1, 0),
+                        Value::Text(own.into()),
+                        "{indexed}/{rows}"
+                    );
+                    assert_eq!(
+                        a.wb.sheet(1).value(0, 0),
+                        Value::Text(code.into()),
+                        "{indexed}/{rows}"
+                    );
+                    assert_eq!(
+                        a.wb.sheet(1).value(0, 1),
+                        Value::Number(if on { 20. } else { 10. })
+                    );
+                };
+                check(&a, false);
+                if !indexed {
+                    a.doc.calc.deps_built = false;
+                    a.doc.calc.deps = Default::default();
+                }
+                let depth = a.undo.depth().0;
+                a.sel = (0, 0);
+                a.sel_end = (rows - 1, 0);
+                a.ribbon_action("PercentStyle", &ctx);
+                settle(&mut a);
+                assert_eq!(a.undo.depth().0, depth + 1, "{}", a.status);
+                check(&a, true);
+                for redo in [false, true] {
+                    a.do_undo_now(redo);
+                    settle(&mut a);
+                    check(&a, redo);
+                    assert_eq!(a.undo.depth().0, depth + usize::from(redo));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn room_painter_conditional_precision_undo_restores_the_original_amount() {
+        use crate::data_reorder::{sort_apps_with_baseline, until};
+        let env = TestEnv::new("conditional-precision-replay");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for precision in [false, true] {
+            let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
+                w.precision_as_displayed = precision;
+                let id = w.styles.intern(sheetcore::style::CellStyle {
+                    format: "0.00".into(),
+                    ..Default::default()
+                });
+                let s = w.fixture_sheet_mut(0);
+                for c in [3, 4, 6] {
+                    s.set(0, c, number(1.23456));
+                }
+                s.set(0, 5, formula("=D1*100"));
+                s.set(0, 7, formula("=G1*100"));
+                s.set(0, 10, number(2.));
+                s.set_style(0, 10, id);
+                s.cf.dxfs.push(sheetcore::cf::Dxf {
+                    fill: Some([255, 200, 200]),
+                    ..Default::default()
+                });
+                s.cf.blocks.push(sheetcore::cf::CfBlock {
+                    ranges: vec![(0, 10, 0, 10)],
+                    rules: vec![sheetcore::cf::CfRule {
+                        priority: 1,
+                        stop: false,
+                        kind: sheetcore::cf::CfKind::Expr {
+                            formula: "K1>0".into(),
+                            dxf: 0,
+                        },
+                    }],
+                    pivot: false,
+                });
+                sheetcore::formula::recalc_all_force(w);
+            });
+            for a in [&mut host, &mut guest] {
+                a.app.autosave = false;
+                assert_eq!(a.wb.precision_as_displayed, precision, "baseline");
+                assert_eq!(a.wb.sheet(0).value(0, 3), Value::Number(1.23456));
+            }
+            let history = guest.undo.depth();
+            let host_history = host.undo.depth();
+            guest.sel = (0, 10);
+            guest.sel_end = guest.sel;
+            guest.ribbon_action("FormatPainter", &ctx);
+            guest.sel = (0, 3);
+            guest.sel_end = guest.sel;
+            guest.doc.view.extra_sel = vec![(0, 6, 0, 6)];
+            guest.doc.view.bump_extra_sel_rev();
+            guest.apply_format_painter();
+            assert!(guest.last_forward_paste_tx().is_some(), "{}", guest.status);
+            assert_eq!(guest.undo.depth(), history);
+            assert_eq!(guest.wb.sheet(0).value(0, 3), Value::Number(1.23456));
+            for (step, on) in [true, false, true].into_iter().enumerate() {
+                if step != 0 {
+                    guest.do_undo(on);
+                }
+                until(&mut host, &mut guest, |h, g| {
+                    [h, g].into_iter().all(|a| {
+                        let s = a.wb.sheet(0);
+                        !a.net.as_ref().unwrap().pending_structure()
+                            && [3, 6]
+                                .into_iter()
+                                .all(|c| (a.wb.styles.get(s.style_of(0, c)).format == "0.00") == on)
+                    })
+                });
+                for a in [&mut host, &mut guest] {
+                    settle(a);
+                    let s = a.wb.sheet(0);
+                    let amount = if on && precision { 1.23 } else { 1.23456 };
+                    for (c, want) in [
+                        (3, amount),
+                        (4, 1.23456),
+                        (5, amount * 100.),
+                        (6, amount),
+                        (7, amount * 100.),
+                    ] {
+                        let got = s.value(0, c);
+                        assert!(
+                            matches!(got,Value::Number(n) if (n-want).abs()<1e-10),
+                            "{precision}/{step}/{c} got {got:?}"
+                        );
+                    }
+                    assert_eq!(s.style_of(0, 4), 0);
+                    assert!(s.formula_of(0, 5).is_some() && s.formula_of(0, 7).is_some());
+                }
+                assert_eq!(host.undo.depth(), host_history);
+                assert_eq!(guest.undo.depth().0, history.0 + usize::from(on));
+            }
+        }
+    }
+
+    #[test]
+    fn precision_painter_disjoint_target_keeps_spill_owner_through_history() {
+        let env = TestEnv::new("precision-painter-owner");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for rows in [1u32, 20_000] {
+            let mut a = fresh(&ctx);
+            a.wb.precision_as_displayed = true;
+            let id = a.wb.styles.intern(sheetcore::style::CellStyle {
+                format: "0.00".into(),
+                ..Default::default()
+            });
+            let s = a.wb.fixture_sheet_mut(0);
+            s.set(0, 0, number(1.23456));
+            s.set_style(0, 1, id);
+            s.set(0, 2, formula("=A1*100"));
+            s.set(0, 3, number(1.23456));
+            s.set(0, 4, formula("=SEQUENCE(2,1,1.23456,0)"));
+            s.set(0, 5, formula("=E2*100"));
+            a.recalc_all_and_deps_adaptive();
+            settle(&mut a);
+            let check = |w: &Book, brush: bool| {
+                let s = w.sheet(0);
+                let actual = if brush { 1.23 } else { 1.23456 };
+                assert!(s.input_state(1, 4).is_spill_tail());
+                assert!(s.formula_of(0, 4).is_some());
+                assert_eq!(
+                    s.style_of(1, 4),
+                    if brush { id } else { 0 },
+                    "rows={rows} brush={brush}"
+                );
+                for (r, c, v) in [
+                    (0, 0, actual),
+                    (0, 2, actual * 100.),
+                    (0, 3, 1.23456),
+                    (0, 4, 1.23456),
+                    (1, 4, actual),
+                    (0, 5, actual * 100.),
+                ] {
+                    let value = s.value(r, c);
+                    assert!(
+                        matches!(value,Value::Number(n) if (n-v).abs()<1e-10),
+                        "rows {rows} at {r},{c} got {value:?}"
+                    );
+                }
+            };
+            check(&a.wb, false);
+            a.sel = (0, 1);
+            a.sel_end = a.sel;
+            a.ribbon_action("FormatPainter", &ctx);
+            a.sel = (0, 0);
+            a.sel_end = (rows - 1, 0);
+            a.doc.view.extra_sel = vec![(1, 4, 1, 4)];
+            a.doc.view.bump_extra_sel_rev();
+            let depth = a.undo.depth();
+            a.apply_format_painter();
+            settle(&mut a);
+            assert_eq!(a.undo.depth().0, depth.0 + 1, "rows={rows} {}", a.status);
+            check(&a.wb, true);
+            a.do_undo_now(false);
+            settle(&mut a);
+            assert_eq!(a.undo.depth().0, depth.0, "rows={rows} {}", a.status);
+            check(&a.wb, false);
+            a.do_undo_now(true);
+            settle(&mut a);
+            assert_eq!(a.undo.depth().0, depth.0 + 1, "rows={rows} {}", a.status);
+            check(&a.wb, true);
+
+            if rows == 1 {
+                // Simulate an intervening input without adding a local undo
+                // step. Its number equals the rounded cache, but the former
+                // spill tail is now authored and must keep its own style.
+                a.wb.fixture_sheet_mut(0).set(1, 4, number(1.23));
+                assert!(!a.wb.sheet(0).input_state(1, 4).is_spill_tail());
+                a.do_undo_now(false);
+                settle(&mut a);
+                let s = a.wb.sheet(0);
+                assert_eq!(s.style_of(1, 4), id);
+                assert_eq!(s.authored_input(1, 4).unwrap().value, Value::Number(1.23));
+            }
         }
     }
 }

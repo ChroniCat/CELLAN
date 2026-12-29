@@ -272,11 +272,24 @@ fn m2_autofilter_native_roundtrip_hidden_rows_and_wps_fixture() {
     let mut f_dg = Filter::new(0, 0, 5, 1);
     f_dg.date_groups.insert(
         0,
-        vec![DateGroupItem { year: 2026, month: Some(4), day: None }],
+        vec![DateGroupItem {
+            year: 2026,
+            month: Some(4),
+            day: None,
+            clock: Default::default(),
+        }],
     );
     bad_wb.sheets[0].filter = Some(f_dg.clone());
     assert!(xls_write::compatibility_warnings(&bad_wb).is_empty());
-    f_dg.date_groups.insert(0, vec![DateGroupItem { year: 2026, month: None, day: Some(4) }]);
+    f_dg.date_groups.insert(
+        0,
+        vec![DateGroupItem {
+            year: 2026,
+            month: None,
+            day: Some(4),
+            clock: Default::default(),
+        }],
+    );
     bad_wb.sheets[0].filter = Some(f_dg);
     assert!(xls_write::compatibility_warnings(&bad_wb).iter().any(|w| w.contains("筛选")));
 

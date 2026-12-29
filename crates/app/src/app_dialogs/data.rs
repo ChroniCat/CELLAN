@@ -3681,6 +3681,18 @@ impl SheetApp {
                     date_only_active || !all_on || !query.is_empty() || st.selection_touched;
                 let mut applied_range = range;
                 if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
+                    // A day-only picker cannot regenerate a sub-day constraint.
+                    // Merely opening it and confirming must preserve that original.
+                    if !date_only_active
+                        && query.is_empty()
+                        && !st.selection_touched
+                        && next
+                            .date_groups
+                            .get(&col)
+                            .is_some_and(|g| g.iter().any(|v| !v.clock.is_unspecified()))
+                    {
+                        return;
+                    }
                     let before = next.clone();
                     next.criteria.remove(&col);
                     next.top_filters.remove(&col);
@@ -3706,6 +3718,7 @@ impl SheetApp {
                                 year: y,
                                 month: Some(m),
                                 day: Some(d),
+                                clock: Default::default(),
                             })
                             .collect();
                         items.sort();

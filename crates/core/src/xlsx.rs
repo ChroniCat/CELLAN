@@ -3380,6 +3380,15 @@ impl SaveReceipt {
                 let mut dirty = saved.len() != sheet.charts.len();
                 let mut matched_saved = vec![false; saved.len()];
                 for (index, chart) in sheet.charts.iter_mut().enumerate() {
+                    // A second undo may have restored the old owner before the
+                    // receipt arrived. Do not assign the replacement by index.
+                    if wb.package_revision.sheet_origins.chart_reassigned(sheet.identity, chart)
+                        && !saved.iter().any(|old| old.part == chart.part)
+                    {
+                        SheetOrigins::detach_chart(chart);
+                        dirty = true;
+                        continue;
+                    }
                     let found = if !chart.part.is_empty() {
                         saved.iter().enumerate().find(|(i, old)| {
                             !matched_saved[*i] && old.part == chart.part
@@ -4217,7 +4226,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
     }).collect::<Result<_>>()?;
     Ok(SaveReceipt {
         used_cell_delta: write.used_delta,
-        sheet_origins: SheetOrigins::saved(wb, &sheets, zip),
+        sheet_origins: SheetOrigins::saved(wb, &sheets, zip, &write.created_charts),
         xls_columns: None,
         sheets,
         ooxml_committed_style_table: any_style_dirty.then(|| wb.styles.clone()),
@@ -9903,6 +9912,15 @@ fn save_plain_at(
         .sheets
         .iter()
         .any(|s| s.charts_dirty || !s.deleted_charts.is_empty());
+    if any_chart_edits {
+        anyhow::ensure!(
+            !wb.sheets.iter().any(|s| s.charts.iter().any(|c| {
+                c.part.is_empty() && c.content_dirty
+                    && (c.is_chartex || matches!(c.kind, crate::charts::ChartKind::Unknown))
+            })),
+            "无法完整重建缺少原始文件部件的扩展图表，已保留原件"
+        );
+    }
     // 当绕过 delta（例如仅移动/插入图片、改视图、插单元格图片、或纯改表名）且 Stage 1/2
     // 均无需触碰磁盘包时，推迟 `base -> path` 拷贝：Stage 3 直接透明读取 `restore_base`，
     // 落盘时单遍直接生成 `path`（彻底省去 350+ MiB 先拷贝再重写的双倍写入！）。
@@ -13660,8 +13678,18 @@ mod tests {
             flt.date_groups.insert(
                 0,
                 vec![
-                    crate::sort_filter::DateGroupItem { year: 2026, month: Some(11), day: None },
-                    crate::sort_filter::DateGroupItem { year: 2025, month: None, day: None },
+                    crate::sort_filter::DateGroupItem {
+                        year: 2026,
+                        month: Some(11),
+                        day: None,
+                        clock: Default::default(),
+                    },
+                    crate::sort_filter::DateGroupItem {
+                        year: 2025,
+                        month: None,
+                        day: None,
+                        clock: Default::default(),
+                    },
                 ],
             );
             flt.color_filters
@@ -13677,8 +13705,18 @@ mod tests {
         let back = load(&path).expect("reload fresh");
         let flt = back.sheet(0).filter.as_ref().expect("filter preserved");
         let mut expected_dates = vec![
-            crate::sort_filter::DateGroupItem { year: 2025, month: None, day: None },
-            crate::sort_filter::DateGroupItem { year: 2026, month: Some(11), day: None },
+            crate::sort_filter::DateGroupItem {
+                year: 2025,
+                month: None,
+                day: None,
+                clock: Default::default(),
+            },
+            crate::sort_filter::DateGroupItem {
+                year: 2026,
+                month: Some(11),
+                day: None,
+                clock: Default::default(),
+            },
         ];
         expected_dates.sort();
         assert_eq!(flt.date_groups.get(&0), Some(&expected_dates));
@@ -13701,6 +13739,7 @@ mod tests {
                     year: 2026,
                     month: Some(11),
                     day: Some(25),
+                    clock: Default::default(),
                 }],
             );
             f.color_filters
@@ -13717,6 +13756,7 @@ mod tests {
                 year: 2026,
                 month: Some(11),
                 day: Some(25),
+                clock: Default::default(),
             }])
         );
         assert_eq!(

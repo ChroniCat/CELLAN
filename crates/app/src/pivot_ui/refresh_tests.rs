@@ -5997,3 +5997,118 @@ fn drilling_down_does_not_take_a_later_sheet_draft_or_overwrite_the_detail() {
         insertion_with_pending_edit(false, mode);
     }
 }
+
+use crate::test_env::FixtureSheets as _;
+
+#[test]
+fn pivot_date_calculated_field_keeps_epoch_across_two_refreshes() {
+    use crate::open_formula_tests::recalc_receipts::{
+        edit, finish_calculation, finish_save, offline_open,
+    };
+    use sheetcore::{model::DateSystem, xlsx};
+    let env = TestEnv::new("m2-pivot-epoch");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (ds, day0, tag) in [
+        (DateSystem::D1900, 45658., "1900"),
+        (DateSystem::D1904, 44196., "1904"),
+    ] {
+        let mut a = report_app(false);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        a.wb.date_system = ds;
+        let p = &mut a.wb.pivots[0];
+        let id = p.id;
+        p.options.auto_expand_source = false;
+        p.options.calc_fields = vec![("NextDay".into(), "DATE(2025,1,1)+Amount".into())];
+        p.ensure_ext_synced();
+        a.wb.fixture_sheet_mut(0)
+            .set(1, 2, formula("=DATE(2025,1,1)+B2"));
+        a.recalc_all_and_deps_adaptive();
+        finish_calculation(&mut a, &ctx);
+        assert!(
+            a.recompute_pivot_by_id_checked(id, "seed", false),
+            "{}",
+            a.status
+        );
+        let check = |w: &sheetcore::Workbook, n: f64| {
+            assert_eq!(w.date_system, ds);
+            assert_eq!(w.pivots.len(), 1);
+            assert_eq!(w.pivots[0].options.calc_fields.len(), 1);
+            for si in [0, 1] {
+                assert_eq!(w.sheet(si).value(1, 1), Value::Number(n));
+                assert_eq!(
+                    w.sheet(si).value(1, 2),
+                    Value::Number(day0 + n),
+                    "sheet {si} {ds:?}"
+                );
+            }
+        };
+        check(&a.wb, 100.);
+        edit(&mut a, 0, 12, 10, "39");
+        finish_calculation(&mut a, &ctx);
+        check(&a.wb, 100.);
+        let update = |a: &mut SheetApp, ctx: &egui::Context, amount: &str, pass: u32| {
+            let before = a.wb.sheet(1).value(1, 2);
+            edit(a, 0, 1, 1, amount);
+            finish_calculation(a, ctx);
+            assert_eq!(a.wb.sheet(1).value(1, 2), before);
+            a.sheet_idx = 1;
+            a.sel = (1, 1);
+            a.sel_end = a.sel;
+            let modifiers = egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            for pressed in [true, false] {
+                let raw = egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::F5,
+                        physical_key: Some(egui::Key::F5),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| a.handle_keys(ctx));
+            }
+            assert!(a.dialogs.cell_sheet.goto_dlg.is_none());
+            assert!(a.pivot_ui.bg_rx.is_none());
+            finish_calculation(a, ctx);
+            let n = amount.parse::<f64>().unwrap();
+            check(&a.wb, n);
+            let key = format!("1405-{tag}-{pass}");
+            let path = env.path(&format!("{key}.xlsx"));
+            env.sc("SC_SAVE_AS", path.to_str().unwrap());
+            assert!(a.command_exec("FileSaveAs", ctx));
+            assert!(a.has_pending_save(), "{}", a.status);
+            finish_save(a, ctx, &path);
+            check(&xlsx::load(&path).unwrap(), n);
+            env.retain_xlsx(&key, &path);
+            path
+        };
+        let first = update(&mut a, &ctx, "1", 1);
+        drop(a);
+        let (mut fresh, ctx) = offline_open(&first);
+        check(&fresh.wb, 1.);
+        // Save a fresh, unrelated edit without ever requesting another pivot refresh.
+        edit(&mut fresh, 0, 12, 10, "40");
+        finish_calculation(&mut fresh, &ctx);
+        check(&fresh.wb, 1.);
+        let control = env.path(&format!("1405-{tag}-control.xlsx"));
+        env.sc("SC_SAVE_AS", control.to_str().unwrap());
+        assert!(fresh.command_exec("FileSaveAs", &ctx));
+        assert!(fresh.has_pending_save());
+        finish_save(&mut fresh, &ctx, &control);
+        check(&xlsx::load(&control).unwrap(), 1.);
+        env.retain_xlsx(&format!("1405-{tag}-control"), &control);
+        let second = update(&mut fresh, &ctx, "2", 2);
+        drop(fresh);
+        let (final_book, _) = offline_open(&second);
+        check(&final_book.wb, 2.);
+    }
+}

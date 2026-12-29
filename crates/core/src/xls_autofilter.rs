@@ -442,6 +442,7 @@ impl TickedColumn {
             year: i32::from(year),
             month: (level >= 1).then_some(month),
             day: (level == 2).then_some(day),
+            clock: Default::default(),
         });
         Some(())
     }
@@ -465,7 +466,8 @@ impl TickedColumn {
 }
 
 fn date_group_ok(date: &DateGroupItem) -> bool {
-    (1900..=9999).contains(&date.year)
+    date.clock.is_unspecified()
+        && (1900..=9999).contains(&date.year)
         && date.month.is_none_or(|m| (1..=12).contains(&m))
         && date.day.is_none_or(|d| date.month.is_some() && (1..=31).contains(&d))
 }
@@ -568,8 +570,9 @@ fn oper_to_parts(oper: DecodedOper, simple: bool) -> Option<(CmpOp, String, Opti
         // checkbox key tests the display string, so it cannot stand in for Eq.
         DecodedOper::Number(op, n) => Some((op, crate::sort_filter::filter_number_text(op, n), None)),
         DecodedOper::Cmp { op, val, is_str } => {
-            if op == CmpOp::Eq && !(is_str && pattern_has_wildcard(&val))
-                && (simple || !long_integer_text(&val))
+            // A non-simple string Eq may be a custom text comparison,
+            // unlike a checkbox key based on the formatted display.
+            if op == CmpOp::Eq && (!is_str || (simple && !pattern_has_wildcard(&val)))
             {
                 Some((CmpOp::Eq, val.clone(), Some(val)))
             } else {
@@ -1082,7 +1085,7 @@ fn encode_single_oper(
     doper[0] = DOPER_STR;
     doper[1] = sgn;
     doper[6] = encode_unicode_no_cch(val, str_buf);
-    let simple = !id_comparison && !pattern_has_wildcard(val);
+    let simple = matches!(operand, FilterOperand::Checkbox) && !pattern_has_wildcard(val);
     (doper, simple)
 }
 
@@ -1415,7 +1418,12 @@ mod tests {
         let mut f3 = Filter::new(0, 0, 5, 2);
         f3.date_groups.insert(
             0,
-            vec![DateGroupItem { year: 2026, month: None, day: Some(1) }],
+            vec![DateGroupItem {
+                year: 2026,
+                month: None,
+                day: Some(1),
+                clock: Default::default(),
+            }],
         );
         wb.sheets[0].filter = Some(f3);
         assert!(!can_write(&wb));
@@ -1452,9 +1460,24 @@ mod tests {
         f.date_groups.insert(
             2,
             vec![
-                DateGroupItem { year: 2026, month: Some(3), day: None },
-                DateGroupItem { year: 2026, month: Some(7), day: Some(7) },
-                DateGroupItem { year: 2025, month: None, day: None },
+                DateGroupItem {
+                    year: 2026,
+                    month: Some(3),
+                    day: None,
+                    clock: Default::default(),
+                },
+                DateGroupItem {
+                    year: 2026,
+                    month: Some(7),
+                    day: Some(7),
+                    clock: Default::default(),
+                },
+                DateGroupItem {
+                    year: 2025,
+                    month: None,
+                    day: None,
+                    clock: Default::default(),
+                },
             ],
         );
         wb.sheets[0].filter = Some(f.clone());
@@ -1783,5 +1806,47 @@ mod tests {
         let mut tags = Vec::new();
         encode_sheet_autofilter(&only_over.sheets[0], &mut |tag, _| tags.push(tag));
         assert_eq!(tags, vec![AUTOFILTERINFO]);
+    }
+
+    #[test]
+    fn formatted_text_equal_and_checkbox_have_distinct_roundtrips() {
+        use crate::sort_filter::{CmpOp, Criterion, Filter};
+        let hints = ColValueHints {
+            has_text: true,
+            has_number: true,
+            ..Default::default()
+        };
+        for label in ["50%", "0.50 USD", "abc"] {
+            let mut keys = Vec::new();
+            let (check, simple) =
+                encode_single_oper(FilterOperand::Checkbox, label, hints, &mut keys);
+            assert_eq!(check[0], DOPER_STR);
+            assert!(simple);
+            let mut custom = Vec::new();
+            let (eq, simple) =
+                encode_single_oper(FilterOperand::Custom(CmpOp::Eq), label, hints, &mut custom);
+            assert_eq!(eq[0], DOPER_STR);
+            assert!(!simple);
+            for checked in [false, true] {
+                let mut wb = crate::Workbook::new_blank();
+                let mut filter = Filter::new(0, 0, 3, 0);
+                if checked {
+                    filter
+                        .allows
+                        .insert(0, [label.to_owned()].into_iter().collect());
+                } else {
+                    filter.criteria.insert(0, Criterion::new(CmpOp::Eq, label));
+                }
+                wb.sheets[0].filter = Some(filter.clone());
+                let mut out = Vec::new();
+                encode_sheet_autofilter(&wb.sheets[0], &mut |t, b| out.push((t, b.to_vec())));
+                let stream = wrap_sheet_records(&out);
+                let (decoded, supported) = decode_sheet_autofilter(&stream, Some(filter.range));
+                assert!(supported);
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.allows.get(&0), filter.allows.get(&0));
+                assert_eq!(decoded.criteria.get(&0), filter.criteria.get(&0));
+            }
+        }
     }
 }

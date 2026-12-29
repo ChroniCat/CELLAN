@@ -358,7 +358,7 @@ pub(crate) struct ChartStudioState {
     refresh_cache_clock: u64,
     pub refresh_eval_count: u64,
     /// 连续输入/拖动控件修改前捕获的快照，松手/失焦时合并提交为单条 `ChartUndoEdit`
-    pub pending_undo: Option<(usize, String, SharedList<Chart>, Vec<(String, String)>)>,
+    pub pending_undo: Option<(usize, String, SharedList<Chart>)>,
     /// 大图表异步 SVG 导出后台回传通道
     pub bg_svg_export_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     /// 图表右侧竖排快捷按钮弹出的悬浮面板（图表元素 / 图表样式 / 图表筛选器）
@@ -2113,21 +2113,16 @@ impl SheetApp {
             .chart_studio
             .pending_undo
             .as_ref()
-            .is_none_or(|(s, l, _, _)| *s != sh_idx || l != label)
+            .is_none_or(|(s, l, _)| *s != sh_idx || l != label)
         {
             self.flush_chart_pending_undo();
             let sh = &self.wb.sheets[sh_idx];
-            self.chart_studio.pending_undo = Some((
-                sh_idx,
-                label.to_string(),
-                sh.charts.clone(),
-                sh.deleted_charts.clone(),
-            ));
+            self.chart_studio.pending_undo = Some((sh_idx, label.to_owned(), sh.charts.clone()));
         }
     }
 
     pub(crate) fn flush_chart_pending_undo(&mut self) {
-        let Some((sh_idx, label, charts_before, deleted_before)) =
+        let Some((sh_idx, label, charts_before)) =
             self.chart_studio.pending_undo.take()
         else {
             return;
@@ -2135,7 +2130,10 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(sh_idx) else {
             return;
         };
-        if sh.charts == charts_before && sh.deleted_charts == deleted_before {
+        // A continuous Studio edit only owns chart contents. A save receipt
+        // arriving while the field has focus may retire an unrelated removal.
+        // Use the current queue on both sides so undo cannot replay the receipt.
+        if sh.charts == charts_before {
             return;
         }
         let charts_after = sh.charts.clone();
@@ -2160,7 +2158,7 @@ impl SheetApp {
                 sheet: sh_idx,
                 charts_before,
                 charts_after,
-                deleted_before,
+                deleted_before: deleted_after.clone(),
                 deleted_after,
             },
         );
@@ -6560,20 +6558,18 @@ impl SheetApp {
                             5 => TrendlineKind::MovingAverage(self.chart_studio.new_tl_ma_period),
                             _ => TrendlineKind::Linear,
                         };
-                        let fwd = self
-                            .chart_studio
-                            .new_tl_forward
-                            .trim()
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 100.0);
-                        let bwd = self
-                            .chart_studio
-                            .new_tl_backward
-                            .trim()
-                            .parse::<f64>()
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 100.0);
+                        // Keep the previous empty / unparseable-text fallback, but
+                        // never turn an infinite forecast into a valid capped one.
+                        let forecast = |text: &str| {
+                            let value = text.trim().parse::<f64>().unwrap_or(0.0);
+                            value.is_finite().then(|| value.clamp(0.0, 100.0))
+                        };
+                        let (Some(fwd), Some(bwd)) = (
+                            forecast(&self.chart_studio.new_tl_forward),
+                            forecast(&self.chart_studio.new_tl_backward),
+                        ) else {
+                            return;
+                        };
                         self.mutate_chart_at(ci, "添加趋势线", |ch| {
                             if let Some(s) = ch.series.get_mut(si) {
                                 s.trendlines.push(Trendline {
@@ -6963,6 +6959,8 @@ impl SheetApp {
                         self.chart_studio.new_ref_low.trim().parse::<f64>(),
                         self.chart_studio.new_ref_high.trim().parse::<f64>(),
                     )
+                    && lo.is_finite()
+                    && hi.is_finite()
                 {
                     let lbl = if self.chart_studio.new_ref_label.is_empty() {
                         pick("目标带", "Target Band").into()
@@ -8452,6 +8450,323 @@ mod tests {
             sh.set(r, 1, Cell { value: Value::Number(*rev), formula: None });
             sh.set(r, 2, Cell { value: Value::Number(*rate), formula: None });
         }
+    }
+
+    // A save really removes the last numbered chart from Data, then assigns
+    // the now-free part name to a chart owned by a different drawing on Peer.
+    fn start_reused_chart_save(path: &std::path::Path) -> (Box<SheetApp>, (String, String)) {
+        use crate::{audit_history_tests as h, test_env::FixtureSheets};
+        use sheetcore::{Workbook, xlsx};
+        let make = |book: &Workbook, sheet: usize, name: &str, top: u32| {
+            let sh = book.sheet(sheet);
+            let mut chart = build_smart_chart(
+                sh, &sh.name, (0, 0, 3, 1), name, ChartKind::Column, false,
+                Some(&book.styles), book.date_system,
+            );
+            chart.title = name.to_owned();
+            chart.title_ref.clear();
+            chart.anchor = (top, 3, top + 12, 11);
+            chart
+        };
+        let mut seed = Workbook::new_blank();
+        seed.sheets.push(sheetcore::Sheet::new("Peer"));
+        for (si, scale) in [100., 700.].into_iter().enumerate() {
+            let sh = seed.fixture_sheet_mut(si);
+            if si == 0 {
+                sh.name = "Data".into();
+            }
+            for (r, month) in ["Month", "Jan", "Feb", "Mar"].into_iter().enumerate() {
+                sh.set(r as u32, 0, sheetcore::wps_data::text_cell(month));
+                sh.set(r as u32, 1, if r == 0 {
+                    sheetcore::wps_data::text_cell("Net")
+                } else {
+                    h::num(scale * r as f64)
+                });
+            }
+        }
+        for (title, top) in [("First", 2), ("Removed", 17)] {
+            let ch = make(&seed, 0, title, top);
+            seed.fixture_sheet_mut(0).charts.push(ch);
+        }
+        seed.fixture_sheet_mut(0).charts_dirty = true;
+        xlsx::save_atomic(path, &seed).unwrap();
+        let mut a = h::open(path, "Test");
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        assert!(a.net.is_none());
+        assert_eq!(a.wb.sheet(0).charts.len(), 2);
+        let victim = &a.wb.sheet(0).charts[1];
+        assert_eq!(victim.title, "Removed");
+        let old = (victim.drawing.clone(), victim.part.clone());
+        a.delete_chart_at(1);
+        assert_eq!(a.wb.sheet(0).deleted_charts, [old.clone()]);
+        assert!(a.switch_sheet_view(1));
+        let replacement = make(&a.wb, 1, "Second", 2);
+        assert_eq!(a.insert_chart_in_memory(replacement), Some(0));
+        assert!(a.switch_sheet_view(0));
+        a.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+        a.open_non_ai_sidebar(crate::app_state::RightSidebarSlot::ChartStudio);
+        a.save(false);
+        assert!(a.has_pending_save(), "{}", a.status);
+        (a, old)
+    }
+
+    #[test]
+    fn late_chart_343_title_undo_preserves_the_reused_part_on_another_sheet() {
+        use crate::audit_history_tests as h;
+        use sheetcore::xlsx;
+        let env = TestEnv::new("chart-title-receipt");
+        env.sc("SC_AUTO_SHARE", "0");
+        for late in [false, true] {
+            let path = env.path(&format!("title-{late}.xlsx"));
+            let (mut a, old) = start_reused_chart_save(&path);
+            // Same entry points as the title field's changed() and lost_focus().
+            // Defer polling the real save worker until a live edit is pending.
+            let type_title = |a: &mut SheetApp| {
+                a.live_edit_chart(0, "修改图表标题", |c| c.title = "Changed".into());
+                assert!(a.chart_studio.pending_undo.is_some(), "{}", a.status);
+            };
+            if late {
+                type_title(&mut a);
+            }
+            h::wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+            assert!(a.wb.sheet(0).deleted_charts.is_empty(), "{}", a.status);
+            let peer = &a.wb.sheet(1).charts[0];
+            assert_eq!(peer.part, old.1);
+            assert_ne!(peer.drawing, old.0);
+            let raw = xlsx::read_part(&path, &old.1).unwrap();
+            assert_eq!(xlsx::load(&path).unwrap().sheet(1).charts[0].title, "Second");
+            if !late {
+                type_title(&mut a);
+            }
+            let depth = a.undo.depth().0;
+            a.flush_chart_pending_undo();
+            assert_eq!(a.undo.depth().0, depth + 1);
+            for redo in [false, true] {
+                assert!(a.apply_undo(redo), "{}", a.status);
+                let queued = a.wb.sheet(0).deleted_charts.clone();
+                h::save(&mut a);
+                assert!(!a.wb.dirty, "late={late}, redo={redo}, queued={queued:?}: {}", a.status);
+                assert!(xlsx::read_part(&path, &old.1).as_deref() == Some(raw.as_slice()),
+                    "late={late}, redo={redo}, queued={queued:?}");
+                let disk = xlsx::load(&path).unwrap();
+                assert_eq!(disk.sheet(0).charts.len(), 1);
+                assert_eq!(disk.sheet(0).charts[0].title, if redo { "Changed" } else { "First" });
+                assert_eq!(disk.sheet(1).charts.len(), 1);
+                let other = &disk.sheet(1).charts[0];
+                assert_eq!(other.title, "Second");
+                assert_eq!(other.series[0].vals, [700., 1400., 2100.]);
+                assert!(queued.is_empty(), "stale removal: {queued:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn late_chart_343_stale_drawing_pair_is_refused_before_an_unrelated_part_is_deleted() {
+        use crate::{audit_history_tests as h, test_env::FixtureSheets};
+        use sheetcore::xlsx;
+        let env = TestEnv::new("chart-reused-owner");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("stale-queue.xlsx");
+        let (mut a, old) = start_reused_chart_save(&path);
+        h::wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+        assert!(a.wb.sheet(0).deleted_charts.is_empty());
+        assert_eq!(a.wb.sheet(1).charts[0].part, old.1);
+        assert_ne!(a.wb.sheet(1).charts[0].drawing, old.0);
+        let original = std::fs::read(&path).unwrap();
+        // Simulate an obsolete entry independently of the corrected UI producer.
+        let sh = a.wb.fixture_sheet_mut(0);
+        sh.deleted_charts.push(old.clone());
+        sh.charts_dirty = true;
+        let result = xlsx::save_snapshot_with_receipt(&path, a.wb.clone());
+        assert!(std::fs::read(&path).unwrap() == original, "wrong owner changed the package");
+        let err = result.err().expect("stale pair must not reach the replacement");
+        assert!(format!("{err:#}").contains("chart-delete"), "{err:#}");
+        assert_eq!(a.wb.sheet(0).deleted_charts, [old]);
+        assert_eq!(xlsx::load(&path).unwrap().sheet(1).charts[0].title, "Second");
+    }
+
+    #[test]
+    fn detached_extension_chart_blocks_replacement_without_dropping_the_original() {
+        use crate::{audit_history_tests as h, test_env::FixtureSheets};
+        use sheetcore::xlsx;
+        let env = TestEnv::new("chart-deferred-unbound");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("owner.xlsx");
+        let (mut a, _) = start_reused_chart_save(&path);
+        h::wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+        let original = std::fs::read(&path).unwrap();
+        for modern in [true, false] {
+            let mut copy = a.wb.clone();
+            let sh = copy.fixture_sheet_mut(0);
+            let mut restored = sh.charts[0].clone();
+            restored.drawing.clear();
+            restored.part.clear();
+            restored.is_chartex = modern;
+            if !modern {
+                restored.kind = ChartKind::Unknown;
+            }
+            restored.content_dirty = true;
+            sh.charts.push(restored);
+            sh.charts_dirty = true;
+            let failure = xlsx::save_snapshot_with_receipt(&path, copy)
+                .err().expect("unsupported chart needs its original part");
+            assert!(format!("{failure:#}").contains("扩展图表"), "{failure:#}");
+            assert!(std::fs::read(&path).unwrap() == original);
+        }
+        let disk = xlsx::load(&path).unwrap();
+        assert_eq!(disk.sheet(0).charts[0].title, "First");
+        assert_eq!(disk.sheet(1).charts[0].title, "Second");
+    }
+
+    fn assert_saved_chart_replay(cross: bool) {
+        use crate::{audit_history_tests as h, test_env::FixtureSheets};
+        use sheetcore::{Workbook, xlsx};
+        let env = TestEnv::new("chart-two-undo-reuse");
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_SAVE_AS", "<cancel>");
+        let chart = |w: &Workbook, si: usize, left: u32, title: &str| {
+            let sh = w.sheet(si);
+            let mut c = build_smart_chart(
+                sh, &sh.name, (0, left, 3, left + 1), title, ChartKind::Column, false,
+                Some(&w.styles), w.date_system,
+            );
+            c.title = title.to_owned();
+            c.title_ref.clear();
+            c.anchor = (5, 2, 18, 12);
+            c
+        };
+        let contents = |w: &Workbook| {
+            let mut items = Vec::new();
+            for (si, sheet) in w.sheets.iter().enumerate() {
+                for chart in sheet.charts.iter() {
+                    let amounts = chart.series.first().map(|s| s.vals.clone()).unwrap_or_default();
+                    items.push((si, chart.title.clone(), amounts));
+                }
+            }
+            items
+        };
+        let expected = vec![(0usize, "Original".to_owned(), vec![100., 200., 300.])];
+        let dest = usize::from(cross);
+        let replacement = vec![(dest, "Replacement".to_owned(), vec![700., 1400., 2100.])];
+        let mut failures = Vec::new();
+        // Keep the direct double undo separate from checkpoints inserted
+        // after deleting the old chart and/or undoing the new chart.
+        for (step, after_delete, after_insert, between_undos) in [
+            ("no-intermediate-save", false, false, false),
+            ("after-insert", false, true, false),
+            ("receipt-after-two-undos", false, true, false),
+            ("after-delete-and-insert", true, true, false),
+            ("after-delete-only", true, false, false),
+            ("save-after-first-undo", false, true, true),
+            ("save-each-step", true, true, true),
+        ] {
+            let path = env.path(&format!("chart-{cross}-{step}.xlsx"));
+            let mut seed = Workbook::new_blank();
+            seed.sheets.push(sheetcore::Sheet::new("Peer"));
+            seed.fixture_sheet_mut(0).name = "Data".into();
+            for (si, left, amount) in [(0, 0, 100.), (dest, 3, 700.)] {
+                let sh = seed.fixture_sheet_mut(si);
+                for (r, month) in ["Month", "Jan", "Feb", "Mar"].into_iter().enumerate() {
+                    sh.set(r as u32, left, sheetcore::wps_data::text_cell(month));
+                    sh.set(r as u32, left + 1, if r == 0 {
+                        sheetcore::wps_data::text_cell("Net")
+                    } else {
+                        h::num(amount * r as f64)
+                    });
+                }
+            }
+            let first = chart(&seed, 0, 0, "Original");
+            seed.fixture_sheet_mut(0).charts.push(first);
+            seed.fixture_sheet_mut(0).charts_dirty = true;
+            xlsx::save_atomic(&path, &seed).unwrap();
+            let mut a = h::open(&path, "Test");
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.app.prefs.autorecover = false;
+            a.doc.collab.auto_share = false;
+            assert!(a.net.is_none());
+            assert_eq!(contents(&a.wb), expected, "seed {step}");
+            let original = a.wb.sheet(0).charts[0].part.clone();
+            assert!(!original.is_empty());
+            let depth = a.undo.depth().0;
+            a.delete_chart_at(0);
+            assert!(contents(&a.wb).is_empty(), "{}", a.status);
+            if after_delete {
+                h::save(&mut a);
+                assert!(!a.wb.dirty, "{step}: {}", a.status);
+                assert!(contents(&xlsx::load(&path).unwrap()).is_empty());
+            }
+            if cross {
+                assert!(a.switch_sheet_view(dest));
+            }
+            let next = chart(&a.wb, dest, 3, "Replacement");
+            assert_eq!(a.insert_chart_in_memory(next), Some(0), "{}", a.status);
+            assert_eq!(a.undo.depth().0, depth + 2);
+            assert_eq!(contents(&a.wb), replacement);
+            let deferred = step == "receipt-after-two-undos";
+            if deferred {
+                a.save(false);
+                assert!(a.has_pending_save(), "{}", a.status);
+            } else if after_insert {
+                h::save(&mut a);
+                assert!(!a.wb.dirty, "{step}: {}", a.status);
+                assert_eq!(contents(&xlsx::load(&path).unwrap()), replacement);
+            }
+            let assigned = a.wb.sheet(dest).charts[0].part.clone();
+            assert!(a.apply_undo(false), "{step}: {}", a.status);
+            assert!(contents(&a.wb).is_empty());
+            if between_undos {
+                h::save(&mut a);
+                assert!(!a.wb.dirty, "{step}: {}", a.status);
+                assert!(contents(&xlsx::load(&path).unwrap()).is_empty());
+            }
+            assert!(a.apply_undo(false), "{step}: {}", a.status);
+            assert_eq!(a.undo.depth().0, depth);
+            assert_eq!(contents(&a.wb), expected, "live {step}");
+            if deferred {
+                h::wait(&mut a, "保存", |a| a.has_pending_save(), |a| a.poll_save());
+                assert_eq!(contents(&xlsx::load(&path).unwrap()), replacement);
+                assert_eq!(contents(&a.wb), expected);
+                assert!(a.wb.dirty, "a stale save cannot acknowledge the restored chart");
+            }
+            let restored = a.wb.sheet(0).charts[0].part.clone();
+            let queued = a.wb.sheet(dest).deleted_charts.clone();
+            h::save(&mut a);
+            let disk = xlsx::load(&path).unwrap();
+            let actual = contents(&disk);
+            let owns_restored = disk.sheet(0).charts.first().is_some_and(|on_disk| {
+                on_disk.part == a.wb.sheet(0).charts[0].part
+                    && on_disk.drawing == a.wb.sheet(0).charts[0].drawing
+                    && xlsx::read_part(&path, &on_disk.part).is_some()
+            });
+            let detail = format!(
+                "{step}: old={original}, inserted={assigned}, restored={restored}, queued={queued:?}, \
+                 dirty={}, owner={owns_restored}, disk={actual:?}, status={}",
+                a.wb.dirty, a.status,
+            );
+            eprintln!("{detail}");
+            if a.wb.dirty || !owns_restored || actual != expected || contents(&a.wb) != expected {
+                failures.push(detail);
+            }
+        }
+        assert!(failures.is_empty(), "cross={cross}: {failures:#?}");
+    }
+
+    #[test]
+    fn late_chart_replay_343_two_undos_on_the_same_sheet_restore_the_original_plot() {
+        assert_saved_chart_replay(false);
+    }
+
+    #[test]
+    fn late_chart_replay_343_two_undos_across_sheets_restore_the_original_plot() {
+        assert_saved_chart_replay(true);
     }
 
     #[test]

@@ -1481,6 +1481,12 @@ impl CellShiftPatch {
         CellShift::new(self.rect, direction, self.insert)
     }
 
+    pub fn needs_extended_layout(&self) -> bool {
+        use crate::sync::{extended_cf, extended_cf_block};
+        self.cf.iter().any(|r| extended_cf_block(&r.before) || extended_cf_block(&r.after))
+            || self.target_cf.as_ref().is_some_and(|(a, b)| extended_cf(a) || extended_cf(b))
+    }
+
     pub fn needs_native_shift(&self) -> bool {
         !self.vm.is_empty() || !self.stationary_dynamic.is_empty() || self.carries_formula_values()
     }

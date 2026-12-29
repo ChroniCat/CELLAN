@@ -3882,7 +3882,6 @@ impl EnvExtra {
 pub struct Calc<'a> {
     wb: &'a Workbook,
     ctx: functions::EvalCtx,
-    restore_tls: bool,
     shared: Option<&'a SharedCalcCaches>,
     parallel_values: Option<dependency_batch::ParallelValues<'a>>,
     batch_results: Option<BatchResults<'a>>,
@@ -3935,10 +3934,6 @@ pub struct Calc<'a> {
     /// 同一次重算的溢出稳定化阶段重放随机/时间采样，不反复生成新值。
     volatile_values: FxHashMap<VolatileKey, FValue>,
     volatile_counts: FxHashMap<deps::CellKey, usize>,
-    /// 进入时外层的日期体系，Drop 时恢复
-    prev_system: crate::model::DateSystem,
-    /// 进入时外层的 NOW 快照，Drop 时恢复
-    prev_now: Option<f64>,
     /// 区域内容缓存：同一轮重算里同一块区域只物化一次
     range_cache: FxHashMap<RangeKey, (std::sync::Arc<Vec<FValue>>, u64)>,
     /// 每张表的实际使用范围（最大行、最大列）
@@ -4100,15 +4095,6 @@ impl Arg {
             }
         }
         Ok(out)
-    }
-}
-
-impl Drop for Calc<'_> {
-    fn drop(&mut self) {
-        if self.restore_tls {
-            functions::set_current_date_system(self.prev_system);
-            functions::set_now_snapshot(self.prev_now);
-        }
     }
 }
 
@@ -4415,23 +4401,20 @@ pub(crate) fn supports_biff_addin_name(name: &str) -> bool {
 
 impl<'a> Calc<'a> {
     pub fn new(wb: &'a Workbook) -> Self {
-        let prev_system = functions::current_date_system();
-        functions::set_current_date_system(wb.date_system);
-        let prev_now = functions::now_snapshot();
-        let snap = match prev_now {
-            Some(v) => v,
-            None => {
-                let now = functions::now_serial_uncached_in(wb.date_system);
-                functions::set_now_snapshot(Some(now));
-                now
-            }
-        };
-        let ctx = functions::EvalCtx {
-            date_system: wb.date_system,
-            compatibility_version: wb.compatibility_version,
-            now_snapshot: Some(snap),
-        };
-        Self::with_ctx(wb, ctx, true, prev_system, prev_now, None, None)
+        Self::with_ctx(wb, functions::EvalCtx::from_workbook(wb), None, None)
+    }
+
+    // A long-lived Calc may be interleaved with a second evaluator on the
+    // same thread. Capture the clock at construction, install it only at
+    // entry, restore on every exit. Workers normally have a matching guard.
+    #[inline]
+    fn evaluation_clock(&self) -> Option<TlsCtxGuard> {
+        if self.depth != 0 || self.scheduling {
+            return None;
+        }
+        (functions::current_date_system() != self.ctx.date_system
+            || functions::now_snapshot() != self.ctx.now_snapshot)
+            .then(|| TlsCtxGuard::enter(self.ctx))
     }
 
     /// Evaluator for read-only overlay expressions (such as conditional formatting)
@@ -4449,15 +4432,12 @@ impl<'a> Calc<'a> {
         scope: Option<&'a HashSet<deps::CellKey>>,
         shared: Option<&'a SharedCalcCaches>,
     ) -> Self {
-        Self::with_ctx(wb, ctx, false, wb.date_system, None, scope, shared)
+        Self::with_ctx(wb, ctx, scope, shared)
     }
 
     fn with_ctx(
         wb: &'a Workbook,
         ctx: functions::EvalCtx,
-        restore_tls: bool,
-        prev_system: crate::model::DateSystem,
-        prev_now: Option<f64>,
         scope: Option<&'a HashSet<deps::CellKey>>,
         shared: Option<&'a SharedCalcCaches>,
     ) -> Self {
@@ -4481,7 +4461,6 @@ impl<'a> Calc<'a> {
         Self {
             wb,
             ctx,
-            restore_tls,
             shared,
             parallel_values: None,
             batch_results: None,
@@ -4573,8 +4552,6 @@ impl<'a> Calc<'a> {
             cur_sheet: 0,
             volatile_values: FxHashMap::default(),
             volatile_counts: FxHashMap::default(),
-            prev_system,
-            prev_now,
         }
     }
 
@@ -5278,20 +5255,7 @@ impl<'a> Calc<'a> {
         if sheet.is_some() && want_slot.is_none() {
             return Err(ErrKind::Ref);
         }
-        let found = if let Some(slot) = want_slot {
-            link.defined_names
-                .iter()
-                .find(|(nm, s, _)| nm.eq_ignore_ascii_case(name) && *s == Some(slot))
-                .or_else(|| {
-                    link.defined_names
-                        .iter()
-                        .find(|(nm, s, _)| nm.eq_ignore_ascii_case(name) && s.is_none())
-                })
-        } else {
-            link.defined_names
-                .iter()
-                .find(|(nm, s, _)| nm.eq_ignore_ascii_case(name) && s.is_none())
-        };
+        let found = crate::xlinks::scoped_external_name(&link.defined_names, want_slot, name);
         let Some((_, _, refers)) = found else {
             return Err(ErrKind::Name);
         };
@@ -5334,6 +5298,7 @@ impl<'a> Calc<'a> {
         if self.scheduling {
             return self.cell_value_inner(si, r, c, false);
         }
+        let _clock = self.evaluation_clock();
         if self.depth >= 2 {
             return self.evaluate_stack((si, r, c));
         }
@@ -6578,6 +6543,7 @@ impl<'a> Calc<'a> {
     }
 
     pub fn eval_node(&mut self, node: &Node, si: usize) -> FValue {
+        let _clock = self.evaluation_clock();
         self.eval_return_node(node, si, None)
     }
 
@@ -7563,7 +7529,7 @@ impl<'a> Calc<'a> {
                             pool::run_parallel(workers, |_| {
                                 let _tls = TlsCtxGuard::enter(ctx);
                                 let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
-                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    let mut c = Calc::with_ctx(wb, ctx, None, shared);
                                     c.cancel = cancel;
                                     c.deadline = deadline;
                                     c.lambda_slots = base_slots;
@@ -7768,7 +7734,7 @@ impl<'a> Calc<'a> {
                             pool::run_parallel(workers, |_| {
                                 let _tls = TlsCtxGuard::enter(ctx);
                                 let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
-                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    let mut c = Calc::with_ctx(wb, ctx, None, shared);
                                     c.cancel = cancel;
                                     c.deadline = deadline;
                                     c.lambda_slots = base_slots;
@@ -7901,7 +7867,7 @@ impl<'a> Calc<'a> {
                             pool::run_parallel(workers, |_| {
                                 let _tls = TlsCtxGuard::enter(ctx);
                                 let mut wcalc = if matches!(cb_ref, Callback::Lambda(_)) {
-                                    let mut c = Calc::with_ctx(wb, ctx, false, ctx.date_system, ctx.now_snapshot, None, shared);
+                                    let mut c = Calc::with_ctx(wb, ctx, None, shared);
                                     c.cancel = cancel;
                                     c.deadline = deadline;
                                     c.lambda_slots = base_slots;
@@ -25459,8 +25425,8 @@ fn recalc_dirty_impl(
     }) {
         return None;
     }
-    let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
     let eval_ctx = functions::EvalCtx::from_workbook(wb);
+    let _clock = TlsCtxGuard::enter(eval_ctx);
 
     // If only Data Table scenario headers changed (plain constants with empty formula `order`),
     // run only the touched Data Tables and their downstream dependents directly.
@@ -25472,10 +25438,14 @@ fn recalc_dirty_impl(
             Some(&touched_tables),
             cancel,
             true,
+            TableReaders {
+                recorder: None,
+                touched: Some(&mut all_touched),
+                volatile_values: &mut FxHashMap::default(),
+            },
         )?;
         all_touched.extend(changed.iter().copied());
         update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
-        functions::set_now_snapshot(prev_now);
         clear_retired_spills(wb);
         wb.mark_recalc_synced();
         return Some(changed.len());
@@ -25496,20 +25466,17 @@ fn recalc_dirty_impl(
         all_touched.extend(order.iter().copied());
         let spill_snap = capture_local_spill_snapshot(wb, &chain_batch.values);
         let Ok(changed_tails) = apply_dirty_results_local(wb, deps, chain_batch.values) else {
-            functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         };
         if has_local_spill_priority_conflict(wb, &spill_snap.array_footprints)
             || detect_local_spill_unblock(wb, &spill_snap.old_shapes).1
         {
-            functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
         if changed_tails.is_empty() {
             update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
-            functions::set_now_snapshot(prev_now);
             clear_retired_spills(wb);
             wb.mark_recalc_synced();
             return Some(total_evaluated);
@@ -25518,7 +25485,6 @@ fn recalc_dirty_impl(
         let dirty = deps.closure_excluding_watches(&changed_tails, &order.iter().copied().collect());
         if dirty.is_empty() {
             update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
-            functions::set_now_snapshot(prev_now);
             clear_retired_spills(wb);
             wb.mark_recalc_synced();
             return Some(total_evaluated);
@@ -25555,7 +25521,6 @@ fn recalc_dirty_impl(
         let mut last_count = 0usize;
         for pass in 0..passes {
             if cancelled() {
-                functions::set_now_snapshot(prev_now);
                 return None;
             }
             if pass > 0 {
@@ -25578,13 +25543,11 @@ fn recalc_dirty_impl(
                 for &(si, r, c) in &order {
                     if cancelled() || calc.aborted {
                         drop(calc);
-                        functions::set_now_snapshot(prev_now);
                         return None;
                     }
                     let v = calc.cell_value(si, r, c);
                     if calc.aborted {
                         drop(calc);
-                        functions::set_now_snapshot(prev_now);
                         return None;
                     }
                     results.push((si, r, c, v));
@@ -25594,7 +25557,6 @@ fn recalc_dirty_impl(
             };
             let pass_hit_cycle = cycle_hit_count() != cycle_hits_before;
             if !write_dirty_results(wb, results) {
-                functions::set_now_snapshot(prev_now);
                 let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
                 return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
             }
@@ -25625,7 +25587,6 @@ fn recalc_dirty_impl(
             }
         }
         update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
-        functions::set_now_snapshot(prev_now);
         clear_retired_spills(wb);
         wb.mark_recalc_synced();
         return Some(last_count);
@@ -25648,7 +25609,6 @@ fn recalc_dirty_impl(
             dependency_batch::dirty(wb, &order, &dirty, &shared_caches, eval_ctx, cancel)
         };
         if cancelled() {
-            functions::set_now_snapshot(prev_now);
             return None;
         }
         let results = if let Some(mut batch) = parallel {
@@ -25673,14 +25633,12 @@ fn recalc_dirty_impl(
                     for &slot in &batch.pending {
                         if cancelled() || calc.aborted {
                             drop(calc);
-                            functions::set_now_snapshot(prev_now);
                             return None;
                         }
                         let (si, r, c) = order[slot];
                         let v = calc.cell_value(si, r, c);
                         if calc.aborted {
                             drop(calc);
-                            functions::set_now_snapshot(prev_now);
                             return None;
                         }
                         #[cfg(test)]
@@ -25714,13 +25672,11 @@ fn recalc_dirty_impl(
             for &(si, r, c) in &order {
                 if cancelled() || calc.aborted {
                     drop(calc);
-                    functions::set_now_snapshot(prev_now);
                     return None;
                 }
                 let v = calc.cell_value(si, r, c);
                 if calc.aborted {
                     drop(calc);
-                    functions::set_now_snapshot(prev_now);
                     return None;
                 }
                 results.push((si, r, c, v));
@@ -25735,7 +25691,6 @@ fn recalc_dirty_impl(
         let spill_snap = capture_local_spill_snapshot(wb, &results);
         excluded_spill_cols.extend(collect_spilled_cols(wb, None));
         let Ok(changed_tails) = apply_dirty_results_local(wb, deps, results) else {
-            functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         };
@@ -25744,7 +25699,6 @@ fn recalc_dirty_impl(
         if has_local_spill_priority_conflict(wb, &spill_snap.array_footprints)
             || detect_local_spill_unblock(wb, &spill_snap.old_shapes).1
         {
-            functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
@@ -25766,7 +25720,6 @@ fn recalc_dirty_impl(
             break;
         }
         if hop + 1 == 8 {
-            functions::set_now_snapshot(prev_now);
             let count = wb.sheets.iter().map(|s| s.formula_cells().count()).sum();
             return recalc_selected(wb, None, cancel, deadline, None).then_some(count);
         }
@@ -25783,8 +25736,12 @@ fn recalc_dirty_impl(
             Some(&touched_tables),
             cancel,
             true,
+            TableReaders {
+                recorder: None,
+                touched: Some(&mut all_touched),
+                volatile_values: &mut volatile_values,
+            },
         ) else {
-            functions::set_now_snapshot(prev_now);
             return None;
         };
         all_touched.extend(table_changed.iter().copied());
@@ -25796,7 +25753,6 @@ fn recalc_dirty_impl(
         }
     }
     update_wb_runtime_cycles_incremental(wb, all_touched, &snapshot_cycle_cells());
-    functions::set_now_snapshot(prev_now);
     clear_retired_spills(wb);
     wb.mark_recalc_synced();
     Some(total_evaluated)
@@ -26932,6 +26888,27 @@ fn recalc_selected(
     deadline: Option<std::time::Instant>,
     progress: Option<(&std::sync::atomic::AtomicUsize, &std::sync::atomic::AtomicUsize)>,
 ) -> bool {
+    recalc_selected_phase(wb, selected, cancel, deadline, progress, None)
+}
+
+// A TABLE reader can itself be a CSE or compete with an existing spill.
+// Only those cases (and the existing eight-hop guard) need the ordinary
+// row-major stabilizer. Reuse the current clock, volatile results and
+// recorder. The outer TABLE pass alone owns table evaluation and completion.
+fn recalc_selected_phase(
+    wb: &mut Workbook,
+    selected: Option<&[bool]>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+    progress: Option<(
+        &std::sync::atomic::AtomicUsize,
+        &std::sync::atomic::AtomicUsize,
+    )>,
+    mut repair: Option<(
+        &deps::DynamicWatchRecorder,
+        &mut FxHashMap<VolatileKey, FValue>,
+    )>,
+) -> bool {
     use std::sync::atomic::Ordering;
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         wb.calc_pending = true;
@@ -26943,8 +26920,8 @@ fn recalc_selected(
     }
     normalize_displayed_inputs(wb);
     if profile_enabled() { prof_reset(); }
-    let prev_now = functions::ensure_now_snapshot_in(wb.date_system);
     let eval_ctx = functions::EvalCtx::from_workbook(wb);
+    let _clock = TlsCtxGuard::enter(eval_ctx);
     // 重算不是用户编辑：记下 edited，写回后再恢复。否则未改过的表
     // （尤其是动态数组表）会被当成 dirty，保存时整表重写，_xlfn 前缀
     // 和溢出缓存都会丢，Excel 打不开/结果不对。
@@ -26952,7 +26929,6 @@ fn recalc_selected(
     let mark_cancelled = |wb: &mut Workbook| {
         wb.calc_pending = true;
         for (sheet, was) in wb.sheets.iter_mut().zip(&edited_before) { sheet.edited = *was; }
-        functions::set_now_snapshot(prev_now);
         false
     };
     wb.calc_pending = false;
@@ -27033,7 +27009,11 @@ fn recalc_selected(
         formula_count.saturating_add(2).max(3)
     };
     let force_two = std::env::var("SC_TWOPASS").is_ok();
-    let mut volatile_values: FxHashMap<VolatileKey, FValue> = FxHashMap::default();
+    let mut volatile_values = repair
+        .as_mut()
+        .map_or_else(FxHashMap::default, |(_, cache)| {
+            std::mem::take(&mut **cache)
+        });
     let mut previous_arrays: HashMap<deps::CellKey, FValue> = HashMap::new();
     let mut seen_spill_states: HashSet<(u64, u64)> = HashSet::new();
     let mut spill_progress = SpillProgress::new();
@@ -27045,7 +27025,8 @@ fn recalc_selected(
     let mut iter_subset: Option<(Vec<deps::CellKey>, HashSet<deps::CellKey>, FastScope)> = None;
     let mut prev_iter_spill_cols: Vec<deps::CellKey> = Vec::new();
     let shared_caches = SharedCalcCaches::default();
-    let watch_recorder = deps::DynamicWatchRecorder::default();
+    let owned_recorder = deps::DynamicWatchRecorder::default();
+    let watch_recorder = repair.as_ref().map_or(&owned_recorder, |(r, _)| *r);
     for _pass in 0..passes {
         if _pass > 0 {
             if let Some((ref iter_keys, _, _)) = iter_subset {
@@ -27142,7 +27123,7 @@ fn recalc_selected(
                 calc.deadline = deadline;
                 calc.shared = Some(&shared_caches);
                 if selected.is_none() {
-                    calc.deps_watch = Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                    calc.deps_watch = Some(deps::DynamicWatchTarget::Recorder(watch_recorder));
                 }
                 if let Some(ref pend_vec) = pending {
                     // Sequential formulas may refer to any parallel batch result, even across sheets.
@@ -27387,7 +27368,7 @@ fn recalc_selected(
                                 calc.shared = Some(&shared_caches);
                                 if selected.is_none() {
                                     calc.deps_watch =
-                                        Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                                        Some(deps::DynamicWatchTarget::Recorder(watch_recorder));
                                 }
                                 calc.batch_results = Some(BatchResults {
                                     values: &batch.values,
@@ -27432,7 +27413,7 @@ fn recalc_selected(
                         calc.shared = Some(&shared_caches);
                         if selected.is_none() {
                             calc.deps_watch =
-                                Some(deps::DynamicWatchTarget::Recorder(&watch_recorder));
+                                Some(deps::DynamicWatchTarget::Recorder(watch_recorder));
                         }
                         calc.volatile_values = std::mem::take(&mut volatile_values);
                         let mut sub_results = Vec::with_capacity(sub_order.len());
@@ -27670,10 +27651,31 @@ fn recalc_selected(
             }
         }
     }
+    if let Some((_, cache)) = repair {
+        *cache = volatile_values;
+        update_wb_runtime_cycles_full(wb, selected, &snapshot_cycle_cells());
+        for (sheet, was) in wb.sheets.iter_mut().zip(&edited_before) {
+            sheet.edited = *was;
+        }
+        return true;
+    }
     // 动态模拟运算表 `{=TABLE(row_in, col_in)}` 原生实时求值：修改输入或源公式后自动重算结果表！
     // P2-1: skip unconditional 1.46M-cell post-recalc scan when no `=TABLE(...)` formula exists!
     if has_table_formulas
-        && eval_data_tables_with_deps(wb, selected, cached_graph.as_ref(), None, cancel, true).is_none()
+        && eval_data_tables_with_deps(
+            wb,
+            selected,
+            cached_graph.as_ref(),
+            None,
+            cancel,
+            true,
+            TableReaders {
+                recorder: selected.is_none().then_some(watch_recorder),
+                touched: None,
+                volatile_values: &mut volatile_values,
+            },
+        )
+        .is_none()
     {
         return mark_cancelled(wb);
     }
@@ -27689,7 +27691,6 @@ fn recalc_selected(
     for (sheet, was) in wb.sheets.iter_mut().zip(edited_before.iter()) {
         sheet.edited = *was;
     }
-    functions::set_now_snapshot(prev_now);
     update_wb_runtime_cycles_full(wb, selected, &snapshot_cycle_cells());
     if selected.is_none() {
         for sheet in &mut wb.sheets {
@@ -27706,7 +27707,8 @@ fn recalc_selected(
                 .collect();
             wb.sheets[0].shared_lookup.set_recalc_dynamic_watches(
                 versions,
-                std::sync::Arc::new(watch_recorder.into_inner()),
+                std::sync::Arc::new(owned_recorder.into_inner()),
+                eval_ctx,
             );
         }
     }
@@ -27996,7 +27998,28 @@ fn eval_data_tables_cancellable(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<deps::CellKey>> {
     let base_caches_valid = !wb.needs_full_calc_on_load();
-    eval_data_tables_with_deps(wb, selected, None, None, cancel, base_caches_valid)
+    eval_data_tables_with_deps(
+        wb,
+        selected,
+        None,
+        None,
+        cancel,
+        base_caches_valid,
+        TableReaders {
+            recorder: None,
+            touched: None,
+            volatile_values: &mut FxHashMap::default(),
+        },
+    )
+}
+
+struct TableReaders<'a> {
+    // A full pass owns its watch baseline until successful publication.
+    // Dirty workers instead use their isolated Deps graph directly.
+    recorder: Option<&'a deps::DynamicWatchRecorder>,
+    // Keep runtime-cycle bookkeeping separate from the public changed TABLE cells.
+    touched: Option<&'a mut FxHashSet<deps::CellKey>>,
+    volatile_values: &'a mut FxHashMap<VolatileKey, FValue>,
 }
 
 fn eval_data_tables_with_deps(
@@ -28006,6 +28029,7 @@ fn eval_data_tables_with_deps(
     only_anchors: Option<&FxHashSet<deps::CellKey>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     base_caches_valid: bool,
+    mut readers: TableReaders<'_>,
 ) -> Option<Vec<deps::CellKey>> {
     let mut all_changed = Vec::new();
     let mut owned_graph: Option<deps::Deps> = None;
@@ -28028,23 +28052,119 @@ fn eval_data_tables_with_deps(
             Some(d) => d,
             None => owned_graph.get_or_insert_with(|| deps::Deps::build_filtered(wb, selected)),
         };
-        let downstream = g.closure(&changed);
-        if !downstream.is_empty() {
-            let mut down_order: Vec<deps::CellKey> = downstream.iter().copied().collect();
-            down_order.sort_unstable();
-            let mut calc = Calc::new(wb);
-            calc.scope = Some(&downstream);
-            let mut down_res = Vec::with_capacity(down_order.len());
-            for &(si, r, c) in &down_order {
-                let v = calc.cell_value(si, r, c);
-                down_res.push((si, r, c, v));
-            }
-            drop(calc);
-            write_back(wb, down_res);
+        // Do not record hypothetical watches from the scenario workbooks.
+        // Only consumers of actual, committed TABLE values update this graph.
+        if pass == 0
+            && let Some(recorder) = readers.recorder
+        {
+            g.install_table_watches(recorder, None);
         }
-        if active_anchors.is_some() {
-            let next_anchors = find_touched_data_table_anchors(wb, &changed, downstream.iter().copied());
-            active_anchors = Some(next_anchors);
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        let mut wave = g.table_reader_closure(&changed, cancel)?;
+        let mut touched =
+            (active_anchors.is_some() && pass + 1 < table_count).then(FxHashSet::default);
+        let mut repair = false;
+        for hop in 0..8 {
+            if wave.is_empty() {
+                break;
+            }
+            if cancelled() {
+                return None;
+            }
+            let mut order: Vec<_> = wave.iter().copied().collect();
+            order.sort_unstable();
+            toposort_dirty_order(&mut order, g);
+            let mut results = Vec::with_capacity(order.len());
+            {
+                let mut calc = Calc::new(wb);
+                calc.scope = Some(&wave);
+                calc.cancel = cancel;
+                calc.deps_watch = Some(match readers.recorder {
+                    Some(r) => deps::DynamicWatchTarget::Recorder(r),
+                    None => deps::DynamicWatchTarget::Deps(g),
+                });
+                calc.volatile_values = std::mem::take(&mut *readers.volatile_values);
+                for (si, r, c) in order {
+                    if cancelled() {
+                        return None;
+                    }
+                    let v = calc.cell_value(si, r, c);
+                    if calc.aborted {
+                        return None;
+                    }
+                    results.push((si, r, c, v));
+                }
+                *readers.volatile_values = std::mem::take(&mut calc.volatile_values);
+            }
+            if cancelled() {
+                return None;
+            }
+            if let Some(recorder) = readers.recorder {
+                g.install_table_watches(recorder, Some(&wave));
+            }
+            // Order of evaluation follows dependencies. Order of claiming
+            // potentially overlapping spill footprints is always row-major.
+            if results.iter().any(|row| matches!(&row.3, FValue::Array(_))) {
+                results.sort_unstable_by_key(|&(si, r, c, _)| (si, r, c));
+            }
+            let before = capture_local_spill_snapshot(wb, &results);
+            let Ok(tails) = apply_dirty_results_local(wb, g, results) else {
+                repair = true;
+                break;
+            };
+            if has_local_spill_priority_conflict(wb, &before.array_footprints)
+                || detect_local_spill_unblock(wb, &before.old_shapes).1
+            {
+                repair = true;
+                break;
+            }
+            if let Some(keys) = readers.touched.as_deref_mut()
+                && !wb.runtime_cycle_cells.is_empty()
+            {
+                for key in &wave {
+                    if wb.runtime_cycle_cells.contains(key) {
+                        keys.insert(*key);
+                    }
+                }
+            }
+            if let Some(keys) = &mut touched {
+                keys.extend(wave.iter().copied());
+                keys.extend(tails.iter().copied());
+            }
+            if tails.is_empty() {
+                break;
+            }
+            let next = g.closure_after_spills(&tails, &wave, cancel)?;
+            if hop == 7 && !next.is_empty() {
+                repair = true;
+                break;
+            }
+            wave = next;
+        }
+        if repair {
+            let scratch = deps::DynamicWatchRecorder::default();
+            let recorder = readers.recorder.unwrap_or(&scratch);
+            if !recalc_selected_phase(
+                wb,
+                selected,
+                cancel,
+                None,
+                None,
+                Some((recorder, &mut *readers.volatile_values)),
+            ) {
+                return None;
+            }
+            if selected.is_none() {
+                g.install_table_watches(recorder, None);
+            }
+            // The stabilizer may have changed a header outside this slice.
+            // Keep the existing table_count pass bound, drop only the hint.
+            active_anchors = None;
+        } else if let Some(keys) = touched {
+            active_anchors = Some(find_touched_data_table_anchors(wb, &changed, keys));
+        }
+        if cancelled() {
+            return None;
         }
         all_changed.extend(changed);
         pass += 1;
@@ -28102,6 +28222,8 @@ fn eval_data_table_pass(
             }
             #[cfg(test)]
             DATA_TABLE_EVAL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            table_readers::cancel_inside_table(cancel);
 
             // Build exact forward dependency scope from `(row_in, col_in)` so unaffected workbook
             // formulas reuse cached values in O(1) instead of re-evaluating the entire workbook.
@@ -28189,9 +28311,6 @@ fn eval_data_table_pass(
                                 let mut calc = Calc::with_ctx(
                                     &scenario,
                                     eval_ctx,
-                                    false,
-                                    eval_ctx.date_system,
-                                    eval_ctx.now_snapshot,
                                     ts_ref,
                                     sh_ref,
                                 );
@@ -28241,9 +28360,6 @@ fn eval_data_table_pass(
                             let mut calc = Calc::with_ctx(
                                 &scenario,
                                 eval_ctx,
-                                false,
-                                eval_ctx.date_system,
-                                eval_ctx.now_snapshot,
                                 table_scope.as_ref(),
                                 shared_base.as_ref(),
                             );
@@ -28310,9 +28426,6 @@ fn eval_data_table_pass(
                                 let mut calc = Calc::with_ctx(
                                     &scenario,
                                     eval_ctx,
-                                    false,
-                                    eval_ctx.date_system,
-                                    eval_ctx.now_snapshot,
                                     ts_ref,
                                     sh_ref,
                                 );
@@ -28360,9 +28473,6 @@ fn eval_data_table_pass(
                             let mut calc = Calc::with_ctx(
                                 &scenario,
                                 eval_ctx,
-                                false,
-                                eval_ctx.date_system,
-                                eval_ctx.now_snapshot,
                                 table_scope.as_ref(),
                                 shared_base.as_ref(),
                             );
@@ -31893,5 +32003,453 @@ mod materialization_budget_tests {
             missed.is_empty() && external_rejected,
             "local={missed:?} external_rejected={external_rejected}"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_readers {
+    use super::{deps::Deps, recalc_all_force, recalc_dirty};
+    use crate::{Cell, CellRef, Value, Workbook, xlsx};
+
+    fn number(x: f64) -> Cell {
+        Cell {
+            value: Value::Number(x),
+            formula: None,
+        }
+    }
+
+    fn expr(s: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(s.into()),
+        }
+    }
+
+    fn table(side: u32) -> Workbook {
+        let mut w = Workbook::new_blank();
+        let s = w.sheet_mut(0);
+        s.set(0, 1, number(10.));
+        s.set(1, 1, number(2.));
+        s.set(0, 2, expr("=B1*B2"));
+        s.set(3, 3, expr("=C1+100"));
+        for i in 0..side {
+            s.set(3, 4 + i, number(10. * f64::from(i + 1)));
+            s.set(4 + i, 3, number(f64::from(i + 1)));
+            for j in 0..side {
+                s.set(4 + i, 4 + j, expr("=TABLE(B1,B2)"));
+            }
+        }
+        s.arrays
+            .push((CellRef::new(4, 4), (4, 4, 3 + side, 3 + side)));
+        w
+    }
+
+    fn sample(reader: &str, spill: bool) -> Workbook {
+        let mut w = table(8);
+        let s = w.sheet_mut(0);
+        s.set(15, 4, expr("=E5*2"));
+        if spill {
+            s.set(0, 7, expr(reader));
+            s.set(0, 8, expr("=H2+1"));
+            s.set(0, 9, expr("=SEQUENCE(2,1,500)"));
+        } else {
+            s.set(
+                0,
+                23,
+                Cell {
+                    value: Value::text("E5"),
+                    formula: None,
+                },
+            );
+            s.set(0, 24, expr(reader));
+            s.set(1, 24, expr("=Y1*2"));
+        }
+        for _ in 0..3 {
+            recalc_all_force(&mut w);
+        }
+        assert_eq!(w.sheet(0).value(4, 4), Value::Number(110.));
+        assert_eq!(w.sheet(0).value(15, 4), Value::Number(220.));
+        w
+    }
+
+    fn calculate_once(w: &mut Workbook, dirty: bool, header: f64) {
+        let graph = dirty.then(|| Deps::build_after_recalc(w));
+        w.sheet_mut(0).set(3, 4, number(header));
+        if let Some(g) = graph {
+            recalc_dirty(w, &g, &[(0, 3, 4)]);
+        } else {
+            recalc_all_force(w);
+        }
+        assert!(!w.calc_pending);
+        assert_eq!(w.sheet(0).value(4, 4), Value::Number(100. + header));
+        assert_eq!(w.sheet(0).value(15, 4), Value::Number((100. + header) * 2.));
+        assert!(
+            w.sheet(0)
+                .arrays
+                .contains(&(CellRef::new(4, 4), (4, 4, 11, 11)))
+        );
+    }
+
+    fn reopen(w: &Workbook) -> Workbook {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.xlsx");
+        xlsx::save_atomic(&path, w).unwrap();
+        xlsx::load(&path).unwrap()
+    }
+
+    #[test]
+    fn table_edit_retires_only_its_readers_old_tail_in_one_pass() {
+        for dirty in [true, false] {
+            for shrink in [true, false] {
+                let mut w = sample(
+                    if shrink {
+                        "=SEQUENCE(IF(E5>115,1,2),1,E5,1)"
+                    } else {
+                        "=SEQUENCE(2,1,E5,1)"
+                    },
+                    true,
+                );
+                assert_eq!(w.sheet(0).value(1, 7), Value::Number(111.));
+                assert_eq!(w.sheet(0).value(0, 8), Value::Number(112.));
+                calculate_once(&mut w, dirty, 20.);
+                let s = w.sheet(0);
+                assert_eq!(s.value(0, 7), Value::Number(120.), "{dirty} {shrink}");
+                assert_eq!(
+                    s.value(1, 7),
+                    if shrink {
+                        Value::Empty
+                    } else {
+                        Value::Number(121.)
+                    }
+                );
+                assert_eq!(s.input_state(1, 7).is_spill_tail(), !shrink);
+                assert_eq!(s.value(1, 9), Value::Number(501.));
+                assert!(s.input_state(1, 9).is_spill_tail());
+                let expect = Value::Number(if shrink { 1. } else { 122. });
+                assert_eq!(s.value(0, 8), expect);
+                let disk = reopen(&w);
+                assert_eq!(disk.sheet(0).value(0, 8), expect, "不能靠重开补算修正 I1");
+                if shrink {
+                    assert_eq!(disk.sheet(0).value(1, 7), Value::Empty);
+                }
+                calculate_once(&mut w, dirty, 10.);
+                assert_eq!(w.sheet(0).value(1, 7), Value::Number(111.));
+                assert!(w.sheet(0).input_state(1, 7).is_spill_tail());
+                assert_eq!(w.sheet(0).value(0, 8), Value::Number(112.));
+            }
+        }
+    }
+
+    #[test]
+    fn table_edit_invalidates_indirect_and_direct_readers_without_spills() {
+        for dirty in [true, false] {
+            for f in ["=INDIRECT(X1)", "=E5"] {
+                let mut w = sample(f, false);
+                assert_eq!(w.sheet(0).value(0, 24), Value::Number(110.));
+                assert_eq!(w.sheet(0).value(1, 24), Value::Number(220.));
+                calculate_once(&mut w, dirty, 20.);
+                let check = |x: &Workbook| {
+                    assert_eq!(x.sheet(0).value(0, 24), Value::Number(120.), "{f} {dirty}");
+                    assert_eq!(x.sheet(0).value(1, 24), Value::Number(240.));
+                };
+                check(&w);
+                check(&reopen(&w));
+            }
+        }
+    }
+
+    thread_local! {
+        static CANCEL_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    #[cfg(test)]
+    pub(super) fn cancel_inside_table(cancel: Option<&std::sync::atomic::AtomicBool>) {
+        if let Some(flag) = cancel
+            && CANCEL_TABLE.with(|armed| armed.replace(false))
+        {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn cancelled_table_releases_the_worker_clock() {
+        use super::{
+            functions::{now_snapshot, with_clock_at},
+            recalc_dirty_cancelable,
+        };
+        use crate::model::DateSystem;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for (phase, direct) in [
+            ("before", false),
+            ("finish", false),
+            ("inside", false),
+            ("inside", true),
+        ] {
+            // Deliberately reuse the SAME physical worker for both calls. A new thread for each
+            // case prevents the regression from contaminating other cases even if it panics.
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || {
+                    let mut w = table(40);
+                    if direct {
+                        w.sheet_mut(0).set(0, 0, expr("=E4+1"));
+                    }
+                    recalc_all_force(&mut w);
+                    let deps = Deps::build_after_recalc(&w);
+                    w.sheet_mut(0).set(3, 4, number(20.));
+                    let stop = AtomicBool::new(phase == "before");
+                    assert_eq!(now_snapshot(), None);
+                    CANCEL_TABLE.with(|armed| armed.set(phase == "inside"));
+                    let completed = with_clock_at(0, 0, || {
+                        recalc_dirty_cancelable(&mut w, &deps, &[(0, 3, 4)], &stop)
+                    });
+                    assert!(!CANCEL_TABLE.with(|armed| armed.get()), "missed TABLE path");
+                    assert_eq!(stop.load(Ordering::Relaxed), phase != "finish");
+                    assert_eq!(completed, phase == "finish");
+                    let inherited = now_snapshot();
+                    let mut next = Workbook::new_blank();
+                    next.date_system = DateSystem::D1904;
+                    next.sheet_mut(0).set(0, 0, expr("=NOW()"));
+                    with_clock_at(0, 0, || recalc_all_force(&mut next));
+                    assert_eq!(
+                        next.sheet(0).value(0, 0),
+                        Value::Number(24107.),
+                        "{phase}/{direct}"
+                    );
+                    assert_eq!(inherited, None);
+                    assert_eq!(now_snapshot(), None);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn interleaved_calcs_keep_their_own_epoch_in_either_drop_order() {
+        use super::{
+            Calc, FValue, eval_formula,
+            functions::{now_snapshot, with_clock_at},
+        };
+        use crate::model::DateSystem;
+        let mut a = Workbook::new_blank();
+        a.sheet_mut(0).set(0, 5, expr("=TODAY()"));
+        let mut b = a.clone();
+        b.date_system = DateSystem::D1904;
+        for reverse in [false, true] {
+            for first in [false, true] {
+                let (wa, wb, va, vb) = if reverse {
+                    (&b, &a, 24107., 25569.)
+                } else {
+                    (&a, &b, 25569., 24107.)
+                };
+                with_clock_at(0, 0, || {
+                    assert_eq!(eval_formula(wa, 0, "=TODAY()"), FValue::Number(va));
+                    assert_eq!(eval_formula(wb, 0, "=TODAY()"), FValue::Number(vb));
+                    let mut ca = Calc::new(wa);
+                    let mut cb = Calc::new(wb);
+                    let observed = (ca.cell_value(0, 0, 5), cb.cell_value(0, 0, 5));
+                    if first {
+                        drop(ca);
+                        drop(cb);
+                    } else {
+                        drop(cb);
+                        drop(ca);
+                    }
+                    assert_eq!(observed, (FValue::Number(va), FValue::Number(vb)));
+                    assert_eq!(now_snapshot(), None);
+                });
+                with_clock_at(86400, 0, || {
+                    assert_eq!(eval_formula(wa, 0, "=TODAY()"), FValue::Number(va + 1.));
+                    assert_eq!(eval_formula(wb, 0, "=TODAY()"), FValue::Number(vb + 1.));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn today_baseline_uses_evaluation_day_before_graph_build() {
+        use super::functions::with_clock_at;
+        use crate::model::DateSystem::{D1900, D1904};
+        // UTC+8 midnight; both the time and the offset are fixed on this thread.
+        let midnight = 20000i64 * 86400 + 16 * 3600;
+        let zone = 8 * 3600;
+        for (epoch, yesterday) in [(D1900, 45569.), (D1904, 44107.)] {
+            for built_after in [false, true] {
+                let mut w = Workbook::new_blank();
+                w.date_system = epoch;
+                for (c, f) in [(0, "=TODAY()"), (1, "=TODAY()-40000"), (2, "=A1+1")] {
+                    w.sheet_mut(0).set(0, c, expr(f));
+                }
+                let cells = |book: &Workbook| [0, 1, 2].map(|c| book.sheet(0).value(0, c));
+                with_clock_at(midnight - 1, zone, || recalc_all_force(&mut w));
+                assert_eq!(
+                    cells(&w),
+                    [yesterday, yesterday - 40000., yesterday + 1.].map(Value::Number)
+                );
+                let when = if built_after {
+                    midnight + 1
+                } else {
+                    midnight - 1
+                };
+                let mut g = with_clock_at(when, zone, || Deps::build_after_recalc(&w));
+                with_clock_at(midnight + 2, zone, || {
+                    w.sheet_mut(0).set(1, 4, number(17.));
+                    let before = g.today_refresh_due(&w);
+                    recalc_dirty(&mut w, &g, &[(0, 1, 4)]);
+                    let first = cells(&w);
+                    let mut forced = w.clone();
+                    recalc_all_force(&mut forced);
+                    assert_eq!(
+                        first,
+                        cells(&forced),
+                        "{epoch:?} {built_after} due={before}"
+                    );
+                    assert_eq!(
+                        first,
+                        [yesterday + 1., yesterday - 39999., yesterday + 2.].map(Value::Number)
+                    );
+                    assert!(before, "first edit must see the crossing");
+                    // recalc_dirty takes &Deps; the caller certifies the day only after adoption.
+                    g.note_today_evaluated(yesterday + 1.);
+                    assert!(
+                        !g.today_refresh_due(&w),
+                        "same day cannot be permanently volatile"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn table_dynamic_target_is_replaced_in_the_accepted_graph_only() {
+        use std::sync::atomic::AtomicBool;
+        for dirty in [true, false] {
+            let mut w = sample("=E5", false);
+            let s = w.sheet_mut(0);
+            s.set(0, 26, number(4.));
+            s.set(0, 27, number(9.));
+            s.set(0, 24, expr(r#"=INDIRECT(IF(E5>115,"AB1","AA1"))"#));
+            recalc_all_force(&mut w);
+            let live = Deps::build_after_recalc(&w);
+            let check = |graph: &Deps, in_use: u32, not_used: u32| {
+                let yes = graph.closure_with_dynamic(&[(0, 0, in_use)]);
+                let no = graph.closure_with_dynamic(&[(0, 0, not_used)]);
+                for reader in [(0, 0, 24), (0, 1, 24)] {
+                    assert!(
+                        yes.contains(&reader),
+                        "missing reader {reader:?} for {in_use}"
+                    );
+                    assert!(
+                        !no.contains(&reader),
+                        "stale watch {reader:?} for {not_used}"
+                    );
+                }
+            };
+            check(&live, 26, 27);
+            let mut try_w = w.clone_for_calc();
+            try_w.sheet_mut(0).set(3, 4, number(20.));
+            let trial = if dirty {
+                let g = live.fork_isolated();
+                let stop = AtomicBool::new(false);
+                assert!(super::recalc_dirty_cancelable(
+                    &mut try_w,
+                    &g,
+                    &[(0, 3, 4)],
+                    &stop
+                ));
+                g
+            } else {
+                recalc_all_force(&mut try_w);
+                Deps::build_after_recalc(&try_w)
+            };
+            assert_eq!(w.sheet(0).value(0, 24), Value::Number(4.));
+            assert_eq!(w.sheet(0).value(1, 24), Value::Number(8.));
+            assert_eq!(try_w.sheet(0).value(0, 24), Value::Number(9.));
+            assert_eq!(try_w.sheet(0).value(1, 24), Value::Number(18.));
+            check(&live, 26, 27);
+            check(&trial, 27, 26);
+            try_w.sheet_mut(0).set(0, 27, number(10.));
+            recalc_dirty(&mut try_w, &trial, &[(0, 0, 27)]);
+            assert_eq!(try_w.sheet(0).value(1, 24), Value::Number(20.));
+        }
+    }
+
+    #[test]
+    fn table_reader_keeps_fixed_cse_declaration_when_produced_shape_shrinks() {
+        for dirty in [true, false] {
+            let mut w = sample("=SEQUENCE(IF(E5>115,1,2),1,E5,1)", true);
+            let fixed = (CellRef::new(0, 7), (0, 7, 1, 7));
+            w.sheet_mut(0).arrays.push(fixed);
+            recalc_all_force(&mut w);
+            assert_eq!(w.sheet(0).value(1, 7), Value::Number(111.));
+            calculate_once(&mut w, dirty, 20.);
+            let s = w.sheet(0);
+            assert!(s.arrays.contains(&fixed));
+            assert_eq!(s.value(0, 7), Value::Number(120.));
+            // Fixed CSE broadcasts its scalar over the declaration. The corresponding
+            // dynamic array test must instead retire H2 and update I1 to 1.
+            assert_eq!(s.value(1, 7), Value::Number(120.));
+            assert_eq!(s.value(0, 8), Value::Number(121.));
+            assert_eq!(s.value(1, 9), Value::Number(501.));
+            calculate_once(&mut w, dirty, 10.);
+            assert!(w.sheet(0).arrays.contains(&fixed));
+            assert_eq!(w.sheet(0).value(1, 7), Value::Number(111.));
+            assert_eq!(w.sheet(0).value(0, 8), Value::Number(112.));
+        }
+    }
+
+    #[test]
+    fn style_readers_and_spill_geometry_follow_a_graph_edit_in_both_directions() {
+        let mut w = Workbook::new_blank();
+        w.sheet_mut(0).name = "Data".into();
+        w.sheets.push(crate::Sheet::new("Summary"));
+        w.names.push((
+            "CodeCell".into(),
+            None,
+            r#"CELL("format",Data!$A$1)"#.into(),
+        ));
+        let s = w.sheet_mut(0);
+        s.set(0, 0, number(12.));
+        s.set(0, 1, expr(r#"=CELL("format",A1)"#));
+        s.set(0, 2, expr(r#"=CELL("address",A1)"#));
+        s.set(0, 3, expr(r#"=CELL(IF(A1=12,"format","address"),A1)"#));
+        s.set(0, 4, expr("=SEQUENCE(3)"));
+        s.set(0, 5, expr(r#"=CELL("protect",A1)"#));
+        w.sheet_mut(1).set(0, 0, expr("=CodeCell"));
+        recalc_all_force(&mut w);
+        let mut graph = Deps::build_after_recalc(&w);
+        let keys = |deps: &Deps| {
+            let mut out = deps.style_reader_seeds(4).unwrap();
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(
+            keys(&graph),
+            vec![(0, 0, 1), (0, 0, 3), (0, 0, 5), (1, 0, 0)]
+        );
+        assert!(graph.style_reader_seeds(3).is_none());
+        let probe = |g: &Deps| {
+            assert!(!g.merge_overlaps_spill([(1, (1, 4, 1, 5)), (0, (3, 4, 3, 5))]));
+            assert!(g.merge_overlaps_spill([(0, (0, 8, 20, 9)), (0, (2, 3, 2, 4))]));
+        };
+        probe(&graph);
+        let fork = graph.fork_isolated();
+        w.sheet_mut(0).set(0, 1, expr("=A1+1"));
+        w.sheet_mut(1).set(0, 0, number(6.));
+        graph.update_cells_batch(&w, &[(0, 0, 1), (1, 0, 0)]);
+        assert_eq!(keys(&graph), vec![(0, 0, 3), (0, 0, 5)]);
+        assert_eq!(
+            keys(&fork),
+            vec![(0, 0, 1), (0, 0, 3), (0, 0, 5), (1, 0, 0)]
+        );
+        w.sheet_mut(0).set(0, 1, expr(r#"=CELL("format")"#));
+        graph.update_cell(&w, (0, 0, 1));
+        assert_eq!(keys(&graph), vec![(0, 0, 1), (0, 0, 3), (0, 0, 5)]);
+        w.sheet_mut(0).merge_range(1, 4, 1, 5);
+        recalc_all_force(&mut w);
+        assert!(super::is_cached_spill_error(&w.sheet(0).value(0, 4)));
+        let blocked = Deps::build_after_recalc(&w);
+        probe(&blocked);
+        assert!(blocked.merge_overlaps_spill([(0, (1, 4, 1, 5))]));
     }
 }

@@ -607,7 +607,15 @@ pub(crate) fn try_subtotal_workbook_opts_plan(
         let fgs = gs + shift;
         let fge = ge + shift;
         let sub_row = fge + 1;
-        let name = sheet.value(fgs, key_col).display();
+        // Group membership uses the original keys. Format only the caption at
+        // the first detail row's post-insert coordinate, with its inherited XF.
+        let name = crate::style::format_cell_display(
+            sheet,
+            &staged.styles,
+            staged.date_system,
+            fgs,
+            key_col,
+        );
         // 写入分组列 `key_col`，绝不覆写无关首列 `c1`！
         sheet.set(
             sub_row,
@@ -1361,5 +1369,81 @@ mod tests {
         ));
         assert!(WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(remove)).is_ok());
         assert!(WorkbookTx::preflight(&wb, &TxIntent::from_subtotal(replace)).is_ok());
+    }
+
+    #[test]
+    fn subtotal_caption_uses_grid_text_locally_and_in_peer_replay() {
+        use crate::{
+            Cell, Value, Workbook,
+            formula::recalc_all_force,
+            model::DateSystem,
+            room_tx::{SubtotalIntent, SubtotalPatch},
+            style::CellStyle,
+            tx::{TxIntent, WorkbookTx},
+            undo::UndoStack,
+            xlsx,
+        };
+        for (ds, raw, fmt, shown) in [
+            (DateSystem::D1900, 45292., "yyyy-mm-dd", "2024-01-01"),
+            (DateSystem::D1904, 43830., "yyyy-mm-dd", "2024-01-01"),
+            (DateSystem::D1900, 0.58, "0%", "58%"),
+            (DateSystem::D1900, 7., "00000", "00007"),
+            (DateSystem::D1900, 7., "General", "7"),
+        ] {
+            let mut w = Workbook::new_blank();
+            w.date_system = ds;
+            let sid = w.styles.intern(CellStyle {
+                format: fmt.into(),
+                ..Default::default()
+            });
+            let s = w.sheet_mut(0);
+            let cell = |value| Cell {
+                value,
+                formula: None,
+            };
+            s.set(0, 0, cell(Value::text("Group")));
+            s.set(0, 1, cell(Value::text("Amount")));
+            for r in 1..=2 {
+                s.set(r, 0, cell(Value::Number(raw)));
+                s.set_style(r, 0, sid);
+                s.set(r, 1, cell(Value::Number(7. * f64::from(r))));
+            }
+            assert_eq!(w.display_cell(0, 1, 0), shown);
+            let intent = SubtotalIntent::Apply {
+                sheet: 0,
+                region: (0, 0, 2, 1),
+                key_col: 0,
+                value_cols: vec![1],
+                func: SubFn::Sum,
+                opts: Default::default(),
+            };
+            let mut peer = w.clone();
+            let patch = SubtotalPatch::prepare(&w, &intent).unwrap();
+            assert!(patch.apply(&mut peer, true));
+            let mut undo = UndoStack::new();
+            undo.push_tx(
+                WorkbookTx::execute(&mut w, TxIntent::from_subtotal(intent), (0, 0, 0)).unwrap(),
+            );
+            let check = |b: &Workbook| {
+                assert_eq!(b.display_cell(0, 1, 0), shown);
+                assert_eq!(b.sheet(0).value(3, 0), Value::text(format!("{shown} 汇总")));
+                assert_eq!(b.sheet(0).value(3, 1), Value::Number(21.));
+            };
+            let dir = tempfile::tempdir().unwrap();
+            for (i, b) in [&mut w, &mut peer].into_iter().enumerate() {
+                recalc_all_force(b);
+                check(b);
+                let path = dir.path().join(format!("{i}.xlsx"));
+                xlsx::save_atomic(&path, b).unwrap();
+                check(&xlsx::load(&path).unwrap());
+            }
+            undo.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+            assert!(patch.apply(&mut peer, false));
+            for b in [&w, &peer] {
+                assert_eq!(b.sheet(0).value(3, 0), Value::Empty);
+                assert_eq!(b.sheet(0).value(1, 0), Value::Number(raw));
+                assert_eq!(b.display_cell(0, 1, 0), shown);
+            }
+        }
     }
 }

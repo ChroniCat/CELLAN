@@ -200,15 +200,16 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
 pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::PathBuf) {
     let asker = host.file_password_asker(crate::file_password::Reader::Import);
     let (tx, rx) = std::sync::mpsc::channel();
-    {
+    let target_epoch = {
         let (c, _) = host.io_mut();
         c.tasks.import_wb_rx = Some((*c.doc_uid, rx));
         *c.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
-    }
+        c.wb.date_system
+    };
     crate::bg_gate::spawn_named("cellan-doc-io-export-import", move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             sheetcore::other_book::load_workbook(&path, &|path, wrong| asker.ask(path, wrong))
-                .map(|(book, _)| book)
+                .map(|(book, _)| sheetcore::merge_tables::prepare_sheet_import(book, target_epoch))
                 .map_err(|e| format!("导入失败：{e:#}"))
         }))
         .unwrap_or_else(|_| Err("导入工作簿时后台解析线程异常退出".to_string()));
@@ -217,6 +218,10 @@ pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::
 }
 
 pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
+    // Also accept callers that already hold an in-memory source. Normal
+    // async imports are in the correct epoch before the UI takes the receipt.
+    let other =
+        sheetcore::merge_tables::prepare_sheet_import(other, host.io_mut().0.wb.date_system);
     let collab_check = {
         let (c, _) = host.io_mut();
         if c.net.is_some() {
@@ -471,7 +476,11 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
         imported
     };
     if let Some(other) = imported {
-        finish_import_workbook(host, other);
+        if other.date_system != host.io_mut().0.wb.date_system {
+            *host.io_mut().0.status = "目标工作簿的日期体系已更改，请重新导入".into();
+        } else {
+            finish_import_workbook(host, other);
+        }
         ctx.request_repaint();
     }
 }

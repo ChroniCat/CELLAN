@@ -360,7 +360,11 @@ fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) 
     let icase = |n: &[u8]| {
         fb.len() >= n.len() && fb.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
     };
-    (!other_tables || !f.contains('['))
+    // Bare structured names need no '['. SHEET and SHEETS read topology.
+    // A multi-sheet local formula can itself contain an off-sheet input.
+    !other_tables
+        && (wb.sheets.len() == 1 || !sh.has_formulas())
+        && !icase(b"sheet")
         && !icase(b"getpivotdata")
         && !icase(b"indirect")
         && !icase(b"rand")
@@ -691,7 +695,8 @@ impl SheetApp {
                     let msg = self.fail_compound_patch_state(&state, reason.to_owned());
                     let _ = reply.send(Err(msg));
                 }
-                PendingHostOp::DriftCheck { cont, .. } => match cont {
+                PendingHostOp::AwaitDriftView { cont, .. }
+                | PendingHostOp::DriftCheck { cont, .. } => match cont {
                     DriftCheckCont::PreviewPatch { reply, .. } => {
                         let _ = reply.send(Err(reason.to_owned()));
                     }
@@ -1846,6 +1851,29 @@ fn clamp_inspect_window(rect: Rect) -> Rect {
     )
 }
 
+// Keep only the dimensions actually returned by inspect_sheet. The response
+// contains at most 16 widths, 40 heights, and two rounded defaults.
+fn returned_sizes(value: &JsonValue) -> Box<JsonValue> {
+    let mut out = json!({});
+    for key in [
+        "default_col_width_px",
+        "default_row_height_px",
+        "col_widths_px",
+        "row_heights_px",
+    ] {
+        if let Some(v) = value.get(key) {
+            out[key] = v.clone();
+        }
+    }
+    Box::new(out)
+}
+
+fn live_sizes(sheet: &sheetcore::Sheet, rect: Rect) -> JsonValue {
+    let mut out = json!({});
+    super::sheet_results::add_inspect_sizes(sheet, clamp_inspect_window(rect), &mut out);
+    out
+}
+
 #[derive(Default)]
 pub(super) struct OsPythonProbeState {
     pub(super) generation: u64,
@@ -1927,12 +1955,14 @@ pub(super) enum RuntimeReadObs {
         hash: Option<u64>,
         read_rev: (u64, u64),
         sheet_key: SheetHashKey,
+        inspect_sizes: Option<Box<JsonValue>>,
     },
     UsedBounds {
         sheet_id: u64,
         bounds: Option<Rect>,
         /// Actual clamped inspect window (<= 40x16), never full-sheet hash.
         window: Rect,
+        inspect_sizes: Option<Box<JsonValue>>,
         hash: u64,
         read_rev: (u64, u64),
         sheet_key: SheetHashKey,
@@ -1947,6 +1977,7 @@ pub(super) enum RuntimeReadObs {
 }
 
 enum AsyncDriftWork {
+    AwaitCalculatedView,
     Range {
         kind: RuntimeReadKind,
         sheet_name: String,
@@ -2085,6 +2116,14 @@ pub(super) enum PendingHostOp {
         state: Box<CompoundPreviewState>,
         cancel: CancelToken,
         reply: mpsc::SyncSender<Result<PatchPreview, String>>,
+    },
+    /// Reuse the existing manual snapshot / live calculation job. The next
+    /// frame re-plans all reads together against its validated result.
+    AwaitDriftView {
+        job: Box<AiToolCalculation>,
+        token: CalcLiveToken,
+        cont: DriftCheckCont,
+        cancel: CancelToken,
     },
     DriftCheck {
         rx: mpsc::Receiver<Option<String>>,
@@ -5020,6 +5059,62 @@ impl SheetApp {
                         },
                     }
                 }
+                PendingHostOp::AwaitDriftView {
+                    mut job,
+                    token,
+                    cont,
+                    cancel,
+                } => {
+                    if let Err(reason) = self.check_ai_attempt(&cancel) {
+                        self.reject_drift_view(cont, reason);
+                        continue;
+                    }
+                    if let Err(reason) = self.verify_calc_live_token(token) {
+                        self.abort_runtime_turn_with_error(reason.clone());
+                        self.reject_drift_view(cont, reason);
+                        continue;
+                    }
+                    match self.poll_ai_calculation(&mut job, ctx) {
+                        CalcPoll::Failed(reason) => self.reject_drift_view(cont, reason),
+                        CalcPoll::Pending(_) => {
+                            remaining.push(PendingHostOp::AwaitDriftView {
+                                job,
+                                token,
+                                cont,
+                                cancel,
+                            });
+                        }
+                        CalcPoll::Ready(_, _) if self.ai_calculated_workbook().is_none() => {
+                            self.reject_drift_view(
+                                cont,
+                                "核对时未取得当前计算结果，请重新读取。".into(),
+                            );
+                        }
+                        // Always go through the ordinary entry again. Checking
+                        // one derived range cannot approve any other read.
+                        CalcPoll::Ready(_, _) => match cont {
+                            DriftCheckCont::PreviewPatch { patch, reply } => {
+                                self.handle_host_preview_patch(patch, cancel, reply, ctx);
+                            }
+                            DriftCheckCont::CommitPatch { patch, reply } => {
+                                self.handle_host_commit_patch(patch, cancel, reply, ctx);
+                            }
+                            DriftCheckCont::CommitStagedSandboxPatch {
+                                patch,
+                                expected_revision,
+                                reply,
+                            } => {
+                                self.handle_host_commit_staged_sandbox_patch(
+                                    patch,
+                                    expected_revision,
+                                    cancel,
+                                    reply,
+                                    ctx,
+                                );
+                            }
+                        },
+                    }
+                }
                 PendingHostOp::DriftCheck {
                     rx,
                     revision,
@@ -5312,6 +5407,7 @@ impl SheetApp {
                     sheet_id,
                     bounds,
                     window,
+                    inspect_sizes: Some(returned_sizes(val)),
                     hash,
                     read_rev,
                     sheet_key,
@@ -5421,6 +5517,8 @@ impl SheetApp {
                     None
                 };
                 let sheet_key = sheet_hash_key(&self.wb, si);
+                let inspect_sizes =
+                    (kind == RuntimeReadKind::InspectSheet).then(|| returned_sizes(val));
                 if let Some(existing) = self.ai.runtime_turn_reads.iter_mut().find(|o| {
                     matches!(
                         o,
@@ -5436,12 +5534,14 @@ impl SheetApp {
                         hash: h,
                         read_rev: rev,
                         sheet_key: sk,
+                        inspect_sizes: sizes,
                         ..
                     } = existing
                     {
                         *h = hash;
                         *rev = read_rev;
                         *sk = sheet_key;
+                        *sizes = inspect_sizes;
                     }
                     return;
                 }
@@ -5453,6 +5553,7 @@ impl SheetApp {
                     hash,
                     read_rev,
                     sheet_key,
+                    inspect_sizes,
                 });
             }
             PendingReadObsSpec::EvalPreview { sheet_id, formula } => {
@@ -5545,6 +5646,7 @@ impl SheetApp {
                 hash: live_hash,
                 read_rev,
                 sheet_key,
+                inspect_sizes: None,
             });
         }
         if let Some(si) = used_sheet
@@ -5563,6 +5665,7 @@ impl SheetApp {
                 sheet_id,
                 bounds,
                 window,
+                inspect_sizes: None,
                 hash,
                 read_rev,
                 sheet_key,
@@ -5720,8 +5823,9 @@ impl SheetApp {
                     hash,
                     read_rev,
                     sheet_key,
+                    inspect_sizes,
                 } => {
-                    if cur_rev == *read_rev {
+                    if inspect_sizes.is_none() && cur_rev == *read_rev {
                         continue;
                     }
                     let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
@@ -5740,36 +5844,58 @@ impl SheetApp {
                             }
                         });
                     };
-                    // O(1) short-circuit when this sheet's cells/styles/name/date_system did not change.
-                    if sheet_hash_key(&self.wb, si) == *sheet_key {
-                        continue;
-                    }
-                    let Some(expected_hash) = *hash else {
+                    if let Some(sizes) = inspect_sizes
+                        && &live_sizes(self.wb.sheet(si), *rect) != sizes.as_ref()
+                    {
                         return Err(Self::range_drift_message(
                             *kind,
                             &self.wb.sheet(si).name,
                             *rect,
                         ));
+                    }
+                    // A formula read from a private calculated view depends
+                    // on other sheets and never uses the stale manual cache.
+                    let derived = matches!(
+                        kind,
+                        RuntimeReadKind::VerifyWorkbookResult | RuntimeReadKind::ProfileColumns
+                    ) && self.wb.sheet(si).has_formulas();
+                    if !derived && sheet_hash_key(&self.wb, si) == *sheet_key {
+                        continue;
+                    }
+                    let current = if derived {
+                        let Some(wb) = self.ai_calculated_workbook() else {
+                            return Ok(Some(vec![AsyncDriftWork::AwaitCalculatedView]));
+                        };
+                        wb
+                    } else {
+                        &self.wb
                     };
-                    if effective_rect_area(self.wb.sheet(si), *rect)
+                    let Some(expected_hash) = *hash else {
+                        return Err(Self::range_drift_message(
+                            *kind,
+                            &current.sheet(si).name,
+                            *rect,
+                        ));
+                    };
+                    if effective_rect_area(current.sheet(si), *rect)
                         > LARGE_READ_DRIFT_AREA_THRESHOLD
                     {
                         async_items.push(AsyncDriftWork::Range {
                             kind: *kind,
-                            sheet_name: self.wb.sheet(si).name.clone(),
+                            sheet_name: current.sheet(si).name.clone(),
                             rect: *rect,
                             expected_hash,
-                            sheet: self.wb.sheet(si).search_snapshot(),
-                            styles: self.wb.styles.clone(),
-                            date_1904: self.wb.date_system.is_1904(),
+                            sheet: current.sheet(si).search_snapshot(),
+                            styles: current.styles.clone(),
+                            date_1904: current.date_system.is_1904(),
                         });
                         continue;
                     }
-                    let cur_hash = python_range_hash(&self.wb, si, *rect);
+                    let cur_hash = python_range_hash(current, si, *rect);
                     if cur_hash != expected_hash {
                         return Err(Self::range_drift_message(
                             *kind,
-                            &self.wb.sheet(si).name,
+                            &current.sheet(si).name,
                             *rect,
                         ));
                     }
@@ -5778,11 +5904,12 @@ impl SheetApp {
                     sheet_id,
                     bounds,
                     window,
+                    inspect_sizes,
                     hash,
                     read_rev,
                     sheet_key,
                 } => {
-                    if cur_rev == *read_rev {
+                    if inspect_sizes.is_none() && cur_rev == *read_rev {
                         continue;
                     }
                     let Some(si) = self.ai_sheet_by_identity(*sheet_id) else {
@@ -5791,6 +5918,15 @@ impl SheetApp {
                                 .to_owned(),
                         );
                     };
+                    if let Some(sizes) = inspect_sizes
+                        && &live_sizes(self.wb.sheet(si), *window) != sizes.as_ref()
+                    {
+                        return Err(Self::range_drift_message(
+                            RuntimeReadKind::InspectSheet,
+                            &self.wb.sheet(si).name,
+                            *window,
+                        ));
+                    }
                     if sheet_hash_key(&self.wb, si) == *sheet_key {
                         continue;
                     }
@@ -5820,8 +5956,12 @@ impl SheetApp {
                     };
                     if let Some(cached_key) = cache
                         && *cached_key == self.eval_preview_cache_key(si)
+                        && eval_preview_is_self_contained(&self.wb, si, formula)
                     {
                         continue;
+                    }
+                    if self.ai_calculated_workbook().is_none() {
+                        return Ok(Some(vec![AsyncDriftWork::AwaitCalculatedView]));
                     }
                     async_items.push(AsyncDriftWork::EvalPreview {
                         si,
@@ -5846,6 +5986,8 @@ impl SheetApp {
                 // Synchronous callers (retry / read-refresh fence) must never block the UI thread
                 // with large range hashes or 500ms eval_formula_cancelable; fence conservatively.
                 items.into_iter().next().map(|item| match item {
+                    AsyncDriftWork::AwaitCalculatedView =>
+                        "核对结果需重新计算，请先读取后再操作。".to_owned(),
                     AsyncDriftWork::Range {
                         kind,
                         sheet_name,
@@ -5860,6 +6002,23 @@ impl SheetApp {
         }
     }
 
+    fn reject_drift_view(&mut self, cont: DriftCheckCont, error: String) {
+        if matches!(cont, DriftCheckCont::CommitStagedSandboxPatch { .. })
+            && let Some(cb) = self.ai.runtime_code_backend.as_ref()
+        {
+            cb.monty().reject_last_exec();
+        }
+        match cont {
+            DriftCheckCont::PreviewPatch { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            DriftCheckCont::CommitPatch { reply, .. }
+            | DriftCheckCont::CommitStagedSandboxPatch { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
     fn spawn_async_drift_check(
         &mut self,
         items: Vec<AsyncDriftWork>,
@@ -5867,21 +6026,49 @@ impl SheetApp {
         cancel: CancelToken,
         ctx: &egui::Context,
     ) {
+        if items
+            .iter()
+            .any(|x| matches!(x, AsyncDriftWork::AwaitCalculatedView))
+        {
+            let token = self.capture_calc_live_token();
+            let job =
+                self.with_calculated_ai_view(ctx, Box::new(|_| (String::new(), JsonValue::Null)));
+            let AiToolOutput::Calculating(job) = job else {
+                return self.reject_drift_view(cont, "核对来源时未能启动计算，请重新读取。".into());
+            };
+            self.ai
+                .runtime_pending_host_ops
+                .push(PendingHostOp::AwaitDriftView {
+                    job: Box::new(job),
+                    token,
+                    cont,
+                    cancel,
+                });
+            ctx.request_repaint();
+            return;
+        }
         let needs_eval_snap = items
             .iter()
             .any(|item| matches!(item, AsyncDriftWork::EvalPreview { .. }));
         let eval_snapshot = if needs_eval_snap {
-            let mut snap = sheetcore::sync::calc_snapshot_workbook(&self.wb);
-            let needs_pivots = !self.wb.pivots.is_empty()
+            let Some(view) = self.ai_calculated_workbook() else {
+                return self.reject_drift_view(cont, "来源计算结果已过期，请重新读取。".into());
+            };
+            let mut snap = sheetcore::sync::calc_snapshot_workbook(view);
+            snap.path = None;
+            let reads = std::cell::LazyCell::new(|| {
+                sheetcore::formula::deps::FormulaSnapshotReads::new(view)
+            });
+            let needs_pivots = (!view.pivots.is_empty() || !view.external_pivots.is_empty())
                 && items.iter().any(|item| match item {
-                    AsyncDriftWork::EvalPreview { formula, .. } => formula
-                        .as_bytes()
-                        .windows(12)
-                        .any(|w| w.eq_ignore_ascii_case(b"getpivotdata")),
+                    AsyncDriftWork::EvalPreview { si, formula, .. } => {
+                        reads.may_use_pivot_data(*si, formula)
+                    }
                     _ => false,
                 });
             if needs_pivots {
-                snap.pivots = self.wb.pivots.clone();
+                snap.pivots = view.pivots.clone();
+                snap.external_pivots = view.external_pivots.clone();
             }
             Some(Arc::new(snap))
         } else {
@@ -5900,6 +6087,10 @@ impl SheetApp {
                         break;
                     }
                     match item {
+                        AsyncDriftWork::AwaitCalculatedView => {
+                            err = Some("未取得当前计算结果，请重新读取。".into());
+                            break;
+                        }
                         AsyncDriftWork::Range {
                             kind,
                             sheet_name,
@@ -6085,17 +6276,39 @@ impl SheetApp {
                     rect,
                     hash,
                     sheet_key,
-                    ..
+                    inspect_sizes,
+                    read_rev,
                 } => {
                     if let Some(si) = self.ai_sheet_by_identity(sheet_id) {
                         let cur_key = sheet_hash_key(&self.wb, si);
-                        let next_hash = if cur_key == sheet_key {
+                        let derived = matches!(
+                            kind,
+                            RuntimeReadKind::VerifyWorkbookResult | RuntimeReadKind::ProfileColumns
+                        ) && self.wb.sheet(si).has_formulas();
+                        if derived && self.ai_calculated_workbook().is_none() {
+                            updated.push(RuntimeReadObs::Range {
+                                kind,
+                                sheet_id,
+                                rect,
+                                hash,
+                                read_rev,
+                                sheet_key,
+                                inspect_sizes,
+                            });
+                            continue;
+                        }
+                        let current = if derived {
+                            self.ai_calculated_workbook().expect("checked above")
+                        } else {
+                            &self.wb
+                        };
+                        let next_hash = if !derived && cur_key == sheet_key {
                             // O(1) reuse when this sheet was not modified by our write.
                             hash
-                        } else if effective_rect_area(self.wb.sheet(si), rect)
+                        } else if effective_rect_area(current.sheet(si), rect)
                             <= LARGE_READ_DRIFT_AREA_THRESHOLD
                         {
-                            Some(python_range_hash(&self.wb, si, rect))
+                            Some(python_range_hash(current, si, rect))
                         } else {
                             // Large modified sheet: fence on new sheet_key without UI scan.
                             None
@@ -6107,6 +6320,8 @@ impl SheetApp {
                             hash: next_hash,
                             read_rev: cur_rev,
                             sheet_key: cur_key,
+                            inspect_sizes: inspect_sizes
+                                .map(|_| Box::new(live_sizes(self.wb.sheet(si), rect))),
                         });
                     }
                 }
@@ -6114,6 +6329,7 @@ impl SheetApp {
                     sheet_id,
                     bounds,
                     window,
+                    inspect_sizes,
                     hash,
                     sheet_key,
                     ..
@@ -6125,6 +6341,8 @@ impl SheetApp {
                                 sheet_id,
                                 bounds,
                                 window,
+                                inspect_sizes: inspect_sizes
+                                    .map(|_| Box::new(live_sizes(self.wb.sheet(si), window))),
                                 hash,
                                 read_rev: cur_rev,
                                 sheet_key: cur_key,
@@ -6138,6 +6356,8 @@ impl SheetApp {
                                 sheet_id,
                                 bounds: next_bounds,
                                 window: next_window,
+                                inspect_sizes: inspect_sizes
+                                    .map(|_| Box::new(live_sizes(self.wb.sheet(si), next_window))),
                                 hash: next_hash,
                                 read_rev: cur_rev,
                                 sheet_key: cur_key,
@@ -13550,6 +13770,479 @@ mod tests {
         guest.doc.collab.room_lost = false;
         guest.reject_queued_paste("重连后宿主未确认该编辑");
         assert!(guest.doc.collab.shift_intro.conditional_queue.is_empty());
+    }
+
+    use crate::test_env::FixtureSheets as _;
+
+    #[cfg(test)]
+    fn drift_fixture(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        a
+    }
+
+    #[test]
+    fn native_derived_amount_cannot_outlive_its_precedent_or_sheet_count() {
+        check_native_derived_amount(false);
+    }
+
+    #[test]
+    fn manual_derived_amount_uses_the_observed_view_even_with_an_outdated_manual_cache() {
+        check_native_derived_amount(true);
+    }
+
+    #[cfg(test)]
+    fn check_native_derived_amount(manual_case: bool) {
+        let env = crate::test_env::TestEnv::new("native-derived-amount");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for (mode, f, manual) in [
+            ("bare", "=SUM(SalesTbl)", false),
+            ("structured", "=SUM(SalesTbl[#Data])", false),
+            ("explicit", "=SUM(Data!A2:A3)", false),
+            ("sheets", "=SHEETS()", false),
+            ("local", "=B1+6", true),
+            ("cross", "=Data!A2+6", true),
+            ("other", "=B1+6", true),
+            ("raw999", "=B1+6", true),
+            ("direct", "=B1+6", true),
+            ("reread", "=B1+6", true),
+        ] {
+            if manual != manual_case {
+                continue;
+            }
+            let mut a = drift_fixture(&ctx);
+            let name = a.wb.sheet(0).name.clone();
+            if mode != "sheets" {
+                let mut data = sheetcore::Sheet::new("Data");
+                data.tables.push(sheetcore::table::Table {
+                    name: "SalesTbl".into(),
+                    display: "SalesTbl".into(),
+                    range: (0, 0, 2, 0),
+                    columns: vec!["Amount".into()],
+                    header_row: true,
+                    totals_row: false,
+                    ..Default::default()
+                });
+                data.set(0, 0, sheetcore::wps_data::text_cell("Amount"));
+                data.set(1, 0, number(4.));
+                data.set(2, 0, number(6.));
+                sheetcore::sheet_ops::insert_sheet(&mut a.wb, 1, data);
+            }
+            if manual {
+                a.wb.fixture_sheet_mut(0).set(0, 1, number(4.));
+                a.wb.fixture_sheet_mut(0).set(
+                    0,
+                    0,
+                    Cell {
+                        value: Value::Number(if mode == "raw999" { 999. } else { 10. }),
+                        formula: Some(f.into()),
+                    },
+                );
+                a.wb.calc_manual = true;
+                a.doc.calc.manual_calc = true;
+                a.wb.calc_pending = true;
+            }
+            let h = RuntimeToolHarness::attach(&mut a, &ctx);
+            let read = if manual {
+                h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "verify",
+                    "verify_workbook_result",
+                    json!({"range":"A1","amount_col":"A","expected_amount":"10.00"}),
+                )
+            } else {
+                h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "preview",
+                    "eval_preview",
+                    json!({"formula":f}),
+                )
+            };
+            assert!(read.ok, "{mode}: {:?}", read.output);
+            let derived = if manual {
+                read.output["actual"]["amount_sum_cents"].as_i64().unwrap() as f64 / 100.
+            } else {
+                read.output["result"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            assert_eq!(derived, if mode == "sheets" { 1. } else { 10. });
+            let generation = a.doc_gen;
+            if mode == "sheets" {
+                a.add_sheet();
+                assert_eq!(a.wb.sheets.len(), 2);
+            } else {
+                let cross = matches!(mode, "bare" | "structured" | "explicit" | "cross");
+                if cross {
+                    assert!(a.switch_sheet_view(1));
+                }
+                let pos = if cross {
+                    (1, 0)
+                } else if mode == "other" {
+                    (0, 2)
+                } else if mode == "direct" {
+                    (0, 0)
+                } else {
+                    (0, 1)
+                };
+                a.sel = pos;
+                a.sel_end = pos;
+                a.begin_edit(Some("14".into()));
+                assert!(a.commit_edit(None), "{mode}: {}", a.status);
+                assert_eq!(
+                    a.wb.sheet(a.sheet_idx).value(pos.0, pos.1),
+                    Value::Number(14.)
+                );
+            }
+            let si = a.wb.sheets.iter().position(|s| s.name == name).unwrap();
+            if a.sheet_idx != si {
+                assert!(a.switch_sheet_view(si));
+            }
+            assert_ne!(generation, a.doc_gen);
+            let allow = matches!(mode, "other" | "reread");
+            let now = if mode == "sheets" {
+                2.
+            } else if mode == "other" {
+                10.
+            } else {
+                20.
+            };
+            if mode == "direct" {
+                assert!(a.wb.sheet(si).formula_of(0, 0).is_none());
+                assert_eq!(a.wb.sheet(si).value(0, 0), Value::Number(14.));
+            } else {
+                assert_eq!(
+                    sheetcore::formula::eval_formula(&a.wb, si, f),
+                    sheetcore::formula::FValue::Number(now)
+                );
+            }
+            let derived = if mode == "reread" {
+                let latest = h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "fresh",
+                    "verify_workbook_result",
+                    json!({"range":"A1","amount_col":"A","expected_amount":"20.00"}),
+                );
+                assert!(latest.ok);
+                assert_eq!(latest.output["actual"]["amount_sum_cents"], 2000);
+                20.
+            } else {
+                derived
+            };
+            let history = a.undo.depth();
+            if mode == "reread" {
+                // The model has not seen the new values until its next
+                // response. Same-response writes must still be refused.
+                let stale = h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "same_response",
+                    "set_cells",
+                    json!({"sheet":name,"edits":[{"cell":"D1","value":derived}]}),
+                );
+                assert!(!stale.ok);
+                assert_eq!(stale.output["error_code"], "source_refreshed");
+                assert!(stale.undo_ids.is_empty());
+                assert_eq!(a.undo.depth(), history);
+                assert_eq!(a.wb.sheet(si).value(0, 3), Value::Empty);
+                h.cancel.begin_response();
+                assert!(a.check_runtime_read_drift().is_none());
+            }
+            let pending_drift = a.check_runtime_read_drift().is_some();
+            let write = h.run_tool(
+                &mut a,
+                &ctx,
+                "apply",
+                "set_cells",
+                json!({"sheet":name,"edits":[{"cell":"D1","value":derived}]}),
+            );
+            assert_eq!(write.ok, allow, "{mode}: {:?}", write.output);
+            if !allow {
+                assert!(pending_drift, "refusal must correspond to a stale read");
+                assert!(write.undo_ids.is_empty());
+                assert_eq!(a.undo.depth(), history);
+            }
+            if manual {
+                assert!(a.wb.calc_manual);
+                if mode != "direct" {
+                    assert!(a.wb.calc_pending);
+                }
+                let cache = match mode {
+                    "direct" => 14.,
+                    "raw999" => 999.,
+                    _ => 10.,
+                };
+                assert_eq!(a.wb.sheet(si).value(0, 0), Value::Number(cache));
+            }
+            let expected = if allow {
+                Value::Number(derived)
+            } else {
+                Value::Empty
+            };
+            assert_eq!(a.wb.sheet(si).value(0, 3), expected);
+            let path = env.path(&format!("{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let read = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(read.sheet(si).value(0, 3), expected);
+        }
+    }
+
+    #[test]
+    fn inspect_sizes_rejects_changes_in_returned_axes_but_accepts_rereads_and_other_columns() {
+        let env = crate::test_env::TestEnv::new("inspect-width-height");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for mode in ["width", "height", "outside", "reread"] {
+            let mut a = drift_fixture(&ctx);
+            a.wb.fixture_sheet_mut(0).set(0, 0, number(7.));
+            a.wb.fixture_sheet_mut(0).cols.set(0, 111.);
+            a.wb.fixture_sheet_mut(0).rows.set(0, 35.);
+            let h = RuntimeToolHarness::attach(&mut a, &ctx);
+            let mut read = h.run_tool(
+                &mut a,
+                &ctx,
+                "read",
+                "inspect_sheet",
+                json!({"range":"A1:A2"}),
+            );
+            assert!(read.ok);
+            assert_eq!(read.output["col_widths_px"]["A"].as_f64(), Some(111.));
+            assert_eq!(read.output["row_heights_px"]["1"].as_f64(), Some(35.));
+            let generation = a.doc_gen;
+            match mode {
+                "height" => a.apply_row_heights_undoable(vec![(0, 77.)], "调整行高".into()),
+                "outside" => a.apply_col_widths_undoable(vec![(2, 166.)], "调整列宽".into()),
+                _ => a.apply_col_widths_undoable(vec![(0, 166.)], "调整列宽".into()),
+            }
+            assert_ne!(generation, a.doc_gen);
+            if mode == "reread" {
+                read = h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "again",
+                    "inspect_sheet",
+                    json!({"range":"A1:A2"}),
+                );
+                assert!(read.ok);
+                assert_eq!(read.output["col_widths_px"]["A"].as_f64(), Some(166.));
+            }
+            let history = a.undo.depth();
+            if mode == "reread" {
+                // The model has not seen the new values until its next
+                // response. Same-response writes must still be refused.
+                let stale = h.run_tool(
+                    &mut a,
+                    &ctx,
+                    "same_response",
+                    "set_cells",
+                    json!({"edits":[{"cell":"B1","value":166.},{"cell":"B2","value":35.}]}),
+                );
+                assert!(!stale.ok);
+                assert_eq!(stale.output["error_code"], "source_refreshed");
+                assert!(stale.undo_ids.is_empty());
+                assert_eq!(a.undo.depth(), history);
+                assert_eq!(a.wb.sheet(0).value(0, 1), Value::Empty);
+                h.cancel.begin_response();
+                assert!(a.check_runtime_read_drift().is_none());
+            }
+            let pending_drift = a.check_runtime_read_drift().is_some();
+            let write = h.run_tool(
+                &mut a,
+                &ctx,
+                "write",
+                "set_cells",
+                json!({"edits":[
+                    {"cell":"B1","value":read.output["col_widths_px"]["A"]},
+                    {"cell":"B2","value":read.output["row_heights_px"]["1"]}
+                ]}),
+            );
+            let allow = matches!(mode, "outside" | "reread");
+            assert_eq!(write.ok, allow, "{mode}: {:?}", write.output);
+            if !allow {
+                assert!(pending_drift, "refusal must correspond to a stale read");
+                assert!(write.undo_ids.is_empty());
+                assert_eq!(a.undo.depth(), history);
+            }
+            let expected = match mode {
+                "outside" => [Value::Number(111.), Value::Number(35.)],
+                "reread" => [Value::Number(166.), Value::Number(35.)],
+                _ => [Value::Empty, Value::Empty],
+            };
+            let path = env.path(&format!("{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let disk = sheetcore::xlsx::load(&path).unwrap();
+            for w in [&a.wb, &disk] {
+                assert_eq!(w.sheet(0).value(0, 0), Value::Number(7.));
+                assert_eq!([w.sheet(0).value(0, 1), w.sheet(0).value(1, 1)], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn search_by_display_or_raw_matches_inspect_and_write_sample_once() {
+        let env = crate::test_env::TestEnv::new("m2-display-search");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (raw, fmt, shown) in [
+            (45292., "yyyy-mm-dd", "2024-01-01"),
+            (0.58, "0%", "58%"),
+            (7799., "#,##0.00", "7,799.00"),
+            (7., "00000", "00007"),
+            (23., "General", "23"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut a = drift_fixture(&ctx);
+            let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+                format: fmt.into(),
+                ..Default::default()
+            });
+            a.wb.fixture_sheet_mut(0).set_style(0, 0, sid);
+            let h = RuntimeToolHarness::attach(&mut a, &ctx);
+            let write = h.run_tool(
+                &mut a,
+                &ctx,
+                "write",
+                "set_cells",
+                json!({"edits":[{"cell":"A1","value":raw}]}),
+            );
+            assert!(write.ok);
+            assert_eq!(a.wb.display_cell(0, 0, 0), shown);
+            let read = h.run_tool(&mut a, &ctx, "read", "inspect_sheet", json!({"range":"A1"}));
+            assert!(read.ok);
+            assert_eq!(read.output["cells"][0]["cell"], "A1");
+            assert_eq!(read.output["cells"][0]["value"], shown);
+            assert_eq!(write.output["samples"][0]["cell"], "A1");
+            assert_eq!(write.output["samples"][0]["value"], shown);
+            for (case, query) in [("shown", shown.to_owned()), ("raw", raw.to_string())] {
+                let r = h.run_tool(&mut a, &ctx, case, "search_cells", json!({"query":query}));
+                assert!(r.ok);
+                let hits = r.output["hits"].as_array().unwrap();
+                assert_eq!(hits.len(), 1, "{case} {fmt}");
+                assert_eq!(hits[0]["cell"], "A1");
+                assert_eq!(hits[0]["value"], shown);
+            }
+            let miss = h.run_tool(
+                &mut a,
+                &ctx,
+                "other",
+                "search_cells",
+                json!({"query":"no-such-caption"}),
+            );
+            assert!(miss.ok && miss.output["hits"].as_array().unwrap().is_empty());
+            assert_eq!(a.wb.sheet(0).value(0, 0), sheetcore::Value::Number(raw));
+        }
+    }
+
+    #[test]
+    fn row_deletion_approval_shows_display_text_on_both_sides_and_keeps_numeric_cells() {
+        use std::time::{Duration, Instant};
+        let env = crate::test_env::TestEnv::new("m2-display-approval");
+        env.sc("SC_AUTO_SHARE", "0");
+        for allow in [false, true] {
+            let ctx = egui::Context::default();
+            let mut a = drift_fixture(&ctx);
+            a.ai.cfg.execution_mode = AiExecutionMode::Confirm;
+            let data = [
+                ("yyyy-mm-dd", 45292., "2024-01-01", "2024-01-02"),
+                ("0%", 0.1, "10%", "110%"),
+                ("00000", 7., "00007", "00008"),
+            ];
+            for (i, &(fmt, n, _, _)) in data.iter().enumerate() {
+                let sid = a.wb.styles.intern(sheetcore::style::CellStyle {
+                    format: fmt.into(),
+                    ..Default::default()
+                });
+                for r in 0..=1 {
+                    a.wb.fixture_sheet_mut(0).set(
+                        r,
+                        i as u32,
+                        sheetcore::Cell {
+                            value: sheetcore::Value::Number(n + f64::from(r)),
+                            formula: None,
+                        },
+                    );
+                    a.wb.fixture_sheet_mut(0).set_style(r, i as u32, sid);
+                }
+            }
+            let h = RuntimeToolHarness::attach(&mut a, &ctx);
+            let mut active = h.spawn_tool(
+                &mut a,
+                "rows",
+                "apply_workbook_patch",
+                json!({"ops":[
+                    {"op":"edit_structure","range":"A1","operation":"delete_rows"}
+                ]}),
+            );
+            let start = Instant::now();
+            let history = a.undo.depth();
+            let mut prompts = 0;
+            let outcome = loop {
+                if let Some(r) = active.pump_once(&mut a, &ctx) {
+                    break r;
+                }
+                if let Some(ask) = &a.ai.pending_approval {
+                    prompts += 1;
+                    let preview = ask.preview.as_ref().unwrap();
+                    let rows = &preview.sheet_previews[0].cells;
+                    for (i, &(_, _, before, after)) in data.iter().enumerate() {
+                        let diff = rows
+                            .iter()
+                            .find(|v| v.row == 0 && v.col as usize == i)
+                            .unwrap();
+                        assert_eq!(diff.before, before);
+                        assert_eq!(
+                            diff.after,
+                            format!("{}（移自 {}2）", after, ["A", "B", "C"][i])
+                        );
+                        assert_eq!(a.wb.display_cell(0, 0, i as u32), before);
+                    }
+                    active.resolve_approval(
+                        &mut a,
+                        if allow {
+                            OrchDecision::Approve
+                        } else {
+                            OrchDecision::Deny {
+                                reason: "cancel".into(),
+                            }
+                        },
+                    );
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(prompts, 1);
+            assert_eq!(outcome.ok, allow);
+            if !allow {
+                assert_eq!(a.undo.depth(), history);
+            }
+            for (i, &(_, n, before, after)) in data.iter().enumerate() {
+                assert_eq!(
+                    a.wb.display_cell(0, 0, i as u32),
+                    if allow { after } else { before }
+                );
+                assert_eq!(
+                    a.wb.sheet(0).value(0, i as u32),
+                    sheetcore::Value::Number(n + if allow { 1. } else { 0. })
+                );
+            }
+            if allow {
+                a.do_undo(false);
+                for (i, &(_, _, before, _)) in data.iter().enumerate() {
+                    assert_eq!(a.wb.display_cell(0, 0, i as u32), before);
+                }
+            }
+        }
     }
 }
 

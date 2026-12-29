@@ -63,6 +63,9 @@ impl Origin {
 pub(crate) struct SheetOrigins {
     active: HashMap<u64, Origin>,
     pivots: HashMap<String, parts::PivotOwner>,
+    // Only assignments made during this editing session can recycle a part
+    // still referenced by undo. Drop them with the corresponding package.
+    chart_owners: HashMap<String, (u64, u64)>,
     retired: HashMap<u64, (Origin, Option<&'static str>)>,
 }
 
@@ -98,6 +101,7 @@ impl SheetOrigins {
         wb: &Workbook,
         sheets: &HashMap<u64, SavedSheet>,
         zip: &mut ZipArchive<R>,
+        created: &HashMap<(u64, usize), (String, String)>,
     ) -> Arc<Self> {
         let prior = &wb.package_revision.sheet_origins;
         let active = wb
@@ -147,7 +151,34 @@ impl SheetOrigins {
             }
         }
         let pivots = parts::saved_pivots(wb, zip, &mut previous);
-        Arc::new(Self { active, retired, pivots })
+        let mut chart_owners = HashMap::with_capacity(created.len());
+        if !created.is_empty() || !prior.chart_owners.is_empty() {
+            for sh in &wb.sheets {
+                for (i, ch) in sh.charts.iter().enumerate() {
+                    if let Some((part, _)) = created.get(&(sh.identity, i)) {
+                        chart_owners.insert(part.clone(), (sh.identity, ch.uid.raw()));
+                    } else if prior.chart_owners.contains_key(&ch.part) {
+                        chart_owners.insert(ch.part.clone(), (sh.identity, ch.uid.raw()));
+                    }
+                }
+            }
+        }
+        Arc::new(Self { active, retired, pivots, chart_owners })
+    }
+
+    /// An old action may bring back chart A after its package name was
+    /// reassigned to B. The current owner's cleanup stays pending. A must
+    /// receive its own part again on the next save.
+    pub(crate) fn chart_reassigned(&self, identity: u64, ch: &crate::charts::Chart) -> bool {
+        !ch.part.is_empty()
+            && self.chart_owners.get(&ch.part)
+                .is_some_and(|&owner| owner != (identity, ch.uid.raw()))
+    }
+
+    pub(crate) fn detach_chart(ch: &mut crate::charts::Chart) -> String {
+        ch.content_dirty = true;
+        ch.drawing.clear();
+        std::mem::take(&mut ch.part)
     }
 
     pub(super) fn adopting(

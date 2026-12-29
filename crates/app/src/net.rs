@@ -112,6 +112,10 @@ pub(crate) const UNCONFIRMED_TAKEOVER: &str =
     "无法确认新主持人已同步本地修改，已保留当前工作簿。请先另存副本，再加入新主持人的会话。";
 pub(crate) const UNCONFIRMED_NATIVE_SOURCE: &str =
     "无法核对单元格图片与本地原件，已保留当前工作簿。请确认双方使用同一版工作簿后重试。";
+pub(crate) const UNCONFIRMED_FILTER_TIME: &str =
+    "主持人无法完整同步时分秒筛选，已保留当前工作簿，请对方升级后再加入。";
+pub(crate) const UNCONFIRMED_EXTENDED_LAYOUT: &str =
+    "旧版主持人无法完整同步多区打印或扩展条件格式，已保留当前工作簿，请对方升级后再加入。";
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -2399,6 +2403,10 @@ impl RoomRoster {
             .all(|(&site, &(conn_id, ..))| self.peer_has_cap(site, conn_id, &check))
     }
 
+    fn supports_filter_time(&self) -> bool {
+        sheetcore::sync::PROTOCOL_GEN_CURRENT >= sheetcore::sync::PROTOCOL_GEN_FILTER_TIME
+            && self.all_peers_have_cap(|c| c.supports_filter_time())
+    }
     fn has_mixed_protocol_peer(&self) -> bool {
         self.peers.iter().any(|(&site, &(conn_id, ..))| {
             self.peer_caps.get(&site).is_some_and(|(id, caps)| {
@@ -11015,6 +11023,22 @@ impl Net {
                 })
         }
     }
+    pub(crate) fn supports_filter_time(&self) -> bool {
+        use sheetcore::sync::{PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_FILTER_TIME};
+        if PROTOCOL_GEN_CURRENT < PROTOCOL_GEN_FILTER_TIME {
+            return false;
+        }
+        if self.hosting {
+            self.shift_host
+                .as_ref()
+                .is_some_and(|h| lock_unpoison(&h.roster).supports_filter_time())
+        } else {
+            self.supports_table_filters()
+                && self
+                    .protocol_negotiation()
+                    .is_some_and(|n| n.is_allowed() && n.peer_gen() >= PROTOCOL_GEN_FILTER_TIME)
+        }
+    }
     pub(crate) fn supports_sheet_filter_sync(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_none_or(|host| {
@@ -11091,6 +11115,17 @@ impl Net {
         } else {
             self.supports_room_tx() && self.protocol_negotiation().is_some_and(|n| {
                 n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_DYNAMIC_ARRAY_TX
+            })
+        }
+    }
+    pub(crate) fn supports_extended_layout(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_extended_layout())
+            })
+        } else {
+            self.protocol_negotiation().is_some_and(|n| {
+                n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT
             })
         }
     }
@@ -11722,7 +11757,7 @@ impl Net {
         sheet: usize,
         kind: &sheetcore::sync::SheetMetaKind,
     ) -> bool {
-        if !kind.valid(sheet) {
+        if !kind.valid(sheet) || (kind.needs_extended_layout() && !self.supports_extended_layout()) {
             return false;
         }
         if kind.is_peer_eq_meta() {
@@ -12833,12 +12868,16 @@ impl Net {
         let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
+        let timed = kind.as_ref().is_some_and(|k| k.needs_filter_time());
+        let blocked = accepted && timed && !roster.supports_filter_time();
         if let Some((site, conn, expected_rev)) = author {
             if !roster.peer_has_cap(site, conn, |c| c.supports_table_filter_bundle()) {
                 return false;
             }
             let Some(peer) = roster.sender_of(site) else { return false };
-            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none() {
+            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none()
+                || blocked || (timed && !roster.peer_has_cap(site, conn, |c| c.supports_filter_time()))
+            {
                 let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
                 return false;
             }
@@ -12853,12 +12892,18 @@ impl Net {
                 return false;
             }
         }
+        if blocked {
+            return false;
+        }
         let Some(kind) = kind else { return false };
         let site = author.map_or(self.site, |(site, ..)| site);
         let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
             (id != site && roster.peer_has_cap(id, *conn, |c| c.supports_table_filter_bundle())).then(|| tx.clone())
         }).collect();
         drop(roster);
+        if timed {
+            host.note_filter_time();
+        }
         let seq = lock_unpoison(&host.wm).bump();
         if !peers.is_empty() {
             let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind };
@@ -12881,12 +12926,16 @@ impl Net {
         let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
+        let timed = kind.as_ref().is_some_and(|k| k.needs_filter_time());
+        let blocked = accepted && timed && !roster.supports_filter_time();
         if let Some((site, conn, expected_rev)) = author {
             if !roster.peer_has_cap(site, conn, |c| c.supports_sheet_filter_sync()) {
                 return false;
             }
             let Some(peer) = roster.sender_of(site) else { return false };
-            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none() {
+            if revision != expected_rev || host.needs_ack(site, conn) || kind.is_none()
+                || blocked || (timed && !roster.peer_has_cap(site, conn, |c| c.supports_filter_time()))
+            {
                 let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
                 return false;
             }
@@ -12905,12 +12954,18 @@ impl Net {
         } else if !roster.all_peers_have_cap(|c| c.supports_sheet_filter_sync()) {
             return false;
         }
+        if blocked {
+            return false;
+        }
         let Some(kind) = kind else { return false };
         let site = author.map_or(self.site, |(site, ..)| site);
         let peers: Vec<_> = roster.peers.iter().filter_map(|(&id, (conn, tx, _))| {
             (id != site && roster.peer_has_cap(id, *conn, |c| c.supports_sheet_filter_sync())).then(|| tx.clone())
         }).collect();
         drop(roster);
+        if timed {
+            host.note_filter_time();
+        }
         host.note_sheet_filter_sync();
         let seq = lock_unpoison(&host.wm).bump();
         if !peers.is_empty() {
@@ -12937,6 +12992,8 @@ impl Net {
         let _order = lock_room_order(Some(&host.order));
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
+        let extended = kind.as_ref().is_some_and(|k| k.needs_extended_layout());
+        let blocked = extended && !roster.all_peers_have_cap(|c| c.supports_extended_layout());
         if let Some((site, conn, expected_rev)) = author {
             if !roster.peer_has_cap(site, conn, |c| c.supports_peer_eq_meta()) {
                 return false;
@@ -12946,9 +13003,10 @@ impl Net {
                 let _ = self.cmd.send(Cmd::Deliver(vec![peer], RoomChange::Message(Msg::CellShiftResync)));
                 return false;
             }
-            if !accepted {
+            if !accepted || blocked {
+                let correction_ok = !extended || roster.peer_has_cap(site, conn, |c| c.supports_extended_layout());
                 drop(roster);
-                let msg = match kind {
+                let msg = match kind.filter(|_| !accepted && correction_ok) {
                     Some(kind) => Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind: kind.redacted() },
                     None => Msg::CellShiftResync,
                 };
@@ -12962,7 +13020,7 @@ impl Net {
                 settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
-        } else if !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
+        } else if blocked || !roster.all_peers_have_cap(|c| c.supports_peer_eq_meta()) {
             return false;
         }
         let Some(kind) = kind else { return false };
@@ -12973,7 +13031,7 @@ impl Net {
                 .then(|| tx.clone())
         }).collect();
         drop(roster);
-        host.note_peer_eq_meta_sync();
+        host.note_peer_eq_meta_sync(extended);
         let seq = lock_unpoison(&host.wm).bump();
         if !peers.is_empty() {
             let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind: kind.redacted() };
@@ -12986,6 +13044,12 @@ impl Net {
     /// 广播工作表高频非单元格元数据变更（列宽/行高/隐藏/冻结/批注/超链接/筛选/工作表标签）。
     /// 返回 `true` 表示载荷合法并已提交发送队列；超限或非法载荷返回 `false`（调用方不得误标为已同步）。
     pub fn broadcast_sheet_meta(&self, sheet: usize, kind: sheetcore::sync::SheetMetaKind) -> bool {
+        if kind.needs_extended_layout() && !self.supports_extended_layout() {
+            return false;
+        }
+        if kind.needs_filter_time() && !self.supports_filter_time() {
+            return false;
+        }
         if !self.hosting && matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_)) {
             return false;
         }
@@ -19878,6 +19942,8 @@ fn join_session_with_preauth_timeout(
                 let mut room_tx_seq = 0;
                 let mut dynamic_array_tx = false;
                 let mut paste_arrays_links = false;
+                let mut peer_layout_gen = 0u16;
+                let mut filter_time = false;
                 let mut shift_receipt = false;
                 let mut overlay_complete = false;
                 let mut pending_snap_ops: Vec<Op> = Vec::new();
@@ -20291,6 +20357,8 @@ fn join_session_with_preauth_timeout(
                                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
                             dynamic_array_tx = caps.supports_dynamic_array_tx();
                             paste_arrays_links = caps.supports_paste_arrays_links();
+                            peer_layout_gen = caps.protocol_gen;
+                            filter_time = caps.supports_filter_time();
                             axis_spans = caps.supports_axis_spans();
                             *lock_unpoison(&protocol_negotiation_for_reader) = Some(negotiation);
                             *lock_unpoison(&protocol_upgrade_notice_for_reader) =
@@ -20510,6 +20578,7 @@ fn join_session_with_preauth_timeout(
                             break;
                         }
                         Msg::CellShiftCommitted { site, id, phase, first_ts, seq, patch } => {
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if in_initial_snapshot || !shift_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > shift_seq {
                                 shift_seq = seq;
@@ -20549,7 +20618,10 @@ fn join_session_with_preauth_timeout(
                                     denied = true;
                                     break;
                                 }
-                                if !overlay.wire_valid() {
+                                if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && overlay.has_extended_layout() {
+                                    break;
+                                }
+                                if !overlay.wire_valid() || (!filter_time && overlay.has_filter_time()) {
                                     eprintln!("[net] rejected invalid CellShiftOverlay from host (seq={seq})");
                                     break;
                                 }
@@ -20565,6 +20637,7 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::CellShiftReceipt {site:author,id,phase,first_ts,seq,patch} => {
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if !in_initial_snapshot || author!=site {break;}
                             let pending=lock_unpoison(&shift_pending_reader);
                             if pending.as_ref().is_some_and(|(tid,p,_)|*tid==id && *p==phase) {
@@ -20581,6 +20654,8 @@ fn join_session_with_preauth_timeout(
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
+                            if !filter_time && patch.needs_filter_time() { break; }
                             if in_initial_snapshot || !room_tx_cap_reader.load(Ordering::Acquire) || (patch.needs_table_image_sync() && !table_image_sync_cap_reader.load(Ordering::Acquire)) || (patch.needs_validation_sync() && !validation_sync_cap_reader.load(Ordering::Acquire)) || (matches!(*patch,RoomTxPatch::ConditionalPaste(_)) && !conditional_paste_cap_reader.load(Ordering::Acquire)) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
@@ -20606,6 +20681,8 @@ fn join_session_with_preauth_timeout(
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
+                            if !filter_time && patch.needs_filter_time() { break; }
                             if !in_initial_snapshot || author != site { break; }
                             let pending = lock_unpoison(&room_tx_pending_reader);
                             if pending.as_ref().is_some_and(|(tid, p, _)| *tid == id && *p == phase) {
@@ -20617,6 +20694,7 @@ fn join_session_with_preauth_timeout(
                             let _ = evt_tx.send(NetEvent::PivotSyncRejected { id, reason });
                         }
                         Msg::PivotSyncCommitted { site, id, first_ts, seq, patch } => {
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if in_initial_snapshot || !pivot_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if seq > room_tx_seq {
                                 room_tx_seq = seq;
@@ -20831,6 +20909,8 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::SheetMetaOp { site: msite, sheet, ts: _, kind } => {
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && kind.needs_extended_layout() { break; }
+                            if !filter_time && kind.needs_filter_time() { break; }
                             // Site 0 is the host's answer to a refused edit of this member.
                             let correction = msite == 0;
                             unrelated_change |= !in_initial_snapshot && !correction && msite != site;
@@ -20842,6 +20922,14 @@ fn join_session_with_preauth_timeout(
                             });
                         }
                         Msg::SheetMetaSnapshot { items } => {
+                            if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT
+                                && items.iter().any(|(_, k)| k.needs_extended_layout())
+                            {
+                                break;
+                            }
+                            if !filter_time && items.iter().any(|(_, k)| k.needs_filter_time()) {
+                                break;
+                            }
                             for (sheet, kind) in items {
                                 let _ = evt_tx.send(NetEvent::SheetMeta {
                                     site: 0,

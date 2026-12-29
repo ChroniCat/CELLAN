@@ -3948,7 +3948,7 @@ mod tests {
             let mut f = Filter::new(0, 0, 3, 0);
             f.top_filters.insert(0, sheetcore::sort_filter::TopFilter { top: true, percent: false, count: 1 });
             f.dynamic_filters.insert(0, sheetcore::sort_filter::DynamicFilter::AboveAverage);
-            f.date_groups.insert(0, vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None }]);
+            f.date_groups.insert(0, vec![sheetcore::sort_filter::DateGroupItem { year: 2026, month: None, day: None, clock: Default::default() }]);
             f.set_col_colors(
                 0,
                 vec![
@@ -4043,6 +4043,7 @@ mod tests {
                     year: 2026,
                     month: Some(1),
                     day: Some(1),
+                    clock: Default::default(),
                 }],
             );
             app.recalc_filter_hidden();

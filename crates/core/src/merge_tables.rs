@@ -752,12 +752,102 @@ fn normalize_date_value(
     if src_epoch != dst_epoch
         && let Value::Number(n) = value
         && is_calendar_format(&src_styles.get(style_id).format)
-        && let Some((y, m, d)) = serial_to_date_in(src_epoch, n)
-        && let Some(v) = date_to_serial_in(dst_epoch, y, m, d)
+        && let Some(v) = rebased_calendar_number(n, src_epoch, dst_epoch)
     {
-        return Value::Number(v + n.rem_euclid(1.0));
+        return Value::Number(v);
     }
     value
+}
+
+fn rebased_calendar_number(n: f64, from: DateSystem, to: DateSystem) -> Option<f64> {
+    let (y, m, d) = serial_to_date_in(from, n)?;
+    Some(date_to_serial_in(to, y, m, d)? + n.rem_euclid(1.0))
+}
+
+struct CalendarValues<'a> {
+    from: DateSystem,
+    to: DateSystem,
+    styles: &'a StyleTable,
+    formats: Vec<Option<bool>>,
+}
+
+impl<'a> CalendarValues<'a> {
+    fn new(from: DateSystem, to: DateSystem, styles: &'a StyleTable) -> Self {
+        Self {
+            from,
+            to,
+            styles,
+            formats: Vec::new(),
+        }
+    }
+
+    fn rebase(&mut self, n: f64, style: u16) -> Option<f64> {
+        if self.from == self.to {
+            return None;
+        }
+        let i = usize::from(style);
+        if self.formats.len() <= i {
+            self.formats.resize(i + 1, None);
+        }
+        let fmt = &self.styles.get(style).format;
+        if !*self.formats[i].get_or_insert_with(|| is_calendar_format(fmt)) {
+            return None;
+        }
+        rebased_calendar_number(n, self.from, self.to)
+    }
+
+    // Only for a detached sheet that has not been inserted. Editing a live
+    // sheet here would bypass the transaction, validation and history gates.
+    fn rebase_detached(&mut self, sheet: &mut Sheet, cancelled: impl Fn() -> bool) -> bool {
+        if self.from == self.to {
+            return true;
+        }
+        let mut changes = None;
+        for (i, (p, cell)) in sheet.stored_cells().enumerate() {
+            if i % CHECK_ROWS == 0 && cancelled() {
+                return false;
+            }
+            let value = cell.value();
+            let Value::Number(n) = value.as_ref() else {
+                continue;
+            };
+            let Some(n) = self.rebase(*n, sheet.style_of(p.row, p.col)) else {
+                continue;
+            };
+            // A cache adjustment is not an authored constant. Update detached
+            // store pages without clearing formulas or changing spill owners.
+            let cells = changes.get_or_insert_with(|| sheet.cells().clone());
+            if cell.has_formula() {
+                cells.set_formula_cache(p.row, p.col, Value::Number(n));
+            } else {
+                cells.set(
+                    p.row,
+                    p.col,
+                    Cell {
+                        value: Value::Number(n),
+                        formula: None,
+                    },
+                );
+            }
+        }
+        if let Some(changes) = changes {
+            sheet.replace_cell_store(changes);
+        }
+        true
+    }
+}
+
+/// Convert the private import result before the app remaps source style IDs
+/// or encodes inserted sheets. The caller still owns admission and publication.
+pub fn prepare_sheet_import(mut incoming: Workbook, target: DateSystem) -> Workbook {
+    if incoming.date_system != target {
+        let mut dates = CalendarValues::new(incoming.date_system, target, &incoming.styles);
+        for sh in &mut incoming.sheets {
+            let _ = dates.rebase_detached(sh, || false);
+        }
+        incoming.date_system = target;
+    }
+    incoming
 }
 
 /// 纵向合并时处理单列纵向合并块：若 `(row, col)` 属于某单列纵向合并块（`mr2 > mr1 && mc1 == mc2`）
@@ -2415,6 +2505,7 @@ fn execute_aggregate(
             .collect();
         let mut style_cache: HashMap<u16, u16> = HashMap::new();
         let mut used_sheet = false;
+        let mut dates = CalendarValues::new(src.book.date_system, dest_epoch, &src.book.styles);
 
         for (idx, &row) in rows.iter().enumerate() {
             if idx % CHECK_ROWS == 0 {
@@ -2486,7 +2577,14 @@ fn execute_aggregate(
             for (vi, &opt_vc) in val_src_cols.iter().enumerate() {
                 if vi % CHECK_ROWS == 0 { ensure!(!ctl.is_cancelled(), "已取消合并"); }
                 let Some(vc) = opt_vc else { continue };
-                let val = sh.value(row, vc);
+                let mut val = sh.value(row, vc);
+                if src.book.date_system != dest_epoch
+                    && val_cols[vi].func != AggregateFunc::Count
+                    && let Value::Number(n) = &mut val
+                    && let Some(dst) = dates.rebase(*n, sh.style_of(row, vc))
+                {
+                    *n = dst;
+                }
                 entry.buckets[vi].push_value(&val);
                 if val_formats[vi].is_none()
                     && val_cols[vi].func != AggregateFunc::Count
@@ -2731,30 +2829,13 @@ fn execute_combine_as_sheets(
         let new_name = unique_sheet_name(&raw_name, &mut taken_names);
         sheet.name = new_name.clone();
 
-        // 1900 / 1904 日期体系转换（先于样式重映射执行，按源样式判断日历格式）
-        if src.book.date_system != dest_epoch {
-            let shifted: Vec<(u32, u32, f64)> = sheet
-                .iter()
-                .filter_map(|(p, cell)| {
-                    let Value::Number(n) = cell.value else {
-                        return None;
-                    };
-                    let sid = sheet.style_of(p.row, p.col);
-                    if !is_calendar_format(&src.book.styles.get(sid).format) {
-                        return None;
-                    }
-                    let (y, m, d) = serial_to_date_in(src.book.date_system, n)?;
-                    Some((
-                        p.row,
-                        p.col,
-                        date_to_serial_in(dest_epoch, y, m, d)? + n.rem_euclid(1.0),
-                    ))
-                })
-                .collect();
-            for (r, c, n) in shifted {
-                sheet.set(r, c, Cell { value: Value::Number(n), formula: None });
-            }
-        }
+        // Before remapping style IDs or freezing foreign expressions. Keep
+        // portable, local date formulas live, including their first cached value.
+        let mut dates = CalendarValues::new(src.book.date_system, dest_epoch, &src.book.styles);
+        ensure!(
+            dates.rebase_detached(&mut sheet, || ctl.is_cancelled()),
+            "已取消合并"
+        );
 
         // 跨表/外部公式转为计算结果快照，避免合入目标工作簿后出现悬空 #REF!；同表公式与图片公式保留
         let foreign_cells: Vec<(u32, u32, Value)> = sheet
@@ -3884,6 +3965,145 @@ mod tests {
         // 清理联接点避免 tempdir 删除异常
         let _ = std::fs::remove_dir(&loop_back);
         let _ = std::fs::remove_dir(&alias_sub);
+    }
+
+    #[test]
+    fn combine_sheets_keeps_local_date_formula_live_after_cross_epoch_roundtrip() {
+        use crate::{formula::recalc_all_force, xlsx};
+        use DateSystem::{D1900, D1904};
+        let temp = tempfile::tempdir().unwrap();
+        for from in [D1900, D1904] {
+            let mut w = make_book(vec![make_sheet("Data", 0, &[&["2024"]])]);
+            w.date_system = from;
+            let date = w.styles.intern(CellStyle {
+                format: "yyyy-mm-dd hh:mm".into(),
+                ..Default::default()
+            });
+            for (c, text) in [(1, "=DATE(A1,2,1)+0.5"), (2, "=A1*2")] {
+                w.sheet_mut(0).set(
+                    0,
+                    c,
+                    Cell {
+                        value: Value::Empty,
+                        formula: Some(text.into()),
+                    },
+                );
+            }
+            w.sheet_mut(0).set_style(0, 1, date);
+            recalc_all_force(&mut w);
+            let p = temp.path().join(format!("source-{from:?}.xlsx"));
+            xlsx::save_atomic(&p, &w).unwrap();
+            let w = xlsx::load(&p).unwrap();
+            assert_eq!(w.display_cell(0, 0, 1), "2024-02-01 12:00");
+            for to in [D1900, D1904] {
+                let opts = MergeOptions {
+                    mode: MergeMode::CombineAsSheets,
+                    sheet_name_prefix: false,
+                    target: MergeTarget::NewWorkbook,
+                    ..Default::default()
+                };
+                let result = execute_sources(
+                    &[src("source.xlsx", "source", &w, 0)],
+                    to,
+                    &opts,
+                    &SplitControl::default(),
+                )
+                .unwrap();
+                let mut out = build_detached_workbook(result, to, "Result".into());
+                assert_eq!(out.display_cell(0, 0, 1), "2024-02-01 12:00");
+                assert!(out.sheet(0).formula_of(0, 1).is_some(), "{from:?}->{to:?}");
+                out.sheet_mut(0).set(0, 0, num(2028.));
+                recalc_all_force(&mut out);
+                let check = |x: &Workbook| {
+                    assert_eq!(x.date_system, to);
+                    assert_eq!(
+                        x.sheet(0).value(0, 1),
+                        Value::Number(if to == D1900 { 46784.5 } else { 45322.5 })
+                    );
+                    assert_eq!(x.display_cell(0, 0, 1), "2028-02-01 12:00");
+                    assert!(x.sheet(0).formula_of(0, 1).is_some());
+                    assert!(x.sheet(0).formula_of(0, 2).is_some());
+                    assert_eq!(x.sheet(0).value(0, 2), Value::Number(4056.));
+                };
+                check(&out);
+                let file = temp.path().join(format!("out-{from:?}-{to:?}.xlsx"));
+                xlsx::save_atomic(&file, &out).unwrap();
+                let mut disk = xlsx::load(&file).unwrap();
+                check(&disk);
+                recalc_all_force(&mut disk);
+                check(&disk);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_date_min_max_converts_values_before_aggregation_without_shifting_plain_numbers() {
+        use DateSystem::{D1900, D1904};
+        for date in [true, false] {
+            let book = |epoch, raw: &str| {
+                let mut w = make_book(vec![make_sheet(
+                    "Data",
+                    0,
+                    &[&["编号", "金额"], &["A", raw]],
+                )]);
+                w.date_system = epoch;
+                if date {
+                    let id = w.styles.intern(CellStyle {
+                        format: "yyyy-mm-dd".into(),
+                        ..Default::default()
+                    });
+                    w.sheet_mut(0).set_style(1, 1, id);
+                }
+                w
+            };
+            let a = book(D1900, "45001");
+            let b = book(D1904, "43540");
+            for to in [D1900, D1904] {
+                let [minimum, maximum] = if !date {
+                    [43540., 45001.]
+                } else if to == D1900 {
+                    [45001., 45002.]
+                } else {
+                    [43539., 43540.]
+                };
+                for (first, second) in [(&a, &b), (&b, &a)] {
+                    let inputs = [src("a.xlsx", "a", first, 0), src("b.xlsx", "b", second, 0)];
+                    for (func, expected) in
+                        [(AggregateFunc::Min, minimum), (AggregateFunc::Max, maximum)]
+                    {
+                        let opts = MergeOptions {
+                            mode: MergeMode::AggregateByKey,
+                            header_mode: HeaderMode::ManualRow(1),
+                            include_source_cols: false,
+                            include_grand_total: false,
+                            target: MergeTarget::NewWorkbook,
+                            agg_key_columns: vec!["编号".into()],
+                            agg_value_columns: vec![AggregateColumnSpec {
+                                header_key: "金额".into(),
+                                title: "金额".into(),
+                                func,
+                            }],
+                            ..Default::default()
+                        };
+                        let result =
+                            execute_sources(&inputs, to, &opts, &SplitControl::default()).unwrap();
+                        let out = build_detached_workbook(result, to, "Result".into());
+                        assert_eq!(
+                            out.sheet(0).value(1, 1),
+                            Value::Number(expected),
+                            "date={date} first={:?} to={to:?} func={func:?}",
+                            first.date_system
+                        );
+                        let dir = tempfile::tempdir().unwrap();
+                        let path = dir.path().join("aggr.xlsx");
+                        crate::xlsx::save_atomic(&path, &out).unwrap();
+                        let saved = crate::xlsx::load(&path).unwrap();
+                        assert_eq!(saved.date_system, to);
+                        assert_eq!(saved.sheet(0).value(1, 1), Value::Number(expected));
+                    }
+                }
+            }
+        }
     }
 }
 

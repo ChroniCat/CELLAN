@@ -325,9 +325,9 @@ impl SheetApp {
             self.wb.preview_sheet_textboxes_transient(si, before);
         }
         if charts
-            && let Some((si, _, _, _)) = self.chart_studio.pending_undo.as_ref()
+            && let Some((si, _, _)) = self.chart_studio.pending_undo.as_ref()
             && touches(*si)
-            && let Some((si, _, before, _)) = self.chart_studio.pending_undo.take()
+            && let Some((si, _, before)) = self.chart_studio.pending_undo.take()
         {
             self.wb.preview_sheet_charts(si, before);
         }
@@ -4569,7 +4569,6 @@ mod collab_canvas_ui_tests {
             0,
             "调图".into(),
             charts_init,
-            Vec::new(),
         ));
         let mut ch2_shrunk = ch2.clone();
         ch2_shrunk.series.truncate(1);

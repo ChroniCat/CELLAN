@@ -1,0 +1,3 @@
+app-bin chart_ui::tests::late_chart_343_title_undo_preserves_the_reused_part_on_another_sheet
+app-bin chart_ui::tests::late_chart_343_stale_drawing_pair_is_refused_before_an_unrelated_part_is_deleted
+app-bin chart_ui::tests::detached_extension_chart_blocks_replacement_without_dropping_the_original

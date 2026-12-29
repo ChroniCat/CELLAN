@@ -1356,7 +1356,12 @@ impl SheetApp {
         let mut first = true;
         let mut replaying_intro = false;
         let mut seen_gen = self.doc_gen;
+        let mut merged_result_changed = false;
         while let Some(mut e) = events_iter.next() {
+            if merged_result_changed && !matches!(&e, net::NetEvent::Merge { .. }) {
+                crate::recalc_sched::queue_merge_refresh(self);
+                merged_result_changed = false;
+            }
             self.keep_queued_coverage(&mut seen_gen);
             if !first && self.net.as_ref().map(|n| n.handle_id()) != connection {
                 break;
@@ -1404,7 +1409,10 @@ impl SheetApp {
                 && self.net.as_ref().is_some_and(|n| !n.hosting &&
                     (Overlay::needs_native_state(&self.wb)
                         || (matches!(e, NetEvent::Welcome { delta_sync: false, .. })
-                            && n.supports_native_shift())));
+                            && n.supports_native_shift())
+                        // The same-room delta must not bypass the local-file guard.
+                        || Overlay::needs_extended_layout(&self.wb)
+                        || Overlay::needs_filter_time(&self.wb)));
             let current_epoch = (self.doc_uid, self.doc_gen);
             if stage_for_native && !verify_takeover && !first_file_join
                 && self.net.as_ref().is_some_and(|n| n.takeover.intro.is_empty())
@@ -1494,7 +1502,23 @@ impl SheetApp {
                 } else {
                     false
                 };
-                if complete && !images_ok {
+                // A later handshake can update the reader's negotiated generation before
+                // this frame is consumed. The typed notice follows its own Welcome.
+                let announced = pending.iter().find_map(|ev| match ev {
+                    NetEvent::ProtocolUpgradeNotice { negotiation, .. } => Some(negotiation.peer_gen()),
+                    _ => None,
+                });
+                if complete && (!n.supports_extended_layout()
+                    || announced.is_some_and(|g| g < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT))
+                    && Overlay::needs_extended_layout(&self.wb)
+                {
+                    e = NetEvent::Denied(net::UNCONFIRMED_EXTENDED_LAYOUT.into());
+                } else if complete && (!n.supports_filter_time()
+                    || announced.is_some_and(|g| g < sheetcore::sync::PROTOCOL_GEN_FILTER_TIME))
+                    && Overlay::needs_filter_time(&self.wb)
+                {
+                    e = NetEvent::Denied(net::UNCONFIRMED_FILTER_TIME.into());
+                } else if complete && !images_ok {
                     e = NetEvent::Denied(net::UNCONFIRMED_NATIVE_SOURCE.into());
                 } else if accepted {
                     // 收齐后从清表到装入快照不能跨帧。此间手动退出会连同原连接
@@ -2622,11 +2646,19 @@ impl SheetApp {
                             }
                         } else {
                             let sh = self.wb.sheet_mut(sheet);
+                            let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(rect.0, rect.1, rect.2, rect.3);
                             } else {
                                 sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
                             }
+                            merged_result_changed = merged_result_changed
+                                || (rev != sh.merges_revision()
+                                    && crate::tx_exec::merge_needs_calculation(
+                                        &self.wb,
+                                        &self.doc.calc,
+                                        [(sheet, rect)],
+                                    ));
                             self.tasks.last_edit = Some(std::time::Instant::now());
                             self.wb.dirty = true;
                             self.audit_note_merge(Some(site), sheet, rect);
@@ -2778,11 +2810,18 @@ impl SheetApp {
                         }
                         if let Some((r1, c1, r2, c2, on)) = revert_merge {
                             let sh = self.wb.sheet_mut(sheet);
+                            let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(r1, c1, r2, c2);
                             } else {
                                 sh.unmerge_range(r1, c1, r2, c2);
                             }
+                            merged_result_changed = rev != sh.merges_revision()
+                                && crate::tx_exec::merge_needs_calculation(
+                                    &self.wb,
+                                    &self.doc.calc,
+                                    [(sheet, (r1, c1, r2, c2))],
+                                );
                         }
                         self.doc_gen = self.doc_gen.wrapping_add(1);
                         if !hosting {
@@ -4107,6 +4146,7 @@ impl SheetApp {
                     let source_unconfirmed = matches!(
                         reason.as_str(),
                         net::UNCONFIRMED_TAKEOVER | net::UNCONFIRMED_NATIVE_SOURCE
+                            | net::UNCONFIRMED_EXTENDED_LAYOUT | net::UNCONFIRMED_FILTER_TIME
                     );
                     let is_protocol_rejection = self
                         .net
@@ -4145,7 +4185,12 @@ impl SheetApp {
                         }
                         // 重连被拒（例如宿主还挂着旧连接的同一站点号）后，自动发现会换新站点重新加入；
                         // 丢掉副本前先把自己的编辑暂存，新会话快照落定后补发
-                        if self.doc.collab.joined_doc || self.doc.collab.room_lost {
+                        if self.doc.collab.joined_doc || self.doc.collab.room_lost
+                            || (matches!(reason.as_str(),
+                                net::UNCONFIRMED_NATIVE_SOURCE | net::UNCONFIRMED_EXTENDED_LAYOUT
+                                    | net::UNCONFIRMED_FILTER_TIME)
+                                && !self.doc.collab.shift_intro.room_id.is_empty())
+                        {
                             self.stash_own_ops_for_rejoin();
                         }
                         if let Some(n) = self.net.take() {
@@ -4646,6 +4691,9 @@ impl SheetApp {
                 net::NetEvent::Error(msg) => self.status = msg,
             }
         }
+        if merged_result_changed {
+            crate::recalc_sched::queue_merge_refresh(self);
+        }
         self.keep_queued_coverage(&mut seen_gen);
         self.answer_deferred_save_requests();
         self.poll_guest_media(budget.map(|(ctx, _)| ctx));
@@ -5139,6 +5187,66 @@ mod frame_budget_tests {
         app.doc.collab.peer = Some(Peer::new(1));
         app.doc.calc.manual_calc = true;
         app
+    }
+
+    #[test]
+    fn remote_merge_refresh_respects_manual_calculation_and_releases_spill_on_unmerge() {
+        use crate::open_formula_tests::recalc_receipts::finish_calculation;
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("net-merge-spill");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for manual in [false, true] {
+            let mut app = host(&ctx);
+            app.doc.calc.manual_calc = false;
+            app.wb.calc_manual = false;
+            for (col, formula) in [(0, "=SEQUENCE(3)"), (3, "=SUM(A1:A3)")] {
+                app.wb.fixture_sheet_mut(0).set(
+                    0,
+                    col,
+                    Cell {
+                        formula: Some(formula.into()),
+                        value: Value::Empty,
+                    },
+                );
+            }
+            app.recalc_all_and_deps_adaptive();
+            finish_calculation(&mut app, &ctx);
+            assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(6.));
+            app.doc.calc.manual_calc = manual;
+            app.wb.calc_manual = manual;
+            for on in [true, false] {
+                let rect = (1, 0, 1, 1);
+                app.net
+                    .as_ref()
+                    .unwrap()
+                    .inject_event_for_test(NetEvent::Merge {
+                        site: 2,
+                        sheet: 0,
+                        rect,
+                        on,
+                    });
+                app.poll_net();
+                assert_eq!(app.wb.sheet(0).merges.contains(&rect), on);
+                assert!(!app.undo.can_undo());
+                if manual {
+                    assert!(app.wb.calc_pending);
+                    assert!(!app.tasks.recalc_pending());
+                    assert_eq!(app.wb.sheet(0).value(0, 3), Value::Number(6.));
+                } else {
+                    finish_calculation(&mut app, &ctx);
+                    let s = app.wb.sheet(0);
+                    assert_eq!(s.input_state(2, 0).is_spill_tail(), !on);
+                    if on {
+                        for col in [0, 3] {
+                            assert!(sheetcore::formula::is_cached_spill_error(&s.value(0, col)));
+                        }
+                    } else {
+                        assert_eq!(s.value(0, 3), Value::Number(6.));
+                    }
+                }
+            }
+        }
     }
 
     fn inject_rows(app: &SheetApp, rows: usize) {
@@ -8215,6 +8323,251 @@ mod save_ocr_h16_m16_tests {
 
         guest.leave_session();
         host.leave_session();
+    }
+
+    #[test]
+    fn legacy_filter_intro_keeps_local_seconds_but_allows_an_ordinary_day() {
+        use crate::test_env::FixtureSheets as _;
+        use net::NetEvent;
+        use sheetcore::cell_shift_patch::CellShiftOverlay;
+        use sheetcore::sort_filter::{DateClock, DateGroupItem, Filter};
+        use sheetcore::sync::negotiate_with_current;
+        use sheetcore::table::Table;
+        use sheetcore::{Workbook, xlsx};
+
+        let env = crate::test_env::TestEnv::new("guest-time-intro");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let second = DateClock::Second(9, 0, 30);
+        let day = DateClock::Unspecified;
+        let range = (0, 0, 2, 0);
+        let criteria = |clock| {
+            let mut f = Filter::new(0, 0, 2, 0);
+            f.date_groups.insert(0, vec![DateGroupItem {
+                year: 2024, month: Some(1), day: Some(1), clock,
+            }]);
+            f
+        };
+        let selected = |wb: &Workbook| {
+            wb.sheet(0).filter_for_range(range)
+                .and_then(|f| f.date_groups.get(&0))
+                .and_then(|v| v.first()).map(|g| g.clock)
+        };
+        let mut model = Workbook::new_blank();
+        let style = model.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd hh:mm:ss".into(), ..Default::default()
+        });
+        let sh = model.fixture_sheet_mut(0);
+        sh.set(0, 0, Cell { value: Value::Text("Stamp".into()), formula: None });
+        for (r, seconds) in [(1, 32430.0), (2, 32440.0)] {
+            sh.set(r, 0, Cell { value: Value::Number(45292.0 + seconds / 86400.0), formula: None });
+            sh.set_style(r, 0, style);
+        }
+        model.apply_filter_for_range(0, range, Some(criteria(second))).unwrap();
+        assert!(!model.sheet(0).hidden_rows.contains(&1));
+        assert!(model.sheet(0).hidden_rows.contains(&2));
+        let path = env.path("clock.xlsx");
+        xlsx::save_atomic(&path, &model).unwrap();
+        let saved = xlsx::load(&path).unwrap();
+        assert_eq!(selected(&saved), Some(second));
+        assert!(!saved.dirty);
+        // Real modern pair on the same file. The following legacy welcomes are synthetic.
+        for (mode, local) in [("sheet", second), ("table", second), ("delta", second), ("day", day)] {
+            let shared = (mode == "sheet").then_some(path.as_path());
+            let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, shared);
+            if shared.is_some() {
+                assert_eq!(selected(&guest.wb), Some(second), "current host retained seconds");
+            }
+            assert!(guest.net.as_ref().unwrap().supports_filter_time());
+            guest.wb = saved.clone();
+            if mode == "table" {
+                let sh = guest.wb.fixture_sheet_mut(0);
+                sh.filter = None;
+                sh.tables.push(Table {
+                    name: "Records".into(), display: "Records".into(), range,
+                    columns: vec!["Stamp".into()], column_ids: vec![1], totals_fns: vec!["none".into()],
+                    filter: Some(Box::new(criteria(local))), ..Default::default()
+                });
+            }
+            if mode == "day" {
+                guest.wb.apply_filter_for_range(0, range, Some(criteria(day))).unwrap();
+                guest.wb.dirty = false;
+            }
+            let delta_sync = mode == "delta";
+            if !delta_sync {
+                guest.doc.collab.shift_intro.room_id.clear();
+            }
+            let mut legacy = guest.wb.clone();
+            legacy.apply_filter_for_range(0, range, Some(criteria(day))).unwrap();
+            let overlay = CellShiftOverlay::capture(&legacy);
+            assert!(!overlay.has_filter_time());
+            assert_eq!(selected(&legacy), Some(day));
+            assert!(!legacy.sheet(0).hidden_rows.contains(&2));
+            assert_eq!(selected(&guest.wb), Some(local));
+            let before_rows = guest.wb.sheet(0).hidden_rows.clone();
+            let n = guest.net.as_ref().unwrap();
+            let old = negotiate_with_current(13, 13);
+            n.set_protocol_negotiation_for_test(Some(old));
+            n.inject_event_for_test(NetEvent::Connected);
+            n.inject_event_for_test(NetEvent::Welcome {
+                room_id: n.connected_room_id(), peers: vec![], delta_sync, clock: 2,
+            });
+            n.inject_event_for_test(NetEvent::ProtocolUpgradeNotice {
+                negotiation: old, message: "第 13 代".into(),
+            });
+            n.inject_event_for_test(NetEvent::CellShiftOverlay {
+                seq: 0, overlay: std::sync::Arc::new(overlay),
+            });
+            guest.poll_net();
+            if local == second {
+                assert!(!guest.doc.collab.joined_doc, "{mode}");
+                assert_eq!(selected(&guest.wb), Some(second), "{mode}");
+                if delta_sync {
+                    assert!(guest.doc.collab.in_snapshot);
+                    // The reader has already advanced before the UI processes the end marker.
+                    guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(
+                        Some(negotiate_with_current(14, 13)),
+                    );
+                }
+            }
+            guest.net.as_ref().unwrap().inject_event_for_test(NetEvent::SnapshotDone);
+            guest.poll_net();
+            assert!(!guest.doc.collab.in_snapshot);
+            if local == second {
+                assert!(guest.net.is_none() && !guest.doc.collab.joined_doc, "{mode}");
+                assert_eq!(selected(&guest.wb), Some(second), "{mode}");
+                assert_eq!(guest.wb.sheet(0).hidden_rows, before_rows, "{mode}");
+                assert!(!guest.wb.dirty);
+                assert!(guest.status.contains("时分秒"), "{}", guest.status);
+            } else {
+                assert!(guest.net.is_some() && guest.doc.collab.joined_doc);
+                assert_eq!(selected(&guest.wb), Some(day));
+            }
+            guest.leave_session();
+            host.leave_session();
+        }
+    }
+
+    #[test]
+    fn legacy_layout_intro_keeps_local_pages_and_only_the_unsent_normal_cell() {
+        use crate::test_env::FixtureSheets as _;
+        use net::NetEvent;
+        use sheetcore::sync::{Op, ValueWire, negotiate_with_current};
+        use sheetcore::cell_shift_patch::CellShiftOverlay;
+        let env = crate::test_env::TestEnv::new("layout-guest-reconnect");
+        let ctx = egui::Context::default();
+        // Only the setting of the old generation and the snapshot frames are simulated.
+        // A real, clean local workbook already contains both areas. No Welcome replay is allowed.
+        {
+            let path = env.path("layout-intro.xlsx");
+            let mut source = sheetcore::Workbook::new_blank();
+            let sh = source.fixture_sheet_mut(0);
+            sh.page.print_area = Some((0, 0, 1, 1));
+            sh.page.print_area_union = vec![(0, 0, 1, 1), (6, 1, 8, 2)];
+            sh.page_dirty = true;
+            sh.set(0, 0, Cell { value: Value::Number(37.), formula: None });
+            sheetcore::xlsx::save_atomic(&path, &source).unwrap();
+            let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+            guest.wb = sheetcore::xlsx::load(&path).unwrap();
+            assert!(!guest.wb.dirty);
+            assert_eq!(guest.wb.sheet(0).page.print_areas().len(), 2);
+            guest.doc.collab.shift_intro.room_id.clear();
+            let n = guest.net.as_ref().unwrap();
+            n.set_protocol_negotiation_for_test(Some(negotiate_with_current(13, 13)));
+            n.inject_event_for_test(NetEvent::Connected);
+            n.inject_event_for_test(NetEvent::Welcome {
+                room_id: n.connected_room_id(), peers: vec![], delta_sync: false, clock: 2,
+            });
+            n.inject_event_for_test(NetEvent::CellShiftOverlay {
+                seq: 0, overlay: std::sync::Arc::new(CellShiftOverlay::capture(&host.wb)),
+            });
+            n.inject_event_for_test(NetEvent::SnapshotDone);
+            guest.poll_net();
+            assert!(guest.net.is_none());
+            assert_eq!(guest.wb.sheet(0).page.print_area_union, source.sheet(0).page.print_area_union);
+            assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(37.));
+            assert!(!guest.wb.dirty);
+            assert!(guest.status.contains("多区打印"), "{}", guest.status);
+            host.leave_session();
+        }
+        // A live pair establishes its ordinary baseline before the controlled old handshake.
+        for (successor, delta_sync) in [(false, false), (false, true), (true, false)] {
+            let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+            let uid = guest.doc_uid;
+            let n = guest.net.as_ref().unwrap();
+            let room = n.connected_room_id();
+            assert!(!room.is_empty());
+            assert_eq!(guest.doc.collab.shift_intro.room_id, room);
+            let start = n.acked_op_ts().max(guest.doc.collab.peer.as_ref().unwrap().clock) + 100;
+            let page = &mut guest.wb.fixture_sheet_mut(0).page;
+            page.print_area = Some((0, 0, 1, 1));
+            page.print_area_union = vec![(0, 0, 1, 1), (6, 1, 8, 2)];
+            let original = page.clone();
+            let welcome = || NetEvent::Welcome {
+                room_id: if successor { format!("{room}-old") } else { room.clone() }, peers: vec![], delta_sync, clock: 8,
+            };
+            let post = |g: &mut SheetApp, ev| {
+                g.net.as_ref().unwrap().inject_event_for_test(ev);
+                g.poll_net();
+            };
+            // Model two local sort cells followed by an edit just outside [start, start+2).
+            for (i, (row, num)) in [(0u32, 1.), (1, 2.), (3, 77.)].into_iter().enumerate() {
+                let peer = guest.doc.collab.peer.as_mut().unwrap();
+                assert!(peer.apply(Op {
+                    site: peer.site, sheet: 0, row, col: 0, ts: start + i as u64,
+                    value: ValueWire::Number(num), formula: None,
+                }));
+                guest.wb.fixture_sheet_mut(0).set(row, 0, Cell {
+                    value: Value::Number(num), formula: None,
+                });
+            }
+            guest.wb.dirty = true;
+            let clocks = vec![(start, start + 2)];
+            guest.net.as_mut().unwrap().resume_sort_clocks(clocks.clone());
+            post(&mut guest, NetEvent::Disconnected("断开".into()));
+            assert!(guest.doc.collab.room_lost && guest.doc.collab.joined_doc);
+            // net.rs emits Connected immediately before Welcome, possibly in a separate frame.
+            post(&mut guest, NetEvent::Connected);
+            assert!(!guest.doc.collab.joined_doc, "inter-frame editing must stay gated");
+            let old = negotiate_with_current(13, 13);
+            assert!(old.is_allowed());
+            guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(old));
+            post(&mut guest, welcome());
+            assert!(guest.doc.collab.in_snapshot && !guest.doc.collab.joined_doc);
+            assert_eq!(guest.wb.sheet(0).value(3, 0), Value::Number(77.));
+            post(&mut guest, NetEvent::ProtocolUpgradeNotice {
+                negotiation: old, message: "第 13 代".into(),
+            });
+            if !delta_sync {
+                let mut legacy = sheetcore::Workbook::new_blank();
+                legacy.fixture_sheet_mut(0).page.print_area = original.print_area;
+                post(&mut guest, NetEvent::CellShiftOverlay {
+                    seq: 0, overlay: std::sync::Arc::new(CellShiftOverlay::capture(&legacy)),
+                });
+            }
+            if successor {
+                // The latest connection may already be newer than the queued introduction.
+                guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(
+                    Some(negotiate_with_current(14, 13)),
+                );
+            }
+            post(&mut guest, NetEvent::SnapshotDone);
+            assert!(guest.net.is_none());
+            assert!(!guest.doc.collab.in_snapshot && !guest.doc.collab.joined_doc);
+            assert_eq!(uid, guest.doc_uid);
+            assert_eq!(guest.wb.sheet(0).page, original);
+            assert_eq!(guest.wb.sheet(0).value(3, 0), Value::Number(77.));
+            assert!(guest.wb.dirty);
+            assert!(guest.status.contains("多区打印"), "{}", guest.status);
+            let (owner, ops) = guest.doc.collab.rejoin_outbox.as_ref().expect("pending original input");
+            assert_eq!(*owner, uid);
+            assert_eq!(ops.len(), 1);
+            assert_eq!((ops[0].row, ops[0].col, ops[0].ts), (3, 0, start + 2));
+            assert!(matches!(&ops[0].value, ValueWire::Number(v) if *v == 77.));
+            assert_eq!(guest.doc.collab.rejoin_outbox_meta.as_ref().unwrap().coord.room_id, room);
+            guest.leave_session();
+            host.leave_session();
+        }
     }
 
     #[test]

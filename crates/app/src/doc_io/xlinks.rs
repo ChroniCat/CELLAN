@@ -1254,7 +1254,7 @@ fn run_probe_pass(
                             .unwrap_or(0);
                         let stamp = (p.clone(), md.len(), ns, meta.bf.fingerprint());
                         if forced || meta.prev_stamp.as_ref() != Some(&stamp) {
-                            if let Ok(snap) = sheetcore::xlinks::load_link_snapshot_filtered(
+                            if let Ok(snap) = sheetcore::xlinks::read_link_projection(
                                 p,
                                 &meta.slim.sheets,
                                 Some(&meta.bf),
@@ -1913,17 +1913,17 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
                             a.xlink_stamps.insert((uid, link_idx), Some(stamp));
                             successful += 1;
                             let link = &mut c.wb.links[pos];
-                            if sheetcore::xlinks::link_differs_on_filter(
+                            if sheetcore::xlinks::snapshot_differs_on_filter(
                                 link,
                                 bf,
                                 &new_sheets,
                                 &new_cache,
-                                &new_dnames,
+                                new_dnames.as_deref(),
                             ) || (manual && !link.refreshed) {
                                 let lbl = sheetcore::xlinks::label(link);
                                 link.sheets = new_sheets;
                                 link.cache = sheetcore::xlinks::ExternalCache::from_map(new_cache);
-                                if !new_dnames.is_empty() {
+                                if let Some(new_dnames) = new_dnames {
                                     link.defined_names = new_dnames;
                                 }
                                 link.refreshed = true;

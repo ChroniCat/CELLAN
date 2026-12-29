@@ -168,6 +168,8 @@ pub struct SparseCell {
     pub r1c1_formula: Option<String>,
     pub style_idx: u32,
     pub has_explicit_style: bool,
+    /// A numeric source with a calendar format, retained when values-only strips styles.
+    pub calendar_number: bool,
     pub colspan: u32,
     pub rowspan: u32,
 }
@@ -834,6 +836,7 @@ fn parse_sparse_table_fast(
                         r1c1_formula,
                         style_idx,
                         has_explicit_style,
+                        calendar_number: false,
                         colspan: across as u32,
                         rowspan: down as u32,
                     });
@@ -2125,6 +2128,8 @@ pub struct BorrowedSparseCell<'a> {
     pub r1c1_formula: Option<std::borrow::Cow<'a, str>>,
     pub style_idx: u32,
     pub has_explicit_style: bool,
+    /// A numeric source with a calendar format, retained when values-only strips styles.
+    pub calendar_number: bool,
     pub colspan: u32,
     pub rowspan: u32,
 }
@@ -2140,10 +2145,26 @@ pub struct BorrowedSparseBlock<'a> {
     pub cells: Vec<BorrowedSparseCell<'a>>,
 }
 
+// Values-only needs one bit per source style to distinguish serial dates from
+// amounts. Resolve inheritance once per style, not once per numeric cell.
+fn calendar_styles(styles: &[Style], values_only: bool) -> Vec<bool> {
+    if !values_only {
+        return Vec::new();
+    }
+    styles
+        .iter()
+        .map(|s| {
+            let fmt = &s.num_format;
+            !fmt.is_empty() && crate::style::is_calendar_format(fmt)
+        })
+        .collect()
+}
+
 fn owned_sparse_to_borrowed<'a>(
     owned: SparseBlock,
     values_only: bool,
 ) -> BorrowedSparseBlock<'a> {
+    let calendar = calendar_styles(&owned.styles, values_only);
     BorrowedSparseBlock {
         rows: owned.rows,
         cols: owned.cols,
@@ -2173,6 +2194,8 @@ fn owned_sparse_to_borrowed<'a>(
                     c.r1c1_formula.map(std::borrow::Cow::Owned)
                 },
                 style_idx: if values_only { 0 } else { c.style_idx },
+                calendar_number: c.kind == Kind::Number
+                    && calendar.get(c.style_idx as usize).copied().unwrap_or(false),
                 has_explicit_style: !values_only && c.has_explicit_style,
                 colspan: if values_only { 1 } else { c.colspan },
                 rowspan: if values_only { 1 } else { c.rowspan },
@@ -2181,8 +2204,7 @@ fn owned_sparse_to_borrowed<'a>(
     }
 }
 
-/// Zero-copy fast parser for `<Table>` body into `BorrowedSparseCell<'a>`, skipping `<Styles>`
-/// entirely when `values_only == true`.
+/// Values-only retains numeric calendar meaning, without formulas, formats or merges.
 pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<BorrowedSparseBlock<'a>> {
     const MAX_R: usize = 1_048_576;
     const MAX_C: usize = 16_384;
@@ -2214,13 +2236,11 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 match n {
                     b"Workbook" => saw_workbook = true,
                     b"Worksheet" => {
-                        if !values_only {
-                            style_collector.finalize(&mut styles, &mut style_lookup);
-                        }
+                        style_collector.finalize(&mut styles, &mut style_lookup);
                         saw_worksheet = true;
                     }
                     b"Date1904" => date1904 = true,
-                    b"Style" if !values_only => {
+                    b"Style" => {
                         in_style = true;
                         style_id = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
                         cur_patch = StylePatch {
@@ -2229,7 +2249,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                         };
                     }
                     b"Font" | b"Interior" | b"Border" | b"NumberFormat" | b"Alignment"
-                        if in_style && !values_only =>
+                        if in_style && (!values_only || n == b"NumberFormat") =>
                     {
                         apply_style_patch_tag(n, &e, &mut cur_patch);
                     }
@@ -2237,9 +2257,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                         if !saw_workbook || !saw_worksheet {
                             return None;
                         }
-                        if !values_only {
-                            style_collector.finalize(&mut styles, &mut style_lookup);
-                        }
+                        style_collector.finalize(&mut styles, &mut style_lookup);
                         let (er, ec) = index_attr(&e, b"ExpandedRowCount", 0)
                             .zip(index_attr(&e, b"ExpandedColumnCount", 0))?;
                         max_rows = max_rows.max(er);
@@ -2259,9 +2277,9 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
             Ok(Event::Empty(e)) => {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
-                if in_style && !values_only {
+                if in_style && (!values_only || n == b"NumberFormat") {
                     apply_style_patch_tag(n, &e, &mut cur_patch);
-                } else if n == b"Style" && !values_only {
+                } else if n == b"Style" {
                     let sid = attr_cow(&e, b"ID").map(|c| c.into_owned()).unwrap_or_default();
                     let patch = StylePatch {
                         parent: attr_cow(&e, b"Parent").map(|c| c.into_owned()),
@@ -2271,17 +2289,13 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 } else if n == b"Date1904" {
                     date1904 = true;
                 } else if n == b"Worksheet" {
-                    if !values_only {
                         style_collector.finalize(&mut styles, &mut style_lookup);
-                    }
                     saw_worksheet = true;
                 } else if n == b"Table" {
                     if !saw_workbook || !saw_worksheet {
                         return None;
                     }
-                    if !values_only {
                         style_collector.finalize(&mut styles, &mut style_lookup);
-                    }
                     let (er, ec) = index_attr(&e, b"ExpandedRowCount", 0)
                         .zip(index_attr(&e, b"ExpandedColumnCount", 0))?;
                     max_rows = max_rows.max(er);
@@ -2299,13 +2313,13 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
             Ok(Event::End(e)) => {
                 let qname = e.name();
                 let n = local_bytes(qname.as_ref().as_bytes());
-                if n == b"Style" && !values_only {
+                if n == b"Style" {
                     in_style = false;
                     style_collector.insert(
                         std::mem::take(&mut style_id),
                         std::mem::take(&mut cur_patch),
                     );
-                } else if n == b"Styles" && !values_only {
+                } else if n == b"Styles" {
                     style_collector.finalize(&mut styles, &mut style_lookup);
                 }
             }
@@ -2313,6 +2327,12 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
             Err(_) => return None,
             _ => {}
         }
+    }
+
+    let calendar = calendar_styles(&styles, values_only);
+    let need_style_ids = !values_only || calendar.iter().any(|&date| date);
+    if values_only {
+        styles = vec![Style::default()];
     }
 
     if empty_table {
@@ -2427,7 +2447,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                     match k {
                         b"Index" => idx_attr = Some(parse_ascii_usize(v)?),
                         b"Span" => span_attr = parse_ascii_usize(v)?,
-                        b"StyleID" if !values_only => {
+                        b"StyleID" if need_style_ids => {
                             if let Ok(s) = std::str::from_utf8(v) {
                                 let cow = unescape_cow(std::borrow::Cow::Borrowed(s));
                                 sty_attr = style_lookup.get(cow.as_ref()).copied().filter(|&id| id != 0);
@@ -2477,7 +2497,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                             b"Index" => idx_attr = Some(parse_ascii_usize(v)?),
                             b"MergeAcross" => across_attr = parse_ascii_usize(v)?,
                             b"MergeDown" => down_attr = parse_ascii_usize(v)?,
-                            b"StyleID" if !values_only => raw_style = Some(v),
+                            b"StyleID" if need_style_ids => raw_style = Some(v),
                             b"Formula" if !values_only => raw_formula = Some(v),
                             _ => {}
                         }
@@ -2499,7 +2519,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                     return None;
                 }
                 next_col = col + across;
-                let style_idx = if values_only {
+                let style_idx = if !need_style_ids {
                     0
                 } else {
                     match raw_style {
@@ -2685,7 +2705,9 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                         text,
                         kind,
                         r1c1_formula,
-                        style_idx,
+                        calendar_number: kind == Kind::Number
+                            && calendar.get(style_idx as usize).copied().unwrap_or(false),
+                        style_idx: if values_only { 0 } else { style_idx },
                         has_explicit_style,
                         colspan: if values_only { 1 } else { across as u32 },
                         rowspan: if values_only { 1 } else { down as u32 },
@@ -2703,7 +2725,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                     match k {
                         b"Index" => idx_attr = Some(parse_ascii_usize(v)?),
                         b"Span" => span_attr = parse_ascii_usize(v)?,
-                        b"StyleID" if !values_only => raw_style = Some(v),
+                        b"StyleID" if need_style_ids => raw_style = Some(v),
                         _ => {}
                     }
                 }
@@ -2739,7 +2761,7 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 if max_cols > MAX_C {
                     return None;
                 }
-                if !values_only
+                if need_style_ids
                     && let Some(sid) = raw_style
                         .and_then(|v| std::str::from_utf8(v).ok())
                         .and_then(|s| {
@@ -2760,8 +2782,8 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
     None
 }
 
-/// Parse XMLSS into an owned `SparseBlock`, skipping `<Styles>`, `StyleID`, `Formula`,
-/// and merge attributes when `values_only == true` (e.g. `Ctrl+Shift+V` paste-values).
+/// Values-only strips formats, formulas and merges. Calendar serials retain
+/// their source epoch and kind until the destination workbook is known.
 pub fn parse_sparse_ext(xml: &str, values_only: bool) -> Option<SparseBlock> {
     if !values_only {
         return parse_sparse(xml);
@@ -2785,6 +2807,7 @@ pub fn parse_sparse_ext(xml: &str, values_only: bool) -> Option<SparseBlock> {
                 r1c1_formula: None,
                 style_idx: 0,
                 has_explicit_style: false,
+                calendar_number: c.calendar_number,
                 colspan: 1,
                 rowspan: 1,
             })
@@ -2947,7 +2970,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
         }
     };
 
-    let rebase_date_numbers = !values_only && block.date1904 != date_sys.is_1904();
+    let rebase_date_numbers = block.date1904 != date_sys.is_1904();
     let date_delta = if block.date1904 { 1462.0 } else { -1462.0 };
     let mut incoming_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
 
@@ -2978,10 +3001,10 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
                     Some(mut n) => {
                         if rebase_date_numbers
                             && formula.is_none()
-                            && block.styles.get(c.style_idx as usize).is_some_and(|st| {
+                            && (c.calendar_number || block.styles.get(c.style_idx as usize).is_some_and(|st| {
                                 !st.num_format.is_empty()
                                     && crate::style::is_calendar_format(&st.num_format)
-                            })
+                            }))
                         {
                             let shifted = n + date_delta;
                             if shifted >= 0.0 {
@@ -4494,5 +4517,64 @@ mod tests {
         assert_eq!(b2.cells.len(), 2);
         assert_eq!(b2.cells[0].text.as_ref(), "42");
         assert_eq!(b2.cells[1].text.as_ref(), "after");
+    }
+
+    #[test]
+    fn calendar_values_survive_borrowed_owned_and_fallback_without_format_transfer() {
+        use crate::{Value, Workbook, model::DateSystem};
+        for fallback in ["", "<!--force the owned parser-->"] {
+            let xml = format!(
+                r#"<Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"
+             xmlns:x="urn:schemas-microsoft-com:office:excel"><x:ExcelWorkbook><x:Date1904/></x:ExcelWorkbook>
+             <Styles><Style ss:ID="dt"><NumberFormat ss:Format="yyyy-mm-dd"/></Style>
+              <Style ss:ID="child" ss:Parent="dt"><Font ss:Bold="1"/></Style>
+              <Style ss:ID="gen" ss:Parent="dt"><NumberFormat/></Style>
+              <Style ss:ID="tm"><NumberFormat ss:Format="[h]:mm"/></Style></Styles>
+             <Worksheet><Table>{fallback}
+              <Column ss:Index="2" ss:StyleID="dt" ss:Span="1"/>
+              <Row>
+               <Cell ss:StyleID="child" ss:Formula="=RC[2]"><Data ss:Type="Number">43830.25</Data></Cell>
+               <Cell><Data ss:Type="Number">43830.25</Data></Cell>
+               <Cell ss:StyleID="gen"><Data ss:Type="Number">43830.25</Data></Cell>
+               <Cell ss:StyleID="tm"><Data ss:Type="Number">1.25</Data></Cell>
+               <Cell ss:StyleID="dt"><Data ss:Type="DateTime">2024-01-01T06:00:00.000</Data></Cell>
+              </Row></Table></Worksheet></Workbook>"#
+            );
+            let b = parse_sparse_borrowed(&xml, true).unwrap();
+            let o = parse_sparse_ext(&xml, true).unwrap();
+            assert!(b.date1904 && o.date1904);
+            assert!(b.col_styles.is_empty() && o.col_styles.is_empty());
+            assert_eq!((b.styles.len(), o.styles.len()), (1, 1));
+            assert_eq!(b.cells.len(), 5);
+            assert_eq!(o.cells.len(), 5);
+            for (i, want) in [true, true, false, false, false].into_iter().enumerate() {
+                let (bc, oc) = (&b.cells[i], &o.cells[i]);
+                assert_eq!(bc.calendar_number, want);
+                assert_eq!(oc.calendar_number, want);
+                assert_eq!(bc.style_idx, 0);
+                assert_eq!(oc.style_idx, 0);
+                assert!(!bc.has_explicit_style && !oc.has_explicit_style);
+                assert!(bc.r1c1_formula.is_none() && oc.r1c1_formula.is_none());
+            }
+            for (epoch, n) in [(DateSystem::D1900, 45292.25), (DateSystem::D1904, 43830.25)] {
+                let mut w = Workbook::new_blank();
+                w.date_system = epoch;
+                let id = w.styles.intern(crate::style::CellStyle {
+                    format: "0.000".into(),
+                    ..Default::default()
+                });
+                w.sheet_mut(0).set_style(1, 0, id);
+                assert_eq!(
+                    apply_borrowed_sparse_to_sheet(&b, &mut w, 0, (1, 0), true),
+                    Some((1, 5))
+                );
+                for (c, want) in [n, n, 43830.25, 1.25, n].into_iter().enumerate() {
+                    assert_eq!(w.sheet(0).value(1, c as u32), Value::Number(want));
+                    assert!(w.sheet(0).formula_of(1, c as u32).is_none());
+                }
+                assert_eq!(w.sheet(0).style_of(1, 0), id);
+                assert_eq!(w.sheet(0).style_of(1, 1), 0);
+            }
+        }
     }
 }

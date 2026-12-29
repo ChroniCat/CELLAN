@@ -7185,6 +7185,9 @@ impl crate::ribbon::ui::CompactRibbonHost for SheetApp {
     }
 
     fn compact_set_font_size(&mut self, size: f32) {
+        if !size.is_finite() {
+            return;
+        }
         if self.apply_inline_font_size(size) {
             return;
         }

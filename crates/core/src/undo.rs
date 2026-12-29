@@ -2854,6 +2854,7 @@ type ChartPartPair = (String, String);
 /// history snapshot. Compact actions pass only their touched charts, never clone other series.
 fn reconcile_chart_history<'a>(
     sh: &mut Sheet,
+    origins: &crate::xlsx::SheetOrigins,
     outgoing: impl Iterator<Item = (&'a crate::charts::Chart, Option<&'a crate::charts::Chart>)>,
     changed: impl Iterator<Item = usize>,
     deletion: Option<(&'a [ChartPartPair], &'a [ChartPartPair])>,
@@ -2892,26 +2893,32 @@ fn reconcile_chart_history<'a>(
             previous.remove(&ch.uid.raw());
         }
     }
+    let mut reassigned = HashSet::new();
     for i in changed {
         let Some(next) = sh.charts.get(i) else {
             continue;
         };
-        let Some(Some(prev)) = previous.get(&next.uid.raw()).copied() else {
-            continue;
-        };
-        if !next.uid.older_than(prev.uid) || prev.drawing.is_empty() || prev.part.is_empty() {
-            continue;
+        if let Some(Some(prev)) = previous.get(&next.uid.raw()).copied()
+            && next.uid.older_than(prev.uid)
+            && !prev.drawing.is_empty()
+            && !prev.part.is_empty()
+        {
+            let dirty = prev.content_dirty || !prev.same_saved_content(next);
+            let next = &mut sh.charts[i];
+            next.uid = prev.uid;
+            next.part.clone_from(&prev.part);
+            next.drawing.clone_from(&prev.drawing);
+            next.content_dirty = dirty;
         }
-        let dirty = prev.content_dirty || !prev.same_saved_content(next);
-        let next = &mut sh.charts[i];
-        next.uid = prev.uid;
-        next.part.clone_from(&prev.part);
-        next.drawing.clone_from(&prev.drawing);
-        next.content_dirty = dirty;
+        if origins.chart_reassigned(sh.identity, &sh.charts[i]) {
+            let part = crate::xlsx::SheetOrigins::detach_chart(&mut sh.charts[i]);
+            reassigned.insert(part);
+        }
     }
     let occupied: HashSet<_> = sh.charts.iter().map(|ch| ch.part.as_str()).collect();
     sh.deleted_charts.retain(|pair| {
-        !occupied.contains(pair.1.as_str()) && (!source.contains(pair) || order.contains_key(pair))
+        !occupied.contains(pair.1.as_str())
+            && (reassigned.contains(&pair.1) || !source.contains(pair) || order.contains_key(pair))
     });
     removed.extend(added.into_iter().map(|(d, p)| (d.to_owned(), p.to_owned())));
     let mut queued: HashSet<_> = sh.deleted_charts.iter().cloned().collect();
@@ -2942,7 +2949,10 @@ impl ChartUndoEdit {
             };
             let previous = std::mem::replace(&mut sh.charts, desired.clone());
             let outgoing = previous.iter().enumerate().map(|(i, ch)| (ch, recorded.get(i)));
-            reconcile_chart_history(sh, outgoing, 0..desired.len(), Some((from.as_slice(), to.as_slice())));
+            reconcile_chart_history(
+                sh, &wb.package_revision.sheet_origins, outgoing, 0..desired.len(),
+                Some((from.as_slice(), to.as_slice())),
+            );
             sh.charts_dirty = true;
         }
         wb.dirty = true;
@@ -3575,7 +3585,9 @@ impl ChartDiffAction {
                 (from.as_slice(), to.as_slice())
             });
             let outgoing = previous.iter().map(|(ch, source)| (ch, Some(*source)));
-            reconcile_chart_history(sh, outgoing, changed.into_iter(), deletion);
+            reconcile_chart_history(
+                sh, &wb.package_revision.sheet_origins, outgoing, changed.into_iter(), deletion,
+            );
             sh.charts_dirty = true;
         }
         wb.dirty = true;

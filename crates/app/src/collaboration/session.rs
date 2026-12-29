@@ -390,6 +390,9 @@ impl crate::doc_session::DocCollabState {
         // The host holds its own edits while a member's row or sheet move is still unapplied
         // here. The queue moves them along with the sheet.
         if net.hosting && !self.outbox.is_empty() && net.host_shift_pending_ack() {
+            // Delayed publication races with a change in the set of supported
+            // generations. Timed filters require a synchronous publisher decision.
+            if kind.needs_filter_time() { return false; }
             self.outbox.enqueue_sheet_meta(doc_uid, &net.outbox_session_id(), sheet, kind);
             return true;
         }

@@ -914,7 +914,12 @@ fn filters_with_many_ticked_values_and_dates_can_be_saved_as_xls() {
         wb.sheets[0].set(r, 0, text(format!("客户{}", r % 9)));
         wb.sheets[0].set(r, 1, num(f64::from(46000 + r * 11)));
     }
-    let date = |year, month, day| sheetcore::sort_filter::DateGroupItem { year, month, day };
+    let date = |year, month, day| sheetcore::sort_filter::DateGroupItem {
+        year,
+        month,
+        day,
+        clock: Default::default(),
+    };
     let mut filter = sheetcore::sort_filter::Filter::new(0, 0, 39, 1);
     filter.allows.insert(0, ticked(&["客户1", "客户2", "客户3", "客户5", ""]));
     filter.date_groups.insert(1, vec![date(2026, Some(1), None), date(2026, Some(3), Some(4)), date(2027, None, None)]);

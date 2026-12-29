@@ -103,6 +103,14 @@ impl PivotSyncPatch {
         self.relocation.as_ref().map_or(&[], |r| r.rules.as_slice())
     }
 
+    pub fn needs_extended_layout(&self) -> bool {
+        self.moved_rules().iter().any(|r| {
+            r.formats.as_deref().is_some_and(|(a, b)| {
+                crate::sync::extended_cf(a) || crate::sync::extended_cf(b)
+            })
+        })
+    }
+
     /// True when a client below [`crate::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS`] would drop a
     /// part of this patch.
     pub fn needs_moved_rules_gen13(&self) -> bool {

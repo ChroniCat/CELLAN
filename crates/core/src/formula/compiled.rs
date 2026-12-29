@@ -374,6 +374,18 @@ pub(crate) const TEMPLATE_FLAG_HAS_OTHER_VOLATILE: u8 = 1 << 3;
 pub(crate) const TEMPLATE_FLAG_VISIBILITY: u8 = 1 << 4;
 pub(crate) const TEMPLATE_FLAG_READS_ENV: u8 = 1 << 5;
 pub(crate) const TEMPLATE_FLAG_STRUCTURAL_SENSITIVE: u8 = 1 << 6;
+pub(crate) const TEMPLATE_FLAG_READS_STYLE: u8 = 1 << 7;
+
+pub(super) fn reads_cell_style(id: super::FuncId, first: Option<&Node>) -> bool {
+    id == super::FuncId::Cell
+        && match first {
+            Some(Node::Text(kind)) => {
+                kind.eq_ignore_ascii_case("format") || kind.eq_ignore_ascii_case("protect")
+            }
+            Some(_) => true,
+            None => false,
+        }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum TemplateRefSummary {
@@ -789,6 +801,9 @@ pub(crate) fn summarize_template_refs(node: &Node) -> TemplateRefSummary {
                 {
                     acc.complex = true;
                     return;
+                }
+                if reads_cell_style(id, args.first()) {
+                    acc.flags |= TEMPLATE_FLAG_READS_STYLE;
                 }
                 let reads_env = match (id, args.first(), args.get(1)) {
                     (super::FuncId::Info, ..) => true,

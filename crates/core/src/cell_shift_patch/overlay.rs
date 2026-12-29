@@ -689,6 +689,15 @@ pub struct OverlayFilter {
 }
 
 impl OverlayFilter {
+    pub fn uses_filter_time(&self) -> bool {
+        self.date_groups
+            .iter()
+            .any(|(_, groups)| groups.iter().any(|g| !g.clock.is_unspecified()))
+    }
+
+    pub(crate) fn table_uses_filter_time(t: &Table) -> bool {
+        t.filter.as_deref().is_some_and(Filter::uses_filter_time)
+    }
     pub fn capture(f: &Filter) -> Self {
         let mut allows: Vec<(u32, Vec<String>)> = f
             .allows
@@ -800,7 +809,8 @@ impl OverlayFilter {
             && self
                 .date_groups
                 .iter()
-                .all(|(c, _)| *c < crate::sync::MAX_COLS)
+                .all(|(c, groups)| *c < crate::sync::MAX_COLS
+                    && groups.iter().all(DateGroupItem::valid_clock))
             && self
                 .color_filters
                 .iter()
@@ -2114,6 +2124,36 @@ impl CellShiftOverlay {
                 .cell_image_metas
                 .as_ref()
                 .is_some_and(|metas| !metas.is_empty())
+    }
+
+    pub fn has_extended_layout(&self) -> bool {
+        self.sheets.iter().any(|s| {
+            !s.layout.page.print_area_union.is_empty() || crate::sync::extended_cf(&s.cf)
+        })
+    }
+
+    pub fn needs_extended_layout(wb: &Workbook) -> bool {
+        wb.sheets.iter().any(|s| {
+            !s.page.print_area_union.is_empty() || crate::sync::extended_cf(&s.cf)
+        })
+    }
+
+    /// An older host already lost the sub-day fields before encoding its overlay.
+    /// Check only the local filter descriptors, never rows or displayed values.
+    pub fn needs_filter_time(wb: &Workbook) -> bool {
+        wb.sheets.iter().any(|s| {
+            s.filter.as_ref().is_some_and(Filter::uses_filter_time)
+                || s.tables.iter().any(OverlayFilter::table_uses_filter_time)
+        })
+    }
+
+    pub fn has_filter_time(&self) -> bool {
+        self.sheets.iter().any(|s| {
+            s.filter
+                .as_ref()
+                .is_some_and(OverlayFilter::uses_filter_time)
+                || s.tables.iter().any(OverlayFilter::table_uses_filter_time)
+        })
     }
 
     #[inline]

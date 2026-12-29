@@ -1226,3 +1226,172 @@ mod preserve {
         }
     }
 }
+
+use crate::test_env::FixtureSheets as _;
+
+#[test]
+fn chart_analytics_rejects_nonfinite_band_and_forecast_before_history_or_save() {
+    use egui::{Event as E, Modifiers as M};
+    use sheetcore::{
+        Cell, Value,
+        charts::{ChartKind, RefLineMode},
+        xlsx,
+    };
+    let env = TestEnv::new("m2-chart-analytics-finite");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (i, (band, txt, valid)) in [
+        (true, "1e309", false),
+        (true, "NaN", false),
+        (true, "185", true),
+        (false, "NaN", false),
+        (false, "1e309", false),
+        (false, "7", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut h = Harness::new();
+        h.app.workspace.has_open_workbook = true;
+        h.app.app.autosave = false;
+        h.app.doc.collab.auto_share = false;
+        h.app.app.prefs.autorecover = false;
+        h.app.app.prefs.backup_enabled = false;
+        let s = h.app.wb.fixture_sheet_mut(0);
+        for (r, label, val) in [
+            (0, "Month", Value::text("Revenue")),
+            (1, "Jan", Value::Number(150.)),
+            (2, "Feb", Value::Number(300.)),
+            (3, "Mar", Value::Number(400.)),
+        ] {
+            s.set(
+                r,
+                0,
+                Cell {
+                    formula: None,
+                    value: Value::text(label),
+                },
+            );
+            s.set(
+                r,
+                1,
+                Cell {
+                    formula: None,
+                    value: val,
+                },
+            );
+        }
+        h.app.sel = (0, 0);
+        h.app.sel_end = (3, 1);
+        let mut t = 0.;
+        let mut render = |h: &mut Harness, v: Vec<E>| {
+            t += 0.04;
+            let modifiers = if let Some(E::Key { modifiers, .. }) = v.first() {
+                *modifiers
+            } else {
+                M::NONE
+            };
+            h.ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    events: v,
+                    modifiers,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1620., 1600.))),
+                    ..Default::default()
+                },
+                |ctx| eframe::App::update(h.app.as_mut(), ctx, &mut h.frame),
+            )
+        };
+        for _ in 0..4 {
+            let _ = render(&mut h, vec![]);
+        }
+        h.app.open_chart_create_wizard(Some(ChartKind::Column));
+        let chart = h.app.chart_studio.wizard.take().unwrap().preview_chart;
+        h.app.insert_chart_in_memory(chart);
+        for _ in 0..5 {
+            let _ = render(&mut h, vec![]);
+        }
+        h.app.chart_studio.active_tab = crate::chart_ui::ChartStudioTab::Analytics;
+        for _ in 0..8 {
+            let _ = render(&mut h, vec![]);
+        }
+        let find = |o: &egui::FullOutput, needle: &str| {
+            o.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.pos.x > 1200. && t.galley.text() == needle => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .last()
+                .unwrap_or_else(|| panic!("missing analytics widget: {needle}"))
+        };
+        let pointer = |pos: Pos2, pressed: bool| E::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: M::NONE,
+        };
+        let out = render(&mut h, vec![]);
+        let label = find(&out, if band { "~" } else { "前推" });
+        let pos = label + Vec2::new(if band { 25. } else { 33. }, 0.);
+        let _ = render(&mut h, vec![E::PointerMoved(pos)]);
+        for down in [true, false] {
+            let _ = render(&mut h, vec![pointer(pos, down)]);
+        }
+        for pressed in [true, false] {
+            let _ = render(
+                &mut h,
+                vec![E::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed,
+                    modifiers: M::COMMAND | M::CTRL,
+                    repeat: false,
+                }],
+            );
+        }
+        let out = render(&mut h, vec![E::Text(txt.into())]);
+        let input = if band {
+            &h.app.chart_studio.new_ref_high
+        } else {
+            &h.app.chart_studio.new_tl_forward
+        };
+        assert_eq!(input, txt);
+        let ok = find(&out, if band { "+ 警示带" } else { "+ 添加" });
+        let before = (h.app.doc_gen, h.app.undo.depth());
+        let _ = render(&mut h, vec![E::PointerMoved(ok)]);
+        for down in [true, false] {
+            let _ = render(&mut h, vec![pointer(ok, down)]);
+        }
+        for _ in 0..4 {
+            let _ = render(&mut h, vec![]);
+        }
+        let check = |w: &sheetcore::Workbook, applied: bool| {
+            assert_eq!(w.sheet(0).charts.len(), 1);
+            let c = &w.sheet(0).charts[0];
+            assert_eq!(c.ref_lines.len(), usize::from(band && applied));
+            assert_eq!(c.series[0].trendlines.len(), usize::from(!band && applied));
+            if applied && band {
+                assert!(
+                    matches!(c.ref_lines[0].mode,RefLineMode::Band{low,high} if low==80. && high==185.)
+                );
+            } else if applied {
+                assert_eq!(c.series[0].trendlines[0].forward, 7.);
+            }
+        };
+        check(&h.app.wb, valid);
+        if !valid {
+            assert_eq!((h.app.doc_gen, h.app.undo.depth()), before);
+        }
+        let p = env.path(&format!("analytic-{i}.xlsx"));
+        xlsx::save_atomic(&p, &h.app.wb).unwrap();
+        check(&xlsx::load(&p).unwrap(), valid);
+        if valid {
+            h.app.do_undo(false);
+            check(&h.app.wb, false);
+            h.app.do_undo(true);
+            check(&h.app.wb, true);
+        }
+    }
+}

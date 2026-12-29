@@ -4063,14 +4063,15 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
                 && rel.part(&rels_part).is_some_and(|part| part.eq_ignore_ascii_case(chart_part))
         })
         .map(|rel| rel.id)
-        .unwrap_or_default();
+        .filter(|rid| !rid.is_empty())
+        // Chart part names can be reused by other sheets after a save.
+        // Never delete a part solely because that name still exists.
+        .context("未找到原绘图与待删图表的对应关系，已停止保存以保留原件")?;
 
     let mut drop_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    if !rid.is_empty() {
-        for (start, end) in top_level_drawing_item_spans(&drawing) {
-            if fragment_references_chart_rid(&drawing[start..end], &rid) {
-                drop_edits.push((start..end, String::new()));
-            }
+    for (start, end) in top_level_drawing_item_spans(&drawing) {
+        if fragment_references_chart_rid(&drawing[start..end], &rid) {
+            drop_edits.push((start..end, String::new()));
         }
     }
     let out = if drop_edits.is_empty() {
@@ -4080,9 +4081,7 @@ fn delete_chart_inner(path: &Path, drawing_part: &str, chart_part: &str) -> Resu
     };
 
     crate::patch::append_entry(path, drawing_part, out.as_bytes())?;
-    if !rid.is_empty()
-        && let Some(kept) = rels::remove(&drawing_rels, |rel| rel.id == rid)?
-    {
+    if let Some(kept) = rels::remove(&drawing_rels, |rel| rel.id == rid)? {
         crate::patch::append_entry(path, &rels_part, kept.as_bytes())?;
     }
     let chart_rels = rels::part_for(chart_part);

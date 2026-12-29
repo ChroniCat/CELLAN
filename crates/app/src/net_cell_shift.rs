@@ -72,6 +72,10 @@ pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 pub(crate) const CELL_FLOAT_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请改用「提取为浮动图片（保留原格）」，或等所有成员升级后再转换";
+pub(crate) const FILTER_TIME_NEEDS_UPGRADE: &str =
+    "当前协作版本不支持时分秒筛选，请所有成员升级后重试";
+pub(crate) const EXTENDED_LAYOUT_NEEDS_UPGRADE: &str =
+    "当前协作版本不支持多区打印或扩展条件格式，请所有成员升级后重试";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const NATIVE_SHIFT_NEEDS_UPGRADE: &str =
@@ -126,6 +130,7 @@ pub(super) struct ShiftJournal {
     used_sheet_tab_tx: bool,
     used_canvas_object_tx: bool,
     used_chart_filter_sync: bool,
+    used_filter_time: bool,
     used_sheet_filter_sync: bool,
     used_peer_eq_meta_sync: bool,
     used_table_tx: bool,
@@ -137,6 +142,8 @@ pub(super) struct ShiftJournal {
     // Not a Hello flag. The maximum generation required by committed document state
     // survives eviction of individual receipts (including an undo of the last image).
     min_content_gen: u16,
+    // Independent of the native state requiring a full snapshot.
+    min_layout_gen: u16,
     latest: HashMap<u32, CommittedShift>,
     acks: HashMap<u32, (u64, u64)>,
     #[cfg(test)]
@@ -152,6 +159,12 @@ pub(super) struct ShiftJournal {
 }
 
 impl ShiftJournal {
+    fn record_layout(&mut self, extended: bool) {
+        if extended {
+            self.min_layout_gen = self.min_layout_gen.max(sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT);
+        }
+    }
+
     fn record_entry(&mut self, key: (u32, u64), digest: [u8; 32], stamp: Stamp) {
         self.record_entry_with_cap(key, digest, stamp, MAX_SHIFT_JOURNAL_ENTRIES);
     }
@@ -352,7 +365,9 @@ pub(super) struct PreparedOverlayIntro {
     portable_native_slots: bool,
     pub(super) has_cell_images: bool,
     min_content_gen: u16,
+    min_layout_gen: u16,
     pub(super) has_chart_filters: bool,
+    pub(super) has_filter_time: bool,
     pub(super) legacy_v190_err: Option<&'static str>,
     pending_media_index: Option<Arc<PendingMediaIndex>>,
     body: Mutex<PreparedOverlayBody>,
@@ -382,6 +397,10 @@ impl PreparedOverlayIntro {
             key,
             has_cell_images,
             has_chart_filters,
+            has_filter_time: overlay.has_filter_time(),
+            min_layout_gen: if overlay.has_extended_layout() {
+                sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT
+            } else { 0 },
             min_content_gen,
             legacy_v190_err,
             pending_media_index,
@@ -2224,6 +2243,9 @@ impl CellShiftHost {
         {
             return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
         }
+        if patch.needs_extended_layout() && !roster.all_peers_have_cap(|c| c.supports_extended_layout()) {
+            return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_native_shift() && !roster.all_peers_have_cap(|c| c.supports_native_shift()) {
             return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
@@ -2236,6 +2258,9 @@ impl CellShiftHost {
             return Err(
                 "房间中有旧版本客户端，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
+        }
+        if patch.needs_filter_time() && !roster.supports_filter_time() {
+            return Err(FILTER_TIME_NEEDS_UPGRADE.into());
         }
         if patch.needs_chart_filter_sync() && !roster.all_peers_have_cap(|c| c.supports_chart_filter_sync()) {
             return Err(
@@ -2553,6 +2578,11 @@ impl CellShiftHost {
         phase: CellShiftPhase,
         patch: &CellShiftPatch,
     ) -> Result<(), String> {
+        if patch.needs_extended_layout()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_extended_layout())
+        {
+            return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_native_shift()
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_native_shift())
         {
@@ -2778,6 +2808,7 @@ impl CellShiftHost {
         let seq = wm.bump();
         let mut journal = lock_unpoison(&self.transactions);
         journal.record_entry((site, id), canonical_digest, (phase, first_ts, seq));
+        journal.record_layout(canonical.needs_extended_layout());
         if canonical.needs_native_shift() {
             journal.min_content_gen = journal.min_content_gen.max(sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT);
         }
@@ -3410,6 +3441,7 @@ impl CellShiftHost {
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
         journal.used_canvas_object_tx |= matches!(*canonical, RoomTxPatch::CanvasObjects(_));
         journal.used_chart_filter_sync |= canonical.needs_chart_filter_sync();
+        journal.used_filter_time |= canonical.needs_filter_time();
         journal.used_table_tx |= matches!(*canonical, RoomTxPatch::Table(_));
         journal.used_delete_row_intervals_tx |=
             matches!(*canonical, RoomTxPatch::DeleteRowIntervals(_));
@@ -3417,6 +3449,7 @@ impl CellShiftHost {
         journal.used_subtotal_tx |= matches!(*canonical, RoomTxPatch::Subtotal(_));
         journal.used_band_delete_tx |= canonical.needs_band_delete_gen10();
         journal.used_paste_arrays_links |= canonical.needs_arrays_links_gen13();
+        journal.record_layout(canonical.needs_extended_layout());
         if canonical.needs_native_shift() {
             journal.min_content_gen = journal.min_content_gen.max(sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT);
         }
@@ -4410,6 +4443,7 @@ impl CellShiftHost {
         {
             let mut journal = lock_unpoison(&self.transactions);
             journal.seq = seq;
+            journal.record_layout(patch.needs_extended_layout());
             journal.used_paste_arrays_links |= patch.needs_moved_rules_gen13();
             journal.used_pivot_sheet_or_recompute |= patch.changes_sheets() || has_recompute;
             if patch.changes_sheets() {
@@ -4475,6 +4509,11 @@ impl CellShiftHost {
         &self,
         patch: &sheetcore::pivot_sync::PivotSyncPatch,
     ) -> Result<(), String> {
+        if patch.needs_extended_layout()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_extended_layout())
+        {
+            return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_moved_rules_gen13()
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_paste_arrays_links())
         {
@@ -4640,6 +4679,7 @@ impl CellShiftHost {
             let mut journal = lock_unpoison(&self.transactions);
             journal.seq = seq;
             journal.remote_pivot_seq = seq;
+            journal.record_layout(canonical.needs_extended_layout());
             journal.used_paste_arrays_links |= canonical.needs_moved_rules_gen13();
             journal.used_pivot_sheet_or_recompute |= canonical.changes_sheets() || has_recompute;
             if canonical.changes_sheets() {
@@ -4720,12 +4760,17 @@ impl CellShiftHost {
         }
     }
 
+    pub(super) fn note_filter_time(&self) {
+        lock_unpoison(&self.transactions).used_filter_time = true;
+    }
     pub(super) fn note_sheet_filter_sync(&self) {
         lock_unpoison(&self.transactions).used_sheet_filter_sync = true;
     }
 
-    pub(super) fn note_peer_eq_meta_sync(&self) {
-        lock_unpoison(&self.transactions).used_peer_eq_meta_sync = true;
+    pub(super) fn note_peer_eq_meta_sync(&self, extended: bool) {
+        let mut j = lock_unpoison(&self.transactions);
+        j.used_peer_eq_meta_sync = true;
+        j.record_layout(extended);
     }
 
     pub(super) fn capture_intro<'a>(
@@ -4763,6 +4808,12 @@ impl CellShiftHost {
                 }
                 if j.used_canvas_object_tx && !caps.supports_canvas_object_tx() {
                     return Err("该房间已编辑形状、图表或图片，请升级客户端后加入".into());
+                }
+                if j.min_layout_gen > caps.protocol_gen {
+                    return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+                }
+                if j.used_filter_time && !caps.supports_filter_time() {
+                    return Err("该房间已使用时分秒筛选，请升级客户端后加入".into());
                 }
                 if j.used_chart_filter_sync && !caps.supports_chart_filter_sync() {
                     return Err("该房间已使用图表筛选同步，请升级客户端后加入".into());
@@ -4847,11 +4898,23 @@ impl CellShiftHost {
                 if !prepared.portable_native_slots {
                     return Err("主持人新导入的单元格图片尚未就绪，请在对方保存并重新打开后再加入".into());
                 }
+                if prepared.min_layout_gen > caps.protocol_gen
+                    || (!caps.supports_extended_layout()
+                        && lock_unpoison(&self.transactions).min_layout_gen > caps.protocol_gen)
+                {
+                    return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+                }
                 if prepared.min_content_gen >= sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT && !caps.supports_native_shift() {
                     return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
                 }
                 if !caps.table_image_sync && prepared.has_cell_images {
                     return Err("此工作簿含单元格图片，请升级客户端后加入".into());
+                }
+                if !caps.supports_filter_time()
+                    && (prepared.has_filter_time
+                        || lock_unpoison(&self.transactions).used_filter_time)
+                {
+                    return Err("此工作簿含时分秒筛选，请升级客户端后加入".into());
                 }
                 if !caps.supports_chart_filter_sync() && prepared.has_chart_filters {
                     return Err("此工作簿含图表筛选配置，请升级客户端后加入".into());
@@ -5217,6 +5280,9 @@ impl Net {
         if id == 0 || !patch.wire_valid() {
             return Err("无效的单元格移动操作".into());
         }
+        if patch.needs_extended_layout() && !self.supports_extended_layout() {
+            return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
         if patch.needs_native_shift() && !self.supports_native_shift() {
             return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
@@ -5339,6 +5405,12 @@ impl Net {
             return Err(
                 "协作宿主或房间成员版本较旧，请所有成员升级客户端后再编辑形状、图表或图片".into(),
             );
+        }
+        if patch.needs_extended_layout() && !self.supports_extended_layout() {
+            return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_filter_time() && !self.supports_filter_time() {
+            return Err(FILTER_TIME_NEEDS_UPGRADE.into());
         }
         if patch.needs_chart_filter_sync() && !self.supports_chart_filter_sync() {
             return Err(
@@ -5584,6 +5656,9 @@ impl Net {
         }
         if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
             return Err((false, "协作连接不可用或宿主不支持透视表同步".into()));
+        }
+        if patch.needs_extended_layout() && !self.supports_extended_layout() {
+            return Err((false, EXTENDED_LAYOUT_NEEDS_UPGRADE.into()));
         }
         let revision = self.structure_seen();
         if self
@@ -7315,5 +7390,295 @@ mod shift_journal_tests {
             Err(e) => e,
         };
         assert!(gen12_err.contains("升级"), "unexpected gen12 error: {gen12_err}");
+    }
+
+    #[test]
+    fn extended_layout_checks_seed_live_roster_and_late_join() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::cf::{CfBlock, CfKind, CfRule};
+        use sheetcore::room_tx::SheetTabPatch;
+        use sheetcore::sync::{Cursor, ProtocolCapabilities, SheetMetaKind};
+        let _env = crate::test_env::TestEnv::new("layout-generation");
+        fn seed(wb: &sheetcore::Workbook) -> Net {
+            let (host, _) = crate::net::tests::host_for_test(1, "Local", "Layout", "synthetic");
+            host.seed_snapshot(&sheetcore::sync::Peer::new(1), wb, Cursor {
+                site: 1, name: "Local".into(), color: 1, sheet: 0,
+                row: 0, col: 0, end_row: None, end_col: None,
+            });
+            host
+        }
+        let current = ProtocolCapabilities::current_with_transport(true, true);
+        let mut old = current;
+        old.protocol_gen = 13;
+        for case in ["basic", "union", "average"] {
+            let mut wb = sheetcore::Workbook::new_blank();
+            let sh = wb.fixture_sheet_mut(0);
+            sh.page.print_area = Some((0, 0, 1, 1));
+            if case == "union" {
+                sh.page.print_area_union = vec![(0, 0, 1, 1), (4, 0, 5, 1)];
+            }
+            sh.cf.dxfs.push(Default::default());
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 1, 1)],
+                rules: vec![CfRule { stop: false, priority: 1, kind: CfKind::Avg {
+                    above: true, dxf: 0, equal: case == "average", std_dev: 0,
+                }}],
+                ..Default::default()
+            });
+            let host = seed(&wb);
+            let shift = host.shift_host.as_ref().unwrap();
+            for caps in [old, current, old] {
+                let allowed = case == "basic" || caps.protocol_gen >= 14;
+                let order = lock_unpoison(&shift.order);
+                match shift.capture_intro(order, 3, caps) {
+                    Ok((_, intro)) => assert!(allowed && intro.overlay.is_some()),
+                    Err(e) => assert!(!allowed && e.contains("多区打印"), "{case}: {e}"),
+                }
+            }
+        }
+        let dst = sheetcore::Workbook::new_blank();
+        let host = seed(&dst);
+        let shift = host.shift_host.as_ref().unwrap();
+        let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+        let (sender, _low_prio) = LiveSender::new(queue, Arc::new(AtomicBool::new(false)));
+        {
+            let mut r = lock_unpoison(&shift.roster);
+            r.peers.insert(2, (100, sender, Weak::new()));
+            r.set_peer_caps(2, 100, old);
+            r.refresh_senders_snapshot();
+        }
+        let mut src = sheetcore::Workbook::new_blank();
+        let sh = src.fixture_sheet_mut(0);
+        sh.name = "LayoutSource".into();
+        sh.page.print_area = Some((0, 0, 1, 1));
+        let plain = sh.page.clone();
+        sh.page.print_area_union = vec![(0, 0, 1, 1), (4, 0, 5, 1)];
+        let extended = sh.page.clone();
+        let insert = RoomTxPatch::SheetTab(SheetTabPatch::prepare_insert_sheet(
+            &dst, &src, src.sheet(0), dst.sheets.len(),
+        ).unwrap());
+        assert!(insert.wire_valid() && insert.needs_arrays_links_gen13());
+        let initial = lock_unpoison(&shift.wm).seq;
+        assert!(host.request_room_tx(821, CellShiftPhase::Forward, Arc::new(insert.clone()))
+            .unwrap_err().contains("多区打印"));
+        assert!(!host.pending_structure.load(Ordering::Acquire));
+        assert!(shift.check_room_tx(2, Some(100), 0, true, &insert)
+            .unwrap_err().contains("多区打印"));
+        for (before, after) in [(&plain, &extended), (&extended, &plain)] {
+            let meta = SheetMetaKind::PageSetup {
+                before: Box::new(before.clone()), after: Box::new(after.clone()),
+            };
+            assert!(meta.valid(0));
+            assert!(!host.can_send_peer_eq_meta(0, &meta));
+            assert!(!host.broadcast_sheet_meta(0, meta.clone()));
+            assert!(!host.publish_peer_eq_meta(0, None, Some(meta), true, false));
+        }
+        assert_eq!(lock_unpoison(&shift.wm).seq, initial);
+        assert_eq!(lock_unpoison(&shift.transactions).min_layout_gen, 0);
+        assert!(host.broadcast_sheet_meta(0, SheetMetaKind::PageSetup {
+            before: Default::default(), after: Box::new(plain.clone()),
+        }));
+        assert_eq!(lock_unpoison(&shift.wm).seq, initial + 1);
+        assert_eq!(lock_unpoison(&shift.transactions).min_layout_gen, 0);
+        lock_unpoison(&shift.roster).set_peer_caps(2, 100, current);
+        shift.check_room_tx(2, Some(100), 0, true, &insert).unwrap();
+        assert!(host.broadcast_sheet_meta(0, SheetMetaKind::PageSetup {
+            before: Box::new(plain), after: Box::new(extended),
+        }));
+        assert_eq!(lock_unpoison(&shift.wm).seq, initial + 2);
+        assert_eq!(lock_unpoison(&shift.transactions).min_layout_gen, sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT);
+        let order = lock_unpoison(&shift.order);
+        let denied = shift.capture_intro(order, 3, old).err().expect("old member after live change");
+        assert!(denied.contains("多区打印"), "{denied}");
+    }
+
+    #[test]
+    fn timed_filter_join_and_mixed_publication_reject_before_watermark() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::sort_filter::{DateClock, DateGroupItem, Filter};
+        use sheetcore::sync::{Cursor, ProtocolCapabilities, SheetMetaKind};
+
+        fn seed(filter: Option<Filter>) -> Net {
+            let (host, _) = crate::net::tests::host_for_test(1, "Local", "TimeFilter", "synthetic");
+            let mut wb = sheetcore::Workbook::new_blank();
+            wb.fixture_sheet_mut(0).filter = filter;
+            host.seed_snapshot(
+                &sheetcore::sync::Peer::new(1),
+                &wb,
+                Cursor {
+                    site: 1,
+                    name: "Local".into(),
+                    color: 1,
+                    sheet: 0,
+                    row: 0,
+                    col: 0,
+                    end_row: None,
+                    end_col: None,
+                },
+            );
+            host
+        }
+        let _env = crate::test_env::TestEnv::new("m2-time-filter-journal");
+        let mut gen13 = ProtocolCapabilities::current_with_transport(true, true);
+        gen13.protocol_gen = 13;
+        assert!(gen13.supports_sheet_filter_sync());
+        assert!(!gen13.supports_filter_time());
+        let mut day = Filter::new(0, 0, 4, 1);
+        day.date_groups.insert(
+            0,
+            vec![DateGroupItem {
+                year: 2024,
+                month: Some(1),
+                day: Some(1),
+                clock: DateClock::Unspecified,
+            }],
+        );
+        let mut timed = day.clone();
+        timed.date_groups.get_mut(&0).unwrap()[0].clock = DateClock::Second(9, 0, 30);
+
+        // Unedited source file: the portable overlay itself governs admission, even at seq 0.
+        for (criteria, allowed) in [(day.clone(), true), (timed.clone(), false)] {
+            let host = seed(Some(criteria));
+            let shift = host.shift_host.as_ref().unwrap();
+            assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+            let order = lock_unpoison(&shift.order);
+            let result = shift.capture_intro(order, 3, gen13);
+            match result {
+                Ok((_, intro)) => {
+                    assert!(allowed);
+                    assert!(
+                        intro.overlay.is_some(),
+                        "positive case must actually have an overlay"
+                    );
+                }
+                Err(e) => assert!(!allowed && e.contains("时分秒"), "{e}"),
+            }
+        }
+
+        let host = seed(None);
+        let shift = host.shift_host.as_ref().unwrap();
+        // Normal live sender + synthetic roster, no forged messages or changes to the host model.
+        let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+        let (sender, _low_prio) = LiveSender::new(queue, Arc::new(AtomicBool::new(false)));
+        {
+            let mut r = lock_unpoison(&shift.roster);
+            r.peers.insert(2, (100, sender, Weak::new()));
+            r.set_peer_caps(2, 100, gen13);
+            r.refresh_senders_snapshot();
+        }
+        assert!(host.supports_sheet_filter_sync());
+        assert!(!host.supports_filter_time());
+        let original = lock_unpoison(&shift.wm).seq;
+        let set = SheetMetaKind::sheet_filter(None, Some(&timed));
+        let clear = SheetMetaKind::table_filter("Records", timed.range, Some(&timed), None);
+        assert!(!host.broadcast_sheet_meta(0, set.clone()));
+        assert!(!host.publish_sheet_filter(0, None, Some(set), true));
+        assert!(!host.publish_table_filter(0, None, Some(clear), true));
+        assert_eq!(lock_unpoison(&shift.wm).seq, original);
+        assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+        assert!(host.publish_sheet_filter(
+            0,
+            None,
+            Some(SheetMetaKind::sheet_filter(None, Some(&day))),
+            true
+        ));
+        assert_eq!(lock_unpoison(&shift.wm).seq, original + 1);
+        assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+    }
+
+    #[test]
+    fn gen14_timed_redo_payload_in_a_mixed_roster_is_refused_and_remains_retryable() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::model::{Cell, Value};
+        use sheetcore::sort_filter::{DateClock, DateGroupItem, Filter};
+        use sheetcore::sync::{Cursor, ProtocolCapabilities, SheetMetaKind};
+
+        // This is a payload-level counterfactual. Opening an actual room clears
+        // offline filter history. We do not alter that boundary to manufacture an undo.
+        let _env = crate::test_env::TestEnv::new("m2-legacy-and-modern-time-redo-payload");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.wb = sheetcore::Workbook::new_blank();
+        let stamp = app.wb.styles.intern(sheetcore::style::CellStyle {
+            format: "yyyy-mm-dd hh:mm:ss".into(), ..Default::default()
+        });
+        let sh = app.wb.fixture_sheet_mut(0);
+        let cell = |v| Cell { value: v, formula: None };
+        sh.set(0, 0, cell(Value::Text("Date".into())));
+        for (row, seconds) in [(1, 32430.0), (2, 32440.0), (3, 32430.0)] {
+            sh.set(row, 0, cell(Value::Number(45292.0 + seconds / 86400.0)));
+            // Equal General numbers are not dates. Only the first two rows
+            // should participate in date-group matching.
+            if row != 3 {
+                sh.set_style(row, 0, stamp);
+            }
+        }
+        let mut timed = Filter::new(0, 0, 3, 0);
+        timed.date_groups.insert(0, vec![DateGroupItem {
+            year: 2024, month: Some(1), day: Some(1), clock: DateClock::Second(9, 0, 30),
+        }]);
+        let dirty = app.wb.sheet(0).filter_dirty;
+        let (old, hidden, _) = app.wb.apply_filter_for_range(0, timed.range, Some(timed.clone())).unwrap();
+        assert!(app.record_filter_undo_for_range("test clock", old, hidden, dirty, false, timed.range));
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&3));
+        assert!(app.apply_undo(false));
+        assert!((1..=3).all(|row| !app.wb.sheet(0).hidden_rows.contains(&row)));
+        assert!(app.wb.sheet(0).ordinary_filter().is_none());
+        let redo = app.undo.top_redo_id().unwrap();
+        let before = (app.doc_gen, app.undo.depth(), app.wb.dirty, app.is_edit_blocked(),
+            app.wb.sheet(0).filter_dirty, app.wb.sheet(0).hidden_rows.clone());
+        let kind = SheetMetaKind::sheet_filter(None, Some(&timed));
+        let (host, _) = crate::net::tests::host_for_test(1, "Local", "Dates", "synthetic");
+        host.seed_snapshot(&sheetcore::sync::Peer::new(1), &app.wb, Cursor {
+            site: 1, name: "Local".into(), color: 1, sheet: 0,
+            row: 0, col: 0, end_row: None, end_col: None,
+        });
+        let shift = host.shift_host.as_ref().unwrap();
+        let install = |conn, generation| {
+            let mut caps = ProtocolCapabilities::current_with_transport(true, true);
+            caps.protocol_gen = generation;
+            let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+            let (sender, _low_prio) = LiveSender::new(queue.clone(), Arc::new(AtomicBool::new(false)));
+            let mut r = lock_unpoison(&shift.roster);
+            r.peers.insert(2, (conn, sender, Weak::new()));
+            r.set_peer_caps(2, conn, caps);
+            r.refresh_senders_snapshot();
+            queue
+        };
+        let legacy = install(100, 13);
+        let wm = host.current_watermark_cursor().unwrap();
+        assert!(host.supports_sheet_filter_sync() && !host.supports_filter_time());
+        let uid = app.doc_uid;
+        assert!(!app.doc.collab.send_ordered_sheet_meta(uid, &host, 0, kind.clone()));
+        assert_eq!(host.current_watermark_cursor(), Some(wm));
+        assert!(app.doc.collab.outbox.is_empty());
+        assert_eq!(app.undo.top_redo_id(), Some(redo));
+        assert_eq!((app.doc_gen, app.undo.depth(), app.wb.dirty, app.is_edit_blocked(),
+            app.wb.sheet(0).filter_dirty, app.wb.sheet(0).hidden_rows.clone()), before);
+        assert!(app.wb.sheet(0).ordinary_filter().is_none());
+        assert!(!lock_unpoison(&shift.transactions).used_filter_time);
+        let _new = install(101, sheetcore::sync::PROTOCOL_GEN_CURRENT);
+        assert!(host.supports_filter_time());
+        assert!(app.doc.collab.send_ordered_sheet_meta(uid, &host, 0, kind));
+        assert!(lock_unpoison(&shift.transactions).used_filter_time);
+        assert_eq!(host.current_watermark_cursor(), Some((wm.0 + 1, wm.1)));
+        let older = ProtocolCapabilities { protocol_gen: 13,
+            ..ProtocolCapabilities::current_with_transport(true, true) };
+        match shift.capture_intro(lock_unpoison(&shift.order), 3, older) {
+            Err(e) => assert!(e.contains("时分秒"), "{e}"),
+            Ok(_) => panic!("a prior time publication must be visible to the admission guard"),
+        }
+        let q = lock_unpoison(&legacy.state.0);
+        assert!(q.queue.is_empty() && q.priority.is_empty());
+        drop(q);
+        // Still offline: prove the local entry that supplied this payload is reusable.
+        assert!(app.apply_undo(true));
+        assert_eq!(app.undo.top_undo_id(), Some(redo));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&2));
+        assert!(!app.wb.sheet(0).hidden_rows.contains(&1));
+        assert!(app.wb.sheet(0).hidden_rows.contains(&3));
     }
 }

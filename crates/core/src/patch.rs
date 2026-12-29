@@ -2523,10 +2523,23 @@ pub fn auto_filter_xml_with_dxfs(
             sorted.dedup();
             for dg in sorted {
                 match (dg.month, dg.day) {
-                    (Some(m), Some(d)) => out.push_str(&format!(
-                        "<dateGroupItem year=\"{}\" month=\"{}\" day=\"{}\" dateTimeGrouping=\"day\"/>",
-                        dg.year, m, d
-                    )),
+                    (Some(m), Some(d)) => {
+                        use crate::sort_filter::DateClock;
+                        let attrs = match dg.clock {
+                            DateClock::Unspecified => "dateTimeGrouping=\"day\"".to_owned(),
+                            DateClock::Hour(h) => format!("hour=\"{h}\" dateTimeGrouping=\"hour\""),
+                            DateClock::Minute(h, m) => {
+                                format!("hour=\"{h}\" minute=\"{m}\" dateTimeGrouping=\"minute\"")
+                            }
+                            DateClock::Second(h, m, s) => format!(
+                                "hour=\"{h}\" minute=\"{m}\" second=\"{s}\" dateTimeGrouping=\"second\""
+                            ),
+                        };
+                        out.push_str(&format!(
+                            "<dateGroupItem year=\"{}\" month=\"{m}\" day=\"{d}\" {attrs}/>",
+                            dg.year,
+                        ));
+                    }
                     (Some(m), None) => out.push_str(&format!(
                         "<dateGroupItem year=\"{}\" month=\"{}\" dateTimeGrouping=\"month\"/>",
                         dg.year, m
@@ -5803,6 +5816,15 @@ pub(crate) fn defined_names_with_hidden_xml(
     let Ok(doc) = roxmltree::Document::parse(xml) else {
         return (Vec::new(), std::collections::BTreeSet::new());
     };
+    defined_names_from_document(&doc)
+}
+
+pub(crate) fn defined_names_from_document(
+    doc: &roxmltree::Document<'_>,
+) -> (
+    Vec<(String, Option<usize>, String)>,
+    std::collections::BTreeSet<(String, Option<usize>)>,
+) {
     let mut out = Vec::new();
     let mut hidden_set = std::collections::BTreeSet::new();
     for node in name_entries(doc.root_element()) {

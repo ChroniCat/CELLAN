@@ -1,0 +1,3 @@
+core-lib sync::tests::extended_layout_detects_both_sides_and_roundtrips_only_nondefaults
+app-bin net::cell_shift::shift_journal_tests::extended_layout_checks_seed_live_roster_and_late_join
+app-bin collaboration::events::save_ocr_h16_m16_tests::legacy_layout_intro_keeps_local_pages_and_only_the_unsent_normal_cell

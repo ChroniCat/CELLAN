@@ -1,0 +1,2 @@
+app-bin net::cell_shift::shift_journal_tests::gen14_timed_redo_payload_in_a_mixed_roster_is_refused_and_remains_retryable
+app-bin collaboration::sheet_filter_room_tests::gen14_ordinary_offline_filter_history_ends_at_host_start_and_room_redo_keeps_seconds

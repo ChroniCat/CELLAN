@@ -5760,7 +5760,7 @@ mod tests {
         assert!(app.switch_sheet_view(0));
         let deleted_sheet_id = app.wb.sheet(0).identity;
         seed_all(&mut *app, false);
-        app.chart_studio.pending_undo = Some((0, "chart drag".into(), Default::default(), Vec::new()));
+        app.chart_studio.pending_undo = Some((0, "chart drag".into(), Default::default()));
         app.delete_sheet_immediate(0);
         assert_eq!(app.sheet_idx, 0);
         assert_ne!(app.wb.sheet(0).identity, deleted_sheet_id);
@@ -5811,7 +5811,7 @@ mod tests {
         let epoch_before = app.workspace.wb_epoch;
         seed_all(&mut *app, true);
         assert_eq!(app.print_studio.preview_textures.len(), 1);
-        app.chart_studio.pending_undo = Some((0, "restore test".into(), Default::default(), Vec::new()));
+        app.chart_studio.pending_undo = Some((0, "restore test".into(), Default::default()));
         crate::doc_io::tabs::replace_active_workbook_with_restored(
             &mut *app,
             sheetcore::Workbook::new_blank(),

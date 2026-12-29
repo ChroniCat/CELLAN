@@ -298,6 +298,62 @@ pub(crate) enum ValuesBatchOutcome {
     NoOp,
 }
 
+/// Include metadata readers in the same post-commit calculation, never in
+/// the history entry or the coordinates published to collaborators.
+pub(crate) fn with_style_readers(
+    wb: &sheetcore::Workbook,
+    calc: &crate::doc_session::DocCalcState,
+    scope: RecalcScope,
+) -> RecalcScope {
+    if matches!(scope, RecalcScope::Full) {
+        return scope;
+    }
+    if !calc.deps_built || !calc.pending_dep_updates.is_empty() || wb.names_dirty {
+        return if crate::document_tasks::style_may_change_cached_results(wb) {
+            RecalcScope::Full
+        } else {
+            scope
+        };
+    }
+    let Some(mut readers) = calc
+        .deps
+        .style_reader_seeds(crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS)
+    else {
+        return RecalcScope::Full;
+    };
+    if readers.is_empty() {
+        return scope;
+    }
+    if let RecalcScope::Cells(keys) = scope {
+        if keys.len() + readers.len() > crate::recalc_sched::INCREMENTAL_RECALC_MAX_KEYS {
+            return RecalcScope::Full;
+        }
+        readers.extend(keys);
+        readers.sort_unstable();
+        readers.dedup();
+    }
+    RecalcScope::Cells(readers)
+}
+
+pub(crate) fn merge_needs_calculation(
+    wb: &sheetcore::Workbook,
+    calc: &crate::doc_session::DocCalcState,
+    rects: impl IntoIterator<Item = (usize, (u32, u32, u32, u32))>,
+) -> bool {
+    if !calc.deps_built
+        || !calc.pending_dep_updates.is_empty()
+        || wb.calc_pending
+        || calc.bg_recalc_rx.is_some()
+    {
+        return rects.into_iter().any(|(si, _)| {
+            wb.sheets.get(si).is_some_and(|s| {
+                s.has_formulas() || !s.spilled.is_empty() || !s.spill_shapes.is_empty()
+            })
+        });
+    }
+    calc.deps.merge_overlaps_spill(rects)
+}
+
 impl SheetApp {
     pub(crate) fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
         let result = edit.apply(self);
@@ -2299,7 +2355,11 @@ impl SheetApp {
     /// Use the ordinary host effects once, without creating a local undo step
     /// or sending generated array elements back to the author.
     pub(crate) fn finish_remote_style_batch(&mut self) {
-        let scope = if self.wb.precision_as_displayed { RecalcScope::Full } else { RecalcScope::None };
+        let scope = if self.wb.precision_as_displayed {
+            RecalcScope::Full
+        } else {
+            with_style_readers(&self.wb, &self.doc.calc, RecalcScope::None)
+        };
         self.finish_post_mutation_effects(&scope, false, true, false, None);
     }
 
@@ -2646,9 +2706,10 @@ impl SheetApp {
         for (si, sheet) in before {
             self.wb.normalize_displayed_sheet_formats(*si, sheet);
         }
-        let (id, effects) = self
+        let (id, mut effects) = self
             .undo
             .commit_grouped_styles(label, before, &self.wb, focus)?;
+        effects.recalc = with_style_readers(&self.wb, &self.doc.calc, effects.recalc);
         self.apply_tx_effects(label, &effects);
         Some((id, effects.touched_sheets))
     }
@@ -2683,11 +2744,14 @@ impl SheetApp {
         if after_id == before_id {
             return None;
         }
+        let mut merge_recalc = false;
         if let Some(merge_diff) = sheetcore::undo::MergeEdit::between(
             sheet_idx,
             &before_sheet.merges,
             &self.wb.sheet(sheet_idx).merges,
         ) {
+            merge_recalc =
+                merge_needs_calculation(&self.wb, &self.doc.calc, merge_diff.iter_rects());
             for (si, rect) in merge_diff.iter_rects() {
                 self.audit_note_merge(None, si, rect);
             }
@@ -2724,6 +2788,15 @@ impl SheetApp {
                 }
             }
             other => other,
+        };
+        let recalc = if merge_recalc {
+            RecalcScope::Full
+        } else if before_sheet.display_style_revision()
+            != self.wb.sheet(sheet_idx).display_style_revision()
+        {
+            with_style_readers(&self.wb, &self.doc.calc, recalc)
+        } else {
+            recalc
         };
         let axis_delegated = crate::collab_session::take_delegated_axis_style_commit(sheet_idx);
         let axis_eligible = axis_delegated
@@ -4414,8 +4487,25 @@ impl SheetApp {
             return None;
         }
         let mut action = action;
-        let recalc = if self.wb.normalize_displayed_delta_inputs(&mut action.deltas) {
+        let precision_changed = self.wb.normalize_displayed_delta_inputs(&mut action.deltas);
+        let recalc = if precision_changed
+            || action
+                .merges
+                .as_ref()
+                .is_some_and(|m| merge_needs_calculation(&self.wb, &self.doc.calc, m.iter_rects()))
+        {
             RecalcScope::Full
+        } else if !matches!(recalc, RecalcScope::Full)
+            && action.deltas.iter().any(|d| {
+                if d.before_style == d.after_style {
+                    return false;
+                }
+                let old = self.wb.styles.get(d.before_style);
+                let new = self.wb.styles.get(d.after_style);
+                old.format != new.format || old.locked != new.locked
+            })
+        {
+            with_style_readers(&self.wb, &self.doc.calc, recalc)
         } else {
             recalc
         };

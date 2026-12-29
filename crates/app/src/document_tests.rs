@@ -7746,7 +7746,7 @@ fn closing_tab_with_studio_pending_undo_does_not_contaminate_new_blank_workbook(
     app_chart.set_canvas_focus(CanvasFocus::Chart(0));
     app_chart.open_non_ai_sidebar(RightSidebarSlot::ChartStudio);
     app_chart.chart_studio.pending_undo =
-        Some((0, "调整图表样式".into(), before_charts, Vec::new()));
+        Some((0, "调整图表样式".into(), before_charts));
 
     app_chart.force_close_tab(0);
     assert!(

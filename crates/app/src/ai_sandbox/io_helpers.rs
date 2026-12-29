@@ -2177,11 +2177,16 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
     let src_sh = src_wb.sheet(sheet_idx);
     let sheet_name = src_sh.name.clone();
 
-    let mut out_wb = Workbook::new_blank();
+    let mut out_wb = if values_only {
+        let mut out = Workbook::new_blank();
+        out.date_system = src_wb.date_system;
+        out.compatibility_version = src_wb.compatibility_version;
+        out.precision_as_displayed = src_wb.precision_as_displayed;
+        out
+    } else {
+        sheetcore::sheet_manage::blank_formula_projection(src_wb)
+    };
     out_wb.styles = src_wb.styles.clone();
-    out_wb.date_system = src_wb.date_system;
-    out_wb.compatibility_version = src_wb.compatibility_version;
-    out_wb.precision_as_displayed = src_wb.precision_as_displayed;
     out_wb.encryption = src_wb
         .encryption
         .as_ref()

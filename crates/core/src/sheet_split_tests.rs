@@ -750,3 +750,119 @@ fn split_throughput() {
         .unwrap();
     println!("export {} files: {:?}", parts.len(), t.elapsed());
 }
+
+#[test]
+fn split_footer_uses_source_epoch_before_first_cache() {
+    use crate::{Cell, Value, Workbook, formula, model::DateSystem, xlsx};
+    use std::io::Read;
+    for ds in [DateSystem::D1900, DateSystem::D1904] {
+        for boundary in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = Workbook::new_blank();
+            w.date_system = ds;
+            let data: &[(&str, f64)] = if boundary {
+                &[("A", 366.), ("B", 367.)]
+            } else {
+                &[("A", 2800.), ("B", 2801.), ("A", 2802.)]
+            };
+            let text = |s: &str| Cell {
+                value: Value::text(s),
+                formula: None,
+            };
+            let s = w.sheet_mut(0);
+            s.set(0, 0, text("部门"));
+            s.set(0, 1, text("日期"));
+            for (i, &(group, n)) in data.iter().enumerate() {
+                s.set(i as u32 + 1, 0, text(group));
+                s.set(
+                    i as u32 + 1,
+                    1,
+                    Cell {
+                        value: Value::Number(n),
+                        formula: None,
+                    },
+                );
+            }
+            let last = data.len() as u32 + 1;
+            s.set(last, 0, text("合计"));
+            s.set(
+                last,
+                1,
+                Cell {
+                    formula: Some(format!("=YEAR(MAX(B2:B{last}))").into()),
+                    value: Value::Empty,
+                },
+            );
+            formula::recalc_all_force(&mut w);
+            let start = dir.path().join("start.xlsx");
+            xlsx::save_atomic(&start, &w).unwrap();
+            let (w, src) = prepare_source(xlsx::load(&start).unwrap(), 0, true);
+            let req = SplitRequest {
+                layout: detect_layout(&src, (0, 0)).unwrap(),
+                by: SplitBy::Columns(vec![SplitKey {
+                    col: 0,
+                    part: DatePart::Value,
+                }]),
+                blanks: BlankKeys::Separate,
+                skip_totals: true,
+                visible_only: false,
+                keep_titles: true,
+                keep_formulas: false,
+                keep_footer: true,
+            };
+            let ctl = SplitControl::default();
+            let plan = plan_split(&src, &w.styles, w.date_system, &req, &ctl).unwrap();
+            assert_eq!(plan.groups.len(), 2);
+            assert_eq!(plan.footer_rows, 1);
+            let parts = name_parts(&plan, &[0, 1], "{组名}", &src.name, &mut Default::default());
+            let stems = ["a".to_owned(), "b".to_owned()];
+            export_files(&w, &src, &plan, &parts, &stems, dir.path(), &ctl).unwrap();
+            for (i, stem) in stems.iter().enumerate() {
+                let first = match plan.groups[i].label.as_str() {
+                    "A" => true,
+                    "B" => false,
+                    other => panic!("unexpected group: {other}"),
+                };
+                let expected = match (boundary, ds) {
+                    (true, DateSystem::D1900) => {
+                        if first {
+                            1900.
+                        } else {
+                            1901.
+                        }
+                    }
+                    (true, DateSystem::D1904) => 1905.,
+                    (false, DateSystem::D1900) => 1907.,
+                    (false, DateSystem::D1904) => 1911.,
+                };
+                let path = dir.path().join(format!("{stem}.xlsx"));
+                let row = plan.group_rows(i).len() as u32 + 1;
+                let address = format!("B{}", row + 1);
+                let mut xml = String::new();
+                let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+                z.by_name("xl/worksheets/sheet1.xml")
+                    .unwrap()
+                    .read_to_string(&mut xml)
+                    .unwrap();
+                let doc = roxmltree::Document::parse(&xml).unwrap();
+                let c = doc
+                    .descendants()
+                    .find(|n| n.has_tag_name("c") && n.attribute("r") == Some(address.as_str()))
+                    .unwrap();
+                assert!(c.children().any(|n| n.has_tag_name("f")));
+                let raw = c
+                    .children()
+                    .find(|n| n.has_tag_name("v"))
+                    .unwrap()
+                    .text()
+                    .unwrap();
+                assert_eq!(raw.parse::<f64>().unwrap(), expected, "{ds:?} {address}");
+                let mut read = xlsx::load(&path).unwrap();
+                assert_eq!(read.date_system, ds);
+                assert_eq!(read.sheet(0).value(row, 1), Value::Number(expected));
+                formula::recalc_all_force(&mut read);
+                assert_eq!(read.sheet(0).value(row, 1), Value::Number(expected));
+            }
+        }
+    }
+}

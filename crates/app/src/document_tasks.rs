@@ -275,6 +275,7 @@ struct OpenSheetBaselineFp {
     hidden_rows_rev: u64,
     hidden_rows_user_rev: u64,
     display_style_rev: u64,
+    merges_rev: u64,
 }
 
 impl OpenBaselineFingerprint {
@@ -311,6 +312,7 @@ impl OpenBaselineFingerprint {
                     hidden_rows_rev: sh.hidden_rows.revision(),
                     hidden_rows_user_rev: sh.hidden_rows_user.revision(),
                     display_style_rev: sh.display_style_revision(),
+                    merges_rev: sh.merges_revision(),
                 }
             })
             .collect();
@@ -350,8 +352,13 @@ impl OpenBaselineFingerprint {
                 && a.arrays_hash == b.arrays_hash
                 && a.hidden_rows_rev == b.hidden_rows_rev
                 && a.hidden_rows_user_rev == b.hidden_rows_user_rev
-                && (!live.precision_as_displayed || a.display_style_rev == b.display_style_rev)
-        })
+                && a.merges_rev == b.merges_rev
+        }) && (self
+            .sheets
+            .iter()
+            .zip(&cur.sheets)
+            .all(|(a, b)| a.display_style_rev == b.display_style_rev)
+            || !style_may_change_cached_results(live))
     }
 }
 
@@ -1041,13 +1048,18 @@ fn sheet_calc_is_self_contained(
     if !sheet.has_formulas() {
         return true;
     }
+    // Without a dependency proof a bare table name (SUM(SalesTbl))
+    // is as capable of reading another sheet as a structured reference.
+    if other_sheets_have_tables {
+        return false;
+    }
     for (_, view) in sheet.formula_cells() {
         if *remaining == 0 {
             return false;
         }
         *remaining -= 1;
         let Some(fref) = view.formula_ref() else { continue };
-        if fref.contains_bang() || (other_sheets_have_tables && fref.has_bracket()) {
+        if fref.contains_bang() {
             return false;
         }
         let has_indirect = match fref {
@@ -1122,8 +1134,17 @@ impl CalculatedSnapshot {
             && live.names == calc.names
             && live.calc_manual == calc.calc_manual
             && live.precision_as_displayed == calc.precision_as_displayed
-            && (!live.precision_as_displayed || live.sheets.iter().zip(&calc.sheets)
-                .all(|(l, s)| l.display_style_revision() == s.display_style_revision()))
+            && (live
+                .sheets
+                .iter()
+                .zip(&calc.sheets)
+                .all(|(l, s)| l.display_style_revision() == s.display_style_revision())
+                || !style_may_change_cached_results(live))
+            && live
+                .sheets
+                .iter()
+                .zip(&calc.sheets)
+                .all(|(l, s)| l.merges_revision() == s.merges_revision())
             && live.calc_iterate == calc.calc_iterate
             && live.calc_max_iterations == calc.calc_max_iterations
             && live.calc_max_change == calc.calc_max_change
@@ -1272,11 +1293,18 @@ impl CalculatedSnapshot {
         // 1) Adopt completely untouched sheets (either self-contained, or untainted by the
         //    concurrent-edit closure — including cross-sheet refs, defined names and spills!)
         let mut adopted_full = vec![false; live.sheets.len()];
-        let allow_self_contained = live.names.is_empty() && !live.calc_iterate;
+        // A known tainted closure wins over textual self-containment. Visit
+        // the remaining formula slabs below instead of installing the sheet.
+        let allow_self_contained =
+            partial_plan.is_none() && live.names.is_empty() && !live.calc_iterate;
         let mut remaining = PARTIAL_CACHE_CELL_LIMIT;
         if allow_self_contained || untainted_sheets.is_some() {
             let table_sheet_count = if allow_self_contained {
-                live.sheets.iter().filter(|s| !s.tables.is_empty()).count()
+                live.sheets
+                    .iter()
+                    .zip(&calc.sheets)
+                    .filter(|(s, old)| !s.tables.is_empty() || !old.tables.is_empty())
+                    .count()
             } else {
                 0
             };
@@ -1295,7 +1323,7 @@ impl CalculatedSnapshot {
                     if !allow_self_contained {
                         false
                     } else {
-                        let other_sheets_have_tables = if sheet.tables.is_empty() {
+                        let other_sheets_have_tables = if sheet.tables.is_empty() && result.tables.is_empty() {
                             table_sheet_count > 0
                         } else {
                             table_sheet_count > 1
@@ -2276,6 +2304,26 @@ pub(crate) fn formula_mentions_env(f: &str) -> bool {
         i = open + 1;
     }
     false
+}
+
+/// Used only with different style revisions or without a trusted index.
+/// A positive answer forbids adopting the previous cache. Avoid a synchronous
+/// full formula scan while an older worker or its dependency index is pending.
+pub(crate) fn style_may_change_cached_results(wb: &Workbook) -> bool {
+    if wb.precision_as_displayed {
+        return true;
+    }
+    let mut budget = 1024usize;
+    for s in &wb.sheets {
+        let Some(left) = budget.checked_sub(s.formula_count()) else {
+            return true;
+        };
+        budget = left;
+    }
+    if budget == 1024 {
+        return false;
+    }
+    wb.names.len() > budget || workbook_has_env_formula(wb)
 }
 
 pub(crate) fn workbook_has_env_formula(wb: &Workbook) -> bool {

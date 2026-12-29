@@ -76,6 +76,73 @@ fn full_overlay_disambiguates_removed_native_map_missing_field_and_wrong_package
 }
 
 #[test]
+fn native_successor_denial_stashes_only_unsent_normal_cell_in_original_room() {
+    use crate::net::NetEvent;
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::sync::{Op, ValueWire, negotiate_with_current};
+
+    let env = TestEnv::new("vm05-legacy-successor");
+    env.sc("SC_AUTO_SHARE", "0");
+    let file = env.path("shared.xlsx");
+    let seed = vm05::source(&file, Seed::Rows);
+    let mut encoded = serde_json::to_value(CellShiftOverlay::capture(&seed)).unwrap();
+    let sheets = encoded["sheets"].as_array_mut().unwrap();
+    for sh in sheets {
+        assert!(sh.as_object_mut().unwrap().remove("native_vm").is_some());
+    }
+    let legacy: CellShiftOverlay = serde_json::from_value(encoded).unwrap();
+    assert!(legacy.wire_valid() && !legacy.has_native_state());
+    let (mut host, mut guest, _) =
+        super::connect_native_room(seed, "Grid.xlsx", Some(file.clone()));
+    let uid = guest.doc_uid;
+    let room = guest.doc.collab.shift_intro.room_id.clone();
+    assert!(!room.is_empty() && guest.is_shared_client_source());
+    let n = guest.net.as_ref().unwrap();
+    let start = n.acked_op_ts().max(guest.doc.collab.peer.as_ref().unwrap().clock) + 100;
+    // Real current-generation join above. Model exactly two pending sort rows, an
+    // ordinary outside cell and the delivery of a legacy successor's introduction.
+    for (i, (row, num)) in [(0, 10.), (1, 20.), (4, 77.)].into_iter().enumerate() {
+        let peer = guest.doc.collab.peer.as_mut().unwrap();
+        assert!(peer.apply(Op {
+            site: peer.site, sheet: 0, row, col: 1, ts: start + i as u64,
+            value: ValueWire::Number(num), formula: None,
+        }));
+        guest.wb.fixture_sheet_mut(0).set(row, 1, cell_num(num));
+    }
+    guest.wb.dirty = true;
+    guest.net.as_mut().unwrap().resume_sort_clocks(vec![(start, start + 2)]);
+    let post = |g: &mut crate::SheetApp, e| {
+        g.net.as_ref().unwrap().inject_event_for_test(e);
+        g.poll_net();
+    };
+    post(&mut guest, NetEvent::Disconnected("断开".into()));
+    post(&mut guest, NetEvent::Connected);
+    assert!(!guest.doc.collab.room_lost && !guest.doc.collab.joined_doc);
+    let old = negotiate_with_current(13, 13);
+    guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(old));
+    post(&mut guest, NetEvent::Welcome {
+        room_id: format!("{room}-successor"), peers: vec![], delta_sync: false, clock: 8,
+    });
+    post(&mut guest, NetEvent::ProtocolUpgradeNotice {
+        negotiation: old, message: "第 13 代".into(),
+    });
+    post(&mut guest, NetEvent::CellShiftOverlay { seq: 0, overlay: std::sync::Arc::new(legacy) });
+    post(&mut guest, NetEvent::SnapshotDone);
+    assert!(guest.net.is_none() && guest.wb.dirty);
+    assert!(guest.status.contains(crate::net::UNCONFIRMED_NATIVE_SOURCE), "{}", guest.status);
+    assert_eq!(vm05::rgb(&file, &guest.wb, 0, 0, 0), vm05::rgb_for(0));
+    assert_eq!(guest.wb.sheet(0).value(4, 1), Value::Number(77.));
+    let (owner, ops) = guest.doc.collab.rejoin_outbox.as_ref().expect("retain the ordinary cell");
+    assert_eq!(*owner, uid);
+    assert_eq!(ops.len(), 1);
+    assert_eq!((ops[0].row, ops[0].col, ops[0].ts), (4, 1, start + 2));
+    assert!(matches!(&ops[0].value, ValueWire::Number(v) if *v == 77.));
+    assert_eq!(guest.doc.collab.rejoin_outbox_meta.as_ref().unwrap().coord.room_id, room);
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn full_join_with_different_picture_bytes_keeps_the_guest_original_and_history() {
     let env = TestEnv::new("vm05-before-welcome");
     env.sc("SC_AUTO_SHARE", "0");

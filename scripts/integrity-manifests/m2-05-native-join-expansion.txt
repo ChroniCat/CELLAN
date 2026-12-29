@@ -1,0 +1,1 @@
+app-bin collaboration::peer_equality_b3_tests::native_guard_tests::native_successor_denial_stashes_only_unsent_normal_cell_in_original_room

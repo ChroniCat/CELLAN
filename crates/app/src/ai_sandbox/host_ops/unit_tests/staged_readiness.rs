@@ -217,3 +217,142 @@ fn manual_bridge_keeps_cached_values_and_exposes_the_updated_input() {
     assert!(bridge.working_wb.calc_manual && app.wb.calc_manual);
     assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(2.));
 }
+
+#[cfg(test)]
+fn projection_fixture(cycle: bool) -> (sheetcore::Workbook, [f64; 2]) {
+    let mut w = sheetcore::Workbook::new_blank();
+    w.fixture_sheet_mut(0).name = "Report".into();
+    let (fx, expected) = if cycle {
+        w.calc_iterate = true;
+        w.calc_max_iterations = 200;
+        w.calc_max_change = 1e-9;
+        (["=B1+1", "=A1/2"], [2., 1.])
+    } else {
+        w.precision_as_displayed = true;
+        let fmt = w.styles.intern(sheetcore::style::CellStyle {
+            format: "0.00".into(),
+            ..Default::default()
+        });
+        w.fixture_sheet_mut(0).set_style(0, 0, fmt);
+        (["=100/3", "=A1*3"], [33.33, 99.99])
+    };
+    for (c, f) in fx.into_iter().enumerate() {
+        w.fixture_sheet_mut(0).set(
+            0,
+            c as u32,
+            Cell {
+                formula: Some(f.into()),
+                value: Value::Empty,
+            },
+        );
+    }
+    formula::recalc_all_force(&mut w);
+    (w, expected)
+}
+
+#[cfg(test)]
+fn assert_projection(w: &sheetcore::Workbook, values: bool, expected: [f64; 2]) {
+    for (c, n) in expected.into_iter().enumerate() {
+        assert_eq!(w.sheet(0).formula_of(0, c as u32).is_none(), values);
+        let raw = w.sheet(0).value(0, c as u32);
+        assert!(
+            matches!(raw, Value::Number(v) if (v - n).abs() < 1e-8),
+            "{c} {raw:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+fn projection_roundtrips(via_bridge: bool) {
+    use sheetcore::sheet_manage::{
+        ExportContentMode, ExportControl, ExportFileEntry, export_worksheets_to_folder,
+    };
+    let env = TestEnv::new("m2-projection-calculation");
+    for cycle in [true, false] {
+        let (w, expected) = projection_fixture(cycle);
+        assert_projection(&w, false, expected);
+        for values in [false, true] {
+            let key = format!(
+                "{}-{}-{}",
+                if via_bridge { 879 } else { 466 },
+                if cycle { "iter" } else { "display" },
+                if values { "values" } else { "fx" }
+            );
+            let dir = env.path(&key);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = if via_bridge {
+                let mut b = WorkbookBridge::from_workbook(
+                    &w,
+                    0,
+                    &[],
+                    Some(OutputDirSpec::new(dir.clone())),
+                )
+                .unwrap();
+                let reply = unwrap_ok(b.handle_call(req(
+                    "export_filtered_xlsx",
+                    vec![json!("one.xlsx"), json!([1])],
+                    vec![("header_rows", json!(0)), ("values_only", json!(values))],
+                )));
+                assert_eq!(reply["rows"], 1);
+                dir.join("one.xlsx")
+            } else {
+                let mut book = w.clone();
+                book.sheets.insert(0, sheetcore::Sheet::new("Data"));
+                let entry = ExportFileEntry {
+                    index: 1,
+                    identity: book.sheets[1].identity(),
+                    sheet_name: "Report".into(),
+                    file_stem: "Report".into(),
+                    file_name: "Report.xlsx".into(),
+                };
+                let mode = if values {
+                    ExportContentMode::ValuesOnly
+                } else {
+                    ExportContentMode::PreserveFormulas
+                };
+                export_worksheets_to_folder(
+                    book,
+                    &[entry],
+                    mode,
+                    true,
+                    &dir,
+                    "out",
+                    &ExportControl::default(),
+                )
+                .unwrap()
+                .join("Report.xlsx")
+            };
+            let mut result = xlsx::load(&path).unwrap();
+            assert_eq!(result.sheets.len(), 1);
+            assert_projection(&result, values, expected);
+            let settings = (
+                result.calc_iterate,
+                result.calc_max_iterations,
+                result.calc_max_change,
+                result.precision_as_displayed,
+            );
+            formula::recalc_all_force(&mut result);
+            assert_projection(&result, values, expected);
+            if !values {
+                if cycle {
+                    assert!(settings.0);
+                    assert_eq!((settings.1, settings.2), (200, 1e-9));
+                } else {
+                    assert!(settings.3);
+                }
+            }
+            assert_projection(&w, false, expected);
+            env.retain_xlsx(&key, &path);
+        }
+    }
+}
+
+#[test]
+fn sheet_export_keeps_iteration_and_display_precision_after_forced_recalc() {
+    projection_roundtrips(false);
+}
+
+#[test]
+fn filtered_projection_keeps_source_calculation_contract_or_values_only() {
+    projection_roundtrips(true);
+}

@@ -1638,25 +1638,6 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-/// RAII guard propagating `ctx.now_snapshot` into each pool worker and restoring the previous
-/// thread-local snapshot on normal exit or unwind.
-struct NowSnapshotGuard(Option<f64>);
-
-impl NowSnapshotGuard {
-    #[inline]
-    fn enter(val: Option<f64>) -> Self {
-        let prev = super::functions::now_snapshot();
-        super::functions::set_now_snapshot(val);
-        Self(prev)
-    }
-}
-
-impl Drop for NowSnapshotGuard {
-    fn drop(&mut self) {
-        super::functions::set_now_snapshot(self.0);
-    }
-}
-
 /// RAII guard isolating each worker's thread-local cycle state and merging any newly encountered
 /// cycle cells/heads/hits back into the caller thread after `pool::run_parallel` finishes.
 struct WorkerCycleGuard<'a> {
@@ -1844,7 +1825,7 @@ fn evaluate_with_workers<'a>(
             is_active: false,
         };
         let _cycle_guard = WorkerCycleGuard::enter(&merged_cycles);
-        let _now_guard = NowSnapshotGuard::enter(ctx.now_snapshot);
+        let _clock = super::TlsCtxGuard::enter(ctx);
         super::functions::with_date_system(ctx.date_system, || {
         let mut calc = Calc::new_worker(wb, ctx, scope, Some(shared_ref));
         calc.fast_scope = fast_scope_ref;

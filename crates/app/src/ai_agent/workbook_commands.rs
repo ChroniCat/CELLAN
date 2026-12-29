@@ -84,9 +84,11 @@ fn native_consent_needed(app: &SheetApp) -> bool {
 }
 
 fn structural_examples(
-    sheet: &sheetcore::Sheet,
+    wb: &sheetcore::Workbook,
+    si: usize,
     op: &Structural,
 ) -> Vec<(u32, u32, String, String)> {
+    let sheet = wb.sheet(si);
     let (row_axis, deleting, at, count) = match *op {
         Structural::InsertRows { at, n } => (true, false, at, n),
         Structural::DeleteRows { at, n } => (true, true, at, n),
@@ -101,7 +103,7 @@ fn structural_examples(
     sheet
         .iter_rect_views(area)
         .take(12)
-        .map(|(cell, data)| {
+        .map(|(cell, _)| {
             let index = if row_axis { cell.row } else { cell.col };
             let from = if deleting {
                 index
@@ -110,7 +112,11 @@ fn structural_examples(
             } else {
                 index.checked_sub(count).filter(|&i| i >= at)
             };
-            let before: String = data.value().display().chars().take(120).collect();
+            let before = wb
+                .display_cell(si, cell.row, cell.col)
+                .chars()
+                .take(120)
+                .collect::<String>();
             let after = match from {
                 Some(i) => {
                     let (r, c) = if row_axis {
@@ -118,7 +124,7 @@ fn structural_examples(
                     } else {
                         (cell.row, i)
                     };
-                    let value = sheet.value(r, c).display();
+                    let value = wb.display_cell(si, r, c);
                     let value = if value.is_empty() {
                         "空白".to_owned()
                     } else {
@@ -346,7 +352,7 @@ impl Plan {
             range_label((r1, c1), (r2, c2))
         );
         let mut cells = if let Command::Structure(op) = &self.command {
-            structural_examples(app.wb.sheet(self.sheet), op)
+            structural_examples(&app.wb, self.sheet, op)
         } else {
             Vec::new()
         };

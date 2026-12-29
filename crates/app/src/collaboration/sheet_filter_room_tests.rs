@@ -1448,3 +1448,79 @@ fn collab_sheet_filter_expanded_duplicates_user_hidden_and_color_clear_converge_
     guest.leave_session();
     host.leave_session();
 }
+
+#[test]
+fn gen14_ordinary_offline_filter_history_ends_at_host_start_and_room_redo_keeps_seconds() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::sort_filter::{DateClock, DateGroupItem};
+
+    fn filter(app: &mut SheetApp, f: Filter) {
+        let range = f.range;
+        let dirty = app.wb.sheet(0).filter_dirty;
+        let (before, hidden, _) = app.wb.apply_filter_for_range(0, range, Some(f)).unwrap();
+        assert!(app.record_filter_undo_for_range(
+            "Time filter", before, hidden, dirty, false, range), "{}", app.status);
+    }
+    fn at_expected_time(a: &SheetApp) -> bool {
+        let sh = a.wb.sheet(0);
+        sh.ordinary_filter().and_then(|f| f.date_groups.get(&2))
+            .and_then(|v| v.first()).is_some_and(|g| g.clock == DateClock::Second(9, 0, 30))
+            && !sh.hidden_rows.contains(&1)
+            && (2..=5).all(|r| sh.hidden_rows.contains(&r))
+            && sh.value(8, 1) == Value::Number(100.0)
+    }
+    let env = crate::test_env::TestEnv::new("m2-room-filter-time-host-start");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let file = env.path("time.xlsx");
+    let mut wb = make_filter_workbook();
+    let style = wb.styles.intern(CellStyle {
+        format: "yyyy-mm-dd hh:mm:ss".into(), ..Default::default()
+    });
+    let sh = wb.fixture_sheet_mut(0);
+    for (r, seconds) in [(1, 32430.0), (2, 32440.0), (3, 34200.0), (4, 54000.0), (5, 118830.0)] {
+        sh.set(r, 2, cell_num(45292.0 + seconds / 86400.0));
+        sh.set_style(r, 2, style);
+    }
+    sheetcore::xlsx::save_atomic(&file, &wb).unwrap();
+    let mut host = make_app_with_wb(sheetcore::xlsx::load(&file).unwrap(), "TimeHost");
+    let mut f = Filter::new(0, 0, 5, 2);
+    f.date_groups.insert(2, vec![DateGroupItem {
+        year: 2024, month: Some(1), day: Some(1), clock: DateClock::Second(9, 0, 30),
+    }]);
+    filter(&mut host, f.clone());
+    assert!(at_expected_time(&host));
+    assert!(host.apply_undo(false));
+    assert!(host.undo.top_redo_id().is_some());
+    assert!(host.wb.sheet(0).ordinary_filter().is_none());
+    host.start_host();
+    let info = session_lock::read(&file).expect("host lock card");
+    assert!(host.net.as_ref().unwrap().supports_filter_time());
+    assert!(host.undo.top_redo_id().is_none(), "do not carry an ordinary local step into a room");
+    let wm = host.net.as_ref().unwrap().current_watermark_cursor().unwrap();
+    assert!(!host.apply_undo(true));
+    assert_eq!(host.net.as_ref().unwrap().current_watermark_cursor(), Some(wm));
+    assert!(host.wb.sheet(0).ordinary_filter().is_none());
+
+    let mut guest = make_app_with_wb(sheetcore::xlsx::load(&file).unwrap(), "TimeGuest");
+    guest.join_lock(&info);
+    poll_until(&mut [&mut host, &mut guest], "both peers negotiated filter time", |p| {
+        p[1].doc.collab.joined_doc && !p[1].doc.collab.in_snapshot
+            && p.iter().all(|a| a.net.as_ref().is_some_and(|n| n.supports_filter_time()))
+    });
+    filter(&mut guest, f);
+    poll_until(&mut [&mut host, &mut guest], "filter down to the second", |p| {
+        p.iter().all(|a| at_expected_time(a))
+    });
+    assert!(guest.apply_undo(false), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "full day visible after undo", |p| {
+        p.iter().all(|a| {
+            let sh = a.wb.sheet(0);
+            sh.ordinary_filter().is_none() && (1..=5).all(|r| !sh.hidden_rows.contains(&r))
+                && sh.value(8, 1) == Value::Number(1500.0)
+        })
+    });
+    assert!(guest.apply_undo(true), "{}", guest.status);
+    poll_until(&mut [&mut host, &mut guest], "redo keeps second and subtotal", |p| {
+        p.iter().all(|a| at_expected_time(a))
+    });
+}

@@ -1521,11 +1521,15 @@ fn search_baseline_refresh_shares_one_budget() {
     let mut app = SheetApp::new_with_context(&ctx, None);
     app.wb.sheet_mut(0).set(0, 0, number(42.));
     let sheet_id = app.wb.sheet(0).identity;
+    let date_system = app.wb.date_system;
+    let styles = app.wb.styles.clone();
     let obs = |hash: u64| RuntimeReadObs::Search {
         query: "42".into(),
         target_sheet_id: Some(sheet_id),
         prepared: PreparedSearchQuery::new("42"),
         cache: std::cell::RefCell::new(Some(SearchCacheState {
+            date_system,
+            styles: styles.clone(),
             entries: Vec::new(),
             stopped_early: false,
             cached_hash: hash,

@@ -726,6 +726,52 @@ fn find_sheet_slot(sheets: &[String], raw: &str) -> Option<usize> {
     None
 }
 
+/// External names use the referenced sheet's local definition, then
+/// the workbook definition. The definitions can be in any storage order.
+pub(crate) fn scoped_external_name<'a>(
+    definitions: &'a [(String, Option<usize>, String)],
+    slot: Option<usize>,
+    name: &str,
+) -> Option<&'a (String, Option<usize>, String)> {
+    let mut global = None;
+    for entry in definitions {
+        if entry.1.is_some() && entry.1 != slot {
+            continue;
+        }
+        if !crate::path_norm::eq_nfc_case_insensitive(&entry.0, name) {
+            continue;
+        }
+        if entry.1 == slot {
+            return Some(entry);
+        }
+        if global.is_none() {
+            global = Some(entry);
+        }
+    }
+    global
+}
+
+fn named_slot(sheets: &[String], name: &str) -> Option<usize> {
+    if sheets.is_empty() {
+        Some(0)
+    } else {
+        find_sheet_slot(sheets, name)
+    }
+}
+
+fn filtered_name<'a>(
+    sheets: &[String],
+    definitions: &'a [(String, Option<usize>, String)],
+    sheet: Option<&str>,
+    name: &str,
+) -> Option<&'a (String, Option<usize>, String)> {
+    let slot = match sheet {
+        Some(sh) => Some(named_slot(sheets, sh)?),
+        None => None,
+    };
+    scoped_external_name(definitions, slot, name)
+}
+
 fn clean_sheet_key(name: Option<&str>) -> String {
     match name {
         None => String::new(),
@@ -866,30 +912,7 @@ impl BookFilter {
             let (scope_sh, nm_lower) = expanded.names[idx].clone();
             idx += 1;
             guard += 1;
-            let want_slot = scope_sh.as_deref().and_then(|sh| {
-                if sheets.is_empty() {
-                    Some(0)
-                } else {
-                    find_sheet_slot(sheets, sh)
-                }
-            });
-            let found = if let Some(slot) = want_slot {
-                defined_names
-                    .iter()
-                    .find(|(nm, s, _)| {
-                        crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower)
-                            && *s == Some(slot)
-                    })
-                    .or_else(|| {
-                        defined_names.iter().find(|(nm, s, _)| {
-                            crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower) && s.is_none()
-                        })
-                    })
-            } else {
-                defined_names.iter().find(|(nm, s, _)| {
-                    crate::path_norm::eq_nfc_case_insensitive(nm, &nm_lower) && s.is_none()
-                })
-            };
+            let found = filtered_name(sheets, defined_names, scope_sh.as_deref(), &nm_lower);
             if let Some((_, def_slot, refers)) = found {
                 let body = refers.trim().trim_start_matches('=');
                 if !body.is_empty() {
@@ -1962,27 +1985,34 @@ pub fn link_differs_on_filter(
     new_vals: &BTreeMap<(usize, u32, u32), Value>,
     new_dnames: &[(String, Option<usize>, String)],
 ) -> bool {
+    // Legacy callers cannot distinguish missing metadata from an empty list.
+    snapshot_differs_on_filter(
+        link,
+        bf,
+        new_sheets,
+        new_vals,
+        (!new_dnames.is_empty()).then_some(new_dnames),
+    )
+}
+
+/// None means that the source did not supply a name table. Some(&[]) is an
+/// observed empty list, including deletion of the last referenced name.
+pub fn snapshot_differs_on_filter(
+    link: &ExternalBook,
+    bf: &BookFilter,
+    new_sheets: &[String],
+    new_vals: &BTreeMap<(usize, u32, u32), Value>,
+    names: Option<&[(String, Option<usize>, String)]>,
+) -> bool {
     if !bf.any_ref {
         return false;
     }
-    let effective_dnames = if new_dnames.is_empty() {
-        link.defined_names.as_slice()
-    } else {
-        new_dnames
-    };
-    // 检查被引用的外部名称定义是否变化
-    if !bf.names.is_empty() && !new_dnames.is_empty() {
-        for (_, nm_lower) in &bf.names {
-            let old_def = link
-                .defined_names
-                .iter()
-                .find(|(n, _, _)| crate::path_norm::eq_nfc_case_insensitive(n, nm_lower));
-            let new_def = new_dnames
-                .iter()
-                .find(|(n, _, _)| crate::path_norm::eq_nfc_case_insensitive(n, nm_lower));
-            if old_def != new_def {
-                return true;
-            }
+    let effective_dnames = names.unwrap_or(&link.defined_names);
+    for (scope, name) in &bf.names {
+        let old = filtered_name(&link.sheets, &link.defined_names, scope.as_deref(), name);
+        let new = filtered_name(new_sheets, effective_dnames, scope.as_deref(), name);
+        if old != new {
+            return true;
         }
     }
     // 三维引用需要感知首尾之间工作表增删或重排（如 SHEETS([1]First:Third!A1)）
@@ -2547,10 +2577,12 @@ pub fn refresh(wb: &mut Workbook) -> RefreshReport {
             continue;
         };
         let bf_opt = filters.get(i).filter(|bf| bf.any_ref);
-        match load_sheet_values_filtered(&path, &mut link.sheets, bf_opt) {
+        let mut new_sheets = link.sheets.clone();
+        match load_sheet_values_filtered(&path, &mut new_sheets, bf_opt) {
             Ok((vals, dnames)) => {
+                link.sheets = new_sheets;
                 link.cache = ExternalCache::from_map(vals);
-                if !dnames.is_empty() {
+                if let Some(dnames) = dnames {
                     link.defined_names = dnames;
                 }
                 link.refreshed = true;
@@ -2665,6 +2697,20 @@ pub fn load_link_snapshot_filtered(
     Vec<String>,
     BTreeMap<(usize, u32, u32), Value>,
     Vec<(String, Option<usize>, String)>,
+)> {
+    let (sheets, values, names) = read_link_projection(path, prev_sheets, filter)?;
+    Ok((sheets, values, names.unwrap_or_default()))
+}
+
+/// Preserve name provenance across the background worker boundary.
+pub fn read_link_projection(
+    path: &Path,
+    prev_sheets: &[String],
+    filter: Option<&BookFilter>,
+) -> Result<(
+    Vec<String>,
+    BTreeMap<(usize, u32, u32), Value>,
+    Option<Vec<(String, Option<usize>, String)>>,
 )> {
     let mut sheets = prev_sheets.to_vec();
     let (vals, dnames) = load_sheet_values_filtered(path, &mut sheets, filter)?;
@@ -2861,12 +2907,13 @@ pub fn refresh_auto_safe(wb: &mut Workbook) -> (RefreshReport, Vec<String>, usiz
         let mut new_sheets = link.sheets.clone();
         match load_sheet_values_filtered(&path, &mut new_sheets, Some(bf)) {
             Ok((vals, dnames)) => {
-                let diff = link_differs_on_filter(link, bf, &new_sheets, &vals, &dnames);
+                let diff =
+                    snapshot_differs_on_filter(link, bf, &new_sheets, &vals, dnames.as_deref());
                 link.sheets = new_sheets;
                 if diff {
                     let lbl = label(link);
                     link.cache = ExternalCache::from_map(vals);
-                    if !dnames.is_empty() {
+                    if let Some(dnames) = dnames {
                         link.defined_names = dnames;
                     }
                     link.refreshed = true;
@@ -2875,7 +2922,9 @@ pub fn refresh_auto_safe(wb: &mut Workbook) -> (RefreshReport, Vec<String>, usiz
                     if link.cache.len() > vals.len() {
                         link.cache = ExternalCache::from_map(vals);
                     }
-                    if link.defined_names.is_empty() && !dnames.is_empty() {
+                    if link.defined_names.is_empty()
+                        && let Some(dnames) = dnames
+                    {
                         link.defined_names = dnames;
                     }
                 }
@@ -2916,12 +2965,13 @@ pub fn refresh_with_hints(wb: &mut Workbook, hints: &[PathBuf]) -> (RefreshRepor
         let mut new_sheets = link.sheets.clone();
         match load_sheet_values_filtered(&path, &mut new_sheets, Some(bf)) {
             Ok((vals, dnames)) => {
-                let diff = link_differs_on_filter(link, bf, &new_sheets, &vals, &dnames);
+                let diff =
+                    snapshot_differs_on_filter(link, bf, &new_sheets, &vals, dnames.as_deref());
                 link.sheets = new_sheets;
                 if diff {
                     let lbl = label(link);
                     link.cache = ExternalCache::from_map(vals);
-                    if !dnames.is_empty() {
+                    if let Some(dnames) = dnames {
                         link.defined_names = dnames;
                     }
                     link.refreshed = true;
@@ -2931,7 +2981,9 @@ pub fn refresh_with_hints(wb: &mut Workbook, hints: &[PathBuf]) -> (RefreshRepor
                     if link.cache.len() > vals.len() {
                         link.cache = ExternalCache::from_map(vals);
                     }
-                    if link.defined_names.is_empty() && !dnames.is_empty() {
+                    if link.defined_names.is_empty()
+                        && let Some(dnames) = dnames
+                    {
                         link.defined_names = dnames;
                     }
                 }
@@ -3061,7 +3113,7 @@ struct OpenLinkSheet {
 /// The caller resets this on rebinding, including to a same-named document.
 pub struct OpenLinkSync {
     cache: std::sync::Weak<BTreeMap<(usize, u32, u32), Value>>,
-    filter: ResolvedFilter,
+    filter: Option<ResolvedFilter>,
     sheets: Vec<OpenLinkSheet>,
     source_had_names: bool,
 }
@@ -3094,7 +3146,13 @@ impl OpenLinkSync {
         if src.sheets.len() > MAX_OPEN_LINK_SHEETS
             || filter.by_slot.values().map(Vec::len).sum::<usize>() > MAX_OPEN_LINK_RECTS
         {
-            return None;
+            // Name deletion must survive the opt-out of the *cell* fast path.
+            return (!src.names.is_empty()).then(|| Self {
+                cache: std::sync::Weak::new(),
+                filter: None,
+                sheets: Vec::new(),
+                source_had_names: true,
+            });
         }
         let mut remaining = MAX_OPEN_LINK_SLABS;
         let mut sheets = Vec::new();
@@ -3113,7 +3171,7 @@ impl OpenLinkSync {
         }
         Some(Self {
             cache: std::sync::Arc::downgrade(&link.cache.0),
-            filter,
+            filter: Some(filter),
             sheets,
             source_had_names: !src.names.is_empty(),
         })
@@ -3129,7 +3187,7 @@ impl OpenLinkSync {
         src: &Workbook,
         filter: &ResolvedFilter,
     ) -> Option<bool> {
-        if self.filter != *filter
+        if self.filter.as_ref()? != filter
             || self.cache.as_ptr() != std::sync::Arc::as_ptr(&link.cache.0)
             || (!link.refreshed && link.cache.is_empty())
             || (filter.fallback_all && src.sheets.len() != self.sheets.len())
@@ -3747,11 +3805,18 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
     } else {
         None
     };
+    let dnames = {
+        let doc = roxmltree::Document::parse(&wb_xml).context("未能读取来源工作簿名称")?;
+        anyhow::ensure!(
+            doc.root_element().has_tag_name("workbook"),
+            "来源工作簿缺少工作簿声明"
+        );
+        crate::patch::defined_names_from_document(&doc).0
+    };
     let live_names = parse_ooxml_sheet_names(&wb_xml);
     if !live_names.is_empty() {
         *sheets = live_names.clone();
     }
-    let dnames = crate::patch::defined_names_xml(&wb_xml);
     if let Some(bf) = filter
         && !bf.any_ref
     {
@@ -3806,7 +3871,10 @@ fn load_sheet_values_filtered(
     path: &Path,
     sheets: &mut Vec<String>,
     filter: Option<&BookFilter>,
-) -> Result<(BTreeMap<(usize, u32, u32), Value>, Vec<(String, Option<usize>, String)>)> {
+) -> Result<(
+    BTreeMap<(usize, u32, u32), Value>,
+    Option<Vec<(String, Option<usize>, String)>>,
+)> {
     // Fast single-open-ZIP streaming path for OOXML `.xlsx`/`.xlsm` workbooks:
     // avoids `calamine::open_workbook_auto` (which opened the ZIP and parsed all of sharedStrings.xml
     // upfront) plus 3+S extra ZIP opens!
@@ -3816,7 +3884,8 @@ fn load_sheet_values_filtered(
     {
         #[cfg(test)]
         OOXML_LINK_ZIP_OPENS.with(|c| c.set(c.get() + 1));
-        return load_ooxml_sheet_values_filtered(&mut zip, sheets, filter);
+        return load_ooxml_sheet_values_filtered(&mut zip, sheets, filter)
+            .map(|(values, names)| (values, Some(names)));
     }
 
     // Non-OOXML fallback (.xls, .xlsb, .ods): preserve native calamine reader.
@@ -3837,7 +3906,7 @@ fn load_sheet_values_filtered(
     }
     if let Some(bf) = filter {
         if !bf.any_ref {
-            return Ok((BTreeMap::new(), dnames));
+            return Ok((BTreeMap::new(), (!dnames.is_empty()).then_some(dnames)));
         }
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
@@ -3873,7 +3942,7 @@ fn load_sheet_values_filtered(
             }
         }
     }
-    Ok((out, dnames))
+    Ok((out, (!dnames.is_empty()).then_some(dnames)))
 }
 
 fn data_to_value(d: &calamine::Data) -> Value {
@@ -3961,13 +4030,7 @@ pub fn resolve_book(wb: &Workbook, name: &str) -> Option<usize> {
 pub fn sheet_slot(link: &ExternalBook, name: Option<&str>) -> Option<usize> {
     match name {
         None => Some(0),
-        Some(n) => {
-            if link.sheets.is_empty() {
-                Some(0)
-            } else {
-                find_sheet_slot(&link.sheets, n)
-            }
-        }
+        Some(n) => named_slot(&link.sheets, n),
     }
 }
 
@@ -8883,5 +8946,228 @@ mod tests {
             parsed.cache.get(&(0, 0, 0)),
             Some(&Value::Text(nasty.into()))
         );
+    }
+}
+
+#[cfg(test)]
+mod external_name_edges {
+    use super::{ExternalBook, build_book_filters, refresh, refresh_auto_safe, sync_open_link};
+    use crate::{
+        Cell, Sheet, Value, Workbook,
+        formula::{ErrKind, recalc_all_force},
+        xlsx,
+    };
+
+    fn input(v: f64) -> Cell {
+        Cell {
+            value: Value::Number(v),
+            formula: None,
+        }
+    }
+
+    fn expr(s: &str) -> Cell {
+        Cell {
+            value: Value::Empty,
+            formula: Some(s.into()),
+        }
+    }
+
+    #[test]
+    fn refreshed_name_respects_sheet_scope_global_fallback_and_explicit_empty_source() {
+        for mode in ["south", "south_first", "fallback", "delete"] {
+            check_external_name(mode);
+        }
+    }
+
+    #[test]
+    fn deleting_the_last_external_name_is_an_observation_even_if_the_direct_cell_is_unchanged() {
+        for mode in ["last", "direct_changed"] {
+            check_external_name(mode);
+        }
+    }
+
+    fn check_external_name(mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prices.xlsx");
+        let other = dir.path().join("report.xlsx");
+        let last = matches!(mode, "last" | "direct_changed");
+        let mut source = Workbook::new_blank();
+        source.sheet_mut(0).name = "North".into();
+        source.sheets.push(Sheet::new("South"));
+        for sheet in &mut source.sheets {
+            sheet.set(0, 0, input(10.));
+        }
+        if last {
+            source.names.push(("Rate".into(), None, "70".into()));
+        } else {
+            source.names.push(("Rate".into(), Some(0), "40".into()));
+            source.names.push(("Rate".into(), Some(1), "70".into()));
+            if mode == "south_first" {
+                source.names.reverse();
+            }
+            if mode == "fallback" {
+                source.names.push(("Rate".into(), None, "10".into()));
+            }
+        }
+        source.names_dirty = true;
+        xlsx::save_atomic(&path, &source).unwrap();
+        let mut target = Workbook::new_blank();
+        target.path = Some(other.clone());
+        let mut link = ExternalBook {
+            index: 1,
+            part: "xl/externalLinks/externalLink1.xml".into(),
+            target: "prices.xlsx".into(),
+            sheets: vec!["North".into(), "South".into()],
+            defined_names: source.names.clone(),
+            refreshed: true,
+            ..Default::default()
+        };
+        link.cache.insert((1, 0, 0), Value::Number(10.));
+        target.links.push(link);
+        target.sheet_mut(0).set(
+            0,
+            0,
+            expr(if last {
+                "=[1]!Rate*10"
+            } else {
+                "=[1]South!Rate*10"
+            }),
+        );
+        target.sheet_mut(0).set(0, 1, expr("=[1]South!A1"));
+        recalc_all_force(&mut target);
+        assert_eq!(target.sheet(0).value(0, 0), Value::Number(700.));
+        assert_eq!(target.sheet(0).value(0, 1), Value::Number(10.));
+        if last {
+            source.names.clear();
+            if mode == "direct_changed" {
+                source.sheet_mut(1).set(0, 0, input(27.));
+            }
+        } else if matches!(mode, "fallback" | "delete") {
+            source.names.retain(|(_, scope, _)| *scope != Some(1));
+        } else {
+            source
+                .names
+                .iter_mut()
+                .find(|(_, scope, _)| *scope == Some(1))
+                .unwrap()
+                .2 = "95".into();
+        }
+        source.names_dirty = true;
+        xlsx::save_atomic(&path, &source).unwrap();
+        assert_eq!(xlsx::load(&path).unwrap().names, source.names);
+        let expected = match mode {
+            "south" | "south_first" => Value::Number(950.),
+            "fallback" => Value::Number(100.),
+            _ => Value::Error(ErrKind::Name),
+        };
+        for auto in [true, false] {
+            let mut w = target.clone();
+            if auto {
+                let (r, diff, skipped) = refresh_auto_safe(&mut w);
+                assert_eq!((r.ok, skipped), (1, 0));
+                assert_eq!(diff.len(), 1, "未识别来源定义变化 {mode}");
+                assert!(refresh_auto_safe(&mut w).1.is_empty(), "重复刷新应无变化");
+            } else {
+                assert_eq!(refresh(&mut w).ok, 1);
+            }
+            recalc_all_force(&mut w);
+            let check = |x: &Workbook| {
+                assert_eq!(x.sheet(0).value(0, 0), expected, "{mode} auto={auto}");
+                assert_eq!(
+                    x.sheet(0).value(0, 1),
+                    Value::Number(if mode == "direct_changed" { 27. } else { 10. })
+                );
+                if last {
+                    assert!(x.links[0].defined_names.is_empty());
+                }
+            };
+            check(&w);
+            xlsx::save_atomic(&other, &w).unwrap();
+            let mut read = xlsx::load(&other).unwrap();
+            check(&read);
+            recalc_all_force(&mut read);
+            check(&read);
+        }
+    }
+
+    #[test]
+    fn dropping_last_live_name_survives_snapshot_cutoff_without_breaking_imported_fallback() {
+        for n in [1, 256, 257] {
+            let mut src = Workbook::new_blank();
+            for i in 1..n {
+                src.sheets.push(Sheet::new(&format!("Page{i}")));
+            }
+            let mut w = Workbook::new_blank();
+            w.links.push(ExternalBook {
+                index: 1,
+                target: "prices.xlsx".into(),
+                defined_names: vec![("Rate".into(), None, "0.2".into())],
+                ..Default::default()
+            });
+            w.sheet_mut(0).set(0, 0, expr("=[1]!Rate*100"));
+            let mut prev = None;
+            let sync = |w: &mut Workbook, s: &Workbook, prior: &mut Option<super::OpenLinkSync>| {
+                let filter = build_book_filters(w);
+                let changed = sync_open_link(&mut w.links[0], s, &filter[0], prior);
+                recalc_all_force(w);
+                changed
+            };
+            let _ = sync(&mut w, &src, &mut prev);
+            assert_eq!(
+                w.sheet(0).value(0, 0),
+                Value::Number(20.),
+                "未知来源保留旧定义"
+            );
+            src.names.push(("Rate".into(), None, "0.3".into()));
+            assert!(sync(&mut w, &src, &mut prev));
+            assert_eq!(w.sheet(0).value(0, 0), Value::Number(30.));
+            src.names.clear();
+            assert!(sync(&mut w, &src, &mut prev), "{n}");
+            assert_eq!(w.sheet(0).value(0, 0), Value::Error(ErrKind::Name));
+            assert!(w.links[0].defined_names.is_empty());
+            assert!(!sync(&mut w, &src, &mut prev), "{n}");
+            assert_eq!(w.sheet(0).value(0, 0), Value::Error(ErrKind::Name));
+        }
+    }
+
+    #[test]
+    fn observed_definition_scope_ignores_unread_sheets_and_distinguishes_absence() {
+        let names = |north: &str, south: &str| {
+            vec![
+                ("Rate".to_owned(), Some(0usize), north.to_owned()),
+                ("Rate".to_owned(), Some(1usize), south.to_owned()),
+            ]
+        };
+        let source = ExternalBook {
+            sheets: vec!["North".into(), "South".into()],
+            defined_names: names("4", "7"),
+            refreshed: true,
+            ..Default::default()
+        };
+        let filter = super::BookFilter {
+            names: vec![(Some("south".into()), "rate".into())],
+            any_ref: true,
+            ..Default::default()
+        };
+        let values = std::collections::BTreeMap::new();
+        let changed = |next: Option<&[(String, Option<usize>, String)]>| {
+            super::snapshot_differs_on_filter(&source, &filter, &source.sheets, &values, next)
+        };
+        assert!(!changed(None), "a legacy reader supplied no name table");
+        assert!(
+            changed(Some(&[])),
+            "a successful read explicitly cleared every name"
+        );
+        assert!(
+            !changed(Some(&names("40", "7"))),
+            "North is outside the read set"
+        );
+        assert!(
+            changed(Some(&names("4", "70"))),
+            "South is the actual reader"
+        );
+        let mut reordered = names("4", "7");
+        reordered.reverse();
+        assert!(!changed(Some(&reordered)));
     }
 }

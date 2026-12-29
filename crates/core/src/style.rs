@@ -1658,7 +1658,7 @@ impl FormatSection {
             | SectionKind::Number(_) => true,
             SectionKind::Fallback => {
                 let cleaned = strip_brackets(self.raw.trim());
-                count_unquoted(&cleaned, '/') > 0 && count_unquoted(&cleaned, '?') > 0
+                is_fraction_section(&cleaned)
             }
         }
     }
@@ -1772,7 +1772,7 @@ impl FormatSection {
                         plus: after.starts_with('+'),
                         scale: base_scale / 1000f64.powi(scale_commas),
                     }
-                } else if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
+                } else if is_fraction_section(sec) {
                     SectionKind::Fallback
                 } else if let Some(mask) = MaskSection::from_pattern(sec, base_scale) {
                     SectionKind::Mask(mask)
@@ -1781,7 +1781,7 @@ impl FormatSection {
                 } else {
                     SectionKind::Fallback
                 }
-            } else if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
+            } else if is_fraction_section(sec) {
                 SectionKind::Fallback
             } else if let Some(mask) = MaskSection::from_pattern(sec, base_scale) {
                 SectionKind::Mask(mask)
@@ -2676,16 +2676,10 @@ pub fn displayed_precision(n: f64, fmt: &str) -> f64 {
         }
         SectionKind::Fallback => {
             let raw = strip_brackets(&section.raw);
-            if count_unquoted(&raw, '/') == 0 || count_unquoted(&raw, '?') == 0 {
+            let Some(denominator) = fraction_denominator(&raw) else {
                 return n;
-            }
-            let Some(slash) = find_unquoted_char(&raw, '/') else { return n };
-            let denominator = raw[slash + 1..].trim_start_matches(' ');
-            let end = denominator
-                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '?' | '#'))
-                .unwrap_or(denominator.len());
-            if end == 0 { return n; }
-            let (num, den) = fraction_parts(n.abs().fract(), &denominator[..end]);
+            };
+            let (num, den) = fraction_parts(n.abs().fract(), denominator);
             let mag = n.abs().trunc() + (num as f64) / (den as f64);
             if mag == 0.0 {
                 return 0.0;
@@ -3554,7 +3548,7 @@ fn render_section_numeric(val: f64, raw: &str) -> (String, bool) {
     }
 
     // 分数
-    if count_unquoted(sec, '/') > 0 && count_unquoted(sec, '?') > 0 {
+    if is_fraction_section(sec) {
         if let Some((f, rounds_to_zero)) = render_fraction(v, sec) {
             return (f, rounds_to_zero);
         }
@@ -3727,6 +3721,32 @@ fn render_scientific_full(
     let _ = write!(out, "E{}{:0width$}", sign, exp.abs(), width = exp_digits);
     out.push_str(suffix);
     out
+}
+
+/// True for one format section whose number is rendered as a fraction.
+/// Callers performing decimal edits should leave its numerator and denominator alone.
+pub fn is_fraction_section(section: &str) -> bool {
+    fraction_denominator(section).is_some()
+}
+
+fn fraction_denominator(section: &str) -> Option<&str> {
+    if !section.contains('/') {
+        return None;
+    }
+    let slash = find_unquoted_char(section, '/')?;
+    let left = &section[..slash];
+    // All three numeric placeholders count. Literals and escaped slashes don't.
+    if !['?', '#', '0']
+        .into_iter()
+        .any(|ch| find_unquoted_char(left, ch).is_some())
+    {
+        return None;
+    }
+    let right = section[slash + 1..].trim_start_matches(' ');
+    let end = right
+        .find(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '?' | '#'))
+        .unwrap_or(right.len());
+    (end != 0).then_some(&right[..end])
 }
 
 fn fraction_parts(rest: f64, den_pat: &str) -> (u64, u64) {

@@ -696,6 +696,20 @@ impl SheetMetaKind {
         self
     }
 
+    pub fn needs_extended_layout(&self) -> bool {
+        matches!(self, Self::PageSetup { before, after }
+            if !before.print_area_union.is_empty() || !after.print_area_union.is_empty())
+    }
+
+    pub fn needs_filter_time(&self) -> bool {
+        match self {
+            Self::SheetFilter { before, after, .. } | Self::TableFilter { before, after, .. } => {
+                before.iter().chain(after).any(|f| f.uses_filter_time())
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn is_host_arbitrated_filter(&self) -> bool {
         matches!(self, Self::TableFilter { .. } | Self::SheetFilter { .. })
@@ -1994,7 +2008,9 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 ///   `cell_float_version` 独立协商单元格图片转为浮动图片并清空原格。v2.17.3 及更早的 Gen 13 未声明该字段，
 ///   会忽略清空部分，所以房间内有这类成员时整笔拒绝。
 /// - Gen 14（`N`）：位移、重排、带状删除回放和整包快照共享原生图片绑定，
-///   同步手动计算下保留的结果和原址声明。仍可与 Gen 13 编辑不需要这些能力的工作簿。
+///   同步手动计算下保留的结果和原址声明。筛选支持小时、分钟和秒级条件。
+///   多区域打印和条件格式的开区间阈值、等于平均值及标准差条件也从本代开始保留。
+///   以上状态独立判断，仍可与 Gen 13 编辑不需要它们的工作簿。
 pub const PROTOCOL_GEN_CURRENT: u16 = 14;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
@@ -2011,6 +2027,36 @@ pub const PROTOCOL_GEN_CANVAS_OBJECT_TX: u16 = 5;
 
 /// 引入全员工作表自动筛选与原地高级筛选同步（`SheetMetaKind::SheetFilter`）的协议代际。
 pub const PROTOCOL_GEN_SHEET_FILTER_SYNC: u16 = 6;
+
+/// Hour/minute/second DateGroupItem fields would be silently read as an entire day
+/// by earlier peers. Date-only filters continue to use their existing generation.
+pub const PROTOCOL_GEN_FILTER_TIME: u16 = 14;
+
+/// Protocol 13 silently reduces print unions to their first area and
+/// discards non-default threshold/average semantics in CF snapshots.
+pub const PROTOCOL_GEN_EXTENDED_LAYOUT: u16 = 14;
+
+// These are distinct capabilities introduced by the same generation.
+const _: () = assert!(
+    PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_FILTER_TIME
+        && PROTOCOL_GEN_FILTER_TIME == PROTOCOL_GEN_NATIVE_SHIFT
+        && PROTOCOL_GEN_FILTER_TIME == PROTOCOL_GEN_EXTENDED_LAYOUT
+);
+
+pub(crate) fn extended_cf_block(block: &crate::cf::CfBlock) -> bool {
+    use crate::cf::CfKind;
+    block.rules.iter().any(|rule| match &rule.kind {
+        CfKind::Avg { equal, std_dev, .. } => *equal || *std_dev != 0,
+        CfKind::IconSet { thresholds, .. } => thresholds.iter().any(|v| v.exclusive),
+        CfKind::Scale { points } => points.iter().any(|(v, _)| v.exclusive),
+        CfKind::Bar { min, max, .. } => min.exclusive || max.exclusive,
+        _ => false,
+    })
+}
+
+pub(crate) fn extended_cf(cf: &crate::cf::CfSheet) -> bool {
+    cf.blocks.iter().any(extended_cf_block)
+}
 
 /// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
 pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
@@ -2675,6 +2721,19 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_canvas_object_tx(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_CANVAS_OBJECT_TX
+    }
+
+    #[inline]
+    pub const fn supports_extended_layout(&self) -> bool {
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_EXTENDED_LAYOUT
+            && self.protocol_gen >= PROTOCOL_GEN_EXTENDED_LAYOUT
+    }
+
+    #[inline]
+    pub const fn supports_filter_time(&self) -> bool {
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_FILTER_TIME
+            && self.protocol_gen >= PROTOCOL_GEN_FILTER_TIME
+            && self.supports_sheet_filter_sync()
     }
 
     #[inline]
@@ -14149,5 +14208,253 @@ mod tests {
             window_bytes: 64 * 1024 * 1024,
         };
         assert!(!bad_credit.is_within_limits());
+    }
+
+    #[test]
+    fn filter_time_roundtrip_and_generation_preserve_day_contract() {
+        use crate::sort_filter::{DateClock, DateGroupItem, Filter};
+
+        // This mirrors the old data model. Unknown fields are ignored by serde,
+        // so a successful decode by a previous client does not imply equivalence.
+        #[derive(serde::Deserialize)]
+        struct DayOnly {
+            year: i32,
+            month: Option<u32>,
+            day: Option<u32>,
+        }
+        let day = DateGroupItem {
+            year: 2024,
+            month: Some(1),
+            day: Some(1),
+            clock: DateClock::Unspecified,
+        };
+        assert_eq!(
+            serde_json::to_value(day).unwrap(),
+            serde_json::json!({
+                "year": 2024, "month": 1, "day": 1
+            })
+        );
+        let mut previous = ProtocolCapabilities::current_with_transport(true, true);
+        previous.protocol_gen = PROTOCOL_GEN_FILTER_TIME - 1;
+        assert!(previous.supports_sheet_filter_sync());
+        assert!(!previous.supports_filter_time());
+        let mut matching = ProtocolCapabilities::current_with_transport(true, true);
+        assert_eq!(
+            matching.supports_filter_time(),
+            PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_FILTER_TIME
+        );
+        matching.table_filter_sync = false;
+        assert!(!matching.supports_filter_time());
+        assert!(matching.supports_native_shift(), "table filters cannot disable native overlays");
+        let time_only = ProtocolCapabilities {
+            room_tx: false,
+            ..ProtocolCapabilities::current_with_transport(true, true)
+        };
+        assert!(time_only.supports_filter_time());
+        assert!(!time_only.supports_native_shift());
+        assert!(!previous.supports_native_shift());
+        for clock in [
+            DateClock::Unspecified,
+            DateClock::Hour(9),
+            DateClock::Minute(9, 0),
+            DateClock::Second(9, 0, 30),
+        ] {
+            let entry = DateGroupItem { clock, ..day };
+            let decoded: DayOnly =
+                serde_json::from_value(serde_json::to_value(entry).unwrap()).unwrap();
+            assert_eq!(
+                (decoded.year, decoded.month, decoded.day),
+                (2024, Some(1), Some(1))
+            );
+            let mut f = Filter::new(0, 0, 5, 1);
+            f.date_groups.insert(0, vec![entry]);
+            for kind in [
+                SheetMetaKind::sheet_filter(None, Some(&f)),
+                SheetMetaKind::sheet_filter(Some(&f), None),
+                SheetMetaKind::table_filter("Records", f.range, None, Some(&f)),
+                SheetMetaKind::table_filter("Records", f.range, Some(&f), None),
+            ] {
+                assert!(kind.valid(0));
+                assert_eq!(kind.needs_filter_time(), clock != DateClock::Unspecified);
+                let msg = Msg::SheetMetaOp {
+                    site: 2,
+                    sheet: 0,
+                    ts: 0,
+                    kind: kind.clone(),
+                };
+                let raw = serde_json::to_string(&msg).unwrap();
+                assert_eq!(raw.contains("\"clock\""), !clock.is_unspecified());
+                match decode_msg_compact(&encode_msg_compact(&msg)) {
+                    Some(Msg::SheetMetaOp { kind: got, .. }) => assert_eq!(got, kind),
+                    other => panic!("unexpected round trip {other:?}"),
+                }
+            }
+        }
+        for clock in [
+            DateClock::Hour(24),
+            DateClock::Minute(9, 60),
+            DateClock::Second(9, 0, 60),
+        ] {
+            let mut f = Filter::new(0, 0, 5, 1);
+            f.date_groups
+                .insert(0, vec![DateGroupItem { clock, ..day }]);
+            assert!(!SheetMetaKind::sheet_filter(None, Some(&f)).valid(0));
+        }
+    }
+
+    #[test]
+    fn extended_layout_detects_both_sides_and_roundtrips_only_nondefaults() {
+        use crate::cell_shift_patch::{CellShiftOverlay, ConditionalPastePatch};
+        use crate::cf::{CfBlock, CfKind, CfRule, Cfvo};
+        use crate::room_tx::{RoomTxPatch, SheetTabPatch};
+        let mut baseline = crate::Workbook::new_blank();
+        let sh = baseline.sheet_mut(0);
+        sh.name = "PageSource".into();
+        sh.page.print_area = Some((0, 0, 1, 1));
+        let plain = sh.page.clone();
+        let mut union = plain.clone();
+        union.print_area_union = vec![(0, 0, 1, 1), (7, 4, 8, 5)];
+        for (before, after, needed) in [(&plain, &plain, false), (&plain, &union, true), (&union, &plain, true)] {
+            let meta = SheetMetaKind::PageSetup {
+                before: Box::new(before.clone()), after: Box::new(after.clone()),
+            };
+            assert!(meta.valid(0));
+            assert_eq!(meta.needs_extended_layout(), needed);
+        }
+        for page in [&plain, &union] {
+            let mut wb = baseline.clone();
+            wb.sheet_mut(0).page = page.clone();
+            let dst = crate::Workbook::new_blank();
+            let patch = RoomTxPatch::SheetTab(SheetTabPatch::prepare_insert_sheet(
+                &dst, &wb, wb.sheet(0), dst.sheets.len(),
+            ).unwrap());
+            assert!(patch.wire_valid() && patch.needs_arrays_links_gen13());
+            assert_eq!(patch.needs_extended_layout(), page == &union);
+            assert_eq!(CellShiftOverlay::capture(&wb).has_extended_layout(), page == &union);
+        }
+        for (mode, needed) in [("average", false), ("equal", true), ("std", true), ("icons", false), ("exclusive", true)] {
+            let mut wb = baseline.clone();
+            let sh = wb.sheet_mut(0);
+            sh.cf.dxfs.push(Default::default());
+            let kind = if matches!(mode, "icons" | "exclusive") {
+                let mut threshold = Cfvo::from_type("num", Some(30.));
+                threshold.exclusive = needed;
+                CfKind::IconSet {
+                    set: "3Arrows".into(), reverse: false, show_value: true,
+                    thresholds: vec![Cfvo::from_type("num", Some(0.)), threshold, Cfvo::from_type("num", Some(60.))],
+                }
+            } else {
+                CfKind::Avg { above: true, equal: mode == "equal", std_dev: i32::from(mode == "std"), dxf: 0 }
+            };
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(0, 0, 3, 0)],
+                rules: vec![CfRule { kind, stop: false, priority: 1 }],
+                ..Default::default()
+            });
+            assert_eq!(CellShiftOverlay::needs_extended_layout(&wb), needed, "{mode}");
+            for (a, b) in [(&baseline, &wb), (&wb, &baseline)] {
+                let patch = RoomTxPatch::ConditionalPaste(
+                    ConditionalPastePatch::between(a, b, 0, false, false).unwrap(),
+                );
+                assert_eq!(patch.needs_extended_layout(), needed, "{mode}");
+                let pivot = crate::pivot_sync::PivotSyncPatch {
+                    relocation: Some(crate::pivot_sync::PortablePivotRelocation {
+                        rules: vec![crate::pivot_sync::MovedSheetRules {
+                            formats: Some(Box::new((a.sheet(0).cf.clone(), b.sheet(0).cf.clone()))),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                assert!(pivot.needs_moved_rules_gen13());
+                assert_eq!(pivot.needs_extended_layout(), needed, "{mode}");
+            }
+            for overlay in [CellShiftOverlay::capture(&wb), CellShiftOverlay::capture_for_media_channel(&wb)] {
+                assert!(overlay.wire_valid());
+                let json = serde_json::to_vec(&overlay).unwrap();
+                let wire = serde_json::from_slice::<CellShiftOverlay>(&json).unwrap();
+                assert_eq!(wire.has_extended_layout(), needed, "{mode}");
+                let mut dst = crate::Workbook::new_blank();
+                assert!(wire.apply_to_adopting_sheets(&mut dst));
+                assert_eq!(dst.sheet(0).cf, wb.sheet(0).cf, "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn timed_sheet_and_table_overlays_remain_present_for_join_and_insert() {
+        use crate::cell_shift_patch::CellShiftOverlay;
+        use crate::room_tx::{RoomTxPatch, SheetTabPatch};
+        use crate::sort_filter::{DateClock, DateGroupItem, Filter};
+        use crate::table::Table;
+
+        for clock in [DateClock::Unspecified, DateClock::Second(9, 0, 30)] {
+            for table in [false, true] {
+                let mut wb = crate::Workbook::new_blank();
+                let mut f = Filter::new(0, 0, 3, 0);
+                f.date_groups.insert(
+                    0,
+                    vec![DateGroupItem {
+                        year: 2024,
+                        month: Some(1),
+                        day: Some(1),
+                        clock,
+                    }],
+                );
+                let sh = wb.sheet_mut(0);
+                sh.name = "TimeSource".into();
+                if table {
+                    sh.tables.push(Table {
+                        name: "Records".into(),
+                        display: "Records".into(),
+                        range: f.range,
+                        header_row: true,
+                        totals_row: false,
+                        columns: vec!["Stamp".into()],
+                        column_ids: vec![1],
+                        style_name: "TableStyleMedium2".into(),
+                        totals_fns: vec!["none".into()],
+                        calculated_columns: Default::default(),
+                        filter: Some(Box::new(f.clone())),
+                    });
+                } else {
+                    sh.filter = Some(f.clone());
+                    let target = crate::Workbook::new_blank();
+                    let patch = SheetTabPatch::prepare_insert_sheet(
+                        &target,
+                        &wb,
+                        wb.sheet(0),
+                        target.sheets.len(),
+                    )
+                    .expect("the sheet and its filter can be transferred");
+                    assert_eq!(
+                        RoomTxPatch::SheetTab(patch).needs_filter_time(),
+                        !clock.is_unspecified()
+                    );
+                }
+                for overlay in [
+                    CellShiftOverlay::capture(&wb),
+                    CellShiftOverlay::capture_for_media_channel(&wb),
+                ] {
+                    assert!(overlay.wire_valid());
+                    assert_eq!(overlay.has_filter_time(), !clock.is_unspecified());
+                    let mut dst = crate::Workbook::new_blank();
+                    assert!(overlay.apply_to_adopting_sheets(&mut dst));
+                    let got = if table {
+                        dst.sheet(0)
+                            .tables
+                            .first()
+                            .unwrap()
+                            .filter
+                            .as_deref()
+                            .unwrap()
+                    } else {
+                        dst.sheet(0).ordinary_filter().unwrap()
+                    };
+                    assert_eq!(got.date_groups, f.date_groups);
+                }
+            }
+        }
     }
 }

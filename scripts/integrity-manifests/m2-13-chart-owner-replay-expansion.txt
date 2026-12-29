@@ -1,0 +1,2 @@
+app-bin chart_ui::tests::late_chart_replay_343_two_undos_on_the_same_sheet_restore_the_original_plot
+app-bin chart_ui::tests::late_chart_replay_343_two_undos_across_sheets_restore_the_original_plot

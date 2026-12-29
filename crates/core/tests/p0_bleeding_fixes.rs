@@ -359,6 +359,7 @@ fn p0_27_autofilter_between_text_date_and_color_roundtrip() {
             year: 2026,
             month: Some(1),
             day: None,
+            clock: Default::default(),
         }],
     );
     f.color_filters.insert(3, ColorFilter::Fill(Some([255, 0, 0])));
