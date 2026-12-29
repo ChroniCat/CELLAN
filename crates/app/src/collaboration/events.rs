@@ -110,6 +110,22 @@ fn saved_sheet_meta_unchanged(cached: &sheetcore::Sheet, live: &sheetcore::Sheet
 }
 
 impl net::Net {
+    // Restore the session being left before processing either the verified
+    // Welcome or a disconnect. Stashing must still exclude its sort operations.
+    fn resume_before_intro(
+        &mut self,
+        uid: u64,
+        session: &mut crate::doc_session::DocCollabState,
+    ) -> Option<(u64, u64)> {
+        let prior = self.takeover.native_intro_epoch.take()?;
+        if prior.document.0 == uid {
+            session.in_snapshot = prior.in_snapshot;
+            session.snapshot_is_delta = prior.snapshot_is_delta;
+            self.resume_sort_clocks(prior.sort_ranges);
+        }
+        Some(prior.document)
+    }
+
     pub(crate) fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
         *self.takeover.local_metadata.get_mut() = false;
         let mut disposed: Vec<sheetcore::Sheet> = Vec::new();
@@ -1205,7 +1221,7 @@ impl SheetApp {
             self.tasks.member_join = None;
             if let Some(n) = self.net.as_mut() {
                 n.takeover.intro.clear();
-                n.takeover.native_intro_epoch = None;
+                n.resume_before_intro(self.doc_uid, &mut self.doc.collab);
             }
             *event = NetEvent::Denied("文档、编辑状态或主持会话已变化，已保留本地内容。请重新确认。".into());
         } else if done {
@@ -1226,9 +1242,18 @@ impl SheetApp {
         }
     }
 
+    fn suspend_joined_guest(&mut self) {
+        if let Some(n) = self.net.as_mut().filter(|n| !n.hosting)
+            && self.doc.collab.joined_doc
+        {
+            n.takeover.reconnecting_guest = Some((self.doc_uid, self.doc.collab.room_lost));
+            self.doc.collab.joined_doc = false;
+        }
+    }
+
     // Cross the session boundary as soon as Welcome arrives. The old workbook,
     // address epoch and outbox must remain intact until the image source is verified.
-    fn begin_snapshot_reception(&mut self, same_room: bool, delta_sync: bool) {
+    fn begin_snapshot_reception(&mut self, delta_sync: bool) {
         self.interrupt_delegated_save();
         self.doc.collab.room_lost = false;
         self.doc.collab.joined_doc = false;
@@ -1236,9 +1261,6 @@ impl SheetApp {
         self.doc.collab.in_snapshot = true;
         self.doc.collab.snapshot_is_delta = delta_sync;
         self.doc.collab.collab_ui_cache = None;
-        if (!same_room || !delta_sync) && let Some(net) = self.net.as_ref() {
-            net.clear_local_sort_ranges();
-        }
     }
 
     pub(crate) fn poll_net(&mut self) {
@@ -1387,14 +1409,21 @@ impl SheetApp {
                 && let NetEvent::Welcome { room_id, delta_sync, .. } = &e
             {
                 let same_room = !room_id.is_empty() && self.current_outbox_coord().room_id == *room_id;
-                let was_in_snapshot = self.doc.collab.in_snapshot;
-                self.begin_snapshot_reception(same_room, *delta_sync);
                 if let Some(net) = self.net.as_mut() {
+                    let prior = &self.doc.collab;
                     net.takeover.native_intro_epoch = Some(net::NativeIntroEpoch {
                         document: current_epoch,
-                        was_in_snapshot,
+                        in_snapshot: prior.in_snapshot,
+                        snapshot_is_delta: prior.snapshot_is_delta,
+                        sort_ranges: if same_room && *delta_sync {
+                            Vec::new()
+                        } else {
+                            net.pause_sort_clocks()
+                        },
                     });
                 }
+                self.suspend_joined_guest();
+                self.begin_snapshot_reception(*delta_sync);
             }
             if let Some(n) = self.net.as_mut()
                 && (stage_for_native || verify_takeover || !n.takeover.intro.is_empty()
@@ -1417,12 +1446,7 @@ impl SheetApp {
                     continue;
                 }
                 let mut pending = std::mem::take(&mut n.takeover.intro);
-                let staged_only = n.takeover.native_intro_epoch.take();
-                if let Some(prior) = staged_only {
-                    // The replay below must see the original transition so it can
-                    // stash local operations in their pre-snapshot coordinates.
-                    self.doc.collab.in_snapshot = prior.was_in_snapshot;
-                }
+                let staged_only = n.resume_before_intro(self.doc_uid, &mut self.doc.collab);
                 let incoming = match pending.last() {
                     Some(NetEvent::PreparedSnapshotDone(s)) => Some(s.sheets.as_slice()),
                     _ => None,
@@ -1442,7 +1466,7 @@ impl SheetApp {
                         },
                     );
                 let accepted = if let Some(epoch) = staged_only {
-                    complete && epoch.document == current_epoch
+                    complete && epoch == current_epoch
                 } else if first_file_join {
                     complete
                 } else if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last() {
@@ -1480,6 +1504,13 @@ impl SheetApp {
             }
             // Keep the corresponding host write outstanding through the entire
             // dispatch, including early returns and across deferred frame tails.
+            if matches!(e, NetEvent::Disconnected(_) | NetEvent::HostClosing { .. } | NetEvent::Denied(_))
+                && let Some((uid, lost)) = self.net.as_mut().and_then(|n| n.takeover.reconnecting_guest.take())
+                && uid == self.doc_uid
+            {
+                self.doc.collab.joined_doc = true;
+                self.doc.collab.room_lost = lost;
+            }
             let _applying = self.net.as_ref().and_then(|net| net.mark_event_applying(&e));
             match e {
                 net::NetEvent::CaptureCellShiftOverlay(reply) => {
@@ -2798,9 +2829,7 @@ impl SheetApp {
                     eprintln!("[net] connected");
                     // Connected and Welcome can now straddle two UI frames.
                     // Keep edits gated until the matching snapshot is installed.
-                    if self.net.as_ref().is_some_and(|n| !n.hosting) {
-                        self.doc.collab.joined_doc = false;
-                    }
+                    self.suspend_joined_guest();
                     self.doc.collab.room_lost = false;
                     self.doc.collab.host_closed_gracefully = false;
                     self.doc.collab.closed_host_session = None;
@@ -2812,6 +2841,7 @@ impl SheetApp {
                 net::NetEvent::Welcome { room_id: new_room, peers, delta_sync, clock } => {
                     if let Some(n) = self.net.as_mut() {
                         n.takeover.replacing_connection = false;
+                        n.takeover.reconnecting_guest = None;
                     }
                     self.doc.collab.guest_rejoin = None;
                     // Capture the clean local file before the first incoming snapshot
@@ -2852,7 +2882,7 @@ impl SheetApp {
                     self.doc.collab.requested_lock = None;
                     self.doc.collab.pending_edit = None;
                     let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
-                    self.begin_snapshot_reception(same_room, delta_sync);
+                    self.begin_snapshot_reception(delta_sync);
                     // Everything this member changed is known to the room or queued for it.
                     if self.wb.dirty
                         && (self.only_shared_cell_edits()
@@ -2895,6 +2925,9 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         net.finish_unconfirmed_axis_structure();
                         net.reset_coord_epoch();
+                        if !same_room || !delta_sync {
+                            net.clear_local_sort_ranges();
+                        }
                         for ts in net.discard_pending_sorts() { self.undo.reject_sort(ts); }
                     }
                     if !delta_sync {
@@ -5391,6 +5424,7 @@ mod frame_budget_tests {
         app.poll_net_frame_until(&ctx, expired);
         app.poll_silent_recalc();
         assert!(app.doc.collab.joined_doc && !app.doc.collab.in_snapshot);
+        assert!(app.net.as_ref().unwrap().takeover.reconnecting_guest.is_none());
         assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(20.0));
     }
 
@@ -8168,6 +8202,119 @@ mod save_ocr_h16_m16_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn connected_before_interrupted_native_intro_keeps_only_the_unsent_normal_cell() {
+        use crate::test_env::FixtureSheets as _;
+        use net::NetEvent;
+        use sheetcore::sync::{Op, ValueWire};
+        let env = crate::test_env::TestEnv::new("native-connected-reconnect");
+        let ctx = egui::Context::default();
+        for mode in ["disconnect", "close", "deny", "stale", "repeat", "before-welcome"] {
+            let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+            let uid = guest.doc_uid;
+            let n = guest.net.as_ref().unwrap();
+            assert!(n.supports_native_shift());
+            let room = n.connected_room_id();
+            let start = n.acked_op_ts().max(guest.doc.collab.peer.as_ref().unwrap().clock) + 100;
+            let welcome = || NetEvent::Welcome {
+                room_id: room.clone(), peers: vec![], delta_sync: false, clock: 8,
+            };
+            let post = |g: &mut SheetApp, ev| {
+                g.net.as_ref().unwrap().inject_event_for_test(ev);
+                g.poll_net();
+            };
+            // Model two local sort cells followed by an edit just outside [start, start+2).
+            for (i, (row, num)) in [(0u32, 1.), (1, 2.), (3, 77.)].into_iter().enumerate() {
+                let peer = guest.doc.collab.peer.as_mut().unwrap();
+                assert!(peer.apply(Op {
+                    site: peer.site, sheet: 0, row, col: 0, ts: start + i as u64,
+                    value: ValueWire::Number(num), formula: None,
+                }));
+                guest.wb.fixture_sheet_mut(0).set(row, 0, Cell {
+                    value: Value::Number(num), formula: None,
+                });
+            }
+            guest.wb.dirty = true;
+            let clocks = vec![(start, start + 2)];
+            guest.net.as_mut().unwrap().resume_sort_clocks(clocks.clone());
+            post(&mut guest, NetEvent::Disconnected("断开".into()));
+            assert!(guest.doc.collab.room_lost && guest.doc.collab.joined_doc);
+            // net.rs emits Connected immediately before Welcome, possibly in a separate frame.
+            post(&mut guest, NetEvent::Connected);
+            assert!(!guest.doc.collab.joined_doc, "inter-frame editing must stay gated");
+            if mode != "before-welcome" {
+                post(&mut guest, welcome());
+                assert!(guest.doc.collab.in_snapshot && !guest.doc.collab.joined_doc);
+                assert_eq!(guest.net.as_ref().unwrap().rejoin_sort_clock_ranges(), clocks);
+            }
+            let terminal = match mode {
+                "disconnect" | "before-welcome" => NetEvent::Disconnected("再次断开".into()),
+                "close" => NetEvent::HostClosing { site: 1, session: room.clone() },
+                "deny" => NetEvent::Denied(net::UNCONFIRMED_NATIVE_SOURCE.into()),
+                "stale" => {
+                    guest.doc_gen = guest.doc_gen.wrapping_add(1);
+                    NetEvent::SnapshotDone
+                }
+                "repeat" => welcome(), // synthetic defensive branch, not a normal second wire Welcome
+                _ => unreachable!(),
+            };
+            post(&mut guest, terminal);
+            assert_eq!(guest.doc_uid, uid);
+            assert!(!guest.doc.collab.in_snapshot);
+            assert_eq!(guest.wb.sheet(0).value(3, 0), Value::Number(77.));
+            if matches!(mode, "disconnect" | "close" | "before-welcome") {
+                assert!(guest.doc.collab.joined_doc && guest.doc.collab.room_lost, "{mode}");
+                let net = guest.net.as_ref().unwrap();
+                assert!(net.takeover.intro.is_empty() && net.takeover.native_intro_epoch.is_none());
+                assert!(net.takeover.reconnecting_guest.is_none());
+                assert_eq!(net.sort_clock_ranges(), clocks);
+                guest.stash_own_ops_for_rejoin();
+            } else {
+                assert!(guest.net.is_none(), "{mode}");
+            }
+            let (owner, cells) = guest.doc.collab.rejoin_outbox.as_ref()
+                .unwrap_or_else(|| panic!("discarded the ordinary edit on {mode}"));
+            assert_eq!(*owner, uid);
+            assert_eq!(cells.len(), 1);
+            assert!(matches!(&cells[0].value, ValueWire::Number(v) if *v == 77.));
+            let got: Vec<_> = cells.iter().map(|op| (op.row, op.col, op.ts)).collect();
+            assert_eq!(got, vec![(3, 0, start + 2)], "{mode}");
+            guest.leave_session();
+            host.leave_session();
+        }
+    }
+
+    #[test]
+    fn interrupted_native_snapshot_restores_the_sort_filter_and_offline_session() {
+        let env = crate::test_env::TestEnv::new("native-sort-reconnect");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+        let ranges = vec![(5_000, 5_002)];
+        let n = guest.net.as_mut().unwrap();
+        n.resume_sort_clocks(ranges.clone());
+        n.inject_event_for_test(net::NetEvent::Welcome {
+            room_id: n.connected_room_id(),
+            peers: vec![],
+            delta_sync: false,
+            clock: 8,
+        });
+        guest.poll_net();
+        let n = guest.net.as_ref().unwrap();
+        assert!(guest.doc.collab.in_snapshot && !guest.doc.collab.joined_doc);
+        assert!(n.sort_clock_ranges().is_empty());
+        assert_eq!(n.rejoin_sort_clock_ranges(), ranges);
+        n.inject_event_for_test(net::NetEvent::Disconnected("再次断开".into()));
+        guest.poll_net();
+        assert!(!guest.doc.collab.in_snapshot && !guest.doc.collab.snapshot_is_delta);
+        assert!(guest.doc.collab.joined_doc && guest.doc.collab.room_lost);
+        let n = guest.net.as_ref().unwrap();
+        assert!(n.takeover.intro.is_empty() && n.takeover.native_intro_epoch.is_none());
+        assert_eq!(n.sort_clock_ranges(), ranges);
+        assert_eq!(n.rejoin_sort_clock_ranges(), ranges);
         guest.leave_session();
         host.leave_session();
     }

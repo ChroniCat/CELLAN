@@ -346,7 +346,7 @@ impl SheetApp {
     fn unconfirmed_own_ops(&self, acked: u64) -> Vec<&std::sync::Arc<sheetcore::sync::Op>> {
         let Some(peer) = self.doc.collab.peer.as_ref() else { return Vec::new() };
         let sorts = normalize_sort_clock_ranges(
-            self.net.as_ref().map(|n| n.sort_clock_ranges()).unwrap_or_default(),
+            self.net.as_ref().map(|n| n.rejoin_sort_clock_ranges()).unwrap_or_default(),
         );
         peer.cells
             .values()

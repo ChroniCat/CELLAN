@@ -5373,10 +5373,11 @@ pub(crate) struct CoordEpoch {
     pub shift_seq: u64,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct NativeIntroEpoch {
     pub(crate) document: (u64, u64),
-    pub(crate) was_in_snapshot: bool,
+    pub(crate) in_snapshot: bool,
+    pub(crate) snapshot_is_delta: bool,
+    pub(crate) sort_ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -5387,6 +5388,9 @@ pub(crate) struct GuestTakeover {
     // Extra staging for a full replacement that would otherwise clear local
     // content before its native-image lineage had arrived. Never cross sockets.
     pub(crate) native_intro_epoch: Option<NativeIntroEpoch>,
+    // The transport may connect a frame before Welcome. A failed reconnect
+    // still owns the previous guest's unsent cells, unlike a first join.
+    pub(crate) reconnecting_guest: Option<(u64, bool)>, // (doc_uid, room_lost)
     pub(crate) replacing_connection: bool,
     // The network reader can reset its watermark to zero on a verified
     // change of room before the UI sees Welcome. Remember local authorship
@@ -5410,6 +5414,7 @@ impl GuestTakeover {
             local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
             intro: Vec::new(),
             native_intro_epoch: None,
+            reconnecting_guest: None,
             #[cfg(test)]
             saved_rebuilds: self.saved_rebuilds,
             #[cfg(test)]
@@ -11197,6 +11202,28 @@ impl Net {
     }
 
     pub fn sort_clock_ranges(&self) -> Vec<(u64,u64)> { self.local_sort_ranges.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+
+    // While a Welcome is staged the new session has no sort clocks yet, but
+    // unsent cells still belong to the previous session.
+    pub(crate) fn rejoin_sort_clock_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges = self.sort_clock_ranges();
+        if let Some(prior) = self.takeover.native_intro_epoch.as_ref() {
+            ranges.extend_from_slice(&prior.sort_ranges);
+        }
+        ranges
+    }
+
+    pub(crate) fn pause_sort_clocks(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(self.local_sort_ranges.get_mut().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn resume_sort_clocks(&mut self, mut prior: Vec<(u64, u64)>) {
+        if !prior.is_empty() {
+            let current = self.local_sort_ranges.get_mut().unwrap_or_else(|e| e.into_inner());
+            prior.append(current);
+            *current = prior;
+        }
+    }
 
     /// M17: clear stale sort clock ranges when switching rooms or resetting to a full snapshot.
     pub(crate) fn clear_local_sort_ranges(&self) {
