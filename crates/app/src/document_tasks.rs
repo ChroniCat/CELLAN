@@ -1139,6 +1139,16 @@ impl CalculatedSnapshot {
                 .iter()
                 .zip(&calc.sheets)
                 .all(|(l, s)| l.display_style_revision() == s.display_style_revision())
+                // Conditional formatting and notes share the display revision.
+                // Prove that the actual inputs to CELL(format/protect) are still
+                // shared before falling back to the bounded formula check.
+                || (!live.precision_as_displayed
+                    && live.styles.ptr_eq(&calc.styles)
+                    && live.sheets.iter().zip(&calc.sheets).all(|(l, s)| {
+                        l.styles.version() == s.styles.version()
+                            && l.row_styles.ptr_eq(&s.row_styles)
+                            && l.col_styles.ptr_eq(&s.col_styles)
+                    }))
                 || !style_may_change_cached_results(live))
             && live
                 .sheets
@@ -3769,6 +3779,41 @@ mod revision_barrier_tests {
 mod partial_calc_tests {
     use super::*;
     use sheetcore::model::{Cell, Sheet, Value};
+
+    #[test]
+    fn stale_display_version_preserves_shared_formats_but_rejects_replaced_axes_and_cells() {
+        let _env = crate::test_env::TestEnv::new("recalc-style-snapshot");
+        let mut base = Workbook::new_blank();
+        let sid = base.styles.intern(sheetcore::style::CellStyle {
+            format: "0.00".into(),
+            ..Default::default()
+        });
+        base.sheets[0].set(0, 0, Cell { value: Value::Number(2.0), formula: None });
+        base.sheets[0].set(0, 1, Cell {
+            value: Value::Empty,
+            formula: Some(r#"=CELL("format",A1)"#.into()),
+        });
+        for change in ["decoration", "cell", "row", "column"] {
+            let mut live = base.clone();
+            let mut worker = base.clone_for_bg_recalc();
+            let revisions = vec![base.sheet(0).cell_revision()];
+            sheetcore::formula::recalc_all_force(&mut worker);
+            let value = worker.sheet(0).value(0, 1);
+            assert_ne!(value, Value::Empty);
+            let sheet = &mut live.sheets[0];
+            match change {
+                "cell" => sheet.set_style(0, 0, sid),
+                "row" => sheet.set_row_style(0, sid),
+                "column" => sheet.set_col_style(0, sid),
+                _ => sheet.bump_display_style_revision(),
+            }
+            assert_ne!(sheet.display_style_revision(), base.sheet(0).display_style_revision());
+            let snapshot = CalculatedSnapshot { revisions, workbook: Box::new(worker) };
+            let unchanged = change == "decoration";
+            assert_eq!(snapshot.apply_all(&mut live), unchanged, "{change}");
+            assert_eq!(live.sheet(0).value(0, 1), if unchanged { value } else { Value::Empty });
+        }
+    }
 
     #[test]
     fn concurrent_recalc_checks_only_forked_formula_slabs() {

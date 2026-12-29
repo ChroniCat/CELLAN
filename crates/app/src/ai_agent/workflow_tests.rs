@@ -1431,7 +1431,10 @@ fn ai_manual_large_workbook_reuses_calc_base_deps_and_broadcasts_fill_formula_st
     )
     .unwrap();
     assert_eq!(obs1["ok"], true);
-    assert_eq!(obs1["samples"][0]["value"], "2");
+    let calculated = chat.app.ai_calculated_workbook().expect("current calculated view");
+    assert_eq!(calculated.sheet(0).value(0, 1), Value::Number(2.0));
+    assert_eq!(obs1["samples"][0]["cell"], "B1");
+    assert_eq!(obs1["samples"][0]["value"], "2.00");
 
     // Round 2 write overwrites A1 (approving confirmation) and reuses AiCalcBase.deps incrementally!
     respond(

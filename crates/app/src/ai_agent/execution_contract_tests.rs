@@ -712,13 +712,16 @@ fn evicting_an_already_stale_source_never_advances_its_revision() {
     typed(&mut app, 0, "10");
     let id = app.wb.sheet(0).identity;
     let read = |app: &mut SheetApp, r: u32| {
+        let (_, receipt) = WorkbookToolView { wb: &app.wb, sheet_idx: 0 }
+            .tool_inspect_sheet(&json!({"range": cell_name(r, 0)}));
+        assert_eq!(receipt["ok"], true);
         app.record_runtime_read_obs(
             Some(PendingReadObsSpec::Range(
                 RuntimeReadKind::InspectSheet,
                 id,
                 (r, 0, r, 0),
             )),
-            &json!({"ok":true}),
+            &receipt,
         );
     };
     for r in 0..64 {

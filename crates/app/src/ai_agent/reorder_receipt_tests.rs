@@ -120,13 +120,16 @@ fn room_receipt_does_not_accept_a_concurrent_edit_as_an_ai_read() {
     let ctx = egui::Context::default();
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |_| {});
     attach(&mut guest);
+    let (_, receipt) = WorkbookToolView { wb: &guest.wb, sheet_idx: 0 }
+        .tool_inspect_sheet(&json!({"range": "A1"}));
+    assert_eq!(receipt["ok"], true);
     guest.record_runtime_read_obs(
         Some(PendingReadObsSpec::Range(
             RuntimeReadKind::InspectSheet,
             guest.wb.sheet(0).identity,
             (0, 0, 0, 0),
         )),
-        &json!({"ok": true}),
+        &receipt,
     );
     assert!(guest.check_runtime_read_drift().is_none());
     let (cancel, submitted) = submit(&mut guest, &ctx, vec![PatchOp::ManageSheet {
@@ -413,13 +416,16 @@ fn stale_compound_preparation_keeps_intervening_edits_unread() {
     for (range, overlaps) in [("A1", false), ("A1:D1", true)] {
         let mut app = local(&ctx);
         app.wb.sheet_mut(0).set(0, 3, number(5.));
+        let (_, receipt) = WorkbookToolView { wb: &app.wb, sheet_idx: 0 }
+            .tool_inspect_sheet(&json!({"range": "D1"}));
+        assert_eq!(receipt["ok"], true);
         app.record_runtime_read_obs(
             Some(PendingReadObsSpec::Range(
                 RuntimeReadKind::InspectSheet,
                 app.wb.sheet(0).identity,
                 (0, 3, 0, 3),
             )),
-            &json!({"ok": true}),
+            &receipt,
         );
         assert!(app.check_runtime_read_drift().is_none());
         let style = PatchOp::StyleRange {
