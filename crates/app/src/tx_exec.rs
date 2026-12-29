@@ -2632,6 +2632,9 @@ impl SheetApp {
         before: &[(usize, sheetcore::Sheet)],
         focus: (usize, u32, u32),
     ) -> Option<(u64, Vec<usize>)> {
+        for (si, sheet) in before {
+            self.wb.normalize_displayed_sheet_formats(*si, sheet);
+        }
         let (id, effects) = self
             .undo
             .commit_grouped_styles(label, before, &self.wb, focus)?;
@@ -2652,6 +2655,11 @@ impl SheetApp {
         invalidate_render_caches: bool,
     ) -> Option<u64> {
         let label = label.into();
+        let recalc = if self.wb.normalize_displayed_sheet_formats(sheet_idx, before_sheet) {
+            RecalcScope::Full
+        } else {
+            recalc
+        };
         let before_id = self.undo.top_undo_id();
         self.undo.push_cow_batch(
             label.clone(),
@@ -4394,7 +4402,13 @@ impl SheetApp {
         if action.is_empty() && notes.is_none() && refs.is_empty() {
             return None;
         }
-        let recalc = if refs.changes_arrays() { RecalcScope::Full } else { recalc };
+        let mut action = action;
+        let precision_changed = self.wb.normalize_displayed_delta_inputs(&mut action.deltas);
+        let recalc = if refs.changes_arrays() || precision_changed {
+            RecalcScope::Full
+        } else {
+            recalc
+        };
         let invalidate_render_caches = invalidate_render_caches || refs.changes_arrays();
         let label = action.label.clone();
         let revision_deltas = if record_revision && !action.deltas.is_empty() {

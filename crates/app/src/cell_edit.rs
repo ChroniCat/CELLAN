@@ -1235,6 +1235,15 @@ impl SheetApp {
                     return false;
                 }
             } else {
+                if !self.wb.sheet(self.sheet_idx).arrays.is_empty()
+                    && self.preflight_cell_write_access(
+                        self.sheet_idx, "编辑单元格", [((r, c), true, false)],
+                    ).is_err()
+                {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
                 for &(si, r, c, _, _) in &extra_sheets {
                     if self.cell_in_any_pivot(si, r, c) {
                         self.status = "成组工作表的目标单元格位于数据透视表内，不能修改".into();
@@ -1242,7 +1251,12 @@ impl SheetApp {
                         self.restore_edit_origin_markers();
                         return false;
                     }
-                    if !self.write_preflight_on(si, &[(r, c)], "多表成组编辑") {
+                    if self.preflight_cell_write_access(
+                        si, "多表成组编辑", [((r, c), true, false)],
+                    ).is_err() {
+                        self.status = format!(
+                            "{}!{}  {}", self.wb.sheet(si).name, sheetcore::cell_name(r, c), self.status
+                        );
                         self.editing = Some(ed);
                         self.restore_edit_origin_markers();
                         return false;

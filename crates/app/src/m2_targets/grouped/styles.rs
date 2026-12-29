@@ -451,3 +451,44 @@ fn grouped_erase_resolves_the_opposing_edge_independently_for_each_sheet() {
         );
     }
 }
+
+#[test]
+fn grouped_percent_replays_normalized_literals_without_rounding_their_neighbors() {
+    let env = fixture("m2-grp-percent-history");
+    for (kind, formulas) in [("col", true), ("row", false), ("cell", true), ("cell", false)] {
+        let (ctx, mut a) = grouped(&env);
+        a.wb.precision_as_displayed = true;
+        for (si, raw) in [(0, 0.126), (1, 0.2356)] {
+            let sh = a.wb.sheet_mut(si);
+            sh.set(7, 3, number(raw));
+            sh.set(6, 2, number(0.1444));
+            if formulas {
+                sh.set(3, 4, Cell { formula: Some("=D8*100".into()), value: Value::Empty });
+            }
+        }
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        (a.sel, a.sel_end) = match kind {
+            "row" => ((7, 0), (7, 16_383)),
+            "col" => ((0, 3), (1_048_575, 3)),
+            _ => ((7, 3), (7, 3)),
+        };
+        a.ribbon_action("PercentStyle", &ctx);
+        for (step, applied) in [true, false, true].into_iter().enumerate() {
+            if step != 0 {
+                a.do_undo(applied);
+            }
+            assert_eq!(a.undo.depth(), if applied { (1,0) } else { (0,1) });
+            for (si, raw, rounded) in [(0, 0.126, 0.13), (1, 0.2356, 0.24)] {
+                let s = a.wb.sheet(si);
+                let expected = if applied { rounded } else { raw };
+                assert_eq!(s.value(7, 3), Value::Number(expected), "{kind} {formulas} {si} {step}");
+                assert_eq!(s.value(6, 2), Value::Number(0.1444));
+                assert_eq!(percent(&a.wb, si, 7, 3), applied);
+                if formulas {
+                    let Value::Number(actual) = s.value(3, 4) else { panic!() };
+                    assert!((actual - expected * 100.).abs() < 1e-10);
+                }
+            }
+        }
+    }
+}

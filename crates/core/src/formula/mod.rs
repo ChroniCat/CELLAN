@@ -26819,14 +26819,28 @@ fn rounded_literal(
         .then_some(rounded)
 }
 
+/// Settle displayed precision before capturing a transaction's after-state.
+/// Only stored input numbers can change. Cache and tail values stay derived.
+pub(crate) fn normalize_displayed_input_at(wb: &mut Workbook, si: usize, r: u32, c: u32) -> Option<f64> {
+    if wb.precision_as_displayed && let Some(sh) = wb.sheets.get_mut(si) {
+        return normalize_displayed_literal(sh, &wb.styles, r, c);
+    }
+    None
+}
+
+pub(crate) fn normalize_displayed_literal(
+    sh: &mut Sheet, styles: &crate::style::StyleTable, r: u32, c: u32,
+) -> Option<f64> {
+    let view = sh.get_view(r, c)?;
+    let literal = rounded_literal(sh, styles, CellRef::new(r, c), view)?;
+    sh.set(r, c, Cell { value: crate::Value::Number(literal), formula: None });
+    Some(literal)
+}
+
 fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
     if !wb.precision_as_displayed { return; }
     for &(si, r, c) in seeds {
-        let Some(sh) = wb.sheets.get_mut(si) else { continue };
-        let Some(view) = sh.get_view(r, c) else { continue };
-        if let Some(literal) = rounded_literal(sh, &wb.styles, CellRef::new(r, c), view) {
-            sh.set(r, c, Cell { value: crate::Value::Number(literal), formula: None });
-        }
+        normalize_displayed_input_at(wb, si, r, c);
     }
 }
 
@@ -26834,12 +26848,33 @@ fn normalize_displayed_seeds(wb: &mut Workbook, seeds: &[deps::CellKey]) {
 pub fn normalize_displayed_inputs(wb: &mut Workbook) {
     if !wb.precision_as_displayed { return; }
     for sh in &mut wb.sheets {
-        let updates: Vec<_> = sh.iter_views().filter_map(|(key, view)| {
-            rounded_literal(sh, &wb.styles, key, view).map(|literal| (key, literal))
-        }).collect();
-        for (key, literal) in updates {
-            sh.set(key.row, key.col, Cell { value: crate::Value::Number(literal), formula: None });
+        normalize_sheet_literals(sh, &wb.styles, None);
+    }
+}
+
+/// A row/column style can change a literal without an explicit cell write.
+/// Restrict the history after-state to actual changes in effective format.
+pub(crate) fn normalize_displayed_style_changes(wb: &mut Workbook, si: usize, before: &Sheet) {
+    if wb.precision_as_displayed && let Some(sh) = wb.sheets.get_mut(si) {
+        normalize_sheet_literals(sh, &wb.styles, Some(before));
+    }
+}
+
+fn normalize_sheet_literals(
+    sh: &mut Sheet, styles: &crate::style::StyleTable, before: Option<&Sheet>,
+) {
+    let updates: Vec<_> = sh.iter_views().filter_map(|(key, view)| {
+        if let Some(old) = before {
+            let prev = old.style_of(key.row, key.col);
+            let next = sh.style_of(key.row, key.col);
+            if prev == next || styles.get(prev).format == styles.get(next).format {
+                return None;
+            }
         }
+        rounded_literal(sh, styles, key, view).map(|literal| (key, literal))
+    }).collect();
+    for (key, literal) in updates {
+        sh.set(key.row, key.col, Cell { value: crate::Value::Number(literal), formula: None });
     }
 }
 

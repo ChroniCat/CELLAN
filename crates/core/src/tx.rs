@@ -2628,6 +2628,43 @@ impl TxCommit {
 }
 
 impl Workbook {
+    /// Display precision can change a literal when only its format was edited.
+    /// Settle it before history, audit and collaboration take their after-state.
+    pub fn normalize_displayed_delta_inputs(&mut self, deltas: &mut [CellDelta]) -> bool {
+        if !self.precision_as_displayed {
+            return false;
+        }
+        let mut changed = false;
+        for d in deltas {
+            if d.before_style == d.after_style
+                || self.styles.get(d.before_style).format == self.styles.get(d.after_style).format
+            {
+                continue;
+            }
+            changed = true;
+            if d.after.formula.is_none()
+                && matches!(d.after.value, crate::Value::Number(_))
+                && let Some(n) = crate::formula::normalize_displayed_input_at(
+                    self, d.sheet, d.row, d.col,
+                )
+            {
+                d.after.value = crate::Value::Number(n);
+            }
+        }
+        changed
+    }
+
+    /// Settle inherited formats for a sheet snapshot before recording its diff.
+    pub fn normalize_displayed_sheet_formats(&mut self, si: usize, before: &crate::Sheet) -> bool {
+        if !self.precision_as_displayed
+            || before.display_style_revision() == self.sheet(si).display_style_revision()
+        {
+            return false;
+        }
+        crate::formula::normalize_displayed_style_changes(self, si, before);
+        true
+    }
+
     /// Install a preflighted array plan after the cell writes and before the
     /// transaction takes its final history and collaboration snapshots.
     pub fn apply_array_edits(&mut self, edits: &[crate::undo::ArrayEdit]) {

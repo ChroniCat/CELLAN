@@ -27,3 +27,5 @@ app-bin m2_targets::room::receipt::grouped_cell_receipt_scope_excludes_mixed_not
 app-bin m2_targets::room::receipt::grouped_filtered_entry_and_opposing_edge_converge_save_and_undo_in_order
 app-bin m2_targets::room::receipt::grouped_guest_stale_secondary_never_changes_the_primary_after_host_rejection
 app-bin m2_targets::room::receipt::grouped_ordered_inputs_do_not_certify_unsent_cells_or_a_local_chart_on_another_sheet
+app-bin m2_targets::grouped::grouped_enter_rejects_a_secondary_fixed_array_tail_before_changing_primary
+app-bin m2_targets::grouped::styles::grouped_percent_replays_normalized_literals_without_rounding_their_neighbors

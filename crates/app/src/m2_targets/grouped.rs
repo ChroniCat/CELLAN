@@ -328,3 +328,56 @@ fn grouped_filtered_secondary_does_not_expand_a_table_on_primary() {
         check(&a.wb);
     }
 }
+
+#[test]
+fn grouped_enter_rejects_a_secondary_fixed_array_tail_before_changing_primary() {
+    use sheetcore::{CellRef, formula::recalc_all_force};
+    let env = fixture("m2-grouped-array-tail");
+    let _lang = env.chinese_controls();
+    for (si, filtered) in [(1, false), (1, true), (0, false)] {
+        let mut a = table(&env);
+        let s = a.wb.sheet_mut(si);
+        s.set(0, 3, number(11.));
+        s.set(1, 3, number(12.));
+        s.set(1, 0, Cell::default());
+        s.set(0, 0, Cell { formula: Some("=$D$1:$D$2*2".into()), value: Value::Empty });
+        s.arrays.push((CellRef::new(0, 0), (0, 0, 1, 0)));
+        if filtered {
+            let mut f = Filter::new(0, 1, 2, 1);
+            f.allows.insert(1, std::iter::once("Show".to_owned()).collect());
+            s.hidden_rows = f.hidden_rows(s).into();
+            s.filter = Some(f);
+            s.filter_dirty = true;
+            assert!(s.hidden_rows.contains(&1));
+        }
+        recalc_all_force(&mut a.wb);
+        let check = |w: &Workbook, primary| {
+            let s = w.sheet(si);
+            assert_eq!(w.sheet(1 - si).value(1, 0), Value::Number(primary));
+            assert_eq!(s.arrays, [(CellRef::new(0, 0), (0, 0, 1, 0))]);
+            assert_eq!(s.formula_of(0, 0), Some("=$D$1:$D$2*2"));
+            assert_eq!(s.value(1, 0), Value::Number(24.));
+            assert!(s.input_state(1, 0).is_spill_tail());
+            assert!(s.authored_input(1, 0).is_none());
+        };
+        check(&a.wb, 1.);
+        let mark = (a.doc_gen, a.wb.dirty, a.undo.depth());
+        let ok = input(&mut a, "8");
+        if filtered {
+            assert!(ok, "{}", a.status);
+            assert_eq!(a.undo.depth(), (1, 0));
+            check(&a.wb, 8.);
+            a.do_undo(false);
+            assert_eq!(a.undo.depth(), (0, 1));
+        } else {
+            assert!(!ok, "{}", a.status);
+            assert!(a.status.contains("数组"), "{}", a.status);
+            if si == 1 {
+                assert!(a.status.contains(&format!("{}!A2", a.wb.sheet(si).name)), "{}", a.status);
+            }
+            assert_eq!(a.editing.as_ref().map(|e| e.buf.as_str()), Some("8"));
+            assert_eq!((a.doc_gen, a.wb.dirty, a.undo.depth()), mark);
+        }
+        check(&a.wb, 1.);
+    }
+}
