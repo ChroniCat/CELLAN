@@ -4434,6 +4434,16 @@ impl SheetApp {
                         } else {
                             &self.wb.pivots[pidx].spec.cols
                         };
+                        // Confirming the existing grouping must not rebuild axis
+                        // extensions, remove exclusions or clear collapsed fields.
+                        if axes
+                            .iter()
+                            .filter(|f| f.col == col)
+                            .map(|f| &f.group)
+                            .eq(chosen.iter())
+                        {
+                            return None;
+                        }
                         axes.iter().position(|f| f.col == col)
                     };
                     let Some(first_idx) = first_idx else {
@@ -4614,6 +4624,18 @@ impl SheetApp {
                         .into();
                         return None;
                     };
+                    let model = &self.wb.pivots[pidx];
+                    let old = if ir {
+                        &model.spec.rows[target_fi]
+                    } else {
+                        &model.spec.cols[target_fi]
+                    };
+                    if old.group == grp
+                        || matches!(&old.group, GroupBy::Bucket(previous)
+                        if *auto_start && *auto_end && *previous == step)
+                    {
+                        return None;
+                    }
                     self.capture_pivot_undo_before();
                     self.wb.pivots[pidx].ensure_ext_synced();
                     if ir {

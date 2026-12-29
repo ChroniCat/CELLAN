@@ -1091,8 +1091,7 @@ fn finish_worksheet_tail<R: Read>(
             xml = next;
         }
         if page_edit {
-            xml = crate::patch::set_page_xml(&xml, &sheet.page);
-            xml = crate::patch::set_page_setup(&xml, &sheet.page);
+            xml = crate::patch::try_set_page_setup(&xml, &sheet.page)?;
         }
         let Some(sd_pos) = xml.find("<sheetData/>") else {
             return Ok(false);
@@ -1330,7 +1329,7 @@ fn worksheet_inner(
                     if page_edit {
                         let sd_empty = format!("<{prefix}sheetData/>");
                         let wrapped = format!("{hdr}{sd_empty}</{root_qname}>");
-                        let updated = crate::patch::set_page_setup(&wrapped, &sheet.page);
+                        let updated = crate::patch::try_set_page_setup(&wrapped, &sheet.page)?;
                         let Some(pos) = super::placeholder_offset(&updated, &sd_empty) else {
                             return Ok(false);
                         };

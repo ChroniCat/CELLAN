@@ -120,6 +120,10 @@ pub(crate) fn valid_page_setup(p: &PageSetup) -> bool {
         && p.even_footer.len() <= max_text
         && p.watermark.text.len() <= max_text
         && p.print_area.as_ref().is_none_or(valid_rect)
+        && (p.print_area_union.is_empty()
+            || ((2..=65_536).contains(&p.print_area_union.len())
+                && p.print_area_union.first().copied() == p.print_area
+                && p.print_area_union.iter().all(valid_rect)))
         && p.title_rows
             .is_none_or(|(a, b)| a <= b && b < crate::sync::MAX_ROWS)
         && p.title_cols
@@ -171,6 +175,11 @@ fn sanitize_page_setup(src: &PageSetup) -> PageSetup {
         let norm = (r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2));
         valid_rect(&norm).then_some(norm)
     });
+    // Stale primary-only callers must not resurrect the old list by
+    // reopening the same primary after an explicit replacement.
+    if p.print_area_union.len() < 2 || p.print_area_union.first().copied() != p.print_area {
+        p.print_area_union.clear();
+    }
     p.title_rows = p
         .title_rows
         .map(|(a, b)| (a.min(b), a.max(b)))
@@ -3515,7 +3524,7 @@ impl CellShiftOverlay {
             })
             .collect();
         for participant in CoordParticipant::ALL {
-            changed |= self.apply_participant(participant, wb, &palette);
+            changed |= self.apply_participant(participant, wb, &palette, adopt_sheets);
         }
         for (src, dst) in self.sheets.iter().zip(&mut wb.sheets) {
             let mut sheet_changed = false;
@@ -4057,6 +4066,7 @@ impl CellShiftOverlay {
         participant: crate::participant::CoordParticipant,
         wb: &mut Workbook,
         palette: &[u16],
+        adopt_sheets: bool,
     ) -> bool {
         use crate::participant::CoordParticipant as P;
         let full = self.is_full_state();
@@ -4258,12 +4268,18 @@ impl CellShiftOverlay {
                     let has_scenarios = !overlay.scenarios.is_empty()
                         || !is_default_scenario_settings(&overlay.scenario_settings);
                     if full || has_scenarios {
-                        let desired_scenarios: Vec<_> = overlay
+                        let mut desired_scenarios: Vec<_> = overlay
                             .scenarios
                             .iter()
                             .map(OverlayScenario::to_scenario)
                             .collect();
                         if sh.scenarios != desired_scenarios {
+                            if !adopt_sheets {
+                                crate::scenarios::rebind_local_sources(
+                                    &sh.scenarios,
+                                    &mut desired_scenarios,
+                                );
+                            }
                             sh.scenarios = desired_scenarios;
                             sh.scenarios_dirty = true;
                             changed = true;

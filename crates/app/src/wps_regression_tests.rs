@@ -307,6 +307,205 @@ fn dialog_control(out: &egui::FullOutput, role: egui::accesskit::Role, label: &s
     Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
 }
 
+mod scenario_join {
+    use super::*;
+    use crate::{audit_history_tests as h, test_env::TestEnv};
+    use sheetcore::{
+        Value, Workbook,
+        fixups::{read_part_file, write_parts},
+        scenarios::build_summary_sheet,
+        xlsx,
+    };
+    use std::path::Path;
+
+    const PART: &str = "xl/worksheets/sheet1.xml";
+    const REPLACE: &str = "用此区域的当前值覆盖方案";
+    const COMMENT: &str = "保存备注";
+
+    fn open_plan(path: &Path, cell: &str, input: &str, ctx: &egui::Context) -> Box<SheetApp> {
+        xlsx::save_atomic(path, &Workbook::new_blank()).unwrap();
+        let sheet = format!(
+            concat!(
+                "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' ",
+                "xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' ",
+                "xmlns:v='urn:vendor' mc:Ignorable='v'>",
+                "<sheetData><row r='1'>{}</row></sheetData>",
+                "<scenarios><scenario name='Plan' v:tag='S1'>{}<v:note/></scenario></scenarios>",
+                "</worksheet>"
+            ),
+            cell, input
+        );
+        write_parts(path, &[(PART.into(), sheet.into_bytes())]).unwrap();
+        let mut a = h::open(path, "Synthetic");
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.ribbon_action("ScenarioManager", ctx);
+        assert_eq!(a.dialogs.what_if.scen_range, "A1");
+        a.dialogs.what_if.scen_name = "Plan".into();
+        assert!(!a.wb.dirty);
+        a
+    }
+
+    fn click(a: &mut SheetApp, ctx: &egui::Context, caption: &str) {
+        fn find(shape: &egui::Shape, caption: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == caption => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, caption)),
+                _ => None,
+            }
+        }
+        let mut frame = |events| {
+            compact_dialog_frame(
+                a,
+                ctx,
+                SheetApp::scenario_window,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1520., 1100.)),
+                events,
+            )
+        };
+        for _ in 0..6 {
+            let _ = frame(vec![]);
+        }
+        let pos = frame(vec![])
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, caption))
+            .unwrap_or_else(|| panic!("missing button {caption}"));
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    fn assert_no_change(a: &mut SheetApp, ctx: &egui::Context, caption: &str) {
+        let before = a.wb.capture_scenario_state(0).unwrap();
+        let history = a.undo.depth();
+        let generation = a.doc_gen;
+        assert!(!a.wb.dirty);
+        a.dialogs.what_if.scen_msg.clear();
+        click(a, ctx, caption);
+        assert!(!a.dialogs.what_if.scen_msg.is_empty(), "button did not fire");
+        assert_eq!(a.wb.capture_scenario_state(0).unwrap(), before);
+        assert_eq!(a.undo.depth(), history);
+        assert_eq!(a.doc_gen, generation);
+        assert!(!a.wb.dirty && !a.wb.sheet(0).scenarios_dirty);
+    }
+
+    #[test]
+    fn replace_1285_same_spelling_changes_type_once_across_save_and_undo() {
+        let env = TestEnv::new("scenario-join-type");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        for to_text in [true, false] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            let path = env.path(&format!("same-spelling-{to_text}.xlsx"));
+            let (cell, input, want, old) = if to_text {
+                (
+                    "<c r='A1' t='inlineStr'><is><t>42</t></is></c>",
+                    "<inputCells r='A1' val='42' v:id='X1'/>",
+                    Value::text("42"),
+                    Value::Number(42.),
+                )
+            } else {
+                (
+                    "<c r='A1'><v>42</v></c>",
+                    "<inputCells r='A1' val='42' numFmtId='49' v:id='X1'/>",
+                    Value::Number(42.),
+                    Value::text("42"),
+                )
+            };
+            let mut a = open_plan(&path, cell, input, &ctx);
+            let value = |w: &Workbook| {
+                let sc = &w.sheet(0).scenarios;
+                assert_eq!(sc[0].cells, vec![((0, 0), "42".to_owned())]);
+                build_summary_sheet("Summary", "Plan", &[(0, 0)], &[], sc, &[]).value(2, 1)
+            };
+            let check_disk = || {
+                let xml = String::from_utf8(read_part_file(&path, PART).unwrap()).unwrap();
+                for raw in ["v:tag='S1'", "v:id='X1'", "<v:note/>"] {
+                    assert!(xml.contains(raw), "{xml}");
+                }
+                value(&xlsx::load(&path).unwrap())
+            };
+            assert_eq!(a.wb.sheet(0).value(0, 0), want);
+            assert_eq!(value(&a.wb), old);
+            let depth = a.undo.depth().0;
+            click(&mut a, &ctx, REPLACE);
+            h::save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            assert_eq!(check_disk(), want, "same characters, different input type");
+            assert_eq!(value(&a.wb), want);
+            assert_eq!(a.undo.depth().0, depth + 1);
+            assert_no_change(&mut a, &ctx, REPLACE);
+            assert!(a.apply_undo(false));
+            h::save(&mut a);
+            assert_eq!(check_disk(), old);
+            assert!(a.apply_undo(true));
+            h::save(&mut a);
+            assert_eq!(check_disk(), want);
+            a.dialogs.what_if.scen_dlg = false;
+            h::type_in(&mut a, 0, 0, "11");
+            a.show_scenario(0);
+            assert_eq!(a.wb.sheet(0).value(0, 0), want);
+        }
+    }
+
+    #[test]
+    fn comment_1286_preserves_range_input_flags_and_vendor_xml_once() {
+        let env = TestEnv::new("scenario-join-comment");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let path = env.path("comment.xlsx");
+        let input = "<inputCells r='B2' val='00124' numFmtId='49' deleted='0' undone='0' v:id='X2'/>";
+        let mut a = open_plan(&path, "<c r='A1'><v>91</v></c>", input, &ctx);
+        let depth = a.undo.depth().0;
+        let check = |comment: &str| {
+            let xml = String::from_utf8(read_part_file(&path, PART).unwrap()).unwrap();
+            for raw in ["v:tag='S1'", input, " deleted=", " undone=", "<v:note/>"] {
+                assert_eq!(xml.matches(raw).count(), 1, "{xml}");
+            }
+            let disk = xlsx::load(&path).unwrap();
+            let sc = &disk.sheet(0).scenarios[0];
+            assert_eq!(sc.comment, comment);
+            assert_eq!(sc.cells, vec![((1, 1), "00124".to_owned())]);
+            assert_eq!(sc.input_value((1, 1), "00124"), Value::text("00124"));
+        };
+        check("");
+        a.dialogs.what_if.scen_comment = "plan & note".into();
+        click(&mut a, &ctx, COMMENT);
+        assert_eq!(a.undo.depth().0, depth + 1);
+        h::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check("plan & note");
+        assert_no_change(&mut a, &ctx, COMMENT);
+        assert!(a.apply_undo(false));
+        h::save(&mut a);
+        check("");
+        assert!(a.apply_undo(true));
+        h::save(&mut a);
+        check("plan & note");
+    }
+}
+
 #[test]
 fn compact_validation_pages_preserve_the_draft_and_cancel_resets_the_next_session() {
     use egui::accesskit::Role;
@@ -10287,4 +10486,189 @@ fn autosum_protected_sheet_allows_locked_source_into_unlocked_dest_and_blocks_lo
     app_deps.ribbon_action("AutoSum", &ctx);
     assert_eq!(app_deps.wb.sheet(0).formula_of(5, 0), None);
     assert!(app_deps.status.contains("依赖图"), "status={}", app_deps.status);
+}
+
+#[test]
+fn scenario_1286_adding_then_undoing_only_the_new_item_preserves_unmodified_records() {
+    use crate::audit_history_tests as h;
+    use sheetcore::{
+        fixups::{read_part_file, write_parts},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("scenario-1286");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _guard = env.chinese_controls();
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let part = "xl/worksheets/sheet1.xml";
+    for n in [1, 32, 33] {
+        let path = env.path(&format!("scenario-{n}.xlsx"));
+        xlsx::save_atomic(&path, &sheetcore::Workbook::new_blank()).unwrap();
+        let inputs = (1..=n)
+            .map(|i| format!("<inputCells r='B{i}' val='44'/>"))
+            .collect::<String>();
+        let orig = format!("<scenario name='Old'>{inputs}</scenario>");
+        let meta = "<scenario name='Meta' v:desc='Saved'><inputCells r='C2' val='21' numFmtId='2' v:link='P54'/><v:note/></scenario>";
+        let body = format!(
+            concat!(
+                "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' ",
+                "xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' xmlns:v='urn:vendor' mc:Ignorable='v'>",
+                "<sheetData><row r='1'><c r='A1'><v>11</v></c></row></sheetData><scenarios>{}{}</scenarios></worksheet>"
+            ),
+            orig, meta
+        );
+        write_parts(&path, &[(part.into(), body.into_bytes())]).unwrap();
+        let check = |len| {
+            let data = String::from_utf8(read_part_file(&path, part).unwrap()).unwrap();
+            assert!(
+                data.contains(&orig) && data.contains(meta),
+                "old records at count={n} len={len}"
+            );
+            let b = xlsx::load(&path).unwrap();
+            assert_eq!(b.sheet(0).scenarios.len(), len);
+            assert_eq!(data.contains("Projection"), len == 3);
+        };
+        check(2);
+        let mut a = h::open(&path, "Synthetic");
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        let history = a.undo.depth();
+        a.ribbon_action("ScenarioManager", &ctx);
+        a.dialogs.what_if.scen_name = "Projection".into();
+        fn label(s: &egui::Shape) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t)
+                    if ["添加", "Add"]
+                        .iter()
+                        .any(|l| t.galley.text().trim().starts_with(l)) =>
+                {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(label),
+                _ => None,
+            }
+        }
+        let draw = |a: &mut SheetApp, events| {
+            compact_dialog_frame(
+                a,
+                &ctx,
+                SheetApp::scenario_window,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1520., 1100.)),
+                events,
+            )
+        };
+        for _ in 0..6 {
+            let _ = draw(&mut a, vec![]);
+        }
+        let pos = draw(&mut a, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| label(&s.shape))
+            .unwrap();
+        let _ = draw(&mut a, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = draw(
+                &mut a,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        assert_eq!(a.wb.sheet(0).scenarios.len(), 3);
+        h::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check(3);
+        assert!(a.apply_undo(false));
+        assert_eq!(a.wb.sheet(0).scenarios.len(), 2);
+        h::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check(2);
+    }
+}
+
+#[test]
+fn saved_1295_shape_order_follows_explicit_front_then_undo_and_redo() {
+    use crate::test_env::FixtureSheets;
+    use crate::{audit_history_tests as h, shape_ui::ShapeQuickAction};
+    use sheetcore::{
+        Workbook,
+        textbox::{ShapeKind, TextBox},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("shape-1295");
+    env.sc("SC_AUTO_SHARE", "0");
+    for saved in [false, true] {
+        let path = env.path(&format!("z-{saved}.xlsx"));
+        let mut w = Workbook::new_blank();
+        let shapes = || {
+            [2u32, 3]
+                .map(|id| TextBox {
+                    id,
+                    name: format!("T{id}"),
+                    kind: ShapeKind::Rect,
+                    from: (1, 0, 1, 0),
+                    to: (4, 0, 4, 0),
+                    fill: Some(if id == 2 {
+                        [140, 50, 30]
+                    } else {
+                        [30, 70, 200]
+                    }),
+                    text: format!("item{id}"),
+                    ..Default::default()
+                })
+                .to_vec()
+        };
+        if saved {
+            w.fixture_sheet_mut(0).textboxes = shapes();
+            w.fixture_sheet_mut(0).textboxes_dirty = true;
+        }
+        xlsx::save_atomic(&path, &w).unwrap();
+        let mut a = h::open(&path, "Synthetic");
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        if !saved {
+            // This half only prepares new in-memory shapes. Test the actual order command both ways.
+            a.wb.fixture_sheet_mut(0).textboxes = shapes();
+            a.wb.fixture_sheet_mut(0).textboxes_dirty = true;
+        }
+        let order = |b: &Workbook| {
+            b.sheet(0)
+                .textboxes
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&a.wb), ["T2", "T3"]);
+        let history = a.undo.depth();
+        a.tb_select_single(Some(0));
+        a.tb_apply_quick_action(ShapeQuickAction::BringToFront);
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        for (i, want) in [["T3", "T2"], ["T2", "T3"], ["T3", "T2"]]
+            .into_iter()
+            .enumerate()
+        {
+            if i != 0 {
+                assert!(a.apply_undo(i == 2));
+            }
+            assert_eq!(order(&a.wb), want);
+            h::save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            assert_eq!(order(&xlsx::load(&path).unwrap()), want);
+        }
+    }
 }

@@ -154,6 +154,15 @@ struct Catalog {
     records: usize,
     values: usize,
     schemas: Vec<Option<Vec<&'static str>>>,
+    // Appending one new image grows three zero-based tables in lockstep.
+    // Keep the gap to the first already-claimed missing slot of any of them.
+    free_records: usize,
+    first_missing_schema: usize,
+    unbound_ids: HashSet<String>,
+}
+
+fn slots_before(index: usize, len: usize) -> usize {
+    index.checked_sub(len).unwrap_or(usize::MAX)
 }
 
 fn table<'a>(root: Node<'a, 'a>, tag: &'static str, group: bool) -> Result<Option<Node<'a, 'a>>> {
@@ -192,13 +201,17 @@ fn catalog(
             "格内图片关系编号重复或缺失"
         );
     }
+    let mut unbound_ids = HashSet::new();
     let parts: Vec<_> = children(a.root_element(), ALBUM_NS, "rel")
         .map(|node| {
             let id = node
                 .attributes()
                 .find(|n| n.name() == "id" && n.namespace() == Some(REL_NS))?
                 .value();
-            let link = targets.get(id)?;
+            let Some(link) = targets.get(id) else {
+                unbound_ids.insert(id.to_owned());
+                return None;
+            };
             if link.kind != IMAGE_KIND || link.target.contains('#') {
                 return None;
             }
@@ -207,8 +220,19 @@ fn catalog(
         })
         .collect();
     let schemas: Vec<_> = children(s.root_element(), RICH, "s").map(layout).collect();
+    let mut free_records = usize::MAX;
+    let mut first_missing_schema = usize::MAX;
     let entries: Vec<_> = children(v.root_element(), RICH, "rv")
-        .map(|item| image_record(item, schemas.get(integer(item, "s")?)?.as_ref()?))
+        .map(|item| {
+            let schema = integer(item, "s")?;
+            let Some(keys) = schemas.get(schema) else {
+                first_missing_schema = first_missing_schema.min(schema);
+                return None;
+            };
+            let image = image_record(item, keys.as_ref()?)?;
+            free_records = free_records.min(slots_before(image.0, parts.len()));
+            Some(image)
+        })
         .collect();
     let futures: Vec<_> = table(root, "futureMetadata", true)?
         .into_iter()
@@ -219,11 +243,16 @@ fn catalog(
             if !extension.unqualified_attr("uri")?.eq_ignore_ascii_case(EXT) {
                 return None;
             }
-            integer(one(children(extension, RICH, "rvb"))?, "i")
+            let i = integer(one(children(extension, RICH, "rvb"))?, "i")?;
+            free_records = free_records.min(slots_before(i, entries.len()));
+            Some(i)
         })
         .collect();
     let blocks = table(root, "valueMetadata", false)?;
     let mut out = Catalog {
+        free_records,
+        first_missing_schema,
+        unbound_ids,
         schemas,
         links: parts.len(),
         future: futures.len(),
@@ -249,6 +278,14 @@ fn catalog(
         return Ok(out);
     };
     for (vm, bk) in children(blocks, MAIN, "bk").enumerate() {
+        // A block may also have metadata our image reader does not project.
+        for rc in children(bk, MAIN, "rc") {
+            if integer(rc, "t") == Some(t + 1)
+                && let Some(v) = integer(rc, "v")
+            {
+                out.free_records = out.free_records.min(slots_before(v, futures.len()));
+            }
+        }
         let record = || {
             let rc = one(bk.children().filter(Node::is_element))?;
             if !rc.has_tag_name((MAIN, "rc")) || integer(rc, "t")? != t + 1 {
@@ -571,8 +608,22 @@ impl Workbook {
 
 pub(super) fn validate_incoming(wb: &Workbook, old_meta: &str) -> Result<()> {
     let doc = Document::parse(old_meta)?;
-    let slots = table(doc.root_element(), "valueMetadata", false)?
-        .map_or(0, |n| children(n, MAIN, "bk").count());
+    let blocks = table(doc.root_element(), "valueMetadata", false)?;
+    let slots = blocks.map_or(0, |n| children(n, MAIN, "bk").count());
+    // If the XLRICHVALUE type is added here its number is one-based.
+    let kinds = table(doc.root_element(), "metadataTypes", false)?
+        .into_iter()
+        .flat_map(|n| children(n, MAIN, "metadataType"));
+    if !kinds.clone().any(|k| k.unqualified_attr("name") == Some(RICH_KIND)) {
+        let next = kinds.count() + 1;
+        ensure!(
+            !blocks.into_iter()
+                .flat_map(|n| children(n, MAIN, "bk"))
+                .flat_map(|bk| children(bk, MAIN, "rc"))
+                .any(|rc| integer(rc, "t") == Some(next)),
+            "已有富值引用缺少对应类型，不能追加格内图片"
+        );
+    }
     // 不允许新加的图片记录，给其它工作表中原本悬空的裸 vm 补成另一个含义。
     for s in &wb.sheets {
         for (&k, &id) in s.rich_vm.iter() {
@@ -719,7 +770,8 @@ pub(super) fn assign<R: Read + Seek>(
     for (&i, info) in &index.items {
         by_path.entry(info.part.clone()).or_default().push(i);
     }
-    let mut ids: HashSet<_> = current.iter().map(|l| l.id.clone()).collect();
+    let mut ids = std::mem::take(&mut index.unbound_ids);
+    ids.extend(current.iter().map(|l| l.id.clone()));
     let mut paths = HashSet::new();
     for index in 0..zip.len() {
         let name = zip.name_for_index(index).context("目标部件名称缺失")??;
@@ -767,6 +819,10 @@ pub(super) fn assign<R: Read + Seek>(
             map.insert(handle, stored);
             continue;
         }
+        ensure!(
+            !by_path.contains_key(name.as_str()),
+            "已有富值引用缺少对应媒体，未覆盖"
+        );
         let offset = links.len();
         let with_text = image.fields.text.is_some();
         let slot = &mut schema[usize::from(with_text)];
@@ -778,6 +834,12 @@ pub(super) fn assign<R: Read + Seek>(
                 i
             }
         };
+        // Check actual additions after deduplication. Unrelated gaps remain
+        // untouched. A different rel id can be chosen, but record slots are positional.
+        ensure!(
+            offset < index.free_records && index.schemas.len() <= index.first_missing_schema,
+            "已有富值引用占用待分配的位置，不能追加格内图片，请修复原件或另存数据"
+        );
         let id = loop {
             serial += 1;
             let id = format!("rId{serial}");

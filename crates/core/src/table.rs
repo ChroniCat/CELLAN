@@ -249,7 +249,7 @@ fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
 /// Use the worksheet's relationships for both import and post-save patches.
 /// A copied table can still have the same name as one on another worksheet.
 pub(crate) fn related_parts(rels_part: &str, xml: &str) -> anyhow::Result<Vec<String>> {
-    Ok(rels::parse(xml)?.iter().filter(|rel| rel.is("table")).filter_map(|rel| rel.part(rels_part)).collect())
+    Ok(rels::parse(xml)?.iter().filter(|rel| rel.is_office("table")).filter_map(|rel| rel.part(rels_part)).collect())
 }
 
 /// 读整本文件：表名 → 该表上的表格对象
@@ -622,10 +622,10 @@ fn attach_with_tables_inner(
             format!("xl/tables/table{part_no}.xml"),
             carry::complete(table_xml_with_tables(t, table_id, formula_names), t, replaced[i], sheet, formula_names).into_bytes(),
         ));
-        links.push(rels::Rel::office(rid.as_str(), "table", format!("../tables/table{part_no}.xml")));
+        links.push(rels::Rel::office(rid.as_str(), "table", crate::fixups::relative_to(&rels_path, &format!("xl/tables/table{part_no}.xml"))));
         assigned.push((part_no, rid));
     }
-    if !known.iter().any(|rel| rel.is("table")) {
+    if !known.iter().any(|rel| rel.is_office("table")) {
         new_entries.push((rels_path.clone(), rels::append(&old_rels, &links)?.into_bytes()));
     }
     crate::patch::append_entries(path, &new_entries)?;
@@ -2084,7 +2084,7 @@ fn sync_inner(
         .map(|xml| rels::list(&xml))
         .unwrap_or_default()
         .iter()
-        .filter(|rel| rel.is("table"))
+        .filter(|rel| rel.is_office("table"))
         .filter_map(|rel| rel.part(&rels_path))
         .collect();
     if old_parts.is_empty() && tables.is_empty() {
@@ -2127,7 +2127,7 @@ fn sync_inner(
         }
     }
     let skip: std::collections::HashSet<String> = old_parts.iter().cloned().collect();
-    let kept_rels = rels::remove(&rels::read(path, &rels_path)?.unwrap_or_else(|| rels::document(&[])), |rel| rel.is("table"))?;
+    let kept_rels = rels::remove(&rels::read(path, &rels_path)?.unwrap_or_else(|| rels::document(&[])), |rel| rel.is_office("table"))?;
     let originals = old_parts;
     crate::patch::rewrite_zip_skip_where(path, &skip, |n| n == part || n == rels_path || n == "[Content_Types].xml", |name, buf| {
         if name == rels_path {

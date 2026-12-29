@@ -216,23 +216,7 @@ pub(crate) fn load_threaded_comments_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     targets: &HashMap<String, String>,
 ) -> Result<HashMap<String, Vec<ThreadedComment>>> {
-    let person_names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.name_for_index(i)?.ok())
-        .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
-        .map(|n| n.into_owned())
-        .collect();
-    let mut persons: HashMap<String, String> = HashMap::new();
-    for pname in person_names {
-        if let Some(px) = crate::fixups::read_zip_part_string_limited(
-            zip,
-            &pname,
-            crate::fixups::MAX_META_PART_BYTES,
-        ) {
-            for (id, disp) in parse_persons(&px) {
-                persons.insert(id, disp);
-            }
-        }
-    }
+    let persons = read_people(zip)?;
     let mut out = HashMap::new();
     for (name, sheet_path) in targets.iter() {
         let dir = sheet_path.rsplit_once('/').map_or("xl/worksheets", |(dir, _)| dir);
@@ -369,6 +353,190 @@ pub fn parse_threaded_comments_structured(
         .collect()
 }
 
+const THREAD_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+const PERSON_REL: &str = "http://schemas.microsoft.com/office/2017/10/relationships/person";
+const PERSON_DEFAULT: &str = "xl/persons/person.xml";
+
+fn people_target(xml: &str) -> Result<Option<String>> {
+    use crate::package_rels as rels;
+    let links = rels::parse(xml)?;
+    Ok(
+        rels::sole_internal(rels::WORKBOOK, &links, |k| k == PERSON_REL, "讨论人员")?
+            .map(|(_, p)| p),
+    )
+}
+
+fn read_people<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<HashMap<String, String>> {
+    let owner = crate::package_rels::WORKBOOK;
+    let part = if zip.index_for_name(owner).is_some() {
+        people_target(&crate::xlsx::read_zip_text(zip, owner)?)?
+    } else {
+        None
+    };
+    let name = part.as_deref().unwrap_or(PERSON_DEFAULT);
+    let Some(data) =
+        crate::fixups::read_zip_part_string_limited(zip, name, crate::fixups::MAX_META_PART_BYTES)
+    else {
+        return Ok(HashMap::new());
+    };
+    Ok(parse_persons(&data))
+}
+
+fn prior_authors(xml: &str) -> Result<HashMap<String, String>> {
+    use anyhow::Context;
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    anyhow::ensure!(
+        root.has_tag_name((THREAD_NS, "ThreadedComments")),
+        "原讨论根元素不明确"
+    );
+    let mut authors = HashMap::new();
+    for row in root
+        .children()
+        .filter(|n| n.has_tag_name((THREAD_NS, "threadedComment")))
+    {
+        let id = row
+            .unqualified_attr("id")
+            .context("原讨论缺少消息 ID")?
+            .to_ascii_uppercase();
+        let pid = row
+            .unqualified_attr("personId")
+            .context("原讨论缺少作者 ID")?;
+        anyhow::ensure!(
+            authors.insert(id, pid.to_string()).is_none(),
+            "原讨论的消息 ID 重复"
+        );
+    }
+    Ok(authors)
+}
+
+fn update_people(xml: &str, rows: &[(String, String)]) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    anyhow::ensure!(
+        root.has_tag_name((THREAD_NS, "personList")),
+        "人员列表根元素不明确"
+    );
+    let prefix = crate::xml_scope::tag_prefix(&xml[root.range()]);
+    let mut add = String::new();
+    for (id, name) in rows {
+        let display = crate::xml_text::attr(name);
+        add.push_str(&format!(
+            r#"<{prefix}person displayName="{display}" id="{}" userId="{display}" providerId="None"/>"#,
+            crate::xml_text::attr(id)
+        ));
+    }
+    if add.is_empty() {
+        return Ok(xml.to_owned());
+    }
+    if let Some(ext) = root
+        .children()
+        .find(|n| n.has_tag_name((THREAD_NS, "extLst")))
+    {
+        let mut out = xml.to_owned();
+        out.insert_str(ext.range().start, &add);
+        return Ok(out);
+    }
+    crate::patch::append_to_node(xml, root, &add)
+}
+
+/// Preserve original nodes (including unmodeled fields) on the common reply path.
+/// A non-additive update may use normal serialization only for the known subset.
+fn merge_thread_rows(before: &str, after: String) -> Result<String> {
+    use anyhow::Context;
+    let doc = roxmltree::Document::parse(before)?;
+    let root = doc.root_element();
+    let next = roxmltree::Document::parse(&after)?;
+    let mut by_id = HashMap::new();
+    let mut modeled = root.attributes().len() == 0;
+    for old in root.children().filter(|n| n.is_element()) {
+        if !old.has_tag_name((THREAD_NS, "threadedComment")) {
+            modeled = false;
+            continue;
+        }
+        let id = old
+            .unqualified_attr("id")
+            .context("讨论缺少消息 ID")?
+            .to_ascii_uppercase();
+        by_id.insert(id, old);
+        modeled &= old.attributes().all(|a| {
+            a.namespace().is_none()
+                && matches!(
+                    a.name(),
+                    "id" | "personId" | "ref" | "dT" | "parentId" | "done"
+                )
+        }) && old.children().filter(|n| n.is_element()).all(|n| {
+            n.has_tag_name((THREAD_NS, "text"))
+                && n.attributes().len() == 0
+                && !n.children().any(|child| child.is_element())
+        });
+    }
+    let mut new_rows = String::new();
+    let mut same = true;
+    for row in next
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name((THREAD_NS, "threadedComment")))
+    {
+        let id = row
+            .unqualified_attr("id")
+            .context("新讨论缺少消息 ID")?
+            .to_ascii_uppercase();
+        if let Some(old) = by_id.remove(&id) {
+            for key in ["ref", "personId", "dT"] {
+                same &= old.unqualified_attr(key) == row.unqualified_attr(key);
+            }
+            let flag = |n: roxmltree::Node<'_, '_>| {
+                matches!(n.unqualified_attr("done"), Some("true" | "1"))
+            };
+            let text = |n: roxmltree::Node<'_, '_>| {
+                n.children()
+                    .find(|x| x.has_tag_name((THREAD_NS, "text")))
+                    .map(|x| {
+                        x.children()
+                            .filter(|c| c.is_text())
+                            .filter_map(|c| c.text())
+                            .collect::<String>()
+                    })
+            };
+            same &= flag(old) == flag(row)
+                && text(old) == text(row)
+                && old.unqualified_attr("parentId").is_some()
+                    == row.unqualified_attr("parentId").is_some();
+        } else {
+            let raw = &after[row.range()];
+            new_rows.push_str(&raw.replacen(
+                "<threadedComment ",
+                &format!(r#"<threadedComment xmlns="{THREAD_NS}" "#),
+                1,
+            ));
+        }
+    }
+    if !same || !by_id.is_empty() {
+        anyhow::ensure!(
+            modeled,
+            "原讨论含有附加字段，不能直接覆盖。请保留原件并另存副本"
+        );
+        drop(next);
+        return Ok(after);
+    }
+    if new_rows.is_empty() {
+        return Ok(before.to_owned());
+    }
+    if let Some(ext) = root
+        .children()
+        .find(|n| n.has_tag_name((THREAD_NS, "extLst")))
+    {
+        let mut out = before.to_owned();
+        out.insert_str(ext.range().start, &new_rows);
+        Ok(out)
+    } else {
+        crate::patch::append_to_node(before, root, &new_rows)
+    }
+}
+
 /// 将指定工作表的 Excel 365 原生线程批注写入 `xl/threadedComments/threadedCommentN.xml`
 /// 并维护工作簿级 `xl/persons/person.xml`、sheet rels、workbook rels 及 `[Content_Types].xml`。
 pub fn write_sheet_threaded_comments(
@@ -386,9 +554,26 @@ pub fn write_sheet_threaded_comments(
         crate::patch::stage_entries(path).into_iter().collect();
 
     let old_rels = rels::read(path, &rels_part)?.unwrap_or_else(|| rels::document(&[]));
+    let tc_links = rels::parse(&old_rels)?;
+    let existing_tc_part = rels::sole_internal(
+        &rels_part,
+        &tc_links,
+        |kind| {
+            kind.rsplit_once('/').is_some_and(|(base, suffix)| {
+                suffix == "threadedComment"
+                    && (xml_scope::is_office_rels_ns(base)
+                        || base == "http://schemas.microsoft.com/office/2017/10/relationships")
+            })
+        },
+        "线程批注",
+    )?
+    .map(|(_, p)| p);
+    let original_tc = existing_tc_part
+        .as_deref()
+        .map(|name| rels::require(path, name))
+        .transpose()?;
     let is_thread = |rel: &Rel| is_note_relationship(rel, "threadedComment");
-    let existing_tc_part = rels::parse(&old_rels)?.iter().filter(|rel| is_thread(rel)).filter_map(|rel| rel.part(&rels_part)).last();
-    let kept_rels = rels::remove(&old_rels, is_thread)?.unwrap_or(old_rels);
+    let kept_rels = rels::remove(&old_rels, is_thread)?.unwrap_or_else(|| old_rels.clone());
 
     if threads.is_empty() {
         if let Some(old_tc) = existing_tc_part {
@@ -409,22 +594,45 @@ pub fn write_sheet_threaded_comments(
         }
     });
 
-    // 读取或初始化 xl/persons/person.xml
-    let person_part = "xl/persons/person.xml".to_string();
-    let mut person_by_name: HashMap<String, String> = HashMap::new();
+    let book = rels::require(path, rels::WORKBOOK)?;
+    let owner = people_target(&book)?;
+    let person_part = if let Some(existing) = &owner {
+        existing.clone()
+    } else if !all_entries.contains(PERSON_DEFAULT) {
+        PERSON_DEFAULT.to_owned()
+    } else {
+        (2..)
+            .map(|i| format!("xl/persons/person{i}.xml"))
+            .find(|name| !all_entries.contains(name))
+            .unwrap()
+    };
+    let prior_people = owner
+        .as_deref()
+        .map(|p| rels::require(path, p))
+        .transpose()?;
+    let blank = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><personList xmlns="{THREAD_NS}"/>"#
+    );
+    let people = prior_people
+        .as_deref()
+        .map(parse_persons)
+        .unwrap_or_default();
+    let mut person_by_name = HashMap::new();
     let mut person_list: Vec<(String, String)> = Vec::new();
-    let mut used_person_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Some(raw_p) = crate::fixups::read_part(path, &person_part) {
-        if let Ok(px) = crate::xlsx::patch_xml_text(&raw_p, &person_part) {
-            for (id, disp) in parse_persons(&px) {
-                if is_valid_ooxml_guid(&id) {
-                    used_person_ids.insert(id.to_ascii_uppercase());
-                    person_by_name.insert(disp.clone(), id.clone());
-                    person_list.push((id, disp));
-                }
-            }
+    let mut used_person_ids = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for (id, disp) in &people {
+        used_person_ids.insert(id.to_ascii_uppercase());
+        if person_by_name.insert(disp.clone(), id.clone()).is_some() {
+            ambiguous.insert(disp.clone());
         }
     }
+    person_by_name.retain(|disp, _| !ambiguous.contains(disp));
+    let prior = original_tc
+        .as_deref()
+        .map(prior_authors)
+        .transpose()?
+        .unwrap_or_default();
     let mut ensure_person = |name: &str| -> String {
         let disp = if name.trim().is_empty() { "CELLAN" } else { name.trim() };
         if let Some(id) = person_by_name.get(disp) {
@@ -453,8 +661,12 @@ pub fn write_sheet_threaded_comments(
         let coord = crate::model::cell_name(r, c);
         let mut root_id = String::new();
         for (i, entry) in tc.entries.iter().enumerate() {
-            let pid = ensure_person(&entry.author);
             let trimmed_id = entry.id.trim();
+            let pid = prior
+                .get(&trimmed_id.to_ascii_uppercase())
+                .filter(|id| people.get(*id) == Some(&entry.author))
+                .cloned()
+                .unwrap_or_else(|| ensure_person(&entry.author));
             let eid = if is_valid_ooxml_guid(trimmed_id)
                 && used_comment_ids.insert(trimmed_id.to_ascii_uppercase())
             {
@@ -491,42 +703,34 @@ pub fn write_sheet_threaded_comments(
     }
     tc_xml.push_str("</ThreadedComments>");
 
-    let mut persons_xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><personList xmlns=\"http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments\">",
-    );
-    for (id, disp) in &person_list {
-        persons_xml.push_str(&format!(
-            "<person displayName=\"{}\" id=\"{}\" userId=\"{}\" providerId=\"None\"/>",
-            crate::xml_text::attr(disp),
-            crate::xml_text::attr(id),
-            crate::xml_text::attr(disp)
-        ));
-    }
-    persons_xml.push_str("</personList>");
-
-    // sheet rels
-    let link = Rel::new(
-        rels::next_id_in(&kept_rels),
-        "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
-        crate::fixups::relative_to(&rels_part, &tc_part),
-    );
-    let rels_out = rels::append(&kept_rels, &[link])?;
-
-    let mut pending: Vec<(String, Vec<u8>)> = vec![
-        (tc_part.clone(), tc_xml.into_bytes()),
-        (person_part.clone(), persons_xml.into_bytes()),
-        (rels_part, rels_out.into_bytes()),
-    ];
-
-    // workbook rels: ensure person relationship
-    if let Some(book) = rels::read(path, rels::WORKBOOK)? {
-        let person = |id| {
-            let kind = "http://schemas.microsoft.com/office/2017/10/relationships/person";
-            Rel::new(id, kind, "persons/person.xml")
-        };
-        if let Some(book) = rels::ensure_type(&book, "person", person)? {
-            pending.push((rels::WORKBOOK.into(), book.into_bytes()));
+    let mut pending = Vec::new();
+    if let Some(original) = original_tc {
+        let next = merge_thread_rows(&original, tc_xml)?;
+        if original != next {
+            pending.push((tc_part.clone(), next.into_bytes()));
         }
+    } else {
+        pending.push((tc_part.clone(), tc_xml.into_bytes()));
+        let link = Rel::new(
+            rels::next_id_in(&kept_rels),
+            "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment",
+            crate::fixups::relative_to(&rels_part, &tc_part),
+        );
+        let output = rels::append(&kept_rels, &[link])?;
+        pending.push((rels_part, output.into_bytes()));
+    }
+    if !person_list.is_empty() || owner.is_none() {
+        let people_xml = update_people(prior_people.as_deref().unwrap_or(&blank), &person_list)?;
+        pending.push((person_part.clone(), people_xml.into_bytes()));
+    }
+    if owner.is_none() {
+        let link = Rel::new(
+            rels::next_id_in(&book),
+            PERSON_REL,
+            crate::fixups::relative_to(rels::WORKBOOK, &person_part),
+        );
+        let updated = rels::append(&book, &[link])?;
+        pending.push((rels::WORKBOOK.into(), updated.into_bytes()));
     }
 
     // [Content_Types].xml
@@ -534,7 +738,7 @@ pub fn write_sheet_threaded_comments(
         let ct_xml = crate::xlsx::patch_xml_text(&raw_ct, "[Content_Types].xml")?;
         let overrides = [
             (tc_part.as_str(), "application/vnd.ms-excel.threadedcomments+xml"),
-            ("xl/persons/person.xml", "application/vnd.ms-excel.person+xml"),
+            (person_part.as_str(), "application/vnd.ms-excel.person+xml"),
         ];
         if let Some(ct) = crate::fixups::append_content_types(&ct_xml, None, overrides)? {
             pending.push(("[Content_Types].xml".to_string(), ct.into_bytes()));
@@ -567,25 +771,7 @@ pub(crate) fn load_notes_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     targets: &HashMap<String, String>,
 ) -> Result<HashMap<String, Vec<Note>>> {
-    // 读取新版 Excel 线程批注作者表（xl/persons/person.xml，若存在）：仅扫中央目录，零 seek/解压无关条目
-    let person_names: Vec<String> = zip
-        .file_names()
-        .flatten()
-        .filter(|pname| pname.starts_with("xl/persons/") && pname.ends_with(".xml"))
-        .map(|n| n.into_owned())
-        .collect();
-    let mut persons: HashMap<String, String> = HashMap::new();
-    for pname in person_names {
-        if let Some(px) = crate::fixups::read_zip_part_string_limited(
-            zip,
-            &pname,
-            crate::fixups::MAX_META_PART_BYTES,
-        ) {
-            for (id, disp) in parse_persons(&px) {
-                persons.insert(id, disp);
-            }
-        }
-    }
+    let persons = read_people(zip)?;
 
     let mut out = HashMap::new();
     for (name, sheet_path) in targets.iter() {
@@ -856,31 +1042,28 @@ pub fn parse_comments(xml: &str) -> Vec<Note> {
 }
 
 fn parse_persons(xml: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let mut r = Reader::from_str(xml);
-    loop {
-        match r.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local(e.name().as_ref()) == "person" => {
-                let mut id = String::new();
-                let mut disp = String::new();
-                for a in e.attributes().flatten() {
-                    let k = local(a.key.as_ref());
-                    let v = crate::model::xml_unescape(&a.value.to_string());
-                    if k == "id" {
-                        id = v;
-                    } else if k == "displayName" {
-                        disp = v;
-                    }
-                }
-                if !id.is_empty() {
-                    out.insert(id, disp);
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return HashMap::new();
+    };
+    let root = doc.root_element();
+    let ns = root.tag_name().namespace();
+    if root.tag_name().name() != "personList" || !matches!(ns, None | Some(THREAD_NS)) {
+        return HashMap::new();
     }
-    out
+    root.children()
+        .filter(|n| {
+            n.is_element() && n.tag_name().name() == "person" && n.tag_name().namespace() == ns
+        })
+        .filter_map(|node| {
+            let id = node.unqualified_attr("id")?.to_string();
+            Some((
+                id,
+                node.unqualified_attr("displayName")
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        })
+        .collect()
 }
 
 pub fn parse_threaded_comments(xml: &str, persons: &HashMap<String, String>) -> Vec<Note> {
@@ -1715,6 +1898,14 @@ mod tests {
 /// `<x:ClientData ObjectType="Note">` 形状并原地重写 `vmlDrawing`，保留部件、关系与
 /// `<legacyDrawing>`，避免销毁控件并留下悬空 `<controls>` 引用。
 pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Result<()> {
+    clear_note_parts(path, sheet_name, true)
+}
+
+pub(crate) fn clear_note_parts(
+    path: &Path,
+    sheet_name: &str,
+    remove_discussions: bool,
+) -> Result<()> {
     let targets = crate::patch::sheet_targets(path)?;
     let Some(part) = targets.get(sheet_name) else { return Ok(()) };
     let rels_part = crate::package_rels::part_for(part);
@@ -1732,7 +1923,9 @@ pub fn clear_sheet_notes(path: &std::path::Path, sheet_name: &str) -> anyhow::Re
     let mut rels_changed = false;
     let legacy = legacy_drawing_ids(path, part, &relationships)?;
     for rel in relationships {
-        if is_note_relationship(&rel, "comments") || is_note_relationship(&rel, "threadedComment") {
+        if is_note_relationship(&rel, "comments")
+            || (remove_discussions && is_note_relationship(&rel, "threadedComment"))
+        {
             rels_changed = true;
             if let Some(target) = rel.part(&rels_part) {
                 if is_note_relationship(&rel, "comments") {
@@ -2220,6 +2413,23 @@ fn scan_vml_ids_and_z(xml: &str, max_shape_id: &mut usize, max_z_index: &mut usi
 }
 
 fn strip_note_shapes_from_vml(vml: &str) -> PreservedVml {
+    strip_removed_notes(vml, |_| false)
+}
+
+fn note_position(node: roxmltree::Node<'_, '_>) -> Option<(u32, u32)> {
+    const XL: &str = "urn:schemas-microsoft-com:office:excel";
+    let client = node.children().find(|el| {
+        el.has_tag_name((XL, "ClientData")) && el.unqualified_attr("ObjectType") == Some("Note")
+    })?;
+    let value = |name: &str| {
+        let mut fields = client.children().filter(|el| el.has_tag_name((XL, name)));
+        let v = fields.next()?.text()?.trim().parse::<u32>().ok()?;
+        fields.next().is_none().then_some(v)
+    };
+    Some((value("Row")?, value("Column")?))
+}
+
+fn strip_removed_notes(vml: &str, mut keep: impl FnMut((u32, u32)) -> bool) -> PreservedVml {
     if let Ok(doc) = roxmltree::Document::parse(vml) {
         let root = doc.root_element();
         if root.tag_name().name().eq_ignore_ascii_case("xml") {
@@ -2229,7 +2439,13 @@ fn strip_note_shapes_from_vml(vml: &str) -> PreservedVml {
             let mut max_shape_id = 0usize;
             let mut max_z_index = 0usize;
             for child in root.children().filter(|n| n.is_element()) {
-                if is_vml_note_shape(child) {
+                if is_vml_note_shape(child)
+                    && child
+                        .tag_name()
+                        .namespace()
+                        .is_none_or(|uri| uri == "urn:schemas-microsoft-com:vml")
+                    && !note_position(child).is_some_and(&mut keep)
+                {
                     note_ranges.push(child.range());
                     continue;
                 }
@@ -2369,7 +2585,22 @@ fn ensure_vml_namespaces(xml: &str) -> String {
 }
 
 fn build_vml_with_notes(existing_vml: Option<&str>, items: &[(u32, u32, &Note)]) -> String {
-    let preserved = existing_vml.map(strip_note_shapes_from_vml);
+    // Keep the original outer shape, geometry, visibility, ordering and ID. Existing
+    // note shapes still reserve their identifiers in the same scan as controls.
+    let mut retained = std::collections::HashSet::new();
+    let preserved = existing_vml.map(|raw| {
+        strip_removed_notes(raw, |pos| {
+            if items
+                .binary_search_by_key(&pos, |&(r, c, _)| (r, c))
+                .is_ok()
+            {
+                retained.insert(pos);
+                true
+            } else {
+                false
+            }
+        })
+    });
     let start_shape_id = preserved
         .as_ref()
         .map_or(1025, |p| p.max_shape_id.max(1024).saturating_add(1));
@@ -2378,7 +2609,11 @@ fn build_vml_with_notes(existing_vml: Option<&str>, items: &[(u32, u32, &Note)])
         .map_or(1, |p| p.max_z_index.saturating_add(1));
 
     let mut note_shapes = String::new();
-    for (idx, &(r, c, _)) in items.iter().enumerate() {
+    for (idx, &(r, c, _)) in items
+        .iter()
+        .filter(|(r, c, _)| !retained.contains(&(*r, *c)))
+        .enumerate()
+    {
         let shape_id = start_shape_id.saturating_add(idx);
         let z = start_z.saturating_add(idx);
         let c1 = c.saturating_add(1);

@@ -764,3 +764,465 @@ fn filter_toast_action_expires_when_the_target_or_criteria_change() {
         assert_eq!(h.app.wb.sheet(1).hidden_rows.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod preserve {
+    use super::*;
+    use crate::audit_history_tests as h;
+    use crate::test_env::FixtureSheets;
+    use sheetcore::{Value, Workbook, xlsx};
+    use std::path::Path;
+
+    fn click(
+        a: &mut SheetApp,
+        ctx: &egui::Context,
+        paint: fn(&mut SheetApp, &egui::Context),
+        labels: &[&str],
+    ) {
+        use egui::Event as E;
+        fn find(s: &egui::Shape, names: &[&str]) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if names.iter().any(|name| t.galley.text() == *name) => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|x| find(x, names)),
+                _ => None,
+            }
+        }
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1800., 1300.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| paint(a, ctx),
+            )
+        };
+        for _ in 0..6 {
+            let _ = frame(vec![]);
+        }
+        let o = frame(vec![]);
+        let p = o
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, labels))
+            .expect("dialog button");
+        let _ = frame(vec![E::PointerMoved(p)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![
+                E::PointerMoved(p),
+                E::PointerButton {
+                    pos: p,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    fn local(a: &mut SheetApp) {
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.prefs.name_onboarded = true;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        assert!(a.net.is_none());
+    }
+
+    #[test]
+    fn numeric_and_annual_1482_no_change_retains_exclusion_total_and_history() {
+        use sheetcore::pivot::{Agg, GroupBy};
+        use sheetcore::pivot_engine::{PivotTableModel, source_member_key};
+        use sheetcore::pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField};
+        let env = TestEnv::new("preserve-1482");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        for date in [false, true] {
+            for confirm in [false, true] {
+                let p = env.path(&format!("group-{date}-{confirm}.xlsx"));
+                let mut h = Harness::new();
+                let a = &mut h.app;
+                local(a);
+                a.wb = Workbook::new_blank();
+                a.wb.sheets.push(sheetcore::Sheet::new("Report"));
+                a.sheet_idx = 1;
+                let style = a.wb.styles.intern(sheetcore::style::CellStyle {
+                    format: "yyyy-mm-dd".into(),
+                    ..Default::default()
+                });
+                let sh = a.wb.fixture_sheet_mut(0);
+                sh.name = "Data".into();
+                for (i, name) in ["Region", "Item", "Amount"].into_iter().enumerate() {
+                    sh.set(0, i as u32, sheetcore::wps_data::text_cell(name));
+                }
+                for i in 0..4 {
+                    let r = i as u32 + 1;
+                    let v = if date {
+                        [45292., 45293., 45658., 46023.][i]
+                    } else {
+                        [2., 5., 12., 25.][i]
+                    };
+                    sh.set(r, 0, h::num(v));
+                    if date {
+                        sh.set_style(r, 0, style);
+                    }
+                    sh.set(r, 1, h::num(r as f64));
+                    sh.set(r, 2, h::num(1.));
+                }
+                let group = if date {
+                    GroupBy::Year
+                } else {
+                    GroupBy::BoundedBucket {
+                        start: 0.,
+                        end: 30.,
+                        step: 10.,
+                        auto_start: false,
+                        auto_end: false,
+                    }
+                };
+                let mut field = AxisField::plain(0);
+                field.group = group.clone();
+                let spec = PivotSpec2 {
+                    source: (0, 0, 4, 2),
+                    rows: vec![field],
+                    cols: vec![],
+                    values: vec![ValueField {
+                        col: 2,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    filters: vec![],
+                    layout: PivotLayout::default(),
+                };
+                let mut model = PivotTableModel::new(
+                    "Amounts".into(),
+                    "Data".into(),
+                    Some(a.wb.sheet(0).identity),
+                    1,
+                    (0, 0),
+                    spec,
+                );
+                model.options.auto_refresh = false;
+                model.options.auto_expand_source = false;
+                model.ensure_ext_synced();
+                let hidden = source_member_key(a.wb.sheet(0), &a.wb.styles, 4, 0, &group);
+                model.options.row_ext[0].hidden_items = vec![hidden.clone()];
+                let id = model.id;
+                a.wb.pivots.push(model);
+                let settle = |a: &mut SheetApp| {
+                    h::wait(
+                        a,
+                        "pivot refresh",
+                        |a| a.pivot_ui.bg_rx.is_some(),
+                        |a| {
+                            a.poll_pivot_model_bg();
+                        },
+                    )
+                };
+                assert!(a.recompute_pivot_by_id_checked(id, "seed", false));
+                settle(a);
+                let check = |w: &Workbook| {
+                    let m = &w.pivots[0];
+                    assert_eq!(
+                        m.options.row_ext[0].hidden_items.as_slice(),
+                        std::slice::from_ref(&hidden)
+                    );
+                    assert_eq!(
+                        w.sheet(m.target_sheet).value(m.rect.2, m.rect.3),
+                        Value::Number(3.)
+                    );
+                };
+                check(&a.wb);
+                a.wb.dirty = false;
+                let depth = a.undo.depth();
+                a.pivot_ui.active_pivot_id = Some(id);
+                a.sel = (0, 0);
+                a.sel_end = a.sel;
+                a.run_pivot_command("PivotGroupField");
+                assert!(a.pivot_ui.group_dialog.is_some());
+                click(
+                    a,
+                    &h.ctx,
+                    SheetApp::draw_pivot_group_dialog,
+                    if confirm {
+                        &["确定", "OK"]
+                    } else {
+                        &["取消", "Cancel"]
+                    },
+                );
+                settle(a);
+                assert!(a.pivot_ui.group_dialog.is_none());
+                assert!(!a.wb.dirty);
+                assert_eq!(a.undo.depth(), depth);
+                check(&a.wb);
+                xlsx::save_atomic(&p, &a.wb).unwrap();
+                let mut reopened = h::open(&p, "Synthetic");
+                local(&mut reopened);
+                check(&reopened.wb);
+                let id = reopened.wb.pivots[0].id;
+                assert!(reopened.recompute_pivot_by_id_checked(id, "after open", false));
+                settle(&mut reopened);
+                check(&reopened.wb);
+            }
+        }
+    }
+
+    #[test]
+    fn edit_1501_does_not_repartition_sparse_reversed_or_shared_sparkline_sources() {
+        let env = TestEnv::new("preserve-1501");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let mapping = |w: &Workbook| {
+            let mut m = w
+                .sheet(0)
+                .sparklines
+                .iter()
+                .map(|s| {
+                    (
+                        s.r,
+                        s.c,
+                        s.source_sheet.clone(),
+                        s.rect,
+                        crate::spark_view::values(w, 0, s),
+                    )
+                })
+                .collect::<Vec<_>>();
+            m.sort_by_key(|s| (s.0, s.1));
+            m
+        };
+        for mode in ["plain", "reverse", "shared", "gap", "cancel", "high"] {
+            let path = env.path(&format!("spark-{mode}.xlsx"));
+            let mut w = Workbook::new_blank();
+            w.fixture_sheet_mut(0).name = "Sales".into();
+            for r in 0..3 {
+                for c in 0..3 {
+                    w.fixture_sheet_mut(0)
+                        .set(r, c, h::num([25., -300., 104.][r as usize]));
+                }
+            }
+            xlsx::save_atomic(&path, &w).unwrap();
+            let mut a = h::open(&path, "Synthetic");
+            local(&mut a);
+            for i in 0..2 {
+                let (dest, sr) = match mode {
+                    "plain" => (i + 1, i + 1),
+                    "shared" => (i + 1, 1),
+                    "gap" => (1 + 2 * i, 1 + 2 * i),
+                    _ => (i + 1, 2 - i),
+                };
+                a.ribbon_action("SparkWinLoss", &ctx);
+                let mut d = a.dialogs.cell_sheet.spark_dlg.take().unwrap();
+                d.source = format!("A{sr}:C{sr}");
+                d.location = format!("D{dest}");
+                a.spark_commit(&d).unwrap();
+            }
+            h::save(&mut a);
+            assert!(!a.wb.dirty);
+            drop(a);
+            let mut a = h::open(&path, "Synthetic");
+            local(&mut a);
+            let prior = mapping(&a.wb);
+            assert_eq!(prior.len(), 2);
+            if matches!(mode, "reverse" | "cancel" | "high") {
+                assert_eq!((prior[0].4[0], prior[1].4[0]), (Some(-300.), Some(25.)));
+            }
+            let history = a.undo.depth();
+            a.sel = (0, 3);
+            a.sel_end = (if mode == "gap" { 2 } else { 1 }, 3);
+            a.ribbon_action("SparkEdit", &ctx);
+            if mode == "high" {
+                a.dialogs.cell_sheet.spark_dlg.as_mut().unwrap().high = true;
+            }
+            click(
+                &mut a,
+                &ctx,
+                SheetApp::spark_dialog,
+                if mode == "cancel" {
+                    &["取消", "Cancel"]
+                } else {
+                    &["确定", "OK"]
+                },
+            );
+            assert!(a.dialogs.cell_sheet.spark_dlg.is_none());
+            assert_eq!(mapping(&a.wb), prior);
+            if mode == "high" {
+                assert!(a.wb.sheet(0).sparklines.iter().all(|s| s.high));
+                assert_eq!(a.undo.depth().0, history.0 + 1);
+            } else {
+                assert!(!a.wb.dirty);
+                assert_eq!(a.undo.depth(), history);
+                h::type_in(&mut a, 8, 8, "17");
+            }
+            h::save(&mut a);
+            assert!(!a.wb.dirty);
+            let saved = xlsx::load(&path).unwrap();
+            assert_eq!(mapping(&saved), prior);
+            if mode == "high" {
+                assert!(saved.sheet(0).sparklines.iter().all(|s| s.high));
+            }
+        }
+    }
+
+    #[test]
+    fn untouched_1541_title_preserves_redo_and_the_existing_plot_area() {
+        verify_title_1541(&["cancel", "confirm"]);
+    }
+
+    #[test]
+    fn changed_1541_title_writes_the_new_value_without_losing_the_plot_area() {
+        verify_title_1541(&["changed"]);
+    }
+
+    fn verify_title_1541(modes: &[&str]) {
+        use crate::chart_ctx_menu::ChartCtxAction;
+        use sheetcore::{chart_engine::build_smart_chart, charts::ChartKind};
+        let env = TestEnv::new("preserve-1541");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        let read = |p: &Path, name: &str| {
+            String::from_utf8(sheetcore::fixups::read_part_file(p, name).unwrap()).unwrap()
+        };
+        for undo in [false, true] {
+            for &mode in modes {
+                let p = env.path(&format!("title-{undo}-{mode}.xlsx"));
+                let mut w = Workbook::new_blank();
+                let sh = w.fixture_sheet_mut(0);
+                sh.name = "Monthly".into();
+                sh.set(0, 1, sheetcore::wps_data::text_cell("Revenue"));
+                for (r, m) in ["Month", "Jan", "Feb", "Mar"].into_iter().enumerate() {
+                    sh.set(r as u32, 0, sheetcore::wps_data::text_cell(m));
+                    if r != 0 {
+                        sh.set(r as u32, 1, h::num([500., 1200., 333.][r - 1]));
+                    }
+                }
+                let chart = build_smart_chart(
+                    w.sheet(0),
+                    "Monthly",
+                    (0, 0, 3, 1),
+                    "Revenue by month",
+                    ChartKind::Column,
+                    false,
+                    Some(&w.styles),
+                    w.date_system,
+                );
+                w.fixture_sheet_mut(0).charts.push(chart);
+                w.fixture_sheet_mut(0).charts_dirty = true;
+                xlsx::save_atomic(&p, &w).unwrap();
+                let part = xlsx::load(&p).unwrap().sheet(0).charts[0].part.clone();
+                let raw = read(&p, &part);
+                let layout = r#"<c:manualLayout><c:x val="0.12"/><c:y val="0.24"/><c:w val="0.72"/><c:h val="0.44"/></c:manualLayout>"#;
+                let table =
+                    r#"<c:dTable><c:showHorzBorder val="1"/><c:showKeys val="1"/></c:dTable>"#;
+                let raw = raw
+                    .replace(
+                        "<c:plotArea><c:layout/>",
+                        &format!("<c:plotArea><c:layout>{layout}</c:layout>"),
+                    )
+                    .replace("</c:plotArea>", &format!("{table}</c:plotArea>"));
+                assert!(raw.contains(layout) && raw.contains(table));
+                sheetcore::patch::append_entry(&p, &part, raw.as_bytes()).unwrap();
+                let mut frame = Harness::new();
+                frame.app = h::open(&p, "Synthetic");
+                local(&mut frame.app);
+                frame
+                    .app
+                    .set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+                let mut time = 0.;
+                let mut draw = |frame: &mut Harness, ev| {
+                    time += 0.04;
+                    frame.run(time, ev)
+                };
+                for _ in 0..6 {
+                    let _ = draw(&mut frame, vec![]);
+                }
+                if undo {
+                    frame
+                        .app
+                        .apply_chart_ctx_action(0, ChartCtxAction::ToggleLegend);
+                    assert!(frame.app.apply_undo(false));
+                    assert!(frame.app.undo.depth().1 > 0);
+                }
+                let state = |a: &SheetApp| {
+                    let sh = a.wb.sheet(0);
+                    (
+                        a.undo.depth(),
+                        a.wb.dirty,
+                        sh.charts_dirty,
+                        sh.charts[0].content_dirty,
+                        sh.charts[0].title.clone(),
+                    )
+                };
+                let before = state(&frame.app);
+                assert_eq!(before.4, "Revenue by month");
+                frame
+                    .app
+                    .apply_chart_ctx_action(0, ChartCtxAction::EditTitleModal);
+                for _ in 0..9 {
+                    let _ = draw(&mut frame, vec![]);
+                }
+                assert!(frame.app.chart_studio.inline_title_modal.is_some());
+                if mode == "changed" {
+                    let _ = draw(&mut frame, vec![egui::Event::Text(" revised".to_owned())]);
+                }
+                let out = draw(&mut frame, vec![]);
+                let label = if mode == "cancel" { "取消" } else { "确定" };
+                let pos = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap();
+                let _ = draw(&mut frame, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    let _ = draw(
+                        &mut frame,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+                for _ in 0..6 {
+                    let _ = draw(&mut frame, vec![]);
+                }
+                assert!(frame.app.chart_studio.inline_title_modal.is_none());
+                let current = state(&frame.app);
+                if mode == "changed" {
+                    assert_ne!(current.4, before.4);
+                    assert_eq!(current.0.0, before.0.0 + 1);
+                    assert_eq!(current.0.1, 0);
+                } else {
+                    assert_eq!(current, before);
+                    // Force a real save when nothing in the dialog changed.
+                    h::type_in(&mut frame.app, 7, 8, "12");
+                }
+                h::save(&mut frame.app);
+                assert!(!frame.app.wb.dirty, "{}", frame.app.status);
+                let saved = xlsx::load(&p).unwrap();
+                let ch = &saved.sheet(0).charts[0];
+                assert_eq!(ch.title, current.4);
+                assert_eq!(ch.series[0].vals, vec![500., 1200., 333.]);
+                let after = read(&p, &ch.part);
+                assert!(after.contains(layout) && after.contains(table));
+                if mode != "changed" {
+                    assert_eq!(saved.sheet(0).value(7, 8), Value::Number(12.));
+                }
+            }
+        }
+    }
+}

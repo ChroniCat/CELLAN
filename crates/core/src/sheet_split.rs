@@ -1516,8 +1516,13 @@ impl<'a> PartBuilder<'a> {
         if src.page != crate::page::PageSetup::default() {
             let mut page = src.page.clone();
             page.row_breaks.clear();
-            page.print_area = page.print_area.map(|(r1, pc1, _, pc2)| {
-                (r1.saturating_sub(top).min(kept_len.saturating_sub(1)), pc1, last, pc2)
+            page.remap_print_areas(|(r1, pc1, _, pc2)| {
+                Some((
+                    r1.saturating_sub(top).min(kept_len.saturating_sub(1)),
+                    pc1,
+                    last,
+                    pc2,
+                ))
             });
             page.title_rows = page.title_rows.and_then(|(a, b)| {
                 let (a, b) = (a.max(top), b.min(top + kept_len.max(1) - 1));

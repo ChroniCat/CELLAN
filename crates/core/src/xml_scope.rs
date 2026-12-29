@@ -191,6 +191,32 @@ pub(crate) fn collect_text_token_edits(
     Ok(())
 }
 
+/// Refill only matched, direct native-object slots in their original parent. Unmatched
+/// slots are deleted; all unrelated siblings and whitespace stay at the same boundary.
+/// Each source slot contributes at most once. New objects use the existing append path.
+pub(crate) fn drawing_slots(
+    xml: &str,
+    slots: &[std::ops::Range<usize>],
+    mut wanted: Vec<(usize, String)>,
+) -> String {
+    let mut active = wanted.iter().map(|(start, _)| *start).collect::<Vec<_>>();
+    active.sort_unstable();
+    let mut pieces = wanted.drain(..).map(|(_, text)| text);
+    let mut beyond = active.into_iter().peekable();
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for range in slots {
+        out.push_str(&xml[cursor..range.start]);
+        if beyond.next_if_eq(&range.start).is_some() {
+            out.push_str(&pieces.next().expect("one fragment per matched slot"));
+        }
+        cursor = range.end;
+    }
+    debug_assert!(beyond.next().is_none() && pieces.next().is_none());
+    out.push_str(&xml[cursor..]);
+    out
+}
+
 /// 编辑区间均来自同一份完整部件。截取待重排片段时，不能失去原始字节坐标。
 pub(crate) fn edited_fragment(
     xml: &str,

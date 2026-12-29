@@ -478,6 +478,7 @@ fn foreign_cfvo_scale_bar_iconset_formulas_undo_redo_across_structural_axis_move
         undo::snapshot_cell_shift_if_metadata,
     };
     let cfvo = |formula: &str| Cfvo {
+        exclusive: false,
         kind: CfvoKind::Formula,
         val: 0.0,
         formula: formula.into(),

@@ -324,6 +324,7 @@ pub(crate) fn parse_layout_with_palettes(
     let mut scope = crate::xlsx::sheets::PartNamespace::default();
     let mut in_filter = table_range.is_some();
     let mut in_views = false;
+    let mut in_ignored = false;
     let mut r = Reader::from_str(xml);
     loop {
         match r.read_event() {
@@ -339,7 +340,11 @@ pub(crate) fn parse_layout_with_palettes(
                 depth += usize::from(is_start);
                 // No namespace lookup per cell or row. Only the primary view
                 // and filter subtrees need per-element bindings here.
-                if !in_filter && !in_views && matches!(name, "c" | "v" | "f" | "t" | "is" | "r") {
+                if !in_filter
+                    && !in_views
+                    && !in_ignored
+                    && matches!(name, "c" | "v" | "f" | "t" | "is" | "r")
+                {
                     continue;
                 }
                 let local = e.local_name();
@@ -348,9 +353,10 @@ pub(crate) fn parse_layout_with_palettes(
                     worksheet = scope.set_root(e).is_ok();
                     continue;
                 }
-                let section = matches!(tag, "sheetViews" | "autoFilter");
+                let section = matches!(tag, "sheetViews" | "autoFilter" | "ignoredErrors");
                 if matches!(tag, "extLst" | "customSheetViews")
-                    || (worksheet && (section || in_filter || in_views)
+                    || (worksheet
+                        && (section || in_filter || in_views || in_ignored)
                         && ((section && parent != 1) || !scope.enter(e, is_start).unwrap_or(false)))
                 {
                     if is_start {
@@ -362,6 +368,7 @@ pub(crate) fn parse_layout_with_palettes(
                 if (worksheet || parent == 0) && section {
                     in_filter = is_start && tag == "autoFilter";
                     in_views = is_start && tag == "sheetViews";
+                    in_ignored = is_start && tag == "ignoredErrors";
                 }
                 if name == "row" || name.ends_with(":row") {
                     let mut idx = 0u32;
@@ -616,28 +623,12 @@ pub(crate) fn parse_layout_with_palettes(
                         default_row_ht = 0.0;
                         out.row_default = Some(0.0);
                     }
-                } else if name.ends_with("ignoredError") {
+                } else if tag == "ignoredError" && in_ignored && parent == 2 {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref().ends_with("sqref") {
+                        if a.key.as_ref() == "sqref" {
                             let v = crate::model::xml_unescape(&a.value.to_string());
                             for tok in v.split_whitespace() {
-                                if let Some((r1, c1, r2, c2)) = parse_range(tok) {
-                                    // 大区域只取左上角，避免整列忽略把内存撑爆
-                                    out.ignored_errors.push((r1, c1));
-                                    let area = (r2 as u64 - r1 as u64 + 1)
-                                        .saturating_mul(c2 as u64 - c1 as u64 + 1);
-                                    if area <= 4096 {
-                                        for r in r1..=r2 {
-                                            for c in c1..=c2 {
-                                                if (r, c) != (r1, c1) {
-                                                    out.ignored_errors.push((r, c));
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if let Some((r, c)) = parse_cell(tok) {
-                                    out.ignored_errors.push((r, c));
-                                }
+                                ignored_token(tok, &mut out.ignored_errors);
                             }
                         }
                     }
@@ -870,11 +861,12 @@ pub(crate) fn parse_layout_with_palettes(
                 if in_filter && e.local_name().as_ref() == "filterColumn" {
                     cur_col = None;
                 }
-                if worksheet && (in_filter || in_views) {
+                if worksheet && (in_filter || in_views || in_ignored) {
                     scope.leave();
                     if depth == 1 {
                         in_filter = false;
                         in_views = false;
+                        in_ignored = false;
                     }
                 }
                 if in_primary_sheet_view {
@@ -983,6 +975,28 @@ fn parse_merges(xml: &str) -> Vec<(u32, u32, u32, u32)> {
 }
 
 /// "A1:B2" → (r1, c1, r2, c2)，0-based
+/// Append the same small editable projection used on load. False means
+/// that this is a coarse representative, not the extent of the XML record.
+pub(crate) fn ignored_token(tok: &str, out: &mut Vec<(u32, u32)>) -> bool {
+    if let Some((r1, c1, r2, c2)) = parse_range(tok) {
+        let area = (r2 as u64 - r1 as u64 + 1).saturating_mul(c2 as u64 - c1 as u64 + 1);
+        if area > 4096 {
+            out.push((r1, c1));
+            return false;
+        }
+        for r in r1..=r2 {
+            for c in c1..=c2 {
+                out.push((r, c));
+            }
+        }
+    } else if let Some(pos) = parse_cell(tok) {
+        out.push(pos);
+    } else {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn parse_range(s: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = s.split_once(':')?;
     let (r1, c1) = parse_cell(a)?;

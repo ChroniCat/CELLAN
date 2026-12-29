@@ -333,8 +333,8 @@ fn current_region_filter_sort_cf_dv_search_and_dedup_end_to_end() {
                 rules: vec![CfRule {
                     kind: CfKind::Scale {
                         points: vec![
-                            (Cfvo { kind: CfvoKind::Min, val: 0.0, formula: String::new() }, [255, 0, 0]),
-                            (Cfvo { kind: CfvoKind::Max, val: 0.0, formula: String::new() }, [0, 255, 0]),
+                            (Cfvo { exclusive: false, kind: CfvoKind::Min, val: 0.0, formula: String::new() }, [255, 0, 0]),
+                            (Cfvo { exclusive: false, kind: CfvoKind::Max, val: 0.0, formula: String::new() }, [0, 255, 0]),
                         ],
                     },
                     stop: false,

@@ -530,7 +530,7 @@ pub(crate) fn toolbar_cf_items<H: CellSheetHost>(host: &mut H, ui: &mut egui::Ui
                 num_fmt: None,
                 border: None,
             };
-            host.add_cf_with_dxf(want, sheetcore::cf::CfKind::Avg { above, dxf: 0 });
+            host.add_cf_with_dxf(want, sheetcore::cf::CfKind::Avg { above, equal: false, std_dev: 0, dxf: 0 });
         }
         PendingCfCmd::Bar(rgb) => {
             host.add_cf(sheetcore::cf::CfKind::bar_default(

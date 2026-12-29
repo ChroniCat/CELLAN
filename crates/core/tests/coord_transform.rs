@@ -45,6 +45,7 @@ fn formula_cell(f: &str) -> Cell {
 
 fn cfvo_formula(f: &str) -> Cfvo {
     Cfvo {
+        exclusive: false,
         kind: CfvoKind::Formula,
         val: 0.0,
         formula: f.into(),

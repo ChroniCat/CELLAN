@@ -1,0 +1,3 @@
+app-bin wps_regression_tests::scenario_join::replace_1285_same_spelling_changes_type_once_across_save_and_undo
+app-bin wps_regression_tests::scenario_join::comment_1286_preserves_range_input_flags_and_vendor_xml_once
+core-lib scenarios::tests::scenario_join_1285_1286_local_peer_and_overlay_preserve_their_own_xml

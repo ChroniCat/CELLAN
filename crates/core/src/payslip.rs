@@ -1427,7 +1427,7 @@ impl PayslipTemplate {
 
         // 继承源表页面设置，写入每 N 条水平分页符及「适应 1 页宽」选项。
         let mut page = src.page.clone();
-        page.print_area = None;
+        page.replace_print_area(None);
         page.title_rows = None;
         page.col_breaks.clear();
         page.row_breaks = row_breaks;

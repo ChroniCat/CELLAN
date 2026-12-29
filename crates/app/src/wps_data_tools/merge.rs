@@ -2453,6 +2453,89 @@ mod native_outputs {
     }
 
     #[test]
+    fn merge_cannot_silently_bind_an_old_gap_to_another_persons_picture() {
+        use sheetcore::{CellRef, fixups};
+        let env = TestEnv::new("vm05-reuse-gap");
+        env.sc("SC_AUTO_SHARE", "0");
+        let src = env.path("photo-source.xlsx");
+        let input = Arc::new(vm05::source(&src, Seed::Merge));
+        let meta = "xl/metadata.xml";
+        let values = "xl/richData/rdrichvalue.xml";
+        let album = "xl/richData/richValueRel.xml";
+        let rels = "xl/richData/_rels/richValueRel.xml.rels";
+        let read = |p: &std::path::Path, file| {
+            String::from_utf8(xlsx::read_part(p, file).unwrap()).unwrap()
+        };
+        // Three distinct photos append [3, 6) at each zero-based level.
+        // 5 would become the last new entry, 6 must stay an unrelated gap.
+        let image = r#"<rv s="0"><v>0</v>"#;
+        for (label, part, from, to, refused) in [
+            ("slot", values, image, r#"<rv s="0"><v>3</v>"#, true),
+            ("last", values, image, r#"<rv s="0"><v>5</v>"#, true),
+            ("rv", meta, r#"rvb i="0""#, r#"rvb i="3""#, true),
+            ("future", meta, r#"rc t="1" v="0""#, r#"rc t="1" v="3""#, true),
+            ("beyond", values, image, r#"<rv s="0"><v>6</v>"#, false),
+            ("unbound", album, r#"r:id="rId1""#, r#"r:id="rId4""#, false),
+        ] {
+            let dst = env.path(&format!("before-{label}.xlsx"));
+            let (_, mut a) = vm05::app(&dst, Seed::Existing);
+            let original = read(&dst, part);
+            assert_eq!(original.matches(from).count(), 1, "{label}");
+            let changed = original.replacen(from, to, 1);
+            fixups::write_parts(&dst, &[(part.to_owned(), changed.into_bytes())]).unwrap();
+            a.wb = xlsx::load(&dst).unwrap();
+            assert!(a.wb.shared_disk_digest_for_current_path().is_some());
+            let bytes = std::fs::read(&dst).unwrap();
+            assert_eq!(a.wb.sheet(0).rich_vm[&CellRef::new(1, 0)], 1);
+            let mut p = MergePanel::new("current".into(), None, &[]);
+            p.options.mode = MergeMode::ByHeaderName;
+            p.options.include_source_cols = false;
+            p.options.deduplicate_rows = false;
+            p.install_loaded_file(LoadedFileItem {
+                path: src.clone(),
+                file_name: "photo-source.xlsx".into(),
+                file_stem: "photo-source".into(),
+                book: Arc::clone(&input),
+                from_open_tab: false,
+            });
+            p.settle(&a.split_view());
+            assert_eq!(p.preview_result().unwrap().unwrap().estimated_rows, 3);
+            a.start_merge(&mut p).unwrap();
+            a.commit_merge(a.doc_uid, p.wait_exec().unwrap()).unwrap();
+            assert_eq!(a.wb.sheets.len(), 2);
+            assert_eq!(a.wb.sheet(1).rich_vm.len(), 3);
+            assert_eq!(a.wb.sheet(0).rich_vm.len(), 3);
+            assert_eq!(a.wb.sheet(1).value(1, 1), Value::text("A"));
+            let depth = a.undo.depth();
+            let result = xlsx::save_atomic_with_receipt(&dst, &a.wb);
+            if refused {
+                if result.is_ok() {
+                    let disk = xlsx::load(&dst).unwrap();
+                    panic!("{label}: old A2 now displays {:?}", vm05::rgb(&dst, &disk, 0, 1, 0));
+                }
+                let message = format!("{:#}", result.err().unwrap());
+                assert!(message.contains("已有富值引用"), "{label}: {message}");
+                assert_eq!(std::fs::read(&dst).unwrap(), bytes);
+                assert!(a.wb.dirty);
+                assert_eq!(a.undo.depth(), depth);
+                assert_eq!(a.wb.sheet(1).rich_vm.len(), 3);
+            } else {
+                result.unwrap().adopt_document(&mut a.wb, &dst, true);
+                let disk = xlsx::load(&dst).unwrap();
+                assert!(read(&dst, part).contains(to));
+                if label == "unbound" {
+                    assert!(!read(&dst, rels).contains(r#"Id="rId4""#));
+                }
+                assert_eq!(disk.sheet(0).rich_vm[&CellRef::new(1, 0)], 1);
+                assert_eq!(vm05::rgb(&dst, &disk, 0, 2, 0), [64; 3]);
+                for row in 1..=3 {
+                    assert_eq!(vm05::rgb(&dst, &disk, 1, row, 0), vm05::rgb_for(row as usize - 1));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn copied_merged_photo_crosses_sheets_and_reopens_after_each_history_step() {
         transfer_merged_photo(false);
     }

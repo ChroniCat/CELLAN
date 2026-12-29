@@ -104,6 +104,10 @@ pub struct PageSetup {
     pub even_footer: String,
     /// 打印区域（0 基闭区间）
     pub print_area: Option<(u32, u32, u32, u32)>,
+    /// Complete ordered local areas, when more than one. The first member is the
+    /// editable primary. A deliberate replacement or clear supersedes the imported list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub print_area_union: Vec<(u32, u32, u32, u32)>,
     /// 顶端标题行（重复打印）：(起始行, 结束行)
     pub title_rows: Option<(u32, u32)>,
     /// 左侧标题列
@@ -151,6 +155,7 @@ impl PartialEq for PageSetup {
             even_header,
             even_footer,
             print_area,
+            print_area_union,
             title_rows,
             title_cols,
             col_breaks,
@@ -183,6 +188,7 @@ impl PartialEq for PageSetup {
             && *even_header == other.even_header
             && *even_footer == other.even_footer
             && *print_area == other.print_area
+            && *print_area_union == other.print_area_union
             && *title_rows == other.title_rows
             && *title_cols == other.title_cols
             && *col_breaks == other.col_breaks
@@ -220,6 +226,7 @@ impl Default for PageSetup {
             even_header: String::new(),
             even_footer: String::new(),
             print_area: None,
+            print_area_union: Vec::new(),
             title_rows: None,
             title_cols: None,
             col_breaks: Vec::new(),
@@ -304,6 +311,17 @@ impl PageSetup {
 
     /// 打印内容区的像素尺寸（有打印区域按打印区域，否则按已用区域；剔除隐藏行列）
     pub fn content_px(&self, sheet: &Sheet) -> (f32, f32) {
+        if self.print_areas().len() > 1 {
+            return self.print_areas().iter().fold(
+                (1.0f32, 1.0f32),
+                |(w, h), &(r1, c1, r2, c2)| {
+                    (
+                        w.max(cols_width(sheet, c1, c2)),
+                        h.max(rows_height(sheet, r1, r2)),
+                    )
+                },
+            );
+        }
         let rect = match self.print_area {
             Some(r) => Some(r),
             None => sheet.used_bounds(),
@@ -788,46 +806,98 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
         }
     }
     ps.fit_to_page = fit_flag || ps.fit_width > 0 || ps.fit_height > 0;
-    // 手动分页
-    for (tag, is_row) in [("rowBreaks", true), ("colBreaks", false)] {
-        let Some(start) = xml.find(&format!("<{tag}")) else {
-            continue;
-        };
-        let rest = &xml[start..];
-        let seg = rest
-            .find(&format!("</{tag}>"))
-            .map(|e| &rest[..e])
-            .unwrap_or(rest);
-        let mut v = Vec::new();
-        let mut from = 0usize;
-        while let Some(i) = seg[from..].find("<brk ") {
-            let i = from + i;
-            let Some(gt) = seg[i..].find('>').map(|e| i + e) else {
-                break;
-            };
-            let tag = &seg[i..=gt];
-            if let Some(p) = tag.find("id=\"") {
-                let rest = &tag[p + 4..];
-                if let Some(q) = rest.find('"') {
-                    if let Ok(id) = rest[..q].parse::<u32>() {
-                        v.push(id);
-                    }
-                }
-            }
-            from = gt + 1;
-        }
-        v.sort_unstable();
-        v.dedup();
-        if is_row {
-            ps.row_breaks = v;
-        } else {
-            ps.col_breaks = v;
-        }
-    }
+    let [rows, cols] = crate::patch::read_manual_breaks(xml);
+    ps.row_breaks = rows;
+    ps.col_breaks = cols;
     ps
 }
 
 type Rect = (u32, u32, u32, u32);
+
+impl PageSetup {
+    /// All active areas in file/printing order. Older callers can set the
+    /// primary area only; do not attach a stale tail to a different primary.
+    pub fn print_areas(&self) -> &[(u32, u32, u32, u32)] {
+        if self.print_area_union.len() > 1
+            && self.print_area_union.first().copied() == self.print_area
+        {
+            &self.print_area_union
+        } else {
+            self.print_area.as_slice()
+        }
+    }
+    pub fn replace_print_area(&mut self, rect: Option<(u32, u32, u32, u32)>) {
+        self.print_area = rect;
+        self.print_area_union.clear();
+    }
+
+    /// Structural edits map every area, including when the first one is
+    /// untouched or removed. Keep the common single-area path allocation-free.
+    pub(crate) fn remap_print_areas(&mut self, mut map: impl FnMut(Rect) -> Option<Rect>) -> bool {
+        if self.print_areas().len() <= 1 {
+            let next = self.print_area.and_then(map);
+            let changed = self.print_area != next;
+            self.replace_print_area(next);
+            return changed;
+        }
+        let mut changed = false;
+        self.print_area_union.retain_mut(|area| match map(*area) {
+            Some(next) => {
+                changed |= next != *area;
+                *area = next;
+                true
+            }
+            None => {
+                changed = true;
+                false
+            }
+        });
+        self.print_area = self.print_area_union.first().copied();
+        if self.print_area_union.len() <= 1 {
+            self.print_area_union.clear();
+        }
+        changed
+    }
+}
+
+// Commas inside quoted sheet names and escaped single quotes are not separators.
+fn print_parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    text.split(move |ch: char| {
+        if ch == '\'' {
+            quoted = !quoted;
+        }
+        !quoted && ch == ','
+    })
+}
+
+pub(crate) fn print_area_list(text: &str, owner: Option<&str>) -> Option<Vec<Rect>> {
+    let refs = text.trim().strip_prefix('=').unwrap_or(text.trim());
+    print_parts(refs)
+        .map(|raw| {
+            let raw = raw.trim();
+            if let (Some(expected), Some((prefix, _))) = (owner, raw.rsplit_once('!')) {
+                let prefix = prefix.trim();
+                let decoded = prefix
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+                    .map(|s| s.replace("''", "'"));
+                if !decoded
+                    .as_deref()
+                    .unwrap_or(prefix)
+                    .eq_ignore_ascii_case(expected)
+                {
+                    return None;
+                }
+            }
+            parse_ref_rect(raw).or_else(|| {
+                let tail = raw.rsplit_once('!').map_or(raw, |(_, t)| t);
+                let (r, c) = crate::a1::parse_cell(&tail.replace('$', ""))?;
+                Some((r, c, r, c))
+            })
+        })
+        .collect()
+}
 
 /// 从文件里读每张表的打印区域/标题（key = 工作表序号），单遍解析 workbook.xml。
 pub fn load_defined_names(
@@ -853,12 +923,24 @@ pub fn load_defined_names(
 pub fn parse_all_defined_names(
     xml: &str,
 ) -> std::collections::HashMap<u32, (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>)> {
+    all_page_names(xml)
+        .into_iter()
+        .map(|(i, (a, rows, cols, _))| (i, (a, rows, cols)))
+        .collect()
+}
+
+type PageNames = (
+    Option<Rect>,
+    Option<(u32, u32)>,
+    Option<(u32, u32)>,
+    Vec<Rect>,
+);
+
+pub(crate) fn all_page_names(xml: &str) -> std::collections::HashMap<u32, PageNames> {
     #[cfg(test)]
     record_print_scan(xml);
-    let mut out: std::collections::HashMap<
-        u32,
-        (Option<Rect>, Option<(u32, u32)>, Option<(u32, u32)>),
-    > = std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::<u32, PageNames>::new();
+    let mut sheet_names = Vec::new();
     if !xml.contains("definedName") {
         return out;
     }
@@ -889,7 +971,15 @@ pub fn parse_all_defined_names(
                         in_sheets = main && local == "sheets";
                         in_names = main && local == "definedNames";
                     }
-                    2 if main && in_sheets && local == "sheet" => sheet_count += 1,
+                    2 if main && in_sheets && local == "sheet" => {
+                        sheet_count += 1;
+                        sheet_names.push(
+                            e.attributes()
+                                .flatten()
+                                .find(|a| a.key.as_ref() == "name")
+                                .map(|a| crate::model::xml_unescape(&a.value).to_string()),
+                        );
+                    }
                     2 if main && in_names && local == "definedName" && !empty => {
                         let mut area = None;
                         let mut sheet = None;
@@ -916,19 +1006,26 @@ pub fn parse_all_defined_names(
                 }
                 depth += usize::from(!empty);
             }
-            Event::Text(t) if current.is_some() && depth == 3 => {
-                text.push_str(&crate::model::xml_unescape(&t));
+            Event::Text(t) if current.is_some() && depth == 3 => text.push_str(t.as_ref()),
+            Event::CData(t) if current.is_some() && depth == 3 => text.push_str(t.as_ref()),
+            Event::GeneralRef(e) if current.is_some() && depth == 3 => {
+                text.push_str(&crate::model::resolve_entity(e.as_ref().as_ref()));
             }
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
                 if depth == 2 && let Some((sheet, area)) = current.take() {
                     let entry = out.entry(sheet).or_default();
                     if area {
-                        if let Some(rect) = parse_ref_rect(text.trim()) {
-                            entry.0 = Some(rect);
+                        let owner = sheet_names.get(sheet as usize).and_then(Option::as_deref);
+                        if let Some(mut areas) = print_area_list(&text, owner) {
+                            entry.0 = areas.first().copied();
+                            if areas.len() <= 1 {
+                                areas.clear();
+                            }
+                            entry.3 = areas;
                         }
                     } else {
-                        for part in text.split(',') {
+                        for part in print_parts(&text) {
                             if let Some(rect) = parse_ref_rect(part.trim()) {
                                 if rect.3 == 16_383 {
                                     entry.1 = Some((rect.0, rect.2));
@@ -944,7 +1041,7 @@ pub fn parse_all_defined_names(
             _ => {}
         }
     }
-    out.retain(|&idx, (a, rows, cols)| {
+    out.retain(|&idx, (a, rows, cols, _)| {
         (sheet_count == 0 || idx < sheet_count)
             && (a.is_some() || rows.is_some() || cols.is_some())
     });

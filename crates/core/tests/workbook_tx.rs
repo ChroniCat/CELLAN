@@ -69,11 +69,13 @@ fn structural_tx_executes_and_roundtrips_undo_redo() {
         rules: vec![CfRule {
             kind: CfKind::Bar {
                 min: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$2".into(),
                 },
                 max: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$3".into(),
@@ -476,11 +478,13 @@ fn metadata_bearing_cell_shift_promotes_to_structure_and_reports_detached_source
         rules: vec![CfRule {
             kind: CfKind::Bar {
                 min: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$3".into(),
                 },
                 max: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$5".into(),

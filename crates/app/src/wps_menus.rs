@@ -7019,8 +7019,8 @@ impl SheetApp {
                 CfRuleOp::TimePeriod => CfKind::TimePeriod { period: st.period, dxf },
                 CfRuleOp::TopN => CfKind::Top { top: true, n: st.top_n.max(1), percent: st.top_percent, dxf },
                 CfRuleOp::BottomN => CfKind::Top { top: false, n: st.top_n.max(1), percent: st.top_percent, dxf },
-                CfRuleOp::AboveAvg => CfKind::Avg { above: true, dxf },
-                CfRuleOp::BelowAvg => CfKind::Avg { above: false, dxf },
+                CfRuleOp::AboveAvg => CfKind::Avg { above: true, equal: false, std_dev: 0, dxf },
+                CfRuleOp::BelowAvg => CfKind::Avg { above: false, equal: false, std_dev: 0, dxf },
                 CfRuleOp::Duplicate => CfKind::Dup { unique: false, dxf },
                 CfRuleOp::Unique => CfKind::Dup { unique: true, dxf },
                 CfRuleOp::Blanks => CfKind::Blanks { blank: true, dxf },
@@ -7079,6 +7079,15 @@ impl SheetApp {
                         .is_none()
                     {
                         return false;
+                    }
+                    // The simple editor exposes direction only. Keep the original
+                    // comparison boundary when only scope or appearance changed.
+                    if let (
+                        CfKind::Avg { equal, std_dev, .. },
+                        CfKind::Avg { equal: old_eq, std_dev: old_dev, .. },
+                    ) = (&mut kind, &cf.blocks[bi].rules[ri].kind) {
+                        *equal = *old_eq;
+                        *std_dev = *old_dev;
                     }
                     if let Some(want) = dxf_spec {
                         let idx = ensure_cf_dxf(cf, want);
@@ -7191,10 +7200,10 @@ impl SheetApp {
                 self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Top { top: false, n: 10, percent: true, dxf: 0 });
             }
             "CfAboveAvg" => {
-                self.add_cf_with_dxf(preset_cf_dxf(2, false, false), CfKind::Avg { above: true, dxf: 0 });
+                self.add_cf_with_dxf(preset_cf_dxf(2, false, false), CfKind::Avg { above: true, equal: false, std_dev: 0, dxf: 0 });
             }
             "CfBelowAvg" => {
-                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Avg { above: false, dxf: 0 });
+                self.add_cf_with_dxf(preset_cf_dxf(0, false, false), CfKind::Avg { above: false, equal: false, std_dev: 0, dxf: 0 });
             }
             "CfBarBlue" => self.add_cf_bar([99, 142, 198]),
             "CfBarGreen" => self.add_cf_bar([99, 190, 123]),

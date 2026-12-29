@@ -956,25 +956,26 @@ pub(crate) fn scenario_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egu
             let sh = ctx.wb.sheet(si);
             let mut next_list = sh.scenarios.clone();
             let next_settings = sh.scenario_settings.clone();
-            let mut mutated = false;
             if let Some(existing) = next_list.iter_mut().find(|x| x.name == name) {
-                if existing.comment != sc.comment || existing.cells != sc.cells {
+                if replace_values {
                     existing.replace_inputs(sc);
-                    mutated = true;
+                } else {
+                    // Saving a comment must not merge the old input flags into themselves.
+                    existing.comment = sc.comment;
                 }
             } else {
                 next_list.push(sc);
-                mutated = true;
             }
             let after = sheetcore::sync::ScenarioState::from_parts(
                 &next_list,
                 &next_settings,
             );
-            (si, name, n, mutated, before, after)
+            (si, name, n, before, after)
         };
         {
-            let (si, name, n, mutated, before, after) = planned;
-            let res = if mutated {
+            let (si, name, n, before, after) = planned;
+            // An unchanged spelling can still switch between text and number.
+            let res = if before != after {
                 host.commit_peer_eq_meta(
                     si,
                     tr("保存方案", "Save scenario"),

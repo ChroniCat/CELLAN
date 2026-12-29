@@ -17034,6 +17034,7 @@ fn phase2_app_move_axis_headers_updates_charts_cfvo_pivots_sparklines_invalidate
                 points: vec![
                     (
                         Cfvo {
+                            exclusive: false,
                             kind: CfvoKind::Formula,
                             val: 0.0,
                             formula: "=Data!$B$2".into(),
@@ -17042,6 +17043,7 @@ fn phase2_app_move_axis_headers_updates_charts_cfvo_pivots_sparklines_invalidate
                     ),
                     (
                         Cfvo {
+                            exclusive: false,
                             kind: CfvoKind::Formula,
                             val: 0.0,
                             formula: "=Data!$B$3".into(),
@@ -17201,11 +17203,13 @@ fn phase2_app_shift_cells_rewrites_cfvo_with_undo_and_preflight_blocks_overlappi
             kind: CfKind::bar_default(
                 [0, 120, 215],
                 Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$3".into(),
                 },
                 Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$A$5".into(),
@@ -17457,6 +17461,7 @@ fn phase3_tx_structural_and_move_axis_headers_undo_redo_objects_and_caches() {
                 points: vec![
                     (
                         Cfvo {
+                            exclusive: false,
                             kind: CfvoKind::Formula,
                             val: 0.0,
                             formula: "=Data!$B$2".into(),
@@ -17465,6 +17470,7 @@ fn phase3_tx_structural_and_move_axis_headers_undo_redo_objects_and_caches() {
                     ),
                     (
                         Cfvo {
+                            exclusive: false,
                             kind: CfvoKind::Formula,
                             val: 0.0,
                             formula: "=Data!$B$3".into(),
@@ -30808,5 +30814,415 @@ mod passive_editor {
         assert!(a.commit_edit(None));
         assert_eq!(a.wb.sheet(0).formula_of(0, 0), Some("=3+4"));
         assert_eq!(a.wb.sheet(0).arrays.len(), 1);
+    }
+}
+
+
+// Commands and actual file saves. Keyboard routing is intentionally a separate check.
+#[test]
+fn chart_history_342_343_after_receipt_distinguishes_an_edit_from_an_insertion() {
+    use crate::test_env::FixtureSheets;
+    use crate::{audit_history_tests as h, chart_ctx_menu::ChartCtxAction};
+    use sheetcore::{Workbook, chart_engine::build_smart_chart, charts::ChartKind, xlsx};
+    let env = crate::test_env::TestEnv::new("m2-chart-history-342-343");
+    env.sc("SC_AUTO_SHARE", "0");
+    env.sc("SC_SAVE_AS", "<cancel>");
+    for (count, add, midway, extra) in [
+        (0, true, false, true),
+        (0, true, true, false),
+        (0, true, true, true),
+        (1, true, true, true),
+        (2, true, true, false),
+        (1, false, false, true),
+        (1, false, true, false),
+        (1, false, true, true),
+        (2, false, true, true),
+        (3, false, true, true),
+    ] {
+        let p = env.path(&format!("charts-{count}-{add}-{midway}-{extra}.xlsx"));
+        let mut seed = Workbook::new_blank();
+        let sh = seed.fixture_sheet_mut(0);
+        sh.name = "Data".into();
+        for (r, name) in ["Month", "Jan", "Feb", "Mar"].into_iter().enumerate() {
+            sh.set(r as u32, 0, sheetcore::wps_data::text_cell(name));
+            if r == 0 {
+                sh.set(0, 1, sheetcore::wps_data::text_cell("Revenue"));
+                sh.set(0, 2, sheetcore::wps_data::text_cell("Cost"));
+            } else {
+                sh.set(r as u32, 1, h::num(1100. * r as f64));
+                sh.set(r as u32, 2, h::num(100. * r as f64));
+            }
+        }
+        let make = |b: &Workbook, i: usize| {
+            let mut ch = build_smart_chart(
+                b.sheet(0),
+                "Data",
+                (0, 0, 3, 2),
+                &format!("Report{i}"),
+                ChartKind::Line,
+                false,
+                Some(&b.styles),
+                b.date_system,
+            );
+            let row = i as u32 * 15;
+            ch.anchor = (6 + row, 2, 20 + row, 12);
+            ch
+        };
+        for i in 0..count {
+            let ch = make(&seed, i);
+            seed.fixture_sheet_mut(0).charts.push(ch);
+            seed.fixture_sheet_mut(0).charts_dirty = true;
+        }
+        xlsx::save_atomic(&p, &seed).unwrap();
+        let mut a = h::open(&p, "Test");
+        assert!(a.net.is_none());
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.backup_enabled = false;
+        a.doc.collab.auto_share = false;
+        let signature = |w: &Workbook| {
+            w.sheet(0)
+                .charts
+                .iter()
+                .map(|c| {
+                    (
+                        c.title.clone(),
+                        c.series
+                            .iter()
+                            .map(|s| (s.val_ref.clone(), s.vals.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = signature(&a.wb);
+        assert_eq!(initial.len(), count);
+        let history = a.undo.depth();
+        if add {
+            let ch = make(&a.wb, count);
+            assert!(a.insert_chart_in_memory(ch).is_some());
+        } else {
+            assert!(initial[0].1[0].0.ends_with("!$B$2:$B$4"));
+            a.apply_chart_ctx_action(0, ChartCtxAction::SwitchRowCol);
+            assert!(
+                a.wb.sheet(0).charts[0].series[0]
+                    .val_ref
+                    .ends_with("!$B$2:$C$2")
+            );
+        }
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        let mut first_part = String::new();
+        if midway {
+            h::save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            first_part = a.wb.sheet(0).charts[if add { count } else { 0 }]
+                .part
+                .clone();
+            assert!(!first_part.is_empty());
+            let first = xlsx::load(&p).unwrap();
+            assert_eq!(first.sheet(0).charts.len(), count + usize::from(add));
+            if !add {
+                assert!(
+                    first.sheet(0).charts[0].series[0]
+                        .val_ref
+                        .ends_with("!$B$2:$C$2")
+                );
+            }
+        }
+        assert!(a.apply_undo(false));
+        assert_eq!(signature(&a.wb), initial);
+        if extra {
+            h::type_in(&mut a, 5, 4, "875");
+        }
+        h::save(&mut a);
+        assert!(!a.wb.dirty && !a.wb.sheet(0).charts_dirty, "{}", a.status);
+        let fresh = xlsx::load(&p).unwrap();
+        assert_eq!(
+            signature(&fresh),
+            initial,
+            "count={count} midway={midway} extra={extra}"
+        );
+        if add && midway {
+            assert!(sheetcore::fixups::read_part_file(&p, &first_part).is_none());
+            let types = sheetcore::fixups::read_part_file(&p, "[Content_Types].xml").unwrap();
+            assert!(
+                !String::from_utf8(types)
+                    .unwrap()
+                    .contains(&format!("/{first_part}"))
+            );
+        }
+        if extra {
+            assert_eq!(fresh.sheet(0).value(5, 4), sheetcore::Value::Number(875.));
+        }
+    }
+}
+
+// The helper sends egui key press/release in separate real update frames.
+mod saved_chart_events {
+    use super::*;
+    use crate::test_env::FixtureSheets;
+    use crate::{audit_history_tests as h, chart_ctx_menu::ChartCtxAction as Action};
+    use egui::{Context, Event, Key, Modifiers, Pos2};
+    use sheetcore::{Workbook, chart_engine::build_smart_chart, charts::ChartKind, xlsx};
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    fn run(a: &mut SheetApp, ctx: &Context, events: Vec<Event>) -> egui::FullOutput {
+        let mut f = eframe::Frame::_new_kittest();
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                Event::PointerButton { modifiers, .. } | Event::Key { modifiers, .. } => {
+                    Some(*modifiers)
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        ctx.run(
+            egui::RawInput {
+                events,
+                modifiers,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(2040., 840.),
+                )),
+                ..Default::default()
+            },
+            |ctx| eframe::App::update(a, ctx, &mut f),
+        )
+    }
+    fn pause(a: &mut SheetApp, ctx: &Context) {
+        for _ in 0..6 {
+            let _ = run(a, ctx, vec![]);
+        }
+    }
+    fn press(a: &mut SheetApp, ctx: &Context, key: Key) {
+        for pressed in [true, false] {
+            let _ = run(
+                a,
+                ctx,
+                vec![Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    repeat: false,
+                    pressed,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                }],
+            );
+        }
+        pause(a, ctx);
+    }
+    fn click(a: &mut SheetApp, ctx: &Context, label: &str, sidebar: bool) {
+        pause(a, ctx);
+        let out = run(a, ctx, vec![]);
+        let hit = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == label
+                        && (!sidebar || (t.pos.x > 1660. && t.pos.y > 140.)) =>
+                {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                let nodes = &out.platform_output.accesskit_update.as_ref()?.nodes;
+                nodes.iter().find_map(|(_, n)| {
+                    let b = n.bounds()?;
+                    (n.label() == Some(label) && (!sidebar || b.x0 > 1660. && b.y0 > 140.))
+                        .then(|| egui::pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+                })
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let _ = run(a, ctx, vec![Event::PointerMoved(hit)]);
+        for pressed in [true, false] {
+            let _ = run(
+                a,
+                ctx,
+                vec![
+                    Event::PointerMoved(hit),
+                    Event::PointerButton {
+                        pressed,
+                        pos: hit,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        pause(a, ctx);
+    }
+    fn open(path: &Path, ctx: &Context) -> Box<SheetApp> {
+        let mut a = h::open(path, "Synthetic");
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.local_history = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.name_onboarded = true;
+        a.doc.collab.auto_share = false;
+        assert!(a.net.is_none());
+        pause(&mut a, ctx);
+        a
+    }
+    fn saved(a: &mut SheetApp, ctx: &Context, path: &Path) -> Workbook {
+        press(a, ctx, Key::S);
+        let until = Instant::now() + Duration::from_secs(20);
+        while a.has_pending_save() {
+            assert!(Instant::now() < until, "{}", a.status);
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = run(a, ctx, vec![]);
+        }
+        assert!(!a.wb.dirty, "{}", a.status);
+        xlsx::load(path).unwrap()
+    }
+    fn initial(path: &Path, existing: bool) {
+        let mut w = Workbook::new_blank();
+        let sh = w.fixture_sheet_mut(0);
+        sh.name = "Data".into();
+        for (col, name) in ["Month", "Revenue", "Cost", "Balance"]
+            .into_iter()
+            .enumerate()
+        {
+            sh.set(0, col as u32, sheetcore::wps_data::text_cell(name));
+        }
+        for (i, m) in ["Jan", "Feb", "Mar", "Apr"].into_iter().enumerate() {
+            sh.set(i as u32 + 1, 0, sheetcore::wps_data::text_cell(m));
+            for j in 0..3 {
+                let n = if i == 3 {
+                    8700. + j as f64
+                } else {
+                    100. + 10. * j as f64 + 12. * i as f64
+                };
+                sh.set(i as u32 + 1, j + 1, h::num(n));
+            }
+        }
+        if existing {
+            let mut c = build_smart_chart(
+                w.sheet(0),
+                "Data",
+                (0, 0, 3, 3),
+                "Reporting",
+                ChartKind::Line,
+                false,
+                Some(&w.styles),
+                w.date_system,
+            );
+            c.anchor = (6, 2, 21, 14);
+            w.fixture_sheet_mut(0).charts.push(c);
+            w.fixture_sheet_mut(0).charts_dirty = true;
+        }
+        xlsx::save_atomic(path, &w).unwrap();
+    }
+    fn amounts(b: &Workbook) -> Vec<(String, Vec<f64>)> {
+        let c = &b.sheet(0).charts[0];
+        c.series
+            .iter()
+            .map(|s| (s.val_ref.clone(), s.vals.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn saved_342_chart_data_command_undo_and_resave_restore_the_amounts_and_range() {
+        let env = crate::test_env::TestEnv::new("chart-events-342");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        for (remove, midway) in [(false, false), (true, false), (false, true), (true, true)] {
+            let p = env.path(&format!("fields-{remove}-{midway}.xlsx"));
+            initial(&p, true);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            crate::install_fonts(&ctx);
+            let mut a = open(&p, &ctx);
+            let old = amounts(&a.wb);
+            assert_eq!(old.len(), 3);
+            assert!(old[0].0.ends_with("!$B$2:$B$4"));
+            assert_eq!(old[0].1, vec![100., 112., 124.]);
+            a.set_canvas_focus(crate::app_state::CanvasFocus::Chart(0));
+            a.apply_chart_ctx_action(0, Action::SelectData);
+            a.chart_studio.active_tab = crate::chart_ui::ChartStudioTab::Data;
+            pause(&mut a, &ctx);
+            if !remove {
+                a.chart_studio.source_edit_buf = "A1:D5".into();
+            }
+            let depth = a.undo.depth();
+            click(&mut a, &ctx, if remove { "删除" } else { "应用" }, true);
+            assert_eq!(a.undo.depth().0, depth.0 + 1);
+            let now = amounts(&a.wb);
+            if remove {
+                assert_eq!(now.as_slice(), &old[1..]);
+            } else {
+                assert!(now[0].0.ends_with("!$B$2:$B$5"));
+                assert_eq!(now[0].1.last(), Some(&8700.));
+            }
+            if midway {
+                assert_eq!(amounts(&saved(&mut a, &ctx, &p)), now);
+            }
+            press(&mut a, &ctx, Key::Z);
+            assert_eq!(amounts(&a.wb), old);
+            assert_eq!(amounts(&saved(&mut a, &ctx, &p)), old);
+            drop(a);
+            assert_eq!(amounts(&open(&p, &ctx).wb), old);
+        }
+    }
+
+    #[test]
+    fn wizard_343_saved_chart_undo_redo_and_explicit_delete_keep_exact_chart_membership() {
+        let env = crate::test_env::TestEnv::new("chart-events-343");
+        env.sc("SC_AUTO_SHARE", "0");
+        let _guard = env.chinese_controls();
+        for existing in [false, true] {
+            for mode in ["nosave", "delete", "undo", "redo"] {
+                let p = env.path(&format!("wizard-{existing}-{mode}.xlsx"));
+                initial(&p, existing);
+                let ctx = Context::default();
+                ctx.enable_accesskit();
+                crate::install_fonts(&ctx);
+                let mut a = open(&p, &ctx);
+                let prior = usize::from(existing);
+                let initial = existing.then(|| amounts(&a.wb));
+                a.sel = (0, 0);
+                a.sel_end = (3, 1);
+                a.ribbon_action("LineChart", &ctx);
+                assert!(a.chart_studio.wizard.is_some());
+                click(&mut a, &ctx, "插入图表", false);
+                assert_eq!(a.wb.sheet(0).charts.len(), prior + 1);
+                if mode != "nosave" {
+                    assert_eq!(saved(&mut a, &ctx, &p).sheet(0).charts.len(), prior + 1);
+                }
+                let assigned = a.wb.sheet(0).charts[prior].part.clone();
+                if mode != "nosave" {
+                    assert!(!assigned.is_empty());
+                }
+                if mode == "delete" {
+                    a.apply_chart_ctx_action(prior, Action::DeleteChart);
+                } else {
+                    press(&mut a, &ctx, Key::Z);
+                }
+                assert_eq!(a.wb.sheet(0).charts.len(), prior);
+                if mode == "redo" {
+                    press(&mut a, &ctx, Key::Y);
+                }
+                let want = prior + usize::from(mode == "redo");
+                assert_eq!(a.wb.sheet(0).charts.len(), want);
+                let disk = saved(&mut a, &ctx, &p);
+                assert_eq!(disk.sheet(0).charts.len(), want);
+                if mode != "redo" && !assigned.is_empty() {
+                    assert!(sheetcore::fixups::read_part_file(&p, &assigned).is_none());
+                }
+                if let Some(original) = initial {
+                    assert_eq!(amounts(&disk), original);
+                }
+                drop(a);
+                assert_eq!(open(&p, &ctx).wb.sheet(0).charts.len(), want);
+            }
+        }
     }
 }

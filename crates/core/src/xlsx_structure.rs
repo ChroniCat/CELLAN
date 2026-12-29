@@ -447,13 +447,14 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         let expected_tables: HashSet<String> = members.into_iter().map(|(t, _)| t).collect();
         retained_session_caches.insert(cache_part, (expected_marker, expected_tables));
     }
-    let owned = super::pivots::strip_plan(
+    let mut owned = super::pivots::strip_plan(
         base,
         session,
         &extra_removed,
         &retained_session_caches,
     )?;
     // Single ZIP open on `base` to inspect workbook manifest & relationships (instead of 2-3 separate opens).
+    let mut repaired_queries = false;
     let (xml, rels_from_base, part_names_from_base, targets) = {
         let mut zip = zip::ZipArchive::new(std::io::BufReader::with_capacity(
             64 * 1024,
@@ -469,7 +470,17 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
                     .context("读取基准工作簿目录失败")?
             }
         };
-        let rels_bytes = match owned.replacements.get("xl/_rels/workbook.xml.rels") {
+        // Normalize the small root and workbook relationships in this private
+        // template only. No search through worksheets or linked resources.
+        use crate::package_rels as links;
+        if zip.index_for_name(links::ROOT).is_some() {
+            let root = crate::xlsx::read_zip_text(&mut zip, links::ROOT)?;
+            if let Some(fixed) = links::repair_external_queries(&root)? {
+                owned.replacements.insert(links::ROOT.to_owned(), fixed.into_bytes());
+                repaired_queries = true;
+            }
+        }
+        let mut rels_bytes = match owned.replacements.get("xl/_rels/workbook.xml.rels") {
             Some(b) => Some(b.clone()),
             None => zip.by_name("xl/_rels/workbook.xml.rels").ok().and_then(|mut e| {
                 crate::fixups::read_zip_entry_limited(&mut e, crate::fixups::MAX_SHEET_PART_BYTES).ok()
@@ -479,8 +490,15 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
         let rels_text = rels_bytes
             .as_deref()
             .and_then(|b| crate::xlsx::patch_xml_text(b, "xl/_rels/workbook.xml.rels").ok());
-        let targets =
-            crate::patch::sheet_targets_xml(wb_text.as_deref(), rels_text.as_deref());
+        let repaired = rels_text.as_deref()
+            .map(links::repair_external_queries).transpose()?.flatten();
+        let targets = crate::patch::sheet_targets_xml(
+            wb_text.as_deref(), repaired.as_deref().or(rels_text.as_deref()),
+        );
+        if let Some(fixed) = repaired {
+            rels_bytes = Some(fixed.into_bytes());
+            repaired_queries = true;
+        }
         let names: HashSet<String> = (0..zip.len())
             .filter_map(|i| zip.name_for_index(i)?.ok().map(|n| n.into_owned()))
             .collect();
@@ -574,7 +592,9 @@ pub(super) fn prepare_base(base: &Path, output: &Path, wb: &Workbook) -> Result<
             },
         )?;
     }
-    if unchanged && owned.removed.is_empty() && repaired_links.is_none() && repaired_types.is_none() {
+    if unchanged && owned.removed.is_empty() && !repaired_queries
+        && repaired_links.is_none() && repaired_types.is_none()
+    {
         return Ok(original());
     }
 

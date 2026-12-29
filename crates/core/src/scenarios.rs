@@ -4,6 +4,7 @@
 //! 也就是 sheetProtection / protectedRanges 这一段里。
 
 use crate::model::{Sheet, Value};
+use crate::xml_scope::UnqualifiedAttrs;
 
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
@@ -69,7 +70,11 @@ impl Scenario {
         });
         for (key, mut attrs) in captured.input_properties {
             if let Some(old) = self.input_properties.remove(&key) {
-                attrs.extend(old.into_iter().filter(|(k, _)| k != "numFmtId"));
+                for (name, value) in old {
+                    if name != "numFmtId" && !attrs.iter().any(|(key, _)| key == &name) {
+                        attrs.push((name, value));
+                    }
+                }
             }
             self.input_properties.insert(key, attrs);
         }
@@ -132,6 +137,81 @@ impl Scenario {
             user,
             explicit_count,
             input_properties: input_properties.into_iter().collect(),
+        }
+    }
+}
+
+/// A projected record never carries another workbook's XML offsets.
+pub(crate) fn portable_records(
+    previous: &[Scenario],
+    next: &[crate::cell_shift_patch::PortableScenario],
+) -> Vec<Scenario> {
+    let mut records: Vec<_> = next.iter().map(|v| v.to_scenario()).collect();
+    rebind_local_sources(previous, &mut records);
+    records
+}
+
+/// Besides exact survivors, a comment or type/value edit at the same addresses
+/// can keep the owner's XML. Ambiguous names and changed ranges do not qualify.
+fn same_input_slots(old: &Scenario, entry: &Scenario) -> bool {
+    fn flags(sc: &Scenario, key: (u32, u32)) -> impl Iterator<Item = &(String, String)> {
+        sc.input_properties
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name != "numFmtId")
+    }
+    old.source_record.is_some()
+        && old.hidden == entry.hidden
+        && old.locked == entry.locked
+        && old.explicit_count == entry.explicit_count
+        && old.user == entry.user
+        && old.cells.len() == entry.cells.len()
+        && old.cells.iter().zip(&entry.cells).all(|((key, _), (next, _))| {
+            key == next && flags(old, *key).eq(flags(entry, *key))
+        })
+}
+
+pub(crate) fn rebind_local_sources(previous: &[Scenario], records: &mut [Scenario]) {
+    if records.is_empty() || previous.iter().all(|s| s.source_record.is_none()) {
+        return;
+    }
+    let same_order = previous.len() == records.len()
+        && previous.iter().zip(records.iter()).all(|(a, b)| a.name == b.name);
+    let mut slots = HashMap::with_capacity(previous.len());
+    for (i, old) in previous.iter().enumerate() {
+        slots
+            .entry(old.name.as_str())
+            .and_modify(|s| *s = None)
+            .or_insert(Some(i));
+    }
+    let mut reserved = std::collections::HashSet::new();
+    // An unchanged prefix/suffix keeps even duplicate legacy names at its
+    // exact slot. Otherwise only uniquely named survivors can be rebound.
+    let rebind = |entry: &mut Scenario, old: &Scenario| {
+        entry.source_record = old.source_record;
+        entry.source_inputs.clone_from(&old.source_inputs);
+    };
+    for (i, entry) in records.iter_mut().enumerate() {
+        if let Some(old) = previous.get(i)
+            && (old == &*entry
+                || (same_order
+                    && slots.get(old.name.as_str()) == Some(&Some(i))
+                    && same_input_slots(old, entry)))
+        {
+            rebind(entry, old);
+            reserved.insert(i);
+        }
+    }
+    for entry in records {
+        if entry.source_record.is_some() {
+            continue;
+        }
+        if let Some(&Some(i)) = slots.get(entry.name.as_str())
+            && previous[i] == *entry
+            && reserved.insert(i)
+        {
+            rebind(entry, &previous[i]);
         }
     }
 }
@@ -595,30 +675,30 @@ fn elements<'a, 'b>(
 
 fn read_settings(node: roxmltree::Node) -> ScenarioSettings {
     ScenarioSettings {
-        current: node.attribute("current").and_then(|x| x.parse().ok()),
-        show: node.attribute("show").and_then(|x| x.parse().ok()),
-        sqref: node.attribute("sqref").map(str::to_owned),
+        current: node.unqualified_attr("current").and_then(|x| x.parse().ok()),
+        show: node.unqualified_attr("show").and_then(|x| x.parse().ok()),
+        sqref: node.unqualified_attr("sqref").map(str::to_owned),
         original: None,
     }
 }
 
 fn read_scenario(index: usize, node: roxmltree::Node) -> Option<Scenario> {
-    let mut sc = Scenario::new(crate::xlsx::decode_xstring(node.attribute("name")?).as_ref());
+    let mut sc = Scenario::new(crate::xlsx::decode_xstring(node.unqualified_attr("name")?).as_ref());
     sc.source_record = Some(index);
-    sc.comment = crate::xlsx::decode_xstring(node.attribute("comment").unwrap_or_default()).into_owned();
+    sc.comment = crate::xlsx::decode_xstring(node.unqualified_attr("comment").unwrap_or_default()).into_owned();
     sc.user = node
-        .attribute("user")
+        .unqualified_attr("user")
         .map(|v| crate::xlsx::decode_xstring(v).into_owned());
-    sc.explicit_count = node.has_attribute("count");
-    sc.locked = matches!(node.attribute("locked"), Some("1" | "true"));
-    sc.hidden = matches!(node.attribute("hidden"), Some("1" | "true"));
+    sc.explicit_count = node.unqualified_attr("count").is_some();
+    sc.locked = matches!(node.unqualified_attr("locked"), Some("1" | "true"));
+    sc.hidden = matches!(node.unqualified_attr("hidden"), Some("1" | "true"));
     for (pos, input) in elements(node, "inputCells").enumerate() {
-        let Some(k) = input.attribute("r").and_then(parse_cell) else {
+        let Some(k) = input.unqualified_attr("r").and_then(parse_cell) else {
             continue;
         };
         let props: Vec<_> = ["numFmtId", "deleted", "undone"]
             .iter()
-            .filter_map(|&name| input.attribute(name).map(|v| (name.into(), v.into())))
+            .filter_map(|&name| input.unqualified_attr(name).map(|v| (name.into(), v.into())))
             .collect();
         if !props.is_empty() {
             sc.input_properties.insert(k, props);
@@ -626,7 +706,7 @@ fn read_scenario(index: usize, node: roxmltree::Node) -> Option<Scenario> {
         sc.source_inputs.entry(k).or_default().push(pos);
         sc.cells.push((
             k,
-            crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default()).into_owned(),
+            crate::xlsx::decode_xstring(input.unqualified_attr("val").unwrap_or_default()).into_owned(),
         ));
     }
     Some(sc)
@@ -890,10 +970,7 @@ fn patch_element(
     for (name, value) in attrs {
         let is_xstring = matches!(name.as_str(), "name" | "comment" | "user" | "val");
         let encode = if is_xstring { crate::xml_text::xstring_attr_any_quote } else { crate::xml_text::attr_any_quote };
-        if let Some(attr) = node
-            .attributes()
-            .find(|a| a.namespace().is_none() && a.name() == name)
-        {
+        if let Some(attr) = node.unqualified_attr_node(&name) {
             match value {
                 Some(v) => {
                     let unchanged = if is_xstring {
@@ -982,7 +1059,7 @@ fn existing_record(
             sc.source_inputs.get(k).is_some_and(|indices| {
                 indices.len() == 1
                     && inputs.get(indices[0]).is_some_and(|input| {
-                        crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default())
+                        crate::xlsx::decode_xstring(input.unqualified_attr("val").unwrap_or_default())
                             .as_ref()
                             == v.as_str()
                     })
@@ -1014,7 +1091,7 @@ fn existing_record(
     }
     if sc.explicit_count
         && node
-            .attribute("count")
+            .unqualified_attr("count")
             .and_then(|n| n.parse::<usize>().ok())
             != Some(sc.cells.len())
     {
@@ -1033,16 +1110,16 @@ fn existing_record(
         *occurrence += 1;
         if let Some(&input) = source_input {
             let mut updates = Vec::new();
-            if input.attribute("r").and_then(parse_cell) != Some(*key) {
+            if input.unqualified_attr("r").and_then(parse_cell) != Some(*key) {
                 updates.push(("r".into(), Some(crate::model::cell_name(key.0, key.1))));
             }
-            if crate::xlsx::decode_xstring(input.attribute("val").unwrap_or_default()).as_ref()
+            if crate::xlsx::decode_xstring(input.unqualified_attr("val").unwrap_or_default()).as_ref()
                 != val.as_str()
             {
                 updates.push(("val".into(), Some(val.clone())));
             }
             let format = sc.input_number_format(*key);
-            if input.attribute("numFmtId") != format {
+            if input.unqualified_attr("numFmtId") != format {
                 updates.push(("numFmtId".into(), format.map(str::to_owned)));
             }
             values.push(patch_element(source, input, updates, Vec::new(), ""));
@@ -1062,7 +1139,7 @@ fn render_existing(
     settings: &ScenarioSettings,
 ) -> anyhow::Result<String> {
     let records: Vec<_> = elements(node, "scenario").collect();
-    if list.is_empty() && records.iter().any(|n| n.has_attribute("name")) {
+    if list.is_empty() && records.iter().any(|n| n.unqualified_attr("name").is_some()) {
         return Ok(String::new());
     }
     let mut attrs = Vec::new();
@@ -1119,7 +1196,7 @@ fn render_existing(
         values.push(record);
     }
     let (edits, append) = replace_children(
-        records.into_iter().filter(|n| n.has_attribute("name")),
+        records.into_iter().filter(|n| n.unqualified_attr("name").is_some()),
         values,
     );
     Ok(patch_element(source, node, attrs, edits, &append))
@@ -1129,6 +1206,84 @@ fn render_existing(
 mod tests {
     use super::*;
     use crate::model::{Cell, Sheet};
+
+    #[test]
+    fn scenario_join_1285_1286_local_peer_and_overlay_preserve_their_own_xml() {
+        use crate::cell_shift_patch::CellShiftOverlay;
+        use crate::sync::SheetMetaKind;
+
+        fn input(owner: &str) -> (crate::Workbook, String) {
+            let mut w = crate::Workbook::new_blank();
+            let xml = format!(
+                concat!(
+                    "<x:worksheet xmlns:x='http://schemas.openxmlformats.org/spreadsheetml/2006/main' ",
+                    "xmlns:v='urn:vendor' xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' ",
+                    "mc:Ignorable='v'><x:sheetData/><x:scenarios v:current='11' current='0'>",
+                    "<x:scenario v:name='Other' name='Plan' v:owner='{}'>",
+                    "<x:inputCells v:r='C3' r='A1' v:val='-4' val='42' v:numFmtId='49' deleted='0' undone='0'/>",
+                    "<v:item/></x:scenario></x:scenarios></x:worksheet>"
+                ),
+                owner
+            );
+            let sh = &mut w.sheets[0];
+            (sh.scenario_settings, sh.scenarios) = parse_with_settings(&xml);
+            assert_eq!(sh.scenario_settings.current, Some(0));
+            assert_eq!(sh.scenarios[0].name, "Plan");
+            assert_eq!(sh.scenarios[0].cells, vec![((0, 0), "42".to_owned())]);
+            assert_eq!(sh.scenarios[0].input_value((0, 0), "42"), Value::Number(42.));
+            (w, xml)
+        }
+
+        let (mut local, local_xml) = input("local");
+        let (mut remote, remote_xml) = input("remote");
+        let (mut joining, joining_xml) = input("joining");
+        let before = local.capture_scenario_state(0).unwrap();
+        let mut after = before.clone();
+        after.scenarios[0].comment = "typed".into();
+        after.scenarios[0].input_properties[0].1.insert(0, ("numFmtId".into(), "49".into()));
+        let kind = SheetMetaKind::Scenarios {
+            before: Box::new(before.clone()),
+            after: Box::new(after.clone()),
+        };
+        local.sheet_meta_admission(0, &kind).unwrap();
+        assert!(local.apply_local_sheet_meta(0, &kind).is_some());
+        assert!(local.apply_local_sheet_meta(0, &kind).is_none());
+        assert!(local.sheet_meta_admission(0, &kind).is_err(), "stale compare");
+        let wire = serde_json::to_string(&kind).unwrap();
+        assert!(!wire.contains("v:owner"));
+        let wire_kind = serde_json::from_str(&wire).unwrap();
+        assert!(remote.apply_remote_peer_eq_meta(0, &wire_kind).0);
+        assert!(!remote.apply_remote_peer_eq_meta(0, &wire_kind).0);
+        let overlay = CellShiftOverlay::capture(&local);
+        assert!(overlay.apply_to(&mut joining));
+        for (w, original, owner) in [
+            (&local, local_xml, "local"),
+            (&remote, remote_xml, "remote"),
+            (&joining, joining_xml, "joining"),
+        ] {
+            assert_eq!(w.capture_scenario_state(0).unwrap(), after);
+            let s = w.sheet(0);
+            let text = edit_scenarios(&original, &s.scenarios, &s.scenario_settings).unwrap();
+            let doc = roxmltree::Document::parse(&text).unwrap();
+            let root = doc.root_element();
+            let group = elements(root, "scenarios").next().unwrap();
+            let record = elements(group, "scenario").next().unwrap();
+            let cell = elements(record, "inputCells").next().unwrap();
+            assert_eq!(record.attribute(("urn:vendor", "owner")), Some(owner));
+            assert_eq!(record.attribute(("urn:vendor", "name")), Some("Other"));
+            assert_eq!(cell.attribute(("urn:vendor", "val")), Some("-4"));
+            assert_eq!(cell.attribute(("urn:vendor", "numFmtId")), Some("49"));
+            assert!(text.contains("<v:item/>"));
+            let attrs = cell.attributes().filter(|a| a.namespace().is_none())
+                .map(|a| (a.name(), a.value())).collect::<HashMap<_, _>>();
+            for (name, v) in [("r", "A1"), ("val", "42"), ("numFmtId", "49"), ("deleted", "0"), ("undone", "0")] {
+                assert_eq!(attrs.get(name), Some(&v));
+            }
+            let (settings, list) = parse_with_settings(&text);
+            assert_eq!(crate::sync::ScenarioState::from_parts(&list, &settings), after);
+            assert_eq!(list[0].input_value((0, 0), "42"), Value::text("42"));
+        }
+    }
 
     #[test]
     fn value_text_formats_like_excel() {

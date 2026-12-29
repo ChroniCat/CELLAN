@@ -813,7 +813,7 @@ fn effective_setup_for_scope(
 ) -> PageSetup {
     let mut s = base_setup.clone();
     if scope == 2 {
-        s.print_area = Some(sel_rect);
+        s.replace_print_area(Some(sel_rect));
     }
     let _ = sheet;
     s
@@ -1569,7 +1569,9 @@ impl SheetApp {
         let mut wb_snap = self.wb.clone();
         let si = self.sheet_idx;
         if self.print_studio.scope == 2 {
-            wb_snap.sheets[si].page.print_area = Some(self.sel_rect());
+            wb_snap.sheets[si]
+                .page
+                .replace_print_area(Some(self.sel_rect()));
         }
         let eff_pdf_page = sheetcore::print::effective_page_setup(&wb_snap, si);
         let total = paginate(&wb_snap.sheets[si], &eff_pdf_page)
@@ -3009,6 +3011,10 @@ impl SheetApp {
                                                 sheetcore::model::cell_name(r1, c1),
                                                 sheetcore::model::cell_name(r2, c2)
                                             ));
+                                            let count = base_setup.print_areas().len();
+                                            if count > 1 {
+                                                sheet_tags.push(format!("{} {}", tr("区域总数", "Areas"), count));
+                                            }
                                         }
                                         if let Some((ra, rb)) = base_setup.title_rows {
                                             sheet_tags.push(format!(
@@ -4909,6 +4915,8 @@ mod tests {
             rules: vec![sheetcore::cf::CfRule {
                 kind: sheetcore::cf::CfKind::Avg {
                     above: true,
+                    equal: false,
+                    std_dev: 0,
                     dxf: 0,
                 },
                 stop: false,

@@ -846,10 +846,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         let boxes: Vec<_> = sheet.pictures.iter().map(|pic| boxed(pic, sheet)).collect();
         let places: Vec<_> =
             sheet.pictures.iter().zip(&boxes).map(|(pic, boxed)| Place::of(pic, boxed)).collect();
-        let kept_drawing = crate::xml_scope::edited_fragment(
-            &existing, 0..existing.len(),
-            existing_pics.iter().map(|p| (p.node.range(), String::new())).collect(),
-        )?;
+        let slots: Vec<_> = existing_pics.iter().map(|p| p.node.range()).collect();
+        let mut matched = Vec::with_capacity(slots.len());
         // 每个可重绑的独立图片只消费一次关系引用。保留 MC、填充和矢量原图等额外引用，
         // 包括等号前后有空白或值含字符实体的关系。按属性一次计数，避免对每个 ID 扫一遍绘图。
         let mut refs = std::collections::HashMap::new();
@@ -948,8 +946,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                     .map(|block| (pos, block));
             }
             if let Some((pos, block)) = source {
-                existing_pics.remove(pos);
-                anchors.push_str(&rebind_pic_anchor_rid(&block, &rid_i));
+                let slot = existing_pics.remove(pos).node.range();
+                matched.push((slot.start, rebind_pic_anchor_rid(&block, &rid_i)));
             } else {
                 let id = next_id;
                 next_id = next_id.saturating_add(1);
@@ -960,7 +958,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                         let block = rebind_pic_anchor_rid(&xml, &rid_i);
                         crate::textbox::patch_cnvpr_attr(&block, "id", &id.to_string())
                     })
-                    .filter(|block| dropped_anchor_fits(&kept_drawing, block, &hyperlinks, &rid_i));
+                    .filter(|block| dropped_anchor_fits(&existing, block, &hyperlinks, &rid_i));
                 anchors.push_str(&restored.unwrap_or_else(|| {
                     let orientation = orientation();
                     let turned = orientation != 1 || pic.lies_across();
@@ -986,6 +984,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             });
         }
         let drawing_rels = rels::append(&kept_rels, &new_links)?;
+        let kept_drawing = crate::xml_scope::drawing_slots(&existing, &slots, matched);
         let body = rewrite_drawing(kept_drawing, &anchors);
         if existing_parts.contains(&draw_part) {
             crate::textbox::patch_sheet_drawing(&mut patch, &draw_part, body);
@@ -1001,7 +1000,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         }
         if let Some(rid) = rid {
             let srels_name = rels::part_for(&sheet_part);
-            let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
+            let target = crate::fixups::relative_to(&srels_name, &draw_part);
             let old = rels::read(path, &srels_name)?.unwrap_or_else(|| rels::document(&[]));
             let srels = rels::append(&old, &[rels::Rel::office(rid.as_str(), "drawing", target)])?;
             if existing_parts.contains(&srels_name) {

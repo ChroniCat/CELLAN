@@ -525,18 +525,17 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
         )?;
     }
     if sheet.page != crate::page::PageSetup::default() {
-        shell = crate::patch::set_page_xml(&shell, &sheet.page);
-        shell = crate::patch::set_page_setup(&shell, &sheet.page);
+        shell = crate::patch::try_set_page_setup(&shell, &sheet.page)?;
     }
     if !sheet.ignored_errors.is_empty() {
         let mut cells: Vec<(u32, u32)> = sheet.ignored_errors.iter().copied().collect();
         cells.sort_unstable();
-        shell = crate::patch::set_ignored_errors(&shell, &cells);
+        shell = crate::patch::edit_ignored_errors(&shell, &cells)?;
     }
     Ok(shell)
 }
 
-fn minimal_styles_xml() -> &'static str {
+pub(super) fn minimal_styles_xml() -> &'static str {
     "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
 <fonts count=\"1\"><font><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/></font></fonts>\
@@ -832,6 +831,60 @@ pub(super) fn can_write_direct(wb: &Workbook, wants_macro: bool) -> bool {
 
 use crate::package_rels::SST_PART;
 const STYLES_PART: &str = "xl/styles.xml";
+
+/// Paired OPC declarations for the *first* styles table. Work on the text already
+/// staged for this save so concurrent SST, metadata and custom-property additions survive.
+pub(super) fn declare_styles(xml: &str, part: &str) -> Result<Option<String>> {
+    use crate::package_rels::{self as rels, Rel};
+    const TRANS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+    const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
+    if part == super::dynamic::TYPES {
+        return crate::fixups::append_content_types(
+            xml,
+            None,
+            [(
+                STYLES_PART,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+            )],
+        );
+    }
+    ensure!(part == rels::WORKBOOK, "样式只能登记到工作簿关系部件");
+    let links = rels::parse(xml)?;
+    let owner = rels::sole_internal(
+        part,
+        &links,
+        |kind| {
+            [TRANS, STRICT]
+                .iter()
+                .any(|p| kind.strip_prefix(*p) == Some("styles"))
+        },
+        "样式表",
+    )?;
+    if let Some((_, dest)) = owner {
+        ensure!(
+            dest == STYLES_PART,
+            "已有样式表关系指向 {dest}，无法将新样式写入默认位置"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        !links
+            .iter()
+            .any(|r| r.part(part).as_deref() == Some(STYLES_PART)),
+        "默认样式路径已有其他关系使用"
+    );
+    let prefix = if links.iter().any(|link| link.kind.starts_with(STRICT)) {
+        STRICT
+    } else {
+        TRANS
+    };
+    let id = rels::next_id(links.iter().map(|link| link.id.as_str()));
+    rels::append(
+        xml,
+        &[Rel::new(id, format!("{prefix}styles"), "styles.xml")],
+    )
+    .map(Some)
+}
 const SST_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
 const SST_CONTENT_TYPE: &str =
@@ -1185,6 +1238,7 @@ enum XmlMode {
     InOpenTag,
     CloseTagName,
     AttrQuote(u8),
+    Entity(u8), // 0 for text, otherwise the attribute quotation mark.
     SlashClose,
     Bang,
     CommentDash1,
@@ -1199,12 +1253,88 @@ enum XmlMode {
     PiEnd,
 }
 
+/// Lexical QName stack. An end tag must use the opening tag's spelling even
+/// when two prefixes have the same namespace URI. A fragment additionally
+/// records closes that belong to earlier pieces, in encounter order.
+/// Buffers are reused for all rows. Very long names or deep nesting make
+/// the writer decline its fast certificate and take the ordinary XML check.
+#[derive(Default)]
+struct XmlNames {
+    open: Vec<u8>,  // ...name, len
+    prior: Vec<u8>, // len, name...
+    token: Vec<u8>,
+}
+
+impl XmlNames {
+    const LIMIT: usize = 16 * 1024;
+
+    #[inline]
+    fn start(&mut self) -> bool {
+        let len = self.token.len();
+        if len == 0 || len > u8::MAX as usize || self.open.len() + len + 1 > Self::LIMIT {
+            return false;
+        }
+        self.open.extend_from_slice(&self.token);
+        self.open.push(len as u8);
+        true
+    }
+
+    #[inline]
+    fn pop(open: &mut Vec<u8>, name: &[u8]) -> bool {
+        let Some(&n) = open.last() else { return false };
+        if usize::from(n) != name.len() {
+            return false;
+        }
+        let start = open.len() - name.len() - 1;
+        if &open[start..open.len() - 1] != name {
+            return false;
+        }
+        open.truncate(start);
+        true
+    }
+
+    #[inline]
+    fn end(&mut self, fragment: bool) -> bool {
+        let name = self.token.trim_ascii_end();
+        if name.is_empty() {
+            return false;
+        }
+        if fragment && self.open.is_empty() {
+            if self.prior.len() + name.len() + 1 > Self::LIMIT {
+                return false;
+            }
+            self.prior.push(name.len() as u8);
+            self.prior.extend_from_slice(name);
+            return true;
+        }
+        Self::pop(&mut self.open, name)
+    }
+
+    fn merge(&mut self, next: &Self) -> bool {
+        let mut input = next.prior.as_slice();
+        while let Some((&len, rest)) = input.split_first() {
+            let (end, tail) = rest.split_at(usize::from(len));
+            if !Self::pop(&mut self.open, end) {
+                return false;
+            }
+            input = tail;
+        }
+        if self.open.len() + next.open.len() > Self::LIMIT {
+            return false;
+        }
+        self.open.extend_from_slice(&next.open);
+        true
+    }
+}
+
 /// Lightweight streaming XML well-formedness & UTF-8 checker used during write-out so
 /// post-save verification can trust the freshly written `(crc32, uncompressed_size)` without
 /// single-core re-decompression and XML re-parsing of 100+ MB worksheets.
 pub(super) struct XmlCheckState {
     mode: XmlMode,
     fragment: bool,
+    names: XmlNames,
+    entity: Vec<u8>,
     depth: i32,
     min_depth: i32,
     min_depth_hits: u32,
@@ -1332,6 +1462,8 @@ impl XmlCheckState {
         Self {
             mode: XmlMode::Text,
             fragment: false,
+            names: XmlNames::default(),
+            entity: Vec::new(),
             depth: 0,
             min_depth: 0,
             min_depth_hits: 0,
@@ -1435,7 +1567,7 @@ impl XmlCheckState {
         while i < len {
             match self.mode {
                 XmlMode::Text => {
-                    let next = sse2_memchr(b'<', &bytes[i..]);
+                    let next = sse2_memchr2(b'<', b'&', &bytes[i..]);
                     let end = next.map_or(len, |p| i + p);
                     if !self.fragment && self.depth == 0 {
                         if bytes[i..end]
@@ -1459,10 +1591,28 @@ impl XmlCheckState {
                         break;
                     }
                     i = end + 1;
-                    self.mode = XmlMode::TagStart;
+                    if bytes[end] == b'&' {
+                        // References cannot be standalone content outside a root.
+                        if (!self.fragment && self.depth == 0)
+                            || (self.fragment
+                                && self.min_depth_hits > 0
+                                && self.depth == self.min_depth)
+                        {
+                            if !self.fragment {
+                                self.failed = true;
+                                return;
+                            }
+                            self.saw_after_min = true;
+                        }
+                        self.entity.clear();
+                        self.mode = XmlMode::Entity(0);
+                    } else {
+                        self.mode = XmlMode::TagStart;
+                    }
                 }
                 XmlMode::TagStart => {
                     let b = bytes[i];
+                    self.names.token.clear();
                     i += 1;
                     match b {
                         b'/' => self.mode = XmlMode::CloseTagName,
@@ -1491,6 +1641,7 @@ impl XmlCheckState {
                                     self.root_local_len = 1;
                                 }
                             }
+                            self.names.token.push(b);
                             self.mode = XmlMode::OpenTagName;
                         }
                     }
@@ -1498,10 +1649,21 @@ impl XmlCheckState {
                 XmlMode::OpenTagName => {
                     let b = bytes[i];
                     i += 1;
+                    if !matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+                        if self.names.token.len() == u8::MAX as usize {
+                            self.failed = true;
+                            return;
+                        }
+                        self.names.token.push(b);
+                    }
                     match b {
                         b'>' => {
                             if !self.fragment && self.depth == 0 {
                                 self.roots += 1;
+                            }
+                            if !self.names.start() {
+                                self.failed = true;
+                                return;
                             }
                             self.depth += 1;
                             self.capturing_root = false;
@@ -1546,6 +1708,10 @@ impl XmlCheckState {
                                 if !self.fragment && self.depth == 0 {
                                     self.roots += 1;
                                 }
+                                if !self.names.start() {
+                                    self.failed = true;
+                                    return;
+                                }
                                 self.depth += 1;
                                 self.mode = XmlMode::Text;
                             }
@@ -1561,8 +1727,14 @@ impl XmlCheckState {
                     }
                 }
                 XmlMode::AttrQuote(q) => {
-                    if let Some(rel) = sse2_memchr2(q, b'<', &bytes[i..]) {
+                    if let Some(rel) = sse2_memchr3(q, b'<', b'&', &bytes[i..]) {
                         i += rel;
+                        if bytes[i] == b'&' {
+                            self.entity.clear();
+                            self.mode = XmlMode::Entity(q);
+                            i += 1;
+                            continue;
+                        }
                         if bytes[i] == b'<' {
                             self.failed = true;
                             return;
@@ -1571,6 +1743,27 @@ impl XmlCheckState {
                         self.mode = XmlMode::InOpenTag;
                     } else {
                         break;
+                    }
+                }
+                XmlMode::Entity(q) => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b';' {
+                        if !std::str::from_utf8(&self.entity).is_ok_and(super::valid_xml_reference)
+                        {
+                            self.failed = true;
+                            return;
+                        }
+                        self.mode = if q == 0 {
+                            XmlMode::Text
+                        } else {
+                            XmlMode::AttrQuote(q)
+                        };
+                    } else if self.entity.len() >= 32 {
+                        self.failed = true;
+                        return;
+                    } else {
+                        self.entity.push(b);
                     }
                 }
                 XmlMode::SlashClose => {
@@ -1586,9 +1779,16 @@ impl XmlCheckState {
                     self.mode = XmlMode::Text;
                 }
                 XmlMode::CloseTagName => {
-                    if let Some(rel) = sse2_memchr2(b'>', b'<', &bytes[i..]) {
-                        i += rel;
-                        if bytes[i] == b'<' {
+                    let delimiter = sse2_memchr2(b'>', b'<', &bytes[i..]);
+                    let n = delimiter.unwrap_or(len - i);
+                    if self.names.token.len() + n > u8::MAX as usize {
+                        self.failed = true;
+                        return;
+                    }
+                    self.names.token.extend_from_slice(&bytes[i..i + n]);
+                    if delimiter.is_some() {
+                        i += n;
+                        if bytes[i] == b'<' || !self.names.end(self.fragment) {
                             self.failed = true;
                             return;
                         }
@@ -1737,6 +1937,7 @@ impl XmlCheckState {
             && self.utf8_tail_len == 0
             && self.mode == XmlMode::Text
             && self.depth == 0
+            && self.names.open.is_empty()
             && self.roots == 1
             && self.closed
             && expected_root.is_none_or(|e| &self.root_local[..self.root_local_len] == e.as_bytes())
@@ -1748,6 +1949,8 @@ impl XmlCheckState {
             && self.mode == XmlMode::Text
             && self.depth == 0
             && self.min_depth == 0
+            && self.names.open.is_empty()
+            && self.names.prior.is_empty()
     }
 
     /// Combine a speculatively validated fragment chunk (`next`, started in `XmlMode::Text`
@@ -1757,6 +1960,8 @@ impl XmlCheckState {
     pub(super) fn merge_speculative(&mut self, next: &Self) -> bool {
         if self.failed
             || next.failed
+            || next.mode != XmlMode::Text
+            || next.utf8_tail_len != 0
             || self.mode != XmlMode::Text
             || self.utf8_tail_len != 0
             || self.closed
@@ -1766,7 +1971,7 @@ impl XmlCheckState {
             return false;
         }
         let actual_min = self.depth + next.min_depth;
-        if actual_min < 0 {
+        if actual_min < 0 || !self.names.merge(&next.names) {
             self.failed = true;
             return false;
         }
@@ -3669,11 +3874,11 @@ fn parse_base_num_fmts(styles_xml: &str) -> std::collections::BTreeMap<u16, Stri
         if let Some(nf_node) = doc
             .root_element()
             .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "numFmts")
+            .find(|n| n.is_element() && n.tag_name().namespace() == doc.root_element().tag_name().namespace() && n.tag_name().name() == "numFmts")
         {
             for ch in nf_node
                 .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
+                .filter(|n| n.is_element() && n.tag_name().namespace() == doc.root_element().tag_name().namespace() && n.tag_name().name() == "numFmt")
             {
                 if let (Some(id_s), Some(code)) =
                     (ch.unqualified_attr("numFmtId"), ch.unqualified_attr("formatCode"))
@@ -3866,6 +4071,94 @@ fn alloc_custom_num_fmt_id(
     anyhow::bail!("数字格式数量超限")
 }
 
+// A style name indexes cellStyleXfs. A cell indexes cellXfs, whose xfId
+// points back to cellStyleXfs. Preserve parent styles verbatim and only
+// coalesce exact duplicate native cell XFs under the same namespace scope.
+struct NamedXfs {
+    xml: String,
+    indices: Vec<u16>,
+}
+
+fn compact_named_xfs(xml: &str) -> Result<Option<NamedXfs>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let native = |n: roxmltree::Node, local:&str| n.is_element()
+        && n.tag_name().namespace()==root.tag_name().namespace() && n.tag_name().name()==local;
+    let named = root.children().filter(|n|native(*n,"cellStyles"))
+        .flat_map(|n|n.children())
+        .any(|n| native(n,"cellStyle") && (n.unqualified_attr("name") != Some("Normal")
+            || n.unqualified_attr("xfId") != Some("0")
+            || n.attributes().any(|a| a.namespace().is_some() || !matches!(a.name(),"name"|"xfId"|"builtinId"))
+            || n.children().any(|k|k.is_element())));
+    let bases = root.children().filter(|n|native(*n,"cellStyleXfs"))
+        .flat_map(|n|n.children()).filter(|n|native(*n,"xf")).take(2).count();
+    if !named && bases <= 1 { return Ok(None); }
+    let mut tables = root.children().filter(|n| native(*n,"cellXfs"));
+    let xfs = tables.next().context("原件含有命名样式但缺少单元格格式表，无法清理")?;
+    ensure!(tables.next().is_none(),"命名样式的格式表不唯一，无法清理");
+    let mut edits = Vec::new();
+    let mut seen = HashMap::new();
+    let mut indices = Vec::new();
+    let mut count = 0usize;
+    for xf in xfs.children().filter(|n| native(*n, "xf")) {
+        let raw = &xml[xf.range()];
+        if let Some(&first) = seen.get(raw) {
+            indices.push(first);
+            edits.push((xf.range(), String::new()));
+        } else {
+            let next = u16::try_from(count).context("原件样式数量过多")?;
+            indices.push(next);
+            seen.insert(raw, next);
+            count += 1;
+        }
+    }
+    ensure!(count > 0, "命名样式无对应的单元格格式");
+    if let Some(attr) = xfs.unqualified_attr_node("count")
+        && attr.value().parse::<usize>().ok() != Some(count)
+    {
+        edits.push((attr.range_value(), count.to_string()));
+    }
+    Ok(Some(NamedXfs {
+        xml: crate::xml_scope::edited_fragment(xml, 0..xml.len(), edits)?,
+        indices,
+    }))
+}
+
+fn mapped_xf(mapping: Option<&[u16]>, old: u16) -> Result<u16> {
+    match mapping {
+        None => Ok(old),
+        Some(m) => m
+            .get(usize::from(old))
+            .copied()
+            .context("单元格格式索引超出原表，无法清理"),
+    }
+}
+
+fn map_column_xfs(xml:&str, name:&str, mapping:&[u16]) -> Result<String> {
+    if !xml.contains("style") { return Ok(xml.to_owned()); }
+    let closed=format!("{xml}</{name}>");
+    let doc=roxmltree::Document::parse(&closed)?;
+    let root=doc.root_element();
+    let native = |n: roxmltree::Node, local:&str| n.is_element()
+        && n.tag_name().namespace()==root.tag_name().namespace() && n.tag_name().name()==local;
+    let mut edits = Vec::new();
+    for col in root
+        .children()
+        .filter(|n| native(*n, "cols"))
+        .flat_map(|n| n.children())
+        .filter(|n| native(*n, "col"))
+    {
+        if let Some(attr) = col.unqualified_attr_node("style") {
+            let old = attr.value().parse::<u16>().context("列样式编号无效")?;
+            let next = mapped_xf(Some(mapping), old)?;
+            if old != next {
+                edits.push((attr.range_value(), next.to_string()));
+            }
+        }
+    }
+    crate::xml_scope::edited_fragment(xml, 0..xml.len(), edits)
+}
+
 struct FreshStyles {
     sid_to_xf: Vec<Option<u16>>,
     xml: Vec<u8>,
@@ -3878,6 +4171,19 @@ impl FreshStyles {
         mut zip: Option<&mut ZipArchive<File>>,
         wb: &Workbook,
         ordered_sheets: &[(&str, &Sheet)],
+    ) -> Result<Self> {
+        let existing_styles = zip
+            .as_deref_mut()
+            .filter(|z| z.index_for_name(STYLES_PART).is_some())
+            .and_then(|z| super::read_zip_text(z, STYLES_PART).ok());
+        Self::build_from_template(zip, wb, ordered_sheets, existing_styles)
+    }
+
+    fn build_from_template(
+        mut zip: Option<&mut ZipArchive<File>>,
+        wb: &Workbook,
+        ordered_sheets: &[(&str, &Sheet)],
+        existing_styles: Option<String>,
     ) -> Result<Self> {
         use std::fmt::Write as _;
         let default_style = crate::style::CellStyle::default_dark();
@@ -3904,10 +4210,6 @@ impl FreshStyles {
             }
         }
 
-        let existing_styles = zip
-            .as_deref_mut()
-            .filter(|z| z.index_for_name(STYLES_PART).is_some())
-            .and_then(|z| super::read_zip_text(z, STYLES_PART).ok());
         let dxfs_xml = existing_styles
             .as_deref()
             .and_then(extract_dxfs_slice)
@@ -4388,23 +4690,29 @@ impl StyleAppender {
         let cell_xfs = inspect_section("cellXfs", "xf", xfs_pos)?;
 
         let mut num_fmt_map = HashMap::new();
+        // Include existing users even when the original definition is absent.
+        // Already parsed here, no second XML tree or read of the source.
         let mut next_num_fmt_id: u16 = 164;
+        for node in root.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = node.unqualified_attr("numFmtId")
+                && let Ok(value) = id.trim().parse::<u16>()
+            {
+                next_num_fmt_id = next_num_fmt_id.max(value.saturating_add(1));
+            }
+        }
         if let Some(nf_node) = root
             .children()
-            .find(|n| n.is_element() && n.tag_name().name() == "numFmts")
+            .find(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace() && n.tag_name().name() == "numFmts")
         {
             for ch in nf_node
                 .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "numFmt")
+                .filter(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace() && n.tag_name().name() == "numFmt")
             {
                 if let (Some(id_s), Some(code)) =
                     (ch.unqualified_attr("numFmtId"), ch.unqualified_attr("formatCode"))
-                    && let Ok(id) = id_s.parse::<u16>()
+                    && let Ok(id) = id_s.trim().parse::<u16>()
                 {
                     num_fmt_map.entry(code.to_owned()).or_insert(id);
-                    if id >= next_num_fmt_id {
-                        next_num_fmt_id = id.saturating_add(1);
-                    }
                 }
             }
         }
@@ -8129,6 +8437,7 @@ fn write_rebuilt_sheet(
     base_style_map: Option<&super::delta::StyleMap>,
     base_style_sig: Option<(u32, u64)>,
     compacted_sid_to_xf: Option<&[Option<u16>]>,
+    named_xfs: Option<&[u16]>,
     style_state: &std::sync::Mutex<(Option<StyleAppender>, Option<String>)>,
 ) -> Result<RebuiltSheetMeta> {
     let compacting_styles = compacted_sid_to_xf.is_some();
@@ -8139,7 +8448,7 @@ fn write_rebuilt_sheet(
     let style_src = src.filter(|s| {
         !compacting_styles && base_style_map.is_some() && s.style_part_sig() == base_style_sig
     });
-    let need_cell_xf = style_src.is_some_and(|s| {
+    let need_cell_xf = named_xfs.is_some() || style_src.is_some_and(|s| {
         (!sheet.styles.is_empty()
             || sheet.styles_dirty
             || !sheet.style_edits.is_empty()
@@ -8149,13 +8458,25 @@ fn write_rebuilt_sheet(
     let scanned = scan_base_sheet(base_xml, need_cell_xf)?;
     let prefix = scanned.prefix.as_str();
     let is_new_sheet = sheet.source_part.is_none();
+    if named_xfs.is_some() && style_src.is_none() && !is_new_sheet {
+        ensure!(
+            scanned
+                .orig_cell_xf
+                .values()
+                .chain(scanned.orig_row_xf.values())
+                .all(|v| *v == 0)
+                && !base_xml[..scanned.header_end].contains("style="),
+            "无法确认表「{}」的样式来源，请重新打开后再清理",
+            sheet.name
+        );
+    }
 
     let mut resolve_new_xf = |sid: u16| -> Result<u16> {
         if let Some(table) = compacted_sid_to_xf {
             return Ok(table.get(usize::from(sid)).copied().flatten().unwrap_or(0));
         }
         if let Some(xf) = style_src.and_then(|s| s.existing_xf(sid, &wb.styles)) {
-            return Ok(xf);
+            return mapped_xf(named_xfs, xf);
         }
         let mut guard = style_state.lock().unwrap();
         if guard.0.is_none() {
@@ -8195,6 +8516,11 @@ fn write_rebuilt_sheet(
         false
     };
 
+    if let Some(indices) = named_xfs
+        && style_src.is_some()
+    {
+        header = map_column_xfs(&header, &scanned.root_qname, indices)?;
+    }
     let orig_col_xf = if style_src.is_some() {
         collect_orig_col_xfs(&header, &scanned.root_qname, &sheet.col_styles)
     } else {
@@ -8306,7 +8632,7 @@ fn write_rebuilt_sheet(
                 || (s.row_styles.get(&r) == Some(&sid) && s.style_unchanged(sid, &wb.styles))
         });
         let xf = if unchanged && let Some(&raw) = scanned.orig_row_xf.get(&r) {
-            raw
+            mapped_xf(named_xfs, raw)?
         } else {
             resolve_new_xf(sid)?
         };
@@ -8465,7 +8791,7 @@ fn write_rebuilt_sheet(
                         });
                     if unchanged {
                         if let Some(&raw) = scanned.orig_cell_xf.get(&key) {
-                            return Ok(Some(raw));
+                            return Ok(Some(mapped_xf(named_xfs, raw)?));
                         }
                         if sid == 0 {
                             return Ok((row_styled || col_styled).then_some(0));
@@ -8727,19 +9053,25 @@ pub(super) fn rebuild_from_base(
         &mut deleted_parts,
     )?;
 
-    // Lazily read xl/styles.xml only if a rebuilt sheet needs to intern a new style.
-    // When `save_compaction.styles` is active, build a freshly compacted `xl/styles.xml`
-    // covering ONLY live used styles across all sheets (preserving dxfs/tableStyles/colors/extLst).
-    let compacted_fresh_styles: Option<FreshStyles> = if compact_styles {
-        let all_refs: Vec<(&str, &Sheet)> =
-            all_ordered.iter().map(|(p, s)| (p.as_str(), *s)).collect();
-        Some(FreshStyles::build(Some(&mut zip), wb, &all_refs)?)
+    let styles_existed = zip.index_for_name(STYLES_PART).is_some();
+    let base_style_sig = super::delta::signature(&mut zip, STYLES_PART);
+    let existing_styles = if compact_styles && styles_existed {
+        Some(super::read_zip_text(&mut zip, STYLES_PART)?)
     } else {
         None
     };
-    let styles_existed = zip.index_for_name(STYLES_PART).is_some();
-    let base_style_sig = super::delta::signature(&mut zip, STYLES_PART);
-    let base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = if compact_styles {
+    let named = existing_styles
+        .as_deref()
+        .map(compact_named_xfs)
+        .transpose()?
+        .flatten();
+    let named_xfs = named.as_ref().map(|n| n.indices.as_slice());
+    let compacted_fresh_styles: Option<FreshStyles> = if compact_styles && named.is_none() {
+        let all_refs: Vec<(&str, &Sheet)> =
+            all_ordered.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        Some(FreshStyles::build_from_template(Some(&mut zip), wb, &all_refs, existing_styles)?)
+    } else { None };
+    let mut base_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = if compacted_fresh_styles.is_some() {
         None
     } else {
         base_style_sig.and_then(|sig| {
@@ -8751,7 +9083,12 @@ pub(super) fn rebuild_from_base(
             })
         })
     };
-    let mut base_styles_xml = if styles_existed && !rebuild_ordered.is_empty() && !compact_styles {
+    if let (Some(indices),Some(map)) = (named_xfs,&base_style_map) {
+        base_style_map = Some(map.remap_cell_xfs(indices)?);
+    }
+    let mut base_styles_xml = if let Some(named) = &named {
+        Some(named.xml.clone())
+    } else if styles_existed && !rebuild_ordered.is_empty() && !compact_styles {
         Some(super::read_zip_text(&mut zip, STYLES_PART)?)
     } else {
         None
@@ -8946,6 +9283,7 @@ pub(super) fn rebuild_from_base(
                             base_style_map_ref,
                             base_style_sig,
                             compacted_sid_to_xf,
+                            named_xfs,
                             &style_state,
                         )?;
                         Ok(true)
@@ -8982,6 +9320,7 @@ pub(super) fn rebuild_from_base(
                     base_style_map_ref,
                     base_style_sig,
                     compacted_sid_to_xf,
+                    named_xfs,
                     &style_state,
                 )?;
                 let s = vw.finish(Some("worksheet"))?;
@@ -9088,7 +9427,10 @@ pub(super) fn rebuild_from_base(
     }
 
     let (style_appender, _) = style_state.into_inner().unwrap();
-    let updated_styles_pair = style_appender.and_then(StyleAppender::finish_with_additions);
+    let kept_named = named.is_some();
+    let updated_styles_pair = style_appender
+        .and_then(StyleAppender::finish_with_additions)
+        .or_else(|| named.map(|n| (n.xml.into_bytes(), HashMap::new())));
     let mut saved_styles: Option<super::delta::SavedStyles> = None;
     let mut final_style_map: Option<std::sync::Arc<super::delta::StyleMap>> = None;
     let updated_styles = if let Some(fs) = compacted_fresh_styles {
@@ -9194,7 +9536,19 @@ pub(super) fn rebuild_from_base(
             rebuilt_non_canonical_xfs.insert(identity, std::sync::Arc::new(ncx));
         }
     }
-    let cell_xfs_preserved = styles_existed && final_style_map.is_some();
+    let cell_xfs_preserved = !kept_named && styles_existed && final_style_map.is_some();
+
+    if !styles_existed && updated_styles.is_some() {
+        for name in [super::dynamic::RELS, super::dynamic::TYPES] {
+            let xml = match extra_parts.get(name) {
+                Some(bytes) => super::patch_xml_text(bytes, name)?.into_owned(),
+                None => super::read_zip_text(&mut zip, name)?,
+            };
+            if let Some(next) = declare_styles(&xml, name)? {
+                extra_parts.insert(name.to_owned(), next.into_bytes());
+            }
+        }
+    }
 
     if let Some(sst) = &fresh_sst
         && sst.modified
