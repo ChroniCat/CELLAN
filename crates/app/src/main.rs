@@ -3155,7 +3155,7 @@ impl SheetApp {
             }),
             probes: ProbeState {
                 #[cfg(test)]
-                _test_env: Some(test_env),
+                _test_env: test_env,
                 reveal_probe_selection: false,
                 dump_once: true,
                 dump_accum: String::new(),

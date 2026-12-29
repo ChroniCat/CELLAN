@@ -291,57 +291,72 @@ fn three_users_simultaneous_open_and_mid_election_converge_to_single_room() {
     sheetcore::xlsx::save_atomic(&path, &book(42.0)).unwrap();
     session_lock::set_dir_marked_shared(&path, true).unwrap();
 
-    // 1. 模拟三人同一时刻在 3 个独立进程/线程上打开同一共享盘文件（用 Barrier 制造真实并发抢 `.elect` 竞态）
-    let open_barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-    let done_barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-    let mut handles = Vec::new();
-    for name in ["张三", "李四", "王五"] {
-        let open_b = open_barrier.clone();
-        let done_b = done_barrier.clone();
-        let p = path.clone();
-        handles.push(std::thread::spawn(move || {
-            let mut u = app();
-            u.app.my_name = name.into();
-            u.wb = sheetcore::xlsx::load(&p).unwrap();
-            u.doc.collab.auto_share = true;
-            let tctx = egui::Context::default();
-            open_b.wait();
-            u.try_auto_join();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                u.poll_net();
-                u.tick_session_monitor(&tctx);
-                let ready = match u.net.as_ref() {
-                    Some(n) if n.hosting => u.doc.collab.peers_list.len() == 3,
-                    Some(_) => u.doc.collab.joined_doc && u.doc.collab.peers_list.len() == 3,
-                    None => false,
+    // 同时开表抢占选主资格。每人到齐后才一起开始，三人均完成汇聚后才一起离开。
+    // 若有线程提前失败，独立通道会断开，其他参与者不会卡在不可取消的屏障上。
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let mut rendezvous = Vec::new();
+        let mut handles = Vec::new();
+        for name in ["张三", "李四", "王五"] {
+            let (arrived, ready) = mpsc::channel();
+            let (resume, released) = mpsc::channel();
+            rendezvous.push((ready, resume));
+            let p = path.clone();
+            handles.push(env.spawn_scoped(scope, move || {
+                let meet = || {
+                    arrived.send(()).expect("coordinator still running");
+                    released.recv().expect("all participants reached checkpoint");
                 };
-                if ready {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            let summary = (
-                u.app.my_name.clone(),
-                u.net.as_ref().is_some_and(|n| n.hosting),
-                u.doc.collab.joined_doc,
-                u.doc.collab.peers_list.len(),
-                u.net.as_ref().map(|n| {
-                    if n.hosting {
-                        n.session_id.clone()
-                    } else {
-                        n.connected_room_id()
+                let mut u = app();
+                u.app.my_name = name.into();
+                u.wb = sheetcore::xlsx::load(&p).unwrap();
+                u.doc.collab.auto_share = true;
+                let tctx = egui::Context::default();
+                meet();
+                u.try_auto_join();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    u.poll_net();
+                    u.tick_session_monitor(&tctx);
+                    let ready = match u.net.as_ref() {
+                        Some(n) if n.hosting => u.doc.collab.peers_list.len() == 3,
+                        Some(_) => u.doc.collab.joined_doc && u.doc.collab.peers_list.len() == 3,
+                        None => false,
+                    };
+                    if ready {
+                        break;
                     }
-                }),
-                u.status.clone(),
-            );
-            // 等 3 人全部完成汇聚后再统一离开，避免宿主提前退出导致对端断线
-            done_b.wait();
-            u.leave_session();
-            summary
-        }));
-    }
-    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let summary = (
+                    u.app.my_name.clone(),
+                    u.net.as_ref().is_some_and(|n| n.hosting),
+                    u.doc.collab.joined_doc,
+                    u.doc.collab.peers_list.len(),
+                    u.net.as_ref().map(|n| {
+                        if n.hosting {
+                            n.session_id.clone()
+                        } else {
+                            n.connected_room_id()
+                        }
+                    }),
+                    u.status.clone(),
+                );
+                // 等 3 人全部完成汇聚后再统一离开，避免宿主提前退出导致对端断线
+                meet();
+                u.leave_session();
+                summary
+            }));
+        }
+        for phase in ["open", "leave"] {
+            for (ready, _) in &rendezvous {
+                ready.recv_timeout(Duration::from_secs(20)).expect(phase);
+            }
+            for (_, resume) in &rendezvous {
+                resume.send(()).unwrap();
+            }
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let hosts = results.iter().filter(|r| r.1).count();
     let guests_ready = results.iter().filter(|r| !r.1 && r.2).count();
     assert_eq!(hosts, 1, "并发三人打开必须仅产生 1 个宿主：{results:?}");

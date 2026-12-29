@@ -36,6 +36,9 @@ pub struct TestEnv(Rc<Profile>);
 thread_local! {
     // 仅同一测试线程上的应用共享目录。弱引用不会把环境锁延长到线程退出。
     static CURRENT: RefCell<Weak<Profile>> = const { RefCell::new(Weak::new()) };
+    // Only spawn_scoped can lend its profile to another thread. Other tests
+    // still have to acquire ENV_LOCK, even if the process variables are set.
+    static IN_PARENT_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 struct Profile {
@@ -81,6 +84,7 @@ fn set_var(key: &str, value: &Path) {
 
 impl TestEnv {
     pub fn new(tag: &str) -> Self {
+        assert!(!IN_PARENT_PROFILE.get(), "a child cannot replace its parent test profile");
         assert!(CURRENT.with(|slot| slot.borrow().strong_count() == 0),
                 "drop the previous test applications and environment before creating {tag}");
         Self::building(crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), tag, Vec::new())
@@ -88,9 +92,26 @@ impl TestEnv {
 
     /// 在构造应用、读取偏好之前调用。没有显式守卫的旧测试也使用私有目录。
     /// 同一个用例可有多个窗口，清理时必须等最后一个应用析构完成。
-    pub(crate) fn for_app() -> Self {
-        CURRENT.with(|slot| slot.borrow().upgrade()).map(Self)
-            .unwrap_or_else(|| Self::new("app"))
+    pub(crate) fn for_app() -> Option<Self> {
+        if IN_PARENT_PROFILE.get() {
+            // The scope borrows the owning guard through all worker exits.
+            return None;
+        }
+        Some(CURRENT.with(|slot| slot.borrow().upgrade()).map(Self)
+            .unwrap_or_else(|| Self::new("app")))
+    }
+
+    /// Set up all probe variables before spawning. Only the parent owns the
+    /// lock, restores the process environment and removes the shared profile.
+    pub(crate) fn spawn_scoped<'s, 'env: 's, T: Send + 's>(
+        &'s self,
+        scope: &'s std::thread::Scope<'s, 'env>,
+        f: impl FnOnce() -> T + Send + 's,
+    ) -> std::thread::ScopedJoinHandle<'s, T> {
+        scope.spawn(move || {
+            IN_PARENT_PROFILE.set(true);
+            f()
+        })
     }
 
     /// 用调用方已经持有的 `ENV_LOCK` 构造。测试要「先写哨兵值再构造守卫」时必须走这里：
@@ -293,8 +314,8 @@ mod tests {
     #[test]
     fn isolates_temp_and_restores_after_drop() {
         // 入口原值由事务在锁内取；这里不能在锁外先读（可能读到别的测试正在用的根）。
-        let (temp, tmp, la) = sentinel("restore");
         let txn = EnvTxn::begin(&["TEMP", "TMP", "LOCALAPPDATA"]);
+        let (temp, tmp, la) = sentinel("restore");
         let env = txn.env(
             "restore",
             &[
@@ -412,6 +433,51 @@ mod tests {
             assert!(exit.is_none(), "{key} leaked on drop");
             assert!(restored, "{key} changed TEMP/TMP/LOCALAPPDATA");
         }
+    }
+
+    #[test]
+    fn scoped_apps_borrow_the_parent_profile_only_until_all_children_exit() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let env = TestEnv::new("scoped-profiles");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let root = env.root().to_path_buf();
+        let wanted = env.profile().join("CELLAN");
+        let child = || {
+            assert!(IN_PARENT_PROFILE.get());
+            assert_eq!(std::env::temp_dir(), root);
+            let first = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            let second = crate::SheetApp::new_with_context(&eframe::egui::Context::default(), None);
+            assert_eq!(crate::debug_flags::app_dir(), wanted);
+            assert_eq!(std::env::var("SC_HOST_ADDR").as_deref(), Ok("127.0.0.1"));
+            assert!(catch_unwind(|| TestEnv::new("nested")).is_err());
+            drop((first, second));
+            assert!(root.is_dir());
+        };
+        std::thread::scope(|scope| {
+            let unrelated = scope.spawn(|| {
+                assert!(!IN_PARENT_PROFILE.get());
+                assert!(matches!(crate::ENV_LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            });
+            let children = [(); 3].map(|_| env.spawn_scoped(scope, child));
+            for handle in children {
+                handle.join().unwrap();
+            }
+            unrelated.join().unwrap();
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| std::thread::scope(|scope| {
+            env.spawn_scoped(scope, || {
+                child();
+                panic!("unwind after the child windows exit");
+            });
+        }))).is_err());
+        assert!(root.is_dir());
+        assert_eq!(crate::debug_flags::app_dir(), wanted);
+        assert_eq!(std::env::var("SC_HOST_ADDR").as_deref(), Ok("127.0.0.1"));
+        drop(env);
+        assert!(!root.exists());
+        let next = TestEnv::new("after-scope");
+        assert_ne!(next.root(), root);
+        assert!(std::env::var_os("SC_HOST_ADDR").is_none());
     }
 
     #[test]
