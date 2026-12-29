@@ -117,6 +117,36 @@ fn conditional_format_date_literal_uses_the_workbook_basis() {
     assert_eq!(hits_1900, vec![false, false], "1900 簿不该命中");
 }
 
+#[test]
+fn cell_is_overlay_uses_scoped_dates_unless_supplied_explicitly() {
+    use DateSystem::{D1900, D1904};
+    let rules = cf_greater_than("DATE(1904,1,2)");
+    let row = cf::RowRules::new(&rules, 1);
+    let mut sheet = Sheet::new("S");
+    sheet.set(1, 0, Cell { value: Value::Number(2.0), formula: None });
+    let stats = cf::CfStats::default();
+    let no_eval = |_: &str, _: u32, _: u32| None;
+    let check = |implicit, explicit| {
+        let hit = implicit == D1904;
+        let got = [
+            cf::overlay_at_with_eval(&rules, &stats, &sheet, 1, 0, no_eval),
+            cf::overlay_at_with_eval_on_day(&rules, &stats, &sheet, 1, 0, no_eval, 7),
+            row.overlay_at_with_eval(&stats, &sheet, 0, no_eval),
+            row.overlay_at_with_eval_gated(&stats, &sheet, 0, no_eval, false),
+            row.overlay_at_with_eval_on_day(&stats, &sheet, 0, no_eval, Some(7)),
+        ];
+        assert_eq!(got.map(|v| !v.is_empty()), [hit; 5]);
+        let other = cf::overlay_at_with_eval_in(&rules, &stats, &sheet, 1, 0, no_eval, explicit);
+        assert_eq!(!other.is_empty(), !hit);
+        assert_eq!(formula::current_date_system(), implicit);
+    };
+    with_date_system(D1900, || {
+        check(D1900, D1904);
+        with_date_system(D1904, || check(D1904, D1900));
+        check(D1900, D1904);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 4. 数据验证：between DATE() 上下界按体系解析
 // ---------------------------------------------------------------------------

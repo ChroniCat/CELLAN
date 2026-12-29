@@ -2651,6 +2651,7 @@ fn lerp_color(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 
 /// 计算某格的条件格式叠加。
 /// `expr` 是公式规则的求值器：传入公式原文与当前格坐标，返回是否命中。
+/// 未传日期制的叠加入口沿用当前公式求值环境。显式传入的日期制优先。
 pub fn overlay_at<F>(cf: &CfSheet, stats: &CfStats, sheet: &Sheet, r: u32, c: u32, expr: F) -> Overlay
 where
     F: FnMut(&str, u32, u32) -> bool,
@@ -2670,7 +2671,7 @@ pub fn overlay_at_with_eval<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    overlay_at_with_eval_in(cf, stats, sheet, r, c, eval_val, crate::model::DateSystem::D1900)
+    RowRules::new(cf, r).overlay_at_with_eval(stats, sheet, c, eval_val)
 }
 
 /// 同 `overlay_at_with_eval`，显式指定工作簿日期系统（1900 / 1904）以正确求值 `TimePeriod` 规则。
@@ -2702,16 +2703,7 @@ pub fn overlay_at_with_eval_on_day<FV>(
 where
     FV: FnMut(&str, u32, u32) -> Option<Value>,
 {
-    overlay_at_with_eval_on_day_in(
-        cf,
-        stats,
-        sheet,
-        r,
-        c,
-        eval_val,
-        today_serial,
-        crate::model::DateSystem::D1900,
-    )
+    RowRules::new(cf, r).overlay_at_with_eval_on_day(stats, sheet, c, eval_val, Some(today_serial))
 }
 
 /// 同 `overlay_at_with_eval_on_day`，显式指定工作簿日期系统（1900 / 1904）。
@@ -2959,7 +2951,7 @@ impl<'a> RowRules<'a> {
     where
         FV: FnMut(&str, u32, u32) -> Option<Value>,
     {
-        self.overlay_at_with_eval_in(stats, sheet, c, eval_val, crate::model::DateSystem::D1900)
+        self.overlay_at_with_eval_on_day(stats, sheet, c, eval_val, None)
     }
 
     pub fn overlay_at_with_eval_in<FV>(
@@ -2995,7 +2987,7 @@ impl<'a> RowRules<'a> {
             c,
             eval_val,
             allow_dup_fallback,
-            crate::model::DateSystem::D1900,
+            crate::formula::current_date_system(),
         )
     }
 
@@ -3040,7 +3032,7 @@ impl<'a> RowRules<'a> {
             c,
             eval_val,
             today_override,
-            crate::model::DateSystem::D1900,
+            crate::formula::current_date_system(),
         )
     }
 
