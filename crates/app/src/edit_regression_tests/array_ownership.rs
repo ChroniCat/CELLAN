@@ -1,0 +1,359 @@
+use super::*;
+use crate::test_env::TestEnv;
+use sheetcore::{CellRef, Workbook, formula::recalc_all_force, xlsx};
+
+fn ready() -> Box<SheetApp> {
+    let mut a = app();
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.doc.collab.auto_share = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.local_history = false;
+    a.app.prefs.backup_enabled = false;
+    a
+}
+
+fn three(w: &Workbook, c: u32) -> [Value; 3] {
+    [1, 2, 3].map(|r| w.sheet(0).value(r, c))
+}
+
+fn fixed() -> Box<SheetApp> {
+    let mut a = ready();
+    let s = a.wb.sheet_mut(0);
+    s.set(0, 0, number(47.));
+    for row in 1..=3 {
+        s.set(row, 3, number(row as f64));
+        s.set(row, 4, number(46. + row as f64));
+    }
+    a.sel = (1, 0);
+    a.sel_end = (3, 0);
+    a.begin_edit_at(Some("=$D$2:$D$4*2".into()), EditSpot::Grid);
+    a.editor.cse_pending = true;
+    assert!(a.commit_edit(None));
+    recalc_all_force(&mut a.wb);
+    assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+    assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+    a.sel = (1, 0);
+    a.sel_end = (3, 0);
+    a.wb.dirty = false;
+    a
+}
+
+#[test]
+fn deleting_a_slice_of_a_fixed_array_is_atomic_for_rows_and_columns() {
+    let env = TestEnv::new("fixed-array-delete");
+    env.sc("SC_AUTO_SHARE", "0");
+    for cols in [false, true] {
+        for ranges in [
+            vec![(1, 1)],
+            vec![(2, 2)],
+            vec![(3, 3)],
+            vec![(1, 1), (6, 6)],
+            vec![(1, 3)],
+        ] {
+            let mut a = ready();
+            let rect = if cols { (1, 1, 1, 3) } else { (1, 1, 3, 1) };
+            let s = a.wb.sheet_mut(0);
+            s.set(
+                1,
+                1,
+                formula(if cols {
+                    "=SEQUENCE(1,3)"
+                } else {
+                    "=SEQUENCE(3)"
+                }),
+            );
+            s.arrays.push((CellRef::new(1, 1), rect));
+            s.set(12, 12, number(71.));
+            recalc_all_force(&mut a.wb);
+            let check = |w: &Workbook| {
+                assert_eq!(w.sheet(0).arrays, [(CellRef::new(1, 1), rect)]);
+                assert_eq!(w.sheet(0).value(12, 12), Value::Number(71.));
+                for i in 1..=3 {
+                    let (r, c) = if cols { (1, i) } else { (i, 1) };
+                    assert_eq!(w.sheet(0).value(r, c), Value::Number(i as f64));
+                }
+            };
+            check(&a.wb);
+            a.wb.dirty = false;
+            let old = (
+                a.undo.depth(),
+                a.doc_gen,
+                a.wb.sheet(0).coordinate_revision(),
+            );
+            crate::structural_ops::delete_axis_intervals(&mut *a, cols, ranges.clone());
+            if ranges == [(1, 3)] {
+                assert!(a.wb.sheet(0).arrays.is_empty(), "{}", a.status);
+                assert_eq!(a.undo.depth().0, old.0.0 + 1);
+                a.do_undo_now(false);
+                recalc_all_force(&mut a.wb);
+                check(&a.wb);
+                a.do_undo_now(true);
+                assert!(a.wb.sheet(0).arrays.is_empty());
+            } else {
+                check(&a.wb);
+                assert_eq!(
+                    (
+                        a.undo.depth(),
+                        a.doc_gen,
+                        a.wb.sheet(0).coordinate_revision()
+                    ),
+                    old
+                );
+                assert!(!a.wb.dirty);
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_move_and_clear_leave_the_source_free_for_stored_input_after_recalculation() {
+    let env = TestEnv::new("fixed-array-move");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for manual in [false, true] {
+        for op in ["move", "clear", "large"] {
+            let mut a = fixed();
+            a.wb.calc_manual = manual;
+            a.doc.calc.manual_calc = manual;
+            let depth = a.undo.depth().0;
+            if op == "move" {
+                assert!(a.move_selection_with_history(0, 2, true));
+            } else {
+                if op == "large" {
+                    a.sel_end.0 = 20_001;
+                }
+                a.ribbon_action("ClearValues", &ctx);
+            }
+            let verify = |w: &Workbook| {
+                if op == "move" {
+                    assert_eq!(w.sheet(0).arrays, [(CellRef::new(1, 2), (1, 2, 3, 2))]);
+                    assert_eq!(three(w, 2), [2., 4., 6.].map(Value::Number));
+                } else {
+                    assert!(w.sheet(0).arrays.is_empty(), "{op}");
+                }
+            };
+            verify(&a.wb);
+            assert_eq!(a.undo.depth().0, depth + 1);
+            a.do_undo_now(false);
+            recalc_all_force(&mut a.wb);
+            assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+            assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+            a.do_undo_now(true);
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb);
+            if op == "move" {
+                a.sel = (2, 2);
+                a.sel_end = a.sel;
+                a.ribbon_action("ClearValues", &ctx);
+                assert_eq!(a.undo.depth().0, depth + 1);
+                verify(&a.wb);
+            }
+            a.sel = (2, 0);
+            a.sel_end = a.sel;
+            a.begin_edit(Some("33".into()));
+            assert!(a.commit_edit(None));
+            let path = env.path(&format!("{manual}-{op}.xlsx"));
+            for pass in 0..2 {
+                if pass == 1 {
+                    a.ribbon_action("CalculateNow", &ctx);
+                    wait_open(&mut a);
+                }
+                assert_eq!(a.wb.sheet(0).value(2, 0), Value::Number(33.));
+                let receipt = xlsx::save_atomic_with_receipt(&path, &a.wb).unwrap();
+                receipt.adopt_document(&mut a.wb, &path, true);
+                let reopened = xlsx::load(&path).unwrap();
+                assert_eq!(reopened.sheet(0).value(2, 0), Value::Number(33.));
+                verify(&reopened);
+            }
+        }
+    }
+}
+
+#[test]
+fn paste_and_fill_retire_a_replaced_fixed_array_with_its_undo_entry() {
+    let env = TestEnv::new("fixed-array-replace");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for op in ["paste", "values", "text", "fill", "large"] {
+        let mut a = fixed();
+        let before = a.undo.depth().0;
+        match op {
+            "paste" | "values" => {
+                a.sel = (1, 4);
+                a.sel_end = (3, 4);
+                a.clip_copy(false, &ctx);
+                a.sel = (1, 0);
+                a.sel_end = a.sel;
+                a.clip_paste(op == "values", a.clipboard.clip_stamp.clone());
+            }
+            "text" => a.clip_paste(false, Some("47\n48\n49".into())),
+            _ => {
+                a.sel = (0, 0);
+                if op == "large" {
+                    a.sel_end.0 = 17000;
+                }
+                a.fill_cmd(true);
+            }
+        }
+        let verify = |w: &Workbook| {
+            let values = if matches!(op, "fill" | "large") {
+                [47.; 3]
+            } else {
+                [47., 48., 49.]
+            };
+            assert_eq!(three(w, 0), values.map(Value::Number), "{op}");
+            assert!(w.sheet(0).arrays.is_empty());
+            if op == "large" {
+                assert_eq!(w.sheet(0).value(17000, 0), Value::Number(47.));
+            }
+        };
+        assert_eq!(a.undo.depth().0, before + 1, "{op} {}", a.status);
+        recalc_all_force(&mut a.wb);
+        verify(&a.wb);
+        a.do_undo_now(false);
+        assert_eq!(a.undo.depth().0, before, "{op} {}", a.status);
+        recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).arrays, [(CellRef::new(1, 0), (1, 0, 3, 0))]);
+        assert_eq!(three(&a.wb, 0), [2., 4., 6.].map(Value::Number));
+        a.do_undo_now(true);
+        recalc_all_force(&mut a.wb);
+        verify(&a.wb);
+        let path = env.path(&format!("{op}.xlsx"));
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        verify(&xlsx::load(&path).unwrap());
+    }
+}
+
+#[test]
+fn large_clear_without_the_anchor_leaves_derived_values_and_history_intact() {
+    let env = TestEnv::new("spill-clear-tail");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for n in [1_u32, 16_384, 16_385, 20_000, 1_048_573] {
+        let mut a = ready();
+        a.wb.sheet_mut(0).set(2, 2, formula("=SEQUENCE(4,1,31)"));
+        recalc_all_force(&mut a.wb);
+        a.wb.calc_manual = true;
+        a.doc.calc.manual_calc = true;
+        a.wb.dirty = false;
+        a.sel = (3, 2);
+        a.sel_end = (n + 2, 2);
+        let check = |s: &sheetcore::Sheet| {
+            for r in 2..=5 {
+                assert_eq!(s.value(r, 2), Value::Number(29. + r as f64));
+                assert_eq!(s.input_state(r, 2).is_spill_tail(), r != 2);
+            }
+        };
+        check(a.wb.sheet(0));
+        let state = (a.undo.depth(), a.doc_gen, a.wb.sheet(0).cell_version().clone());
+        a.ribbon_action("ClearValues", &ctx);
+        check(a.wb.sheet(0));
+        assert_eq!(
+            (a.undo.depth(), a.doc_gen, a.wb.sheet(0).cell_version().clone()),
+            state
+        );
+        assert!(!a.wb.dirty);
+        let path = env.path(&format!("tail-{n}.xlsx"));
+        xlsx::save_atomic(&path, &a.wb).unwrap();
+        let mut b = xlsx::load(&path).unwrap();
+        check(b.sheet(0));
+        recalc_all_force(&mut b);
+        check(b.sheet(0));
+    }
+}
+
+fn spill_precision_sample(w: &mut Workbook) {
+    w.precision_as_displayed = true;
+    let sh = w.sheet_mut(0);
+    sh.set_with_dynamic_declaration(0, 2, formula("=SEQUENCE(2)/3"), true);
+    sh.set(0, 3, formula("=C2*100"));
+    recalc_all_force(w);
+}
+
+fn check_spill_precision(w: &Workbook, styled: bool) {
+    let sh = w.sheet(0);
+    let value = if styled { 0.67 } else { 2.0 / 3.0 };
+    assert!(sh.authored_input(1, 2).is_none() && sh.input_state(1, 2).is_spill_tail());
+    assert_eq!(w.styles.get(sh.style_of(1, 2)).format == "#,##0.00", styled);
+    for (r, c, x) in [(0, 2, 1.0 / 3.0), (1, 2, value), (0, 3, value * 100.0)] {
+        let Value::Number(v) = sh.value(r, c) else {
+            panic!("({r},{c}) {:?}", sh.value(r, c))
+        };
+        assert!((v - x).abs() < 1e-10, "({r},{c}) {v} != {x}");
+    }
+}
+
+fn finish_spill_recalc(a: &mut SheetApp) {
+    let ctx = egui::Context::default();
+    crate::audit_history_tests::wait(
+        a,
+        "溢出重算",
+        |app| app.tasks.recalc_pending(),
+        |app| {
+            app.poll_silent_recalc();
+            app.start_silent_recalc(&ctx);
+        },
+    );
+}
+
+#[test]
+fn comma_style_keeps_a_display_precision_spill_reversible_through_save() {
+    let env = TestEnv::new("spill-style-undo");
+    env.sc("SC_AUTO_SHARE", "0");
+    let p = env.path("precision.xlsx");
+    let mut w = Workbook::new_blank();
+    spill_precision_sample(&mut w);
+    xlsx::save_atomic(&p, &w).unwrap();
+    let mut a = crate::audit_history_tests::open(&p, "test");
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    finish_spill_recalc(&mut a);
+    check_spill_precision(&a.wb, false);
+    let depth = a.undo.depth().0;
+    a.sel = (1, 2);
+    a.sel_end = a.sel;
+    a.ribbon_action("CommaStyle", &egui::Context::default());
+    for (step, styled) in [true, false, true].into_iter().enumerate() {
+        if step != 0 {
+            assert!(a.apply_undo(styled), "{}", a.status);
+        }
+        finish_spill_recalc(&mut a);
+        assert_eq!(a.undo.depth().0, depth + usize::from(styled));
+        check_spill_precision(&a.wb, styled);
+        crate::audit_history_tests::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        let mut check = xlsx::load(&p).unwrap();
+        check_spill_precision(&check, styled);
+        recalc_all_force(&mut check);
+        check_spill_precision(&check, styled);
+    }
+}
+
+#[test]
+fn display_precision_spill_style_sync_never_sends_a_replacement_constant() {
+    use crate::data_reorder::{sort_apps_with_baseline, until};
+    let env = TestEnv::new("spill-style-live");
+    let (mut h, mut g) = sort_apps_with_baseline(&env, spill_precision_sample);
+    for a in [&mut h, &mut g] {
+        finish_spill_recalc(a);
+        check_spill_precision(&a.wb, false);
+    }
+    h.sel = (1, 2);
+    h.sel_end = h.sel;
+    h.ribbon_action("CommaStyle", &egui::Context::default());
+    for (step, styled) in [true, false, true].into_iter().enumerate() {
+        if step != 0 {
+            assert!(h.apply_undo(styled), "{}", h.status);
+        }
+        until(&mut h, &mut g, |_, peer| {
+            let sh = peer.wb.sheet(0);
+            (peer.wb.styles.get(sh.style_of(1, 2)).format == "#,##0.00") == styled
+        });
+        for a in [&mut h, &mut g] {
+            finish_spill_recalc(a);
+            check_spill_precision(&a.wb, styled);
+        }
+    }
+}

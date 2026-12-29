@@ -1025,3 +1025,85 @@ fn compressed_history_preserves_styled_spill_tail_redo_and_style_conflict_parity
         assert_eq!(wb.sheets[0].style_of(1, 0), italic);
     }
 }
+
+// #43. Format changes affect displayed precision, never ownership.
+#[test]
+fn displayed_precision_recomputes_each_spill_result_without_authoring_a_literal() {
+    use sheetcore::formula::{deps::Deps, recalc_dirty};
+    let dir = tempfile::tempdir().unwrap();
+    for declared in [false, true] {
+        for incremental in [false, true] {
+            let path = dir
+                .path()
+                .join(format!("spill-precision-{declared}-{incremental}.xlsx"));
+            let mut w = Workbook::new_blank();
+            w.precision_as_displayed = true;
+            let id = w.styles.intern(sheetcore::style::CellStyle {
+                format: "0.00".into(),
+                ..Default::default()
+            });
+            let s = w.sheet_mut(0);
+            s.set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(2)/3"), declared);
+            s.set(0, 1, formula("=A2*100"));
+            s.set(0, 2, num(2. / 3.));
+            recalc_all_force(&mut w);
+            let verify = |wb: &Workbook, expected: f64| {
+                let sh = wb.sheet(0);
+                assert!(sh.input_state(1, 0).is_spill_tail());
+                assert!(sh.authored_input(1, 0).is_none());
+                for (r, c, n) in [(0, 0, 1. / 3.), (1, 0, expected), (0, 1, expected * 100.)] {
+                    let Value::Number(v) = sh.value(r, c) else {
+                        panic!("cell {r} {c} {:?}", sh.value(r, c))
+                    };
+                    assert!((v - n).abs() < 1e-10, "expected {n}, got {v}");
+                }
+            };
+            verify(&w, 2. / 3.);
+            let deps = Deps::build(&w);
+            let mut history = UndoStack::new();
+            let tx = WorkbookTx::execute(
+                &mut w,
+                TxIntent::from_cell_batch(0, vec![CellWrite::style(1, 0, id)]),
+                (0, 1, 0),
+            )
+            .unwrap();
+            assert!(tx.collab_sync.cells.is_empty());
+            assert!(tx.collab_sync.overwritten_spills.is_empty());
+            history.push_tx(tx);
+            if incremental {
+                recalc_dirty(&mut w, &deps, &[(0, 1, 0)]);
+            } else {
+                recalc_all_force(&mut w);
+            }
+            verify(&w, 0.67);
+            sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+            let mut reopened = sheetcore::xlsx::load(&path).unwrap();
+            recalc_all_force(&mut reopened);
+            verify(&reopened, 0.67);
+            assert_eq!(
+                history
+                    .undo_workbook(&mut w, |_, _, _, _| true)
+                    .unwrap()
+                    .skipped,
+                0
+            );
+            recalc_all_force(&mut w);
+            verify(&w, 2. / 3.);
+            assert_eq!(
+                history
+                    .redo_workbook(&mut w, |_, _, _, _| true)
+                    .unwrap()
+                    .skipped,
+                0
+            );
+            recalc_all_force(&mut w);
+            verify(&w, 0.67);
+            w.sheet_mut(0).set(1, 0, num(0.67));
+            w.sheet_mut(0).set_style(0, 2, id);
+            recalc_all_force(&mut w);
+            assert_eq!(w.sheet(0).value(0, 2), Value::Number(0.67));
+            assert!(is_cached_spill_error(&w.sheet(0).value(0, 0)));
+            assert_eq!(w.sheet(0).input_state(1, 0).origin, InputOrigin::Literal);
+        }
+    }
+}

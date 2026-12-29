@@ -28518,7 +28518,12 @@ mod output_receipts {
     }
 }
 
+mod array_ownership;
+
+mod rich_ownership;
+
 mod import_size_cases {
+    mod ownership;
     use super::*;
     use crate::test_env::TestEnv;
     use sheetcore::{

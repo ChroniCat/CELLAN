@@ -188,3 +188,291 @@ fn sort_rejects_inflight_picture_replacement_and_rebases_outside_drag() {
         check_saved(&app.wb, &env.path(&format!("sorted-{dest}.xlsx")), ordered, true);
     }
 }
+
+// #365 and #464. A #VALUE! placeholder alone never names an image.
+fn image_edit_app(path: &Path) -> (egui::Context, Box<SheetApp>) {
+    crate::clear_test_clipboard();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.show_start = false;
+    app.workspace.has_open_workbook = true;
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    app.doc.collab.auto_share = false;
+    app.wb = picture_book(path);
+    app.sel = (0, 0);
+    app.sel_end = app.sel;
+    (ctx, app)
+}
+
+fn save_current_images(app: &mut SheetApp, file: &Path) -> Workbook {
+    let receipt = xlsx::save_atomic_with_receipt(file, &app.wb).unwrap();
+    receipt.adopt_document(&mut app.wb, file, true);
+    let result = xlsx::load(file).unwrap();
+    for (n, color) in COLORS.into_iter().enumerate() {
+        let bytes = xlsx::read_part(file, &format!("xl/media/image{}.png", n + 1)).unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .unwrap()
+                .to_rgb8()
+                .get_pixel(0, 0)
+                .0,
+            color
+        );
+    }
+    result
+}
+
+#[test]
+fn undoing_clear_recovers_its_own_native_image_after_interleaved_changes() {
+    use sheetcore::structural::Structural;
+    let env = TestEnv::new("native-image-history");
+    env.sc("SC_AUTO_SHARE", "0");
+    for mid in [false, true] {
+        for op in ["insert", "sort", "outside", "large", "outside-large"] {
+            let path = env.path(&format!("undo-{mid}-{op}.xlsx"));
+            let (_ctx, mut app) = image_edit_app(&path);
+            app.clear_selection();
+            check(&app.wb, [0, 2, 3, 0], false);
+            if mid {
+                check(&save_current_images(&mut app, &path), [0, 2, 3, 0], false);
+            }
+            if op == "insert" {
+                app.structural(Structural::InsertRows { at: 3, n: 1 });
+            } else {
+                let left = u32::from(op.starts_with("outside"));
+                let last = if op.ends_with("large") { 7000 } else { 1 };
+                app.sort_region_data_only((0, left, 2, last), 1, true);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                while app.tasks.reorder.is_some() {
+                    app.poll_reorder();
+                    std::thread::yield_now();
+                    assert!(std::time::Instant::now() < deadline);
+                }
+                assert_eq!(app.wb.sheet(0).value(0, 1), Value::Number(10.));
+            }
+            assert_eq!(app.undo.depth(), (2, 0), "{mid} {op} {}", app.status);
+            assert!(app.apply_undo(false));
+            check(&app.wb, [0, 2, 3, 0], false);
+            assert!(app.apply_undo(false));
+            check(&app.wb, [1, 2, 3, 0], false);
+            check(&save_current_images(&mut app, &path), [1, 2, 3, 0], false);
+            assert!(app.apply_undo(true));
+            check(&app.wb, [0, 2, 3, 0], false);
+            assert!(app.apply_undo(true));
+            assert!(app.apply_undo(false));
+            assert!(app.apply_undo(false));
+            check(&app.wb, [1, 2, 3, 0], false);
+        }
+    }
+}
+
+#[test]
+fn paste_values_cannot_resurrect_the_image_behind_an_old_error() {
+    let env = TestEnv::new("native-image-error");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    for phase in ["uncommitted", "adopted", "reopened"] {
+        let path = env.path(&format!("error-{phase}.xlsx"));
+        let (_ctx, mut a) = image_edit_app(&path);
+        a.clear_selection();
+        if phase != "uncommitted" {
+            let disk = save_current_images(&mut a, &path);
+            check(&disk, [0, 2, 3, 0], false);
+            if phase == "reopened" {
+                a.wb = disk;
+            }
+        }
+        let input = Cell {
+            value: Value::Error(sheetcore::formula::ErrKind::Value),
+            formula: Some("=VALUE(\"Sales\")".into()),
+        };
+        a.wb.sheet_mut(0).set(4, 4, input.clone());
+        a.clipboard.clip = Some(crate::Clip {
+            deferred: None,
+            source_rows: None,
+            source_cols: None,
+            merges: vec![],
+            sheet: 0,
+            rect: (4, 4, 4, 4),
+            cells: vec![vec![(input.clone(), 0)]],
+            cut: false,
+        });
+        a.dialogs.cell_sheet.ps_kind = 1;
+        a.paste_special_apply_text(&ctx, None);
+        assert_eq!(a.wb.sheet(0).value(0, 0), input.value);
+        assert!(a.wb.sheet(0).get(0, 0).unwrap().formula.is_none());
+        check(&a.wb, [0, 2, 3, 0], false);
+        check(&save_current_images(&mut a, &path), [0, 2, 3, 0], false);
+        assert!(a.apply_undo(false));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Empty);
+        check(&a.wb, [0, 2, 3, 0], false);
+        if phase != "reopened" {
+            assert!(a.apply_undo(false));
+            check(&save_current_images(&mut a, &path), [1, 2, 3, 0], false);
+            assert!(a.apply_undo(true));
+            assert!(a.apply_undo(true));
+            check(&a.wb, [0, 2, 3, 0], false);
+            check(&save_current_images(&mut a, &path), [0, 2, 3, 0], false);
+        }
+    }
+}
+
+#[test]
+fn replace_all_keeps_native_bindings_in_history_across_the_worker_threshold() {
+    let env = TestEnv::new("native-image-replace");
+    env.sc("SC_AUTO_SHARE", "0");
+    let error = Value::Error(sheetcore::formula::ErrKind::Value);
+    for n in [3_u32, 1023, 1024, 1025, 16_384, 16_385] {
+        let path = env.path(&format!("replace-{n}.xlsx"));
+        let (_ctx, mut app) = image_edit_app(&path);
+        for r in 3..n {
+            app.wb.sheet_mut(0).set(
+                r,
+                0,
+                Cell {
+                    value: error.clone(),
+                    formula: None,
+                },
+            );
+        }
+        app.find.find = "#VALUE!".into();
+        app.find.replace = "note".into();
+        app.replace_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while app.find_jobs.find_scan.is_some() {
+            app.poll_find_scan();
+            std::thread::yield_now();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(app.undo.depth(), (1, 0), "{n} {}", app.status);
+        let replaced = |w: &Workbook| {
+            let s = w.sheet(0);
+            assert!(s.rich_vm.is_empty());
+            for (r, c) in [(0, 0), (1, 0), (0, 3)]
+                .into_iter()
+                .chain((3..n).map(|r| (r, 0)))
+            {
+                assert_eq!(s.value(r, c), Value::text("note"), "{n} {r} {c}");
+            }
+        };
+        replaced(&app.wb);
+        replaced(&save_current_images(&mut app, &path));
+        assert!(app.apply_undo(false), "{n} {}", app.status);
+        check(&app.wb, [1, 2, 3, 0], false);
+        let disk = save_current_images(&mut app, &path);
+        check(&disk, [1, 2, 3, 0], false);
+        if n > 3 {
+            assert_eq!(disk.sheet(0).value(n - 1, 0), error);
+        }
+        assert!(app.apply_undo(true));
+        replaced(&app.wb);
+        assert!(app.apply_undo(false));
+        check(&app.wb, [1, 2, 3, 0], false);
+    }
+}
+#[test]
+fn replacement_honors_inflight_image_identity_even_when_error_text_is_unchanged() {
+    let env = TestEnv::new("vm-replace-pending");
+    env.sc("SC_AUTO_SHARE", "0");
+    for n in [1024u32, 16_385] {
+        for dest in [0, 4] {
+            let path = env.path(&format!("pending-{n}-{dest}.xlsx"));
+            let (ctx, mut app) = image_edit_app(&path);
+            let error = Cell {
+                value: Value::Error(sheetcore::formula::ErrKind::Value),
+                formula: None,
+            };
+            for r in 2..n {
+                app.wb.sheet_mut(0).set(r, 0, error.clone());
+            }
+            app.sel = (0, 0);
+            app.sel_end = (n - 1, 0);
+            app.find.scope = 2;
+            app.find.find = "#VALUE!".into();
+            app.find.replace = "replaced".into();
+            app.replace_all();
+            let begin = std::time::Instant::now();
+            while !app
+                .find_jobs
+                .find_scan
+                .as_ref()
+                .expect("pending replacement")
+                .is_worker_started()
+            {
+                app.poll_find_scan();
+                assert!(begin.elapsed().as_secs() < 45, "{}", app.status);
+                std::thread::yield_now();
+            }
+            // Hold the prepared replacement until after the real drag has committed.
+            drag_d1(&mut app, &ctx, dest);
+            let during = if dest == 0 {
+                [3, 2, 0, 0]
+            } else {
+                [1, 2, 0, 3]
+            };
+            let after = if dest == 0 {
+                [3, 0, 0, 0]
+            } else {
+                [0, 0, 0, 3]
+            };
+            check(&app.wb, during, false);
+            assert_eq!(app.undo.depth(), (1, 0));
+            let finish = std::time::Instant::now();
+            while app.find_jobs.find_scan.is_some() {
+                app.poll_find_scan();
+                assert!(finish.elapsed().as_secs() < 45, "{}", app.status);
+                std::thread::yield_now();
+            }
+            assert_eq!(app.undo.depth(), (2, 0), "{dest} {}", app.status);
+            assert_eq!(
+                app.wb.sheet(0).value(0, 0),
+                if dest == 0 {
+                    error.value
+                } else {
+                    Value::text("replaced")
+                }
+            );
+            assert_eq!(app.wb.sheet(0).value(n - 1, 0), Value::text("replaced"));
+            check(&app.wb, after, false);
+            check(&save_current_images(&mut app, &path), after, false);
+            assert!(app.apply_undo(false));
+            check(&app.wb, during, false);
+            assert!(app.apply_undo(true));
+            check(&app.wb, after, false);
+        }
+    }
+}
+
+#[test]
+fn same_error_different_native_binding_survives_a_late_receipt_and_an_incremental_save() {
+    let env = TestEnv::new("vm-receipt");
+    env.sc("SC_AUTO_SHARE", "0");
+    for detach in [true, false] {
+        let path = env.path(&format!("same-error-{detach}.xlsx"));
+        let mut w = picture_book(&path);
+        let first = xlsx::save_atomic_with_receipt(&path, &w).unwrap();
+        let version = w.sheet(0).cell_version().clone();
+        // Native Place-in-Cell writes can move only the binding of a #VALUE! placeholder.
+        let s = w.sheet_mut(0);
+        if detach {
+            s.rich_vm.remove(&CellRef::new(0, 0));
+        } else {
+            s.rich_vm.insert(CellRef::new(0, 0), 2);
+            s.rich_vm.insert(CellRef::new(1, 0), 1);
+        }
+        s.edited = true;
+        let expected = if detach { [0, 2, 3, 0] } else { [2, 1, 3, 0] };
+        assert_eq!(&version, s.cell_version());
+        w.dirty = false;
+        first.adopt_document(&mut w, &path, true);
+        check(&w, expected, false);
+        check(&xlsx::load(&path).unwrap(), [1, 2, 3, 0], false);
+        assert!(w.dirty && w.sheet(0).edited);
+        let done = xlsx::save_atomic_with_receipt(&path, &w).unwrap();
+        done.adopt_document(&mut w, &path, true);
+        check(&xlsx::load(&path).unwrap(), expected, false);
+        assert!(!w.sheet(0).edited);
+    }
+}
