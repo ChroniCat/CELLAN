@@ -2042,6 +2042,10 @@ mod final_record_bounds {
                         continue;
                     }
                     if last > 255 && result.is_err() {
+                        if original {
+                            let err = format!("{:#}", result.unwrap_err());
+                            assert!(err.contains("最后一列（IV）"), "{kind} {err}");
+                        }
                         assert_eq!(std::fs::read(&path).unwrap(), before);
                         assert!(w.dirty);
                         continue;

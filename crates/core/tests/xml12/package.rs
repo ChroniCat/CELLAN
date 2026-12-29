@@ -852,12 +852,26 @@ fn pivot_boolean_and_event_forms_keep_row_column_and_page_members() {
 #[test]
 fn repeat_label_extension_never_advances_the_physical_field_cursor() {
     let dir = tempfile::tempdir().unwrap();
-    for repeat in [false, true] {
-        let file = dir.path().join(format!("repeat-{repeat}.xlsx"));
+    for (enabled, foreign) in [(false, false), (true, false), (true, true)] {
+        let file = dir.path().join(format!("repeat-{enabled}-{foreign}.xlsx"));
         let (mut w, mut p) = report("two");
-        p.options.row_ext[0].repeat_labels = repeat;
+        p.options.row_ext[0].repeat_labels = enabled;
         refresh_and_keep(&mut w, p, 1.);
         xlsx::save_atomic(&file, &w).unwrap();
+        let repeat = enabled && !foreign;
+        if foreign {
+            let part = unique_part(&file, "xl/pivotTables/pivotTable");
+            let raw = xml(&file, &part);
+            let doc = Document::parse(&raw).unwrap();
+            let first = one(doc.root_element(), NS, "pivotFields").children()
+                .find(|n| n.has_tag_name((NS, "pivotField"))).unwrap();
+            let ext = one(one(first, NS, "extLst"), NS, "ext");
+            let id = ext.attribute_node("uri").unwrap();
+            assert_eq!(id.value(), "{2946ED86-A175-432a-8AC1-64E0C546D7DE}");
+            let mut changed = raw.clone();
+            changed.replace_range(id.range_value(), "urn:unrelated-pivot-option");
+            append_entry(&file, &part, changed.as_bytes()).unwrap();
+        }
         for pass in 0..2 {
             let raw = xml(&file, &unique_part(&file, "xl/pivotTables/pivotTable"));
             let doc = Document::parse(&raw).unwrap();
@@ -871,7 +885,7 @@ fn repeat_label_extension_never_advances_the_physical_field_cursor() {
                 n.has_tag_name((X14, "pivotField"))
                     && matches!(plain(n, "fillDownLabels"), Some("true" | "1"))
             });
-            assert_eq!(ext, repeat);
+            assert_eq!(ext, repeat || (pass == 0 && foreign));
             assert!(
                 one(fields[1], NS, "items")
                     .children()
