@@ -517,7 +517,9 @@ fn h14_rich_vm_structural_undo_redo_and_same_book_duplicate() {
         stack.undo_workbook(&mut drifted, |_, _, _, _| true).is_some(),
         "a changed picture binding must not block structural undo"
     );
+    assert!(drifted.sheet(0).rich_vm.is_empty(), "undo must not resurrect a detached binding");
     assert!(stack.redo_workbook(&mut drifted, |_, _, _, _| true).is_some());
+    assert!(drifted.sheet(0).rich_vm.is_empty(), "redo must preserve the detachment too");
 
     assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
     assert_eq!(wb.sheets[0].rich_vm.get(&CellRef::new(2, 1)), Some(&7));
@@ -534,4 +536,88 @@ fn h14_rich_vm_structural_undo_redo_and_same_book_duplicate() {
         "Images (2)"
     ));
     assert_eq!(wb.sheets[1].rich_vm.get(&CellRef::new(4, 1)), Some(&7));
+}
+
+#[test]
+fn h14_native_binding_conflicts_keep_structure_history_for_an_exact_retry() {
+    let mut wb = Workbook::new_blank();
+    let image = Cell { value: Value::Error(sheetcore::formula::ErrKind::Value), formula: None };
+    for row in 2..5 {
+        wb.sheets[0].set(row, 1, image.clone());
+    }
+    wb.sheets[0].rich_vm.insert(CellRef::new(2, 1), 7);
+    wb.sheets[0].rich_vm.insert(CellRef::new(3, 1), 8);
+    wb.sheets[0].set(3, 2, Cell { value: Value::Number(0.), formula: Some("=1+1".into()) });
+    let op = Structural::InsertRows { at: 1, n: 2 };
+    let before = snapshot_structure(&wb, 0, &op);
+    apply_structural_wb(&mut wb, 0, &op);
+    let after = before.capture_after(&wb);
+    let mut stack = UndoStack::new();
+    stack.push_structure("插入行", before, after, (0, 0, 0));
+    let expected = wb.sheet(0).rich_vm.clone();
+    for mode in ["change", "extra", "change-and-remove", "move", "clear-input"] {
+        let mut other = wb.clone();
+        let sh = &mut other.sheets[0];
+        let k = CellRef::new(4, 1);
+        match mode {
+            "change" => { sh.rich_vm.insert(k, 9); }
+            "extra" => { sh.rich_vm.insert(CellRef::new(6, 1), 7); }
+            "change-and-remove" => {
+                sh.rich_vm.remove(&k);
+                sh.rich_vm.insert(CellRef::new(5, 1), 7);
+            }
+            "move" => {
+                sh.rich_vm.remove(&k);
+                sh.rich_vm.insert(CellRef::new(6, 1), 7);
+            }
+            _ => sh.set(4, 1, Cell::default()),
+        }
+        let drift = sh.rich_vm.clone();
+        let value = sh.value(4, 1);
+        let epoch = other.coord_epoch();
+        assert!(stack.undo_workbook(&mut other, |_, _, _, _| true).is_none(), "{mode}");
+        assert_eq!(other.sheet(0).rich_vm, drift, "{mode}");
+        assert_eq!(other.sheet(0).value(4, 1), value, "{mode}");
+        assert_eq!(other.coord_epoch(), epoch);
+        assert_eq!(stack.depth(), (1, 0), "{mode}");
+    }
+    // A value-only formula cache refresh does not change the picture preimage.
+    wb.sheets[0].set_formula_cache(5, 2, Value::Number(2.));
+    assert_eq!(wb.sheet(0).value(5, 2), Value::Number(2.));
+    assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+    assert_eq!(wb.sheet(0).rich_vm.get(&CellRef::new(2, 1)), Some(&7));
+    assert_eq!(wb.sheet(0).rich_vm.get(&CellRef::new(3, 1)), Some(&8));
+    wb.sheets[0].rich_vm.insert(CellRef::new(2, 1), 9);
+    assert!(stack.redo_workbook(&mut wb, |_, _, _, _| true).is_none());
+    assert_eq!(stack.depth(), (0, 1));
+    assert_eq!(wb.sheet(0).rich_vm.get(&CellRef::new(2, 1)), Some(&9));
+    wb.sheets[0].rich_vm.insert(CellRef::new(2, 1), 7);
+    assert!(stack.redo_workbook(&mut wb, |_, _, _, _| true).is_some());
+    assert_eq!(wb.sheet(0).rich_vm, expected);
+}
+
+#[test]
+fn h14_absent_newly_inserted_picture_cannot_be_projected_onto_an_older_row() {
+    let mut wb = Workbook::new_blank();
+    let image = Cell { value: Value::Error(sheetcore::formula::ErrKind::Value), formula: None };
+    let pos = CellRef::new(0, 0);
+    wb.sheets[0].set(0, 0, image.clone());
+    wb.sheets[0].rich_vm.insert(pos, 7);
+    let op = Structural::InsertRows { at: 0, n: 1 };
+    let before = snapshot_structure(&wb, 0, &op);
+    apply_structural_wb(&mut wb, 0, &op);
+    // A copied record uses the same slot but has no predecessor at the new row.
+    wb.sheets[0].set(0, 0, image);
+    wb.sheets[0].rich_vm.insert(pos, 7);
+    let after = before.capture_after(&wb);
+    let mut stack = UndoStack::new();
+    stack.push_structure("插入复制行", before, after, (0, 0, 0));
+    wb.sheets[0].rich_vm.remove(&pos);
+    assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_none());
+    assert_eq!(stack.depth(), (1, 0));
+    assert_eq!(wb.sheet(0).rich_vm.get(&CellRef::new(1, 0)), Some(&7));
+    wb.sheets[0].rich_vm.insert(pos, 7);
+    assert!(stack.undo_workbook(&mut wb, |_, _, _, _| true).is_some());
+    assert_eq!(wb.sheet(0).rich_vm.len(), 1);
+    assert_eq!(wb.sheet(0).rich_vm.get(&pos), Some(&7));
 }

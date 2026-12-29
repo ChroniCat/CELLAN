@@ -5373,6 +5373,12 @@ pub(crate) struct CoordEpoch {
     pub shift_seq: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeIntroEpoch {
+    pub(crate) document: (u64, u64),
+    pub(crate) was_in_snapshot: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct GuestTakeover {
     // Retain only one verified shared-file baseline, with CoW cell and style pages.
@@ -5380,7 +5386,7 @@ pub(crate) struct GuestTakeover {
     pub(crate) intro: Vec<NetEvent>,
     // Extra staging for a full replacement that would otherwise clear local
     // content before its native-image lineage had arrived. Never cross sockets.
-    pub(crate) native_intro_epoch: Option<(u64, u64)>,
+    pub(crate) native_intro_epoch: Option<NativeIntroEpoch>,
     pub(crate) replacing_connection: bool,
     // The network reader can reset its watermark to zero on a verified
     // change of room before the UI sees Welcome. Remember local authorship

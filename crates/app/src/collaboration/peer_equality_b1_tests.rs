@@ -2694,7 +2694,7 @@ mod diagonal_draft_regressions {
             }
             assert_eq!(title(&room.guest.wb, 1).as_deref(), Some("Jan"));
             let clear = case == "clear";
-            room.click(if clear { "清除斜线表头" } else { "应用" });
+            room.click(if clear { "清除斜线表头" } else { "应用并替换原内容" });
             assert!(room.guest.dialogs.data.wps_data_dialog.is_none(), "{case}: {}", room.guest.status);
             assert_eq!(room.guest.undo.depth(), (1, 0), "{case}");
             let want = (!clear).then_some("Feb");
@@ -2741,10 +2741,10 @@ mod diagonal_draft_regressions {
         assert_eq!(room.guest.undo.depth(), (0, 0));
         let out = room.frame(false, vec![]);
         assert!(point(&out, "Feb").is_some(), "lost the original draft on incoming change");
-        let button = if clear { "清除斜线表头" } else { "应用" };
-        if point(&out, button).is_some() {
-            room.click(button);
-        }
+        // The edit changed Jan to Feb. An existing title or a new formula
+        // at the anchor requires an explicit replacement action.
+        let button = if clear { "清除斜线表头" } else { "应用并替换原内容" };
+        room.click(button);
         untouched(&room.guest.wb);
         // Either a proven mapping changed the intended header, or the dialog
         // explicitly refused the stale target and kept the editable text.

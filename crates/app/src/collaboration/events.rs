@@ -1214,6 +1214,33 @@ impl SheetApp {
         }
     }
 
+    // A replacement connection cannot acknowledge the old host's save request.
+    fn interrupt_delegated_save(&mut self) {
+        if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
+            if uid == self.doc_uid {
+                self.tasks.autosave_after_detach = Some(false);
+            }
+            if self.closing_document(uid) {
+                self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
+            }
+        }
+    }
+
+    // Cross the session boundary as soon as Welcome arrives. The old workbook,
+    // address epoch and outbox must remain intact until the image source is verified.
+    fn begin_snapshot_reception(&mut self, same_room: bool, delta_sync: bool) {
+        self.interrupt_delegated_save();
+        self.doc.collab.room_lost = false;
+        self.doc.collab.joined_doc = false;
+        self.tasks.cancel_manual_recalc();
+        self.doc.collab.in_snapshot = true;
+        self.doc.collab.snapshot_is_delta = delta_sync;
+        self.doc.collab.collab_ui_cache = None;
+        if (!same_room || !delta_sync) && let Some(net) = self.net.as_ref() {
+            net.clear_local_sort_ranges();
+        }
+    }
+
     pub(crate) fn poll_net(&mut self) {
         use net::NetEvent;
         self.poll_pending_join_probe();
@@ -1355,13 +1382,24 @@ impl SheetApp {
                         || (matches!(e, NetEvent::Welcome { delta_sync: false, .. })
                             && n.supports_native_shift())));
             let current_epoch = (self.doc_uid, self.doc_gen);
+            if stage_for_native && !verify_takeover && !first_file_join
+                && self.net.as_ref().is_some_and(|n| n.takeover.intro.is_empty())
+                && let NetEvent::Welcome { room_id, delta_sync, .. } = &e
+            {
+                let same_room = !room_id.is_empty() && self.current_outbox_coord().room_id == *room_id;
+                let was_in_snapshot = self.doc.collab.in_snapshot;
+                self.begin_snapshot_reception(same_room, *delta_sync);
+                if let Some(net) = self.net.as_mut() {
+                    net.takeover.native_intro_epoch = Some(net::NativeIntroEpoch {
+                        document: current_epoch,
+                        was_in_snapshot,
+                    });
+                }
+            }
             if let Some(n) = self.net.as_mut()
                 && (stage_for_native || verify_takeover || !n.takeover.intro.is_empty()
                     || (first_file_join && !n.hosting && matches!(e, NetEvent::Welcome { .. })))
             {
-                if stage_for_native && !verify_takeover && !first_file_join && n.takeover.intro.is_empty() {
-                    n.takeover.native_intro_epoch = Some(current_epoch);
-                }
                 // 增量快照的后台构建器可在收取期间请求当前基线，回复不修改工作簿。
                 if let NetEvent::CaptureDeltaBase(reply) = &e
                     && matches!(n.takeover.intro.first(), Some(NetEvent::Welcome { delta_sync: true, .. }))
@@ -1380,6 +1418,11 @@ impl SheetApp {
                 }
                 let mut pending = std::mem::take(&mut n.takeover.intro);
                 let staged_only = n.takeover.native_intro_epoch.take();
+                if let Some(prior) = staged_only {
+                    // The replay below must see the original transition so it can
+                    // stash local operations in their pre-snapshot coordinates.
+                    self.doc.collab.in_snapshot = prior.was_in_snapshot;
+                }
                 let incoming = match pending.last() {
                     Some(NetEvent::PreparedSnapshotDone(s)) => Some(s.sheets.as_slice()),
                     _ => None,
@@ -1399,7 +1442,7 @@ impl SheetApp {
                         },
                     );
                 let accepted = if let Some(epoch) = staged_only {
-                    complete && epoch == current_epoch
+                    complete && epoch.document == current_epoch
                 } else if first_file_join {
                     complete
                 } else if let Some(NetEvent::PreparedSnapshotDone(snapshot)) = pending.last() {
@@ -2808,15 +2851,8 @@ impl SheetApp {
                     self.doc.collab.my_lock = None;
                     self.doc.collab.requested_lock = None;
                     self.doc.collab.pending_edit = None;
-                    self.doc.collab.delegated_save_pending = None;
-                    self.doc.collab.room_lost = false;
-                    self.doc.collab.joined_doc = false;
-                    // SnapshotEnd advances the generation later. A queued F9 receipt
-                    // must not be applied in the intervening frames.
-                    self.tasks.cancel_manual_recalc();
-                    self.doc.collab.in_snapshot = true;
-                    self.doc.collab.snapshot_is_delta = delta_sync;
-                    self.doc.collab.collab_ui_cache = None;
+                    let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
+                    self.begin_snapshot_reception(same_room, delta_sync);
                     // Everything this member changed is known to the room or queued for it.
                     if self.wb.dirty
                         && (self.only_shared_cell_edits()
@@ -2833,7 +2869,6 @@ impl SheetApp {
                     if let Some(net) = self.net.as_ref().filter(|net| !net.hosting) {
                         self.recover_unsent_guest_edits(&net.outbox_session_id(), &prev_coord);
                     }
-                    let same_room = !new_room.is_empty() && prev_coord.room_id == new_room;
                     let wb_matched_epoch = self.workspace.polling_parked_collab
                         || self.workspace.wb_epoch == self.doc.collab.history_last_epoch;
                     crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
@@ -2860,9 +2895,6 @@ impl SheetApp {
                     if let Some(net) = &self.net {
                         net.finish_unconfirmed_axis_structure();
                         net.reset_coord_epoch();
-                        if !same_room || !delta_sync {
-                            net.clear_local_sort_ranges();
-                        }
                         for ts in net.discard_pending_sorts() { self.undo.reject_sort(ts); }
                     }
                     if !delta_sync {
@@ -3874,12 +3906,7 @@ impl SheetApp {
                     } else {
                         eprintln!("[net] disconnected: {msg}");
                     }
-                    if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
-                        if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
-                        if self.closing_document(uid) {
-                            self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
-                        }
-                    }
+                    self.interrupt_delegated_save();
                     if !self.doc.collab.joined_doc {
                         // 首次握手即未连通（例如对端防火墙尚未放行）：立即恢复单机无感可编辑态；
                         // 若明确是端口拒绝或主持人已优雅关闭，不误写防火墙受阻提示。
@@ -4032,12 +4059,7 @@ impl SheetApp {
                 }
                 net::NetEvent::Denied(reason) => {
                     eprintln!("[net] denied: {reason}");
-                    if let Some((uid, _)) = self.doc.collab.delegated_save_pending.take() {
-                        if uid == self.doc_uid { self.tasks.autosave_after_detach = Some(false); }
-                        if self.closing_document(uid) {
-                            self.pause_close(uid, Some("与协作主持人的连接中断，尚未确认保存。请重试或另存副本。".into()));
-                        }
-                    }
+                    self.interrupt_delegated_save();
                     let source_unconfirmed = matches!(
                         reason.as_str(),
                         net::UNCONFIRMED_TAKEOVER | net::UNCONFIRMED_NATIVE_SOURCE
@@ -5953,8 +5975,9 @@ mod ux_safety_collab_tests {
             }));
         }
 
-        // Wait briefly so all 5 joiner connections enter `capture_intro` before the UI thread
-        // answers the single coalesced `CaptureCellShiftOverlay` request.
+        // Wait for a real follower before serving the leader. On a loaded machine
+        // connection setup can consume the entire first 120 ms before a second
+        // joiner arrives. A subsequent cache hit would not exercise coalescing.
         let wait_start = std::time::Instant::now();
         while wait_start.elapsed() < std::time::Duration::from_secs(3) {
             let (reqs, _, coalesced, _) =
@@ -5962,7 +5985,9 @@ mod ux_safety_collab_tests {
             if reqs >= 1 && coalesced >= 2 {
                 break;
             }
-            if reqs >= 1 && wait_start.elapsed() >= std::time::Duration::from_millis(120) {
+            if reqs >= 1 && coalesced >= 1
+                && wait_start.elapsed() >= std::time::Duration::from_millis(120)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -7921,6 +7946,46 @@ mod save_ocr_h16_m16_tests {
         assert_eq!(guest.workspace.tab_close_confirm, Some(guest_uid));
 
         guest.leave_session();
+        host.leave_session();
+    }
+
+    #[test]
+    fn staged_welcome_pauses_unconfirmed_close_before_any_sheet_is_replaced() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("native-join-close");
+        let ctx = egui::Context::default();
+        let (mut host, mut guest) = connect_host_and_guest(&env, &ctx, None);
+        let uid = guest.doc_uid;
+        guest.wb.fixture_sheet_mut(0).set(0, 0, Cell {
+            value: Value::Number(71.),
+            formula: None,
+        });
+        guest.workspace.pending_tab_closes.push(uid);
+        guest.doc.collab.delegated_save_pending = Some((uid, Instant::now()));
+        let net = guest.net.as_ref().unwrap();
+        assert!(net.supports_native_shift());
+        net.inject_event_for_test(net::NetEvent::Connected);
+        net.inject_event_for_test(net::NetEvent::Welcome {
+            room_id: net.connected_room_id(),
+            peers: vec![],
+            delta_sync: false,
+            clock: 4,
+        });
+        guest.poll_net();
+        assert!(guest.doc.collab.in_snapshot && !guest.doc.collab.joined_doc);
+        assert!(guest.doc.collab.delegated_save_pending.is_none());
+        assert_eq!(guest.workspace.tab_close_confirm, Some(uid));
+        assert!(guest.workspace.pending_tab_closes.is_empty());
+        assert!(guest.workspace.close_save_error.as_deref().is_some_and(|s| s.contains("尚未确认保存")));
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(71.));
+        guest.net.as_ref().unwrap().inject_event_for_test(net::NetEvent::Denied(
+            net::UNCONFIRMED_NATIVE_SOURCE.into(),
+        ));
+        guest.poll_net();
+        assert!(!guest.doc.collab.in_snapshot);
+        assert_eq!(guest.doc_uid, uid);
+        assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(71.));
+        assert_eq!(guest.workspace.tab_close_confirm, Some(uid));
         host.leave_session();
     }
 

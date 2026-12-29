@@ -4608,7 +4608,7 @@ pub(crate) fn estimate_tx_patch_bytes(patch: &crate::tx::TxPatch) -> usize {
             size_of::<crate::tx::DeleteBandRowsPatch>()
                 + p.sheet_names.iter().map(|(_, n)| size_of::<(usize, String)>() + n.len()).sum::<usize>()
                 + p.bands.iter().map(|b| size_of_val(b) + size_of_val(&b.rows[..])).sum::<usize>()
-                + p.removed_vm.capacity() * size_of::<(u32, u32, u32)>()
+                + p.removed_vm.len() * size_of::<(u32, u32, u32)>()
                 + p.label.len()
                 + p.style_palette
                     .iter()
@@ -11242,6 +11242,12 @@ fn sheet_styles_match(a: &Sheet, b: &Sheet) -> bool {
 }
 
 fn target_matches(a: &Sheet, b: &Sheet) -> bool {
+    a.rich_vm == b.rich_vm && target_content_matches(a, b)
+}
+
+// On the primary sheet, restore_structure reconciles lost bindings with the
+// recorded transform. Extra sheets have no such map and remain exact.
+fn target_content_matches(a: &Sheet, b: &Sheet) -> bool {
     a.identity == b.identity && a.name == b.name && a.arrays == b.arrays
         && a.declared_dynamic_formulas == b.declared_dynamic_formulas
         && a.tables == b.tables && a.pictures == b.pictures && a.merges == b.merges
@@ -11256,9 +11262,6 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
         && a.page == b.page && chart_refs_match(&a.charts, &b.charts, true) && a.tab_color == b.tab_color
         && a.protection == b.protection && a.protected_ranges == b.protected_ranges
         && a.rich == b.rich && a.hyperlinks == b.hyperlinks
-        // Equal #VALUE! cells can point at different native images. A structural
-        // restore installs the entire target map, so check its entire preimage.
-        && a.rich_vm == b.rich_vm
         && a.sparklines == b.sparklines && a.textboxes == b.textboxes
         && a.display_shapes == b.display_shapes && a.foreign_anchors == b.foreign_anchors
         && a.hidden == b.hidden && a.very_hidden == b.very_hidden
@@ -11266,7 +11269,7 @@ fn target_matches(a: &Sheet, b: &Sheet) -> bool {
 
 impl StructureSnapshot {
     fn matches_live(&self, wb: &Workbook, desired: &Self) -> bool {
-        wb.sheets.get(self.sheet).is_some_and(|s| target_matches(s, &self.target) &&
+        wb.sheets.get(self.sheet).is_some_and(|s| target_content_matches(s, &self.target) &&
             self.compact.as_ref().map_or_else(|| sheet_inputs_match(s,&self.target),
                 |history| history.matches(s,&self.target)))
             && (wb.biff8_source.is_some()
@@ -11428,6 +11431,33 @@ fn restore_structure(
     // Comments may arrive independently of undo history. Compare the thread and
     // its traditional note together, including coordinates vacated by this edit.
     let recorded = &expected.target;
+    if current.rich_vm != recorded.rich_vm {
+        // H14: detaching an image since an insertion must not resurrect it
+        // on undo/redo. New and replaced images are edits even if both cells
+        // still contain the same error. Never guess across compound mappings.
+        if !expected.band_cols.is_empty() || expected.shift.at != snap.shift.at
+            || current.rich_vm.len() >= recorded.rich_vm.len()
+            || current.rich_vm.iter().any(|(k, vm)| recorded.rich_vm.get(k) != Some(vm))
+        {
+            return None;
+        }
+        let tx = crate::transform::CoordTransform::from_shift_and_move(
+            snap.sheet, &expected.shift, expected.movement,
+        );
+        let back = crate::transform::CoordTransform::from_shift_and_move(
+            snap.sheet, &snap.shift, snap.movement,
+        );
+        for (key, vm) in recorded.rich_vm.iter() {
+            if current.rich_vm.contains_key(key) { continue; }
+            let (r, c) = tx.map_cell(key.row, key.col)?;
+            if back.map_cell(r, c) != Some((key.row, key.col))
+                || target.rich_vm.get(&CellRef::new(r, c)) != Some(vm)
+            {
+                return None;
+            }
+            NoteUndoEdit::apply_vm(&mut target, (r, c), None);
+        }
+    }
     if current.notes != recorded.notes || current.threads != recorded.threads {
         let comment_keys: HashSet<_> = current.notes.keys().chain(recorded.notes.keys())
             .chain(current.threads.keys()).chain(recorded.threads.keys()).copied().collect();

@@ -42,8 +42,8 @@ pub struct DeleteBandRowsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<Box<PortableStructuralUndoDelta>>,
     /// Only deleted positions. Surviving bindings move by StructuralBatch in both directions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub removed_vm: Vec<(u32, u32, u32)>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub removed_vm: Box<[(u32, u32, u32)]>,
 }
 
 impl DeleteBandRowsPatch {
@@ -70,7 +70,7 @@ impl DeleteBandRowsPatch {
             label: label.to_string(),
             style_palette,
             undo,
-            removed_vm,
+            removed_vm: removed_vm.into_boxed_slice(),
         };
         if patch.undo.is_some() && !patch.fits_wire_limit() {
             patch.undo = None;
@@ -223,7 +223,7 @@ impl DeleteBandRowsPatch {
             && (!forward
                 || (deleted_digest(&wb.sheets[self.sheet], &self.bands) == self.deleted_digest
                     && removed_bindings(&wb.sheets[self.sheet], &self.bands)
-                        .is_ok_and(|bindings| bindings == self.removed_vm)))
+                        .is_ok_and(|bindings| bindings.as_slice() == self.removed_vm.as_ref())))
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {

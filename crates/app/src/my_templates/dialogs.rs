@@ -4,7 +4,6 @@ use eframe::egui::{self, RichText};
 
 use super::{MyTemplates, store};
 use crate::confirmation::PendingConfirmation;
-use crate::doc_io::tabs::validate_workbook_tab_name;
 use crate::i18n::{is_en, pick};
 use crate::ui_kit;
 
@@ -176,7 +175,7 @@ fn name_dialog(
             let fresh_enter = ui_kit::fresh_dialog_enter(ui);
             let submitted = ui_kit::text_edit_enter_submitted(ui, &field);
             let NameOptions { confirm, warning, allowed } = inspect(name.trim(), field.changed());
-            let invalid = validate_workbook_tab_name(name).err();
+            let invalid = store::validate_template_name(name).err();
             let ready = allowed && invalid.is_none();
             if submitted && (!ready || !fresh_enter) {
                 field.request_focus();

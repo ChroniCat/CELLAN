@@ -115,3 +115,56 @@ fn ctrl_drag_native_record_replaces_the_binding_and_plain_move_retires_the_sourc
         copy_case(&env, mode, r, 2);
     }
 }
+
+#[test]
+fn h14_detached_picture_stays_absent_after_structural_replay_save_and_duplicate() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{
+        Cell,
+        structural::{Structural, apply_structural_wb},
+        undo::{UndoStack, snapshot_structure},
+    };
+    let env = TestEnv::new("h14-vm-structural");
+    env.sc("SC_AUTO_SHARE", "0");
+    for detach in [false, true] {
+        let path = env.path(&format!("structural-{detach}.xlsx"));
+        let mut w = vm05::source(&path, Seed::Rows);
+        let op = Structural::InsertRows { at: 1, n: 1 };
+        let before = snapshot_structure(&w, 0, &op);
+        apply_structural_wb(&mut w, 0, &op);
+        let after = before.capture_after(&w);
+        let mut history = UndoStack::new();
+        history.push_structure("插入行", before, after, (0, 0, 0));
+        checkpoint(&path, &mut w, [1, 0, 2, 3]);
+        let error = Value::Error(sheetcore::formula::ErrKind::Value);
+        if detach {
+            // Two real writes detach the image and return the same error input.
+            // Removing the binding must not be confused with a changed formula cache.
+            let sh = w.fixture_sheet_mut(0);
+            sh.set(2, 0, Cell { value: Value::Number(71.), formula: None });
+            assert!(!sh.rich_vm.contains_key(&CellRef::new(2, 0)));
+            sh.set(2, 0, Cell { value: error.clone(), formula: None });
+        }
+        let middle = if detach { 0 } else { 2 };
+        let after = [1, 0, middle, 3];
+        let prior = [1, middle, 3, 0];
+        let disk = checkpoint(&path, &mut w, after);
+        assert_eq!(disk.sheet(0).value(2, 0), error);
+        assert!(history.undo_workbook(&mut w, |_, _, _, _| true).is_some());
+        let disk = checkpoint(&path, &mut w, prior);
+        assert_eq!(disk.sheet(0).value(1, 0), error);
+        assert_eq!(disk.sheet(0).value(1, 1), Value::Number(10.));
+        assert!(history.redo_workbook(&mut w, |_, _, _, _| true).is_some());
+        checkpoint(&path, &mut w, after);
+        assert!(sheetcore::sheet_ops::duplicate_sheet_in_workbook(&mut w, 0, 1, "Images copy"));
+        assert_eq!(w.sheet(0).rich_vm, w.sheet(1).rich_vm);
+        let both = checkpoint(&path, &mut w, after);
+        assert_eq!(both.sheet(1).name, "Images copy");
+        assert_eq!(both.sheet(0).rich_vm, both.sheet(1).rich_vm);
+        assert_eq!(both.sheet(1).value(2, 0), error);
+        assert_eq!(both.sheet(1).value(2, 1), Value::Number(10.));
+        for (r, id) in after.into_iter().enumerate().filter(|(_, id)| *id != 0) {
+            assert_eq!(vm05::rgb(&path, &both, 1, r as u32, 0), vm05::rgb_for(id as usize - 1));
+        }
+    }
+}

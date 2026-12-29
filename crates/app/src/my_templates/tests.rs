@@ -582,6 +582,118 @@ fn macros_and_template_formats_survive_a_new_copy() {
     assert_eq!(amount(&sheetcore::xlsx::load(&out).unwrap()), Value::Number(10.0));
 }
 
+fn age_template_sample(path: &Path) {
+    use std::time::{Duration, SystemTime};
+    let old = SystemTime::now() - Duration::from_secs(72 * 3600);
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
+#[test]
+fn adding_an_old_copy_and_refreshing_the_gallery_preserve_user_files() {
+    let env = TestEnv::new("templates-copy-age");
+    let dir = dir(&env);
+    let src = env.path("早期样表.xlsx");
+    let bytes = save(&src, &book(17.0));
+    assert_eq!(store::add_file(&dir, &src).unwrap(), "早期样表");
+    age_template_sample(&src);
+    let original_time = std::fs::metadata(&src).unwrap().modified().unwrap();
+    assert_eq!(store::add_file(&dir, &src).unwrap(), "早期样表 (2)");
+    assert_eq!(std::fs::metadata(&src).unwrap().modified().unwrap(), original_time);
+    assert_eq!(std::fs::read(&src).unwrap(), bytes);
+    assert_eq!(names(&dir), ["早期样表", "早期样表 (2)"]);
+    for file in ["早期样表.xlsx", "早期样表 (2).xlsx"] {
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), bytes);
+        assert_eq!(amount(&store::load(&dir, file).unwrap()), Value::Number(17.0));
+    }
+    // 模拟其他写入者的新副本也继承了旧 mtime。列表和发布回调只能清理各自拥有的文件。
+    let hidden = dir.join(".staging-~$CELLAN-101-100-1.xlsx");
+    std::fs::write(&hidden, &bytes).unwrap();
+    age_template_sample(&hidden);
+    assert_eq!(names(&dir), ["早期样表", "早期样表 (2)"]);
+    assert!(store::save_workbook(&dir, &book(22.), "早期样表", &[]).is_err());
+    assert_eq!(std::fs::read(dir.join("早期样表.xlsx")).unwrap(), bytes);
+    store::save_workbook(&dir, &book(22.), "附表", &[]).unwrap();
+    assert_eq!(std::fs::read(&hidden).unwrap(), bytes);
+    let pending: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-~$CELLAN-")).collect();
+    assert_eq!(pending, [hidden]);
+}
+
+#[test]
+fn reserved_template_names_are_refused_without_hiding_old_templates() {
+    let env = TestEnv::new("templates-old-names");
+    let dir = dir(&env);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("月报.xlsx");
+    let bytes = save(&source, &book(11.));
+    age_template_sample(&source);
+    for name in [".staging-月报", ".STAGING-月报", "~$月报", ".~月报"] {
+        let file = format!("{name}.xlsx");
+        let new = env.path(&file);
+        std::fs::write(&new, &bytes).unwrap();
+        assert!(store::add_file(&dir, &new).is_err(), "{name}");
+        assert!(store::save_workbook(&dir, &book(55.), name, &[]).is_err(), "{name}");
+        assert!(store::rename(&dir, "月报.xlsx", &format!(" {name} ")).is_err(), "{name}");
+        assert_eq!(std::fs::read(&new).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(!dir.join(&file).exists());
+    }
+    // 既有模板即便恰好符合旧临时命名模型，也不能仅按名称或年龄推断其来源。
+    for name in [".staging-月报", ".staging-101-100-1"] {
+        let file = format!("{name}.xlsx");
+        std::fs::write(dir.join(&file), &bytes).unwrap();
+        age_template_sample(&dir.join(&file));
+        let v = store::list(&dir).into_iter().find(|i| i.name == name).unwrap().version.unwrap();
+        assert!(store::save_workbook(&dir, &book(88.), name, &[v]).is_err());
+        assert_eq!(std::fs::read(dir.join(&file)).unwrap(), bytes);
+        assert_eq!(amount(&store::load(&dir, &file).unwrap()), Value::Number(11.));
+    }
+    store::rename(&dir, ".staging-月报.xlsx", "已恢复").unwrap();
+    store::rename(&dir, "月报.xlsx", ".月报").unwrap();
+    assert_eq!(amount(&store::load(&dir, ".月报.xlsx").unwrap()), Value::Number(11.));
+    assert!(names(&dir).iter().any(|n| n == ".月报"));
+    store::rename(&dir, ".月报.xlsx", "~月报").unwrap();
+    assert_eq!(names(&dir), [".staging-101-100-1", "~月报", "已恢复"]);
+    for file in ["~月报.xlsx", "已恢复.xlsx", ".staging-101-100-1.xlsx"] {
+        assert_eq!(std::fs::read(dir.join(file)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn template_dialog_keeps_reserved_name_in_edit_until_corrected() {
+    let env = TestEnv::new("templates-name-frames");
+    let dir = dir(&env);
+    let mut p = Probe::new();
+    p.app.wb = book(18.0);
+    p.open_page(0);
+    p.click("存为模板…");
+    p.type_name("~$月报");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    p.settle();
+    assert!(p.app.app.my_templates.dialog_open());
+    assert!(names(&dir).is_empty());
+    p.type_name("月报");
+    p.click("存为模板");
+    p.settle();
+    assert_eq!(names(&dir), ["月报"]);
+    age_template_sample(&dir.join("月报.xlsx"));
+    let bytes = std::fs::read(dir.join("月报.xlsx")).unwrap();
+    p.go_home();
+    p.click("模板库");
+    p.click("更多操作：月报");
+    p.click("重命名…");
+    p.type_name(".staging-月报");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    p.settle();
+    assert!(p.app.app.my_templates.dialog_open());
+    assert_eq!(std::fs::read(dir.join("月报.xlsx")).unwrap(), bytes);
+    p.type_name("新月报");
+    p.click("重命名");
+    p.settle();
+    assert_eq!(names(&dir), ["新月报"]);
+    assert_eq!(std::fs::read(dir.join("新月报.xlsx")).unwrap(), bytes);
+}
+
 #[test]
 fn legacy_xls_keeps_its_format() {
     let env = TestEnv::new("my-templates-xls");

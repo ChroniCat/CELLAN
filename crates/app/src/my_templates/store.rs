@@ -18,7 +18,6 @@ use crate::templates::{Preview, preview_cell};
 pub(crate) const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett"];
 const INDEX: &str = "index.json";
 const STAGING: &str = ".staging-";
-const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 const PREVIEW_ROWS: u32 = 4;
 const PREVIEW_COLS: usize = 4;
 
@@ -77,32 +76,52 @@ fn read_index(dir: &Path) -> Index {
 
 /// 缓存写不进去只影响缩略图和排序，不算操作失败。
 fn write_index(dir: &Path, index: &Index) {
-    let staged = staging_path(dir, "json");
-    let written = serde_json::to_vec(index)
-        .map_err(std::io::Error::from)
-        .and_then(|bytes| std::fs::write(&staged, bytes))
-        .and_then(|()| std::fs::rename(&staged, dir.join(INDEX)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&staged);
+    use std::io::Write;
+    let Ok(bytes) = serde_json::to_vec(index) else { return };
+    let Ok(mut staged) = Staged::write_new(staging_path(dir, "json"), |f| f.write_all(&bytes)) else {
+        return;
+    };
+    if std::fs::rename(&staged.0, dir.join(INDEX)).is_ok() {
+        staged.published();
     }
 }
 
 fn staging_path(dir: &Path, ext: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     dir.join(format!(
-        "{STAGING}{}-{}-{}.{ext}",
+        "{STAGING}~$CELLAN-{}-{}-{}.{ext}",
         std::process::id(),
         sheetcore::revision::now_ms(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ))
 }
 
-/// 尚未落位的文件，中途失败时自动清理。
+/// 只在独占创建成功后才负责清理这个路径。文件已落位后释放所有权。
 struct Staged(PathBuf);
+
+impl Staged {
+    fn write_new(
+        path: PathBuf,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        let mut file = std::fs::File::create_new(&path)?;
+        let owned = Self(path);
+        let result = write(&mut file);
+        drop(file);
+        result?;
+        Ok(owned)
+    }
+
+    fn published(&mut self) {
+        self.0.clear();
+    }
+}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -119,7 +138,29 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// 目录里的模板文件名。顺手清掉异常退出留下的半成品。
+// Excel 占位、本模块新暂存及核心写出时的同目录临时文件不进入模板库。
+// 兼容旧版的普通点号、波浪号和 .staging- 名称，仍可打开并改名。
+fn temporary_stem(name: &str) -> bool {
+    name.starts_with("~$") || name.starts_with(".~") || name.starts_with(".staging-~$CELLAN-")
+        || [".cellan-copy-", ".cellan-export-"].into_iter().any(|prefix| {
+        name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            && name.len() == prefix.len() + 6
+            && name.as_bytes()[prefix.len()..].iter().all(u8::is_ascii_alphanumeric)
+    })
+}
+
+pub(super) fn validate_template_name(raw: &str) -> Result<String, &'static str> {
+    let name = validate_workbook_tab_name(raw)?;
+    if temporary_stem(&name) || name.get(..STAGING.len()).is_some_and(|s| s.eq_ignore_ascii_case(STAGING)) {
+        return Err(pick(
+            "模板名称不能使用 .staging-、~$、.~ 或内部暂存文件名，请换一个名称",
+            "Choose a template name without .staging-, ~$, .~ or an internal temporary file name",
+        ));
+    }
+    Ok(name)
+}
+
+/// 只读枚举。名称和上次写入时间都不能证明文件属于本次操作。
 fn files(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
@@ -129,11 +170,7 @@ fn files(dir: &Path) -> Vec<String> {
         if !meta.is_file() {
             continue;
         }
-        if name.starts_with(STAGING) {
-            if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE_STAGING) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        } else if !name.starts_with(['.', '~']) && extension(Path::new(&name)).is_some() {
+        if !temporary_stem(stem(&name)) && extension(Path::new(&name)).is_some() {
             out.push(name);
         }
     }
@@ -234,8 +271,10 @@ fn save_error(e: anyhow::Error) -> String {
     format!("{}{e:#}", pick("无法写入模板：", "Could not write the template: "))
 }
 
-fn save_clean(wb: &Workbook, path: &Path) -> Result<(), String> {
-    sheetcore::audit::save_clean_copy(path, wb).map_err(save_error)
+fn save_clean(wb: &Workbook, path: PathBuf) -> Result<Staged, String> {
+    let target = SaveTarget::new_file(&path).map_err(save_error)?;
+    sheetcore::audit::save_clean_copy_to(&target, wb).map_err(save_error)?;
+    Ok(Staged(path))
 }
 
 /// 复制一个文件到模板库，返回最终名称。原文件不受影响。
@@ -244,7 +283,7 @@ pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<String, String> {
         pick("不支持这种文件，请选择 Excel 或 WPS 表格", "Unsupported file. Choose an Excel or WPS workbook").to_owned()
     })?;
     let source_stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-    let wanted = validate_workbook_tab_name(source_stem)?;
+    let wanted = validate_template_name(source_stem)?;
     let wb = read(source)?;
     ensure_dir(dir)?;
     // 没有修改记录和外部链接时逐字节复制。否则重写一份：去掉记录，并按新位置换算相对链接。
@@ -255,19 +294,24 @@ pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<String, String> {
     } else {
         ext
     };
-    let staged = Staged(staging_path(dir, &ext));
-    let rewritten = if rewrite {
-        save_clean(&wb, &staged.0)
+    let path = staging_path(dir, &ext);
+    let result = if rewrite {
+        save_clean(&wb, path)
     } else {
-        std::fs::copy(source, &staged.0).map(|_| ()).map_err(|e| save_error(e.into()))
+        Staged::write_new(path, |file| {
+            // 仅复制内容，不继承旧时间或只读属性。
+            let mut input = std::fs::File::open(source)?;
+            std::io::copy(&mut input, file)?;
+            Ok(())
+        }).map_err(|e| save_error(e.into()))
     };
     let preview = preview(&wb);
     crate::recalc_sched::drop_large_workbook_and_collect(wb);
-    rewritten?;
-    clear_readonly(&staged.0);
+    let mut staged = result?;
     let name = free_name(dir, &wanted);
     let file = format!("{name}.{ext}");
     rename_file_no_overwrite(&staged.0, &dir.join(&file), false)?;
+    staged.published();
     remember(dir, file, preview);
     Ok(name)
 }
@@ -276,18 +320,6 @@ fn remember(dir: &Path, file: String, preview: Option<Preview>) {
     update_index(dir, |items| {
         items.insert(file, Meta { used_ms: sheetcore::revision::now_ms(), preview });
     });
-}
-
-/// 从只读介质复制来的文件会带着只读属性，之后就无法重命名和删除。
-fn clear_readonly(path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut permissions = meta.permissions();
-        if permissions.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            let _ = std::fs::set_permissions(path, permissions);
-        }
-    }
 }
 
 /// 保留原内容所需的格式：旧版文件的宏和对象只能留在原格式里。
@@ -330,22 +362,22 @@ fn check_replaceable(path: &Path) -> Result<(), String> {
 pub(crate) fn save_workbook(
     dir: &Path, wb: &Workbook, name: &str, replace: &[TemplateVersion],
 ) -> Result<TemplateSave, String> {
-    let name = validate_workbook_tab_name(name)?;
+    let name = validate_template_name(name)?;
     check(wb)?;
     if wb.load_incomplete && wb.biff8_source.is_none() && wb.xlsb_source.is_none() && wb.office_source.is_none() {
         return Err(pick("工作簿内容未能完整读取，不能存为模板", "The workbook was not read completely").into());
     }
     ensure_dir(dir)?;
     let ext = extension_for(wb);
-    let staged = Staged(staging_path(dir, ext));
-    if crate::doc_io::save::biff8_unmodeled_loss_prompt(wb, &staged.0).is_some() {
+    let path = staging_path(dir, ext);
+    if crate::doc_io::save::biff8_unmodeled_loss_prompt(wb, &path).is_some() {
         return Err(pick(
             "这份 .xls 含有暂不支持的对象，直接存会丢失。请先保存文件，再到模板库点「添加文件」",
             "This .xls has objects that would be lost. Save the file, then use Add File in Templates",
         )
         .into());
     }
-    save_clean(wb, &staged.0)?;
+    let mut staged = save_clean(wb, path)?;
     // 写暂存文件可能耗时。先核对刚才展示的完整集合，再发布第一件。
     let existing: Vec<String> = files(dir).into_iter().filter(|f| same_name(stem(f), &name)).collect();
     if replace.is_empty() && !existing.is_empty() {
@@ -369,9 +401,14 @@ pub(crate) fn save_workbook(
         check_replaceable(old.0.path())?;
     }
     if let Some(old) = replace.iter().find(|v| v.0.path() == target) {
-        old.0.write_export(|tmp| Ok(std::fs::rename(&staged.0, tmp)?)).map_err(save_error)?;
+        old.0.write_export(|tmp| {
+            std::fs::rename(&staged.0, tmp)?;
+            staged.published();
+            Ok(())
+        }).map_err(save_error)?;
     } else {
         rename_file_no_overwrite(&staged.0, &target, false)?;
+        staged.published();
     }
     // 到此新模板已就位。其余文件若再次变化或被占用，不能把它说成未保存或全部成功。
     #[cfg(all(test, windows))]
@@ -394,7 +431,7 @@ pub(crate) fn save_workbook(
 }
 
 pub(crate) fn rename(dir: &Path, file: &str, name: &str) -> Result<(), String> {
-    let name = validate_workbook_tab_name(name)?;
+    let name = validate_template_name(name)?;
     if stem(file) == name {
         return Ok(());
     }
@@ -464,4 +501,30 @@ pub(crate) fn preview(wb: &Workbook) -> Option<Preview> {
     }
     let cells = (top..top + PREVIEW_ROWS).map(|r| cols.iter().map(|&c| cell(r, c)).collect()).collect();
     Some(Preview { cells, total_row: Vec::new() })
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::{Staged, Workbook, save_clean, staging_path};
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn only_an_exclusive_stage_is_owned_on_error_and_after_handoff() {
+        let env = TestEnv::new("template-staging-ownership");
+        let path = staging_path(env.root(), "xlsx");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(Staged::write_new(path.clone(), |_| panic!("must not write to existing file")).is_err());
+        assert!(save_clean(&Workbook::new_blank(), path.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+
+        let path = staging_path(env.root(), "xlsx");
+        assert!(Staged::write_new(path.clone(), |_| Err(std::io::Error::other("write"))).is_err());
+        assert!(!path.exists());
+        let mut staged = Staged::write_new(path.clone(), |_| Ok(())).unwrap();
+        std::fs::rename(&staged.0, env.path("published.xlsx")).unwrap();
+        staged.published();
+        std::fs::write(&path, b"next owner").unwrap();
+        drop(staged);
+        assert_eq!(std::fs::read(&path).unwrap(), b"next owner");
+    }
 }
