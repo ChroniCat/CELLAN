@@ -1006,6 +1006,9 @@ impl CoordParticipant {
             is_band: tx.band().is_some(),
         };
         wb.bump_coord_epoch();
+        if !wb.sources.is_empty() {
+            crate::external::project_links_before_rewrite(wb, tx);
+        }
         for participant in Self::ALL {
             if participant.participates_in_workbook_refs() {
                 participant.apply_workbook_refs(wb, tx, &ctx);

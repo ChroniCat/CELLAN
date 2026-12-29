@@ -151,6 +151,7 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
         textboxes,
         display_shapes,
         foreign_anchors,
+        link_projections,
     } = sheet;
 
     // CoordFree
@@ -297,6 +298,8 @@ pub(crate) fn verify_sheet_field_coverage(sheet: &Sheet) {
     assert_field_participant(display_shapes, CoordParticipant::LayoutAndPage);
     assert_field_policy(foreign_anchors, FieldCoordPolicy::CoordBound);
     assert_field_participant(foreign_anchors, CoordParticipant::LayoutAndPage);
+    assert_field_policy(link_projections, FieldCoordPolicy::CoordBound);
+    assert_field_participant(link_projections, CoordParticipant::ExternalSources);
 }
 
 /// Compile-time exhaustive field-coverage guard for `crate::model::Workbook`.

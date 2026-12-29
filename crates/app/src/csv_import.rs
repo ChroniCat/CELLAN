@@ -707,14 +707,7 @@ fn prepare(
                 Some(imported_keys) => keys = imported_keys,
                 None => keys_omitted = true,
             }
-            if rows > 0 && cols > 0 {
-                rects.push((
-                    target.at.0,
-                    target.at.1,
-                    target.at.0 + rows - 1,
-                    target.at.1 + cols - 1,
-                ));
-            }
+            rects.extend(imported.footprint.writes().map(|(_, rect)| rect));
             let size = (rows, cols);
             registration = Some(Registration {
                 file: path,
@@ -732,6 +725,9 @@ fn prepare(
                 sources = vec![source];
             }
             let old_sizes = sizes(&sources);
+            let prior_outputs: Vec<_> = sources.iter()
+                .filter_map(|s| s.prior_output(&before.name))
+                .collect();
             let mut matched = 0usize;
             let mut ok = 0;
             let mut failures = Vec::new();
@@ -790,6 +786,7 @@ fn prepare(
                             return Err("数据超出工作表边界".into());
                         }
                         formats.extend(imported.formats.apply(&mut scratch_sheet, &mut styles, can_format)?);
+                        rects.extend(imported.footprint.writes().map(|(_, rect)| rect));
                         result = scratch_sheet;
                         total_touched = total_touched.saturating_add(imported.total_cells);
                         if allow_cow
@@ -827,34 +824,38 @@ fn prepare(
                         {
                             return Err("来源区域超出工作表边界".into());
                         }
+                        // Earlier successful sources contribute values, never permission to
+                        // overwrite an occupied extension or to erase someone else's input.
+                        let plan = external::plan_internal_refresh(
+                            src, sh, &before, prior_outputs.iter().copied(),
+                            || !cancel.load(Ordering::Relaxed),
+                        )?;
                         let mut scratch_sheet = result.clone();
                         let mut src_keys = Vec::new();
                         let mut src_count: usize = 0;
                         let mut src_collect = !allow_cow || !keys_omitted;
-                        let res = external::visit_source_sheet(
-                            sh,
-                            (*r, *c, *end_r, *end_c),
-                            src.at,
-                            &mut |r, c, cell| {
-                                if src_count % 1024 == 0 {
-                                    check_cancelled(cancel)?;
+                        let record = |r, c| {
+                            if src_count % 1024 == 0 {
+                                check_cancelled(cancel)?;
+                            }
+                            src_count = src_count.saturating_add(1);
+                            if src_collect {
+                                if allow_cow
+                                    && total_touched.saturating_add(src_count)
+                                        > undo::COW_BATCH_THRESHOLD
+                                {
+                                    src_keys = Vec::new();
+                                    src_collect = false;
+                                } else {
+                                    src_keys.push((r, c));
                                 }
-                                src_count = src_count.saturating_add(1);
-                                if src_collect {
-                                    if allow_cow
-                                        && total_touched.saturating_add(src_count)
-                                            > undo::COW_BATCH_THRESHOLD
-                                    {
-                                        src_keys = Vec::new();
-                                        src_collect = false;
-                                    } else {
-                                        src_keys.push((r, c));
-                                    }
-                                }
-                                scratch_sheet.set(r, c, cell);
-                                Ok::<_, String>(())
-                            },
+                            }
+                            Ok::<_, String>(())
+                        };
+                        let res = plan.apply_internal(
+                            sh, (*r, *c, *end_r, *end_c), &mut scratch_sheet, record,
                         )?;
+                        rects.extend(plan.writes().map(|(_, rect)| rect));
                         result = scratch_sheet;
                         total_touched = total_touched.saturating_add(src_count);
                         if allow_cow
@@ -871,16 +872,6 @@ fn prepare(
                 check_cancelled(cancel)?;
                 match size {
                     Ok((rows, cols)) => {
-                        let eff_r = rows.max(src.rows);
-                        let eff_c = cols.max(src.cols);
-                        if eff_r > 0 && eff_c > 0 {
-                            rects.push((
-                                src.at.0,
-                                src.at.1,
-                                src.at.0 + eff_r - 1,
-                                src.at.1 + eff_c - 1,
-                            ));
-                        }
                         src.rows = rows;
                         src.cols = cols;
                         ok += 1;
