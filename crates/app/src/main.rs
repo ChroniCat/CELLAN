@@ -19440,48 +19440,8 @@ impl find_replace::FindReplaceHost for SheetApp {
         SheetApp::validate_thread_limits(total_entries, texts, authors)
     }
 
-    fn broadcast_thread_change(
-        &mut self,
-        sheet: usize,
-        row: u32,
-        col: u32,
-        before: Option<&sheetcore::notes::ThreadedComment>,
-        after: Option<&sheetcore::notes::ThreadedComment>,
-        before_note: Option<&sheetcore::notes::Note>,
-        legacy_note: Option<&sheetcore::notes::Note>,
-    ) -> bool {
-        SheetApp::broadcast_thread_change(
-            self,
-            sheet,
-            row,
-            col,
-            before,
-            after,
-            before_note,
-            legacy_note,
-        )
-    }
-
-    fn broadcast_note_meta(
-        &mut self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        note: Option<&sheetcore::notes::Note>,
-    ) -> bool {
-        SheetApp::broadcast_note_meta(self, sheet, r, c, note)
-    }
-
-    fn commit_meta_tx(
-        &mut self,
-        label: &str,
-        focus: (usize, u32, u32),
-        meta: sheetcore::undo::MetaEdit,
-        recalc: sheetcore::tx::RecalcScope,
-        broadcast_meta: bool,
-        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-    ) {
-        SheetApp::commit_meta_tx(self, label, focus, meta, recalc, broadcast_meta, sync_kinds);
+    fn submit_comment_replacement(&mut self, change: find_replace::CommentReplacement) -> bool {
+        self.commit_comment_replacement(change)
     }
 }
 

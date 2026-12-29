@@ -548,18 +548,38 @@ fn manage_export_files_and_directory_end_to_end() {
     assert_eq!(app.wb.sheets[0].name, "工作表目录");
 
     // 再次更新已有目录（新增纳入「参数」表）
-    let all = all_identities(&app.wb);
-    run_manage(&mut app, &ctx, |p| {
-        p.tab = ManageTab::Directory;
-        p.selected = all;
-        p.dir_replace_existing = true;
-    })
-    .unwrap();
+    app.ribbon_action("ManageWorksheets", &ctx);
+    let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+    let panel = d.manage.as_mut().unwrap();
+    panel.tab = ManageTab::Directory;
+    panel.selected = all_identities(&app.wb);
+    panel.dir_replace_existing = true;
+    let state = |a: &SheetApp| {
+        (a.undo.depth(), a.doc_gen, a.wb.dirty, a.wb.sheet(0).styles.version().clone(), a.wb.sheet(0).cell_revision())
+    };
+    let before = state(&app);
+    let styles = app.wb.styles.clone();
+    let original_id = app.wb.sheet(0).identity;
+    let prompt = app.commit_manage(d.document, panel).unwrap_err().to_string();
+    assert!(prompt.contains("工作表目录") && prompt.contains("再点一次"), "{prompt}");
+    assert_eq!(state(&app), before);
+    assert!(styles.ptr_eq(&app.wb.styles));
+    assert_eq!(app.wb.sheet(0).identity, original_id);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("华东".into()));
+    assert_eq!(app.wb.sheet(0).hyperlinks.get(&(1, 1)).unwrap().location, "'华东'!A1");
+    app.commit_manage(d.document, panel).unwrap();
+    assert_eq!(app.undo.depth().0, u0 + 2);
+    assert_eq!(app.wb.sheet(0).identity, original_id);
     assert_eq!(app.wb.sheets.len(), 4, "更新已有目录不应产生重复目录表");
     assert_eq!(app.wb.sheets[0].value(1, 1).display(), "参数");
     assert_eq!(app.wb.sheets[0].value(2, 1).display(), "华东");
     assert_eq!(app.wb.sheets[0].value(3, 1).display(), "华南");
 
+    assert!(app.apply_undo(false), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("华东".into()));
+    assert_eq!(app.wb.sheet(0).hyperlinks.get(&(1, 1)).unwrap().location, "'华东'!A1");
+    assert!(app.apply_undo(true), "{}", app.status);
+    assert_eq!(app.wb.sheet(0).value(1, 1), Value::Text("参数".into()));
     let saved = env.path("with_dir.xlsx");
     sheetcore::xlsx::save_atomic(&saved, &app.wb).unwrap();
     let reopened = sheetcore::xlsx::load(&saved).unwrap();

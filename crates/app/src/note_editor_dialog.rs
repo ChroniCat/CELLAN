@@ -1670,31 +1670,9 @@ pub(crate) fn apply_note_dialog_actions(
                             timestamp: ts,
                             text: reply_text,
                         };
-                        let (new_note, new_tc) = {
-                            let ctx = host.ctx_mut();
-                            let sh = ctx.wb.sheet_mut(target_sheet);
-                            let tc = sh.threads.entry(key).or_insert_with(|| {
-                                sheetcore::notes::ThreadedComment {
-                                    r,
-                                    c,
-                                    resolved: false,
-                                    entries: seed_root.clone().into_iter().collect(),
-                                }
-                            });
-                            tc.entries.push(new_entry.clone());
-                            let new_tc = tc.clone();
-                            sh.threads_dirty = true;
-                            let n = sheetcore::notes::Note {
-                                r,
-                                c,
-                                text: new_tc.summary_text(),
-                                author: new_tc.root_author().to_string(),
-                            };
-                            sh.notes.insert(key, n.clone());
-                            sh.notes_dirty = true;
-                            sh.bump_display_style_revision();
-                            (n, new_tc)
-                        };
+                        let (edit, _) = crate::comments_panel::plan_comment_reply(
+                            target_sheet, (r, c), old_note, old_thread, seed_root.as_ref(), &new_entry,
+                        );
                         if !host.broadcast_thread_reply_meta(
                             target_sheet,
                             r,
@@ -1703,54 +1681,34 @@ pub(crate) fn apply_note_dialog_actions(
                             new_entry,
                         ) {
                             let ctx = host.ctx_mut();
-                            let sh = ctx.wb.sheet_mut(target_sheet);
-                            match old_note {
-                                Some(n) => {
-                                    sh.notes.insert(key, n);
-                                }
-                                None => {
-                                    sh.notes.remove(&key);
-                                }
-                            }
-                            match old_thread {
-                                Some(tc) => {
-                                    sh.threads.insert(key, tc);
-                                }
-                                None => {
-                                    sh.threads.remove(&key);
-                                }
-                            }
-                            sh.bump_display_style_revision();
                             *ctx.status = if en {
                                 format!(
-                                    "Could not sync thread reply for {} (limit of {} entries reached or disconnected); local change reverted",
+                                    "Could not sync thread reply for {} (limit of {} entries reached or disconnected). The original comment was kept",
                                     cell_name(r, c),
                                     sheetcore::sync::MAX_THREAD_ENTRIES
                                 )
                             } else {
                                 format!(
-                                    "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已撤回本地修改",
+                                    "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已保留原批注",
                                     cell_name(r, c),
                                     sheetcore::sync::MAX_THREAD_ENTRIES
                                 )
                             };
                         } else {
-                            if text.trim().is_empty() {
-                                if let Some(first) = new_tc.entries.first() {
-                                    text = first.text.clone();
-                                }
+                            let ctx = host.ctx_mut();
+                            ctx.wb.apply_accepted_comments(&edit);
+                            if text.trim().is_empty()
+                                && let Some(first) = ctx.wb.sheet(target_sheet).threads.get(&key)
+                                    .and_then(|tc| tc.entries.first())
+                            {
+                                text = first.text.clone();
                             }
                             let _delegated_scope =
                                 crate::collab_session::scoped_delegated_pre_broadcast_meta_verified();
                             host.commit_meta_tx(
                                 tr("回复批注线程", "Reply to Comment"),
                                 (target_sheet, r, c),
-                                sheetcore::undo::MetaEdit {
-                                    sheet: target_sheet,
-                                    notes: vec![((r, c), old_note, Some(new_note))],
-                                    threads: vec![((r, c), old_thread, Some(new_tc))],
-                                    ..Default::default()
-                                },
+                                edit,
                                 sheetcore::tx::RecalcScope::None,
                                 false,
                                 Vec::new(),
@@ -2299,6 +2257,11 @@ mod tests {
 
         // 2. Failed thread reply broadcast rolls back workbook cleanly.
         host.reply_broadcast_ok = false;
+        let previous = |h: &MockNoteHost| {
+            let sh = h.wb.sheet(0);
+            (sh.notes.get(&key).cloned(), sh.notes_dirty, sh.threads_dirty, sh.display_style_revision())
+        };
+        let before = previous(&host);
         apply_note_dialog_actions(
             &mut host,
             None,
@@ -2309,7 +2272,9 @@ mod tests {
             }],
         );
         assert!(host.wb.sheet(0).threads.get(&key).is_none());
-        assert!(host.status.contains("已撤回本地修改"));
+        assert!(host.status.contains("已保留原批注"));
+        assert_eq!(previous(&host), before);
+        assert_eq!(host.committed_labels, vec!["新建批注"]);
 
         // 3. Successful thread reply upgrades note to threaded comment and commits.
         host.reply_broadcast_ok = true;

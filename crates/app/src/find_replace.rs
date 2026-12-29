@@ -438,6 +438,19 @@ pub(crate) struct FindReplaceCtx<'a> {
     pub(crate) has_net: bool,
 }
 
+/// One preflighted cell. Only this planner can construct a replacement.
+/// Notes and the generated thread summary always share a single owner.
+pub(crate) struct CommentReplacement {
+    position: (u32, u32),
+    edit: sheetcore::undo::MetaEdit,
+}
+
+impl CommentReplacement {
+    pub(crate) fn into_parts(self) -> ((usize, u32, u32), sheetcore::undo::MetaEdit) {
+        ((self.edit.sheet, self.position.0, self.position.1), self.edit)
+    }
+}
+
 /// 替换写操作的窄宿主门面（薄适配器由主模块提供，严禁暴露完整宿主类型）。
 pub(crate) trait FindReplaceHost {
     fn ctx_mut(&mut self) -> FindReplaceCtx<'_>;
@@ -473,33 +486,7 @@ pub(crate) trait FindReplaceHost {
         texts: &[&str],
         authors: &[&str],
     ) -> Result<(), String>;
-    #[allow(clippy::too_many_arguments)]
-    fn broadcast_thread_change(
-        &mut self,
-        sheet: usize,
-        row: u32,
-        col: u32,
-        before: Option<&sheetcore::notes::ThreadedComment>,
-        after: Option<&sheetcore::notes::ThreadedComment>,
-        before_note: Option<&sheetcore::notes::Note>,
-        legacy_note: Option<&sheetcore::notes::Note>,
-    ) -> bool;
-    fn broadcast_note_meta(
-        &mut self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        note: Option<&sheetcore::notes::Note>,
-    ) -> bool;
-    fn commit_meta_tx(
-        &mut self,
-        label: &str,
-        focus: (usize, u32, u32),
-        meta: sheetcore::undo::MetaEdit,
-        recalc: sheetcore::tx::RecalcScope,
-        broadcast_meta: bool,
-        sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-    );
+    fn submit_comment_replacement(&mut self, change: CommentReplacement) -> bool;
 }
 
 pub(crate) fn replace_current(host: &mut impl FindReplaceHost) {
@@ -618,10 +605,27 @@ pub(crate) fn replace_comment_text_at_opts(
     replace: &str,
     opts: &SearchOpts,
 ) -> Result<bool, String> {
+    if needle.is_empty() {
+        return Ok(false);
+    }
+    let replacer = sheetcore::search::CompiledReplace::new(needle, replace, opts);
+    let mut scratch = sheetcore::search::ReplaceScratch::default();
+    replace_comment_with(host, sheet, r, c, |src| replacer.replace_with_scratch(src, &mut scratch))
+}
+
+/// Literal and wildcard searches differ only in how they transform text.
+/// Keep the permission, ordered send, local commit and save receipt together.
+pub(crate) fn replace_comment_with(
+    host: &mut impl FindReplaceHost,
+    sheet: usize,
+    r: u32,
+    c: u32,
+    mut replace_one: impl FnMut(&str) -> String,
+) -> Result<bool, String> {
     let key = sheetcore::model::CellRef::new(r, c);
     let (old_note, old_thread, has_net) = {
         let ctx = host.ctx_mut();
-        if sheet >= ctx.wb.sheets.len() || needle.is_empty() {
+        if sheet >= ctx.wb.sheets.len() {
             return Ok(false);
         }
         let sh = ctx.wb.sheet(sheet);
@@ -634,9 +638,6 @@ pub(crate) fn replace_comment_text_at_opts(
     if old_note.is_none() && old_thread.is_none() {
         return Ok(false);
     }
-    let replacer = sheetcore::search::CompiledReplace::new(needle, replace, opts);
-    let mut scratch = sheetcore::search::ReplaceScratch::default();
-    let mut replace_one = |src: &str| replacer.replace_with_scratch(src, &mut scratch);
     let mut new_thread = old_thread.clone();
     let mut thread_changed = false;
     if let Some(ref mut tc) = new_thread {
@@ -705,29 +706,6 @@ pub(crate) fn replace_comment_text_at_opts(
     if !host.comment_write_preflight_on(sheet, &[(r, c)], "替换批注") {
         return Err(host.ctx_mut().status.clone());
     }
-    let synced = if thread_changed {
-        host.broadcast_thread_change(
-            sheet,
-            r,
-            c,
-            old_thread.as_ref(),
-            new_thread.as_ref(),
-            old_note.as_ref(),
-            None,
-        )
-    } else if note_changed {
-        host.broadcast_note_meta(sheet, r, c, new_note.as_ref())
-    } else {
-        true
-    };
-    if !synced {
-        let err = format!(
-            "{} 的批注替换未能同步到协作成员，已保留原批注",
-            cell_name(r, c)
-        );
-        *host.ctx_mut().status = err.clone();
-        return Err(err);
-    }
     let edit = sheetcore::undo::MetaEdit {
         sheet,
         notes: if note_changed {
@@ -742,15 +720,11 @@ pub(crate) fn replace_comment_text_at_opts(
         },
         ..Default::default()
     };
-    host.ctx_mut().wb.apply_accepted_comments(&edit);
-    host.commit_meta_tx(
-        "替换批注",
-        (sheet, r, c),
-        edit,
-        sheetcore::tx::RecalcScope::None,
-        false,
-        Vec::new(),
-    );
+    if !host.submit_comment_replacement(CommentReplacement { position: (r, c), edit }) {
+        let err = format!("{} 的批注替换未能同步到协作成员，已保留原批注", cell_name(r, c));
+        *host.ctx_mut().status = err.clone();
+        return Err(err);
+    }
     Ok(true)
 }
 
@@ -3630,6 +3604,7 @@ mod tests {
         plan: std::cell::RefCell<Option<SingleReplacePlan>>,
         preflight_ok: bool,
         broadcast_ok: bool,
+        note_attempts: Vec<(Option<Note>, Option<Note>)>,
         find_next_calls: usize,
         recalc_keys: Vec<(usize, u32, u32)>,
         txn_labels: Vec<String>,
@@ -3650,6 +3625,7 @@ mod tests {
                 plan: std::cell::RefCell::new(None),
                 preflight_ok: true,
                 broadcast_ok: true,
+                note_attempts: Vec::new(),
                 find_next_calls: 0,
                 recalc_keys: Vec::new(),
                 txn_labels: Vec::new(),
@@ -3760,39 +3736,17 @@ mod tests {
             Ok(())
         }
 
-        fn broadcast_thread_change(
-            &mut self,
-            _sheet: usize,
-            _row: u32,
-            _col: u32,
-            _before: Option<&sheetcore::notes::ThreadedComment>,
-            _after: Option<&sheetcore::notes::ThreadedComment>,
-            _before_note: Option<&Note>,
-            _legacy_note: Option<&Note>,
-        ) -> bool {
-            self.broadcast_ok
-        }
-
-        fn broadcast_note_meta(
-            &mut self,
-            _sheet: usize,
-            _r: u32,
-            _c: u32,
-            _note: Option<&Note>,
-        ) -> bool {
-            self.broadcast_ok
-        }
-
-        fn commit_meta_tx(
-            &mut self,
-            label: &str,
-            _focus: (usize, u32, u32),
-            _meta: sheetcore::undo::MetaEdit,
-            _recalc: sheetcore::tx::RecalcScope,
-            _broadcast_meta: bool,
-            _sync_kinds: Vec<(usize, sheetcore::sync::SheetMetaKind)>,
-        ) {
-            self.meta_commits.push(label.to_owned());
+        fn submit_comment_replacement(&mut self, change: CommentReplacement) -> bool {
+            let ((sheet, r, c), edit) = change.into_parts();
+            let old = self.wb.sheet(sheet).notes.get(&CellRef::new(r, c)).cloned();
+            let proposed = edit.notes.first().and_then(|(_, _, after)| after.clone());
+            self.note_attempts.push((old, proposed));
+            if !self.broadcast_ok {
+                return false;
+            }
+            self.wb.apply_accepted_comments(&edit);
+            self.meta_commits.push("替换批注".to_owned());
+            true
         }
     }
 
@@ -3875,7 +3829,7 @@ mod tests {
         replace_current(&mut host);
         assert!(host.status.contains("是公式结果"));
 
-        // Wildcard comment replacement rolls back locally when sync broadcast fails
+        // Rejected comment broadcasts must leave the local workbook untouched.
         let key = CellRef::new(4, 2);
         host.wb.sheets[0].notes.insert(
             key,
@@ -3891,9 +3845,23 @@ mod tests {
             use_wildcards: true,
             ..Default::default()
         };
+        host.wb.dirty = false;
+        let original = host.wb.sheet(0).notes.get(&key).unwrap().clone();
+        let proposed = Note { text: "hello-999".into(), ..original.clone() };
+        let state = |h: &MockHost| {
+            let s = h.wb.sheet(0);
+            (h.doc_gen, h.wb.dirty, s.notes_dirty, s.threads_dirty, s.display_style_revision())
+        };
+        let before = state(&host);
         let err = replace_comment_text_at_opts(&mut host, 0, 4, 2, "12*", "999", &opts)
-            .expect_err("sync failure must return error and roll back");
-        assert!(err.contains("已撤回本地修改"));
+            .expect_err("sync failure must reject the edit before local mutation");
+        assert_eq!(err, "C5 的批注替换未能同步到协作成员，已保留原批注");
+        assert_eq!(host.status, err);
+        assert_eq!(state(&host), before);
+        assert!(host.meta_commits.is_empty());
+        assert_eq!(host.wb.sheet(0).notes.get(&key), Some(&original));
+        let attempted = (Some(original.clone()), Some(proposed.clone()));
+        assert_eq!(host.note_attempts.as_slice(), std::slice::from_ref(&attempted));
         assert_eq!(host.wb.sheets[0].notes.get(&key).unwrap().text, "hello-123-world");
 
         // Broadcast success commits meta transaction
@@ -3904,6 +3872,9 @@ mod tests {
         );
         assert_eq!(host.wb.sheets[0].notes.get(&key).unwrap().text, "hello-999");
         assert_eq!(host.meta_commits, vec!["替换批注"]);
+        assert_eq!(host.note_attempts, [attempted.clone(), attempted]);
+        assert_eq!(host.wb.sheet(0).notes.get(&key), Some(&proposed));
+        assert!(host.wb.sheet(0).notes_dirty);
 
         // replace_all dispatches cleanly for cell vs comment modes
         host.find.in_comments = false;

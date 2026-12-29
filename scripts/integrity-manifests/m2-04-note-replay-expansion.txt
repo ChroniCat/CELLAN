@@ -1,2 +1,5 @@
 core-lib data_tools::tests::reordering_equal_summaries_keeps_the_note_when_thread_ownership_changes
 app-bin fill_ops::tests::transferring_equal_summaries_replays_both_comment_kinds
+app-bin find_replace::tests::narrow_host_replace_current_and_comment_rollback
+app-bin note_editor_dialog::tests::apply_note_dialog_actions_saves_replies_rolls_back_and_deletes
+app-bin document_tests::sharing_fixes_tests::guest_comment_wildcard_requires_the_same_accepted_receipt_as_literal_replacement

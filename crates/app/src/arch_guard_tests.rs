@@ -2175,7 +2175,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
     ("crates/app/src/main.rs", 3), // 仅在线 self.wb；preview/snapshot 已豁免
-    ("crates/app/src/note_editor_dialog.rs", 7),
+    ("crates/app/src/note_editor_dialog.rs", 5),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/recalc_sched.rs", 1),

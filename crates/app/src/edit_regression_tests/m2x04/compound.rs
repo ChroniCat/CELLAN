@@ -84,7 +84,7 @@ fn failed_note_ack_keeps_the_exact_two_prior_part_flags() {
     env.sc("SC_HOST_ADDR", "127.0.0.1");
     let k = CellRef::new(0, 0);
     for (notes, threads) in [(false, false), (true, false), (false, true), (true, true)] {
-        for mode in ["set", "reply", "resolve", "replace"] {
+        for mode in ["set", "reply", "resolve", "replace", "wildcard", "sticky"] {
             let mut a = noted(&egui::Context::default());
             a.wb = reopened(&env, &format!("initial-{notes}-{threads}-{mode}.xlsx"), &a);
             let sh = a.wb.fixture_sheet_mut(0);
@@ -96,7 +96,18 @@ fn failed_note_ack_keeps_the_exact_two_prior_part_flags() {
             net.shutdown();
             a.net = Some(net);
             let stamp = (a.wb.dirty, a.undo.depth(), a.doc_gen);
+            let display = a.wb.sheet(0).display_style_revision();
             let failed = match mode {
+                "sticky" => {
+                    use crate::note_editor_dialog::{NoteDialogAction, NoteDialogTarget, apply_note_dialog_actions};
+                    apply_note_dialog_actions(&mut *a, None, NoteDialogTarget { sheet_idx: 0, row: 0, col: 0 },
+                        vec![NoteDialogAction::SendReply { text: "old".into(), reply_text: "new".into() }]);
+                    a.status.contains("未能同步")
+                }
+                "wildcard" => a.replace_comment_text_at_opts(
+                    0, 0, 0, "o??", "new",
+                    &sheetcore::search::SearchOpts { use_wildcards: true, ..Default::default() },
+                ).is_err(),
                 "set" => a.set_comment_cell(0, 0, 0, "new", None, false).is_err(),
                 "reply" => a.reply_comment_cell(0, 0, 0, "new", None).is_err(),
                 "resolve" => a.set_comment_resolved(0, 0, 0, true).is_err(),
@@ -117,6 +128,7 @@ fn failed_note_ack_keeps_the_exact_two_prior_part_flags() {
                 "{mode}"
             );
             assert_eq!((a.wb.dirty, a.undo.depth(), a.doc_gen), stamp);
+            assert_eq!(sh.display_style_revision(), display, "{mode}");
             assert_eq!(sh.notes[&k].text, "old");
             assert!(!sh.threads.contains_key(&k));
             a.net = None;

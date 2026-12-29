@@ -99,15 +99,13 @@ fn accept_http(listener: &TcpListener) -> CapturedHttp {
     }
 }
 
-fn write_chunk(stream: &mut TcpStream, data: &[u8]) {
-    write!(stream, "{:X}\r\n", data.len()).unwrap();
-    stream.write_all(data).unwrap();
-    stream.write_all(b"\r\n").unwrap();
-    stream.flush().unwrap();
-}
-
-fn finish_chunked(stream: &mut TcpStream) {
-    stream.write_all(b"0\r\n\r\n").unwrap();
+// The client may close immediately after parsing the final SSE event.
+// Send that event together with the chunk boundary and terminator.
+fn write_last_chunk(stream: &mut TcpStream, data: &[u8]) {
+    let mut frame = format!("{:X}\r\n", data.len()).into_bytes();
+    frame.extend_from_slice(data);
+    frame.extend_from_slice(b"\r\n0\r\n\r\n");
+    stream.write_all(&frame).unwrap();
     stream.flush().unwrap();
 }
 
@@ -180,8 +178,7 @@ fn image_table_chat_completions_loopback_edit_preview_commit_paste_undo_and_xlsx
             }]
         });
         let frame = format!("data: {payload}\n\ndata: [DONE]\n\n");
-        write_chunk(&mut req.stream, frame.as_bytes());
-        finish_chunked(&mut req.stream);
+        write_last_chunk(&mut req.stream, frame.as_bytes());
     });
 
     app.ai.cfg = loopback_ai_config(port, WireApi::ChatCompletions);
@@ -275,8 +272,7 @@ fn image_table_responses_api_loopback_new_sheet_and_new_workbook_with_undo() {
         let frame = format!(
             "event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {done}\n\n"
         );
-        write_chunk(&mut req.stream, frame.as_bytes());
-        finish_chunked(&mut req.stream);
+        write_last_chunk(&mut req.stream, frame.as_bytes());
     });
 
     app.ai.cfg = loopback_ai_config(port, WireApi::Responses);

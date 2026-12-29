@@ -6,6 +6,33 @@ use sheetcore::model::{Cell, CellRef, Sheet, Value};
 use sheetcore::notes::{Note, ThreadEntry, ThreadedComment, new_ooxml_guid};
 use std::path::PathBuf;
 
+/// Both the sidebar and the sticky editor send the reply before installing
+/// its thread and legacy summary. A rejected send must not touch either part.
+pub(crate) fn plan_comment_reply(
+    sheet: usize,
+    pos: (u32, u32),
+    old_note: Option<Note>,
+    old_thread: Option<ThreadedComment>,
+    seed_root: Option<&ThreadEntry>,
+    entry: &ThreadEntry,
+) -> (sheetcore::undo::MetaEdit, usize) {
+    let mut thread = old_thread.clone().unwrap_or_else(|| ThreadedComment {
+        r: pos.0,
+        c: pos.1,
+        resolved: false,
+        entries: seed_root.cloned().into_iter().collect(),
+    });
+    thread.entries.push(entry.clone());
+    let count = thread.entries.len();
+    let edit = sheetcore::undo::MetaEdit {
+        sheet,
+        notes: vec![(pos, old_note, Some(thread.summary_note()))],
+        threads: vec![(pos, old_thread, Some(thread))],
+        ..Default::default()
+    };
+    (edit, count)
+}
+
 /// egui 同一层级内先画已注册的 Area，再画独立图层。用独立的 Background
 /// 让引线在网格之后、浮签和弹窗之前显示。编辑器比网格先提交绘制，
 /// 直接用默认的 LayerId::background() 会让网格底色盖住引线。
@@ -1446,13 +1473,9 @@ impl SheetApp {
             text: reply_clean.to_string(),
         };
 
-        let mut new_tc = old_thread.clone().unwrap_or_else(|| ThreadedComment {
-            r,
-            c,
-            resolved: false,
-            entries: seed_root.clone().into_iter().collect(),
-        });
-        new_tc.entries.push(new_entry.clone());
+        let (edit, count) = plan_comment_reply(
+            sheet, (r, c), old_note, old_thread, seed_root.as_ref(), &new_entry,
+        );
         if !self.broadcast_thread_reply_meta(sheet, r, c, seed_root, new_entry) {
             let err = format!(
                 "{} 的线程回复未能同步（可能已达 {} 条上限或连接已断开），已保留原批注",
@@ -1462,14 +1485,6 @@ impl SheetApp {
             self.status = err.clone();
             return Err(err);
         }
-        let new_note = new_tc.summary_note();
-        let count = new_tc.entries.len();
-        let edit = sheetcore::undo::MetaEdit {
-            sheet,
-            notes: vec![((r, c), old_note, Some(new_note))],
-            threads: vec![((r, c), old_thread, Some(new_tc))],
-            ..Default::default()
-        };
         self.wb.apply_accepted_comments(&edit);
         let _delegated_scope = self
             .net
@@ -1881,12 +1896,6 @@ impl SheetApp {
         if sheet >= self.wb.sheets.len() || needle.is_empty() {
             return Ok(false);
         }
-        let key = CellRef::new(r, c);
-        let old_note = self.wb.sheet(sheet).notes.get(&key).cloned();
-        let old_thread = self.wb.sheet(sheet).threads.get(&key).cloned();
-        if old_note.is_none() && old_thread.is_none() {
-            return Ok(false);
-        }
         let replace_one = |src: &str| -> String {
             if whole_cell {
                 let eq = if match_case {
@@ -1904,97 +1913,7 @@ impl SheetApp {
             }
         };
 
-        let mut new_thread = old_thread.clone();
-        let mut thread_changed = false;
-        if let Some(ref mut tc) = new_thread {
-            for e in &mut tc.entries {
-                let next = replace_one(&e.text);
-                if next != e.text {
-                    e.text = next;
-                    thread_changed = true;
-                }
-            }
-        }
-        let mut new_note = old_note.clone();
-        let mut note_changed = false;
-        if thread_changed {
-            if let Some(ref tc) = new_thread {
-                let updated = Note {
-                    r,
-                    c,
-                    text: tc.summary_text(),
-                    author: tc.root_author().to_string(),
-                };
-                if new_note.as_ref() != Some(&updated) {
-                    new_note = Some(updated);
-                    note_changed = true;
-                }
-            }
-        } else if old_thread.is_none() && let Some(ref mut n) = new_note {
-            let next = replace_one(&n.text);
-            if next != n.text {
-                n.text = next;
-                note_changed = true;
-            }
-        }
-
-        if thread_changed && (!self.thread_change_allowed(true) || !self.thread_edit_fits(old_thread.as_ref(), new_thread.as_ref())) { return Err(self.status.clone()); }
-        if !note_changed && !thread_changed {
-            return Ok(false);
-        }
-        if let Some(ref tc) = new_thread {
-            let texts: Vec<&str> = tc.entries.iter().map(|e| e.text.as_str()).collect();
-            let authors: Vec<&str> = tc.entries.iter().map(|e| e.author.as_str()).collect();
-            if let Err(err) = Self::validate_thread_limits(tc.entries.len(), &texts, &authors) {
-                self.status = err.clone();
-                return Err(err);
-            }
-        } else if let Some(ref n) = new_note {
-            if let Err(err) = Self::validate_thread_limits(0, &[n.text.as_str()], &[n.author.as_str()]) {
-                self.status = err.clone();
-                return Err(err);
-            }
-        }
-        if !self.preflight_comment_write_on(sheet, &[(r, c)], "替换批注") {
-            return Err(self.status.clone());
-        }
-        let edit = sheetcore::undo::MetaEdit {
-            sheet,
-            notes: if note_changed {
-                vec![((r, c), old_note, new_note)]
-            } else {
-                Vec::new()
-            },
-            threads: if thread_changed {
-                vec![((r, c), old_thread, new_thread)]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        };
-        let unsent = self.send_comment_diffs_ordered(sheet, &edit.notes, &edit.threads, true);
-        if !unsent.is_empty() {
-            let err = format!(
-                "{} 的批注替换未能同步到协作成员，已保留原批注",
-                cell_name(r, c)
-            );
-            self.status = err.clone();
-            return Err(err);
-        }
-        self.wb.apply_accepted_comments(&edit);
-        let _delegated_scope = self
-            .net
-            .is_some()
-            .then(crate::collab_session::scoped_delegated_pre_broadcast_meta_verified);
-        self.commit_meta_tx(
-            "替换批注",
-            (sheet, r, c),
-            edit,
-            sheetcore::tx::RecalcScope::None,
-            false,
-            Vec::new(),
-        );
-        Ok(true)
+        crate::find_replace::replace_comment_with(self, sheet, r, c, replace_one)
     }
 
     /// 普通与通配符替换共用预检。所有替换结果与各表写入权限全部通过检查后才广播并写入，

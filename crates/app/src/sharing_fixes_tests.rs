@@ -2162,6 +2162,47 @@ fn drive_guest_delegated_save(host: &mut SheetApp, guest: &mut SheetApp, stage: 
 }
 
 #[test]
+fn guest_comment_wildcard_requires_the_same_accepted_receipt_as_literal_replacement() {
+    use crate::test_env::FixtureSheets;
+    use sheetcore::CellRef;
+    use sheetcore::search::SearchOpts;
+    let env = crate::test_env::TestEnv::new("guest-comment-receipt");
+    let mut seed = book(10.);
+    let key = CellRef::new(0, 0);
+    let sh = seed.fixture_sheet_mut(0);
+    sh.notes.insert(key, sheetcore::notes::Note {
+        r: 0, c: 0, author: "Reviewer".into(), text: "row-123".into(),
+    });
+    sh.notes_dirty = true;
+    let (path, mut host, mut guest) =
+        connect_shared_drive_delegated_pair(&env, "comments.xlsx", seed);
+    let opts = SearchOpts { use_wildcards: true, ..Default::default() };
+    let n = guest.undo.depth().0;
+    assert!(guest.replace_comment_text_at(0, 0, 0, "row", "item", false, true).unwrap());
+    assert!(guest.host_receipt_covers_workbook(), "literal replacement");
+    assert!(!guest.replace_comment_text_at_opts(0, 0, 0, "z??", "X", &opts).unwrap());
+    assert_eq!(guest.undo.depth().0, n + 1);
+    assert!(guest.replace_comment_text_at_opts(0, 0, 0, "1??", "456", &opts).unwrap());
+    assert_eq!(guest.wb.sheet(0).notes[&key].text, "item-456");
+    assert_eq!(guest.undo.depth().0, n + 2);
+    assert!(guest.host_receipt_covers_workbook(), "wildcard replacement");
+    drive_guest_delegated_save(&mut host, &mut guest, "accepted comment");
+    assert_eq!(host.wb.sheet(0).notes[&key].text, "item-456");
+    assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).notes[&key].text, "item-456");
+
+    // A successful broadcast must not cover an earlier unsent edit.
+    guest.wb.fixture_sheet_mut(0).set(2, 2, Cell { value: Value::Number(888.), formula: None });
+    guest.wb.dirty = true;
+    guest.doc_gen = guest.doc_gen.wrapping_add(1);
+    assert!(!guest.host_receipt_covers_workbook());
+    assert!(guest.replace_comment_text_at_opts(0, 0, 0, "4??", "789", &opts).unwrap());
+    assert!(!guest.host_receipt_covers_workbook());
+    assert_eq!(guest.wb.sheet(0).value(2, 2), Value::Number(888.));
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
 fn guest_delegated_save_everyday_edits_undo_redo_and_xlsx_roundtrip() {
     use sheetcore::dv::{DataValidation, DvKind};
 

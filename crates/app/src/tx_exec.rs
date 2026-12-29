@@ -1782,6 +1782,23 @@ impl SheetApp {
         Ok(commit)
     }
 
+    /// Receive the ordered acknowledgement before changing the note or its
+    /// generated summary. The receipt only covers this single replacement.
+    pub(crate) fn commit_comment_replacement(
+        &mut self,
+        change: crate::find_replace::CommentReplacement,
+    ) -> bool {
+        let (focus, edit) = change.into_parts();
+        let _scope = self.net.as_ref()
+            .map(|_| crate::collab_session::scoped_delegated_pre_broadcast_meta());
+        if !self.send_comment_diffs_ordered(edit.sheet, &edit.notes, &edit.threads, true).is_empty() {
+            return false;
+        }
+        self.wb.apply_accepted_comments(&edit);
+        self.commit_meta_tx("替换批注", focus, edit, RecalcScope::None, false, Vec::new());
+        true
+    }
+
     /// Commit a pre-applied `MetaEdit` as a unified `Entry::Tx(TxDelta::Meta)` through
     /// [`Self::finalize_local_commit`], broadcasting any collaborative `SheetMetaKind` items.
     pub(crate) fn commit_meta_tx(
