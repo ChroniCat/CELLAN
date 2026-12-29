@@ -539,7 +539,7 @@ fn scatter_or_bubble_body(ch: &Chart, is_bubble: bool, indices: &[usize]) -> Str
         }
         out.push_str(&trendlines_xml(s));
         out.push_str(&error_bars_xml(s, false, true));
-        let xs: Vec<f64> = if !s.xv.is_empty() && s.xv.len() == s.vals.len() {
+        let xs: Vec<f64> = if !s.xv.is_empty() {
             s.xv.clone()
         } else {
             s.cats
@@ -2196,101 +2196,116 @@ pub fn refresh_series_from_refs(
                 se.name.clear();
             }
         }
-        let Some(val_areas) = resolve_live_areas(wb, sheet_name, &se.val_ref) else {
-            if broken(&se.val_ref) {
-                se.vals.clear();
-                se.cats.clear();
-                se.xv.clear();
-                se.sizes.clear();
-            }
-            record_err(anyhow::anyhow!("系列{} 数值引用无效：{}", i + 1, se.val_ref));
-            continue;
+        // Each source owns its own positions. A blank leaves a hole, not
+        // permission to shift the next point or drop another source's cache.
+        let numbers = |f: &str| -> Option<Vec<f64>> {
+            let cells = expand_areas(resolve_live_areas(wb, sheet_name, f)?, vis_only);
+            Some(
+                cells
+                    .into_iter()
+                    .map(|(sh, r, c)| {
+                        sh.get(r, c)
+                            .and_then(|cell| num(&cell.value))
+                            .unwrap_or(f64::NAN)
+                    })
+                    .collect(),
+            )
         };
-        let val_cells = expand_areas(val_areas, vis_only);
-        let cat_cells = if se.cat_ref.trim().is_empty() {
-            None
-        } else if let Some(areas) = resolve_live_areas(wb, sheet_name, &se.cat_ref) {
-            Some(expand_areas(areas, vis_only))
-        } else {
-            if broken(&se.cat_ref) {
-                se.cats.clear();
-                se.xv.clear();
-            }
-            record_err(anyhow::anyhow!("系列{} 分类引用无效：{}", i + 1, se.cat_ref));
-            continue;
-        };
-        let size_cells = if se.size_ref.trim().is_empty() {
-            None
-        } else if let Some(areas) = resolve_live_areas(wb, sheet_name, &se.size_ref) {
-            Some(expand_areas(areas, vis_only))
-        } else {
-            if broken(&se.size_ref) {
-                se.sizes.clear();
-            }
-            record_err(anyhow::anyhow!("系列{} 气泡大小引用无效：{}", i + 1, se.size_ref));
-            continue;
-        };
-        let skind = se.kind.unwrap_or(ch.kind);
-        let mut vals = Vec::new();
-        let mut cats = Vec::new();
-        let mut xv = Vec::new();
-        let mut sizes = Vec::new();
-        for (k, &(vsh, r, c)) in val_cells.iter().enumerate() {
-            let y = vsh.get(r, c).and_then(|cell| num(&cell.value));
-            let cat_coord = cat_cells
-                .as_ref()
-                .and_then(|list| list.get(k))
-                .copied();
-            if let Some((csh, rr, cc)) = cat_coord {
-                // Always push a slot (String::new() for blank cells) so subsequent category labels never shift left!
-                cats.push(crate::style::format_cell_display(
-                    csh,
-                    &wb.styles,
-                    wb.date_system,
-                    rr,
-                    cc,
+        if !se.val_ref.trim().is_empty() {
+            if let Some(values) = numbers(&se.val_ref) {
+                se.vals = values;
+                if !se.vals.iter().any(|v| v.is_finite()) {
+                    record_err(anyhow::anyhow!(
+                        "系列{} 的数值区域取不到任何数字：{}",
+                        i + 1,
+                        se.val_ref
+                    ));
+                }
+            } else {
+                if broken(&se.val_ref) {
+                    se.vals.clear();
+                }
+                record_err(anyhow::anyhow!(
+                    "系列{} 数值引用无效：{}",
+                    i + 1,
+                    se.val_ref
                 ));
             }
-            if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
-                let x = cat_coord
-                    .and_then(|(csh, rr, cc)| csh.get(rr, cc))
-                    .and_then(|cell| num(&cell.value));
-                if let (Some(x), Some(y)) = (x, y) {
-                    xv.push(x);
-                    vals.push(y);
-                    if skind == ChartKind::Bubble {
-                        let sz = size_cells
-                            .as_ref()
-                            .and_then(|list| list.get(k))
-                            .and_then(|&(ssh, sr, sc)| ssh.get(sr, sc))
-                            .and_then(|cell| num(&cell.value))
-                            .unwrap_or(10.0);
-                        sizes.push(sz);
+        }
+        let skind = se.kind.unwrap_or(ch.kind);
+        if !se.cat_ref.trim().is_empty() {
+            if let Some(mut areas) = resolve_live_areas(wb, sheet_name, &se.cat_ref) {
+                let scatter = matches!(skind, ChartKind::Scatter | ChartKind::Bubble);
+                if !scatter
+                    && let [(_, (r1, c1, r2, c2))] = areas.as_mut_slice()
+                    && *r1 < *r2
+                    && *c1 < *c2
+                {
+                    // Only the leaf labels fit Series::cats. Edit other
+                    // levels in the original multiLvlStrCache below.
+                    if crate::charts::ref_is_horizontal(&se.val_ref) {
+                        *r1 = *r2;
+                    } else {
+                        *c1 = *c2;
+                    }
+                }
+                se.cats.clear();
+                if scatter {
+                    se.xv.clear();
+                }
+                for (sh, r, c) in expand_areas(areas, vis_only) {
+                    se.cats.push(crate::style::format_cell_display(
+                        sh,
+                        &wb.styles,
+                        wb.date_system,
+                        r,
+                        c,
+                    ));
+                    if scatter {
+                        se.xv.push(
+                            sh.get(r, c)
+                                .and_then(|cell| num(&cell.value))
+                                .unwrap_or(f64::NAN),
+                        );
                     }
                 }
             } else {
-                vals.push(y.unwrap_or(f64::NAN));
+                if broken(&se.cat_ref) {
+                    se.cats.clear();
+                    se.xv.clear();
+                }
+                record_err(anyhow::anyhow!(
+                    "系列{} 分类引用无效：{}",
+                    i + 1,
+                    se.cat_ref
+                ));
             }
         }
-        if !vals.iter().any(|v| v.is_finite()) {
-            se.vals = vals;
-            se.cats = cats;
-            if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
-                se.xv = xv;
-            }
-            if skind == ChartKind::Bubble {
-                se.sizes = sizes;
-            }
-            record_err(anyhow::anyhow!("系列{} 的数值区域取不到任何数字：{}", i + 1, se.val_ref));
-            continue;
+        // An XY edit still needs a usable pair. Do not compact the point
+        // indices: X or bubble size may be literal data owned by this chart.
+        if matches!(skind, ChartKind::Scatter | ChartKind::Bubble)
+            && !se.cat_ref.trim().is_empty()
+            && !se
+                .xv
+                .iter()
+                .zip(&se.vals)
+                .any(|(x, y)| x.is_finite() && y.is_finite())
+        {
+            record_err(anyhow::anyhow!("系列{} 的横纵坐标取不到任何数字对", i + 1));
         }
-        se.cats = cats;
-        se.vals = vals;
-        if matches!(skind, ChartKind::Scatter | ChartKind::Bubble) {
-            se.xv = xv;
-        }
-        if skind == ChartKind::Bubble {
-            se.sizes = sizes;
+        if skind == ChartKind::Bubble && !se.size_ref.trim().is_empty() {
+            if let Some(values) = numbers(&se.size_ref) {
+                se.sizes = values;
+            } else {
+                if broken(&se.size_ref) {
+                    se.sizes.clear();
+                }
+                record_err(anyhow::anyhow!(
+                    "系列{} 气泡大小引用无效：{}",
+                    i + 1,
+                    se.size_ref
+                ));
+            }
         }
     }
     if let Some(err) = first_err {
@@ -2689,6 +2704,121 @@ fn live_str_cache_points(
     Some((total, pts))
 }
 
+// Resolve a single native rectangular source before touching the original
+// level slots. Ambiguous, external and pivot references are not flattened.
+fn update_multilevel_cache(
+    xml: &str,
+    cache: roxmltree::Node,
+    live: (&crate::model::Workbook, &str),
+    formula: &str,
+    visible_only: bool,
+    edits: &mut Vec<(std::ops::Range<usize>, String)>,
+) -> Result<bool> {
+    use crate::xml_scope::UnqualifiedAttrs;
+    let (wb, own) = live;
+    let Some(areas) = resolve_live_areas(wb, own, formula) else {
+        return Ok(false);
+    };
+    let [(sh, (r1, c1, r2, c2))] = areas.as_slice() else {
+        return Ok(false);
+    };
+    let ns = cache.tag_name().namespace();
+    let tag = |n: roxmltree::Node, local: &str| {
+        n.is_element() && n.tag_name().namespace() == ns && n.tag_name().name() == local
+    };
+    let Some(ser) = cache
+        .parent_element()
+        .and_then(|n| n.parent_element())
+        .and_then(|n| n.parent_element())
+    else {
+        return Ok(false);
+    };
+    let levels: Vec<_> = cache.children().filter(|n| tag(*n, "lvl")).collect();
+    let Some(values) = ser
+        .children()
+        .find(|n| tag(*n, "val") || tag(*n, "yVal"))
+        .and_then(|n| n.children().find(|n| tag(*n, "numRef")))
+        .and_then(|n| n.children().find(|n| tag(*n, "f")))
+        .and_then(|n| n.text())
+    else {
+        return Ok(false);
+    };
+    let Some((_, (vr, vc, vr2, vc2))) = crate::charts::parse_ref_rect(values.trim()) else {
+        return Ok(false);
+    };
+    if (vr == vr2) == (vc == vc2) {
+        return Ok(false);
+    }
+    let horiz = vr == vr2;
+    let rows: Vec<_> = (*r1..=*r2)
+        .filter(|r| !visible_only || !crate::charts::row_is_hidden(sh, *r))
+        .collect();
+    let cols: Vec<_> = (*c1..=*c2)
+        .filter(|c| !visible_only || !sh.hidden_cols.contains(c))
+        .collect();
+    let (labels, depth) = if horiz {
+        (&cols, &rows)
+    } else {
+        (&rows, &cols)
+    };
+    if levels.len() != depth.len()
+        || labels.is_empty()
+        || cache
+            .children()
+            .find(|n| tag(*n, "ptCount"))
+            .and_then(|n| n.unqualified_attr("val"))
+            .and_then(|s| s.parse::<usize>().ok())
+            != Some(labels.len())
+    {
+        return Ok(false);
+    }
+    let mut staged = Vec::new();
+    for (layer, (lvl, &axis)) in levels.iter().zip(depth.iter().rev()).enumerate() {
+        let mut used = std::collections::HashMap::new();
+        for pt in lvl.children().filter(|n| tag(*n, "pt")) {
+            let Some(idx) = pt
+                .unqualified_attr("idx")
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return Ok(false);
+            };
+            let mut vs = pt.children().filter(|n| tag(*n, "v"));
+            let Some(v) = vs.next() else { return Ok(false) };
+            if vs.next().is_some()
+                || idx >= labels.len()
+                || used.insert(idx, v).is_some()
+                || v.children().any(|n| n.is_element())
+            {
+                return Ok(false);
+            }
+        }
+        let mut previous = String::new();
+        for (index, &label) in labels.iter().enumerate() {
+            let (r, c) = if horiz { (axis, label) } else { (label, axis) };
+            let value = crate::style::format_cell_display(sh, &wb.styles, wb.date_system, r, c);
+            if let Some(&v) = used.get(&index) {
+                let old = v
+                    .children()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .collect::<String>();
+                if value != old {
+                    if old.is_empty() {
+                        return Ok(false);
+                    }
+                    collect_text_token_edits(xml, v, &value, &mut staged)?;
+                }
+            } else if !value.is_empty() && (layer == 0 || value != previous) {
+                // Adding a missing point needs an unambiguous insertion slot.
+                return Ok(false);
+            }
+            previous = value;
+        }
+    }
+    edits.extend(staged);
+    Ok(true)
+}
+
 fn live_num_cache_points(
     wb: &crate::model::Workbook,
     own_sheet: &str,
@@ -2947,6 +3077,19 @@ fn series_refs_xml_inner<'a>(
             return Ok(());
         };
         match (ref_kind, live_wb) {
+            ("multiLvlStrRef", Some(live)) => {
+                if !update_multilevel_cache(
+                    xml,
+                    cache,
+                    live,
+                    effective_formula,
+                    visible_only,
+                    edits,
+                )? && formula_changed
+                {
+                    edits.push((cache.range(), String::new()));
+                }
+            }
             ("strRef", Some((wb, own))) => {
                 if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only) {
                     if !existing_str_cache_matches(cache, ns, total, &pts) {
@@ -3599,6 +3742,189 @@ fn series_refs_xml_inner<'a>(
         return Ok(None);
     }
     Ok(Some(apply_byte_edits(xml, edits)))
+}
+
+// Same reference means a reread cache is not a user edit. Compare all
+// authored fields, including literal caches and secondary series, against
+// the *current* owner. Do not infer a title-only change from content_dirty.
+fn differs_only_in_local_title(old: &mut Chart, chart: &Chart) -> bool {
+    if !old.title_ref.is_empty()
+        || !chart.title_ref.is_empty()
+        || !chart.ref_fixes.is_empty()
+        || old.series.len() != chart.series.len()
+    {
+        return false;
+    }
+    old.uid = chart.uid;
+    old.title.clone_from(&chart.title);
+    for (src, live) in old.series.iter_mut().zip(&chart.series) {
+        if !src.name_ref.is_empty() {
+            src.name.clone_from(&live.name);
+        }
+        if !src.cat_ref.is_empty() {
+            src.cats.clone_from(&live.cats);
+            src.xv.clone_from(&live.xv);
+        }
+        if !src.val_ref.is_empty() {
+            src.vals.clone_from(&live.vals);
+        }
+        if !src.size_ref.is_empty() {
+            src.sizes.clone_from(&live.sizes);
+        }
+    }
+    old.same_saved_content(chart)
+}
+
+// Edit only the chart's direct native title. A trendline title, axis label,
+// vendor extension or another chart must not become the selected target.
+fn existing_title_xml(xml: &str, title: &str) -> Result<String> {
+    use crate::xml_scope::UnqualifiedAttrs;
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let (cns, ans) = match root.tag_name().namespace() {
+        Some(ns @ "http://schemas.openxmlformats.org/drawingml/2006/chart") => {
+            (ns, crate::xml_scope::DRAWING)
+        }
+        Some(ns @ "http://purl.oclc.org/ooxml/drawingml/chart") => {
+            (ns, "http://purl.oclc.org/ooxml/drawingml/main")
+        }
+        _ => anyhow::bail!("原图表的命名空间无法识别，已保留原件"),
+    };
+    let charts: Vec<_> = root
+        .children()
+        .filter(|n| n.has_tag_name((cns, "chart")))
+        .collect();
+    let [chart] = charts.as_slice() else {
+        anyhow::bail!("无法唯一确定原图表")
+    };
+    let mut edits = Vec::new();
+    let mut titles = chart.children().filter(|n| n.has_tag_name((cns, "title")));
+    if let Some(t) = titles.next() {
+        anyhow::ensure!(titles.next().is_none(), "图表有多个标题，已保留原件");
+        let rich: Vec<_> = t
+            .children()
+            .filter(|n| n.has_tag_name((cns, "tx")))
+            .flat_map(|tx| tx.children().filter(|n| n.has_tag_name((cns, "rich"))))
+            .collect();
+        let [body] = rich.as_slice() else {
+            anyhow::bail!("无法保真修改该图表标题")
+        };
+        let paragraphs: Vec<_> = body
+            .children()
+            .filter(|n| n.has_tag_name((ans, "p")))
+            .collect();
+        let [p] = paragraphs.as_slice() else {
+            anyhow::bail!("请先将图表标题整理为单段文字")
+        };
+        anyhow::ensure!(
+            !p.children()
+                .any(|n| n.has_tag_name((ans, "fld")) || n.has_tag_name((ans, "br"))),
+            "请先移除标题中的动态域或手动换行"
+        );
+        let texts: Vec<_> = p
+            .children()
+            .filter(|n| n.has_tag_name((ans, "r")))
+            .flat_map(|r| r.children().filter(|n| n.has_tag_name((ans, "t"))))
+            .filter(|n| n.children().any(|k| k.is_text()))
+            .collect();
+        anyhow::ensure!(!texts.is_empty(), "图表标题无可编辑文字");
+        let mut replacement = title.chars();
+        for (i, &text) in texts.iter().enumerate() {
+            anyhow::ensure!(!text.children().any(|k| k.is_element()), "标题内含未知标签");
+            let old: String = text
+                .children()
+                .filter(|n| n.is_text())
+                .filter_map(|n| n.text())
+                .collect();
+            let count = if i + 1 == texts.len() {
+                usize::MAX
+            } else {
+                old.chars().count()
+            };
+            let new: String = replacement.by_ref().take(count).collect();
+            if old != new {
+                collect_text_token_edits(xml, text, &new, &mut edits)?;
+            }
+        }
+    } else if !title.is_empty() {
+        let at = crate::xml_scope::open_tag_end(xml, chart.range().start)? + 1;
+        let mut body = title_xml(title, "");
+        body = body.replacen(
+            "<c:title>",
+            &format!(r#"<c:title xmlns:c="{cns}" xmlns:a="{ans}">"#),
+            1,
+        );
+        edits.push((at..at, body));
+    }
+    if let Some(flag) = chart
+        .children()
+        .find(|n| n.has_tag_name((cns, "autoTitleDeleted")))
+    {
+        let value = if title.is_empty() { "1" } else { "0" };
+        if let Some(attr) = flag.unqualified_attr_node("val") {
+            edits.push((attr.range_value(), value.to_owned()));
+        } else {
+            let at = flag.range().start + 1 + crate::xml_scope::tag_qname(&xml[flag.range()]).len();
+            edits.push((at..at, format!(" val=\"{value}\"")));
+        }
+    }
+    Ok(apply_byte_edits(xml, edits))
+}
+
+pub(crate) fn replace_edited_chart(
+    path: &Path,
+    wb: &crate::model::Workbook,
+    sheet_name: &str,
+    chart: &Chart,
+    edited_sheets: &[&str],
+    theme: &crate::style_theme::ThemeBook,
+) -> Result<()> {
+    let xml = read_part_utf8(path, &chart.part)?;
+    if let Some(mut previous) = crate::charts::parse_chart_with_theme(&xml, Some(theme)) {
+        let title_changed = previous.title != chart.title;
+        if differs_only_in_local_title(&mut previous, chart) {
+            let mut cur = if title_changed {
+                existing_title_xml(&xml, &chart.title)?
+            } else {
+                xml
+            };
+            let mut changed = title_changed;
+            if chart.pivot_source.is_empty()
+                && !edited_sheets.is_empty()
+                && chart_references_any_sheet(chart, sheet_name, edited_sheets)
+                && let Some(next) = series_refs_xml_inner(
+                    &cur,
+                    |_, _, _, _| None,
+                    Some((wb, sheet_name)),
+                    false,
+                    true,
+                    edited_sheets,
+                    false,
+                )?
+            {
+                cur = next;
+                changed = true;
+            }
+            if changed {
+                crate::patch::append_entry(path, &chart.part, cur.as_bytes())?;
+            }
+            return Ok(());
+        }
+    }
+    // A full series or style edit still uses the existing content writer.
+    // The caller retains unknown chart types and ChartEx in the original package.
+    let mut committed = chart.clone();
+    if committed
+        .series
+        .iter()
+        .any(|s| !s.val_ref.is_empty() || !s.cat_ref.is_empty() || !s.size_ref.is_empty())
+    {
+        let _ = refresh_series_from_refs(wb, sheet_name, &mut committed);
+    }
+    let kept = PreservedChartMeta::from_existing_xml(&xml, !committed.pivot_source.is_empty());
+    let body = chart_xml_with_preserved(&committed, wb.date_system, Some(&kept));
+    crate::patch::append_entry(path, &chart.part, body.as_bytes())?;
+    Ok(())
 }
 
 /// 换掉已有图表的内容，保留锚点与部件路径

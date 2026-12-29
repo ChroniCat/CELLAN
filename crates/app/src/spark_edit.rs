@@ -1,6 +1,13 @@
 use crate::{cell_name, ui_kit, SheetApp};
 use eframe::egui;
 
+struct SparkOriginal {
+    gate: crate::bg_gate::CoordGate,
+    displayed_source: String,
+    displayed_location: String,
+    terms: Vec<sheetcore::sparkline::Sparkline>,
+}
+
 /// 迷你图对话框：新建（edit 为空）或编辑已有几条
 #[derive(Clone)]
 pub(super) struct SparkDlg {
@@ -20,6 +27,7 @@ pub(super) struct SparkDlg {
     empty: sheetcore::sparkline::EmptyAs,
     /// 正在编辑的锚点（空 = 新建）
     edit: Vec<(u32, u32)>,
+    original: Option<std::sync::Arc<SparkOriginal>>,
     msg: String,
 }
 
@@ -39,6 +47,7 @@ impl Default for SparkDlg {
             axis: false,
             empty: sheetcore::sparkline::EmptyAs::Gap,
             edit: Vec::new(),
+            original: None,
             msg: String::new(),
         }
     }
@@ -113,6 +122,18 @@ impl SheetApp {
         };
         let own = self.wb.sheet(self.sheet_idx).name.clone();
         let anchors = self.spark_anchors_in_sel();
+        let Some(gate) = crate::bg_gate::CoordGate::sheet(self.doc_uid, &self.wb, self.sheet_idx)
+        else {
+            return;
+        };
+        let terms = self
+            .wb
+            .sheet(self.sheet_idx)
+            .sparklines
+            .iter()
+            .filter(|s| anchors.binary_search(&(s.r, s.c)).is_ok())
+            .cloned()
+            .collect::<Vec<_>>();
         let (location, source) = if anchors.len() == 1 {
             (cell_name(sp.r, sp.c), sp.data_ref(&own))
         } else {
@@ -123,12 +144,7 @@ impl SheetApp {
                 cell_name(*rs.iter().min().unwrap(), *cs.iter().min().unwrap()),
                 cell_name(*rs.iter().max().unwrap(), *cs.iter().max().unwrap())
             );
-            let sh = self.wb.sheet(self.sheet_idx);
-            let matched: Vec<&sheetcore::sparkline::Sparkline> = sh
-                .sparklines
-                .iter()
-                .filter(|s| anchors.contains(&(s.r, s.c)))
-                .collect();
+            let matched = &terms;
             let same_sheet = matched.iter().all(|s| s.source_sheet == sp.source_sheet);
             let src = if same_sheet && !matched.is_empty() {
                 let r1 = matched.iter().map(|s| s.rect.0).min().unwrap();
@@ -147,6 +163,12 @@ impl SheetApp {
         };
         self.dialogs.cell_sheet.spark_dlg = Some(SparkDlg {
             kind: sp.kind,
+            original: Some(std::sync::Arc::new(SparkOriginal {
+                gate,
+                terms,
+                displayed_source: source.clone(),
+                displayed_location: location.clone(),
+            })),
             source,
             location,
             color: sp.color,
@@ -220,6 +242,76 @@ impl SheetApp {
 
     /// 把对话框里的设置写进模型。返回错误文本（对话框里显示）。
     pub(super) fn spark_commit(&mut self, d: &SparkDlg) -> Result<usize, String> {
+        if let Some(original) = &d.original {
+            let si = self.sheet_idx;
+            let selected =
+                |s: &sheetcore::sparkline::Sparkline| d.edit.binary_search(&(s.r, s.c)).is_ok();
+            if original.gate.matches_sheet(self.doc_uid, &self.wb) != Some(si)
+                || !self
+                    .wb
+                    .sheet(si)
+                    .sparklines
+                    .iter()
+                    .filter(|s| selected(s))
+                    .eq(original.terms.iter())
+            {
+                return Err(crate::i18n::pick(
+                    "选中的迷你图已更改，请重新打开设置",
+                    "The selected sparklines changed. Reopen the settings.",
+                )
+                .into());
+            }
+            // The two boxes show bounding rectangles. They need not identify a mapping.
+            if d.source.trim() == original.displayed_source.trim()
+                && d.location.trim() == original.displayed_location.trim()
+                && let Some(first) = original.terms.first()
+            {
+                let before = self.wb.capture_sparklines_canonical(si).unwrap_or_default();
+                let mut after = before.clone();
+                let mut count = 0;
+                for item in after.iter_mut().filter(|s| selected(s)) {
+                    if d.kind != first.kind {
+                        item.kind = d.kind;
+                    }
+                    if d.color != first.color {
+                        item.color = d.color;
+                    }
+                    if d.markers != first.markers {
+                        item.markers = d.markers;
+                    }
+                    if d.high != first.high {
+                        item.high = d.high;
+                    }
+                    if d.low != first.low {
+                        item.low = d.low;
+                    }
+                    if d.first != first.first {
+                        item.first = d.first;
+                    }
+                    if d.last != first.last {
+                        item.last = d.last;
+                    }
+                    if d.negative != first.negative {
+                        item.negative = d.negative;
+                    }
+                    if d.axis != first.axis {
+                        item.axis = d.axis;
+                    }
+                    if d.empty != first.empty {
+                        item.empty = d.empty;
+                    }
+                    count += 1;
+                }
+                if after != before {
+                    self.commit_peer_eq_meta(
+                        si,
+                        "编辑迷你图",
+                        sheetcore::sync::SheetMetaKind::Sparklines { before, after },
+                    )?;
+                }
+                return Ok(count);
+            }
+        }
         let own = self.wb.sheet(self.sheet_idx).name.clone();
         let src_txt = d.source.trim();
         if src_txt.is_empty() {

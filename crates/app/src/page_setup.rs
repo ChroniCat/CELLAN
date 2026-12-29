@@ -329,6 +329,15 @@ fn merge_page_setup(base: &PageSetup, draft: &PageSetup, live: &PageSetup) -> Op
         return Some(draft.clone());
     }
     let mut next = live.clone();
+    // Treat the ordered union as one setting. Field-wise comparison of its
+    // first and subsequent areas can splice two independently edited lists.
+    if draft.print_areas() != base.print_areas() {
+        if live.print_areas() != base.print_areas() && live.print_areas() != draft.print_areas() {
+            return None;
+        }
+        next.print_area = draft.print_area;
+        next.print_area_union.clone_from(&draft.print_area_union);
+    }
     macro_rules! fields {
         ($($field:ident),+) => {
             $(if !merge_draft_field(&base.$field, &draft.$field, &mut next.$field) {
@@ -337,11 +346,35 @@ fn merge_page_setup(base: &PageSetup, draft: &PageSetup, live: &PageSetup) -> Op
         };
     }
     fields!(
-        landscape, paper, scale, fit_to_page, fit_width, fit_height,
-        gridlines, headings, center_h, center_v, header, footer, different_first_page,
-        first_header, first_footer, different_odd_even, even_header, even_footer,
-        print_area, title_rows, title_cols, col_breaks, row_breaks, page_order_over_then_down,
-        first_page_number, black_and_white, draft, print_comments, print_errors, watermark
+        landscape,
+        paper,
+        scale,
+        fit_to_page,
+        fit_width,
+        fit_height,
+        gridlines,
+        headings,
+        center_h,
+        center_v,
+        header,
+        footer,
+        different_first_page,
+        first_header,
+        first_footer,
+        different_odd_even,
+        even_header,
+        even_footer,
+        title_rows,
+        title_cols,
+        col_breaks,
+        row_breaks,
+        page_order_over_then_down,
+        first_page_number,
+        black_and_white,
+        draft,
+        print_comments,
+        print_errors,
+        watermark
     );
     for (index, margin) in next.margins.iter_mut().enumerate() {
         if !merge_draft_field(&base.margins[index], &draft.margins[index], margin) {
@@ -654,7 +687,10 @@ impl SheetApp {
         if finish_btn || (grid_release && !over_bar) {
             match pick.target {
                 PageSetupPickTarget::PrintArea => {
-                    self.dialogs.page_setup.page_setup_draft.print_area = Some(sr);
+                    self.dialogs
+                        .page_setup
+                        .page_setup_draft
+                        .replace_print_area(Some(sr));
                     self.dialogs.page_setup.ui.print_area_text = format_print_area(sr);
                     self.dialogs.page_setup.ui.print_area_err = None;
                 }
@@ -1964,10 +2000,20 @@ fn draw_sheet_tab(
                         ))
                     },
                 );
+                if draft.print_areas().len() > 1 {
+                    pa_resp.clone().on_hover_text(tr(
+                        "只显示首段。修改、拾取或清空将替换全部打印区域。",
+                        "First area shown. Editing, picking or clearing replaces all print areas.",
+                    ));
+                }
                 if pa_resp.changed() || ui_kit::text_edit_enter_submitted(ui, &pa_resp) {
                     match print_area_on_sheet(&ui_st.print_area_text, sheet_name, en) {
                         Ok(parsed) => {
-                            draft.print_area = parsed;
+                            // Merely confirming an imported primary rectangle may
+                            // not erase the other areas the single box cannot show.
+                            if pa_resp.changed() || draft.print_area != parsed {
+                                draft.replace_print_area(parsed);
+                            }
                             ui_st.print_area_err = None;
                         }
                         Err(msg) => ui_st.print_area_err = Some(msg),
@@ -1985,7 +2031,7 @@ fn draw_sheet_tab(
                         *start_pick = Some(PageSetupPickTarget::PrintArea);
                     }
                     if ui_kit::compact_button(ui, tr("选区", "Sel")).clicked() {
-                        draft.print_area = Some(sel_rect);
+                        draft.replace_print_area(Some(sel_rect));
                         ui_st.print_area_text = format_print_area(sel_rect);
                         ui_st.print_area_err = None;
                     }
@@ -1993,7 +2039,7 @@ fn draw_sheet_tab(
                         if ui_kit::compact_button(ui, tr("已用区", "Used")).clicked()
                             && let Some(ub) = used_bounds
                         {
-                            draft.print_area = Some(ub);
+                            draft.replace_print_area(Some(ub));
                             ui_st.print_area_text = format_print_area(ub);
                             ui_st.print_area_err = None;
                         }
@@ -2002,7 +2048,7 @@ fn draw_sheet_tab(
                         draft.print_area.is_some() || !ui_st.print_area_text.is_empty(),
                         |ui| {
                             if ui_kit::compact_button(ui, tr("清除", "Clear")).clicked() {
-                                draft.print_area = None;
+                                draft.replace_print_area(None);
                                 ui_st.print_area_text.clear();
                                 ui_st.print_area_err = None;
                             }

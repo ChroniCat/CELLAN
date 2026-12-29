@@ -8045,8 +8045,8 @@ mod tests {
                 kind: cf::CfKind::Bar {
                     color: [80, 140, 220],
                     neg_color: None,
-                    min: cf::Cfvo { kind: cf::CfvoKind::Num, val: 0.0, formula: String::new() },
-                    max: cf::Cfvo { kind: cf::CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1".into() },
+                    min: cf::Cfvo { exclusive: false, kind: cf::CfvoKind::Num, val: 0.0, formula: String::new() },
+                    max: cf::Cfvo { exclusive: false, kind: cf::CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1".into() },
                     show_value: true,
                 },
             }],
@@ -8942,6 +8942,7 @@ mod tests {
                     neg_color: None,
                     min: cf::Cfvo::min(),
                     max: cf::Cfvo {
+                        exclusive: false,
                         kind: cf::CfvoKind::Formula,
                         val: 0.0,
                         formula: "=Sheet2!$A$1".into(),

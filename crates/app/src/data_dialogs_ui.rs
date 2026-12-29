@@ -466,7 +466,7 @@ fn cf_same_cfvo(
     dc: i64,
     sheet_name: &str,
 ) -> bool {
-    if v1.kind != v2.kind {
+    if v1.kind != v2.kind || v1.exclusive != v2.exclusive {
         return false;
     }
     match v1.kind {
@@ -544,7 +544,20 @@ fn cf_rules_equivalent_for_union(
             CfKind::Top { top: t1, n: n1, percent: p1, .. },
             CfKind::Top { top: t2, n: n2, percent: p2, .. },
         ) => t1 == t2 && n1 == n2 && p1 == p2,
-        (CfKind::Avg { above: a1, .. }, CfKind::Avg { above: a2, .. }) => a1 == a2,
+        (
+            CfKind::Avg {
+                above: a1,
+                equal: eq1,
+                std_dev: sd1,
+                ..
+            },
+            CfKind::Avg {
+                above: a2,
+                equal: eq2,
+                std_dev: sd2,
+                ..
+            },
+        ) => (a1, eq1, sd1) == (a2, eq2, sd2),
         (CfKind::Scale { points: p1 }, CfKind::Scale { points: p2 }) => {
             p1.len() == p2.len()
                 && p1.iter().zip(p2.iter()).all(|((v1, c1), (v2, c2))| {
@@ -1058,6 +1071,7 @@ fn hash_dxf_canonical<H: std::hash::Hasher>(dxf: Option<&sheetcore::cf::Dxf>, h:
 fn hash_cfvo_sig<H: std::hash::Hasher>(v: &sheetcore::cf::Cfvo, h: &mut H) {
     use std::hash::Hash;
     std::mem::discriminant(&v.kind).hash(h);
+    v.exclusive.hash(h);
     if v.kind == sheetcore::cf::CfvoKind::Formula {
         hash_formula_skeleton(&v.formula, h);
     }
@@ -1094,8 +1108,15 @@ fn cf_rule_union_sig(
         CfKind::Errors { error, .. } => error.hash(&mut h),
         CfKind::Expr { formula, .. } => hash_formula_skeleton(formula, &mut h),
         CfKind::Dup { unique, .. } => unique.hash(&mut h),
-        CfKind::Top { top, n, percent, .. } => (top, n, percent).hash(&mut h),
-        CfKind::Avg { above, .. } => above.hash(&mut h),
+        CfKind::Top {
+            top, n, percent, ..
+        } => (top, n, percent).hash(&mut h),
+        CfKind::Avg {
+            above,
+            equal,
+            std_dev,
+            ..
+        } => (above, equal, std_dev).hash(&mut h),
         CfKind::Scale { points } => {
             points.len().hash(&mut h);
             for (v, c) in points {
@@ -1836,8 +1857,19 @@ pub(crate) fn describe_cf_kind(kind: &sheetcore::cf::CfKind) -> String {
                 format!("{dir} {n}")
             }
         }
-        CfKind::Avg { above, .. } => {
-            if *above { "Above Average" } else { "Below Average" }.into()
+        CfKind::Avg {
+            above,
+            equal,
+            std_dev,
+            ..
+        } => {
+            let dir = if *above { "Above" } else { "Below" };
+            let eq = if *equal { " or Equal to" } else { "" };
+            if *std_dev == 0 {
+                format!("{dir}{eq} Average")
+            } else {
+                format!("{dir}{eq} Average by {std_dev} Std. Dev.")
+            }
         }
         CfKind::Expr { formula, .. } => format!("Formula: {formula}"),
         CfKind::Scale { points } => format!("{}-Color Scale", points.len()),

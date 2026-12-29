@@ -2085,7 +2085,7 @@ mod tests {
             CfKind::Errors { error: true, dxf: 0 },
             CfKind::Dup { unique: false, dxf: 0 },
             CfKind::Top { top: true, n: 10, percent: false, dxf: 0 },
-            CfKind::Avg { above: true, dxf: 0 },
+            CfKind::Avg { above: true, equal: false, std_dev: 0, dxf: 0 },
             CfKind::Scale {
                 points: vec![(Cfvo::min(), [255, 0, 0]), (Cfvo::max(), [0, 255, 0])],
             },

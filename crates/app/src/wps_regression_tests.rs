@@ -9792,3 +9792,188 @@ fn autosum_protected_sheet_allows_locked_source_into_unlocked_dest_and_blocks_lo
     assert_eq!(app_deps.wb.sheet(0).formula_of(5, 0), None);
     assert!(app_deps.status.contains("依赖图"), "status={}", app_deps.status);
 }
+
+#[test]
+fn scenario_1286_adding_then_undoing_only_the_new_item_preserves_unmodified_records() {
+    use crate::audit_history_tests as h;
+    use sheetcore::{
+        fixups::{read_part_file, write_parts},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("scenario-1286");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _guard = env.chinese_controls();
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    let part = "xl/worksheets/sheet1.xml";
+    for n in [1, 32, 33] {
+        let path = env.path(&format!("scenario-{n}.xlsx"));
+        xlsx::save_atomic(&path, &sheetcore::Workbook::new_blank()).unwrap();
+        let inputs = (1..=n)
+            .map(|i| format!("<inputCells r='B{i}' val='44'/>"))
+            .collect::<String>();
+        let orig = format!("<scenario name='Old'>{inputs}</scenario>");
+        let meta = "<scenario name='Meta' v:desc='Saved'><inputCells r='C2' val='21' numFmtId='2' v:link='P54'/><v:note/></scenario>";
+        let body = format!(
+            concat!(
+                "<worksheet xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main' ",
+                "xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' xmlns:v='urn:vendor' mc:Ignorable='v'>",
+                "<sheetData><row r='1'><c r='A1'><v>11</v></c></row></sheetData><scenarios>{}{}</scenarios></worksheet>"
+            ),
+            orig, meta
+        );
+        write_parts(&path, &[(part.into(), body.into_bytes())]).unwrap();
+        let check = |len| {
+            let data = String::from_utf8(read_part_file(&path, part).unwrap()).unwrap();
+            assert!(
+                data.contains(&orig) && data.contains(meta),
+                "old records at count={n} len={len}"
+            );
+            let b = xlsx::load(&path).unwrap();
+            assert_eq!(b.sheet(0).scenarios.len(), len);
+            assert_eq!(data.contains("Projection"), len == 3);
+        };
+        check(2);
+        let mut a = h::open(&path, "Synthetic");
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        let history = a.undo.depth();
+        a.ribbon_action("ScenarioManager", &ctx);
+        a.dialogs.what_if.scen_name = "Projection".into();
+        fn label(s: &egui::Shape) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t)
+                    if ["添加", "Add"]
+                        .iter()
+                        .any(|l| t.galley.text().trim().starts_with(l)) =>
+                {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(label),
+                _ => None,
+            }
+        }
+        let draw = |a: &mut SheetApp, events| {
+            compact_dialog_frame(
+                a,
+                &ctx,
+                SheetApp::scenario_window,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1520., 1100.)),
+                events,
+            )
+        };
+        for _ in 0..6 {
+            let _ = draw(&mut a, vec![]);
+        }
+        let pos = draw(&mut a, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| label(&s.shape))
+            .unwrap();
+        let _ = draw(&mut a, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = draw(
+                &mut a,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        assert_eq!(a.wb.sheet(0).scenarios.len(), 3);
+        h::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check(3);
+        assert!(a.apply_undo(false));
+        assert_eq!(a.wb.sheet(0).scenarios.len(), 2);
+        h::save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check(2);
+    }
+}
+
+#[test]
+fn saved_1295_shape_order_follows_explicit_front_then_undo_and_redo() {
+    use crate::test_env::FixtureSheets;
+    use crate::{audit_history_tests as h, shape_ui::ShapeQuickAction};
+    use sheetcore::{
+        Workbook,
+        textbox::{ShapeKind, TextBox},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("shape-1295");
+    env.sc("SC_AUTO_SHARE", "0");
+    for saved in [false, true] {
+        let path = env.path(&format!("z-{saved}.xlsx"));
+        let mut w = Workbook::new_blank();
+        let shapes = || {
+            [2u32, 3]
+                .map(|id| TextBox {
+                    id,
+                    name: format!("T{id}"),
+                    kind: ShapeKind::Rect,
+                    from: (1, 0, 1, 0),
+                    to: (4, 0, 4, 0),
+                    fill: Some(if id == 2 {
+                        [140, 50, 30]
+                    } else {
+                        [30, 70, 200]
+                    }),
+                    text: format!("item{id}"),
+                    ..Default::default()
+                })
+                .to_vec()
+        };
+        if saved {
+            w.fixture_sheet_mut(0).textboxes = shapes();
+            w.fixture_sheet_mut(0).textboxes_dirty = true;
+        }
+        xlsx::save_atomic(&path, &w).unwrap();
+        let mut a = h::open(&path, "Synthetic");
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        if !saved {
+            // This half only prepares new in-memory shapes. Test the actual order command both ways.
+            a.wb.fixture_sheet_mut(0).textboxes = shapes();
+            a.wb.fixture_sheet_mut(0).textboxes_dirty = true;
+        }
+        let order = |b: &Workbook| {
+            b.sheet(0)
+                .textboxes
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&a.wb), ["T2", "T3"]);
+        let history = a.undo.depth();
+        a.tb_select_single(Some(0));
+        a.tb_apply_quick_action(ShapeQuickAction::BringToFront);
+        assert_eq!(a.undo.depth().0, history.0 + 1);
+        for (i, want) in [["T3", "T2"], ["T2", "T3"], ["T3", "T2"]]
+            .into_iter()
+            .enumerate()
+        {
+            if i != 0 {
+                assert!(a.apply_undo(i == 2));
+            }
+            assert_eq!(order(&a.wb), want);
+            h::save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            assert_eq!(order(&xlsx::load(&path).unwrap()), want);
+        }
+    }
+}

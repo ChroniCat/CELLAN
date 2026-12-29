@@ -2832,6 +2832,9 @@ fn compatibility_issues(wb: &Workbook, include_reports: bool) -> Vec<String> {
     if has_watermark {
         warns.push("页面水印在旧版 .xls 中不支持，将被丢弃".into());
     }
+    if wb.sheets.iter().any(|s| s.page.print_areas().len() > 1) {
+        warns.push("旧版 .xls 写入器只保留首段打印区域。请另存为 .xlsx 以保留多段区域。".into());
+    }
     if !crate::xls_print_names::can_write(wb) {
         warns.push("超出 .xls 行列范围（65536 行 / 256 列）的打印区域或重复标题行/列在原生 .xls 写入器中不会被保留".into());
     }

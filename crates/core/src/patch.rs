@@ -544,7 +544,7 @@ fn range_sqref(r: &(u32, u32, u32, u32)) -> String {
 
 fn cfvo_xml(c: &crate::cf::Cfvo, formula_names: &crate::FormulaNames) -> String {
     use crate::cf::CfvoKind;
-    match c.kind {
+    let mut xml = match c.kind {
         CfvoKind::Min => "<cfvo type=\"min\"/>".to_string(),
         CfvoKind::Max => "<cfvo type=\"max\"/>".to_string(),
         CfvoKind::Formula => {
@@ -552,7 +552,11 @@ fn cfvo_xml(c: &crate::cf::Cfvo, formula_names: &crate::FormulaNames) -> String 
             format!("<cfvo type=\"formula\" val=\"{}\"/>", crate::xml_text::attr(&f))
         }
         _ => format!("<cfvo type=\"{}\" val=\"{}\"/>", c.type_name(), crate::model::format_number(c.val)),
+    };
+    if c.exclusive {
+        xml.insert_str(5, " gte=\"0\"");
     }
+    xml
 }
 
 /// 按 Excel 的 priority 语义写出：priority 原样保留（0 的补号），
@@ -702,11 +706,23 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                         if *percent { 1 } else { 0 }
                     ));
                 }
-                CfKind::Avg { above, dxf } => {
+                CfKind::Avg {
+                    above,
+                    dxf,
+                    equal,
+                    std_dev,
+                } => {
                     out.push_str(&format!(
-                        "<cfRule type=\"aboveAverage\" dxfId=\"{dxf}\" priority=\"{prio}\" aboveAverage=\"{}\"{stop}/>",
-                        if *above { 1 } else { 0 }
+                        "<cfRule type=\"aboveAverage\" dxfId=\"{dxf}\" priority=\"{prio}\" aboveAverage=\"{}\"",
+                        u8::from(*above)
                     ));
+                    if *equal {
+                        out.push_str(" equalAverage=\"1\"");
+                    }
+                    if *std_dev != 0 {
+                        out.push_str(&format!(" stdDev=\"{std_dev}\""));
+                    }
+                    out.push_str(&format!("{stop}/>"));
                 }
                 CfKind::Expr { formula, dxf } => {
                     let f = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
@@ -2790,7 +2806,7 @@ pub(crate) const X14_NS: &str = "http://schemas.microsoft.com/office/spreadsheet
 /// 不将工作表转换为 DOM；大表只扫描网格两侧的元数据，并将区间还原到原文。
 fn scan_worksheet_extensions<'a>(
     xml: &'a str,
-    mut visit: impl FnMut(&str, &str, &quick_xml::NsReader<&[u8]>) -> Result<()>,
+    mut visit: impl FnMut(&str, &str, &quick_xml::NsReader<&[u8]>, usize) -> Result<()>,
 ) -> Result<WorksheetExtensions<'a>> {
     use quick_xml::{NsReader, name::ResolveResult};
 
@@ -2860,7 +2876,12 @@ fn scan_worksheet_extensions<'a>(
                                     if x14 && payload.is_none() {
                                         let local = t.local_name().as_ref().to_owned();
                                         if paired {
-                                            visit(uri.as_deref().unwrap_or(""), &local, &reader)?;
+                                            visit(
+                                                uri.as_deref().unwrap_or(""),
+                                                &local,
+                                                &reader,
+                                                original(reader.buffer_position()),
+                                            )?;
                                         }
                                         payload = Some(local);
                                     } else {
@@ -2900,7 +2921,35 @@ fn scan_worksheet_extensions<'a>(
 }
 
 fn worksheet_extensions(xml: &str) -> Result<WorksheetExtensions<'_>> {
-    scan_worksheet_extensions(xml, |_, _, _| Ok(()))
+    scan_worksheet_extensions(xml, |_, _, _, _| Ok(()))
+}
+
+/// Slot offsets refer to the original metadata shell, including its BOM
+/// and the possibly skipped worksheet grid. Never parse an unbound fragment.
+pub(crate) fn visit_x14_slots(
+    xml: &str,
+    extension_uri: &str,
+    payload: &str,
+    mut read: impl FnMut(quick_xml::NsReader<&[u8]>, usize) -> Result<()>,
+) -> Result<()> {
+    let found = scan_worksheet_extensions(xml, |uri, name, reader, at| {
+        if uri.eq_ignore_ascii_case(extension_uri) && name == payload {
+            read(reader.clone(), at)?;
+        }
+        Ok(())
+    })?;
+    let mut matches = found.items.iter().filter(|(_, item)| {
+        item.uri
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(extension_uri))
+    });
+    if let Some((_, item)) = matches.next() {
+        anyhow::ensure!(
+            matches.next().is_none() && !item.unknown && item.payload.as_deref() == Some(payload),
+            "工作表 {payload} 扩展不能唯一定位，已保留原件"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn visit_x14_extension(
@@ -2909,7 +2958,7 @@ pub(crate) fn visit_x14_extension(
     payload: &str,
     mut read: impl FnMut(quick_xml::NsReader<&[u8]>) -> Result<()>,
 ) -> Result<()> {
-    scan_worksheet_extensions(xml, |uri, name, reader| {
+    scan_worksheet_extensions(xml, |uri, name, reader, _| {
         if uri.eq_ignore_ascii_case(extension_uri) && name == payload {
             // 克隆的是元数据切片的游标和命名空间绑定，不复制表数据。
             read(reader.clone())?;
@@ -4737,21 +4786,47 @@ pub fn set_page_xml(xml: &str, ps: &crate::page::PageSetup) -> String {
 
 /// 更新 workbook.xml 里某张表的 Print_Area / Print_Titles
 pub fn set_print_names(xml: &str, sheet_index: u32, sheet_name: &str, ps: &crate::page::PageSetup) -> String {
-    let x = strip_defined_names_where(xml, |name, local, _| {
-        (name == "_xlnm.Print_Area" || name == "_xlnm.Print_Titles")
-            && (local == Some(sheet_index as usize) || local.is_none())
+    let retained = std::cell::Cell::new(false);
+    let x = strip_defined_names_where(xml, |name, local, raw| {
+        if local != Some(sheet_index as usize) {
+            return false;
+        }
+        let name = crate::lambda_optional::unprefix(name, "_xlnm.").unwrap_or(name);
+        if name.eq_ignore_ascii_case("Print_Area") {
+            // Do not flatten an unchanged union or convert an unknown expression to
+            // a guessed rectangle just because margins or orientation changed.
+            let source = crate::page::print_area_list(raw, Some(sheet_name));
+            if source.as_deref() == Some(ps.print_areas())
+                || (source.is_none() && ps.print_area.is_none())
+            {
+                retained.set(true);
+                return false;
+            }
+            return true;
+        }
+        name.eq_ignore_ascii_case("Print_Titles")
     });
     let quoted = format!("'{}'", sheet_name.replace('\'', "''"));
     let pfx = workbook_ns_prefix(&x);
     let mut defs = String::new();
-    if let Some((r1, c1, r2, c2)) = ps.print_area {
+    if !retained.get() && ps.print_area.is_some() {
+        let mut parts = String::new();
+        for &(r1, c1, r2, c2) in ps.print_areas() {
+            if !parts.is_empty() {
+                parts.push(',');
+            }
+            parts.push_str(&format!(
+                "{}!${}${}:${}${}",
+                quoted,
+                crate::model::col_label(c1),
+                r1 + 1,
+                crate::model::col_label(c2),
+                r2 + 1
+            ));
+        }
         defs.push_str(&format!(
-            "<{pfx}definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheet_index}\">{}!${}${}:${}${}</{pfx}definedName>",
-            crate::xml_text::text(&quoted),
-            crate::model::col_label(c1),
-            r1 + 1,
-            crate::model::col_label(c2),
-            r2 + 1
+            "<{pfx}definedName name=\"_xlnm.Print_Area\" localSheetId=\"{sheet_index}\">{}</{pfx}definedName>",
+            crate::xml_text::text(&parts)
         ));
     }
     let mut titles = Vec::new();
@@ -5659,7 +5734,7 @@ fn workbook_insert_at(xml: &str, root: roxmltree::Node<'_, '_>, names: bool) -> 
 }
 
 /// 按命名空间感知方式移除满足条件的 `<definedName>` / `<x:definedName>` 元素。
-fn strip_defined_names_where(
+pub(crate) fn strip_defined_names_where(
     xml: &str,
     pred: impl Fn(&str, Option<usize>, &str) -> bool,
 ) -> String {
@@ -6434,6 +6509,99 @@ pub(crate) fn restore_scenarios(path: &std::path::Path, wb: &crate::model::Workb
         crate::scenarios::edit_scenarios(xml, &sheet.scenarios, &sheet.scenario_settings))
 }
 
+// Called through transform_worksheet(metadata_only): no DOM of the large grid.
+// Existing records keep their own flags, unknown attributes and text spelling.
+// Only new coordinates get the application's ordinary pair of ignore flags.
+pub(crate) fn edit_ignored_errors(xml: &str, cells: &[(u32, u32)]) -> Result<String> {
+    use crate::xml_scope::UnqualifiedAttrs;
+    if !xml.contains("ignoredErrors") {
+        return Ok(set_ignored_errors(xml, cells));
+    }
+    let doc = roxmltree::Document::parse(xml)?;
+    let root = doc.root_element();
+    let native = |n: roxmltree::Node, k: &str| {
+        n.is_element()
+            && n.tag_name().namespace() == root.tag_name().namespace()
+            && n.tag_name().name() == k
+    };
+    let mut groups = root.children().filter(|n| native(*n, "ignoredErrors"));
+    let Some(group) = groups.next() else {
+        return Ok(set_ignored_errors(xml, cells));
+    };
+    anyhow::ensure!(groups.next().is_none(), "原表含多组忽略标记，无法确认归属");
+    let live: std::collections::HashSet<_> = cells.iter().copied().collect();
+    let mut additions = live.clone();
+    let mut edits = Vec::new();
+    let mut slot = open_tag_end(xml, group.range().start).context("原表忽略标记未闭合")? + 1;
+    let mut retained = false;
+    let mut points = Vec::new();
+    for record in group.children().filter(|n| native(*n, "ignoredError")) {
+        slot = record.range().end;
+        let Some(list) = record.unqualified_attr_node("sqref") else {
+            retained = true;
+            continue;
+        };
+        let mut keep = Vec::new();
+        let mut changed = false;
+        for token in list.value().split_whitespace() {
+            points.clear();
+            let small = crate::merges::ignored_token(token, &mut points);
+            let mut complete = true;
+            for k in &points {
+                additions.remove(k);
+                complete &= live.contains(k);
+            }
+            if complete {
+                keep.push(token.to_owned());
+            } else if small {
+                changed = true;
+                keep.extend(
+                    points
+                        .iter()
+                        .filter(|k| live.contains(*k))
+                        .map(|&(r, c)| crate::model::cell_name(r, c)),
+                );
+            } else {
+                anyhow::bail!("原表有大范围忽略标记，无法只凭首格推断移除范围，请保留该范围后重试");
+            }
+        }
+        if changed && keep.is_empty() {
+            edits.push((record.range(), String::new()));
+        } else {
+            retained = true;
+            if changed {
+                edits.push((list.range_value(), crate::xml_text::text(&keep.join(" "))));
+            }
+        }
+    }
+    if !additions.is_empty() {
+        let mut new: Vec<_> = additions.into_iter().collect();
+        new.sort_unstable();
+        let refs = new
+            .into_iter()
+            .map(|(r, c)| crate::model::cell_name(r, c))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pfx = crate::xml_scope::tag_prefix(&xml[group.range()]);
+        let entry =
+            format!(r#"<{pfx}ignoredError sqref="{refs}" evalError="1" numberStoredAsText="1"/>"#);
+        if xml[group.range()].ends_with("/>") {
+            let end = group.range().end;
+            edits.push((end - 2..end, format!(">{entry}</{pfx}ignoredErrors>")));
+        } else {
+            edits.push((slot..slot, entry));
+        }
+    } else if !retained
+        && !group
+            .children()
+            .any(|n| n.is_element() && !native(n, "ignoredError"))
+    {
+        edits.clear();
+        edits.push((group.range(), String::new()));
+    }
+    crate::xml_scope::edited_fragment(xml, 0..xml.len(), edits)
+}
+
 /// 保存收尾：把忽略错误列表写回各表
 pub fn apply_ignored_errors(path: &std::path::Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     if !wb.sheets.iter().any(|s| s.ignored_errors_dirty) {
@@ -6454,7 +6622,7 @@ pub fn apply_ignored_errors(path: &std::path::Path, wb: &crate::model::Workbook)
     if map.is_empty() {
         return Ok(());
     }
-    rewrite_sheet_metadata(path, &map, |xml, cells| Ok(set_ignored_errors(xml, cells)))
+    rewrite_sheet_metadata(path, &map, |xml, cells| edit_ignored_errors(xml, cells))
 }
 
 /// 保存收尾：把列宽/行高/隐藏状态补进 sheet XML
@@ -7045,8 +7213,170 @@ pub fn apply_workbook_protection(
     Ok(())
 }
 
-/// 页面设置写回：严格按 OOXML Schema 顺序写回 printOptions / pageMargins / pageSetup / headerFooter / rowBreaks / colBreaks，支持 `<x:worksheet>` 前缀
+/// Scope the small break group with its worksheet opener so inherited and shadowed
+/// namespace bindings survive. Never parse the cell grid as a DOM.
+fn visit_break_groups(
+    xml: &str,
+    mut inspect: impl FnMut(usize, &str, roxmltree::Node<'_, '_>) -> Result<()>,
+) -> Result<()> {
+    if !xml.contains("rowBreaks") && !xml.contains("colBreaks") {
+        return Ok(());
+    }
+    let grid = if xml.len() >= 64 * 1024 {
+        worksheet_grid(xml)?.map_or(0..0, |(body, _)| body)
+    } else {
+        0..0
+    };
+    let compact;
+    let view = if grid.is_empty() {
+        xml
+    } else {
+        compact = [&xml[..grid.start], &xml[grid.end..]].concat();
+        &compact
+    };
+    let input = view.trim_start_matches('\u{feff}');
+    let mut reader = Reader::from_str(input);
+    let mut root = "";
+    let mut seen = [false; 2];
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event()?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(e) if root.is_empty() => {
+                anyhow::ensure!(e.local_name().as_ref() == "worksheet", "缺少分页所属工作表");
+                root = &input[start..reader.buffer_position() as usize];
+            }
+            Event::Start(e) | Event::Empty(e) if !root.is_empty() => {
+                let group = match e.local_name().as_ref() {
+                    "rowBreaks" => Some(0),
+                    "colBreaks" => Some(1),
+                    _ => None,
+                };
+                if !empty {
+                    reader.read_to_end(e.name())?;
+                }
+                if let Some(i) = group {
+                    let raw = &input[start..reader.buffer_position() as usize];
+                    let wrapped = format!("{root}{raw}</{}>", crate::xml_scope::tag_qname(root));
+                    let doc = roxmltree::Document::parse(&wrapped)?;
+                    let wrapper = doc.root_element();
+                    let node = wrapper.first_element_child().context("缺少分页列表")?;
+                    if node.tag_name().namespace() == wrapper.tag_name().namespace() {
+                        anyhow::ensure!(!seen[i], "同一方向存在多个分页列表，不能覆盖");
+                        seen[i] = true;
+                        inspect(i, &wrapped, node)?;
+                    }
+                }
+            }
+            Event::End(_) | Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn break_records<'a, 'i: 'a>(
+    group: roxmltree::Node<'a, 'i>,
+) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
+    group.children().filter(move |n| {
+        n.is_element()
+            && n.tag_name().name() == "brk"
+            && n.tag_name().namespace() == group.tag_name().namespace()
+    })
+}
+
+fn manual_breaks(group: roxmltree::Node<'_, '_>) -> Vec<u32> {
+    let mut ids: Vec<_> = break_records(group)
+        .filter(|n| matches!(n.unqualified_attr("man").map(str::trim), Some("1" | "true")))
+        .filter_map(|n| n.unqualified_attr("id")?.trim().parse().ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(crate) fn read_manual_breaks(xml: &str) -> [Vec<u32>; 2] {
+    let mut lists: [Vec<u32>; 2] = Default::default();
+    let _ = visit_break_groups(xml, |i, _, group| {
+        lists[i] = manual_breaks(group);
+        Ok(())
+    });
+    lists
+}
+
+fn page_break_xml(xml: &str, p: &crate::page::PageSetup, pfx: &str) -> Result<String> {
+    let mut lists: [Option<String>; 2] = Default::default();
+    let desired = [&p.row_breaks, &p.col_breaks];
+    let record = |i, prefix: &str, id| {
+        let max = if i == 0 { 16_383 } else { 1_048_575 };
+        format!(r#"<{prefix}brk id="{id}" max="{max}" man="1"/>"#)
+    };
+    visit_break_groups(xml, |i, input, group| {
+        let range = group.range();
+        let raw = &input[range.clone()];
+        let mut extra: std::collections::BTreeSet<_> = desired[i].iter().copied().collect();
+        if extra.iter().copied().eq(manual_breaks(group)) {
+            lists[i] = Some(raw.to_owned());
+            return Ok(());
+        }
+        let mut edits = Vec::new();
+        let mut total = 0;
+        let mut manual = 0;
+        for n in break_records(group) {
+            let id = n
+                .unqualified_attr("id")
+                .context("缺少分页位置")?
+                .trim()
+                .parse::<u32>()?;
+            let was_manual = matches!(n.unqualified_attr("man").map(str::trim), Some("1" | "true"));
+            if extra.remove(&id) {
+                if !was_manual {
+                    crate::xml_scope::set_number(input, n, "man", 1, &mut edits)?;
+                }
+                manual += 1;
+            } else if was_manual {
+                edits.push((n.range(), String::new()));
+                continue;
+            }
+            total += 1;
+        }
+        let n_new = i64::try_from(extra.len())?;
+        crate::xml_scope::set_number(input, group, "count", total + n_new, &mut edits)?;
+        crate::xml_scope::set_number(input, group, "manualBreakCount", manual + n_new, &mut edits)?;
+        let mut inner = crate::xml_scope::edited_fragment(input, range, edits)?;
+        if !extra.is_empty() {
+            let prefix = crate::xml_scope::tag_prefix(raw);
+            let additions: String = extra.into_iter().map(|id| record(i, prefix, id)).collect();
+            inner = append_to_range(&inner, 0..inner.len(), &additions)?;
+        }
+        lists[i] = Some(inner);
+        Ok(())
+    })?;
+    let mut out = String::new();
+    for (i, name) in ["rowBreaks", "colBreaks"].into_iter().enumerate() {
+        if let Some(raw) = &lists[i] {
+            out.push_str(raw);
+        } else if !desired[i].is_empty() {
+            let count = desired[i].len();
+            out.push_str(&format!(
+                r#"<{pfx}{name} count="{count}" manualBreakCount="{count}">"#
+            ));
+            for &id in desired[i] {
+                out.push_str(&record(i, pfx, id));
+            }
+            out.push_str(&format!("</{pfx}{name}>"));
+        }
+    }
+    Ok(out)
+}
+
 pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
+    try_set_page_setup(xml, p).unwrap_or_else(|_| xml.to_owned())
+}
+
+/// Production callers must report an ambiguous break list instead of replacing it.
+pub(crate) fn try_set_page_setup(xml: &str, p: &crate::page::PageSetup) -> Result<String> {
     let pfx = worksheet_root_prefix(xml);
     let mut x = xml.to_string();
     for tag in ["printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks"] {
@@ -7054,7 +7384,7 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
     }
     let page_setup_el = page_setup_attrs_xml(p);
     let hf_el = header_footer_xml(p);
-    let mut raw_block = format!(
+    let raw_block = format!(
         "<printOptions gridLines=\"{}\" headings=\"{}\" horizontalCentered=\"{}\" verticalCentered=\"{}\"/>\
 <pageMargins left=\"{}\" right=\"{}\" top=\"{}\" bottom=\"{}\" header=\"{}\" footer=\"{}\"/>\
 {page_setup_el}{hf_el}",
@@ -7064,29 +7394,8 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
         if p.center_v { 1 } else { 0 },
         p.margins[0], p.margins[1], p.margins[2], p.margins[3], p.margins[4], p.margins[5],
     );
-    if !p.row_breaks.is_empty() {
-        raw_block.push_str(&format!(
-            "<rowBreaks count=\"{}\" manualBreakCount=\"{}\">",
-            p.row_breaks.len(),
-            p.row_breaks.len()
-        ));
-        for r in &p.row_breaks {
-            raw_block.push_str(&format!("<brk id=\"{r}\" max=\"16383\" man=\"1\"/>"));
-        }
-        raw_block.push_str("</rowBreaks>");
-    }
-    if !p.col_breaks.is_empty() {
-        raw_block.push_str(&format!(
-            "<colBreaks count=\"{}\" manualBreakCount=\"{}\">",
-            p.col_breaks.len(),
-            p.col_breaks.len()
-        ));
-        for c in &p.col_breaks {
-            raw_block.push_str(&format!("<brk id=\"{c}\" max=\"1048575\" man=\"1\"/>"));
-        }
-        raw_block.push_str("</colBreaks>");
-    }
-    let block = apply_xml_prefix(&raw_block, pfx);
+    let mut block = apply_xml_prefix(&raw_block, pfx);
+    block.push_str(&page_break_xml(xml, p, pfx)?);
     // fitToPage 由 sheetPr/pageSetUpPr 控制；不关掉的话 Excel 会忽略 scale
     let fit_flag = if p.fit_to_page { "1" } else { "0" };
     let sp_open = format!("<{pfx}sheetPr");
@@ -7169,7 +7478,7 @@ pub fn set_page_setup(xml: &str, p: &crate::page::PageSetup) -> String {
     ];
     let at = find_worksheet_insert_pos(&x, pfx, AFTER_PAGE_SETUP);
     x.insert_str(at, &block);
-    x
+    Ok(x)
 }
 
 /// 保存收尾：只给改过页面设置的表写回（含工作簿级 Print_Area / Print_Titles 定义名称）
@@ -7188,7 +7497,7 @@ pub fn apply_page_setup(path: &std::path::Path, wb: &crate::model::Workbook) -> 
         }
     }
     if !map.is_empty() {
-        rewrite_sheet_metadata(path, &map, |xml, p| Ok(set_page_setup(xml, p)))?;
+        rewrite_sheet_metadata(path, &map, |xml, p| try_set_page_setup(xml, p))?;
     }
     if let Some(wb_bytes) = stage_read_part(path, "xl/workbook.xml") {
         let wb_xml = crate::xlsx::patch_xml_text(&wb_bytes, "xl/workbook.xml")?;

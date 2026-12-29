@@ -81,9 +81,19 @@ pub enum CfvoKind {
     Formula,
 }
 
+// The JSON of the rule is part of the room format-sort snapshot. Keep
+// unchanged defaults byte-identical to older clients, but distinguish each
+// newly supported non-default threshold in the comparison.
+fn default_bound<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 /// 一个阈值：类型 + 数值（公式型把原文放在 formula）
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Cfvo {
+    /// OOXML gte="0" at an icon threshold; absent gte is inclusive.
+    #[serde(default, skip_serializing_if = "default_bound")]
+    pub exclusive: bool,
     pub kind: CfvoKind,
     pub val: f64,
     pub formula: String,
@@ -91,8 +101,14 @@ pub struct Cfvo {
 
 impl PartialEq for Cfvo {
     fn eq(&self, other: &Self) -> bool {
-        let Self { kind, val, formula } = self;
-        *kind == other.kind
+        let Self {
+            kind,
+            val,
+            formula,
+            exclusive,
+        } = self;
+        *exclusive == other.exclusive
+            && *kind == other.kind
             && (*val == other.val || (val.is_nan() && other.val.is_nan()))
             && *formula == other.formula
     }
@@ -100,13 +116,23 @@ impl PartialEq for Cfvo {
 
 impl Default for Cfvo {
     fn default() -> Self {
-        Cfvo { kind: CfvoKind::Min, val: 0.0, formula: String::new() }
+        Cfvo {
+            exclusive: false,
+            kind: CfvoKind::Min,
+            val: 0.0,
+            formula: String::new(),
+        }
     }
 }
 
 impl Cfvo {
     pub fn new(kind: CfvoKind, val: f64) -> Self {
-        Cfvo { kind, val, formula: String::new() }
+        Cfvo {
+            exclusive: false,
+            kind,
+            val,
+            formula: String::new(),
+        }
     }
     pub fn min() -> Self {
         Cfvo::new(CfvoKind::Min, 0.0)
@@ -123,7 +149,12 @@ impl Cfvo {
             "formula" => CfvoKind::Formula,
             _ => CfvoKind::Min,
         };
-        Cfvo { kind, val: val.unwrap_or(0.0), formula: String::new() }
+        Cfvo {
+            exclusive: false,
+            kind,
+            val: val.unwrap_or(0.0),
+            formula: String::new(),
+        }
     }
     pub fn type_name(&self) -> &'static str {
         match self.kind {
@@ -393,7 +424,14 @@ pub enum CfKind {
     Errors { error: bool, dxf: usize },
     Dup { unique: bool, dxf: usize },
     Top { top: bool, n: u32, percent: bool, dxf: usize },
-    Avg { above: bool, dxf: usize },
+    Avg {
+        above: bool,
+        dxf: usize,
+        #[serde(default, skip_serializing_if = "default_bound")]
+        equal: bool,
+        #[serde(default, skip_serializing_if = "default_bound")]
+        std_dev: i32,
+    },
     Expr { formula: String, dxf: usize },
     Scale { points: Vec<(Cfvo, [u8; 3])> },
     Bar {
@@ -581,8 +619,19 @@ impl CfKind {
                     format!("{dir} {n} 项")
                 }
             }
-            CfKind::Avg { above, .. } => {
-                if *above { "高于平均值".into() } else { "低于平均值".into() }
+            CfKind::Avg {
+                above,
+                equal,
+                std_dev,
+                ..
+            } => {
+                let dir = if *above { "高于" } else { "低于" };
+                let eq = if *equal { "或等于" } else { "" };
+                if *std_dev == 0 {
+                    format!("{dir}{eq}平均值")
+                } else {
+                    format!("{dir}{eq}平均值 {std_dev} 个标准差")
+                }
             }
             CfKind::Expr { formula, .. } => format!("公式 {formula}"),
             CfKind::Scale { points } => format!("{}色阶", points.len()),
@@ -1028,6 +1077,7 @@ pub struct CfStats {
     pub ranges: HashMap<usize, (f64, f64)>,
     /// 平均/计数用于 avg、top 规则
     pub averages: HashMap<usize, f64>,
+    deviations: HashMap<usize, f64>,
     pub counts: HashMap<usize, usize>,
     /// 每个块的数值升序（百分位规则小表时保留；按块包 `Arc` 避免后台刷新向 UI 线程深拷贝）
     pub sorted: HashMap<usize, std::sync::Arc<Vec<f64>>>,
@@ -1113,6 +1163,7 @@ impl CfStats {
             dup_slice_cache: HashMap::new(),
             ranges: self.ranges.clone(),
             averages: self.averages.clone(),
+            deviations: self.deviations.clone(),
             counts: self.counts.clone(),
             sorted: self.sorted.clone(),
             percentiles: self.percentiles.clone(),
@@ -1151,6 +1202,7 @@ impl CfStats {
         }
         self.ranges == other.ranges
             && self.averages == other.averages
+            && self.deviations == other.deviations
             && self.counts == other.counts
             && arc_map_eq(&self.sorted, &other.sorted)
             && self.percentiles == other.percentiles
@@ -1181,6 +1233,7 @@ impl PartialEq for PageSlice {
 #[derive(Clone, Debug, PartialEq)]
 struct BlockInputs {
     numeric: bool,
+    deviation: bool,
     percentile_bits: Vec<u64>,
     top_specs: Vec<(usize, bool, u32, bool)>,
     duplicates: bool,
@@ -1195,6 +1248,13 @@ fn top_rank_k(len: usize, n: u32, percent: bool) -> usize {
         (n as usize).max(1)
     }
     .min(len)
+}
+
+fn needs_deviation(block: &CfBlock) -> bool {
+    block
+        .rules
+        .iter()
+        .any(|r| matches!(&r.kind, CfKind::Avg { std_dev, .. } if *std_dev != 0))
 }
 
 fn requirements(block: &CfBlock) -> (bool, Vec<u64>, Vec<(usize, bool, u32, bool)>, bool) {
@@ -1315,6 +1375,7 @@ fn block_inputs_match_def(block: &CfBlock, prev: &BlockInputs) -> bool {
         }
     }
     if prev.numeric != numeric
+        || prev.deviation != needs_deviation(block)
         || prev.duplicates != duplicates
         || prev.top_specs.len() != top_idx
         || (pct_idx == 0 && !prev.percentile_bits.is_empty())
@@ -1441,6 +1502,7 @@ enum PlannedBlockAction {
     Replace {
         range: Option<(f64, f64)>,
         avg: Option<f64>,
+        deviation: Option<f64>,
         count: Option<usize>,
         sorted: Option<std::sync::Arc<Vec<f64>>>,
         percentiles: Vec<(u64, f64)>,
@@ -1502,6 +1564,7 @@ fn prepare_refresh_stats(
         }
         inputs.push(BlockInputs {
             numeric,
+            deviation: needs_deviation(block),
             percentile_bits,
             top_specs,
             duplicates,
@@ -1677,6 +1740,7 @@ where
 fn clear_block_stats(into: &mut CfStats, bi: usize) {
     into.ranges.remove(&bi);
     into.averages.remove(&bi);
+    into.deviations.remove(&bi);
     into.counts.remove(&bi);
     into.sorted.remove(&bi);
     into.percentiles.retain(|&(b, _), _| b != bi);
@@ -1786,6 +1850,8 @@ fn plan_stats_with_slices(
         let mut max = f64::NEG_INFINITY;
         let mut sum = 0.0;
         let mut n = 0usize;
+        let want_deviation = needs_deviation(block);
+        let (mut running_mean, mut m2) = (0.0f64, 0.0f64);
         let mut vals: Vec<f64> = Vec::new();
         let mut planned_dup = PlannedDup::Clear;
 
@@ -1918,7 +1984,7 @@ fn plan_stats_with_slices(
         }
 
         // 2. Numeric & fallback multi-range evaluation
-        if disjoint && needs_num && !needs_sort && !needs_top {
+        if disjoint && needs_num && !needs_sort && !needs_top && !want_deviation {
             let mut consume_slice = |slice: &PageSlice| -> bool {
                 if is_cancelled(cancel) {
                     return false;
@@ -1974,6 +2040,11 @@ fn plan_stats_with_slices(
                     max = max.max(v);
                     sum += v;
                     n += 1;
+                    if want_deviation {
+                        let delta = v - running_mean;
+                        running_mean += delta / (n as f64);
+                        m2 += delta * (v - running_mean);
+                    }
                     if collect_vals {
                         vals.push(v);
                     }
@@ -2040,6 +2111,7 @@ fn plan_stats_with_slices(
 
         let mut range = None;
         let mut avg = None;
+        let mut deviation = None;
         let mut count = None;
         let mut sorted = None;
         let mut percentiles = Vec::new();
@@ -2048,6 +2120,9 @@ fn plan_stats_with_slices(
             if n > 0 {
                 range = Some((min, max));
                 avg = Some(sum / n as f64);
+                if want_deviation {
+                    deviation = Some((m2.max(0.0) / n as f64).sqrt());
+                }
             }
             count = Some(n);
             if !vals.is_empty() {
@@ -2093,6 +2168,7 @@ fn plan_stats_with_slices(
             PlannedBlockAction::Replace {
                 range,
                 avg,
+                deviation,
                 count,
                 sorted,
                 percentiles,
@@ -2116,6 +2192,7 @@ fn commit_planned_stats(into: &mut CfStats, plan: PlannedStats) {
     if plan.reset_all {
         into.ranges.clear();
         into.averages.clear();
+        into.deviations.clear();
         into.counts.clear();
         into.sorted.clear();
         into.percentiles.clear();
@@ -2145,6 +2222,7 @@ fn commit_planned_stats(into: &mut CfStats, plan: PlannedStats) {
             PlannedBlockAction::Replace {
                 range,
                 avg,
+                deviation,
                 count,
                 sorted,
                 percentiles,
@@ -2154,6 +2232,7 @@ fn commit_planned_stats(into: &mut CfStats, plan: PlannedStats) {
                 if !plan.reset_all {
                     into.ranges.remove(&i);
                     into.averages.remove(&i);
+                    into.deviations.remove(&i);
                     into.counts.remove(&i);
                     into.sorted.remove(&i);
                     into.percentiles.retain(|&(b, _), _| b != i);
@@ -2217,6 +2296,9 @@ fn commit_planned_stats(into: &mut CfStats, plan: PlannedStats) {
                 }
                 if let Some(a) = avg {
                     into.averages.insert(i, a);
+                }
+                if let Some(sd) = deviation {
+                    into.deviations.insert(i, sd);
                 }
                 if let Some(c) = count {
                     into.counts.insert(i, c);
@@ -3299,9 +3381,18 @@ impl<'a> RowRules<'a> {
                         }
                     }
                 }
-                CfKind::Avg { above, dxf } => {
+                CfKind::Avg {
+                    above,
+                    dxf,
+                    equal,
+                    std_dev,
+                } => {
                     if let (Value::Number(v), Some(avg)) = (&raw, stats.averages.get(&bi)) {
-                        let ok = if *above { v > avg } else { v < avg };
+                        let width = stats.deviations.get(&bi).copied().unwrap_or_default()
+                            * f64::from(*std_dev);
+                        let boundary = if *above { avg + width } else { avg - width };
+                        let ok = (*equal && *v == boundary)
+                            || if *above { *v > boundary } else { *v < boundary };
                         if ok {
                             apply_dxf(cf, *dxf, &mut out);
                             hit = true;
@@ -3394,7 +3485,7 @@ impl<'a> RowRules<'a> {
                                     sheet,
                                     &mut eval_val,
                                 );
-                                if *v >= t {
+                                if *v > t || (!th.exclusive && *v == t) {
                                     idx = i as u8;
                                 } else {
                                     break;
@@ -4070,16 +4161,24 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                     } else if local == "cfvo" {
                         let mut ty = String::new();
                         let mut val_raw: Option<String> = None;
+                        let mut exclusive = false;
                         for a in e.attributes().flatten() {
-                            let k = a.key.as_ref();
-                            let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("val") {
-                                val_raw = Some(v);
-                            } else if k.ends_with("type") {
-                                ty = v;
+                            match a.key.as_ref() {
+                                "val" => {
+                                    val_raw = Some(crate::model::xml_unescape(&a.value.to_string()))
+                                }
+                                "type" => ty = crate::model::xml_unescape(&a.value.to_string()),
+                                "gte" => {
+                                    exclusive = matches!(
+                                        crate::model::xml_unescape(&a.value.to_string()).as_str(),
+                                        "0" | "false"
+                                    )
+                                }
+                                _ => {}
                             }
                         }
                         let mut cv = Cfvo::from_type(&ty, val_raw.as_deref().and_then(|s| s.parse::<f64>().ok()));
+                        cv.exclusive = exclusive;
                         if cv.kind == CfvoKind::Formula {
                             if let Some(raw) = val_raw {
                                 cv.formula = raw;
@@ -4127,16 +4226,24 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                     } else if local == "cfvo" {
                         let mut ty = String::new();
                         let mut val_raw: Option<String> = None;
+                        let mut exclusive = false;
                         for a in e.attributes().flatten() {
-                            let k = a.key.as_ref();
-                            let v = crate::model::xml_unescape(&a.value.to_string());
-                            if k.ends_with("val") {
-                                val_raw = Some(v);
-                            } else if k.ends_with("type") {
-                                ty = v;
+                            match a.key.as_ref() {
+                                "val" => {
+                                    val_raw = Some(crate::model::xml_unescape(&a.value.to_string()))
+                                }
+                                "type" => ty = crate::model::xml_unescape(&a.value.to_string()),
+                                "gte" => {
+                                    exclusive = matches!(
+                                        crate::model::xml_unescape(&a.value.to_string()).as_str(),
+                                        "0" | "false"
+                                    )
+                                }
+                                _ => {}
                             }
                         }
                         let mut cv = Cfvo::from_type(&ty, val_raw.as_deref().and_then(|s| s.parse::<f64>().ok()));
+                        cv.exclusive = exclusive;
                         if cv.kind == CfvoKind::Formula {
                             if let Some(raw) = val_raw {
                                 cv.formula = raw;
@@ -4281,13 +4388,24 @@ fn build_rule(
         "duplicateValues" => CfKind::Dup { unique: false, dxf },
         "uniqueValues" => CfKind::Dup { unique: true, dxf },
         "top10" => CfKind::Top {
-            top: attrs.get("bottom").map(|v| v != "1").unwrap_or(true),
+            top: !matches!(attrs.get("bottom").map(String::as_str), Some("1" | "true")),
             n: attrs.get("rank").and_then(|v| v.parse().ok()).unwrap_or(10),
-            percent: attrs.get("percent").map(|v| v == "1").unwrap_or(false),
+            percent: matches!(attrs.get("percent").map(String::as_str), Some("1" | "true")),
             dxf,
         },
         "aboveAverage" => CfKind::Avg {
-            above: attrs.get("aboveAverage").map(|v| v != "0").unwrap_or(true),
+            above: !matches!(
+                attrs.get("aboveAverage").map(String::as_str),
+                Some("0" | "false")
+            ),
+            equal: matches!(
+                attrs.get("equalAverage").map(String::as_str),
+                Some("1" | "true")
+            ),
+            std_dev: attrs
+                .get("stdDev")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default(),
             dxf,
         },
         "expression" => CfKind::Expr { formula: f0, dxf },
@@ -4749,8 +4867,24 @@ mod wave5_cf_incremental_tests {
             rules: vec![CfRule {
                 kind: CfKind::Scale {
                     points: vec![
-                        (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=$F$1".into() }, [0, 0, 0]),
-                        (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=SUM($F$1:$F$2)".into() }, [200, 200, 200]),
+                        (
+                            Cfvo {
+                                exclusive: false,
+                                kind: CfvoKind::Formula,
+                                val: 0.0,
+                                formula: "=$F$1".into(),
+                            },
+                            [0, 0, 0],
+                        ),
+                        (
+                            Cfvo {
+                                exclusive: false,
+                                kind: CfvoKind::Formula,
+                                val: 0.0,
+                                formula: "=SUM($F$1:$F$2)".into(),
+                            },
+                            [200, 200, 200],
+                        ),
                     ],
                 },
                 stop: false,
@@ -4810,8 +4944,24 @@ mod wave5_cf_incremental_tests {
             rules: vec![CfRule {
                 kind: CfKind::Scale {
                     points: vec![
-                        (Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() }, [0, 0, 0]),
-                        (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=COLUMN()*50".into() }, [200, 200, 200]),
+                        (
+                            Cfvo {
+                                exclusive: false,
+                                kind: CfvoKind::Num,
+                                val: 0.0,
+                                formula: String::new(),
+                            },
+                            [0, 0, 0],
+                        ),
+                        (
+                            Cfvo {
+                                exclusive: false,
+                                kind: CfvoKind::Formula,
+                                val: 0.0,
+                                formula: "=COLUMN()*50".into(),
+                            },
+                            [200, 200, 200],
+                        ),
                     ],
                 },
                 stop: false,
@@ -4918,8 +5068,24 @@ mod wave5_cf_incremental_tests {
                 CfRule {
                     kind: CfKind::Scale {
                         points: vec![
-                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MIN($A$1:$E$20)".into() }, [0, 0, 0]),
-                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$E$20)".into() }, [200, 200, 200]),
+                            (
+                                Cfvo {
+                                    exclusive: false,
+                                    kind: CfvoKind::Formula,
+                                    val: 0.0,
+                                    formula: "=MIN($A$1:$E$20)".into(),
+                                },
+                                [0, 0, 0],
+                            ),
+                            (
+                                Cfvo {
+                                    exclusive: false,
+                                    kind: CfvoKind::Formula,
+                                    val: 0.0,
+                                    formula: "=MAX($A$1:$E$20)".into(),
+                                },
+                                [200, 200, 200],
+                            ),
                         ],
                     },
                     stop: false,
@@ -4930,8 +5096,18 @@ mod wave5_cf_incremental_tests {
                         color: [100, 150, 200],
                         neg_color: None,
                         show_value: true,
-                        min: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MIN($A$1:$E$20)".into() },
-                        max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$E$20)*2".into() },
+                        min: Cfvo {
+                            exclusive: false,
+                            kind: CfvoKind::Formula,
+                            val: 0.0,
+                            formula: "=MIN($A$1:$E$20)".into(),
+                        },
+                        max: Cfvo {
+                            exclusive: false,
+                            kind: CfvoKind::Formula,
+                            val: 0.0,
+                            formula: "=MAX($A$1:$E$20)*2".into(),
+                        },
                     },
                     stop: false,
                     priority: 2,
@@ -5033,8 +5209,24 @@ mod wave5_cf_incremental_tests {
                 CfRule {
                     kind: CfKind::Scale {
                         points: vec![
-                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=Sheet2!$A$1*0.5".into() }, [0, 0, 0]),
-                            (Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=Target*0.5".into() }, [200, 200, 200]),
+                            (
+                                Cfvo {
+                                    exclusive: false,
+                                    kind: CfvoKind::Formula,
+                                    val: 0.0,
+                                    formula: "=Sheet2!$A$1*0.5".into(),
+                                },
+                                [0, 0, 0],
+                            ),
+                            (
+                                Cfvo {
+                                    exclusive: false,
+                                    kind: CfvoKind::Formula,
+                                    val: 0.0,
+                                    formula: "=Target*0.5".into(),
+                                },
+                                [200, 200, 200],
+                            ),
                         ],
                     },
                     stop: false,
@@ -5045,8 +5237,18 @@ mod wave5_cf_incremental_tests {
                         color: [100, 150, 200],
                         neg_color: None,
                         show_value: true,
-                        min: Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() },
-                        max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$A$5)*2e0".into() },
+                        min: Cfvo {
+                            exclusive: false,
+                            kind: CfvoKind::Num,
+                            val: 0.0,
+                            formula: String::new(),
+                        },
+                        max: Cfvo {
+                            exclusive: false,
+                            kind: CfvoKind::Formula,
+                            val: 0.0,
+                            formula: "=MAX($A$1:$A$5)*2e0".into(),
+                        },
                     },
                     stop: false,
                     priority: 2,
@@ -5257,8 +5459,18 @@ mod wave5_cf_incremental_tests {
                 kind: CfKind::Bar {
                     color: [80, 140, 220],
                     neg_color: None,
-                    min: Cfvo { kind: CfvoKind::Num, val: 0.0, formula: String::new() },
-                    max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=MAX($A$1:$A$5)*2".into() },
+                    min: Cfvo {
+                        exclusive: false,
+                        kind: CfvoKind::Num,
+                        val: 0.0,
+                        formula: String::new(),
+                    },
+                    max: Cfvo {
+                        exclusive: false,
+                        kind: CfvoKind::Formula,
+                        val: 0.0,
+                        formula: "=MAX($A$1:$A$5)*2".into(),
+                    },
                     show_value: true,
                 },
             }],
@@ -5315,6 +5527,7 @@ mod wave5_cf_incremental_tests {
             );
         }
         let max_cfvo = Cfvo {
+            exclusive: false,
             kind: CfvoKind::Formula,
             val: 0.0,
             formula: "=SUBTOTAL(109, A1:A5)".into(),
@@ -5328,6 +5541,7 @@ mod wave5_cf_incremental_tests {
                     color: [80, 140, 220],
                     neg_color: None,
                     min: Cfvo {
+                        exclusive: false,
                         kind: CfvoKind::Num,
                         val: 0.0,
                         formula: String::new(),
@@ -5514,6 +5728,7 @@ mod wave5_cf_incremental_tests {
                     color: [99, 142, 198],
                     neg_color: None,
                     min: Cfvo {
+                        exclusive: false,
                         kind: CfvoKind::Formula,
                         val: 0.0,
                         formula: "=SUM(A1:A2)".into(),
@@ -5647,6 +5862,8 @@ fn compute_then_refresh_rechecks_averages_counts_and_overlay() {
                 CfRule {
                     kind: CfKind::Avg {
                         above: true,
+                        equal: false,
+                        std_dev: 0,
                         dxf: 0,
                     },
                     priority: 2,

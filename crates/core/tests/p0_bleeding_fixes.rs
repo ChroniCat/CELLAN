@@ -245,9 +245,9 @@ fn p0_20_icon_mark_propagates_show_value_false() {
                 reverse: false,
                 show_value: false,
                 thresholds: vec![
-                    Cfvo { kind: CfvoKind::Percent, val: 0.0, formula: String::new() },
-                    Cfvo { kind: CfvoKind::Percent, val: 33.0, formula: String::new() },
-                    Cfvo { kind: CfvoKind::Percent, val: 67.0, formula: String::new() },
+                    Cfvo { exclusive: false, kind: CfvoKind::Percent, val: 0.0, formula: String::new() },
+                    Cfvo { exclusive: false, kind: CfvoKind::Percent, val: 33.0, formula: String::new() },
+                    Cfvo { exclusive: false, kind: CfvoKind::Percent, val: 67.0, formula: String::new() },
                 ],
             },
             stop: false,

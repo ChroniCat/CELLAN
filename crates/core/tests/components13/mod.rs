@@ -15,6 +15,7 @@ use sheetcore::{
 };
 use std::{fs, path::Path, sync::Arc};
 
+mod extension;
 mod j09;
 mod j19_merge;
 mod j19_pivot;

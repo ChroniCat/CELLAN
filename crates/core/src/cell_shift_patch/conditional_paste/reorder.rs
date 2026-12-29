@@ -488,7 +488,7 @@ fn room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests()
                 set: "3Arrows".into(), reverse: false, show_value: true,
                 thresholds: vec![
                     Cfvo::min(), Cfvo::new(CfvoKind::Percent, 40.),
-                    Cfvo { kind: CfvoKind::Formula, formula: "Limit!$A$1".into(), val: 0. },
+                    Cfvo { exclusive: false, kind: CfvoKind::Formula, formula: "Limit!$A$1".into(), val: 0. },
                 ],
             }},
         ],
@@ -504,6 +504,20 @@ fn room_sort_format_digest_tracks_rule_removal_icon_inputs_and_legacy_requests()
     let guarded: ConditionalPastePatch = serde_json::from_slice(&wire).unwrap();
     assert!(guarded.reorder_formula_values_match(&wb));
     assert!(guarded.cells.iter().all(|c| c.sheet == 0 && c.col == 0));
+    // Mixed-generation peers compare the same JSON for previously representable rules.
+    assert_eq!(
+        serde_json::to_string(&Cfvo::new(CfvoKind::Percent, 40.)).unwrap(),
+        r#"{"kind":"Percent","val":40.0,"formula":""}"#
+    );
+    let prior = r#"{"Avg":{"above":true,"dxf":0}}"#;
+    let decoded: CfKind = serde_json::from_str(prior).unwrap();
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), prior);
+    let mut changed = wb.clone();
+    let CfKind::IconSet { thresholds, .. } =
+        &mut changed.sheet_mut(0).cf.blocks[0].rules[1].kind
+    else { panic!("expected icon set") };
+    thresholds[1].exclusive = true;
+    assert!(!guarded.reorder_formula_values_match(&changed));
     let formulas = formula_values(wb.sheet(0), rect);
     assert_eq!(plain.reorder.as_ref().unwrap().formula_values, formulas);
     assert_ne!(guarded.reorder.as_ref().unwrap().formula_values, formulas);

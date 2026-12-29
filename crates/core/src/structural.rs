@@ -1617,9 +1617,8 @@ impl Sheet {
             }
             self.charts_dirty |= changed;
         }
-        let mut page_changed = false;
-        if let Some((r1, c1, r2, c2)) = self.page.print_area {
-            let next = transform.map_rect((r1, c1, r2, c2)).or_else(|| {
+        let mut page_changed = self.page.remap_print_areas(|(r1, c1, r2, c2)| {
+            transform.map_rect((r1, c1, r2, c2)).or_else(|| {
                 if rows {
                     del_ms
                         .map_range(r1, r2)
@@ -1631,12 +1630,8 @@ impl Sheet {
                         .and_then(|(a, b)| ins_ms.map_range(a, b))
                         .map(|(a, b)| (r1, a, r2, b))
                 }
-            });
-            if next != self.page.print_area {
-                self.page.print_area = next;
-                page_changed = true;
-            }
-        }
+            })
+        });
         if rows {
             if let Some((a, b)) = self.page.title_rows {
                 let next = transform
@@ -2886,18 +2881,13 @@ impl Sheet {
             self.charts_dirty |= changed;
         }
         // Page setup: print_area, title_rows/title_cols, row_breaks/col_breaks
-        let mut page_changed = false;
-        if let Some((r1, c1, r2, c2)) = self.page.print_area {
-            let next = if rows {
+        let mut page_changed = self.page.remap_print_areas(|(r1, c1, r2, c2)| {
+            if rows {
                 map_range_with_edge_pin(shift, r1, r2, true, false).map(|(a, b)| (a, c1, b, c2))
             } else {
                 map_range_with_edge_pin(shift, c1, c2, true, false).map(|(a, b)| (r1, a, r2, b))
-            };
-            if next != self.page.print_area {
-                self.page.print_area = next;
-                page_changed = true;
             }
-        }
+        });
         if rows {
             if let Some((a, b)) = self.page.title_rows {
                 let next = shift.map_range_bounded(a, b);
@@ -4781,18 +4771,13 @@ impl Sheet {
             }
             self.charts_dirty |= changed;
         }
-        let mut page_changed = false;
-        if let Some((r1, c1, r2, c2)) = self.page.print_area {
-            let next = if r1 == 0 && r2 == crate::sync::MAX_ROWS - 1 {
+        let mut page_changed = self.page.remap_print_areas(|(r1, c1, r2, c2)| {
+            if r1 == 0 && r2 == crate::sync::MAX_ROWS - 1 {
                 Some((r1, c1, r2, c2))
             } else {
                 del_map.map_range(r1, r2).map(|(a, b)| (a, c1, b, c2))
-            };
-            if next != self.page.print_area {
-                self.page.print_area = next;
-                page_changed = true;
             }
-        }
+        });
         if let Some((a, b)) = self.page.title_rows {
             let next = del_map.map_range(a, b);
             if next != self.page.title_rows {

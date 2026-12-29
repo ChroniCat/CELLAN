@@ -5068,7 +5068,8 @@ pub(crate) fn ctrl_fill_mode_for_selection(
 pub(crate) fn page_geometry_bounds_fingerprint(sh: &sheetcore::Sheet) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    sh.page.print_area.hash(&mut h);
+    // The first area can remain unchanged when a later section moves or is cleared.
+    sh.page.print_areas().hash(&mut h);
     sh.used_bounds().hash(&mut h);
     sh.hidden_rows.revision().hash(&mut h);
     sh.hidden_rows_user.revision().hash(&mut h);

@@ -2330,11 +2330,8 @@ impl MetaEdit {
                     syncs.push((self.sheet, step));
                 }
                 SheetMetaKind::Scenarios { after, .. } => {
-                    sh.scenarios = after
-                        .scenarios
-                        .iter()
-                        .map(crate::cell_shift_patch::PortableScenario::to_scenario)
-                        .collect();
+                    sh.scenarios =
+                        crate::scenarios::portable_records(&sh.scenarios, &after.scenarios);
                     sh.scenario_settings.current = after.current;
                     sh.scenario_settings.show = after.show;
                     sh.scenario_settings.sqref.clone_from(&after.sqref);
@@ -2822,6 +2819,73 @@ pub struct ChartUndoEdit {
     pub deleted_after: Vec<(String, String)>,
 }
 
+/// A saved drawing and its content flag belong to the latest adopted part, not to an old
+/// history snapshot. Compact actions pass only their touched charts, never clone other series.
+fn reconcile_chart_history<'a>(
+    sh: &mut Sheet,
+    outgoing: impl Iterator<Item = &'a crate::charts::Chart>,
+    changed: impl Iterator<Item = usize>,
+    requested: Option<&[(String, String)]>,
+) {
+    use std::collections::HashMap;
+    let mut previous = HashMap::new();
+    let mut removed = Vec::new();
+    for ch in outgoing {
+        if ch.uid.raw() != 0 {
+            previous
+                .entry(ch.uid.raw())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(ch));
+        }
+        if !ch.drawing.is_empty() && !ch.part.is_empty() {
+            removed.push((ch.drawing.clone(), ch.part.clone()));
+        }
+    }
+    let mut seen = HashSet::new();
+    for ch in sh.charts.iter() {
+        if !seen.insert(ch.uid.raw()) {
+            previous.remove(&ch.uid.raw());
+        }
+    }
+    for i in changed {
+        let Some(next) = sh.charts.get(i) else {
+            continue;
+        };
+        let Some(Some(prev)) = previous.get(&next.uid.raw()).copied() else {
+            continue;
+        };
+        if !next.uid.older_than(prev.uid) || prev.drawing.is_empty() || prev.part.is_empty() {
+            continue;
+        }
+        let dirty = prev.content_dirty || !prev.same_saved_content(next);
+        let next = &mut sh.charts[i];
+        next.uid = prev.uid;
+        next.part.clone_from(&prev.part);
+        next.drawing.clone_from(&prev.drawing);
+        next.content_dirty = dirty;
+    }
+    // Only append records for a part this action actually removes. Replay must neither
+    // resurrect obsolete tombstones from another save nor erase other pending removals.
+    let occupied: HashSet<_> = sh.charts.iter().map(|ch| ch.part.as_str()).collect();
+    sh.deleted_charts
+        .retain(|(_, part)| !occupied.contains(part.as_str()));
+    let mut queued: HashSet<_> = sh.deleted_charts.iter().cloned().collect();
+    for pair in removed {
+        if !occupied.contains(pair.1.as_str()) && queued.insert(pair.clone()) {
+            sh.deleted_charts.push(pair);
+        }
+    }
+    if let Some(desired) = requested {
+        let order: HashMap<_, _> = desired
+            .iter()
+            .enumerate()
+            .map(|(i, pair)| (pair, i))
+            .collect();
+        sh.deleted_charts
+            .sort_by_key(|x| order.get(x).copied().unwrap_or(usize::MAX));
+    }
+}
+
 impl ChartUndoEdit {
     pub(crate) fn apply(
         &self,
@@ -2831,16 +2895,13 @@ impl ChartUndoEdit {
         redo: bool,
     ) -> Applied {
         if let Some(sh) = wb.sheets.get_mut(self.sheet) {
-            sh.charts = if redo {
-                self.charts_after.clone()
+            let (desired, requested) = if redo {
+                (&self.charts_after, &self.deleted_after)
             } else {
-                self.charts_before.clone()
+                (&self.charts_before, &self.deleted_before)
             };
-            sh.deleted_charts = if redo {
-                self.deleted_after.clone()
-            } else {
-                self.deleted_before.clone()
-            };
+            let previous = std::mem::replace(&mut sh.charts, desired.clone());
+            reconcile_chart_history(sh, previous.iter(), 0..desired.len(), Some(requested));
             sh.charts_dirty = true;
         }
         wb.dirty = true;
@@ -3446,32 +3507,32 @@ impl ChartDiffAction {
 
     fn apply(&self, wb: &mut Workbook, redo: bool) -> Applied {
         if let Some(sh) = wb.sheets.get_mut(self.sheet) {
+            let mut previous = Vec::new();
+            let mut changed = Vec::new();
             match &self.kind {
                 ChartDiffKind::Replace(diffs) => {
                     for (idx, cb, ca) in diffs {
                         if let Some(slot) = sh.charts.get_mut(*idx) {
-                            *slot = if redo { ca.clone() } else { cb.clone() };
+                            let target = if redo { ca } else { cb };
+                            previous.push(std::mem::replace(slot, target.clone()));
+                            changed.push(*idx);
                         }
                     }
                 }
-                ChartDiffKind::Append(ch) => {
-                    if redo {
+                ChartDiffKind::Append(ch) | ChartDiffKind::Pop(ch) => {
+                    if matches!(&self.kind, ChartDiffKind::Append(_)) == redo {
+                        changed.push(sh.charts.len());
                         sh.charts.push(ch.clone());
-                    } else {
-                        sh.charts.pop();
-                    }
-                }
-                ChartDiffKind::Pop(ch) => {
-                    if redo {
-                        sh.charts.pop();
-                    } else {
-                        sh.charts.push(ch.clone());
+                    } else if let Some(value) = sh.charts.pop() {
+                        previous.push(value);
                     }
                 }
             }
-            if let Some((ref db, ref da)) = self.deleted {
-                sh.deleted_charts = if redo { da.clone() } else { db.clone() };
-            }
+            let requested = self
+                .deleted
+                .as_ref()
+                .map(|(db, da)| if redo { da.as_slice() } else { db.as_slice() });
+            reconcile_chart_history(sh, previous.iter(), changed.into_iter(), requested);
             sh.charts_dirty = true;
         }
         wb.dirty = true;

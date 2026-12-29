@@ -2221,7 +2221,7 @@ impl SheetApp {
                 let si = self.sheet_idx;
                 if let Some(before) = self.wb.capture_page_setup(si) {
                     let mut after = before.clone();
-                    after.print_area = Some((r1, c1, r2, c2));
+                    after.replace_print_area(Some((r1, c1, r2, c2)));
                     if self
                         .commit_peer_eq_meta(
                             si,
@@ -2245,7 +2245,7 @@ impl SheetApp {
                 let si = self.sheet_idx;
                 if let Some(before) = self.wb.capture_page_setup(si) {
                     let mut after = before.clone();
-                    after.print_area = None;
+                    after.replace_print_area(None);
                     if self
                         .commit_peer_eq_meta(
                             si,

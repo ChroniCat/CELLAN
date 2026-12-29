@@ -1284,17 +1284,28 @@ impl ChartFormula {
 /// 运行期图表实例标识：克隆快照与活文档共享同一标识，用于后台保存回执精准匹配新建图表；
 /// 不参与内容相等性比较（`PartialEq` 恒真），避免影响已有按内容比较图表的逻辑与单测。
 #[derive(Clone, Copy, Debug)]
-pub struct ChartUid(u64);
+pub struct ChartUid(u64, u64);
 
 impl ChartUid {
     pub fn next() -> Self {
-        static NEXT_CHART_UID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        Self(NEXT_CHART_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        static NEXT_CHART_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(
+            NEXT_CHART_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            0,
+        )
     }
 
     pub fn raw(self) -> u64 {
         self.0
+    }
+
+    // Phase of the last *adopted content write* only. Moving an anchor does not advance it.
+    pub(crate) fn adopted(&mut self) {
+        self.1 = self.1.wrapping_add(1);
+    }
+
+    pub(crate) fn older_than(self, latest: Self) -> bool {
+        self.raw() != 0 && self.raw() == latest.raw() && self.1 != latest.1
     }
 }
 
@@ -1620,6 +1631,16 @@ pub struct Chart {
 
 impl PartialEq for Chart {
     fn eq(&self, other: &Self) -> bool {
+        self.same_fields(other, false)
+    }
+}
+
+impl Chart {
+    pub(crate) fn same_saved_content(&self, other: &Self) -> bool {
+        self.same_fields(other, true)
+    }
+
+    fn same_fields(&self, other: &Self, content_only: bool) -> bool {
         let Self {
             uid,
             rotation,
@@ -1661,24 +1682,24 @@ impl PartialEq for Chart {
             is_chartex,
         } = self;
         *uid == other.uid
-            && *rotation == other.rotation
-            && *picture_depth == other.picture_depth
+            && (content_only || *rotation == other.rotation)
+            && (content_only || *picture_depth == other.picture_depth)
             && *kind == other.kind
             && *title == other.title
             && *title_ref == other.title_ref
             && *extra_refs == other.extra_refs
             && *series == other.series
             && *legend == other.legend
-            && *anchor == other.anchor
-            && *placement == other.placement
-            && *lock_aspect == other.lock_aspect
+            && (content_only || *anchor == other.anchor)
+            && (content_only || *placement == other.placement)
+            && (content_only || *lock_aspect == other.lock_aspect)
             && *legend_pos == other.legend_pos
-            && *part == other.part
-            && *drawing == other.drawing
+            && (content_only || *part == other.part)
+            && (content_only || *drawing == other.drawing)
             && *show_labels == other.show_labels
             && *label_opts == other.label_opts
             && *radar_style == other.radar_style
-            && *ref_fixes == other.ref_fixes
+            && (content_only || *ref_fixes == other.ref_fixes)
             && *axis_x == other.axis_x
             && *axis_y == other.axis_y
             && *y_fmt == other.y_fmt
@@ -1696,7 +1717,7 @@ impl PartialEq for Chart {
             && *hidden_categories == other.hidden_categories
             && *series_name_mode == other.series_name_mode
             && *cat_name_mode == other.cat_name_mode
-            && *content_dirty == other.content_dirty
+            && (content_only || *content_dirty == other.content_dirty)
             && *is_chartex == other.is_chartex
     }
 }
@@ -4009,69 +4030,73 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
                     }
                 }
             }
-            // 趋势线 <c:trendline>...</c:trendline>
-            let mut tr_rest = chunk;
-            while let Some(tp) = tr_rest.find("<c:trendline>") {
-                let tslice = &tr_rest[tp..];
-                let tend = tslice.find("</c:trendline>").unwrap_or(tslice.len());
-                let tbody = &tslice[..tend];
-                let mut tl = Trendline::default();
-                if let Some(ty) = tbody.find("trendlineType val=\"").and_then(|p| {
-                    let v = &tbody[p + 19..];
-                    v.find('"').map(|q| &v[..q])
-                }) {
-                    let order = tbody
-                        .find("order val=\"")
-                        .and_then(|p| {
-                            let v = &tbody[p + 11..];
-                            v.find('"').and_then(|q| v[..q].parse::<u8>().ok())
-                        })
-                        .unwrap_or(2);
-                    let period = tbody
-                        .find("period val=\"")
-                        .and_then(|p| {
-                            let v = &tbody[p + 12..];
-                            v.find('"').and_then(|q| v[..q].parse::<u8>().ok())
-                        })
-                        .unwrap_or(3);
-                    tl.kind = match ty {
-                        "poly" => TrendlineKind::Polynomial(order.clamp(2, 4)),
-                        "exp" => TrendlineKind::Exponential,
-                        "log" => TrendlineKind::Logarithmic,
-                        "power" => TrendlineKind::Power,
-                        "movingAvg" => TrendlineKind::MovingAverage(period.clamp(2, 30)),
-                        _ => TrendlineKind::Linear,
-                    };
-                }
-                if let Some(f) = tbody.find("forward val=\"").and_then(|p| {
-                    let v = &tbody[p + 13..];
-                    v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
-                }) {
-                    tl.forward = f;
-                }
-                if let Some(b) = tbody.find("backward val=\"").and_then(|p| {
-                    let v = &tbody[p + 14..];
-                    v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
-                }) {
-                    tl.backward = b;
-                }
-                tl.show_equation = tbody.contains("dispEq val=\"1\"")
-                    || tbody.contains("dispEq val=\"true\"")
-                    || tbody.contains("dispEq/>")
-                    || tbody.contains("dispEq />");
-                tl.show_r2 = tbody.contains("dispRSqr val=\"1\"")
-                    || tbody.contains("dispRSqr val=\"true\"")
-                    || tbody.contains("dispRSqr/>")
-                    || tbody.contains("dispRSqr />");
-                tl.color = crate::textbox::resolve_drawing_color(tbody, theme_palette);
-                if let Some(dp) = tbody.find("prstDash val=\"") {
-                    let v = &tbody[dp + 14..];
-                    if let Some(q) = v.find('"') {
-                        tl.dash = LineDash::from_code(&v[..q]);
+            // The DOM path below owns real trendline children in the native namespace.
+            // Keep the existing tolerant fallback for legacy fragments without declarations.
+            if parsed_doc.is_none() {
+                // 趋势线 <c:trendline>...</c:trendline>
+                let mut tr_rest = chunk;
+                while let Some(tp) = tr_rest.find("<c:trendline>") {
+                    let tslice = &tr_rest[tp..];
+                    let tend = tslice.find("</c:trendline>").unwrap_or(tslice.len());
+                    let tbody = &tslice[..tend];
+                    let mut tl = Trendline::default();
+                    if let Some(ty) = tbody.find("trendlineType val=\"").and_then(|p| {
+                        let v = &tbody[p + 19..];
+                        v.find('"').map(|q| &v[..q])
+                    }) {
+                        let order = tbody
+                            .find("order val=\"")
+                            .and_then(|p| {
+                                let v = &tbody[p + 11..];
+                                v.find('"').and_then(|q| v[..q].parse::<u8>().ok())
+                            })
+                            .unwrap_or(2);
+                        let period = tbody
+                            .find("period val=\"")
+                            .and_then(|p| {
+                                let v = &tbody[p + 12..];
+                                v.find('"').and_then(|q| v[..q].parse::<u8>().ok())
+                            })
+                            .unwrap_or(3);
+                        tl.kind = match ty {
+                            "poly" => TrendlineKind::Polynomial(order.clamp(2, 4)),
+                            "exp" => TrendlineKind::Exponential,
+                            "log" => TrendlineKind::Logarithmic,
+                            "power" => TrendlineKind::Power,
+                            "movingAvg" => TrendlineKind::MovingAverage(period.clamp(2, 30)),
+                            _ => TrendlineKind::Linear,
+                        };
                     }
+                    if let Some(f) = tbody.find("forward val=\"").and_then(|p| {
+                        let v = &tbody[p + 13..];
+                        v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
+                    }) {
+                        tl.forward = f;
+                    }
+                    if let Some(b) = tbody.find("backward val=\"").and_then(|p| {
+                        let v = &tbody[p + 14..];
+                        v.find('"').and_then(|q| v[..q].parse::<f64>().ok())
+                    }) {
+                        tl.backward = b;
+                    }
+                    tl.show_equation = tbody.contains("dispEq val=\"1\"")
+                        || tbody.contains("dispEq val=\"true\"")
+                        || tbody.contains("dispEq/>")
+                        || tbody.contains("dispEq />");
+                    tl.show_r2 = tbody.contains("dispRSqr val=\"1\"")
+                        || tbody.contains("dispRSqr val=\"true\"")
+                        || tbody.contains("dispRSqr/>")
+                        || tbody.contains("dispRSqr />");
+                    tl.color = crate::textbox::resolve_drawing_color(tbody, theme_palette);
+                    if let Some(dp) = tbody.find("prstDash val=\"") {
+                        let v = &tbody[dp + 14..];
+                        if let Some(q) = v.find('"') {
+                            tl.dash = LineDash::from_code(&v[..q]);
+                        }
+                    }
+                    s.trendlines.push(tl);
+                    tr_rest = &tslice[tend.max(1)..];
                 }
-                s.trendlines.push(tl);
-                tr_rest = &tslice[tend.max(1)..];
             }
             // 误差线 <c:errBars>...</c:errBars>（DOM 可用时由下方 1b 精确解析，此处仅作回退）
             if parsed_doc.is_none()
@@ -4128,6 +4153,19 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
             let Some(s) = ch.series.get_mut(si) else {
                 break;
             };
+            // The extension series keeps its logical index. H4 reference adjustment
+            // intentionally includes the hidden slot between visible series.
+            const C15: &str = "http://schemas.microsoft.com/office/drawing/2012/chart";
+            if ser_node.has_tag_name((C15, "ser"))
+                && ser_node.parent_element().is_some_and(|p| {
+                    let local = p.tag_name().name();
+                    p.tag_name().namespace() == Some(C15)
+                        && local.starts_with("filtered")
+                        && local.ends_with("Series")
+                })
+            {
+                s.hidden = true;
+            }
             if let Some(sp_pr) = ser_node
                 .children()
                 .find(|n| n.is_element() && n.tag_name().name() == "spPr")
@@ -4144,38 +4182,72 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
                     Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
                 };
             }
-            let mut tl_idx = 0usize;
             for child in ser_node.children().filter(|n| n.is_element()) {
                 match child.tag_name().name() {
-                    "trendline" => {
-                        if let Some(tl) = s.trendlines.get_mut(tl_idx) {
-                            if let Some(sp) = child
-                                .children()
-                                .find(|n| n.is_element() && n.tag_name().name() == "spPr")
-                                && let Some(rgb) = resolve_sp_pr_color(sp, xml, theme_palette)
+                    "trendline"
+                        if child.tag_name().namespace()
+                            == doc.root_element().tag_name().namespace() =>
+                    {
+                        use crate::xml_scope::UnqualifiedAttrs;
+                        let field = |name: &str| {
+                            child.children().find(|n| {
+                                n.is_element()
+                                    && n.tag_name().namespace() == child.tag_name().namespace()
+                                    && n.tag_name().name() == name
+                            })
+                        };
+                        let val = |key: &str| field(key).and_then(|n| n.unqualified_attr("val"));
+                        let flag = |key: &str| {
+                            field(key).is_some_and(|n| {
+                                n.unqualified_attr("val").is_none_or(|v| {
+                                    v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")
+                                })
+                            })
+                        };
+                        let mut tl = Trendline {
+                            kind: match val("trendlineType") {
+                                Some("poly") => TrendlineKind::Polynomial(
+                                    val("order")
+                                        .and_then(|v| v.parse::<u8>().ok())
+                                        .unwrap_or(2)
+                                        .clamp(2, 4),
+                                ),
+                                Some("exp") => TrendlineKind::Exponential,
+                                Some("log") => TrendlineKind::Logarithmic,
+                                Some("power") => TrendlineKind::Power,
+                                Some("movingAvg") => TrendlineKind::MovingAverage(
+                                    val("period")
+                                        .and_then(|v| v.parse::<u8>().ok())
+                                        .unwrap_or(3)
+                                        .clamp(2, 30),
+                                ),
+                                _ => TrendlineKind::Linear,
+                            },
+                            name: field("name")
+                                .map(|n| {
+                                    n.children()
+                                        .filter(|e| e.is_text())
+                                        .filter_map(|e| e.text())
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            show_equation: flag("dispEq"),
+                            show_r2: flag("dispRSqr"),
+                            forward: val("forward").and_then(|v| v.parse().ok()).unwrap_or(0.),
+                            backward: val("backward").and_then(|v| v.parse().ok()).unwrap_or(0.),
+                            ..Default::default()
+                        };
+                        if let Some(sp) = field("spPr") {
+                            tl.color = resolve_sp_pr_color(sp, xml, theme_palette);
+                            if let Some(dash) = sp
+                                .descendants()
+                                .find(|n| n.is_element() && n.tag_name().name() == "prstDash")
+                                .and_then(|n| n.unqualified_attr("val"))
                             {
-                                tl.color = Some(rgb);
-                            }
-                            if let Some(eq_n) = child
-                                .children()
-                                .find(|n| n.is_element() && n.tag_name().name() == "dispEq")
-                            {
-                                tl.show_equation = match eq_n.attribute("val").map(str::trim) {
-                                    None => true,
-                                    Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-                                };
-                            }
-                            if let Some(r2_n) = child
-                                .children()
-                                .find(|n| n.is_element() && n.tag_name().name() == "dispRSqr")
-                            {
-                                tl.show_r2 = match r2_n.attribute("val").map(str::trim) {
-                                    None => true,
-                                    Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-                                };
+                                tl.dash = LineDash::from_code(dash);
                             }
                         }
-                        tl_idx += 1;
+                        s.trendlines.push(tl);
                     }
                     "errBars" => {
                         let val_type = child
@@ -4699,7 +4771,7 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
     if let Some(v) = extract_attr(body, "hiddenMask") {
         for (i, bit) in v.split(',').enumerate() {
             if let Some(s) = ch.series.get_mut(i) {
-                s.hidden = bit.trim() == "1";
+                s.hidden |= bit.trim() == "1";
             }
         }
     }
@@ -6166,7 +6238,7 @@ pub fn resolve_series_in_sheets(
 }
 
 /// Whether a series reads its values across one row, so its categories run across too.
-fn ref_is_horizontal(r: &str) -> bool {
+pub(crate) fn ref_is_horizontal(r: &str) -> bool {
     ref_bounds(r).is_some_and(|(r1, c1, r2, c2, _)| r1 == r2 && c2 > c1)
 }
 

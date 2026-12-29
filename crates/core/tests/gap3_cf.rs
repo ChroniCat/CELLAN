@@ -111,8 +111,8 @@ fn cf_cell_is_ref_and_cfvo_formula_evaluation() {
                     kind: CfKind::Bar {
                         color: [99, 142, 198],
                         neg_color: Some([220, 53, 69]),
-                        min: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=$C$1-50".into() },
-                        max: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=$C$2".into() },
+                        min: Cfvo { exclusive: false, kind: CfvoKind::Formula, val: 0.0, formula: "=$C$1-50".into() },
+                        max: Cfvo { exclusive: false, kind: CfvoKind::Formula, val: 0.0, formula: "=$C$2".into() },
                         show_value: false,
                     },
                     stop: false,
@@ -249,7 +249,7 @@ fn cf_theme_and_indexed_dxf_parsing_and_cross_sheet_save_roundtrip() {
                     kind: CfKind::Bar {
                         color: [99, 142, 198],
                         neg_color: Some([220, 53, 69]),
-                        min: Cfvo { kind: CfvoKind::Formula, val: 0.0, formula: "=$B$1".into() },
+                        min: Cfvo { exclusive: false, kind: CfvoKind::Formula, val: 0.0, formula: "=$B$1".into() },
                         max: Cfvo::max(),
                         show_value: false,
                     },

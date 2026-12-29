@@ -472,19 +472,61 @@ fn parse_sources_from_defined_names(names: &[(String, Option<usize>, String)]) -
     out
 }
 
+const LEGACY_PART: &str = "xl/sheetcore/sources.xml";
+
+fn custom_target(links: &[crate::package_rels::Rel]) -> anyhow::Result<Option<String>> {
+    use crate::package_rels as rels;
+    Ok(rels::sole_internal(
+        rels::ROOT,
+        links,
+        |kind| {
+            kind.rsplit_once('/').is_some_and(|(ns, name)| {
+                name == "custom-properties" && crate::xml_scope::is_office_rels_ns(ns)
+            })
+        },
+        "自定义属性",
+    )?
+    .map(|(_, part)| part))
+}
+
+fn custom_target_in<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> anyhow::Result<Option<String>> {
+    use crate::package_rels as rels;
+    if zip.index_for_name(rels::ROOT).is_none() {
+        return Ok(None);
+    }
+    let root = crate::xlsx::read_zip_text(zip, rels::ROOT)?;
+    custom_target(&rels::parse(&root)?)
+}
+
+pub(crate) fn has_source_parts<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> bool {
+    zip.index_for_name(CUSTOM_PART).is_some()
+        || zip.index_for_name(LEGACY_PART).is_some()
+        || !matches!(custom_target_in(zip), Ok(None))
+}
+
 /// 从已打开的 ZIP 与已解析的名称表读取数据源（零额外 `File::open` / `ZipArchive::new`）。
 pub(crate) fn read_sources_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     defined_names: &[(String, Option<usize>, String)],
 ) -> Vec<Source> {
+    // Legacy workbooks may omit the relationship. Only use the conventional
+    // part if there is no declared custom-properties owner.
+    let owner = custom_target_in(zip)
+        .ok()
+        .map(|p| p.unwrap_or_else(|| CUSTOM_PART.to_owned()));
     let mut read = |part: &str, parse: fn(&str) -> Vec<Source>| {
         let bytes = crate::fixups::read_zip_part_limited(zip, part, crate::fixups::MAX_META_PART_BYTES)?;
         let xml = crate::xlsx::patch_xml_text(&bytes, part).ok()?;
         let found = parse(&xml);
         (!found.is_empty()).then_some(found)
     };
-    read(CUSTOM_PART, parse_sources_from_props_xml)
-        .or_else(|| read("xl/sheetcore/sources.xml", parse_sources_xml))
+    owner
+        .and_then(|part| read(&part, parse_sources_from_props_xml))
+        .or_else(|| read(LEGACY_PART, parse_sources_xml))
         .unwrap_or_else(|| parse_sources_from_defined_names(defined_names))
 }
 
@@ -628,57 +670,154 @@ pub fn write_sources_from(
     sources: &[Source],
     base: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let existing = base
-        .and_then(|b| crate::fixups::read_part(b, "docProps/custom.xml"))
-        .or_else(|| crate::fixups::read_part(path, "docProps/custom.xml"));
-    let xml = existing.as_deref()
+    use crate::package_rels as rels;
+    use anyhow::Context;
+    let root = rels::require(path, rels::ROOT)?;
+    let links = rels::parse(&root)?;
+    let linked = custom_target(&links)?;
+    let mut part = linked.clone().unwrap_or_else(|| CUSTOM_PART.to_owned());
+    let existing = if crate::patch::stage_has_part(path, &part) {
+        Some(
+            crate::patch::stage_read_part(path, &part)
+                .with_context(|| format!("无法读取自定义属性部件 {part}"))?,
+        )
+    } else if let Some(prior) = base {
+        let old_links = rels::parse(&rels::require(prior, rels::ROOT)?)?;
+        let old = custom_target(&old_links)?.unwrap_or_else(|| CUSTOM_PART.to_owned());
+        if linked.is_none() {
+            part = old.clone();
+        }
+        if crate::patch::stage_has_part(prior, &old) {
+            anyhow::ensure!(
+                !crate::patch::stage_has_part(path, &part),
+                "已有同名部件，无法移入自定义属性 {part}"
+            );
+            Some(
+                crate::patch::stage_read_part(prior, &old)
+                    .with_context(|| format!("无法读取原有自定义属性 {old}"))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        linked.is_none() || existing.is_some(),
+        "自定义属性部件 {part} 丢失"
+    );
+    if existing.is_none() && sources.is_empty() {
+        return Ok(());
+    }
+    let xml = existing
+        .as_deref()
         .map(|bytes| {
-            anyhow::ensure!(bytes.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
-                "{CUSTOM_PART} 超出数据源读取上限，无法完整更新");
-            crate::xlsx::patch_xml_text(bytes, CUSTOM_PART)
+            anyhow::ensure!(
+                bytes.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
+                "{part} 超出数据源读取上限，无法完整更新"
+            );
+            crate::xlsx::patch_xml_text(bytes, &part)
         })
         .transpose()?;
-    let Some(xml) = merge_source_properties(xml.as_deref(), sources)? else {
-        return remove_custom_part(path);
-    };
-
-    anyhow::ensure!(xml.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
-        "{CUSTOM_PART} 更新后超出数据源读取上限");
-    let mut parts: Vec<(String, Vec<u8>)> = vec![(CUSTOM_PART.into(), xml.into_bytes())];
-    // 关系与内容类型（已有就不重复加）
-    if let Some(rels) = crate::package_rels::read(path, crate::package_rels::ROOT)?
-        && let Some(linked) = crate::package_rels::link_custom_props(&rels)?
-    {
-        parts.push((crate::package_rels::ROOT.into(), linked.into_bytes()));
+    let merged = merge_source_properties(xml.as_deref(), sources)?;
+    if linked.is_some() && merged.as_deref() == xml.as_deref() {
+        return Ok(());
     }
-    if let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") {
-        let ct = crate::xlsx::patch_xml_text(&bytes, "[Content_Types].xml")?;
-        if let Some(out) = crate::fixups::append_content_types(&ct, None, [(CUSTOM_PART, CUSTOM_TYPE)])? {
-            parts.push(("[Content_Types].xml".into(), out.into_bytes()));
+    let mut parts = Vec::new();
+    let types = rels::require(path, "[Content_Types].xml")?;
+    let changes = if let Some(after) = merged {
+        anyhow::ensure!(
+            after.len() as u64 <= crate::fixups::MAX_META_PART_BYTES,
+            "{part} 更新后超出数据源读取上限"
+        );
+        parts.push((part.clone(), after.into_bytes()));
+        if linked.is_none() {
+            let id = rels::next_id(links.iter().map(|r| r.id.as_str()));
+            let link = rels::Rel::office(id, "custom-properties", part.clone());
+            parts.push((
+                rels::ROOT.to_owned(),
+                rels::append(&root, &[link])?.into_bytes(),
+            ));
         }
+        crate::fixups::append_content_types(&types, None, [(part.as_str(), CUSTOM_TYPE)])?
+    } else {
+        let owners = links
+            .iter()
+            .filter(|r| r.part(rels::ROOT).as_deref() == Some(part.as_str()))
+            .count();
+        anyhow::ensure!(
+            owners == usize::from(linked.is_some())
+                && !crate::patch::stage_has_part(path, &rels::part_for(&part)),
+            "自定义属性 {part} 还关联其他部件，无法安全移除"
+        );
+        if let Some(out) = rels::remove(&root, |r| r.is_office("custom-properties"))? {
+            parts.push((rels::ROOT.to_owned(), out.into_bytes()));
+        }
+        let (out, removed) = crate::fixups::remove_overrides(&types, |p, ty| {
+            p.eq_ignore_ascii_case(&part) && ty == CUSTOM_TYPE
+        })?;
+        crate::patch::remove_entry(path, &part)?;
+        (removed != 0).then_some(out)
+    };
+    if let Some(out) = changes {
+        parts.push(("[Content_Types].xml".to_owned(), out.into_bytes()));
     }
-    crate::fixups::write_parts(path, &parts)?;
+    if !parts.is_empty() {
+        crate::fixups::write_parts(path, &parts)?;
+    }
     Ok(())
 }
 
-/// 清掉本应用写的自定义属性部件，以及只为它存在的关系/内容类型
-fn remove_custom_part(path: &std::path::Path) -> anyhow::Result<()> {
-    if crate::fixups::read_part(path, CUSTOM_PART).is_none() {
+/// Remove only decoded legacy entries. Ordinary names with a similar prefix survive.
+pub(crate) fn clear_legacy_sources(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let wb = "xl/workbook.xml";
+    let old = crate::package_rels::require(path, wb)?;
+    if old.contains("_sc_src_") {
+        let clean = crate::patch::strip_defined_names_where(&old, |n, _, body| {
+            n.starts_with("_sc_src_") && Source::from_name_text(n, body).is_some()
+        });
+        if clean != old {
+            crate::patch::append_entry(path, wb, clean.as_bytes())?;
+        }
+    }
+    if !crate::patch::stage_has_part(path, LEGACY_PART) {
         return Ok(());
     }
-    crate::patch::remove_entry(path, CUSTOM_PART)?;
-    use crate::package_rels as rels;
-    if let Some(root) = rels::read(path, rels::ROOT)?
-        && let Some(kept) = rels::remove(&root, |rel| rel.is("custom-properties"))?
-    {
-        crate::fixups::write_parts(path, &[(rels::ROOT.into(), kept.into_bytes())])?;
+    let xml = crate::package_rels::read(path, LEGACY_PART)?.context("无法确认旧数据源列表")?;
+    if parse_sources_xml(&xml).is_empty() {
+        return Ok(());
     }
-    if let Some(bytes) = crate::fixups::read_part(path, "[Content_Types].xml") {
-        let ct = crate::xlsx::patch_xml_text(&bytes, "[Content_Types].xml")?;
-        let (out, removed) = crate::fixups::remove_overrides(&ct, |part, _| part.eq_ignore_ascii_case(CUSTOM_PART))?;
-        if removed > 0 {
-            crate::fixups::write_parts(path, &[("[Content_Types].xml".into(), out.into_bytes())])?;
+    let doc = roxmltree::Document::parse(&xml).context("无法解析旧数据源列表")?;
+    let root = doc.root_element();
+    anyhow::ensure!(
+        root.tag_name().namespace().is_none() && root.tag_name().name() == "sources",
+        "旧数据源列表的根元素不明确"
+    );
+    let mut edits = Vec::new();
+    for node in root.children().filter(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == "source"
+    }) {
+        let Some(name) = node.unqualified_attr("name") else {
+            continue;
+        };
+        let text: String = node
+            .children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect();
+        if name.starts_with("_sc_src_") && Source::from_name_text(name, &text).is_some() {
+            anyhow::ensure!(
+                !node.children().any(|n| n.is_element()),
+                "旧数据源含有无法保留的子对象"
+            );
+            edits.push((node.range(), String::new()));
         }
+    }
+    let clean = crate::xml_scope::edited_fragment(&xml, 0..xml.len(), edits)?;
+    anyhow::ensure!(parse_sources_xml(&clean).is_empty(), "旧数据源无法完整清除");
+    if clean != xml {
+        crate::patch::append_entry(path, LEGACY_PART, clean.as_bytes())?;
     }
     Ok(())
 }

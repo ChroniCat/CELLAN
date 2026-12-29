@@ -571,7 +571,64 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     let (left, right, top, bottom) = margins_pt(setup);
     let printable = ((pw - left - right).max(72.0), (ph - top - bottom).max(72.0));
 
-    let (r1, c1, mut r2, mut c2) = match setup.print_area {
+    // A bounding box would include unrelated cells. Keep one scale across all
+    // sections, using the same used-range clipping as single-region pagination.
+    let first = print_bounds(sheet, setup.print_area);
+    let remaining = setup
+        .print_areas()
+        .iter()
+        .skip(1)
+        .map(|&area| print_bounds(sheet, Some(area)));
+
+    let hr1 = sheet.hidden_rows.intervals();
+    let hr2 = sheet.hidden_rows_user.intervals();
+    let hc1 = sheet.hidden_cols.intervals();
+
+    let (hdr_w_est, hdr_h_est) = headings_reserve(setup, 1.0);
+    let avail_w0 = (printable.0 - hdr_w_est).max(36.0);
+    let avail_h0 = (printable.1 - hdr_h_est).max(36.0);
+
+    let scale = if setup.fit_to_page {
+        let mut best = f32::INFINITY;
+        for (r1, c1, r2, c2) in std::iter::once(first).chain(remaining.clone()) {
+            if setup.fit_width > 0 {
+                let target_w = avail_w0 * setup.fit_width as f32;
+                let total_w = sum_axis_px(&sheet.cols, hc1, &[], c1, c2);
+                if total_w > 0.0 {
+                    best = best.min(target_w / (total_w * 0.75));
+                }
+            }
+            if setup.fit_height > 0 {
+                let target_h = avail_h0 * setup.fit_height as f32;
+                let total_h = sum_axis_px(&sheet.rows, hr1, hr2, r1, r2);
+                if total_h > 0.0 {
+                    best = best.min(target_h / (total_h * 0.75));
+                }
+            }
+        }
+        if best.is_finite() {
+            best.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    } else {
+        (setup.scale.clamp(10, 400) as f32) / 100.0
+    };
+    let mut pages = paginate_region(sheet, setup, first, printable, scale);
+    for bounds in remaining {
+        pages.extend(paginate_region(sheet, setup, bounds, printable, scale));
+    }
+    Layout {
+        setup: setup.clone(),
+        pages,
+        scale,
+        printable,
+        page_size: (pw, ph),
+    }
+}
+
+fn print_bounds(sheet: &Sheet, area: Option<(u32, u32, u32, u32)>) -> (u32, u32, u32, u32) {
+    let (r1, c1, mut r2, mut c2) = match area {
         Some((ar1, ac1, ar2, ac2)) => {
             if (ar2.saturating_sub(ar1) as u64 + 1) * (ac2.saturating_sub(ac1) as u64 + 1)
                 > 500_000
@@ -609,39 +666,19 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     };
     r2 = r2.max(r1);
     c2 = c2.max(c1);
+    (r1, c1, r2, c2)
+}
 
+fn paginate_region(
+    sheet: &Sheet,
+    setup: &PageSetup,
+    (r1, c1, r2, c2): (u32, u32, u32, u32),
+    printable: (f32, f32),
+    scale: f32,
+) -> Vec<PageSpan> {
     let hr1 = sheet.hidden_rows.intervals();
     let hr2 = sheet.hidden_rows_user.intervals();
     let hc1 = sheet.hidden_cols.intervals();
-
-    let (hdr_w_est, hdr_h_est) = headings_reserve(setup, 1.0);
-    let avail_w0 = (printable.0 - hdr_w_est).max(36.0);
-    let avail_h0 = (printable.1 - hdr_h_est).max(36.0);
-
-    let scale = if setup.fit_to_page {
-        let mut best = f32::INFINITY;
-        if setup.fit_width > 0 {
-            let target_w = avail_w0 * setup.fit_width as f32;
-            let total_w = sum_axis_px(&sheet.cols, hc1, &[], c1, c2);
-            if total_w > 0.0 {
-                best = best.min(target_w / (total_w * 0.75));
-            }
-        }
-        if setup.fit_height > 0 {
-            let target_h = avail_h0 * setup.fit_height as f32;
-            let total_h = sum_axis_px(&sheet.rows, hr1, hr2, r1, r2);
-            if total_h > 0.0 {
-                best = best.min(target_h / (total_h * 0.75));
-            }
-        }
-        if best.is_finite() {
-            best.clamp(0.1, 1.0)
-        } else {
-            1.0
-        }
-    } else {
-        (setup.scale.clamp(10, 400) as f32) / 100.0
-    };
     let px = scale * 0.75;
     let (hdr_w, hdr_h) = headings_reserve(setup, scale);
 
@@ -742,13 +779,7 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
             cols: (c1, c2),
         });
     }
-    Layout {
-        setup: setup.clone(),
-        pages,
-        scale,
-        printable,
-        page_size: (pw, ph),
-    }
+    pages
 }
 
 /// 统计区间 `[r1..=r2]` 内被筛选隐藏（`hidden_rows`）或手动隐藏（`hidden_rows_user`）的去重总行数（O(intervals)）。
@@ -878,7 +909,7 @@ pub fn continuous_layout(
     eff.even_header.clear();
     eff.even_footer.clear();
     eff.margins = [pad_in, pad_in, pad_in, pad_in, 0.0, 0.0];
-    eff.print_area = Some((r1, c1, r2, c2));
+    eff.replace_print_area(Some((r1, c1, r2, c2)));
 
     let hr1 = sheet.hidden_rows.intervals();
     let hr2 = sheet.hidden_rows_user.intervals();
@@ -5305,7 +5336,7 @@ pub fn comment_summary_pages(wb: &Workbook, sheet_idx: usize, layout: &Layout) -
     if layout.setup.print_comments != 1 || (sheet.notes.is_empty() && sheet.threads.is_empty()) {
         return Vec::new();
     }
-    let area = layout.setup.print_area;
+    let areas = layout.setup.print_areas();
     let mut keys: Vec<crate::model::CellRef> =
         Vec::with_capacity(sheet.notes.len() + sheet.threads.len());
     keys.extend(sheet.notes.keys().copied());
@@ -5313,8 +5344,10 @@ pub fn comment_summary_pages(wb: &Workbook, sheet_idx: usize, layout: &Layout) -
     keys.sort_unstable();
     keys.dedup();
     keys.retain(|k| {
-        if let Some((r1, c1, r2, c2)) = area
-            && (k.row < r1 || k.row > r2 || k.col < c1 || k.col > c2)
+        if !areas.is_empty()
+            && !areas
+                .iter()
+                .any(|&(r1, c1, r2, c2)| r1 <= k.row && k.row <= r2 && c1 <= k.col && k.col <= c2)
         {
             return false;
         }
@@ -6500,6 +6533,8 @@ mod wave5_print_tests {
             rules: vec![crate::cf::CfRule {
                 kind: crate::cf::CfKind::Avg {
                     above: true,
+                    equal: false,
+                    std_dev: 0,
                     dxf: 0,
                 },
                 stop: false,

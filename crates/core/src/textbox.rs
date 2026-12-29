@@ -3121,13 +3121,10 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         ranges.push(range);
     });
     collect_cnvpr_ids_into(&xml[last..], &mut occupied_ids, &mut max_id);
-    let mut out = String::with_capacity(xml.len() + 256);
+    let mut fragments = Vec::with_capacity(ranges.len());
     let mut used = vec![false; list.len()];
-    let mut cursor = 0;
-    for range in ranges {
-        out.push_str(&xml[cursor..range.start]);
-        cursor = range.end;
-        let block = &xml[range];
+    for range in &ranges {
+        let block = &xml[range.clone()];
         let block_id = anchor_cnvpr_id(block);
         let name = anchor_name(block);
         // 先按 (id, name) 精确配对，再按 name，且始终受 `!used[k]` 保护防止重名复制。
@@ -3180,10 +3177,15 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
                 occupied_ids.insert(cur_id);
                 max_id = max_id.max(cur_id);
             }
-            out.push_str(&emitted);
+            fragments.push((k, (range.start, emitted)));
         }
     }
-    out.push_str(&xml[cursor..]);
+    fragments.sort_unstable_by_key(|(k, _)| *k);
+    let mut out = crate::xml_scope::drawing_slots(
+        xml,
+        &ranges,
+        fragments.into_iter().map(|(_, slot)| slot).collect(),
+    );
     let mut add = String::new();
     for (k, tb) in list.iter().enumerate() {
         if !used[k] {
@@ -4036,7 +4038,7 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
         // 工作表关系 + <drawing r:id>
         if let Some(rid) = rid {
             let rels_name = rels_part(sheet_part);
-            let target = format!("../{}", draw_part.strip_prefix("xl/").unwrap_or(&draw_part));
+            let target = crate::fixups::relative_to(&rels_name, &draw_part);
             let rels_xml = add_drawing_relationship(
                 &rels::read(path, &rels_name)?.unwrap_or_else(|| rels::document(&[])), &rid, &target)?;
             if has_part(path, &rels_name) {

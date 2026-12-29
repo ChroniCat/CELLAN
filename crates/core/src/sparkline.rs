@@ -195,7 +195,17 @@ pub fn parse_sheet(xml: &str) -> Vec<Sparkline> {
     out
 }
 
-fn read_groups(mut reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>) -> anyhow::Result<()> {
+fn read_groups(reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>) -> anyhow::Result<()> {
+    read_group_slots(reader, out, |_, _| {})
+}
+
+fn read_group_slots(
+    mut reader: quick_xml::NsReader<&[u8]>,
+    out: &mut Vec<Sparkline>,
+    mut record: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>),
+) -> anyhow::Result<()> {
+    let base_at = reader.buffer_position();
+    let mut active = (0usize, 0usize);
     use crate::patch::X14_NS;
     use quick_xml::{events::Event, name::ResolveResult};
 
@@ -205,6 +215,7 @@ fn read_groups(mut reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>)
     let mut source = None;
     let mut anchor = None;
     loop {
+        let before = (reader.buffer_position() - base_at) as usize;
         let (ns, event) = reader.read_resolved_event()?;
         let uri = match ns {
             ResolveResult::Bound(ns) => ns.0,
@@ -219,6 +230,7 @@ fn read_groups(mut reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>)
                 let flag = |key| matches!(attr(key).as_deref(), Some("1" | "true"));
                 match (depth, uri, name.as_ref()) {
                     (0, X14_NS, "sparklineGroup") if paired => {
+                        active = (before, out.len());
                         let kind = match attr("type").as_deref() {
                             Some("column") => SparkKind::Column,
                             Some("stacked") => SparkKind::WinLoss,
@@ -269,6 +281,12 @@ fn read_groups(mut reader: quick_xml::NsReader<&[u8]>, out: &mut Vec<Sparkline>)
             }
             Event::End(_) if depth == 0 => return Ok(()),
             Event::End(_) => {
+                if depth == 1 {
+                    record(
+                        active.0..(reader.buffer_position() - base_at) as usize,
+                        active.1..out.len(),
+                    );
+                }
                 if depth == 3 && let (Some((source_sheet, rect)), Some((r, c, _, _))) = (source.take(), anchor.take()) {
                     out.push(Sparkline { r, c, source_sheet, rect, ..base.clone() });
                 }
@@ -286,6 +304,18 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
     if list.is_empty() {
         return String::new();
     }
+    let mut out = String::new();
+    out.push_str(
+        "<ext uri=\"{05C60535-1F16-4fd2-B633-F4F36F0B64E0}\" \
+         xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">\
+         <x14:sparklineGroups xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">",
+    );
+    write_groups(&mut out, list, own_sheet, false);
+    out.push_str("</x14:sparklineGroups></ext>");
+    out
+}
+
+fn write_groups(out: &mut String, list: &[Sparkline], own_sheet: &str, declare: bool) {
     let mut groups: Vec<Vec<&Sparkline>> = Vec::new();
     for sp in list {
         match groups.last_mut() {
@@ -293,15 +323,15 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
             _ => groups.push(vec![sp]),
         }
     }
-    let mut out = String::new();
-    out.push_str(
-        "<ext uri=\"{05C60535-1F16-4fd2-B633-F4F36F0B64E0}\" \
-         xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">\
-         <x14:sparklineGroups xmlns:xm=\"http://schemas.microsoft.com/office/excel/2006/main\">",
-    );
     for g in groups {
         let s = g[0];
         out.push_str("<x14:sparklineGroup");
+        if declare {
+            out.push_str(&format!(
+                r#" xmlns:x14="{}" xmlns:xm="{XM_NS}""#,
+                crate::patch::X14_NS
+            ));
+        }
         match s.kind {
             SparkKind::Line => {}
             SparkKind::Column => out.push_str(" type=\"column\""),
@@ -344,8 +374,6 @@ pub fn groups_xml(list: &[Sparkline], own_sheet: &str) -> String {
         }
         out.push_str("</x14:sparklines></x14:sparklineGroup>");
     }
-    out.push_str("</x14:sparklineGroups></ext>");
-    out
 }
 
 /// 把迷你图写回工作表 XML：仅操作根 `<worksheet>` 直接子 `<extLst>`，支持 `<x:worksheet>` 等命名空间前缀，
@@ -354,7 +382,86 @@ pub fn set_sparklines(xml: &str, list: &[Sparkline], own_sheet: &str) -> String 
     try_set_sparklines(xml, list, own_sheet).unwrap_or_else(|_| xml.to_owned())
 }
 
+// Generate *new* group slots with self-contained bindings. Existing groups
+// keep their own spelling and may inherit arbitrary x14/xm aliases.
+fn inserted_groups(list: &[Sparkline], own: &str) -> String {
+    let mut xml = String::new();
+    write_groups(&mut xml, list, own, true);
+    xml
+}
+
+fn update_group_slots(xml: &str, list: &[Sparkline], own: &str) -> anyhow::Result<Option<String>> {
+    let mut old = Vec::new();
+    let mut groups = Vec::new();
+    crate::patch::visit_x14_slots(xml, SPARKLINE_URI, "sparklineGroups", |reader, base| {
+        read_group_slots(reader, &mut old, |r, items| {
+            groups.push((base + r.start..base + r.end, items))
+        })
+    })?;
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let mut by_anchor = std::collections::HashMap::with_capacity(list.len());
+    for sp in list {
+        anyhow::ensure!(
+            by_anchor.insert((sp.r, sp.c), sp).is_none(),
+            "迷你图目标格重复"
+        );
+    }
+    let mut seen = std::collections::HashSet::with_capacity(old.len());
+    let mut edits = Vec::new();
+    let mut tail = 0;
+    for (span, items) in groups {
+        tail = span.end;
+        if items.is_empty() {
+            continue;
+        }
+        let existing = &old[items];
+        let mut matching = true;
+        let mut selected = Vec::new();
+        for prior in existing {
+            anyhow::ensure!(
+                seen.insert((prior.r, prior.c)),
+                "原表有多个迷你图占用同一格"
+            );
+            if let Some(live) = by_anchor.remove(&(prior.r, prior.c)) {
+                matching &= prior.rect == live.rect
+                    && prior.same_style(live)
+                    && prior.source_sheet.as_deref().unwrap_or(own)
+                        == live.source_sheet.as_deref().unwrap_or(own);
+                selected.push(live);
+            } else {
+                matching = false;
+            }
+        }
+        if !matching {
+            let generated: Vec<_> = selected.into_iter().cloned().collect();
+            edits.push((span, inserted_groups(&generated, own)));
+        }
+    }
+    let mut fresh = Vec::with_capacity(by_anchor.len());
+    for sp in list {
+        if by_anchor.contains_key(&(sp.r, sp.c)) {
+            fresh.push(sp.clone());
+        }
+    }
+    if !fresh.is_empty() {
+        edits.push((tail..tail, inserted_groups(&fresh, own)));
+    }
+    Ok(Some(crate::xml_scope::edited_fragment(
+        xml,
+        0..xml.len(),
+        edits,
+    )?))
+}
+
 fn try_set_sparklines(xml: &str, list: &[Sparkline], own_sheet: &str) -> anyhow::Result<String> {
+    if !list.is_empty()
+        && xml.contains("sparklineGroups")
+        && let Some(updated) = update_group_slots(xml, list, own_sheet)?
+    {
+        return Ok(updated);
+    }
     let block = groups_xml(list, own_sheet);
     crate::patch::try_upsert_root_ext(
         xml,

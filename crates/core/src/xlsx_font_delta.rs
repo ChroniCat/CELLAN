@@ -7,6 +7,10 @@ use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 
+fn format_id(text: &str) -> Option<u16> {
+    quick_xml::escape::unescape(text).ok()?.trim().parse().ok()
+}
+
 struct Table<'a> {
     rows_len: usize,
     body: Option<Range<usize>>,
@@ -1212,54 +1216,24 @@ impl<'a> Styles<'a> {
 
     fn ensure_formats(&mut self) -> Option<&mut NumberFormats<'a>> {
         if let Some((num_fmts_span, before_fonts)) = self.lazy_num_fmts.take() {
-            let mut highest_num_fmt_id: u16 = 163;
-            // Scan all `numFmtId="..."` occurrences in `self.xml` without full XML tokenization.
-            let bytes = self.xml.as_bytes();
-            let needle = b"numFmtId=";
-            let mut pos = 0usize;
-            while let Some(rel) = find_subslice(&bytes[pos..], needle) {
-                let start = pos + rel + needle.len();
-                let mut i = start;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let q = bytes[i];
-                    i += 1;
-                    let vs = i;
-                    while i < bytes.len() && bytes[i] != q {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        match self.xml[vs..i].parse::<u16>() {
-                            Ok(id) => highest_num_fmt_id = highest_num_fmt_id.max(id),
-                            Err(_) => {
-                                // `numFmtId=` may appear inside a quoted `formatCode` literal;
-                                // fall back to exact XML attribute scanning.
-                                let mut reader = Reader::from_str(self.xml);
-                                highest_num_fmt_id = 163;
-                                loop {
-                                    match reader.read_event().ok()? {
-                                        Event::Start(ref e) | Event::Empty(ref e) => {
-                                            for a in e.attributes() {
-                                                let a = a.ok()?;
-                                                if a.key.as_ref() == "numFmtId" {
-                                                    let id = a.value.parse::<u16>().ok()?;
-                                                    highest_num_fmt_id = highest_num_fmt_id.max(id);
-                                                }
-                                            }
-                                        }
-                                        Event::Eof => break,
-                                        _ => {}
-                                    }
-                                }
-                                break;
+            // Occupancy is sparse. Read true XML attributes only, including spaces before
+            // "=", either quote and character references. A formatCode literal is not an ID.
+            // This is still lazy: no number format requested, no scan of other style records.
+            let mut highest_num_fmt_id = 163u16;
+            let mut reader = Reader::from_str(self.xml);
+            loop {
+                match reader.read_event().ok()? {
+                    Event::Start(e) | Event::Empty(e) => {
+                        for a in e.attributes() {
+                            let a = a.ok()?;
+                            if a.key.as_ref() == "numFmtId" {
+                                let id = format_id(&a.value)?;
+                                highest_num_fmt_id = highest_num_fmt_id.max(id);
                             }
                         }
                     }
-                    pos = i + 1;
-                } else {
-                    pos = start;
+                    Event::Eof => break,
+                    _ => {}
                 }
             }
 
@@ -1300,7 +1274,7 @@ impl<'a> Styles<'a> {
                         for a in e.attributes() {
                             let a = a.ok()?;
                             match a.key.as_ref() {
-                                "numFmtId" => id_opt = a.value.parse::<u16>().ok(),
+                                "numFmtId" => id_opt = format_id(&a.value),
                                 "formatCode" => {
                                     fmt_opt = quick_xml::escape::unescape(&a.value)
                                         .ok()
@@ -1401,9 +1375,9 @@ impl<'a> Styles<'a> {
                     for a in e.attributes() {
                         let a = a.ok()?;
                         if a.key.as_ref() == "numFmtId" {
-                            match a.value.parse::<u16>() {
-                                Ok(id) => highest_num_fmt_id = highest_num_fmt_id.max(id),
-                                Err(_) => num_fmt_id_overflow = true,
+                            match format_id(&a.value) {
+                                Some(id) => highest_num_fmt_id = highest_num_fmt_id.max(id),
+                                None => num_fmt_id_overflow = true,
                             }
                         }
                     }
@@ -1530,7 +1504,7 @@ impl<'a> Styles<'a> {
                                             bad_ns = true;
                                         }
                                     } else if k == "numFmtId" {
-                                        id_opt = a.value.parse::<u16>().ok();
+                                        id_opt = format_id(&a.value);
                                     } else if k == "formatCode" {
                                         fmt_opt = quick_xml::escape::unescape(&a.value).ok().map(Cow::into_owned);
                                     } else {

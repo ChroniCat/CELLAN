@@ -384,6 +384,7 @@ fn piu5_metadata_formulas_emit_xlfn_and_xlpm_prefixes() {
                     points: vec![
                         (
                             Cfvo {
+                                exclusive: false,
                                 kind: CfvoKind::Formula,
                                 val: 0.0,
                                 formula: "=MINIFS(A1:A5,B1:B5,\">0\")".into(),

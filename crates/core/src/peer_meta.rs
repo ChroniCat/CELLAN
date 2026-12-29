@@ -6,7 +6,6 @@
 
 use crate::{
     Workbook,
-    cell_shift_patch::PortableScenario,
     external::{Kind as ExternalKind, Source as ExternalSource},
     model::{CellRef, DateSystem, Sheet, Value},
     page::PageSetup,
@@ -960,11 +959,7 @@ impl Workbook {
                 if prev == **after {
                     return None;
                 }
-                sh.scenarios = after
-                    .scenarios
-                    .iter()
-                    .map(PortableScenario::to_scenario)
-                    .collect();
+                sh.scenarios = crate::scenarios::portable_records(&sh.scenarios, &after.scenarios);
                 sh.scenario_settings.current = after.current;
                 sh.scenario_settings.show = after.show;
                 sh.scenario_settings.sqref.clone_from(&after.sqref);
@@ -1292,11 +1287,7 @@ impl Workbook {
                 if ScenarioState::capture(sh) == **after {
                     return (false, false);
                 }
-                sh.scenarios = after
-                    .scenarios
-                    .iter()
-                    .map(PortableScenario::to_scenario)
-                    .collect();
+                sh.scenarios = crate::scenarios::portable_records(&sh.scenarios, &after.scenarios);
                 sh.scenario_settings.current = after.current;
                 sh.scenario_settings.show = after.show;
                 sh.scenario_settings.sqref.clone_from(&after.sqref);

@@ -160,6 +160,22 @@ impl StyleMap {
         self.original.unchanged_prefix_len(current) >= self.original.len()
     }
 
+    // derived_from entries contain model ids. Only raw XF coordinates move.
+    pub(super) fn remap_cell_xfs(&self, indices: &[u16]) -> anyhow::Result<Arc<Self>> {
+        let mut map = self.clone();
+        for raw in map
+            .canonical_xfs
+            .values_mut()
+            .chain(map.xfs.values_mut().filter_map(|v| v.as_mut()))
+            .chain(map.origin_only.values_mut().filter_map(|v| v.as_mut()))
+        {
+            *raw = *indices
+                .get(usize::from(*raw))
+                .ok_or_else(|| anyhow::anyhow!("原件格式表与来源映射不一致"))?;
+        }
+        Ok(Arc::new(map))
+    }
+
     pub(super) fn with_appended_xfs(
         &self,
         appended: &HashMap<u16, u16>,

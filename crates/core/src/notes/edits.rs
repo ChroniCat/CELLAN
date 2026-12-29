@@ -106,7 +106,7 @@ fn edit_text(
 
 fn edited_comments(xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
     let doc = Document::parse(xml).ok()?;
-    edit_existing(doc.root_element(), xml, live)
+    edit_existing(doc.root_element(), xml, live, false)
 }
 
 /// The staged writer also reaches this point for shape or structural updates.
@@ -128,7 +128,7 @@ pub(super) fn preserve_source(
     let doc = Document::parse(&xml)?;
     let root = doc.root_element();
     if let Some(notes) = live
-        && let Some(text) = edit_existing(root, &xml, notes)
+        && let Some(text) = edit_existing(root, &xml, notes, true)
     {
         return Ok(Some(text));
     }
@@ -144,7 +144,12 @@ pub(super) fn preserve_source(
     Ok(None)
 }
 
-fn edit_existing(root: Node<'_, '_>, xml: &str, live: &HashMap<CellRef, Note>) -> Option<String> {
+fn edit_existing(
+    root: Node<'_, '_>,
+    xml: &str,
+    live: &HashMap<CellRef, Note>,
+    with_vml: bool,
+) -> Option<String> {
     let ns = root.tag_name().namespace()?;
     if root.tag_name().name() != "comments"
         || !matches!(
@@ -169,7 +174,8 @@ fn edit_existing(root: Node<'_, '_>, xml: &str, live: &HashMap<CellRef, Note>) -
         .into_iter()
         .map(|n| (CellRef::new(n.r, n.c), n))
         .collect();
-    if old_notes.len() != live.len() {
+    // The comments-only fast path is not allowed to create/delete a VML shape.
+    if !with_vml && old_notes.len() != live.len() {
         return None;
     }
     let mut seen = HashSet::new();
@@ -182,7 +188,22 @@ fn edit_existing(root: Node<'_, '_>, xml: &str, live: &HashMap<CellRef, Note>) -
             return None;
         }
         let before = old_notes.get(&key)?;
-        let after = live.get(&key)?;
+        let Some(after) = live.get(&key) else {
+            if !with_vml
+                || comment.descendants().filter(Node::is_element).any(|e| {
+                    e.tag_name().namespace() != Some(ns)
+                        || e.has_tag_name((ns, "extLst"))
+                        || e.attributes().any(|a| {
+                            a.namespace()
+                                .is_some_and(|uri| uri != "http://www.w3.org/XML/1998/namespace")
+                        })
+                })
+            {
+                return None;
+            }
+            changes.push((comment.range(), String::new()));
+            continue;
+        };
         if before.author != after.author {
             let author = if after.author.is_empty() {
                 "CELLAN"
@@ -215,8 +236,51 @@ fn edit_existing(root: Node<'_, '_>, xml: &str, live: &HashMap<CellRef, Note>) -
             )?;
         }
     }
-    if seen.len() != live.len() {
+    if seen.len() != old_notes.len() {
         return None;
+    }
+    let mut additions: Vec<_> = live
+        .iter()
+        .filter(|(key, _)| !seen.contains(*key))
+        .collect();
+    if !additions.is_empty() {
+        if !with_vml {
+            return None;
+        }
+        additions.sort_unstable_by_key(|(k, _)| (k.row, k.col));
+        let mut added = String::new();
+        for (key, note) in additions {
+            let author = if note.author.is_empty() {
+                "Hermes"
+            } else {
+                &note.author
+            };
+            let author_id = match author_ids.get(author).copied() {
+                Some(id) => id,
+                None => {
+                    new_authors.push_str(&format!(
+                        r#"<author xmlns="{ns}">{}</author>"#,
+                        crate::xml_text::text(author)
+                    ));
+                    let id = author_count;
+                    author_count += 1;
+                    author_ids.insert(author.to_owned(), id);
+                    id
+                }
+            };
+            let coord = crate::model::cell_name(key.row, key.col);
+            let text = crate::xml_text::text(&note.text);
+            added.push_str(&format!(
+                r#"<comment xmlns="{ns}" ref="{coord}" authorId="{author_id}"><text><r><rPr><sz val="9"/><color indexed="81"/><rFont val="Calibri"/></rPr><t xml:space="preserve">{text}</t></r></text></comment>"#
+            ));
+        }
+        let at = comments
+            .children()
+            .filter(|e| e.has_tag_name((ns, "comment")))
+            .last()?
+            .range()
+            .end;
+        changes.push((at..at, added));
     }
     if !new_authors.is_empty() {
         let at = authors

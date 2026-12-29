@@ -40,6 +40,15 @@ impl Rel {
         !self.external && self.has_type(name)
     }
 
+    /// Match an internal, standard Office relationship without claiming
+    /// vendor roles that merely have the same final component.
+    pub fn is_office(&self, name: &str) -> bool {
+        !self.external
+            && self.kind.rsplit_once('/').is_some_and(|(uri, local)| {
+                crate::xml_scope::is_office_rels_ns(uri) && local == name
+            })
+    }
+
     /// Whether the type ends in `/name`, wherever the target lives.
     pub fn has_type(&self, name: &str) -> bool {
         self.kind.trim_end_matches('/').rsplit_once('/').is_some_and(|(_, last)| last.eq_ignore_ascii_case(name))
@@ -119,6 +128,31 @@ pub(crate) fn shared_strings_part<R: std::io::Read + std::io::Seek>(
     shared_strings(zip, &list(&xml))
 }
 
+/// Lookup a singleton role. Include external entries in matching so an external
+/// target cannot be silently replaced by a conventional default name.
+pub(crate) fn sole_internal<'a>(
+    rels_part: &str,
+    links: &'a [Rel],
+    native: impl Fn(&str) -> bool,
+    role: &str,
+) -> Result<Option<(&'a Rel, String)>> {
+    let mut matching = links.iter().filter(|link| native(&link.kind));
+    let Some(link) = matching.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        matching.next().is_none()
+            && !link.id.is_empty()
+            && links.iter().filter(|r| r.id == link.id).count() == 1,
+        "{role}的部件关系不唯一"
+    );
+    let part = link
+        .part(rels_part)
+        .with_context(|| format!("{role}缺少包内目标"))?;
+    ensure!(!part.is_empty(), "{role}的部件名称为空");
+    Ok(Some((link, part)))
+}
+
 /// The `<Relationship>` elements of a parsed part.
 pub(crate) fn elements<'a, 'i>(doc: &'a Document<'i>) -> Result<impl DoubleEndedIterator<Item = Node<'a, 'i>>> {
     let root = doc.root_element();
@@ -128,6 +162,52 @@ pub(crate) fn elements<'a, 'i>(doc: &'a Document<'i>) -> Result<impl DoubleEnded
 
 pub(crate) fn parse(xml: &str) -> Result<Vec<Rel>> {
     Ok(elements(&Document::parse(xml)?)?.map(Rel::read).collect())
+}
+
+/// Legacy hyperlinks can have a literal query separator in their Target.
+/// A byte-length-preserving view locates candidate attributes. Edit only the
+/// original native hyperlink and require the result to parse without recovery.
+pub(crate) fn repair_external_queries(xml: &str) -> Result<Option<String>> {
+    if !xml.contains('&') || !xml.contains('?') || Document::parse(xml).is_ok() {
+        return Ok(None);
+    }
+    let masked = xml.replace('&', "_");
+    let Ok(view) = Document::parse(&masked) else {
+        return Ok(None);
+    };
+    let mut edits = Vec::new();
+    for node in elements(&view)? {
+        if !node.unqualified_attr("TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"))
+            || !node.unqualified_attr("Type").and_then(|s| s.rsplit_once('/'))
+                .is_some_and(|(ns, kind)| crate::xml_scope::is_office_rels_ns(ns) && kind == "hyperlink")
+        {
+            continue;
+        }
+        let Some(attr) = node.unqualified_attr_node("Target") else { continue };
+        let range = attr.range_value();
+        let target = &xml[range.clone()];
+        let Some((base, query)) = target.split_once('?') else { continue };
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            continue;
+        }
+        let mut pos = range.start + base.len() + 1;
+        for (index, field) in query.split_inclusive('&').enumerate() {
+            if index > 0
+                && let Some((key, _)) = field.split_once('=')
+                && !key.is_empty()
+                && key.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"_-~.%".contains(&ch))
+            {
+                edits.push((pos - 1..pos, "&amp;".to_owned()));
+            }
+            pos += field.len();
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let out = crate::xml_scope::edited_fragment(xml, 0..xml.len(), edits)?;
+    Document::parse(&out).context("关系部件中还有其他无法识别的 XML，未覆盖原件")?;
+    Ok(Some(out))
 }
 
 /// Like [`parse`], for readers. From a damaged part it takes what is still legible, so a bare `&`

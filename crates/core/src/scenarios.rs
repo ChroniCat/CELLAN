@@ -104,6 +104,51 @@ impl Scenario {
     }
 }
 
+/// The portable form has no private source offsets. Keep those offsets only
+/// from this sheet's live records, and only for an unchanged projected record.
+/// Neither another workbook nor an earlier deletion supplies a template.
+pub(crate) fn portable_records(
+    previous: &[Scenario],
+    next: &[crate::cell_shift_patch::PortableScenario],
+) -> Vec<Scenario> {
+    let mut records: Vec<_> = next.iter().map(|v| v.to_scenario()).collect();
+    if previous.is_empty() || records.is_empty() {
+        return records;
+    }
+    let mut slots = HashMap::with_capacity(previous.len());
+    for (i, old) in previous.iter().enumerate() {
+        slots
+            .entry(old.name.as_str())
+            .and_modify(|s| *s = None)
+            .or_insert(Some(i));
+    }
+    let mut reserved = std::collections::HashSet::new();
+    // An unchanged prefix/suffix keeps even duplicate legacy names at its
+    // exact slot. Otherwise only uniquely named survivors can be rebound.
+    let rebind = |entry: &mut Scenario, old: &Scenario| {
+        entry.source_record = old.source_record;
+        entry.source_inputs.clone_from(&old.source_inputs);
+    };
+    for (i, entry) in records.iter_mut().enumerate() {
+        if let Some(old) = previous.get(i).filter(|old| *old == &*entry) {
+            rebind(entry, old);
+            reserved.insert(i);
+        }
+    }
+    for entry in &mut records {
+        if entry.source_record.is_some() {
+            continue;
+        }
+        if let Some(&Some(i)) = slots.get(entry.name.as_str())
+            && previous[i] == *entry
+            && reserved.insert(i)
+        {
+            rebind(entry, &previous[i]);
+        }
+    }
+    records
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScenarioSettings {
     original: Option<Arc<str>>,

@@ -1050,11 +1050,13 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
                     color: [0x33, 0x66, 0xCC],
                     neg_color: None,
                     min: Cfvo {
+                        exclusive: false,
                         kind: CfvoKind::Formula,
                         val: 0.0,
                         formula: "=Data!$B$1".into(),
                     },
                     max: Cfvo {
+                        exclusive: false,
                         kind: CfvoKind::Formula,
                         val: 0.0,
                         formula: "=Data!$B$5".into(),
@@ -1220,11 +1222,13 @@ fn build_rich_workbook(seed: u64) -> RichFixtures {
                 color: [0x22, 0x88, 0x33],
                 neg_color: None,
                 min: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$B$1".into(),
                 },
                 max: Cfvo {
+                    exclusive: false,
                     kind: CfvoKind::Formula,
                     val: 0.0,
                     formula: "=Data!$B$4".into(),

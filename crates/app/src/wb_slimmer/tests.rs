@@ -779,3 +779,134 @@ fn slimmer_handles_escape_before_accepting_the_ready_plan() {
         }
     }
 }
+
+// This exercises WPS-style DISPIMG assets. It does not create an Excel vm binding.
+#[test]
+fn undo_215_between_image_snapshot_and_receipt_preserves_the_original_png_on_resave() {
+    use crate::audit_history_tests as h;
+    use crate::test_env::FixtureSheets;
+    use sheetcore::{Workbook, xlsx};
+    let env = TestEnv::new("m2-slim-215");
+    env.sc("SC_AUTO_SHARE", "0");
+    env.sc("SC_SAVE_AS", "<cancel>");
+    let original = Arc::new(make_gradient_png(1100, 660, true));
+    let check = |b: &Workbook, expected: &[u8], dims: (u32, u32)| {
+        assert!(
+            b.sheet(0)
+                .formula_of(3, 0)
+                .is_some_and(|f| f.contains("ID_ALPHA"))
+        );
+        let img = &b.cell_images["ID_ALPHA"];
+        assert_eq!(
+            image::load_from_memory(img.data.as_slice())
+                .unwrap()
+                .dimensions(),
+            dims
+        );
+        assert!(
+            img.data.as_slice() == expected,
+            "different PNG, {} vs {} bytes",
+            img.data.len(),
+            expected.len()
+        );
+    };
+    for when in ["before", "after", "pending", "pending_and_edit"] {
+        let p = env.path(&format!("image-{when}.xlsx"));
+        let mut seed = Workbook::new_blank();
+        seed.cell_images.insert(
+            "ID_ALPHA".into(),
+            CellImage {
+                data: original.clone(),
+                ext: "png".into(),
+                alt: "Alpha".into(),
+                width: 1100,
+                height: 660,
+            },
+        );
+        seed.cell_image_catalog.insert("ID_ALPHA".into());
+        seed.fixture_sheet_mut(0).set(
+            3,
+            0,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=DISPIMG(\"ID_ALPHA\",1)".into()),
+            },
+        );
+        xlsx::save_atomic(&p, &seed).unwrap();
+        let mut a = h::open(&p, "Test");
+        assert!(a.net.is_none());
+        assert_eq!(a.wb.path.as_deref(), Some(p.as_path()));
+        a.app.autosave = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.doc.collab.auto_share = false;
+        check(&a.wb, original.as_slice(), (1100, 660));
+        let opts = SlimOptions {
+            clean_styles: false,
+            clean_ghost_ranges: false,
+            clean_broken_names: false,
+            dedup_media: false,
+            compress_images: true,
+            clean_orphan_cell_images: false,
+            image_preset: ImageQualityPreset::Screen960,
+            auto_backup: false,
+            ..Default::default()
+        };
+        let plan =
+            build_apply_plan_sync(&a.wb, &analyze_workbook_with_disk(&a.wb), &opts, None, None)
+                .unwrap();
+        let (uid, epoch) = (a.doc_uid, a.workspace.wb_epoch);
+        let result = a.execute_workbook_slim_tx(plan.intent, uid, epoch).unwrap();
+        assert_eq!(result.images_compressed, 1);
+        let compressed = a.wb.cell_images["ID_ALPHA"].data.clone();
+        assert!(compressed.as_slice() != original.as_slice());
+        check(&a.wb, compressed.as_slice(), (960, 576));
+        if when == "before" {
+            assert!(a.apply_undo(false));
+            // Ensure the cancellation control also writes something.
+            h::type_in(&mut a, 0, 3, "61");
+        }
+        a.save(false);
+        assert!(a.has_pending_save(), "save worker expected for {when}");
+        if when.starts_with("pending") {
+            assert!(a.apply_undo(false));
+            assert!(a.has_pending_save());
+            check(&a.wb, original.as_slice(), (1100, 660));
+        }
+        h::wait(
+            &mut a,
+            "first image save",
+            |a| a.has_pending_save(),
+            |a| a.poll_save(),
+        );
+        let disk = xlsx::load(&p).unwrap();
+        if when == "before" {
+            check(&disk, original.as_slice(), (1100, 660));
+            assert_eq!(disk.sheet(0).value(0, 3), Value::Number(61.));
+            continue;
+        }
+        check(&disk, compressed.as_slice(), (960, 576));
+        if when == "after" {
+            assert!(a.apply_undo(false));
+        }
+        assert!(
+            a.wb.dirty && a.wb.cell_images_dirty,
+            "{when}: old receipt acknowledged different bytes"
+        );
+        check(&a.wb, original.as_slice(), (1100, 660));
+        if when == "pending_and_edit" {
+            h::type_in(&mut a, 0, 3, "62");
+        }
+        h::save(&mut a);
+        assert!(
+            !a.wb.dirty && !a.wb.cell_images_dirty,
+            "{when}: {}",
+            a.status
+        );
+        let final_book = xlsx::load(&p).unwrap();
+        check(&final_book, original.as_slice(), (1100, 660));
+        if when == "pending_and_edit" {
+            assert_eq!(final_book.sheet(0).value(0, 3), Value::Number(62.));
+        }
+    }
+}
