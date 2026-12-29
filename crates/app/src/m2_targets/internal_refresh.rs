@@ -1,5 +1,6 @@
 use super::*;
 
+mod array_coverage;
 mod batches;
 mod checkpoints;
 use sheetcore::{external::Kind, formula::recalc_all_force, structural::Structural};

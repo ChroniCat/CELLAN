@@ -3005,7 +3005,7 @@ impl SheetApp {
 
     /// Check Gen 6 `LegacyArrays` collaborative admission when a local content edit on
     /// `sheet` will remove one or more fully-covered legacy CSE array entries.
-    fn preflight_clear_covered_arrays_in_room(
+    pub(crate) fn preflight_clear_covered_arrays_in_room(
         &mut self,
         sheet: usize,
         content_coords: &[(u32, u32)],

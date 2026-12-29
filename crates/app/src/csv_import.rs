@@ -914,6 +914,12 @@ fn prepare(
             )
         }
     };
+    // Use only successful writes, including explicit blanks and retired source
+    // cells. Several bindings can jointly cover an array.
+    let arrays = undo::ArrayEdit::plan_overwrite(target.sheet, &before, &[], &rects)?;
+    if let Some(edit) = arrays.as_ref() {
+        edit.install(&mut result);
+    }
     let use_cow_batch =
         allow_cow && total_touched > undo::COW_BATCH_THRESHOLD && !rects.is_empty();
     let (changed, broadcast, revision_sample, history) = if use_cow_batch {
@@ -951,49 +957,13 @@ fn prepare(
             keys.dedup();
         }
         let mut deltas = Vec::with_capacity(keys.len().min(65_536));
-        if before.is_empty() {
-            let sheet_idx = target.sheet;
-            for (i, &(r, c)) in keys.iter().enumerate() {
-                if (i & 4095) == 0 {
-                    check_cancelled(cancel)?;
-                }
-                let after_style = result.style_of(r, c);
-                if let Some(after) = result.get(r, c) {
-                    if !after.is_blank() || after_style != 0 {
-                        deltas.push(undo::CellDelta {
-                            dynamic: None,
-                            sheet: sheet_idx,
-                            row: r,
-                            col: c,
-                            before: sheetcore::Cell::default(),
-                            after: after.into_owned(),
-                            before_style: 0,
-                            after_style,
-                        });
-                    }
-                } else if after_style != 0 {
-                    deltas.push(undo::CellDelta {
-                        dynamic: None,
-                        sheet: sheet_idx,
-                        row: r,
-                        col: c,
-                        before: sheetcore::Cell::default(),
-                        after: sheetcore::Cell::default(),
-                        before_style: 0,
-                        after_style,
-                    });
-                }
-            }
-        } else {
-            for chunk in keys.chunks(4096) {
-                check_cancelled(cancel)?;
-                deltas.extend(undo::finish(
-                    undo::capture(&before, target.sheet, chunk),
-                    &result,
-                ));
-            }
+        for chunk in keys.chunks(4096) {
+            check_cancelled(cancel)?;
+            deltas.extend(undo::finish(
+                undo::capture(&before, target.sheet, chunk),
+                &result,
+            ));
         }
-        let changed = deltas.len();
         let broadcast = if target.room.is_some() {
             deltas.iter().map(|d| (d.sheet, d.row, d.col)).collect()
         } else {
@@ -1004,11 +974,25 @@ fn prepare(
             .take(sheetcore::revision::MAX_CELLS)
             .cloned()
             .collect();
-        let history = PreparedHistory::Action(
-            Action {
+        let focus = (target.sheet, target.at.0, target.at.1);
+        let preserves_metadata = arrays.is_some()
+            || !formats.is_empty()
+            || before.spilled != result.spilled
+            || before.spill_shapes != result.spill_shapes
+            || before.dynamic_formula_declarations() != result.dynamic_formula_declarations()
+            || before.rich_vm != result.rich_vm
+            || before.rich != result.rich;
+        let (changed, history) = if preserves_metadata {
+            let batch = undo::PreparedCowBatch::from_sheets_with(
+                label, target.sheet, &before, &result, focus, 0, refresh_sizes,
+            );
+            (batch.as_ref().map_or(0, |b| b.changed_count()), PreparedHistory::Cow(batch))
+        } else {
+            let changed = deltas.len();
+            let action = Action {
                 label: label.into(),
                 deltas,
-                focus: (target.sheet, target.at.0, target.at.1),
+                focus,
                 refresh_sizes,
                 by_site: 0,
                 snap_before: None,
@@ -1016,9 +1000,9 @@ fn prepare(
                 pictures: None,
                 shapes: None,
                 merges: None,
-            }
-            .prepare(),
-        );
+            };
+            (changed, PreparedHistory::Action(action.prepare()))
+        };
         (changed, broadcast, revision_sample, history)
     };
     Ok(PreparedImport {
@@ -1276,24 +1260,25 @@ impl SheetApp {
                 && update.formats.iter().all(|(base, format, id)| {
                     styles.derive_format(*base, format).as_ref() == Ok(id)
                 }));
-        if source_changed || !inputs_ok || !formats_ok {
+        let retires_arrays = update.before.arrays != update.result.arrays;
+        if source_changed || !inputs_ok || !formats_ok
+            || (retires_arrays && live.arrays != update.before.arrays)
+        {
             self.status = "来源表或目标表已改变，请重新操作".into();
             crate::recalc_sched::dispose_large_value(update);
             return;
         }
-        let preflight_ok = if use_rects {
-            let rects = update.rects.clone();
-            let mut ok = true;
-            for rect in rects {
-                if !self.check_sparse_rect_preflight(idx, rect, &[], update.label) {
-                    ok = false;
-                    break;
-                }
-            }
-            ok
+        let mut access = crate::tx_exec::AccessRequirements::for_sheet(idx);
+        if use_rects {
+            access.content_rects.clone_from(&update.rects);
         } else {
-            self.write_preflight_on(idx, &update.keys, update.label)
-        };
+            access.content_cells.clone_from(&update.keys);
+        }
+        access.format_cells = !update.formats.is_empty();
+        let preflight_ok = self.preflight_access(&access, update.label).is_ok()
+            && (!retires_arrays || self.preflight_clear_covered_arrays_in_room(
+                idx, &access.content_cells, update.label,
+            ).is_ok());
         if !preflight_ok {
             crate::recalc_sched::dispose_large_value(update);
             return;
@@ -1322,7 +1307,7 @@ impl SheetApp {
                 });
             }
         }
-        live.take_row_changes(&mut update.result);
+        live.take_import_changes(&update.before, &mut update.result);
         let prior = self.undo.top_undo_id();
         let before_sources = self.wb.capture_external_sources();
         let was_shared_only = self.only_shared_cell_edits();
@@ -1371,6 +1356,10 @@ impl SheetApp {
             }
         }
         self.broadcast_cells(&update.broadcast);
+        if retires_arrays {
+            let before = sheetcore::tx::canonical_legacy_arrays(&update.before.arrays);
+            self.sync_legacy_arrays_meta(idx, before, was_shared_only);
+        }
         self.sync_external_sources_meta(before_sources, was_shared_only);
         if update.changed != 0 {
             self.wb.calc_manual |= self.doc.calc.manual_calc;

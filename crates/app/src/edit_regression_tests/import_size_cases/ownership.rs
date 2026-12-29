@@ -46,6 +46,12 @@ fn manual_csv_replaces_only_the_old_spill_and_keeps_an_explicit_tail_edit() {
             assert!(s.is_declared_dynamic_formula(0, 0));
             assert!(s.get(0, 0).unwrap().formula.is_some());
             if case != "edited" {
+                assert_eq!(
+                    s.spill_shapes.get(&sheetcore::CellRef::new(0, 0)),
+                    Some(&(3, 1))
+                );
+                assert!(s.input_state(2, 0).is_spill_tail());
+                assert_eq!(s.value(2, 0), Value::Number(3.));
                 let mut w = a.wb.clone();
                 sheetcore::formula::recalc_all_force(&mut w);
                 assert!(w.sheet(0).input_state(2, 0).is_spill_tail());
@@ -416,6 +422,70 @@ fn manual_csv_retires_a_spill_on_both_peers_without_fabricating_saved_tail_input
                 xlsx::save_atomic(&file, &w).unwrap();
                 check(&xlsx::load(&file).unwrap());
             }
+        }
+    }
+}
+
+#[test]
+fn import_rechecks_changed_spill_dimensions_and_rebases_only_foreign_inputs() {
+    let env = TestEnv::new("csv-late-owner");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("source.csv");
+    std::fs::write(&path, "33").unwrap();
+    for case in ["resize", "same-shape", "tail-edit", "unrelated"] {
+        let mut a = local();
+        let s = a.wb.sheet_mut(0);
+        s.set(0, 1, number(2.));
+        s.set(0, 2, number(1.));
+        s.set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(B1,1,C1)"), true);
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(2.));
+        let depth = a.undo.depth();
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.import_csv_choice(&path, ',', false, None, '"', &[]);
+        assert!(a.app.csv_job.is_some());
+        let s = a.wb.sheet_mut(0);
+        match case {
+            "resize" => s.set(0, 1, number(3.)),
+            "same-shape" => s.set(0, 2, number(10.)),
+            "tail-edit" => s.set(1, 0, number(444.)),
+            _ => s.set_with_dynamic_declaration(0, 4, formula("=SEQUENCE(2,1,80)"), true),
+        }
+        if case != "tail-edit" {
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+        }
+        a.doc.calc.manual_calc = true;
+        a.wb.calc_manual = true;
+        a.finish_csv_probe();
+        let s = a.wb.sheet(0);
+        if case == "resize" {
+            assert_eq!(a.undo.depth(), depth);
+            assert!(a.wb.sources.is_empty());
+            assert_eq!(s.value(2, 0), Value::Number(3.));
+            assert!(s.input_state(2, 0).is_spill_tail());
+            assert!(s.is_declared_dynamic_formula(0, 0));
+            continue;
+        }
+        assert_eq!(a.undo.depth(), (depth.0 + 1, 0), "{case}: {}", a.status);
+        assert_eq!(s.value(0, 0), Value::Number(33.));
+        assert!(!s.is_declared_dynamic_formula(0, 0));
+        assert!(!s.input_state(1, 0).is_spill_tail());
+        assert_eq!(
+            s.value(1, 0),
+            if case == "tail-edit" {
+                Value::Number(444.)
+            } else {
+                Value::Empty
+            }
+        );
+        if case == "unrelated" {
+            assert!(s.is_declared_dynamic_formula(0, 4));
+            assert!(s.input_state(1, 4).is_spill_tail());
+            assert_eq!(s.value(1, 4), Value::Number(81.));
+        }
+        if case == "same-shape" {
+            assert_eq!(s.value(0, 2), Value::Number(10.));
         }
     }
 }
