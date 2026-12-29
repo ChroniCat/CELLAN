@@ -249,7 +249,7 @@ impl PivotSlot {
         sheet_part: &str,
         part: &str,
         owner: &PivotOwner,
-        rows: bool,
+        rows: Option<&Sheet>,
     ) -> Result<Self> {
         let name = owner.name.as_str();
         let sheet_rels = rels::part_for(sheet_part);
@@ -519,7 +519,11 @@ pub(super) fn saved_pivots<R: Read + Seek>(
                 &sheet.part,
                 part,
                 p,
-                zip.index_for_name(&sheet.part).is_some(),
+                if zip.index_for_name(&sheet.part).is_some() {
+                    wb.sheets.iter().find(|s| s.identity() == p.sheet)
+                } else {
+                    None
+                },
             )
         {
             stored.archive =
@@ -663,10 +667,14 @@ impl Plan {
     fn attach_pivot(
         &mut self,
         zip: &mut Reader,
-        part: &str,
+        sheet: &Sheet,
         table: &str,
         a: &Archive,
     ) -> Result<()> {
+        let part = sheet
+            .source_part
+            .as_deref()
+            .context("原外部透视表工作表缺失")?;
         let Owner::Pivot(slot) = &a.owner else {
             anyhow::bail!("透视表来源不符")
         };
@@ -692,7 +700,7 @@ impl Plan {
             }
             add_link(self.patches.get_mut(&rels_part).unwrap(), &slot.table)?;
         }
-        slot.controls.attach(self, zip, part)?;
+        slot.controls.attach(self, zip, part, sheet)?;
         add_link(&mut self.links, &slot.cache)?;
         if !cache_registered(&Document::parse(&self.book)?, slot.cache_id, &slot.cache.id)? {
             self.book = String::from_utf8(crate::pivot_xml::add_cache_registration(
@@ -836,7 +844,6 @@ impl SheetOrigins {
                     .sheets
                     .iter()
                     .find(|s| s.identity() == owner.sheet)
-                    .and_then(|s| s.source_part.as_deref())
                     .context("原外部透视表工作表缺失")?;
                 pivots.push((sheet, &p.part, stored.open()?));
             }

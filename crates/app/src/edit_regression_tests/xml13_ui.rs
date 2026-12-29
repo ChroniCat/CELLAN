@@ -113,6 +113,7 @@ fn external_pivot_case(rows: bool, interim: bool) {
     let j = raw.find("</cacheSource>").unwrap() + "</cacheSource>".len();
     raw.replace_range(i..j, r#"<cacheSource type="external" connectionId="96"/>"#);
     write(&p, CACHE, &raw);
+    let original_drawing = part(&p, "xl/drawings/drawing1.xml");
     // Same historical no-endpoint fixture as qcpivot. Keep the separate
     // core test with a real package connection record and no controls.
     let mut a = open_sheet(&p);
@@ -170,6 +171,7 @@ fn external_pivot_case(rows: bool, interim: bool) {
     let draw = part(&p, "xl/drawings/drawing1.xml");
     assert_eq!(draw.matches("<sle:slicer ").count(), 1);
     assert_eq!(draw.matches("<tsle:timeslicer ").count(), 1);
+    assert_eq!(draw, original_drawing, "rows={rows} interim={interim}");
     if !interim {
         assert_eq!(back.wb.sheet(0).value(15, 7), Value::Number(888.));
     }

@@ -301,3 +301,168 @@ fn pivot_469_immediate_row_undo_retires_only_restored_clears_before_and_after_th
         }
     }
 }
+
+// Use the same local no-endpoint controls fixture as the application probe.
+// Anchor ordering and offsets are observed in XML, not inferred from the
+// chart model (which stores two-cell coordinates without their offsets).
+fn layers(xml: &str) -> Vec<(String, String)> {
+    let doc = Document::parse(xml).unwrap();
+    doc.root_element()
+        .children()
+        .filter(|n| {
+            n.has_tag_name((XDR, "twoCellAnchor")) || n.has_tag_name((XDR, "oneCellAnchor"))
+        })
+        .map(|n| {
+            let id = n
+                .descendants()
+                .find(|c| c.has_tag_name((XDR, "cNvPr")))
+                .and_then(|c| attr(c, "id"))
+                .unwrap();
+            (id.to_owned(), xml[n.range()].to_owned())
+        })
+        .collect()
+}
+
+fn restore_controls(p: &Path, order: [usize; 3]) -> (Workbook, Vec<(String, String)>) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/pivot-review/native-pivot-controls.xlsx");
+    fs::copy(fixture, p).unwrap();
+    let src = xml(p, DEF);
+    let from = src.find("<cacheSource ").unwrap();
+    let to = src.find("</cacheSource>").unwrap() + "</cacheSource>".len();
+    replace(
+        p,
+        DEF,
+        &src[from..to],
+        r#"<cacheSource type="external" connectionId="96"/>"#,
+    );
+
+    let part = drawing(p, "Report");
+    let body = xml(p, &part);
+    let initial = layers(&body);
+    assert_eq!(initial.len(), 3);
+    let original = order.map(|n| initial[n].clone()).to_vec();
+    let join = |v: &[(String, String)]| v.iter().map(|x| x.1.as_str()).collect::<String>();
+    if original != initial {
+        replace(p, &part, &join(&initial), &join(&original));
+    }
+    let mut w = checked_load(p);
+    let mut h = UndoStack::new();
+    assert_eq!(w.external_pivots[0].controls.len(), 2);
+    assert_eq!(w.sheet(0).charts[0].anchor, (7, 0, 23, 8));
+    let cmd = TxIntent::from_structural(0, &Structural::DeleteRows { at: 4, n: 5 });
+    h.push_tx(WorkbookTx::execute(&mut w, cmd, (0, 4, 1)).unwrap());
+    save(p, &mut w);
+    let mid = checked_load(p);
+    assert!(mid.external_pivots.is_empty());
+    assert_eq!(mid.sheet(0).charts[0].anchor, (4, 0, 18, 8));
+    assert_eq!(layers(&xml(p, &part)).len(), 1);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    assert_eq!(w.sheet(0).charts[0].anchor, (7, 0, 23, 8));
+    (w, original)
+}
+
+#[test]
+fn pivot_469_undo_reinserts_controls_on_their_original_sides_of_the_chart() {
+    for order in [[0, 1, 2], [0, 2, 1], [2, 0, 1]] {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("order.xlsx");
+        let (mut w, original) = restore_controls(&p, order);
+        save(&p, &mut w);
+        let actual = layers(&xml(&p, &drawing(&p, "Report")));
+        let ids = |v: &[(String, String)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&actual), ids(&original));
+        for (n, o) in actual.iter().zip(&original) {
+            if o.0 != "4" {
+                assert_eq!(n, o, "control lost its original markup");
+            }
+        }
+        let back = checked_load(&p);
+        assert_eq!(back.external_pivots[0].controls.len(), 2);
+        assert_eq!(back.sheet(0).value(8, 5), Value::Number(140.));
+    }
+}
+
+#[test]
+fn pivot_469_undo_restores_exact_original_markers_when_the_chart_returns_to_its_cells() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("position.xlsx");
+    let (mut w, original) = restore_controls(&p, [0, 1, 2]);
+    let part = drawing(&p, "Report");
+    for step in 0..2 {
+        if step == 1 {
+            w.sheet_mut(0).set(29, 1, number(81.));
+        }
+        save(&p, &mut w);
+        let actual = layers(&xml(&p, &part));
+        let chart = one(actual.iter().filter(|e| e.0 == "4"), "pivot chart");
+        assert_eq!(*chart, original[2], "original chart marker XML");
+        assert_eq!(checked_load(&p).sheet(0).charts[0].anchor, (7, 0, 23, 8));
+    }
+}
+
+#[test]
+fn pivot_469_undo_preserves_a_later_chart_move_and_a_new_chart_in_front() {
+    use sheetcore::charts::{Chart, ChartKind, Series};
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("moved.xlsx");
+    let (mut w, _) = restore_controls(&p, [0, 1, 2]);
+    // Match the original span exactly. Applying the stale markers before the
+    // user move would carry the old offsets over to the new location.
+    let anchor = (30, 14, 46, 22);
+    let mut charts = w.sheet(0).charts.clone();
+    charts[0].anchor = anchor;
+    charts[0].rotation = 600000;
+    charts.insert(
+        0,
+        Chart {
+            kind: ChartKind::Column,
+            title: "New only".into(),
+            anchor: (45, 7, 50, 11),
+            series: vec![Series {
+                name: "S1".into(),
+                cats: vec!["A".into()],
+                vals: vec![19.],
+                ..Series::default()
+            }],
+            ..Chart::default()
+        },
+    );
+    w.apply_sheet_charts(0, charts);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots[0].controls.len(), 2);
+    let charts = back.sheet(0).charts();
+    assert_eq!(charts.len(), 2);
+    assert_eq!(charts[0].title, "New only");
+    assert_eq!(charts[0].anchor, (45, 7, 50, 11));
+    assert!(charts[1].pivot_source.ends_with("]Report!SalesPivot"));
+    assert_eq!(charts[1].anchor, anchor);
+    assert_eq!(charts[1].rotation, 600000);
+    let actual = layers(&xml(&p, &drawing(&p, "Report")));
+    let chart = one(actual.iter().filter(|e| e.0 == "4"), "pivot chart");
+    assert_eq!(chart.1.matches("<xdr:colOff>0</xdr:colOff>").count(), 2);
+    assert_eq!(chart.1.matches("<xdr:rowOff>0</xdr:rowOff>").count(), 2);
+}
+
+// Core identity control: reuse the part, anchor and source but replace the
+// runtime instance. Its new geometry may not inherit the old instance's EMUs.
+#[test]
+fn pivot_469_same_part_and_cells_do_not_transfer_markers_to_another_chart_instance() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("replacement.xlsx");
+    let (mut w, _) = restore_controls(&p, [0, 1, 2]);
+    let mut charts = w.sheet(0).charts.clone();
+    let old = charts[0].uid.raw();
+    charts[0].uid = sheetcore::charts::ChartUid::next();
+    assert_ne!(old, charts[0].uid.raw());
+    w.apply_sheet_charts(0, charts);
+    save(&p, &mut w);
+    let back = checked_load(&p);
+    assert_eq!(back.external_pivots[0].controls.len(), 2);
+    assert_eq!(back.sheet(0).charts[0].anchor, (7, 0, 23, 8));
+    let actual = layers(&xml(&p, &drawing(&p, "Report")));
+    let chart = one(actual.iter().filter(|e| e.0 == "4"), "pivot chart");
+    assert_eq!(chart.1.matches("<xdr:colOff>0</xdr:colOff>").count(), 2);
+    assert_eq!(chart.1.matches("<xdr:rowOff>0</xdr:rowOff>").count(), 2);
+}
