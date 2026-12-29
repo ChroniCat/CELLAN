@@ -1,0 +1,9 @@
+# M3 mechanism 14 (save receipts and lifecycle): edits made while saving, closing or opening are kept, and new files appear only when complete.
+app-bin doc_io::tabs::close_edit_tests::o07_tab_wait_does_not_finish_each_character_of_one_later_edit
+app-bin doc_io::tabs::close_edit_tests::o07_save_all_queues_new_version_while_the_original_receipt_is_pending
+app-bin backup_center::tests::o05_shapes::o05_f2_text_on_clean_book_must_block_close_or_commit_and_prompt
+app-bin backup_center::tests::o05_shapes::o05_restore_does_not_drop_a_late_shape_draft_or_retire_recovery
+app-bin workbook_views::detached_draft_regressions::o05_template_and_history_copy_keep_the_owner_of_a_detached_draft
+app-bin ai_sandbox::fs_guard::export_visibility::o03_stream_bytes_and_verified_reports_publish_complete_files_without_replacing_a_peer
+core-lib xlsx::tests::m314_saving_files_of_other_computers_are_never_reused_or_swept_early
+core-lib xlsx::tests::m314_a_taken_saving_name_fails_the_save_and_keeps_the_other_file

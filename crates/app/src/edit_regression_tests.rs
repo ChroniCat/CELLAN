@@ -31934,6 +31934,649 @@ mod passive_editor {
     }
 }
 
+#[derive(Clone, Copy)]
+enum M308Comment {
+    None,
+    Note,
+    Thread,
+}
+
+fn m308_insert_cut_case(with_formula: bool, comment: M308Comment, cut: bool) {
+    use sheetcore::{CellRef, formula::recalc_all_force, notes::Note, sync::MAX_COLS, xlsx};
+    let env = crate::test_env::TestEnv::new("m308-axis-insert");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = app();
+    a.wb.sheets.push(sheetcore::Sheet::new("Tar"));
+    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(1, 0, number(20.));
+    if with_formula {
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(1, 1, formula("=A2*2"));
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(4, 3, formula("=B2"));
+    }
+    if !matches!(comment, M308Comment::None) {
+        let s = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+        let key = CellRef::new(1, 0);
+        if matches!(comment, M308Comment::Thread) {
+            use sheetcore::notes::{ThreadEntry, ThreadedComment, new_ooxml_guid};
+            let message = |author: &str, text: &str| ThreadEntry {
+                id: new_ooxml_guid(),
+                author: author.into(),
+                text: text.into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+            };
+            let thread = ThreadedComment {
+                r: 1,
+                c: 0,
+                resolved: false,
+                entries: vec![message("src", "stay with 20"), message("reply", "ok")],
+            };
+            s.notes.insert(key, thread.summary_note());
+            s.threads.insert(key, thread);
+            s.threads_dirty = true;
+        } else {
+            s.notes.insert(key, Note { r: 1, c: 0, author: "src".into(), text: "stay with 20".into() });
+        }
+        s.notes_dirty = true;
+    }
+    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1).set(1, 0, number(3.));
+    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 1).set(4, 0, number(31.));
+    recalc_all_force(&mut a.wb);
+    let check = |w: &Workbook, inserted: bool| {
+        let moved = inserted && cut;
+        let src = w.sheet(0);
+        let dst = w.sheet(1);
+        assert_eq!(src.value(1, 0), if moved { Value::Empty } else { Value::Number(20.) });
+        assert_eq!(dst.value(1, 0), Value::Number(3.));
+        assert_eq!(dst.value(if inserted { 5 } else { 4 }, 0), Value::Number(31.));
+        if inserted {
+            assert_eq!(dst.value(4, 0), Value::Number(20.));
+        }
+        if with_formula {
+            assert!(src.formula_of(4, 3).is_some());
+            assert_eq!(src.value(4, 3), Value::Number(40.));
+            assert_eq!(src.value(1, 1), if moved { Value::Empty } else { Value::Number(40.) });
+            if moved {
+                assert!(dst.formula_of(4, 1).is_some());
+                assert_eq!(dst.value(4, 1), Value::Number(40.));
+            }
+        }
+        if !matches!(comment, M308Comment::None) {
+            assert_eq!(src.notes.len() + dst.notes.len(), 1);
+            let (s, r) = if moved { (dst, 4) } else { (src, 1) };
+            let n = s.notes.get(&CellRef::new(r, 0)).expect("note not moved to owning cell");
+            if matches!(comment, M308Comment::Thread) {
+                assert_eq!(src.threads.len() + dst.threads.len(), 1);
+                let t = s.threads.get(&CellRef::new(r, 0)).expect("missing thread");
+                assert_eq!((t.r, t.c, t.entries.len(), t.resolved), (r, 0, 2, false));
+                assert_eq!(
+                    (t.entries[0].author.as_str(), t.entries[0].text.as_str()),
+                    ("src", "stay with 20")
+                );
+                assert_eq!((t.entries[1].author.as_str(), t.entries[1].text.as_str()), ("reply", "ok"));
+                assert_eq!((n.r, n.c, n.text.as_str()), (r, 0, t.summary_text().as_str()));
+            } else {
+                assert_eq!((n.r, n.c, n.text.as_str()), (r, 0, "stay with 20"));
+            }
+        }
+    };
+    check(&a.wb, false);
+    a.sel = (1, 0);
+    a.sel_end = (1, MAX_COLS - 1);
+    a.clip_copy(cut, &ctx);
+    a.switch_sheet_view(1);
+    a.sel = (4, 0);
+    a.sel_end = (4, MAX_COLS - 1);
+    a.ctx_menu_run(CtxAct::InsertCopiedRows, 4, &ctx);
+    assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+    check(&a.wb, true);
+    recalc_all_force(&mut a.wb);
+    check(&a.wb, true);
+    let path = env.path("axis.xlsx");
+    xlsx::save_atomic(&path, &a.wb).unwrap();
+    let mut disk = xlsx::load(&path).unwrap();
+    recalc_all_force(&mut disk);
+    check(&disk, true);
+    if cut && with_formula {
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut disk, 1).set(4, 0, number(23.));
+        recalc_all_force(&mut disk);
+        assert_eq!(disk.sheet(1).value(4, 1), Value::Number(46.));
+        assert_eq!(disk.sheet(0).value(4, 3), Value::Number(46.));
+    }
+    assert!(a.apply_undo(false));
+    recalc_all_force(&mut a.wb);
+    check(&a.wb, false);
+    assert!(a.apply_undo(true));
+    recalc_all_force(&mut a.wb);
+    check(&a.wb, true);
+}
+
+#[test]
+fn m308_insert_cut_row_moves_formula_owners_and_dependents() {
+    // A copy must not rebind D5 on the source sheet.
+    m308_insert_cut_case(true, M308Comment::None, false);
+    m308_insert_cut_case(true, M308Comment::None, true);
+}
+
+#[test]
+fn m308_insert_cut_row_moves_a_note_once_and_restores_it_on_undo() {
+    m308_insert_cut_case(false, M308Comment::Note, true);
+    m308_insert_cut_case(true, M308Comment::Note, true);
+}
+
+#[test]
+fn m308_insert_cut_preserves_thread_owner_replies_and_summary() {
+    m308_insert_cut_case(true, M308Comment::Thread, true);
+}
+
+// The third sheet sees the moved amount and the old target simultaneously.
+// It catches applying the insert to both old *and* new destinations, or capturing
+// only the moved cell's own formula. Cutting a whole column exceeds the dense cut
+// limit, so the transposed input must be refused without touching the workbook.
+#[test]
+fn m308_insert_cut_uses_two_coordinate_frames_and_preserves_the_third_sheet() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{
+        CellRef,
+        formula::recalc_all_force,
+        notes::Note,
+        sync::{MAX_COLS, MAX_ROWS},
+        xlsx,
+    };
+    let env = crate::test_env::TestEnv::new("m308-axis-two-frames");
+    env.sc("SC_AUTO_SHARE", "0");
+    for columns in [false, true] {
+        let ctx = egui::Context::default();
+        let mut a = app();
+        let at = |axis: u32, cross: u32| if columns { (cross, axis) } else { (axis, cross) };
+        let edge = if columns { MAX_ROWS - 1 } else { MAX_COLS - 1 };
+        let src = at(1, 0);
+        let sibling = at(1, 1);
+        let old = at(4, 0);
+        a.wb.fixture_sheet_mut(0).name = "Data".into();
+        a.wb.sheets.push(sheetcore::Sheet::new("Target"));
+        a.wb.sheets.push(sheetcore::Sheet::new("Totals"));
+        {
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(src.0, src.1, number(20.0));
+            sh.set(sibling.0, sibling.1, formula(if columns { "=B1*2" } else { "=A2*2" }));
+            sh.set(8, 8, formula("=B2"));
+            sh.notes.insert(
+                CellRef::new(src.0, src.1),
+                Note { r: src.0, c: src.1, text: "Unit price".into(), author: "A".into() },
+            );
+            sh.notes_dirty = true;
+        }
+        {
+            let sh = a.wb.fixture_sheet_mut(1);
+            sh.set(src.0, src.1, number(3.0));
+            sh.set(old.0, old.1, number(31.0));
+        }
+        let formula_both = if columns { "=Data!$B$1+Target!$E$1" } else { "=Data!$A$2+Target!$A$5" };
+        a.wb.fixture_sheet_mut(2).set(0, 0, formula(formula_both));
+        a.wb.fixture_sheet_mut(2).set(1, 0, formula("=Data!$B$2"));
+        let verify = |w: &Workbook, moved: bool, amount: f64| {
+            let source = &w.sheets[0];
+            let dest = &w.sheets[1];
+            let owner = if moved { dest } else { source };
+            let axis = if moved { 4 } else { 1 };
+            let (r, c) = at(axis, 0);
+            let (fr, fc) = at(axis, 1);
+            let prev = at(if moved { 5 } else { 4 }, 0);
+            assert_eq!(dest.value(prev.0, prev.1), Value::Number(31.0));
+            assert_eq!(dest.value(src.0, src.1), Value::Number(3.0));
+            assert_eq!(owner.value(r, c), Value::Number(amount));
+            assert_eq!(source.notes.len() + dest.notes.len(), 1);
+            let tag = &owner.notes[&CellRef::new(r, c)];
+            assert_eq!((tag.r, tag.c, tag.text.as_str()), (r, c, "Unit price"));
+            if moved {
+                assert_eq!(source.value(src.0, src.1), Value::Empty);
+                assert_eq!(source.value(1, 1), Value::Empty);
+            }
+            for (sh, rr, cc, value) in [
+                (owner, fr, fc, amount * 2.),
+                (source, 8, 8, amount * 2.),
+                (&w.sheets[2], 0, 0, amount + 31.),
+                (&w.sheets[2], 1, 0, amount * 2.),
+            ] {
+                assert!(sh.formula_of(rr, cc).is_some(), "formula lost on {}", sh.name);
+                assert_eq!(sh.value(rr, cc), Value::Number(value), "{}!{rr}/{cc}", sh.name);
+            }
+        };
+        recalc_all_force(&mut a.wb);
+        verify(&a.wb, false, 20.);
+        a.sel = src;
+        a.sel_end = at(1, edge);
+        a.clip_copy(true, &ctx);
+        if columns {
+            assert!(a.status.contains("选区太大"), "{}", a.status);
+            assert!(a.head_clip_insert_kind(true).is_none());
+            assert_eq!(a.undo.depth(), (0, 0));
+            verify(&a.wb, false, 20.);
+            continue;
+        }
+        assert!(a.head_clip_insert_kind(false).is_some(), "{}", a.status);
+        a.switch_sheet_view(1);
+        a.sel = old;
+        a.sel_end = at(4, edge);
+        a.ctx_menu_run(CtxAct::InsertCopiedRows, 4, &ctx);
+        assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+        verify(&a.wb, true, 20.);
+        for phase in 0..3 {
+            if phase > 0 {
+                assert!(a.apply_undo(phase == 2), "{}", a.status);
+            }
+            recalc_all_force(&mut a.wb);
+            let moved = phase != 1;
+            verify(&a.wb, moved, 20.);
+            let path = env.path(&format!("insert-{columns}-{phase}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut disk = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut disk);
+            verify(&disk, moved, 20.);
+            let pos = if moved { old } else { src };
+            disk.fixture_sheet_mut(usize::from(moved)).set(pos.0, pos.1, number(23.));
+            recalc_all_force(&mut disk);
+            verify(&disk, moved, 23.);
+        }
+    }
+}
+
+// #1422. Old values are {500, 10, 1000}. Also verify the 700 × 3 case.
+#[test]
+fn m308_split_retargets_the_moved_row_other_rows_and_other_sheets() {
+    use sheetcore::{formula::recalc_all_force, xlsx};
+    let env = crate::test_env::TestEnv::new("m308-split-refs");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (input, amount, factor, token) in [("甲,10", 500., 2, 10.), ("甲,2", 700., 3, 2.)] {
+        for dest in ["F1", ""] {
+            let in_place = dest.is_empty();
+            let mut a = app();
+            a.workspace.detached_canvas = false;
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).name = "Data".into();
+            a.wb.sheets.push(sheetcore::Sheet::new("Summary"));
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(0, 0, text(input));
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(0, 1, number(amount));
+            for (si, r, c, f) in [
+                (0, 0, 2, format!("=B1*{factor}")),
+                (0, 1, 0, format!("=B1*{factor}")),
+                (1, 0, 0, format!("=Data!B1*{factor}")),
+            ] {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, si).set(r, c, formula(&f));
+            }
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            let verify = |w: &Workbook, moved: bool| {
+                let old_col = if moved { 2 } else { 1 };
+                assert_eq!(w.sheet(0).value(0, old_col), Value::Number(amount));
+                for (si, r, c) in [(0, 0, old_col + 1), (0, 1, 0), (1, 0, 0)] {
+                    let f = w.sheet(si).formula_of(r, c).expect("formula replaced with cached value");
+                    assert_eq!(
+                        w.sheet(si).value(r, c),
+                        Value::Number(amount * factor as f64),
+                        "{dest:?}, sheet {si}, {r}/{c}, {f}"
+                    );
+                }
+            };
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb, false);
+            let dlg = DataDlg {
+                tab: 1,
+                delim: ",".into(),
+                destination: dest.into(),
+                detect_types: true,
+                ..Default::default()
+            };
+            a.run_split(&dlg);
+            if in_place {
+                assert!(a.dialogs.data.split_confirm.requested().is_some());
+                assert_eq!(a.undo.depth(), (0, 0));
+                verify(&a.wb, false);
+                a.run_split(&dlg);
+            }
+            assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+            assert_eq!(a.wb.sheet(0).value(0, if in_place { 1 } else { 6 }), Value::Number(token));
+            // Exercise both the live pipeline and a clean recalculation.
+            verify(&a.wb, in_place);
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb, in_place);
+            let p = env.path(&format!("split-{factor}-{in_place}.xlsx"));
+            xlsx::save_atomic(&p, &a.wb).unwrap();
+            let mut disk = xlsx::load(&p).unwrap();
+            recalc_all_force(&mut disk);
+            verify(&disk, in_place);
+            // Changing only the original amount must now affect all three formulas.
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut disk, 0).set(
+                0,
+                if in_place { 2 } else { 1 },
+                number(13.),
+            );
+            recalc_all_force(&mut disk);
+            for (si, r, c) in [(0, 0, if in_place { 3 } else { 2 }), (0, 1, 0), (1, 0, 0)] {
+                assert_eq!(disk.sheet(si).value(r, c), Value::Number(13. * factor as f64));
+            }
+            assert!(a.apply_undo(false));
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::text(input));
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb, false);
+            assert!(a.apply_undo(true));
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb, in_place);
+        }
+    }
+}
+
+// Real three-image package shared with sort, move and clipboard tests.
+mod m308_split_media {
+    use super::{DataDlg, app};
+    use crate::data_reorder::vm05::{Seed, rgb, source};
+    use sheetcore::{Sheet, Value, Workbook, xlsx};
+    fn vm(sh: &Sheet, r: u32, c: u32) -> u32 {
+        sh.rich_vm.get(&sheetcore::CellRef::new(r, c)).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn shift_owns_the_png_and_leaves_unselected_rows_untouched() {
+        let e = crate::test_env::TestEnv::new("m308-split-images");
+        e.sc("SC_AUTO_SHARE", "0");
+        let raw = e.path("source.xlsx");
+        let base = source(&raw, Seed::Split);
+        let check = |w: &Workbook, moved: bool| {
+            let s = w.sheet(0);
+            assert_eq!(
+                [vm(s, 0, 1), vm(s, 0, 2), vm(s, 1, 1), vm(s, 2, 1)],
+                if moved { [0, 1, 2, 3] } else { [1, 0, 2, 3] }
+            );
+            assert_eq!(s.rich_vm.len(), 3);
+            assert_eq!(s.value(1, 0), Value::text("甲,乙"));
+        };
+        check(&base, false);
+        for dest in ["E1", ""] {
+            let mut a = app();
+            a.wb = base.clone();
+            a.workspace.detached_canvas = false;
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            let in_place = dest.is_empty();
+            let dlg = DataDlg {
+                tab: 1,
+                delim: ",".into(),
+                destination: dest.into(),
+                detect_types: true,
+                ..Default::default()
+            };
+            a.run_split(&dlg);
+            if in_place {
+                assert!(a.dialogs.data.split_confirm.requested().is_some());
+                assert_eq!(a.undo.depth(), (0, 0));
+                check(&a.wb, false);
+                a.run_split(&dlg);
+            }
+            assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+            let col = if in_place { 0 } else { 4 };
+            assert_eq!(a.wb.sheet(0).value(0, col), Value::text("甲"));
+            assert_eq!(a.wb.sheet(0).value(0, col + 1), Value::text("乙"));
+            check(&a.wb, in_place);
+            let path = e.path(&format!("split-{in_place}.xlsx"));
+            xlsx::save_atomic(&path, &a.wb).unwrap();
+            let reopened = xlsx::load(&path).unwrap();
+            check(&reopened, in_place);
+            // Resolve each actual vm through the metadata and relationships before decoding the PNG.
+            for row in 0..3 {
+                let col = if in_place && row == 0 { 2 } else { 1 };
+                assert_eq!(rgb(&path, &reopened, 0, row, col), [71 + row as u8; 3]);
+            }
+            assert!(a.apply_undo(false));
+            check(&a.wb, false);
+            assert!(a.apply_undo(true));
+            check(&a.wb, in_place);
+        }
+    }
+}
+
+// Inject one conflict to check replay order on both stacks.
+#[test]
+fn m309_atomic_group_keeps_history_order_on_first_middle_and_last_conflicts() {
+    use crate::structural_ops::apply_undo_atomic;
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let env = crate::test_env::TestEnv::new("m309-group-conflicts");
+    env.sc("SC_AUTO_SHARE", "0");
+    for redo in [false, true] {
+        for bad in [0, 1, 2] {
+            let mut a = app();
+            assert!(a.net.is_none());
+            for row in 0..3 {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                    row,
+                    0,
+                    number(10. + row as f64),
+                );
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                    row,
+                    1,
+                    number(20. + row as f64),
+                );
+            }
+            for row in 0..3 {
+                let writes = vec![
+                    CellWrite::cell(row, 0, number(30. + row as f64)),
+                    CellWrite::cell(row, 1, number(40. + row as f64)),
+                ];
+                a.execute_cell_batch_edit(CellBatchIntent::new(0, writes), "test", (0, row, 0)).unwrap();
+            }
+            let ids = a.undo.ids_since(0);
+            assert_eq!(ids.len(), 3);
+            let gid = a.undo.tag_group_ids(&ids).unwrap();
+            if redo {
+                assert!(apply_undo_atomic(&mut *a, false));
+            }
+            assert_eq!(a.undo.next_group_id(redo), Some(gid));
+            // Mutate the expected image only. No new history entry.
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(bad, 0, number(991.));
+            let read = |a: &SheetApp| [0, 1, 2].map(|r| [0, 1].map(|c| a.wb.sheet(0).value(r, c)));
+            let stamp = |a: &SheetApp| {
+                (
+                    a.undo.ids_since(0),
+                    a.undo.depth(),
+                    a.undo.top_undo_id(),
+                    a.undo.top_redo_id(),
+                    a.doc_gen,
+                    a.wb.dirty,
+                )
+            };
+            let before = (read(&a), stamp(&a));
+            assert!(!apply_undo_atomic(&mut *a, redo));
+            assert_eq!((read(&a), stamp(&a)), before, "redo={redo} bad row={bad}");
+            assert_eq!(a.undo.next_group_id(redo), Some(gid));
+            // Prove that the exact same group can still be replayed.
+            let restored = if redo { 10. } else { 30. };
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                bad,
+                0,
+                number(restored + bad as f64),
+            );
+            assert!(apply_undo_atomic(&mut *a, redo));
+            let expected = if redo { 30. } else { 10. };
+            for r in 0..3 {
+                for c in 0..2 {
+                    assert_eq!(
+                        a.wb.sheet(0).value(r, c),
+                        Value::Number(expected + r as f64 + 10. * c as f64)
+                    );
+                }
+            }
+            assert!(apply_undo_atomic(&mut *a, !redo));
+            if !redo {
+                assert_eq!(a.undo.ids_since(0), ids);
+            }
+        }
+    }
+}
+
+// Adapted from qvbundoind_edit_regression_tests.rs.txt. Simulated room message, no socket.
+// Recheck actual request acceptance AND local undo, including the successful last-safe offset.
+#[test]
+fn m309_band_undo_checks_the_actual_overflow_slice() {
+    use sheetcore::{
+        CellRef,
+        band_delete::BandRowIntervals,
+        room_tx::{DeleteBandRowsPatch, RoomTxPatch},
+        sync::{CellShiftPhase, MAX_ROWS, SheetMetaKind},
+        xlsx,
+    };
+    use std::sync::Arc;
+    let env = crate::test_env::TestEnv::new("m309-band-tail");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (kind, distance, col) in [
+        ("number", 1, 0),
+        ("note", 3, 0),
+        ("note", 1, 1),
+        ("link", 3, 0),
+        ("note", 2, 0),
+        ("note", 1, 0),
+        ("link", 1, 0),
+        ("style", 1, 0),
+        ("style", 2, 0),
+        ("style", 3, 0),
+        ("style", 1, 1),
+    ] {
+        let mut a = app();
+        a.workspace.has_open_workbook = true;
+        a.workspace.show_start = false;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        assert!(a.net.is_none());
+        let row = MAX_ROWS - distance;
+        for r in 0..6 {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(
+                r,
+                0,
+                number((r + 1) as f64),
+            );
+        }
+        let bands = BandRowIntervals::from_rects(&[(1, 0, 1, 0), (3, 0, 3, 0)]);
+        let plan = DeleteBandRowsPatch::prepare(&a.wb, 0, bands, "delete").unwrap();
+        let patch = a
+            .validate_room_tx_request(
+                7,
+                CellShiftPhase::Forward,
+                Arc::new(RoomTxPatch::DeleteBandRows(plan)),
+            )
+            .unwrap();
+        assert!(a.commit_room_tx(7, 1, CellShiftPhase::Forward, patch.clone(), 1, 0, 0, 1));
+        assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(3.));
+        let RoomTxPatch::DeleteBandRows(p) = &*patch else { panic!("wrong patch") };
+        assert!(p.is_reversible());
+        a.finish_room_tx_history(
+            1,
+            CellShiftPhase::Forward,
+            Arc::new(sheetcore::tx::TxPatch::DeleteBandRows(p.clone())),
+        );
+        assert_eq!(a.undo.depth(), (1, 0));
+        match kind {
+            "link" => {
+                // Model fixture: blank cell with a link. No visit to the destination.
+                let s = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0);
+                let l = sheetcore::hyperlinks::Hyperlink::retarget(None, "#Sheet1!B2", "note".into());
+                s.hyperlinks.insert((row, col), l);
+                s.hyperlinks_dirty = true;
+            }
+            "style" => {
+                let id =
+                    a.wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set_style(row, col, id);
+            }
+            "number" => {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut a.wb, 0).set(row, col, number(111.));
+            }
+            _ => {
+                let kind =
+                    SheetMetaKind::Note { row, col, text: Some("peer note".into()), author: "demo".into() };
+                a.doc.collab.pending_bg_net_events.push(crate::net::NetEvent::SheetMeta {
+                    site: 9,
+                    sheet: 0,
+                    kind,
+                    snapshot: false,
+                });
+                a.poll_net();
+            }
+        }
+        let check = |w: &Workbook, at: u32| {
+            let s = w.sheet(0);
+            match kind {
+                "note" => {
+                    let n = s.notes.get(&CellRef::new(at, col)).unwrap();
+                    assert_eq!((n.r, n.c, n.text.as_str()), (at, col, "peer note"));
+                }
+                "link" => {
+                    assert_eq!(s.hyperlinks.len(), 1);
+                    assert!(s.hyperlinks.contains_key(&(at, col)));
+                }
+                "style" => {
+                    assert!(w.styles.get(s.style_of(at, col)).bold);
+                    assert_eq!(s.value(at, col), Value::Empty);
+                    if at != row {
+                        assert!(!w.styles.get(s.style_of(row, col)).bold);
+                    }
+                }
+                "number" => assert_eq!(s.value(at, col), Value::Number(111.)),
+                _ => unreachable!(),
+            }
+        };
+        check(&a.wb, row);
+        let prior = (a.doc_gen, a.undo.top_undo_id(), a.wb.dirty);
+        let allowed = distance > 2 || col != 0;
+        let hist = a.undo.room_shift_history_matches(&a.wb, false, false);
+        let host = a.validate_room_tx_request(7, CellShiftPhase::Undo, patch.clone()).is_ok();
+        a.do_undo(false);
+        let dest = if allowed && col == 0 { row + 2 } else { row };
+        let disk_path = env.path(&format!("tail-{kind}-{distance}-{col}.xlsx"));
+        xlsx::save_atomic(&disk_path, &a.wb).unwrap();
+        let disk = xlsx::load(&disk_path).unwrap();
+        for w in [&a.wb, &disk] {
+            check(w, dest);
+            assert_eq!(w.sheet(0).value(1, 0), Value::Number(if allowed { 2. } else { 3. }));
+        }
+        assert_eq!((host, hist), (allowed, allowed), "{kind} at {row}/{col}");
+        assert_eq!(a.undo.depth(), if allowed { (0, 1) } else { (1, 0) });
+        if !allowed {
+            assert_eq!((a.doc_gen, a.undo.top_undo_id(), a.wb.dirty), prior);
+        }
+    }
+}
+
+// A shared key must observe the preceding step's projected image.
+#[test]
+fn m309_group_projects_the_prior_step_when_two_steps_change_the_same_key() {
+    use crate::{structural_ops::apply_undo_atomic, test_env::FixtureSheets as _};
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let env = crate::test_env::TestEnv::new("m309-same-address");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    assert!(a.net.is_none());
+    a.wb.fixture_sheet_mut(0).set(0, 0, number(1.));
+    for (value, col) in [(2., 1), (3., 2)] {
+        let changes =
+            vec![CellWrite::cell(0, 0, number(value)), CellWrite::cell(0, col, number(10. * value))];
+        a.execute_cell_batch_edit(CellBatchIntent::new(0, changes), "batch", (0, 0, 0)).unwrap();
+    }
+    let ids = a.undo.ids_since(0);
+    assert_eq!(ids.len(), 2);
+    let gid = a.undo.tag_group_ids(&ids).unwrap();
+    let read = |a: &SheetApp| [0, 1, 2].map(|col| a.wb.sheet(0).value(0, col));
+    for _ in 0..2 {
+        assert_eq!(a.undo.next_group_id(false), Some(gid));
+        assert_eq!(read(&a), [3., 20., 30.].map(Value::Number));
+        assert!(apply_undo_atomic(&mut *a, false));
+        assert_eq!(read(&a), [Value::Number(1.), Value::Empty, Value::Empty]);
+        assert_eq!(a.undo.depth(), (0, 2));
+        assert_eq!(a.undo.next_group_id(true), Some(gid));
+        assert!(apply_undo_atomic(&mut *a, true));
+        assert_eq!(a.undo.depth(), (2, 0));
+        assert_eq!(a.undo.ids_since(0), ids);
+        assert_eq!(read(&a), [3., 20., 30.].map(Value::Number));
+    }
+}
+
 
 // Commands and actual file saves. Keyboard routing is intentionally a separate check.
 #[test]
@@ -32354,4 +32997,74 @@ pub(crate) fn m204_probe_file(env: &crate::test_env::TestEnv, w: &sheetcore::Wor
     let p = env.path(&format!("extra-{key}.xlsx"));
     sheetcore::xlsx::save_atomic(&p, w).expect("retained synthetic workbook");
     env.retain_xlsx(&format!("04-{key}"), &p);
+}
+
+#[test]
+fn m308_split_checks_foreign_observer_before_writing_and_retries_one_undo() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::formula::recalc_all_force;
+    let env = crate::test_env::TestEnv::new("m308-split-late");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    a.wb.fixture_sheet_mut(0).name = "Data".into();
+    a.wb.sheets.push(sheetcore::Sheet::new("Totals"));
+    a.wb.fixture_sheet_mut(0).set(0, 0, text("A,10"));
+    a.wb.fixture_sheet_mut(0).set(0, 1, number(500.));
+    a.wb.fixture_sheet_mut(1).set(0, 0, formula("=Data!B1*2"));
+    a.wb.fixture_sheet_mut(1).protection = Some(Default::default());
+    recalc_all_force(&mut a.wb);
+    let state = |a: &SheetApp| {
+        (
+            a.doc_gen,
+            a.undo.depth(),
+            a.undo.top_undo_id(),
+            a.wb.dirty,
+            a.wb.sheet(0).value(0, 0),
+            a.wb.sheet(0).value(0, 1),
+            a.wb.sheet(0).value(0, 2),
+            a.wb.sheet(1).value(0, 0),
+            a.wb.sheet(1).formula_of(0, 0).map(str::to_owned),
+        )
+    };
+    a.sel = (0, 0);
+    a.sel_end = a.sel;
+    let dlg = DataDlg {
+        tab: 1,
+        delim: ",".into(),
+        destination: "".into(),
+        detect_types: true,
+        ..Default::default()
+    };
+    let submit = |a: &mut SheetApp| {
+        a.run_split(&dlg);
+        if a.dialogs.data.split_confirm.requested().is_some() {
+            a.run_split(&dlg);
+        }
+    };
+    let initial = state(&a);
+    submit(&mut a);
+    assert_eq!(state(&a), initial);
+    a.wb.fixture_sheet_mut(1).protection = None;
+    submit(&mut a);
+    recalc_all_force(&mut a.wb);
+    assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+    assert_eq!(a.wb.sheet(0).value(0, 2), Value::Number(500.));
+    assert_eq!(a.wb.sheet(1).value(0, 0), Value::Number(1000.));
+    let moved = a.wb.sheet(1).formula_of(0, 0).unwrap().to_owned();
+    assert_ne!(moved, "=Data!B1*2");
+    // Simulate a later formula with the identical display value, outside this stack entry.
+    a.wb.fixture_sheet_mut(1).set(0, 0, formula("=10*100"));
+    recalc_all_force(&mut a.wb);
+    let conflict = state(&a);
+    assert!(!a.apply_undo(false));
+    assert_eq!(state(&a), conflict);
+    a.wb.fixture_sheet_mut(1).set(0, 0, formula(&moved));
+    recalc_all_force(&mut a.wb);
+    assert!(a.apply_undo(false), "{}", a.status);
+    assert_eq!(a.undo.depth(), (0, 1));
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("A,10"));
+    assert_eq!(a.wb.sheet(0).value(0, 1), Value::Number(500.));
+    assert_eq!(a.wb.sheet(1).formula_of(0, 0), Some("=Data!B1*2"));
+    assert!(a.apply_undo(true));
+    assert_eq!(a.wb.sheet(1).formula_of(0, 0), Some(moved.as_str()));
 }

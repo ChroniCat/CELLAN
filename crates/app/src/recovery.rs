@@ -161,9 +161,10 @@ impl RecoveryEntry {
                 "backup_draft_id" if v.len() == 32 => backup_draft_id = u128::from_str_radix(v, 16).ok(),
                 "ext" => {
                     let e = v.trim();
-                    if matches!(e, "xlsx" | "xlsm" | "xls") {
-                        ext = e.to_string();
+                    if !matches!(e, "xlsx" | "xlsm" | "xls") {
+                        return None; // An absent extension is legacy. An unknown one is not.
                     }
+                    ext = e.to_string();
                 }
                 _ => {}
             }
@@ -235,13 +236,13 @@ fn current_generation() -> u64 {
     })
 }
 
-fn draft_owner_alive(entry: &RecoveryEntry) -> bool {
+fn draft_owner_alive(entry: &RecoveryEntry) -> std::io::Result<bool> {
     let pid = entry.pid;
     if pid == 0 {
-        return false;
+        return Ok(false);
     }
     if pid == std::process::id() {
-        return entry.token == make_token(pid, entry.doc_uid);
+        return Ok(entry.token == make_token(pid, entry.doc_uid));
     }
     #[cfg(windows)]
     unsafe {
@@ -251,51 +252,81 @@ fn draft_owner_alive(entry: &RecoveryEntry) -> bool {
         };
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return false;
+            let err = std::io::Error::last_os_error();
+            // Non-zero PID + invalid parameter means the process is gone. A denied
+            // query or a transient failure does not allow replacing its snapshot.
+            return if err.raw_os_error() == Some(87) {
+                Ok(false)
+            } else {
+                Err(err)
+            };
         }
         let mut code = 0;
-        let live = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        if GetExitCodeProcess(handle, &mut code) == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            return Err(err);
+        }
         let created = creation_time(handle);
         CloseHandle(handle);
-        if !live { return false }
-        if let Some(created) = created {
-            if let Some(generation) = token_generation(&entry.token, pid, entry.doc_uid) {
-                return generation == created;
-            }
-            // Legacy drafts lacked the process creation FILETIME. A process
-            // which started after the last snapshot cannot own that draft.
-            const EPOCH: u64 = 116_444_736_000_000_000;
-            return created.saturating_sub(EPOCH) / 10_000_000 <= entry.saved_unix_secs;
+        if code != STILL_ACTIVE as u32 {
+            return Ok(false);
         }
-        true
+        let Some(created) = created else { return Ok(true) };
+        if let Some(generation) = token_generation(&entry.token, pid, entry.doc_uid) {
+            return Ok(generation == created);
+        }
+        // Legacy staging names do not carry a snapshot timestamp.
+        const EPOCH: u64 = 116_444_736_000_000_000;
+        Ok(entry.saved_unix_secs == 0 || created.saturating_sub(EPOCH) / 10_000_000 <= entry.saved_unix_secs)
     }
     #[cfg(not(windows))]
-    false
+    Ok(false)
 }
 
+fn regular_file_present(path: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(ErrorKind::InvalidData.into()),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(2) => Ok(false),
+        #[cfg(not(windows))]
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 const MAX_CACHED_BASELINES: usize = 8;
 
+#[cfg(test)]
 fn read_meta_wal_epoch(meta_path: &Path) -> Option<u64> {
-    let text = std::fs::read_to_string(meta_path).ok()?;
-    meta_wal_epoch(&text)
+    checked_wal_epoch(&std::fs::read_to_string(meta_path).ok()?)
+        .ok()
+        .flatten()
 }
 
-fn meta_wal_epoch(text: &str) -> Option<u64> {
+fn checked_wal_epoch(text: &str) -> anyhow::Result<Option<u64>> {
+    let mut epoch = None;
     for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if k.trim() == "wal_epoch" {
-            return v.trim().parse::<u64>().ok().filter(|&e| e != 0);
+        let (key, raw) = line.split_once('=').unwrap_or((line, ""));
+        if key.trim() == "wal_epoch" {
+            let value = raw.trim().parse::<u64>()?;
+            anyhow::ensure!(value != 0 && epoch.is_none(), "恢复索引中的增量代次无效或重复");
+            epoch = Some(value);
         }
     }
-    None
+    Ok(epoch) // Only a successfully read index without the field is legacy.
 }
 
 const DRAFT_KEY_ENTROPY: &[u8] = b"CELLAN-RECOVERY-DRAFT-KEY-V1";
 
 /// 草稿元数据里登记的本机密钥（DPAPI 密文的十六进制）。有这一项的草稿恢复时不用问密码。
 fn read_draft_key_field(meta_path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(meta_path).ok()?;
+    draft_key_field(&std::fs::read_to_string(meta_path).ok()?)
+}
+
+fn draft_key_field(text: &str) -> Option<String> {
     text.lines()
         .rev()
         .find_map(|line| line.strip_prefix("draft_key="))
@@ -348,8 +379,7 @@ fn seal_draft_with_local_key(
     Ok((sealed, Some(field)))
 }
 
-fn latest_valid_wal_timestamp(entry: &RecoveryEntry) -> Option<u64> {
-    let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
+fn latest_valid_wal_timestamp(entry: &RecoveryEntry, expected_epoch: Option<u64>) -> Option<u64> {
     recovery_wal::latest_valid_wal_timestamp(
         &entry.snapshot_path(),
         &entry.wal_path(),
@@ -357,23 +387,86 @@ fn latest_valid_wal_timestamp(entry: &RecoveryEntry) -> Option<u64> {
     )
 }
 
+// The background reader and the handoff must agree on the same index. The
+// displayed timestamp may have been advanced by valid WAL frames during scan.
+struct ObservedIndex {
+    text: String,
+    epoch: Option<u64>,
+    has_wal: bool,
+    indexed: RecoveryEntry,
+}
+
+impl ObservedIndex {
+    fn read(snapshot: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(snapshot.with_extension("meta"))
+            .map_err(|e| anyhow::anyhow!("无法读取恢复索引，请稍后重试：{e}"))?;
+        let epoch = checked_wal_epoch(&text)?;
+        let entry = RecoveryEntry::decode_meta(&text)
+            .filter(|e| e.snapshot_path() == snapshot)
+            .ok_or_else(|| anyhow::anyhow!("恢复索引与草稿不匹配"))?;
+        let has_wal = regular_file_present(&entry.wal_path())?;
+        anyhow::ensure!(
+            !has_wal || epoch.is_some(),
+            "恢复索引缺少增量代次，已保留原草稿，请重试"
+        );
+        Ok(Self {
+            text,
+            epoch,
+            has_wal,
+            indexed: entry,
+        })
+    }
+
+    fn for_entry(entry: &RecoveryEntry) -> anyhow::Result<Self> {
+        let index = Self::read(&entry.snapshot_path())?;
+        // read() already matched token and extension via snapshot_path.
+        anyhow::ensure!(
+            index.indexed.pid == entry.pid && index.indexed.doc_uid == entry.doc_uid,
+            "恢复索引与会话不匹配"
+        );
+        Ok(index)
+    }
+
+    fn verify(&self, snapshot: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::fs::read_to_string(snapshot.with_extension("meta"))? == self.text
+                && regular_file_present(&snapshot.with_extension("wal"))? == self.has_wal,
+            "恢复草稿已变化，请刷新后重试"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) enum LoadRecoveryOutcome {
     Password(String),
     Ready(Workbook),
 }
 
-/// Load a recovery draft (base `.xlsx`/`.xlsm` + any valid checksummed `.wal` delta frames).
-/// Fully backwards-compatible with legacy drafts that have no `.wal` file.
+/// Test callers also load plain standalone snapshots with no index and no WAL.
+#[cfg(test)]
 pub(crate) fn load_recovery_workbook(
     entry: &RecoveryEntry,
     password: Option<&str>,
+) -> anyhow::Result<LoadRecoveryOutcome> {
+    let index = if regular_file_present(&entry.meta_path())? || regular_file_present(&entry.wal_path())? {
+        Some(ObservedIndex::for_entry(entry)?)
+    } else {
+        None
+    };
+    load_with_index(entry, password, index.as_ref())
+}
+
+fn load_with_index(
+    entry: &RecoveryEntry,
+    password: Option<&str>,
+    index: Option<&ObservedIndex>,
 ) -> anyhow::Result<LoadRecoveryOutcome> {
     let path = entry.snapshot_path();
     // 加密草稿没有增量日志。用默认密码加密的不用问密码，但同样是密文。
     let encrypted = sheetcore::crypto::is_encrypted(&path);
     let needs_password = sheetcore::crypto::needs_password(&path);
     let local = needs_password
-        .then(|| read_draft_key_field(&entry.meta_path()))
+        .then(|| index.and_then(|seen| draft_key_field(&seen.text)))
         .flatten()
         .map(|field| open_draft_key(&field))
         .transpose()?
@@ -412,7 +505,8 @@ pub(crate) fn load_recovery_workbook(
         "恢复副本未能完整读取，已保留原草稿"
     );
     let wb = if !encrypted {
-        let expected_epoch = read_meta_wal_epoch(&entry.meta_path());
+        let expected_epoch = index.and_then(|seen| seen.epoch);
+        anyhow::ensure!(index.is_some() || !regular_file_present(&entry.wal_path())?, "恢复索引缺失");
         let (replayed, _applied) = recovery_wal::replay_wal_onto_workbook(
             &path,
             &entry.wal_path(),
@@ -423,6 +517,9 @@ pub(crate) fn load_recovery_workbook(
     } else {
         loaded
     };
+    if let Some(seen) = index {
+        seen.verify(&path)?;
+    }
     Ok(LoadRecoveryOutcome::Ready(wb))
 }
 
@@ -439,11 +536,16 @@ pub(crate) fn export_crash_draft_if_wal(
         );
     }
     let wal_path = source_snapshot.with_extension("wal");
-    if !wal_path.is_file() || sheetcore::crypto::is_encrypted(source_snapshot) {
+    if !regular_file_present(&wal_path).map_err(|e| format!("无法确认恢复日志：{e}"))?
+        || sheetcore::crypto::is_encrypted(source_snapshot)
+    {
         return Ok(false);
     }
-    let meta_path = source_snapshot.with_extension("meta");
-    let expected_epoch = read_meta_wal_epoch(&meta_path);
+    let index = ObservedIndex::read(source_snapshot).map_err(|e| format!("读取恢复索引失败：{e:#}"))?;
+    if !index.has_wal {
+        return Err("恢复日志已变化，请刷新后重试".into());
+    }
+    let expected_epoch = index.epoch;
     let (loaded, diag) = sheetcore::xlsx::load_diag(source_snapshot)
         .map_err(|e| format!("读取恢复草稿基准失败：{e:#}"))?;
     if loaded.load_incomplete && !sheetcore::xlsx::can_save_compat_diagnostics(&loaded, &diag) {
@@ -456,6 +558,7 @@ pub(crate) fn export_crash_draft_if_wal(
         loaded,
     )
     .map_err(|e| format!("重放恢复增量日志失败：{e:#}"))?;
+    index.verify(source_snapshot).map_err(|e| format!("核对恢复索引失败：{e:#}"))?;
     if applied == 0 {
         return Ok(false);
     }
@@ -645,10 +748,27 @@ fn write_recovery_checkpoint_owned(
     let old_base_sha256 = prior_state.as_ref().map(|s| s.base_sha256);
     // Until the new index is durable, the last good WAL still needs its original base.
     let old = WalBase::protect(&entry)?;
-    let next_epoch = old.as_ref().map(|pin| pin.epoch)
+    let prior_epoch = match old.as_ref().map(|pin| pin.epoch)
         .or_else(|| prior_state.as_ref().map(|state| state.wal_epoch))
-        .or_else(|| read_meta_wal_epoch(&entry.meta_path()))
-        .unwrap_or(0).wrapping_add(1).max(1);
+    {
+        Some(value) => Some(value),
+        None if regular_file_present(&entry.meta_path())? => {
+            let text = std::fs::read_to_string(entry.meta_path())?;
+            anyhow::ensure!(
+                RecoveryEntry::decode_meta(&text).is_some_and(|e| e.token == entry.token),
+                "自动恢复索引与草稿不匹配"
+            );
+            checked_wal_epoch(&text)?
+        }
+        None => {
+            anyhow::ensure!(
+                !regular_file_present(&entry.snapshot_path())?,
+                "已有自动恢复副本缺少索引，已保留原稿，请重试"
+            );
+            None
+        }
+    };
+    let next_epoch = prior_epoch.unwrap_or(0).wrapping_add(1).max(1);
     drop(prior_state);
     let cacheable = wb.encryption.is_none()
         && wb.source_encryption.is_none()
@@ -779,11 +899,12 @@ impl WalBase {
     }
 
     fn protect(entry: &RecoveryEntry) -> anyhow::Result<Option<Self>> {
-        if !entry.wal_path().try_exists()? || !entry.meta_path().try_exists()? {
+        if !regular_file_present(&entry.wal_path())? {
             return Ok(None);
         }
         let text = std::fs::read_to_string(entry.meta_path())?;
-        let Some(epoch) = meta_wal_epoch(&text) else { return Ok(None) };
+        let epoch = checked_wal_epoch(&text)?
+            .ok_or_else(|| anyhow::anyhow!("已有恢复增量缺少对应代次，已保留原稿，请重试"))?;
         let previous = RecoveryEntry::decode_meta(&text)
             .filter(|e| e.token == entry.token)
             .ok_or_else(|| anyhow::anyhow!("自动恢复索引与草稿不匹配"))?;
@@ -824,11 +945,15 @@ fn publish_metadata_with_epoch(
     wal_epoch: u64,
     draft_key: Option<&str>,
 ) -> anyhow::Result<()> {
-    let mut text = entry.encode_meta_with_epoch(wal_epoch);
+    write_metadata_text(&entry.meta_path(), &metadata_text(entry, wal_epoch, draft_key))
+}
+
+fn metadata_text(entry: &RecoveryEntry, epoch: u64, draft_key: Option<&str>) -> String {
+    let mut text = entry.encode_meta_with_epoch(epoch);
     if let Some(field) = draft_key {
         text.push_str(&format!("draft_key={field}\n"));
     }
-    write_metadata_text(&entry.meta_path(), &text)
+    text
 }
 
 fn write_metadata_text(path: &Path, text: &str) -> anyhow::Result<()> {
@@ -874,21 +999,46 @@ fn link_or_copy_exclusive(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::Result<()> {
+    let seen = ObservedIndex::for_entry(source)?;
+    publish_observed(source, &seen, pid, doc_uid)
+}
+
+fn publish_observed(
+    source: &RecoveryEntry,
+    seen: &ObservedIndex,
+    pid: u32,
+    doc_uid: u64,
+) -> anyhow::Result<()> {
     let dir = recovery_dir();
-    note_written_recovery_doc(dir.clone(), pid, doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
+    // Keep one provenance and one generation from the same read. The list may
+    // display a later timestamp from its WAL, but not a different source.
+    let mut original = seen.indexed.clone();
+    original.saved_unix_secs = source.saved_unix_secs;
+    anyhow::ensure!(&original == source, "恢复索引已变化，已保留原草稿，请刷新后重试");
     let adopted = RecoveryEntry {
-        token: make_token(pid, doc_uid), pid, doc_uid, ..source.clone()
+        token: make_token(pid, doc_uid), pid, doc_uid, ..original
     };
     anyhow::ensure!(source.token != adopted.token, "恢复草稿标识冲突");
     let from = source.snapshot_path();
     let to = adopted.snapshot_path();
-    link_or_copy_exclusive(&from, &to)?;
-
     let from_wal = source.wal_path();
     let to_wal = adopted.wal_path();
-    let copied_wal = if from_wal.is_file() {
+    let index_target = sheetcore::xlsx::SaveTarget::new_file(&adopted.meta_path())?;
+    for ext in ["xlsx", "xlsm", "xls", "wal"] {
+        anyhow::ensure!(!regular_file_present(&to.with_extension(ext))?, "继任恢复草稿已存在");
+    }
+    if let Some(epoch) = seen.epoch {
+        anyhow::ensure!(
+            !regular_file_present(&WalBase::path(&to, epoch))?,
+            "继任恢复基准已存在"
+        );
+    }
+    seen.verify(&from)?;
+    link_or_copy_exclusive(&from, &to)?;
+    let copied_wal = if seen.has_wal {
         if let Err(error) = link_or_copy_exclusive(&from_wal, &to_wal) {
             let _ = std::fs::remove_file(&to);
             return Err(error);
@@ -898,15 +1048,22 @@ fn publish_successor(source: &RecoveryEntry, pid: u32, doc_uid: u64) -> anyhow::
         false
     };
 
-    let source_epoch = read_meta_wal_epoch(&source.meta_path()).unwrap_or(0);
-    let draft_key = read_draft_key_field(&source.meta_path());
-    if let Err(error) = publish_metadata_with_epoch(&adopted, source_epoch, draft_key.as_deref()) {
+    let field = draft_key_field(&seen.text);
+    let text = metadata_text(&adopted, seen.epoch.unwrap_or(0), field.as_deref());
+    let publish = index_target.write_export(|tmp| {
+        std::fs::write(tmp, &text)?;
+        seen.verify(&from)?;
+        anyhow::ensure!(regular_file_present(&to_wal)? == copied_wal, "继任增量日志已变化");
+        Ok(())
+    });
+    if let Err(error) = publish {
         let _ = std::fs::remove_file(&to);
         if copied_wal {
             let _ = std::fs::remove_file(&to_wal);
         }
         return Err(error);
     }
+    note_written_recovery_doc(dir, pid, doc_uid);
     Ok(())
 }
 
@@ -970,6 +1127,13 @@ pub fn remove_entry(entry: &RecoveryEntry) {
 
 /// 扫描上次异常退出遗留的可恢复草稿（排除当前进程或其他仍在运行的 CELLAN 实例正在写的草稿）。
 pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
+    scan_orphaned_entries_with(draft_owner_alive, regular_file_present)
+}
+
+fn scan_orphaned_entries_with(
+    mut owner_alive: impl FnMut(&RecoveryEntry) -> std::io::Result<bool>,
+    mut file_present: impl FnMut(&Path) -> std::io::Result<bool>,
+) -> Vec<RecoveryEntry> {
     let dir = recovery_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -981,7 +1145,7 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
             continue;
         };
         if !name.ends_with(".meta") {
-            if draft_staging_owner(name).is_some_and(|owner| !draft_owner_alive(&owner)) {
+            if draft_staging_owner(name).is_some_and(|owner| matches!(owner_alive(&owner), Ok(false))) {
                 let _ = std::fs::remove_file(&p);
             }
             continue;
@@ -992,21 +1156,31 @@ pub fn scan_orphaned_entries() -> Vec<RecoveryEntry> {
         let Some(mut entry) = RecoveryEntry::decode_meta(&text) else {
             continue;
         };
-        if entry.meta_path() != p || draft_owner_alive(&entry) {
+        if entry.meta_path() != p || !matches!(owner_alive(&entry), Ok(false)) {
             continue;
         }
-        if let Some(epoch) = meta_wal_epoch(&text) {
-            // A crash between swapping the base and publishing the index leaves the
-            // old epoch indexed. A crash just after publication leaves a stale link.
-            let snapshot = entry.snapshot_path();
-            let saved = WalBase::path(&snapshot, epoch);
-            if saved.is_file() && sheetcore::atomic_file::replace(&saved, &snapshot).is_err() {
-                continue;
-            }
-            let _ = std::fs::remove_file(WalBase::path(&snapshot, epoch.wrapping_sub(1)));
+        let Ok(indexed) = checked_wal_epoch(&text) else { continue };
+        let snapshot = entry.snapshot_path();
+        let Ok(mut present) = file_present(&snapshot) else { continue };
+        let Ok(has_wal) = file_present(&entry.wal_path()) else { continue };
+        if has_wal && indexed.is_none() {
+            continue;
         }
-        if entry.snapshot_path().is_file() {
-            if let Some(wal_ts) = latest_valid_wal_timestamp(&entry) {
+        if let Some(epoch) = indexed {
+            let saved = WalBase::path(&snapshot, epoch);
+            let Ok(pinned) = file_present(&saved) else { continue };
+            if pinned {
+                if sheetcore::atomic_file::replace(&saved, &snapshot).is_err() {
+                    continue;
+                }
+                present = true;
+            }
+            if present {
+                let _ = std::fs::remove_file(WalBase::path(&snapshot, epoch.wrapping_sub(1)));
+            }
+        }
+        if present {
+            if has_wal && let Some(wal_ts) = latest_valid_wal_timestamp(&entry, indexed) {
                 entry.saved_unix_secs = entry.saved_unix_secs.max(wal_ts);
             }
             out.push(entry);
@@ -2261,5 +2435,495 @@ mod wal_boundary_tests {
             assert_eq!(after.sheets[0].value(0, 0), w.sheets[0].value(0, 0));
             assert_eq!(after.sheets[0].value(1, 0), text);
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod m3_draft_handoff {
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+    use crate::test_env::TestEnv;
+    use sheetcore::{Cell, Value};
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+
+    fn orphan(doc: u64) -> RecoveryEntry {
+        RecoveryEntry {
+            token: make_token(0, doc),
+            pid: 0,
+            ..build_entry(doc, "月末金额", None, false)
+        }
+    }
+
+    fn book(n: f64) -> Workbook {
+        let mut b = Workbook::new_blank();
+        put(&mut b, n);
+        b
+    }
+
+    fn put(b: &mut Workbook, n: f64) {
+        b.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+    }
+
+    fn reopen(e: &RecoveryEntry) -> Value {
+        let LoadRecoveryOutcome::Ready(w) = load_recovery_workbook(e, None).unwrap() else {
+            panic!("not an ordinary draft")
+        };
+        w.sheets[0].value(0, 0)
+    }
+
+    fn epoch(e: &RecoveryEntry) -> Option<u64> {
+        // Independent check on the written index. Absence is valid only for a legacy index.
+        let raw = fs::read_to_string(e.meta_path()).unwrap();
+        let mut fields = raw.lines().filter_map(|line| line.strip_prefix("wal_epoch="));
+        let epoch = fields.next().map(|field| field.parse::<u64>().unwrap());
+        assert!(fields.next().is_none());
+        epoch
+    }
+
+    fn handoff(src: &RecoveryEntry, dst: &RecoveryEntry, expected: f64, busy: bool, failed: &mut Vec<String>) {
+        let generation = epoch(src);
+        let prior_index = fs::read(src.meta_path()).unwrap();
+        let prior_wal = fs::read(src.wal_path()).ok();
+        let prior_base = fs::read(src.snapshot_path()).unwrap();
+        assert_eq!(reopen(src), Value::Number(expected));
+        if busy {
+            let guard = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(src.meta_path())
+                .unwrap();
+            assert!(fs::read(src.meta_path()).is_err());
+            let result = publish_successor(src, 0, dst.doc_uid);
+            drop(guard);
+            if result.is_ok() {
+                failed.push(format!(
+                    "uid={} WAL={} busy index accepted; epoch/value {generation:?}/{expected} -> {:?}/{:?}",
+                    src.doc_uid,
+                    prior_wal.is_some(),
+                    epoch(dst),
+                    reopen(dst),
+                ));
+                return;
+            }
+            assert!(!dst.meta_path().exists() && !dst.wal_path().exists() && !dst.snapshot_path().exists());
+            assert_eq!(fs::read(src.meta_path()).unwrap(), prior_index);
+            assert_eq!(fs::read(src.wal_path()).ok(), prior_wal);
+            assert_eq!(fs::read(src.snapshot_path()).unwrap(), prior_base);
+            assert_eq!(reopen(src), Value::Number(expected));
+        }
+        publish_successor(src, 0, dst.doc_uid).unwrap();
+        assert_eq!(
+            epoch(dst),
+            generation,
+            "handoff must preserve the exact index generation"
+        );
+        assert_eq!(reopen(dst), Value::Number(expected));
+        assert_eq!(fs::read(dst.wal_path()).ok(), prior_wal);
+        assert_eq!(fs::read(dst.snapshot_path()).unwrap(), prior_base);
+        assert_eq!(
+            reopen(src),
+            Value::Number(expected),
+            "retirement belongs to UI acceptance"
+        );
+    }
+
+    #[test]
+    fn stale_wal_783_requires_a_readable_source_index_in_the_full_natural_matrix() {
+        let _env = TestEnv::new("m3-783-natural");
+        let mut failed = Vec::new();
+        assert_eq!(
+            MAX_WAL_FRAMES, 32,
+            "revisit the 15 -> 47 boundary case if this changes"
+        );
+        for bits in [7, 3, 5, 6, 0, 1, 2, 4_u64] {
+            let equal = bits & 1 != 0;
+            let retain_old_wal = bits & 2 != 0;
+            let busy = bits & 4 != 0;
+            let src = orphan(1100 + bits);
+            let dst = orphan(1200 + bits);
+            let mut journals = HashMap::new();
+            let mut seq = 0;
+            let mut w = book(15.);
+            write_recovery_checkpoint_owned(&src, w.clone(), &mut journals, &mut seq).unwrap();
+            let initial = fs::read(src.snapshot_path()).unwrap();
+            for i in 1..=MAX_WAL_FRAMES {
+                put(&mut w, 15. + i as f64);
+                write_recovery_checkpoint_owned(&src, w.clone(), &mut journals, &mut seq).unwrap();
+            }
+            assert_eq!(reopen(&src), Value::Number(47.));
+            assert_eq!(epoch(&src), Some(1));
+            let guard = retain_old_wal.then(|| {
+                fs::File::options()
+                    .read(true)
+                    .share_mode(3)
+                    .open(src.wal_path())
+                    .unwrap()
+            });
+            let current = if equal { 15. } else { 16. };
+            put(&mut w, current);
+            write_recovery_checkpoint_owned(&src, w, &mut journals, &mut seq).unwrap();
+            drop(guard);
+            assert_eq!(
+                fs::read(src.snapshot_path()).unwrap() == initial,
+                equal,
+                "wrong setup {bits}"
+            );
+            assert_eq!(src.wal_path().is_file(), retain_old_wal);
+            assert_eq!(epoch(&src), Some(2));
+            println!("M3-783 natural same_base={equal} old_log={retain_old_wal} busy={busy} amount={current}");
+            handoff(&src, &dst, current, busy, &mut failed);
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn normal_or_stale_delta_783_and_a_real_legacy_index_are_distinct() {
+        let _env = TestEnv::new("m3-783-short");
+        let mut failed = Vec::new();
+        for bits in [3, 0, 1, 2_u64] {
+            let stale = bits & 1 != 0;
+            let src = orphan(1300 + bits);
+            let mut journals = HashMap::new();
+            let mut seq = 0;
+            let mut w = book(11.);
+            write_recovery_checkpoint_owned(&src, w.clone(), &mut journals, &mut seq).unwrap();
+            let before = fs::read(src.snapshot_path()).unwrap();
+            put(&mut w, 22.);
+            write_recovery_checkpoint_owned(&src, w.clone(), &mut journals, &mut seq).unwrap();
+            assert_eq!(reopen(&src), Value::Number(22.));
+            if stale {
+                let held = fs::File::options()
+                    .read(true)
+                    .share_mode(3)
+                    .open(src.wal_path())
+                    .unwrap();
+                journals.clear();
+                put(&mut w, 11.);
+                write_recovery_checkpoint_owned(&src, w, &mut journals, &mut seq).unwrap();
+                drop(held);
+            }
+            assert_eq!(fs::read(src.snapshot_path()).unwrap(), before);
+            assert!(src.wal_path().is_file());
+            assert_eq!(epoch(&src), Some(if stale { 2 } else { 1 }));
+            handoff(
+                &src,
+                &orphan(1400 + bits),
+                if stale { 11. } else { 22. },
+                bits & 2 != 0,
+                &mut failed,
+            );
+        }
+        let legacy = orphan(1500);
+        write_recovery_snapshot(&legacy, &book(99.)).unwrap();
+        assert!(legacy.meta_path().is_file() && !legacy.wal_path().exists());
+        assert_eq!(epoch(&legacy), None);
+        handoff(&legacy, &orphan(1501), 99., false, &mut failed);
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn read_and_export_783_must_not_replay_a_stale_frame_while_the_index_is_unreadable() {
+        let env = TestEnv::new("m3-783-index");
+        let src = orphan(1600);
+        let mut journals = HashMap::new();
+        let mut seq = 0;
+        let base = book(11.);
+        write_recovery_checkpoint_owned(&src, base.clone(), &mut journals, &mut seq).unwrap();
+        let mut next = base.clone();
+        put(&mut next, 22.);
+        write_recovery_checkpoint_owned(&src, next, &mut journals, &mut seq).unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(src.wal_path())
+            .unwrap();
+        journals.clear();
+        write_recovery_checkpoint_owned(&src, base, &mut journals, &mut seq).unwrap();
+        drop(held);
+        assert!(src.wal_path().is_file());
+        assert_eq!(reopen(&src), Value::Number(11.));
+        let target = env.path("copy.xlsx");
+        let guard = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(src.meta_path())
+            .unwrap();
+        assert!(load_recovery_workbook(&src, None).is_err());
+        assert!(export_crash_draft_if_wal(&src.snapshot_path(), &target).is_err());
+        assert!(!target.exists());
+        let dst = orphan(1601);
+        assert!(adopt_draft(&src, 0, dst.doc_uid).is_err());
+        drop(guard);
+        assert_eq!(reopen(&src), Value::Number(11.));
+        adopt_draft(&src, 0, dst.doc_uid).unwrap();
+        assert!(!src.meta_path().exists());
+        assert_eq!(reopen(&dst), Value::Number(11.));
+    }
+
+    #[test]
+    fn unknown_783_generation_or_frame_version_is_not_a_plain_snapshot() {
+        let env = TestEnv::new("m3-783-newer");
+        let src = orphan(2100);
+        let mut journals = HashMap::new();
+        let mut seq = 0;
+        let mut baseline = Workbook::new_blank();
+        for n in [11., 22.] {
+            put(&mut baseline, n);
+            write_recovery_checkpoint_owned(&src, baseline.clone(), &mut journals, &mut seq).unwrap();
+        }
+        let base = fs::read(src.snapshot_path()).unwrap();
+        let index = fs::read_to_string(src.meta_path()).unwrap();
+        let wal = fs::read(src.wal_path()).unwrap();
+        assert_eq!(reopen(&src), Value::Number(22.));
+        let export = env.path("copy.xlsx");
+        let mut future = wal.clone();
+        future[8..12].copy_from_slice(&(recovery_wal::WAL_VERSION + 1).to_le_bytes());
+        let absent = index.replace("wal_epoch=1\n", "");
+        assert_ne!(absent, index);
+        for (raw, delta) in [(&index, &future), (&absent, &wal)] {
+            fs::write(src.meta_path(), raw).unwrap();
+            fs::write(src.wal_path(), delta).unwrap();
+            assert!(load_recovery_workbook(&src, None).is_err());
+            assert!(export_crash_draft_if_wal(&src.snapshot_path(), &export).is_err());
+            assert!(!export.exists());
+            assert_eq!(fs::read(src.snapshot_path()).unwrap(), base);
+            assert_eq!(fs::read_to_string(src.meta_path()).unwrap(), *raw);
+            assert_eq!(fs::read(src.wal_path()).unwrap(), *delta);
+        }
+        fs::write(src.meta_path(), index).unwrap();
+        fs::write(src.wal_path(), wal).unwrap();
+        assert_eq!(reopen(&src), Value::Number(22.));
+        assert!(export_crash_draft_if_wal(&src.snapshot_path(), &export).unwrap());
+        assert_eq!(
+            sheetcore::xlsx::load(&export).unwrap().sheet(0).value(0, 0),
+            Value::Number(22.)
+        );
+    }
+
+    #[test]
+    fn handoff_783_checks_source_generation_and_never_overwrites_an_existing_target() {
+        let _env = TestEnv::new("m3-swap-783");
+        let src = orphan(2010);
+        let dst = orphan(2011);
+        let mut journals = HashMap::new();
+        let mut seq = 0;
+        let mut baseline = Workbook::new_blank();
+        for n in [11., 22.] {
+            put(&mut baseline, n);
+            write_recovery_checkpoint_owned(&src, baseline.clone(), &mut journals, &mut seq).unwrap();
+        }
+        assert_eq!(reopen(&src), Value::Number(22.));
+        let first = ObservedIndex::for_entry(&src).unwrap();
+        let initial = fs::read_to_string(src.meta_path()).unwrap();
+        assert_eq!(epoch(&src), Some(1));
+        for invalid in ["0", "abc", "2\nwal_epoch=1"] {
+            let raw = initial.replace("wal_epoch=1", &format!("wal_epoch={invalid}"));
+            fs::write(src.meta_path(), raw).unwrap();
+            assert!(load_recovery_workbook(&src, None).is_err());
+            assert!(publish_successor(&src, 0, dst.doc_uid).is_err());
+            assert!(!dst.meta_path().exists() && !dst.snapshot_path().exists());
+        }
+        fs::write(src.meta_path(), initial).unwrap();
+        journals.clear();
+        write_recovery_checkpoint_owned(&src, book(33.), &mut journals, &mut seq).unwrap();
+        assert_eq!(epoch(&src), Some(2));
+        let mut wrong = src.clone();
+        wrong.backup_draft_id = Some(888);
+        assert!(publish_successor(&wrong, 0, dst.doc_uid).is_err());
+        assert!(!dst.meta_path().exists() && !dst.snapshot_path().exists());
+        assert!(publish_observed(&src, &first, 0, dst.doc_uid).is_err());
+        assert!(!dst.meta_path().exists() && !dst.wal_path().exists() && !dst.snapshot_path().exists());
+        assert_eq!(reopen(&src), Value::Number(33.));
+
+        for occupied in [
+            dst.meta_path(),
+            dst.wal_path(),
+            dst.snapshot_path(),
+            dst.snapshot_path().with_extension("xlsm"),
+            dst.snapshot_path().with_extension("xls"),
+            WalBase::path(&dst.snapshot_path(), 2),
+        ] {
+            fs::write(&occupied, b"prior").unwrap();
+            assert!(publish_successor(&src, 0, dst.doc_uid).is_err());
+            assert_eq!(fs::read(&occupied).unwrap(), b"prior");
+            fs::remove_file(occupied).unwrap();
+            assert_eq!(reopen(&src), Value::Number(33.));
+            assert!(!dst.meta_path().exists() && !dst.snapshot_path().exists() && !dst.wal_path().exists());
+        }
+        publish_successor(&src, 0, dst.doc_uid).unwrap();
+        assert_eq!(reopen(&dst), Value::Number(33.));
+    }
+
+    #[test]
+    fn orphan_783_unknown_log_type_is_not_the_same_as_no_log() {
+        let env = TestEnv::new("m3-kind-783");
+        let src = orphan(2020);
+        let mut journals = HashMap::new();
+        let mut seq = 0;
+        write_recovery_checkpoint_owned(&src, book(51.), &mut journals, &mut seq).unwrap();
+        assert!(!src.wal_path().exists());
+        fs::create_dir(src.wal_path()).unwrap();
+        let dst = env.path("not-exported.xlsx");
+        assert!(export_crash_draft_if_wal(&src.snapshot_path(), &dst).is_err());
+        assert!(load_recovery_workbook(&src, None).is_err());
+        assert!(publish_successor(&src, 0, 2021).is_err());
+        assert!(!dst.exists());
+        fs::remove_dir(src.wal_path()).unwrap();
+        assert_eq!(reopen(&src), Value::Number(51.));
+        assert!(!export_crash_draft_if_wal(&src.snapshot_path(), &dst).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod m3_orphan_scan {
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+    use crate::test_env::TestEnv;
+    use sheetcore::{Cell, Value};
+    use std::{fs, io, path::Path};
+
+    fn amount(w: &mut Workbook, n: f64) {
+        w.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+    }
+
+    fn seed(doc: u64) -> RecoveryEntry {
+        // Arbitrary synthetic owner, never queried through an OS handle.
+        let owner = 44_321;
+        let e = RecoveryEntry {
+            token: make_token(owner, doc),
+            pid: owner,
+            ..build_entry(doc, "账目", None, false)
+        };
+        let mut w = Workbook::new_blank();
+        let mut journals = HashMap::new();
+        let mut seq = 0;
+        for n in [11., 22.] {
+            amount(&mut w, n);
+            write_recovery_checkpoint_owned(&e, w.clone(), &mut journals, &mut seq).unwrap();
+        }
+        assert!(e.wal_path().is_file());
+        e
+    }
+
+    fn metadata(path: &Path) -> io::Result<bool> {
+        match fs::metadata(path) {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn assert_22(e: &RecoveryEntry) {
+        let LoadRecoveryOutcome::Ready(w) = load_recovery_workbook(e, None).unwrap() else {
+            panic!("expected plain draft")
+        };
+        assert_eq!(w.sheets[0].value(0, 0), Value::Number(22.));
+    }
+
+    #[test]
+    fn orphan_772_unknown_or_live_owner_preserves_stage_and_prior_epoch_until_confirmed_exit() {
+        let _env = TestEnv::new("m3-scan-772");
+        let e = seed(1700);
+        let stage = recovery_dir().join(format!("{}.draft-0123456789abcdef.xlsx", e.token));
+        let current = e.snapshot_path();
+        let saved = WalBase::path(&current, 1);
+        let old = fs::read(&current).unwrap();
+        fs::write(&saved, &old).unwrap();
+        fs::write(&stage, b"not published").unwrap();
+        let mut ahead = Workbook::new_blank();
+        amount(&mut ahead, 33.);
+        let fresh = recovery_dir().join("new-unpublished.xlsx");
+        sheetcore::xlsx::save_atomic(&fresh, &ahead).unwrap();
+        let swapped = fs::read(&fresh).unwrap();
+        assert_ne!(old, swapped);
+        fs::write(&current, &swapped).unwrap();
+        for unknown in [true, false] {
+            let mut checked = 0;
+            let result = scan_orphaned_entries_with(
+                |candidate| {
+                    assert_eq!(candidate.token, e.token);
+                    checked += 1;
+                    if unknown {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(true)
+                    }
+                },
+                metadata,
+            );
+            assert!(checked > 0);
+            assert!(result.is_empty());
+            assert_eq!(fs::read(&stage).unwrap(), b"not published");
+            assert_eq!(fs::read(&saved).unwrap(), old);
+            assert_eq!(fs::read(&current).unwrap(), swapped);
+        }
+        let found = scan_orphaned_entries_with(|_| Ok(false), metadata);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].token, e.token);
+        assert!(!stage.exists() && !saved.exists());
+        assert_eq!(fs::read(&current).unwrap(), old);
+        assert_22(&found[0]);
+    }
+
+    #[test]
+    fn orphan_775_unknown_snapshot_or_wal_base_attributes_preserve_the_entire_chain() {
+        let _env = TestEnv::new("m3-scan-775");
+        let e = seed(1800);
+        let snapshot = e.snapshot_path();
+        let meta = fs::read(e.meta_path()).unwrap();
+        let wal = fs::read(e.wal_path()).unwrap();
+        let base = fs::read(&snapshot).unwrap();
+        let saved = WalBase::path(&snapshot, 1);
+        let log_path = e.wal_path();
+        for key in [&snapshot, &saved, &log_path] {
+            let mut observed = false;
+            let result = scan_orphaned_entries_with(
+                |_| Ok(false),
+                |p| {
+                    if p == key {
+                        observed = true;
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        metadata(p)
+                    }
+                },
+            );
+            assert!(observed && result.is_empty());
+            assert_eq!(fs::read(e.meta_path()).unwrap(), meta);
+            assert_eq!(fs::read(e.wal_path()).unwrap(), wal);
+            assert_eq!(fs::read(&snapshot).unwrap(), base);
+        }
+        let unknown = String::from_utf8(meta.clone())
+            .unwrap()
+            .replace("ext=xlsx", "ext=future");
+        assert_ne!(unknown.as_bytes(), meta);
+        fs::write(e.meta_path(), &unknown).unwrap();
+        assert!(scan_orphaned_entries_with(|_| Ok(false), metadata).is_empty());
+        assert_eq!(fs::read(e.meta_path()).unwrap(), unknown.as_bytes());
+        assert_eq!(fs::read(e.wal_path()).unwrap(), wal);
+        assert_eq!(fs::read(&snapshot).unwrap(), base);
+        fs::write(e.meta_path(), &meta).unwrap();
+        let normal = scan_orphaned_entries_with(|_| Ok(false), metadata);
+        assert_eq!(normal.len(), 1);
+        assert_22(&normal[0]);
+        fs::remove_file(&snapshot).unwrap();
+        assert!(scan_orphaned_entries_with(|_| Ok(false), metadata).is_empty());
+        assert!(!e.meta_path().exists() && !e.wal_path().exists());
     }
 }

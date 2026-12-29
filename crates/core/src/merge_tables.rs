@@ -290,6 +290,7 @@ pub struct TableSummary {
 /// 后台预览结果。
 #[derive(Clone, Debug, Default)]
 pub struct MergePreview {
+    pub snapshot_example: Option<crate::formula::SnapshotExample>,
     pub source_tables: usize,
     pub skipped_empty_sheets: usize,
     pub output_sheets: usize,
@@ -1204,6 +1205,25 @@ fn preview_combine_as_sheets(
             Some((r1, c1, r2, c2)) => ((r2 - r1 + 1) as usize, (c2 - c1 + 1) as usize),
             None => (0, 0),
         };
+        if preview.snapshot_example.is_none() && sh.has_formulas() {
+            // As in execution, examine the original name scope, not the destination book.
+            for (i, (at, view)) in sh.formula_cells().enumerate() {
+                if i % 4096 == 0 {
+                    ensure!(!ctl.is_cancelled(), "已取消合并");
+                }
+                let Some(f) = view.formula_cow() else { continue };
+                if is_image_formula(&f) { continue; }
+                if let Some(missing) = foreign_input(
+                    &f, src.book, src.sheet_index, Some((at.row, at.col)), str::to_owned,
+                ) {
+                    let mut value = crate::formula::SnapshotExample::row(sh, at, &f, None);
+                    value.address = format!("{} / {}", src.book_label, value.address);
+                    value.missing = (!missing.is_empty()).then_some(missing);
+                    preview.snapshot_example = Some(value);
+                    break;
+                }
+            }
+        }
         let cell_count = sh.cells.len().max(sh.styles.len());
         preview.source_tables += 1;
         preview.output_sheets += 1;
@@ -1695,11 +1715,7 @@ pub fn execute_on_snapshot(
         MergeTarget::NewWorkbook => HashSet::new(),
     };
     let existing_tables: HashSet<String> = match opts.target {
-        MergeTarget::CurrentWorkbook => cur_book
-            .sheets
-            .iter()
-            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
-            .collect(),
+        MergeTarget::CurrentWorkbook => crate::sheet_ops::used_table_names(&cur_book),
         MergeTarget::NewWorkbook => HashSet::new(),
     };
     execute_sources_with_base(
@@ -2736,31 +2752,66 @@ fn execute_aggregate(
 // 模式 4：多工作簿合为多工作表
 // ---------------------------------------------------------------------------
 
-/// 判断公式是否引用了其他工作表或外部工作簿（跨簿合表时这些引用会失效，需转为当前计算结果）。
-fn has_foreign_formula_ref(src: &str, own_sheet: &str) -> bool {
-    fn bad_ref(r: &RefExpr, own: &str) -> bool {
-        if r.book.is_some() || r.sheet2.is_some() {
-            return true;
-        }
-        r.sheet
-            .as_deref()
-            .is_some_and(|s| !s.eq_ignore_ascii_case(own))
+/// 本表外的实际依赖和无法确定归属的动态引用，均需交给预览说明和用户确认。
+fn has_foreign_formula_ref(
+    src: &str,
+    book: &Workbook,
+    si: usize,
+    cell: Option<(u32, u32)>,
+) -> bool {
+    foreign_input(src, book, si, cell, |_| ()).is_some()
+}
+
+// Analysis needs an example to display, export only needs the decision.
+// Don't allocate a diagnostic string for each row converted during export.
+fn foreign_input<T>(
+    src: &str,
+    book: &Workbook,
+    si: usize,
+    cell: Option<(u32, u32)>,
+    describe: impl FnOnce(&str) -> T,
+) -> Option<T> {
+    fn outside<'a>(r: &'a RefExpr, own: &str) -> Option<&'a str> {
+        r.book.as_deref()
+            .or(r.sheet2.as_deref())
+            .or_else(|| r.sheet.as_deref().filter(|n| !n.eq_ignore_ascii_case(own)))
     }
-    fn walk(node: &Node, own: &str) -> bool {
+    fn walk<'a>(node: &'a Node, book: &Workbook, si: usize) -> Option<&'a str> {
+        let own = &book.sheets[si];
+        let bad = |arg: &'a Node| walk(arg, book, si);
         match node {
-            Node::Ref(r) => bad_ref(r, own),
-            Node::Range(a, b) => bad_ref(a, own) || bad_ref(b, own),
-            Node::Func(_, args) | Node::Union(args) => args.iter().any(|a| walk(a, own)),
-            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => walk(x, own),
-            Node::Binary(_, l, r) | Node::Intersect(l, r) => walk(l, own) || walk(r, own),
-            Node::Name(_) | Node::ScopedName { .. } => true,
-            _ => false,
+            Node::Ref(r) | Node::Spill(r) => outside(r, &own.name),
+            Node::Range(a, b) => outside(a, &own.name).or_else(|| outside(b, &own.name)),
+            Node::Func(name, _) if name.as_str() == "INDIRECT" => Some("INDIRECT"),
+            Node::Func(_, args) | Node::Union(args) => args.iter().find_map(bad),
+            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => bad(x),
+            Node::Binary(_, l, r) | Node::Intersect(l, r) | Node::DynRange(l, r) => {
+                bad(l).or_else(|| bad(r))
+            }
+            Node::Name(name) => {
+                let is_table = own.tables.iter().any(|t| {
+                    t.name.eq_ignore_ascii_case(name) || t.display.eq_ignore_ascii_case(name)
+                });
+                (!is_table || crate::formula::NameScope::Cell.resolve(
+                    book, None, name, si, false,
+                ).is_some()).then_some(name.as_str())
+            }
+            Node::ScopedName { name, .. } => Some(name),
+            Node::Number(_) | Node::Empty | Node::Err(_) | Node::Bool(_) | Node::Text(_)
+            | Node::Array(..) => None,
         }
     }
-    let Ok(ast) = crate::formula::parse(src.trim_start_matches('=')) else {
-        return false;
+    let body = src.trim_start_matches('=');
+    let expanded = if body.contains('[') {
+        let (row, col) = (cell.map(|(r, _)| r), cell.map(|(_, c)| c));
+        crate::table::expand_structured_at(book, si, row, col, body)
+    } else {
+        None
     };
-    walk(&ast, own_sheet)
+    match crate::formula::parse(expanded.as_deref().unwrap_or(body)) {
+        Ok(ast) => walk(&ast, book, si).map(describe),
+        Err(_) => Some(describe("")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2795,7 +2846,7 @@ fn execute_combine_as_sheets(
         let orig_name = src.book.sheets[src.sheet_index].name.clone();
         // 冻结单元格图片公式，并在跨工作簿合并时对冲突的图片资产 ID 去重
         // 图片套在 IF 等函数里且只引用本表的公式继续保留，它用到的图片一起带走。
-        let keep = |f: &str| !has_foreign_formula_ref(f, &orig_name);
+        let keep = |f: &str| !has_foreign_formula_ref(f, src.book, src.sheet_index, None);
         let mut sheet = image_live_sheet(src.book, src.sheet_index, dest_assets, &keep).into_owned();
         // 显式清空全部原包/旧工作簿溯源字段，确保合入已保存 .xlsx 后增量保存绝不引用外来 ZIP 部件
         native.detach(src.book, &src.book.sheets[src.sheet_index], &mut sheet)?;
@@ -2842,7 +2893,9 @@ fn execute_combine_as_sheets(
             .formula_cells()
             .filter_map(|(loc, view)| {
                 let f = view.formula_ref()?.as_cow();
-                if is_image_formula(&f) || !has_foreign_formula_ref(&f, &orig_name) {
+                if is_image_formula(&f) || !has_foreign_formula_ref(
+                    &f, src.book, src.sheet_index, Some((loc.row, loc.col)),
+                ) {
                     return None;
                 }
                 Some((loc.row, loc.col, view.value().into_owned()))
@@ -2851,24 +2904,10 @@ fn execute_combine_as_sheets(
         for (r, c, value) in foreign_cells {
             sheet.set(r, c, Cell { value, formula: None });
         }
-        // 同表公式若引用了自身旧表名（如 `'旧表名'!A1`），随新表名改写
-        if !orig_name.eq_ignore_ascii_case(&new_name) {
-            let renamed_formulas: Vec<(u32, u32, Value, String)> = sheet
-                .formula_cells()
-                .filter_map(|(loc, view)| {
-                    let f = view.formula_ref()?.as_cow();
-                    if is_image_formula(&f) {
-                        return None;
-                    }
-                    let rewritten = crate::refs::rewrite_sheet(&f, &orig_name, Some(&new_name));
-                    (rewritten != f.as_ref())
-                        .then(|| (loc.row, loc.col, view.value().into_owned(), rewritten))
-                })
-                .collect();
-            for (r, c, value, formula) in renamed_formulas {
-                sheet.set(r, c, Cell { value, formula: Some(formula.into()) });
-            }
-        }
+        // 独立来源的同名表不能共用映射。先冻结未带入的来源，再改写本页可保留的引用。
+        let mut bindings = crate::sheet_ops::TransferBindings::default();
+        bindings.add(&orig_name, &mut sheet, &mut taken_tables);
+        bindings.apply(&mut sheet);
 
         // 样式表重映射到目标工作簿
         remap_sheet_styles_into(&mut sheet, &src.book.styles, dest_styles);
@@ -2908,37 +2947,12 @@ fn execute_combine_as_sheets(
             sheet.pictures_dirty = !sheet.pictures.is_empty();
         }
 
-        // 独立表对象名与图表部件路径
-        if !sheet.tables.is_empty() {
-            for t in &mut sheet.tables {
-                let base = if t.name.is_empty() {
-                    "Table1".to_owned()
-                } else {
-                    t.name.clone()
-                };
-                let mut cand = base.clone();
-                let mut k = 2usize;
-                while taken_tables.contains(&cand.to_ascii_lowercase()) {
-                    cand = format!("{base}_{k}");
-                    k += 1;
-                }
-                taken_tables.insert(cand.to_ascii_lowercase());
-                t.name = cand.clone();
-                t.display = cand;
-            }
-            sheet.tables_dirty = true;
-            sheet.filter_dirty = true;
-        }
+        // 新图表将拥有独立部件。
         if !sheet.charts.is_empty() {
             for ch in sheet.charts.iter_mut() {
                 ch.uid = crate::charts::ChartUid::next();
                 ch.part.clear();
                 ch.drawing.clear();
-                if !orig_name.eq_ignore_ascii_case(&new_name) {
-                    ch.rewrite_refs_with(|r| {
-                        crate::refs::rewrite_sheet(r, &orig_name, Some(&new_name))
-                    });
-                }
                 ch.ref_fixes.clear();
             }
             sheet.charts_dirty = true;
@@ -2996,6 +3010,105 @@ fn execute_combine_as_sheets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn combine_books_for_binding(prefix: bool) -> Workbook {
+        use crate::{formula::recalc_all_force, table::Table, textbox::TextBox, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let make = |amount: u32| {
+            let mut book = make_book(vec![make_sheet("Data", 0, &[&["Amount"]])]);
+            let sheet = &mut book.sheets[0];
+            sheet.set(1, 0, num(amount as f64));
+            sheet.textboxes.push(TextBox {
+                text: amount.to_string(), textlink: "Data!$A$2".into(), ..Default::default()
+            });
+            sheet.textboxes_dirty = true;
+            sheet.tables.push(Table {
+                name:"Table1".into(), display:"Table1".into(), range:(0,0,1,0),
+                columns:vec!["Amount".into()], column_ids:vec![1], header_row:true,
+                ..Default::default()
+            });
+            sheet.tables_dirty = true;
+            for (c, f) in [(3, "=SUM(Table1[Amount])"), (4, "=Data!A2")] {
+                sheet.set(0, c, Cell { value: Value::Empty, formula: Some(f.into()) });
+            }
+            recalc_all_force(&mut book);
+            let file = dir.path().join(format!("source-{amount}.xlsx"));
+            xlsx::save_atomic(&file, &book).unwrap();
+            let mut original = xlsx::load(&file).unwrap();
+            recalc_all_force(&mut original);
+            assert_eq!(original.sheet(0).value(0,3),Value::Number(amount as f64));
+            assert_eq!(original.sheet(0).textboxes.len(),1);
+            original
+        };
+        let (a, b) = (make(100), make(200));
+        let sources = [src("first.xlsx", "first", &a, 0),src("second.xlsx", "second", &b, 0)];
+        let opts = MergeOptions {
+            mode: MergeMode::CombineAsSheets, sheet_name_prefix: prefix,
+            target: MergeTarget::NewWorkbook, ..Default::default()
+        };
+        let result = execute_sources(&sources, DateSystem::D1900, &opts, &SplitControl::default()).unwrap();
+        let mut out = build_detached_workbook(result, DateSystem::D1900, "Combined".into());
+        recalc_all_force(&mut out);
+        assert_eq!(out.sheets.len(),2);
+        assert_ne!(out.sheet(0).name, out.sheet(1).name);
+        assert_ne!(out.sheet(0).tables[0].name, out.sheet(1).tables[0].name);
+        out
+    }
+
+    #[test]
+    fn combined_structured_totals_follow_the_table_from_each_original_book() {
+        for prefix in [false, true] {
+            let live = combine_books_for_binding(prefix);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("combine.xlsx");
+            crate::xlsx::save_atomic(&path, &live).unwrap();
+            let mut disk = crate::xlsx::load(&path).unwrap();
+            let check = |w:&Workbook, second:f64| {
+                for (i, n) in [(0,100.), (1,second)] {
+                    let s = w.sheet(i);
+                    for (r,c) in [(1,0),(0,3),(0,4)] {
+                        assert_eq!(s.value(r,c), Value::Number(n), "{i}/{r}/{c} {:?}", s.formula_of(r,c));
+                        if r == 0 { assert!(s.formula_of(r,c).is_some()); }
+                    }
+                }
+            };
+            check(&live,200.);
+            check(&disk,200.);
+            crate::formula::recalc_all_force(&mut disk);
+            check(&disk,200.);
+            disk.sheet_mut(1).set(1,0,num(240.));
+            crate::formula::recalc_all_force(&mut disk);
+            check(&disk,240.);
+        }
+    }
+
+    #[test]
+    fn combined_text_links_resolve_the_placed_sheet_not_just_matching_display_text() {
+        for prefix in [false, true] {
+            let live = combine_books_for_binding(prefix);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("textlinks.xlsx");
+            crate::xlsx::save_atomic(&path,&live).unwrap();
+            let disk = crate::xlsx::load(&path).unwrap();
+            for w in [&live,&disk] {
+                for (i, text) in [(0,"100"),(1,"200")] {
+                    let s = w.sheet(i);
+                    assert_eq!(s.textboxes.len(),1);
+                    let tb = &s.textboxes[0];
+                    assert_eq!(tb.text,text);
+                    let link = tb.textlink.trim().trim_start_matches('=');
+                    let Ok(crate::formula::Node::Ref(address)) = crate::formula::parse(link) else {
+                        panic!("unresolved link {link:?}");
+                    };
+                    assert!(address.book.is_none() && address.sheet2.is_none());
+                    assert_eq!(address.sheet.as_deref(),Some(s.name.as_str()));
+                    assert_eq!((address.row,address.col), (1,0));
+                    assert!(address.row_abs && address.col_abs);
+                }
+            }
+        }
+    }
+
     use crate::cell_images::CellImage;
 
     fn num(n: f64) -> Cell {

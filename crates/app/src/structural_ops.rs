@@ -555,6 +555,7 @@ pub(crate) trait StructuralOpsHost {
     fn broadcast_cell_styles(&mut self, keys: &[(usize, u32, u32)]);
     fn audit_on_undo(&mut self, undone_id: u64);
     fn audit_on_redo(&mut self, redone_id: u64);
+    fn project_revision_axis(&mut self, _sheet: usize, _source: (u64,u64), _op: &Structural) {}
     fn audit_note_undo_applied(&mut self, _applied: &sheetcore::undo::Applied) {}
     fn audit_note_structural(
         &mut self,
@@ -1439,6 +1440,7 @@ pub(crate) fn apply_local_structural(
     idx: usize,
     op: Structural,
 ) {
+    let start_axis = host.ctx_mut().wb.sheets.get(idx).map(|s| (s.identity,s.coordinate_revision()));
     let updates = host.structural_updates(idx, &op);
     let (pivots_before, sel) = {
         let ctx = host.ctx_mut();
@@ -1473,6 +1475,7 @@ pub(crate) fn apply_local_structural(
             ctx.collab.shift_intro.sync_struct_rev(net.structure_seen());
         }
     }
+    if let Some(source) = start_axis { host.project_revision_axis(idx, source, &op); }
     host.audit_note_structural(None, idx, &op, (entry_id != 0).then_some(entry_id));
     match op {
         Structural::DeleteCols { .. } => reclaim_after_axis_delete(host, idx, true),
@@ -5922,6 +5925,16 @@ pub(crate) fn apply_undo_atomic(host: &mut impl StructuralOpsHost, redo: bool) -
     let Some(gid) = offline_group else {
         return apply_undo(host, redo);
     };
+    if host.ctx_mut().is_editing || host.waiting_for_shared_snapshot()
+        || !host.flush_before_ordered_change()
+    {
+        return false;
+    }
+    let tagged = sheetcore::undo::GroupSelection::Tagged(gid);
+    if let Err(message) = preview_undo_group(host, redo, tagged) {
+        *host.ctx_mut().status = message;
+        return false;
+    }
     let start = undo_entries_left(host, redo);
     if !apply_undo(host, redo) {
         return false;
@@ -5974,6 +5987,47 @@ pub(crate) fn apply_undo_steps(
         };
     }
     done
+}
+
+fn undo_grants(host: &mut impl StructuralOpsHost) -> Vec<(u64, sheetcore::protection::ProtectedRange)> {
+    let password_ranges: Vec<(u64, sheetcore::protection::ProtectedRange)> = {
+        let ctx = host.ctx_mut();
+        ctx.wb
+            .sheets
+            .iter()
+            .filter(|sh| sh.protection.as_ref().is_some_and(|p| p.sheet))
+            .flat_map(|sh| {
+                sh.protected_ranges
+                    .iter()
+                    .filter(|pr| pr.has_password())
+                    .map(move |pr| (sh.identity, pr.clone()))
+            })
+            .collect()
+    };
+    password_ranges.into_iter().filter(|(sid, pr)| host.range_edit_allowed(*sid, pr)).collect()
+}
+
+pub(crate) fn preview_ai_undo(host: &mut impl StructuralOpsHost, ids: &[u64]) -> Result<(), String> {
+    {
+        let ctx = host.ctx_mut();
+        if ids.len() < 2 || ctx.net.is_some() || ctx.collab.room_lost {
+            return Ok(());
+        }
+    }
+    preview_undo_group(host, false, sheetcore::undo::GroupSelection::Selected(ids))
+}
+
+/// Try every step of an offline group on a copy, before the first one changes the workbook.
+fn preview_undo_group(
+    host: &mut impl StructuralOpsHost,
+    redo: bool,
+    selection: sheetcore::undo::GroupSelection<'_>,
+) -> Result<(), String> {
+    let granted_ranges = undo_grants(host);
+    let ctx = host.ctx_mut();
+    ctx.undo.preview_offline_group(ctx.wb, redo, selection, |sid, pr| {
+        !pr.has_password() || granted_ranges.iter().any(|(s, p)| *s == sid && p == pr)
+    })
 }
 
 /// True when the complete entry was applied without a conflict.
@@ -6084,24 +6138,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
     let filter_undo_anchor = is_filter_meta.then(|| capture_filter_viewport_anchor(host, None));
     let was_shared_only = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
-    let password_ranges: Vec<(u64, sheetcore::protection::ProtectedRange)> = {
-        let ctx = host.ctx_mut();
-        ctx.wb
-            .sheets
-            .iter()
-            .filter(|sh| sh.protection.as_ref().is_some_and(|p| p.sheet))
-            .flat_map(|sh| {
-                sh.protected_ranges
-                    .iter()
-                    .filter(|pr| pr.has_password())
-                    .map(move |pr| (sh.identity, pr.clone()))
-            })
-            .collect()
-    };
-    let granted_ranges: Vec<(u64, sheetcore::protection::ProtectedRange)> = password_ranges
-        .into_iter()
-        .filter(|(sid, pr)| host.range_edit_allowed(*sid, pr))
-        .collect();
+    let granted_ranges = undo_grants(host);
     let range_allowed = |sid: u64, pr: &sheetcore::protection::ProtectedRange| -> bool {
         !pr.has_password()
             || granted_ranges

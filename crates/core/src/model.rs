@@ -2836,9 +2836,7 @@ impl Sheet {
         collect: bool,
     ) -> Vec<(CellRef, std::sync::Arc<str>, std::sync::Arc<str>)> {
         let (changed, log) = self.cells.rewrite_sheet_name_in_formulas(
-            old_sheet,
-            new_sheet,
-            three_d_order,
+            crate::refs::SheetTransform::Rename { old: old_sheet, new: new_sheet, order: three_d_order },
             collect,
         );
         if changed {
@@ -2848,6 +2846,13 @@ impl Sheet {
             }
         }
         log
+    }
+
+    pub(crate) fn rewrite_for_placement(&mut self, transform: crate::refs::SheetTransform<'_>) {
+        if self.cells.rewrite_sheet_name_in_formulas(transform, false).0 {
+            self.bump_formula_revision();
+            self.edited = true;
+        }
     }
 
     /// Parallel qualified-formula rewrite on this sheet (skips pages without `!` in O(1)).

@@ -1220,7 +1220,7 @@ fn render_snapshot_detail_pane(
                     render_callout_banner(
                         ui,
                         pal,
-                        crate::i18n::pick("该快照校验异常或部分增量块缺失，无法恢复或预览。建议前往「备份设置」执行「校验并重建索引」，或选用其他快照。", "This snapshot is corrupt or missing data. Choose Verify and rebuild index in Backup settings or select another snapshot."),
+                        crate::i18n::pick("该快照无法读取，不能恢复或预览。为避免误删其他备份，自动清理已暂停。确认不再需要后，可在下方删除它。", "This snapshot cannot be read, restored or previewed. Automatic cleanup is paused to protect other backups. Delete it below if you no longer need it."),
                         true,
                         false,
                     );

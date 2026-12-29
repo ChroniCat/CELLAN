@@ -1555,6 +1555,121 @@ impl SheetApp {
         );
     }
 
+    /// Consume an adopted first path while the source UID still exists.
+    /// No lookup by title, and no redraw-dependent switch to the recipient.
+    pub(crate) fn bind_first_saved_source(&mut self, source: u64, path: &std::path::Path) {
+        if !path.is_absolute() || self.app.xlink_tab_uids.is_empty() {
+            return;
+        }
+        let mut deps = std::collections::HashSet::new();
+        for (&(uid, _), &bound) in &self.app.xlink_tab_uids {
+            if source == bound && uid != source {
+                deps.insert(uid);
+            }
+        }
+        if deps.is_empty() {
+            return;
+        }
+        let mut skipped = false;
+        if deps.remove(&self.doc_uid) {
+            skipped |= !self.apply_first_source_path(source, path);
+        }
+        for i in 0..self.workspace.tabs.len() {
+            let crate::doc_session::TabSlot::Parked(doc) = &self.workspace.tabs[i] else {
+                continue;
+            };
+            if deps.remove(&doc.core.doc_uid) {
+                skipped |= self.with_parked_doc_shielded(i, |app| {
+                    app.apply_first_source_path(source, path)
+                }) != Some(true);
+            }
+        }
+        if skipped {
+            self.status = crate::i18n::pick(
+                "源工作簿已保存。部分引用簿暂不能更新来源，请在关闭前核对外部链接",
+                "Source saved. Check external links before closing. Some books could not update their source.",
+            ).into();
+        }
+    }
+
+    fn apply_first_source_path(&mut self, source: u64, path: &std::path::Path) -> bool {
+        use crate::doc_io::xlinks;
+        let uid = self.doc_uid;
+        let mut positions = Vec::new();
+        for (i, link) in self.wb.links.iter().enumerate() {
+            let key = (uid, link.index);
+            if self.app.xlink_tab_uids.get(&key) != Some(&source)
+                || !xlinks::pending_tab_target(link)
+                || self.app.xlink_tab_gens.get(&key)
+                    .is_some_and(|old| !old.matches_pending_source(source, link))
+            {
+                continue;
+            }
+            positions.push((i, link.index));
+        }
+        if positions.is_empty() {
+            return true;
+        }
+        if xlinks::is_auto_xlinks_suppressed(&self.wb)
+            || self.tasks.open_rx.is_some()
+            || self.doc.collab.room_lost
+            || self.edit_blocked_non_lock()
+        {
+            return false;
+        }
+        let Some((target, abs)) = xlinks::xlink_file_targets(self.wb.path.as_deref(), path) else {
+            return false;
+        };
+        let replace = |links: &mut [sheetcore::xlinks::ExternalBook]| {
+            for &(i, _) in &positions {
+                let l = &mut links[i];
+                l.target.clone_from(&target);
+                l.abs = Some(abs.clone());
+            }
+        };
+        let shared = self.net.is_some();
+        let was_shared = shared && self.only_shared_or_pending_outbox_edits();
+        if shared {
+            let (before, removed) = self.wb.capture_external_links();
+            let mut after = before.clone();
+            replace(&mut after);
+            let meta = SheetMetaKind::ExternalLinks {
+                before, after, removed_before: removed, removed_after: removed,
+            };
+            if self.wb.sheet_meta_admission(0, &meta).is_err() {
+                return false;
+            }
+            // Synchronized metadata must describe the new list. Do not claim
+            // the new generation until an ordered send has been accepted.
+            let old_targets: Vec<_> = positions.iter()
+                .map(|&(i, _)| self.wb.links[i].target.clone()).collect();
+            replace(&mut self.wb.links);
+            if !self.sync_gen6_meta_after_local_change(0, meta, false) {
+                for (&(i, _), old) in positions.iter().zip(old_targets) {
+                    self.wb.links[i].target = old;
+                    self.wb.links[i].abs = None;
+                }
+                return false;
+            }
+        } else {
+            replace(&mut self.wb.links);
+        }
+        self.finish_post_mutation_effects(&RecalcScope::None, false, true, false, None);
+        if was_shared {
+            self.doc.collab.shared_cell_generation = Some((uid, self.doc_gen));
+        }
+        for &(_, index) in &positions {
+            let key = (uid, index);
+            self.app.xlink_tab_uids.insert(key, source);
+            if let Some(stamp) = self.app.xlink_tab_gens.get_mut(&key) {
+                stamp.note_file_target(&target, &abs);
+            }
+            self.app.xlink_stamps.remove(&key);
+            self.app.xlink_resolved.insert(key, Some(path.to_owned()));
+        }
+        true
+    }
+
     pub(crate) fn propagate_external_ref_changes_with_key(
         &mut self,
         changes: &[sheetcore::xlinks::ExternalRefChange],

@@ -11,11 +11,11 @@
 //! 2. `CreateOnlyOutputDir`: strictly create-only output folder guard that validates
 //!    relative virtual paths, blocks symlinks/junctions/traversal/reserved names,
 //!    enforces extension allowlist + size quotas, and atomically creates brand-new files
-//!    via `OpenOptions::create_new(true)` (never overwriting or deleting existing files).
+//!    under a private name, published once complete (never overwriting or deleting existing files).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::SystemTime;
@@ -2046,31 +2046,7 @@ impl CreateOnlyOutputDir {
                 ),
             ));
         }
-        let mut dst_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|err| match err.kind() {
-                ErrorKind::AlreadyExists => GuardError::new(
-                    HostExcType::FileExistsError,
-                    format!(
-                        "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
-                    ),
-                ),
-                ErrorKind::PermissionDenied => GuardError::new(
-                    HostExcType::PermissionError,
-                    format!("permission denied creating output file: '{vpath}'"),
-                ),
-                _ => GuardError::new(
-                    HostExcType::OSError,
-                    scrub_host_paths(
-                        &format!("failed to create output file '{vpath}': {err}"),
-                        &self.scrub_prefixes,
-                    ),
-                ),
-            })?;
-
-        let copy_res = (|| -> io::Result<u64> {
+        let copied_bytes = self.publish_new(&target, &canonical_root, &vpath, |dst_file| {
             let mut buf = [0u8; 64 * 1024];
             let mut copied = 0u64;
             loop {
@@ -2083,39 +2059,12 @@ impl CreateOnlyOutputDir {
                     return Err(io::Error::other("output file grew past per-file limit"));
                 }
                 dst_file.write_all(&buf[..n])?;
+                #[cfg(test)]
+                export_visibility::observe(&target)?;
             }
             dst_file.flush()?;
-            Ok(copied)
-        })();
-        let copied_bytes = match copy_res {
-            Ok(n) => usize::try_from(n).unwrap_or(byte_len),
-            Err(err) => {
-                drop(dst_file);
-                let _ = fs::remove_file(&target);
-                return Err(GuardError::new(
-                    HostExcType::OSError,
-                    scrub_host_paths(
-                        &format!("failed to write output file '{vpath}': {err}"),
-                        &self.scrub_prefixes,
-                    ),
-                ));
-            }
-        };
-        drop(dst_file);
-
-        let canon_target = fs::canonicalize(&target).map_err(|_| {
-            GuardError::new(
-                HostExcType::PermissionError,
-                format!("cannot verify created output file: '{vpath}'"),
-            )
+            Ok(usize::try_from(copied).unwrap_or(byte_len))
         })?;
-        if !path_is_within(&canon_target, &canonical_root) {
-            let _ = fs::remove_file(&target);
-            return Err(GuardError::new(
-                HostExcType::PermissionError,
-                format!("created output file escaped authorized directory: '{vpath}'"),
-            ));
-        }
 
         self.total_bytes_written = self.total_bytes_written.saturating_add(copied_bytes);
         let record = CreatedOutputFile {
@@ -2125,6 +2074,49 @@ impl CreateOnlyOutputDir {
         };
         self.created.push(record.clone());
         Ok(record)
+    }
+
+    /// Create `target` only once its content is complete.
+    fn publish_new<T>(
+        &self,
+        target: &Path,
+        canonical_root: &Path,
+        vpath: &str,
+        write: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> Result<T, GuardError> {
+        let written = sheetcore::xlsx::write_new_file(target, write).map_err(|err| match err.kind() {
+            ErrorKind::AlreadyExists => GuardError::new(
+                HostExcType::FileExistsError,
+                format!(
+                    "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
+                ),
+            ),
+            ErrorKind::PermissionDenied => GuardError::new(
+                HostExcType::PermissionError,
+                format!("permission denied creating output file: '{vpath}'"),
+            ),
+            _ => GuardError::new(
+                HostExcType::OSError,
+                scrub_host_paths(
+                    &format!("failed to write output file '{vpath}': {err}"),
+                    &self.scrub_prefixes,
+                ),
+            ),
+        })?;
+        // The parent was checked before writing. Leave the file alone if it moved since then.
+        let canon_target = fs::canonicalize(target).map_err(|_| {
+            GuardError::new(
+                HostExcType::PermissionError,
+                format!("cannot verify created output file: '{vpath}'"),
+            )
+        })?;
+        if !path_is_within(&canon_target, canonical_root) {
+            return Err(GuardError::new(
+                HostExcType::PermissionError,
+                format!("created output file escaped authorized directory: '{vpath}'"),
+            ));
+        }
+        Ok(written)
     }
 
     // Only read back a file created by this request, on its original handle.
@@ -2242,78 +2234,27 @@ impl CreateOnlyOutputDir {
             ));
         }
 
-        let mut file = OpenOptions::new()
-            .write(true)
-            .read(verify)
-            .create_new(true)
-            .open(&target)
-            .map_err(|err| match err.kind() {
-                ErrorKind::AlreadyExists => GuardError::new(
-                    HostExcType::FileExistsError,
-                    format!(
-                        "output directory is create-only; existing file cannot be overwritten: '{vpath}'"
-                    ),
-                ),
-                ErrorKind::PermissionDenied => GuardError::new(
-                    HostExcType::PermissionError,
-                    format!("permission denied creating output file: '{vpath}'"),
-                ),
-                _ => GuardError::new(
-                    HostExcType::OSError,
-                    scrub_host_paths(
-                        &format!("failed to create output file '{vpath}': {err}"),
-                        &self.scrub_prefixes,
-                    ),
-                ),
-            })?;
-
-        let written = file
-            .write_all(bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| {
-                if verify {
-                    use std::io::Seek;
-                    file.rewind()?;
-                    let mut buf = [0u8; 16384];
-                    for part in bytes.chunks(buf.len()) {
-                        file.read_exact(&mut buf[..part.len()])?;
-                        if &buf[..part.len()] != part {
-                            return Err(io::Error::other("report readback mismatch"));
-                        }
-                    }
-                    if file.metadata()?.len() != bytes.len() as u64 {
-                        return Err(io::Error::other("report length mismatch"));
+        self.publish_new(&target, &canonical_root, &vpath, |file| {
+            file.write_all(bytes)?;
+            file.flush()?;
+            #[cfg(test)]
+            export_visibility::observe(&target)?;
+            if verify {
+                use std::io::Seek;
+                file.rewind()?;
+                let mut buf = [0u8; 16384];
+                for part in bytes.chunks(buf.len()) {
+                    file.read_exact(&mut buf[..part.len()])?;
+                    if &buf[..part.len()] != part {
+                        return Err(io::Error::other("report readback mismatch"));
                     }
                 }
-                Ok(())
-            });
-        if let Err(err) = written {
-            drop(file);
-            // Only remove the brand-new partial file we just created via create_new(true).
-            let _ = fs::remove_file(&target);
-            return Err(GuardError::new(
-                HostExcType::OSError,
-                scrub_host_paths(
-                    &format!("failed to write output file '{vpath}': {err}"),
-                    &self.scrub_prefixes,
-                ),
-            ));
-        }
-        drop(file);
-
-        // Post-write confinement sanity check.
-        let canon_target = fs::canonicalize(&target).map_err(|_| {
-            GuardError::new(
-                HostExcType::PermissionError,
-                format!("cannot verify created output file: '{vpath}'"),
-            )
+                if file.metadata()?.len() != bytes.len() as u64 {
+                    return Err(io::Error::other("report length mismatch"));
+                }
+            }
+            Ok(())
         })?;
-        if !path_is_within(&canon_target, &canonical_root) {
-            return Err(GuardError::new(
-                HostExcType::PermissionError,
-                format!("created output file escaped authorized directory: '{vpath}'"),
-            ));
-        }
 
         self.total_bytes_written = next_total;
         let record = CreatedOutputFile {
@@ -3081,3 +3022,87 @@ const _: fn() = || {
     assert_send::<ReadOnlyMounts>();
     assert_send::<CreateOnlyOutputDir>();
 };
+
+#[cfg(test)]
+mod export_visibility {
+    use super::*;
+    use crate::test_env::TestEnv;
+    use std::cell::RefCell;
+    use std::io::Write;
+
+    #[derive(Clone, Copy, Debug)]
+    enum AtWrite { Observe, Fail, Compete }
+    thread_local! {
+        static AT_WRITE: RefCell<Option<AtWrite>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe(final_path: &Path) -> io::Result<()> {
+        let Some(action) = AT_WRITE.with(|p| p.borrow_mut().take()) else { return Ok(()) };
+        assert_eq!(final_path.file_name().unwrap(), "ledger.csv");
+        assert!(!final_path.try_exists()?, "完成前已见正式名称");
+        match action {
+            AtWrite::Observe => Ok(()),
+            AtWrite::Fail => Err(io::Error::other("合成写入中断")),
+            AtWrite::Compete => {
+                let mut other = fs::OpenOptions::new().write(true).create_new(true).open(final_path)?;
+                other.write_all(b"prior,88\n")?;
+                other.sync_all()
+            }
+        }
+    }
+
+    #[test]
+    fn o03_stream_bytes_and_verified_reports_publish_complete_files_without_replacing_a_peer() {
+        let env = TestEnv::new("o03-visible");
+        let payload = b"amount,8\n".repeat(16_384);
+        let input = env.path("generated.csv");
+        fs::write(&input, &payload).unwrap();
+        for mode in ["stream", "bytes", "verified"] {
+            for action in [AtWrite::Observe, AtWrite::Fail, AtWrite::Compete] {
+                let root = env.path(&format!("output-{mode}-{action:?}"));
+                fs::create_dir_all(&root).unwrap();
+                let mut spec = OutputDirSpec::new(root.clone());
+                spec.max_files = 1;
+                spec.max_file_bytes = payload.len();
+                spec.max_total_bytes = payload.len();
+                let mut output = CreateOnlyOutputDir::new(spec).unwrap();
+                let run = |dir: &mut CreateOnlyOutputDir, name: &str| match mode {
+                    "stream" => dir.write_new_file_from_path(name, &input),
+                    "verified" => dir.write_verified_file(name, &payload),
+                    _ => dir.write_new_file(name, &payload),
+                };
+                AT_WRITE.with(|p| *p.borrow_mut() = Some(action));
+                let out = run(&mut output, "ledger.csv");
+                assert!(AT_WRITE.with(|p| p.borrow().is_none()), "观测点未到达");
+                let target = root.join("ledger.csv");
+                match action {
+                    AtWrite::Observe => {
+                        out.unwrap();
+                        assert_eq!(fs::read(&target).unwrap(), payload);
+                        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+                    }
+                    AtWrite::Fail | AtWrite::Compete => {
+                        assert!(out.is_err());
+                        assert_eq!(output.total_bytes_written(), 0);
+                        assert!(output.created_files().is_empty());
+                        if matches!(action, AtWrite::Compete) {
+                            assert_eq!(fs::read(&target).unwrap(), b"prior,88\n");
+                            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+                            run(&mut output, "retry.csv").unwrap();
+                            assert_eq!(fs::read(root.join("retry.csv")).unwrap(), payload);
+                            assert_eq!(fs::read(&target).unwrap(), b"prior,88\n");
+                        } else {
+                            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+                            run(&mut output, "ledger.csv").unwrap();
+                            assert_eq!(fs::read(&target).unwrap(), payload);
+                        }
+                    }
+                }
+                assert!(run(&mut output, "ledger.csv").is_err());
+                assert_eq!(output.total_bytes_written(), payload.len());
+                assert_eq!(output.created_files().len(), 1);
+                assert_eq!(fs::read(&input).unwrap(), payload);
+            }
+        }
+    }
+}

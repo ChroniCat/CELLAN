@@ -8,7 +8,7 @@
 //! 3. [`build_payslip_sheet`] / [`export_per_person_files`]：使用分页构建器高效生成结果。
 
 use crate::cell_images::{is_frozen_image_formula as is_image_formula, view_is_blank};
-use crate::formula::{Node, RefExpr};
+use crate::formula::{Node, ProjectedColumns};
 use crate::layout::{AxisStyles, StyleSpan};
 use crate::merges::MergeRect;
 use crate::model::{Cell, CellRef, DateSystem, Sheet, Workbook, col_label};
@@ -200,6 +200,7 @@ pub struct PayslipSample {
 /// 工资条扫描与规划结果（仅保存行号与摘要，不复制工作表数据）。
 #[derive(Clone, Debug)]
 pub struct PayslipPlan {
+    pub snapshot_example: Option<crate::formula::SnapshotExample>,
     pub request: PayslipRequest,
     /// 参与生成的源表数据行号（0 基，严格升序）。
     pub record_rows: Vec<u32>,
@@ -773,12 +774,21 @@ pub fn plan_payslip(
         .saturating_add(data_row_merges);
 
     let mut image_ids: HashSet<String> = HashSet::new();
+    let mut snapshot_example = None;
     if sh.has_formulas() {
-        let mut observe_dispimg = |r: u32, c: u32| {
+        let projection = ProjectedColumns::Selected(&req.included_cols);
+        let mut observe_record = |r: u32, c: u32, data: bool| {
             if let Some(view) = sh.get_view(r, c)
                 && let Some(f) = view.formula_cow()
             {
                 crate::cell_images::referenced_ids(&f, r, c, &mut image_ids);
+                if data && snapshot_example.is_none() && req.keep_formulas && !is_image_formula(&f)
+                    && let Err(missing) = projection.check(&f, r)
+                {
+                    snapshot_example = Some(crate::formula::SnapshotExample::row(
+                        sh, crate::CellRef::new(r, c), &f, missing,
+                    ));
+                }
             }
         };
         for rel_r in 0..header_row_count {
@@ -788,13 +798,14 @@ pub fn plan_payslip(
                     .get(&(rel_r, dst_c as u32))
                     .copied()
                     .unwrap_or((src_r, src_c));
-                observe_dispimg(er, ec);
+                observe_record(er, ec, false);
             }
         }
-        for &src_row in &record_rows {
+        for (index, &src_row) in record_rows.iter().enumerate() {
+            if index % 1024 == 0 { ctl.check()?; }
             for &src_c in &req.included_cols {
                 let (er, ec) = resolve_data_anchor(sh, src_row, src_c, first_data);
-                observe_dispimg(er, ec);
+                observe_record(er, ec, (er, ec) == (src_row, src_c));
             }
         }
     }
@@ -842,6 +853,7 @@ pub fn plan_payslip(
     }
 
     Ok(PayslipPlan {
+        snapshot_example,
         request: req.clone(),
         record_rows,
         record_labels,
@@ -956,73 +968,16 @@ pub fn render_file_stems(plan: &PayslipPlan, sheet_name: &str) -> Vec<String> {
 // 4. 公式平移与表头/记录构建
 // ---------------------------------------------------------------------------
 
-/// 检查公式是否仅引用本表当前行（且行号为相对引用），并且引用的所有列都保留在 `included` 中。
-/// 若引用了跨行、绝对行、其他工作表、不确定函数或被排除的列，则返回 `false`（回退数值快照）。
-fn row_local_for_included_cols(src: &str, row: u32, included: &HashSet<u32>) -> bool {
-    fn own_ref(r: &RefExpr, row: u32, included: &HashSet<u32>) -> bool {
-        r.book.is_none()
-            && r.sheet.is_none()
-            && r.sheet2.is_none()
-            && !r.row_abs
-            && r.row == i64::from(row)
-            && u32::try_from(r.col).is_ok_and(|c| included.contains(&c))
-    }
-    fn own_range(a: &RefExpr, b: &RefExpr, row: u32, included: &HashSet<u32>) -> bool {
-        if !own_ref(a, row, included) || !own_ref(b, row, included) {
-            return false;
-        }
-        let (Ok(c1), Ok(c2)) = (u32::try_from(a.col), u32::try_from(b.col)) else {
-            return false;
-        };
-        let (lo, hi) = (c1.min(c2), c1.max(c2));
-        (lo..=hi).all(|c| included.contains(&c))
-    }
-    fn walk(node: &Node, row: u32, included: &HashSet<u32>) -> bool {
-        match node {
-            Node::Ref(r) => own_ref(r, row, included),
-            Node::Range(a, b) => own_range(a, b, row, included),
-            Node::Func(name, args) => {
-                !matches!(
-                    name.as_str(),
-                    "INDIRECT"
-                        | "OFFSET"
-                        | "ROW"
-                        | "COLUMN"
-                        | "CELL"
-                        | "SHEET"
-                        | "SHEETS"
-                        | "FORMULATEXT"
-                        | "ISFORMULA"
-                        | "GETPIVOTDATA"
-                ) && args.iter().all(|a| walk(a, row, included))
-            }
-            Node::Union(args) => args.iter().all(|a| walk(a, row, included)),
-            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => walk(x, row, included),
-            Node::Binary(_, l, r) | Node::Intersect(l, r) => {
-                walk(l, row, included) && walk(r, row, included)
-            }
-            Node::Name(_) | Node::ScopedName { .. } | Node::Spill(_) | Node::DynRange(..) => false,
-            Node::Empty
-            | Node::Number(_)
-            | Node::Text(_)
-            | Node::Bool(_)
-            | Node::Err(_)
-            | Node::Array(..) => true,
-        }
-    }
-    crate::formula::parse(src.trim_start_matches('=')).is_ok_and(|n| walk(&n, row, included))
-}
-
 /// 将同行公式的列引用按剔除列左移，并将相对行号平移到目标输出行。
 fn translate_same_row_formula(
     formula: &str,
     src_row: u32,
     dst_row: u32,
-    included: &HashSet<u32>,
+    included: &[u32],
     deleted_cols_desc: &[u32],
     sheet_name: &str,
 ) -> Option<String> {
-    if !row_local_for_included_cols(formula, src_row, included) {
+    if !ProjectedColumns::Selected(included).can_keep(formula, src_row) {
         return None;
     }
     let mut current = formula.to_owned();
@@ -1071,7 +1026,7 @@ struct HeaderCellEntry {
 struct PayslipTemplate {
     /// `(src_col, dst_col)`
     col_map: Vec<(u32, u32)>,
-    included_set: HashSet<u32>,
+    included_cols: Vec<u32>,
     /// 所有小于最大保留列的未保留列（降序排列，用于公式列平移）。
     deleted_cols_desc: Vec<u32>,
     header_len: u32,
@@ -1235,7 +1190,7 @@ impl PayslipTemplate {
 
         Self {
             col_map,
-            included_set,
+            included_cols: included_cols.clone(),
             deleted_cols_desc,
             header_len,
             header_cells,
@@ -1323,7 +1278,6 @@ impl PayslipTemplate {
             row_styles.push(StyleSpan::new(rec_dst, rec_dst, rsid));
         }
 
-        let included_cols: Vec<u32> = self.col_map.iter().map(|&(sc, _)| sc).collect();
         let mut emitted_h_merges: HashSet<(u32, u32)> = HashSet::new();
         for &(src_c, dst_c) in &self.col_map {
             // 若数据单元格位于数据区内的合并块（如跨多行合并的「部门」列或同行水平合并），
@@ -1335,7 +1289,7 @@ impl PayslipTemplate {
                 && mr1 >= first_data_row
             {
                 if mc2 > mc1 {
-                    if let Some((dc1, dc2)) = project_col_span(&included_cols, mc1, mc2) {
+                    if let Some((dc1, dc2)) = project_col_span(&self.included_cols, mc1, mc2) {
                         if dc2 > dc1 && emitted_h_merges.insert((dc1, dc2)) {
                             merges.push((rec_dst, dc1, rec_dst, dc2));
                         }
@@ -1364,7 +1318,7 @@ impl PayslipTemplate {
                             &f,
                             src_row,
                             rec_dst,
-                            &self.included_set,
+                            &self.included_cols,
                             &self.deleted_cols_desc,
                             &src.name,
                         )
@@ -1717,6 +1671,76 @@ pub fn build_payslip_workbook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn payslip_amount_rectangle(fun: &str, wanted: f64) {
+        use crate::{formula::recalc_all_force, xlsx};
+        for (keep, take_e, reference) in [
+            (false,false,"D2"),
+            (true,false,"D2:E2"),
+            (true,true,"D2"),
+            (true,true,"D2:E2"),
+            (true,false,"D2"),
+            (true,false,"$D2"),
+            (true,false,"D2:D2"),
+        ] {
+            let mut w = Workbook::new_blank();
+            let sh = &mut w.sheets[0];
+            sh.name = "Source".into();
+            put(sh,0,&["Name","Flag1","Flag2","Part1","Part2","Extra","Amount"]);
+            put(sh,1,&["A","1","1","10","20","500"]);
+            sh.set(1,6,formula(0.,&format!("={fun}(B2:C2,1,{reference})")));
+            recalc_all_force(&mut w);
+            let source = w.sheet(0);
+            assert_eq!(source.value(1,6),Value::Number(wanted));
+            let layout = detect_layout(source,&w.styles,w.date_system,(0,0)).unwrap();
+            let mut req = base_req(layout);
+            req.keep_formulas = keep;
+            if !take_e { req.included_cols.retain(|&c| c != 4); }
+            let ctl = PayslipControl::default();
+            let plan = plan_payslip(source,&w.styles,w.date_system,&req,&ctl).unwrap();
+            assert_eq!(plan.record_count(),1);
+            assert_eq!(plan.snapshot_example.is_some(), keep && !take_e);
+            if let Some(warning) = &plan.snapshot_example {
+                assert_eq!(warning.address, "Source!G2");
+                assert_eq!(warning.missing.as_deref(), Some("E2"));
+                assert!(warning.expression.contains(fun));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let n = export_per_person_files(&w,source,&plan,dir.path(),&ctl).unwrap();
+            assert_eq!(n,1);
+            let stem = &render_file_stems(&plan,&source.name)[0];
+            let path = dir.path().join(format!("{stem}.xlsx"));
+            let mut disk = xlsx::load(&path).unwrap();
+            let mut styles = w.styles.clone();
+            let combined = build_payslip_sheet(source,&mut styles,&plan,"Combined",&ctl).unwrap();
+            let amount = if take_e {6} else {5};
+            let before = disk.sheet(0).value(1,amount);
+            assert_eq!(disk.sheet(0).value(1,amount-1),Value::Number(500.));
+            let linked = disk.sheet(0).formula_of(1,amount).is_some();
+            recalc_all_force(&mut disk);
+            let after = disk.sheet(0).value(1,amount);
+            eprintln!("{fun} keep={keep} included_E={take_e} ref={reference} cached={before:?} forced={after:?} retained={linked}");
+            assert_eq!((before,after),(Value::Number(wanted),Value::Number(wanted)));
+            assert_eq!(combined.value(1,amount),Value::Number(wanted));
+            assert_eq!(linked,keep && take_e);
+            assert_eq!(combined.formula_of(1,amount).is_some(),keep && take_e);
+            disk.sheet_mut(0).set(1,3,num(50.));
+            recalc_all_force(&mut disk);
+            let changed = if keep && take_e { if fun == "SUMIF" {70.} else {35.} } else {wanted};
+            assert_eq!(disk.sheet(0).value(1,amount),Value::Number(changed));
+        }
+    }
+
+    #[test]
+    fn payslip_sumif_keeps_the_implicit_amount_rectangle_or_uses_a_snapshot() {
+        payslip_amount_rectangle("SUMIF",30.);
+    }
+
+    #[test]
+    fn payslip_averageif_keeps_the_implicit_amount_rectangle_or_uses_a_snapshot() {
+        payslip_amount_rectangle("AVERAGEIF",15.);
+    }
+
     use crate::cell_images::CellImage;
     use crate::model::Value;
     use std::sync::Arc;

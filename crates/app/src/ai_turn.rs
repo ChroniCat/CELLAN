@@ -12644,6 +12644,83 @@ mod tests {
     }
 
     #[test]
+    fn m309_ai_message_rejects_later_step_conflict_before_commuting_ids() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::tx::{CellBatchIntent, CellWrite};
+        let env = crate::test_env::TestEnv::new("m309-message");
+        env.sc("SC_AUTO_SHARE", "0");
+        for changed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            assert!(app.net.is_none());
+            app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+            app.ai.bound_doc_uid = Some(app.doc_uid);
+            app.ai.messages.push(AiMessage {
+                role: AiRole::Assistant,
+                content: String::new(),
+                reasoning: String::new(),
+                reasoning_open: false,
+                tool_logs: Vec::new(),
+                timeline: Vec::new(),
+                undo_ids: Vec::new(),
+                exported_files: Vec::new(),
+                error: None,
+            });
+            let msg_idx = app.ai.messages.len() - 1;
+            let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+
+            for (key, edits) in [
+                ("group-first", json!([{"cell":"A1","value":7},{"cell":"C1","value":42}])),
+                ("group-second", json!([{"cell":"C3","value":48}])),
+            ] {
+                let res = harness.run_tool(
+                    &mut app,
+                    &ctx,
+                    key,
+                    "apply_workbook_patch",
+                    json!({
+                        "summary": "填表",
+                        "ops": [{"op":"set_cells","sheet":"Sheet1","edits":edits}]
+                    }),
+                );
+                assert!(res.ok, "{:?}", res.output);
+            }
+            app.ai.busy = false;
+            let ids = app.ai.messages[msg_idx].undo_ids.clone();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(48.));
+            let num = |n| Cell { value: Value::Number(n), formula: None };
+            // A later commuting edit makes a premature prepare_group_undo observable.
+            app.execute_cell_batch_edit(
+                CellBatchIntent::new(0, vec![CellWrite::cell(8, 0, num(12.))]),
+                "unrelated",
+                (0, 8, 0),
+            )
+            .unwrap();
+            assert!(app.undo.can_group_undo(&ids));
+            if changed {
+                app.wb.fixture_sheet_mut(0).set(0, 0, num(91.));
+            }
+            let before = (app.undo.ids_since(0), app.undo.depth(), app.doc_gen, app.wb.dirty);
+            app.undo_ai_message(msg_idx);
+            assert_eq!(app.wb.sheet(0).value(8, 0), Value::Number(12.));
+            if changed {
+                assert_eq!(app.ai.messages[msg_idx].undo_ids, ids);
+                assert_eq!((app.undo.ids_since(0), app.undo.depth(), app.doc_gen, app.wb.dirty), before);
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Number(91.));
+                assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.));
+                assert_eq!(app.wb.sheet(0).value(2, 2), Value::Number(48.));
+            } else {
+                assert_eq!(app.undo.depth(), (1, 2));
+                assert!(app.ai.messages[msg_idx].undo_ids.is_empty());
+                assert_eq!(app.wb.sheet(0).value(0, 0), Value::Empty);
+                assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+                assert_eq!(app.wb.sheet(0).value(2, 2), Value::Empty);
+            }
+        }
+    }
+
+    #[test]
     fn tx_perm_m6_overlapping_set_cells_style_merge_and_single_ctrl_z_compound_undo() {
         let _env = crate::test_env::TestEnv::new("tx_perm_m6_style_merge_and_ctrl_z");
         let ctx = egui::Context::default();
@@ -14584,6 +14661,103 @@ fn steering_uses_the_current_turn_after_history_eviction() {
             a.poll_ai_runtime_events(&ctx);
             let _ = visible(&mut a, &ctx);
             assert!(!a.ai.messages[idx].timeline.is_empty());
+        }
+    }
+}
+
+// Based on qctwo_ai_turn.rs.txt. Keep the compound history owned by the destination.
+#[cfg(test)]
+#[test]
+fn m309_compound_first_undo_conflict_preserves_the_entire_group() {
+    use sheetcore::structural::Structural;
+    use sheetcore::transform::CoordTransform;
+    use sheetcore::tx::TxIntent;
+    use sheetcore::xlinks::ExternalBook;
+    let env = crate::test_env::TestEnv::new("m309-undo-group");
+    env.sc("SC_AUTO_SHARE", "0");
+    for insert in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let src = env.path(&format!("Source-{insert}.xlsx"));
+        let dst = env.path(&format!("Report-{insert}.xlsx"));
+        app.wb.path = Some(src.clone());
+        let src_uid = app.doc_uid;
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut app.wb, 0).name = "Sheet1".into();
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut app.wb, 0).set(
+            0,
+            0,
+            Cell { value: Value::Number(2.), formula: None },
+        );
+        app.open_in_new_tab(std::path::PathBuf::new());
+        app.wb.path = Some(dst.clone());
+        let (target, abs) = crate::doc_io::xlinks::xlink_file_targets(Some(&dst), &src).unwrap();
+        app.wb.links.push(ExternalBook {
+            index: 1,
+            target,
+            abs: Some(abs),
+            sheets: vec!["Sheet1".into()],
+            ..Default::default()
+        });
+        let dst_uid = app.doc_uid;
+        app.app.xlink_tab_uids.insert((dst_uid, 1), src_uid);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        let harness = tests::RuntimeToolHarness::attach(&mut app, &ctx);
+        let res=harness.run_tool(&mut app,&ctx,"qc_group","apply_workbook_patch",json!({
+            "summary":"调整行高并写入两格",
+            "ops":[
+                {"op":"layout","sheet":"Sheet1","row_heights":[[2,48.0]]},
+                {"op":"set_cells","sheet":"Sheet1","edits":[{"cell":"A1","formula":"=[1]Sheet1!A1"},{"cell":"C1","value":42}]}
+            ]
+        }));
+        assert!(res.ok, "tool did not apply");
+        app.ai.busy = false;
+        let link = |a: &SheetApp| {
+            a.wb.sheet(0).formula_of(0, 0).expect("missing link").trim_start_matches('=').to_string()
+        };
+        let gid = app.undo.next_group_id(false).expect("must be grouped");
+        assert_eq!(app.undo.depth(), (2, 0));
+        assert_eq!(link(&app), "[1]Sheet1!A1");
+        assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.));
+        assert_eq!(app.wb.sheet(0).rows.size(2), 48.);
+        crate::doc_io::tabs::switch_tab(&mut *app, 0);
+        assert_eq!(app.doc_uid, src_uid);
+        if insert {
+            app.execute_local_tx(
+                TxIntent::Transform(CoordTransform::from_structural(
+                    0,
+                    &Structural::InsertRows { at: 0, n: 1 },
+                )),
+                Some("插入行".into()),
+                (0, 0, 0),
+            )
+            .unwrap();
+        }
+        crate::doc_io::tabs::switch_tab(&mut *app, 1);
+        assert_eq!(app.doc_uid, dst_uid);
+        let expected = if insert { "[1]Sheet1!A2" } else { "[1]Sheet1!A1" };
+        assert_eq!(link(&app), expected);
+        assert_eq!(app.undo.next_group_id(false), Some(gid));
+        let before = (app.undo.depth(), app.doc_gen, app.undo.top_undo_id(), app.wb.dirty);
+        let ok = crate::structural_ops::apply_undo_atomic(&mut *app, false);
+        assert_eq!(ok, !insert, "{}", app.status);
+        if insert {
+            assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.));
+            assert_eq!(link(&app), expected);
+            assert_eq!(app.wb.sheet(0).rows.size(2), 48.);
+            assert_eq!(app.undo.next_group_id(false), Some(gid));
+            assert_eq!((app.undo.depth(), app.doc_gen, app.undo.top_undo_id(), app.wb.dirty), before);
+        } else {
+            assert_eq!(app.undo.depth(), (0, 2));
+            assert_eq!(app.wb.sheet(0).value(0, 2), Value::Empty);
+            assert!(app.wb.sheet(0).formula_of(0, 0).is_none());
+            assert!(app.wb.sheet(0).rows.spans().is_empty());
+            assert!(crate::structural_ops::apply_undo_atomic(&mut *app, true));
+            assert_eq!(app.undo.depth(), (2, 0));
+            assert_eq!(link(&app), "[1]Sheet1!A1");
+            assert_eq!(app.wb.sheet(0).value(0, 2), Value::Number(42.));
+            assert_eq!(app.wb.sheet(0).rows.size(2), 48.);
         }
     }
 }

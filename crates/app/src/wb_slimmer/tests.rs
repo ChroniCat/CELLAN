@@ -356,8 +356,8 @@ fn wb_slimmer_skips_protected_sheets_and_creates_pre_slim_backup() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let receipt = receipt_opt.expect("pre-slim backup receipt must arrive");
-    assert!(!receipt.snap_id.is_empty());
-    assert!(receipt.display_name.contains("备份"));
+    assert!(!receipt.receipt.snap_id.is_empty());
+    assert!(receipt.receipt.display_name.contains("备份"));
 
     // 2. 执行瘦身：跳过受保护工作表，仅清理未受保护的 Sheet1
     let analysis = analyze_workbook_with_disk(&app.wb);
@@ -907,6 +907,669 @@ fn undo_215_between_image_snapshot_and_receipt_preserves_the_original_png_on_res
         check(&final_book, original.as_slice(), (1100, 660));
         if when == "pending_and_edit" {
             assert_eq!(final_book.sheet(0).value(0, 3), Value::Number(62.));
+        }
+    }
+}
+
+// Full quota cases use isolated local files, real backup jobs and offscreen app frames.
+// Pause only at the existing worker seam. Check the published ID before drawing the
+// next dialog frame, since planning and commit may both finish in that frame.
+#[cfg(test)]
+mod m3_quota_ui {
+    use super::super::DialogPhase;
+    use crate::test_env::FixtureSheets as _;
+    use crate::{
+        SheetApp,
+        backup_center::{retention_policy_from_prefs, storage_root},
+        test_env::TestEnv,
+    };
+    use eframe::egui::{self, Event, Key, Modifiers, Pos2, Rect};
+    use sheetcore::{
+        Cell, Value, Workbook,
+        backup::vault::{BackupTrigger, CaptureFileRequest, DocKey, Vault, VaultError, doc_id_for_path},
+        style::CellStyle,
+        xlsx,
+    };
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::{Duration, Instant},
+    };
+
+    const SIZE: [f32; 2] = [1910., 1600.];
+    const CTRL: Modifiers = Modifiers {
+        command: true,
+        ctrl: true,
+        alt: false,
+        shift: false,
+        mac_cmd: false,
+    };
+
+    fn scope() -> (TestEnv, PathBuf) {
+        let env = TestEnv::new("m3-quota-ui");
+        env.sc("SC_AUTO_SHARE", "0");
+        let root = storage_root().expect("required TestEnv-only backup root");
+        assert_eq!(root, env.profile().join("CELLAN").join("backups"));
+        assert!(!root.exists());
+        assert_eq!(std::env::temp_dir(), env.root());
+        assert_eq!(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()),
+            env.profile()
+        );
+        let canon = fs::canonicalize(env.root()).unwrap();
+        assert!(canon.starts_with(fs::canonicalize(crate::test_env::run_root()).unwrap()));
+        assert!(fs::canonicalize(env.profile()).unwrap().starts_with(&canon));
+        assert!(!sheetcore::office_compat::enabled());
+        (env, root)
+    }
+    fn seed(v: &Vault, env: &TestEnv, n: usize) {
+        assert_eq!(v.stats().unwrap().snapshot_count, 0);
+        let mut seq = 49121u64;
+        let mut added = 0u64;
+        let data_path = env.path("filler.bin");
+        assert_eq!(data_path.parent(), Some(env.root()));
+        if n == 0 {
+            return;
+        }
+        let mut data = vec![0u8; 8 * 1024 * 1024];
+        for _ in 0..n {
+            for t in data.chunks_exact_mut(8) {
+                seq = seq.wrapping_mul(6364136223846793005).wrapping_add(1);
+                t.copy_from_slice(&seq.to_le_bytes());
+            }
+            fs::write(&data_path, &data).unwrap();
+            let m = v
+                .capture_file(CaptureFileRequest {
+                    source_path: data_path.clone(),
+                    doc_key: DocKey::Untitled("qh-fill".into()),
+                    title: "Synthetic".into(),
+                    original_path: None,
+                    ext: Some("bin".into()),
+                    trigger: BackupTrigger::Manual,
+                    note: String::new(),
+                    is_unsigned_draft: false,
+                    load_incomplete: false,
+                    sheet_names: vec![],
+                })
+                .unwrap()
+                .meta()
+                .clone();
+            added += m.added_bytes;
+            v.set_pinned(&m.doc_id, &m.snap_id, true).unwrap();
+        }
+        let stats = v.stats().unwrap();
+        assert_eq!(stats.pinned_count, n);
+        assert_eq!(stats.snapshot_count, n);
+        println!(
+            "M3-765 seed isolated=true pinned={} added={} stored={} count={}",
+            stats.pinned_count, added, stats.total_stored_bytes, stats.snapshot_count
+        );
+    }
+    fn styled(w: &Workbook) -> usize {
+        (300..360u32)
+            .filter(|r| {
+                w.sheet(0)
+                    .explicit_style_of(*r, 0)
+                    .is_some_and(|id| w.styles.get(id).bold)
+            })
+            .count()
+    }
+    fn make_workbook(path: &Path) {
+        let mut w = Workbook::new_blank();
+        let st = w.styles.intern(CellStyle {
+            bold: true,
+            ..CellStyle::default_dark()
+        });
+        w.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(42.),
+                formula: None,
+            },
+        );
+        for r in 300..360 {
+            w.fixture_sheet_mut(0).set_style(r, 0, st);
+        }
+        xlsx::save_atomic(path, &w).unwrap();
+        assert_eq!(styled(&xlsx::load(path).unwrap()), 60);
+    }
+
+    struct View(egui::FullOutput);
+    impl View {
+        fn pos(&self, label: &str) -> Option<Pos2> {
+            fn walk(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    egui::Shape::Vec(v) => v.iter().rev().find_map(|s| walk(s, label)),
+                    _ => None,
+                }
+            }
+            let raw = self
+                .0
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| walk(&s.shape, label).filter(|p| s.clip_rect.contains(*p)));
+            raw.or_else(|| {
+                self.0
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()?
+                    .nodes
+                    .iter()
+                    .find_map(|(_, n)| {
+                        if n.label() != Some(label) {
+                            return None;
+                        }
+                        let b = n.bounds()?;
+                        Some(egui::pos2(
+                            ((b.x0 + b.x1) / 2.) as f32,
+                            ((b.y0 + b.y1) / 2.) as f32,
+                        ))
+                    })
+            })
+        }
+        fn painted(&self, label: &str) -> bool {
+            fn walk(shape: &egui::Shape, label: &str, clip: Rect) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.text() == label && clip.intersects(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, label, clip)),
+                    _ => false,
+                }
+            }
+            self.0.shapes.iter().any(|s| walk(&s.shape, label, s.clip_rect))
+        }
+    }
+    struct FrameApp {
+        a: Box<SheetApp>,
+        c: egui::Context,
+        frame: eframe::Frame,
+        n: u64,
+    }
+    fn key(k: Key, down: bool, m: Modifiers) -> Event {
+        Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed: down,
+            repeat: false,
+            modifiers: m,
+        }
+    }
+    impl FrameApp {
+        fn new(open: Option<&Path>, cap: u32) -> Self {
+            let c = egui::Context::default();
+            crate::install_fonts(&c);
+            c.enable_accesskit();
+            let mut a = SheetApp::new_with_context(&c, None);
+            a.app.prefs.name_onboarded = true;
+            a.app.my_name = "Synthetic".into();
+            a.app.prefs.user_name = "Synthetic".into();
+            a.doc.collab.auto_share = false;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.backup_enabled = true;
+            a.app.prefs.backup_on_save = false;
+            a.app.prefs.backup_interval_secs = 3600;
+            a.app.prefs.backup_max_mb = cap;
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            if let Some(path) = open {
+                a.open_any(path.to_path_buf());
+            }
+            let mut t = Self {
+                a,
+                c,
+                frame: eframe::Frame::_new_kittest(),
+                n: 0,
+            };
+            t.settle();
+            assert_eq!(t.a.wb.path.as_deref(), open);
+            t
+        }
+        fn tick(&mut self, events: Vec<Event>) -> View {
+            self.n += 1;
+            let mods = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE.into())),
+                time: Some(1. + self.n as f64 * 0.04),
+                events,
+                modifiers: mods,
+                ..Default::default()
+            };
+            let out = self.c.run(input, |ctx| {
+                eframe::App::update(self.a.as_mut(), ctx, &mut self.frame)
+            });
+            assert!(
+                self.a.net.is_none() && !self.a.app.outputs.is_busy() && self.a.app.bg_printers_rx.is_none()
+            );
+            View(out)
+        }
+        fn settle(&mut self) -> View {
+            let start = Instant::now();
+            let mut n = 0;
+            loop {
+                let out = self.tick(vec![]);
+                if !self.a.tasks.busy
+                    && !self.a.has_pending_save()
+                    && self.a.tasks.open_rx.is_none()
+                    && self.a.tasks.open_aux_rx.is_none()
+                    && !self.a.app.backup_center.is_busy()
+                    && self.a.doc.calc.bg_recalc_rx.is_none()
+                    && !self.a.tasks.recalc_pending()
+                {
+                    n += 1;
+                } else {
+                    n = 0;
+                }
+                if n >= 5 {
+                    return out;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        fn click(&mut self, p: Pos2) {
+            assert!(Rect::from_min_size(Pos2::ZERO, SIZE.into()).contains(p));
+            self.tick(vec![Event::PointerMoved(p)]);
+            for pressed in [true, false] {
+                self.tick(vec![
+                    Event::PointerMoved(p),
+                    Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+        fn button(&mut self, s: &str) {
+            let v = self.settle();
+            if let Some(p) = v.pos(s) {
+                println!("M3-765 button {s:?} pos={p:?}");
+                self.click(p);
+            } else {
+                let words: Vec<_> =
+                    v.0.shapes
+                        .iter()
+                        .filter_map(|k| {
+                            if let egui::Shape::Text(x) = &k.shape {
+                                let text = x.galley.text();
+                                if text.len() >= 6 && text.len() <= 50 && !text.contains('\\') {
+                                    Some(text)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                        .take(110)
+                        .collect();
+                panic!("missing control {s:?} visible labels {words:?}");
+            }
+        }
+        fn press(&mut self, k: Key, m: Modifiers) {
+            self.tick(vec![key(k, true, m)]);
+            self.tick(vec![key(k, false, m)]);
+        }
+        fn save(&mut self, path: &Path) {
+            let was_path = self.a.wb.path.as_deref() == Some(path);
+            let dirty = self.a.wb.dirty;
+            self.tick(vec![key(Key::S, true, CTRL)]);
+            let pending = self.a.has_pending_save();
+            self.tick(vec![key(Key::S, false, CTRL)]);
+            self.settle();
+            let bound = self.a.wb.path.as_deref() == Some(path);
+            println!(
+                "M3-765 Ctrl+S dirty_before={dirty} existing_path={was_path} pending_after_press={pending} bound={bound} dirty_after={} disk_exists={}",
+                self.a.wb.dirty,
+                path.exists()
+            );
+            assert!(bound && path.is_file() && !self.a.wb.dirty);
+        }
+    }
+
+    fn inspect(v: &Vault, env: &TestEnv, id: &str, snap: &str, stage: &str, mb: u32, filler: usize) {
+        let stats = v.stats().unwrap();
+        let list = v.list_snapshots(id).unwrap();
+        let by_id = list.iter().any(|m| m.snap_id == snap);
+        let meta_ok = v.get_snapshot_meta(id, snap).is_ok();
+        println!(
+            "M3-765 {stage} listed={} receipt_in_list={by_id} metadata={meta_ok} total={} pinned={} stored={} pinned_exceeds={}",
+            list.len(),
+            stats.snapshot_count,
+            stats.pinned_count,
+            stats.total_stored_bytes,
+            stats.pinned_exceeds_quota
+        );
+        match v.materialize_to_temp(id, snap) {
+            Ok(s) => {
+                assert!(
+                    fs::canonicalize(s.path())
+                        .unwrap()
+                        .starts_with(fs::canonicalize(env.root()).unwrap())
+                );
+                let w = xlsx::load(s.path()).unwrap();
+                assert!(by_id && meta_ok, "{stage}: not in catalogue");
+                assert_eq!(s.meta().snap_id, snap);
+                assert_eq!(s.meta().doc_id, id);
+                assert_eq!(s.meta().trigger, BackupTrigger::PreRestore);
+                assert_eq!(w.sheet(0).value(0, 0), Value::Number(42.));
+                assert_eq!(styled(&w), 60, "{stage}: wrong version");
+                if stage == "after_save" {
+                    env.retain_xlsx(&format!("m3-quota-prior-{mb}-{filler}"), s.path());
+                }
+                println!(
+                    "M3-765 {stage} materialize=ok receipt_id_matches={} trigger={:?} amount={:?} pre_slim_bold={}",
+                    s.meta().snap_id == snap,
+                    s.meta().trigger,
+                    w.sheet(0).value(0, 0),
+                    styled(&w)
+                );
+            }
+            Err(VaultError::SnapshotNotFound { .. }) => panic!("{stage}: snapshot already evicted"),
+            Err(_) => panic!("unexpected materialization error"),
+        }
+    }
+    fn state(t: &FrameApp, stage: &str) {
+        println!(
+            "M3-765 {stage} frame={} amount={:?} bold_count={} dirty={} undo_redo={:?}",
+            t.n,
+            t.a.wb.sheet(0).value(0, 0),
+            styled(&t.a.wb),
+            t.a.wb.dirty,
+            t.a.undo.depth()
+        );
+    }
+    fn trial(mb: u32, filler: usize, late: Option<&str>) {
+        let (env, root) = scope();
+        let _lang = env.chinese_controls();
+        let path = env.path("Budget.xlsx");
+        assert_eq!(path.parent(), Some(env.root()));
+        println!("M3-765 BEGIN max_MiB={mb} filler_versions={filler}");
+        let vault = Vault::open(root.clone()).unwrap();
+        assert!(
+            fs::canonicalize(&root)
+                .unwrap()
+                .starts_with(fs::canonicalize(env.root()).unwrap())
+        );
+        seed(&vault, &env, filler);
+        make_workbook(&path);
+        let orig = fs::read(&path).unwrap();
+        let full = mb == 128 && filler == 17;
+        let occupied = vault.stats().unwrap().total_stored_bytes;
+        assert_eq!(occupied > mb as u64 * 1024 * 1024, full);
+        let mut t = FrameApp::new(Some(&path), mb);
+        let policy = retention_policy_from_prefs(&t.a.app.prefs);
+        let id =
+            t.a.app
+                .backup_center
+                .doc_key_and_id(t.a.doc_uid, t.a.wb.path.as_deref())
+                .1;
+        assert_eq!(id, doc_id_for_path(&path));
+        assert_eq!(policy.max_total_bytes, u64::from(mb) * 1024 * 1024);
+        assert_eq!(storage_root().unwrap(), root);
+        assert!(vault.list_snapshots(&id).unwrap().is_empty());
+        println!(
+            "M3-765 before cap_bytes={} active_snapshots=0 route=WorkbookSlimmer full_update=true",
+            policy.max_total_bytes
+        );
+        state(&t, "before");
+        assert_eq!(styled(&t.a.wb), 60);
+        t.a.ribbon_action("WorkbookSlimmer", &t.c);
+        let until = Instant::now();
+        loop {
+            t.tick(vec![]);
+            let dlg = t.a.dialogs.data.wb_slimmer_dlg.as_ref().unwrap();
+            if let DialogPhase::Ready { analysis } = &dlg.phase {
+                println!(
+                    "M3-765 ready auto_backup={} clean_ghost={} ghost_cells={}",
+                    dlg.opts.auto_backup, dlg.opts.clean_ghost_ranges, analysis.total_ghost_style_cells
+                );
+                assert!(dlg.opts.auto_backup && dlg.opts.clean_ghost_ranges);
+                assert_eq!(analysis.total_ghost_style_cells, 60);
+                break;
+            }
+            assert!(until.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = (t.a.undo.depth(), t.a.doc_gen, t.a.wb.dirty);
+        let prev_ack = t.a.app.backup_center.last_captured_fp_for_test(t.a.doc_uid);
+        let first = t.settle().pos("一键瘦身").expect("missing optimize button");
+        t.a.app.backup_center.set_worker_paused_for_test(Some(&t.c), true);
+        t.click(first);
+        let seen_backup = t.a.dialogs.data.wb_slimmer_dlg.as_ref().unwrap().is_backing_up();
+        assert!(seen_backup && t.a.app.backup_center.is_busy());
+        state(&t, "backing_up");
+        t.a.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&t.c), false);
+        let until = Instant::now();
+        while t.a.app.backup_center.is_busy() {
+            let path = t.a.wb.path.clone();
+            let app = &mut t.a.app;
+            let effects = app
+                .backup_center
+                .poll_worker(Some(&t.c), Some(id.clone()), path, &app.prefs);
+            t.a.apply_backup_host_effects(&t.c, effects);
+            assert!(
+                until.elapsed() < Duration::from_secs(30),
+                "the backup must finish"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let snapshots = vault.list_snapshots(&id).unwrap();
+        let prior_snap = snapshots.first().map(|m| m.snap_id.clone());
+        assert_eq!((t.a.undo.depth(), t.a.doc_gen, t.a.wb.dirty), before);
+        assert_eq!(styled(&t.a.wb), 60);
+        assert_eq!(fs::read(&path).unwrap(), orig);
+        if !full {
+            assert_eq!(snapshots.len(), 1);
+            inspect(
+                &vault,
+                &env,
+                &id,
+                prior_snap.as_deref().unwrap(),
+                "before_commit",
+                mb,
+                filler,
+            );
+        }
+        println!(
+            "M3-765 before_commit retained={} original_unchanged=true",
+            snapshots.len()
+        );
+        if let Some(interruption) = late {
+            let snap = prior_snap.as_deref().unwrap();
+            // Check a late edit independently at the backup-result and plan-result boundaries.
+            // The modal is not a way to type through the UI. Simulate application of an
+            // already dispatched edit using the real editing transaction.
+            if interruption == "plan" {
+                let uid = t.a.doc_uid;
+                let epoch = t.a.workspace.wb_epoch;
+                let permit =
+                    t.a.app
+                        .backup_center
+                        .take_pre_slim_backup_outcome(uid)
+                        .unwrap()
+                        .unwrap();
+                let dlg = t.a.dialogs.data.wb_slimmer_dlg.as_ref().unwrap();
+                let DialogPhase::BackingUp { analysis, opts } = &dlg.phase else {
+                    panic!("expected pending backup")
+                };
+                let analysis = analysis.clone();
+                let plan = super::build_apply_plan_sync(&t.a.wb, &analysis, opts, None, None).unwrap();
+                let (tx, handle) = super::super::worker::staged_slim_job_for_test(uid, epoch);
+                t.a.dialogs.data.wb_slimmer_dlg.as_mut().unwrap().phase = DialogPhase::Applying {
+                    analysis,
+                    handle,
+                    backup_receipt: Some(permit),
+                };
+                tx.send(Ok(plan)).unwrap();
+            }
+            let coord = t.a.wb.coord_epoch();
+            t.a.sel = (0, 1);
+            t.a.begin_edit(Some("73".into()));
+            assert!(t.a.commit_edit(None));
+            assert_ne!(t.a.doc_gen, before.1);
+            assert_eq!(
+                t.a.wb.coord_epoch(),
+                coord,
+                "the changed document must still have identical coordinates"
+            );
+            let edited = (t.a.undo.depth(), t.a.doc_gen, t.a.wb.dirty);
+            t.tick(vec![]);
+            let dlg = t.a.dialogs.data.wb_slimmer_dlg.as_ref().unwrap();
+            assert!(matches!(&dlg.phase,DialogPhase::Failed{message,..} if message.contains("备份")));
+            assert_eq!((t.a.undo.depth(), t.a.doc_gen, t.a.wb.dirty), edited);
+            assert_eq!(t.a.wb.sheet(0).value(0, 1), Value::Number(73.));
+            assert_eq!(styled(&t.a.wb), 60);
+            assert_eq!(fs::read(&path).unwrap(), orig);
+            vault
+                .delete_snapshot(&id, snap)
+                .expect("canceled operation must release its receipt");
+            return;
+        }
+        let until = Instant::now();
+        let mut seen_apply = false;
+        let (snap, display) = loop {
+            let dlg = t.a.dialogs.data.wb_slimmer_dlg.as_ref().unwrap();
+            match &dlg.phase {
+                DialogPhase::Applying {
+                    backup_receipt: Some(_),
+                    ..
+                } if !seen_apply => {
+                    seen_apply = true;
+                    state(&t, "applying_before_commit");
+                }
+                DialogPhase::Done { report } => {
+                    let receipt = report.backup_receipt.as_ref().expect("app receipt");
+                    println!(
+                        "M3-765 done summary_removed={} receipt_nonempty={} same_as_precommit={:?} backing_up={} applying={}",
+                        report.summary.ghost_style_cells_removed,
+                        !receipt.snap_id.is_empty(),
+                        prior_snap.as_ref().map(|p| p == &receipt.snap_id),
+                        seen_backup,
+                        seen_apply
+                    );
+                    assert!(
+                        !full,
+                        "the UI claims backup {} despite an exhausted quota",
+                        receipt.snap_id
+                    );
+                    assert_eq!(report.summary.ghost_style_cells_removed, 60);
+                    break (receipt.snap_id.clone(), receipt.display_name.clone());
+                }
+                DialogPhase::Failed { message, .. } => {
+                    assert!(full && !message.is_empty(), "unexpected failure: {message}");
+                    assert!(
+                        seen_backup && !seen_apply,
+                        "must stop before applying an unprotected edit"
+                    );
+                    assert_eq!((t.a.undo.depth(), t.a.doc_gen, t.a.wb.dirty), before);
+                    assert_eq!(t.a.wb.sheet(0).value(0, 0), Value::Number(42.));
+                    assert_eq!(styled(&t.a.wb), 60);
+                    assert_eq!(orig, fs::read(&path).unwrap());
+                    assert_eq!(vault.stats().unwrap().pinned_count, filler);
+                    assert!(message.contains("备份") || message.contains("快照"));
+                    assert!(
+                        message.contains("配额"),
+                        "must give an actionable reason: {message}"
+                    );
+                    assert_eq!(
+                        t.a.app.backup_center.last_captured_fp_for_test(t.a.doc_uid),
+                        prev_ack
+                    );
+                    assert!(
+                        prior_snap.is_none(),
+                        "the quota should have reclaimed the unpinned candidate"
+                    );
+                    println!("M3-765 denied_before_edit=true amount=42 styles=60 same_history=true");
+                    return;
+                }
+                _ => {}
+            }
+            assert!(until.elapsed() < Duration::from_secs(18));
+            std::thread::sleep(Duration::from_millis(4));
+            t.tick(vec![]);
+        };
+        assert_eq!(prior_snap.as_deref(), Some(snap.as_str()));
+        assert_eq!(vault.stats().unwrap().pinned_count, filler);
+        let v = t.settle();
+        let heading = v.painted("工作簿瘦身已完成");
+        let success = v.painted(&format!("已自动创建瘦身前备份：{display}"));
+        println!(
+            "M3-765 result heading_visible={heading} saved_claim_visible={success} center_button_visible={} action_status={} displayed_id_matches={}",
+            v.pos("打开备份中心").is_some(),
+            t.a.status.contains("工作簿瘦身完成"),
+            display.contains(&snap)
+        );
+        assert!(heading && success && display.contains(&snap));
+        state(&t, "after_commit");
+        assert!(t.a.wb.dirty);
+        assert_eq!(t.a.undo.depth(), (before.0.0 + 1, 0));
+        assert_eq!(styled(&t.a.wb), 0);
+        assert_eq!(orig, fs::read(&path).unwrap());
+        println!("M3-765 before_user_save original_unchanged=true");
+        inspect(&vault, &env, &id, &snap, "after_commit", mb, filler);
+        t.button("完成");
+        t.settle();
+        assert!(t.a.dialogs.data.wb_slimmer_dlg.is_none());
+        t.press(Key::Z, CTRL);
+        t.settle();
+        state(&t, "Ctrl+Z");
+        assert_eq!(styled(&t.a.wb), 60);
+        assert_eq!(t.a.undo.depth(), (before.0.0, 1));
+        t.press(Key::Y, CTRL);
+        t.settle();
+        state(&t, "Ctrl+Y");
+        assert_eq!(styled(&t.a.wb), 0);
+        assert_eq!(t.a.undo.depth(), (before.0.0 + 1, 0));
+        assert_eq!(t.a.wb.path.as_deref(), Some(path.as_path()));
+        t.save(&path);
+        let disk = xlsx::load(&path).unwrap();
+        println!(
+            "M3-765 saved_disk amount={:?} bold_count={} changed_from_original={}",
+            disk.sheet(0).value(0, 0),
+            styled(&disk),
+            orig != fs::read(&path).unwrap()
+        );
+        assert_eq!(disk.sheet(0).value(0, 0), Value::Number(42.));
+        assert_eq!(styled(&disk), 0);
+        assert_ne!(orig, fs::read(&path).unwrap());
+        env.retain_xlsx(&format!("m3-quota-saved-{mb}-{filler}"), &path);
+        inspect(&vault, &env, &id, &snap, "after_save", mb, filler);
+        println!("M3-765 END max_MiB={mb} filler_versions={filler}");
+    }
+    #[test]
+    fn quota_765_full128() {
+        trial(128, 17, None);
+    }
+    #[test]
+    fn quota_765_free256() {
+        trial(256, 17, None);
+    }
+    #[test]
+    fn quota_765_free128() {
+        trial(128, 0, None);
+    }
+
+    #[test]
+    fn pre_slim_765_late_edit_blocks_the_backup_and_the_prepared_plan() {
+        for stage in ["receipt", "plan"] {
+            trial(128, 0, Some(stage));
         }
     }
 }

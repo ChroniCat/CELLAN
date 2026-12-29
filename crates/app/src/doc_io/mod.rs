@@ -22,6 +22,8 @@ pub(crate) mod xlinks;
 pub(crate) mod xls_bounds_guard;
 
 #[cfg(test)]
+mod first_saved_source_tests;
+#[cfg(test)]
 mod open_path_tests;
 
 use std::collections::{HashMap, HashSet};
@@ -211,6 +213,7 @@ pub(crate) trait DocIoHost {
         _before: (Vec<sheetcore::xlinks::ExternalBook>, bool),
         _was_shared_only: bool,
     ) {}
+    fn on_first_source_path(&mut self, uid: u64, path: &Path);
     fn forget_closed_doc_caches(&mut self, doc_uid: u64);
     fn set_reveal_probe_selection(&mut self, reveal: bool);
 
@@ -307,6 +310,7 @@ pub(crate) trait DocIoHost {
     fn invalidate_caches_on_doc_switch(&mut self);
 
     fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId>;
+    fn has_shape_text_draft(&self) -> bool;
     fn tab_has_queued_edits(&self, idx: usize) -> bool;
     fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)>;
     fn insert_cell_image_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32));
@@ -619,6 +623,7 @@ mod tests {
         fn csv_dlg_is_valid(&self, _: &CsvDlg) -> bool { true }
         fn invalidate_cf_stats(&mut self) {}
         fn commit_link_cache_change(&mut self) { self.doc_gen = self.doc_gen.wrapping_add(1); }
+        fn on_first_source_path(&mut self, _: u64, _: &Path) {}
         fn forget_closed_doc_caches(&mut self, _: u64) {}
         fn set_reveal_probe_selection(&mut self, _: bool) {}
         fn revision_barrier(&self) -> crate::RevisionBarrier { crate::RevisionBarrier::default() }
@@ -675,6 +680,7 @@ mod tests {
         fn clear_transient_on_doc_switch(&mut self, _preserve_edit: bool) { self.transient_resets += 1; }
         fn invalidate_caches_on_doc_switch(&mut self) { self.cache_invalidations += 1; }
         fn workbook_draft_window(&self, _: Option<u64>) -> Option<egui::ViewportId> { None }
+        fn has_shape_text_draft(&self) -> bool { false }
         fn tab_has_queued_edits(&self, _: usize) -> bool { false }
         fn grid_cell_at_pos(&self, _: egui::Pos2) -> Option<(u32, u32)> { None }
         fn insert_cell_image_files_at(&mut self, _: &[PathBuf], _: (u32, u32)) {}

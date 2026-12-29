@@ -482,6 +482,35 @@ impl SaveTarget {
     }
 }
 
+/// Write a new file under a private name beside `path`, then publish it. Readers never see
+/// a partial file, and one that appears at `path` meanwhile is kept (`AlreadyExists`).
+pub fn write_new_file<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<T>,
+) -> io::Result<T> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let (mut file, mut staged) = tempfile::Builder::new()
+        .prefix(".cellan-export-")
+        .tempfile_in(parent)?
+        .into_parts();
+    let result = write(&mut file)?;
+    drop(file);
+    let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+    loop {
+        let Err(failure) = staged.persist_noclobber(path) else { return Ok(result) };
+        // A scanner may hold the finished file for a moment. Never retry over another file.
+        let busy = cfg!(windows) && matches!(failure.error.raw_os_error(), Some(5 | 32 | 33));
+        match waits.next().filter(|_| busy && !path.try_exists().unwrap_or(true)) {
+            Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            None if busy && path.try_exists().unwrap_or(false) => {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            None => return Err(failure.error),
+        }
+        staged = failure.path;
+    }
+}
+
 /// Publish a complete export folder without replacing another user's directory.
 /// Retries transient Windows antivirus/search-indexer sharing violations (`5 | 32 | 33`)
 /// with bounded backoff before failing.

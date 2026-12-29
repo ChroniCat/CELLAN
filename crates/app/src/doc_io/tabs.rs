@@ -379,19 +379,7 @@ pub(crate) fn create_from_template(host: &mut impl DocIoHost, k: usize) {
         }
         host.drop_merge_confirmation();
         host.cancel_bg_recalc_on_switch();
-        let is_editing = host.is_editing();
-        let untouched_blank = {
-            let (c, _) = host.io_ref();
-            c.workspace.tabs.len() == 1
-                && c.wb.path.is_none()
-                && c.wb.draft_title.is_none()
-                && !c.wb.dirty
-                && !is_editing
-                && c.net.is_none()
-                && c.wb.sheets.len() == 1
-                && c.wb.sheet(0).used_bounds().is_none()
-        };
-        if !untouched_blank {
+        if !is_untouched_blank(host) {
             host.release_lock();
             let parked = park_current(host);
             let (c, _) = host.io_mut();
@@ -591,6 +579,21 @@ pub(crate) fn start_update_install(host: &mut impl DocIoHost, ctx: &egui::Contex
     });
 }
 
+/// The only open workbook is new and empty, so another one may take its place.
+/// Text still being typed in its own window belongs to it and keeps it open.
+fn is_untouched_blank(host: &impl DocIoHost) -> bool {
+    let (c, _) = host.io_ref();
+    c.workspace.tabs.len() == 1
+        && c.wb.path.is_none()
+        && c.wb.draft_title.is_none()
+        && !c.wb.dirty
+        && !host.is_editing()
+        && host.workbook_draft_window(Some(c.doc_uid)).is_none()
+        && c.net.is_none()
+        && c.wb.sheets.len() == 1
+        && c.wb.sheet(0).used_bounds().is_none()
+}
+
 pub(crate) fn safe_to_restart_after_update(host: &impl DocIoHost) -> bool {
     let (c, _) = host.io_ref();
     c.net.is_none() && c.workspace.tabs.len() <= 1 && can_manual_restart_after_update(host)
@@ -602,6 +605,7 @@ pub(crate) fn can_manual_restart_after_update(host: &impl DocIoHost) -> bool {
         && !host.is_note_editing()
         && !host.editor_has_dv_alert()
         && host.workbook_draft_window(None).is_none()
+        && !host.has_shape_text_draft()
         && !host.has_resign_dialog()
         && !host.ai_is_busy()
         && !host.backup_busy()
@@ -1090,19 +1094,7 @@ pub(crate) fn open_detached_workbook_in_new_tab(
         }
         host.drop_merge_confirmation();
         host.cancel_bg_recalc_on_switch();
-        let is_editing = host.is_editing();
-        let untouched_blank = {
-            let (c, _) = host.io_ref();
-            c.workspace.tabs.len() == 1
-                && c.wb.path.is_none()
-                && c.wb.draft_title.is_none()
-                && !c.wb.dirty
-                && !is_editing
-                && c.net.is_none()
-                && c.wb.sheets.len() == 1
-                && c.wb.sheet(0).used_bounds().is_none()
-        };
-        if !untouched_blank {
+        if !is_untouched_blank(host) {
             host.release_lock();
             let parked = park_current(host);
             let (c, _) = host.io_mut();

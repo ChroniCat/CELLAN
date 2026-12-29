@@ -4016,16 +4016,48 @@ fn rewrite_shared_run_delete_intervals_inner(
     }
 }
 
+/// 单个改名与整批的源到目标绑定都走同一套公式页和共享模板缓存。
+#[derive(Clone, Copy)]
+pub(crate) enum SheetTransform<'a> {
+    Rename {
+        old: &'a str,
+        new: Option<&'a str>,
+        order: Option<&'a [String]>,
+    },
+    Place(&'a crate::sheet_ops::TransferBindings),
+}
+
+impl<'a> SheetTransform<'a> {
+    pub(crate) fn hint(self) -> Option<&'a str> {
+        match self {
+            Self::Rename { old, .. } => Some(old),
+            Self::Place(b) => b.single_sheet_hint(),
+        }
+    }
+
+    fn has_tables(self) -> bool {
+        matches!(self, Self::Place(b) if b.changed_tables())
+    }
+
+    pub(crate) fn rewrite(self, text: &str) -> String {
+        match self {
+            Self::Rename { old, new, order: Some(order) } => {
+                rewrite_sheet(&retarget_3d_endpoint(text, old, order), old, new)
+            }
+            Self::Rename { old, new, .. } => rewrite_sheet(text, old, new),
+            Self::Place(b) => b.rewrite(text),
+        }
+    }
+}
+
 /// Rewrite a sheet qualifier rename or deletion once on a `SharedFormulaTemplate`
 /// (caching by template pointer in `cache` so all 256-row slabs share one rewritten template).
 pub(crate) fn rewrite_shared_template_sheet(
     tpl: &std::sync::Arc<SharedFormulaTemplate>,
-    old_sheet: &str,
-    new_sheet: Option<&str>,
-    three_d_order: Option<&[String]>,
+    transform: SheetTransform<'_>,
     cache: &mut TemplateRewriteCache,
 ) -> Option<std::sync::Arc<SharedFormulaTemplate>> {
-    if !tpl.has_qualified {
+    if !tpl.has_qualified && !transform.has_tables() {
         return None;
     }
     let key = TplPtrKey(std::sync::Arc::clone(tpl));
@@ -4033,10 +4065,7 @@ pub(crate) fn rewrite_shared_template_sheet(
         return hit.clone();
     }
     let master = tpl.master_arc();
-    let rewritten = match three_d_order {
-        Some(order) => rewrite_sheet(&retarget_3d_endpoint(master, old_sheet, order), old_sheet, new_sheet),
-        None => rewrite_sheet(master, old_sheet, new_sheet),
-    };
+    let rewritten = transform.rewrite(master);
     let out = if rewritten == **master {
         None
     } else {
@@ -4440,13 +4469,61 @@ pub fn relocate_mapped_rows(
         rows, dest_rows, formula_moves, qualify, None)
 }
 
+pub(crate) fn relocate_inserted_axis(
+    formula: &str,
+    own_sheet: &str,
+    src_sheet: &str,
+    dst_sheet: &str,
+    indices: &[u32],
+    target: u32,
+    columns: bool,
+    formula_moves: bool,
+) -> String {
+    let first = indices[0];
+    let last = indices[indices.len() - 1];
+    let delta = i64::from(target) - i64::from(first);
+    let sparse = (last - first + 1 != indices.len() as u32).then_some(indices);
+    let (rect, dr, dc, rows, cols) = if columns {
+        ((0, first, crate::sync::MAX_ROWS - 1, last), 0, delta, None, sparse)
+    } else {
+        ((first, 0, last, crate::sync::MAX_COLS - 1), delta, 0, sparse, None)
+    };
+    relocate_axis_cut(
+        formula,
+        own_sheet,
+        src_sheet,
+        rect,
+        dst_sheet,
+        dr,
+        dc,
+        rows,
+        None,
+        cols,
+        formula_moves,
+        false,
+        None,
+    )
+}
+
 fn relocate_cut_references(
     formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
     dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, dest_rows: Option<&[u32]>,
     formula_moves: bool, qualify: bool, report: Option<&pivot_move::Geometry>,
 ) -> String {
+    relocate_axis_cut(formula, own_sheet, src_sheet, src_rect, dst_sheet, dr, dc,
+                      rows, dest_rows, None, formula_moves, qualify, report)
+}
+
+/// A compact column list has the same semantics as a compact row list.
+/// New cut-insert callers never supply both (mixed 2-D holes are not representable).
+fn relocate_axis_cut(
+    formula: &str, own_sheet: &str, src_sheet: &str, src_rect: (u32,u32,u32,u32),
+    dst_sheet: &str, dr: i64, dc: i64, rows: Option<&[u32]>, dest_rows: Option<&[u32]>,
+    columns: Option<&[u32]>,
+    formula_moves: bool, qualify: bool, report: Option<&pivot_move::Geometry>,
+) -> String {
     let same_sheet = src_sheet.eq_ignore_ascii_case(dst_sheet);
-    if rows.is_none() && dest_rows.is_none() && same_sheet && dr == 0 && dc == 0 {
+    if columns.is_none() && rows.is_none() && dest_rows.is_none() && same_sheet && dr == 0 && dc == 0 {
         return formula.to_string();
     }
     let (sr1, sc1, sr2, sc2) = (
@@ -4456,8 +4533,9 @@ fn relocate_cut_references(
         src_rect.1.max(src_rect.3),
     );
     let in_rect = |r: u32, c: u32| r >= sr1 && r <= sr2 && c >= sc1 && c <= sc2
-        && rows.is_none_or(|visible| visible.binary_search(&r).is_ok());
-    let whole_range_moved = |a: u32, b: u32| rows.is_none_or(|visible| {
+        && rows.is_none_or(|visible| visible.binary_search(&r).is_ok())
+        && columns.is_none_or(|visible| visible.binary_search(&c).is_ok());
+    let complete = |mapped: Option<&[u32]>, a: u32, b: u32| mapped.is_none_or(|visible| {
         let lo = a.min(b);
         let hi = a.max(b);
         visible.partition_point(|&r| r <= hi) - visible.partition_point(|&r| r < lo)
@@ -4472,7 +4550,11 @@ fn relocate_cut_references(
             Some(physical) => i64::from(*physical.get((offset_row - sr1) as usize)?),
             None => i64::from(offset_row).checked_add(dr)?,
         };
-        let nc = (c as i64).checked_add(dc)?;
+        let offset_col = match columns {
+            Some(actual) => sc1 + actual.binary_search(&c).ok()? as u32,
+            None => c,
+        };
+        let nc = i64::from(offset_col).checked_add(dc)?;
         if (0..1_048_576).contains(&nr) && (0..16_384).contains(&nc) {
             Some((nr as u32, nc as u32))
         } else {
@@ -4602,7 +4684,7 @@ fn relocate_cut_references(
             let ref_sheet = qual.as_ref().map_or(own_sheet, |(s, _)| s.as_str());
             let moved = ref_sheet.eq_ignore_ascii_case(src_sheet) && match &mut axis {
                 SharedSlotKind::RowRange { r1, r2, .. }
-                    if full_rows && in_rect(*r1, 0) && in_rect(*r2, 0) && whole_range_moved(*r1, *r2) =>
+                    if full_rows && in_rect(*r1, 0) && in_rect(*r2, 0) && complete(rows, *r1, *r2) =>
                 {
                     map_pt(*r1, 0).zip(map_pt(*r2, 0)).is_some_and(|((a, _), (b, _))| {
                         if a.abs_diff(b) != r1.abs_diff(*r2) { return false; }
@@ -4611,7 +4693,7 @@ fn relocate_cut_references(
                     })
                 }
                 SharedSlotKind::ColRange { c1, c2, .. }
-                    if full_cols && in_rect(0, *c1) && in_rect(0, *c2) && whole_range_moved(sr1, sr2) =>
+                    if full_cols && in_rect(0, *c1) && in_rect(0, *c2) && complete(rows, sr1, sr2) && complete(columns, *c1, *c2) =>
                 {
                     map_pt(0, *c1).zip(map_pt(0, *c2)).is_some_and(|((_, a), (_, b))| {
                         (*c1, *c2) = (a, b);
@@ -4688,16 +4770,21 @@ fn relocate_cut_references(
                         {
                             let covered = targets_src && r1.min(r2)>=sr1 && r1.max(r2)<=sr2
                                 && c1.min(c2)>=sc1 && c1.max(c2)<=sc2;
-                            let all_moved = covered && whole_range_moved(r1,r2);
+                            let all_moved = covered && complete(rows, r1, r2) && complete(columns, c1, c2);
                             let split_destination = all_moved && dest_rows.is_some()
                                 && map_pt(r1,c1).zip(map_pt(r2,c2))
                                     .is_some_and(|(a,b)| a.0.abs_diff(b.0)>r1.abs_diff(r2));
                             if covered && (!all_moved || split_destination) {
                                 // A filtered cut can split a range into source and destination areas.
                                 // Keep hidden source rows in place and preserve the order of the areas.
-                                let lo = r1.min(r2);
-                                let hi = r1.max(r2);
-                                let visible = rows.map(|rs| &rs[rs.partition_point(|&r|r<lo)..rs.partition_point(|&r|r<=hi)]);
+                                let (start, end, actual) = if columns.is_some() {
+                                    (c1, c2, columns)
+                                } else {
+                                    (r1, r2, rows)
+                                };
+                                let lo = start.min(end);
+                                let hi = start.max(end);
+                                let visible = actual.map(|rs| &rs[rs.partition_point(|&r|r<lo)..rs.partition_point(|&r|r<=hi)]);
                                 if visible.is_none_or(|rs| !rs.is_empty()) {
                                     let mut bands: Vec<(bool,u32,u32)> = Vec::new();
                                     let mut push = |moved: bool,first: u32,last: u32| {
@@ -4707,7 +4794,12 @@ fn relocate_cut_references(
                                     let mut next = lo;
                                     let mut record = |r| {
                                         if next<r { push(false,next,r-1); }
-                                        if let Some((nr,_))=map_pt(r,c1) { push(true,nr,nr); }
+                                        let mapped = if columns.is_some() {
+                                            map_pt(r1,r).map(|p| p.1)
+                                        } else {
+                                            map_pt(r,c1).map(|p| p.0)
+                                        };
+                                        if let Some(nr) = mapped { push(true,nr,nr); }
                                         next=r+1;
                                     };
                                     match visible {
@@ -4715,19 +4807,24 @@ fn relocate_cut_references(
                                         None => (lo..=hi).for_each(&mut record),
                                     }
                                     if next<=hi { push(false,next,hi); }
-                                    if r1>r2 { bands.reverse(); }
+                                    if start>end { bands.reverse(); }
                                     let explicit=qual.is_some();
                                     if let Some((_,start))=qual.take() { out.truncate(start); }
                                     let context=if formula_moves {dst_sheet} else {own_sheet};
                                     let mut areas=Vec::with_capacity(bands.len());
                                     for (moved,mut a,mut z) in bands {
-                                        if r1>r2 { std::mem::swap(&mut a,&mut z); }
+                                        if start>end { std::mem::swap(&mut a,&mut z); }
                                         let sh=if moved {dst_sheet} else {src_sheet};
                                         let prefix=if qualify || !sh.eq_ignore_ascii_case(context) || (same_sheet && explicit) { fmt_qual(sh) } else { String::new() };
-                                        let col=|c:u32| col_label(if moved {(i64::from(c)+dc) as u32} else {c});
+                                        let (x,y,p,q) = if columns.is_some() {
+                                            (a, z, r1, r2)
+                                        } else {
+                                            let col=|c:u32| if moved {(i64::from(c)+dc) as u32} else {c};
+                                            (col(c1), col(c2), a, z)
+                                        };
                                         areas.push(format!("{prefix}{}{}{}{}:{}{}{}{}",
-                                            if d1 {"$"} else {""},col(c1),if d2 {"$"} else {""},a+1,
-                                            if d3 {"$"} else {""},col(c2),if d4 {"$"} else {""},z+1));
+                                            if d1 {"$"} else {""},col_label(x),if d2 {"$"} else {""},p+1,
+                                            if d3 {"$"} else {""},col_label(y),if d4 {"$"} else {""},q+1));
                                     }
                                     out.push(b'(');
                                     out.extend_from_slice(areas.join(",").as_bytes());
@@ -6499,18 +6596,112 @@ fn emit_cross_book_target(
 pub fn rewrite_cross_workbook_qualifiers(
     formula: &str,
     source_sheets: &[String],
-    mut resolve_book: impl FnMut(Option<&str>) -> CrossBookQualifierTarget,
+    resolve_book: impl FnMut(Option<&str>) -> CrossBookQualifierTarget,
     is_source_external_unbracketed: impl Fn(&str) -> bool,
 ) -> String {
+    rewrite_transfer_tokens(formula, source_sheets, resolve_book, is_source_external_unbracketed, None)
+}
+
+pub(crate) fn rewrite_placed_references(
+    formula: &str, bindings: &crate::sheet_ops::TransferBindings,
+) -> String {
+    rewrite_transfer_tokens(formula, &[], |_| CrossBookQualifierTarget::KeepOriginal, |_| false, Some(bindings))
+}
+
+#[derive(Default)]
+struct TableNameScopes<'a> {
+    // (declaration stride, argument index, argument start, local names at entry)
+    calls: Vec<(usize, usize, usize, usize)>,
+    names: Vec<(usize, usize, &'a str)>,
+}
+
+impl<'a> TableNameScopes<'a> {
+    fn delimiter(&mut self, text: &str, pos: usize) {
+        match text.as_bytes()[pos] {
+            b'(' | b'{' => {
+                let f = text[..pos].trim_end().rsplit(|c: char| !c.is_ascii_alphabetic())
+                    .next().unwrap_or_default();
+                let stride = if f.eq_ignore_ascii_case("LET") { 2 }
+                    else if f.eq_ignore_ascii_case("LAMBDA") { 1 }
+                    else { 0 };
+                self.calls.push((stride, 0, pos + 1, self.names.len()));
+            }
+            b',' | b';' => {
+                if let Some((_, idx, begin, _)) = self.calls.last_mut() {
+                    *idx += 1;
+                    *begin = pos + 1;
+                }
+            }
+            b')' | b'}' => {
+                if let Some((_, _, _, count)) = self.calls.pop() {
+                    self.names.truncate(count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn local(&mut self, text: &'a str, start: usize, end: usize) -> bool {
+        let name = &text[start..end];
+        if let Some(&(stride, idx, begin, _)) = self.calls.last()
+            && stride != 0 && idx % stride == 0
+            && text[begin..start].trim().is_empty()
+            && text[end..].trim_start().starts_with([',', ';'])
+        {
+            // The value expression of a LET variable still sees the outer binding.
+            self.names.push((self.calls.len() - 1, idx + stride, name));
+            return true;
+        }
+        self.names.iter().any(|&(depth, active, local)| {
+            self.calls[depth].1 >= active && local.eq_ignore_ascii_case(name)
+        })
+    }
+}
+
+fn rewrite_transfer_tokens(
+    formula: &str,
+    source_sheets: &[String],
+    mut resolve_book: impl FnMut(Option<&str>) -> CrossBookQualifierTarget,
+    is_source_external_unbracketed: impl Fn(&str) -> bool,
+    bindings: Option<&crate::sheet_ops::TransferBindings>,
+) -> String {
+    let tables = bindings.filter(|b| b.changed_tables());
+    let emit_local = |out: &mut Vec<u8>, original: &[u8], part: &str, target| {
+        let Some(map) = bindings else {
+            emit_cross_book_target(out, original, part, target);
+            return;
+        };
+        let (left, right) = part.split_once(':').map_or((part, None), |(a, z)| (a, Some(z)));
+        // A placed 3-D span must have both endpoints. Do not retarget external books.
+        if let Some(a) = map.sheet(left) {
+            match right {
+                Some(old) => {
+                    if let Some(z) = map.sheet(old)
+                        && (!left.eq_ignore_ascii_case(a) || !old.eq_ignore_ascii_case(z))
+                    {
+                        out.extend_from_slice(format_local_sheet_qualifier(&format!("{a}:{z}")).as_bytes());
+                        return;
+                    }
+                }
+                None if !left.eq_ignore_ascii_case(a) => {
+                    out.extend_from_slice(format_local_sheet_qualifier(a).as_bytes());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(original);
+    };
     let b = formula.as_bytes();
-    if !b.contains(&b'!') {
+    if !b.contains(&b'!') && tables.is_none() {
         return formula.to_owned();
     }
     let has_source_sheet = |name: &str| {
-        source_sheets
+        bindings.is_some_and(|map| map.sheet(name).is_some()) || source_sheets
             .iter()
             .any(|s| s.eq_ignore_ascii_case(name))
     };
+    let mut scopes = TableNameScopes::default();
     let mut out = Vec::with_capacity(b.len() + 16);
     let mut i = 0usize;
     while i < b.len() {
@@ -6580,7 +6771,7 @@ pub fn rewrite_cross_workbook_qualifiers(
         if let Some((after_bang, a, z, _qe)) = scan_quoted_3d(b, formula, i) {
             let sheet_part = format!("{a}:{z}");
             let target = resolve_book(None);
-            emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            emit_local(&mut out, &b[start..after_bang], &sheet_part, target);
             i = after_bang;
             continue;
         }
@@ -6590,10 +6781,11 @@ pub fn rewrite_cross_workbook_qualifiers(
         {
             let sheet_part = format!("{a}:{z}");
             let target = resolve_book(None);
-            emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_part, target);
+            emit_local(&mut out, &b[start..after_bang], &sheet_part, target);
             i = after_bang;
             continue;
         }
+        if tables.is_some() { scopes.delimiter(formula, start); }
         let name = if b[i] == b'\'' {
             i = quoted_end(b, i, b'\'');
             if i > start + 1 && b[i - 1] == b'\'' {
@@ -6620,6 +6812,7 @@ pub fn rewrite_cross_workbook_qualifiers(
             i += 1;
             None
         };
+        let structured = b.get(i) == Some(&b'[');
         if b.get(i) == Some(&b'!')
             && (start == 0 || b[start - 1] != b'#')
             && let Some((sheet_name, _was_quoted)) = name
@@ -6630,9 +6823,18 @@ pub fn rewrite_cross_workbook_qualifiers(
                 emit_cross_book_target(&mut out, &b[start..after_bang], "", target);
             } else {
                 let target = resolve_book(None);
-                emit_cross_book_target(&mut out, &b[start..after_bang], &sheet_name, target);
+                emit_local(&mut out, &b[start..after_bang], &sheet_name, target);
             }
             i = after_bang;
+        } else if let Some(map) = tables
+            && is_ident_start_at(b, start)
+            && (start == 0 || !matches!(b[start - 1], b'!' | b']' | b'#' | b'$'))
+            && !formula[i..].trim_start().starts_with(['!', '('])
+            && (structured || (b.get(i) != Some(&b':') && (start == 0 || b[start - 1] != b':')))
+            && let Some(next) = map.table(&formula[start..i], structured)
+            && (structured || !scopes.local(formula, start, i))
+        {
+            out.extend_from_slice(next.as_bytes());
         } else {
             out.extend_from_slice(&b[start..i]);
         }

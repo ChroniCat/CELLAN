@@ -743,9 +743,9 @@ fn c5_duplicate_sheet_clears_chartex_and_drops_unknown_charts_safely() {
     assert!(!copy.charts[0].is_chartex, "cloned ChartEx must clear is_chartex for classic fallback save");
     assert!(copy.charts[0].part.is_empty());
     assert!(copy.charts[0].drawing.is_empty());
-    assert_eq!(copy.charts[0].series[0].val_ref, "'Copy'!$B$2:$B$3");
+    assert_eq!(copy.charts[0].series[0].val_ref, "Copy!$B$2:$B$3");
     assert_eq!(copy.charts[1].kind, ChartKind::Column);
-    assert_eq!(copy.charts[1].series[0].val_ref, "'Copy'!$B$2:$B$3");
+    assert_eq!(copy.charts[1].series[0].val_ref, "Copy!$B$2:$B$3");
 
     // Remove the synthetic part-backed charts on Orig so save_atomic tests saving the duplicated sheet end-to-end.
     wb.sheets[0].charts.clear();

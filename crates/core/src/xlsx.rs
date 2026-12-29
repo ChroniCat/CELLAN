@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use calamine::{open_workbook_auto, Data, Reader};
 #[path = "xlsx_save_target.rs"]
 mod save_target;
-pub use save_target::{SaveTarget, export_folder};
+pub use save_target::{SaveTarget, export_folder, write_new_file};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -5898,6 +5898,58 @@ impl Drop for ActiveSavingFileGuard {
     }
 }
 
+/// Name for the finished package while it waits to replace the target. A shared folder can
+/// hold those of other computers, so it carries this computer's tag and a random part.
+/// Earlier versions read the leading `h` as "no known owner" and leave the file for 6 hours.
+fn saving_file_name(name: &str, sequence: u64) -> String {
+    #[cfg(test)]
+    if let Some(fixed) = TEST_SAVING_NAME.with(|n| n.borrow().clone()) {
+        return fixed;
+    }
+    use std::hash::{BuildHasher, Hasher};
+    // Each RandomState has its own keys, seeded by the operating system.
+    let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+    random.write_u64(sequence);
+    let nonce = random.finish() as u32;
+    let full = format!(
+        ".~{name}.saving-h{}-{}-{sequence}-{nonce:08x}", local_host_tag(), std::process::id()
+    );
+    // Windows allows 255 UTF-16 units in one name.
+    if full.encode_utf16().count() <= 255 { full } else { format!(".~{name}.saving-h{nonce:08x}") }
+}
+
+/// Owner of a `.saving-` file: whether it is from this computer, its process and sequence.
+/// Names from earlier versions have no computer tag and are taken as local, as before.
+fn parse_saving_owner(rest: &str) -> (bool, Option<u32>, Option<u64>) {
+    let (local, rest) = match rest.strip_prefix('h') {
+        Some(tagged) => match tagged.split_once('-') {
+            Some((host, owner)) => (host == local_host_tag(), owner),
+            None => return (false, None, None),
+        },
+        None => (true, rest),
+    };
+    let mut parts = rest.split('-');
+    let pid = parts.next().and_then(|p| p.parse().ok());
+    (local, pid, parts.next().and_then(|s| s.parse().ok()))
+}
+
+/// Move without replacing a file that is already there.
+fn move_to_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut staged = tempfile::TempPath::try_from_path(from.to_owned())?;
+    staged.disable_cleanup(true);
+    staged.persist_noclobber(to).map_err(|failure| failure.error)
+}
+
+/// Remove a partly written file, unless it was there before and belongs to someone else.
+fn discard_new_file(path: &Path, error: &anyhow::Error) {
+    let taken = error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+    if !taken {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn is_active_saving_file(path: &Path, owner_pid: Option<u32>, owner_seq: Option<u64>, my_pid: u32) -> bool {
     let reg = active_saving_registry()
         .lock()
@@ -5914,7 +5966,6 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
     let my_pid = std::process::id();
-    let my_pid_prefix = format!("{my_pid}-");
     let my_host = local_host_tag();
     for entry in rd.flatten() {
         let p = entry.path();
@@ -5944,11 +5995,8 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
             continue;
         }
         let Some(rest) = fname.strip_prefix(&prefix) else { continue };
-        let (owner_pid, owner_seq) = match rest.split_once('-') {
-            Some((p_str, seq_str)) => (p_str.parse::<u32>().ok(), seq_str.parse::<u64>().ok()),
-            None => (None, None),
-        };
-        if is_active_saving_file(&p, owner_pid, owner_seq, my_pid) {
+        let (local, owner_pid, owner_seq) = parse_saving_owner(rest);
+        if is_active_saving_file(&p, owner_pid.filter(|_| local), owner_seq, my_pid) {
             continue;
         }
         let age = entry
@@ -5957,11 +6005,11 @@ fn sweep_stale_saving_files(dir: &Path, name: &str, keep_active: Option<&Path>) 
             .and_then(|m| m.modified().ok())
             .and_then(|t| now.duration_since(t).ok())
             .unwrap_or_default();
-        let is_mine = rest.starts_with(&my_pid_prefix) && age >= std::time::Duration::from_secs(5);
-        let is_dead_other = owner_pid.is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
+        let is_mine = local && owner_pid == Some(my_pid) && age >= std::time::Duration::from_secs(5);
+        let is_dead_other = local && owner_pid.is_some_and(|pid| pid != my_pid && !is_process_alive(pid))
             && age >= std::time::Duration::from_secs(30);
         let is_unowned_ancient =
-            owner_pid.is_none() && age >= std::time::Duration::from_secs(FOREIGN_STAGE_ABANDON_SECS);
+            (!local || owner_pid.is_none()) && age >= std::time::Duration::from_secs(FOREIGN_STAGE_ABANDON_SECS);
         if is_mine || is_dead_other || is_unowned_ancient {
             let _ = std::fs::remove_file(&p);
         }
@@ -6404,7 +6452,7 @@ fn pipelined_copy_with_sha256(
     use std::io::{Read, Write};
     let mut src = open_sequential_read(src_path)?;
     let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut out = std::fs::File::create(dst_path)?;
+    let mut out = std::fs::File::create_new(dst_path)?;
     if src_len < 16 * 1024 * 1024 {
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 256 * 1024];
@@ -6603,6 +6651,7 @@ fn classify_replace_failure(path: &Path, e: std::io::Error) -> anyhow::Error {
 #[cfg(test)]
 thread_local! {
     static TEST_ASYNC_MAX_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_SAVING_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TEST_REPLACE_ERR: std::cell::Cell<Option<(i32, usize)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -6975,7 +7024,7 @@ fn save_atomic_model_inner(
     }
     static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".~{name}.saving-{}-{sequence}", std::process::id()));
+    let tmp = dir.join(saving_file_name(&name, sequence));
     let active_saving_guard = ActiveSavingFileGuard::register(sequence, &tmp);
     #[cfg(windows)]
     let orig_attrs = {
@@ -7076,7 +7125,7 @@ fn save_atomic_model_inner(
                 let digest = match stream_copy_with_sha256(read_path, &tmp, &mut media) {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = std::fs::remove_file(&tmp);
+                        discard_new_file(&tmp, &e);
                         invalidate_sweep_throttle(dir, &name);
                         return Err(e.context(format!("写入 {} 失败", path.display())));
                     }
@@ -7169,28 +7218,28 @@ fn save_atomic_model_inner(
     } else if let Some(bytes) = cross_vol_bytes.take() {
         let write_res = (|| -> Result<()> {
             use std::io::Write;
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = std::fs::File::create_new(&tmp)?;
             out.write_all(&bytes)?;
             sync_save_file(&out)
         })();
         drop(bytes);
         if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
+            discard_new_file(&tmp, &e);
             invalidate_sweep_throttle(dir, &name);
             return Err(e.context(format!("写入 {} 失败", path.display())));
         }
         synced_tmp = true;
-    } else if same_vol && std::fs::rename(&staged, &tmp).is_ok() {
+    } else if same_vol && move_to_new(&staged, &tmp).is_ok() {
         synced_tmp = synced_staged;
     } else if let Some(DeferredRetain::Async { bytes, .. }) = deferred_retain.as_ref() {
         let write_res = (|| -> Result<()> {
             use std::io::Write;
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = std::fs::File::create_new(&tmp)?;
             out.write_all(bytes)?;
             sync_save_file(&out)
         })();
         if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
+            discard_new_file(&tmp, &e);
             invalidate_sweep_throttle(dir, &name);
             return Err(e.context(format!("写入 {} 失败", path.display())));
         }
@@ -7223,16 +7272,14 @@ fn save_atomic_model_inner(
             }
         }
     } else {
-        let copy_res = if same_vol {
-            std::fs::copy(&staged, &tmp).map(|_| ())
-        } else {
-            std::fs::rename(&staged, &tmp)
-                .or_else(|_| std::fs::copy(&staged, &tmp).map(|_| ()))
-        };
+        let copy_res = std::fs::File::create_new(&tmp).and_then(|mut out| {
+            std::io::copy(&mut std::fs::File::open(&staged)?, &mut out).map(|_| ())
+        });
         if let Err(e) = copy_res {
-            let _ = std::fs::remove_file(&tmp);
+            let e = anyhow::Error::new(e);
+            discard_new_file(&tmp, &e);
             invalidate_sweep_throttle(dir, &name);
-            return Err(anyhow::Error::new(e).context(format!("写入 {} 失败", path.display())));
+            return Err(e.context(format!("写入 {} 失败", path.display())));
         }
     }
     // 跨卷复制或未提前刷盘时，在替换原文件前对 tmp 刷盘
@@ -16739,8 +16786,8 @@ mod tests {
                 .unwrap();
                 assert!(checks.remaining.iter().any(|item| item.name == extra_part));
                 let result = if small_buffers {
-                    stream_copy_with_sha256(file, &dir.path().join("retained.tmp"), &mut checks)
-                        .map(|_| ())
+                    let retained = dir.path().join(format!("retained-{valid}.tmp"));
+                    stream_copy_with_sha256(file, &retained, &mut checks).map(|_| ())
                 } else {
                     checks
                         .update(&std::fs::read(file).unwrap())
@@ -16859,7 +16906,8 @@ mod tests {
             remaining: vec![shifted],
             ..Default::default()
         };
-        let err = retain_and_sync_large_same_vol(&big_src, &big_dst, &mut mismatched).unwrap_err();
+        let second_dst = big_dst.with_extension("second");
+        let err = retain_and_sync_large_same_vol(&big_src, &second_dst, &mut mismatched).unwrap_err();
         assert!(format!("{err:#}").contains("across"), "{err:#}");
         assert_eq!(std::fs::read(&big_src).unwrap(), big_payload);
     }
@@ -17633,6 +17681,72 @@ mod tests {
             !active_tmp.exists(),
             "after guard drops, aged .saving-* file must be swept"
         );
+    }
+
+    #[test]
+    fn m314_saving_files_of_other_computers_are_never_reused_or_swept_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "ledger.xlsx";
+        let pid = std::process::id();
+        let first = saving_file_name(name, 7);
+        let second = saving_file_name(name, 7);
+        assert_ne!(first, second, "same process and sequence must still differ");
+        let rest = first.strip_prefix(".~ledger.xlsx.saving-").unwrap();
+        assert_eq!(parse_saving_owner(rest), (true, Some(pid), Some(7)));
+        assert!(rest.split('-').next().unwrap().parse::<u32>().is_err(), "older versions must see no owner");
+        for len in [200, 216, 217, 235] {
+            assert!(saving_file_name(&"表".repeat(len), 7).encode_utf16().count() <= 255, "{len}");
+        }
+
+        let plant = |file: String, age: u64| {
+            let path = dir.path().join(file);
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+            path
+        };
+        let other = if local_host_tag() == "00000000" { "11111111" } else { "00000000" };
+        let peer = plant(format!(".~{name}.saving-h{other}-{pid}-1-0000000a"), 600);
+        let peer_other_pid = plant(format!(".~{name}.saving-h{other}-4294967294-1-0000000b"), 600);
+        let old_peer = plant(format!(".~{name}.saving-h{other}-{pid}-2-0000000c"), 7 * 3600);
+        let short = plant(format!(".~{name}.saving-h0000000d"), 600);
+        let mine = plant(format!(".~{name}.saving-h{}-{pid}-987654331-0000000e", local_host_tag()), 60);
+        let legacy = plant(format!(".~{name}.saving-{pid}-987654332"), 60);
+        sweep_stale_saving_files(dir.path(), name, None);
+        assert!(peer.exists() && peer_other_pid.exists() && short.exists());
+        assert!(!old_peer.exists() && !mine.exists() && !legacy.exists());
+    }
+
+    #[test]
+    fn m314_a_taken_saving_name_fails_the_save_and_keeps_the_other_file() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_SAVING_NAME.with(|n| *n.borrow_mut() = None);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _reset = Reset;
+        for existing in [false, true] {
+            let path = dir.path().join(format!("ledger-{existing}.xlsx"));
+            let peer = dir.path().join(format!(".~ledger-{existing}.xlsx.saving-peer"));
+            let mut wb = Workbook::new_blank();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(11.0), formula: None });
+            if existing {
+                save_atomic(&path, &wb).unwrap();
+            }
+            let before = std::fs::read(&path).ok();
+            std::fs::write(&peer, b"other workbook").unwrap();
+            wb.sheets[0].set(0, 0, Cell { value: Value::Number(22.0), formula: None });
+            TEST_SAVING_NAME
+                .with(|n| *n.borrow_mut() = peer.file_name().map(|f| f.to_string_lossy().into_owned()));
+            assert!(save_atomic(&path, &wb).is_err());
+            assert_eq!(std::fs::read(&peer).unwrap(), b"other workbook");
+            assert_eq!(std::fs::read(&path).ok(), before);
+            TEST_SAVING_NAME.with(|n| *n.borrow_mut() = None);
+            save_atomic(&path, &wb).unwrap();
+            assert_eq!(load(&path).unwrap().sheet(0).value(0, 0), Value::Number(22.0));
+            assert_eq!(std::fs::read(&peer).unwrap(), b"other workbook");
+        }
     }
 
     #[test]

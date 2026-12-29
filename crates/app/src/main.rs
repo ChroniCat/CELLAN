@@ -2035,6 +2035,10 @@ impl structural_ops::StructuralOpsHost for SheetApp {
         SheetApp::audit_on_redo(self, redone_id);
     }
 
+    fn project_revision_axis(&mut self, sheet: usize, source: (u64, u64), op: &sheetcore::structural::Structural) {
+        self.follow_revision_axis(sheet, source, op);
+    }
+
     fn audit_note_undo_applied(&mut self, applied: &sheetcore::undo::Applied) {
         SheetApp::audit_note_undo_applied(self, applied);
     }
@@ -4122,6 +4126,8 @@ impl SheetApp {
             && self.wb.path.as_deref() == path
             && self.editing.is_none()
             && self.editor.dv_alert.is_none()
+            && !self.has_shape_text_draft()
+            && self.workbook_draft_window(Some(self.doc_uid)).is_none()
             && !self.backup_restore_busy()
             && !self.backup_restore_collaborating()
             && self.wb.document_signature_source.is_none()
@@ -4397,6 +4403,7 @@ impl SheetApp {
                     version,
                     book,
                     pre_restore_snap_id: _,
+                    hold: _protection,
                 } => {
                     if self.accepts_backup_restore(version, None) {
                         self.app.backup_center.close_window();
@@ -4562,6 +4569,18 @@ impl SheetApp {
                     }
                     if !self.finish_pending_edit() {
                         self.app.backup_center.set_feedback("请先完成或取消当前单元格编辑后再恢复", true);
+                        continue;
+                    }
+                    if self.has_shape_text_draft()
+                        || self.workbook_draft_window(Some(self.doc_uid)).is_some()
+                    {
+                        self.app.backup_center.set_feedback(
+                            i18n::pick(
+                                "请先确认或取消正在编辑的形状文字或独立窗口中的单元格，再恢复",
+                                "Finish the shape text or the cell in the separate window before restoring",
+                            ),
+                            true,
+                        );
                         continue;
                     }
                     let title = self.tab_title(self.workspace.active_tab);
@@ -6137,11 +6156,13 @@ impl SheetApp {
         }
     }
 
-    fn add_revision(&mut self, path: &std::path::Path, entry: sheetcore::revision::Entry) {
+    fn add_revision(&mut self, path: &std::path::Path, mut entry: sheetcore::revision::Entry) {
         if !self.protected_workbook() {
             let legacy = !entry.remote && debug_flags::is_set("SC_REV_REVERT");
+            let live = entry.live.take(); // never send process-local pointers to the file queue
             self.app.revision_writer
                 .enqueue(path.to_path_buf(), entry.clone(), legacy);
+            entry.live = live;
         }
         self.doc.audit.rev.push(entry);
         if self.doc.audit.rev.len() > 500 {
@@ -6319,9 +6340,22 @@ impl SheetApp {
         if total > sheetcore::revision::MAX_CELLS {
             e.note = format!("共 {total} 格，只记前 {} 格", sheetcore::revision::MAX_CELLS);
         }
+        // Only the producing document knows the exact positions and the count.
+        // When a display snapshot would lose precision it must remain explanatory.
+        e.total = Some(total);
+        if total == deltas.len() && total == e.cells.len()
+            && e.cells.iter().zip(deltas).all(|(change, d)| {
+                d.dynamic.is_none_or(|(before, after)| !before && !after)
+                    && change.before.to_cell() == d.before
+                    && change.after.to_cell() == d.after
+            })
+        {
+            e.bind_local(self.doc_uid, &self.wb, deltas.iter().map(|d| (d.sheet,d.row,d.col)), total);
+        }
+        let key = e.local_key(self.doc_uid);
         self.add_revision(&path, e);
         let top = self.undo.top_undo_id();
-        self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len());
+        self.doc.audit.audit_state.link_last_revision(top, self.doc.audit.rev.len(), key);
     }
 
     fn ensure_deps_ready_or_bg(&mut self) {
@@ -7107,6 +7141,36 @@ impl SheetApp {
         self.ribbon_action(action, ctx);
         true
     }
+    // Include connected formula cells not already covered by a checked edit
+    // rectangle. Ordinary unprotected local edits only compute rewrites once.
+    fn preflight_formula_observers(
+        &mut self,
+        label: &str,
+        read: impl FnOnce(&sheetcore::Workbook) -> Vec<(usize, u32, u32)>,
+    ) -> bool {
+        if self.net.is_none()
+            && !self.doc.collab.room_lost
+            && self.wb.pivots.is_empty()
+            && self.wb.external_pivots.is_empty()
+            && self
+                .wb
+                .sheets
+                .iter()
+                .all(|s| s.protection.as_ref().is_none_or(|p| !p.sheet) && s.arrays.is_empty())
+        {
+            return true;
+        }
+        let keys = read(&self.wb);
+        for batch in keys.chunk_by(|a, b| a.0 == b.0) {
+            let mut req = crate::tx_exec::AccessRequirements::for_sheet(batch[0].0);
+            req.content_cells.extend(batch.iter().map(|&(_, r, c)| (r, c)));
+            if self.preflight_access(&req, label).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
     fn run_split(&mut self, dlg: &DataDlg) {
         // Even a rejected retry ends the previous request.
         let mut previous = std::mem::take(&mut self.dialogs.data.split_confirm);
@@ -7236,6 +7300,9 @@ impl SheetApp {
                 };
                 return;
             }
+        }
+        if !self.preflight_formula_observers("分列", |wb| split_paste.observer_cells(wb)) {
+            return;
         }
         let n = split_paste.report.width;
         match self.execute_sheet_paste_edit(split_paste.intent, &req, "分列", (si, dst_r1, dst_c1)) {
@@ -14405,7 +14472,8 @@ impl SheetApp {
                 .backup_center
                 .take_pre_slim_backup_outcome(self.doc_uid)
             {
-                let snap = outcome.is_ok().then(|| self.wb.clone());
+                let current = dlg.protects(self.backup_restore_version(), self.wb.path.as_deref());
+                let snap = (outcome.is_ok() && current).then(|| self.wb.clone());
                 dlg.on_pre_slim_backup_outcome(
                     outcome,
                     self.doc_uid,
@@ -14446,6 +14514,7 @@ impl SheetApp {
                     );
                 }
                 wb_slimmer::WbSlimmerEvent::RequestPreSlimBackup => {
+                    dlg.bind_pre_slim_source(self.backup_restore_version(), self.wb.path.as_deref());
                     let title = self.tab_title(self.workspace.active_tab);
                     let _ = self.app.backup_center.trigger_pre_slim_backup(
                         Some(ctx),
@@ -14458,6 +14527,14 @@ impl SheetApp {
                 }
                 wb_slimmer::WbSlimmerEvent::CancelPreSlimBackup => {
                     self.app.backup_center.clear_pre_slim_backup(self.doc_uid);
+                }
+                wb_slimmer::WbSlimmerEvent::CommitSlim { backup_receipt: Some(_), .. }
+                    if !dlg.protects(self.backup_restore_version(), self.wb.path.as_deref()) =>
+                {
+                    dlg.on_commit_failed(crate::i18n::pick(
+                        "备份后工作簿已切换或修改，请重新扫描后再瘦身",
+                        "The workbook changed after backup. Scan again before optimizing.",
+                    ).into());
                 }
                 wb_slimmer::WbSlimmerEvent::CommitSlim {
                     intent,
@@ -14484,7 +14561,7 @@ impl SheetApp {
                             before_bytes_ref,
                             before_is_exact_disk,
                             images_skipped_not_smaller,
-                            backup_receipt,
+                            backup_receipt: backup_receipt.map(|permit| permit.receipt),
                         });
                     }
                     Err(err) => {
@@ -19972,12 +20049,12 @@ impl small_dialogs::review_security::ReviewSecurityHost for SheetApp {
         &mut self,
         ui: &mut egui::Ui,
         jump: &mut Option<(String, u32, u32)>,
-        revert: &mut Option<usize>,
+        revert: &mut Option<(usize, sheetcore::revision::RevisionKey)>,
     ) {
         SheetApp::draw_unified_audit_panel(self, ui, jump, revert);
     }
-    fn reload_revisions(&mut self) {
-        SheetApp::reload_revisions(self);
+    fn finish_revision_revert(&mut self) {
+        self.app.revision_writer.flush();
     }
     fn commit_peer_eq_meta(
         &mut self,
@@ -21593,6 +21670,9 @@ impl doc_io::DocIoHost for SheetApp {
     ) {
         let _ = SheetApp::sync_external_links_meta(self, before, was_shared_only);
     }
+    fn on_first_source_path(&mut self, uid: u64, path: &std::path::Path) {
+        self.bind_first_saved_source(uid, path);
+    }
     fn forget_closed_doc_caches(&mut self, doc_uid: u64) {
         self.on_closed_doc_clear_ai(doc_uid);
         self.app.backup_center.forget_draft_id(doc_uid);
@@ -21767,6 +21847,14 @@ impl doc_io::DocIoHost for SheetApp {
 
     fn finish_pending_edit(&mut self) -> bool { SheetApp::finish_pending_edit(self) }
     fn finish_edit_for_close(&mut self) -> bool {
+        if self.has_shape_text_draft() {
+            self.status = i18n::pick(
+                "请先确认或取消正在编辑的形状文字。按 Ctrl+Enter 确认，按 Esc 取消",
+                "Finish editing the shape text first. Press Ctrl+Enter to apply it or Esc to cancel",
+            )
+            .into();
+            return false;
+        }
         !self.editing.as_ref().is_some_and(|ed| ed.ime_composing)
             && self.finish_pending_edit()
     }
@@ -21788,6 +21876,7 @@ impl doc_io::DocIoHost for SheetApp {
     fn workbook_draft_window(&self, doc: Option<u64>) -> Option<egui::ViewportId> {
         SheetApp::workbook_draft_window(self, doc)
     }
+    fn has_shape_text_draft(&self) -> bool { SheetApp::has_shape_text_draft(self) }
     fn tab_has_queued_edits(&self, idx: usize) -> bool { SheetApp::tab_has_queued_edits(self, idx) }
     fn grid_cell_at_pos(&self, pos: egui::Pos2) -> Option<(u32, u32)> { SheetApp::grid_cell_at_pos(self, pos) }
     fn insert_cell_image_files_at(&mut self, paths: &[PathBuf], anchor: (u32, u32)) {

@@ -1102,6 +1102,40 @@ impl PortableStructuralUndoDelta {
         Ok(out)
     }
 
+    fn capture_merge_diff(b_sh: &Sheet, r_sh: &Sheet, out: &mut Self) {
+        if b_sh.merges != r_sh.merges {
+            let b_set: BTreeSet<Rect> = b_sh.merges.iter().copied().collect();
+            let r_set: BTreeSet<Rect> = r_sh.merges.iter().copied().collect();
+            for &m in r_set.difference(&b_set) {
+                out.merge_deltas.push((m, false));
+            }
+            for &m in b_set.difference(&r_set) {
+                out.merge_deltas.push((m, true));
+            }
+            out.merges = Some(b_sh.merges.to_vec());
+        }
+    }
+
+    fn capture_pivot_diff(before: &Workbook, reconstructed: &Workbook, out: &mut Self) {
+        let pivots_differ = before.pivots_removed_parts != reconstructed.pivots_removed_parts
+            || before.pivot_shifts != reconstructed.pivot_shifts
+            || before.pivots.len() != reconstructed.pivots.len()
+            || crate::pivot_sync::pivots_digest(before)
+                != crate::pivot_sync::pivots_digest(reconstructed);
+        if pivots_differ {
+            out.pivots = Some(Box::new(PortablePivotsUndo {
+                models: before
+                    .pivots
+                    .iter()
+                    .map(|p| PortablePivotModel::from_model(p, before))
+                    .collect(),
+                removed_parts: before.pivots_removed_parts.clone(),
+                shifts: before.pivot_shifts.clone(),
+                removed_after: None,
+            }));
+        }
+    }
+
     fn capture_metadata(
         sheet: usize,
         before: &Workbook,
@@ -1266,17 +1300,7 @@ impl PortableStructuralUndoDelta {
         }
 
         // 4. Merges, CF, DV, Tables, AutoFilter, Freeze, Page, Arrays, Scenarios, ProtectedRanges.
-        if b_sh.merges != r_sh.merges {
-            let b_set: BTreeSet<Rect> = b_sh.merges.iter().copied().collect();
-            let r_set: BTreeSet<Rect> = r_sh.merges.iter().copied().collect();
-            for &m in r_set.difference(&b_set) {
-                out.merge_deltas.push((m, false));
-            }
-            for &m in b_set.difference(&r_set) {
-                out.merge_deltas.push((m, true));
-            }
-            out.merges = Some(b_sh.merges.to_vec());
-        }
+        Self::capture_merge_diff(b_sh, r_sh, out);
         for (si, (bs, rs)) in before.sheets.iter().zip(&reconstructed.sheets).enumerate() {
             if bs.cf != rs.cf {
                 out.cf.push((si, bs.cf.clone()));
@@ -1385,23 +1409,7 @@ impl PortableStructuralUndoDelta {
                 out.sources.push((bs.name.clone(), SourceGeometry::read(bs)));
             }
         }
-        let pivots_differ = before.pivots_removed_parts != reconstructed.pivots_removed_parts
-            || before.pivot_shifts != reconstructed.pivot_shifts
-            || before.pivots.len() != reconstructed.pivots.len()
-            || crate::pivot_sync::pivots_digest(before)
-                != crate::pivot_sync::pivots_digest(reconstructed);
-        if pivots_differ {
-            out.pivots = Some(Box::new(PortablePivotsUndo {
-                models: before
-                    .pivots
-                    .iter()
-                    .map(|p| PortablePivotModel::from_model(p, before))
-                    .collect(),
-                removed_parts: before.pivots_removed_parts.clone(),
-                shifts: before.pivot_shifts.clone(),
-                removed_after: None,
-            }));
-        }
+        Self::capture_pivot_diff(before, reconstructed, out);
         if before.biff8_source.is_some() && before.biff8_row_ops != reconstructed.biff8_row_ops {
             let (rows, cols) = crate::model::split_axis_ops(&before.biff8_row_ops);
             out.biff8_row_ops = Some(rows);
@@ -2442,6 +2450,182 @@ fn needs_cell_eval_for_filters(sh: &Sheet, op: &Structural) -> bool {
                 (at..at.saturating_add(n).min(MAX_COLS)).any(|col| f.has_col(col))
             })
     )
+}
+
+impl PortableStructuralUndoDelta {
+    // Axis v2. Only inherent inverse losses are transmitted. In particular we
+    // never serialize an entire shifted grid, styles, or formula cache values.
+    pub(crate) fn capture_axis_inverse(
+        wb: &Workbook,
+        si: usize,
+        mv: crate::refs::AxisMove,
+    ) -> Result<Option<Arc<Self>>, String> {
+        const CAP: &str = "关联引用或对象的还原记录超过协作上限，未移动行列";
+        let target = &wb.sheets[si];
+        let mut out = Self::default();
+        let mut bytes = 0usize;
+        let tx = CoordTransform::from_raw_axis_move(si, mv);
+        for (index, sh) in wb.sheets.iter().enumerate() {
+            if !sh.has_formulas() {
+                continue;
+            }
+            let mut one = |(k, view): (CellRef, CellView<'_>)| -> Result<(), String> {
+                let Some(fr) = view.formula_ref() else {
+                    return Ok(());
+                };
+                let text = fr.as_cow();
+                let after = mv.rewrite(&text, &target.name, &sh.name);
+                // Even when forward left an enclosing range unchanged, the
+                // shorter inverse may split that range. Check both directions.
+                let reconstructed = mv.inverse().rewrite(&after, &target.name, &sh.name);
+                if reconstructed == text.as_ref() {
+                    return Ok(());
+                }
+                bytes = bytes.saturating_add(text.len()).saturating_add(after.len());
+                if bytes > MAX_ROOM_TX_WIRE_JSON_BYTES
+                    || out.formula_guards.len() >= MAX_STRUCTURAL_UNDO_CELLS
+                {
+                    return Err(CAP.into());
+                }
+                let (after_row, after_col) = if index == si {
+                    tx.map_cell(k.row, k.col).ok_or_else(|| CAP.to_owned())?
+                } else {
+                    (k.row, k.col)
+                };
+                out.formula_guards.push(FormulaGuard {
+                    sheet: index,
+                    before_row: k.row,
+                    before_col: k.col,
+                    after_row,
+                    after_col,
+                    before: ShiftValue { value: ValueWire::Empty, formula: Some(text.into_owned()) },
+                    after: ShiftValue { value: ValueWire::Empty, formula: Some(after) },
+                });
+                Ok(())
+            };
+            if index == si {
+                sh.formula_cells().try_for_each(&mut one)?;
+            } else {
+                sh.foreign_formula_cells(&target.name).try_for_each(&mut one)?;
+            }
+        }
+        out.formula_guards.sort_unstable_by_key(|g| (g.sheet, g.before_row, g.before_col));
+        // The original book is only read by capture_metadata. Never fork its cell store.
+        let mut after = build_metadata_shell_workbook(wb, si);
+        let project = |shell: &mut Workbook, shift: crate::refs::AxisMove| {
+            let tx = CoordTransform::from_raw_axis_move(si, shift);
+            shell.sheets[si].move_axis_inner(shift, false);
+            crate::participant::CoordParticipant::apply_all_workbook_refs(shell, &tx);
+        };
+        project(&mut after, mv);
+        let mut back = after.clone();
+        project(&mut back, mv.inverse());
+        // Other objects keep their geometric inverse. A chart or a picture beside the data
+        // spans many rows, so refusing whatever splits one would refuse ordinary moves.
+        Self::capture_merge_diff(target, &back.sheets[si], &mut out);
+        Self::capture_pivot_diff(wb, &back, &mut out);
+        drop(back);
+        if out.merge_deltas.is_empty() {
+            out.merges = None;
+        }
+        if out == Self::default() {
+            return Ok(None);
+        }
+        out.capture_post_op_meta_digests(si, &after);
+        if !out.wire_valid(wb.sheets.len(), 0) || !json_fits_limit(&out, MAX_ROOM_TX_WIRE_JSON_BYTES) {
+            return Err(CAP.into());
+        }
+        Ok(Some(Arc::new(out)))
+    }
+
+    /// A permutation cannot introduce restored grid cells, styles, or out-of-band metadata.
+    pub(crate) fn only_axis_repairs(&self) -> bool {
+        self.merges.is_some() == !self.merge_deltas.is_empty()
+            && self.pivots.as_ref().is_none_or(|p| p.removed_after.is_some())
+            && self.post_op_meta_digests.is_some() == (self.merges.is_some() || self.pivots.is_some())
+            && self.restored_cells.is_empty()
+            && self.notes.is_empty()
+            && self.threads.is_empty()
+            && self.rich.is_empty()
+            && self.hyperlinks.is_empty()
+            && self.ignored_errors.is_empty()
+            && self.declared_dynamic.is_empty()
+            && self.row_sizes.is_empty()
+            && self.col_sizes.is_empty()
+            && self.row_styles.is_empty()
+            && self.col_styles.is_empty()
+            && self.row_style_spans.is_empty()
+            && self.col_style_spans.is_empty()
+            && self.hidden_rows.is_none()
+            && self.auto_row_heights.is_none()
+            && self.hidden_rows_user.is_none()
+            && self.hidden_cols.is_none()
+            && self.row_levels.is_empty()
+            && self.col_levels.is_empty()
+            && self.outline_summary_below.is_none()
+            && self.cf.is_empty()
+            && self.dv.is_empty()
+            && self.tables.is_none()
+            && self.filter.is_none()
+            && self.freeze.is_none()
+            && self.page.is_none()
+            && self.arrays.is_none()
+            && self.scenarios.is_none()
+            && self.protected_ranges.is_none()
+            && self.sparklines.is_empty()
+            && self.charts.is_empty()
+            && self.pictures.is_empty()
+            && self.picture_placements.is_empty()
+            && self.textboxes.is_empty()
+            && self.textbox_links.is_empty()
+            && self.foreign_anchors.is_empty()
+            && self.display_shapes.is_empty()
+            && self.names.is_none()
+            && self.sources.is_empty()
+            && self.biff8_row_ops.is_none()
+            && self.biff8_col_ops.is_empty()
+    }
+
+    /// Only after validating that both payloads have the axis shape below.
+    pub(crate) fn same_axis_repair(&self, live: &Self) -> bool {
+        if self.formula_guards != live.formula_guards
+            || self.merge_deltas != live.merge_deltas
+            || self.merges != live.merges
+            || self.post_op_meta_digests != live.post_op_meta_digests
+        {
+            return false;
+        }
+        let definition = |model: &PortablePivotModel| {
+            let mut def = model.clone();
+            def.clear_save_bookkeeping();
+            def
+        };
+        match (&self.pivots, &live.pivots) {
+            (Some(a), Some(b)) => {
+                a.models.len() == b.models.len()
+                    && a.models.iter().zip(&b.models).all(|(a, b)| a == b || definition(a) == definition(b))
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn axis_restore(&self, wb: &mut Workbook, sheet: usize) {
+        // Narrow dispatch only. Never apply other structural slots of a
+        // portable deletion delta to a permutation.
+        if let Some(intervals) = self.merges.as_ref() {
+            let sh = &mut wb.sheets[sheet];
+            sh.merges = intervals.clone().into();
+            sh.merges_dirty = true;
+        }
+        if let Some(pivots) = &self.pivots {
+            pivots.restore(wb);
+        }
+        for g in &self.formula_guards {
+            let text = g.before.formula.as_deref().expect("validated axis guard");
+            wb.sheets[g.sheet].set_formula_in_place(g.before_row, g.before_col, text.into());
+        }
+    }
 }
 
 /// Build a tiny cell-less, style-less metadata shell carrying all 15 non-cell
@@ -4003,6 +4187,22 @@ impl AxisStructuralPatch {
             .collect()
     }
 
+    /// Revalidate only sparse attachments when the host already checked the
+    /// grid on the same version. A replacement can leave the key count constant.
+    pub fn deletion_attributes_match(&self, wb: &Workbook, forward: bool) -> bool {
+        let Some(sh) = wb.sheets.get(self.sheet) else { return false };
+        let (row, at, count) = match self.effective_structural(forward) {
+            Structural::DeleteRows { at, n } => (true, at, n),
+            Structural::DeleteCols { at, n } => (false, at, n),
+            _ => return true,
+        };
+        let prior = forward.then_some(&self.undo);
+        deletion_attributes_match(sh, self.sheet, prior, |r, c| {
+            let pos = if row { r } else { c };
+            pos >= at && pos - at < count
+        })
+    }
+
     /// Check CAS preconditions on `wb` for Forward/Redo (`forward == true`) or Undo (`forward == false`).
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
         if self.check_protection_and_conflicts(wb, forward).is_err() {
@@ -4096,18 +4296,9 @@ impl AxisStructuralPatch {
                 ) {
                     return false;
                 }
-                let in_rect =
-                    |r: u32, c: u32| r >= rect.0 && r <= rect.2 && c >= rect.1 && c <= rect.3;
-                if sh.notes.keys().any(|k| in_rect(k.row, k.col))
-                    || sh.threads.keys().any(|k| in_rect(k.row, k.col))
-                    || sh.rich.keys().any(|&(r, c)| in_rect(r, c))
-                    || sh.hyperlinks.keys().any(|&(r, c)| in_rect(r, c))
-                {
-                    return false;
-                }
             }
         }
-        true
+        self.deletion_attributes_match(wb, forward)
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
@@ -4364,6 +4555,61 @@ fn check_structural_pivot_and_array_conflicts(
         return Err("不能更改数组公式的一部分".into());
     }
     Ok(())
+}
+
+/// A delete discards the anchor records in these coordinates. Inverse
+/// insertion reconstructs no records on blank rows; the positive entries
+/// of the portable delta are therefore exactly those expected at those anchors.
+/// Count the live keys too: checking only a changed or missing original record
+/// cannot detect an entirely new note.
+fn deletion_attributes_match(
+    sh: &Sheet,
+    si: usize,
+    expected: Option<&PortableStructuralUndoDelta>,
+    inside: impl Fn(u32, u32) -> bool,
+) -> bool {
+    let mut notes = 0;
+    let mut threads = 0;
+    let mut rich = 0;
+    let mut links = 0;
+    if let Some(delta) = expected {
+        for &((r, c), ref old) in &delta.notes {
+            if inside(r, c) {
+                if sh.notes.get(&CellRef::new(r, c)) != old.as_ref() {
+                    return false;
+                }
+                notes += usize::from(old.is_some());
+            }
+        }
+        for &((r, c), ref old) in &delta.threads {
+            if inside(r, c) {
+                if sh.threads.get(&CellRef::new(r, c)) != old.as_ref() {
+                    return false;
+                }
+                threads += usize::from(old.is_some());
+            }
+        }
+        for &((r, c), ref old) in &delta.rich {
+            if inside(r, c) {
+                if sh.rich.get(&(r, c)) != old.as_ref() {
+                    return false;
+                }
+                rich += usize::from(old.is_some());
+            }
+        }
+        for &(s, (r, c), ref old) in &delta.hyperlinks {
+            if si == s && inside(r, c) {
+                if sh.hyperlinks.get(&(r, c)) != old.as_ref() {
+                    return false;
+                }
+                links += usize::from(old.is_some());
+            }
+        }
+    }
+    sh.notes.keys().filter(|k| inside(k.row, k.col)).count() == notes
+        && sh.threads.keys().filter(|k| inside(k.row, k.col)).count() == threads
+        && sh.rich.keys().filter(|&&(r, c)| inside(r, c)).count() == rich
+        && sh.hyperlinks.keys().filter(|&&(r, c)| inside(r, c)).count() == links
 }
 
 fn slice_cells_match_expected(
@@ -5118,12 +5364,44 @@ impl SubtotalPatch {
         Ok(())
     }
 
-    fn forward_plan_matches(&self, fresh: &Self) -> bool {
+    /// Compare what the original transaction removed, not just what
+    /// re-running the command today would insert. Deltas are sorted by
+    /// sheet and cell when prepared. Palette indices are local to a patch.
+    fn deleted_inputs_match(&self, fresh: &Self) -> bool {
+        if self.delete_intervals.is_empty() { return true; }
+        let discarded = |cell: &&PortableAxisCell| {
+            cell.sheet == self.sheet && self.deletes_row(cell.row)
+        };
+        let mut expected = self.undo.restored_cells.iter().filter(discarded);
+        let mut live = fresh.undo.restored_cells.iter().filter(discarded);
+        loop {
+            match (expected.next(), live.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if (a.row, a.col) == (b.row, b.col)
+                    && a.value.formula == b.value.formula
+                    && (a.value.formula.is_some() || a.value.value == b.value.value)
+                    && a.style_idx.and_then(|i| self.style_palette.get(i as usize))
+                        == b.style_idx.and_then(|i| fresh.style_palette.get(i as usize)) => {}
+                _ => return false,
+            }
+        }
+    }
+
+    fn deletes_row(&self, r: u32) -> bool {
+        let i = self.delete_intervals.partition_point(|&(_, hi)| hi < r);
+        self.delete_intervals.get(i).is_some_and(|&(lo, _)| lo <= r)
+    }
+
+    fn forward_plan_matches(&self, fresh: &Self, wb: &Workbook) -> bool {
         if fresh.delete_intervals != self.delete_intervals
             || fresh.insert_positions != self.insert_positions
             || fresh.after_row_levels != self.after_row_levels
             || fresh.after_row_breaks != self.after_row_breaks
             || fresh.written_cells.len() != self.written_cells.len()
+            || !self.deleted_inputs_match(fresh)
+            || (!self.delete_intervals.is_empty()
+                && !deletion_attributes_match(&wb.sheets[self.sheet], self.sheet, Some(&self.undo),
+                                              |r, _| self.deletes_row(r)))
         {
             return false;
         }
@@ -5159,7 +5437,7 @@ impl SubtotalPatch {
             let Ok(fresh) = Self::prepare(wb, &self.intent) else {
                 return false;
             };
-            self.forward_plan_matches(&fresh)
+            self.forward_plan_matches(&fresh, wb)
         } else {
             // Undo CAS: verify every inserted subtotal row still contains ONLY our `written_cells`
             // (so deleting those rows never wipes a collaborator's edits inside a subtotal row!).
@@ -5201,7 +5479,7 @@ impl SubtotalPatch {
             return None;
         }
         let fresh = Self::prepare(wb, &self.intent).ok()?;
-        self.forward_plan_matches(&fresh).then_some(fresh)
+        self.forward_plan_matches(&fresh, wb).then_some(fresh)
     }
 
     pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {

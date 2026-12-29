@@ -151,7 +151,10 @@ struct Preview {
     plan: Result<Arc<PayslipPlan>, String>,
 }
 
+type OutputKey = (PlanKey, PayslipTarget, Option<PathBuf>, String, bool, bool);
+
 pub(super) struct PayslipPanel {
+    question: super::snapshot::SnapshotQuestion<OutputKey>,
     pub source: u64,
     active: (u32, u32),
     info: Option<(SourceStamp, Option<SourceInfo>)>,
@@ -218,6 +221,7 @@ impl PayslipPanel {
             planning: None,
             job: None,
             finished: None,
+            question: super::snapshot::SnapshotQuestion::new(),
             error: String::new(),
             #[cfg(test)]
             work: (0, 0),
@@ -623,7 +627,31 @@ impl PayslipPanel {
         }
     }
 
+    pub(super) fn clear_snapshot(&mut self) {
+        self.question.clear();
+    }
+
+    pub(super) fn review_snapshot(
+        &mut self, owner: (u64, u64), view: &SplitView<'_>,
+    ) -> Result<(), String> {
+        if let Err(error) = self.blocker(view) {
+            self.clear_snapshot();
+            return Err(error);
+        }
+        let preview = self.preview.as_ref().ok_or("请等待预览完成")?;
+        let example = preview.plan.as_ref().ok()
+            .and_then(|plan| plan.snapshot_example.clone());
+        self.question.check(owner, example, || (
+            preview.key.clone(), self.target, self.folder.clone(), self.sheet_name.clone(),
+            view.room, self.plaintext_files,
+        ))
+    }
+
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> PayslipEvent {
+        if let Some(accept) = self.question.render(ui) {
+            self.error.clear();
+            return if accept { PayslipEvent::Start } else { PayslipEvent::None };
+        }
         let running = self.job.is_some();
         let mut event = PayslipEvent::None;
         let chrome_h = 190.0_f32

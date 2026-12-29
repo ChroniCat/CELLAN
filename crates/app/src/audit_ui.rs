@@ -57,6 +57,8 @@ pub(crate) struct PendingStep {
     pub cancelled: bool,
     /// 对应的编辑记录（绝对序号，首尾），供面板提供「撤回」
     pub revisions: Option<(usize, usize)>,
+    // Stable if the background open worker prepends persisted rows.
+    revision_key: Option<sheetcore::revision::RevisionKey>,
     pub step: sheetcore::audit_ops::OpStep,
 }
 
@@ -1667,20 +1669,24 @@ impl DocAuditState {
                     step.detail = step.summary();
                     step.area = None;
                     step.merged = 1;
-                    PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, revisions: None, step }
+                    PendingStep { seq, undo_id: None, sheet_id: 0, cancelled: false, revisions: None, revision_key: None, step }
                 }),
             );
         }
         let seq = self.alloc_seq();
-        self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, revisions: None, step });
+        self.pending_steps.push(PendingStep { seq, undo_id, sheet_id, cancelled, revisions: None, revision_key: None, step });
     }
 
     /// 把刚写入的编辑记录与对应步骤关联。`rev_len` 为写入后的记录条数。
-    pub(crate) fn link_last_revision(&mut self, undo_id: Option<u64>, rev_len: usize) {
+    pub(crate) fn link_last_revision(
+        &mut self, undo_id: Option<u64>, rev_len: usize,
+        key: Option<sheetcore::revision::RevisionKey>,
+    ) {
         let at = self.rev_dropped + rev_len.saturating_sub(1);
         if undo_id.is_some()
             && let Some(s) = self.pending_steps.last_mut().filter(|s| s.undo_id == undo_id)
         {
+            s.revision_key = if s.revisions.is_none() { key } else { None };
             s.revisions = Some((s.revisions.map_or(at, |(a, _)| a), at));
         }
     }
@@ -5053,6 +5059,112 @@ impl SheetApp {
     // 统一面板数据模型与 UI 渲染：状态栏徽章、Backstage、单页融合记录窗口、Blame 溯源弹窗
     // -----------------------------------------------------------------------
 
+    /// Only update live pointers after the exact axis operation has been accepted.
+    pub(crate) fn follow_revision_axis(
+        &mut self,
+        si: usize,
+        (identity, before): (u64, u64),
+        op: &sheetcore::structural::Structural,
+    ) {
+        let Some(sh) = self.wb.sheets.get(si) else {
+            return;
+        };
+        if sh.identity != identity || before == sh.coordinate_revision() {
+            return;
+        }
+        let after = sh.coordinate_revision();
+        let owner = self.doc_uid;
+        for entry in &mut self.doc.audit.rev {
+            if entry.local_key(owner).is_some() {
+                entry.follow_axis(identity, before, after, op);
+            }
+        }
+    }
+
+    fn revision_unavailable(row: &mut UnifiedAuditRow, e: &sheetcore::revision::Entry) {
+        use crate::i18n::pick;
+        let reason = if e.total.is_some_and(|total| total > e.cells.len()) {
+            pick(
+                "这里只保留了部分单元格，不能按样本撤回整步。",
+                "Only a sample was recorded. Use Undo for the full step.",
+            )
+        } else if e.total.is_none() {
+            pick(
+                "旧记录缺少完整数量及逐格所属工作表，只能查看原地址。",
+                "Legacy entry without full count or sheet identities. Original address only.",
+            )
+        } else if e.live.is_none() {
+            pick(
+                "未保留本次会话的完整目标，只能查看记录中的原地址。",
+                "Full live targets unavailable. Original address only.",
+            )
+        } else {
+            pick(
+                "无法确认此次编辑的当前位置，已停用撤回。",
+                "The current location cannot be established. Revert is disabled.",
+            )
+        };
+        row.hover_tip = format!("{} {}", row.hover_tip, reason).into();
+    }
+
+    fn attach_revision_address(&self, row: &mut UnifiedAuditRow, idx: usize) {
+        row.revert_rev_idx = None;
+        row.local_key = None;
+        let Some(entry) = self.doc.audit.rev.get(idx) else {
+            row.jump = None;
+            return;
+        };
+        let Some(key) = entry.local_key(self.doc_uid) else {
+            // Retain historical address navigation after reopening, clearly labeled
+            // as such. A pending row has to prove its current address instead.
+            if row.pending {
+                row.jump = None;
+            }
+            if !entry.cells.is_empty() {
+                Self::revision_unavailable(row, entry);
+            }
+            return;
+        };
+        row.jump = None;
+        let Some(targets) = entry.targets(&self.wb, key) else {
+            Self::revision_unavailable(row, entry);
+            return;
+        };
+        let Some(anchor) = targets.first() else {
+            return;
+        };
+        let name = &self.wb.sheets[anchor.sheet].name;
+        let mut bounds = (anchor.row, anchor.col, anchor.row, anchor.col);
+        let mut many = false;
+        for t in &targets {
+            if t.sheet != anchor.sheet {
+                many = true;
+                continue;
+            }
+            bounds.0 = bounds.0.min(t.row);
+            bounds.1 = bounds.1.min(t.col);
+            bounds.2 = bounds.2.max(t.row);
+            bounds.3 = bounds.3.max(t.col);
+        }
+        let (r, c, b, d) = bounds;
+        let mut loc = format!("{}!{}{}", name, sheetcore::model::col_label(c), r + 1);
+        if (b, d) != (r, c) {
+            loc += &format!(":{}{}", sheetcore::model::col_label(d), b + 1);
+        }
+        if many {
+            loc += crate::i18n::pick(" 等多张工作表", " and other sheets");
+        }
+        if row.location != loc {
+            row.search_haystack.push(' ');
+            row.search_haystack.push_str(&loc.to_lowercase());
+        }
+        row.location = loc;
+        row.sheet = name.clone();
+        row.jump = Some((name.clone(), anchor.row, anchor.col));
+        row.revert_rev_idx = Some(idx);
+        row.local_key = Some(key);
+    }
+
     /// 「操作记录」视图的全部行（最新在前）。
     pub(crate) fn build_operation_rows(&self) -> Vec<UnifiedAuditRow> {
         let state = &self.doc.audit.audit_state;
@@ -5061,22 +5173,45 @@ impl SheetApp {
         let first = if self.wb.audit.log.is_some() { saved } else { 0 };
         let mut linked: std::collections::HashSet<usize> = Default::default();
         let mut rows: Vec<UnifiedAuditRow> = Vec::new();
+        let slots: std::collections::HashMap<_, _> = self.doc.audit.rev.iter().enumerate()
+            .filter_map(|(i, e)| Some((e.local_key(self.doc_uid)?, i))).collect();
         for s in state.pending_steps.iter().rev() {
             // 记录超过上限被丢弃后，绝对序号可能已不在列表中。
             let local = |at: usize| at.checked_sub(state.rev_dropped);
-            if let Some((a, b)) = s.revisions
+            let bound = s.revision_key.and_then(|key| slots.get(&key).copied());
+            if let Some(i) = bound {
+                linked.insert(i);
+            } else if s.revision_key.is_none() && let Some((a, b)) = s.revisions
                 && let Some(end) = local(b)
             {
                 linked.extend(local(a).unwrap_or(0)..=end);
             }
-            // 一步对应多条记录时只撤其中一条不完整，请用逐格明细或撤销。
-            let revertible = s.revisions.filter(|(a, b)| a == b && !s.cancelled).and_then(|(a, _)| local(a));
-            let revertible = revertible.filter(|&i| {
-                self.doc.audit.rev.get(i).is_some_and(|e| !e.remote && !e.cells.is_empty())
-            });
-            let sheet = self.wb.sheets.iter().find(|sh| sh.identity == s.sheet_id);
-            let sheet = sheet.map_or(s.step.sheet_name.as_str(), |sh| sh.name.as_str());
-            rows.push(audit_view::pending_step_row(s, sheet, revertible));
+            let owner = self.wb.sheets.iter().find(|sh| sh.identity == s.sheet_id);
+            let sheet = owner.map_or(s.step.sheet_name.as_str(), |sh| sh.name.as_str());
+            let mut row = audit_view::pending_step_row(s, sheet, None);
+            // The absolute ordinal is a display aid, never a write credential.
+            if let Some(idx) = bound.filter(|_| !s.cancelled) {
+                self.attach_revision_address(&mut row, idx);
+            } else if let Some((a,b)) = s.revisions {
+                if a == b && let Some(i) = local(a) && let Some(e) = self.doc.audit.rev.get(i)
+                    && s.revision_key.is_none() && !s.cancelled && !e.remote
+                {
+                    Self::revision_unavailable(&mut row, e);
+                }
+                // Evicted steps retain their own location, even if the local log
+                // sample can no longer be undone. Resolve it on its original sheet.
+                row.jump = owner.and_then(|sh| {
+                    let (_, mut r, mut c) = row.jump.take()?;
+                    let split = state.pending_structural_ops.partition_point(|op| op.seq <= s.seq);
+                    for op in &state.pending_structural_ops[split..] {
+                        if op.sheet_id == s.sheet_id {
+                            (r,c) = sheetcore::sync::shift_structural_coord(r,c,&op.op)?;
+                        }
+                    }
+                    Some((sh.name.clone(), r, c))
+                });
+            }
+            rows.push(row);
         }
         for idx in (first..self.doc.audit.rev.len()).rev() {
             // 已登记为操作步骤的不重复列出。
@@ -5140,7 +5275,7 @@ impl SheetApp {
             action, loc, detail, user_name, e.note
         )
         .to_lowercase();
-        UnifiedAuditRow {
+        let mut row = UnifiedAuditRow {
             ts_ms: e.ts,
             kind: e.label.clone(),
             sheet: e.sheet.clone(),
@@ -5165,12 +5300,17 @@ impl SheetApp {
             jump,
             detail,
             hover_tip,
-            revert_rev_idx: (!e.remote && !e.cells.is_empty()).then_some(idx),
+            local_key: None,
+            revert_rev_idx: None,
             badge_text: Some(if pending { crate::i18n::pick("待保存", "Pending") } else { crate::i18n::pick("本机记录", "Local") }.into()),
             badge_is_warn: false,
             search_haystack,
             ..UnifiedAuditRow::default()
+        };
+        if !e.remote {
+            self.attach_revision_address(&mut row, idx);
         }
+        row
     }
 
     /// 组装统一「编辑与防篡改记录」面板的展示行（最新在前）：
@@ -5206,6 +5346,12 @@ impl SheetApp {
     /// 把一条已签名记录当时的位置换算到当前工作簿：之后的插删行列会让数据换位。
     /// 数据已被删除或工作表已不存在时返回 `None`。
     pub(crate) fn resolve_audit_jump(&self, row: &UnifiedAuditRow) -> Option<(String, u32, u32)> {
+        if let Some(key) = row.local_key {
+            if self.doc_uid != key.owner { return None; }
+            let e = self.doc.audit.rev.get(row.revert_rev_idx?)?;
+            let t = *e.targets(&self.wb, key)?.first()?;
+            return Some((self.wb.sheets[t.sheet].name.clone(), t.row, t.col));
+        }
         let (name, r, c) = row.jump.clone()?;
         let (Some(seq), Some(slot), Some(log)) = (row.commit_seq, row.sheet_slot, self.wb.audit.log.as_ref())
         else {
@@ -5868,7 +6014,7 @@ impl SheetApp {
         &mut self,
         ui: &mut egui::Ui,
         jump: &mut Option<(String, u32, u32)>,
-        revert: &mut Option<usize>,
+        revert: &mut Option<(usize, sheetcore::revision::RevisionKey)>,
     ) {
         let pal = crate::theme::palette();
         let is_guest = self
@@ -6583,9 +6729,9 @@ impl SheetApp {
                                                         }
                                                     });
                                                     crate::dlg_col(ui, status_w, |ui| {
-                                                        if let Some(rev_idx) = row.revert_rev_idx {
+                                                        if let (Some(rev_idx), Some(key)) = (row.revert_rev_idx, row.local_key) {
                                                             if ui_kit::compact_button(ui, crate::i18n::pick("撤回", "Revert")).clicked() {
-                                                                *revert = Some(rev_idx);
+                                                                *revert = Some((rev_idx,key));
                                                             }
                                                         } else if let Some(ref btxt) = row.badge_text {
                                                             let col = if row.badge_is_warn {
@@ -7335,6 +7481,7 @@ pub(crate) fn push_commit_rows(
             jump: Some((sh.to_string(), ch.row, ch.col)),
             detail,
             hover_tip: hover_tip.clone(),
+            local_key: None,
             revert_rev_idx: None,
             badge_text: badge_text.clone(),
             badge_is_warn,
@@ -7374,6 +7521,7 @@ pub(crate) fn push_commit_rows(
             jump: None,
             detail,
             hover_tip: hover_tip.clone(),
+            local_key: None,
             revert_rev_idx: None,
             badge_text: badge_text.clone(),
             badge_is_warn: badge_is_warn || bo.kind.contains("缺口"),
@@ -7415,6 +7563,7 @@ pub(crate) fn push_commit_rows(
             jump: None,
             detail,
             hover_tip,
+            local_key: None,
             revert_rev_idx: None,
             badge_text,
             badge_is_warn,
@@ -7450,6 +7599,7 @@ pub(crate) struct UnifiedAuditRow {
     pub detail: String,
     pub hover_tip: Arc<str>,
     pub revert_rev_idx: Option<usize>,
+    pub local_key: Option<sheetcore::revision::RevisionKey>,
     pub badge_text: Option<String>,
     pub badge_is_warn: bool,
     pub search_haystack: String,
@@ -7478,6 +7628,7 @@ impl Default for UnifiedAuditRow {
             jump: None,
             detail: String::new(),
             hover_tip: "".into(),
+            local_key: None,
             revert_rev_idx: None,
             badge_text: None,
             badge_is_warn: false,
@@ -8526,7 +8677,8 @@ mod tests {
         // 2. 张三继续在会话内未保存修改 3 格 -> 待保存行自动并入同一列表，张三跃升至第一：张三(4) > 李四(3) > 王五(2)
         for r in 10..13u32 {
             let new_cell = Cell { value: Value::Number(f64::from(r)), formula: None };
-            app.doc.audit.rev.push(sheetcore::revision::Entry {
+            let mut entry = sheetcore::revision::Entry {
+                total: None, live: None,
                 ts: 1_700_000_040_000 + u64::from(r),
                 who: "张三".into(),
                 site: 0,
@@ -8542,7 +8694,9 @@ mod tests {
                     after_style: None,
                 }],
                 note: String::new(),
-            });
+            };
+            entry.bind_local(app.doc_uid, &app.wb, [(0,r,0)].into_iter(), 1);
+            app.doc.audit.rev.push(entry);
             app.wb.sheets[0].set(r, 0, new_cell);
         }
         app.wb.dirty = true;
@@ -8708,6 +8862,7 @@ mod tests {
                 formula: None,
             };
             sheetcore::revision::Entry {
+                total: None, live: None,
                 ts: 1_700_000_000_000 + i as u64 * 1000,
                 who: who.to_string(),
                 site: 0,

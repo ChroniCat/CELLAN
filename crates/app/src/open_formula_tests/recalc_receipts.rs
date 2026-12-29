@@ -733,3 +733,94 @@ fn f9_save_as_order_and_directory_controls_retain_the_original_source() {
     }
     save_interleave(Order::SaveFirst, true, false);
 }
+
+// 仅针对保留 BIFF8 包、不能无损重写相对来源的方案。
+
+#[test]
+fn saved_link_and_automatic_caches_keep_the_same_source_in_every_receipt_order() {
+    for order in [Order::NoF9, Order::SaveFirst, Order::F9First, Order::Together, Order::F9AfterSave] {
+        // Existing third switch also verifies unforced caches, without generating another test pack.
+        save_interleave(order, false, true);
+    }
+    save_interleave(Order::SaveFirst, true, true);
+}
+
+#[test]
+fn opening_an_invoice_never_substitutes_an_unrelated_source_with_the_same_name() {
+    use std::fs;
+    let env = TestEnv::new("m3-link-preserve-source");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (slot, nested) in [("peer", false), ("child", true)] {
+        let root = env.path(slot);
+        let a = root.join("A");
+        let b = root.join("B");
+        let other = if nested { b.join("imports") } else { b.clone() };
+        prices(&a,&other);
+        let original = a.join("prices.xlsx");
+        let decoy = other.join("prices.xlsx");
+        let source = a.join("invoice.xlsx");
+        let dest = b.join("copy.xlsx");
+        let source_before = fs::read(&source).unwrap();
+        let a_before = fs::read(&original).unwrap();
+        let other_before = fs::read(&decoy).unwrap();
+        let book = xlsx::load(&source).unwrap();
+        xlsx::save_atomic(&dest,&book).unwrap();
+        assert_saved_source(&dest,&original,"../A/prices.xlsx","raw copy",true);
+
+        // Two independent reads. The core exercise cannot change what the UI will read.
+        let mut private = xlsx::load(&dest).unwrap();
+        let (report, changed, skipped) = xlinks::refresh_auto_safe(&mut private);
+        let (mut app,ctx) = offline_open(&dest);
+        let opened = app.wb.clone();
+        app.sel = (2,0);
+        app.sel_end = app.sel;
+        frame(&mut app,&ctx,vec![Event::Text("7".into())]);
+        frame(&mut app,&ctx,vec![key(Key::Enter,true),key(Key::Enter,false)]);
+        assert_eq!(app.wb.sheet(0).value(2,0), Value::Number(7.));
+        frame(&mut app,&ctx,vec![key(Key::S,true),key(Key::S,false)]);
+        finish_save(&mut app,&ctx,&dest);
+        drop(app);
+        let (again,_) = offline_open(&dest);
+
+        eprintln!("{slot} auto ok={} changed={} skipped={} initial={:?}, reopen={:?}",
+            report.ok,changed.len(),skipped,opened.sheet(0).value(0,0),again.wb.sheet(0).value(0,0));
+        assert_eq!((report.ok,changed.len(),skipped),(0,0,1),"{slot}");
+        assert_eq!(private.links[0].cache.get(&(0,0,0)),Some(&Value::Number(418.)));
+        assert_source(&opened,&original,"fresh client",true);
+        assert_saved_source(&dest,&original,"../A/prices.xlsx","after edit",true);
+        assert_cache(&dest,&[("A1",418.),("A3",7.)]);
+        assert_source(&again.wb,&original,"reopened after Ctrl+S",true);
+        assert_eq!(again.wb.sheet(0).value(2,0), Value::Number(7.));
+        assert_eq!(fs::read(&source).unwrap(),source_before);
+        assert_eq!(fs::read(&original).unwrap(),a_before);
+        assert_eq!(fs::read(&decoy).unwrap(),other_before);
+    }
+}
+
+#[test]
+fn exact_relative_subdirectory_auto_refresh_updates_only_the_named_workbook() {
+    let env = TestEnv::new("m3-link-exact-source");
+    env.sc("SC_AUTO_SHARE","0");
+    let base=env.path("copies");
+    let orig=base.join("incoming");
+    prices(&orig,&base);
+    let invoice=base.join("report.xlsx");
+    let own=orig.join("prices.xlsx");
+    let source=orig.join("invoice.xlsx");
+    xlsx::save_atomic(&invoice,&xlsx::load(&source).unwrap()).unwrap();
+    use crate::test_env::FixtureSheets;
+    let mut next=Workbook::new_blank();
+    next.fixture_sheet_mut(0).name="Sheet1".into();
+    next.fixture_sheet_mut(0).set(0,0,number(731.));
+    xlsx::save_atomic(&own,&next).unwrap();
+    let mut package=xlsx::load(&invoice).unwrap();
+    assert_eq!(package.links[0].target,"incoming/prices.xlsx");
+    assert_eq!(package.sheet(0).value(0,0),Value::Number(418.));
+    let (report,changed,skipped)=xlinks::refresh_auto_safe(&mut package);
+    assert_eq!((report.ok,changed.len(),skipped),(1,1,0));
+    assert_eq!(package.links[0].cache.get(&(0,0,0)),Some(&Value::Number(731.)));
+    let (app,_ctx)=offline_open(&invoice);
+    assert_eq!(app.wb.sheet(0).value(0,0),Value::Number(731.));
+    assert_eq!(app.wb.links[0].cache.get(&(0,0,0)),Some(&Value::Number(731.)));
+    assert_cache(&invoice,&[("A1",418.)]); // opening has not saved the changed amount
+}

@@ -287,6 +287,18 @@ fn handshake_room_with_gen(
     conditional: bool,
     record_moves: bool,
 ) -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
+    handshake_room_with_axis(port, site, proto_gen, full_tx_overlay, conditional, record_moves, None)
+}
+
+fn handshake_room_with_axis(
+    port: u16,
+    site: u32,
+    proto_gen: u16,
+    full_tx_overlay: bool,
+    conditional: bool,
+    record_moves: bool,
+    axis: Option<u16>,
+) -> (BufReader<TcpStream>, TcpStream, sheetcore::wire::Session, serde_json::Value) {
     use serde_json::{json, Value};
     let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
     writer
@@ -333,6 +345,9 @@ fn handshake_room_with_gen(
     }
     if full_tx_overlay {
         hello["full_tx_overlay"] = json!(true);
+    }
+    if let Some(version) = axis {
+        hello["axis_structural_version"] = json!(version);
     }
     let mut w = writer;
     write_line(&mut w, &session.seal(&hello.to_string())).unwrap();
@@ -784,6 +799,133 @@ fn phase7_f2_direction_b_rejects_post_axis_permute_v0_overlay_from_legacy_host()
 
 
 #[test]
+fn m308_v1_inserted_borders_still_commit_and_rejoin_with_gen13_or_older_gen14() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{
+        room_tx::AxisStructuralPatch,
+        structural::Structural,
+        style::{Border, CellStyle},
+    };
+    let _env = crate::test_env::TestEnv::new("m308-v1-positive");
+    for generation in [13, 14] {
+        let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+        let mut wb = Workbook::new_blank();
+        let b = Border { style: 1, color: [11, 22, 33] };
+        let id = wb.styles.intern(CellStyle { border: [b; 4], ..Default::default() });
+        let sh = wb.fixture_sheet_mut(0);
+        for row in 0..2 {
+            sh.set(row, 0, Cell { value: Value::Number(4.), formula: None });
+            sh.set_style(row, 0, id);
+        }
+        let mut peer = sheetcore::sync::Peer::new(host.site);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: host.site,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let insert = Arc::new(RoomTxPatch::AxisStructural(
+            AxisStructuralPatch::prepare_with_inserted_borders(
+                &wb,
+                0,
+                Structural::InsertRows { at: 1, n: 1 },
+            )
+            .unwrap(),
+        ));
+        assert_eq!(insert.required_axis_version(), 1);
+        let (r, w, _, msg) = handshake_room_with_axis(port, 2, generation, true, true, true, Some(1));
+        assert_eq!(msg["t"], "Welcome", "{msg}");
+        wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+        assert!(host.supports_axis_version(1));
+        assert!(!host.supports_axis_version(2));
+        host.request_room_tx(887, CellShiftPhase::Forward, insert.clone()).unwrap();
+        let NetEvent::CheckRoomTx { reply, .. } =
+            wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+        else {
+            unreachable!()
+        };
+        reply.send(Ok(insert.clone())).unwrap();
+        let NetEvent::RoomTxCommitted { seq, .. } =
+            wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 887, .. }))
+        else {
+            unreachable!()
+        };
+        assert!(insert.apply_committed(&mut wb, true));
+        host.ack_room_tx(seq);
+        host.finish_structure();
+        drop((r, w));
+        wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+        // Only v1 reached commit. The journal retains v1, not the host maximum.
+        let (_, _, _, reply) = handshake_room_with_axis(port, 3, generation, true, true, true, None);
+        assert_eq!(reply["t"], "Denied", "{reply}");
+        // The commit made the prepared snapshot stale, so the host asks its client for one.
+        let rejoin = std::thread::spawn(move || {
+            handshake_room_with_axis(port, 4, generation, true, true, true, Some(1))
+        });
+        send_overlay(&host, &wb);
+        let (_, _, _, reply) = rejoin.join().unwrap();
+        assert_eq!(reply["t"], "Welcome", "{reply}");
+    }
+}
+
+#[test]
+fn m308_guest_refuses_v2_before_filling_any_request_slot() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{refs::Axis, room_tx::AxisPermutePatch};
+    let _env = crate::test_env::TestEnv::new("m308-guest-local");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let mut wb = Workbook::new_blank();
+    wb.fixture_sheet_mut(0).set(
+        0,
+        3,
+        Cell { value: Value::Number(0.), formula: Some("=SUM(A2:A3)".into()) },
+    );
+    let mut peer = sheetcore::sync::Peer::new(host.site);
+    peer.seed_workbook(&wb);
+    host.seed_snapshot(
+        &peer,
+        &wb,
+        Cursor {
+            site: host.site,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    let guest =
+        join(2, "Guest".into(), "doc".into(), &format!("127.0.0.1:{port}"), "test-pw".into()).unwrap();
+    wait_event(&guest, |e| matches!(e, NetEvent::SnapshotDone));
+    let p = Arc::new(RoomTxPatch::AxisPermute(
+        AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 2, 1, 11).unwrap(),
+    ));
+    assert_eq!(p.required_axis_version(), 2);
+    assert!(guest.supports_axis_version(2));
+    // Inject only the negotiated v1 outcome. This is a prequeue branch test,
+    // not evidence of a previous executable having joined the room.
+    guest.axis_wire_cap.store(1, Ordering::Release);
+    for phase in [CellShiftPhase::Forward, CellShiftPhase::Undo, CellShiftPhase::Redo] {
+        let msg = guest.request_room_tx(704, phase, p.clone()).unwrap_err();
+        assert_eq!(msg, AXIS_INVERSE_NEEDS_UPGRADE);
+        assert!(guest.supports_inserted_borders());
+        assert!(!guest.pending_structure());
+        assert!(lock_unpoison(&guest.room_tx_pending).is_none());
+    }
+}
+
+#[test]
 fn inserted_borders_gate_legacy_gen9_before_commit_and_on_late_join() {
     use sheetcore::{room_tx::AxisStructuralPatch, structural::Structural, style::{Border, CellStyle}};
     let _env = crate::test_env::TestEnv::new("axis-border-version-roster");
@@ -1095,4 +1237,155 @@ fn guarded_reorder_requires_capable_room_members_before_writing_or_joining() {
     wait_event(&host,|e|matches!(e,NetEvent::RoomTxCommitted{id:41,..}));
     let (_,_,_,message) = handshake_room_with_features(port,3,true,false);
     assert_eq!(message["t"],"Denied");
+}
+
+#[test]
+fn m308_mixed_axis_rooms_recheck_before_commit_and_remember_undo_version() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{
+        refs::Axis,
+        room_tx::{AxisPermutePatch, RoomTxPatch},
+    };
+    let _env = crate::test_env::TestEnv::new("m308-axis-mixed");
+    for old_gen in [13, 14] {
+        let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+        let mut wb = Workbook::new_blank();
+        let sh = wb.fixture_sheet_mut(0);
+        sh.set(0, 3, Cell { value: Value::Number(30.), formula: Some("=SUM(A2:A3)".into()) });
+        for (r, n) in [(1, 10.), (2, 20.), (3, 100.)] {
+            sh.set(r, 0, Cell { value: Value::Number(n), formula: None });
+        }
+        let mut peer = sheetcore::sync::Peer::new(host.site);
+        peer.seed_workbook(&wb);
+        host.seed_snapshot(
+            &peer,
+            &wb,
+            Cursor {
+                site: host.site,
+                name: "Host".into(),
+                color: 1,
+                sheet: 0,
+                row: 0,
+                col: 0,
+                end_row: None,
+                end_col: None,
+            },
+        );
+        let make = |from| {
+            Arc::new(RoomTxPatch::AxisPermute(
+                AxisPermutePatch::from_drop(&wb, 0, Axis::Row, from, 1, 11).unwrap(),
+            ))
+        };
+        let blocked = make(2);
+        let safe = make(7);
+        assert_eq!(blocked.required_axis_version(), 2);
+        assert_eq!(safe.required_axis_version(), 0);
+        // A v1-only member joins before the host submits anything.
+        let (r, w, _, admit) = handshake_room_with_axis(port, 2, old_gen, true, true, true, Some(1));
+        assert_eq!(admit["t"], "Welcome", "{admit}");
+        assert_eq!(admit["axis_structural_version"], 1);
+        wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+        assert!(host.supports_inserted_borders());
+        assert!(!host.supports_axis_version(2));
+        let error = host.request_room_tx(700, CellShiftPhase::Forward, blocked.clone()).unwrap_err();
+        assert!(error.contains("升级"), "{error}");
+        assert!(!host.pending_structure());
+        // A geometry-only move is legal with the same member.
+        host.request_room_tx(701, CellShiftPhase::Forward, safe.clone()).unwrap();
+        let NetEvent::CheckRoomTx { reply, .. } =
+            wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+        else {
+            unreachable!()
+        };
+        reply.send(Ok(safe)).unwrap();
+        let NetEvent::RoomTxCommitted { seq, .. } =
+            wait_event(&host, |e| matches!(e, NetEvent::RoomTxCommitted { id: 701, .. }))
+        else {
+            unreachable!()
+        };
+        host.ack_room_tx(seq);
+        host.finish_structure();
+        drop((r, w));
+        wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+        assert!(host.supports_axis_version(2));
+        // Simulate the owner confirmation without opening a window. The only
+        // v2 operation must not be the last visible state in this test.
+        for phase in [CellShiftPhase::Forward, CellShiftPhase::Undo] {
+            host.request_room_tx(702, phase, blocked.clone()).unwrap();
+            let NetEvent::CheckRoomTx { reply, .. } =
+                wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+            else {
+                unreachable!()
+            };
+            reply.send(Ok(blocked.clone())).unwrap();
+            let NetEvent::RoomTxCommitted { seq, .. } = wait_event(
+                &host,
+                |e| matches!(e, NetEvent::RoomTxCommitted { id:702,phase:q,.. } if *q==phase),
+            ) else {
+                unreachable!()
+            };
+            host.ack_room_tx(seq);
+            host.finish_structure();
+        }
+        let (_, _, _, denied) = handshake_room_with_axis(port, 2, old_gen, true, true, true, Some(1));
+        assert_eq!(denied["t"], "Denied", "{denied}");
+        assert!(denied["reason"].as_str().unwrap().contains("升级"), "{denied}");
+    }
+}
+
+#[test]
+fn m308_v1_arriving_while_owner_checks_axis_aborts_only_the_uncommitted_move() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{
+        refs::Axis,
+        room_tx::{AxisPermutePatch, RoomTxPatch},
+    };
+    let _env = crate::test_env::TestEnv::new("m308-axis-race");
+    let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
+    let mut wb = Workbook::new_blank();
+    wb.fixture_sheet_mut(0).set(
+        0,
+        3,
+        Cell { value: Value::Number(0.), formula: Some("=SUM(A2:A3)".into()) },
+    );
+    let mut peer = sheetcore::sync::Peer::new(host.site);
+    peer.seed_workbook(&wb);
+    host.seed_snapshot(
+        &peer,
+        &wb,
+        Cursor {
+            site: host.site,
+            name: "Host".into(),
+            color: 1,
+            sheet: 0,
+            row: 0,
+            col: 0,
+            end_row: None,
+            end_col: None,
+        },
+    );
+    let p = Arc::new(RoomTxPatch::AxisPermute(
+        AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 2, 1, 11).unwrap(),
+    ));
+    assert_eq!(p.required_axis_version(), 2);
+    host.request_room_tx(703, CellShiftPhase::Forward, p.clone()).unwrap();
+    let NetEvent::CheckRoomTx { reply, .. } =
+        wait_event(&host, |e| matches!(e, NetEvent::CheckRoomTx { .. }))
+    else {
+        unreachable!()
+    };
+    let (r, w, _, ok) = handshake_room_with_axis(port, 2, 14, true, true, true, Some(1));
+    assert_eq!(ok["t"], "Welcome");
+    wait_event(&host, |e| matches!(e, NetEvent::PeerJoined(2, ..)));
+    reply.send(Ok(p)).unwrap();
+    let e = wait_event(&host, |e| {
+        matches!(e, NetEvent::RoomTxCommitted { id: 703, .. } | NetEvent::StructuralRejected(_))
+    });
+    assert!(matches!(e,NetEvent::StructuralRejected(ref msg) if msg.contains("升级")));
+    host.finish_structure();
+    assert!(!host.pending_structure());
+    drop((r, w));
+    wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
+    let (_, _, _, ok) = handshake_room_with_axis(port, 3, 13, true, true, true, Some(1));
+    assert_eq!(ok["t"], "Welcome", "a rejection must not raise the journal minimum");
 }

@@ -1938,7 +1938,8 @@ impl SheetApp {
             return Err(err.message().into());
         }
         let Some(patch) = AxisPermutePatch::from_drop(&self.wb, sheet, axis, from, n, drop) else {
-            return Ok(false);
+            // Geometrical no-op already returned before preflight.
+            return Err("本次移动的引用或对象无法完整恢复，请改为移动完整区域".into());
         };
         self.request_room_tx(RoomTxPatch::AxisPermute(patch))?;
         self.status = if axis == Axis::Row {
@@ -2713,6 +2714,12 @@ impl SheetApp {
         skip_wb_matches: bool,
     ) -> Result<u64, String> {
         self.clear_host_validated_room_tx_cache();
+        // Reject an unrepresentable move before consuming pending input or a history id.
+        if patch.required_axis_version() >= sheetcore::sync::AXIS_INVERSE_VERSION
+            && self.net.as_ref().is_some_and(|n| !n.supports_axis_version(patch.required_axis_version()))
+        {
+            return Err(crate::net::AXIS_INVERSE_NEEDS_UPGRADE.into());
+        }
         if !already_flushed {
             self.flush_before_ordered_change()?;
         }
@@ -3061,6 +3068,11 @@ impl SheetApp {
                     &patch,
                 )
             {
+                if let RoomTxPatch::AxisStructural(ap) = &*entry.patch
+                    && !ap.deletion_attributes_match(&self.wb, phase != CellShiftPhase::Undo)
+                {
+                    return Err("待删除的行列中有批注或其他内容已更改，请重新操作".into());
+                }
                 #[cfg(test)]
                 {
                     self.doc.collab.shift_intro.host_prepared_axis_cache_hits += 1;
@@ -3101,6 +3113,13 @@ impl SheetApp {
             }
         } else if matches!(phase, CellShiftPhase::Forward) {
             match &*patch {
+                RoomTxPatch::AxisPermute(ap) => {
+                    let Some(next) = ap.canonical_forward(&self.wb) else {
+                        return Err("行列引用或对象已变化，无法完整恢复，请核对版本和内容后再移动".into());
+                    };
+                    skip_wb_matches = true;
+                    Arc::new(RoomTxPatch::AxisPermute(next))
+                }
                 RoomTxPatch::Table(tp) => {
                     if let Some(next) = tp.canonical_forward(&self.wb) {
                         Arc::new(RoomTxPatch::Table(next))
@@ -3236,6 +3255,19 @@ impl SheetApp {
         let Some(sh) = self.wb.sheets.get(ap.sheet) else {
             return Err("目标工作表已变更，无法移动行或列".into());
         };
+        for g in ap.formula_repairs() {
+            let Some(observer) = self.wb.sheets.get(g.sheet) else {
+                return Err("关联工作表已变更，无法移动行或列".into());
+            };
+            let (r,c) = if forward { (g.before_row,g.before_col) } else { (g.after_row,g.after_col) };
+            if observer.protection.as_ref().is_some_and(|p| p.sheet)
+                && crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, observer, (r,c,r,c), |pr| {
+                    self.range_edit_allowed_for_site(site, observer.identity, pr)
+                })
+            {
+                return Err("受保护的引用不能随本次操作还原".into());
+            }
+        }
         let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
             return Ok(());
         };
@@ -3714,7 +3746,20 @@ impl SheetApp {
                 } else {
                     return Err("移动范围无效".into());
                 }
+                if !skip_wb_matches {
+                    let ok = if phase == CellShiftPhase::Redo {
+                        ap.matches(&self.wb, true)
+                    } else { ap.matches_replica(&self.wb, forward) };
+                    if !ok { return Err("关联引用或对象已变更，已保留历史记录".into()); }
+                }
                 self.check_room_axis_permute_protection(site, forward, ap)?;
+                let now = self.lock_now();
+                for g in ap.formula_repairs() {
+                    let (r,c) = if forward { (g.before_row,g.before_col) } else { (g.after_row,g.after_col) };
+                    if self.doc.collab.locks.holder_other(g.sheet,r,c,site,now).is_some() {
+                        return Err("引用该区域的单元格正由其他成员编辑".into());
+                    }
+                }
                 let (axis, eff_from, eff_n, eff_at) = ap.effective_move(forward);
                 if let Some(((r, c), holder)) = self.doc.collab.locks.conflicts_axis_permute(
                     ap.sheet,
@@ -4109,6 +4154,7 @@ impl SheetApp {
             let names_before: Vec<String> =
                 self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             let biff8 = self.wb.biff8_source.is_some();
+            let start_axis = self.wb.sheets.get(sheet).map(|s| (s.identity,s.coordinate_revision()));
             if !self.with_active_room_tx_xlink(id, phase, |app| {
                 app.apply_room_axis_structural_locally(&patch, forward, &label)
             }) {
@@ -4121,6 +4167,7 @@ impl SheetApp {
                 self.resync_room_cell_shift();
                 return false;
             }
+            if let Some(source) = start_axis { self.follow_revision_axis(sheet, source, &eff); }
             let ops = if op_count > 0 && first_ts > 0 {
                 let RoomTxPatch::AxisStructural(ap) = &*patch else {
                     unreachable!()
@@ -5188,7 +5235,7 @@ impl SheetApp {
         self.doc.collab.locks.permute_axis(sheet, axis, eff_from, eff_n, eff_at);
         if let Some(peer) = self.doc.collab.peer.as_mut() {
             let names: Vec<_> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-            peer.permute_axis_with_formulas(&names, sheet, axis, eff_from, eff_n, eff_at);
+            peer.permute_axis_patch(&names, patch, forward);
             if !self.doc.collab.outbox.is_empty()
                 && let Some(net) = &self.net
                 && let Some(shift) = sheetcore::transform::CoordTransform::from_axis_permute(

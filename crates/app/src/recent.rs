@@ -668,11 +668,19 @@ fn probe_local(path: &Path, stat: &mut impl FnMut(&Path) -> std::io::Result<bool
     match stat(path) {
         Ok(true) => Presence::Exists,
         Ok(false) => Presence::Missing,
-        Err(e) if says_not_found(&e) => Presence::Missing,
-        Err(e) if matches!(
+        Err(e) if says_not_found(&e) || matches!(
             e.kind(),
-            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename | ErrorKind::InvalidInput
-        ) => Presence::Missing,
+            ErrorKind::NotADirectory | ErrorKind::InvalidFilename | ErrorKind::InvalidInput
+        ) => {
+            // A disconnected drive and a deleted directory can both report error 3.
+            // Ok(false) is a reachable directory, not another missing path.
+            match path.ancestors().last() {
+                Some(root) if root != path && root.is_absolute() && matches!(stat(root), Ok(false)) => {
+                    Presence::Missing
+                }
+                _ => Presence::Unknown,
+            }
+        }
         Err(_) => Presence::Unknown,
     }
 }
@@ -1953,6 +1961,9 @@ mod tests {
         let report = prune_missing_manual(
             |p| {
                 let text = display_path(p);
+                if local_gone.ancestors().last() == Some(p) {
+                    return Ok(false);
+                }
                 let code = if text.starts_with(r"\\offline\") {
                     offline_calls += 1;
                     // 断线的映射盘也报“找不到路径”，不能据此认定文件已删除。
@@ -2095,5 +2106,100 @@ mod recent_version_tests {
                 assert_eq!(worker.submitted_count, 2);
             }
         }
+    }
+}
+
+// All stat replies are synthetic. Only the TestEnv recent-file list is touched.
+#[cfg(test)]
+#[cfg(windows)]
+mod m3_recent_volume {
+    use super::*;
+    use crate::test_env::TestEnv;
+
+    #[test]
+    fn recent_778_needs_a_reachable_root_before_pruning_a_path_error() {
+        let env = TestEnv::new("m3-778");
+        let document = env.path("folder/amounts.xlsx");
+        let root = document.ancestors().last().unwrap();
+        assert!(root.is_absolute() && document != root);
+        for pinned in [false, true] {
+            touch(&document);
+            if pinned {
+                assert!(toggle_pin(&document));
+            }
+            let original = std::fs::read(store()).unwrap();
+            for code in [3, 21, 5] {
+                let mut checked_path = false;
+                let mut checked_root = false;
+                let reply = prune_missing_manual(
+                    |p| {
+                        if p == document {
+                            checked_path = true;
+                            Err(std::io::Error::from_raw_os_error(3))
+                        } else {
+                            assert_eq!(p, root);
+                            checked_root = true;
+                            Err(std::io::Error::from_raw_os_error(code))
+                        }
+                    },
+                    || panic!("nothing was proven missing"),
+                );
+                assert!(checked_path && checked_root, "the item alone is ambiguous");
+                assert_eq!((reply.removed, reply.unknown), (0, 1));
+                assert!(reply.failure.is_none());
+                assert_eq!(std::fs::read(store()).unwrap(), original);
+            }
+            let mut notified = false;
+            let result = prune_missing_manual(
+                |p| {
+                    if p == document {
+                        Err(std::io::Error::from_raw_os_error(3))
+                    } else {
+                        assert_eq!(p, root);
+                        Ok(false) // stat_is_file reports a reachable directory as Ok(false).
+                    }
+                },
+                || notified = true,
+            );
+            assert!(result.failure.is_none());
+            assert_eq!(result.unknown, 0);
+            assert_eq!(
+                (result.removed, result.pinned),
+                if pinned { (0, 1) } else { (1, 0) }
+            );
+            assert_eq!(notified, !pinned);
+            assert_eq!(load_entries().len(), usize::from(pinned));
+            if pinned {
+                assert!(is_pinned(&document));
+            }
+        }
+    }
+
+    #[test]
+    fn recent_778_never_treats_transport_or_metadata_errors_as_local_deletion() {
+        let env = TestEnv::new("m3-778-unknown");
+        let p = env.path("value.xlsx");
+        let root = p.ancestors().last().unwrap();
+        for code in [2, 3] {
+            for online in [true, false] {
+                let outcome = probe_local(&p, &mut |q| {
+                    if q == root && online {
+                        Ok(false)
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(code))
+                    }
+                });
+                assert!(matches!(
+                    (online, outcome),
+                    (true, Presence::Missing) | (false, Presence::Unknown)
+                ));
+            }
+        }
+        for code in [5, 21, 53, 67] {
+            let outcome = probe_local(&p, &mut |_| Err(std::io::Error::from_raw_os_error(code)));
+            assert!(matches!(outcome, Presence::Unknown), "{code}");
+        }
+        assert!(matches!(probe_local(&p, &mut |_| Ok(true)), Presence::Exists));
+        assert!(matches!(probe_local(&p, &mut |_| Ok(false)), Presence::Missing));
     }
 }

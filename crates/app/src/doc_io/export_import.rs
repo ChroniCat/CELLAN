@@ -200,16 +200,20 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
 pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::PathBuf) {
     let asker = host.file_password_asker(crate::file_password::Reader::Import);
     let (tx, rx) = std::sync::mpsc::channel();
-    let target_epoch = {
+    let (target_epoch, reserved) = {
         let (c, _) = host.io_mut();
         c.tasks.import_wb_rx = Some((*c.doc_uid, rx));
         *c.status = format!("正在后台读取要导入的工作簿 {}…", path.display());
-        c.wb.date_system
+        (c.wb.date_system, sheetcore::sheet_ops::ImportNames::capture(c.wb))
     };
     crate::bg_gate::spawn_named("cellan-doc-io-export-import", move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             sheetcore::other_book::load_workbook(&path, &|path, wrong| asker.ask(path, wrong))
-                .map(|(book, _)| sheetcore::merge_tables::prepare_sheet_import(book, target_epoch))
+                .map(|(book, _)| {
+                    let mut book = sheetcore::merge_tables::prepare_sheet_import(book, target_epoch);
+                    reserved.bind(&mut book);
+                    book
+                })
                 .map_err(|e| format!("导入失败：{e:#}"))
         }))
         .unwrap_or_else(|_| Err("导入工作簿时后台解析线程异常退出".to_string()));
@@ -220,8 +224,11 @@ pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::
 pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
     // Also accept callers that already hold an in-memory source. Normal
     // async imports are in the correct epoch before the UI takes the receipt.
-    let other =
+    let mut other =
         sheetcore::merge_tables::prepare_sheet_import(other, host.io_mut().0.wb.date_system);
+    // Cover in-memory callers and names occupied while the worker was busy.
+    // The normal path has no remaining collisions and does not revisit any formulas.
+    sheetcore::sheet_ops::ImportNames::capture(host.io_mut().0.wb).bind(&mut other);
     let collab_check = {
         let (c, _) = host.io_mut();
         if c.net.is_some() {
@@ -246,7 +253,6 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                     blocked_details.join("，")
                 )))
             } else {
-                let mut taken: Vec<String> = c.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let mut ops = Vec::with_capacity(other.sheets.len());
                 let mut next_idx = c.wb.sheets.len();
                 let mut staged_images = c.wb.cell_images.clone();
@@ -260,21 +266,7 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                     .cloned()
                     .collect();
                 for src in other.sheets.iter() {
-                    let base = src.name.clone();
-                    let mut name = base.clone();
-                    let mut n = 2;
-                    while taken.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                        let suffix = format!(" ({n})");
-                        let prefix: String = base
-                            .chars()
-                            .take(31usize.saturating_sub(suffix.chars().count()))
-                            .collect();
-                        name = format!("{prefix}{suffix}");
-                        n += 1;
-                    }
-                    taken.push(name.clone());
                     let mut captured = sheetcore::tx::PortableNewSheet::capture(&other, src);
-                    captured.name = name;
                     captured.remap_colliding_image_ids(&staged_images, &mut used_img_ids);
                     for (id, asset) in &captured.cell_images {
                         staged_images
@@ -332,18 +324,7 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
             &needed_img_ids,
         );
         for src in other.sheets.iter() {
-            let base = src.name.clone();
-            let mut name = base.clone();
-            let mut n = 2;
-            while c.wb.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
-                let suffix = format!(" ({n})");
-                let prefix: String = base
-                    .chars()
-                    .take(31usize.saturating_sub(suffix.chars().count()))
-                    .collect();
-                name = format!("{prefix}{suffix}");
-                n += 1;
-            }
+            let name = src.name.clone();
             let mut sheet = src.clone();
             if !img_remap.is_empty() {
                 sheetcore::cell_images::rewrite_sheet_image_ids(&mut sheet, &img_remap);
@@ -359,7 +340,6 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
                     }
                 }
             }
-            sheet.name = name.clone();
             // 重映射全部单元格、行、列样式到目标工作簿样式表，避免跨簿样式号错乱。
             // 沿压缩区间与均匀列页运行重映射，避免百万行/整列样式在 UI 线程逐格展开。
             if !sheet.styles.is_empty() {
@@ -397,7 +377,7 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
             }
             // Source workbook `xl/metadata.xml` vm indices cannot alias into destination workbook.
             sheet.rich_vm.clear();
-            prepare_cloned_sheet_objects(c.wb, &mut sheet, &base);
+            sheetcore::sheet_ops::prepare_bound_sheet_objects(c.wb, &mut sheet);
             let at = c.wb.sheets.len();
             if sheetcore::sheet_ops::insert_sheet(c.wb, at, sheet) {
                 added.push(name);
@@ -488,6 +468,127 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn imported_sibling_order(room: bool, reverse: bool) {
+        use crate::test_env::{FixtureSheets, TestEnv};
+        use sheetcore::{Cell, Sheet, Value, Workbook, formula::recalc_all_force, xlsx};
+        let env = TestEnv::new("m3-sibling-import");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut src = Workbook::new_blank();
+        let number = |n| Cell { value: Value::Number(n), formula: None };
+        let formula = |f: &str| Cell { value: Value::Empty, formula: Some(f.into()) };
+        src.fixture_sheet_mut(0).name = "Data".into();
+        src.fixture_sheet_mut(0).set(0,0,number(10.));
+        src.sheets.push(Sheet::new("Data (2)"));
+        src.fixture_sheet_mut(1).set(0,0,number(20.));
+        // Both directions depend on the other original sheet, without a circular cell.
+        src.fixture_sheet_mut(0).set(0,1,formula("='Data (2)'!A1"));
+        src.fixture_sheet_mut(1).set(0,1,formula("=Data!A1"));
+        let mut report = Sheet::new("Report");
+        report.set(0, 0, formula("=Data!A1"));
+        report.set(0, 1, formula("='Data (2)'!A1"));
+        report.set(0, 2, formula("=Data!A1*100+'Data (2)'!A1"));
+        report.set(0, 3, formula("=\"Data!A1\""));
+        report.hyperlinks.insert((0, 3), sheetcore::hyperlinks::Hyperlink {
+            location: "Data!$A$1".into(), ..Default::default()
+        });
+        report.hyperlinks_dirty = true;
+        src.sheets.push(report);
+        if reverse { src.sheets.reverse(); }
+        let verify = |w: &Workbook, first: f64| {
+            let s = w.sheets.iter().find(|s| s.name == "Report").unwrap();
+            for (col, expected) in [(0,first),(1,20.),(2,first * 100. + 20.)] {
+                assert!(s.formula_of(0,col).is_some(), "cannot freeze an imported sibling");
+                assert_eq!(s.value(0,col), Value::Number(expected), "{:?}", s.formula_of(0,col));
+            }
+            assert_eq!(s.value(0,3), Value::text("Data!A1"));
+            let find = |amount| w.sheets.iter()
+                .find(|sheet| sheet.name != "Report" && sheet.value(0, 0) == Value::Number(amount))
+                .expect("original data");
+            let main = find(first);
+            let other = find(20.);
+            assert_eq!(main.value(0, 1), Value::Number(20.));
+            assert_eq!(other.value(0, 1), Value::Number(first));
+            let location = &s.hyperlinks[&(0, 3)].location;
+            let Ok(sheetcore::formula::Node::Ref(addr)) =
+                sheetcore::formula::parse(location.trim_start_matches('#'))
+            else { panic!("missing jump: {location}"); };
+            assert_eq!(addr.sheet.as_deref(), Some(main.name.as_str()));
+            assert_eq!((addr.row, addr.col), (0, 0));
+        };
+        recalc_all_force(&mut src);
+        let input = env.path("input.xlsx");
+        xlsx::save_atomic(&input, &src).unwrap();
+        let original = std::fs::read(&input).unwrap();
+        let mut captured = xlsx::load(&input).unwrap();
+        recalc_all_force(&mut captured);
+        verify(&captured,10.);
+        let inspect = |role: &str, imported: &Workbook| {
+            let mut copy = imported.clone();
+            assert_eq!(copy.sheets.len(),4);
+            assert_eq!(copy.sheet(0).name,"Data");
+            assert_eq!(copy.sheet(0).value(0,0),Value::Number(2.));
+            let mut names: Vec<_> = copy.sheets.iter().map(|s| s.name.to_lowercase()).collect();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(),4);
+            recalc_all_force(&mut copy);
+            let out = env.path(&format!("{role}.xlsx"));
+            xlsx::save_atomic(&out, &copy).unwrap();
+            let mut re = xlsx::load(&out).unwrap();
+            verify(&copy,10.);
+            verify(&re,10.);
+            recalc_all_force(&mut re);
+            verify(&re,10.);
+            let idx = re.sheets.iter().position(|s| s.value(0,0)==Value::Number(10.)
+                && s.name!="Report").unwrap();
+            re.fixture_sheet_mut(idx).set(0,0,number(47.));
+            recalc_all_force(&mut re);
+            verify(&re,47.);
+            assert_eq!(re.sheet(0).value(0,0),Value::Number(2.));
+        };
+        if room {
+            let (mut h, mut g) = crate::data_reorder::sort_apps_with_baseline(&env, |w| {
+                w.fixture_sheet_mut(0).name = "Data".into();
+            });
+            finish_import_workbook(&mut *h, captured);
+            crate::data_reorder::until(&mut h, &mut g, |x,y| {
+                x.wb.sheets.len() == 4 && y.wb.sheets.len() == 4
+            });
+            inspect("receiver", &g.wb);
+            inspect("sender", &h.wb);
+        } else {
+            let ctx = eframe::egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            a.wb.fixture_sheet_mut(0).name = "Data".into();
+            a.wb.fixture_sheet_mut(0).set(0,0,number(2.));
+            start_import_workbook(&mut *a, input.clone());
+            assert!(a.tasks.import_wb_rx.is_some());
+            let start = std::time::Instant::now();
+            while a.tasks.import_wb_rx.is_some() {
+                poll_bg_import_and_macro(&mut *a, &ctx);
+                crate::open_formula_tests::recalc_receipts::wait_step(start);
+            }
+            inspect("local", &a.wb);
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
+
+    #[test]
+    fn import_binds_all_sibling_names_once_in_both_orders() {
+        for reverse in [false,true] { imported_sibling_order(false, reverse); }
+    }
+
+    #[test]
+    fn room_import_binds_sibling_formulas_before_the_portable_insert() {
+        for reverse in [false,true] { imported_sibling_order(true, reverse); }
+    }
+
     use sheetcore::style::CellStyle;
 
     #[test]

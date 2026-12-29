@@ -490,6 +490,11 @@ impl std::ops::DerefMut for TrackedEntries {
     }
 }
 
+pub enum GroupSelection<'a> {
+    Tagged(u32),
+    Selected(&'a [u64]),
+}
+
 pub struct UndoStack {
     done: TrackedEntries,
     undone: Vec<Entry>,
@@ -613,6 +618,7 @@ struct RowHeightSidecar {
     hidden_rows_user: Vec<(u32, bool, bool)>,
 }
 
+#[derive(Clone)]
 struct EntryStamp {
     added_images: Option<Box<crate::cell_images::Assets>>,
     link_source: Option<Box<crate::external::Source>>,
@@ -1323,6 +1329,22 @@ impl NoteUndoEdit {
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty() && self.threads.is_empty() && self.links.is_empty() && self.rich.is_empty()
             && self.vm.is_empty()
+    }
+
+    fn objects_match(&self, sheets: &[Sheet], redo: bool) -> bool {
+        self.links.iter().all(|(si, pos, before, after)| {
+            sheets
+                .get(*si)
+                .is_some_and(|s| s.hyperlinks.get(pos) == (if redo { before } else { after }).as_ref())
+        }) && self.notes.iter().all(|(si, (r, c), before, after)| {
+            sheets.get(*si).is_some_and(|s| {
+                s.notes.get(&CellRef::new(*r, *c)) == (if redo { before } else { after }).as_ref()
+            })
+        }) && self.threads.iter().all(|(si, (r, c), before, after)| {
+            sheets.get(*si).is_some_and(|s| {
+                s.threads.get(&CellRef::new(*r, *c)) == (if redo { before } else { after }).as_ref()
+            })
+        })
     }
 
     pub(crate) fn all_on_sheet(&self, sheet: usize) -> bool {
@@ -3702,6 +3724,7 @@ fn was_inherited(before: &[(usize, crate::model::CellJournal)], d: &CellDelta) -
     })
 }
 
+#[derive(Clone)]
 struct CellsEntry {
     action: Action,
     inherited_before: Vec<(usize, crate::model::CellJournal)>,
@@ -3779,6 +3802,96 @@ impl StepArea {
 }
 
 impl Entry {
+    fn collect_group_sheets(&self, out: &mut HashSet<usize>) -> bool {
+        use crate::tx::TxDelta;
+        let stamp = self.stamp();
+        if stamp.added_images.is_some() || stamp.link_source.is_some() || stamp.move_refs.is_some() {
+            return false;
+        }
+        if let Some(h) = &stamp.row_heights {
+            out.insert(h.sheet);
+        }
+        match self {
+            Entry::Tx(_, tx) => match &tx.delta {
+                TxDelta::CellBatch { sheet_ids, .. } => out.extend(sheet_ids.iter().map(|s| s.0)),
+                TxDelta::Meta(m)
+                    if m.names.is_none()
+                        && m.kinds.is_empty()
+                        && m.batch_tab_colors.is_empty()
+                        && m.filter.is_none() =>
+                {
+                    out.insert(m.sheet);
+                }
+                _ => return false,
+            },
+            Entry::Cells(_, c)
+                if c.action.snap_before.is_none()
+                    && c.action.snap_after.is_none()
+                    && c.action.shapes.is_none()
+                    && c.action.pictures.is_none()
+                    && c.action.refresh_sizes.is_none()
+                    && c.notes.is_none()
+                    && c.permutation.is_none() =>
+            {
+                out.extend(c.action.deltas.iter().map(|d| d.sheet));
+                out.extend(c.arrays.iter().map(|a| a.sheet));
+                if let Some(m) = &c.action.merges {
+                    out.extend(m.sheets.iter().map(|s| s.sheet));
+                }
+            }
+            Entry::CowBatch(_, c)
+                if c.iter_sheets()
+                    .all(|s| s.notes.is_none() && s.permutation.is_none() && s.refresh_sizes.is_none()) =>
+            {
+                out.extend(c.iter_sheets().map(|s| s.sheet));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn clone_group_step(&self) -> Option<Entry> {
+        use crate::tx::TxDelta;
+        Some(match self {
+            Entry::Tx(stamp, tx) => {
+                let delta = match &tx.delta {
+                    TxDelta::CellBatch {
+                        deltas,
+                        sheet_ids,
+                        rich,
+                        vm,
+                        overwritten_spills,
+                        inherited_before,
+                        arrays,
+                    } => TxDelta::CellBatch {
+                        deltas: deltas.clone(),
+                        sheet_ids: sheet_ids.clone(),
+                        rich: rich.clone(),
+                        vm: vm.clone(),
+                        overwritten_spills: overwritten_spills.clone(),
+                        inherited_before: inherited_before.clone(),
+                        arrays: arrays.clone(),
+                    },
+                    TxDelta::Meta(m) => TxDelta::Meta(m.clone()),
+                    _ => return None,
+                };
+                Entry::Tx(
+                    stamp.clone(),
+                    Box::new(TxAction {
+                        label: tx.label.clone(),
+                        by_site: tx.by_site,
+                        focus: tx.focus,
+                        retired_spills: tx.retired_spills.clone(),
+                        delta,
+                    }),
+                )
+            }
+            Entry::Cells(stamp, c) => Entry::Cells(stamp.clone(), c.clone()),
+            Entry::CowBatch(stamp, c) => Entry::CowBatch(stamp.clone(), c.clone()),
+            _ => return None,
+        })
+    }
+
     fn step_info(&self) -> StepInfo {
         use crate::tx::TxDelta;
         let mut acc = StepArea::default();
@@ -4731,6 +4844,7 @@ pub(crate) fn estimate_tx_patch_bytes(patch: &crate::tx::TxPatch) -> usize {
         TxPatch::CellShift(p) => p.estimated_bytes(),
         TxPatch::AxisPermute(p) => {
             size_of::<crate::tx::AxisPermutePatch>()
+                + p.inverse_loss.as_deref().map_or(0, estimate_structural_undo_delta_bytes)
                 + p.sheet_names.capacity() * size_of::<(usize, String)>()
                 + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
         }
@@ -6440,27 +6554,37 @@ impl PreparedCowBatch {
         })
     }
 
+    /// Extend one ordinary cell action with foreign formulas changed by this same
+    /// transaction. No secondary undo entry and no cloned workbook.
+    pub(crate) fn append_observers(&mut self, observers: Vec<PreparedCowBatch>) {
+        if observers.is_empty() {
+            return;
+        }
+        debug_assert!(self.action.extra_sheets.is_empty());
+        let mut parts = Vec::with_capacity(observers.len());
+        for other in observers {
+            debug_assert!(other.action.extra_sheets.is_empty());
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            parts.push(*other.action);
+        }
+        self.bytes = self.bytes.saturating_add(parts.capacity() * std::mem::size_of::<CowBatchAction>());
+        self.action.extra_sheets = parts;
+    }
+
     pub fn changed_count(&self) -> usize {
-        self.action.all_mask.len()
-            + self.action.row_style_deltas.len()
-            + self.action.col_style_deltas.len()
+        self.action.iter_sheets().map(|s|
+            s.all_mask.len() + s.row_style_deltas.len() + s.col_style_deltas.len()).sum()
     }
 
-    /// Number of cells whose value or formula changed (excluding pure style edits).
     pub fn cell_change_count(&self) -> usize {
-        self.action.cell_mask.len()
+        self.action.iter_sheets().map(|s| s.cell_mask.len()).sum()
     }
 
-    /// Exact `(sheet, row, col)` keys of every cell whose value or formula changed.
     pub fn cell_change_keys(&self) -> Vec<(usize, u32, u32)> {
-        let sheet = self.action.sheet;
-        let mut keys = Vec::with_capacity(self.action.cell_mask.len());
-        keys.extend(
-            self.action
-                .cell_mask
-                .iter()
-                .map(|k| (sheet, k.row, k.col)),
-        );
+        let mut keys = Vec::with_capacity(self.cell_change_count());
+        for action in self.action.iter_sheets() {
+            keys.extend(action.cell_mask.iter().map(|k| (action.sheet, k.row, k.col)));
+        }
         keys
     }
 
@@ -6507,6 +6631,7 @@ impl RetiredMask {
 
 /// Snapshot edits can retire an anchor and its cached results together. Retain
 /// only the affected shapes so replay never overwrites unrelated recalculations.
+#[derive(Clone)]
 struct SpillShapeChange {
     anchor: CellRef,
     before: Option<(u32, u32)>,
@@ -6562,8 +6687,10 @@ enum OwnerCheck {
 struct CowReplayPass<'a> {
     conflicts: Option<&'a HashSet<(usize, (u32, u32))>>,
     owners: OwnerCheck,
+    joined_move: bool,
 }
 
+#[derive(Clone)]
 struct CowBatchAction {
     shape_changes: Vec<SpillShapeChange>,
     // Unchanged styles are normally dropped. A tail becoming an authored input
@@ -6723,6 +6850,19 @@ fn populate_cow_spill_styles(
 }
 
 impl CowBatchAction {
+    fn changes_legacy_arrays(&self) -> bool {
+        self.arrays.as_ref().is_some_and(|arr| {
+            crate::peer_meta::canonical_legacy_arrays(&arr.before)
+                != crate::peer_meta::canonical_legacy_arrays(&arr.after)
+        })
+    }
+
+    // A one-cell fixed formula may have no spill at all. Such replacements
+    // attach ArrayEdit after precompression and still require atomic replay.
+    fn needs_owner_preview(&self) -> bool {
+        !self.from_snapshots && (!self.shape_changes.is_empty() || self.changes_legacy_arrays())
+    }
+
     fn from_action_with_notes(action: &Action, notes: Option<NoteUndoEdit>) -> Option<(Self, usize)> {
         if action.deltas.len() <= COW_BATCH_THRESHOLD
             || action.snap_before.is_some()
@@ -8420,6 +8560,13 @@ impl CowBatchAction {
             meta_sync.extend(syncs);
             touched_spilled |= spilled;
         };
+        // A move's source and its observer snapshots cannot be undone separately.
+        // Plain grouped styles have no cell mask and retain selective replay.
+        let joined_move = self.from_snapshots && !self.extra_sheets.is_empty()
+            && self.iter_sheets().any(|p| !p.cell_mask.is_empty());
+        if joined_move && self.notes.as_ref().is_some_and(|n| !n.objects_match(sheets, redo)) {
+            return None;
+        }
         let mut batch_notes = self.notes.take();
         let dead_sheets: HashSet<usize> = std::iter::once(&*self)
             .chain(&self.extra_sheets)
@@ -8446,6 +8593,10 @@ impl CowBatchAction {
             .collect();
         if let Some(notes) = &batch_notes {
             batch_rich_conflicts.extend(vm_conflicts(&notes.vm, sheets, redo));
+        }
+        if joined_move && !batch_rich_conflicts.is_empty() {
+            self.notes = batch_notes;
+            return None;
         }
         let extra_rc = (!batch_rich_conflicts.is_empty()).then_some(&batch_rich_conflicts);
         let sheet_part_bytes = |part: &CowBatchAction| -> usize {
@@ -8483,21 +8634,19 @@ impl CowBatchAction {
         let mut pass = CowReplayPass {
             conflicts: extra_rc,
             owners: OwnerCheck::Now,
+            joined_move,
         };
         // execute_cell_batches contributes at most one part per sheet. A
         // later owner conflict must not leave an earlier part installed.
         if !self.extra_sheets.is_empty()
-            && self
-                .iter_sheets()
-                .any(|part| !part.from_snapshots && !part.shape_changes.is_empty())
+            && (joined_move || self.iter_sheets().any(Self::needs_owner_preview))
         {
             let preview = CowReplayPass {
                 owners: OwnerCheck::Preview,
                 ..pass
             };
             let mut permitted = |part: &mut Self| {
-                part.from_snapshots
-                    || (part.shape_changes.is_empty() && part.arrays.is_none())
+                (!joined_move && !part.needs_owner_preview())
                     || part
                         .apply_single(site, stamp, sheets, redo, &mut guard, preview)
                         .is_some()
@@ -8751,11 +8900,8 @@ impl CowBatchAction {
             recalc_journal: None,
             style_only: false,
         };
-        let arrays_changed = self.arrays.as_ref().is_some_and(|arr| {
-            crate::peer_meta::canonical_legacy_arrays(&arr.before)
-                != crate::peer_meta::canonical_legacy_arrays(&arr.after)
-        });
-        let atomic_paste = self.dv.is_some() || self.paste_widths.is_some()
+        let arrays_changed = self.changes_legacy_arrays();
+        let atomic_paste = pass.joined_move || self.dv.is_some() || self.paste_widths.is_some()
             || arrays_changed || (self.from_snapshots && !self.shape_changes.is_empty());
         let has_groups = !self.from_snapshots && !self.shape_changes.is_empty();
         let owner_cells = has_groups.then(|| {
@@ -8786,7 +8932,7 @@ impl CowBatchAction {
         }) {
             return None;
         }
-        if !self.from_snapshots && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
+        if (pass.joined_move || !self.from_snapshots) && self.snapshot_identity != 0 && sheet.identity != self.snapshot_identity {
             if atomic_paste || has_groups || pass.owners == OwnerCheck::Preview { return None; }
             applied.skipped = self.all_mask.len().saturating_sub(self.excluded.len())
                 + standalone_rich_count(&self.all_mask, &self.cell_rich);
@@ -8824,24 +8970,8 @@ impl CowBatchAction {
             }) {
                 return None;
             }
-            // Links and comments normally support partial replay. A paste with
-            // widths must reject a conflict before changing any of its cells.
-            if let Some(notes) = &self.notes {
-                for (si, pos, before, after) in &notes.links {
-                    if sheets.get(*si)?.hyperlinks.get(pos) != (if redo { before } else { after }).as_ref() {
-                        return None;
-                    }
-                }
-                for (si, (r, c), before, after) in &notes.notes {
-                    if sheets.get(*si)?.notes.get(&CellRef::new(*r, *c)) != (if redo { before } else { after }).as_ref() {
-                        return None;
-                    }
-                }
-                for (si, (r, c), before, after) in &notes.threads {
-                    if sheets.get(*si)?.threads.get(&CellRef::new(*r, *c)) != (if redo { before } else { after }).as_ref() {
-                        return None;
-                    }
-                }
+            if self.notes.as_ref().is_some_and(|n| !n.objects_match(sheets, redo)) {
+                return None;
             }
         }
         let (
@@ -8937,7 +9067,7 @@ impl CowBatchAction {
                 return Some((applied, true, Vec::new(), false));
             }
         }
-        let offline_untouched = site == 0
+        let offline_untouched = !pass.joined_move && site == 0
             && self.by_site == 0
             && self.from_snapshots
             // Width-bearing pastes must honor guard even on an untouched sheet.
@@ -9240,12 +9370,12 @@ impl CowBatchAction {
                     let has_cell = (cell_bits[w] & bit) != 0;
                     let has_style = (style_bits[w] & bit) != 0;
                     let protected = owner_cells.as_ref().is_some_and(|mask| mask.cells.contains(&k));
-                    let checked_together = protected || (!self.from_snapshots && arrays_changed);
+                    let checked_together = pass.joined_move || protected || (!self.from_snapshots && arrays_changed);
                     if preview && !checked_together { continue; }
                     let live_is_spill = has_any_spill && sheet.spilled.contains(&k);
                     let exp_is_spill = expected_spilled.contains(&k);
                     let tgt_is_spill = target_spilled.contains(&k);
-                    if protected
+                    if (protected || pass.joined_move)
                         && (live_is_spill != exp_is_spill
                             || sheet.is_declared_dynamic_formula(row, col)
                                 != expected_dynamic.contains(&k))
@@ -11055,6 +11185,60 @@ impl StructureSnapshot {
             .collect()
     }
 
+    /// The insertion and the following cut may touch the same observer. Keep its first image.
+    fn move_scope(&mut self, index: usize, identity: u64) -> &mut ForeignReferences {
+        if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
+            return &mut self.foreign[i];
+        }
+        self.foreign.push(ForeignReferences {
+            sheet: index,
+            identity,
+            cells: Vec::new(),
+            cf: None,
+            dv: None,
+            tables: None,
+            charts: None,
+            textboxes: None,
+            sparklines: None,
+            hyperlinks: None,
+        });
+        self.foreign.last_mut().unwrap()
+    }
+
+    pub(crate) fn include_cut_formula_sources(
+        &mut self,
+        wb: &Workbook,
+        rewrites: &[(usize, u32, u32, String)],
+    ) {
+        for batch in rewrites.chunk_by(|a, b| a.0 == b.0) {
+            let index = batch[0].0;
+            if index == self.sheet {
+                continue;
+            }
+            if self.extra_sheets.iter().any(|(si, _)| *si == index) {
+                // Retaining the source sheet already covers these cells. A pre-insert
+                // scan, however, could not see their new references to the destination.
+                if self.foreign.iter().any(|f| f.sheet == index && !f.cells.is_empty()) {
+                    self.after_scan = None;
+                }
+                continue;
+            }
+            let sheet = &wb.sheets[index];
+            let scope = self.move_scope(index, sheet.identity);
+            let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
+            for &(_, row, col, _) in batch {
+                let key = CellRef::new(row, col);
+                if known.contains(&key) {
+                    continue;
+                }
+                let state = sheet.input_state(row, col);
+                if let Some(cell) = state.input {
+                    scope.cells.push((key, cell.into_owned(), state.declared_dynamic));
+                }
+            }
+        }
+    }
+
     /// A subsequent cut can update foreign chart and formula references outside the inserted axis.
     pub fn include_foreign_move_changes(&mut self, original: &Workbook, updated: &Workbook) {
         for (index, (old, new)) in original.sheets.iter().zip(&updated.sheets).enumerate() {
@@ -11082,13 +11266,7 @@ impl StructureSnapshot {
             {
                 continue;
             }
-            let scope = if let Some(i) = self.foreign.iter().position(|s| s.sheet == index) {
-                &mut self.foreign[i]
-            } else {
-                self.foreign.push(ForeignReferences { sheet: index, identity: old.identity,
-                    cells: Vec::new(), cf: None, dv: None, tables: None, charts: None, textboxes: None, sparklines: None, hyperlinks: None });
-                self.foreign.last_mut().unwrap()
-            };
+            let scope = self.move_scope(index, old.identity);
             let known: HashSet<_> = scope.cells.iter().map(|(k, _, _)| *k).collect();
             scope.cells.extend(cells.into_iter().filter(|(k, _, _)| !known.contains(k)));
             if tables_changed { scope.tables = Some(old.tables.clone()); }
@@ -12642,16 +12820,18 @@ impl UndoStack {
                     references,
                 } => before.len() + after.len() + references.payload_bytes(),
                 SheetTabChange::Delete {
-                    sheet, references, ..
+                    sheet, references, pivots, ..
                 } => {
                     sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
                         + references.payload_bytes()
+                        + pivots.detached_slicers.capacity() * std::mem::size_of::<(u64, u64, u64)>()
                 }
                 SheetTabChange::DeleteMany { steps } => steps
                     .iter()
                     .map(|step| {
                         step.sheet.as_ref().map_or(0, |s| s.allocated_bytes() + 1024)
                             + step.references.payload_bytes()
+                            + step.pivots.detached_slicers.capacity() * std::mem::size_of::<(u64, u64, u64)>()
                     })
                     .sum(),
                 SheetTabChange::DuplicateMany { steps } => steps
@@ -14004,6 +14184,9 @@ impl UndoStack {
                 crate::tx::TxPatch::SheetTab(_) | crate::tx::TxPatch::DeleteRowIntervals(_)
             ) {
                 patch.matches(wb, redo)
+            } else if let crate::tx::TxPatch::AxisPermute(ap) = &**patch {
+                sheet_ids.iter().all(|&(i,id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
+                    && if offline { ap.matches(wb, redo) } else { ap.matches_replica(wb, redo) }
             } else if matches!(
                 &**patch,
                 crate::tx::TxPatch::CanvasObjects(_)
@@ -14233,6 +14416,79 @@ impl UndoStack {
         if self.undone.len() != before {
             Self::inflate_top_pivot_in(&mut self.undone);
         }
+    }
+
+    /// Rehearse tagged offline edits and the same edits selected by a single AI
+    /// message. Use their actual replay order. Never sort, trim or pop the live stack.
+    pub fn preview_offline_group(
+        &self,
+        wb: &Workbook,
+        redo: bool,
+        selection: GroupSelection<'_>,
+        granted: impl Fn(u64, &crate::protection::ProtectedRange) -> bool,
+    ) -> Result<(), String> {
+        let stale = || "这组操作已有冲突，未撤销或重做其中任何一项".to_owned();
+        let stack: &[Entry] = if redo { &self.undone } else { &self.done };
+        let entries: Vec<_> = match selection {
+            GroupSelection::Tagged(gid) if gid != 0 => {
+                stack.iter().rev().take_while(|e| e.stamp().group_id == gid).collect()
+            }
+            GroupSelection::Selected(ids) if !redo && self.can_group_undo(ids) => {
+                let wanted: HashSet<_> = ids.iter().copied().collect();
+                let selected: Vec<_> = stack.iter().rev().filter(|e| wanted.contains(&e.id())).collect();
+                if !selected.iter().map(|e| e.id()).eq(ids.iter().rev().copied()) {
+                    return Err(stale());
+                }
+                selected
+            }
+            _ => return Err(stale()),
+        };
+        if entries.is_empty() {
+            return Err(stale());
+        }
+        if entries.len() == 1 {
+            return Ok(());
+        } // ordinary per-cell selective replay
+        let mut used = HashSet::new();
+        for e in &entries {
+            if !e.collect_group_sheets(&mut used) {
+                // Workbook structure, canvas, pivot and room history have their
+                // own protocols. Never simulate a subset with stale coordinates.
+                return Ok(());
+            }
+        }
+        let last = used.iter().copied().max().ok_or_else(stale)?;
+        if last >= wb.sheets.len() {
+            return Err(stale());
+        }
+        let mut trial = Workbook::default();
+        trial.styles = wb.styles.clone();
+        trial.protection = wb.protection.clone();
+        trial.sheets =
+            (0..=last).map(|i| if used.contains(&i) { wb.sheets[i].clone() } else { Sheet::new("") }).collect();
+        for e in entries {
+            // Keep one projected entry at a time. Do not call next_entry or
+            // schedule history compression for an entire shadow stack.
+            let copy = e.clone_group_step().ok_or_else(stale)?;
+            let mut one = UndoStack::default();
+            one.site = self.site;
+            let applied = if redo {
+                one.undone.push(copy);
+                one.redo_workbook_with_access(&mut trial, &granted, |_, _, _, _| true)
+            } else {
+                one.done.as_mut_vec().push(copy);
+                one.undo_workbook_with_access(&mut trial, &granted, |_, _, _, _| true)
+            }
+            .ok_or_else(stale)?;
+            if applied.merge_conflict
+                || applied.skipped > 0
+                || one.last_atomic_refused
+                || (if redo { one.done.len() } else { one.undone.len() }) != 1
+            {
+                return Err(stale());
+            }
+        }
+        Ok(())
     }
 
     /// Read-only check mirroring `prepare_group_undo`: returns `true` iff every id in `ids`
@@ -19727,6 +19983,65 @@ mod array_edit_tests {
     }
 
     #[test]
+    fn m309_cow_batch_validates_array_owner_before_another_sheet_and_allows_retry() {
+        use crate::tx::{CellBatchIntent, CellWrite, WorkbookTx};
+        let n = COW_BATCH_THRESHOLD as u32;
+        let number = |n| Cell { value: Value::Number(n), formula: None };
+        for redo in [false, true] {
+            let mut wb = Workbook::new_blank();
+            wb.sheets.push(Sheet::new("Other"));
+            let original = Cell { value: Value::Number(3.), formula: Some("=1+2".into()) };
+            wb.sheets[0].set(0, 0, original.clone());
+            wb.sheets[0].arrays.push((CellRef::new(0, 0), (0, 0, 0, 0)));
+            let many = (0..n).map(|r| CellWrite::cell(r, 0, number(7.))).collect();
+            let commit = WorkbookTx::execute_cell_batches(
+                &mut wb,
+                vec![
+                    CellBatchIntent::new(0, vec![CellWrite::cell(0, 0, number(7.))]),
+                    CellBatchIntent::new(1, many),
+                ],
+                "Replace".into(),
+                (0, 0, 0),
+            )
+            .unwrap();
+            let mut history = UndoStack::new();
+            history.set_site(1);
+            let id = history.push_tx(commit);
+            let Some(Entry::CowBatch(_, batch)) = history.done.last() else {
+                panic!("one cell above the compression boundary must use the multi-sheet path");
+            };
+            assert_eq!(batch.extra_sheets.len(), 1);
+            assert!(batch.iter_sheets().any(|s| s.arrays.is_some() && s.shape_changes.is_empty()));
+            if redo {
+                assert_eq!(history.undo_workbook(&mut wb, |_, _, _, _| true).unwrap().skipped, 0);
+            }
+            let before = (history.depth(), history.total_payload_bytes());
+            let check_body = |w: &Workbook, edited| {
+                let expected = if edited { Value::Number(7.) } else { Value::Empty };
+                for r in 0..n {
+                    assert_eq!(w.sheet(1).value(r, 0), expected, "redo={redo}, row={r}");
+                }
+                assert_eq!(w.sheet(0).arrays.is_empty(), edited);
+            };
+            let replay = |h: &mut UndoStack, w: &mut Workbook| {
+                if redo { h.redo_workbook(w, |_, _, _, _| true) } else { h.undo_workbook(w, |_, _, _, _| true) }
+            };
+            check_body(&wb, !redo);
+            wb.sheets[0].set(0, 0, number(99.));
+            assert!(replay(&mut history, &mut wb).is_none());
+            assert_eq!(wb.sheet(0).value(0, 0), Value::Number(99.));
+            check_body(&wb, !redo);
+            assert_eq!((history.depth(), history.total_payload_bytes()), before);
+            wb.sheets[0].set(0, 0, if redo { original } else { number(7.) });
+            assert_eq!(replay(&mut history, &mut wb).unwrap().skipped, 0);
+            check_body(&wb, redo);
+            if redo {
+                assert_eq!(history.top_undo_id(), Some(id));
+            }
+        }
+    }
+
+    #[test]
     fn push_tx_large_multisheet_batch_uses_cow_batch_and_roundtrips() {
         let mut wb = Workbook::new_blank();
         wb.sheets.push(Sheet::new("Sheet2"));
@@ -20495,6 +20810,7 @@ mod array_edit_tests {
                 from: 0,
                 n: 2,
                 at: 5,
+                inverse_loss: None,
             },
         ));
         assert!(perm_b > 0);

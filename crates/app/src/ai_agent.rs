@@ -2426,6 +2426,10 @@ impl SheetApp {
         if ids.is_empty() {
             return;
         }
+        if let Err(msg) = crate::structural_ops::preview_ai_undo(self, &ids) {
+            self.ai.status_hint = msg;
+            return;
+        }
         if !self.undo.prepare_group_undo(&ids) {
             self.ai.status_hint = "无法单独撤销本轮修改：历史已变更，或后续编辑与其重叠".into();
             return;

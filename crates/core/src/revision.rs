@@ -113,6 +113,126 @@ pub struct Entry {
     /// 远端来的改动：只展示，不提供"撤回"（本地没有它的 undo 上下文）
     #[serde(default)]
     pub remote: bool,
+    /// The producer's full count. Legacy lines without it stay readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip)]
+    pub live: Option<Box<LiveRevision>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RevisionKey {
+    pub owner: u64,   // actual doc_uid
+    pub serial: u64,  // process-unique live event, never the FIFO position
+}
+
+#[derive(Clone, Debug)]
+struct LiveCell {
+    owner: u64,
+    revision: u64,
+    pos: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveRevision {
+    key: RevisionKey,
+    formula_basis: Option<u64>,
+    targets: Vec<LiveCell>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub sheet: usize,
+    pub row: u32,
+    pub col: u32,
+    pub change: usize,
+}
+
+impl Entry {
+    pub fn bind_local(
+        &mut self, owner: u64, book: &crate::Workbook,
+        mut events: impl Iterator<Item=(usize,u32,u32)>, total: usize,
+    ) {
+        self.total = Some(total);
+        self.live = None;
+        if self.remote || total == 0 || total > MAX_CELLS || self.cells.len() != total {
+            return;
+        }
+        let mut targets = Vec::with_capacity(total);
+        let mut seen = std::collections::HashSet::with_capacity(total);
+        for ch in &self.cells {
+            let Some((si, r, c)) = events.next() else { return; };
+            if (r,c) != (ch.r,ch.c) || !seen.insert((si,r,c)) { return; }
+            let Some(sh) = book.sheets.get(si) else { return; };
+            targets.push(LiveCell {
+                owner: sh.identity, revision: sh.coordinate_revision(), pos: Some((ch.r, ch.c)),
+            });
+        }
+        if targets.len() == total && events.next().is_none() {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let formula_basis = self.cells.iter().any(|ch| ch.before.f.is_some() || ch.after.f.is_some())
+                .then(|| book.coord_epoch());
+            self.live = Some(Box::new(LiveRevision {
+                key: RevisionKey { owner, serial },
+                formula_basis,
+                targets,
+            }));
+        }
+    }
+
+    pub fn local_key(&self, owner: u64) -> Option<RevisionKey> {
+        let live = self.live.as_ref()?;
+        (live.key.owner == owner && !self.remote).then_some(live.key)
+    }
+
+    /// Before/after revision come from the actual successful structural operation.
+    /// Unknown steps or holes in the lineage must not authorize a later action.
+    /// Run even if the workbook's recording option is disabled. Never modify
+    /// original Change coordinates, note, or the stored audit history.
+    pub fn follow_axis(
+        &mut self, sheet_id: u64, before: u64, after: u64, op: &crate::structural::Structural,
+    ) {
+        if let Some(live) = &mut self.live {
+            for cell in &mut live.targets {
+                if cell.owner != sheet_id || cell.revision != before { continue; }
+                cell.pos = cell.pos.and_then(|(r,c)| {
+                    if live.formula_basis.is_some() { return None; }
+                    crate::sync::shift_structural_coord(r,c,op)
+                });
+                cell.revision = after;
+            }
+        }
+    }
+
+    /// Shared for the action button, jump, and actual invocation. No scan when idle.
+    /// The source event's key is checked again at invocation, surviving 500-row FIFO eviction.
+    pub fn targets(&self, book: &crate::Workbook, key: RevisionKey) -> Option<Vec<Address>> {
+        let live = self.live.as_ref()?;
+        if self.remote || live.key != key || self.cells.is_empty()
+            || self.cells.len() > MAX_CELLS || self.total != Some(self.cells.len())
+            || live.targets.len() != self.cells.len() { return None; }
+        if live.formula_basis.is_some_and(|basis| basis != book.coord_epoch()) { return None; }
+        let mut seen = std::collections::HashSet::with_capacity(self.cells.len());
+        // Resolve only this revision's distinct owners in one pass. The caller's UI cache
+        // prevents a per-frame scan on an idle panel.
+        let mut sheets: std::collections::HashMap<u64, Option<usize>> =
+            live.targets.iter().map(|cell| (cell.owner, None)).collect();
+        for (idx, sheet) in book.sheets.iter().enumerate() {
+            if let Some(value) = sheets.get_mut(&sheet.identity)
+                && value.replace(idx).is_some() { return None; }
+        }
+        let mut addresses = Vec::with_capacity(self.cells.len());
+        for (change, t) in live.targets.iter().enumerate() {
+            let sheet = sheets.get(&t.owner).copied().flatten()?;
+            let (row, col) = t.pos?;
+            if book.sheets[sheet].coordinate_revision() != t.revision
+                || row >= crate::sync::MAX_ROWS || col >= crate::sync::MAX_COLS
+                || !seen.insert((sheet,row,col)) { return None; }
+            addresses.push(Address { sheet, row, col, change });
+        }
+        Some(addresses)
+    }
 }
 
 impl Entry {
@@ -126,6 +246,8 @@ impl Entry {
             cells: Vec::new(),
             note: String::new(),
             remote: false,
+            total: None,
+            live: None,
         }
     }
 

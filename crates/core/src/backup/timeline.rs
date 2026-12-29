@@ -137,7 +137,7 @@ fn directory(root: &Path, file: &Path) -> Result<PathBuf> {
     Ok(root.join(crate::audit::hex_encode(&Sha256::digest(key.as_bytes()))))
 }
 
-fn version(path: PathBuf) -> Option<(u128, Version)> {
+fn version(path: PathBuf, bytes: u64) -> Option<(u128, Version)> {
     if path.extension()? != "clv" {
         return None;
     }
@@ -146,7 +146,6 @@ fn version(path: PathBuf) -> Option<(u128, Version)> {
         return None;
     }
     let ts: u128 = ts.parse().ok()?;
-    let bytes = path.metadata().ok()?.len();
     let raw = super::format_stamp(u64::try_from(ts / 1_000_000).ok()?);
     let stamp = format!(
         "{}-{}-{} {}:{}:{} UTC",
@@ -178,7 +177,10 @@ fn entries(dir: &Path) -> Result<Vec<(u128, Version)>> {
     for entry in iter {
         let entry = entry?;
         if entry.file_type()?.is_file() {
-            if let Some(v) = version(entry.path()) {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "clv")
+                && let Some(v) = version(path, entry.metadata()?.len())
+            {
                 entries.push(v);
             }
         }
@@ -393,28 +395,57 @@ fn capture_with_limits_and_source(
     remove_pending(&dir)?;
     let global_lock = root.join("history.lock");
 
-    // Zero-read fast path: when caller already holds an authoritative pre-save digest
-    // (verified again at replace time) and it matches the latest archived version,
-    // skip reading the file entirely.
-    if check_existing
-        && let Some(expected_bytes) = known_digest
-        && let Some((_, previous)) = entries(&dir)?.first()
-    {
-        let expected_hex = crate::audit::hex_encode(&expected_bytes);
-        if previous.sha256 == expected_hex {
-            let meta_len = read_source
-                .filter(|(_, d)| *d == expected_bytes)
-                .and_then(|(p, _)| fs::metadata(p).ok().map(|m| m.len()))
-                .or_else(|| fs::metadata(logical_target).ok().map(|m| m.len()));
-            if let Some(len) = meta_len {
-                ensure!(len <= budget, "此文件超过本地历史空间上限");
-                let _publish = exclusive_lock(&global_lock)?;
-                if let Some((_, latest)) = entries(&dir)?.first()
-                    && latest.sha256 == expected_hex
-                {
-                    return prune_after_capture(&root, &dir, &latest.path, count, budget);
-                }
+    // Never rotate on a name match alone. Read only this document's candidate
+    // outside the global lock. On Windows keep it stable across the final check.
+    // Only another document's rotation can evict the latest entry under our capture lock.
+    let latest = entries(&dir)?.into_iter().next().map(|(_, version)| version);
+    let mut rebuild = false;
+    let mut reuse = |expected: &str| -> Result<bool> {
+        let Some(previous) = latest.as_ref().filter(|v| !rebuild && v.sha256 == expected) else {
+            return Ok(false);
+        };
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(1); // FILE_SHARE_READ
+        }
+        let file = match opts.open(&previous.path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if let Err(error) = previous.unpack_from(&file, &mut io::sink()) {
+            // A short archive is not reusable. Do not diagnose a sharing or
+            // device error as truncation, and do not prune on an unknown state.
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+            {
+                rebuild = true;
+                return Ok(false);
             }
+            return Err(error);
+        }
+        let _publish = exclusive_lock(&global_lock)?;
+        if entries(&dir)?.first().is_some_and(|(_, v)| v.path == previous.path) {
+            prune_after_capture(&root, &dir, &previous.path, count, budget)?;
+            return Ok(true);
+        }
+        Ok(false)
+    };
+
+    // A known digest avoids reading the workbook, not validating its archive.
+    if check_existing && let Some(expected_bytes) = known_digest {
+        let meta_len = read_source
+            .filter(|(_, d)| *d == expected_bytes)
+            .and_then(|(p, _)| fs::metadata(p).ok().map(|m| m.len()))
+            .or_else(|| fs::metadata(logical_target).ok().map(|m| m.len()));
+        if meta_len.is_some_and(|len| len <= budget)
+            && reuse(&crate::audit::hex_encode(&expected_bytes))?
+        {
+            return Ok(());
         }
     }
 
@@ -448,7 +479,7 @@ fn capture_with_limits_and_source(
             input.metadata()?.len() <= budget,
             "此文件超过本地历史空间上限"
         );
-        if check_existing && let Some((_, previous)) = entries(&dir)?.first() {
+        if check_existing && latest.is_some() {
             let mut buf = vec![0u8; BLOCK];
             let mut hash = Sha256::new();
             loop {
@@ -459,27 +490,35 @@ fn capture_with_limits_and_source(
                 hash.update(&buf[..got]);
             }
             let digest = crate::audit::hex_encode(&hash.finalize());
-            if digest == previous.sha256 {
-                let _publish = exclusive_lock(&global_lock)?;
-                // Rotation on another document may have evicted this version while hashing.
-                if let Some((_, latest)) = entries(&dir)?.first()
-                    && latest.sha256 == digest
-                {
-                    return prune_after_capture(&root, &dir, &latest.path, count, budget);
-                }
+            if reuse(&digest)? {
+                return Ok(());
             }
             input.rewind()?;
         }
         seal_stream_v2(&mut input, &dir, budget)?
     };
 
+    if reuse(&digest)? {
+        return Ok(());
+    }
+    if rebuild {
+        ensure!(
+            latest.as_ref().is_some_and(|v| v.sha256 == digest),
+            "重建历史版本期间来源已变化，原历史已保留，请重试"
+        );
+        let staged = Version {
+            path: tmp.path().to_owned(),
+            sha256: digest.clone(),
+            stamp: String::new(),
+            bytes: tmp.as_file().metadata()?.len(),
+        };
+        let mut stream = tmp.as_file();
+        stream.rewind()?;
+        staged.unpack_from(stream, &mut io::sink())
+            .context("修复副本未能通过读回校验，原历史已保留")?;
+    }
     let _publish = exclusive_lock(&global_lock)?;
     let previous = entries(&dir)?;
-    if let Some((_, latest)) = previous.first()
-        && latest.sha256 == digest
-    {
-        return prune_after_capture(&root, &dir, &latest.path, count, budget);
-    }
     let newest = previous.first().map_or(0, |v| v.0 + 1);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -487,7 +526,11 @@ fn capture_with_limits_and_source(
         .max(newest);
     let newest_file = dir.join(format!("{ts}-{digest}.clv"));
     tmp.persist_noclobber(&newest_file)?;
-    prune_after_capture(&root, &dir, &newest_file, count, budget)
+    prune_after_capture(&root, &dir, &newest_file, count, budget)?;
+    if rebuild {
+        bail!("历史版本已保留，原同内容版本损坏，已重建可读取的副本");
+    }
+    Ok(())
 }
 
 fn prune_after_capture(
@@ -543,8 +586,12 @@ impl Version {
         self.path.file_stem().and_then(|s| s.to_str()).expect("validated version stem")
     }
 
-    fn unpack(&self, out: &mut File) -> Result<()> {
+    fn unpack(&self, out: &mut impl Write) -> Result<()> {
         let input = File::open(&self.path).context("此版本已轮转或暂时不可读")?;
+        self.unpack_from(&input, out)
+    }
+
+    fn unpack_from(&self, input: &File, out: &mut impl Write) -> Result<()> {
         let mut reader = BufReader::with_capacity(256 * 1024, input);
         let mut header = [0; 8];
         reader.read_exact(&mut header)?;
@@ -555,7 +602,7 @@ impl Version {
         }
     }
 
-    fn unpack_v1(&self, input: &mut impl Read, out: &mut File) -> Result<()> {
+    fn unpack_v1(&self, input: &mut impl Read, out: &mut impl Write) -> Result<()> {
         let mut writer = BufWriter::with_capacity(256 * 1024, out);
         let mut hash = Sha256::new();
         loop {
@@ -582,7 +629,7 @@ impl Version {
         Ok(())
     }
 
-    fn unpack_v2(&self, input: &mut impl Read, out: &mut File) -> Result<()> {
+    fn unpack_v2(&self, input: &mut impl Read, out: &mut impl Write) -> Result<()> {
         let mut file_salt = [0u8; V2_SALT_LEN];
         input.read_exact(&mut file_salt)?;
         let mut wrapped_len_bytes = [0u8; 4];
@@ -988,5 +1035,149 @@ mod tests {
         let nfc = tmp.path().join("レポート_が_Café.xlsx");
         let nfd = tmp.path().join("レホ\u{309A}ート_か\u{3099}_Cafe\u{0301}.xlsx");
         assert_eq!(directory(&root, &nfc).unwrap(), directory(&root, &nfd).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod m3_restore_points {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn version_value(v: &Version, p: &Path) -> crate::Value {
+        v.preview(p, |temp| Ok(crate::xlsx::load(temp)?.sheet(0).value(0, 0)))
+            .unwrap()
+    }
+
+    #[test]
+    fn identical_capture_739_repairs_truncated_history_and_reuses_the_newest_healthy_version() {
+        let mut failed = Vec::new();
+        for path in ["capture", "existing", "digest", "retained"] {
+            let env = tempfile::tempdir().unwrap();
+            let root = env.path().join("timeline");
+            let book = env.path().join("record.xlsx");
+            for n in [10., 20., 30.] {
+                let mut w = crate::Workbook::new_blank();
+                w.sheets.get_mut(0).expect("sheet 0").set(
+                    0,
+                    0,
+                    crate::Cell {
+                        value: crate::Value::Number(n),
+                        formula: None,
+                    },
+                );
+                crate::xlsx::save_atomic(&book, &w).unwrap();
+                capture(&root, &book).unwrap();
+            }
+            let mut old = list(&root, &book).unwrap();
+            assert_eq!(old.len(), 3);
+            let latest = old.remove(0);
+            let original = fs::read(&book).unwrap();
+            let digest: [u8; 32] = Sha256::digest(&original).into();
+            let retained = env.path().join("retained.xlsx");
+            fs::write(&retained, &original).unwrap();
+            let _no_source =
+                (path == "retained").then(|| OpenOptions::new().read(true).share_mode(0).open(&book).unwrap());
+            assert_eq!(version_value(&latest, &book), crate::Value::Number(30.));
+            assert!(
+                latest
+                    .path
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(root.canonicalize().unwrap())
+            );
+            fs::write(&latest.path, []).unwrap();
+            let invalid = env.path().join("invalid.xlsx");
+            assert!(latest.export_new(&invalid).is_err());
+            assert!(!invalid.exists());
+            let recapture = || match path {
+                "capture" => capture(&root, &book),
+                "existing" => capture_existing(&root, &book),
+                "digest" => capture_from_verified_source(&root, &book, None, Some(digest), true),
+                "retained" => {
+                    capture_from_verified_source(&root, &book, Some((&retained, digest)), Some(digest), true)
+                }
+                _ => unreachable!(),
+            };
+            let result = recapture();
+            let healthy = list(&root, &book).unwrap();
+            let out = env.path().join("fresh.xlsx");
+            if let Err(export) = healthy[0].export_new(&out) {
+                failed.push(format!(
+                    "{path}: capture={result:?}, latest_bytes={}, export={export:#}",
+                    healthy[0].bytes,
+                ));
+                continue;
+            }
+            assert_eq!(fs::read(&out).unwrap(), original, "{path}");
+            let msg = format!(
+                "{:#}",
+                result.expect_err("repair must report the previous damaged copy")
+            );
+            assert!(msg.contains("已保留") && msg.contains("损坏"), "{msg}");
+            assert_ne!(healthy[0].path, latest.path);
+            assert_eq!(version_value(&healthy[0], &book), crate::Value::Number(30.));
+            for (entry, expected) in old.iter().zip([20., 10.]) {
+                assert_eq!(version_value(entry, &book), crate::Value::Number(expected));
+            }
+            recapture().unwrap();
+            let after = list(&root, &book).unwrap();
+            assert_eq!(after.len(), healthy.len(), "duplicate growth: {path}");
+            assert_eq!(after[0].path, healthy[0].path);
+            drop(_no_source);
+            assert_eq!(fs::read(&book).unwrap(), original);
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn unreadable_current_version_739_never_means_verified_or_an_excuse_to_prune() {
+        let env = tempfile::tempdir().unwrap();
+        let root = env.path().join("timeline");
+        let book = env.path().join("record.xlsx");
+        for amount in [b"v10", b"v20"] {
+            fs::write(&book, amount).unwrap();
+            capture(&root, &book).unwrap();
+        }
+        let versions = list(&root, &book).unwrap();
+        let busy = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&versions[0].path)
+            .unwrap();
+        assert!(File::open(&versions[0].path).is_err());
+        // Deliberately set count=1 only for this attempt. A blind duplicate shortcut
+        // would remove v10 although v20 is currently unreadable.
+        assert!(capture_with_limits(&root, &book, 1, MAX_BYTES, true).is_err());
+        drop(busy);
+        for (i, version) in versions.iter().enumerate() {
+            let out = env.path().join(format!("v{i}.xlsx"));
+            version.export_new(&out).unwrap();
+            assert_eq!(fs::read(out).unwrap().as_slice(), [b"v20", b"v10"][i].as_slice());
+        }
+    }
+
+    #[test]
+    fn unknown_history_format_739_does_not_rotate_or_replace_a_prior_version() {
+        let env = tempfile::tempdir().unwrap();
+        let root = env.path().join("timeline");
+        let current = env.path().join("sample.xlsx");
+        for data in [b"prior", b"today"] {
+            fs::write(&current, data).unwrap();
+            capture(&root, &current).unwrap();
+        }
+        let versions = list(&root, &current).unwrap();
+        let older = fs::read(&versions[1].path).unwrap();
+        let mut opaque = fs::read(&versions[0].path).unwrap();
+        opaque[..8].copy_from_slice(b"CLNHIST9");
+        fs::write(&versions[0].path, &opaque).unwrap();
+        for check_existing in [false, true] {
+            let result = capture_with_limits(&root, &current, 1, MAX_BYTES, check_existing);
+            assert!(result.is_err(), "the archive format has no supported decoder");
+            assert_eq!(fs::read(&current).unwrap(), b"today");
+            assert_eq!(list(&root, &current).unwrap().len(), 2);
+            assert_eq!(fs::read(&versions[0].path).unwrap(), opaque);
+            assert_eq!(fs::read(&versions[1].path).unwrap(), older);
+        }
     }
 }

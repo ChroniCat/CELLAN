@@ -1473,6 +1473,97 @@ mod detached_draft_regressions {
             }
         }
     }
+
+    #[test]
+    fn o05_template_and_history_copy_keep_the_owner_of_a_detached_draft() {
+        use std::{cell::RefCell,rc::Rc};
+        let env=TestEnv::new("o05-owner");
+        env.sc("SC_AUTO_SHARE","0");
+        for route in ["template","history"] {
+            for state in ["clean","unchanged","dirty","typed"] {
+                let c=egui::Context::default();
+                c.set_embed_viewports(false);
+                let pending=Rc::new(RefCell::new(Vec::new()));
+                let events=pending.clone();
+                egui::Context::set_immediate_viewport_renderer(move |ctx,mut viewport| {
+                    let mut raw=egui::RawInput {
+                        viewport_id:viewport.ids.this,
+                        screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(940.,660.))),
+                        events:std::mem::take(&mut *events.borrow_mut()),
+                        ..Default::default()
+                    };
+                    raw.viewports.insert(viewport.ids.this,egui::ViewportInfo {
+                        parent:Some(viewport.ids.parent),focused:Some(true),..Default::default()
+                    });
+                    let _=ctx.run(raw,|ctx| (viewport.viewport_ui_cb)(ctx));
+                });
+                let mut a=app(&c);
+                a.app.autosave=false;
+                a.app.prefs.backup_enabled=false;
+                a.doc.collab.auto_share=false;
+                let doc=a.doc_uid;
+                let sheet=a.wb.sheet(0).identity;
+                let frame=|a:&mut SheetApp,e:Vec<egui::Event>| {
+                    assert!(pending.replace(e).is_empty());
+                    let _=c.run(Default::default(),|ctx| a.show_workbook_windows(ctx));
+                    assert!(pending.borrow().is_empty());
+                };
+                let key=|key| egui::Event::Key {
+                    key,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE,
+                };
+                if state!="clean" {
+                    if state=="dirty" {
+                        a.sel=(1,0);
+                        a.sel_end=a.sel;
+                        a.begin_edit(Some("7".into()));
+                        assert!(a.commit_edit(None));
+                        a.sel=(0,0);
+                        a.sel_end=a.sel;
+                    }
+                    a.open_workbook_window(doc);
+                    frame(&mut a,vec![key(egui::Key::F2)]);
+                    frame(&mut a,vec![]);
+                    if state!="unchanged" {
+                        frame(&mut a,vec![egui::Event::Text("42".into())]);
+                    }
+                    assert_eq!(a.workbook_draft_window(Some(doc)).is_some(),state!="unchanged");
+                    assert_eq!(a.wb.sheet(0).value(0,0),Value::Empty);
+                }
+                assert_eq!(a.wb.dirty,state=="dirty");
+                let old_depth=a.undo.depth().0;
+                if route=="template" {
+                    a.create_from_template(1);
+                } else {
+                    let mut w=sheetcore::Workbook::new_blank();
+                    w.sheet_mut(0).set(0,0,number(81.));
+                    crate::doc_io::tabs::open_detached_workbook_in_new_tab(&mut *a,w,"历史副本".into(),None);
+                }
+                assert_ne!(a.doc_uid,doc);
+                if matches!(state,"clean"|"unchanged") {
+                    assert_eq!(a.workspace.tabs.len(),1);
+                    assert!(a.find_tab_by_uid(doc).is_none());
+                    continue;
+                }
+                assert_eq!(a.workspace.tabs.len(),2,"{state}/{route}");
+                let old=a.find_tab_by_uid(doc).expect("draft's owner must still be available");
+                let new_uid=a.doc_uid;
+                let new_value=a.wb.sheet(0).value(0,0);
+                let new_depth=a.undo.depth();
+                frame(&mut a,vec![key(egui::Key::Enter)]);
+                assert!(a.workbook_draft_window(Some(doc)).is_none());
+                assert_eq!(a.doc_uid,new_uid);
+                assert_eq!(a.wb.sheet(0).value(0,0),new_value);
+                assert_eq!(a.undo.depth(),new_depth);
+                a.switch_tab(old);
+                assert_eq!(a.wb.sheet(0).identity,sheet);
+                assert_eq!(a.wb.sheet(0).value(0,0),Value::Number(42.));
+                assert_eq!(a.undo.depth().0,old_depth+1);
+                a.do_undo(false);
+                assert_eq!(a.wb.sheet(0).value(0,0),Value::Empty);
+                assert_eq!(a.wb.sheet(0).value(1,0),if state=="dirty" {Value::Number(7.)} else {Value::Empty});
+            }
+        }
+    }
 }
 
 #[cfg(test)]

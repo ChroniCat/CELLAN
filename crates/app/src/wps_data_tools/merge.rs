@@ -155,7 +155,10 @@ struct PreviewState {
     result: Result<Arc<MergePreview>, String>,
 }
 
+type OutputKey = (PlanKey, String);
+
 pub(super) struct MergePanel {
+    question: super::snapshot::SnapshotQuestion<OutputKey>,
     current_title: String,
     current_stem: String,
     pub folder: Option<PathBuf>,
@@ -210,6 +213,7 @@ impl MergePanel {
             detected_columns: Vec::new(),
             suggested_agg_keys: Vec::new(),
             exec_job: None,
+            question: super::snapshot::SnapshotQuestion::new(),
             error: String::new(),
             #[cfg(test)]
             preview_runs: 0,
@@ -716,7 +720,28 @@ impl MergePanel {
         }
     }
 
+    pub(super) fn clear_snapshot(&mut self) {
+        self.question.clear();
+    }
+
+    pub(super) fn review_snapshot(
+        &mut self, owner: (u64, u64), view: &SplitView<'_>, title: &str,
+    ) -> Result<(), String> {
+        if let Err(error) = self.blocker(view) {
+            self.clear_snapshot();
+            return Err(error);
+        }
+        let preview = self.preview.as_ref().ok_or("请等待预览完成")?;
+        let example = preview.result.as_ref().ok()
+            .and_then(|plan| plan.snapshot_example.clone());
+        self.question.check(owner, example, || (preview.key.clone(), title.to_owned()))
+    }
+
     fn body(&mut self, ui: &mut egui::Ui, view: &SplitView<'_>) -> MergeEvent {
+        if let Some(accept) = self.question.render(ui) {
+            self.error.clear();
+            return if accept { MergeEvent::Start } else { MergeEvent::None };
+        }
         let running = self.exec_job.is_some();
         let mut event = MergeEvent::None;
         let screen_h = ui.ctx().screen_rect().height();
@@ -2903,4 +2928,106 @@ mod native_outputs {
         );
     }
 
+}
+
+// A formula referencing omitted Detail cannot start reading the destination's Detail.
+#[cfg(test)]
+#[test]
+fn combining_only_report_never_uses_the_receivers_detail_in_dynamic_ranges() {
+    use crate::test_env::{FixtureSheets, TestEnv};
+    use sheetcore::{Cell,Value,formula::recalc_all_force,xlsx};
+    let env = TestEnv::new("m3-merge-dynamic");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut a = crate::SheetApp::new_with_context(&ctx,None);
+    a.workspace.detached_canvas = false;
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    let mut original = Workbook::new_blank();
+    let num = |n| Cell { value: Value::Number(n), formula: None };
+    let expr = |s:&str| Cell { value: Value::Empty, formula: Some(s.into()) };
+    let detail = |w:&mut Workbook, n:f64| {
+        let sh = w.fixture_sheet_mut(0);
+        sh.name = "Detail".into();
+        sh.set(0,0,num(n));
+        sh.set(1,0,num(2.*n));
+        sh.set(0,1,expr(&format!("=SEQUENCE(2,1,{n},{n})")));
+        recalc_all_force(w);
+    };
+    detail(&mut original,1.);
+    detail(&mut a.wb,10.);
+    let mut report = Sheet::new("Report");
+    for (r,formula) in [
+        "=SUM(Detail!A1:A2)",
+        "=SUM(Detail!A1:INDEX(Detail!A1:A2,2))",
+        "=INDIRECT(\"Detail!A1\")",
+        "=SUM(Detail!B1#)",
+        "=1+2",
+    ].iter().enumerate() {
+        report.set(r as u32,0,expr(formula));
+    }
+    original.sheets.push(report);
+    recalc_all_force(&mut original);
+    let src = env.path("source.xlsx");
+    xlsx::save_atomic(&src,&original).unwrap();
+    let mut incoming = xlsx::load(&src).unwrap();
+    recalc_all_force(&mut incoming);
+    let amounts = |w:&Workbook| [0,1,2,3,4].map(|r|w.sheet(1).value(r,0));
+    let expected = [3.,3.,1.,3.,3.].map(Value::Number);
+    assert_eq!(amounts(&incoming),expected);
+    let mut panel = MergePanel::new("current".into(),None,&[]);
+    panel.options.mode = MergeMode::CombineAsSheets;
+    panel.options.target = MergeTarget::CurrentWorkbook;
+    panel.options.sheet_name_prefix = false;
+    panel.install_loaded_file(LoadedFileItem {
+        path:src, file_name:"source.xlsx".into(), file_stem:"source".into(),
+        book:Arc::new(incoming), from_open_tab:false,
+    });
+    panel.set_external_sheet_enabled("source.xlsx","Detail",false);
+    panel.settle(&a.split_view());
+    let before = a.undo.depth();
+    use super::split_tests::{click, draw, frames_until};
+    let sample = panel.preview_result().unwrap().unwrap().snapshot_example.as_ref().unwrap();
+    assert!(sample.address.contains("Report!A"));
+    assert!(sample.expression.contains("Detail"));
+    assert!(matches!(sample.missing.as_deref(), Some("Detail" | "INDIRECT")));
+    a.dialogs.data.wps_data_dialog = Some(super::ToolsDialog {
+        document: a.doc_uid, merge: Some(Box::new(panel)), ..Default::default()
+    });
+    click(&mut a, &ctx, "合并为 1 张表");
+    assert!(draw(&mut a, &ctx).iter().any(|label| label.contains("Detail")));
+    assert_eq!(a.undo.depth(), before);
+    assert!(a.dialogs.data.wps_data_dialog.as_ref().unwrap().merge.as_ref()
+        .unwrap().exec_job.is_none());
+    click(&mut a, &ctx, "按值继续");
+    frames_until(&mut a, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
+    assert_eq!(a.wb.sheets.len(),2);
+    assert_eq!(a.wb.sheet(1).name,"Report");
+    assert_eq!(a.undo.depth().0,before.0+1);
+    let immediate = amounts(&a.wb);
+    let mut forced = a.wb.clone();
+    recalc_all_force(&mut forced);
+    let path = env.path("settled.xlsx");
+    xlsx::save_atomic(&path,&forced).unwrap();
+    let mut disk = xlsx::load(&path).unwrap();
+    eprintln!("immediate={immediate:?}, forced={:?}, disk={:?}", amounts(&forced),amounts(&disk));
+    let verify = |w:&Workbook| {
+        assert_eq!(amounts(w),expected);
+        for r in 0..4 { assert!(w.sheet(1).formula_of(r,0).is_none()); }
+        assert!(w.sheet(1).formula_of(4,0).is_some());
+        assert_eq!(w.sheet(0).value(0,0),Value::Number(10.));
+    };
+    verify(&a.wb);
+    verify(&forced);
+    verify(&disk);
+    disk.fixture_sheet_mut(0).set(1,0,num(800.));
+    recalc_all_force(&mut disk);
+    verify(&disk);
+    a.do_undo(false);
+    assert_eq!(a.wb.sheets.len(),1);
+    assert_eq!(a.wb.sheet(0).value(0,0),Value::Number(10.));
+    a.do_undo(true);
+    verify(&a.wb);
 }

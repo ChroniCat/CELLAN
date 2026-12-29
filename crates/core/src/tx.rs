@@ -246,6 +246,44 @@ pub struct InsertCopiedAxisIntent {
     pub clear_source: Option<(usize, Vec<u32>)>,
 }
 
+impl InsertCopiedAxisIntent {
+    /// The source and destination have separate full-axis preflights. Other sheets
+    /// retain their coordinates after insertion. Check those owners before any edit.
+    pub fn observer_cells(&self, wb: &Workbook) -> Vec<(usize, u32, u32)> {
+        let Some((src, indices)) = self.clear_source.as_ref() else {
+            return Vec::new();
+        };
+        if *src == self.sheet || indices.is_empty() || indices.windows(2).any(|w| w[0] >= w[1]) {
+            return Vec::new();
+        }
+        let (Some(source), Some(destination)) = (wb.sheets.get(*src), wb.sheets.get(self.sheet)) else {
+            return Vec::new();
+        };
+        if indices.last().copied().unwrap_or_default()
+            >= if self.is_col { crate::sync::MAX_COLS } else { crate::sync::MAX_ROWS }
+        {
+            return Vec::new();
+        }
+        Workbook::moved_observers(&wb.sheets, *src, |i, _, text, name| {
+            (i != self.sheet && i != *src).then(|| {
+                crate::refs::relocate_inserted_axis(
+                    text,
+                    name,
+                    &source.name,
+                    &destination.name,
+                    indices,
+                    self.target,
+                    self.is_col,
+                    false,
+                )
+            })
+        })
+        .into_iter()
+        .map(|(si, r, c, _)| (si, r, c))
+        .collect()
+    }
+}
+
 /// How a single pasted cell specifies its destination style without mutating
 /// the live `Workbook::styles` table during preflight.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +337,7 @@ struct MultiCopyOwners {
 /// threaded comments, and column widths in one reversible step).
 #[derive(Clone, Debug)]
 pub struct SheetPasteIntent {
+    pub(crate) split_right: Option<Box<crate::data_tools::SplitRight>>,
     owners: Option<Box<MultiCopyOwners>>,
     pub sheet: usize,
     pub writes: Vec<PasteCellWrite>,
@@ -323,6 +362,7 @@ pub struct SheetPasteIntent {
 impl SheetPasteIntent {
     pub fn new(sheet: usize) -> Self {
         Self {
+            split_right: None,
             owners: None,
             sheet,
             writes: Vec::new(),
@@ -392,6 +432,7 @@ impl SheetPasteIntent {
     pub fn is_simple_cell_batch(&self) -> bool {
         if self.owners.is_some()
             || self.merges.is_some()
+            || self.split_right.is_some()
             || self.cf.is_some()
             || self.dv.is_some()
             || !self.notes.is_empty()
@@ -2783,7 +2824,7 @@ fn replace_sheet_rules(
     (old_cf, old_dv)
 }
 
-fn install_comments(
+pub(crate) fn install_comments(
     sh: &mut Sheet,
     notes: impl IntoIterator<Item = ((u32, u32), Option<crate::notes::Note>)>,
     threads: impl IntoIterator<Item = ((u32, u32), Option<crate::notes::ThreadedComment>)>,
@@ -4132,6 +4173,9 @@ impl WorkbookTx {
                 let Some(sh) = wb.sheets.get(paste.sheet) else {
                     return Err(TxError::InvalidSheet);
                 };
+                if paste.split_right.as_ref().is_some_and(|right| !right.fits(sh)) {
+                    return Err(TxError::WriteBlocked);
+                }
                 if paste
                     .writes
                     .iter()
@@ -4379,7 +4423,14 @@ impl WorkbookTx {
                     } else {
                         crate::sync::MAX_ROWS
                     };
-                    if src_indices.iter().any(|&idx| idx >= axis_limit) {
+                    if src_indices.len() != intent.count as usize
+                        || src_indices.windows(2).any(|w| w[0] >= w[1])
+                        || src_indices.iter().any(|&idx| idx >= axis_limit)
+                        || intent.cells.iter().any(|w| {
+                            let axis = if intent.is_col { w.col } else { w.row };
+                            axis < intent.target || axis - intent.target >= intent.count
+                        })
+                    {
                         return Err(TxError::InvalidCellCoord);
                     }
                     let idx_set: std::collections::HashSet<u32> =
@@ -5833,7 +5884,7 @@ impl WorkbookTx {
             is_col,
             target,
             count,
-            cells,
+            mut cells,
             inputs,
             source_styles,
             style_runs,
@@ -5860,6 +5911,13 @@ impl WorkbookTx {
             before.include_extra_sheet(wb, *src_si);
         }
         crate::structural::apply_structural_wb(wb, sheet_idx, &op);
+        if let Some((source, indices)) = &clear_source
+            && *source != sheet_idx
+        {
+            crate::transfer::AxisInputs::retarget_cut(
+                wb, &mut before, *source, sheet_idx, indices, target, is_col, &mut cells,
+            );
+        }
         let interned_axis_styles: Vec<(u32, u16)> = axis_styles
             .into_iter()
             .map(|(idx, sid)| (idx, wb.styles.import_sparse_style(&source_styles, sid)))
@@ -7869,8 +7927,21 @@ impl WorkbookTx {
             }
         }
 
+        // One bounded relocation, after the split values and original shifted
+        // formulas are in their final positions. Reference owners outside the
+        // band are included. Unrelated blanks to the right do not move.
+        let rewrites = if let Some(right) = intent.split_right {
+            right.install_images(&mut wb.sheets[si]);
+            let all = right.rewrites(&wb.sheets, si);
+            for batch in all.chunk_by(|a, b| a.0 == b.0) {
+                if batch[0].0 == si { wb.apply_move_formula_rewrites(batch); }
+            }
+            all
+        } else {
+            Vec::new()
+        };
         let after_sheet = &wb.sheets[si];
-        if let Some(prepared) = crate::undo::PreparedCowBatch::from_sheets_with_col_widths(
+        if let Some(mut prepared) = crate::undo::PreparedCowBatch::from_sheets_with_col_widths(
             label.clone(),
             si,
             &before_sheet,
@@ -7888,8 +7959,23 @@ impl WorkbookTx {
                     == after_sheet.dynamic_formula_declarations()
                 && before_sheet.tables == after_sheet.tables;
             let arrays_changed = before_sheet.arrays != after_sheet.arrays;
+            let mut touched_sheets = vec![si];
+            let mut observers = Vec::new();
+            for batch in rewrites.chunk_by(|a, b| a.0 == b.0) {
+                let idx = batch[0].0;
+                if idx == si { continue; }
+                let before = wb.sheets[idx].clone();
+                wb.apply_move_formula_rewrites(batch);
+                if let Some(changes) = crate::undo::PreparedCowBatch::from_sheets(
+                    label.clone(), idx, &before, &wb.sheets[idx], focus, 0,
+                ) {
+                    touched_sheets.push(idx);
+                    observers.push(changes);
+                }
+            }
+            prepared.append_observers(observers);
             let cell_changes = prepared.cell_change_count();
-            let recalc = if arrays_changed
+            let recalc = if !rewrites.is_empty() || arrays_changed
                 || (wb.precision_as_displayed && prepared.changed_count() > 0)
             {
                 RecalcScope::Full
@@ -7918,7 +8004,7 @@ impl WorkbookTx {
                     structural: false,
                     detached_sources: false,
                     revision_deltas: Default::default(),
-                    touched_sheets: vec![si],
+                    touched_sheets,
                     new_focus: None,
                     external_ref_changes: Vec::new(),
                 },
@@ -9038,6 +9124,47 @@ fn structure_touched_sheets(
 mod tests {
     use super::*;
     use crate::{Value, formula::recalc_all_force, undo::UndoStack};
+
+    #[test]
+    fn m308_offline_shift_restores_foreign_link_with_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = Workbook::new_blank();
+        w.sheets[0].name = "Data".into();
+        w.sheets[0].set(2, 1, Cell { value: Value::Number(100.), formula: None });
+        w.sheets.push(crate::Sheet::new("Index"));
+        for (r, s) in [(0, "#Data!B3"), (1, "#Data!D3")] {
+            let page = &mut w.sheets[1];
+            page.set(r, 0, Cell { value: Value::text("go"), formula: None });
+            page.hyperlinks
+                .insert((r, 0), crate::hyperlinks::Hyperlink { location: s.into(), ..Default::default() });
+            page.hyperlinks_dirty = true;
+        }
+        let check = |w: &Workbook, moved: bool| {
+            let old = if moved { 3 } else { 2 };
+            assert_eq!(w.sheet(0).value(old, 1), Value::Number(100.));
+            assert_eq!(w.sheet(0).value(5 - old, 1), Value::Empty);
+            let links = &w.sheet(1).hyperlinks;
+            assert_eq!(links[&(0, 0)].location, if moved { "#Data!B4" } else { "#Data!B3" });
+            assert_eq!(links[&(1, 0)].location, "#Data!D3");
+        };
+        let mut stack = UndoStack::new();
+        let shift = CellShift::new((1, 1, 1, 1), crate::cells::Shift::Vertical, true);
+        stack.push_tx(WorkbookTx::execute(&mut w, TxIntent::from_cell_shift(0, &shift), (0, 1, 1)).unwrap());
+        check(&w, true);
+        for redo in [false, true] {
+            let result = if redo {
+                stack.redo_workbook(&mut w, |_, _, _, _| true)
+            } else {
+                stack.undo_workbook(&mut w, |_, _, _, _| true)
+            }
+            .unwrap();
+            assert_eq!(result.skipped, 0);
+            check(&w, redo);
+            let file = tmp.path().join(format!("index-{redo}.xlsx"));
+            crate::xlsx::save_atomic(&file, &w).unwrap();
+            check(&crate::xlsx::load(&file).unwrap(), redo);
+        }
+    }
 
     #[test]
     fn delete_canvas_objects_is_one_undo_step_and_matches_room_patch() {

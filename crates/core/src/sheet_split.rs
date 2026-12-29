@@ -183,6 +183,8 @@ impl SplitGroup {
 pub struct SplitPlan {
     pub request: SplitRequest,
     pub groups: Vec<SplitGroup>,
+    // One compact witness per affected group. Position only, no copies of formula strings.
+    snapshot_examples: Vec<(Option<usize>, CellRef, Option<u32>)>,
     /// 参与分组的数据行数
     pub data_rows: usize,
     pub skipped_totals: usize,
@@ -208,6 +210,17 @@ struct Footer {
 }
 
 impl SplitPlan {
+    pub fn snapshot_example(
+        &self, sh: &Sheet, selected: &HashSet<String>,
+    ) -> Option<crate::formula::SnapshotExample> {
+        let &(_, at, missing) = self.snapshot_examples.iter().find(|(group, _, _)|
+            group.is_none_or(|g| selected.contains(self.groups[g].selection_key()))
+        )?;
+        let view = sh.get_view(at.row, at.col)?;
+        let f = view.formula_cow()?;
+        Some(crate::formula::SnapshotExample::row(sh, at, &f, missing))
+    }
+
     pub fn group_rows(&self, group: usize) -> &[u32] {
         let g = &self.groups[group];
         &self.rows[g.start..g.start + g.len]
@@ -656,6 +669,34 @@ pub fn detect_footer(sh: &Sheet, layout: &SplitLayout) -> Option<(u32, u32)> {
     find_footer(sh, layout).map(|f| f.rows)
 }
 
+fn copied_columns(src: &Sheet, cols: (u32, u32)) -> (u32, u32) {
+    if src.used_bounds().is_none_or(|(_, a, _, b)| cols.0 <= a && b <= cols.1) {
+        (0, crate::sync::MAX_COLS - 1)
+    } else {
+        cols
+    }
+}
+
+#[derive(Default)]
+struct SharedProjectionCache(FxHashMap<(usize, i32, i64), Result<(), Option<u32>>>);
+
+impl SharedProjectionCache {
+    fn check(
+        &mut self, columns: crate::formula::ProjectedColumns<'_>,
+        template: &crate::refs::SharedFormulaTemplate, dr: i32, dc: i32, row: u32,
+    ) -> Result<(), Option<u32>> {
+        let key = (std::ptr::from_ref(template) as usize, dc, i64::from(row) - i64::from(dr));
+        if let Some(&result) = self.0.get(&key) {
+            return result;
+        }
+        let result = columns.check(&template.render_cow(i64::from(dr), i64::from(dc)), row);
+        if self.0.len() < 4096 {
+            self.0.insert(key, result);
+        }
+        result
+    }
+}
+
 struct ScanChunk {
     rows: Vec<u32>,
     totals: usize,
@@ -969,8 +1010,62 @@ pub fn plan_split(
         };
         (top, h)
     });
+    let mut snapshot_examples = Vec::new();
+    if req.keep_formulas && sh.has_formulas() {
+        let mut rank = vec![0; groups.len()];
+        for (i, &g) in order.iter().enumerate() {
+            rank[g] = i;
+        }
+        let mut observed = vec![false; groups.len()];
+        let (c1, c2) = copied_columns(sh, layout.cols);
+        let columns = crate::formula::ProjectedColumns::Span(c1, c2);
+        let dense = rows.first().zip(rows.last()).is_some_and(|(&a, &b)| {
+            b - a + 1 == rows.len() as u32
+        });
+        let mut cache = SharedProjectionCache::default();
+        // Only materialized formulas can need consent. Skip nonselected records and
+        // the footer (whose subtotal conversion is independent of the record formula option).
+        for (i, (at, view)) in sh.formula_cells().enumerate() {
+            if i % 4096 == 0 { ctl.check()?; }
+            if !(c1..=c2).contains(&at.col) { continue; }
+            let selected = if kept.is_some_and(|(lo, hi)| (lo..=hi).contains(&at.row)) {
+                None
+            } else {
+                let index = if dense {
+                    let Some(offset) = at.row.checked_sub(rows[0]) else { continue };
+                    if offset as usize >= rows.len() { continue; }
+                    offset as usize
+                } else {
+                    let Ok(offset) = rows.binary_search(&at.row) else { continue };
+                    offset
+                };
+                let group = row_group[index];
+                if group == NONE || observed[rank[group as usize]] { continue; }
+                Some(rank[group as usize])
+            };
+            let Some(f) = view.formula_ref() else { continue };
+            let check = match f {
+                crate::store::FormulaRef::Shared { template, dr, dc } => {
+                    cache.check(columns, template, dr, dc, at.row)
+                }
+                crate::store::FormulaRef::Arc(text) if !is_image_formula(text) => {
+                    columns.check(text, at.row)
+                }
+                _ => continue,
+            };
+            if let Err(missing) = check {
+                snapshot_examples.push((selected, at, missing));
+                if let Some(group) = selected {
+                    observed[group] = true;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
     Ok(SplitPlan {
         request: req.clone(),
+        snapshot_examples,
         groups,
         date_system: sys,
         data_rows: start,
@@ -1069,13 +1164,11 @@ type PartPages = (Vec<LoadedPage>, Vec<LoadedStylePage>);
 
 impl<'a> PartBuilder<'a> {
     fn new(src: &'a Sheet, plan: &'a SplitPlan, parts: &'a [SplitPart]) -> Self {
-        let (c1, c2) = plan.request.layout.cols;
-        let whole = src.used_bounds().is_none_or(|(_, a, _, b)| c1 <= a && b <= c2);
         let mut this = Self {
             src,
             plan,
             parts,
-            cols: if whole { (0, crate::sync::MAX_COLS - 1) } else { (c1, c2) },
+            cols: copied_columns(src, plan.request.layout.cols),
             extras: parts.iter().map(|_| PartExtras::default()).collect(),
             blocks: src
                 .cf
@@ -1328,7 +1421,8 @@ impl<'a> PartBuilder<'a> {
         let mut cells = LoadedPagesBuilder::new(hint);
         let mut styles = LoadedStylesBuilder::new(hint);
         let styled = !src.styles.is_empty();
-        let mut local: FxHashMap<usize, bool> = Default::default();
+        let columns = crate::formula::ProjectedColumns::Span(c1, c2);
+        let mut shared_checks = SharedProjectionCache::default();
         let footer_top = self.plan.footer.as_ref().map(|f| f.rows.0);
         let mut deletes: Option<Option<RowDeleteMap>> = None;
         let mut dst = lo;
@@ -1355,7 +1449,7 @@ impl<'a> PartBuilder<'a> {
                     CellView::Cell(Cell { value, formula: Some(f) }) => {
                         let formula = if is_image_formula(f) {
                             Some(f.clone())
-                        } else if keep_formulas && row_local(f, p.row) {
+                        } else if keep_formulas && columns.can_keep(f, p.row) {
                             Some(crate::refs::translate(f, shift, 0, &src.name).into())
                         } else {
                             None
@@ -1369,9 +1463,7 @@ impl<'a> PartBuilder<'a> {
                         let shared = formula.formula_ref();
                         if keep_formulas
                             && let crate::store::FormulaRef::Shared { template, dr, dc } = shared
-                            && *local
-                                .entry(std::ptr::from_ref(template) as usize)
-                                .or_insert_with(|| row_local(&shared.as_cow(), p.row))
+                            && shared_checks.check(columns, template, dr, dc, p.row).is_ok()
                         {
                             let text = template.render_cow(i64::from(dr) + shift, i64::from(dc));
                             cells.set(row, p.col, Cell { value, formula: Some((*text).into()) });
@@ -2083,6 +2175,133 @@ mod tests;
 #[cfg(test)]
 mod ocr_filter_tests {
     use super::*;
+
+    #[test]
+    fn split_preserves_a_row_formula_only_if_all_its_columns_follow_the_group() {
+        use crate::{formula::recalc_all_force, table::Table, xlsx};
+        for (inside, keep, table) in [(true,true,true),(true,true,false),(false,false,true),(false,true,true)] {
+            let mut w = Workbook::new_blank();
+            let sh = &mut w.sheets[0];
+            sh.name = "Source".into();
+            let headers = ["Department","Qty","Due","Gap","Rate"];
+            for (c, header) in headers.iter().enumerate() { sh.set(0,c as u32,text(header)); }
+            for (r, dept, qty, rate) in [(1,"A",10.,7.),(2,"B",9.,22.)] {
+                sh.set(r,0,text(dept));
+                sh.set(r,1,num(qty));
+                sh.set(r,2,Cell { value:Value::Empty, formula:Some(format!("=B{}*$E{}",r+1,r+1).into()) });
+                sh.set(r,4,num(rate));
+            }
+            if table {
+                let last = if inside {4u32} else {2};
+                sh.tables.push(Table {
+                    name:"T_Detail".into(), display:"T_Detail".into(), range:(0,0,2,last),
+                    header_row:true, columns:headers[..=last as usize].iter().map(|s|s.to_string()).collect(),
+                    column_ids:(1..=last+1).collect(), ..Default::default()
+                });
+                sh.tables_dirty = true;
+            }
+            recalc_all_force(&mut w);
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join("original.xlsx");
+            xlsx::save_atomic(&original,&w).unwrap();
+            let (book, src) = prepare_source(xlsx::load(&original).unwrap(),0,true);
+            let layout = detect_layout(&src,(0,0)).unwrap();
+            assert_eq!(layout.cols,(0,if inside {4} else {2}));
+            let request = SplitRequest {
+                layout, by:SplitBy::Columns(vec![SplitKey { col:0, part:DatePart::Value }]),
+                blanks:BlankKeys::Separate, skip_totals:true, visible_only:false, keep_titles:true,
+                keep_formulas:keep, keep_footer:true
+            };
+            let ctl = SplitControl::default();
+            let plan = plan_split(&src,&book.styles,book.date_system,&request,&ctl).unwrap();
+            assert_eq!(plan.groups.len(),2);
+            let only_b = HashSet::from([String::from("B")]);
+            let notice = plan.snapshot_example(&src, &only_b);
+            assert_eq!(notice.is_some(), keep && !inside);
+            if let Some(warning) = notice {
+                assert_eq!(warning.address, "Source!C3");
+                assert_eq!(warning.missing.as_deref(), Some("E3"));
+                assert!(warning.expression.contains("$E3"));
+            }
+            let parts = name_parts(&plan,&[0,1],"{组名}",&src.name,&mut HashSet::new());
+            let names = [String::from("one"),String::from("two")];
+            export_files(&book,&src,&plan,&parts,&names,dir.path(),&ctl).unwrap();
+            let mut got = Vec::new();
+            for name in names {
+                let mut part = xlsx::load(&dir.path().join(format!("{name}.xlsx"))).unwrap();
+                let dept = part.sheet(0).value(1,0);
+                let amount = if dept == Value::text("A") { 70. } else {
+                    assert_eq!(dept, Value::text("B")); 198.
+                };
+                let before = part.sheet(0).value(1,2);
+                let live = part.sheet(0).formula_of(1,2).is_some();
+                recalc_all_force(&mut part);
+                let after = part.sheet(0).value(1,2);
+                eprintln!("inside={inside} keep={keep} table={table} {name} live={live} cached={before:?} calculated={after:?}");
+                got.push((before,after,live,amount));
+            }
+            assert_ne!(got[0].3,got[1].3);
+            for (before,after,live,n) in got {
+                assert_eq!((before,after),(Value::Number(n),Value::Number(n)));
+                assert_eq!(live,inside && keep);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_projection_work_tracks_column_offsets_instead_of_rows() {
+        let f = crate::refs::SharedFormulaTemplate::compile_normalized("=D2*2");
+        let mut checks = SharedProjectionCache::default();
+        let cols = crate::formula::ProjectedColumns::Span(0, 3);
+        for dr in 0..65_536 {
+            let row = 1 + dr as u32;
+            assert_eq!(checks.check(cols, &f, dr, 0, row), Ok(()));
+            assert_eq!(checks.check(cols, &f, dr, 1, row), Err(Some(4)));
+        }
+        assert_eq!(checks.0.len(), 2);
+        // An unrelated row does not start using D2 because a previous caller did.
+        assert_eq!(checks.check(cols, &f, 0, 0, 3), Err(None));
+    }
+
+    // 同一模板、同一源行，跨两列的 dc 不同。只按模板地址缓存半径结论会错一格。
+    #[test]
+    fn split_shared_reference_eligibility_depends_on_the_column_offset() {
+        use crate::refs::SharedFormulaTemplate;
+        use std::sync::Arc;
+        let mut sh = Sheet::new("Source");
+        for (i, h) in ["Dept","Units","Gross","Net","Rate"].iter().enumerate() {
+            sh.set(0,i as u32,text(h));
+        }
+        sh.set(1,0,text("A"));
+        sh.set(1,1,num(1.));
+        sh.set(1,4,num(7.));
+        let template = Arc::new(SharedFormulaTemplate::compile_normalized("=D2*2"));
+        for (c, dc, value) in [(2,0,28.),(3,1,14.)] {
+            sh.set_loaded_shared_formula(1,c,Value::Number(value),template.clone(),0,dc);
+            assert!(matches!(sh.get_view(1,c),Some(CellView::Shared { .. })));
+        }
+        let mut book = Workbook::new_blank();
+        book.sheets[0] = sh;
+        let req = SplitRequest {
+            layout:SplitLayout { rows:(0,1),cols:(0,3),header:Some(0) },
+            by:SplitBy::Columns(vec![SplitKey { col:0, part:DatePart::Value }]),
+            blanks:BlankKeys::Separate, skip_totals:false, visible_only:false, keep_titles:true,
+            keep_formulas:true, keep_footer:false
+        };
+        let ctl = SplitControl::default();
+        let plan = plan_split(book.sheet(0),&book.styles,book.date_system,&req,&ctl).unwrap();
+        let parts = name_parts(&plan,&[0],"","Source",&mut HashSet::new());
+        let mut out = Workbook::new_blank();
+        out.sheets = build_sheets(book.sheet(0),&plan,&parts,&ctl).unwrap();
+        assert_eq!(out.sheets.len(),1);
+        assert!(out.sheet(0).formula_of(1,2).is_some());
+        assert!(out.sheet(0).formula_of(1,3).is_none());
+        assert_eq!(out.sheet(0).value(1,4),Value::Empty);
+        crate::formula::recalc_all_force(&mut out);
+        assert_eq!(out.sheet(0).value(1,2),Value::Number(28.));
+        assert_eq!(out.sheet(0).value(1,3),Value::Number(14.));
+    }
+
 
     fn text(s: &str) -> Cell {
         Cell {

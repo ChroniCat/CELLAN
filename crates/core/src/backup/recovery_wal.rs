@@ -713,11 +713,20 @@ pub fn replay_wal_onto_workbook(
 ) -> anyhow::Result<(Workbook, usize)> {
     let meta = match std::fs::metadata(wal_path) {
         Ok(m) if m.is_file() => m,
-        _ => return Ok((wb, 0)),
+        Ok(_) => anyhow::bail!("恢复日志不是普通文件"),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(2) => return Ok((wb, 0)),
+        #[cfg(not(windows))]
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((wb, 0)),
+        Err(e) => return Err(e.into()),
     };
-    if meta.len() == 0 || meta.len() > MAX_WAL_READ_BYTES {
+    if meta.len() == 0 {
         return Ok((wb, 0));
     }
+    anyhow::ensure!(
+        meta.len() <= MAX_WAL_READ_BYTES,
+        "恢复日志过大，已保留原草稿"
+    );
     let data = std::fs::read(wal_path)?;
     let actual_base_sha256 = sha256_file(base_path)?;
     let mut offset = 0usize;
@@ -725,6 +734,14 @@ pub fn replay_wal_onto_workbook(
     let mut active_epoch: Option<u64> = expected_epoch;
     while offset < data.len() {
         let Some(frame) = parse_wal_frame_at(&data, offset) else {
+            // A future file version is distinct from a torn suffix of a supported frame.
+            let tail = &data[offset..];
+            if tail.starts_with(WAL_MAGIC) && tail.len() >= 12 {
+                anyhow::ensure!(
+                    tail[8..12] == WAL_VERSION.to_le_bytes(),
+                    "不支持此恢复日志版本，已保留原草稿"
+                );
+            }
             break;
         };
         if frame.base_sha256 != actual_base_sha256 {

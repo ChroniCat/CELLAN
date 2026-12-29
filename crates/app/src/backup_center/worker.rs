@@ -21,7 +21,7 @@ use sheetcore::crypto::OpenDenied;
 use sheetcore::backup::vault::{
     BackupTrigger, CaptureFileRequest, CaptureOutcome, CaptureWorkbookRequest, DocCatalogEntry,
     DocKey, LocalPackageSource, RetentionPolicy, RetentionReport, SnapshotMeta, SnapshotPreview,
-    Vault, VaultError, VaultStats,
+    SnapshotHold, Vault, VaultError, VaultStats,
 };
 
 use super::RestoreVersion;
@@ -149,6 +149,7 @@ pub(crate) enum RestorePayload {
     /// 未命名文档：已验证并脱离临时路径，由宿主原地安装。
     ReplaceInMemory {
         book: Box<Workbook>,
+        hold: SnapshotHold,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
     },
@@ -180,6 +181,7 @@ pub(crate) enum BackupWorkerResult {
         manual: bool,
         pre_slim: bool,
         outcome: Result<CaptureOutcome, String>,
+        hold: Option<SnapshotHold>,
     },
     SavedDocCaptured {
         doc_uid: u64,
@@ -659,22 +661,71 @@ fn open_or_reuse_vault<'a>(
     Ok(cached_vault.as_ref().expect("cached vault initialized"))
 }
 
+fn quota_prevents_protection() -> String {
+    crate::i18n::pick(
+        "保护备份无法保留，请增加存储配额或取消部分收藏后重试",
+        "The backup cannot be retained. Increase storage or unpin some backups and retry.",
+    ).to_string()
+}
+
 fn maybe_run_auto_retention(
     vault: &Vault,
-    doc_id: &str,
-    added_bytes: u64,
+    meta: &SnapshotMeta,
     policy: &RetentionPolicy,
     retention: &mut AutoRetentionTracker,
-) {
-    retention.record_capture(added_bytes);
+    protection: bool,
+) -> Result<(), String> {
+    retention.record_capture(meta.added_bytes);
     let now = Instant::now();
     let check_age = retention.age_check_due(now);
-    let needed = vault.needs_retention(doc_id, policy, check_age);
-    if retention.should_run_at(now, needed, policy) {
-        if vault.enforce_retention(policy).is_ok() {
-            retention.record_ran(now);
+    let needed = vault.needs_retention(&meta.doc_id, policy, check_age);
+    if !retention.should_run_at(now, needed, policy) {
+        // Timed retention keeps its cooldown. For an explicit request, verify the
+        // byte cap even inside that cooldown (e.g. after unpinning a version).
+        if !protection || !needed || policy.max_total_bytes == 0
+            || vault.stats().map_err(|e| e.to_string())?.total_stored_bytes <= policy.max_total_bytes
+        {
+            return Ok(());
         }
     }
+    // Only a manual capture that is actually about to retire older versions
+    // needs this extra check. Timed and post-save jobs must keep their I/O budget.
+    if protection {
+        let check = vault.verify_snapshot(&meta.doc_id, &meta.snap_id).map_err(|e| e.to_string())?;
+        if !check.ok {
+            return Err(crate::i18n::pick(
+                "本次备份无法读回，未清理旧版本，请重试",
+                "The new backup could not be verified. Earlier versions were kept. Retry.",
+            ).into());
+        }
+    }
+    match vault.enforce_retention(policy) {
+        Ok(_) => {}
+        // Nothing was removed and the new backup is intact. The damaged one is
+        // listed in the backup center, where the user can delete it.
+        Err(VaultError::CorruptedSnapshot { .. }) => {}
+        Err(e) => return Err(crate::i18n::format_ui!(
+            "备份清理未完成，请重试：{e}",
+            "Backup cleanup did not complete. Please retry. {e}",
+        )),
+    }
+    retention.record_ran(now);
+    let current = vault.get_snapshot_meta(&meta.doc_id, &meta.snap_id).map_err(|e| match e {
+        VaultError::SnapshotNotFound { .. } => quota_prevents_protection(),
+        err => crate::i18n::format_ui!(
+            "无法确认清理后的备份，请重试：{err}",
+            "Cannot verify the backup after cleanup. Please retry. {err}",
+        ),
+    })?;
+    if current.doc_key != meta.doc_key || current.doc_id != meta.doc_id
+        || current.snap_id != meta.snap_id || current.file_sha256 != meta.file_sha256
+    {
+        return Err(crate::i18n::pick(
+            "本次备份已变化，无法确认备份完成",
+            "The backup has changed. Backup completion could not be confirmed.",
+        ).into());
+    }
+    Ok(())
 }
 
 fn check_restore_host(path: &Path) -> anyhow::Result<()> {
@@ -706,21 +757,37 @@ fn handle_cmd(
             manual,
             pre_slim,
         } => {
+            let mut hold = None;
             let outcome = (|| -> Result<CaptureOutcome, String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
+                if (manual || pre_slim)
+                    && let Some(pol) = policy.as_ref()
+                    && pol.max_total_bytes != 0
+                    && retention.last_retention_at.is_some_and(|t| t.elapsed() < AutoRetentionTracker::MIN_COOLDOWN)
+                {
+                    let stats = vault.stats().map_err(|e| e.to_string())?;
+                    if stats.pinned_exceeds_quota && stats.pinned_count > 0
+                        && stats.pinned_count == stats.snapshot_count
+                        && stats.total_stored_bytes > pol.max_total_bytes
+                    {
+                        return Err(quota_prevents_protection());
+                    }
+                }
                 let out = vault
                     .capture_workbook_owned(*book, req, !manual)
                     .map_err(|e| e.to_string())?;
                 if out.is_created()
                     && let Some(pol) = policy.as_ref()
                 {
-                    maybe_run_auto_retention(
-                        vault,
-                        &out.meta().doc_id,
-                        out.meta().added_bytes,
-                        pol,
-                        retention,
-                    );
+                    maybe_run_auto_retention(vault, out.meta(), pol, retention, manual || pre_slim)?;
+                }
+                if manual || pre_slim {
+                    hold = Some(vault.hold_verified_snapshot(out.meta()).map_err(|e| {
+                        crate::i18n::format_ui!(
+                            "无法读回本次备份，未确认成功，请重试：{e}",
+                            "Could not read the new backup. Backup not confirmed. Retry. {e}",
+                        )
+                    })?);
                 }
                 Ok(out)
             })();
@@ -734,6 +801,7 @@ fn handle_cmd(
                 manual,
                 pre_slim,
                 outcome,
+                hold,
             }
         }
         BackupWorkerCmd::RekeyAndCaptureSaved {
@@ -781,13 +849,7 @@ fn handle_cmd(
                     .map_err(|e| e.to_string())?;
                 drop(local_source);
                 if out.is_created() {
-                    maybe_run_auto_retention(
-                        vault,
-                        &out.meta().doc_id,
-                        out.meta().added_bytes,
-                        &policy,
-                        retention,
-                    );
+                    maybe_run_auto_retention(vault, out.meta(), &policy, retention, false)?;
                 }
                 Ok(Some(out))
             })();
@@ -879,10 +941,26 @@ fn handle_cmd(
                 }
             };
             let stats = vault.stats().unwrap_or_default();
-            let docs: Vec<BackupDocItem> = docs_raw
+            let mut docs: Vec<BackupDocItem> = docs_raw
                 .iter()
                 .map(|entry| map_doc_item(entry, active_doc_id.as_deref()))
                 .collect();
+            // A workbook with only damaged snapshots has no catalog entry to select.
+            for bad in vault.list_unreadable(None).unwrap_or_default() {
+                match docs.iter_mut().find(|d| d.doc_id == bad.doc_id) {
+                    Some(doc) if doc.ext.is_empty() => doc.snapshot_count += 1,
+                    Some(_) => {}
+                    None => docs.push(BackupDocItem {
+                        is_active: active_doc_id.as_deref() == Some(bad.doc_id.as_str()),
+                        title: crate::i18n::pick("无法读取的备份", "Unreadable backups").into(),
+                        latest_time_label: format_unix_ms_local(bad.modified_unix_ms),
+                        latest_unix_ms: bad.modified_unix_ms,
+                        snapshot_count: 1,
+                        doc_id: bad.doc_id,
+                        ..Default::default()
+                    }),
+                }
+            }
 
             let (current_snaps, current_legacy) = match active_doc_id.as_deref() {
                 Some(doc_id) => {
@@ -1225,6 +1303,11 @@ fn handle_cmd(
                         LoadSnapError::Other(format!("恢复前自动保护快照写入失败，已取消恢复：{e}"))
                     })?;
                 let pre_restore_snap_id = pre_outcome.meta().snap_id.clone();
+                let hold = vault.hold_verified_snapshot(pre_outcome.meta())
+                    .map_err(|e| LoadSnapError::Other(crate::i18n::format_ui!(
+                        "恢复前保护快照无法读回，已取消恢复，请重试：{e}",
+                        "The pre-restore snapshot could not be read. Restore canceled. Retry. {e}",
+                    )))?;
 
                 // 若当前文档已保存到磁盘：
                 // 1) 扩展名一致时直接原子覆盖写回并重载，100% 保持原路径、锁与原包对象；
@@ -1279,6 +1362,7 @@ fn handle_cmd(
                 Ok(RestorePayload::ReplaceInMemory {
                     book: loaded,
                     pre_restore_snap_id,
+                    hold,
                 })
             })();
             BackupWorkerResult::RestoreToCurrentReady {
@@ -1383,6 +1467,26 @@ fn load_doc_snaps_with_legacy(
         .into_iter()
         .map(map_snapshot_item)
         .collect();
+    for bad in vault.list_unreadable(Some(doc_id)).unwrap_or_default() {
+        // The header may still be readable when the rest of the manifest is not.
+        let item = match items.iter_mut().find(|i| i.snap_id == bad.snap_id) {
+            Some(item) => item,
+            None => {
+                items.push(BackupSnapshotItem {
+                    doc_id: bad.doc_id,
+                    snap_id: bad.snap_id,
+                    title: crate::i18n::pick("无法读取的备份", "Unreadable backup").into(),
+                    created_unix_ms: bad.modified_unix_ms,
+                    time_label: format_unix_ms_local(bad.modified_unix_ms),
+                    ..Default::default()
+                });
+                items.last_mut().expect("just added")
+            }
+        };
+        item.corrupted = true;
+        item.pinned = false;
+    }
+    items.sort_by(|a, b| b.created_unix_ms.cmp(&a.created_unix_ms));
     let mut legacy_out = Vec::new();
     if let (Some(orig), Some(legacy_root)) = (original_path, crate::version_history::storage_root())
     {
@@ -1810,4 +1914,700 @@ fn export_new_file_safe(src: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("导出备份副本失败：{err}"));
     }
     Ok(())
+}
+
+// The only files modified belong to this test's fresh TestEnv.
+#[cfg(test)]
+#[cfg(windows)]
+mod m3_restore_points {
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+    use crate::test_env::TestEnv;
+    use sheetcore::backup::vault::{SnapshotManifest, SnapshotPayload};
+    use sheetcore::{Cell, Value};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn book(n: f64) -> Workbook {
+        let mut b = Workbook::new_blank();
+        b.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+        b
+    }
+
+    fn request(key: &DocKey, trigger: BackupTrigger, path: Option<&Path>) -> CaptureWorkbookRequest {
+        CaptureWorkbookRequest {
+            doc_key: key.clone(),
+            title: "M3".into(),
+            original_path: path.map(Path::to_owned),
+            ext: Some("xlsx".into()),
+            trigger,
+            note: String::new(),
+        }
+    }
+
+    fn manifest(root: &Path, m: &SnapshotMeta) -> PathBuf {
+        let p = root
+            .join("snapshots")
+            .join(&m.doc_id)
+            .join(format!("{}.snap", m.snap_id));
+        assert!(
+            p.canonicalize()
+                .unwrap()
+                .starts_with(root.canonicalize().unwrap())
+        );
+        p
+    }
+
+    fn restored(v: &Vault, doc: &str, snap: &str) -> Workbook {
+        let temp = v.materialize_to_temp(doc, snap).unwrap();
+        assert_eq!(temp.meta().doc_id, doc);
+        assert_eq!(temp.meta().snap_id, snap);
+        let mut book = sheetcore::xlsx::load(temp.path()).unwrap();
+        if !book.sheets[0].pictures.is_empty() {
+            // XLSX loading keeps the package part name. Materialize while the temporary file exists.
+            let mut zip = sheetcore::pic::MediaZipSource::open_file(temp.path()).unwrap();
+            for p in &mut book.fixture_sheet_mut(0).pictures {
+                p.data = Some(Arc::new(zip.read_part(&p.part, 1 << 20).unwrap()));
+            }
+        }
+        book
+    }
+
+    fn assert_current(b: &Workbook) {
+        assert_eq!(b.sheets[0].value(0, 0), Value::Number(22.));
+        assert_eq!(b.sheets[0].pictures.len(), 1);
+        let p = &b.sheets[0].pictures[0];
+        let image = image::load_from_memory(p.data.as_deref().unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), (17, 12));
+        assert!(image.pixels().all(|p| p.0 == [18, 56, 78]));
+    }
+
+    #[test]
+    fn before_restore_759_exact_snapshot_must_reopen_with_its_media_or_preserve_the_original() {
+        let env = TestEnv::new("m3-759");
+        let mut failed = Vec::new();
+        for mode in ["healthy", "missing", "truncated", "busy"] {
+            let root = env.path(&format!("vault-{mode}"));
+            let disk = env.path(&format!("book-{mode}.xlsx"));
+            let v = Vault::open(root.clone()).unwrap();
+            let (key, id) = super::super::doc_key_and_id(1, Some(&disk));
+            let old = book(11.);
+            let mut now = book(22.);
+            let mut buf = io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(17, 12, image::Rgb([18, 56, 78])))
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            let png = buf.into_inner();
+            now.fixture_sheet_mut(0).pictures.push(sheetcore::pic::Picture {
+                rect: (1, 4, 2, 5),
+                part: sheetcore::pic_write::memory_part(&png, "png"),
+                data: Some(Arc::new(png)),
+                ext: "png".into(),
+                name: "receipt".to_owned(),
+                ..Default::default()
+            });
+            now.fixture_sheet_mut(0).pictures_dirty = true;
+            sheetcore::xlsx::save_atomic(&disk, &now).unwrap();
+            now.path = Some(disk.clone());
+            let bytes = fs::read(&disk).unwrap();
+            let a = v
+                .capture_workbook(&old, request(&key, BackupTrigger::Manual, Some(&disk)))
+                .unwrap();
+            let b = v
+                .capture_workbook(&now, request(&key, BackupTrigger::Manual, Some(&disk)))
+                .unwrap();
+            let b = b.meta();
+            assert_current(&restored(&v, &id, &b.snap_id));
+            let m: SnapshotManifest = serde_json::from_slice(&fs::read(manifest(&root, b)).unwrap()).unwrap();
+            let SnapshotPayload::OoxmlParts { entries } = m.payload else {
+                panic!("not parts")
+            };
+            let e = entries.iter().find(|e| e.name.starts_with("xl/media/")).unwrap();
+            let chunk = &e.chunks[0];
+            assert!(chunk.len() > 2 && chunk.chars().all(|c| c.is_ascii_hexdigit()));
+            let object = root
+                .join("objects")
+                .join(&chunk[..2])
+                .join(format!("{chunk}.chk"));
+            assert!(
+                object
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(root.canonicalize().unwrap())
+            );
+            let held = match mode {
+                "missing" => {
+                    fs::remove_file(&object).unwrap();
+                    None
+                }
+                "truncated" => {
+                    fs::write(&object, []).unwrap();
+                    None
+                }
+                "busy" => Some(File::options().read(true).share_mode(0).open(&object).unwrap()),
+                _ => None,
+            };
+            if mode != "healthy" {
+                assert!(v.materialize_to_temp(&id, &b.snap_id).is_err());
+            }
+            let cmd = BackupWorkerCmd::RestoreToCurrentDoc {
+                version: RestoreVersion {
+                    doc_uid: 1,
+                    wb_epoch: 1,
+                    doc_gen: 0,
+                },
+                draft_id: 1,
+                save_target: Some(Box::new(sheetcore::xlsx::SaveTarget::capture(&disk).unwrap())),
+                current_title: "M3".into(),
+                current_book: Box::new(now),
+                target_doc_id: id.clone(),
+                target_snap_id: a.meta().snap_id.clone(),
+                password: None,
+            };
+            let mut approved = false;
+            let target = a.meta().snap_id.clone();
+            let mut readable_at_approval = None;
+            let answer = handle_cmd(
+                &root,
+                cmd,
+                &mut Some(v.clone()),
+                &mut AutoRetentionTracker::new_at(Instant::now()),
+                &mut None,
+                |_, path| {
+                    assert_eq!(path, disk);
+                    assert_eq!(fs::read(&disk).unwrap(), bytes);
+                    let current = v
+                        .list_snapshots(&id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|m| m.trigger == BackupTrigger::PreRestore)
+                        .expect("protection before approval");
+                    assert_ne!(current.snap_id, target);
+                    readable_at_approval = Some(v.materialize_to_temp(&id, &current.snap_id).is_ok());
+                    approved = true;
+                    true
+                },
+            );
+            match answer {
+                BackupWorkerResult::RestoreToCurrentReady {
+                    result:
+                        Ok(RestorePayload::ReloadOnDisk {
+                            pre_restore_snap_id, ..
+                        }),
+                    ..
+                } => {
+                    let disk_now = sheetcore::xlsx::load(&disk).unwrap().sheet(0).value(0, 0).clone();
+                    println!(
+                        "M3-759 mode={mode} approved={approved} replacement=true pre={pre_restore_snap_id} readable={readable_at_approval:?} disk={disk_now:?}"
+                    );
+                    if mode == "busy" || readable_at_approval != Some(true) {
+                        failed.push(format!(
+                            "{mode}: approved={approved} readable={readable_at_approval:?}, disk={disk_now:?}"
+                        ));
+                        continue;
+                    }
+                    assert!(approved);
+                    assert_ne!(pre_restore_snap_id, a.meta().snap_id);
+                    assert_current(&restored(&v, &id, &pre_restore_snap_id));
+                    assert_current(&restored(&v, &id, &b.snap_id));
+                    let after = sheetcore::xlsx::load(&disk).unwrap();
+                    assert_eq!(after.sheets[0].value(0, 0), Value::Number(11.));
+                    assert!(after.sheets[0].pictures.is_empty());
+                }
+                BackupWorkerResult::RestoreToCurrentReady { result: Err(_), .. } => {
+                    assert!(matches!(mode, "busy" | "truncated"), "healthy/missing must work");
+                    println!("M3-759 mode={mode} approved={approved} replacement=false");
+                    assert_eq!(readable_at_approval, None);
+                    assert!(
+                        !approved,
+                        "approval should be requested only after a usable backup"
+                    );
+                    assert_eq!(fs::read(&disk).unwrap(), bytes);
+                    let original = sheetcore::xlsx::load(&disk).unwrap();
+                    assert_eq!(original.sheets[0].value(0, 0), Value::Number(22.));
+                    assert_eq!(original.sheets[0].pictures.len(), 1);
+                }
+                _ => panic!("unexpected restore result"),
+            }
+            drop(held);
+            let prior_version = restored(&v, &id, &a.meta().snap_id);
+            assert_eq!(prior_version.sheets[0].value(0, 0), Value::Number(11.));
+            assert!(prior_version.sheets[0].pictures.is_empty());
+            if mode == "busy" {
+                assert_current(&restored(&v, &id, &b.snap_id));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn gc_761_requires_the_full_snapshot_set_and_keeps_the_favourite_after_unlock() {
+        let env = TestEnv::new("m3-761");
+        let mut failed = Vec::new();
+        for op in ["gc", "verify", "quota", "no-quota"] {
+            for lock in [false, true] {
+                let root = env.path(&format!("vault-{op}-{lock}"));
+                let v = Vault::open(root.clone()).unwrap();
+                let key = DocKey::Untitled("m3".into());
+                let capture = |n| {
+                    v.capture_workbook(&book(n), request(&key, BackupTrigger::Manual, None))
+                        .unwrap()
+                        .meta()
+                        .clone()
+                };
+                let a = capture(111.);
+                let b = capture(222.);
+                v.set_pinned(&a.doc_id, &a.snap_id, true).unwrap();
+                let check = || {
+                    for (m, expected) in [(&a, 111.), (&b, 222.)] {
+                        let snap = restored(&v, &m.doc_id, &m.snap_id);
+                        assert_eq!(snap.sheets[0].value(0, 0), Value::Number(expected));
+                    }
+                };
+                check();
+                let p = manifest(&root, &a);
+                let before = fs::read(&p).unwrap();
+                let run = || match op {
+                    "gc" => v.gc().map(|r| r.removed_chunks),
+                    "verify" => v.verify_all_dedup().map(|r| r.gc.removed_chunks),
+                    _ => v
+                        .enforce_retention(&RetentionPolicy {
+                            max_age_days: 0,
+                            max_versions_per_doc: 0,
+                            max_total_bytes: if op == "quota" { 100_000_000 } else { 0 },
+                        })
+                        .map(|r| r.gc.removed_chunks),
+                };
+                let held = lock.then(|| File::options().read(true).share_mode(0).open(&p).unwrap());
+                assert_eq!(File::open(&p).is_err(), lock);
+                let result = run();
+                drop(held);
+                println!(
+                    "M3-761 op={op} occupied={lock} maintenance_failed={}",
+                    result.is_err()
+                );
+                assert_eq!(fs::read(&p).unwrap(), before);
+                if lock && result.is_ok() {
+                    let readable = v.materialize_to_temp(&a.doc_id, &a.snap_id).is_ok();
+                    failed.push(format!(
+                        "{op}: unreadable favourite skipped, removed={result:?}, readable={readable}"
+                    ));
+                    continue;
+                }
+                check();
+                if !lock {
+                    assert_eq!(result.unwrap(), 0);
+                }
+                assert_eq!(run().unwrap(), 0, "retry after unlocking");
+                check();
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn quota_765_manual_and_pre_slim_must_not_report_an_already_evicted_snapshot() {
+        let env = TestEnv::new("m3-765");
+        let mut failed = Vec::new();
+        for pre_slim in [true, false] {
+            for over in [false, true] {
+                let root = env.path(&format!("vault-{pre_slim}-{over}"));
+                let v = Vault::open(root.clone()).unwrap();
+                let fav = v
+                    .capture_workbook(
+                        &book(17.),
+                        request(&DocKey::Untitled("other".into()), BackupTrigger::Manual, None),
+                    )
+                    .unwrap()
+                    .meta()
+                    .clone();
+                v.set_pinned(&fav.doc_id, &fav.snap_id, true).unwrap();
+                assert!(fav.added_bytes > 1);
+                // Unit-scale policy, not an attempt to reproduce the UI's minimum of 128 MiB.
+                // The second click uses the same retention tracker and vault, inside the
+                // cooldown of the first operation. The third click lifts the quota and must work.
+                let mut tracker = AutoRetentionTracker::new_at(Instant::now());
+                for attempt in 0..3 {
+                    let blocked = over && attempt < 2;
+                    let policy = RetentionPolicy {
+                        max_versions_per_doc: 0,
+                        max_age_days: 0,
+                        max_total_bytes: if blocked { 1 } else { 0 },
+                    };
+                    let trigger = if pre_slim {
+                        BackupTrigger::PreRestore
+                    } else {
+                        BackupTrigger::Manual
+                    };
+                    let cmd = BackupWorkerCmd::CaptureWorkbook {
+                        doc_uid: 1,
+                        capture_id: 2 + attempt,
+                        fingerprint: 3,
+                        book: Box::new(book(42.)),
+                        req: request(&DocKey::Untitled("m3".into()), trigger, None),
+                        policy: Some(policy),
+                        manual: true,
+                        pre_slim,
+                    };
+                    let answer = handle_cmd(
+                        &root,
+                        cmd,
+                        &mut Some(v.clone()),
+                        &mut tracker,
+                        &mut None,
+                        |_, _| panic!("not a restore"),
+                    );
+                    let BackupWorkerResult::CapturedWorkbook { outcome, .. } = answer else {
+                        panic!("bad reply")
+                    };
+                    let old = restored(&v, &fav.doc_id, &fav.snap_id);
+                    assert_eq!(old.sheets[0].value(0, 0), Value::Number(17.));
+                    println!(
+                        "M3-765 attempt={attempt} limited={blocked} pre_slim={pre_slim} ok={}",
+                        outcome.is_ok()
+                    );
+                    match outcome {
+                        Ok(out) => {
+                            let meta = out.meta();
+                            if blocked {
+                                let readable = v.materialize_to_temp(&meta.doc_id, &meta.snap_id).is_ok();
+                                failed.push(format!(
+                                    "attempt={attempt} pre_slim={pre_slim} acknowledged over quota: readable={readable}"
+                                ));
+                                continue;
+                            }
+                            let saved = restored(&v, &meta.doc_id, &meta.snap_id);
+                            assert_eq!(saved.sheets[0].value(0, 0), Value::Number(42.));
+                        }
+                        Err(error) => {
+                            assert!(blocked);
+                            // A second rejected click must not leave cancelled versions.
+                            assert_eq!(v.stats().unwrap().snapshot_count, 1);
+                            assert!(
+                                error.contains("配额") || error.contains("storage") || error.contains("quota"),
+                                "{error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn damaged_backup_761_is_listed_and_its_deletion_lets_cleanup_resume() {
+        let env = TestEnv::new("m3-761-remedy");
+        let root = env.path("vault");
+        let v = Vault::open(root.clone()).unwrap();
+        let capture = |key: &str, n| {
+            v.capture_workbook(&book(n), request(&DocKey::Untitled(key.into()), BackupTrigger::Manual, None))
+                .unwrap().meta().clone()
+        };
+        let policy = RetentionPolicy { max_versions_per_doc: 1, max_age_days: 0, max_total_bytes: 0 };
+        // One workbook also has good versions. The other has nothing but a damaged favourite.
+        let old = capture("mixed", 11.);
+        capture("mixed", 22.);
+        let lone = capture("lone", 33.);
+        v.set_pinned(&lone.doc_id, &lone.snap_id, true).unwrap();
+        for meta in [&old, &lone] {
+            let path = manifest(&root, meta);
+            let bytes = fs::read(&path).unwrap();
+            fs::write(&path, &bytes[..bytes.len() - 2]).unwrap();
+        }
+        let run = |cmd, tracker: &mut AutoRetentionTracker| {
+            handle_cmd(&root, cmd, &mut Some(v.clone()), tracker, &mut None, |_, _| panic!("not a restore"))
+        };
+        let mut tracker = AutoRetentionTracker::new_at(Instant::now());
+        // The new backup succeeds although cleanup has to wait.
+        let reply = run(BackupWorkerCmd::CaptureWorkbook {
+            doc_uid: 1, capture_id: 2, fingerprint: 3, book: Box::new(book(44.)),
+            req: request(&DocKey::Untitled("mixed".into()), BackupTrigger::Manual, None),
+            policy: Some(policy.clone()), manual: true, pre_slim: false,
+        }, &mut tracker);
+        let BackupWorkerResult::CapturedWorkbook { outcome, hold, .. } = reply else { panic!("bad reply") };
+        assert!(outcome.is_ok() && hold.is_some(), "{outcome:?}");
+        drop(hold);
+        assert!(v.enforce_retention(&policy).is_err(), "unknown references still stop cleanup");
+
+        let docs: std::collections::HashSet<_> =
+            v.list_unreadable(None).unwrap().into_iter().map(|b| b.doc_id).collect();
+        assert_eq!(docs, [old.doc_id.clone(), lone.doc_id.clone()].into());
+        for meta in [&old, &lone] {
+            let (items, _) = load_doc_snaps_with_legacy(&v, &meta.doc_id, None);
+            let bad: Vec<_> = items.iter().filter(|i| i.corrupted).collect();
+            assert_eq!(bad.len(), 1);
+            assert_eq!((bad[0].snap_id.as_str(), bad[0].pinned), (meta.snap_id.as_str(), false));
+            let reply = run(BackupWorkerCmd::DeleteSnapshot {
+                doc_id: meta.doc_id.clone(), snap_id: meta.snap_id.clone(),
+            }, &mut tracker);
+            assert!(matches!(reply, BackupWorkerResult::Deleted { result: Ok(()), .. }));
+        }
+        assert!(v.list_unreadable(None).unwrap().is_empty());
+        v.enforce_retention(&policy).unwrap();
+        let left = v.list_snapshots(&old.doc_id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(restored(&v, &left[0].doc_id, &left[0].snap_id).sheets[0].value(0, 0), Value::Number(44.));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn busy_favourite_761_is_neither_listed_as_damaged_nor_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let env = TestEnv::new("m3-761-busy-pin");
+        let root = env.path("vault");
+        let v = Vault::open(root.clone()).unwrap();
+        let meta = v.capture_workbook(
+            &book(55.), request(&DocKey::Untitled("busy".into()), BackupTrigger::Manual, None),
+        ).unwrap().meta().clone();
+        v.set_pinned(&meta.doc_id, &meta.snap_id, true).unwrap();
+        // Deletion is allowed by this handle, reading is not.
+        let busy = fs::OpenOptions::new().read(true).share_mode(4).open(manifest(&root, &meta)).unwrap();
+        assert!(v.list_unreadable(None).unwrap().is_empty());
+        assert!(v.delete_snapshot(&meta.doc_id, &meta.snap_id).is_err());
+        drop(busy);
+        assert_eq!(restored(&v, &meta.doc_id, &meta.snap_id).sheets[0].value(0, 0), Value::Number(55.));
+    }
+
+    #[test]
+    fn maintenance_761_invalid_or_mismatched_manifest_must_not_authorize_even_a_one_byte_sweep() {
+        let env = TestEnv::new("m3-761-stale");
+        let root = env.path("vault");
+        let v = Vault::open(root.clone()).unwrap();
+        let capture = |n| {
+            v.capture_workbook(
+                &book(n),
+                request(&DocKey::Untitled("sum".into()), BackupTrigger::Manual, None),
+            )
+            .unwrap()
+            .meta()
+            .clone()
+        };
+        let a = capture(111.);
+        let b = capture(222.);
+        let pa = manifest(&root, &a);
+        let pb = manifest(&root, &b);
+        let backup = fs::read(&pa).unwrap();
+        let unrelated = fs::read(&pb).unwrap();
+        let policy = RetentionPolicy {
+            max_versions_per_doc: 1,
+            max_age_days: 0,
+            max_total_bytes: 1,
+        };
+        let mut newer: SnapshotManifest = serde_json::from_slice(&backup).unwrap();
+        newer.version += 1;
+        let tmp = pa.with_file_name(".snap.tmp-m3-761");
+        fs::write(&tmp, b"untouched until enumeration finishes").unwrap();
+        let catalog = root.join("catalog.json");
+        let original_catalog = fs::read(&catalog).unwrap();
+        for bytes in [
+            b"{".to_vec(),
+            unrelated.clone(),
+            serde_json::to_vec(&newer).unwrap(),
+        ] {
+            fs::write(&pa, &bytes).unwrap();
+            assert!(v.gc().is_err());
+            assert!(v.verify_all_dedup().is_err());
+            assert!(v.enforce_retention(&policy).is_err());
+            assert_eq!(fs::read(&catalog).unwrap(), original_catalog);
+            assert_eq!(fs::read(&tmp).unwrap(), b"untouched until enumeration finishes");
+            assert_eq!(fs::read(&pa).unwrap(), bytes);
+            assert_eq!(fs::read(&pb).unwrap(), unrelated);
+            fs::write(&pa, &backup).unwrap();
+            for (snap, n) in [(&a, 111.), (&b, 222.)] {
+                assert_eq!(
+                    restored(&v, &snap.doc_id, &snap.snap_id).sheet(0).value(0, 0),
+                    Value::Number(n)
+                );
+            }
+        }
+        assert_eq!(v.verify_all_dedup().unwrap().checked_snapshots, 2);
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn unreadable_759_765_manual_candidate_cannot_retire_the_only_readable_copy() {
+        let env = TestEnv::new("m3-759-765-before-sweep");
+        for pre_slim in [true, false] {
+            let root = env.path(&format!("store-{pre_slim}"));
+            let vault = Vault::open(root.clone()).unwrap();
+            let key = DocKey::Untitled("totals".into());
+            let (old, current) = (book(11.), book(22.));
+            let checkpoint = |w: &Workbook| {
+                vault
+                    .capture_workbook(w, request(&key, BackupTrigger::Manual, None))
+                    .unwrap()
+                    .meta()
+                    .clone()
+            };
+            let a = checkpoint(&old);
+            let b = checkpoint(&current);
+            let b_raw = fs::read(manifest(&root, &b)).unwrap();
+            let m: SnapshotManifest = serde_json::from_slice(&b_raw).unwrap();
+            let SnapshotPayload::OoxmlParts { entries } = m.payload else {
+                panic!("expected OOXML parts")
+            };
+            let sheet = entries
+                .iter()
+                .find(|e| e.name == "xl/worksheets/sheet1.xml")
+                .unwrap();
+            let id = &sheet.chunks[0];
+            assert!(id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+            let path = root.join("objects").join(&id[..2]).join(format!("{id}.chk"));
+            assert!(
+                path.canonicalize()
+                    .unwrap()
+                    .starts_with(root.canonicalize().unwrap())
+            );
+            fs::write(path, []).unwrap();
+            assert!(vault.materialize_to_temp(&b.doc_id, &b.snap_id).is_err());
+            let before = || {
+                assert_eq!(
+                    restored(&vault, &a.doc_id, &a.snap_id).sheet(0).value(0, 0),
+                    Value::Number(11.)
+                )
+            };
+            before();
+            let trigger = if pre_slim {
+                BackupTrigger::PreRestore
+            } else {
+                BackupTrigger::Manual
+            };
+            let cmd = BackupWorkerCmd::CaptureWorkbook {
+                doc_uid: 1,
+                capture_id: 3,
+                fingerprint: 11,
+                book: Box::new(current),
+                req: request(&key, trigger, None),
+                manual: true,
+                pre_slim,
+                policy: Some(RetentionPolicy {
+                    max_versions_per_doc: 1,
+                    max_age_days: 0,
+                    max_total_bytes: 0,
+                }),
+            };
+            let answer = handle_cmd(
+                &root,
+                cmd,
+                &mut Some(vault.clone()),
+                &mut AutoRetentionTracker::new_at(Instant::now()),
+                &mut None,
+                |_, _| panic!("not a restore"),
+            );
+            before();
+            assert!(matches!(
+                answer,
+                BackupWorkerResult::CapturedWorkbook { outcome: Err(_), .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn in_memory_759_protection_lives_until_the_receipt_is_released() {
+        let env = TestEnv::new("m3-759-in-memory");
+        let root = env.path("store");
+        let vault = Vault::open(root.clone()).unwrap();
+        let (key, doc) = super::super::doc_key_and_id(42, None);
+        let old = vault
+            .capture_workbook(&book(11.), request(&key, BackupTrigger::Manual, None))
+            .unwrap();
+        let cmd = BackupWorkerCmd::RestoreToCurrentDoc {
+            version: RestoreVersion {
+                doc_uid: 1,
+                wb_epoch: 2,
+                doc_gen: 3,
+            },
+            draft_id: 42,
+            save_target: None,
+            current_title: "Draft".into(),
+            current_book: Box::new(book(22.)),
+            target_doc_id: doc.clone(),
+            target_snap_id: old.meta().snap_id.clone(),
+            password: None,
+        };
+        let result = handle_cmd(
+            &root,
+            cmd,
+            &mut Some(vault.clone()),
+            &mut AutoRetentionTracker::new_at(Instant::now()),
+            &mut None,
+            |_, _| panic!("no path to replace"),
+        );
+        let BackupWorkerResult::RestoreToCurrentReady {
+            result:
+                Ok(RestorePayload::ReplaceInMemory {
+                    book,
+                    pre_restore_snap_id: pre,
+                    hold,
+                }),
+            ..
+        } = result
+        else {
+            panic!("expected in-memory restore")
+        };
+        assert_eq!(book.sheet(0).value(0, 0), Value::Number(11.));
+        assert_eq!(
+            restored(&vault, &doc, &pre).sheet(0).value(0, 0),
+            Value::Number(22.)
+        );
+        assert!(vault.delete_snapshot(&doc, &pre).is_err());
+        drop(hold);
+        vault.delete_snapshot(&doc, &pre).unwrap();
+        assert_eq!(
+            restored(&vault, &doc, &old.meta().snap_id).sheet(0).value(0, 0),
+            Value::Number(11.)
+        );
+    }
+    #[test]
+    fn protection_759_765_holds_only_the_named_manifest_until_the_receipt_is_released() {
+        let env = TestEnv::new("m3-759-765-hold");
+        let root = env.path("vault");
+        let v = Vault::open(root.clone()).unwrap();
+        let captured = |n| {
+            v.capture_workbook(
+                &book(n),
+                request(&DocKey::Untitled("draft".into()), BackupTrigger::Manual, None),
+            )
+            .unwrap()
+            .meta()
+            .clone()
+        };
+        let other = captured(11.);
+        let guarded = captured(22.);
+        let mut changed = guarded.clone();
+        changed.file_sha256.push('0');
+        assert!(v.hold_verified_snapshot(&changed).is_err());
+        let hold = v.hold_verified_snapshot(&guarded).unwrap();
+        assert!(v.delete_snapshot(&guarded.doc_id, &guarded.snap_id).is_err());
+        v.delete_snapshot(&other.doc_id, &other.snap_id).unwrap();
+        let policy = RetentionPolicy {
+            max_versions_per_doc: 0,
+            max_age_days: 0,
+            max_total_bytes: 1,
+        };
+        v.enforce_retention(&policy).unwrap();
+        assert!(
+            !v.get_snapshot_meta(&guarded.doc_id, &guarded.snap_id)
+                .unwrap()
+                .pinned
+        );
+        assert_eq!(
+            restored(&v, &guarded.doc_id, &guarded.snap_id)
+                .sheet(0)
+                .value(0, 0),
+            Value::Number(22.)
+        );
+        drop(hold);
+        v.enforce_retention(&policy).unwrap();
+        assert!(v.get_snapshot_meta(&guarded.doc_id, &guarded.snap_id).is_err());
+    }
 }

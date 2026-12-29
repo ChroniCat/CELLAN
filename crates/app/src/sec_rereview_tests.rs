@@ -254,6 +254,7 @@ fn c7_c10_revert_and_proofing_ignore_the_lock_of_the_current_cell() {
         before_style: None,
         after_style: None,
     });
+    entry.bind_local(app.doc_uid, &app.wb, [(1,0,0)].into_iter(), 1);
     app.doc.audit.rev = vec![entry];
     // 当前选中的是受保护的 Sheet1 上的锁定单元格，撤回的却是没有保护的 Sheet2。
     protect(&mut app, 0, ProtPerms::select_only());

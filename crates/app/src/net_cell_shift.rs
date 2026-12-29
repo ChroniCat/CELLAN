@@ -76,6 +76,8 @@ pub(crate) const FILTER_TIME_NEEDS_UPGRADE: &str =
     "当前协作版本不支持时分秒筛选，请所有成员升级后重试";
 pub(crate) const EXTENDED_LAYOUT_NEEDS_UPGRADE: &str =
     "当前协作版本不支持多区打印或扩展条件格式，请所有成员升级后重试";
+pub(crate) const AXIS_INVERSE_NEEDS_UPGRADE: &str =
+    "本次移动需要同时还原引用或对象，请所有成员升级客户端后再试";
 pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const NATIVE_SHIFT_NEEDS_UPGRADE: &str =
@@ -123,7 +125,8 @@ pub(super) struct ShiftJournal {
     used_conditional_paste: bool,
     used_reorder_tx: bool,
     used_dynamic_array_tx: bool,
-    used_inserted_borders: bool,
+    // Survives undo, departure and receipt eviction. Same lifetime as used_full_overlay_tx.
+    min_axis_version: u16,
     used_table_image_sync: bool,
     used_validation_sync: bool,
     used_full_overlay_tx: bool,
@@ -2222,7 +2225,11 @@ impl CellShiftHost {
         if !roster.all_peers_have_cap(|c| c.room_tx) {
             return Err("房间中有旧版本客户端，请所有成员升级后再执行该协作操作".into());
         }
-        if patch.needs_inserted_border_sync() && !roster.all_peers_have_cap(|c| c.supports_inserted_borders()) {
+        let required = patch.required_axis_version();
+        if required != 0 && !roster.all_peers_have_cap(|c| c.supports_axis_version(required)) {
+            if required >= sheetcore::sync::AXIS_INVERSE_VERSION {
+                return Err(AXIS_INVERSE_NEEDS_UPGRADE.into());
+            }
             return Err("当前成员版本不支持同步插入边框，请重试行列插入".into());
         }
         if patch.needs_dynamic_array_sync() && !roster.all_peers_have_cap(|c| c.supports_dynamic_array_tx()) {
@@ -2339,6 +2346,14 @@ impl CellShiftHost {
                     ap.effective_move(phase != CellShiftPhase::Undo);
                 let locks = lock_unpoison(&self.locks);
                 let now = self.t0.elapsed().as_millis() as u64;
+                for g in ap.formula_repairs() {
+                    let (r,c) = if phase == CellShiftPhase::Undo {
+                        (g.after_row,g.after_col)
+                    } else { (g.before_row,g.before_col) };
+                    if locks.holder_other(g.sheet,r,c,site,now).is_some() {
+                        return Err("引用该区域的单元格正由其他成员编辑".into());
+                    }
+                }
                 if let Some(((r, c), holder)) =
                     locks.conflicts_axis_permute(ap.sheet, axis, eff_from, eff_n, eff_at, site, now)
                 {
@@ -3256,13 +3271,21 @@ impl CellShiftHost {
                     &self.threads,
                     &self.merges,
                     &names,
-                    ap.sheet,
-                    axis,
-                    eff_from,
-                    eff_n,
-                    eff_at,
+                    ap,
+                    forward,
                 );
-                let seq = wm.permute_axis(ap.sheet, axis, eff_from, eff_n, eff_at);
+                let mut seq = wm.permute_axis(ap.sheet, axis, eff_from, eff_n, eff_at);
+                if !forward && !ap.inverse_merges().is_empty() {
+                    let mut log = lock_unpoison(&self.merges);
+                    for &(rect, on) in ap.inverse_merges() {
+                        log.push_back((ap.sheet, rect.0, rect.1, rect.2, rect.3, on));
+                        wm.record_merge(ap.sheet, rect, on);
+                    }
+                    maybe_compact_delta_merges(&mut log);
+                    // permute_state already invalidated base_hash. No delta
+                    // may resume halfway through this compound watermark.
+                    seq = wm.finalize_structural_barrier();
+                }
                 (seq, true)
             }
             RoomTxPatch::CellShift(_) => {
@@ -3435,7 +3458,7 @@ impl CellShiftHost {
         journal.used_table_image_sync |= canonical.needs_table_image_sync();
         journal.used_validation_sync |= canonical.needs_validation_sync();
         journal.used_reorder_tx |= canonical.needs_record_move_sync();
-        journal.used_inserted_borders |= canonical.needs_inserted_border_sync();
+        journal.min_axis_version = journal.min_axis_version.max(canonical.required_axis_version());
         journal.used_dynamic_array_tx |= canonical.needs_dynamic_array_sync();
         journal.used_conditional_paste |= matches!(*canonical, RoomTxPatch::ConditionalPaste(_));
         journal.used_sheet_tab_tx |= matches!(*canonical, RoomTxPatch::SheetTab(_));
@@ -4791,7 +4814,10 @@ impl CellShiftHost {
                 if j.used_validation_sync && !caps.validation_sync {
                     return Err("房间已使用数据验证同步，请升级客户端后加入".into());
                 }
-                if j.used_inserted_borders && !caps.supports_inserted_borders() {
+                if !caps.supports_axis_version(j.min_axis_version) {
+                    if j.min_axis_version >= sheetcore::sync::AXIS_INVERSE_VERSION {
+                        return Err("该房间已使用行列移动恢复记录，请升级客户端后加入".into());
+                    }
                     return Err("房间已使用插入边框同步，请升级客户端后加入".into());
                 }
                 if j.used_dynamic_array_tx && !caps.supports_dynamic_array_tx() {
@@ -5420,7 +5446,10 @@ impl Net {
         if patch.needs_cell_float() && !self.supports_cell_float() {
             return Err(CELL_FLOAT_NEEDS_UPGRADE.into());
         }
-        if patch.needs_inserted_border_sync() && !self.supports_inserted_borders() {
+        if !self.supports_axis_version(patch.required_axis_version()) {
+            if patch.required_axis_version() >= sheetcore::sync::AXIS_INVERSE_VERSION {
+                return Err(AXIS_INVERSE_NEEDS_UPGRADE.into());
+            }
             return Err("当前协作版本不支持同步插入边框，请重新连接".into());
         }
         if patch.needs_dynamic_array_sync() && !self.supports_dynamic_array_tx() {

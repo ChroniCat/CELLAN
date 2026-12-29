@@ -796,23 +796,22 @@ fn visit_foreign_sheet_metadata(
         }
     }
     let mut hyperlinks_changed = false;
-    if tx.band().is_none() {
-        for (&(row, col), link) in sheet.hyperlinks.iter() {
-            if !link.external
-                && link.target.is_empty()
-                && !link.location.is_empty()
-                && crate::transform::internal_link_location_affected_for_target(
-                    &link.location,
-                    target_name,
-                    false,
-                    tx,
-                )
-            {
-                if !emit(Location::Hyperlink(id, row, col), RefText::Str(&link.location)) {
-                    return None;
-                }
-                hyperlinks_changed = true;
+    // The participant also rewrites cross-sheet links inside shifted bands.
+    for (&(row, col), link) in sheet.hyperlinks.iter() {
+        if !link.external
+            && link.target.is_empty()
+            && !link.location.is_empty()
+            && crate::transform::internal_link_location_affected_for_target(
+                &link.location,
+                target_name,
+                false,
+                tx,
+            )
+        {
+            if !emit(Location::Hyperlink(id, row, col), RefText::Str(&link.location)) {
+                return None;
             }
+            hyperlinks_changed = true;
         }
     }
     let mut sparklines_ref_target = false;

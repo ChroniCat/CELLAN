@@ -293,6 +293,30 @@ fn in_grid(rect: (u32, u32, u32, u32), shift: Shift, n: u32) -> bool {
 
 /// Only cells in the last n rows/columns of the selected band can leave the grid.
 pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32) -> bool {
+    insertion_overflows(sheet, rect, shift, n, None)
+}
+
+/// The count determines which records leave the grid. Only the style of the
+/// replacement at a trailing address needs the exact inverse row mapping.
+pub(crate) fn restore_band_overflows(
+    sheet: &Sheet, rect: (u32, u32, u32, u32), n: u32, deleted: &[(u32, u32)],
+) -> bool {
+    let at_tail = !sheet.styles.is_empty() && deleted.last().is_some_and(|&(_, hi)| {
+        hi >= crate::sync::MAX_ROWS.saturating_sub(n)
+    });
+    let exact = if at_tail {
+        let Some(mapping) = crate::structural::RowDeleteMap::from_intervals(deleted) else { return true };
+        Some(mapping)
+    } else {
+        None
+    };
+    insertion_overflows(sheet, rect, Shift::Vertical, n, exact.as_ref())
+}
+
+fn insertion_overflows(
+    sheet: &Sheet, rect: (u32, u32, u32, u32), shift: Shift, n: u32,
+    deleted: Option<&crate::structural::RowDeleteMap>,
+) -> bool {
     if !in_grid(rect, shift, n) { return true; }
     let (r1, c1, r2, c2) = rect;
     let tail = match shift {
@@ -342,12 +366,30 @@ pub(crate) fn insert_would_overflow(sheet: &Sheet, rect: (u32, u32, u32, u32), s
             }
             false
         };
-        let overflowed = match shift {
-            Shift::Horizontal => match col.checked_sub(n).filter(|&pc| pc >= c1) {
+        let overflowed = match (shift, deleted) {
+            (Shift::Horizontal, _) => match col.checked_sub(n).filter(|&pc| pc >= c1) {
                 Some(pc) => check_row_vs_source_col(run_r1, run_r2, run_r1, pc),
                 None => !sheet.is_axis_default_uniform(run_r1, run_r2, col, sid),
             },
-            Shift::Vertical => {
+            (Shift::Vertical, Some(map)) => {
+                let mut start = run_r1;
+                let mut hit = false;
+                while !hit && start <= run_r2 {
+                    let i = map.intervals.partition_point(|&(_, end)| end < start);
+                    let (end, src) = match map.intervals.get(i).copied() {
+                        Some((lo, hi)) if lo <= start => (hi.min(run_r2), None),
+                        Some((lo, _)) => ((lo - 1).min(run_r2), map.map(start)),
+                        None => (run_r2, map.map(start)),
+                    };
+                    hit = match src {
+                        Some(row) => check_row_vs_source_col(start, end, row, col),
+                        None => !sheet.is_axis_default_uniform(start, end, col, sid),
+                    };
+                    start = end + 1;
+                }
+                hit
+            }
+            (Shift::Vertical, None) => {
                 let shift_start = r1.saturating_add(n);
                 let mut hit = false;
                 if run_r1 < shift_start {

@@ -311,3 +311,75 @@ impl AxisInputs {
         PasteSpills(self.groups).bind_written_results(sheet);
     }
 }
+
+impl AxisInputs {
+    /// After target insertion, before any payload write or source clear. Source
+    /// formulas already include the insertion's displacement. Do not transform
+    /// the final destination reference through this displacement again.
+    pub(crate) fn retarget_cut(
+        wb: &mut crate::model::Workbook,
+        history: &mut crate::undo::StructureSnapshot,
+        src: usize,
+        dst: usize,
+        indices: &[u32],
+        at: u32,
+        columns: bool,
+        writes: &mut [crate::tx::StyledCellWrite],
+    ) {
+        let source = &wb.sheets[src];
+        let destination = &wb.sheets[dst];
+        let map = |formula: &str, owner: &str, moving| {
+            crate::refs::relocate_inserted_axis(
+                formula,
+                owner,
+                &source.name,
+                &destination.name,
+                indices,
+                at,
+                columns,
+                moving,
+            )
+        };
+        let moved = |key: CellRef| -> Option<CellRef> {
+            let i = indices.binary_search(&if columns { key.col } else { key.row }).ok()? as u32;
+            Some(if columns { CellRef::new(key.row, at + i) } else { CellRef::new(at + i, key.col) })
+        };
+        for w in writes {
+            let Some(cell) = w.cell.as_mut().filter(|c| c.formula.is_some()) else {
+                continue;
+            };
+            let pos = if columns { w.col } else { w.row };
+            let old = indices[(pos - at) as usize];
+            let (r, c) = if columns { (w.row, old) } else { (old, w.col) };
+            if let Some(view) = source.get_view(r, c)
+                && let Some(formula) = view.formula_ref()
+            {
+                cell.formula = Some(map(&formula.as_cow(), &source.name, true).into());
+            }
+        }
+        let changed = crate::Workbook::moved_observers(&wb.sheets, src, |si, key, text, owner| {
+            (si != src || moved(key).is_none()).then(|| map(text, owner, false))
+        });
+        history.include_cut_formula_sources(wb, &changed);
+        wb.apply_move_formula_rewrites(&changed);
+
+        let [source, destination] = wb
+            .sheets
+            .get_disjoint_mut([src, dst])
+            .expect("preflight checked both sheets and distinct indices");
+        let notes = source.notes.keys().filter_map(|&k| Some((k, moved(k)?))).collect::<Vec<_>>();
+        let threads = source.threads.keys().filter_map(|&k| Some((k, moved(k)?))).collect::<Vec<_>>();
+        if !notes.is_empty() || !threads.is_empty() {
+            source.notes_dirty |= !notes.is_empty();
+            source.threads_dirty |= !threads.is_empty();
+            source.bump_display_style_revision();
+            let source_notes = &mut source.notes;
+            let source_threads = &mut source.threads;
+            crate::tx::install_comments(
+                destination,
+                notes.into_iter().map(|(from, to)| ((to.row, to.col), source_notes.remove(&from))),
+                threads.into_iter().map(|(from, to)| ((to.row, to.col), source_threads.remove(&from))),
+            );
+        }
+    }
+}

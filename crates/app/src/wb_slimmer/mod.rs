@@ -19,7 +19,7 @@ use sheetcore::workbook_slim::{
 };
 use sheetcore::Workbook;
 
-use crate::backup_center::PreSlimBackupReceipt;
+use crate::backup_center::{PreSlimBackupReceipt, PreSlimPermit, RestoreVersion};
 use crate::i18n::is_en;
 use crate::tokens;
 use crate::ui_kit;
@@ -65,7 +65,7 @@ pub(crate) enum WbSlimmerEvent {
         before_bytes_ref: u64,
         before_is_exact_disk: bool,
         images_skipped_not_smaller: usize,
-        backup_receipt: Option<PreSlimBackupReceipt>,
+        backup_receipt: Option<PreSlimPermit>,
     },
     OpenBackupCenter,
     Close,
@@ -94,7 +94,7 @@ enum DialogPhase {
     Applying {
         analysis: Box<SlimAnalysis>,
         handle: SlimApplyHandle,
-        backup_receipt: Option<PreSlimBackupReceipt>,
+        backup_receipt: Option<PreSlimPermit>,
     },
     Done {
         report: Box<SlimCompletionReport>,
@@ -113,6 +113,8 @@ pub(crate) struct WbSlimmerDialog {
     pub(crate) unref_names_expanded: bool,
     pub(crate) ref_broken_names_expanded: bool,
     pub(crate) ghost_sheets_expanded: bool,
+    // A valid receipt is for the version we captured, not a later edit of the same tab.
+    protected_source: Option<(RestoreVersion, Option<std::path::PathBuf>)>,
     phase: DialogPhase,
 }
 
@@ -126,6 +128,7 @@ impl WbSlimmerDialog {
             unref_names_expanded: false,
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
+            protected_source: None,
             phase: DialogPhase::PendingScan,
         }
     }
@@ -145,6 +148,7 @@ impl WbSlimmerDialog {
             unref_names_expanded: false,
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
+            protected_source: None,
             phase: DialogPhase::Scanning(handle),
         }
     }
@@ -162,6 +166,7 @@ impl WbSlimmerDialog {
             unref_names_expanded: false,
             ref_broken_names_expanded: false,
             ghost_sheets_expanded: false,
+            protected_source: None,
             phase: DialogPhase::Ready {
                 analysis: Box::new(analysis),
             },
@@ -190,7 +195,7 @@ impl WbSlimmerDialog {
         book_snapshot: Workbook,
         analysis: SlimAnalysis,
         opts: SlimOptions,
-        backup_receipt: Option<PreSlimBackupReceipt>,
+        backup_receipt: Option<PreSlimPermit>,
         ctx: &egui::Context,
     ) {
         self.doc_uid = doc_uid;
@@ -214,7 +219,7 @@ impl WbSlimmerDialog {
     /// 若备份失败则立即中止瘦身并展示明确错误，绝不跳过备份强行修改工作簿。
     pub(crate) fn on_pre_slim_backup_outcome(
         &mut self,
-        outcome: Result<PreSlimBackupReceipt, String>,
+        outcome: Result<PreSlimPermit, String>,
         doc_uid: u64,
         wb_epoch: u64,
         book_snapshot: Option<Workbook>,
@@ -230,7 +235,11 @@ impl WbSlimmerDialog {
         match prev {
             DialogPhase::BackingUp { analysis, opts } => match outcome {
                 Ok(receipt) => {
-                    if let Some(book) = book_snapshot {
+                    if let Some(book) = book_snapshot
+                        && self.doc_uid == doc_uid
+                        && self.wb_epoch == wb_epoch
+                        && analysis.coord_epoch == book.coord_epoch()
+                    {
                         self.begin_apply(
                             doc_uid,
                             wb_epoch,
@@ -242,7 +251,10 @@ impl WbSlimmerDialog {
                         );
                     } else {
                         self.phase = DialogPhase::Failed {
-                            message: "文档状态已切换，瘦身已中止".into(),
+                            message: crate::i18n::pick(
+                                "备份期间工作簿已切换或修改，请重新扫描后再瘦身",
+                                "The workbook changed during backup. Scan again before optimizing.",
+                            ).into(),
                             last_analysis: Some(analysis),
                         };
                     }
@@ -282,6 +294,16 @@ impl WbSlimmerDialog {
             message,
             last_analysis,
         };
+    }
+
+    pub(crate) fn bind_pre_slim_source(&mut self, version: RestoreVersion, path: Option<&std::path::Path>) {
+        self.protected_source = Some((version, path.map(std::path::Path::to_path_buf)));
+    }
+
+    pub(crate) fn protects(&self, version: RestoreVersion, path: Option<&std::path::Path>) -> bool {
+        self.protected_source
+            .as_ref()
+            .is_some_and(|(source, file)| *source == version && file.as_deref() == path)
     }
 
     pub(crate) fn is_backing_up(&self) -> bool {

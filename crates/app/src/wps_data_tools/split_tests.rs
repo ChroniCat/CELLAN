@@ -586,3 +586,61 @@ fn split_preview_counts_photo_only_rows() {
     .unwrap();
     assert_eq!(app.wb.sheets[2].formula_of(1, 1), Some("_xlfn.DISPIMG(\"id1\",1)"));
 }
+
+#[test]
+fn only_the_chosen_split_group_can_require_snapshot_approval() {
+    use crate::test_env::FixtureSheets;
+    use sheetcore::table::Table;
+    let env = TestEnv::new("m3-split-warning");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.workspace.has_open_workbook = true;
+    app.app.autosave = false;
+    app.doc.collab.auto_share = false;
+    let sh = app.wb.fixture_sheet_mut(0);
+    sh.name = "Source".into();
+    fill(sh, 0, &[
+        &["Dept", "Units", "Due", "", "Rate"],
+        &["A", "10", "", "", "7"],
+        &["B", "9", "", "", "22"],
+    ]);
+    sh.set(1, 2, Cell { value: Value::Number(70.), formula: Some("=B2*E2".into()) });
+    sh.set(2, 2, Cell { value: Value::Number(18.), formula: Some("=B3*2".into()) });
+    sh.tables.push(Table {
+        name: "T_Detail".into(), display: "T_Detail".into(), range: (0, 0, 2, 2),
+        header_row: true, columns: ["Dept", "Units", "Due"].map(str::to_owned).to_vec(),
+        column_ids: vec![1, 2, 3], ..Default::default()
+    });
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    let mut d = open_split(&mut app, &ctx);
+    let p = d.split.as_mut().unwrap();
+    p.keep_formulas = true;
+    p.settle(&app.split_view());
+    assert_eq!(p.selected.len(), 2);
+    app.dialogs.data.wps_data_dialog = Some(d);
+    let history = app.undo.depth();
+    click(&mut app, &ctx, "拆成 2 张表");
+    let notice = draw(&mut app, &ctx);
+    for needle in ["Source!C2", "B2*E2", "E2", "按值继续", "返回设置"] {
+        assert!(notice.iter().any(|s| s.contains(needle)), "{needle}: {notice:?}");
+    }
+    assert!(panel(&app).job.is_none());
+    click(&mut app, &ctx, "返回设置");
+    assert_eq!(app.undo.depth(), history);
+    assert_eq!(app.wb.sheets.len(), 1);
+    let mut d = app.dialogs.data.wps_data_dialog.take().unwrap();
+    let p = d.split.as_mut().unwrap();
+    p.selected.retain(|key| key == "B");
+    assert_eq!(p.selected.len(), 1);
+    app.dialogs.data.wps_data_dialog = Some(d);
+    click(&mut app, &ctx, "拆成 1 张表");
+    frames_until(&mut app, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
+    assert_eq!(app.undo.depth().0, history.0 + 1);
+    assert_eq!(app.wb.sheet(1).value(1, 2), Value::Number(18.));
+    assert!(app.wb.sheet(1).formula_of(1, 2).is_some());
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheets.len(), 1);
+    assert_eq!(app.wb.sheet(0).value(1, 2), Value::Number(70.));
+}

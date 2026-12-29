@@ -60,6 +60,94 @@ pub(crate) fn audited(env: &crate::test_env::TestEnv, name: &str, rows: u32) -> 
     app
 }
 
+#[test]
+fn m309_live_revision_requires_matching_fifo_key_and_complete_provenance() {
+    let env = crate::test_env::TestEnv::new("m309-revision-fifo");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = open(&ledger(&env, "fifo.xlsx", 4), "测试");
+    a.app.autosave = false;
+    type_in(&mut a, 0, 0, "7");
+    type_in(&mut a, 1, 0, "7");
+    let idx = a.doc.audit.rev.len().checked_sub(2).expect("two application edits");
+    let stale = a.revision_row(idx, 0);
+    let bound = stale.local_key.expect("complete session entry");
+    assert_eq!(a.resolve_audit_jump(&stale).map(|(_, r, c)| (r, c)), Some((0, 0)));
+    // Reproduce the precise FIFO shift, without writing 499 extra revisions.
+    a.doc.audit.rev.remove(idx);
+    let now = a.revision_row(idx, 0);
+    assert_ne!(now.local_key, Some(bound));
+    assert_eq!(a.resolve_audit_jump(&now).map(|(_, r, c)| (r, c)), Some((1, 0)));
+    assert_eq!(a.resolve_audit_jump(&stale), None);
+    let state = |a: &SheetApp| {
+        (
+            a.doc_gen,
+            a.undo.ids_since(0),
+            a.undo.depth(),
+            a.wb.sheets[0].value(0, 0),
+            a.wb.sheets[0].value(1, 0),
+        )
+    };
+    let original = state(&a);
+    crate::small_dialogs::review_security::revert_bound_revision(&mut *a, idx, Some(bound));
+    assert_eq!(state(&a), original);
+    let raw = serde_json::to_value(&a.doc.audit.rev[idx]).unwrap();
+    assert!(raw.get("live").is_none());
+    assert_eq!(raw["total"].as_u64(), Some(1));
+    for legacy in [false, true] {
+        let mut data = raw.clone();
+        if legacy {
+            data.as_object_mut().unwrap().remove("total");
+        }
+        a.doc.audit.rev[idx] = serde_json::from_value(data).unwrap();
+        let reloaded = a.revision_row(idx, 0);
+        assert!(reloaded.revert_rev_idx.is_none() && reloaded.jump.is_none());
+        assert!(!reloaded.detail.is_empty());
+        a.revert_revision(idx);
+        assert_eq!(state(&a), original);
+    }
+}
+
+#[test]
+fn m309_mapping_hole_cannot_be_healed_by_a_later_known_axis() {
+    let env = crate::test_env::TestEnv::new("m309-rev-hole");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = open(&ledger(&env, "gap.xlsx", 5), "测试");
+    a.app.autosave = false;
+    type_in(&mut a, 1, 0, "3");
+    let idx = a.doc.audit.rev.len() - 1;
+    let initial = a.revision_row(idx, 0);
+    assert_eq!(initial.revert_rev_idx, Some(idx));
+    // Intentionally omit the revision notification for exactly one earlier
+    // operation. The next legitimate insert must not revive such a target.
+    sheetcore::structural::apply_structural_wb(&mut a.wb, 0, &Structural::DeleteRows { at: 0, n: 1 });
+    a.apply_local_structural(0, Structural::InsertRows { at: 0, n: 1 });
+    assert_eq!(a.wb.sheets[0].value(1, 0), Value::Number(3.));
+    let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);
+    assert!(a.resolve_audit_jump(&initial).is_none());
+    assert!(a.revision_row(idx, 0).revert_rev_idx.is_none());
+    a.revert_revision(idx);
+    assert_eq!((a.doc_gen, a.undo.depth(), a.wb.dirty), before);
+    assert_eq!(a.wb.sheets[0].value(1, 0), Value::Number(3.));
+}
+
+#[test]
+fn m309_consecutive_complete_live_events_survive_an_unrelated_revert() {
+    let env = crate::test_env::TestEnv::new("m309-consecutive");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = open(&ledger(&env, "pair.xlsx", 3), "测试");
+    a.app.autosave = false;
+    type_in(&mut a, 0, 0, "7");
+    type_in(&mut a, 1, 0, "8");
+    let idx = a.doc.audit.rev.len() - 2;
+    a.revert_revision(idx + 1);
+    assert_eq!(a.wb.sheets[0].value(1, 0), Value::Number(2.));
+    assert_eq!(a.wb.sheets[0].value(0, 0), Value::Number(7.));
+    assert_eq!(a.revision_row(idx, 0).revert_rev_idx, Some(idx));
+    a.revert_revision(idx);
+    assert_eq!(a.wb.sheets[0].value(0, 0), Value::Number(1.));
+    assert_eq!(a.wb.sheets[0].value(1, 0), Value::Number(2.));
+}
+
 pub(crate) fn head(app: &SheetApp) -> &AuditCommit {
     app.wb.audit.log.as_ref().unwrap().commits.last().unwrap()
 }
@@ -964,4 +1052,205 @@ fn offline_xls_resolves_external_name_by_supbook_and_cached_cell() {
     m06_force(&mut a);
     check(&a.wb);
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+// #1065 and #1202. Use the ordinary pending operation and its own edit, not the latest structure entry.
+#[test]
+fn m309_revision_survives_renaming_without_touching_a_reused_sheet_name() {
+    let env = crate::test_env::TestEnv::new("m309-rev-identity");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (reuse, decoy, change_target) in
+        [(false, 2., false), (true, 2., false), (true, 3., false), (true, 2., true)]
+    {
+        let file = env.path(&format!("renamed-{reuse}-{decoy}-{change_target}.xlsx"));
+        let mut base = Workbook::new_blank();
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut base, 0).name = "Origin".into();
+        base.sheets.push(sheetcore::Sheet::new("Other"));
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut base, 0).set(0, 0, num(1.));
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut base, 1).set(0, 0, num(decoy));
+        sheetcore::xlsx::save_atomic(&file, &base).unwrap();
+        let mut a = open(&file, "测试员");
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        let original_id = a.wb.sheet(0).identity;
+        type_in(&mut a, 0, 0, "2");
+        let idx = a.doc.audit.rev.len().checked_sub(1).unwrap();
+        assert!(a.set_sheet_name(0, "Renamed"));
+        if reuse {
+            assert!(a.set_sheet_name(1, "Origin"));
+        }
+        assert_eq!(a.wb.sheet(0).identity, original_id);
+        assert_ne!(a.wb.sheet(1).identity, original_id);
+        if change_target {
+            a.switch_sheet_view(0);
+            type_in(&mut a, 0, 0, "77");
+        }
+        let shown = a.build_operation_rows().iter().any(|r| r.revert_rev_idx == Some(idx));
+        let stamp = (a.doc_gen, a.undo.depth());
+        a.revert_revision(idx);
+        let check = |w: &Workbook| {
+            assert_eq!(w.sheet(0).name, "Renamed");
+            assert_eq!(w.sheet(1).name, if reuse { "Origin" } else { "Other" });
+            assert_eq!(w.sheet(1).value(0, 0), Value::Number(decoy));
+            assert_eq!(w.sheet(0).value(0, 0), Value::Number(if change_target { 77. } else { 1. }));
+        };
+        if change_target {
+            assert_eq!((a.doc_gen, a.undo.depth()), stamp);
+        } else {
+            assert!(shown, "origin is still live in this workbook");
+        }
+        check(&a.wb);
+        save(&mut a);
+        assert!(!a.wb.dirty, "{}", a.status);
+        check(&sheetcore::xlsx::load(&file).unwrap());
+    }
+}
+
+#[test]
+fn m309_pending_revision_and_jump_resolve_the_same_position_after_row_or_column_changes() {
+    let env = crate::test_env::TestEnv::new("m309-rev-coordinate");
+    env.sc("SC_AUTO_SHARE", "0");
+    // Axis positions are zero-based. -1 = remove the first slot, +1 = insert before it.
+    // 0 = delete the last slot. In the first two cases the old slot still has the same value.
+    for vertical in [false, true] {
+        for (delta, edit) in [(0, "3"), (-1, "3"), (1, "1"), (-1, "33")] {
+            let path = env.path(&format!("location-{vertical}-{delta}-{edit}.xlsx"));
+            let coord = |k: u32| if vertical { (k, 0) } else { (0, k) };
+            let mut seed = Workbook::new_blank();
+            for k in 0..4 {
+                let (r, c) = coord(k);
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut seed, 0).set(
+                    r,
+                    c,
+                    num((k + 1) as f64),
+                );
+            }
+            sheetcore::xlsx::save_atomic(&path, &seed).unwrap();
+            let mut a = open(&path, "测试员");
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            a.enable_audit_for_current_workbook();
+            save(&mut a);
+            let (r, c) = coord(1);
+            type_in(&mut a, r, c, edit);
+            let idx = a.doc.audit.rev.len().checked_sub(1).unwrap();
+            let at = if delta == 0 { 3 } else { 0 };
+            a.sel = coord(at);
+            a.sel_end = a.sel;
+            if vertical {
+                a.apply_local_structural(
+                    0,
+                    if delta == 1 {
+                        Structural::InsertRows { at, n: 1 }
+                    } else {
+                        Structural::DeleteRows { at, n: 1 }
+                    },
+                );
+            } else {
+                a.ribbon_action(
+                    if delta == 1 { "InsertColumn" } else { "DeleteColumn" },
+                    &egui::Context::default(),
+                );
+            }
+            let current = coord((1 + delta) as u32);
+            let expected_name = a.wb.sheet(0).name.clone();
+            let read = |w: &Workbook, k| {
+                let (r, c) = coord(k);
+                w.display_cell(0, r, c).to_string()
+            };
+            assert_eq!(read(&a.wb, (1 + delta) as u32), edit);
+            let rows = a.build_operation_rows();
+            let row =
+                rows.iter().find(|row| row.revert_rev_idx == Some(idx)).expect("missing pending revision");
+            let jump = a.resolve_audit_jump(row);
+            a.revert_revision(idx);
+            let expected = match delta {
+                -1 => ["2", "3", "4", "", ""],
+                1 => ["", "1", "2", "3", "4"],
+                _ => ["1", "2", "3", "", ""],
+            };
+            let check = |w: &Workbook| assert_eq!([0, 1, 2, 3, 4].map(|k| read(w, k)), expected);
+            save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            check(&a.wb);
+            check(&sheetcore::xlsx::load(&path).unwrap());
+            assert_eq!(jump, Some((expected_name, current.0, current.1)));
+        }
+    }
+}
+
+#[test]
+fn m309_saved_plain_revision_stays_live_and_reopened_record_is_historical() {
+    let env = crate::test_env::TestEnv::new("m309-save-reopen-live");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = ledger(&env, "stays-live.xlsx", 3);
+    let mut a = open(&path, "测试");
+    a.app.autosave = false;
+    type_in(&mut a, 0, 0, "7");
+    let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+    let key = a.doc.audit.rev[i].local_key(a.doc_uid).expect("live A1");
+    save(&mut a);
+    assert!(!a.wb.dirty, "{}", a.status);
+    a.app.revision_writer.flush();
+    assert!(a.wb.audit.log.is_none(), "this control requires plain local revisions");
+    let row = a
+        .build_operation_rows()
+        .into_iter()
+        .find(|row| row.local_key == Some(key))
+        .expect("live saved row");
+    assert!(!row.pending);
+    assert_eq!(row.revert_rev_idx, Some(i));
+    assert_eq!(a.resolve_audit_jump(&row).map(|(_, r, c)| (r, c)), Some((0, 0)));
+
+    // Reopen the actual saved bytes and local log. Same content and name do
+    // not establish that another open document is the original owner.
+    {
+        let mut other = open(&path, "测试");
+        other.app.autosave = false;
+        let j = other
+            .doc
+            .audit
+            .rev
+            .iter()
+            .rposition(|e| !e.remote && e.cells.len() == 1 && e.cells[0].after.to_cell() == num(7.))
+            .expect("archived A1=7");
+        let archive = other.revision_row(j, other.doc.audit.rev.len());
+        assert!(archive.local_key.is_none());
+        assert!(archive.revert_rev_idx.is_none());
+        assert_eq!(other.resolve_audit_jump(&archive).map(|(_, r, c)| (r, c)), Some((0, 0)));
+        assert!(other.resolve_audit_jump(&row).is_none());
+        let state = |a: &SheetApp| (a.doc_gen, a.undo.depth(), a.wb.dirty, a.wb.sheet(0).value(0, 0));
+        let before = state(&other);
+        other.revert_revision(j);
+        assert_eq!(state(&other), before);
+        assert_eq!(other.wb.sheet(0).value(0, 0), Value::Number(7.));
+    }
+    crate::small_dialogs::review_security::revert_bound_revision(&mut *a, i, Some(key));
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.), "{}", a.status);
+    assert!(a.wb.dirty);
+}
+
+#[test]
+fn m309_open_completion_prepending_old_rows_does_not_shift_the_pending_action() {
+    let env = crate::test_env::TestEnv::new("m309-append-after-open");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = audited(&env, "prepend.xlsx", 3);
+    a.app.autosave = false;
+    type_in(&mut a, 0, 0, "7");
+    let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+    let key = a.doc.audit.rev[i].local_key(a.doc_uid).unwrap();
+    let old_row = a.build_operation_rows().into_iter().find(|row| row.local_key == Some(key)).unwrap();
+    // The auxiliary open worker prepends archived rows to local edits. Simulate
+    // its completed splice without depending on callback scheduling.
+    let history = serde_json::from_value(serde_json::to_value(&a.doc.audit.rev[i]).unwrap()).unwrap();
+    a.doc.audit.rev.insert(0, history);
+    assert!(a.resolve_audit_jump(&old_row).is_none());
+    let rows: Vec<_> = a.build_operation_rows().into_iter().filter(|r| r.local_key == Some(key)).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].revert_rev_idx, Some(i + 1));
+    assert_eq!(a.resolve_audit_jump(&rows[0]).map(|(_, r, c)| (r, c)), Some((0, 0)));
+    crate::small_dialogs::review_security::revert_bound_revision(&mut *a, i, Some(key));
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(7.));
+    crate::small_dialogs::review_security::revert_bound_revision(&mut *a, i + 1, Some(key));
+    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
 }

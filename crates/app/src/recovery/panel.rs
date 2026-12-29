@@ -83,12 +83,22 @@ fn backup_center_untitled_restore_marks_dirty_bumps_gen_and_recalcs_and_crash_pw
     );
     let version = app.backup_restore_version();
     let gen_before = app.doc_gen;
+    let vault = sheetcore::backup::vault::Vault::open(_env.path("test-restore")).unwrap();
+    let pre = vault.capture_workbook(&app.wb, sheetcore::backup::vault::CaptureWorkbookRequest {
+        doc_key: sheetcore::backup::vault::DocKey::Untitled("fixture".into()),
+        title: "保留原件".into(),
+        original_path: None,
+        ext: Some("xlsx".into()),
+        trigger: sheetcore::backup::vault::BackupTrigger::PreRestore,
+        note: String::new(),
+    }).unwrap();
     app.apply_backup_host_effects(
         &ctx,
         vec![crate::backup_center::BackupHostEffect::RestoreReplaceInMemory {
             version,
             book: Box::new(restored_book),
-            pre_restore_snap_id: "pre-1".into(),
+            pre_restore_snap_id: pre.meta().snap_id.clone(),
+            hold: vault.hold_verified_snapshot(pre.meta()).unwrap(),
         }],
     );
     assert!(app.wb.dirty, "untitled restore must mark workbook dirty so closing prompts save");
@@ -261,7 +271,8 @@ impl PendingRestore {
         password: Option<&str>,
     ) -> anyhow::Result<RestoreOutcome> {
         let path = entry.snapshot_path();
-        let mut wb = match super::load_recovery_workbook(entry, password)? {
+        let index = super::ObservedIndex::for_entry(entry)?;
+        let mut wb = match super::load_with_index(entry, password, Some(&index))? {
             super::LoadRecoveryOutcome::Password(reason) => {
                 return Ok(RestoreOutcome::Password(reason));
             }
@@ -271,7 +282,7 @@ impl PendingRestore {
             anyhow::bail!(crate::i18n::pick("恢复副本没有可见工作表", "The recovery copy has no visible worksheets"));
         }
         sheetcore::xlsx::detach_as_base_package(&mut wb, &path)?;
-        super::publish_successor(entry, std::process::id(), uid)?;
+        super::publish_observed(entry, &index, std::process::id(), uid)?;
         wb.dirty = true;
         Ok(RestoreOutcome::Ready(wb))
     }
@@ -2663,4 +2674,143 @@ fn restored_workbook_uses_its_saved_visible_target_before_the_first_edit() {
         assert!(a.apply_undo(false));
         check(&a);
     }
+}
+
+// Exercise the production worker and foreground handoff without opening a desktop window.
+#[cfg(test)]
+#[cfg(windows)]
+#[test]
+fn restore_783_keeps_orphan_on_a_busy_index_and_can_retry_into_a_second_recovery() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{Cell, Value};
+    use std::{
+        fs,
+        os::windows::fs::OpenOptionsExt,
+        time::{Duration, Instant},
+    };
+    let env = crate::test_env::TestEnv::new("m3-panel-783");
+    env.sc("SC_AUTO_SHARE", "0");
+    let _lang = env.chinese_controls();
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.doc.collab.auto_share = false;
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    let before = app.doc_uid;
+    let mut src = recovery::build_entry(1901, "账表", None, false);
+    src.pid = 0;
+    src.token = recovery::make_token(0, src.doc_uid);
+    let mut cache = std::collections::HashMap::new();
+    let mut seq = 0;
+    let mut b = Workbook::new_blank();
+    let mut checkpoint = |n, full| {
+        if full {
+            cache.clear();
+        }
+        b.fixture_sheet_mut(0).set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(n),
+                formula: None,
+            },
+        );
+        recovery::write_recovery_checkpoint_owned(&src, b.clone(), &mut cache, &mut seq).unwrap();
+    };
+    checkpoint(11., false);
+    let base = fs::read(src.snapshot_path()).unwrap();
+    checkpoint(22., false);
+    let stale = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(src.wal_path())
+        .unwrap();
+    checkpoint(11., true);
+    drop(stale);
+    assert!(src.wal_path().is_file());
+    assert_eq!(fs::read(src.snapshot_path()).unwrap(), base);
+    let wal = fs::read(src.wal_path()).unwrap();
+    let index = fs::read(src.meta_path()).unwrap();
+    app.app.recovery_orphans = vec![src.clone()];
+    let submit = |a: &mut SheetApp| {
+        let pending = PendingRestore::start(src.clone(), None, ctx.clone()).unwrap();
+        let uid = pending.uid;
+        a.app.recovery_open = Some(pending);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        if a.editor.dv_alert.is_some() {
+            let waiting = recovery::build_entry(uid, "账表", None, false);
+            while !waiting.meta_path().is_file() {
+                assert!(
+                    Instant::now() < deadline,
+                    "successor not published before foreground check"
+                );
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            assert!(waiting.snapshot_path().is_file() && waiting.wal_path().is_file());
+        }
+        while a.app.recovery_open.is_some() {
+            assert!(Instant::now() < deadline);
+            a.poll_restore();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        uid
+    };
+    let guard = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(src.meta_path())
+        .unwrap();
+    let rejected = submit(&mut app);
+    drop(guard);
+    assert_eq!(app.doc_uid, before);
+    assert_ne!(app.doc_uid, rejected);
+    assert_eq!(app.app.recovery_orphans.len(), 1);
+    assert_eq!(app.app.recovery_orphans[0].token, src.token);
+    assert!(app.status.contains("保留") || app.status.contains("retained"));
+    assert_eq!(fs::read(src.meta_path()).unwrap(), index);
+    assert_eq!(fs::read(src.wal_path()).unwrap(), wal);
+    assert_eq!(fs::read(src.snapshot_path()).unwrap(), base);
+    // Even after successful publication, a blocked foreground edit must prevent retiring the orphan.
+    app.editor.dv_alert = Some(DvAlert {
+        target: None,
+        draft: None,
+        r: 0,
+        c: 0,
+        buf: "99".into(),
+        info_only: false,
+        fill_selection: false,
+        title: "警告".into(),
+        msg: "超范围".into(),
+    });
+    let blocked = submit(&mut app);
+    let unused = recovery::build_entry(blocked, "账表", None, false);
+    assert_eq!(app.doc_uid, before);
+    assert_eq!(app.app.recovery_orphans.len(), 1);
+    assert_eq!(fs::read(src.meta_path()).unwrap(), index);
+    assert_eq!(fs::read(src.wal_path()).unwrap(), wal);
+    assert_eq!(fs::read(src.snapshot_path()).unwrap(), base);
+    assert!(!unused.meta_path().exists() && !unused.wal_path().exists() && !unused.snapshot_path().exists());
+    assert_eq!(app.editor.dv_alert.take().unwrap().buf, "99");
+    let retry = submit(&mut app);
+    assert_ne!(before, retry);
+    assert_eq!(app.doc_uid, retry);
+    assert!(app.wb.dirty);
+    assert!(app.app.recovery_orphans.is_empty());
+    assert!(!src.meta_path().exists());
+    assert_eq!(app.wb.sheets[0].value(0, 0), Value::Number(11.));
+    let next = recovery::build_entry(retry, "账表", None, false);
+    assert!(next.meta_path().is_file());
+    let recovery::LoadRecoveryOutcome::Ready(twice) = recovery::load_recovery_workbook(&next, None).unwrap()
+    else {
+        panic!("unexpected restore result")
+    };
+    assert_eq!(fs::read(next.wal_path()).unwrap(), wal);
+    assert_eq!(fs::read(next.snapshot_path()).unwrap(), base);
+    assert!(
+        fs::read_to_string(next.meta_path())
+            .unwrap()
+            .lines()
+            .any(|l| l == "wal_epoch=2")
+    );
+    assert_eq!(twice.sheets[0].value(0, 0), Value::Number(11.));
 }

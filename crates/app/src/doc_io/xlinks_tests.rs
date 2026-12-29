@@ -1694,3 +1694,67 @@ fn closing_parked_and_active_picks_before_save_persists_two_exact_paths() {
     sheetcore::formula::recalc_all_force(&mut read.wb);
     check(&read.wb);
 }
+
+#[test]
+fn first_path_receipt_changes_only_the_same_unsaved_source_and_only_once() {
+    let env = crate::test_env::TestEnv::new("m3-first-path-guard");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+    a.workspace.show_start = false;
+    a.workspace.has_open_workbook = true;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    let first = a.doc_uid;
+    a.open_in_new_tab(PathBuf::new());
+    let second = a.doc_uid;
+    a.open_in_new_tab(PathBuf::new());
+    let report = a.doc_uid;
+    assert!(first != second && second != report && first != report);
+    let chosen = env.path("chosen.xlsx");
+    let path = env.path("Ledger.xlsx");
+    a.wb.path = Some(env.path("Summary.xlsx"));
+    a.wb.calc_manual = true;
+    let (target, abs) = xlink_file_targets(a.wb.path.as_deref(), &chosen).unwrap();
+    // Synthesize a previously edited slot and an explicitly repointed slot.
+    for (index, source, name) in [
+        (1, first, "未命名"), (2, second, "未命名"),
+        (3, first, "repointed.xlsx"), (4, first, "Untitled"),
+    ] {
+        let mut link = ExternalBook {
+            index, target: name.into(), sheets: vec!["Sheet1".into()], ..Default::default()
+        };
+        link.cache.insert((0, 0, 0), Value::Number(index as f64));
+        if index == 4 {
+            link.target.clone_from(&target);
+            link.abs = Some(abs.clone());
+        }
+        a.wb.links.push(link);
+        a.app.xlink_tab_uids.insert((report, index), source);
+        a.app.xlink_tab_gens.insert((report, index), OpenTabSync {
+            source_uid: source, target: "未命名".into(), abs: None, state: None,
+        });
+    }
+    a.wb.dirty = false;
+    let generation = a.doc_gen;
+    let history = a.undo.depth();
+    let original = a.wb.links.clone();
+    a.doc.collab.room_lost = true;
+    a.bind_first_saved_source(first, &path);
+    assert_eq!(a.wb.links, original);
+    assert!(!a.wb.dirty);
+    assert_eq!(a.doc_gen, generation);
+    a.doc.collab.room_lost = false;
+    a.bind_first_saved_source(first, &path);
+    let expected = xlink_file_targets(a.wb.path.as_deref(), &path).unwrap();
+    let accepted = a.wb.links.clone();
+    let mut wanted = original;
+    wanted[0].target = expected.0;
+    wanted[0].abs = Some(expected.1);
+    assert_eq!(accepted, wanted);
+    assert!(a.wb.dirty && a.wb.calc_manual);
+    assert_eq!(a.doc_gen, generation + 1);
+    a.bind_first_saved_source(first, &env.path("different-copy.xlsx"));
+    assert_eq!(a.wb.links, accepted);
+    assert_eq!(a.doc_gen, generation + 1);
+    assert_eq!(a.undo.depth(), history);
+}

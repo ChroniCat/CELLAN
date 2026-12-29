@@ -1,6 +1,18 @@
 //! Individual workbook references changed by a cut, kept with the cell action.
 use crate::{charts::ChartFormula, dv::DataValidation, model::{Sheet, Workbook}, pivot_sync::MovedSheetRules};
 
+impl Sheet {
+    pub(crate) fn apply_moved_formula(&mut self, row: u32, col: u32, formula: &str) {
+        let state = self.input_state(row, col);
+        let Some(input) = state.input.filter(|cell| cell.formula.is_some()) else {
+            return;
+        };
+        let mut cell = input.into_owned();
+        cell.formula = Some(formula.into());
+        self.set_with_dynamic_declaration(row, col, cell, state.declared_dynamic);
+    }
+}
+
 impl Workbook {
     /// A delta records a change in effective style. Do not silently pin an
     /// identical inherited format after clearing the destination for pasting.
@@ -19,18 +31,45 @@ impl Workbook {
         self.sheet_mut(sheet).set_style(row, col, style);
     }
 
+    /// Compute cell-formula observers in sheet order. A move considers every formula on
+    /// the source sheet, but on other sheets only formulas mentioning that source.
+    /// The caller chooses the coordinate frame (before clear or after installing the band).
+    pub(crate) fn moved_observers(
+        sheets: &[Sheet],
+        source: usize,
+        mut rewrite: impl FnMut(usize, crate::CellRef, &str, &str) -> Option<String>,
+    ) -> Vec<(usize, u32, u32, String)> {
+        let source_name = &sheets[source].name;
+        let mut changes = Vec::new();
+        for (index, sh) in sheets.iter().enumerate() {
+            if !sh.has_formulas() {
+                continue;
+            }
+            let mut visit = |(key, view): (crate::CellRef, crate::store::CellView<'_>)| {
+                let Some(fr) = view.formula_ref() else {
+                    return;
+                };
+                let text = fr.as_cow();
+                if let Some(new) = rewrite(index, key, &text, &sh.name)
+                    && new != text.as_ref()
+                {
+                    changes.push((index, key.row, key.col, new));
+                }
+            };
+            if index == source {
+                sh.formula_cells().for_each(&mut visit);
+            } else {
+                sh.foreign_formula_cells(source_name).for_each(&mut visit);
+            }
+        }
+        changes
+    }
+
     /// Apply the dependents already checked and captured by a cut or drag transaction.
     /// Keep each formula's cached result and declaration while invalidating old spill tails.
     pub fn apply_move_formula_rewrites(&mut self, rewrites: &[(usize, u32, u32, String)]) {
         for &(sheet, row, col, ref formula) in rewrites {
-            let sh = self.sheet_mut(sheet);
-            let state = sh.input_state(row, col);
-            let Some(input) = state.input.filter(|cell| cell.formula.is_some()) else {
-                continue;
-            };
-            let mut cell = input.into_owned();
-            cell.formula = Some(formula.as_str().into());
-            sh.set_with_dynamic_declaration(row, col, cell, state.declared_dynamic);
+            self.sheet_mut(sheet).apply_moved_formula(row, col, formula);
         }
     }
 

@@ -192,6 +192,7 @@ pub(crate) enum BackupHostEffect {
     RestoreReplaceInMemory {
         version: RestoreVersion,
         book: Box<Workbook>,
+        hold: sheetcore::backup::vault::SnapshotHold,
         #[allow(dead_code)]
         pre_restore_snap_id: String,
     },
@@ -231,6 +232,14 @@ pub(crate) struct PreSlimBackupReceipt {
     pub(crate) title: String,
     pub(crate) created_hhmm: String,
     pub(crate) display_name: String,
+}
+
+/// Lifetime ends on commit, dismissal, or failed preparation. Only the display
+/// receipt survives in the completion report.
+#[derive(Debug)]
+pub(crate) struct PreSlimPermit {
+    pub(crate) receipt: PreSlimBackupReceipt,
+    _hold: sheetcore::backup::vault::SnapshotHold,
 }
 
 struct BackupBadge {
@@ -292,7 +301,7 @@ pub(crate) struct BackupCenterState {
     /// 正在等待工作簿瘦身前自动备份完成的文档及其唯一 `capture_id`（`doc_uid -> capture_id`）。
     pending_pre_slim: HashMap<u64, u64>,
     /// 已完成的工作簿瘦身前自动备份结果（按 `doc_uid` 隔离）。
-    pre_slim_outcomes: HashMap<u64, Result<PreSlimBackupReceipt, String>>,
+    pre_slim_outcomes: HashMap<u64, Result<PreSlimPermit, String>>,
 }
 
 impl Default for BackupCenterState {
@@ -767,7 +776,7 @@ impl BackupCenterState {
     pub(crate) fn take_pre_slim_backup_outcome(
         &mut self,
         doc_uid: u64,
-    ) -> Option<Result<PreSlimBackupReceipt, String>> {
+    ) -> Option<Result<PreSlimPermit, String>> {
         self.pre_slim_outcomes.remove(&doc_uid)
     }
 
@@ -1269,6 +1278,7 @@ impl BackupCenterState {
                     manual,
                     pre_slim,
                     outcome,
+                    hold,
                 } => {
                     self.finish_inflight_capture(Some(capture_id), doc_uid);
                     let matches_pending_pre_slim =
@@ -1276,13 +1286,23 @@ impl BackupCenterState {
                     if matches_pending_pre_slim {
                         self.pending_pre_slim.remove(&doc_uid);
                     }
+                    let outcome = outcome.and_then(|out| {
+                        if (manual || pre_slim) && hold.is_none() {
+                            Err(crate::i18n::pick(
+                                "未取得可读的保护快照，已取消操作",
+                                "A readable backup was not confirmed. The operation was canceled.",
+                            ).into())
+                        } else {
+                            Ok(out)
+                        }
+                    });
                     match outcome {
                         Ok(out) => {
                             self.last_captured_fp.insert(doc_uid, fingerprint);
                             self.last_backup_error = None;
                             let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
                             self.record_badge(doc_uid, &out.meta().doc_id, &hhmm);
-                            if matches_pending_pre_slim {
+                            if matches_pending_pre_slim && let Some(hold) = hold {
                                 let meta = out.meta();
                                 let display_name = if hhmm.is_empty() {
                                     format!("{}_瘦身前备份 ({})", meta.title, meta.snap_id)
@@ -1291,11 +1311,14 @@ impl BackupCenterState {
                                 };
                                 self.pre_slim_outcomes.insert(
                                     doc_uid,
-                                    Ok(PreSlimBackupReceipt {
-                                        snap_id: meta.snap_id.clone(),
-                                        title: meta.title.clone(),
-                                        created_hhmm: hhmm,
-                                        display_name,
+                                    Ok(PreSlimPermit {
+                                        _hold: hold,
+                                        receipt: PreSlimBackupReceipt {
+                                            snap_id: meta.snap_id.clone(),
+                                            title: meta.title.clone(),
+                                            created_hhmm: hhmm,
+                                            display_name,
+                                        },
                                     }),
                                 );
                             }
@@ -1494,11 +1517,13 @@ impl BackupCenterState {
                     Ok(RestorePayload::ReplaceInMemory {
                         book,
                         pre_restore_snap_id,
+                        hold,
                     }) => {
                         effects.push(BackupHostEffect::RestoreReplaceInMemory {
                             version,
                             book,
                             pre_restore_snap_id,
+                            hold,
                         });
                     }
                     Ok(RestorePayload::OpenDetachedCopy {
@@ -2702,7 +2727,7 @@ mod stagger_tests {
         assert_eq!(snaps.len(), 2, "expected timed V1 + pre-slim V2 snapshots");
         let pre_snap = snaps
             .iter()
-            .find(|s| s.snap_id == receipt.snap_id)
+            .find(|s| s.snap_id == receipt.receipt.snap_id)
             .expect("receipt snap_id must exist in vault");
         assert_eq!(
             pre_snap.trigger,
@@ -2710,7 +2735,7 @@ mod stagger_tests {
             "pre-slim outcome must pair with the PreRestore V2 snapshot, not the earlier timed V1 snapshot"
         );
         let mat_pre = vault
-            .materialize_to_temp(&doc_id, &receipt.snap_id)
+            .materialize_to_temp(&doc_id, &receipt.receipt.snap_id)
             .unwrap();
         let loaded_pre = sheetcore::xlsx::load(mat_pre.path()).unwrap();
         assert_eq!(
@@ -2758,7 +2783,7 @@ mod stagger_tests {
             .expect("second pre-slim backup outcome must arrive")
             .expect("second pre-slim backup must succeed");
         let mat_v4 = vault
-            .materialize_to_temp(&doc_id, &receipt4.snap_id)
+            .materialize_to_temp(&doc_id, &receipt4.receipt.snap_id)
             .unwrap();
         let loaded_v4 = sheetcore::xlsx::load(mat_v4.path()).unwrap();
         assert_eq!(

@@ -10,6 +10,7 @@ mod payslip;
 mod pdf_import;
 mod reconcile;
 mod reshape;
+mod snapshot;
 mod split;
 mod text_batch;
 mod translate;
@@ -438,10 +439,13 @@ impl SheetApp {
             || (panel.options.target == sheetcore::merge_tables::MergeTarget::CurrentWorkbook
                 && !self.can_change_sheets())
         {
+            panel.clear_snapshot();
             return Err(self.status.clone());
         }
         let title = self.tab_title(self.workspace.active_tab);
-        panel.start(&self.split_view(), &title)
+        let view = self.split_view();
+        panel.review_snapshot((self.doc_uid, self.doc_gen), &view, &title)?;
+        panel.start(&view, &title)
     }
 
     /// Atomically settle styles/names and commit generated tool sheets via `AppendMany`,
@@ -807,9 +811,12 @@ impl SheetApp {
         if !self.finish_pending_edit()
             || (panel.target == SplitTarget::Sheets && !self.can_change_sheets())
         {
+            panel.clear_snapshot();
             return Err(self.status.clone());
         }
-        panel.start(&self.split_view())
+        let view = self.split_view();
+        panel.review_snapshot((self.doc_uid, self.doc_gen), &view)?;
+        panel.start(&view)
     }
 
     /// 后台结果落到当前工作簿。整批新表是一笔事务，一次撤销全部移除。
@@ -1223,9 +1230,12 @@ impl SheetApp {
         if !self.finish_pending_edit()
             || (panel.target == PayslipTarget::ThisWorkbook && !self.can_change_sheets())
         {
+            panel.clear_snapshot();
             return Err(self.status.clone());
         }
-        panel.start(&self.split_view())
+        let view = self.split_view();
+        panel.review_snapshot((self.doc_uid, self.doc_gen), &view)?;
+        panel.start(&view)
     }
 
     fn commit_payslip(&mut self, doc_uid: u64, output: PayslipOutput) -> Result<()> {

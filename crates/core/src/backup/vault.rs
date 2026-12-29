@@ -474,6 +474,24 @@ impl From<anyhow::Error> for VaultError {
     }
 }
 
+/// A snapshot whose manifest cannot be understood. Its data references are
+/// unknown, so maintenance stops until the user decides what to do with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableSnapshot {
+    pub doc_id: String,
+    pub snap_id: String,
+    pub modified_unix_ms: u64,
+}
+
+/// Keeps a checked snapshot in the vault while a dependent operation runs.
+/// On Windows this is a single read-only, non-deletable manifest handle.
+/// Neither a document lock nor the vault-wide maintenance lock escapes.
+#[derive(Debug)]
+#[must_use]
+pub struct SnapshotHold {
+    _manifest: File,
+}
+
 /// RAII handle to a verified materialized backup file inside a private temp directory.
 pub struct MaterializedSnapshot {
     _dir: tempfile::TempDir,
@@ -3210,6 +3228,40 @@ impl Vault {
         self.load_doc_metas_unlocked(doc_id, false)
     }
 
+    /// List the snapshots that block maintenance because their manifest is damaged,
+    /// misplaced or written in an unknown format. Files that are merely in use are
+    /// left out, since they may be readable again later.
+    pub fn list_unreadable(&self, only: Option<&str>) -> Result<Vec<UnreadableSnapshot>, VaultError> {
+        let _gc = self.gc_lock_shared()?;
+        let mut out = Vec::new();
+        for dir in fs::read_dir(self.root.join("snapshots"))?.flatten() {
+            let doc_id = dir.file_name().to_string_lossy().into_owned();
+            if only.is_some_and(|id| id != doc_id) || validate_doc_id(&doc_id).is_err() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(dir.path()) else { continue };
+            for file in files.flatten() {
+                let path = file.path();
+                let Some(snap_id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                if path.extension().is_none_or(|e| e != "snap") || validate_snap_id(snap_id).is_err() {
+                    continue;
+                }
+                if matches!(
+                    Self::read_owned_manifest(&path, &doc_id, snap_id),
+                    Err(VaultError::CorruptedSnapshot { .. })
+                ) {
+                    let modified_unix_ms = file.metadata().ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_millis() as u64);
+                    out.push(UnreadableSnapshot { doc_id: doc_id.clone(), snap_id: snap_id.to_owned(), modified_unix_ms });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.modified_unix_ms.cmp(&a.modified_unix_ms).then_with(|| a.snap_id.cmp(&b.snap_id)));
+        Ok(out)
+    }
+
     /// Fetch metadata for a single snapshot.
     pub fn get_snapshot_meta(
         &self,
@@ -3301,13 +3353,17 @@ impl Vault {
                 snap_id: snap_id.to_owned(),
             });
         }
-        if let Ok(meta) = read_manifest_meta_fast(&path)
-            && meta.pinned
-        {
-            return Err(VaultError::SnapshotPinned {
-                doc_id: doc_id.to_owned(),
-                snap_id: snap_id.to_owned(),
-            });
+        // A damaged manifest may be deleted, since its pin can never be cleared.
+        // One that is only in use might be pinned, so leave it alone for now.
+        match Self::read_owned_manifest(&path, doc_id, snap_id) {
+            Ok(manifest) if manifest.meta.pinned => {
+                return Err(VaultError::SnapshotPinned {
+                    doc_id: doc_id.to_owned(),
+                    snap_id: snap_id.to_owned(),
+                });
+            }
+            Ok(_) | Err(VaultError::CorruptedSnapshot { .. }) => {}
+            Err(e) => return Err(e),
         }
         fs::remove_file(&path)?;
         let remaining = self.load_doc_meta_entries_unlocked(doc_id, true)?;
@@ -3522,6 +3578,33 @@ impl Vault {
         Ok(())
     }
 
+    /// Confirm the exact snapshot after retention, before promising a recoverable copy.
+    /// Only explicit protection operations should pay for full reassembly.
+    pub fn hold_verified_snapshot(&self, expected: &SnapshotMeta) -> Result<SnapshotHold, VaultError> {
+        let path = self.snap_path(&expected.doc_id, &expected.snap_id)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // FILE_SHARE_READ, no replacement during use
+        }
+        let hold = SnapshotHold { _manifest: options.open(&path)? };
+        let rebuilt = self.materialize_to_temp(&expected.doc_id, &expected.snap_id)?;
+        let actual = rebuilt.meta();
+        if actual.doc_key != expected.doc_key
+            || actual.trigger != expected.trigger
+            || actual.created_unix_ms != expected.created_unix_ms
+            || actual.file_sha256 != expected.file_sha256
+            || actual.content_hash != expected.content_hash
+            || actual.logical_bytes != expected.logical_bytes
+            || actual.ext != expected.ext
+        {
+            return Err(VaultError::Other("本次备份内容已变化，请重试".into()));
+        }
+        Ok(hold)
+    }
+
     /// Reconstruct and verify a snapshot into an owner-only private temp directory.
     pub fn materialize_to_temp(
         &self,
@@ -3538,7 +3621,7 @@ impl Vault {
                 snap_id: snap_id.to_owned(),
             });
         }
-        let manifest = read_manifest(&snap_path)?;
+        let manifest = Self::read_owned_manifest(&snap_path, doc_id, snap_id)?;
         let dir = crate::xlsx::private_workbook_dir()?;
         let ext = sanitize_ext(&manifest.meta.ext);
         let file_name = format!("snapshot.{ext}");
@@ -3753,6 +3836,88 @@ impl Vault {
         })
     }
 
+    fn read_owned_manifest(
+        path: &Path,
+        doc_id: &str,
+        snap_id: &str,
+    ) -> Result<SnapshotManifest, VaultError> {
+        validate_doc_id(doc_id)?;
+        validate_snap_id(snap_id)?;
+        let manifest = read_manifest(path)?;
+        let meta = &manifest.meta;
+        if meta.doc_id != doc_id || meta.snap_id != snap_id || meta.doc_key.doc_id() != doc_id {
+            return Err(VaultError::CorruptedSnapshot {
+                doc_id: doc_id.into(),
+                snap_id: snap_id.into(),
+                detail: "清单归属与快照位置不符".into(),
+            });
+        }
+        let mut invalid_chunk = false;
+        manifest.payload.for_each_chunk(|id| {
+            invalid_chunk |= validate_chunk_id(id).is_err();
+        });
+        if invalid_chunk {
+            return Err(VaultError::CorruptedSnapshot {
+                doc_id: doc_id.into(),
+                snap_id: snap_id.into(),
+                detail: "清单中的数据块标识无效".into(),
+            });
+        }
+        Ok(manifest)
+    }
+
+    // Called only under the exclusive GC lock. Project one manifest at a time
+    // and finish one document at a time. Do not publish or reclaim until every
+    // relevant directory and manifest has been visited successfully.
+    fn visit_manifests<T>(
+        &self,
+        mut map: impl FnMut(SnapshotManifest) -> T,
+        mut finish: impl FnMut(String, Vec<T>),
+    ) -> Result<usize, VaultError> {
+        let mut temps = Vec::new();
+        for entry in fs::read_dir(self.root.join("snapshots"))? {
+            let entry = entry?;
+            let doc_id = entry.file_name().to_string_lossy().into_owned();
+            if !entry.file_type()?.is_dir() {
+                if validate_doc_id(&doc_id).is_ok()
+                    || entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
+                {
+                    return Err(VaultError::Other("快照目录结构异常，未执行清理".into()));
+                }
+                continue;
+            }
+            let mut records = Vec::new();
+            for f in fs::read_dir(entry.path())? {
+                let f = f?;
+                let path = f.path();
+                let name = f.file_name();
+                let name = name.to_string_lossy();
+                let is_manifest = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("snap"));
+                if !is_manifest {
+                    if name.starts_with(".snap.tmp-")
+                        || name.starts_with(DOC_META_INDEX_TMP_PREFIX)
+                        || name.ends_with(".tmp")
+                    {
+                        temps.push(path);
+                    }
+                    continue;
+                }
+                // Unknown version, bad name/owner or incomplete enumeration must
+                // not drop a live reference, including in a misplaced directory.
+                if !f.file_type()?.is_file() || !name.ends_with(".snap") {
+                    return Err(VaultError::Other("备份清单类型异常，未执行清理".into()));
+                }
+                let snap_id = path.file_stem().and_then(|s| s.to_str())
+                    .ok_or_else(|| VaultError::Other("无法识别快照文件名，已停止维护".into()))?;
+                records.push(map(Self::read_owned_manifest(&path, &doc_id, snap_id)?));
+            }
+            if !records.is_empty() || validate_doc_id(&doc_id).is_ok() {
+                finish(doc_id, records);
+            }
+        }
+        Ok(temps.into_iter().filter(|p| fs::remove_file(p).is_ok()).count())
+    }
+
     /// Deduplicated full-vault verification + mark-and-sweep GC + catalog rebuild in one pass:
     /// verifies every unique referenced `.chk` chunk ONCE in parallel via `crate::formula::pool`
     /// instead of re-decrypting shared chunks `O(Snapshots * Chunks)` times sequentially.
@@ -3762,60 +3927,24 @@ impl Vault {
 
         let _gc = self.gc_lock_exclusive()?;
 
-        let mut removed_temp_files = 0usize;
         let mut docs: BTreeMap<String, DocCatalogEntry> = BTreeMap::new();
         let mut snap_chunks: Vec<Vec<String>> = Vec::new();
         let mut live_chunks: HashSet<String> = HashSet::new();
         let mut checked_snapshots = 0usize;
         let mut corrupted_snapshots = 0usize;
 
-        let snaps_root = self.root.join("snapshots");
-        if let Ok(doc_dirs) = fs::read_dir(&snaps_root) {
-            for doc_entry in doc_dirs.flatten() {
-                if !doc_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let Some(doc_id) = doc_entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if validate_doc_id(&doc_id).is_err() {
-                    continue;
-                }
-                let mut metas: Vec<SnapshotMeta> = Vec::new();
-                if let Ok(files) = fs::read_dir(doc_entry.path()) {
-                    for f in files.flatten() {
-                        let p = f.path();
-                        let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with(".snap.tmp-")
-                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
-                            || fname.ends_with(".tmp")
-                        {
-                            if fs::remove_file(&p).is_ok() {
-                                removed_temp_files += 1;
-                            }
-                            continue;
-                        }
-                        if !p.extension().is_some_and(|e| e == "snap") {
-                            continue;
-                        }
-                        checked_snapshots += 1;
-                        match read_manifest(&p) {
-                            Ok(manifest) => {
-                                let mut chunks = Vec::new();
-                                manifest.payload.for_each_chunk(|id| {
-                                    let owned = id.to_owned();
-                                    live_chunks.insert(owned.clone());
-                                    chunks.push(owned);
-                                });
-                                metas.push(manifest.meta);
-                                snap_chunks.push(chunks);
-                            }
-                            Err(_) => {
-                                corrupted_snapshots += 1;
-                            }
-                        }
-                    }
-                }
+        let mut removed_temp_files = self.visit_manifests(
+            |manifest| {
+                checked_snapshots += 1;
+                let mut chunks = Vec::new();
+                manifest.payload.for_each_chunk(|id| {
+                    live_chunks.insert(id.to_owned());
+                    chunks.push(id.to_owned());
+                });
+                snap_chunks.push(chunks);
+                manifest.meta
+            },
+            |doc_id, mut metas| {
                 metas.sort_by(|a, b| {
                     b.created_unix_ms
                         .cmp(&a.created_unix_ms)
@@ -3824,8 +3953,8 @@ impl Vault {
                 if let Some(summary) = summarize_doc(&metas) {
                     docs.insert(doc_id, summary);
                 }
-            }
-        }
+            },
+        )?;
 
         // Clean orphan catalog/key temps in root.
         if let Ok(root_files) = fs::read_dir(&self.root) {
@@ -4056,55 +4185,19 @@ impl Vault {
             None
         };
 
-        let mut removed_temp_files = 0usize;
-        let snaps_root = self.root.join("snapshots");
         let mut per_doc: BTreeMap<String, Vec<SnapshotManifest>> = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(&snaps_root) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let Some(doc_id) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if validate_doc_id(&doc_id).is_err() {
-                    continue;
-                }
-                let mut list = Vec::new();
-                if let Ok(files) = fs::read_dir(entry.path()) {
-                    for f in files.flatten() {
-                        let p = f.path();
-                        let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with(".snap.tmp-")
-                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
-                            || fname.ends_with(".tmp")
-                        {
-                            if fs::remove_file(&p).is_ok() {
-                                removed_temp_files += 1;
-                            }
-                            continue;
-                        }
-                        if p.extension().is_some_and(|e| e == "snap")
-                            && let Ok(manifest) = read_manifest(&p)
-                        {
-                            list.push(manifest);
-                        }
-                    }
-                }
+        let mut removed_temp_files = self.visit_manifests(
+            |m| m,
+            |doc_id, mut list| {
                 list.sort_by(|a, b| {
-                    b.meta
-                        .created_unix_ms
+                    b.meta.created_unix_ms
                         .cmp(&a.meta.created_unix_ms)
                         .then_with(|| b.meta.snap_id.cmp(&a.meta.snap_id))
                 });
-                if !list.is_empty() {
-                    per_doc.insert(doc_id, list);
-                } else {
-                    let _ = fs::remove_file(entry.path().join(DOC_META_INDEX_FILE));
-                    let _ = fs::remove_dir(entry.path());
-                }
-            }
-        }
+                // Empty directories are handled after the complete scan below.
+                per_doc.insert(doc_id, list);
+            },
+        )?;
 
         // Clean orphan catalog/key temps in root.
         if let Ok(root_files) = fs::read_dir(&self.root) {
@@ -4374,40 +4467,14 @@ impl Vault {
 
     fn gc_sweep_exclusive(&self) -> Result<GcReport, VaultError> {
         let mut live_chunks: HashSet<String> = HashSet::new();
-        let mut removed_temp_files = 0usize;
-
-        // Step 1: Mark all chunks referenced by surviving manifests, and clean orphan snapshot temps.
-        let snaps_root = self.root.join("snapshots");
-        if let Ok(doc_dirs) = fs::read_dir(&snaps_root) {
-            for doc_entry in doc_dirs.flatten() {
-                if !doc_entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let doc_path = doc_entry.path();
-                if let Ok(files) = fs::read_dir(&doc_path) {
-                    for f in files.flatten() {
-                        let p = f.path();
-                        let fname = f.file_name().to_string_lossy().into_owned();
-                        if fname.starts_with(".snap.tmp-")
-                            || fname.starts_with(DOC_META_INDEX_TMP_PREFIX)
-                            || fname.ends_with(".tmp")
-                        {
-                            if fs::remove_file(&p).is_ok() {
-                                removed_temp_files += 1;
-                            }
-                            continue;
-                        }
-                        if p.extension().is_some_and(|e| e == "snap")
-                            && let Ok(manifest) = read_manifest(&p)
-                        {
-                            manifest.payload.for_each_chunk(|id| {
-                                live_chunks.insert(id.to_owned());
-                            });
-                        }
-                    }
-                }
-            }
-        }
+        let mut removed_temp_files = self.visit_manifests(
+            |manifest| {
+                manifest.payload.for_each_chunk(|id| {
+                    live_chunks.insert(id.to_owned());
+                });
+            },
+            |_, _| {},
+        )?;
 
         // Clean orphan catalog/key temps in root.
         if let Ok(root_files) = fs::read_dir(&self.root) {

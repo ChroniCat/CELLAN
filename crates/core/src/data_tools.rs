@@ -4406,6 +4406,97 @@ pub struct SplitPlan {
     pub preview: SplitReport,
 }
 
+/// Exact physical move performed by in-place split. Absence means independent
+/// output, a single field, or no cells to the right. No movement is inferred
+/// from the before/after display (e.g. two identical #VALUE! image cells).
+#[derive(Clone, Debug)]
+pub(crate) struct SplitRight {
+    source_id: u64,
+    source_version: crate::store::CellVersion,
+    rect: (u32, u32, u32, u32),
+    dx: u32,
+    images: Vec<(crate::CellRef, u32)>,
+}
+
+impl SplitRight {
+    fn capture(sheet: &Sheet, rect: (u32, u32, u32, u32), dx: u32) -> Self {
+        let (r, c, b, d) = rect;
+        let images = sheet
+            .rich_vm
+            .iter()
+            .filter(|(k, _)| {
+                (r..=b).contains(&k.row) && (c..=d).contains(&k.col) && !sheet.hidden_rows.contains(&k.row)
+            })
+            .map(|(&key, &vm)| (key, vm))
+            .collect();
+        Self { rect, dx, images, source_id: sheet.identity, source_version: sheet.cell_version().clone() }
+    }
+
+    pub(crate) fn fits(&self, sheet: &Sheet) -> bool {
+        // Capture and compare all old bindings, not just the count.
+        if self.source_id != sheet.identity
+            || &self.source_version != sheet.cell_version()
+            || self.rect.3.saturating_add(self.dx) >= crate::sync::MAX_COLS
+            || self.images.iter().any(|(k, vm)| sheet.rich_vm.get(k) != Some(vm))
+        {
+            return false;
+        }
+        let (r, c, b, d) = self.rect;
+        self.images.len()
+            == sheet
+                .rich_vm
+                .keys()
+                .filter(|k| {
+                    (r..=b).contains(&k.row)
+                        && (c..=d).contains(&k.col)
+                        && !sheet.hidden_rows.contains(&k.row)
+                })
+                .count()
+    }
+
+    pub(crate) fn install_images(&self, sheet: &mut Sheet) {
+        // Clear all old bindings first. Destination D may itself be a source.
+        for &(key, _) in &self.images {
+            crate::undo::NoteUndoEdit::apply_vm(sheet, (key.row, key.col), None);
+        }
+        for &(key, vm) in &self.images {
+            if let Some(col) = key.col.checked_add(self.dx).filter(|c| *c < crate::sync::MAX_COLS) {
+                crate::undo::NoteUndoEdit::apply_vm(sheet, (key.row, col), Some(vm));
+            }
+        }
+    }
+
+    pub(crate) fn rewrites(&self, sheets: &[Sheet], index: usize) -> Vec<(usize, u32, u32, String)> {
+        let owner = &sheets[index];
+        let (r1, _, r2, _) = self.rect;
+        // Visible rows do not compact when splitting. The client rejects a
+        // filtered band; direct core callers still keep hidden rows in place.
+        let visible = owner.hidden_rows.intersects_range(r1, r2).then(|| {
+            owner
+                .hidden_rows
+                .complement_in(r1, r2)
+                .into_iter()
+                .flat_map(|(first, last)| first..=last)
+                .collect::<Vec<_>>()
+        });
+        crate::Workbook::moved_observers(sheets, index, |_, _, text, name| {
+            Some(crate::refs::relocate_mapped_rows(
+                text,
+                name,
+                &owner.name,
+                self.rect,
+                &owner.name,
+                0,
+                i64::from(self.dx),
+                visible.as_deref(),
+                visible.as_deref(),
+                false,
+                false,
+            ))
+        })
+    }
+}
+
 /// 原子分列事务载荷（供上层走 `WorkbookTx` / `SheetPasteIntent` 统一预检、撤销与协同同步）。
 #[derive(Clone, Debug)]
 pub struct SplitPastePlan {
@@ -4521,6 +4612,11 @@ fn right_shift_last_col_in_rows(
             if has_hidden && sheet.hidden_rows.contains(&k.row) {
                 continue;
             }
+            bump(k.col);
+        }
+    }
+    for k in sheet.rich_vm.keys() {
+        if (min_row..=max_row).contains(&k.row) && (!has_hidden || !sheet.hidden_rows.contains(&k.row)) {
             bump(k.col);
         }
     }
@@ -4708,6 +4804,27 @@ pub fn split_column_non_empty_bounds(
     Some((first, last))
 }
 
+impl SplitPastePlan {
+    /// Formula cells outside the already checked destination. Moving formula cells
+    /// within the band are covered by the content rectangle, including their new locations.
+    pub fn observer_cells(&self, wb: &crate::Workbook) -> Vec<(usize, u32, u32)> {
+        let Some(move_right) = &self.intent.split_right else {
+            return Vec::new();
+        };
+        let Some((r, c, b, d)) = self.expanded_rect else {
+            return Vec::new();
+        };
+        let idx = self.intent.sheet;
+        move_right
+            .rewrites(&wb.sheets, idx)
+            .into_iter()
+            .filter_map(|(si, y, x, _)| {
+                (si != idx || !(r..=b).contains(&y) || !(c..=d).contains(&x)).then_some((si, y, x))
+            })
+            .collect()
+    }
+}
+
 impl SplitPlan {
     /// 返回本次分列实际受影响的目标矩形 `(dst_r1, dst_c1, dst_r2, dst_c2)`
     /// （原地拆分时覆盖所有被整体右移的列 `c1..=last + shift`）。
@@ -4727,12 +4844,23 @@ impl SplitPlan {
     /// 原地右移前先清空原占格与原样式，并同步原子右移 `rich` / `notes` / `threads` / `hyperlinks`，
     /// 同时跳过筛选隐藏行，杜绝残留重复数据或孤儿元数据。
     pub fn apply(self, sheet: &mut Sheet) -> SplitReport {
+        let (report, moved) = self.apply_with_move(sheet);
+        if let Some(right) = moved {
+            for (_, row, col, text) in right.rewrites(std::slice::from_ref(sheet), 0) {
+                sheet.apply_moved_formula(row, col, &text);
+            }
+        }
+        report
+    }
+
+    fn apply_with_move(self, sheet: &mut Sheet) -> (SplitReport, Option<SplitRight>) {
+        let mut moved = None;
         let (r1, c1, _r2, c2) = self.region;
         let mut report = self.preview;
         report.written = 0;
         report.formatted_cells.clear();
         let Some((min_row, max_row)) = self.non_empty_row_span else {
-            return report;
+            return (report, None);
         };
         let (dst_r0, dst_c0) = self.opts.destination.unwrap_or((r1, c1));
         let in_place = self.opts.destination.is_none() || self.opts.destination == Some((r1, c1));
@@ -4749,6 +4877,7 @@ impl SplitPlan {
                 && c1 + 1 <= last
             {
                 let shift_rect = (min_row, c1 + 1, max_row, last);
+                moved = Some(SplitRight::capture(sheet, shift_rect, shift));
                 let shifted_cells: Vec<(u32, u32, Cell, u16, bool)> = sheet
                     .iter_rect_views(shift_rect)
                     .filter(|(k, _)| !has_hidden_src || !sheet.hidden_rows.contains(&k.row))
@@ -5007,7 +5136,8 @@ impl SplitPlan {
                 out_c += 1;
             }
         }
-        report
+        if let Some(right) = &moved { right.install_images(sheet); }
+        (report, moved)
     }
 
     /// 在 CoW 副本上暂存分列并构造声明式 [`crate::tx::SheetPasteIntent`]，
@@ -5020,7 +5150,7 @@ impl SplitPlan {
     ) -> SplitPastePlan {
         let expanded_rect = self.expanded_rect();
         let mut staged = before.clone();
-        let report = self.apply(&mut staged);
+        let (report, moved) = self.apply_with_move(&mut staged);
 
         let formats: HashMap<(u32, u32), &str> = report
             .formatted_cells
@@ -5056,6 +5186,7 @@ impl SplitPlan {
         coords.dedup();
 
         let mut intent = crate::tx::SheetPasteIntent::new(sheet_idx);
+        intent.split_right = moved.map(Box::new);
         let mut has_style_or_rich_change = false;
         intent.writes.reserve(coords.len());
         for (r, c) in coords {

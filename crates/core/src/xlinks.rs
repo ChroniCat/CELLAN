@@ -2594,7 +2594,22 @@ pub fn refresh(wb: &mut Workbook) -> RefreshReport {
     rep
 }
 
-/// 在磁盘上查找外部链接对应的真实文件路径（相对路径 → 绝对路径 → 同目录同名文件）。
+/// The name assigned to a new unsaved tab cannot locate a book after it closes.
+pub fn is_untitled_target(link: &ExternalBook) -> bool {
+    link.abs.is_none() && matches!(link.target.trim(), "未命名" | "Untitled")
+}
+
+/// Discovery by short name is intended only for a link with no explicit path.
+pub fn admits_filename_search(link: &ExternalBook) -> bool {
+    let raw = link.target.trim();
+    if raw.is_empty() || is_untitled_target(link) || link.abs.is_some() {
+        return false;
+    }
+    let name = percent_decode(raw);
+    !name.contains(['/', '\\', ':']) && !has_external_path_syntax(&name)
+}
+
+/// 先解析声明的相对或绝对来源。只有未限定路径的短名才允许同名查找。
 pub fn resolve_link_path(wb: &Workbook, link: &ExternalBook) -> Option<PathBuf> {
     let base = wb
         .path
@@ -2606,7 +2621,7 @@ pub fn resolve_link_path(wb: &Workbook, link: &ExternalBook) -> Option<PathBuf> 
 }
 
 /// 带候选目录/最近文件提示的路径解析（用于桌面端全自动发现与刷新）：
-/// 优先级：原相对路径 → 原绝对路径 → 同目录同名 → 当前目录下一级子目录（上限 40 个） → 最近打开文件及所在目录。
+/// 已有来源目录时只查明示路径。仅短名可继续匹配一级子目录、最近文件及所在目录。
 pub fn resolve_link_path_with_hints(
     wb: &Workbook,
     link: &ExternalBook,
@@ -2628,6 +2643,9 @@ pub fn resolve_path_with_hints(
 ) -> Option<PathBuf> {
     if let Some(p) = resolve_path(link, base) {
         return Some(p);
+    }
+    if !admits_filename_search(link) {
+        return None;
     }
     let fname = link.file_name();
     if fname.is_empty() {
@@ -2802,18 +2820,53 @@ pub fn resolve_safe_local_path(link: &ExternalBook, base: &Path) -> Option<PathB
         inside.then_some(cand)
     };
 
-    // 1) 相对路径（禁止 ..、盘符与根路径）
-    let raw_target = link.target.trim();
+    let raw_target = match link.target.trim() {
+        "" => link.abs.as_deref().unwrap_or("").trim(),
+        value => value,
+    };
+    if is_untitled_target(link) {
+        return None;
+    }
+    // An explicit file URL in the same directory or one direct child used
+    // to work via basename discovery. Keep exactly that declared file only.
+    if !raw_target.is_empty() && !is_relative_link_target(raw_target) {
+        let declared = target_to_path(raw_target, None)?;
+        let origin = strip_verbatim_path_buf(base);
+        let candidate = strip_verbatim_path_buf(&declared);
+        let tail = candidate.strip_prefix(&origin).ok()?;
+        if tail.components().count() > 2
+            || !tail.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        return verify_inside(base.join(tail));
+    }
+    // 1) 普通相对路径
+
     if !raw_target.is_empty() && !has_external_path_syntax(raw_target) {
         let decoded = percent_decode(raw_target);
         if !decoded.is_empty() && !has_external_path_syntax(&decoded) {
             let rel = crate::path_norm::normalize_nfc(&decoded.replace('\\', "/")).into_owned();
-            if let Some(found) = verify_inside(base.join(&rel)) {
+            let expected = base.join(&rel);
+            if let Some(found) = verify_inside(expected.clone()) {
+                return Some(found);
+            }
+            // A spelling variant is allowed only in the named subdirectory.
+            if !admits_filename_search(link)
+                && let (Some(dir), Some(file)) = (expected.parent(), expected.file_name())
+                && let Some(child) = crate::path_norm::resolve_child_in_dir_nfc(
+                    dir, &file.to_string_lossy(), 256,
+                )
+                && let Some(found) = verify_inside(child)
+            {
                 return Some(found);
             }
         }
     }
 
+    if !admits_filename_search(link) {
+        return None;
+    }
     let fname = link.file_name();
     if fname.is_empty() || has_external_path_syntax(&fname) {
         return None;
@@ -3488,6 +3541,9 @@ pub fn sync_link_from_workbook_filtered(
 }
 
 fn resolve_path(link: &ExternalBook, base: &Path) -> Option<PathBuf> {
+    if is_untitled_target(link) {
+        return None;
+    }
     let mut cands: Vec<PathBuf> = Vec::new();
     if !link.target.is_empty() {
         cands.push(path_of(&link.target, base));
@@ -3495,9 +3551,11 @@ fn resolve_path(link: &ExternalBook, base: &Path) -> Option<PathBuf> {
     if let Some(abs) = &link.abs {
         cands.push(path_of(abs, base));
     }
-    let fname = link.file_name();
-    if !fname.is_empty() {
-        cands.push(base.join(&fname));
+    if admits_filename_search(link) {
+        let fname = link.file_name();
+        if !fname.is_empty() {
+            cands.push(base.join(&fname));
+        }
     }
     for cand in &cands {
         if cand.exists() {
@@ -6636,6 +6694,104 @@ impl Workbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_amount_path_keeps_exact_local_resolution_without_basename_substitution() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("copies");
+        let nested = base.join("prices");
+        let original = dir.path().join("original");
+        for d in [&nested, &original] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let amount = "rate.xlsx";
+        let file = original.join(amount);
+        let direct = base.join(amount);
+        let child = nested.join(amount);
+        for (path, n) in [(&file, 418.), (&direct, 926.), (&child, 731.)] {
+            let mut w = Workbook::new_blank();
+            w.sheets[0].set(0, 0, linked_number(n));
+            crate::xlsx::save_atomic(path, &w).unwrap();
+        }
+        let absolute = |path: &Path| ExternalBook {
+            index: 1,
+            target: path_to_file_url(path),
+            ..Default::default()
+        };
+        for path in [&direct, &child] {
+            let abs_only = ExternalBook {
+                index: 1,
+                abs: Some(path_to_file_url(path)),
+                ..Default::default()
+            };
+            for declaration in [absolute(path), abs_only] {
+                let resolved = resolve_safe_local_path(&declaration, &base).unwrap();
+                assert_eq!(resolved.canonicalize().unwrap(), path.canonicalize().unwrap());
+            }
+        }
+        let remote = absolute(&file);
+        assert_eq!(resolve_safe_local_path(&remote, &base), None);
+        assert_eq!(resolve_path_with_hints(&remote, &base, &[]).unwrap().canonicalize().unwrap(),
+            file.canonicalize().unwrap());
+
+        let bare = ExternalBook { index: 1, target: amount.into(), ..Default::default() };
+        assert_eq!(resolve_safe_local_path(&bare, &base), Some(direct.clone()));
+        std::fs::remove_file(&direct).unwrap();
+        assert_eq!(resolve_safe_local_path(&bare, &base), Some(child));
+    }
+
+    // A list of suggestions is not user approval to replace a missing named source.
+    #[test]
+    fn a_missing_explicit_source_does_not_promote_a_filename_hint_to_live_amounts() {
+        use crate::{formula::recalc_all_force, model::Cell, xlsx};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("copies");
+        let hints = dir.path().join("recent");
+        let child = folder.join("actual");
+        for p in [&folder,&hints,&child] { std::fs::create_dir_all(p).unwrap(); }
+        let mut summary = Workbook::new_blank();
+        summary.path = Some(folder.join("invoice.xlsx"));
+        summary.sheets[0].set(0,0,Cell { value:Value::Number(418.), formula:Some("=[1]Data!A1".into()) });
+        let mut link = ExternalBook {
+            index:1, target:"actual/prices.xlsx".into(), sheets:vec!["Data".into()], ..Default::default()
+        };
+        link.cache.insert((0,0,0),Value::Number(418.));
+        summary.links.push(link);
+        let save = |target:&std::path::Path, n:f64| {
+            let mut b = Workbook::new_blank();
+            b.sheets[0].name = "Data".into();
+            b.sheets[0].set(0,0,linked_number(n));
+            xlsx::save_atomic(target, &b).unwrap();
+        };
+        let recent = hints.join("prices.xlsx");
+        save(&recent,926.);
+        for nearby in [false, true] {
+            if nearby { save(&folder.join("prices.xlsx"),852.); }
+            let mut automatic = summary.clone();
+            let mut manual = summary.clone();
+            let (r1, d1, skip) = refresh_auto_safe(&mut automatic);
+            let (r2, d2) = refresh_with_hints(&mut manual, std::slice::from_ref(&recent));
+            eprintln!("nearby={nearby} auto={} dirty={d1:?} manual={} dirty={d2:?}",r1.ok,r2.ok);
+            assert_eq!((r1.ok, d1.len(), skip, r1.failed.len()), (0,0,0,1));
+            assert_eq!((r2.ok, d2.len(), r2.failed.len()), (0,0,1));
+            for mut b in [automatic,manual] {
+                assert_eq!(b.links, summary.links);
+                recalc_all_force(&mut b);
+                assert_eq!(b.sheet(0).value(0,0),Value::Number(418.));
+            }
+        }
+        save(&child.join("prices.xlsx"),731.);
+        let mut automatic = summary.clone();
+        let (r1,d1,skip) = refresh_auto_safe(&mut automatic);
+        let (r2,d2) = refresh_with_hints(&mut summary,std::slice::from_ref(&recent));
+        assert_eq!((r1.ok,d1.len(),skip),(1,1,0));
+        assert_eq!((r2.ok,d2.len(),r2.failed.len()),(1,1,0));
+        for mut b in [automatic,summary] {
+            recalc_all_force(&mut b);
+            assert_eq!(b.sheet(0).value(0,0),Value::Number(731.));
+        }
+    }
+
 
     fn linked_number(value: f64) -> crate::model::Cell {
         crate::model::Cell { value: Value::Number(value), formula: None }

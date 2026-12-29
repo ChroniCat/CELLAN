@@ -212,6 +212,10 @@ pub(crate) fn sumif_amount_range(args: &[Node]) -> Option<Node> {
     Some(Node::Range(start, end))
 }
 
+mod projection;
+pub(crate) use projection::ProjectedColumns;
+pub use projection::SnapshotExample;
+
 // ---------------------------------------------------------------- 词法
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32563,5 +32567,36 @@ mod table_readers {
         let blocked = Deps::build_after_recalc(&w);
         probe(&blocked);
         assert!(blocked.merge_overlaps_spill([(0, (1, 4, 1, 5))]));
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::ProjectedColumns;
+
+    #[test]
+    fn projected_columns_check_explicit_and_effective_sum_ranges_independently() {
+        let full = ProjectedColumns::Span(0, 16_383);
+        let partial = ProjectedColumns::Selected(&[0, 1, 2, 3, 5]);
+        let first = ProjectedColumns::Span(0, 3);
+        let no_gap = ProjectedColumns::Selected(&[0, 1, 2, 3, 4, 5]);
+        for fn_name in ["SUMIF","AVERAGEIF"] {
+            for extra in ["D2", "D2:E2"] {
+                let f = format!("=ABS({fn_name}(B2:C2,1,{extra}))");
+                assert!(full.can_keep(&f,1));
+                assert!(no_gap.can_keep(&f,1));
+                assert!(!first.can_keep(&f,1));
+                assert!(!partial.can_keep(&f,1));
+            }
+            assert!(first.can_keep(&format!("={fn_name}(B2:C2,1)"),1));
+        }
+        assert!(first.can_keep("=COLUMN(C2)",1));
+        assert!(!partial.can_keep("=COLUMN(C2)",1));
+        assert!(full.can_keep("=SUM(A2:XFD2)",1));
+        assert!(!partial.can_keep("=SUM(A2:F2)",1));
+        assert!(partial.can_keep("=B2+D2+F2",1));
+        for f in ["=A$2","=B1","=S!B2","=B2#","=INDIRECT(\"D2\")"] {
+            assert!(!full.can_keep(f,1), "{f}");
+        }
     }
 }

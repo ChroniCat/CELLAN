@@ -2014,7 +2014,10 @@ impl SheetApp {
                         let target_sheet_name = self.wb.sheets[sheet].name.clone();
                         let updates = self.structural_updates(sheet, &op);
                         let label = op.label();
+                        let sh = &self.wb.sheets[sheet];
+                        let source = (sh.identity,sh.coordinate_revision());
                         sheetcore::structural::apply_structural_wb(&mut self.wb, sheet, &op);
+                        self.follow_revision_axis(sheet, source, &op);
                         self.shift_collab_coordinates(sheet, &op);
                         self.doc.collab.struct_history.push((sheet, op.clone()));
                         self.retire_struct_history();

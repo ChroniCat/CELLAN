@@ -197,6 +197,9 @@ pub struct DeletedSheetPivots {
     pub(crate) external_pivots: Vec<(usize, crate::pivot_parse::external::ExternalPivot)>,
     pub(crate) pivot_shifts: Vec<(usize, (String, u8, u32, u32, bool))>,
     pub(crate) pivot_calc_fields: Vec<(usize, (usize, String, String))>,
+    // Surviving reports which fell back to their own tab when this tab was
+    // removed. (report target sheet identity, pivot id, slicer id), sorted.
+    pub(crate) detached_slicers: Vec<(u64, u64, u64)>,
 }
 
 impl std::fmt::Debug for DeletedSheetPivots {
@@ -382,13 +385,18 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         }
     }
     wb.pivots = kept_pivots;
+    let mut detached_slicers = Vec::new();
     for p in &mut wb.pivots {
         for s in &mut p.options.slicers {
             if s.display_sheet == Some(removed_sid) {
+                if let Some(host) = wb.sheets.get(p.target_sheet) {
+                    detached_slicers.push((host.identity, p.id, s.id));
+                }
                 s.display_sheet = None;
             }
         }
     }
+    detached_slicers.sort_unstable();
     let mut deleted_external_pivots = Vec::new();
     let mut kept_external_pivots = Vec::with_capacity(wb.external_pivots.len());
     for (orig_pos, p) in std::mem::take(&mut wb.external_pivots).into_iter().enumerate() {
@@ -418,6 +426,7 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             external_pivots: deleted_external_pivots,
             pivot_shifts: deleted_shifts,
             pivot_calc_fields: deleted_calc_fields,
+            detached_slicers,
         },
     })
 }
@@ -440,6 +449,18 @@ pub(crate) fn restore_sheet_pivots(wb: &mut Workbook, idx: usize, deleted: &Dele
         wb.pivots.insert(pos, p);
     }
     let restored_sid = wb.sheets.get(idx).map(|s| s.identity);
+    if !deleted.detached_slicers.is_empty() && restored_sid.is_some() {
+        for p in &mut wb.pivots {
+            let Some(host) = wb.sheets.get(p.target_sheet) else { continue };
+            for s in &mut p.options.slicers {
+                if s.display_sheet.is_none()
+                    && deleted.detached_slicers.binary_search(&(host.identity, p.id, s.id)).is_ok()
+                {
+                    s.display_sheet = restored_sid;
+                }
+            }
+        }
+    }
     for (orig_pos, ep) in &deleted.external_pivots {
         let mut ep = ep.clone();
         if let Some(sid) = restored_sid {
@@ -604,8 +625,185 @@ pub fn move_sheet(wb: &mut Workbook, from: usize, to: usize) -> bool {
     true
 }
 
+/// 一个来源对应一组分配结果。分配完成后只扫一次原表达式，目标名不再参与匹配。
+#[derive(Default)]
+pub(crate) struct TransferBindings {
+    sheets: std::collections::HashMap<String, String>,
+    changed_sheets: bool,
+    tables: std::collections::HashMap<String, String>,
+    source_sheet: Option<usize>,
+    names: std::collections::HashMap<Option<usize>, std::collections::HashSet<String>>,
+}
+
+pub(crate) fn used_table_names(wb: &Workbook) -> std::collections::HashSet<String> {
+    wb.sheets.iter().flat_map(|s| &s.tables)
+        .flat_map(|t| [&t.name, &t.display])
+        .chain(wb.names.iter().map(|(n, _, _)| n))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+impl TransferBindings {
+    pub(crate) fn sheet(&self, old: &str) -> Option<&str> {
+        self.sheets.get(&old.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    fn reserve_names(&mut self, book: &Workbook) {
+        if self.changed_tables() {
+            for (alias, scope, _) in &book.names {
+                let key = alias.to_ascii_lowercase();
+                if self.tables.contains_key(&key) {
+                    self.names.entry(*scope).or_default().insert(key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn table(&self, old: &str, structured: bool) -> Option<&str> {
+        let key = old.to_ascii_lowercase();
+        let next = self.tables.get(&key)?;
+        if !structured && (crate::looks_like_a1_cell_name(old)
+            || [None, self.source_sheet].iter().any(|k| self.names.get(k).is_some_and(|s| s.contains(&key))))
+        {
+            return None;
+        }
+        Some(next)
+    }
+
+    pub(crate) fn changed_tables(&self) -> bool {
+        !self.tables.is_empty()
+    }
+
+    pub(crate) fn single_sheet_hint(&self) -> Option<&str> {
+        (self.sheets.len() == 1 && self.tables.is_empty())
+            .then(|| self.sheets.keys().next().map(String::as_str)).flatten()
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        old: &str,
+        sheet: &mut Sheet,
+        taken: &mut std::collections::HashSet<String>,
+    ) {
+        self.changed_sheets |= !sheet.name.eq_ignore_ascii_case(old);
+        self.sheets.insert(old.to_ascii_lowercase(), sheet.name.clone());
+        for table in &mut sheet.tables {
+            let base = if table.name.is_empty() { "Table1" } else { &table.name };
+            let mut next = base.to_owned();
+            let mut k = 2usize;
+            while !taken.insert(next.to_ascii_lowercase()) {
+                next = format!("{base}_{k}");
+                k += 1;
+            }
+            for name in [&table.name, &table.display] {
+                if !name.is_empty() && !name.eq_ignore_ascii_case(&next) {
+                    self.tables.insert(name.to_ascii_lowercase(), next.clone());
+                }
+            }
+            table.name = next.clone();
+            table.display = next;
+        }
+        if !sheet.tables.is_empty() {
+            sheet.tables_dirty = true;
+            sheet.filter_dirty = true;
+        }
+    }
+
+    pub(crate) fn rewrite(&self, f: &str) -> String {
+        crate::refs::rewrite_placed_references(f, self)
+    }
+
+    pub(crate) fn apply(&self, sheet: &mut Sheet) {
+        if !self.changed_tables() && !self.changed_sheets {
+            return;
+        }
+        let transform = crate::refs::SheetTransform::Place(self);
+        sheet.rewrite_for_placement(transform);
+        visit_sheet_metadata_references(std::slice::from_mut(sheet), |field, text| {
+            if text.is_empty() {
+                return None;
+            }
+            let next = match field {
+                ReferenceField::SparkSource(..) => self.sheet(text)?.to_owned(),
+                ReferenceField::Hyperlink(..) => {
+                    let (prefix, location) = text.strip_prefix('#').map_or(("", text), |s| ("#", s));
+                    format!("{prefix}{}", self.rewrite(location))
+                }
+                ReferenceField::ChartFragment(_, _, _, slot) => {
+                    let mut xml = text.to_owned();
+                    let parent = if slot == 0 { "datalabelsRange" } else { "numRef" };
+                    crate::charts::rewrite_xml_fragment_formulas(
+                        &mut xml, parent, true, |f| self.rewrite(f),
+                    );
+                    xml
+                }
+                // Pivot report names belong to a separate workbook index.
+                ReferenceField::Chart(_, _, usize::MAX, 1) => return None,
+                _ => self.rewrite(text),
+            };
+            (next != text).then_some(next)
+        });
+    }
+}
+
+/// A worker needs only the names that are occupied, not a clone of the receiver.
+pub struct ImportNames {
+    sheets: std::collections::HashSet<String>,
+    tables: std::collections::HashSet<String>,
+}
+
+impl ImportNames {
+    pub fn capture(target: &Workbook) -> Self {
+        Self {
+            sheets: target.sheets.iter().map(|s| s.name.to_ascii_lowercase()).collect(),
+            tables: used_table_names(target),
+        }
+    }
+
+    pub fn bind(mut self, source: &mut Workbook) {
+        let mut bindings = TransferBindings::default();
+        for sheet in &mut source.sheets {
+            let old = sheet.name.clone();
+            let mut n = 2usize;
+            while !self.sheets.insert(sheet.name.to_ascii_lowercase()) {
+                let suffix = format!(" ({n})");
+                let prefix: String = old.chars()
+                    .take(31usize.saturating_sub(suffix.chars().count())).collect();
+                sheet.name = format!("{prefix}{suffix}");
+                n += 1;
+            }
+            bindings.add(&old, sheet, &mut self.tables);
+        }
+        if bindings.changed_tables() || bindings.changed_sheets {
+            bindings.reserve_names(source);
+            for (si, sheet) in source.sheets.iter_mut().enumerate() {
+                bindings.source_sheet = Some(si);
+                bindings.apply(sheet);
+            }
+        }
+    }
+}
+
 /// 为复制/导入的工作表准备独立部件身份、唯一表名与可落盘的新图表副本。
 pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name: &str) {
+    prepare_single_clone(wb, sheet, orig_name, None);
+}
+
+fn prepare_single_clone(wb: &Workbook, sheet: &mut Sheet, orig_name: &str, from: Option<usize>) {
+    let mut bindings = TransferBindings::default();
+    let mut taken = if sheet.tables.is_empty() { Default::default() } else { used_table_names(wb) };
+    bindings.add(orig_name, sheet, &mut taken);
+    if from.is_some() {
+        bindings.reserve_names(wb);
+        bindings.source_sheet = from;
+    }
+    bindings.apply(sheet);
+    prepare_bound_sheet_objects(wb, sheet);
+}
+
+/// 批量导入已预先分配名称和改写引用，此处不得以新名称再次改写。
+pub fn prepare_bound_sheet_objects(wb: &Workbook, sheet: &mut Sheet) {
     sheet.renew_identity();
     sheet.edited = true;
     if !sheet.notes.is_empty() {
@@ -636,30 +834,8 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
     {
         sheet.layout_dirty = true;
     }
-    if !sheet.sparklines.is_empty() {
-        let new_name = sheet.name.clone();
-        if !orig_name.eq_ignore_ascii_case(&new_name) {
-            for sp in &mut sheet.sparklines {
-                if sp
-                    .source_sheet
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(orig_name))
-                {
-                    sp.source_sheet = Some(new_name.clone());
-                }
-            }
-        }
-        sheet.sparklines_dirty = true;
-    }
-    if !sheet.textboxes.is_empty() {
-        let new_name = sheet.name.clone();
-        if !orig_name.eq_ignore_ascii_case(&new_name) {
-            for tb in sheet.textboxes.iter_mut() {
-                tb.rewrite_textlink(|r| crate::refs::rewrite_sheet(r, orig_name, Some(&new_name)));
-            }
-        }
-        sheet.textboxes_dirty = true;
-    }
+    sheet.sparklines_dirty |= !sheet.sparklines.is_empty();
+    sheet.textboxes_dirty |= !sheet.textboxes.is_empty();
     if !sheet.pictures.is_empty() {
         if sheet
             .pictures
@@ -732,32 +908,6 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
     if sheet.hidden || sheet.very_hidden {
         sheet.hidden_dirty = true;
     }
-    // 表格对象：保留并保证表名在目标工作簿内全局唯一
-    if !sheet.tables.is_empty() {
-        let mut taken: std::collections::HashSet<String> = wb
-            .sheets
-            .iter()
-            .flat_map(|s| s.tables.iter().map(|t| t.name.to_ascii_lowercase()))
-            .collect();
-        for t in &mut sheet.tables {
-            let mut cand = t.name.clone();
-            if cand.is_empty() {
-                cand = "Table1".into();
-            }
-            let base = cand.clone();
-            let mut k = 2usize;
-            while taken.contains(&cand.to_ascii_lowercase()) {
-                cand = format!("{base}_{k}");
-                k += 1;
-            }
-            taken.insert(cand.to_ascii_lowercase());
-            t.name = cand.clone();
-            t.display = cand;
-        }
-        sheet.tables_dirty = true;
-        // A cloned table with no filter was explicitly closed in its source.
-        sheet.filter_dirty = true;
-    }
     sheet.deleted_charts.clear();
     sheet.overwritten_vm.clear();
     // 图表对象：过滤掉无法重建模型的 Unknown 图表，其余清空源部件路径与 is_chartex，
@@ -768,17 +918,11 @@ pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name:
             .retain(|ch| !matches!(ch.kind, crate::charts::ChartKind::Unknown));
     }
     if !sheet.charts.is_empty() {
-        let new_name = sheet.name.clone();
         for ch in sheet.charts.iter_mut() {
             ch.uid = crate::charts::ChartUid::next();
             ch.part.clear();
             ch.drawing.clear();
             ch.is_chartex = false;
-            if !orig_name.eq_ignore_ascii_case(&new_name) {
-                ch.rewrite_refs_with(|r| {
-                    crate::refs::rewrite_sheet(r, orig_name, Some(&new_name))
-                });
-            }
             ch.ref_fixes.clear();
         }
         sheet.charts_dirty = true;
@@ -797,7 +941,7 @@ pub fn duplicate_sheet_in_workbook(wb: &mut Workbook, from: usize, to: usize, na
     copy.hidden = false;
     copy.very_hidden = false;
     copy.source_part = None;
-    prepare_cloned_sheet_objects(wb, &mut copy, &orig_name);
+    prepare_single_clone(wb, &mut copy, &orig_name, Some(from));
     let mut reports = cloned_reports(wb, from, &mut copy);
     if !insert_sheet(wb, to, copy) {
         return false;
@@ -1453,10 +1597,11 @@ fn rewrite_qualifiers(
     });
 }
 
-// Visit non-cell reference-bearing metadata fields for ordinary sheet operations and their undo journals.
-// An inverse rename must leave pre-existing unresolved references to the new name alone.
-fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &str) -> Option<String>) {
-    for (si, sheet) in wb.sheets.iter_mut().enumerate() {
+fn visit_sheet_metadata_references(
+    sheets: &mut [Sheet],
+    mut update: impl FnMut(ReferenceField, &str) -> Option<String>,
+) {
+    for (si, sheet) in sheets.iter_mut().enumerate() {
         for (bi, block) in sheet.cf.blocks.iter_mut().enumerate() {
             for (ri, rule) in block.rules.iter_mut().enumerate() {
                 let mut apply = |number, text: &mut String| {
@@ -1617,6 +1762,12 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
             }
         }
     }
+}
+
+// Visit non-cell reference-bearing metadata fields for ordinary sheet operations and their undo journals.
+// An inverse rename must leave pre-existing unresolved references to the new name alone.
+fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(ReferenceField, &str) -> Option<String>) {
+    visit_sheet_metadata_references(&mut wb.sheets, &mut update);
     for (i, (_, _, text)) in wb.names.iter_mut().enumerate() {
         if let Some(new) = update(ReferenceField::Name(i), text) {
             *text = new;
@@ -1639,6 +1790,70 @@ fn visit_metadata_references(wb: &mut Workbook, mut update: impl FnMut(Reference
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_sheet_rebinds_bare_and_structured_table_references_only_in_the_copy() {
+        use crate::{formula::recalc_all_force, table::Table, xlsx};
+        let number = |n| Cell { value: Value::Number(n), formula: None };
+        let mut w = Workbook::new_blank();
+        let sh = &mut w.sheets[0];
+        sh.name = "Data".into();
+        for (c, label) in [(0, "Item"), (1, "Amount")] {
+            sh.set(0, c, Cell { value: Value::text(label), formula: None });
+        }
+        for r in 1..=3 {
+            sh.set(r, 0, number(r as f64));
+            sh.set(r, 1, number(100. * r as f64));
+        }
+        sh.tables.push(Table {
+            name: "Table1".into(), display: "Table1".into(), range: (0,0,3,1),
+            columns: vec!["Item".into(), "Amount".into()], column_ids: vec![1,2],
+            header_row: true, ..Default::default()
+        });
+        sh.tables_dirty = true;
+        for (col, f) in [(3, "=SUM(Table1)"), (4, "=SUM(Table1[Amount])"),
+                         (5, "=\"Table1[Amount]\""), (6, "=SUM(OtherTable[Amount])")] {
+            sh.set(0,col,formula_cell(f));
+        }
+        let mut other = Sheet::new("Outside");
+        other.set(0,0,Cell { value: Value::text("Amount"), formula: None });
+        other.set(1,0,number(71.));
+        other.set(0,3,formula_cell("=SUM(Table1[Amount])"));
+        other.tables.push(Table {
+            name:"OtherTable".into(), display:"OtherTable".into(), range:(0,0,1,0),
+            columns:vec!["Amount".into()], column_ids:vec![1], header_row:true,
+            ..Default::default()
+        });
+        other.tables_dirty = true;
+        w.sheets.push(other);
+        recalc_all_force(&mut w);
+        assert!(duplicate_sheet_in_workbook(&mut w, 0, 2, "Copy"));
+        assert_ne!(w.sheet(0).tables[0].name, w.sheet(2).tables[0].name);
+        w.sheet_mut(2).set(1,1,number(900.));
+        recalc_all_force(&mut w);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("cloned.xlsx");
+        xlsx::save_atomic(&out,&w).unwrap();
+        let mut disk = xlsx::load(&out).unwrap();
+        let check = |book: &Workbook| {
+            for (i, amount) in [(0,600.),(2,1400.)] {
+                let s = book.sheet(i);
+                for col in [3,4] {
+                    assert!(s.formula_of(0,col).is_some(), "static result at {i}, {col}");
+                }
+                assert_eq!(s.value(0,3), Value::Number(amount + 6.));
+                assert_eq!(s.value(0,4), Value::Number(amount));
+                assert_eq!(s.value(0,5), Value::text("Table1[Amount]"));
+                assert_eq!(s.value(0,6), Value::Number(71.));
+            }
+            assert_eq!(book.sheet(1).value(0,3), Value::Number(600.));
+        };
+        check(&w);
+        check(&disk);
+        recalc_all_force(&mut disk);
+        check(&disk);
+    }
+
     use crate::model::{Cell, Value};
 
     fn formula_cell(f: &str) -> Cell {
@@ -1752,6 +1967,92 @@ mod tests {
         assert_eq!(wb.sheets[3].formula_of(4_095, 0), Some("='O''Connor 2026'!A4096+'Q 1'!B4096"));
         assert_eq!(wb.sheets[3].formula_of(0, 2), Some("=SUM('O''Connor 2026:Q 1'!A1)"));
         assert_eq!(wb.sheets[3].formula_of(4_095, 2), Some("=SUM('O''Connor 2026:Q 1'!A4096)"));
+    }
+
+    #[test]
+    fn duplicated_shared_reference_keeps_its_offsets_and_sibling_data() {
+        use crate::{formula::recalc_all_force, refs::SharedFormulaTemplate, store::CellView};
+        use std::sync::Arc;
+        let mut w = Workbook::new_blank();
+        let template = Arc::new(SharedFormulaTemplate::compile_normalized("=Ledger!A1+Other!$A$1"));
+        let number = |n| Cell { value: Value::Number(n), formula: None };
+        w.sheets[0].name = "Ledger".into();
+        let mut sibling = Sheet::new("Other");
+        sibling.set(0, 0, number(17.));
+        w.sheets.push(sibling);
+        for r in 0..513 {
+            w.sheets[0].set(r, 0, number(r as f64));
+            w.sheets[0].set_loaded_shared_formula(
+                r, 1, Value::Number(r as f64 + 17.), template.clone(), r as i32, 0,
+            );
+        }
+        assert!(duplicate_sheet_in_workbook(&mut w, 0, 2, "Ledger (2)"));
+        for r in [0, 255, 256, 512] {
+            assert!(matches!(w.sheet(2).get_view(r, 1), Some(CellView::Shared { .. })));
+            w.sheets[2].set(r, 0, number(3000. + r as f64));
+        }
+        recalc_all_force(&mut w);
+        for r in [0, 255, 256, 512] {
+            assert_eq!(w.sheet(0).value(r, 1), Value::Number(17. + r as f64));
+            assert_eq!(w.sheet(2).value(r, 1), Value::Number(3017. + r as f64));
+            let expected = format!("='Ledger (2)'!A{}+Other!$A$1", r + 1);
+            assert_eq!(w.sheet(2).formula_of(r, 1), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn batch_placement_does_not_replace_its_own_output_or_name_lookalikes() {
+        use crate::table::Table;
+        let mut receiver = Workbook::new_blank();
+        receiver.sheets[0].name = "Sales".into();
+        let mut incoming = Workbook::new_blank();
+        incoming.sheets[0].name = "Sales".into();
+        incoming.sheets.push(Sheet::new("Sales (2)"));
+        let add_table = |sh: &mut Sheet, name: &str| {
+            sh.tables.push(Table {
+                name: name.into(), display: name.into(), range: (0,0,1,0),
+                columns: vec!["Amount".into()], column_ids: vec![1], header_row: true,
+                ..Default::default()
+            });
+            sh.tables_dirty = true;
+        };
+        add_table(&mut receiver.sheets[0], "TAmount");
+        add_table(&mut incoming.sheets[0], "TAmount");
+        add_table(&mut incoming.sheets[1], "TAmount_2");
+        let mut check = Sheet::new("Check");
+        let same = [
+            "=\"Sales!A2\"",
+            "=\"TAmount[Amount]\"",
+            "='[1]Sales'!A2",
+            "=SUM(Outside[TAmount])",
+            "=[1]Sales!TAmount",
+            "=SUM(TAmountPlus)",
+            "=LET(TAmount,9,TAmount+1)",
+            "=LAMBDA(TAmount,TAmount*2)(5)",
+            "=SUM(External!TAmount)",
+        ];
+        for (r, f) in same.iter().enumerate() {
+            check.set(r as u32,0,formula_cell(f));
+        }
+        check.set(0,1,formula_cell("=Sales!A2+'Sales (2)'!A2"));
+        check.set(1,1,formula_cell("=SUM(TAmount[Amount])+SUM(TAmount_2)"));
+        check.set(2,1,formula_cell("=LET(TAmount,SUM(TAmount),TAmount+SUM(TAmount[Amount]))"));
+        incoming.sheets.push(check);
+        ImportNames::capture(&receiver).bind(&mut incoming);
+        let a = incoming.sheet(0);
+        let b = incoming.sheet(1);
+        let c = incoming.sheet(2);
+        assert_ne!(a.name,b.name);
+        assert_ne!(a.tables[0].name,b.tables[0].name);
+        for (r, f) in same.iter().enumerate() {
+            assert_eq!(c.formula_of(r as u32,0),Some(*f));
+        }
+        let both = format!("='{}'!A2+'{}'!A2", a.name,b.name);
+        let sums = format!("=SUM({}[Amount])+SUM({})", a.tables[0].name,b.tables[0].name);
+        assert_eq!(c.formula_of(0,1),Some(both.as_str()));
+        assert_eq!(c.formula_of(1,1),Some(sums.as_str()));
+        let bound = format!("=LET(TAmount,SUM({0}),TAmount+SUM({0}[Amount]))", a.tables[0].name);
+        assert_eq!(c.formula_of(2,1), Some(bound.as_str()));
     }
 
     #[test]

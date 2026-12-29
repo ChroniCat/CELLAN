@@ -2086,7 +2086,11 @@ pub const STYLE_WIRE_VERSION: u16 = 1;
 
 /// Gen 9 peers explicitly negotiate inserted-border axis patches. Missing version means legacy shifts.
 pub const PROTOCOL_GEN_BORDER_INSERT: u16 = 9;
-pub const AXIS_STRUCTURAL_VERSION: u16 = 1;
+// Same Hello / Welcome field. v0 = legacy inserts, v1 = inserted borders.
+// v2 = inverse repairs for otherwise lossy axis moves. No generation bump.
+pub const PROTOCOL_GEN_AXIS_INVERSE: u16 = 14;
+pub const AXIS_INVERSE_VERSION: u16 = 2;
+pub const AXIS_STRUCTURAL_VERSION: u16 = AXIS_INVERSE_VERSION;
 
 /// Gen 10 peers explicitly negotiate `auto_row_heights` ownership on row-height sync.
 /// Missing version (`0`) falls back to legacy `SheetMetaKind::RowHeights`.
@@ -2106,7 +2110,13 @@ pub const PROTOCOL_GEN_CELL_FLOAT: u16 = 13;
 pub const CELL_FLOAT_WIRE_VERSION: u16 = 1;
 
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
-    if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 { AXIS_STRUCTURAL_VERSION } else { 0 }
+    if generation >= PROTOCOL_GEN_AXIS_INVERSE && version >= AXIS_INVERSE_VERSION {
+        AXIS_INVERSE_VERSION
+    } else if generation >= PROTOCOL_GEN_BORDER_INSERT && version >= 1 {
+        1
+    } else {
+        0
+    }
 }
 
 const fn negotiated_row_height_wire_version(generation: u16, version: u16) -> u16 {
@@ -2790,8 +2800,13 @@ impl ProtocolCapabilities {
     }
 
     #[inline]
+    pub const fn supports_axis_version(&self, required: u16) -> bool {
+        negotiated_axis_version(self.protocol_gen, self.axis_structural_version) >= required
+    }
+
+    #[inline]
     pub const fn supports_inserted_borders(&self) -> bool {
-        self.protocol_gen >= PROTOCOL_GEN_BORDER_INSERT && self.axis_structural_version >= 1
+        self.supports_axis_version(1)
     }
 
     #[inline]
@@ -8843,6 +8858,43 @@ impl BaselineBook {
         }
     }
 
+
+    fn save_axis_observers<'a>(
+        &mut self,
+        p: &'a crate::room_tx::AxisPermutePatch,
+        forward: bool,
+    ) -> Vec<&'a crate::axis_structural_sync::FormulaGuard> {
+        if forward || p.formula_repairs().is_empty() {
+            return Vec::new();
+        }
+        self.materialize();
+        p.formula_repairs()
+            .iter()
+            .filter(|g| {
+                self.sheets
+                    .get(g.sheet)
+                    .is_some_and(|s| s.formula_of(g.after_row, g.after_col) == g.after.formula.as_deref())
+            })
+            .collect()
+    }
+
+    fn finish_axis_observers(&mut self, list: &[&crate::axis_structural_sync::FormulaGuard]) {
+        for g in list {
+            if let Some(text) = g.before.formula.as_deref()
+                && let Some(sh) = self.sheets.get_mut(g.sheet)
+            {
+                sh.set_formula_in_place(g.before_row, g.before_col, text.into());
+            }
+        }
+    }
+
+    pub fn permute_axis_patch(&mut self, p: &crate::room_tx::AxisPermutePatch, forward: bool) {
+        let old = self.save_axis_observers(p, forward);
+        let (axis, from, n, at) = p.effective_move(forward);
+        self.permute_axis(p.sheet, axis, from, n, at);
+        self.finish_axis_observers(&old);
+    }
+
     pub fn permute_axis(
         &mut self,
         target_sheet: usize,
@@ -10398,6 +10450,45 @@ impl Peer {
         permute_cell_ops(&mut self.cells, sheet, axis, from, n, at);
     }
 
+
+    /// Update overlays only if the exact pre-move formula was present. If the
+    /// current observer resides in the compacted baseline, repair it there.
+    /// Retain the author, clock, manual result and declaration.
+    pub fn permute_axis_patch(
+        &mut self,
+        names: &[String],
+        p: &crate::room_tx::AxisPermutePatch,
+        forward: bool,
+    ) {
+        let (axis, from, n, at) = p.effective_move(forward);
+        if forward || p.formula_repairs().is_empty() {
+            self.permute_axis_with_formulas(names, p.sheet, axis, from, n, at);
+            return;
+        }
+        let before =
+            self.cells.baseline.as_mut().map_or_else(Vec::new, |base| base.save_axis_observers(p, false));
+        let overlay = p
+            .formula_repairs()
+            .iter()
+            .filter(|g| {
+                self.cells
+                    .get_overlay(&(g.sheet, g.after_row, g.after_col))
+                    .is_some_and(|op| op.formula.as_deref() == g.after.formula.as_deref())
+            })
+            .collect::<Vec<_>>();
+        self.permute_axis_with_formulas(names, p.sheet, axis, from, n, at);
+        if let Some(base) = &mut self.cells.baseline {
+            base.finish_axis_observers(&before);
+        }
+        for g in overlay {
+            if let Some(op) = self.cells.overlay.get_mut(&(g.sheet, g.before_row, g.before_col))
+                && let Some(text) = g.before.formula.as_deref()
+            {
+                Arc::make_mut(op).formula = Some(Arc::from(text));
+            }
+        }
+    }
+
     /// 整行/整列块移动后双射置换副本坐标，并仅针对实际含公式的单元格改写引用
     pub fn permute_axis_with_formulas(
         &mut self,
@@ -11319,6 +11410,68 @@ mod tests {
                     serde_json::to_value(&msg).unwrap().get("style_wire_version").is_some(),
                     offered.is_some_and(|v| v > 0)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn m308_axis_versions_keep_v1_and_require_both_generation_and_offer() {
+        for kind in ["Hello", "Welcome"] {
+            for (generation, offered, expected) in [
+                (13, None, 0u16),
+                (13, Some(0), 0),
+                (13, Some(1), 1),
+                (13, Some(2), 1),
+                (14, None, 0),
+                (14, Some(0), 0),
+                (14, Some(1), 1),
+                (14, Some(2), 2),
+                (14, Some(5), 2),
+            ] {
+                let mut wire = serde_json::json!({
+                    "t": kind, "site": 2, "doc": "doc", "name": "peer", "peers": [],
+                    "proof": "test", "protocol_gen": generation, "min_protocol_gen": 13,
+                });
+                if let Some(v) = offered {
+                    wire["axis_structural_version"] = v.into();
+                }
+                let msg: Msg = serde_json::from_value(wire).unwrap();
+                let caps = msg.effective_capabilities().unwrap();
+                assert_eq!(caps.axis_structural_version, expected, "{kind} gen={generation} {offered:?}");
+                assert_eq!(caps.supports_inserted_borders(), expected >= 1);
+                assert_eq!(caps.supports_axis_version(AXIS_INVERSE_VERSION), expected == 2);
+                assert!(caps.supports_axis_version(0));
+                assert!(!caps.supports_axis_version(3));
+            }
+        }
+    }
+
+    #[test]
+    fn m308_inverse_preserves_overlay_and_compacted_baseline_ownership() {
+        use crate::{Cell, Value, Workbook, refs::Axis, room_tx::AxisPermutePatch};
+        for overlay in [false, true] {
+            let mut book = Workbook::new_blank();
+            let observer = Cell { value: Value::Number(78.), formula: Some("=SUM(A2:A3)".into()) };
+            book.sheets[0].set(0, 3, observer.clone());
+            let mut peer = Peer::new(3);
+            peer.seed_workbook(&book);
+            if overlay {
+                peer.local_set(0, 0, 3, &observer);
+            }
+            let names = [book.sheet(0).name.clone()];
+            let p = AxisPermutePatch::from_drop(&book, 0, Axis::Row, 2, 1, 11).unwrap();
+            let image = |peer: &Peer| {
+                let op = peer.cells.get(&(0, 0, 3)).unwrap();
+                (op.site, op.ts, op.value.clone(), op.formula.clone(), peer.cells.overlay_len())
+            };
+            let before = image(&peer);
+            assert_eq!(before.3.as_deref(), Some("=SUM(A2:A3)"));
+            let clock = peer.clock;
+            for _ in 0..2 {
+                peer.permute_axis_patch(&names, &p, true);
+                peer.permute_axis_patch(&names, &p, false);
+                assert_eq!(image(&peer), before, "overlay={overlay}");
+                assert_eq!(peer.clock, clock);
             }
         }
     }

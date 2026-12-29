@@ -374,3 +374,136 @@ fn room_band_delete_without_undo_payload_says_so() {
     assert_eq!(host.wb.sheet(0).value(rows / 2, 14), Value::Empty);
     assert_eq!(guest.wb.sheet(0).value(0, 0), Value::Number(2.0), "列带以外不动");
 }
+
+#[test]
+fn m308_axis_receipt_reconnect_recovers_one_undo_and_one_repaired_snapshot() {
+    use crate::test_env::FixtureSheets as _;
+    use sheetcore::{Cell, refs::Axis, room_tx::AxisPermutePatch, xlsx};
+    let env = crate::test_env::TestEnv::new("m308-receipt");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("axis.xlsx");
+    let mut wb = Workbook::new_blank();
+    let sh = wb.fixture_sheet_mut(0);
+    for (r, v) in [(1, 10.), (2, 20.), (3, 100.)] {
+        sh.set(r, 0, number(v));
+    }
+    sh.set(0, 3, Cell { value: Value::Number(30.), formula: Some("=SUM(A2:A3)".into()) });
+    sh.merge_range(1, 5, 2, 5);
+    xlsx::save_atomic(&path, &wb).unwrap();
+    let (mut h, mut g, port) = connect_room(xlsx::load(&path).unwrap(), "axis.xlsx", Some(path.clone()));
+    let id = 703_172;
+    let patch = Arc::new(RoomTxPatch::AxisPermute(
+        AxisPermutePatch::from_drop(&g.wb, 0, Axis::Row, 2, 1, 11).unwrap(),
+    ));
+    assert_eq!(patch.required_axis_version(), 2);
+    let moved = |a: &SheetApp| {
+        a.wb.sheet(0).value(10, 0) == Value::Number(20.)
+            && a.wb.sheet(0).value(2, 0) == Value::Number(100.)
+            && settled(a)
+    };
+    g.net.as_ref().unwrap().request_room_tx(id, CellShiftPhase::Forward, patch.clone()).unwrap();
+    poll_until(&mut [&mut h, &mut g], WAIT, "axis v2 committed", |p| p.iter().all(|a| moved(a)));
+    assert_eq!(g.undo.depth(), (1, 0));
+    // Deliberate missing receipt, following the existing band transaction test.
+    // The room itself is real loopback. This does not simulate a physical unplug.
+    g.undo.clear();
+    let net = g.net.as_ref().unwrap();
+    net.arm_room_tx_pending_for_test(id, CellShiftPhase::Forward, patch.clone());
+    net.request_snapshot_resync();
+    poll_until(&mut [&mut h, &mut g], WAIT, "resync begins", |p| p[1].doc.collab.room_lost);
+    poll_until(&mut [&mut h, &mut g], WAIT, "resync ends", |p| {
+        p[1].doc.collab.joined_doc
+            && !p[1].doc.collab.room_lost
+            && !p[1].doc.collab.in_snapshot
+            && p[1].undo.depth() == (1, 0)
+            && p.iter().all(|a| moved(a))
+    });
+    let restored = |a: &SheetApp| {
+        let sh = a.wb.sheet(0);
+        sh.value(2, 0) == Value::Number(20.)
+            && sh.value(3, 0) == Value::Number(100.)
+            && sh.formula_of(0, 3) == Some("=SUM(A2:A3)")
+            && sh.value(0, 3) == Value::Number(30.)
+            && sh.merge_at(1, 5) == Some((1, 5, 2, 5))
+            && settled(a)
+    };
+    g.do_undo(false);
+    poll_until(&mut [&mut h, &mut g], WAIT, "single undo restores inverse losses", |p| {
+        p[1].undo.depth() == (0, 1) && p.iter().all(|a| restored(a))
+    });
+    let mut late = join_late_current(port, "axis.xlsx", 5, "Late", &mut h);
+    poll_until(&mut [&mut h, &mut g, &mut late], WAIT, "restored baseline and merged cells", |p| {
+        p.iter().all(|a| restored(a))
+    });
+    for a in [&*h, &*g, &*late] {
+        let peer = a.doc.collab.peer.as_ref().unwrap();
+        assert_eq!(peer.cells.get(&(0, 0, 3)).unwrap().formula.as_deref(), Some("=SUM(A2:A3)"));
+    }
+    g.do_undo(true);
+    poll_until(&mut [&mut h, &mut g, &mut late], WAIT, "all three see redo", |p| {
+        p[1].undo.depth() == (1, 0) && p.iter().all(|a| moved(a))
+    });
+    g.do_undo(false);
+    poll_until(&mut [&mut h, &mut g, &mut late], WAIT, "all three see replay", |p| {
+        p[1].undo.depth() == (0, 1) && p.iter().all(|a| restored(a))
+    });
+}
+
+#[test]
+fn m309_room_band_restore_preserves_the_last_note_and_moves_the_last_safe_one() {
+    use sheetcore::{CellRef, sync::MAX_ROWS, xlsx};
+    let env = crate::test_env::TestEnv::new("m309-band-localhost");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    for (suffix, d, col) in [("safe", 3, 0), ("other", 1, 1), ("at-limit", 2, 0), ("last", 1, 0)] {
+        let title = format!("band-{suffix}.xlsx");
+        let path = env.path(&title);
+        let mut wb = Workbook::new_blank();
+        for r in 0..6 {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut wb, 0).set(r, 0, number((r + 1) as f64));
+        }
+        xlsx::save_atomic(&path, &wb).unwrap();
+        let (mut h, mut g, _) = connect_room(xlsx::load(&path).unwrap(), &title, Some(path.clone()));
+        pick(&mut h, &[(1, 0, 1, 0), (3, 0, 3, 0)]);
+        delete_up(&mut h);
+        poll_until(&mut [&mut h, &mut g], WAIT, "band delete", |p| {
+            p.iter().all(|a| settled(a) && a.wb.sheet(0).value(1, 0) == Value::Number(3.))
+        });
+        let (_, patch) = h.undo.peek_room_tx_patch(false).expect("missing band history");
+        assert!(matches!(&*patch, sheetcore::tx::TxPatch::DeleteBandRows(_)));
+        let tail = MAX_ROWS - d;
+        assert!(g.set_comment_cell(0, tail, col, "peer note", Some("Guest"), false).unwrap());
+        let has = |w: &Workbook, row| {
+            w.sheet(0)
+                .notes
+                .get(&CellRef::new(row, col))
+                .is_some_and(|n| n.text == "peer note" && n.r == row && n.c == col)
+        };
+        poll_until(&mut [&mut h, &mut g], WAIT, "member note", |p| {
+            p.iter().all(|a| settled(a) && has(&a.wb, tail))
+        });
+        let pre = (h.undo.depth(), h.doc_gen);
+        let ok = d == 3 || col == 1;
+        let eligible = h.undo.room_shift_history_matches(&h.wb, false, false);
+        let dest = if ok && col == 0 { MAX_ROWS - 1 } else { tail };
+        let n = if ok { 2. } else { 3. };
+        let check = |w: &Workbook| has(w, dest) && w.sheet(0).value(1, 0) == Value::Number(n);
+        h.do_undo(false);
+        poll_until(&mut [&mut h, &mut g], WAIT, "band undo verified", |p| {
+            p.iter().all(|a| settled(a) && check(&a.wb))
+        });
+        assert_eq!(eligible, ok, "history guard on {suffix}");
+        if ok {
+            assert_eq!(h.undo.depth(), (0, 1));
+        } else {
+            assert_eq!((h.undo.depth(), h.doc_gen), pre);
+        }
+        h.save(false);
+        poll_until(&mut [&mut h, &mut g], WAIT, "host save", |p| {
+            !p[0].has_pending_save() && !p[0].wb.dirty
+        });
+        assert!(check(&xlsx::load(&path).unwrap()));
+        g.leave_session();
+        h.leave_session();
+    }
+}

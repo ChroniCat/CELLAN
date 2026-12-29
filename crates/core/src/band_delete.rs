@@ -414,13 +414,7 @@ pub(crate) fn preflight_restore(
     for band in bands {
         let Some(map) = BandMap::new(band, false) else { continue };
         let removed: u32 = band.rows.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-        let tail = (
-            crate::sync::MAX_ROWS - removed,
-            band.cols.0,
-            crate::sync::MAX_ROWS - 1,
-            band.cols.1,
-        );
-        if sheet.iter_rect_views(tail).next().is_some() {
+        if crate::cells::restore_band_overflows(sheet, map.ray(), removed, &band.rows) {
             return Err(CellShiftConflict::Overflow);
         }
         preflight_band(wb, sheet_idx, &map)?;
@@ -667,6 +661,33 @@ fn move_pivots(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
 mod tests {
     use super::*;
     use std::cell::Cell as Counter;
+
+    #[test]
+    fn m309_restore_checks_the_actual_predecessor_when_a_deleted_interval_contains_the_last_row() {
+        let end = crate::sync::MAX_ROWS - 1;
+        let bands = BandRowIntervals::from_rects(&[(1, 0, 1, 0), (end, 0, end, 0)]);
+        for matching in [false, true] {
+            let mut w = Workbook::new_blank();
+            let bold = w.styles.intern(crate::style::CellStyle { bold: true, ..Default::default() });
+            // At end-1, the inverse of deleting row 2 and the LAST row shifts
+            // only one place. Looking back two rows would produce the wrong answer.
+            w.sheets[0].set_style(end - 1, 0, bold);
+            w.sheets[0].set_style(if matching { end - 2 } else { end - 3 }, 0, bold);
+            w.sheets[0].set_style(end, 1, bold);
+            let before = w.sheet(0).coordinate_revision();
+            let judged = preflight_restore(&w, 0, &bands);
+            assert_eq!(w.sheet(0).coordinate_revision(), before);
+            assert_eq!(w.sheet(0).style_of(end - 1, 0), bold);
+            if matching {
+                judged.unwrap();
+                restore_blank(&mut w, 0, &bands);
+                assert_eq!(w.sheet(0).style_of(end - 1, 0), bold);
+                assert_eq!(w.sheet(0).style_of(end, 1), bold);
+            } else {
+                assert!(matches!(judged, Err(CellShiftConflict::Overflow)));
+            }
+        }
+    }
 
     /// 搬动工作量只随受影响的分页增长，与选区段数无关。逐段搬动会让计数放大数百倍。
     #[test]

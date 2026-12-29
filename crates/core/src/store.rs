@@ -9342,9 +9342,7 @@ impl MixedSlab {
         &mut self,
         base: u32,
         col: u32,
-        old_sheet: &str,
-        new_sheet: Option<&str>,
-        three_d_order: Option<&[String]>,
+        transform: crate::refs::SheetTransform<'_>,
         cache: &mut crate::refs::TemplateRewriteCache,
         matches_foreign: &(impl Fn(&str) -> bool + ?Sized + Sync),
         any_qual: &mut bool,
@@ -9364,14 +9362,7 @@ impl MixedSlab {
             if !matches_foreign(old) {
                 return None;
             }
-            let new_f = match three_d_order {
-                Some(order) => crate::refs::rewrite_sheet(
-                    &crate::refs::retarget_3d_endpoint(old, old_sheet, order),
-                    old_sheet,
-                    new_sheet,
-                ),
-                None => crate::refs::rewrite_sheet(old, old_sheet, new_sheet),
-            };
+            let new_f = transform.rewrite(old);
             (new_f != old).then(|| Arc::<str>::from(new_f))
         };
         match &mut self.repr {
@@ -9381,9 +9372,7 @@ impl MixedSlab {
                 for run in &mut sh.runs {
                     if let Some(new_tpl) = crate::refs::rewrite_shared_template_sheet(
                         &run.template,
-                        old_sheet,
-                        new_sheet,
-                        three_d_order,
+                        transform,
                         cache,
                     ) {
                         if let Some(log) = on_change.as_deref_mut() {
@@ -16194,22 +16183,18 @@ impl Store {
     /// When `collect` is true, also returns `(CellRef, old_formula, new_formula)` for undo logs.
     pub(crate) fn rewrite_sheet_name_in_formulas(
         &mut self,
-        old_sheet: &str,
-        new_sheet: Option<&str>,
-        three_d_order: Option<&[String]>,
+        transform: crate::refs::SheetTransform<'_>,
         collect: bool,
     ) -> (bool, Vec<(CellRef, Arc<str>, Arc<str>)>) {
         self.rewrite_slabs_parallel_core(
-            Some(old_sheet),
+            transform.hint(),
             collect,
             crate::refs::TemplateRewriteCache::new,
             |ms_slab, base, col, cache, matches_foreign, any_qual, log| {
                 ms_slab.rewrite_sheet_name_in_place(
                     base,
                     col,
-                    old_sheet,
-                    new_sheet,
-                    three_d_order,
+                    transform,
                     cache,
                     matches_foreign,
                     any_qual,

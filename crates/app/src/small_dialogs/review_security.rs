@@ -80,9 +80,9 @@ pub(crate) trait ReviewSecurityHost {
         &mut self,
         ui: &mut egui::Ui,
         jump: &mut Option<(String, u32, u32)>,
-        revert: &mut Option<usize>,
+        revert: &mut Option<(usize, sheetcore::revision::RevisionKey)>,
     );
-    fn reload_revisions(&mut self);
+    fn finish_revision_revert(&mut self);
     fn commit_peer_eq_meta(
         &mut self,
         sheet: usize,
@@ -2798,7 +2798,7 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
         ctx.review.rev_open
     };
     let mut jump: Option<(String, u32, u32)> = None;
-    let mut revert: Option<usize> = None;
+    let mut revert = None;
     ui_kit::window(egui_ctx, tr("编辑审计记录", "Edit Audit Log"), 820.0)
         .open(&mut open)
         .resizable(true)
@@ -2836,8 +2836,8 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
             }
         }
     }
-    if let Some(i) = revert {
-        revert_revision(host, i);
+    if let Some((i, key)) = revert {
+        revert_bound_revision(host, i, Some(key));
     }
     if !open {
         host.ctx_mut().review.rev_open = false;
@@ -2846,173 +2846,172 @@ pub(crate) fn revision_panel<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
 
 /// 撤回一条本地修订：先确认保护/权限与目标格状态一致，再按 before 写回。
 /// 受保护工作表上回退样式时需具备 `ProtOp::FormatCells`，且必须保留目标单元格当前的 `(locked, hidden)` 保护位。
+fn prepare_revision<H: ReviewSecurityHost>(
+    host: &mut H,
+    idx: usize,
+    key: sheetcore::revision::RevisionKey,
+) -> Result<(Vec<sheetcore::tx::CellBatchIntent>, (usize, u32, u32)), String> {
+    use sheetcore::revision::Address;
+    use sheetcore::tx::{CellBatchIntent, CellWrite};
+    let tr = crate::i18n::pick;
+    let label = tr("撤回编辑审计记录", "Revert audit log entry");
+    let lost = || tr("记录不完整或位置已变，不能撤回", "Incomplete or displaced entry").to_string();
+    let (entry, mut targets) = {
+        let ctx = host.ctx_mut();
+        if ctx.doc_uid != key.owner {
+            return Err(lost());
+        }
+        let entry = ctx.rev.get(idx).ok_or_else(lost)?;
+        let targets = entry.targets(ctx.wb, key).ok_or_else(lost)?;
+        for &Address { sheet, row, col, change } in &targets {
+            let sh = &ctx.wb.sheets[sheet];
+            let ch = &entry.cells[change];
+            let now = sh.authored_input(row, col);
+            let matches = match now {
+                Some(ref input) => ch.after.to_cell().same_input(input),
+                None => ch.after.to_cell().is_blank(),
+            };
+            if !matches
+                || sh.spilled.contains(&sheetcore::model::CellRef::new(row, col))
+                || sh.is_declared_dynamic_formula(row, col)
+                || sh.rich_vm.contains_key(&sheetcore::model::CellRef::new(row, col))
+                || ch
+                    .after_style
+                    .as_ref()
+                    .is_some_and(|style| !style_visual_eq(ctx.wb.styles.get(sh.style_of(row, col)), style))
+            {
+                return Err(
+                    tr("目标已有后续改动，整条未撤回", "Later edits prevent reverting this entry").into()
+                );
+            }
+        }
+        (entry.clone(), targets)
+    };
+    let first = *targets.first().ok_or_else(lost)?;
+    targets.sort_unstable_by_key(|t| (t.sheet, t.row, t.col));
+    for part in targets.chunk_by(|a, b| a.sheet == b.sheet) {
+        let si = part[0].sheet;
+        let keys = part.iter().map(|t| (t.row, t.col)).collect::<Vec<_>>();
+        let styles = part
+            .iter()
+            .filter(|t| entry.cells[t.change].before_style.is_some())
+            .map(|t| (t.row, t.col))
+            .collect::<Vec<_>>();
+        if host.keys_overlap_any_pivot(si, &keys) {
+            return Err(tr("不能修改透视表单元格", "Cannot edit a pivot result").into());
+        }
+        if !host.write_preflight_on(si, &keys, label)
+            || !styles.is_empty()
+                && !host.write_preflight_on_op(
+                    si,
+                    &styles,
+                    label,
+                    sheetcore::protection::ProtOp::FormatCells,
+                )
+        {
+            return Err(host.ctx_mut().status.clone());
+        }
+    }
+    let ctx = host.ctx_mut();
+    // An edit boundary or a dialog must not change the target set.
+    if ctx.doc_uid != key.owner
+        || ctx.rev.get(idx).and_then(|e| e.targets(ctx.wb, key)).is_none_or(|current| {
+            current.len() != targets.len() || targets.iter().any(|pos| current.get(pos.change) != Some(pos))
+        })
+    {
+        return Err(lost());
+    }
+    let mut result = Vec::new();
+    for part in targets.chunk_by(|a, b| a.sheet == b.sheet) {
+        let si = part[0].sheet;
+        let protected = ctx.wb.sheets[si].protection.as_ref().is_some_and(|p| p.sheet);
+        let mut writes = Vec::with_capacity(part.len());
+        for t in part {
+            let ch = &entry.cells[t.change];
+            let input = ch.before.to_cell();
+            let write = if let Some(mut style) = ch.before_style.clone() {
+                if protected {
+                    let current = ctx.wb.styles.get(ctx.wb.sheets[si].style_of(t.row, t.col));
+                    style.locked = current.locked;
+                    style.hidden = current.hidden;
+                }
+                CellWrite::cell_and_style(t.row, t.col, input, ctx.wb.styles.intern(style))
+            } else {
+                CellWrite::cell(t.row, t.col, input)
+            };
+            writes.push(write);
+        }
+        result.push(CellBatchIntent::new(si, writes));
+    }
+    Ok((result, (first.sheet, first.row, first.col)))
+}
+
 pub(crate) fn revert_revision<H: ReviewSecurityHost>(host: &mut H, idx: usize) {
+    let key = {
+        let ctx = host.ctx_mut();
+        ctx.rev.get(idx).and_then(|e| e.local_key(ctx.doc_uid))
+    };
+    revert_bound_revision(host, idx, key);
+}
+
+pub(crate) fn revert_bound_revision<H: ReviewSecurityHost>(
+    host: &mut H, idx: usize, key: Option<sheetcore::revision::RevisionKey>,
+) {
     let en = crate::i18n::is_en();
     let tr = crate::i18n::pick;
-    // 目标单元格另行核对锁定状态，与当前选中了哪里无关。
     if host.edit_blocked_non_lock() {
         let ctx = host.ctx_mut();
         ctx.review.rev_msg = ctx.status.clone();
         return;
     }
-    let (e, si, cur_si) = {
-        let ctx = host.ctx_mut();
-        let Some(e) = ctx.rev.get(idx).cloned() else {
-            ctx.review.rev_msg = tr(
-                "该记录已变更，请点击「重新读取」刷新列表",
-                "This entry is no longer in the list. Click Reload to refresh.",
-            )
-            .into();
-            return;
-        };
-        let Some(si) = ctx.wb.sheets.iter().position(|s| s.name == e.sheet) else {
-            *ctx.status = tr("目标工作表已不存在", "That worksheet no longer exists").into();
-            ctx.review.rev_msg = ctx.status.clone();
-            return;
-        };
-        if e.cells.is_empty() {
-            *ctx.status = tr("该记录没有可撤回的单元格", "This entry has no cells to revert").into();
-            ctx.review.rev_msg = ctx.status.clone();
-            return;
-        }
-        // 值和格式都要对得上：只看值会让“只改格式”的记录在文件重开后静默空转
-        let conflict = e
-            .cells
-            .iter()
-            .filter(|ch| {
-                let sheet = ctx.wb.sheet(si);
-                let cur = sheet.get(ch.r, ch.c);
-                if !ch.after.same(cur.as_deref()) {
-                    return true;
-                }
-                if let Some(after_style) = &ch.after_style {
-                    let sid = sheet.style_of(ch.r, ch.c);
-                    if !style_visual_eq(ctx.wb.styles.get(sid), after_style) {
-                        if std::env::var("SC_REV_DEBUG").is_ok() {
-                            eprintln!(
-                                "[rev] style mismatch current={:?} after={:?}",
-                                ctx.wb.styles.get(sid),
-                                after_style
-                            );
-                        }
-                        return true;
-                    }
-                }
-                false
-            })
-            .count();
-        if conflict > 0 {
-            *ctx.status = if en {
-                format!("{conflict} cell(s) have been modified since; cannot revert this entry")
-            } else {
-                format!("其中 {conflict} 个单元格已有后续修改，无法整条撤回")
-            };
-            ctx.review.rev_msg = if en {
-                format!(
-                    "Cannot revert: {conflict} cell(s) were modified afterward. Revert newer entries first or edit manually."
-                )
-            } else {
-                format!(
-                    "无法撤回：其中 {conflict} 个单元格在此之后已被修改，请先撤回较新的记录或手动修改。"
-                )
-            };
-            return;
-        }
-        (e, si, *ctx.sheet_idx)
-    };
-    let mut keys: Vec<(u32, u32)> = e.cells.iter().map(|c| (c.r, c.c)).collect();
-    keys.sort_unstable();
-    keys.dedup();
     let label = tr("撤回编辑审计记录", "Revert audit log entry");
-    if host.keys_overlap_any_pivot(si, &keys) {
-        let msg = tr(
-            "不能直接修改数据透视表中的单元格",
-            "Cannot modify cells inside a PivotTable",
-        );
-        let ctx = host.ctx_mut();
-        *ctx.status = msg.into();
-        ctx.review.rev_msg = msg.into();
-        return;
-    }
-    if !host.write_preflight_on(si, &keys, label) {
-        let ctx = host.ctx_mut();
-        ctx.review.rev_msg = ctx.status.clone();
-        return;
-    }
-    let style_keys: Vec<(u32, u32)> = e
-        .cells
-        .iter()
-        .filter(|ch| ch.before_style.is_some())
-        .map(|ch| (ch.r, ch.c))
-        .collect();
-    if !style_keys.is_empty()
-        && !host.write_preflight_on_op(
-            si,
-            &style_keys,
-            label,
-            sheetcore::protection::ProtOp::FormatCells,
-        )
-    {
-        let ctx = host.ctx_mut();
-        ctx.review.rev_msg = ctx.status.clone();
-        return;
-    }
-    if si != cur_si && !host.switch_sheet_view(si) {
-        return;
-    }
-    let writes: Vec<sheetcore::tx::CellWrite> = {
-        let ctx = host.ctx_mut();
-        let sheet_protected = ctx.wb.sheet(si).protection.as_ref().is_some_and(|p| p.sheet);
-        let mut out = Vec::with_capacity(e.cells.len());
-        for ch in &e.cells {
-            let before_cell = ch.before.to_cell();
-            if let Some(mut st) = ch.before_style.clone() {
-                if sheet_protected {
-                    let dst_sid = ctx.wb.sheet(si).style_of(ch.r, ch.c);
-                    let dst_st = ctx.wb.styles.get(dst_sid);
-                    st.locked = dst_st.locked;
-                    st.hidden = dst_st.hidden;
-                }
-                let id = ctx.wb.styles.intern(st);
-                out.push(sheetcore::tx::CellWrite::cell_and_style(
-                    ch.r,
-                    ch.c,
-                    before_cell,
-                    id,
-                ));
-            } else {
-                out.push(sheetcore::tx::CellWrite::cell(ch.r, ch.c, before_cell));
-            }
+    let outcome = key.ok_or_else(|| tr(
+        "当前记录缺少完整的操作位置，不能撤回",
+        "The original editing targets are not available",
+    ).to_owned()).and_then(|key| prepare_revision(host,idx,key));
+    let (batches,focus) = match outcome {
+        Ok(plan) => plan,
+        Err(msg) => {
+            let ctx = host.ctx_mut();
+            *ctx.status = msg.clone();
+            ctx.review.rev_msg = msg;
+            return;
         }
-        out
     };
-    let focus = (si, keys[0].0, keys[0].1);
-    if let Err(err) = host.execute_sheet_batches(
-        vec![sheetcore::tx::CellBatchIntent::new(si, writes)],
-        label,
-        focus,
-    ) {
+    let (who,action) = {
         let ctx = host.ctx_mut();
-        if !err.is_empty() {
-            *ctx.status = err;
+        let e = &ctx.rev[idx];
+        (e.who.clone(),e.label.clone())
+    };
+    match host.execute_sheet_batches(batches,label,focus) {
+        Ok(true) => {},
+        Ok(false) => {
+            let ctx = host.ctx_mut();
+            *ctx.status = tr("目标没有变化", "No change").into();
+            ctx.review.rev_msg = ctx.status.clone();
+            return;
         }
-        ctx.review.rev_msg = ctx.status.clone();
-        return;
+        Err(err) => {
+            let ctx = host.ctx_mut();
+            if !err.is_empty() { *ctx.status = err; }
+            ctx.review.rev_msg = ctx.status.clone();
+            return;
+        }
     }
-    {
-        let ctx = host.ctx_mut();
-        *ctx.status = if en {
-            format!("Reverted \"{}\" by {}", e.label, e.who)
-        } else {
-            format!("已撤回 {} 的「{}」", e.who, e.label)
-        };
-        ctx.review.rev_msg = if en {
-            format!("Reverted \"{}\" by {} (log refreshed)", e.label, e.who)
-        } else {
-            format!("已撤回 {} 的「{}」（记录已刷新）", e.who, e.label)
-        };
+    let current = *host.ctx_mut().sheet_idx;
+    if current != focus.0 && !host.sel_blocked_on(focus.0,focus.1,focus.2) {
+        host.switch_sheet_view(focus.0);
     }
-    host.reload_revisions();
+    let ctx = host.ctx_mut();
+    *ctx.status = if en {
+        format!("Reverted \"{action}\" by {who}")
+    } else {
+        format!("已撤回 {who} 的「{action}」")
+    };
+    ctx.review.rev_msg = ctx.status.clone();
+    host.finish_revision_revert();
+    // The commit appended the live record. A disk reload here would invalidate all
+    // other active revision targets and the freshly produced inverse record.
 }
 
 #[cfg(test)]
@@ -3289,10 +3288,10 @@ mod tests {
             &mut self,
             _ui: &mut egui::Ui,
             _jump: &mut Option<(String, u32, u32)>,
-            _revert: &mut Option<usize>,
+            _revert: &mut Option<(usize, sheetcore::revision::RevisionKey)>,
         ) {
         }
-        fn reload_revisions(&mut self) {}
+        fn finish_revision_revert(&mut self) {}
         fn commit_peer_eq_meta(
             &mut self,
             sheet: usize,
@@ -3632,6 +3631,7 @@ mod tests {
             before_style: Some(before_style_with_flipped_bits),
             after_style: Some(after_style),
         });
+        entry.bind_local(app.doc_uid, &app.wb, [(0,0,0)].into_iter(), 1);
         app.doc.audit.rev = vec![entry];
         app.wb.dirty = false;
 

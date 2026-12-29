@@ -4400,6 +4400,12 @@ impl SheetApp {
                 clear_source,
             },
         ));
+        if let sheetcore::tx::TxIntent::InsertCopiedAxis(axis) = &intent
+            && axis.clear_source.is_some()
+            && !self.preflight_formula_observers(&label, |wb| axis.observer_cells(wb))
+        {
+            return;
+        }
         if let Err(err) = self.execute_local_tx(intent, Some(label.clone()), focus) {
             self.status = err.message().into();
             return;

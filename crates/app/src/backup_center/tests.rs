@@ -2641,3 +2641,185 @@ fn legacy_preview_export_and_open_are_scoped_to_the_selected_book() {
         assert_eq!(tab.0.sheet(0).value(0, 0), expected.sheet(0).value(0, 0));
     }
 }
+
+mod o05_shapes {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, ViewportCommand, ViewportId};
+    use crate::SheetApp;
+
+    fn frame(a:&mut SheetApp,c:&egui::Context,events:Vec<Event>,close:bool)->egui::FullOutput {
+        let mut input=egui::RawInput {
+            screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(1440.,900.))),
+            events,..Default::default()
+        };
+        if close {
+            input.viewports.get_mut(&ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        }
+        let mut f=eframe::Frame::_new_kittest();
+        c.run(input,|ctx| eframe::App::update(a,ctx,&mut f))
+    }
+
+    fn key(k:Key,p:bool)->Event {
+        Event::Key { key:k,pressed:p,repeat:false,physical_key:None,modifiers:Modifiers::NONE }
+    }
+
+    fn setup(c:&egui::Context,file:Option<&std::path::Path>)->Box<SheetApp> {
+        crate::install_fonts(c);
+        let mut a=SheetApp::new_with_context(c,None);
+        a.workspace.has_open_workbook=true;
+        a.workspace.show_start=false;
+        a.app.autosave=false;
+        a.app.prefs.backup_enabled=false;
+        a.doc.collab.auto_share=false;
+        a.app.prefs.name_onboarded=true;
+        a.app.prefs.user_name="示例".into();
+        a.app.my_name="示例".into();
+        a.wb=make_sample_book(15.,"当前");
+        let mut tb=SheetApp::tb_build_default_shape(sheetcore::textbox::ShapeKind::Rect,3,1);
+        tb.from=(2,0,4,0);
+        tb.to=(6,0,12,0);
+        tb.text="原文".into();
+        a.wb.sheets[0].textboxes.push(tb);
+        a.wb.sheets[0].textboxes_dirty=true;
+        if let Some(path)=file {
+            sheetcore::xlsx::save_atomic(path,&a.wb).unwrap();
+            a.wb=sheetcore::xlsx::load(path).unwrap();
+            assert!(!a.wb.dirty);
+        }
+        for _ in 0..3 { let _=frame(&mut a,c,vec![],false); }
+        assert_eq!(a.wb.sheet(0).textboxes[0].text,"原文");
+        a
+    }
+
+    fn click(a:&mut SheetApp,c:&egui::Context,pos:egui::Pos2) {
+        let event=|pressed|Event::PointerButton {
+            pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE
+        };
+        let _=frame(a,c,vec![Event::PointerMoved(pos)],false);
+        for p in [true,false] { let _=frame(a,c,vec![event(p)],false); }
+        let _=frame(a,c,vec![],false);
+    }
+
+    fn commit_outside(a:&mut SheetApp,c:&egui::Context) {
+        let g=a.interaction.last_grid_hit.as_ref().unwrap();
+        let outside=g.rect.min+g.header+egui::vec2(10.,12.);
+        click(a,c,outside);
+        assert!(a.interaction.tb_inline_edit.is_none());
+        assert_eq!(a.wb.sheet(0).textboxes[0].text,"原文新文字");
+    }
+
+    fn type_draft(a:&mut SheetApp,c:&egui::Context) {
+        let _=frame(a,c,vec![],false);
+        let g=a.interaction.last_grid_hit.as_ref().unwrap();
+        let pos=g.rect.min+g.header+egui::vec2(a.wb.sheet(0).cols.pos(4)+12.,a.wb.sheet(0).rows.pos(7)+10.);
+        click(a,c,pos);
+        assert_eq!(a.tb_selected_indices(),vec![0]);
+        for p in [true,false] { let _=frame(a,c,vec![key(Key::F2,p)],false); }
+        let _=frame(a,c,vec![],false);
+        assert!(a.interaction.tb_inline_edit.is_some());
+        let generation=a.doc_gen;
+        let _=frame(a,c,vec![Event::Text("新文字".into())],false);
+        let _=frame(a,c,vec![],false);
+        assert_eq!(a.doc_gen,generation);
+        assert_eq!(a.wb.sheet(0).textboxes[0].text,"原文");
+        assert_eq!(a.interaction.tb_inline_edit.as_ref().unwrap().1,"原文新文字");
+    }
+
+    #[test]
+    fn o05_f2_text_on_clean_book_must_block_close_or_commit_and_prompt() {
+        let env=TestEnv::new("o05-shape-window-close");
+        env.sc("SC_AUTO_SHARE","0");
+        for state in ["escape","committed","draft"] {
+            let c=egui::Context::default();
+            let path=env.path(&format!("shape-{state}.xlsx"));
+            let mut a=setup(&c,Some(&path));
+            let doc=a.doc_uid;
+            let depth=a.undo.depth().0;
+            type_draft(&mut a,&c);
+            if state=="escape" {
+                for p in [true,false] { let _=frame(&mut a,&c,vec![key(Key::Enter,p)],false); }
+                assert!(a.interaction.tb_inline_edit.as_ref().unwrap().1.contains('\n'));
+                assert_eq!(a.wb.sheet(0).textboxes[0].text,"原文");
+                assert_eq!(a.undo.depth().0,depth);
+                for p in [true,false] { let _=frame(&mut a,&c,vec![key(Key::Escape,p)],false); }
+                assert!(a.interaction.tb_inline_edit.is_none());
+                assert!(!a.wb.dirty);
+            } else if state=="committed" {
+                commit_outside(&mut a,&c);
+                assert!(a.wb.dirty);
+            }
+            let out=frame(&mut a,&c,vec![],true);
+            let commands=&out.viewport_output[&ViewportId::ROOT].commands;
+            assert_eq!(a.doc_uid,doc);
+            if state=="escape" {
+                assert!(!commands.iter().any(|x|matches!(x,ViewportCommand::CancelClose)));
+                assert_eq!(a.undo.depth().0,depth);
+            } else {
+                assert!(commands.iter().any(|x|matches!(x,ViewportCommand::CancelClose)));
+                assert!(!commands.iter().any(|x|matches!(x,ViewportCommand::Close)));
+                if let Some((_,text,_))=&a.interaction.tb_inline_edit {
+                    assert_eq!(state,"draft");
+                    assert_eq!(text,"原文新文字");
+                    assert_eq!(a.undo.depth().0,depth);
+                    assert!(!a.workspace.save_all_before_exit);
+                } else {
+                    assert!(a.wb.dirty);
+                    assert_eq!(a.workspace.tab_close_confirm,Some(doc));
+                    assert_eq!(a.wb.sheet(0).textboxes[0].text,"原文新文字");
+                    assert_eq!(a.undo.depth().0,depth+1);
+                }
+            }
+            assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).textboxes[0].text,"原文");
+        }
+    }
+
+    #[test]
+    fn o05_restore_does_not_drop_a_late_shape_draft_or_retire_recovery() {
+        let env=TestEnv::new("o05-shape-restore");
+        env.sc("SC_AUTO_SHARE","0");
+        let v=Vault::open(storage_root().unwrap()).unwrap();
+        for (disk,committed) in [(false,true),(true,true),(false,false),(true,false)] {
+            let c=egui::Context::default();
+            let file=disk.then(||env.path(&format!("current-{committed}.xlsx")));
+            let mut a=setup(&c,file.as_deref());
+            let doc=a.doc_uid;
+            let snap=capture_history(&v,a.app.backup_center.draft_id(doc),file.as_deref(),&make_sample_book(10.,"旧"));
+            a.sel=(0,1);
+            a.sel_end=a.sel;
+            a.begin_edit(Some("20".into()));
+            assert!(a.commit_edit(None));
+            let before=a.doc_gen;
+            a.app.backup_center.open_window(None,true,0);
+            a.app.backup_center.set_worker_paused_for_test(Some(&c),true);
+            a.apply_backup_host_effects(&c,vec![BackupHostEffect::RequestRestoreCurrent {
+                doc_id:snap.doc_id,snap_id:snap.snap_id,password:None,
+            }]);
+            assert!(a.app.backup_center.restoring);
+            a.app.backup_center.close_window();
+            type_draft(&mut a,&c);
+            if committed { commit_outside(&mut a,&c); }
+            let gen_after=a.doc_gen;
+            let depth=a.undo.depth();
+            assert_eq!(gen_after!=before,committed);
+            a.app.recovery_saved_gen.insert(doc,before);
+            a.app.recovery_inflight_gen.insert(doc,gen_after);
+            a.app.backup_center.set_worker_paused_for_test(Some(&c),false);
+            wait_for_restore(&mut a,&c);
+            assert_eq!(a.doc_uid,doc);
+            assert_eq!(a.doc_gen,gen_after);
+            assert!(a.wb.dirty);
+            assert!(!a.app.backup_center.restoring);
+            assert_eq!(a.undo.depth(),depth);
+            assert_eq!(a.wb.sheet(0).value(0,1),Value::Number(20.));
+            assert_eq!(a.wb.sheet(0).textboxes[0].text,if committed {"原文新文字"} else {"原文"});
+            assert_eq!(a.interaction.tb_inline_edit.as_ref().map(|x|x.1.as_str()),
+                       (!committed).then_some("原文新文字"));
+            assert_eq!(a.app.recovery_saved_gen.get(&doc),Some(&before));
+            assert_eq!(a.app.recovery_inflight_gen.get(&doc),Some(&gen_after));
+            if let Some(path)=file {
+                assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0,1),Value::Number(15.));
+                assert!(a.tasks.open_rx.is_none());
+            }
+        }
+    }
+}

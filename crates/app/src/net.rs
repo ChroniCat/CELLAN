@@ -22,7 +22,7 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
-    NATIVE_SHIFT_NEEDS_UPGRADE,
+    AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
     BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
@@ -5447,7 +5447,7 @@ pub struct Net {
     conditional_paste_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
-    inserted_borders_cap: Arc<AtomicBool>,
+    axis_wire_cap: Arc<std::sync::atomic::AtomicU16>,
     row_height_auto_cap: Arc<AtomicBool>,
     chart_filter_sync_cap: Arc<AtomicBool>,
     cell_float_cap: Arc<AtomicBool>,
@@ -8195,18 +8195,18 @@ fn permute_state(
     threads: &HostThreads,
     merges: &Arc<Mutex<DeltaMergeLog>>,
     names: &[String],
-    sheet: usize,
-    axis: sheetcore::refs::Axis,
-    from: u32,
-    n: u32,
-    at: u32,
+    patch: &sheetcore::room_tx::AxisPermutePatch,
+    forward: bool,
 ) {
+    let sheet = patch.sheet;
+    let (axis, from, n, at) = patch.effective_move(forward);
+    let repairs = if forward { &[][..] } else { patch.formula_repairs() };
     let map = |r: u32, c: u32| sheetcore::sync::permute_axis_coord(r, c, axis, from, n, at);
     base_hash.lock().unwrap_or_else(|e| e.into_inner()).clear();
     {
         let mut base_guard = baseline.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(base_arc) = base_guard.as_mut() {
-            Arc::make_mut(base_arc).permute_axis(sheet, axis, from, n, at);
+            Arc::make_mut(base_arc).permute_axis_patch(patch, forward);
         }
     }
     let active_formulas: Vec<(usize, u32, u32)> = {
@@ -8235,7 +8235,13 @@ fn permute_state(
             let mut updates = Vec::new();
             for &key in &active_formulas {
                 if let Some(cell) = grid.get(&key) {
-                    if let Some(formula) = cell.permuted_formula(names, sheet, axis, from, n, at) {
+                    // key is already in the inverse coordinate space, and
+                    // the formula is still the previous version of its text.
+                    let repair = repairs.binary_search_by_key(&key, |g| (g.sheet,g.before_row,g.before_col))
+                        .ok().and_then(|i| repairs.get(i))
+                        .filter(|g| g.after.formula.as_deref() == cell.formula.as_deref())
+                        .and_then(|g| g.before.formula.clone());
+                    if let Some(formula) = repair.or_else(|| cell.permuted_formula(names, sheet, axis, from, n, at)) {
                         let mut changed = (**cell).clone();
                         changed.formula = Some(Arc::from(formula));
                         updates.push((key, Arc::new(changed)));
@@ -11069,14 +11075,19 @@ impl Net {
                 })
         }
     }
-    pub(crate) fn supports_inserted_borders(&self) -> bool {
+    pub(crate) fn supports_axis_version(&self, required: u16) -> bool {
+        if required == 0 { return true; }
+        if required > sheetcore::sync::AXIS_STRUCTURAL_VERSION { return false; }
         if self.hosting {
             self.shift_host.as_ref().is_some_and(|host| {
-                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_inserted_borders())
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_axis_version(required))
             })
         } else {
-            self.inserted_borders_cap.load(Ordering::Acquire)
+            self.axis_wire_cap.load(Ordering::Acquire) >= required
         }
+    }
+    pub(crate) fn supports_inserted_borders(&self) -> bool {
+        self.supports_axis_version(1)
     }
     pub(crate) fn supports_auto_row_heights(&self) -> bool {
         if self.hosting {
@@ -18655,7 +18666,7 @@ fn host_initialized(
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
-        inserted_borders_cap: Arc::new(AtomicBool::new(true)),
+        axis_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::AXIS_STRUCTURAL_VERSION)),
         row_height_auto_cap: Arc::new(AtomicBool::new(true)),
         chart_filter_sync_cap: Arc::new(AtomicBool::new(true)),
         cell_float_cap: Arc::new(AtomicBool::new(true)),
@@ -19323,8 +19334,8 @@ fn join_session_with_preauth_timeout(
     let pivot_sync_cap = Arc::new(AtomicBool::new(false));
     let pivot_sync_cap_reader = pivot_sync_cap.clone();
     let validation_sync_cap = Arc::new(AtomicBool::new(false));
-    let inserted_borders_cap = Arc::new(AtomicBool::new(false));
-    let inserted_borders_cap_reader = inserted_borders_cap.clone();
+    let axis_wire_cap = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let axis_wire_cap_reader = axis_wire_cap.clone();
     let row_height_auto_cap = Arc::new(AtomicBool::new(false));
     let row_height_auto_cap_reader = row_height_auto_cap.clone();
     let chart_filter_sync_cap = Arc::new(AtomicBool::new(false));
@@ -20344,7 +20355,7 @@ fn join_session_with_preauth_timeout(
                             conditional_paste_cap_reader.store(caps.conditional_paste, Ordering::Release);
                             table_image_sync_cap_reader.store(caps.table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
-                            inserted_borders_cap_reader.store(caps.supports_inserted_borders(), Ordering::Release);
+                            axis_wire_cap_reader.store(caps.axis_structural_version, Ordering::Release);
                             row_height_auto_cap_reader.store(caps.supports_auto_row_heights(), Ordering::Release);
                             chart_filter_sync_cap_reader.store(caps.supports_chart_filter_sync(), Ordering::Release);
                             cell_float_cap_reader.store(caps.supports_cell_float(), Ordering::Release);
@@ -20649,7 +20660,7 @@ fn join_session_with_preauth_timeout(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
-                            if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.required_axis_version() > axis_wire_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
@@ -20676,7 +20687,7 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
-                            if patch.needs_inserted_border_sync() && !inserted_borders_cap_reader.load(Ordering::Acquire) { break; }
+                            if patch.required_axis_version() > axis_wire_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
@@ -21544,7 +21555,7 @@ fn join_session_with_preauth_timeout(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, inserted_borders_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, axis_wire_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,

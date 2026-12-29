@@ -88,6 +88,43 @@ pub(crate) struct OpenTabSync {
     state: Option<sheetcore::xlinks::OpenLinkSync>,
 }
 
+pub(crate) fn pending_tab_target(link: &sheetcore::xlinks::ExternalBook) -> bool {
+    let name = link.target.trim();
+    link.abs.is_none() && !name.contains(['/', '\\', ':'])
+        && (name.is_empty() || sheetcore::xlinks::is_untitled_target(link) || link.part.is_empty())
+}
+
+/// Saving a dependent as a new file invalidates relative disk paths, but
+/// it cannot replace a still-unnamed source's live identity.
+pub(crate) fn clear_published_tab_bindings(
+    map: &mut HashMap<(u64, usize), u64>,
+    uid: u64,
+    links: &[sheetcore::xlinks::ExternalBook],
+) {
+    if map.is_empty() { return; }
+    let pending: std::collections::HashSet<_> = links.iter()
+        .filter(|l| pending_tab_target(l))
+        .map(|l| l.index)
+        .collect();
+    map.retain(|&(dep, idx), _| dep != uid || pending.contains(&idx));
+}
+
+impl OpenTabSync {
+    pub(crate) fn note_file_target(&mut self, target: &str, abs: &str) {
+        self.target = target.to_owned();
+        self.abs = Some(abs.to_owned());
+        self.state = None;
+    }
+
+    pub(crate) fn matches_pending_source(
+        &self,
+        source: u64,
+        link: &sheetcore::xlinks::ExternalBook,
+    ) -> bool {
+        self.source_uid == source && self.target == link.target && self.abs == link.abs
+    }
+}
+
 struct WatchLinkMeta {
     link_idx: usize,
     slim: sheetcore::xlinks::ExternalBook,
@@ -386,7 +423,7 @@ pub(crate) fn fill_missing_link_targets(
 ) {
     let trimmed = link.target.trim();
     let needs_target = trimmed.is_empty()
-        || trimmed == "未命名"
+        || matches!(trimmed, "未命名" | "Untitled")
         || (link.part.is_empty() && link.abs.is_none());
     let needs_abs = link.abs.is_none();
     if needs_target || needs_abs {
@@ -510,6 +547,9 @@ pub(crate) fn matching_link_positions_for_source(
             }
             continue;
         }
+        if sheetcore::xlinks::is_untitled_target(link) {
+            continue;
+        }
         if let Some(want_path) =
             candidate_link_path_parts(dep_doc_uid, dep_wb_path, xlink_resolved, link)
         {
@@ -518,8 +558,7 @@ pub(crate) fn matching_link_positions_for_source(
                 continue;
             }
         }
-        if link.abs.is_some()
-            || link.target.contains(['/', '\\'])
+        if !sheetcore::xlinks::admits_filename_search(link)
             || xlink_resolved
                 .get(&(dep_doc_uid, link.index))
                 .is_some_and(Option::is_some)
@@ -561,6 +600,9 @@ fn find_open_tab_for_link_parts(
             return Some(ti);
         }
     }
+    if sheetcore::xlinks::is_untitled_target(link) {
+        return None;
+    }
     if let Some(want_path) = candidate_link_path_parts(doc_uid, wb_path, xlink_resolved, link) {
         if let Some(ti) = tabs.iter().position(|tab| match tab {
             TabSlot::Parked(doc) => doc.core.tasks.open_rx.is_none() && doc
@@ -576,7 +618,7 @@ fn find_open_tab_for_link_parts(
     }
     // An explicit source must never bind to a different open file just because
     // both directories contain a workbook with the same name.
-    if link.abs.is_some() || link.target.contains(['/', '\\'])
+    if !sheetcore::xlinks::admits_filename_search(link)
         || xlink_resolved.get(&(doc_uid, link.index)).is_some_and(Option::is_some)
     {
         return None;
@@ -2091,6 +2133,56 @@ pub(crate) fn poll_auto_xlinks(host: &mut impl DocIoHost, ctx: &egui::Context) {
 #[cfg(test)]
 mod idle_watch_tests {
     use super::*;
+
+    // Exercise exactly one unforced check. A second, real local source proves that
+    // the absence of a cache change is not the result of missing the polling window.
+    #[test]
+    fn one_automatic_watch_pass_ignores_namesake_but_reads_the_other_valid_source() {
+        use crate::test_env::FixtureSheets;
+        let env=crate::test_env::TestEnv::new("m3-link-watch-identity");
+        env.sc("SC_AUTO_SHARE","0");
+        let a=env.path("A");
+        let b=env.path("B");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let other=b.join("prices.xlsx");
+        let original=a.join("prices.xlsx");
+        let valid=b.join("independent.xlsx");
+        write_source_workbook(&original,418.);
+        write_source_workbook(&other,926.);
+        write_source_workbook(&valid,731.);
+        let mut app=crate::SheetApp::new_with_context(&egui::Context::default(),None);
+        app.workspace.show_start=false;
+        app.workspace.has_open_workbook=true;
+        app.app.autosave=false;
+        app.doc.collab.auto_share=false;
+        app.wb.path=Some(b.join("invoice.xlsx"));
+        for (index,name) in [(1usize,"../A/prices.xlsx"),(2usize,"independent.xlsx")] {
+            app.wb.links.push(ExternalBook {
+                index,target:name.into(),sheets:vec!["Sheet1".into()],..Default::default()
+            });
+            app.wb.fixture_sheet_mut(0).set(0,index as u32-1,Cell {
+                value: Value::Empty,formula:Some(format!("=[{index}]Sheet1!A1").into()),
+            });
+        }
+        let filters=sheetcore::xlinks::build_book_filters(&app.wb);
+        let (mut job,_,_)=build_watch_job_and_targets(&mut *app,&filters,None,1).unwrap();
+        assert!(!job.trusted && !job.load_recent_in_bg && job.hints.is_empty());
+        assert_eq!(job.metas.len(),2);
+        // Same bounded age window as the existing idle_watch_tests. Do not alter previous stamps.
+        std::thread::sleep(Duration::from_millis(150));
+        let (record,notify,still_writing)=run_probe_pass(&mut job,false,None).unwrap();
+        assert!(!still_writing);
+        assert!(notify);
+        assert_eq!(record.resolved.get(&1),Some(&None));
+        assert_eq!(record.resolved.get(&2),Some(&Some(valid.clone())));
+        assert_eq!(record.updates.len(),1);
+        let (idx,stamp,(_,values,_))=&record.updates[0];
+        assert_eq!(*idx,2);
+        assert_eq!(stamp.0,valid);
+        assert_eq!(values.get(&(0,0,0)),Some(&Value::Number(731.)));
+    }
+
     use sheetcore::model::{Cell, Value, Workbook};
     use sheetcore::xlinks::ExternalBook;
 

@@ -1532,6 +1532,270 @@ impl SheetApp {
 mod tests {
     use super::*;
 
+    // Small fixtures, real replacement plan. The presentation and the handler must both enforce completeness.
+    fn m309_replaced(path: &std::path::Path, base: Workbook) -> Box<SheetApp> {
+        sheetcore::xlsx::save_atomic(path, &base).unwrap();
+        let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        a.wb = sheetcore::xlsx::load(path).unwrap();
+        a.find.open = true;
+        a.find.tab = 1;
+        a.find.find = "X".into();
+        a.find.replace = "Y".into();
+        a.find.scope = 1;
+        a.find.in_formula = false;
+        a.find.use_wildcards = false;
+        a.find.whole_cell = true;
+        a.find.match_case = false;
+        a.ensure_navigation(false);
+        a.replace_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while a.find_jobs.find_scan.is_some() {
+            a.poll_find_scan();
+            assert!(std::time::Instant::now() < deadline, "replace: {}", a.status);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+        assert!(!a.doc.audit.rev.is_empty(), "need a local revision for a named workbook");
+        a
+    }
+
+    #[test]
+    fn m309_only_complete_revisions_can_revert_at_the_sample_limit() {
+        let env = crate::test_env::TestEnv::new("m309-rev-sample");
+        env.sc("SC_AUTO_SHARE", "0");
+        let lim = sheetcore::revision::MAX_CELLS as u32;
+        for n in [lim - 1, lim, lim + 1] {
+            let path = env.path(&format!("sample-{n}.xlsx"));
+            let mut w = Workbook::new_blank();
+            for r in 0..n {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(
+                    r,
+                    0,
+                    Cell { value: Value::text("X"), formula: None },
+                );
+            }
+            let mut a = m309_replaced(&path, w);
+            let check = |w: &Workbook, text: &str| {
+                for r in 0..n {
+                    assert_eq!(w.sheet(0).value(r, 0), Value::text(text), "row {}", r + 1);
+                }
+            };
+            check(&a.wb, "Y");
+            let idx = a.doc.audit.rev.len() - 1;
+            assert_eq!(a.doc.audit.rev[idx].cells.len(), lim.min(n) as usize);
+            let rows = a.build_operation_rows();
+            assert!(!rows.is_empty(), "sample must stay visible");
+            let clickable = rows.iter().any(|r| r.revert_rev_idx == Some(idx));
+            let before = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            // Also simulate a stale row command after the UI has lost the option.
+            a.revert_revision(idx);
+            if n <= lim {
+                assert!(clickable, "all entries fit exactly");
+                check(&a.wb, "X");
+            } else {
+                assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), before);
+                check(&a.wb, "Y");
+                assert!(!clickable, "truncated sample must be read-only");
+                assert!(a.apply_undo(false), "normal history must still restore every row");
+                check(&a.wb, "X");
+            }
+            let p = env.path(&format!("end-{n}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            check(&sheetcore::xlsx::load(&p).unwrap(), "X");
+        }
+    }
+
+    #[test]
+    fn m309_two_sheet_revision_does_not_revert_a_bystander_at_the_same_address() {
+        let env = crate::test_env::TestEnv::new("m309-rev-sheets");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (r, c, other, ordinary_undo) in
+            [(0, 1, "Y", true), (0, 1, "Y", false), (7, 3, "Y", false), (0, 1, "Z", false)]
+        {
+            let path = env.path(&format!("pair-{r}-{other}-{ordinary_undo}.xlsx"));
+            let mut w = Workbook::new_blank();
+            w.sheets.push(sheetcore::Sheet::new("Other"));
+            for (si, row, col, v) in [(0, 0, 0, "X"), (0, r, c, other), (1, r, c, "X")] {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, si).set(
+                    row,
+                    col,
+                    Cell { value: Value::text(v), formula: None },
+                );
+            }
+            let mut a = m309_replaced(&path, w);
+            let check = |w: &Workbook, v: &str| {
+                assert_eq!(w.sheet(0).value(0, 0), Value::text(v));
+                assert_eq!(w.sheet(0).value(r, c), Value::text(other), "first sheet bystander");
+                assert_eq!(w.sheet(1).value(r, c), Value::text(v), "second sheet target");
+            };
+            check(&a.wb, "Y");
+            if ordinary_undo {
+                assert!(a.apply_undo(false));
+            } else {
+                let idx = a.doc.audit.rev.len() - 1;
+                assert!(a.build_operation_rows().iter().any(|row| row.revert_rev_idx == Some(idx)));
+                a.revert_revision(idx);
+            }
+            check(&a.wb, "X");
+            let out = env.path(&format!("restored-{r}-{other}-{ordinary_undo}.xlsx"));
+            sheetcore::xlsx::save_atomic(&out, &a.wb).unwrap();
+            check(&sheetcore::xlsx::load(&out).unwrap(), "X");
+            if !ordinary_undo {
+                assert!(crate::structural_ops::apply_undo_atomic(&mut *a, false));
+                check(&a.wb, "Y");
+            }
+        }
+    }
+
+    // Additional guard. A real post-edit to the second target must reject the whole revert.
+    #[test]
+    fn m309_late_change_on_second_revision_target_preserves_both_sheets() {
+        let env = crate::test_env::TestEnv::new("m309-rev-batch-conflict");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("conflict.xlsx");
+        let mut w = Workbook::new_blank();
+        w.sheets.push(sheetcore::Sheet::new("Other"));
+        for (si, r, c, v) in [(0, 0, 0, "X"), (0, 7, 3, "Y"), (1, 7, 3, "X")] {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, si).set(
+                r,
+                c,
+                Cell { value: Value::text(v), formula: None },
+            );
+        }
+        let mut a = m309_replaced(&path, w);
+        let idx = a.doc.audit.rev.len() - 1;
+        assert_eq!(a.wb.sheet(1).value(7, 3), Value::text("Y"));
+        a.switch_sheet_view(1);
+        assert_eq!(a.sheet_idx, 1);
+        a.sel = (7, 3);
+        a.sel_end = a.sel;
+        a.begin_edit(Some("Z".into()));
+        assert!(a.commit_edit(None));
+        let before = (a.doc_gen, a.undo.depth(), a.undo.top_undo_id());
+        a.revert_revision(idx);
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("Y"));
+        assert_eq!(a.wb.sheet(0).value(7, 3), Value::text("Y"));
+        assert_eq!(a.wb.sheet(1).value(7, 3), Value::text("Z"));
+        assert_eq!((a.doc_gen, a.undo.depth(), a.undo.top_undo_id()), before);
+    }
+
+    // Two physical B1 entries, two different source values restored by one command,
+    // two later structural operations, and the previous name assigned to a third sheet.
+    // A duplicate display text cannot identify the target.
+    #[test]
+    fn m309_pending_revert_keeps_two_same_addresses_distinct_through_later_structure() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::{structural::Structural, xlsx};
+        let env = crate::test_env::TestEnv::new("m309-pending-join");
+        env.sc("SC_AUTO_SHARE", "0");
+        for changed in [false, true] {
+            let path = env.path(&format!("pending-{changed}.xlsx"));
+            let mut w = Workbook::new_blank();
+            w.fixture_sheet_mut(0).name = "Origin".into();
+            w.sheets.push(sheetcore::Sheet::new("Second"));
+            w.sheets.push(sheetcore::Sheet::new("Decoy"));
+            for (si, row, col, v) in [(0, 0, 1, "X"), (1, 0, 1, "x"), (0, 0, 2, "Y"), (2, 0, 1, "Y")] {
+                w.fixture_sheet_mut(si).set(row, col, Cell { value: Value::text(v), formula: None });
+            }
+            let mut a = m309_replaced(&path, w);
+            let idx = a.doc.audit.rev.len() - 1;
+            assert_eq!(a.doc.audit.rev[idx].cells.len(), 2, "case-insensitive replacement");
+            for si in 0..3 {
+                assert_eq!(a.wb.sheets[si].value(0, 1), Value::text("Y"));
+            }
+            assert!(a.set_sheet_name(0, "Renamed"));
+            assert!(a.set_sheet_name(2, "Origin"));
+            a.apply_local_structural(0, Structural::DeleteCols { at: 0, n: 1 });
+            a.switch_sheet_view(1);
+            a.apply_local_structural(1, Structural::InsertRows { at: 0, n: 1 });
+            let verify = |b: &Workbook, v0: &str, v1: &str| {
+                assert_eq!(b.sheets[0].name, "Renamed");
+                assert_eq!(b.sheets[2].name, "Origin");
+                assert_eq!(b.sheets[0].value(0, 0), Value::text(v0));
+                assert_eq!(b.sheets[0].value(0, 1), Value::text("Y"), "decoy at old B1");
+                assert_eq!(b.sheets[1].value(0, 1), Value::Empty);
+                assert_eq!(b.sheets[1].value(1, 1), Value::text(v1));
+                assert_eq!(b.sheets[2].value(0, 1), Value::text("Y"), "sheet-name reuse");
+            };
+            verify(&a.wb, "Y", "Y");
+            if changed {
+                assert_eq!(a.sheet_idx, 1);
+                crate::audit_history_tests::type_in(&mut a, 1, 1, "Z");
+                verify(&a.wb, "Y", "Z");
+            }
+            let stamp = |a: &SheetApp| {
+                (a.doc_gen, a.undo.depth(), a.undo.top_undo_id(), a.wb.dirty, a.doc.audit.rev.len())
+            };
+            let before = stamp(&a);
+            let visible = a.build_operation_rows().iter().any(|row| row.revert_rev_idx == Some(idx));
+            a.revert_revision(idx);
+            if changed {
+                assert_eq!(stamp(&a), before);
+                verify(&a.wb, "Y", "Z");
+            } else {
+                assert!(visible, "complete two-cell operation");
+                verify(&a.wb, "X", "x");
+                assert!(crate::structural_ops::apply_undo_atomic(&mut *a, false));
+                verify(&a.wb, "Y", "Y");
+                assert!(crate::structural_ops::apply_undo_atomic(&mut *a, true));
+                verify(&a.wb, "X", "x");
+            }
+            let out = env.path(&format!("out-{changed}.xlsx"));
+            xlsx::save_atomic(&out, &a.wb).unwrap();
+            let disk = xlsx::load(&out).unwrap();
+            if changed {
+                verify(&disk, "Y", "Z");
+            } else {
+                verify(&disk, "X", "x");
+            }
+        }
+    }
+
+    // A single surviving target is insufficient for a two-sheet group.
+    #[test]
+    fn m309_deleted_revision_owner_cannot_be_replaced_by_a_sheet_with_the_same_name_and_value() {
+        use crate::test_env::FixtureSheets as _;
+        let env = crate::test_env::TestEnv::new("m309-deleted-owner");
+        env.sc("SC_AUTO_SHARE", "0");
+        let mut w = Workbook::new_blank();
+        w.fixture_sheet_mut(0).name = "Keep".into();
+        w.sheets.push(sheetcore::Sheet::new("Deleted"));
+        w.sheets.push(sheetcore::Sheet::new("Decoy"));
+        for (si, text) in [(0, "X"), (1, "x"), (2, "Y")] {
+            w.fixture_sheet_mut(si).set(0, 1, Cell { value: Value::text(text), formula: None });
+        }
+        let mut a = m309_replaced(&env.path("input.xlsx"), w);
+        let idx = a.doc.audit.rev.len() - 1;
+        assert_eq!(a.doc.audit.rev[idx].cells.len(), 2);
+        let owner = a.wb.sheet(1).identity;
+        let decoy = a.wb.sheet(2).identity;
+        a.delete_sheet_immediate(1);
+        assert_eq!(a.wb.sheets.len(), 2, "{}", a.status);
+        assert_eq!(a.wb.sheet(1).identity, decoy);
+        assert_ne!(owner, decoy);
+        assert!(a.set_sheet_name(1, "Deleted"));
+        assert_eq!(a.doc.audit.rev[idx].cells.len(), 2);
+        let stamp = |a: &SheetApp| (a.doc_gen, a.undo.depth(), a.undo.top_undo_id(), a.wb.dirty);
+        let before = stamp(&a);
+        assert!(!a.build_operation_rows().iter().any(|row| row.revert_rev_idx == Some(idx)));
+        a.revert_revision(idx);
+        assert_eq!(stamp(&a), before);
+        let check = |w: &Workbook| {
+            assert_eq!(w.sheets.len(), 2);
+            assert_eq!(w.sheet(1).name, "Deleted");
+            for si in 0..2 {
+                assert_eq!(w.sheet(si).value(0, 1), Value::text("Y"));
+            }
+        };
+        check(&a.wb);
+        let dst = env.path("after.xlsx");
+        sheetcore::xlsx::save_atomic(&dst, &a.wb).unwrap();
+        check(&sheetcore::xlsx::load(&dst).unwrap());
+    }
+
     #[test]
     fn rendered_text_replacement_roundtrips_the_body_without_its_format_literals() {
         use crate::test_env::FixtureSheets as _;

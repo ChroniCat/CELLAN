@@ -2937,6 +2937,918 @@ fn shared_cse_rejects_an_oversized_array_update_before_editing_either_peer() {
     }
 }
 
+// Full TestEnv loopback acceptance. Adapted from qvonline12mark_peer_equality_b3_tests.rs.txt.
+// Controls first. Each matrix stops at first failure. Do not count the other cases as executed.
+#[cfg(test)]
+mod m308_axis {
+    use super::{Sheet, SheetApp, Workbook, cell_num, cell_text, connect_room, make_app};
+    use crate::test_env::TestEnv;
+    use eframe::egui::{self, Context, Event, Key, Modifiers, Pos2};
+    use sheetcore::{
+        fixups, formula,
+        pivot::Agg,
+        pivot_engine::PivotTableModel,
+        pivot_multi::{AxisField, PivotLayout, PivotSpec2, ShowAs, ValueField},
+        xlsx,
+    };
+    use std::{
+        collections::BTreeSet,
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Merge,
+        Pivot,
+        Range,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Actor {
+        Guest,
+        Host,
+        Single,
+    }
+
+    fn fixture(c: Case) -> Workbook {
+        let mut w = Workbook::new_blank();
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).name = "Data".into();
+        w.sheets.push(Sheet::new("Report"));
+        for r in 0..13 {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(
+                r,
+                7,
+                cell_num(1001. + r as f64),
+            );
+        }
+        match c {
+            Case::Merge => {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(1, 0, cell_num(10.));
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).merge_range(1, 0, 2, 0);
+            }
+            Case::Range => {
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(1, 0, cell_num(10.));
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(2, 0, cell_num(20.));
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(3, 0, cell_num(100.));
+                let mut d1 = cell_num(30.);
+                d1.formula = Some("=SUM(A2:A3)".into());
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(0, 3, d1);
+            }
+            Case::Pivot => {
+                for si in 0..2 {
+                    let s = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, si);
+                    s.set(0, 0, cell_text("Group"));
+                    s.set(0, 1, cell_text("Amount"));
+                    s.set(1, 0, cell_text("A"));
+                    s.set(2, 0, cell_text("B"));
+                    s.set(1, 1, cell_num(10.));
+                    s.set(2, 1, cell_num(20.));
+                }
+                crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 1).set(3, 1, cell_num(30.));
+                let spec = PivotSpec2 {
+                    source: (0, 0, 2, 1),
+                    rows: vec![AxisField::plain(0)],
+                    cols: Vec::new(),
+                    values: vec![ValueField {
+                        col: 1,
+                        agg: Agg::Sum,
+                        label: None,
+                        show_as: ShowAs::Normal,
+                        base: None,
+                    }],
+                    filters: Vec::new(),
+                    layout: PivotLayout::default(),
+                };
+                let mut p = PivotTableModel::new(
+                    "ReportPivot".into(),
+                    "Data".into(),
+                    Some(w.sheets[0].identity),
+                    1,
+                    (0, 0),
+                    spec,
+                );
+                p.rect = (0, 0, 3, 1);
+                p.last_meta.rect = p.rect;
+                w.pivots.push(p);
+            }
+        }
+        w
+    }
+    fn markers(w: &Workbook) -> Vec<u32> {
+        (0..13).map(|r| w.display_cell(0, r, 7).parse::<u32>().unwrap()).collect()
+    }
+    fn state(w: &Workbook, c: Case) -> String {
+        match c {
+            Case::Merge => format!(
+                "merges={} A2range={:?} A2={}",
+                w.sheet(0).merges.len(),
+                w.sheet(0).merge_at(1, 0),
+                w.display_cell(0, 1, 0)
+            ),
+            Case::Range => format!(
+                "A2/3/4/11={:?} D1={:?}:{}",
+                [1, 2, 3, 10].map(|r| w.display_cell(0, r, 0)),
+                w.sheet(0).formula_of(0, 3),
+                w.display_cell(0, 0, 3)
+            ),
+            Case::Pivot => format!(
+                "sourceB1..3={:?} pivots={} source={:?} removed={} ReportB4={}",
+                [0, 1, 2].map(|r| w.display_cell(0, r, 1)),
+                w.pivots.len(),
+                w.pivots.first().map(|p| p.spec.source),
+                w.pivots_removed_parts.len(),
+                w.display_cell(1, 3, 1)
+            ),
+        }
+    }
+    fn xml(path: &Path, c: Case, part: &str) -> String {
+        let s =
+            String::from_utf8(fixups::read_part_file(path, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        match c {
+            Case::Merge => format!("xmlA2:A3={}", s.contains("ref=\"A2:A3\"")),
+            Case::Range => {
+                format!("xmlD1={}", s.split_once("r=\"D1\"").unwrap().1.split_once("</c>").unwrap().0)
+            }
+            Case::Pivot => format!("samePivotPart={}", fixups::read_part_file(path, part).is_some()),
+        }
+    }
+    fn short(s: &str) -> bool {
+        !s.contains(['\\', '/', ':', '\n', '\r']) && s.len() < 244
+    }
+    fn status(a: &SheetApp) -> &str {
+        if short(&a.status) { &a.status } else { "omitted" }
+    }
+
+    struct Client {
+        a: Box<SheetApp>,
+        ctx: Context,
+        time: f64,
+        paint: BTreeSet<String>,
+    }
+    impl Client {
+        fn init(mut a: Box<SheetApp>) -> Self {
+            let ctx = Context::default();
+            crate::install_fonts(&ctx);
+            crate::ui_kit::apply_theme(&ctx);
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.local_history = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            Self { a, ctx, time: 0., paint: Default::default() }
+        }
+        fn frame(&mut self, events: Vec<Event>, mods: Modifiers) {
+            self.time += 0.035;
+            let input = egui::RawInput {
+                events,
+                modifiers: mods,
+                time: Some(self.time),
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1450., 1050.))),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let out = self.ctx.run(input, |ctx| eframe::App::update(&mut *self.a, ctx, &mut frame));
+            let cell = self.a.interaction.last_grid_hit.as_ref().map(|snap| {
+                let (cols, rows) = self.a.view_axes();
+                let pos = snap.rect.min + snap.header + egui::vec2(cols.pos(3), rows.pos(0))
+                    - self.a.doc.view.scroll;
+                egui::Rect::from_min_size(pos, egui::vec2(cols.size(3), rows.size(0)))
+            });
+            fn collect(
+                s: &egui::Shape,
+                clip: egui::Rect,
+                paint: &mut BTreeSet<String>,
+                status: &str,
+                cell: Option<egui::Rect>,
+            ) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        let p = t.galley.rect.translate(t.pos.to_vec2()).center();
+                        let txt = t.galley.text().trim();
+                        if clip.contains(p)
+                            && cell.is_some_and(|r| r.contains(p))
+                            && ["30", "130"].contains(&txt)
+                        {
+                            paint.insert(format!("D1={txt}"));
+                        }
+                        if clip.contains(p)
+                            && short(txt)
+                            && !txt.is_empty()
+                            && (txt == status
+                                || [
+                                    "已把",
+                                    "已移动",
+                                    "已撤销",
+                                    "已保存",
+                                    "已移除",
+                                    "透视表定义",
+                                    "丢失",
+                                    "等待主持人",
+                                    "无法移动",
+                                    "无法撤销",
+                                    "正在保存",
+                                    "正在移动",
+                                    "提交移动",
+                                    "已同步移动",
+                                ]
+                                .iter()
+                                .any(|v| txt.contains(v)))
+                        {
+                            paint.insert(txt.to_string());
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            collect(x, clip, paint, status, cell)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for c in &out.shapes {
+                collect(&c.shape, c.clip_rect, &mut self.paint, status(&self.a), cell);
+            }
+        }
+        fn row(&self, r: u32, part: f32) -> Pos2 {
+            let snap = self.a.interaction.last_grid_hit.as_ref().unwrap();
+            assert_eq!(snap.frozen, (0, 0));
+            let (_, rows) = self.a.view_axes();
+            let pos = egui::pos2(
+                snap.rect.min.x + snap.header.x * 0.5,
+                snap.rect.min.y + snap.header.y + rows.pos(r) + rows.size(r) * part
+                    - self.a.doc.view.scroll.y,
+            );
+            assert!(snap.rect.contains(pos));
+            pos
+        }
+        fn snapshot(&mut self, c: Case) -> String {
+            let paint = std::mem::take(&mut self.paint);
+            format!(
+                "{} depth={:?} dirty={} status={:?} paint={paint:?}",
+                state(&self.a.wb, c),
+                self.a.undo.depth(),
+                self.a.wb.dirty,
+                status(&self.a)
+            )
+        }
+    }
+    struct Trial {
+        actor: Client,
+        peer: Option<Client>,
+        guest: bool,
+    }
+    impl Trial {
+        fn host(&self) -> &SheetApp {
+            if self.guest { &self.peer.as_ref().unwrap().a } else { &self.actor.a }
+        }
+        fn step(&mut self, host_key: bool, events: Vec<Event>, mods: Modifiers) {
+            if host_key && self.guest {
+                self.peer.as_mut().unwrap().frame(events, mods);
+                self.actor.frame(vec![], Modifiers::NONE);
+            } else {
+                self.actor.frame(events, mods);
+                if let Some(other) = &mut self.peer {
+                    other.frame(vec![], Modifiers::NONE);
+                }
+            }
+        }
+        fn idle(&mut self) {
+            self.step(false, vec![], Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        fn stable(&mut self, ids: &[u32]) -> bool {
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut n = 0;
+            while Instant::now() < until {
+                self.idle();
+                let ready = std::iter::once(&self.actor).chain(self.peer.iter()).all(|x| {
+                    let a = &x.a;
+                    (if self.peer.is_some() {
+                        a.net.as_ref().is_some_and(|net| !net.pending_structure())
+                            && a.doc.collab.joined_doc
+                            && !a.doc.collab.in_snapshot
+                    } else {
+                        a.net.is_none()
+                    }) && !a.tasks.recalc_pending()
+                        && !a.has_pending_save()
+                        && markers(&a.wb) == ids
+                });
+                if ready {
+                    n += 1;
+                } else {
+                    n = 0;
+                }
+                if n >= 6 {
+                    return true;
+                }
+            }
+            false
+        }
+        fn ptr(&mut self, pos: Pos2, pressed: Option<bool>, mods: Modifiers) {
+            let mut ev = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                ev.push(Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: mods,
+                });
+            }
+            self.step(false, ev, mods);
+        }
+        fn key(&mut self, key: Key) -> bool {
+            let mods = Modifiers { ctrl: true, command: true, ..Default::default() };
+            let mut saving = false;
+            for pressed in [true, false] {
+                self.step(
+                    key == Key::S,
+                    vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods }],
+                    mods,
+                );
+                saving |= self.host().has_pending_save();
+            }
+            saving
+        }
+        fn stamp(&mut self, tag: &str) {
+            let snap = self.actor.a.interaction.last_grid_hit.as_ref().unwrap();
+            let (cols, rows) = self.actor.a.view_axes();
+            let p = snap.rect.min
+                + snap.header
+                + egui::vec2(cols.pos(9) + cols.size(9) * 0.5, rows.pos(15) + rows.size(15) * 0.5)
+                - self.actor.a.doc.view.scroll;
+            assert!(snap.rect.contains(p));
+            assert_eq!(self.actor.a.wb.display_cell(0, 15, 9), "");
+            self.ptr(p, None, Modifiers::NONE);
+            for down in [true, false] {
+                self.ptr(p, Some(down), Modifiers::NONE);
+            }
+            assert_eq!(self.actor.a.sel_rect(), (15, 9, 15, 9));
+            self.step(false, vec![Event::Text("2027".into())], Modifiers::NONE);
+            for _ in 0..12 {
+                self.idle();
+            }
+            for pressed in [true, false] {
+                self.step(
+                    false,
+                    vec![Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    Modifiers::NONE,
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                self.idle();
+                if std::iter::once(&self.actor)
+                    .chain(self.peer.iter())
+                    .all(|x| x.a.wb.display_cell(0, 15, 9) == "2027")
+                {
+                    println!("m308_axis: {tag} typed J16=2027 at {p:?} all endpoints");
+                    return;
+                }
+            }
+            panic!("{tag} no J16 marker status={}", status(&self.actor.a));
+        }
+        fn drag(&mut self, tag: &str, from: u32, n: u32, before: u32) {
+            let p = self.actor.row(from, 0.5);
+            self.ptr(p, None, Modifiers::NONE);
+            self.ptr(p, Some(true), Modifiers::NONE);
+            let end = self.actor.row(from + n - 1, 0.5);
+            if n > 1 {
+                self.ptr(end, None, Modifiers::NONE);
+            }
+            self.ptr(end, Some(false), Modifiers::NONE);
+            for _ in 0..12 {
+                self.idle();
+            }
+            let rect = self.actor.a.sel_rect();
+            let start = self.actor.row(from, 0.5);
+            let to = self.actor.row(before, 0.25);
+            self.ptr(start, None, Modifiers::SHIFT);
+            self.ptr(start, Some(true), Modifiers::SHIFT);
+            let armed = self.actor.a.interaction.header_move;
+            self.ptr(start + (to - start) * 0.45, None, Modifiers::SHIFT);
+            let mid = self.actor.a.interaction.header_move;
+            self.ptr(to, None, Modifiers::SHIFT);
+            self.ptr(to, Some(false), Modifiers::SHIFT);
+            println!(
+                "m308_axis: {tag} header {p:?}..{end:?} selected={rect:?} shift={start:?} -> {to:?} armed={armed:?} mid={mid:?}"
+            );
+        }
+        fn report(&mut self, tag: &str, c: Case, phase: &str, stable: bool) {
+            let a = self.actor.snapshot(c);
+            let b = self.peer.as_mut().map(|x| x.snapshot(c)).unwrap_or_else(|| "-".into());
+            println!(
+                "m308_axis: {tag} {phase} stable={stable} H={:?} actor {a} | peer {b}",
+                markers(&self.actor.a.wb)
+            );
+        }
+    }
+
+    fn restored(w: &Workbook, c: Case) {
+        let s = w.sheet(0);
+        match c {
+            Case::Merge => {
+                assert_eq!(s.merge_at(1, 0), Some((1, 0, 2, 0)));
+                assert_eq!(s.merges.len(), 1);
+                assert_eq!(w.display_cell(0, 1, 0), "10");
+            }
+            Case::Range => {
+                assert_eq!(s.formula_of(0, 3), Some("=SUM(A2:A3)"));
+                assert_eq!(w.display_cell(0, 0, 3), "30");
+                assert_eq!([1, 2, 3].map(|r| w.display_cell(0, r, 0)), ["10", "20", "100"]);
+            }
+            Case::Pivot => {
+                assert_eq!(w.pivots.len(), 1, "report text does not prove the definition survived");
+                let p = &w.pivots[0];
+                assert_eq!(p.spec.source, (0, 0, 2, 1));
+                assert_eq!(p.target_sheet, 1);
+                assert_eq!([1, 2].map(|r| w.display_cell(0, r, 1)), ["10", "20"]);
+                assert_eq!(w.display_cell(1, 3, 1), "30");
+            }
+        }
+    }
+
+    fn run(c: Case, actor: Actor, whole: bool) {
+        let env = TestEnv::new("m308_axis");
+        env.sc("SC_AUTO_SHARE", "0");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        assert!(!sheetcore::office_compat::enabled());
+        for k in ["TEMP", "TMP", "LOCALAPPDATA"] {
+            assert!(std::path::PathBuf::from(std::env::var_os(k).unwrap()).starts_with(env.root()));
+        }
+        let tag = format!("{c:?} {actor:?} {}", if whole { "whole" } else { "partial" });
+        let path = env.path("axis.xlsx");
+        xlsx::save_atomic(&path, &fixture(c)).unwrap();
+        let orig = std::fs::read(&path).unwrap();
+        let seed = xlsx::load(&path).unwrap();
+        assert_eq!(seed.path.as_ref(), Some(&path));
+        let part =
+            if c == Case::Pivot { seed.pivots[0].imported_part.clone().unwrap() } else { String::new() };
+        restored(&seed, c);
+        let before = markers(&seed);
+        let (from, n, drop) = match (c == Case::Pivot, whole) {
+            (true, false) => (1, 1, 5),
+            (true, true) => (0, 3, 7),
+            (false, false) => (2, 1, 11),
+            (false, true) => (1, 2, 12),
+        };
+        let mut moved = before.clone();
+        let picked = moved.drain(from..from + n).collect::<Vec<_>>();
+        moved.splice(drop - n..drop - n, picked);
+        let (driver, peer) = if actor == Actor::Single {
+            (make_app(seed, "Solo"), None)
+        } else {
+            let (h, g, _) = connect_room(seed, "axis.xlsx", Some(path.clone()));
+            if actor == Actor::Guest { (g, Some(h)) } else { (h, Some(g)) }
+        };
+        let mut t = Trial {
+            actor: Client::init(driver),
+            peer: peer.map(Client::init),
+            guest: actor == Actor::Guest,
+        };
+        let ok = t.stable(&before);
+        t.report(&tag, c, &format!("initial {}", xml(&path, c, &part)), ok);
+        assert!(ok);
+        t.stamp(&tag);
+        assert!(t.stable(&before));
+        t.drag(&tag, from as u32, n as u32, drop as u32);
+        let ok = t.stable(&moved);
+        t.report(&tag, c, "move", ok);
+        assert!(ok);
+        t.key(Key::Z);
+        let ok = t.stable(&before);
+        t.report(&tag, c, "Ctrl+Z", ok);
+        assert!(ok);
+        assert_eq!(t.host().wb.path.as_ref(), Some(&path));
+        // Give any automatic pivot refresh time before the ordinary save.
+        let timeout = Instant::now() + Duration::from_millis(820);
+        while Instant::now() < timeout {
+            t.idle();
+        }
+        assert!(t.stable(&before));
+        let unchanged_before = std::fs::read(&path).unwrap() == orig;
+        let pending = t.key(Key::S);
+        let idle = t.stable(&before);
+        t.report(&tag, c, &format!("host Ctrl+S preBytesSame={unchanged_before} pending={pending}"), idle);
+        assert!(idle);
+        let same_path = t.host().wb.path.as_ref() == Some(&path);
+        let changed = std::fs::read(&path).unwrap() != orig;
+        let mut w = xlsx::load(&path).unwrap();
+        let j = w.display_cell(0, 15, 9);
+        assert!(unchanged_before && same_path && changed && j == "2027");
+        let read = state(&w, c);
+        let disk = w.clone(); // 13 rows, assertion only.
+        let rows = markers(&w) == before;
+        formula::recalc_all_force(&mut w); // Separate reloaded workbook only.
+        println!(
+            "m308_axis: {tag} samePath={same_path} changed={changed} diskJ16={j} rowsRestored={rows} {} reopened={read} forced={}",
+            xml(&path, c, &part),
+            state(&w, c)
+        );
+        assert!(rows);
+        // Force the same red assertions on both endpoints and the actual saved workbook.
+        // Remember J16 prevents an unchanged pre-move file from being accepted.
+        for x in std::iter::once(&t.actor).chain(t.peer.iter()) {
+            assert_eq!(x.a.wb.display_cell(0, 15, 9), "2027");
+            restored(&x.a.wb, c);
+        }
+        restored(&disk, c);
+        restored(&w, c);
+        if c == Case::Range {
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(3, 0, cell_num(999.));
+            formula::recalc_all_force(&mut w);
+            assert_eq!(w.display_cell(0, 0, 3), "30");
+        }
+        if c == Case::Pivot {
+            // Recalculate from the restored definition and fresh source values.
+            // A static report retaining the old total cannot pass.
+            crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(2, 1, cell_num(37.));
+            let model = &w.pivots[0];
+            assert_eq!(model.source_sheet, w.sheet(0).name);
+            let calc = sheetcore::pivot_engine::compute_table(w.sheet(0), model);
+            calc.check_capacity().unwrap();
+            assert_eq!(calc.grid.rows.last().and_then(|r| r.last()), Some(&sheetcore::Value::Number(47.)));
+        }
+        if t.peer.is_some() {
+            t.actor.a.leave_session();
+        }
+        if let Some(mut p) = t.peer.take() {
+            p.a.leave_session();
+        }
+    }
+    fn matrix(c: Case) {
+        for a in [Actor::Single, Actor::Host, Actor::Guest] {
+            for whole in [true, false] {
+                run(c, a, whole);
+            }
+        }
+    }
+    #[test]
+    fn m308_axis_restore_merge() {
+        matrix(Case::Merge)
+    }
+    #[test]
+    fn m308_axis_restore_pivot() {
+        matrix(Case::Pivot)
+    }
+    #[test]
+    fn m308_axis_restore_range() {
+        matrix(Case::Range)
+    }
+}
+
+// #337. Requires the shared m309_wait_pair helper below, also used by 09-H06-axis.
+// It flushes outbound edits as well as consuming the actor's find scan.
+fn m309_wait_pair(
+    h: &mut SheetApp,
+    g: &mut SheetApp,
+    label: &str,
+    mut ready: impl FnMut(&SheetApp, &SheetApp) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut calm = 0;
+    loop {
+        for a in [&mut *h, &mut *g] {
+            a.drain_collab_outbox_frame();
+            a.poll_net();
+            a.poll_save();
+            a.poll_audit_async();
+        }
+        let settled = [&*h, &*g].iter().all(|a| {
+            a.doc.collab.joined_doc
+                && !a.doc.collab.in_snapshot
+                && a.net.as_ref().is_some_and(|n| !n.pending_structure())
+                && a.doc.collab.outbox.is_empty()
+                && !a.has_pending_save()
+        });
+        if settled && ready(h, g) {
+            calm += 1;
+        } else {
+            calm = 0;
+        }
+        if calm >= 8 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{label}: host={} guest={}", h.status, g.status);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn m309_replace_case(size: u32, cse: bool, compete: bool) {
+    let env = crate::test_env::TestEnv::new("m309-replace-atomic");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let mut w = Workbook::new_blank();
+    w.path = Some(env.path("report.xlsx"));
+    w.sheets.push(Sheet::new("Other"));
+    crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0).set(
+        0,
+        0,
+        Cell { formula: Some("=\"old\"".into()), value: Value::text("old") },
+    );
+    if cse {
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0)
+            .arrays
+            .push((CellRef::new(0, 0), (0, 0, 0, 0)));
+    }
+    for r in 0..size {
+        crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 1).set(r, 0, cell_text("old"));
+    }
+    let (mut host, mut guest, _) = connect_room(w, "report.xlsx", None);
+    let check_block = |a: &SheetApp, s: &str| {
+        let target = Value::text(s);
+        assert_eq!(a.wb.sheets.len(), 2);
+        for r in 0..size {
+            assert_eq!(a.wb.sheet(1).value(r, 0), target, "Other!A{}", r + 1);
+        }
+    };
+    for a in [&*host, &*guest] {
+        check_block(a, "old");
+        assert_eq!(a.wb.sheet(0).arrays.len(), cse as usize);
+    }
+    host.find.open = true;
+    host.find.tab = 1;
+    host.find.scope = 1;
+    host.find.find = "old".into();
+    host.find.replace = "new".into();
+    host.find.whole_cell = true;
+    host.find.in_formula = false;
+    host.find.use_wildcards = false;
+    host.find.replace_formula_results = true;
+    host.replace_all();
+    let mut confirmed = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while host.find_jobs.find_scan.is_some() {
+        if let Some(scan) = host.find_jobs.find_scan.as_mut() {
+            if let Some((hits, impact)) = scan.formula_review() {
+                assert_eq!((hits, impact.count), (size as usize + 1, 1));
+                confirmed = true;
+                scan.confirm_formula_review();
+            }
+        }
+        host.poll_find_scan();
+        for a in [&mut *host, &mut *guest] {
+            a.drain_collab_outbox_frame();
+            a.poll_net();
+        }
+        assert!(Instant::now() < deadline, "replace pending: {}", host.status);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    m309_wait_pair(&mut host, &mut guest, "replacement reaches both peers", |h, g| {
+        [h, g].iter().all(|a| {
+            a.wb.sheet(1).value(size - 1, 0) == Value::text("new")
+                && a.wb.sheet(0).value(0, 0) == Value::text("new")
+                && a.wb.sheet(0).arrays.is_empty()
+        })
+    });
+    assert!(confirmed, "formula-to-literal preview must have been accepted");
+    for a in [&*host, &*guest] {
+        check_block(a, "new");
+    }
+    assert_eq!(host.undo.depth(), (1, 0));
+    if compete {
+        guest.sel = (0, 0);
+        guest.sel_end = guest.sel;
+        guest.begin_edit(Some("other".into()));
+        assert!(guest.commit_edit(None));
+        m309_wait_pair(&mut host, &mut guest, "first sheet conflict", |h, g| {
+            [h, g].iter().all(|a| a.wb.sheet(0).value(0, 0) == Value::text("other"))
+        });
+    }
+    let stamp = |a: &SheetApp| (a.doc_gen, a.undo.depth(), a.wb.dirty, a.undo.top_undo_id());
+    let before = [stamp(&host), stamp(&guest)];
+    let ok = host.apply_undo(false);
+    let reject = cse && compete;
+    // apply_undo also returns false for an allowed partial skip of a normal cell.
+    assert_eq!(ok, !compete, "{}", host.status);
+    m309_wait_pair(&mut host, &mut guest, "undo drained", |_, g| {
+        reject || g.wb.sheet(1).value(size - 1, 0) == Value::text("old")
+    });
+    for a in [&*host, &*guest] {
+        check_block(a, if reject { "new" } else { "old" });
+        let s = a.wb.sheet(0);
+        assert_eq!(s.value(0, 0), Value::text(if compete { "other" } else { "old" }));
+        assert_eq!(s.arrays.len(), (cse && !compete) as usize);
+        assert_eq!(s.formula_of(0, 0).is_some(), !compete);
+    }
+    if reject {
+        assert_eq!([stamp(&host), stamp(&guest)], before);
+        assert_eq!(host.undo.depth(), (1, 0));
+    } else {
+        assert_eq!(host.undo.depth(), (0, 1));
+    }
+    guest.leave_session();
+    host.leave_session();
+}
+
+#[test]
+fn m309_replace_cow_refusal_does_not_revert_an_extra_sheet() {
+    let t = sheetcore::undo::COW_BATCH_THRESHOLD as u32;
+    // +1 on the first sheet. The last two sizes enter the CoW path; e-2/e-1 straddle async staging.
+    let e = crate::find_navigation::ASYNC_REPLACE_THRESHOLD as u32;
+    for n in [4, e - 2, e - 1, t - 1, t, t + 6] {
+        m309_replace_case(n, true, true);
+    }
+}
+
+#[test]
+fn m309_replace_allows_plain_skips_and_clean_array_undo() {
+    let t = sheetcore::undo::COW_BATCH_THRESHOLD as u32;
+    m309_replace_case(t, true, false);
+    m309_replace_case(t, false, true);
+}
+
+// #662 and #685. Only synthetic loopback clients. One helper for waiting and state checks.
+fn m309_structural_redo(sub: bool, mode: &str) {
+    use sheetcore::{sync::SheetMetaKind, xlsx};
+    let env = crate::test_env::TestEnv::new("m309-redo-slice");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    let name = format!("redo-{sub}-{mode}.xlsx");
+    let path = env.path(&name);
+    let mut w = Workbook::new_blank();
+    let sh = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut w, 0);
+    sh.set(0, 0, cell_text("Dept"));
+    sh.set(0, 1, cell_text("Amt"));
+    for (r, label, n) in [(1, "North", 20.), (2, "North", 15.), (3, "South", 75.), (4, "West", 80.)] {
+        sh.set(r, 0, cell_text(label));
+        sh.set(r, 1, cell_num(n));
+    }
+    sh.set(9, 0, cell_text("Last"));
+    if !sub && matches!(mode, "old-note" | "same-note") {
+        sh.notes.insert(
+            CellRef::new(2, 1),
+            sheetcore::notes::Note { r: 2, c: 1, text: "first".into(), author: "H".into() },
+        );
+        sh.notes_dirty = true;
+    }
+    xlsx::save_atomic(&path, &w).unwrap();
+    let (mut h, mut g, port) = connect_room(xlsx::load(&path).unwrap(), &name, Some(path.clone()));
+    let before_delete = |w: &Workbook| {
+        let s = w.sheet(0);
+        if sub {
+            s.value(3, 1) == Value::Number(35.) && s.formula_of(3, 1).is_some()
+        } else {
+            s.value(2, 1) == Value::Number(15.)
+        }
+    };
+    let deleted = |w: &Workbook| w.sheet(0).value(if sub { 3 } else { 2 }, 1) == Value::Number(75.);
+    if sub {
+        h.subtotal_run_opts("A1:B4", "A", "B", SubFn::Sum, SubtotalOpts::default()).unwrap();
+        m309_wait_pair(&mut h, &mut g, "subtotal", |a, b| before_delete(&a.wb) && before_delete(&b.wb));
+        if mode == "same-note" {
+            assert!(h.set_comment_cell(0, 3, 3, "first", Some("H"), false).unwrap());
+            m309_wait_pair(&mut h, &mut g, "prior comment", |a, b| {
+                [a, b].iter().all(|p| {
+                    p.wb.sheet(0).notes.get(&CellRef::new(3, 3)).is_some_and(|n| n.text == "first")
+                })
+            });
+        }
+        h.subtotal_remove("A1:B7").unwrap();
+    } else {
+        h.structural(Structural::DeleteRows { at: 2, n: 1 });
+    }
+    m309_wait_pair(&mut h, &mut g, "delete", |a, b| deleted(&a.wb) && deleted(&b.wb));
+    h.do_undo(false);
+    m309_wait_pair(&mut h, &mut g, "first undo", |a, b| before_delete(&a.wb) && before_delete(&b.wb));
+    let expected_depth = if sub { (1 + usize::from(mode == "same-note"), 1) } else { (0, 1) };
+    assert_eq!(h.undo.depth(), expected_depth);
+    let (row, col) = if mode == "outside" {
+        (1, 3)
+    } else if sub {
+        (3, 3)
+    } else {
+        (2, 1)
+    };
+    let amount = if sub { 871. } else { 717. };
+    let note_at = |w: &Workbook| w.sheet(0).notes.get(&CellRef::new(row, col)).map(|v| v.text.clone());
+    if matches!(mode, "old-note" | "same-note") {
+        for a in [&*h, &*g] {
+            assert_eq!(note_at(&a.wb).as_deref(), Some("first"));
+        }
+    }
+    match mode {
+        "note" | "old-note" | "outside" => {
+            assert!(g.set_comment_cell(0, row, col, "important", Some("Guest"), false).unwrap());
+        }
+        "number" => {
+            g.sel = (row, col);
+            g.sel_end = g.sel;
+            g.begin_edit(Some(if sub { "871".into() } else { "717".into() }));
+            assert!(g.commit_edit(None), "{}", g.status);
+        }
+        "link" => {
+            // Same metadata commit as the link dialog. This is an inert local cell location.
+            let target = "#Sheet1!A1".to_string();
+            let new = sheetcore::hyperlinks::Hyperlink::retarget(None, &target, "Docs".into());
+            let sheet = crate::test_env::FixtureSheets::fixture_sheet_mut(&mut g.wb, 0);
+            sheet.hyperlinks.insert((row, col), new.clone());
+            sheet.hyperlinks_dirty = true;
+            let _ = g.commit_meta_tx(
+                "插入超链接",
+                (0, row, col),
+                sheetcore::undo::MetaEdit {
+                    sheet: 0,
+                    hyperlinks: vec![((row, col), None, Some(new))],
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                vec![(
+                    0,
+                    SheetMetaKind::Hyperlink { row, col, target: Some(target), tooltip: "Docs".into() },
+                )],
+            );
+        }
+        "clean" | "same-note" => {}
+        _ => unreachable!(),
+    }
+    let observed = |w: &Workbook| {
+        let s = w.sheet(0);
+        match mode {
+            "clean" => true,
+            "same-note" => {
+                if deleted(w) {
+                    note_at(w).is_none()
+                } else {
+                    note_at(w).as_deref() == Some("first")
+                }
+            }
+            "number" => s.value(row, col) == Value::Number(amount),
+            "link" => s
+                .hyperlinks
+                .get(&(row, col))
+                .is_some_and(|l| l.location.trim_start_matches('#') == "Sheet1!A1"),
+            _ => note_at(w).as_deref() == Some("important"),
+        }
+    };
+    m309_wait_pair(&mut h, &mut g, "concurrent edit", |a, b| observed(&a.wb) && observed(&b.wb));
+    let stamp = |a: &SheetApp| (a.undo.depth(), a.undo.top_undo_id(), a.doc_gen, a.wb.dirty);
+    let history = [stamp(&h), stamp(&g)];
+    let allow = matches!(mode, "outside" | "clean" | "same-note");
+    assert!(h.undo.peek_room_tx_patch(true).is_some());
+    let eligible = h.undo.room_shift_history_matches(&h.wb, true, false);
+    h.do_undo(true);
+    m309_wait_pair(&mut h, &mut g, "redo drained", |a, b| !allow || deleted(&a.wb) && deleted(&b.wb));
+    assert_eq!(eligible, allow, "history guard on {mode}");
+    if allow {
+        for a in [&*h, &*g] {
+            assert!(deleted(&a.wb) && observed(&a.wb));
+        }
+        h.do_undo(false);
+        m309_wait_pair(&mut h, &mut g, "undo after redo", |a, b| {
+            before_delete(&a.wb) && before_delete(&b.wb)
+        });
+    } else {
+        // No second undo on rejection; for subtotal that would target an earlier action.
+        assert_eq!([stamp(&h), stamp(&g)], history, "{mode}: {}", h.status);
+    }
+    let check = |w: &Workbook| {
+        assert!(observed(w), "{mode} on {row}/{col}");
+        if mode == "number" && !sub {
+            assert_eq!(w.sheet(0).value(3, 1), Value::Number(75.));
+        } else {
+            assert!(before_delete(w));
+        }
+    };
+    assert_eq!(h.undo.depth(), expected_depth);
+    check(&h.wb);
+    check(&g.wb);
+    if matches!(mode, "link" | "note" | "same-note") {
+        let mut late = join_late_current(port, &name, 4, "Late", &mut h);
+        check(&late.wb);
+        late.leave_session();
+    }
+    h.save(false);
+    m309_wait_pair(&mut h, &mut g, "save", |a, _| !a.wb.dirty);
+    let mut disk = xlsx::load(&path).unwrap();
+    check(&disk);
+    sheetcore::formula::recalc_all_force(&mut disk);
+    check(&disk);
+    g.leave_session();
+    h.leave_session();
+}
+
+#[test]
+fn m309_delete_redo_checks_both_old_and_new_notes() {
+    for mode in ["clean", "same-note", "number", "outside", "note", "old-note"] {
+        m309_structural_redo(false, mode);
+    }
+}
+#[test]
+fn m309_delete_redo_rechecks_the_member_link_and_late_snapshot() {
+    m309_structural_redo(false, "link");
+}
+#[test]
+fn m309_subtotal_redo_compares_the_deleted_row_beyond_the_result_columns() {
+    for mode in ["clean", "same-note", "outside", "number", "note"] {
+        m309_structural_redo(true, mode);
+    }
+}
+
 // TEST-ONLY. At file scope near connect_room in collaboration/peer_equality_b3_tests.rs.
 // Uses a fresh synthetic workbook and the existing room helper on 127.0.0.1.
 #[test]
@@ -3046,4 +3958,92 @@ fn comments_fan_in_roundtrips_the_preexisting_anchor_through_one_room_undo() {
         host.leave_session();
         guest.leave_session();
     }
+}
+
+fn transferred_self_reference(room: bool, copy: bool, title: &str) {
+    use crate::doc_session::TabSlot;
+    use crate::test_env::{FixtureSheets, TestEnv};
+    use sheetcore::{formula::recalc_all_force, xlsx};
+    let env = TestEnv::new("m3-self-reference");
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut dst = Workbook::new_blank();
+    dst.fixture_sheet_mut(0).name = title.into();
+    dst.fixture_sheet_mut(0).set(0, 0, cell_num(99.));
+    let mut src = Workbook::new_blank();
+    let name = if title == "Ledger" { title.into() } else { format!("'{}'", title.replace('\'', "''")) };
+    let original_formula = format!("={name}!A1");
+    let sheet = src.fixture_sheet_mut(0);
+    sheet.name = title.into();
+    sheet.set(0, 0, cell_num(1.));
+    sheet.set(0, 1, cell_formula(&original_formula));
+    sheet.set(0, 2, cell_formula("=\"Ledger!A1\""));
+    src.sheets.push(Sheet::new("Keep"));
+    recalc_all_force(&mut src);
+    assert_eq!(src.sheet(0).value(0,1), Value::Number(1.));
+    let mut a = make_app(src, "Mover");
+    let (mut host, mut target) = if room {
+        let (h, g, _) = connect_room(dst, "Target.xlsx", None);
+        (Some(h), g)
+    } else {
+        (None, make_app(dst, "Target"))
+    };
+    a.workspace.tabs.push(TabSlot::Parked(target.park_current()));
+    let slot = a.workspace.tabs.len() - 1;
+    assert!(crate::structural_ops::transfer_sheet_to_workbook(&mut *a, 0, slot, copy), "{}", a.status);
+    if let Some(h) = &mut host {
+        assert_eq!(a.wb.sheets.len(), 2);
+        poll_until(&mut [h, &mut a], 10000, "renamed transfer", |p| {
+            p[0].wb.sheets.len() == 2 && matches!(&p[1].workspace.tabs[slot],
+                TabSlot::Parked(t) if t.core.wb.sheets.len() == 2 && t.state.collab.pending_transfer_move.is_none())
+        });
+    }
+    assert_eq!(a.wb.sheets.len(), if copy { 2 } else { 1 });
+    if copy {
+        assert_eq!(a.wb.sheet(0).formula_of(0,1), Some(original_formula.as_str()));
+    } else {
+        assert_eq!(a.wb.sheet(0).name, "Keep");
+    }
+    let verify = |w: &Workbook| {
+        assert_eq!(w.sheets.len(), 2);
+        assert_eq!(w.sheet(0).value(0,0), Value::Number(99.));
+        let placed = w.sheet(1);
+        assert_eq!(placed.name, format!("{title} (2)"));
+        assert_eq!(placed.value(0,0), Value::Number(1.));
+        assert_eq!(placed.value(0,1), Value::Number(1.));
+        assert!(placed.formula_of(0,1).is_some());
+        assert_eq!(placed.value(0,2), Value::text("Ledger!A1"));
+    };
+    let inspect = |role: &str, w: &Workbook| {
+        let mut independent = w.clone();
+        recalc_all_force(&mut independent);
+        let path = env.path(&format!("saved-{role}.xlsx"));
+        xlsx::save_atomic(&path, &independent).unwrap();
+        let mut restored = xlsx::load(&path).unwrap();
+        verify(&independent);
+        verify(&restored);
+        recalc_all_force(&mut restored);
+        verify(&restored);
+        restored.fixture_sheet_mut(1).set(0,0,cell_num(73.));
+        recalc_all_force(&mut restored);
+        assert_eq!(restored.sheet(1).value(0,1), Value::Number(73.));
+        assert_eq!(restored.sheet(0).value(0,0), Value::Number(99.));
+    };
+    let TabSlot::Parked(t) = &a.workspace.tabs[slot] else { panic!() };
+    inspect("target", &t.core.wb);
+    if let Some(h) = host { inspect("peer", &h.wb); }
+}
+
+#[test]
+fn cross_book_transfer_renames_self_without_retargeting_a_string_literal() {
+    for copy in [false, true] {
+        for title in ["Ledger", "Q1 O'Brien"] {
+            transferred_self_reference(false, copy, title);
+        }
+    }
+}
+
+#[test]
+fn parked_room_transfer_commits_renamed_self_before_clearing_source() {
+    for copy in [false, true] { transferred_self_reference(true, copy, "Ledger"); }
 }

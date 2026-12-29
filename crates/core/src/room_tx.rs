@@ -251,10 +251,9 @@ impl DefinedNamesPatch {
 /// Portable room transaction patch for whole-row/whole-column contiguous block
 /// moves (`move_rows_wb` / `move_cols_wb`).
 ///
-/// Works for million-row sheets in `O(occupied_in_band)` with zero 200k wire
-/// entry cap because host and replicas apply the exact same bijective
-/// permutation (`AxisMove`) across `Workbook`, `Peer`, and `LockTable`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The coordinate permutation itself is independent of a cell count cap.
+/// Version 2 bounds only the irreversible observer and metadata repairs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AxisPermutePatch {
     pub sheet: usize,
     pub sheet_names: Vec<(usize, String)>,
@@ -266,6 +265,8 @@ pub struct AxisPermutePatch {
     pub n: u32,
     /// Final 0-based starting row/column of the moved block `[at, at + n)` (`at != from`).
     pub at: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inverse_loss: Option<Arc<crate::axis_structural_sync::PortableStructuralUndoDelta>>,
 }
 
 impl AxisPermutePatch {
@@ -293,7 +294,15 @@ impl AxisPermutePatch {
             from,
             n,
             at,
+            inverse_loss: crate::axis_structural_sync::PortableStructuralUndoDelta::capture_axis_inverse(
+                wb, sheet, AxisMove { axis, from, n, at },
+            ).ok()?,
         };
+        if patch.inverse_loss.is_some() && !crate::axis_structural_sync::json_fits_limit(
+            &patch, crate::sync::MAX_ROOM_TX_WIRE_JSON_BYTES,
+        ) {
+            return None;
+        }
         patch.can_install(wb).then_some(patch)
     }
 
@@ -339,6 +348,8 @@ impl AxisPermutePatch {
         Self {
             from: self.at,
             at: self.from,
+            // Geometry only. To replay history keep the original patch and pass forward=false.
+            inverse_loss: None,
             ..self.clone()
         }
     }
@@ -383,6 +394,7 @@ impl AxisPermutePatch {
             && self.from != self.at
             && self.from.checked_add(self.n).is_some_and(|e| e <= limit)
             && self.at.checked_add(self.n).is_some_and(|e| e <= limit)
+            && self.valid_repairs()
             && valid_sheet_name_table(&self.sheet_names)
             && self.sheet_names.iter().any(|(i, _)| *i == self.sheet)
     }
@@ -397,19 +409,67 @@ impl AxisPermutePatch {
                 .all(|(i, name)| wb.sheets.get(*i).is_some_and(|s| s.name == *name))
     }
 
+    /// The host recomputes the full set of irreversible changes. An omitted
+    /// v2 payload from a v1 sender is valid only for a lossless permutation.
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
-        self.matches(wb, true).then(|| self.clone())
+        if !self.can_install(wb) { return None; }
+        let current = Self::prepare(wb, self.sheet, self.axis(), self.from, self.n, self.at)?;
+        let equivalent = match (&self.inverse_loss, &current.inverse_loss) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_axis_repair(b),
+            _ => false,
+        };
+        equivalent.then_some(current)
+    }
+
+    pub fn formula_repairs(&self) -> &[crate::axis_structural_sync::FormulaGuard] {
+        self.inverse_loss.as_ref().map_or(&[], |p| p.formula_guards.as_slice())
+    }
+
+    pub fn inverse_merges(&self) -> &[((u32, u32, u32, u32), bool)] {
+        self.inverse_loss.as_ref().map_or(&[], |p| p.merge_deltas.as_slice())
     }
 
     pub fn matches(&self, wb: &Workbook, forward: bool) -> bool {
-        self.can_install(wb)
-            && self
-                .effective_transform(forward)
-                .is_some_and(|tx| tx.preflight(wb).is_ok())
+        if forward { return self.canonical_forward(wb).is_some(); }
+        self.matches_replica(wb, false)
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
-        self.matches(wb, forward)
+        self.can_install(wb)
+            && self.effective_transform(forward).is_some_and(|tx| tx.preflight(wb).is_ok())
+            && self.repairs_match(wb, forward)
+    }
+
+    fn repairs_match(&self, wb: &Workbook, forward: bool) -> bool {
+        self.inverse_loss.as_ref().is_none_or(|loss| {
+            (forward || loss.post_op_meta_matches(wb, self.sheet))
+                && loss.formula_guards.iter().all(|g| g.matches(wb, forward))
+        })
+    }
+
+    fn valid_repairs(&self) -> bool {
+        let Some(loss) = self.inverse_loss.as_ref() else { return true; };
+        let Some(tx) = self.effective_transform(true) else { return false; };
+        if !loss.wire_valid(self.sheet_names.len(), 0)
+            || !loss.only_axis_repairs()
+            || loss.merges.is_none() && loss.pivots.is_none() && loss.formula_guards.is_empty()
+        {
+            return false;
+        }
+        let mut last = None;
+        for g in &loss.formula_guards {
+            let key = (g.sheet, g.before_row, g.before_col);
+            let projected = if g.sheet == self.sheet {
+                tx.map_cell(g.before_row, g.before_col)
+            } else { Some((g.before_row, g.before_col)) };
+            if last >= Some(key) || projected != Some((g.after_row, g.after_col))
+                || g.before.formula.is_none() || g.after.formula.is_none()
+                || g.before.value != ValueWire::Empty || g.after.value != ValueWire::Empty
+            { return false; }
+            last = Some(key);
+        }
+        true
     }
 
     pub fn apply(&self, wb: &mut Workbook, forward: bool) -> bool {
@@ -417,13 +477,16 @@ impl AxisPermutePatch {
     }
 
     pub fn apply_committed(&self, wb: &mut Workbook, forward: bool) -> bool {
-        if !self.can_install(wb) {
+        if !self.can_install(wb) || !self.repairs_match(wb, forward) {
             return false;
         }
         let (axis, from, n, at) = self.effective_move(forward);
         let mv = AxisMove { axis, from, n, at };
         wb.sheets[self.sheet].move_axis_inner(mv, false);
         CoordTransform::from_raw_axis_move(self.sheet, mv).apply_workbook_references(wb);
+        if !forward && let Some(loss) = &self.inverse_loss {
+            loss.axis_restore(wb, self.sheet);
+        }
         wb.dirty = true;
         true
     }
@@ -2519,6 +2582,15 @@ impl RoomTxPatch {
         TxPatch::from(self.clone())
     }
 
+    /// Payload actually carried, not the sender's highest advertised capability.
+    pub fn required_axis_version(&self) -> u16 {
+        match self {
+            Self::AxisPermute(p) if p.inverse_loss.is_some() => crate::sync::AXIS_INVERSE_VERSION,
+            _ if self.needs_inserted_border_sync() => 1,
+            _ => 0,
+        }
+    }
+
     pub fn needs_inserted_border_sync(&self) -> bool {
         matches!(self, Self::AxisStructural(p) if p.has_inserted_borders())
     }
@@ -3636,4 +3708,131 @@ mod sheet_tab_tests {
         let err_i = prepare_sheets_for_room(vec![img_sheet]).unwrap_err().to_string();
         assert!(err_i.contains("单元格图片"), "{err_i}");
     }
+}
+
+// It exercises the current public patch contract, not the app's Ctrl+Z or an actual socket.
+#[cfg(test)]
+#[test]
+fn m308_axis_patch_undo_cannot_infer_the_original_formula_range_from_new_endpoints() {
+    use crate::{Cell, Value, Workbook, formula::recalc_all_force, refs::Axis};
+    for (from, n, drop) in [(1, 2, 12), (2, 1, 11)] {
+        let mut w = Workbook::new_blank();
+        for (r, v) in [(1, 10.), (2, 20.), (3, 100.)] {
+            w.sheets[0].set(r, 0, Cell { value: Value::Number(v), formula: None });
+        }
+        w.sheets[0].set(0, 3, Cell { value: Value::Empty, formula: Some("=SUM(A2:A3)".into()) });
+        recalc_all_force(&mut w);
+        assert_eq!(w.sheet(0).value(0, 3), Value::Number(30.));
+        let p = AxisPermutePatch::from_drop(&w, 0, Axis::Row, from, n, drop).unwrap();
+        let wire = serde_json::to_vec(&p).unwrap();
+        let patch: AxisPermutePatch = serde_json::from_slice(&wire).unwrap();
+        assert!(patch.wire_valid());
+        for _ in 0..2 {
+            assert!(patch.apply(&mut w, true));
+            assert_eq!(w.sheet(0).value(drop - 1, 0), Value::Number(20.));
+            assert!(patch.apply(&mut w, false));
+            recalc_all_force(&mut w);
+            assert_eq!([1, 2, 3].map(|r| w.sheet(0).value(r, 0)), [10., 20., 100.].map(Value::Number));
+            assert_eq!(w.sheet(0).formula_of(0, 3), Some("=SUM(A2:A3)"));
+            assert_eq!(w.sheet(0).value(0, 3), Value::Number(30.));
+        }
+    }
+}
+
+// A changed observing formula is a real replay conflict.
+// Replacing an unrelated cell must leave a lossless undo available.
+#[cfg(test)]
+#[test]
+fn m308_axis_undo_checks_lossy_observers_before_moving_rows_or_columns() {
+    use crate::{Cell, Sheet, Value, Workbook, formula::recalc_all_force, refs::Axis};
+    for horizontal in [false, true] {
+        let mut w = Workbook::new_blank();
+        w.sheets[0].name = "Data".into();
+        w.sheets.push(Sheet::new("Summary"));
+        let point = |n| if horizontal { (0, n) } else { (n, 0) };
+        for (n, value) in [(1, 10.), (2, 20.), (3, 100.)] {
+            let (r, c) = point(n);
+            w.sheets[0].set(r, c, Cell { value: Value::Number(value), formula: None });
+        }
+        let original = if horizontal { "=SUM(Data!B1:C1)" } else { "=SUM(Data!A2:A3)" };
+        w.sheets[1].set(0, 0, Cell { value: Value::Empty, formula: Some(original.into()) });
+        recalc_all_force(&mut w);
+        assert_eq!(w.sheet(1).value(0, 0), Value::Number(30.));
+        let axis = if horizontal { Axis::Col } else { Axis::Row };
+        let patch = AxisPermutePatch::from_drop(&w, 0, axis, 2, 1, 11).unwrap();
+        let patch: AxisPermutePatch = serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        assert!(patch.wire_valid());
+        assert!(patch.apply(&mut w, true));
+        let after = w.sheet(1).formula_of(0, 0).unwrap().to_owned();
+        assert_ne!(after, original);
+        let ordered = |b: &Workbook| {
+            [1, 2, 10].map(|n| {
+                let (r, c) = point(n);
+                b.sheet(0).value(r, c)
+            })
+        };
+        assert_eq!(ordered(&w), [10., 100., 20.].map(Value::Number));
+        w.sheets[1].set(0, 0, Cell { value: Value::Number(15.), formula: Some("=7+8".into()) });
+        assert!(!patch.matches(&w, false));
+        assert!(!patch.apply(&mut w, false));
+        assert_eq!(ordered(&w), [10., 100., 20.].map(Value::Number));
+        assert_eq!(w.sheet(1).formula_of(0, 0), Some("=7+8"));
+        w.sheets[1].set(0, 0, Cell { value: Value::Empty, formula: Some(after.into()) });
+        w.sheets[1].set(4, 4, Cell { value: Value::Number(77.), formula: None });
+        assert!(patch.apply(&mut w, false));
+        recalc_all_force(&mut w);
+        assert_eq!(ordered(&w), [Value::Number(10.), Value::Number(20.), Value::Empty]);
+        assert_eq!(w.sheet(1).formula_of(0, 0), Some(original));
+        assert_eq!(w.sheet(1).value(0, 0), Value::Number(30.));
+        assert_eq!(w.sheet(1).value(4, 4), Value::Number(77.));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m308_objects_beside_the_data_do_not_refuse_or_upgrade_an_ordinary_move() {
+    let mut wb = Workbook::new_blank();
+    let sh = &mut wb.sheets[0];
+    for r in 0..6 {
+        sh.set(r, 0, Cell { value: Value::Number(f64::from(r)), formula: None });
+    }
+    sh.set(6, 1, Cell { value: Value::Number(0.), formula: Some("=A2*2".into()) });
+    sh.charts.push(crate::charts::Chart {
+        anchor: (0, 5, 8, 10),
+        source_range: "Sheet1!$A$1:$A$2".into(),
+        ..Default::default()
+    });
+    sh.pictures.push(crate::pic::Picture { rect: (0, 12, 8, 14), ..Default::default() });
+    sh.sparklines.push(crate::sparkline::Sparkline { r: 0, c: 4, rect: (0, 0, 1, 0), ..Default::default() });
+    let patch = AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 1, 1, 4).expect("ordinary move");
+    assert!(patch.inverse_loss.is_none());
+    assert_eq!(RoomTxPatch::AxisPermute(patch.clone()).required_axis_version(), 0);
+    assert!(patch.apply(&mut wb, true));
+    assert_eq!(wb.sheets[0].value(3, 0), Value::Number(1.));
+    assert!(patch.apply(&mut wb, false));
+    assert_eq!(wb.sheets[0].value(1, 0), Value::Number(1.));
+    assert_eq!(wb.sheets[0].formula_of(6, 1).as_deref(), Some("=A2*2"));
+    assert_eq!((wb.sheets[0].charts.len(), wb.sheets[0].pictures.len()), (1, 1));
+}
+
+#[test]
+fn m308_legacy_axis_geometry_is_accepted_only_without_an_inverse_loss() {
+    use crate::{Cell, Value, Workbook, refs::Axis};
+    let mut wb = Workbook::new_blank();
+    for (row, n) in [(1, 10.), (2, 20.), (3, 100.)] {
+        wb.sheets[0].set(row, 0, Cell { value: Value::Number(n), formula: None });
+    }
+    let old = AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 2, 1, 11).unwrap();
+    let legacy = serde_json::to_value(&old).unwrap();
+    assert!(legacy.get("inverse_loss").is_none());
+    assert!(old.canonical_forward(&wb).is_some());
+    wb.sheets[0].set(0, 3, Cell { value: Value::Number(30.), formula: Some("=SUM(A2:A3)".into()) });
+    let mut full =
+        serde_json::to_value(AxisPermutePatch::from_drop(&wb, 0, Axis::Row, 2, 1, 11).unwrap()).unwrap();
+    assert!(full.as_object_mut().unwrap().remove("inverse_loss").is_some());
+    assert_eq!(full, legacy);
+    assert!(old.canonical_forward(&wb).is_none());
+    assert!(!old.apply(&mut wb, true));
+    assert_eq!(wb.sheet(0).value(2, 0), Value::Number(20.));
+    assert_eq!(wb.sheet(0).formula_of(0, 3), Some("=SUM(A2:A3)"));
 }

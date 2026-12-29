@@ -3550,3 +3550,47 @@ mod tests {
         assert_eq!(app.wb.pivots[1].options.slicers.len(), 1);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn m308_host_sheet_delete_restores_slicer_binding_on_the_surviving_report() {
+    let env = crate::test_env::TestEnv::new("m308-slicer-host");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = super::refresh_tests::report_app(false);
+    a.wb.sheets.push(sheetcore::Sheet::new("Destination"));
+    let report_id = a.wb.sheet(1).identity;
+    let dest_id = a.wb.sheet(2).identity;
+    let pid = a.wb.pivots[0].id;
+    let sid = next_pivot_id();
+    a.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+        id: sid,
+        col: 0,
+        title: "Region".into(),
+        ..Default::default()
+    });
+    let assert_host = |a: &SheetApp, restored: bool| {
+        assert_eq!(a.wb.sheets.len(), if restored { 3 } else { 2 });
+        let p = a.wb.pivots.iter().find(|p| p.id == pid).unwrap();
+        assert_eq!(a.wb.sheet(p.target_sheet).identity, dest_id);
+        let s = p.options.slicers.iter().find(|s| s.id == sid).unwrap();
+        assert_eq!(s.display_sheet, restored.then_some(report_id));
+        let shown = a.slicer_display_sheet_index(p, s);
+        assert_eq!(a.wb.sheet(shown).identity, if restored { report_id } else { dest_id });
+    };
+    a.sel = (0, 0);
+    a.sel_end = a.sel;
+    a.run_pivot_command("PivotMove");
+    let mut wizard = a.pivot_ui.create_wizard.take().unwrap();
+    wizard.dest_new_sheet = false;
+    wizard.dest_cell_text = "Destination!D5".into();
+    a.try_create_pivot_from_plan(&wizard, None).unwrap();
+    assert_host(&a, true);
+    a.delete_sheet(1);
+    // The confirm return is not the success predicate. Check the live object.
+    let _ = a.confirm_delete_sheet();
+    assert_host(&a, false);
+    for redo in [false, true, false] {
+        assert!(a.apply_undo(redo), "{}", a.status);
+        assert_host(&a, !redo);
+    }
+}

@@ -477,3 +477,63 @@ fn payslip_background_commit_preserves_concurrent_live_styles_and_remaps_new_sty
         5
     );
 }
+
+#[test]
+fn payslip_snapshot_click_authorizes_one_exact_omitted_amount_column_only() {
+    use crate::test_env::FixtureSheets;
+    let env = TestEnv::new("m3-payslip-warning");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = new_app(&ctx);
+    app.app.autosave = false;
+    app.doc.collab.auto_share = false;
+    let sh = app.wb.fixture_sheet_mut(0);
+    sh.name = "Source".into();
+    fill(sh, 0, &[
+        &["姓名", "Flag1", "Flag2", "Part1", "Part2", "Extra", "Net"],
+        &["A", "1", "1", "10", "20", "500"],
+    ]);
+    sh.set(1, 6, Cell {
+        value: Value::Number(30.), formula: Some("=SUMIF(B2:C2,1,D2)".into()),
+    });
+    app.sel = (1, 0);
+    app.sel_end = app.sel;
+    let mut d = open_payslip(&mut app, &ctx);
+    let p = d.payslip.as_mut().unwrap();
+    p.include_banner = false;
+    p.keep_formulas = true;
+    p.excluded_cols.insert(4);
+    p.settle(&app.split_view());
+    assert_eq!(p.preview_plan().unwrap().record_count(), 1);
+    app.dialogs.data.wps_data_dialog = Some(d);
+    let history = app.undo.depth();
+    click(&mut app, &ctx, "生成 1 条工资条");
+    let notice = draw(&mut app, &ctx);
+    for needle in ["Source!G2", "SUMIF", "无法保留的引用 E2"] {
+        assert!(notice.iter().any(|s| s.contains(needle)), "{needle}: {notice:?}");
+    }
+    assert!(panel(&app).job.is_none());
+    // Simulate an output setting that changed after preview; the real second click
+    // must not authorize this different job, even with the same source formula.
+    panel_mut(&mut app).sheet_name = "改名工资条".into();
+    click(&mut app, &ctx, "按值继续");
+    assert!(panel(&app).job.is_none());
+    assert_eq!(app.undo.depth(), history);
+    assert_eq!(app.wb.sheets.len(), 1);
+    click(&mut app, &ctx, "生成 1 条工资条");
+    click(&mut app, &ctx, "按值继续");
+    frames_until(&mut app, &ctx, |a| a.dialogs.data.wps_data_dialog.is_none());
+    assert_eq!(app.wb.sheets.len(), 2);
+    assert_eq!(app.undo.depth().0, history.0 + 1);
+    let verify = |w: &Workbook| {
+        assert_eq!(w.sheet(1).name, "改名工资条");
+        assert_eq!(w.sheet(1).value(1, 4), Value::Number(500.));
+        assert_eq!(w.sheet(1).value(1, 5), Value::Number(30.));
+        assert!(w.sheet(1).formula_of(1, 5).is_none());
+    };
+    verify(&app.wb);
+    assert!(app.apply_undo(false));
+    assert_eq!(app.wb.sheets.len(), 1);
+    assert!(app.apply_undo(true));
+    verify(&app.wb);
+}

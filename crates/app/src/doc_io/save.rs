@@ -2294,6 +2294,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     let mut notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut quiet_notices_to_set: Vec<NoticeBanner> = Vec::new();
     let mut backup_saved: Vec<(u64, Option<PathBuf>, PathBuf)> = Vec::new();
+    let mut first_paths = Vec::new();
     {
         let (mut c, a) = host.io_mut();
         let mut export_failed = false;
@@ -2354,6 +2355,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
                         prev_path_for_backup.as_ref() == Some(&join.original));
                     let receipt_check = c.tasks.take_last_save_receipt_check();
+                    if new_path && !is_rescue_rejoin && !picture_copy
+                        && prev_path_for_backup.is_none() && c.wb.path.as_ref() == Some(&path)
+                    {
+                        first_paths.push((uid_for_backup, path.clone()));
+                    }
                     backup_saved.push((
                         uid_for_backup,
                         if is_rescue_rejoin {
@@ -2404,7 +2410,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         *a.recent_cache = None;
                         let uid = *c.doc_uid;
                         a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
-                        a.xlink_tab_uids.retain(|&(doc_uid, _), _| doc_uid != uid);
+                        super::xlinks::clear_published_tab_bindings(
+                            a.xlink_tab_uids, uid, &c.wb.links,
+                        );
                         a.xlink_tab_gens.retain(|&(doc_uid, _), _| doc_uid != uid);
                         if !applied
                             && !c.wb.calc_manual
@@ -2702,6 +2710,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
                             parked_prev_path.as_ref() == Some(&join.original));
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
+                        if new_path && !is_rescue_rejoin && !picture_copy
+                            && parked_prev_path.is_none() && doc.core.wb.path.as_ref() == Some(&path)
+                        {
+                            first_paths.push((parked_uid, path.clone()));
+                        }
                         backup_saved.push((
                             parked_uid,
                             if is_rescue_rejoin {
@@ -2742,7 +2755,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                             *a.recent_cache = None;
                             let uid = doc.core.doc_uid;
                             a.xlink_resolved.retain(|&(doc_uid, _), _| doc_uid != uid);
-                            a.xlink_tab_uids.retain(|&(doc_uid, _), _| doc_uid != uid);
+                            super::xlinks::clear_published_tab_bindings(
+                                a.xlink_tab_uids, uid, &doc.core.wb.links,
+                            );
                             a.xlink_tab_gens.retain(|&(doc_uid, _), _| doc_uid != uid);
                         }
                         let partial = !applied
@@ -3036,6 +3051,9 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     }
     for (uid, old_path, new_path) in backup_saved {
         host.on_backup_doc_saved(uid, old_path, new_path);
+    }
+    for (uid, path) in first_paths {
+        host.on_first_source_path(uid, &path);
     }
     super::open::resume_saved_member_join(host, parked_rescue_rejoin);
     let no_confirm = host.io_mut().0.workspace.tab_close_confirm.is_none();
@@ -4075,13 +4093,16 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
     if !host.finish_pending_edit() {
         return;
     }
-    let (orig_uid, orig_show_start, auto_uids, manual_uids) = {
+    let (orig_uid, orig_show_start, auto_uids, manual_uids, queued_uids, busy_manual) = {
         let (c, _) = host.io_ref();
         let orig_uid = c.doc_uid;
         let orig_show_start = c.workspace.show_start;
         let mut auto_parked = Vec::new();
         let mut auto_active = None;
         let mut manual_uids = Vec::new();
+        // `dirty` during a write means edits made after its snapshot.
+        let mut queued_uids = Vec::new();
+        let mut busy_manual = 0usize;
         for (idx, tab) in c.workspace.tabs.iter().enumerate() {
             let (uid, is_active, wb, tasks, net, collab, load_diag, parked_pivot) = match tab {
                 TabSlot::Active => (
@@ -4105,7 +4126,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                     doc.state.calc.parked_pivot.is_some(),
                 ),
             };
-            if !wb.dirty || tasks.saving.is_some() || tasks.open_rx.is_some() {
+            if !wb.dirty || tasks.open_rx.is_some() {
                 continue;
             }
             let fatal_load_block = load_diag.is_some_and(|d| {
@@ -4139,7 +4160,13 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
                 && !(is_active && host.is_delegated_collab_client())
                 && !(is_active && host.shared_source_requires_host())
                 && !host.tab_has_queued_edits(idx);
-            if can_auto_inplace {
+            if tasks.saving.is_some() {
+                if can_auto_inplace {
+                    queued_uids.push(uid);
+                } else {
+                    busy_manual += 1;
+                }
+            } else if can_auto_inplace {
                 if is_active {
                     auto_active = Some(uid);
                 } else {
@@ -4154,19 +4181,36 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
         if let Some(a) = auto_active {
             auto_uids.push(a);
         }
-        (orig_uid, orig_show_start, auto_uids, manual_uids)
+        (orig_uid, orig_show_start, auto_uids, manual_uids, queued_uids, busy_manual)
     };
 
-    if auto_uids.is_empty() && manual_uids.is_empty() {
-        *host.io_mut().0.status = crate::i18n::pick(
-            "所有已打开工作簿均已保存",
-            "All open workbooks are already saved",
-        )
+    // The write already running covers an older version. Save the newer edits after it,
+    // as a second Ctrl+S would.
+    for tab in host.io_mut().0.workspace.tabs.iter_mut() {
+        if let TabSlot::Parked(doc) = tab
+            && queued_uids.contains(&doc.core.doc_uid)
+        {
+            doc.core.tasks.manual_save_queued = true;
+        }
+    }
+    if queued_uids.contains(&orig_uid) {
+        host.io_mut().0.tasks.manual_save_queued = true;
+    }
+
+    if auto_uids.is_empty() && manual_uids.is_empty() && queued_uids.is_empty() && busy_manual == 0 {
+        *host.io_mut().0.status = if has_pending_save(host) {
+            crate::i18n::pick("正在保存，完成后即可继续", "Saving…")
+        } else {
+            crate::i18n::pick(
+                "所有已打开工作簿均已保存",
+                "All open workbooks are already saved",
+            )
+        }
         .into();
         return;
     }
 
-    if auto_uids.is_empty() {
+    if auto_uids.is_empty() && queued_uids.is_empty() && !manual_uids.is_empty() {
         if let Some(&first_manual) = manual_uids.first()
             && let Some(idx) = tabs::find_tab_by_uid(host, first_manual)
         {
@@ -4179,7 +4223,7 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
         return;
     }
 
-    let mut started = 0usize;
+    let mut started = queued_uids.len();
     for uid in auto_uids {
         let Some(idx) = tabs::find_tab_by_uid(host, uid) else {
             continue;
@@ -4208,8 +4252,14 @@ pub(crate) fn save_all_open_tabs<H: DocIoHost>(host: &mut H) {
     }
     host.io_mut().0.workspace.show_start = orig_show_start;
 
-    let remaining_manual = manual_uids.len();
-    *host.io_mut().0.status = if remaining_manual > 0 {
+    let remaining_manual = manual_uids.len() + busy_manual;
+    *host.io_mut().0.status = if started == 0 {
+        crate::i18n::pick(
+            "正在完成上一次保存，新改动请在完成后再保存",
+            "Finishing the previous save. Save again when it is done to keep the newer changes",
+        )
+        .into()
+    } else if remaining_manual > 0 {
         if crate::i18n::is_en() {
             format!(
                 "Saving {started} workbook(s); {remaining_manual} unsaved or restricted workbook(s) need manual Save"
@@ -4267,7 +4317,12 @@ pub(crate) fn save_closing_document<H: DocIoHost>(
         host.poll_pivot_model_bg();
         return;
     }
-    if idx == active_tab && !host.finish_edit_for_close() {
+    // Every frame comes back here while the write is in flight. Typing meanwhile is one
+    // edit, so finish it once the write has landed, not after each character.
+    if idx == active_tab
+        && host.io_ref().0.tasks.saving.is_none()
+        && !host.finish_edit_for_close()
+    {
         let uid = host.io_ref().0.doc_uid;
         stop_closing(host, uid);
         return;

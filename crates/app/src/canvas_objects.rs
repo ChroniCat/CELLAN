@@ -2213,6 +2213,18 @@ impl SheetApp {
         self.tb_commit_shapes_vec("编辑形状文字", before, after, Some("已更新形状文字".into()));
     }
 
+    /// Shape text typed on the canvas but not applied yet. The workbook, its dirty flag and
+    /// its version do not show it, so anything that would drop the editor must ask here.
+    pub(crate) fn has_shape_text_draft(&self) -> bool {
+        self.interaction.tb_inline_edit.as_ref().is_some_and(|(idx, draft, _)| {
+            self.wb
+                .sheet(self.sheet_idx)
+                .textboxes
+                .get(*idx)
+                .is_none_or(|tb| tb.text != *draft)
+        })
+    }
+
     /// 取消原地文字编辑（原地编辑不直接修改工作簿，无需回滚快照）。
     pub(crate) fn tb_cancel_inline_edit(&mut self) {
         self.interaction.tb_inline_edit = None;

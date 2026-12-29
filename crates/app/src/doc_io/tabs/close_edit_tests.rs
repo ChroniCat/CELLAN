@@ -821,3 +821,137 @@ fn check_title_close_input(on_press: bool, ime: bool) {
         }
     }
 }
+
+fn o07_first_file(ctx: &egui::Context, path: &std::path::Path) -> (Box<SheetApp>, impl FnOnce() + use<>) {
+    let mut a = SheetApp::new_with_context(ctx, None);
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.doc.collab.auto_share = false;
+    a.app.prefs.backup_enabled = false;
+    a.app.prefs.user_name = "对照".into();
+    a.app.my_name = a.app.prefs.user_name.clone();
+    a.app.prefs.name_onboarded = true;
+    sheetcore::xlsx::save_atomic(path, &a.wb).unwrap();
+    a.wb = sheetcore::xlsx::load(path).unwrap();
+    for _ in 0..2 { edit_frame(ctx, &mut a, vec![]); }
+    a.sel = (1, 0);
+    a.sel_end = a.sel;
+    a.begin_edit(Some("9".into()));
+    assert!(a.commit_edit(None));
+    a.sel = (0, 0);
+    a.sel_end = a.sel;
+    a.save(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let slot = &mut a.tasks.saving.as_mut().expect("must start actual save").rx;
+    let old = std::mem::replace(slot, rx).recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(old.is_ok());
+    assert_eq!(sheetcore::xlsx::load(path).unwrap().sheet(0).value(1, 0), Value::Number(9.));
+    (a, move || assert!(tx.send(old).is_ok()))
+}
+
+#[test]
+fn o07_tab_wait_does_not_finish_each_character_of_one_later_edit() {
+    let env = TestEnv::new("o07-tab-during-save");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (case, events, expected) in [
+        ("open", vec!["1","2"], Value::Number(12.)),
+        ("single", vec!["12"], Value::Number(12.)),
+        ("split", vec!["1","2"], Value::Number(12.)),
+        ("receipt_on_second", vec!["1","2"], Value::Number(12.)),
+        ("letters", vec!["A","B"], Value::text("AB")),
+    ] {
+        let ctx = egui::Context::default();
+        let path = env.path(&format!("tab-{case}.xlsx"));
+        let (mut a, release) = o07_first_file(&ctx, &path);
+        let mut release=Some(release);
+        let doc = a.doc_uid;
+        let before = a.undo.depth();
+        if case != "open" {
+            a.ribbon_action("CloseTab", &ctx);
+            assert!(a.workspace.pending_tab_closes.contains(&doc));
+        }
+        let mut wanted = String::new();
+        for (index, part) in events.into_iter().enumerate() {
+            wanted.push_str(part);
+            let last_receipt = case=="receipt_on_second" && index==1;
+            if last_receipt { release.take().unwrap()(); }
+            edit_frame(&ctx, &mut a, vec![Event::Text(part.into())]);
+            // 此分支允许同帧或下一帧完成；最终完整落盘仍须验证。
+            if last_receipt { continue; }
+            assert_eq!(a.doc_uid, doc);
+            assert!(a.tasks.saving.is_some());
+            assert_eq!(a.editing.as_ref().map(|e|e.buf.as_str()), Some(wanted.as_str()), "{case}");
+            assert_eq!(a.undo.depth(), before, "{case}");
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Empty, "{case}");
+        }
+        if let Some(release) = release { release(); }
+        let deadline = Instant::now()+Duration::from_secs(20);
+        loop {
+            edit_frame(&ctx, &mut a, vec![]);
+            assert!(Instant::now()<deadline, "{case}: {}", a.status);
+            if case=="open" && !a.has_pending_save() {
+                assert_eq!(a.editing.as_ref().unwrap().buf,"12");
+                assert!(a.commit_edit(None));
+                assert_eq!(a.undo.depth().0, before.0+1);
+                assert_eq!(a.wb.sheet(0).value(0, 0), expected);
+                break;
+            }
+            if case!="open" && !a.has_pending_save() && a.workspace.pending_tab_closes.is_empty() {
+                assert!(!a.workspace.has_open_workbook || a.doc_uid!=doc, "{case}: {}",a.status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!(disk.sheet(0).value(1,0),Value::Number(9.));
+        assert_eq!(disk.sheet(0).value(0,0),if case=="open" { Value::Empty } else { expected });
+    }
+}
+
+#[test]
+fn o07_save_all_queues_new_version_while_the_original_receipt_is_pending() {
+    let env=TestEnv::new("o07-all-during-save");
+    env.sc("SC_AUTO_SHARE","0");
+    for (all,park) in [(false,false),(true,false),(true,true)] {
+        let ctx=egui::Context::default();
+        let path=env.path(&format!("all-{all}-{park}.xlsx"));
+        let (mut a,release)=o07_first_file(&ctx,&path);
+        let source=a.doc_uid;
+        a.sel=(1,0);
+        a.sel_end=a.sel;
+        a.begin_edit(Some("22".into()));
+        assert!(a.commit_edit(None));
+        let depth=a.undo.depth();
+        assert!(a.wb.dirty);
+        if park { a.open_in_new_tab(PathBuf::new()); }
+        let foreground=a.doc_uid;
+        assert_eq!(park, foreground!=source);
+        if all { a.save_all_open_tabs(); } else { a.save(false); }
+        assert_eq!(a.doc_uid,foreground);
+        assert!(!a.status.contains("工作簿均已保存") && !a.status.contains("already saved"), "{}",a.status);
+        assert!(!super::can_manual_restart_after_update(&*a));
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(1,0),Value::Number(9.));
+        release();
+        let deadline=Instant::now()+Duration::from_secs(20);
+        loop {
+            edit_frame(&ctx,&mut a,vec![]);
+            assert_eq!(a.doc_uid,foreground);
+            let slot=a.find_tab_by_uid(source).unwrap();
+            let (dirty,queued)=match &a.workspace.tabs[slot] {
+                crate::TabSlot::Active=>(a.wb.dirty,a.tasks.manual_save_queued),
+                crate::TabSlot::Parked(doc)=>(doc.core.wb.dirty,doc.core.tasks.manual_save_queued),
+            };
+            if !a.has_pending_save() && !queued {
+                assert!(!dirty, "old receipt did not schedule second save: {}",a.status);
+                break;
+            }
+            assert!(Instant::now()<deadline,"{}",a.status);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(1,0), Value::Number(22.));
+        if park { a.switch_tab(a.find_tab_by_uid(source).unwrap()); }
+        assert_eq!(a.undo.depth(),depth);
+        assert_eq!(a.wb.sheet(0).value(1,0),Value::Number(22.));
+    }
+}

@@ -584,6 +584,7 @@ pub(crate) mod vm05 {
         Existing,
         Repeat,
         Staff,
+        Split,
     }
 
     // Reuse the actual three image relationships, metadata and package created by picture_book.
@@ -605,7 +606,7 @@ pub(crate) mod vm05 {
             } else {
                 i + 1
             };
-            let col = if matches!(kind, Seed::Staff) {
+            let col = if matches!(kind, Seed::Staff | Seed::Split) {
                 "B"
             } else {
                 "A"
@@ -616,14 +617,18 @@ pub(crate) mod vm05 {
                 Seed::Merge | Seed::Existing | Seed::Repeat => {
                     format!(r#"{vm}<c r="B{r}" t="inlineStr"><is><t>A</t></is></c>"#)
                 }
+                Seed::Split => format!(
+                    r#"<c r="A{r}" t="inlineStr"><is><t>甲,乙</t></is></c>{vm}"#
+                ),
                 Seed::Staff => format!(
                     r#"<c r="A{r}" t="inlineStr"><is><t>{name}</t></is></c>{vm}<c r="C{r}"><v>{id}</v></c>"#
                 ),
             };
             rows.push_str(&format!(r#"<row r="{r}">{cells}</row>"#));
-            if matches!(kind, Seed::Existing) {
+            if matches!(kind, Seed::Existing | Seed::Split) {
+                let channel = if matches!(kind, Seed::Split) { 70 + id as u8 } else { id as u8 * 32 };
                 let mut png = std::io::Cursor::new(Vec::new());
-                image::RgbImage::from_pixel(16, 16, image::Rgb([id as u8 * 32; 3]))
+                image::RgbImage::from_pixel(16, 16, image::Rgb([channel; 3]))
                     .write_to(&mut png, image::ImageFormat::Png)
                     .unwrap();
                 parts.push((format!("xl/media/image{id}.png"), png.into_inner()));
@@ -641,9 +646,11 @@ pub(crate) mod vm05 {
         assert_eq!(book.sheet(0).rich_vm.len(), 3);
         for i in 0..3 {
             let r = (first + i - 1) as u32;
-            let c = u32::from(matches!(kind, Seed::Staff));
+            let c = u32::from(matches!(kind, Seed::Staff | Seed::Split));
             let expected = if matches!(kind, Seed::Existing) {
                 [(i + 1) as u8 * 32; 3]
+            } else if matches!(kind, Seed::Split) {
+                [71 + i as u8; 3]
             } else if matches!(kind, Seed::Repeat) && i == 2 {
                 COLORS[0]
             } else {
@@ -849,3 +856,98 @@ fn advanced_copy_selected_array_rows_must_not_expand_into_the_unselected_photo_r
 
 #[path = "picture_move_tests.rs"]
 mod picture_move_tests;
+
+// Reuse the M2-05 native fixture and its real receipt. D1 and E1 have the same
+// error value but only D1 owns an image. An input-only diff misses the migration.
+#[test]
+fn m308_split_tracks_amount_and_its_image_even_if_the_destination_error_is_equal() {
+    use crate::{DataDlg, test_env::FixtureSheets as _};
+    use sheetcore::formula::recalc_all_force;
+
+    let env = TestEnv::new("m308-split-joint");
+    env.sc("SC_AUTO_SHARE", "0");
+    let parts = [
+        "xl/metadata.xml",
+        "xl/richData/rdrichvalue.xml",
+        "xl/richData/rdrichvaluestructure.xml",
+        "xl/richData/richValueRel.xml",
+        "xl/richData/_rels/richValueRel.xml.rels",
+    ];
+    for in_place in [false, true] {
+        let path = env.path(&format!("reader-{in_place}.xlsx"));
+        let (_ctx, mut a) = image_edit_app(&path);
+        a.workspace.detached_canvas = false;
+        let original = parts.map(|part| xlsx::read_part(&path, part).unwrap());
+        assert!(original.iter().all(|p| !p.is_empty()));
+        let image_error = a.wb.sheet(0).value(0, 3);
+        assert_ne!(image_error, Value::Empty);
+        let sh = a.wb.fixture_sheet_mut(0);
+        sh.set(0, 1, Cell { value: Value::text("Dept,10"), formula: None });
+        sh.set(0, 2, number(500));
+        sh.set(0, 4, Cell { value: image_error.clone(), formula: None });
+        for (r, c, f) in [(0, 5, "=C1*2"), (1, 5, "=$C$1*2")] {
+            sh.set(r, c, Cell { value: Value::Empty, formula: Some(f.into()) });
+        }
+        recalc_all_force(&mut a.wb);
+        let verify = |w: &Workbook, moved: bool, amount: u32| {
+            let sh = &w.sheets[0];
+            let delta = u32::from(moved);
+            let vm = |r, c| sh.rich_vm.get(&CellRef::new(r, c)).copied();
+            assert_eq!(vm(0, 0), Some(1));
+            assert_eq!(vm(1, 0), Some(2));
+            assert_eq!(sh.value(1, 1), number(10).value);
+            assert_eq!(sh.rich_vm.len(), 3);
+            assert_eq!(vm(0, 3 + delta), Some(3));
+            assert_eq!(vm(0, 2 + delta), None);
+            assert_eq!(vm(0, 4 + delta), None);
+            assert_eq!(sh.value(0, 3 + delta), image_error);
+            assert_eq!(sh.value(0, 4 + delta), image_error);
+            assert_eq!(sh.value(0, 2 + delta), number(amount).value);
+            for (r, c) in [(0, 5 + delta), (1, 5)] {
+                assert!(sh.formula_of(r, c).is_some(), "formula at {r}/{c}");
+                assert_eq!(sh.value(r, c), number(amount * 2).value, "{r}/{c}");
+            }
+        };
+        verify(&a.wb, false, 500);
+        a.sel = (0, 1);
+        a.sel_end = a.sel;
+        let options = DataDlg {
+            tab: 1,
+            delim: ",".into(),
+            destination: if in_place { String::new() } else { "J1".into() },
+            detect_types: true,
+            ..Default::default()
+        };
+        a.run_split(&options);
+        if in_place {
+            assert!(a.dialogs.data.split_confirm.requested().is_some());
+            assert_eq!(a.undo.depth(), (0, 0));
+            verify(&a.wb, false, 500);
+            a.run_split(&options);
+        }
+        assert_eq!(a.undo.depth(), (1, 0), "{}", a.status);
+        assert!(a.dialogs.data.split_confirm.requested().is_none());
+        let dest = if in_place { 1 } else { 9 };
+        assert_eq!(a.wb.sheet(0).value(0, dest), Value::text("Dept"));
+        assert_eq!(a.wb.sheet(0).value(0, dest + 1), number(10).value);
+        verify(&a.wb, in_place, 500);
+        for replay in [None, Some(false), Some(true)] {
+            if let Some(redo) = replay {
+                assert!(a.apply_undo(redo), "{}", a.status);
+            }
+            let moved = in_place && replay != Some(false);
+            recalc_all_force(&mut a.wb);
+            verify(&a.wb, moved, 500);
+            let mut disk = save_current_images(&mut a, &path);
+            verify(&disk, moved, 500);
+            // The fixture fixes vm=3 -> record 2 -> relation 3 -> image3.png.
+            // save_current_images decodes its RGB. Recheck the mapping chain as well.
+            for (part, bytes) in parts.iter().zip(&original) {
+                assert_eq!(&xlsx::read_part(&path, part).unwrap(), bytes, "{part}");
+            }
+            disk.fixture_sheet_mut(0).set(0, 2 + u32::from(moved), number(13));
+            recalc_all_force(&mut disk);
+            verify(&disk, moved, 13);
+        }
+    }
+}
