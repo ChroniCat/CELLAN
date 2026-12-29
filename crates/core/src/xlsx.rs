@@ -139,7 +139,7 @@ pub(crate) use delta::SourceCells;
 mod structure;
 #[path = "xlsx_restored_sheet.rs"]
 mod restored_sheet;
-pub(crate) use restored_sheet::SheetOrigins;
+pub(crate) use restored_sheet::{Generation, SheetOrigins};
 #[path = "xlsx_pivots.rs"]
 mod pivots;
 pub(crate) use pivots::is_session_pivot_cache_xml;
@@ -1373,6 +1373,16 @@ fn load_rust_inner_opts<'a>(
         .map(sheets::workbook_metadata).transpose()
         .with_context(|| format!("无法打开 {} 的工作簿元数据和样式", path.display()))?
         .unwrap_or_default();
+    let sst_part = if let Some(h) = &header {
+        h.sst_part.clone()
+    } else if let Some(zip) = &mut shared_zip {
+        let part = crate::package_rels::shared_strings_part(zip)?;
+        // The compatibility reader assumes the conventional dictionary.
+        anyhow::ensure!(&*part == crate::package_rels::SST_PART, "无法核对工作簿的共享字符串索引");
+        part
+    } else {
+        crate::package_rels::SST_PART.into()
+    };
     let mut reader = if header.is_none() {
         match open_workbook_auto(path) {
             Ok(reader) => Some(reader),
@@ -2073,10 +2083,10 @@ fn load_rust_inner_opts<'a>(
         if header.is_none()
             && let Some(xml) = shared_zip
                 .as_mut()
-                .and_then(|zip| read_zip_text(zip, "xl/sharedStrings.xml").ok())
+                .and_then(|zip| read_zip_text(zip, &sst_part).ok())
                 .or_else(|| {
-                    crate::fixups::read_part_file(path, "xl/sharedStrings.xml")
-                        .and_then(|b| patch_xml_text(&b, "xl/sharedStrings.xml").ok().map(|s| s.into_owned()))
+                    crate::fixups::read_part_file(path, &sst_part)
+                        .and_then(|b| patch_xml_text(&b, &sst_part).ok().map(|s| s.into_owned()))
                 })
         {
             let table = if xml.contains("<r>") || xml.contains("<r ") { crate::richtext::sst_runs(&xml) } else { Vec::new() };
@@ -2120,7 +2130,7 @@ fn load_rust_inner_opts<'a>(
             }
             sheet.saved_cells = Some(sheet.cell_version().clone());
             if let (Some(zip), Some(part)) = (shared_zip.as_mut(), sheet.source_part.as_deref()) {
-                sheet.source_cells = SourceCells::capture(zip, part, sheet);
+                sheet.source_cells = SourceCells::capture_for_save(zip, part, sheet, &sst_part, false, None);
                 if let Some(source) = &mut sheet.source_cells {
                     source.set_style_map(delta_styles.clone());
                     if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
@@ -4036,6 +4046,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
     let book = read_zip_text(zip,"xl/workbook.xml")?;
     let rels = read_zip_text(zip,"xl/_rels/workbook.xml.rels")?;
     let targets = crate::patch::sheet_targets_xml(Some(&book),Some(&rels));
+    let sst_part = crate::package_rels::shared_strings(zip, &crate::package_rels::list(&rels))?;
     let rebuilt = std::cell::OnceCell::new();
     let unstyled_map = std::cell::OnceCell::new();
     let any_style_dirty = wb.sheets.iter().any(|s| {
@@ -4048,6 +4059,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
             zip,
             part,
             sheet,
+            &sst_part,
             write.cell_xfs_preserved,
             write.updated_clean_shells.get(&sheet.identity),
         )
@@ -4234,7 +4246,7 @@ fn collect_trusted_signatures(wb: &Workbook) -> std::collections::HashMap<String
                 trusted.insert(part.clone(), sheet_sig);
             }
             if let Some(sst_sig) = sst_sig {
-                trusted.insert("xl/sharedStrings.xml".to_owned(), sst_sig);
+                trusted.insert(src.sst_part.to_string(), sst_sig);
             }
             if let Some(style_sig) = style_sig {
                 trusted.insert("xl/styles.xml".to_owned(), style_sig);
@@ -8204,7 +8216,7 @@ fn try_load_ooxml_from_memory(
         }
         sheet.saved_cells = Some(sheet.cell_version().clone());
         if let Some(part) = sheet.source_part.as_deref() {
-            sheet.source_cells = SourceCells::capture(&mut shared_zip, part, sheet);
+            sheet.source_cells = SourceCells::capture_for_save(&mut shared_zip, part, sheet, &header.sst_part, false, None);
             if let Some(source) = &mut sheet.source_cells {
                 source.set_style_map(delta_styles.clone());
                 if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
@@ -9158,6 +9170,8 @@ fn save_plain_at(
     if has_biff8_only_vba(wb) || (wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0])) {
         anyhow::bail!("无法将旧版 .xls 的二进制 VBA 宏工程直接转换为 .xlsm/.xlsx；请直接保存或另存为 .xls 副本以完整保留宏（如需转为 .xlsm 请在 Excel 中另存）");
     }
+    let recovered = wb.package_revision.sheet_origins.recover(&original_base, wb)?;
+    let original_base = recovered.as_ref().map(|b| b.path.clone()).unwrap_or(original_base);
     delta::verify_note_sources(&original_base, wb)?;
     // .xls / .xlsb 这类二进制基准不是 zip 包：不能当包结构模板，按全新文件从模型重建。
     let original_base = if std::fs::File::open(&original_base)

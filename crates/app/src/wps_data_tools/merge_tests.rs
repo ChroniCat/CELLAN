@@ -576,3 +576,6 @@ fn merge_stop_while_waiting_for_file_password_unblocks_immediately() {
     }
     assert!(!app.dialogs.security.file_passwords.asking(app.doc_uid));
 }
+
+#[path = "merge13_tests.rs"]
+mod merge13_tests;

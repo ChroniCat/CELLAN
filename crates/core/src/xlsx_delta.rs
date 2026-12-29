@@ -25,10 +25,11 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 #[derive(Clone, Debug)]
 pub(crate) struct SourceCells {
     // Clones of one worksheet baseline share the token, independent opens do not.
-    pub(super) origin: Arc<()>,
+    pub(super) origin: Arc<super::Generation>,
     pub(crate) layout: crate::patch::layout_xml::Baseline,
     pub(super) store: Arc<Store>,
     signature: (u32, u64),
+    pub(super) sst_part: Arc<str>,
     strings: Option<(u32, u64)>,
     style_part: Option<(u32, u64)>,
     style_map: Option<Arc<StyleMap>>,
@@ -468,7 +469,7 @@ impl SourceCells {
             && super::fresh::orphan_spills(sheet).is_empty()
             && signature(zip, part) == Some(self.signature)
             && signature(zip, "xl/styles.xml") == self.style_part
-            && signature(zip, "xl/sharedStrings.xml") == self.strings
+            && signature(zip, &self.sst_part) == self.strings
     }
 
     /// Stage supported value and formula-cache edits before umya handles comments
@@ -597,18 +598,21 @@ impl SourceCells {
             && self.has_filter == sheet.filter.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn capture<R: std::io::Read + std::io::Seek>(
         zip: &mut ZipArchive<R>,
         part: &str,
         sheet: &Sheet,
     ) -> Option<Self> {
-        Self::capture_for_save(zip, part, sheet, false, None)
+        let sst_part = crate::package_rels::shared_strings_part(zip).ok()?;
+        Self::capture_for_save(zip, part, sheet, &sst_part, false, None)
     }
 
     pub(super) fn capture_for_save<R: std::io::Read + std::io::Seek>(
         zip: &mut ZipArchive<R>,
         part: &str,
         sheet: &Sheet,
+        sst_part: &Arc<str>,
         cell_xfs_preserved: bool,
         updated_clean_shell: Option<&((u32, u64), Arc<str>)>,
     ) -> Option<Self> {
@@ -635,7 +639,7 @@ impl SourceCells {
                         })
                     })
             });
-        let strings = signature(zip, "xl/sharedStrings.xml");
+        let strings = signature(zip, sst_part);
         // A receipt is tied to the bytes actually saved. Even a plain cell edit
         // can expand <dimension>, and a later package patch can change the view.
         // Never pair an old header with a newly observed worksheet signature.
@@ -655,7 +659,7 @@ impl SourceCells {
             }
         });
         let keep_sst_arcs = prior
-            .filter(|old| old.strings == strings)
+            .filter(|old| &old.sst_part == sst_part && old.strings == strings)
             .and_then(|old| old.sst_arcs.clone());
         let keep_non_canonical_xfs = prior
             .filter(|old| {
@@ -668,11 +672,12 @@ impl SourceCells {
             })
             .and_then(|old| old.non_canonical_xfs.clone());
         Some(Self {
-            origin: Arc::new(()),
+            origin: Default::default(),
             layout: crate::patch::layout_xml::Baseline::capture(sheet),
             store,
             notes,
             signature: part_sig,
+            sst_part: sst_part.clone(),
             strings,
             style_part,
             style_map,
@@ -931,7 +936,7 @@ fn grid_open_span(bytes: &[u8], prefix: &str, previous_len: usize) -> Option<std
 
 /// Stream a saved worksheet ZIP entry to capture its updated `<worksheet>` shell
 /// (header + `<sheetData/>` + footer) without allocating `<sheetData>` rows in memory.
-fn extract_clean_shell_from_zip<R: std::io::Read + std::io::Seek>(
+pub(super) fn extract_clean_shell_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut ZipArchive<R>,
     part: &str,
 ) -> Option<Arc<str>> {
@@ -3808,7 +3813,9 @@ where
     let mut handled_cf_sheets: HashSet<u64> = HashSet::new();
     let mut handled_dv_sheets: HashSet<u64> = HashSet::new();
     let mut style_xf_updates: HashMap<u64, HashMap<CellRef, Option<u16>>> = HashMap::new();
-    let sst = signature(&mut zip, "xl/sharedStrings.xml");
+    let sst_path = crate::package_rels::shared_strings_part(&mut zip)?;
+    let sst_part = &*sst_path;
+    let sst = signature(&mut zip, sst_part);
     let style_part = signature(&mut zip, "xl/styles.xml");
     let formula_names = crate::collect_formula_names(wb);
     if crate::workbook_has_rewritten_table_formulas(wb, &formula_names) {
@@ -3876,7 +3883,7 @@ where
             return Ok(DeltaSummary::default());
         }
         if signature(&mut zip, part) != Some(source.signature)
-            || source.strings != sst
+            || &*source.sst_part != sst_part || source.strings != sst
             || ((sheet.styles_dirty || sheet.row_styles_dirty || sheet.col_styles_dirty || !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty() || !sheet.style_edits.is_empty())
                 && source.style_part != style_part)
         {
@@ -4890,7 +4897,7 @@ where
             .name_for_index(index)
             .context("缺少 ZIP 条目名")??
             .into_owned();
-        if deleted.contains(&part) || part == "xl/sharedStrings.xml" {
+        if deleted.contains(&part) || part == sst_part {
             continue;
         }
         if let Some(data) = parts.remove(&part) {
@@ -5104,7 +5111,7 @@ where
             }
         }
     }
-    if let Some(i) = zip.index_for_name("xl/sharedStrings.xml") {
+    if let Some(i) = zip.index_for_name(sst_part) {
         let need_strip_counts = if changed_sst {
             match sst_root_has_count_attrs(zip.by_index(i)?)? {
                 Some(false) => false,
@@ -5122,12 +5129,12 @@ where
                 let sig_opt = if !wb.load_incomplete {
                     let Some(s) = super::fresh::write_parallel_deflate_entry_passthrough(
                         &mut out,
-                        "xl/sharedStrings.xml",
+                        sst_part,
                         2,
                         Some(raw_size),
                         None,
                         |mut w| {
-                            stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
+                            stream_supported(stream::xml_input(entry, sst_part, |input| {
                                 stream::shared_strings(input, &mut w)
                             }))
                         },
@@ -5139,13 +5146,13 @@ where
                 } else {
                     let Some(s) = super::fresh::write_parallel_deflate_entry_hinted(
                         &mut out,
-                        "xl/sharedStrings.xml",
+                        sst_part,
                         2,
                         Some("sst"),
                         Some(raw_size),
                         None,
                         |mut w| {
-                            stream_supported(stream::xml_input(entry, "xl/sharedStrings.xml", |input| {
+                            stream_supported(stream::xml_input(entry, sst_part, |input| {
                                 stream::shared_strings(input, &mut w)
                             }))
                         },
@@ -5156,11 +5163,11 @@ where
                     s
                 };
                 if let Some(s) = sig_opt {
-                    trusted_parts.insert("xl/sharedStrings.xml".to_owned(), s);
+                    trusted_parts.insert(sst_part.to_owned(), s);
                 }
             } else {
                 out.start_file(
-                    "xl/sharedStrings.xml",
+                    sst_part,
                     SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated)
                         .compression_level(Some(2)),
@@ -5168,19 +5175,19 @@ where
                 let mut vw = super::fresh::VerifiedXmlWriter::new(&mut out);
                 if !stream_supported(stream::xml_input(
                     zip.by_index(i)?,
-                    "xl/sharedStrings.xml",
+                    sst_part,
                     |input| stream::shared_strings(input, &mut vw),
                 ))? {
                     return Ok(DeltaSummary::default());
                 }
                 if let Some(s) = vw.finish(Some("sst"))? {
-                    trusted_parts.insert("xl/sharedStrings.xml".to_owned(), s);
+                    trusted_parts.insert(sst_part.to_owned(), s);
                 }
             }
         } else {
             let raw = zip.by_index_raw(i)?;
             if !wb.load_incomplete && (raw.size() == 0 || raw.compressed_size() > 0) {
-                trusted_parts.insert("xl/sharedStrings.xml".to_owned(), (raw.crc32(), raw.size()));
+                trusted_parts.insert(sst_part.to_owned(), (raw.crc32(), raw.size()));
             }
             out.raw_copy_file(raw)?;
         }

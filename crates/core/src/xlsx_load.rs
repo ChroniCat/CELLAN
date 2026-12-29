@@ -1373,6 +1373,7 @@ fn parse_styles_from_zip_with_parts<R: Read + Seek>(
 }
 
 pub(super) struct Header {
+    pub sst_part: std::sync::Arc<str>,
     date_system: crate::DateSystem,
     rich_errors: HashMap<u32, crate::formula::ErrKind>,
     dynamic: std::collections::HashSet<u32>,
@@ -1467,6 +1468,8 @@ pub(super) fn header<R: Read + Seek>(
     let dynamic = super::dynamic::load_indices(src, &relations)?;
     let rich_errors = super::rich_errors::read_indices(src, &relations)?;
     Ok(Some(Header {
+        sst_part: crate::package_rels::shared_strings_target(&relations)?
+            .map_or_else(|| crate::package_rels::SST_PART.into(), Into::into),
         rich_errors,
         date_system: if crate::patch::date1904_xml(workbook) { crate::DateSystem::D1904 } else { crate::DateSystem::D1900 },
         dynamic,
@@ -1946,12 +1949,11 @@ pub(crate) fn decode_xml_part(bytes: Vec<u8>, part: &str) -> Result<String> {
     Ok(String::from_utf8(bytes).with_context(|| format!("{part}: 工作表 XML 编码无效"))?)
 }
 
-fn strings<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Strings> {
+fn strings<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, part: &str) -> Result<Strings> {
     let mut table = Strings::default();
-    if zip.index_for_name("xl/sharedStrings.xml").is_none() {
+    if zip.index_for_name(part).is_none() {
         return Ok(table);
     }
-    let part = "xl/sharedStrings.xml";
     super::delta::stream::xml_input(zip.by_name(part)?, part, |input| {
         stream::string_table(input, &mut table)
     })?;
@@ -2831,7 +2833,7 @@ pub(super) fn worksheets<'a>(
         anyhow::bail!(super::LOAD_CANCELLED_ERR);
     }
     let names = &header.names;
-    let mut shared = strings(zip).context("读取 xl/sharedStrings.xml 失败")?;
+    let mut shared = strings(zip, &header.sst_part).with_context(|| format!("读取 {} 失败", header.sst_part))?;
     shared.dynamic.clone_from(&header.dynamic);
     shared.rich_errors.clone_from(&header.rich_errors);
     shared.date_system = header.date_system;

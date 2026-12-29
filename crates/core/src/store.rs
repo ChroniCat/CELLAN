@@ -15522,6 +15522,7 @@ impl Store {
         cleared_in_other: &mut CellJournal,
         out: &mut Vec<(usize, u32, u32)>,
     ) {
+        let had_clears = !cleared_in_other.is_empty();
         let mut check_pair = |pi: u32, pa: Option<&Arc<Page>>, pb: Option<&Arc<Page>>| {
             match (pa, pb) {
                 (None, None) => return,
@@ -15539,6 +15540,14 @@ impl Store {
                         && Arc::ptr_eq(xa, xb)
                     {
                         return;
+                    }
+                    // Immediate undo before a save also carries the old deletion
+                    // journal. Retire just the holes that this transition fills.
+                    if had_clears && let Some(target) = cb {
+                        let from = ca.map_or([0; 4], |s| s.row_mask());
+                        let to = target.row_mask();
+                        let restored = std::array::from_fn(|w| to[w] & !from[w]);
+                        cleared_in_other.clear_page_mask(pi, col, restored);
                     }
                     let rows = ca.map_or(0, |s| s.len()).max(cb.map_or(0, |s| s.len()));
                     for r in 0..rows {

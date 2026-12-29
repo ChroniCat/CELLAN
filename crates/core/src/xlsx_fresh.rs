@@ -830,7 +830,7 @@ pub(super) fn can_write_direct(wb: &Workbook, wants_macro: bool) -> bool {
     })
 }
 
-const SST_PART: &str = "xl/sharedStrings.xml";
+use crate::package_rels::SST_PART;
 const STYLES_PART: &str = "xl/styles.xml";
 const SST_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
@@ -2909,6 +2909,7 @@ impl<'a> FreshSst<'a> {
 
     fn build(
         zip: Option<&mut ZipArchive<File>>,
+        part: &str,
         ordered_sheets: &[(&str, &'a Sheet)],
     ) -> Result<Option<Self>> {
         // Fast FxHashMap/FxHashSet defined at module top.
@@ -2988,7 +2989,7 @@ impl<'a> FreshSst<'a> {
 
         let existed_in_zip = zip
             .as_ref()
-            .is_some_and(|z| z.index_for_name(SST_PART).is_some());
+            .is_some_and(|z| z.index_for_name(part).is_some());
         // F25：已有 SST 只索引本次需要的串（借用 `needed_seen` 的 `&str`，零 `String` 克隆）；
         // 现有正文在确认确有追加后才拷入输出，`!appended_any` 时完全跳过整份复制。
         let mut existing_body: Option<(String, usize, usize)> = None;
@@ -3000,7 +3001,9 @@ impl<'a> FreshSst<'a> {
         let mut root_close = String::from("</sst>");
 
         if existed_in_zip {
-            let existing = super::read_zip_text(zip.unwrap(), SST_PART)?;
+            let mut entry = zip.unwrap().by_name(part)?;
+            let bytes = crate::fixups::read_zip_entry_limited(&mut entry, crate::fixups::MAX_SHEET_PART_BYTES)?;
+            let existing = super::sheets::decode_xml_part(bytes, part)?;
             // Single-pass streaming scan of existing sharedStrings.xml (no full DOM).
             let text = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
             let bom = existing.len() - text.len();
@@ -6726,7 +6729,7 @@ pub(super) fn write_direct(path: &Path, wb: &Workbook) -> Result<FreshResult> {
     let full_calc = wb.needs_full_calc_on_load();
     let fresh_styles = FreshStyles::build(None, wb, &ordered_sheets)?;
     let direct_xf = fresh_styles.sid_to_xf.as_slice();
-    let fresh_sst = FreshSst::build(None, &ordered_sheets)?;
+    let fresh_sst = FreshSst::build(None, SST_PART, &ordered_sheets)?;
     let fresh_audit = crate::audit::build_fresh_audit_parts(wb)?;
     let (ct, root_rels, wb_xml, wb_rels) = build_fresh_package_xmls(
         wb,
@@ -6986,7 +6989,9 @@ pub(super) fn write(
         None
     };
     let direct_xf = fresh_styles.as_ref().map(|s| s.sid_to_xf.as_slice());
-    let fresh_sst = FreshSst::build(Some(&mut zip), &ordered_sheets)?;
+    let sst_path = crate::package_rels::shared_strings_part(&mut zip)?;
+    let sst_part = &*sst_path;
+    let fresh_sst = FreshSst::build(Some(&mut zip), sst_part, &ordered_sheets)?;
     let need_sst_decl = fresh_sst.as_ref().is_some_and(|s| !s.existed_in_zip);
     let sst_ref = fresh_sst.as_ref();
 
@@ -7004,7 +7009,7 @@ pub(super) fn write(
     {
         let mut crc = flate2::Crc::new();
         crc.update(&sst.xml);
-        trusted_parts.insert(SST_PART.to_owned(), (crc.sum(), sst.xml.len() as u64));
+        trusted_parts.insert(sst_part.to_owned(), (crc.sum(), sst.xml.len() as u64));
     }
 
     // Use intra-sheet parallel XML+deflate for large sheets (>= 32,768), and sheet-level
@@ -7230,13 +7235,13 @@ pub(super) fn write(
             )?;
             out.write_all(&st.xml)?;
             wrote_styles = true;
-        } else if part == SST_PART && fresh_sst.as_ref().is_some_and(|s| s.modified) {
+        } else if part == sst_part && fresh_sst.as_ref().is_some_and(|s| s.modified) {
             let sst = fresh_sst.as_ref().unwrap();
             if sst.xml.len() >= 2 * 1024 * 1024 {
-                let _ = write_parallel_deflate_slice(&mut out, SST_PART, 2, Some("sst"), &sst.xml)?;
+                let _ = write_parallel_deflate_slice(&mut out, sst_part, 2, Some("sst"), &sst.xml)?;
             } else {
                 out.start_file(
-                    SST_PART,
+                    sst_part,
                     SimpleFileOptions::default()
                         .compression_method(CompressionMethod::Deflated)
                         .compression_level(Some(2)),
@@ -7275,7 +7280,7 @@ pub(super) fn write(
         && !sst.existed_in_zip
     {
         out.start_file(
-            SST_PART,
+            sst_part,
             SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .compression_level(Some(2)),
@@ -8566,6 +8571,8 @@ pub(super) fn rebuild_from_base(
     let wb_xml_orig = super::read_zip_text(&mut zip, "xl/workbook.xml")?;
     let wb_rels_orig = super::read_zip_text(&mut zip, "xl/_rels/workbook.xml.rels")?;
     let targets = crate::patch::sheet_targets_xml(Some(&wb_xml_orig), Some(&wb_rels_orig));
+    let sst_path = crate::package_rels::shared_strings(&zip, &crate::package_rels::list(&wb_rels_orig))?;
+    let sst_part = &*sst_path;
 
     enum SheetBucket {
         RawCopy,
@@ -8590,6 +8597,9 @@ pub(super) fn rebuild_from_base(
             .clone();
         all_ordered.push((part.clone(), sheet));
         let same_part = sheet.source_part.as_deref() == Some(part.as_str());
+        if same_part && let Some(src) = &sheet.source_cells {
+            ensure!(&*src.sst_part == sst_part, "共享字符串表的归属已变化，请重新打开工作簿");
+        }
         let needs_table_rewrite = crate::sheet_cells_need_table_rewrite(sheet, &formula_names);
         if !same_part || sheet.cell_data_needs_save() || needs_table_rewrite {
             any_cell_or_struct_change = true;
@@ -8662,7 +8672,7 @@ pub(super) fn rebuild_from_base(
         .iter()
         .map(|(p, s)| (p.as_str(), *s))
         .collect();
-    let fresh_sst = FreshSst::build(Some(&mut zip), &rebuild_refs)?;
+    let fresh_sst = FreshSst::build(Some(&mut zip), sst_part, &rebuild_refs)?;
     let need_sst_decl = fresh_sst.as_ref().is_some_and(|s| !s.existed_in_zip);
     let sst_ref = fresh_sst.as_ref();
 
@@ -9191,7 +9201,7 @@ pub(super) fn rebuild_from_base(
     {
         let mut crc = flate2::Crc::new();
         crc.update(&sst.xml);
-        trusted_parts.insert(SST_PART.to_owned(), (crc.sum(), sst.xml.len() as u64));
+        trusted_parts.insert(sst_part.to_owned(), (crc.sum(), sst.xml.len() as u64));
     }
 
     let (file, temp) = tempfile::NamedTempFile::new_in(dir)?.into_parts();
@@ -9266,12 +9276,12 @@ pub(super) fn rebuild_from_base(
             wrote_styles = true;
             continue;
         }
-        if part == SST_PART && fresh_sst.as_ref().is_some_and(|s| s.modified) {
+        if part == sst_part && fresh_sst.as_ref().is_some_and(|s| s.modified) {
             let sst = fresh_sst.as_ref().unwrap();
             if sst.xml.len() >= 2 * 1024 * 1024 {
-                let _ = write_parallel_deflate_slice(&mut out, SST_PART, 2, Some("sst"), &sst.xml)?;
+                let _ = write_parallel_deflate_slice(&mut out, sst_part, 2, Some("sst"), &sst.xml)?;
             } else {
-                out.start_file(SST_PART, opts)?;
+                out.start_file(sst_part, opts)?;
                 out.write_all(&sst.xml)?;
             }
             continue;
@@ -9298,7 +9308,7 @@ pub(super) fn rebuild_from_base(
     if let Some(sst) = &fresh_sst
         && !sst.existed_in_zip
     {
-        out.start_file(SST_PART, opts)?;
+        out.start_file(sst_part, opts)?;
         out.write_all(&sst.xml)?;
     }
     if create_metadata {
@@ -10391,7 +10401,7 @@ mod tests {
         s_hit.set(1, 0, Cell { value: Value::Text("line1\rline2".into()), formula: None });
         s_hit.set(2, 0, Cell { value: Value::Text("tail-hit".into()), formula: None });
         let mut za = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
-        let built = FreshSst::build(Some(&mut za), &[("xl/worksheets/sheet1.xml", &s_hit)])
+        let built = FreshSst::build(Some(&mut za), SST_PART, &[("xl/worksheets/sheet1.xml", &s_hit)])
             .unwrap()
             .expect("small sheet should produce FreshSst");
         assert!(!built.modified, "all needed strings already existed in SST");
@@ -10405,7 +10415,7 @@ mod tests {
         let mut s_mix = s_hit.clone();
         s_mix.set(3, 0, Cell { value: Value::Text("rich-only".into()), formula: None });
         s_mix.set(4, 0, Cell { value: Value::Text(" brand-new ".into()), formula: None });
-        let built2 = FreshSst::build(Some(&mut za), &[("xl/worksheets/sheet1.xml", &s_mix)])
+        let built2 = FreshSst::build(Some(&mut za), SST_PART, &[("xl/worksheets/sheet1.xml", &s_mix)])
             .unwrap()
             .expect("mixed sheet should produce FreshSst");
         assert!(built2.modified);

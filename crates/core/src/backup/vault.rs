@@ -4893,11 +4893,13 @@ fn preview_ooxml_zip<R: Read + Seek>(
         raw_sheets.push(RawSheet { name, bounds: (r1, c1, r2, c2), cells });
     }
 
-    // Stream `xl/sharedStrings.xml` ONLY up to `max_needed_sst` and retain ONLY needed entries.
+    // Stream the workbook-linked dictionary ONLY up to `max_needed_sst` and retain ONLY needed entries.
     let mut sst_map: HashMap<usize, String> = HashMap::new();
     if let Some(&max_sst) = needed_sst.iter().max()
-        && let Ok(entry) = zip.by_name("xl/sharedStrings.xml")
     {
+        let links = rels_xml.as_deref().map(crate::package_rels::list).unwrap_or_default();
+        let Ok(sst) = crate::package_rels::shared_strings(zip, &links) else { return Ok(None) };
+        let Ok(entry) = zip.by_name(&sst) else { return Ok(None) };
         let Some(mut reader) = PreviewXml::new(entry, "sst") else { return Ok(None) };
         let mut buf = Vec::with_capacity(4096);
         let mut si_idx: usize = 0;

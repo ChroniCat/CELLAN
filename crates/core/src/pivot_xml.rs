@@ -161,7 +161,7 @@ fn add_relationship(xml: &[u8], id: &str, kind: &str, target: &str) -> Result<Ve
     Ok(rels::append(&xml, &[rels::Rel::office(id, kind, target)])?.into_bytes())
 }
 
-fn add_cache_registration(xml: &[u8], id: u32, rid: &str) -> Result<Vec<u8>> {
+pub(crate) fn add_cache_registration(xml: &[u8], id: u32, rid: &str) -> Result<Vec<u8>> {
     let mut cache = BytesStart::new("pivotCache");
     cache.push_attribute(("xmlns", MAIN_NS));
     cache.push_attribute(("xmlns:r", REL_NS));

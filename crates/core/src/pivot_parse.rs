@@ -538,6 +538,7 @@ pub(crate) fn load_all_from_zip_with_cache<R: Read + Seek>(
                         .map(std::sync::Arc::new));
                 if let Some(cache) = cache {
                     external_pivots.push(external::ExternalPivot {
+                        generation: Default::default(),
                         sheet_id: wb.sheets[target_sheet_idx].identity(), lookup:std::sync::Arc::new(external::lookup::layout(&pt_xml).unwrap_or_default()), controls:Vec::new(), name, part: pt_part, original_rect: rect, rect, cache: cache.clone(),
                     });
                 }

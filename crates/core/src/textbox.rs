@@ -1513,50 +1513,31 @@ pub(crate) fn attr(tag: &str, key: &str) -> Option<String> {
     None
 }
 
-fn child_text(xml: &str, key: &str) -> Option<String> {
-    for prefix in ["xdr:", ""] {
-        let open = format!("<{prefix}{key}>");
-        let close = format!("</{prefix}{key}>");
-        if let Some(i) = xml.find(&open) {
-            let start = i + open.len();
-            let rest = &xml[start..];
-            if let Some(j) = rest.find(&close) {
-                return Some(crate::model::xml_unescape(rest[..j].trim()));
-            }
-        }
-    }
-    None
-}
+type AnchorPoint = (u32, i64, u32, i64);
 
-fn child_i64(xml: &str, key: &str) -> Option<i64> {
-    child_text(xml, key).and_then(|v| v.trim().parse().ok())
-}
-
-/// 一个 anchor 里的 from/to
-fn anchor_pair(chunk: &str) -> Option<((u32, i64, u32, i64), (u32, i64, u32, i64))> {
-    let seg = |which: &str| -> Option<(u32, i64, u32, i64)> {
-        // 找 <xdr:from>…</xdr:from>（也认不带前缀）
-        let mut body: Option<&str> = None;
-        for prefix in ["xdr:", ""] {
-            let open = format!("<{prefix}{which}>");
-            if let Some(i) = chunk.find(&open) {
-                let start = i + open.len();
-                let rest = &chunk[start..];
-                let close = format!("</{prefix}{which}>");
-                let end = rest.find(&close).unwrap_or(rest.len());
-                body = Some(&rest[..end]);
-                break;
-            }
+/// 读写必须认领相同的直接形状。未能准确读取坐标或不支持的形状一直保留在原文。
+fn visit_textboxes(
+    xml: &str,
+    mut visit: impl FnMut(std::ops::Range<usize>, (AnchorPoint, AnchorPoint)),
+) {
+    crate::pic::visit_drawing_objects(xml, false, "sp", |range, points| {
+        let chunk = &xml[range.clone()];
+        if !(chunk.starts_with("<xdr:twoCellAnchor") || chunk.starts_with("<twoCellAnchor"))
+            || !(has_tag(chunk, "xdr:sp") || has_tag(chunk, "sp"))
+            || is_non_textbox_container(chunk)
+        {
+            return;
         }
-        let body = body?;
-        Some((
-            child_i64(body, "col")? as u32,
-            child_i64(body, "colOff").unwrap_or(0),
-            child_i64(body, "row")? as u32,
-            child_i64(body, "rowOff").unwrap_or(0),
-        ))
-    };
-    Some((seg("from")?, seg("to")?))
+        let convert = |((row, col), (x, y))| (col, x, row, y);
+        let pair = match points {
+            Some([Some(from), Some(to)]) => Some((convert(from), convert(to))),
+            Some(_) => None,
+            None => anchor_points(chunk),
+        };
+        if let Some(pair) = pair {
+            visit(range, pair);
+        }
+    });
 }
 
 /// 从 drawing XML 里挑出文本框（`<xdr:sp>`，排除图片与图表），使用默认 Office 主题色板。
@@ -1564,18 +1545,11 @@ pub fn parse_drawing(xml: &str) -> Vec<TextBox> {
     parse_drawing_with_theme(xml, &crate::style_theme::DEFAULT_THEME_PALETTE)
 }
 
-fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
-    if !(chunk.starts_with("<xdr:twoCellAnchor") || chunk.starts_with("<twoCellAnchor")) {
-        return None;
-    }
-    if !(has_tag(chunk, "xdr:sp") || has_tag(chunk, "sp")) {
-        return None;
-    }
-    // 图表是 graphicFrame，图片是 xdr:pic；组合里的子形状、连接线与 AlternateContent 不归文本框管。
-    if is_non_textbox_container(chunk) {
-        return None;
-    }
-    let (f, t) = anchor_pair(chunk)?;
+fn parse_textbox_anchor(
+    chunk: &str,
+    palette: &[[u8; 3]],
+    (f, t): (AnchorPoint, AnchorPoint),
+) -> TextBox {
     let cnv_pr = find_tag(chunk, "xdr:cNvPr").or_else(|| find_tag(chunk, "cNvPr"));
     let sp_tag = find_tag(chunk, "xdr:sp").or_else(|| find_tag(chunk, "sp"));
     let mut tb = TextBox {
@@ -1740,24 +1714,16 @@ fn parse_textbox_anchor(chunk: &str, palette: &[[u8; 3]]) -> Option<TextBox> {
             _ => 0,
         };
     }
-    Some(tb)
+    tb
 }
 
 /// 从 drawing XML 里挑出独立可编辑形状（`<xdr:sp>`），结合工作簿主题调色板解析 `schemeClr` 与 `<xdr:style>`。
 /// 顶层 `<mc:AlternateContent>...</mc:AlternateContent>`（如 ChartEx/切片器回退块）作为整体跳过。
 pub fn parse_drawing_with_theme(xml: &str, palette: &[[u8; 3]]) -> Vec<TextBox> {
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some((start, _)) = next_top_block(rest) {
-        let Some(len) = top_block_len(&rest[start..]) else {
-            break;
-        };
-        let chunk = &rest[start..start + len];
-        rest = &rest[start + len..];
-        if let Some(tb) = parse_textbox_anchor(chunk, palette) {
-            out.push(tb);
-        }
-    }
+    visit_textboxes(xml, |range, points| {
+        out.push(parse_textbox_anchor(&xml[range], palette, points));
+    });
     out
 }
 
@@ -3144,110 +3110,80 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
         format!(" {NS}")
     };
 
-    // 预扫描所有保留的外来块（图片/图表/切片器/组合/连接线/顶层 AlternateContent 等），收集已占用的 cNvPr/@id。
+    // 不把兼容分支里的同名形状当作第二、第三个可编辑对象。
     let mut occupied_ids = std::collections::HashSet::<u32>::new();
     let mut max_id = 1u32;
-    {
-        let mut scan = xml;
-        while let Some((start, _)) = next_top_block(scan) {
-            let Some(len) = top_block_len(&scan[start..]) else {
-                break;
-            };
-            let block = &scan[start..start + len];
-            let is_two_cell =
-                block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
-            let foreign = !is_two_cell || is_non_textbox_container(block);
-            let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
-            if !own_shape {
-                collect_cnvpr_ids_into(block, &mut occupied_ids, &mut max_id);
-            }
-            scan = &scan[start + len..];
-        }
-    }
-
+    let mut ranges = Vec::new();
+    let mut last = 0;
+    visit_textboxes(xml, |range, _| {
+        collect_cnvpr_ids_into(&xml[last..range.start], &mut occupied_ids, &mut max_id);
+        last = range.end;
+        ranges.push(range);
+    });
+    collect_cnvpr_ids_into(&xml[last..], &mut occupied_ids, &mut max_id);
     let mut out = String::with_capacity(xml.len() + 256);
-    let mut rest = xml;
     let mut used = vec![false; list.len()];
-    while let Some((start, _)) = next_top_block(rest) {
-        out.push_str(&rest[..start]);
-        let Some(len) = top_block_len(&rest[start..]) else {
-            out.push_str(&rest[start..]);
-            rest = "";
-            break;
-        };
-        let block = &rest[start..start + len];
-        let is_two_cell =
-            block.starts_with("<xdr:twoCellAnchor") || block.starts_with("<twoCellAnchor");
-        let foreign = !is_two_cell || is_non_textbox_container(block);
-        let own_shape = !foreign && (has_tag(block, "xdr:sp") || has_tag(block, "sp"));
-        let mut handled = false;
-        if own_shape {
-            let block_id = anchor_cnvpr_id(block);
-            let name = anchor_name(block);
-            // 先按 (id, name) 精确配对，再按 name，且始终受 `!used[k]` 保护防止重名复制。
-            // 只有 id 相同不算同一形状：删除后新建的形状会复用 id，内容也相同才是改名。
-            let matched = list
-                .iter()
-                .enumerate()
-                .position(|(k, tb)| {
+    let mut cursor = 0;
+    for range in ranges {
+        out.push_str(&xml[cursor..range.start]);
+        cursor = range.end;
+        let block = &xml[range];
+        let block_id = anchor_cnvpr_id(block);
+        let name = anchor_name(block);
+        // 先按 (id, name) 精确配对，再按 name，且始终受 `!used[k]` 保护防止重名复制。
+        // 只有 id 相同不算同一形状：删除后新建的形状会复用 id，内容也相同才是改名。
+        let matched = list
+            .iter()
+            .enumerate()
+            .position(|(k, tb)| {
+                !used[k]
+                    && block_id.is_some_and(|id| tb.id == id)
+                    && name.as_deref() == Some(tb.name.as_str())
+            })
+            .or_else(|| {
+                name.as_deref().and_then(|n| {
+                    list.iter()
+                        .enumerate()
+                        .position(|(k, tb)| !used[k] && tb.name == n)
+                })
+            })
+            .or_else(|| {
+                let id = block_id?;
+                let old = parse_drawing_with_theme(block, palette).into_iter().next()?;
+                list.iter().enumerate().position(|(k, tb)| {
                     !used[k]
-                        && block_id.is_some_and(|id| tb.id == id)
-                        && name.as_deref() == Some(tb.name.as_str())
+                        && tb.id == id
+                        && tb.kind == old.kind
+                        && (tb.from, tb.to) == (old.from, old.to)
+                        && tb.text == old.text
                 })
-                .or_else(|| {
-                    name.as_deref().and_then(|n| {
-                        list.iter()
-                            .enumerate()
-                            .position(|(k, tb)| !used[k] && tb.name == n)
-                    })
-                })
-                .or_else(|| {
-                    let id = block_id?;
-                    let old = parse_drawing_with_theme(block, palette).into_iter().next()?;
-                    list.iter().enumerate().position(|(k, tb)| {
-                        !used[k]
-                            && tb.id == id
-                            && tb.kind == old.kind
-                            && (tb.from, tb.to) == (old.from, old.to)
-                            && tb.text == old.text
-                    })
-                });
-            if let Some(k) = matched {
-                used[k] = true;
-                let mut emitted = if block_matches_with_theme(block, &list[k], palette) {
-                    block.to_string()
-                } else if let Some(edited) = edit_block_with_theme(block, &list[k], palette) {
-                    // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
-                    edited
-                } else {
-                    anchor_xml_in_scope(&list[k], &local_ns).replacen(
-                        "editAs=\"oneCell\"",
-                        &format!("editAs=\"{}\"", edit_as_of(block)),
-                        1,
-                    )
-                };
-                let cur_id = anchor_cnvpr_id(&emitted).unwrap_or(0);
-                if cur_id == 0 || occupied_ids.contains(&cur_id) {
-                    let fresh = alloc_unique_cnvpr_id(&mut occupied_ids, &mut max_id);
-                    emitted = patch_cnvpr_attr(&emitted, "id", &fresh.to_string());
-                } else {
-                    occupied_ids.insert(cur_id);
-                    max_id = max_id.max(cur_id);
-                }
-                out.push_str(&emitted);
-                handled = true;
+            });
+        if let Some(k) = matched {
+            used[k] = true;
+            let mut emitted = if block_matches_with_theme(block, &list[k], palette) {
+                block.to_string()
+            } else if let Some(edited) = edit_block_with_theme(block, &list[k], palette) {
+                // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
+                edited
+            } else {
+                anchor_xml_in_scope(&list[k], &local_ns).replacen(
+                    "editAs=\"oneCell\"",
+                    &format!("editAs=\"{}\"", edit_as_of(block)),
+                    1,
+                )
+            };
+            let cur_id = anchor_cnvpr_id(&emitted).unwrap_or(0);
+            if cur_id == 0 || occupied_ids.contains(&cur_id) {
+                let fresh = alloc_unique_cnvpr_id(&mut occupied_ids, &mut max_id);
+                emitted = patch_cnvpr_attr(&emitted, "id", &fresh.to_string());
+            } else {
+                occupied_ids.insert(cur_id);
+                max_id = max_id.max(cur_id);
             }
+            out.push_str(&emitted);
         }
-        if !handled && !own_shape {
-            // 外来块（图片/图表/组合/连接线/单格锚点/AlternateContent）无条件保留；
-            // 独立 twoCellAnchor `<xdr:sp>` 以模型为准，模型里没有即表示已删除。
-            out.push_str(block);
-        }
-        rest = &rest[start + len..];
     }
-    out.push_str(rest);
-    // Catch cNvPr ids inside custom-prefixed preserved anchors (e.g. `<d:twoCellAnchor>`).
-    collect_cnvpr_ids_into(&out, &mut occupied_ids, &mut max_id);
+    out.push_str(&xml[cursor..]);
     let mut add = String::new();
     for (k, tb) in list.iter().enumerate() {
         if !used[k] {
@@ -3308,83 +3244,6 @@ fn append_anchors_to_wsdr(mut xml: String, anchors: &str) -> String {
         xml.insert_str(i, anchors);
     }
     xml
-}
-
-/// 找下一个顶层块（含顶层 `<mc:AlternateContent>` 与各类锚点）。
-fn next_top_block(xml: &str) -> Option<(usize, usize)> {
-    const TAGS: [&str; 8] = [
-        "mc:AlternateContent",
-        "AlternateContent",
-        "xdr:twoCellAnchor",
-        "twoCellAnchor",
-        "xdr:oneCellAnchor",
-        "oneCellAnchor",
-        "xdr:absoluteAnchor",
-        "absoluteAnchor",
-    ];
-    let mut best: Option<usize> = None;
-    for &tag in &TAGS {
-        if let Some(i) = find_tag_pos(xml, tag) {
-            best = Some(best.map_or(i, |b| b.min(i)));
-        }
-    }
-    best.map(|i| (i, 0))
-}
-
-/// 从顶层块起点算出整块长度（含闭合标签，跳过同名嵌套）。
-fn top_block_len(xml: &str) -> Option<usize> {
-    const TAGS: [&str; 8] = [
-        "mc:AlternateContent",
-        "AlternateContent",
-        "xdr:twoCellAnchor",
-        "twoCellAnchor",
-        "xdr:oneCellAnchor",
-        "oneCellAnchor",
-        "xdr:absoluteAnchor",
-        "absoluteAnchor",
-    ];
-    let mut used_tag: Option<&str> = None;
-    for &tag in &TAGS {
-        let open = format!("<{tag}");
-        if xml.starts_with(&open)
-            && is_tag_boundary(xml[open.len()..].chars().next())
-        {
-            used_tag = Some(tag);
-            break;
-        }
-    }
-    let tag = used_tag?;
-    let head_end = xml.find('>')?;
-    if xml[..head_end].ends_with('/') {
-        return Some(head_end + 1);
-    }
-    let mut depth = 1usize;
-    let mut from = head_end + 1;
-    let open_bytes = format!("<{tag}");
-    let close_bytes = format!("</{tag}>");
-    while depth > 0 {
-        let next_open = find_tag_pos(&xml[from..], tag).map(|x| from + x);
-        let next_close = xml[from..].find(&close_bytes).map(|x| from + x);
-        let next_open = next_open.filter(|&ix| {
-            let end = xml[ix..].find('>').map(|e| ix + e).unwrap_or(ix);
-            !xml[ix..end].ends_with('/')
-        });
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                depth += 1;
-                from = o + open_bytes.len();
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                from = c + close_bytes.len();
-                if depth == 0 {
-                    return Some(from);
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(from)
 }
 
 /// 找下一个锚点起始位置（两种前缀都认）
@@ -3952,13 +3811,12 @@ fn anchor_name(block: &str) -> Option<String> {
 
 /// 文本、锚点几何与全部已建模样式都没变 → 保留原块（避免丢 Excel 细节）
 fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> bool {
-    if !anchor_points(block).is_some_and(|(f, t)| f == tb.from && t == tb.to) {
-        return false;
-    }
     let Some(parsed) = parse_drawing_with_theme(block, palette).into_iter().next() else {
         return false;
     };
-    parsed.name == tb.name
+    parsed.from == tb.from
+        && parsed.to == tb.to
+        && parsed.name == tb.name
         && parsed.text == tb.text
         && parsed.textlink == tb.textlink
         && parsed.macro_name == tb.macro_name
@@ -3992,26 +3850,43 @@ pub(crate) fn anchor_points(block: &str) -> Option<((u32, i64, u32, i64), (u32, 
 }
 
 fn point_after(block: &str, tag: &str) -> Option<(u32, i64, u32, i64)> {
-    let i = block.find(&format!("<xdr:{tag}>")).or_else(|| block.find(&format!("<{tag}>")))?;
-    let seg = &block[i..];
-    let end = seg.find(&format!("</{tag}>")).or_else(|| seg.find(&format!("</xdr:{tag}>")))?;
-    let seg = &seg[..end];
-    let grab = |name: &str| -> Option<i64> {
-        let p = seg.find(&format!("<{name}>"))?;
-        let rest = &seg[p + name.len() + 2..];
-        let q = rest.find('<')?;
-        rest[..q].trim().parse::<i64>().ok()
-    };
-    // 兼容带 xdr: 前缀的子元素
-    let grab2 = |name: &str| -> Option<i64> {
-        grab(name).or_else(|| grab(&format!("xdr:{name}")))
-    };
-    Some((
-        grab2("col")? as u32,
-        grab2("colOff")?,
-        grab2("row")? as u32,
-        grab2("rowOff")?,
-    ))
+    let mut reader = quick_xml::Reader::from_str(block);
+    let mut marker = false;
+    let mut in_anchor = false;
+    let mut coords: [Option<i64>; 4] = [None; 4];
+    loop {
+        use quick_xml::events::Event;
+        match reader.read_event().ok()? {
+            Event::Start(e) if !in_anchor => {
+                in_anchor = true;
+                if e.local_name().as_ref() == tag {
+                    marker = true;
+                }
+            }
+            Event::Start(e) if !marker => {
+                if e.local_name().as_ref() == tag {
+                    marker = true;
+                } else {
+                    reader.read_to_end(e.name()).ok()?;
+                }
+            }
+            Event::Start(e) => {
+                if let Some(i) = ["col", "colOff", "row", "rowOff"].iter()
+                    .position(|s| e.local_name().as_ref() == *s)
+                {
+                    let text = crate::xml_scope::simple_text(|| reader.read_event()).ok()?;
+                    coords[i] = text.trim().parse().ok();
+                } else {
+                    reader.read_to_end(e.name()).ok()?;
+                }
+            }
+            Event::End(_) if marker => break,
+            Event::End(_) | Event::Eof => return None,
+            _ => {}
+        }
+    }
+    let [col, x, row, y] = coords;
+    Some((u32::try_from(col?).ok()?, x.unwrap_or(0), u32::try_from(row?).ok()?, y.unwrap_or(0)))
 }
 
 // ---------------------------------------------------------------- 存
@@ -4361,21 +4236,8 @@ fn drawing_target_from_zip<R: std::io::Read + std::io::Seek>(
 }
 
 fn parse_loaded_drawing_with_theme(draw: &str, palette: &[[u8; 3]]) -> LoadedDrawing {
-    let mut textboxes = Vec::new();
-    let mut foreign_anchors = Vec::new();
-    let mut rest = draw;
-    while let Some((start, _)) = next_anchor(rest) {
-        let Some(len) = anchor_len(&rest[start..]) else {
-            break;
-        };
-        let chunk = &rest[start..start + len];
-        rest = &rest[start + len..];
-        if let Some(tb) = parse_textbox_anchor(chunk, palette) {
-            textboxes.push(tb);
-        } else if let Some(anchor) = parse_foreign_anchor(chunk) {
-            foreign_anchors.push(anchor);
-        }
-    }
+    let textboxes = parse_drawing_with_theme(draw, palette);
+    let foreign_anchors = parse_foreign_anchors(draw);
     let display_shapes = parse_display_shapes_with_theme(draw, palette);
     LoadedDrawing {
         textboxes,

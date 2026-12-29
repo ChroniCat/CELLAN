@@ -1451,3 +1451,6 @@ fn sparkline_dialog_appends_h1_without_losing_either_namespace_alias() {
         assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(48.));
     }
 }
+
+#[path = "xml13_ui.rs"]
+mod xml13_ui;

@@ -42,6 +42,7 @@ pub struct ExternalControl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalPivot {
+    pub(crate) generation: Arc<crate::xlsx::Generation>,
     pub sheet_id: u64,
     pub(super) lookup: Arc<lookup::Layout>,
     pub controls: Vec<std::sync::Arc<ExternalControl>>,
@@ -63,6 +64,7 @@ impl ExternalPivot {
     pub fn stub_for_test(sheet_id: u64, name: String, part: String, rect: (u32, u32, u32, u32)) -> Self {
         Self {
             sheet_id,
+            generation: Default::default(),
             lookup: Arc::new(lookup::Layout::default()),
             controls: Vec::new(),
             name,
