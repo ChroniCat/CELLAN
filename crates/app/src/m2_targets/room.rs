@@ -15,7 +15,7 @@ fn connected(
     let ctx = egui::Context::default();
     let mut w = Workbook::new_blank();
     w.sheets.truncate(1);
-    w.sheet_mut(0).name = "Data".into();
+    w.fixture_sheet_mut(0).name = "Data".into();
     w.sheets.push(Sheet::new("Report"));
     seed(&mut w);
     let (_, mut h, mut g) = connect_shared_drive_delegated_pair(env, "pair.xlsx", w);
@@ -95,10 +95,10 @@ fn grouped_enters_obey_the_other_sheets_stop_and_undo_on_both_room_members() {
     let _lang = env.chinese_controls();
     let (ctx, mut h, mut g) = connected(&env, |w| {
         for si in 0..2 {
-            w.sheet_mut(si).set(1, 0, number(1.));
-            w.sheet_mut(si).set(2, 0, number(2.));
+            w.fixture_sheet_mut(si).set(1, 0, number(1.));
+            w.fixture_sheet_mut(si).set(2, 0, number(2.));
         }
-        grouped::limit(w.sheet_mut(1), sheetcore::dv::DvStyle::Stop);
+        grouped::limit(w.fixture_sheet_mut(1), sheetcore::dv::DvStyle::Stop);
     });
     assert_eq!(h.wb.sheet(1).dv.len(), 1);
     assert_eq!(g.wb.sheet(1).dv.len(), 1);
@@ -153,9 +153,9 @@ fn grouped_room_budget_combines_primary_and_extra_and_a_small_control_syncs_both
     let _lang = env.chinese_controls();
     let (ctx, mut h, mut g) = connected(&env, |w| {
         for si in 0..2 {
-            w.sheet_mut(si).set(0, 0, number(0.5));
-            w.sheet_mut(si).set(100_000, 0, number(0.5));
-            w.sheet_mut(si).set(2, 2, number(0.5));
+            w.fixture_sheet_mut(si).set(0, 0, number(0.5));
+            w.fixture_sheet_mut(si).set(100_000, 0, number(0.5));
+            w.fixture_sheet_mut(si).set(2, 2, number(0.5));
         }
     });
     select_all_sheets(&mut h, &ctx);
@@ -199,7 +199,7 @@ fn grouped_full_column_requires_an_atomic_room_action_and_single_sheet_still_syn
     let _lang = env.chinese_controls();
     let (ctx, mut h, mut g) = connected(&env, |w| {
         for si in 0..2 {
-            w.sheet_mut(si).set(7, 3, number(0.5));
+            w.fixture_sheet_mut(si).set(7, 3, number(0.5));
         }
     });
     for app in [&mut h, &mut g] {
@@ -277,10 +277,10 @@ fn grouped_room_eraser_clears_the_extra_sheets_opposing_border_and_restores_it()
 fn linked(env: &TestEnv) -> (egui::Context, Box<SheetApp>, Box<SheetApp>) {
     let (ctx, mut h, mut g) = connected(env, |w| {
         for r in 0..3 {
-            w.sheet_mut(1).set(r, 0, number(f64::from(11 * (r + 1))));
+            w.fixture_sheet_mut(1).set(r, 0, number(f64::from(11 * (r + 1))));
         }
-        w.sheet_mut(0).set(3, 0, number(999.));
-        w.sheet_mut(0).set(4, 0, number(777.));
+        w.fixture_sheet_mut(0).set(3, 0, number(999.));
+        w.fixture_sheet_mut(0).set(4, 0, number(777.));
     });
     internal_refresh::link(&mut h, &ctx, "Report!A1:A3");
     let expected = h.wb.sources.clone();
@@ -382,7 +382,7 @@ fn precision_room_replay(with_dependants: bool, manual: bool) {
     let (ctx, mut h, mut g) = connected(&env, |w| {
         w.precision_as_displayed = true;
         for (si, n) in [(0, 0.126), (1, 0.2356)] {
-            let sh = w.sheet_mut(si);
+            let sh = w.fixture_sheet_mut(si);
             sh.set(7, 3, number(n));
             sh.set(6, 2, number(0.1444));
             if with_dependants {

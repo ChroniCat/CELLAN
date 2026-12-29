@@ -13,11 +13,11 @@ fn mixed(env: &TestEnv) -> (egui::Context, Box<SheetApp>) {
     let (ctx, mut a) = pair(env);
     for r in 0..2 {
         for c in 0..3 {
-            a.wb.sheet_mut(1)
+            a.wb.fixture_sheet_mut(1)
                 .set(r, c, number(f64::from(11 + 10 * r + c)));
         }
     }
-    a.wb.sheet_mut(0).set(8, 6, number(777.));
+    a.wb.fixture_sheet_mut(0).set(8, 6, number(777.));
     add_link(&mut a, &ctx, (4, 3), "Report!A1:C2");
     shift(&mut a, false, true, 1);
     shift(&mut a, true, false, 2);
@@ -139,7 +139,7 @@ fn entered_or_exiting_input_cannot_consume_redo_or_commit_an_earlier_strip() {
 fn add_obstacle(a: &mut SheetApp, (r, c): (u32, u32), kind: &str) {
     match kind {
         "merge" => {
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             // D7、F5、F7 向外延伸，邻格不在本次输出。保留锚点内容，纯合并变化不改 cell_version。
             let rect = if (r, c) == GROW {
                 (r, c, r + 1, c)
@@ -161,7 +161,7 @@ fn add_obstacle(a: &mut SheetApp, (r, c): (u32, u32), kind: &str) {
                 CORNER => (6, 5, 6, 6, "=$M$1:$N$1*2"),
                 _ => unreachable!(),
             };
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             s.set(0, 12, number(11.));
             s.set(1, 12, number(12.));
             s.set(0, 13, number(12.));
@@ -274,10 +274,10 @@ fn save_to_the_opened_path_retains_999_and_retires_only_proven_link_formulas() {
         let path = env.path(&format!("source-{grow}-{replaced}.xlsx"));
         let (_, mut seed) = pair(&env);
         for (i, n) in [11., 22., 33.].into_iter().enumerate() {
-            seed.wb.sheet_mut(1).set(i as u32, 0, number(n));
+            seed.wb.fixture_sheet_mut(1).set(i as u32, 0, number(n));
         }
-        seed.wb.sheet_mut(0).set(3, 0, number(999.));
-        seed.wb.sheet_mut(0).set(4, 0, number(777.));
+        seed.wb.fixture_sheet_mut(0).set(3, 0, number(999.));
+        seed.wb.fixture_sheet_mut(0).set(4, 0, number(777.));
         xlsx::save_atomic(&path, &seed.wb).unwrap();
         drop(seed);
         let mut a = client::open(&path, "04-check");

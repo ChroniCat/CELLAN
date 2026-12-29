@@ -13,7 +13,7 @@ fn coord(horizontal: bool, offset: u32) -> (u32, u32) {
 #[cfg(test)]
 fn set_at(w: &mut Workbook, si: usize, horizontal: bool, offset: u32, n: f64) {
     let (r, c) = coord(horizontal, offset);
-    w.sheet_mut(si).set(r, c, number(n));
+    w.fixture_sheet_mut(si).set(r, c, number(n));
 }
 
 #[cfg(test)]
@@ -322,11 +322,11 @@ fn internal_mixed_resize_updates_two_strips_but_not_bounding_corner() {
     let (ctx, mut a) = pair(&env);
     for r in 0..2 {
         for c in 0..3 {
-            a.wb.sheet_mut(1)
+            a.wb.fixture_sheet_mut(1)
                 .set(r, c, number(f64::from(10 * (r + 1) + c + 1)));
         }
     }
-    a.wb.sheet_mut(0).set(2, 2, number(555.));
+    a.wb.fixture_sheet_mut(0).set(2, 2, number(555.));
     link(&mut a, &ctx, "Report!A1:C2");
     shift(&mut a, false, true, 1);
     shift(&mut a, true, false, 2);

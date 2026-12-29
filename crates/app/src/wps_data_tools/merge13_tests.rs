@@ -1,4 +1,5 @@
 //! Child of wps_data_tools/merge_tests.rs.
+use crate::test_env::FixtureSheets as _;
 use super::*;
 use crate::audit_history_tests::{open, save as save_live};
 use sheetcore::textbox::{ShapeKind, TextBox};
@@ -21,7 +22,7 @@ fn combine_1683_live_saved_target_keeps_new_and_old_shapes_on_undo_redo() {
     env.sc("SC_AUTO_SHARE", "0");
     let ctx = egui::Context::default();
     let mut source = Workbook::new_blank();
-    let sh = source.sheet_mut(0);
+    let sh = source.fixture_sheet_mut(0);
     sh.name = "Source".into();
     sh.set(0, 0, crate::audit_history_tests::num(42.));
     sh.textboxes = vec![rect(2, "First"), rect(3, "Second")];
@@ -30,7 +31,7 @@ fn combine_1683_live_saved_target_keeps_new_and_old_shapes_on_undo_redo() {
     let raw = std::fs::read(&input).unwrap();
     for existing in [false, true] {
         let mut base = Workbook::new_blank();
-        let sh = base.sheet_mut(0);
+        let sh = base.fixture_sheet_mut(0);
         sh.name = "Base".into();
         if existing {
             sh.set(0, 0, crate::audit_history_tests::num(71.));

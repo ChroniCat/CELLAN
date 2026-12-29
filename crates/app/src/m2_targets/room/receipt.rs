@@ -18,7 +18,7 @@ fn grouped_filtered_entry_and_opposing_edge_converge_save_and_undo_in_order() {
     let (ctx, mut h, mut g) = connected(&env, |w| {
         seed_edges(w, false);
         for si in 0..2 {
-            let s = w.sheet_mut(si);
+            let s = w.fixture_sheet_mut(si);
             s.set(
                 0,
                 0,
@@ -46,7 +46,7 @@ fn grouped_filtered_entry_and_opposing_edge_converge_save_and_undo_in_order() {
                 },
             );
         }
-        let s = w.sheet_mut(1);
+        let s = w.fixture_sheet_mut(1);
         grouped::limit(s, DvStyle::Stop);
         let mut f = Filter::new(0, 0, 2, 1);
         f.allows
@@ -122,8 +122,8 @@ fn grouped_guest_stale_secondary_never_changes_the_primary_after_host_rejection(
     let env = TestEnv::new("m2-guest-stale");
     let (ctx, mut h, mut g) = connected(&env, |w| {
         for si in 0..2 {
-            w.sheet_mut(si).set(1, 0, number(1.));
-            w.sheet_mut(si).set(2, 0, number(2.));
+            w.fixture_sheet_mut(si).set(1, 0, number(1.));
+            w.fixture_sheet_mut(si).set(2, 0, number(2.));
         }
     });
     select_all_sheets(&mut g, &ctx);
@@ -260,8 +260,8 @@ fn grouped_ordered_inputs_do_not_certify_unsent_cells_or_a_local_chart_on_anothe
         let env = TestEnv::new(&format!("m2-receipt-{mode}"));
         let (ctx, mut h, mut g) = connected(&env, |w| {
             for si in 0..2 {
-                w.sheet_mut(si).set(1, 0, number(1.));
-                w.sheet_mut(si).set(2, 0, number(2.));
+                w.fixture_sheet_mut(si).set(1, 0, number(1.));
+                w.fixture_sheet_mut(si).set(2, 0, number(2.));
             }
         });
         let path = env.path("pair.xlsx");
@@ -283,11 +283,11 @@ fn grouped_ordered_inputs_do_not_certify_unsent_cells_or_a_local_chart_on_anothe
         // that generation, so even a matching cell generation is insufficient.
         match mode {
             "local" => {
-                g.wb.sheet_mut(1).set(7, 1, number(888.));
+                g.wb.fixture_sheet_mut(1).set(7, 1, number(888.));
                 g.doc_gen = g.doc_gen.wrapping_add(1);
             }
             "chart" => {
-                let sh = g.wb.sheet_mut(1);
+                let sh = g.wb.fixture_sheet_mut(1);
                 let chart = sheetcore::chart_write::chart_from_selection(
                     sh,
                     &sh.name,
@@ -333,8 +333,8 @@ fn grouped_cell_receipt_scope_excludes_mixed_notes_and_validation() {
     let env = fixture("m2-note-coverage");
     let (_, a) = pair(&env);
     let mut after = a.wb.clone();
-    after.sheet_mut(0).set(1, 0, number(4.));
-    after.sheet_mut(1).set(1, 0, number(4.));
+    after.fixture_sheet_mut(0).set(1, 0, number(4.));
+    after.fixture_sheet_mut(1).set(1, 0, number(4.));
     let classify = |w: &Workbook| {
         let patch =
             sheetcore::cell_shift_patch::ConditionalPastePatch::between(&a.wb, w, 0, false, false)
@@ -345,7 +345,7 @@ fn grouped_cell_receipt_scope_excludes_mixed_notes_and_validation() {
     };
     assert!(classify(&after));
     let mut notes = after.clone();
-    notes.sheet_mut(1).notes.insert(
+    notes.fixture_sheet_mut(1).notes.insert(
         sheetcore::CellRef::new(1, 0),
         sheetcore::notes::Note {
             r: 1,
@@ -355,6 +355,6 @@ fn grouped_cell_receipt_scope_excludes_mixed_notes_and_validation() {
         },
     );
     assert!(!classify(&notes));
-    grouped::limit(after.sheet_mut(1), DvStyle::Stop);
+    grouped::limit(after.fixture_sheet_mut(1), DvStyle::Stop);
     assert!(!classify(&after));
 }

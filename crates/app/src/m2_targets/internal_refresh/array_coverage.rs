@@ -6,7 +6,7 @@ use sheetcore::model::CellRef;
 fn registered_formula_and_csv(env: &TestEnv) -> (egui::Context, Box<SheetApp>, Box<SheetApp>) {
     use crate::document_tests::sharing_fixes_tests::connect_shared_drive_delegated_pair;
     let (ctx, mut seed) = pair(env);
-    seed.wb.sheet_mut(1).set(0, 0, number(7.));
+    seed.wb.fixture_sheet_mut(1).set(0, 0, number(7.));
     add_link(&mut seed, &ctx, (0, 2), "Report!A1");
     let file = env.path("value.csv");
     std::fs::write(&file, "8").unwrap();
@@ -18,7 +18,7 @@ fn registered_formula_and_csv(env: &TestEnv) -> (egui::Context, Box<SheetApp>, B
     assert_eq!(seed.wb.sheet(0).formula_of(0, 2), Some("=Report!A1"));
     assert_eq!(seed.wb.sheet(0).value(1, 2), Value::Number(8.));
     // The registered outputs have since been replaced by a fixed two-cell array.
-    let s = seed.wb.sheet_mut(0);
+    let s = seed.wb.fixture_sheet_mut(0);
     s.set(1, 2, Cell::default());
     s.set(0, 3, number(11.));
     s.set(1, 3, number(12.));
@@ -249,7 +249,7 @@ fn array_coverage_unions_only_successful_sources_and_counts_existing_tail_retire
             );
         }
         // 既有来源之上建立一个不可拆分的传统数组。这里直接布置模型，刷新用应用入口。
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set(0, 1, Cell::default());
         s.set(0, 3, number(11.));
         s.set(0, 4, number(12.));

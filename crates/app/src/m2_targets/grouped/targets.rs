@@ -10,8 +10,8 @@ fn secondary_merged_target_uses_its_own_anchor_for_validation_lease_and_history(
     let _lang = env.chinese_controls();
     for rule in ["stop", "lease", "accept"] {
         let mut a = table(&env);
-        a.wb.sheet_mut(0).set(1, 1, number(7.));
-        let s = a.wb.sheet_mut(1);
+        a.wb.fixture_sheet_mut(0).set(1, 1, number(7.));
+        let s = a.wb.fixture_sheet_mut(1);
         s.set(1, 1, Cell::default());
         s.merges.push((1, 0, 1, 1));
         s.merges_dirty = true;
@@ -75,9 +75,9 @@ fn primary_warning_cannot_approve_a_newly_visible_secondary_stop() {
     let env = fixture("m2-warn-mask");
     for show_after_prompt in [false, true] {
         let mut a = table(&env);
-        limit(a.wb.sheet_mut(0), DvStyle::Warning);
-        limit(a.wb.sheet_mut(1), DvStyle::Stop);
-        let s = a.wb.sheet_mut(1);
+        limit(a.wb.fixture_sheet_mut(0), DvStyle::Warning);
+        limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
+        let s = a.wb.fixture_sheet_mut(1);
         let mut filter = Filter::new(0, 0, 2, 1);
         filter
             .allows
@@ -94,7 +94,7 @@ fn primary_warning_cannot_approve_a_newly_visible_secondary_stop() {
         check_amounts(&a.wb, 1., 1.);
         if show_after_prompt {
             // 用合成的状态更新隔离行掩码变化，文档 UID、选区、两页内容均未变化。
-            let sh = a.wb.sheet_mut(1);
+            let sh = a.wb.fixture_sheet_mut(1);
             sh.filter = None;
             sh.hidden_rows = Default::default();
             assert!(!sh.hidden_rows.contains(&1));
@@ -131,9 +131,9 @@ fn unchanged_primary_axis_still_updates_only_the_other_visible_group_member() {
             ..Default::default()
         });
         for si in 0..3 {
-            a.wb.sheet_mut(si).set(7, 3, number(0.5));
+            a.wb.fixture_sheet_mut(si).set(7, 3, number(0.5));
         }
-        a.wb.sheet_mut(main).set_col_style(3, base);
+        a.wb.fixture_sheet_mut(main).set_col_style(3, base);
         if main != 0 {
             assert!(a.switch_sheet_view(main));
         }
@@ -189,10 +189,10 @@ fn dense_primary_checks_the_first_lease_beyond_the_half_million_cutoff() {
     let last = 500_000;
     a.sel = (0, 0);
     a.sel_end = (last, 0);
-    a.wb.sheet_mut(1).hidden_rows.insert_range(1, last);
+    a.wb.fixture_sheet_mut(1).hidden_rows.insert_range(1, last);
     for si in 0..2 {
         for r in [0, last - 1, last, last + 1] {
-            a.wb.sheet_mut(si).set(r, 0, number(0.5));
+            a.wb.fixture_sheet_mut(si).set(r, 0, number(0.5));
         }
     }
     let now = a.lock_now();
@@ -256,7 +256,7 @@ fn four_shared_edge_directions_never_add_an_opposing_line_to_the_wrong_sheet() {
                 neighbor.border[side ^ 2] = old; // 不相干的垂直边
                 let first = a.wb.styles.intern(main);
                 let second = a.wb.styles.intern(neighbor);
-                let s = a.wb.sheet_mut(si);
+                let s = a.wb.fixture_sheet_mut(si);
                 s.set_style(1, 1, first);
                 s.set_style(r, c, second);
                 s.set(r, c, number(8.));
@@ -321,7 +321,7 @@ fn grouped_entry_parses_against_each_target_format_with_either_sheet_as_text() {
             let mut format = a.wb.styles.get(0).clone();
             format.format = "@".into();
             let id = a.wb.styles.intern(format);
-            a.wb.sheet_mut(text_sheet).set_style(1, 0, id);
+            a.wb.fixture_sheet_mut(text_sheet).set_style(1, 0, id);
             let plain = 1 - text_sheet;
             assert!(input(&mut a, raw), "{}", a.status);
             let check = |w: &Workbook| {

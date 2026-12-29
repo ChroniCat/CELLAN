@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::*;
 use crate::{
     audit_history_tests::{open, save},
@@ -12,7 +13,7 @@ fn seed(w: &mut Workbook, first_bold: bool) {
     } else {
         ("month-", "USD")
     };
-    let sh = w.sheet_mut(0);
+    let sh = w.fixture_sheet_mut(0);
     sh.set(1, 1, text(&format!("{first}{last}")));
     sh.rich.insert(
         (1, 1),

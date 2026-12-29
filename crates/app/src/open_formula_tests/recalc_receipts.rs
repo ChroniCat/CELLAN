@@ -1,4 +1,5 @@
 //! Deliver real worker results in a controlled order. Inspect raw caches before reopening.
+use crate::test_env::FixtureSheets as _;
 use super::{COMPLETED, FORCE_FULL, MANUAL, TIMES_TWO, frame, settle, start_open, write_fixture};
 use crate::test_env::TestEnv;
 use eframe::egui::{self, Event, Key, Modifiers};
@@ -175,7 +176,7 @@ fn silent_recalc_and_paste_keep_the_entire_concurrent_input_set() {
     let env = TestEnv::new("m2-silent-paste");
     env.sc("SC_AUTO_SHARE", "0");
     let mut seed = Workbook::new_blank();
-    let s = seed.sheet_mut(0);
+    let s = seed.fixture_sheet_mut(0);
     s.set(0, 0, number(7.));
     s.set(0, 3, computed("=A1*2", 14.));
     s.set(0, 4, computed("=D1+1", 15.));
@@ -486,8 +487,8 @@ fn prices(a: &Path, b: &Path) {
     for (dir, amount) in [(a, 418.), (b, 926.)] {
         std::fs::create_dir_all(dir).unwrap();
         let mut wb = Workbook::new_blank();
-        wb.sheet_mut(0).name = "Sheet1".into();
-        wb.sheet_mut(0).set(0, 0, number(amount));
+        wb.fixture_sheet_mut(0).name = "Sheet1".into();
+        wb.fixture_sheet_mut(0).set(0, 0, number(amount));
         xlsx::save_atomic(&dir.join("prices.xlsx"), &wb).unwrap();
     }
     let mut invoice = Workbook::new_blank();
@@ -499,7 +500,7 @@ fn prices(a: &Path, b: &Path) {
     };
     xlinks::sync_link_from_workbook(&mut link, &xlsx::load(&a.join("prices.xlsx")).unwrap());
     invoice.links.push(link);
-    invoice.sheet_mut(0).set(0, 0, computed(LINK, 418.));
+    invoice.fixture_sheet_mut(0).set(0, 0, computed(LINK, 418.));
     invoice.mark_recalc_synced();
     xlsx::save_atomic(&a.join("invoice.xlsx"), &invoice).unwrap();
 }

@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::*;
 use crate::open_formula_tests::recalc_receipts::{assert_cache, finish_calculation};
 use crate::test_env::TestEnv;
@@ -11,7 +12,7 @@ fn source(ctx: &egui::Context, manual: bool) -> Box<SheetApp> {
     app.app.autosave = false;
     app.app.prefs.backup_enabled = false;
     app.doc.collab.auto_share = false;
-    let s = app.wb.sheet_mut(0);
+    let s = app.wb.fixture_sheet_mut(0);
     s.set(
         0,
         0,

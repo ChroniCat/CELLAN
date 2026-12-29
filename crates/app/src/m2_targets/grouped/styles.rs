@@ -29,7 +29,7 @@ fn grouped_percent_formats_row_column_and_cell_in_one_undo_step() {
     for kind in ["cell", "col", "row"] {
         let (ctx, mut a) = grouped(&env);
         for si in 0..2 {
-            a.wb.sheet_mut(si).set(7, 3, number(0.5));
+            a.wb.fixture_sheet_mut(si).set(7, 3, number(0.5));
         }
         (a.sel, a.sel_end) = match kind {
             "row" => ((7, 0), (7, 16_383)),
@@ -59,18 +59,18 @@ fn grouped_percent_respects_secondary_permission_and_visible_ranges() {
         let (ctx, mut a) = grouped(&env);
         for si in 0..2 {
             for r in 6..=8 {
-                a.wb.sheet_mut(si).set(r, 3, number(0.5));
+                a.wb.fixture_sheet_mut(si).set(r, 3, number(0.5));
             }
         }
         a.sel = (0, 3);
         a.sel_end = (1_048_575, 3);
         if denied {
-            a.wb.sheet_mut(1).protection = Some(SheetProtection {
+            a.wb.fixture_sheet_mut(1).protection = Some(SheetProtection {
                 sheet: true,
                 ..Default::default()
             });
         } else {
-            a.wb.sheet_mut(1).hidden_rows.insert(7);
+            a.wb.fixture_sheet_mut(1).hidden_rows.insert(7);
         }
         let stamp = (a.doc_gen, a.wb.dirty);
         a.ribbon_action("PercentStyle", &ctx);
@@ -129,7 +129,7 @@ fn grouped_axis_checks_the_specific_row_or_column_permission_before_touching_eit
         for allowed in [false, true] {
             let (ctx, mut a) = grouped(&env);
             for si in 0..2 {
-                a.wb.sheet_mut(si).set(7, 3, number(0.5));
+                a.wb.fixture_sheet_mut(si).set(7, 3, number(0.5));
             }
             let mut p = SheetProtection {
                 sheet: true,
@@ -138,7 +138,7 @@ fn grouped_axis_checks_the_specific_row_or_column_permission_before_touching_eit
             p.perms.format_cells = true;
             p.perms.format_rows = !row || allowed;
             p.perms.format_columns = row || allowed;
-            a.wb.sheet_mut(1).protection = Some(p);
+            a.wb.fixture_sheet_mut(1).protection = Some(p);
             (a.sel, a.sel_end) = if row {
                 ((7, 0), (7, 16_383))
             } else {
@@ -164,7 +164,7 @@ fn grouped_percent_projects_a_different_visible_subset_on_each_sheet() {
     let env = fixture("m2-grp-visible");
     let (ctx, mut a) = grouped(&env);
     for si in 0..2 {
-        let s = a.wb.sheet_mut(si);
+        let s = a.wb.fixture_sheet_mut(si);
         for r in 0..=4 {
             s.set(r, 3, number(0.5));
             let value = match (r, si) {
@@ -228,16 +228,16 @@ fn grouped_offline_extra_budget_uses_the_sum_of_visible_secondaries_and_accepts_
         let (ctx, mut a) = pair(&env);
         a.wb.sheets.push(Sheet::new("Third"));
         select_all_sheets(&mut a, &ctx);
-        a.wb.sheet_mut(0).hidden_rows.insert_range(1, 100_000);
-        a.wb.sheet_mut(1).hidden_rows.insert(100_000);
+        a.wb.fixture_sheet_mut(0).hidden_rows.insert_range(1, 100_000);
+        a.wb.fixture_sheet_mut(1).hidden_rows.insert(100_000);
         if !excess {
-            a.wb.sheet_mut(2).hidden_rows.insert(100_000);
+            a.wb.fixture_sheet_mut(2).hidden_rows.insert(100_000);
         }
         a.sel = (0, 0);
         a.sel_end = (100_000, 0);
         for si in 0..3 {
             for row in [0, 99_999, 100_000] {
-                a.wb.sheet_mut(si).set(row, 0, number(0.25));
+                a.wb.fixture_sheet_mut(si).set(row, 0, number(0.25));
             }
         }
         let stamp = (a.doc_gen, a.wb.dirty, a.undo.depth());
@@ -272,10 +272,10 @@ fn large_selection(env: &TestEnv, group: bool, filter: bool) -> (egui::Context, 
         select_all_sheets(&mut a, &ctx);
     }
     if filter {
-        a.wb.sheet_mut(1).hidden_rows.insert_range(70, 10_000);
+        a.wb.fixture_sheet_mut(1).hidden_rows.insert_range(70, 10_000);
     }
     for r in [0, 9_999, 10_000] {
-        a.wb.sheet_mut(0).set(r, 49, number(0.25));
+        a.wb.fixture_sheet_mut(0).set(r, 49, number(0.25));
     }
     a.sel = (0, 0);
     a.sel_end = (10_000, 49);
@@ -359,7 +359,7 @@ pub(in crate::m2_targets) fn seed_edges(w: &mut Workbook, matching: bool) {
         }
         let l = w.styles.intern(left);
         let r = w.styles.intern(right);
-        let s = w.sheet_mut(si);
+        let s = w.fixture_sheet_mut(si);
         s.set_style(0, 0, l);
         s.set_style(0, 1, r);
         s.set(0, 1, number(8.));
@@ -415,7 +415,7 @@ fn grouped_erase_resolves_the_opposing_edge_independently_for_each_sheet() {
         let (_, mut a) = grouped(&env);
         seed_edges(&mut a.wb, matching);
         if denied {
-            a.wb.sheet_mut(1).protection = Some(SheetProtection {
+            a.wb.fixture_sheet_mut(1).protection = Some(SheetProtection {
                 sheet: true,
                 ..Default::default()
             });
@@ -459,7 +459,7 @@ fn grouped_percent_replays_normalized_literals_without_rounding_their_neighbors(
         let (ctx, mut a) = grouped(&env);
         a.wb.precision_as_displayed = true;
         for (si, raw) in [(0, 0.126), (1, 0.2356)] {
-            let sh = a.wb.sheet_mut(si);
+            let sh = a.wb.fixture_sheet_mut(si);
             sh.set(7, 3, number(raw));
             sh.set(6, 2, number(0.1444));
             if formulas {
@@ -502,7 +502,7 @@ fn grouped_precision_keeps_tail_ownership_across_manual_and_late_calculation() {
     for (manual, delayed) in [(false, false), (false, true), (true, false)] {
         let (ctx, mut a) = grouped(&env);
         a.wb.precision_as_displayed = true;
-        a.wb.sheet_mut(0).set_with_dynamic_declaration(
+        a.wb.fixture_sheet_mut(0).set_with_dynamic_declaration(
             6,
             3,
             Cell {
@@ -511,9 +511,9 @@ fn grouped_precision_keeps_tail_ownership_across_manual_and_late_calculation() {
             },
             true,
         );
-        a.wb.sheet_mut(1).set(7, 3, number(0.2356));
+        a.wb.fixture_sheet_mut(1).set(7, 3, number(0.2356));
         for si in 0..2 {
-            a.wb.sheet_mut(si).set(
+            a.wb.fixture_sheet_mut(si).set(
                 3,
                 4,
                 Cell {

@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::{
     MockRecalcHost, cancel_silent_recalc, fresh_deps_for_worker, poll_silent_recalc,
     spawn_silent_recalc_worker,
@@ -33,7 +34,7 @@ fn assert_pair(w: &Workbook, base: f64) {
 fn scheduled(expression: &str, accept: bool) -> (MockRecalcHost, Workbook) {
     let mut h = MockRecalcHost::new();
     let (live, pending) = if accept { ("B1", "C1") } else { ("C1", "B1") };
-    let s = h.wb.sheet_mut(0);
+    let s = h.wb.fixture_sheet_mut(0);
     s.set(0, 0, value(Value::text(live)));
     s.set(0, 1, value(Value::Number(10.)));
     s.set(0, 2, value(Value::Number(20.)));
@@ -56,7 +57,7 @@ fn scheduled(expression: &str, accept: bool) -> (MockRecalcHost, Workbook) {
     assert_pair(&h.wb, if accept { 10. } else { 20. });
     assert!(!h.calc.deps.requires_full_recalc());
     let original = h.wb.clone();
-    h.wb.sheet_mut(0).set(0, 0, value(Value::text(pending)));
+    h.wb.fixture_sheet_mut(0).set(0, 0, value(Value::text(pending)));
     h.tasks.needs_full = false;
     h.tasks.dirty_recalc_seeds.insert((0, 0, 0));
     (h, original)
@@ -64,7 +65,7 @@ fn scheduled(expression: &str, accept: bool) -> (MockRecalcHost, Workbook) {
 
 #[cfg(test)]
 fn change_c1(w: &mut Workbook, graph: &Deps) {
-    w.sheet_mut(0).set(0, 2, value(Value::Number(50.)));
+    w.fixture_sheet_mut(0).set(0, 2, value(Value::Number(50.)));
     let count = formula::recalc_dirty(w, graph, &[(0, 0, 2)]);
     assert_pair(w, 50.);
     assert!(count >= 2, "D1 and E1 must be invalidated by C1");
@@ -82,7 +83,7 @@ fn trial(expression: &str, deferred: bool, delivery: Delivery) {
     let accept = delivery == Delivery::Current;
     let (mut host, original) = scheduled(expression, accept);
     if deferred {
-        host.wb.sheet_mut(0).set(
+        host.wb.fixture_sheet_mut(0).set(
             2,
             7,
             Cell {
@@ -127,7 +128,7 @@ fn trial(expression: &str, deferred: bool, delivery: Delivery) {
     if accept {
         // The B1 watch belongs to the last committed computation until delivery.
         before_adoption
-            .sheet_mut(0)
+            .fixture_sheet_mut(0)
             .set(0, 1, value(Value::Number(40.)));
         formula::recalc_dirty(&mut before_adoption, &before_graph, &[(0, 0, 1)]);
         assert_pair(&before_adoption, 40.);
@@ -304,7 +305,7 @@ fn accepted_save_publishes_its_dynamic_watch_with_the_new_values() {
             assert!(app.doc.calc.deps_built);
             let mut adopted = app.wb.clone();
             change_c1(&mut adopted, &app.doc.calc.deps.fork_isolated());
-            previous.sheet_mut(0).set(0, 1, value(Value::Number(40.)));
+            previous.fixture_sheet_mut(0).set(0, 1, value(Value::Number(40.)));
             formula::recalc_dirty(&mut previous, &old_graph, &[(0, 0, 1)]);
             assert_pair(&previous, 40.);
         }
@@ -332,7 +333,7 @@ fn rejected_save_does_not_publish_the_discarded_watch_or_clear_pending_inputs() 
         assert_cache(&path, &[("D1", 10.), ("E1", 11.)]);
         // Model an untracked change during the save. Never accept the partial
         // results without a complete edit log, even with a valid current index.
-        h.wb.sheet_mut(0).set(0, 0, value(Value::text("C1")));
+        h.wb.fixture_sheet_mut(0).set(0, 0, value(Value::text("C1")));
         h.wb.dirty = true;
         h.tasks.save_concurrent_edits_overflow = true;
         h.tasks.save_poll_deps = Some(h.calc.deps.clone());
@@ -396,7 +397,7 @@ fn adopting_one_independent_sheet_does_not_publish_watches_for_a_stale_sheet() {
     // The live graph watches C1. The save will evaluate a pending switch to B1.
     formula::recalc_dirty(&mut h.wb, &h.calc.deps, &[(0, 0, 0)]);
     assert_eq!(h.wb.sheet(1).value(0, 1), Value::Number(0.));
-    h.wb.sheet_mut(0).set(0, 0, value(Value::text("B1")));
+    h.wb.fixture_sheet_mut(0).set(0, 0, value(Value::text("B1")));
     h.tasks.dirty_recalc_seeds.insert((1, 0, 0));
     let graph = fresh_deps_for_worker(&mut h).unwrap();
     let path = env.path("partial.xlsx");
@@ -410,8 +411,8 @@ fn adopting_one_independent_sheet_does_not_publish_watches_for_a_stale_sheet() {
     assert!(result.1.is_ok());
     // A tracked edit and a visibility change invalidate cell-level adoption.
     // The independent summary can still be installed without touching sheet 0.
-    h.wb.sheet_mut(0).set(0, 0, value(Value::text("C1")));
-    h.wb.sheet_mut(0).hidden_rows_user.insert(3);
+    h.wb.fixture_sheet_mut(0).set(0, 0, value(Value::text("C1")));
+    h.wb.fixture_sheet_mut(0).hidden_rows_user.insert(3);
     h.wb.dirty = true;
     h.tasks.save_tracked_revs[0] = h.wb.sheet(0).cell_revision();
     h.tasks.save_concurrent_edits.push((0, 0, 0));

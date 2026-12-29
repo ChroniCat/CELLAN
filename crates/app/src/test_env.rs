@@ -30,6 +30,23 @@ pub fn bump_env_gen() {
     ENV_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Test setup must address the requested sheet exactly. Workbook::sheet_mut
+/// clamps a missing index to the last sheet, which can silently seed a control
+/// sheet instead of its intended peer in a multi-sheet regression.
+pub(crate) trait FixtureSheets {
+    #[track_caller]
+    fn fixture_sheet_mut(&mut self, sheet: usize) -> &mut sheetcore::Sheet;
+}
+
+impl FixtureSheets for sheetcore::Workbook {
+    fn fixture_sheet_mut(&mut self, sheet: usize) -> &mut sheetcore::Sheet {
+        let count = self.sheets.len();
+        self.sheets
+            .get_mut(sheet)
+            .unwrap_or_else(|| panic!("missing fixture sheet {sheet} in workbook with {count} sheets"))
+    }
+}
+
 /// 一次测试的隔离环境。存活期间 TEMP/TMP/LOCALAPPDATA 都指向它自己的目录。
 pub struct TestEnv(Rc<Profile>);
 
@@ -301,6 +318,23 @@ impl Drop for Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_sheet_requires_the_requested_index_without_redirecting_writes() {
+        let _env = TestEnv::new("strict-fixture-sheet");
+        let mut book = sheetcore::Workbook::new_blank();
+        book.fixture_sheet_mut(0).name = "Control".into();
+        let missing = book.sheets.len();
+        let previous = book.sheet(missing - 1).name.clone();
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            book.fixture_sheet_mut(missing).name = "Unexpected".into();
+        }))
+        .expect_err("a missing fixture must not select the last sheet");
+        let message = error.downcast_ref::<String>().unwrap();
+        assert!(message.contains(&format!("missing fixture sheet {missing}")));
+        assert_eq!(book.sheet(missing - 1).name, previous);
+        assert_eq!(book.sheet(0).name, "Control");
+    }
 
     fn sentinel(tag: &str) -> (OsString, OsString, OsString) {
         let root = std::env::temp_dir().join(format!("sn-sentinel-{tag}"));

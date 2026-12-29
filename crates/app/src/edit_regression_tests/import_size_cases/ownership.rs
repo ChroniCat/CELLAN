@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::*;
 
 #[test]
@@ -12,16 +13,16 @@ fn manual_csv_replaces_only_the_old_spill_and_keeps_an_explicit_tail_edit() {
     ] {
         for quote in ['"', '＂'] {
             let mut a = local();
-            a.wb.sheet_mut(0)
+            a.wb.fixture_sheet_mut(0)
                 .set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(3)"), true);
-            a.wb.sheet_mut(0).set(0, 2, number(40.));
-            a.wb.sheet_mut(0).set(0, 3, formula("=SEQUENCE(2,1,80)"));
+            a.wb.fixture_sheet_mut(0).set(0, 2, number(40.));
+            a.wb.fixture_sheet_mut(0).set(0, 3, formula("=SEQUENCE(2,1,80)"));
             sheetcore::formula::recalc_all_force(&mut a.wb);
             assert!(a.wb.sheet(0).input_state(1, 0).is_spill_tail());
             a.doc.calc.manual_calc = true;
             a.wb.calc_manual = true;
             if case == "edited" {
-                a.wb.sheet_mut(0).set(2, 0, number(444.));
+                a.wb.fixture_sheet_mut(0).set(2, 0, number(444.));
             }
             std::fs::write(&src, body).unwrap();
             import(&mut a, &src, (0, 0), quote);
@@ -82,7 +83,7 @@ fn csv_honours_explicit_blanks_and_never_uses_the_ragged_bounding_box_as_array_c
     ] {
         for second in ["3", "3,", "3,4"] {
             let mut a = local();
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             s.set(1, 3, number(11.));
             s.set(1, 4, number(12.));
             s.set(1, 0, formula("=$D$2:$E$2*2"));
@@ -183,7 +184,7 @@ fn csv_history_restores_explicit_and_inherited_blank_template_styles() {
                 locked: false,
                 ..Default::default()
             });
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             let r = n - 1;
             match case {
                 "row" => s.set_row_style(r, id),
@@ -239,7 +240,7 @@ fn csv_derived_formats_can_restore_axis_inheritance_after_saving() {
                 locked: false,
                 ..Default::default()
             });
-            a.wb.sheet_mut(0).set_col_style(0, base);
+            a.wb.fixture_sheet_mut(0).set_col_style(0, base);
             std::fs::write(
                 &file,
                 format!("25%\n2025-03-14\n{}", "77\n".repeat((size - 2) as usize)),
@@ -286,7 +287,7 @@ fn csv_rejects_an_array_edge_even_before_the_first_recalculation_after_open() {
     let blank = env.path("pair.xlsx");
     let src = env.path("single.csv");
     let mut seed = Workbook::new_blank();
-    let s = seed.sheet_mut(0);
+    let s = seed.fixture_sheet_mut(0);
     s.set(0, 0, formula("={11,12}"));
     s.arrays.push((sheetcore::CellRef::new(0, 0), (0, 0, 0, 1)));
     sheetcore::formula::recalc_all_force(&mut seed);
@@ -353,7 +354,7 @@ fn manual_csv_retires_a_spill_on_both_peers_without_fabricating_saved_tail_input
     std::fs::write(&path, "31").unwrap();
     for quote in ['"', '＂'] {
         let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
-            w.sheet_mut(0)
+            w.fixture_sheet_mut(0)
                 .set_with_dynamic_declaration(0, 2, formula("=SEQUENCE(3)"), true);
             recalc_all_force(w);
         });
@@ -434,7 +435,7 @@ fn import_rechecks_changed_spill_dimensions_and_rebases_only_foreign_inputs() {
     std::fs::write(&path, "33").unwrap();
     for case in ["resize", "same-shape", "tail-edit", "unrelated"] {
         let mut a = local();
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set(0, 1, number(2.));
         s.set(0, 2, number(1.));
         s.set_with_dynamic_declaration(0, 0, formula("=SEQUENCE(B1,1,C1)"), true);
@@ -445,7 +446,7 @@ fn import_rechecks_changed_spill_dimensions_and_rebases_only_foreign_inputs() {
         a.sel_end = a.sel;
         a.import_csv_choice(&path, ',', false, None, '"', &[]);
         assert!(a.app.csv_job.is_some());
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         match case {
             "resize" => s.set(0, 1, number(3.)),
             "same-shape" => s.set(0, 2, number(10.)),
@@ -500,7 +501,7 @@ fn import_does_not_orphan_a_late_run_or_reject_it_in_a_ragged_hole() {
         std::fs::write(&src, format!("12,13\n14\n{}", "7\n".repeat(extra))).unwrap();
         for pos in [(0, 0), (1, 1)] {
             let mut a = local();
-            a.wb.sheet_mut(0).set(pos.0, pos.1, text("旧值"));
+            a.wb.fixture_sheet_mut(0).set(pos.0, pos.1, text("旧值"));
             a.sel = (0, 0);
             a.sel_end = a.sel;
             let depth = a.undo.depth();
@@ -513,7 +514,7 @@ fn import_does_not_orphan_a_late_run_or_reject_it_in_a_ragged_hole() {
                 },
                 RichRun::plain("值"),
             ];
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             s.rich.insert(pos, runs.clone());
             s.rich_dirty = true;
             a.finish_csv_probe();
@@ -548,7 +549,7 @@ fn fixed_csv_room_keeps_partial_import_and_undo_atomic_on_both_peers() {
     let env = TestEnv::new("csv-array-room");
     let src = env.path("source.csv");
     let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
-        let s = w.sheet_mut(0);
+        let s = w.fixture_sheet_mut(0);
         s.set(0, 2, formula("=SEQUENCE(2)"));
         s.arrays.push((CellRef::new(0, 2), (0, 2, 1, 2)));
         recalc_all_force(w);

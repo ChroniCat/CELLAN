@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::{app, formula as fx, number, text};
 use crate::test_env::TestEnv;
 use eframe::egui;
@@ -19,7 +20,7 @@ fn paste(
     a.doc.collab.auto_share = false;
     a.workspace.show_start = false;
     a.workspace.has_open_workbook = true;
-    let s = a.wb.sheet_mut(0);
+    let s = a.wb.fixture_sheet_mut(0);
     s.set(0, 0, source);
     if let Some(cell) = dest {
         s.set(3, 0, cell);
@@ -134,8 +135,8 @@ fn arithmetic_formula_constants_survive_fifteen_digit_readers() {
     ];
     for (row, (x, op, left)) in cases.into_iter().enumerate() {
         let mut a = paste(number(x), Some(fx("=A2")), Some(number(left)), op, true);
-        a.wb.sheet_mut(0).set(1, 0, number(left));
-        a.wb.sheet_mut(0).set(0, 0, number(72.));
+        a.wb.fixture_sheet_mut(0).set(1, 0, number(left));
+        a.wb.fixture_sheet_mut(0).set(0, 0, number(72.));
         formula::recalc_all_force(&mut a.wb);
         let sh = a.wb.sheet(0);
         let f = sh.formula_of(3, 0).unwrap();
@@ -163,7 +164,7 @@ fn arithmetic_formula_constants_survive_fifteen_digit_readers() {
             assert_eq!(sh.value(r, 1), Value::Number(expected.floor()), "{f}");
         }
         let row = row as u32;
-        let s = results.sheet_mut(0);
+        let s = results.fixture_sheet_mut(0);
         s.set(row, 0, number(left));
         s.set(row, 1, fx(&f.replace("A2", &format!("A{}", row + 1))));
         s.set(row, 2, number(expected));
@@ -196,7 +197,7 @@ fn overlong_arithmetic_formula_rejects_the_entire_paste_before_history() {
             let rest = length - original.encode_utf16().count() - 8 - 8;
             original.push_str(&format!("+LEN(\"{}\")", ch.repeat(rest)));
             let row = if multi { 7 } else { 4 };
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             s.set(0, 0, number(1. / 3.));
             s.set(1, 0, number(1. / 3.));
             s.set(3, 0, number(9.));
@@ -315,7 +316,7 @@ fn text_add_is_a_true_noop_on_a_missing_or_numeric_destination() {
 #[cfg(test)]
 fn ids(high: &str, low: &str) -> Workbook {
     let mut w = Workbook::new_blank();
-    let s = w.sheet_mut(0);
+    let s = w.fixture_sheet_mut(0);
     s.set(0, 0, text("ID"));
     s.set(0, 3, text("ID"));
     s.set(1, 0, fx(high));
@@ -352,7 +353,7 @@ fn advanced_filter_compares_the_numeric_operand_before_display_formatting() {
         assert_eq!(w.sheet(0).value(1, 0), w.sheet(0).value(1, 3));
         assert_eq!(matches(&w, true, false), [1]);
         let criterion = w.sheet(0).value(1, 0);
-        w.sheet_mut(0).set(
+        w.fixture_sheet_mut(0).set(
             1,
             3,
             Cell {
@@ -362,7 +363,7 @@ fn advanced_filter_compares_the_numeric_operand_before_display_formatting() {
         );
         assert_eq!(matches(&w, true, false), [1]);
         if high == "=10^15+1" {
-            w.sheet_mut(0).set(1, 3, text("=1000000000000001"));
+            w.fixture_sheet_mut(0).set(1, 3, text("=1000000000000001"));
             assert_eq!(matches(&w, true, false), [1]);
         }
     }
@@ -374,26 +375,26 @@ fn uniqueness_does_not_collapse_two_exact_numbers_into_one_display_string() {
     let mut w = ids("=10^15+1", "=10^15");
     assert_eq!(matches(&w, false, false), [1, 2]);
     assert_eq!(matches(&w, false, true), [1, 2]);
-    w.sheet_mut(0).set(1, 0, text("1000000000000001"));
-    w.sheet_mut(0).set(2, 0, text("1000000000000000"));
+    w.fixture_sheet_mut(0).set(1, 0, text("1000000000000001"));
+    w.fixture_sheet_mut(0).set(2, 0, text("1000000000000000"));
     assert_eq!(matches(&w, false, true), [1, 2]);
-    w.sheet_mut(0).set(1, 0, number(100.));
-    w.sheet_mut(0).set(2, 0, number(100.));
+    w.fixture_sheet_mut(0).set(1, 0, number(100.));
+    w.fixture_sheet_mut(0).set(2, 0, number(100.));
     assert_eq!(matches(&w, false, true), [1]);
-    w.sheet_mut(0).set(2, 0, text("100"));
+    w.fixture_sheet_mut(0).set(2, 0, text("100"));
     assert_eq!(
         matches(&w, false, true),
         [1],
         "preserve the existing mixed-type rule"
     );
     for (a, b) in [(0., -0.), (0.5, 0.5), (1e-25, 1e-25), (1e25, 1e25)] {
-        w.sheet_mut(0).set(1, 0, number(a));
-        w.sheet_mut(0).set(2, 0, number(b));
+        w.fixture_sheet_mut(0).set(1, 0, number(a));
+        w.fixture_sheet_mut(0).set(2, 0, number(b));
         assert_eq!(matches(&w, false, true), [1]);
     }
     for n in [0.01_f64, 1e-25, -1e25, f64::MIN_POSITIVE] {
-        w.sheet_mut(0).set(1, 0, number(n));
-        w.sheet_mut(0)
+        w.fixture_sheet_mut(0).set(1, 0, number(n));
+        w.fixture_sheet_mut(0)
             .set(2, 0, number(f64::from_bits(n.to_bits() + 1)));
         assert_eq!(matches(&w, false, true), [1, 2], "{n}");
     }
@@ -402,8 +403,8 @@ fn uniqueness_does_not_collapse_two_exact_numbers_into_one_display_string() {
         ..Default::default()
     });
     for (r, t) in [(1, 45_001.25), (2, 45_001.75)] {
-        w.sheet_mut(0).set(r, 0, number(t));
-        w.sheet_mut(0).set_style(r, 0, sid);
+        w.fixture_sheet_mut(0).set(r, 0, number(t));
+        w.fixture_sheet_mut(0).set_style(r, 0, sid);
     }
     assert_eq!(w.display_cell(0, 1, 0), w.display_cell(0, 2, 0));
     assert_eq!(matches(&w, false, true), [1, 2]);
@@ -428,8 +429,8 @@ fn rmb_conversion_rounds_the_same_cent_as_round_and_is_undoable() {
     a.app.autosave = false;
     a.doc.collab.auto_share = false;
     for (r, (n, _, _)) in cases.iter().copied().enumerate() {
-        a.wb.sheet_mut(0).set(r as u32, 0, number(n));
-        a.wb.sheet_mut(0)
+        a.wb.fixture_sheet_mut(0).set(r as u32, 0, number(n));
+        a.wb.fixture_sheet_mut(0)
             .set(r as u32, 1, fx(&format!("=ROUND(A{},2)", r + 1)));
     }
     formula::recalc_all_force(&mut a.wb);
@@ -478,7 +479,7 @@ fn expense_claim_keeps_fractional_yuan_on_first_open_and_after_recalculation() {
         if let Some(x) = amount {
             for r in 2..=5 {
                 for c in 4..=5 {
-                    let s = w.sheet_mut(0);
+                    let s = w.fixture_sheet_mut(0);
                     let style = s.style_of(r, c);
                     s.set(r, c, number(if (r, c) == (2, 4) { x } else { 0. }));
                     s.set_style(r, c, style);
@@ -529,9 +530,9 @@ fn single_record_pivot_rounds_exactly_like_ordinary_formulas() {
     {
         for sign in [-1., 1.] {
             let mut w = Workbook::new_blank();
-            w.sheet_mut(0).name = "Data".into();
+            w.fixture_sheet_mut(0).name = "Data".into();
             w.sheets.push(sheetcore::Sheet::new("Report"));
-            let s = w.sheet_mut(0);
+            let s = w.fixture_sheet_mut(0);
             s.set(0, 0, text("Region"));
             s.set(0, 1, text("Sales"));
             s.set(1, 0, text("East"));
@@ -686,8 +687,8 @@ fn rmb_conversion_refuses_unsupported_amounts_before_any_cell_is_changed() {
     a.workspace.has_open_workbook = true;
     a.app.autosave = false;
     a.doc.collab.auto_share = false;
-    a.wb.sheet_mut(0).set(0, 0, number(1.005));
-    a.wb.sheet_mut(0).set(1, 0, number(1e30));
+    a.wb.fixture_sheet_mut(0).set(0, 0, number(1.005));
+    a.wb.fixture_sheet_mut(0).set(1, 0, number(1e30));
     a.sel = (0, 0);
     a.sel_end = (1, 0);
     let before = (a.doc_gen, a.undo.depth(), a.wb.dirty);

@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::*;
 use crate::test_env::TestEnv;
 use sheetcore::{CellRef, Workbook, formula::recalc_all_force, xlsx};
@@ -23,7 +24,7 @@ fn three(w: &Workbook, c: u32) -> [Value; 3] {
 #[cfg(test)]
 fn fixed() -> Box<SheetApp> {
     let mut a = ready();
-    let s = a.wb.sheet_mut(0);
+    let s = a.wb.fixture_sheet_mut(0);
     s.set(0, 0, number(47.));
     for row in 1..=3 {
         s.set(row, 3, number(row as f64));
@@ -57,7 +58,7 @@ fn deleting_a_slice_of_a_fixed_array_is_atomic_for_rows_and_columns() {
         ] {
             let mut a = ready();
             let rect = if cols { (1, 1, 1, 3) } else { (1, 1, 3, 1) };
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             s.set(
                 1,
                 1,
@@ -238,7 +239,7 @@ fn large_clear_without_the_anchor_leaves_derived_values_and_history_intact() {
     let ctx = egui::Context::default();
     for n in [1_u32, 16_384, 16_385, 20_000, 1_048_573] {
         let mut a = ready();
-        a.wb.sheet_mut(0).set(2, 2, formula("=SEQUENCE(4,1,31)"));
+        a.wb.fixture_sheet_mut(0).set(2, 2, formula("=SEQUENCE(4,1,31)"));
         recalc_all_force(&mut a.wb);
         a.wb.calc_manual = true;
         a.doc.calc.manual_calc = true;
@@ -280,7 +281,7 @@ fn large_clear_without_the_anchor_leaves_derived_values_and_history_intact() {
 #[cfg(test)]
 fn spill_precision_sample(w: &mut Workbook) {
     w.precision_as_displayed = true;
-    let sh = w.sheet_mut(0);
+    let sh = w.fixture_sheet_mut(0);
     sh.set_with_dynamic_declaration(0, 2, formula("=SEQUENCE(2)/3"), true);
     sh.set(0, 3, formula("=C2*100"));
     recalc_all_force(w);
@@ -522,7 +523,7 @@ fn overlapping_fixed_array_cut_agrees_across_the_sparse_boundary() {
     for height in [4096_u32, 4097] {
         for values_only in [false, true] {
             let mut a = fixed();
-            a.wb.sheet_mut(0).set(height, 0, number(913.));
+            a.wb.fixture_sheet_mut(0).set(height, 0, number(913.));
             a.interaction.nav_rect = None;
             a.sel_end = (height, 0); // A2:A4097 or A2:A4098
             assert_eq!(a.sel_rect(), (1, 0, height, 0));
@@ -587,7 +588,7 @@ fn filtered_cut_ignores_an_entire_hidden_array_but_rejects_an_exposed_slice() {
     let ctx = egui::Context::default();
     for visible in [Some(1_u32), Some(2), None] {
         let mut a = fixed();
-        let sh = a.wb.sheet_mut(0);
+        let sh = a.wb.fixture_sheet_mut(0);
         sh.set(4, 0, number(81.));
         sh.hidden_rows.insert_range(1, 3);
         if let Some(r) = visible {
@@ -658,7 +659,7 @@ fn fixed_array_axis_room_refuses_slices_and_commits_a_whole_delete_on_both_peers
     for cols in [false, true] {
         let rect = if cols { (4, 4, 4, 6) } else { (4, 4, 6, 4) };
         let (mut host, mut guest) = sort_apps_with_baseline(&env, |w| {
-            let s = w.sheet_mut(0);
+            let s = w.fixture_sheet_mut(0);
             s.set(
                 4,
                 4,
@@ -725,7 +726,7 @@ fn arithmetic_text_sample(w: &mut Workbook) {
         format: "#,##0.00".into(),
         ..Default::default()
     });
-    let s = w.sheet_mut(0);
+    let s = w.fixture_sheet_mut(0);
     s.set(0, 1, text("备注"));
     s.set_style(0, 1, style);
     spill_precision_sample(w);
@@ -876,7 +877,7 @@ fn formatted_memo_sample(w: &mut Workbook) {
         format: "#,##0.00".into(),
         ..Default::default()
     });
-    let s = w.sheet_mut(0);
+    let s = w.fixture_sheet_mut(0);
     s.set(0, 1, text("备注"));
     s.set_style(0, 1, fmt);
 }
@@ -891,7 +892,7 @@ fn arithmetic_format_with_dv_recalculates_spill_and_preserves_manual_results() {
     for manual in [false, true] {
         let mut a = ready();
         formatted_memo_sample(&mut a.wb);
-        a.wb.sheet_mut(0).dv.push(DataValidation {
+        a.wb.fixture_sheet_mut(0).dv.push(DataValidation {
             ranges: vec![(0, 1, 0, 1)],
             kind: DvKind::List,
             f1: r#""备注,合计""#.into(),
@@ -961,8 +962,8 @@ fn arithmetic_displayed_precision_stores_the_normalized_literal_in_history() {
         let mut a = ready();
         formatted_memo_sample(&mut a.wb);
         a.wb.precision_as_displayed = true;
-        a.wb.sheet_mut(0).set(1, 2, number(1.236));
-        a.wb.sheet_mut(0).set(0, 3, formula("=C2*100"));
+        a.wb.fixture_sheet_mut(0).set(1, 2, number(1.236));
+        a.wb.fixture_sheet_mut(0).set(0, 3, formula("=C2*100"));
         recalc_all_force(&mut a.wb);
         if manual {
             a.ribbon_action("CalcManual", &egui::Context::default());
@@ -1005,7 +1006,7 @@ fn multi_arithmetic_validates_content_only_for_actual_operands() {
         let mut a = fixed();
         formatted_memo_sample(&mut a.wb);
         if numeric {
-            a.wb.sheet_mut(0).set(0, 1, number(1.));
+            a.wb.fixture_sheet_mut(0).set(0, 1, number(1.));
         }
         let depth = a.undo.depth().0;
         add_clip_to_destinations(&mut a, 0, (2, 0), 6, Some((3, 6)));
@@ -1044,7 +1045,7 @@ fn arithmetic_skipped_blank_with_same_format_keeps_row_inheritance() {
     let mut a = ready();
     formatted_memo_sample(&mut a.wb);
     let fmt = a.wb.sheet(0).style_of(0, 1);
-    a.wb.sheet_mut(0).set_row_style(1, fmt);
+    a.wb.fixture_sheet_mut(0).set_row_style(1, fmt);
     assert_eq!(a.wb.sheet(0).explicit_style_of(1, 2), None);
     let state = (a.doc_gen, a.undo.depth(), a.wb.dirty);
     add_clip_to_destinations(&mut a, 0, (1, 2), 6, None);
@@ -1061,7 +1062,7 @@ fn arithmetic_mixed_batch_never_stamps_the_skipped_blank_in_a_room() {
     let env = TestEnv::new("arith-no-owner");
     env.sc("SC_AUTO_SHARE", "0");
     let (mut h, mut g) = sort_apps_with_baseline(&env, |w| {
-        let sh = w.sheet_mut(0);
+        let sh = w.fixture_sheet_mut(0);
         sh.set(0, 1, text("备注"));
         sh.set(1, 1, number(2.));
         sh.set(1, 2, number(10.));
@@ -1102,7 +1103,7 @@ fn arithmetic_never_reclassifies_a_skipped_tail_after_rewriting_the_anchor() {
     let env = TestEnv::new("arith-tail-input");
     env.sc("SC_AUTO_SHARE", "0");
     let mut a = ready();
-    let s = a.wb.sheet_mut(0);
+    let s = a.wb.fixture_sheet_mut(0);
     s.set(0, 1, number(1.));
     s.set(1, 1, number(8.));
     s.set_with_dynamic_declaration(0, 2, formula(r#"=VSTACK(2,"memo")"#), true);
@@ -1134,7 +1135,7 @@ fn arithmetic_preserves_the_dynamic_declaration_of_the_destination_formula() {
     env.sc("SC_AUTO_SHARE", "0");
     for other in [None, Some((5, 5))] {
         let mut a = ready();
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set(0, 1, number(2.));
         s.set_with_dynamic_declaration(0, 2, formula("=3"), true);
         recalc_all_force(&mut a.wb);
@@ -1156,7 +1157,7 @@ fn numeric_arithmetic_uses_original_spill_operands_and_rejects_fixed_array_holes
     let env = TestEnv::new("arithmetic-spill-screen");
     env.sc("SC_AUTO_SHARE", "0");
     let mut a = ready();
-    let s = a.wb.sheet_mut(0);
+    let s = a.wb.fixture_sheet_mut(0);
     s.set(0, 1, number(1.));
     s.set(1, 1, number(8.));
     s.set(0, 2, formula("=SEQUENCE(2)"));
@@ -1178,7 +1179,7 @@ fn numeric_arithmetic_uses_original_spill_operands_and_rejects_fixed_array_holes
     }
     for numeric in [false, true] {
         let mut a = fixed();
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set(0, 1, number(1.));
         s.set(1, 1, if numeric { number(0.) } else { text("memo") });
         s.set(2, 1, number(3.));
@@ -1228,7 +1229,7 @@ fn arithmetic_format_only_honors_format_permission_without_unlocking_content() {
         for (allowed, numeric) in [(true, false), (false, false), (true, true)] {
             let mut a = ready();
             formatted_memo_sample(&mut a.wb);
-            let s = a.wb.sheet_mut(0);
+            let s = a.wb.fixture_sheet_mut(0);
             if numeric {
                 s.set(0, 1, number(3.));
             }
@@ -1270,7 +1271,7 @@ fn fractional_operand_sample(w: &mut Workbook) {
         format: "0.00".into(),
         ..Default::default()
     });
-    let s = w.sheet_mut(0);
+    let s = w.fixture_sheet_mut(0);
     s.set(0, 1, number(0.006));
     s.set(1, 2, number(1.23));
     s.set_style(1, 2, sid);
@@ -1343,7 +1344,7 @@ fn arithmetic_format_and_list_paste_undo_matches_both_peer_values() {
     let (mut h, mut g) = sort_apps_with_baseline(&env, |w| {
         w.precision_as_displayed = true;
         formatted_memo_sample(w);
-        let s = w.sheet_mut(0);
+        let s = w.fixture_sheet_mut(0);
         s.set(1, 2, number(1.236));
         s.set(0, 3, formula("=C2*100"));
         s.dv.push(DataValidation {
@@ -1385,7 +1386,7 @@ fn arithmetic_replaces_both_what_if_table_results_and_restores_their_registratio
     env.sc("SC_AUTO_SHARE", "0");
     for complete in [true, false] {
         let mut a = ready();
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set(0, 0, number(5.)); // A1 is the scenario input, never the paste target.
         s.set(0, 1, number(1.));
         s.set(1, 1, if complete { number(2.) } else { text("skip") });
@@ -1455,7 +1456,7 @@ fn multi_arithmetic_retires_a_whole_fixed_array_with_its_other_targets() {
     env.sc("SC_AUTO_SHARE", "0");
     let mut a = fixed();
     let ctx = egui::Context::default();
-    a.wb.sheet_mut(0).set(0, 1, number(1.));
+    a.wb.fixture_sheet_mut(0).set(0, 1, number(1.));
     crate::clear_test_clipboard();
     a.interaction.nav_rect = None;
     a.sel = (0, 1);

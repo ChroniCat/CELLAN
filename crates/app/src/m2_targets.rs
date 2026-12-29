@@ -1,6 +1,6 @@
 //! 机制 04 真实命令与数据落点检查。TestEnv 必须比该例的所有应用实例活得更久。
 #[cfg(test)]
-use crate::{SheetApp, test_env::TestEnv};
+use crate::{SheetApp, test_env::{FixtureSheets as _, TestEnv}};
 use eframe::egui;
 use sheetcore::{Cell, Sheet, Value, Workbook, xlsx};
 
@@ -55,7 +55,7 @@ fn pair(_env: &TestEnv) -> (egui::Context, Box<SheetApp>) {
     a.doc.collab.auto_share = false;
     assert!(a.net.is_none());
     a.wb.sheets.truncate(1);
-    a.wb.sheet_mut(0).name = "Data".into();
+    a.wb.fixture_sheet_mut(0).name = "Data".into();
     a.wb.sheets.push(Sheet::new("Report"));
     a.sheet_idx = 0;
     a.sel = (0, 0);

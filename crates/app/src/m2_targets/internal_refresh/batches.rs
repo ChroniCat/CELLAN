@@ -10,11 +10,11 @@ fn intersecting(
 ) -> (egui::Context, Box<SheetApp>) {
     let (ctx, mut a) = pair(env);
     for i in 0..3 {
-        a.wb.sheet_mut(1).set(i, 0, number(11. * f64::from(i + 1)));
-        a.wb.sheet_mut(1).set(5, i + 2, number(41. + f64::from(i)));
+        a.wb.fixture_sheet_mut(1).set(i, 0, number(11. * f64::from(i + 1)));
+        a.wb.fixture_sheet_mut(1).set(5, i + 2, number(41. + f64::from(i)));
     }
     if occupied {
-        a.wb.sheet_mut(0).set(3, 3, number(999.));
+        a.wb.fixture_sheet_mut(0).set(3, 3, number(999.));
     }
     let links = [((0, 3), "Report!A1:A3"), ((3, 0), "Report!C6:E6")];
     let first = usize::from(!vertical_first);
@@ -172,7 +172,7 @@ fn empty_looking_input_and_merged_blank_are_not_free_growth_space() {
     for merged in [false, true] {
         let (ctx, mut a) = shifted(&env, false, true, 1, false);
         if merged {
-            a.wb.sheet_mut(0).merges.push((3, 0, 3, 1));
+            a.wb.fixture_sheet_mut(0).merges.push((3, 0, 3, 1));
         } else {
             a.sel = (3, 0);
             a.sel_end = a.sel;
@@ -226,7 +226,7 @@ fn mixed_resize_with_cow_sibling_rechecks_the_retired_strip_but_not_the_unused_c
         let (ctx, mut a) = pair(&env);
         for r in 0..2 {
             for c in 0..3 {
-                a.wb.sheet_mut(1)
+                a.wb.fixture_sheet_mut(1)
                     .set(r, c, number(f64::from(11 + 10 * r + c)));
             }
         }
@@ -250,7 +250,7 @@ fn mixed_resize_with_cow_sibling_rechecks_the_retired_strip_but_not_the_unused_c
         assert!(a.app.csv_job.is_some());
         // 接收结果前模拟一格已提交的改动，C2 属于退出带，C3 仅位于最大包围框内。
         let r = if retired { 1 } else { 2 };
-        a.wb.sheet_mut(0).set(r, 2, number(707.));
+        a.wb.fixture_sheet_mut(0).set(r, 2, number(707.));
         let stamp = (a.doc_gen, a.wb.dirty, a.undo.depth());
         a.finish_csv_probe();
         assert_eq!(a.wb.sheet(0).value(r, 2), Value::Number(707.));
@@ -300,7 +300,7 @@ fn ragged_csv_rechecks_a_trailing_explicit_empty_but_keeps_unwritten_cells_at_bo
             let depth = a.undo.depth();
             a.import_csv_choice(&path, ',', false, None, '"', &[]);
             assert!(a.app.csv_job.is_some());
-            a.wb.sheet_mut(0).set(1, 1, number(707.));
+            a.wb.fixture_sheet_mut(0).set(1, 1, number(707.));
             a.finish_csv_probe();
             assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(707.));
             if supplied {

@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::{AdvFilterDlg, Cell, TestEnv, Value, app, finish_adv, number, text};
 use crate::open_formula_tests::recalc_receipts::{finish_calculation, finish_save, offline_open};
 use eframe::egui;
@@ -26,7 +27,7 @@ fn sample(big: bool, long: bool) -> (Box<crate::SheetApp>, u32, f64, f64) {
     } else {
         (1001., 1000.)
     };
-    let s = a.wb.sheet_mut(0);
+    let s = a.wb.fixture_sheet_mut(0);
     s.set(0, 0, text("ID"));
     s.set(0, 3, text("ID"));
     s.set(1, 3, expression("=A2"));

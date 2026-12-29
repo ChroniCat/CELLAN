@@ -1,3 +1,4 @@
+use crate::test_env::FixtureSheets as _;
 use super::peer_equality_b3_tests::connect_room;
 use crate::{
     SheetApp,
@@ -56,7 +57,7 @@ fn until(
 fn seed() -> Workbook {
     let mut w = Workbook::new_blank();
     w.sheets.push(Sheet::new("Other"));
-    let s = w.sheet_mut(0);
+    let s = w.fixture_sheet_mut(0);
     s.set(
         0,
         6,

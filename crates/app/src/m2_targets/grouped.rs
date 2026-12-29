@@ -21,7 +21,7 @@ fn grouped(env: &TestEnv) -> (egui::Context, Box<SheetApp>) {
 fn table(env: &TestEnv) -> Box<SheetApp> {
     let (_, mut a) = grouped(env);
     for si in 0..2 {
-        let s = a.wb.sheet_mut(si);
+        let s = a.wb.fixture_sheet_mut(si);
         for (r, c, text) in [
             (0, 0, "Value"),
             (0, 1, "Visibility"),
@@ -92,13 +92,13 @@ fn grouped_enter_checks_each_stop_and_preserves_draft_before_any_change() {
         let mut a = table(&env);
         match guard {
             "protected" => {
-                a.wb.sheet_mut(1).protection = Some(SheetProtection {
+                a.wb.fixture_sheet_mut(1).protection = Some(SheetProtection {
                     sheet: true,
                     ..Default::default()
                 })
             }
             _ => limit(
-                a.wb.sheet_mut(usize::from(guard == "second")),
+                a.wb.fixture_sheet_mut(usize::from(guard == "second")),
                 DvStyle::Stop,
             ),
         }
@@ -118,7 +118,7 @@ fn grouped_enter_checks_each_stop_and_preserves_draft_before_any_change() {
         }
     }
     let mut a = table(&env);
-    limit(a.wb.sheet_mut(1), DvStyle::Stop);
+    limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
     assert!(input(&mut a, "4"), "{}", a.status);
     check_amounts(&a.wb, 4., 4.);
     assert_eq!(a.undo.depth(), (1, 0));
@@ -136,9 +136,9 @@ fn grouped_warning_acknowledgement_does_not_override_another_sheets_stop() {
     let env = fixture("m2-grp-dv-warning");
     for has_stop in [false, true] {
         let mut a = table(&env);
-        limit(a.wb.sheet_mut(0), DvStyle::Warning);
+        limit(a.wb.fixture_sheet_mut(0), DvStyle::Warning);
         if has_stop {
-            limit(a.wb.sheet_mut(1), DvStyle::Stop);
+            limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
         }
         let before = (a.doc_gen, a.wb.dirty);
         assert!(!input(&mut a, "88"));
@@ -168,7 +168,7 @@ fn grouped_input_respects_secondary_filter_without_treating_manual_hide_as_filte
     for mode in ["filtered", "filtered_with_stop", "manual", "visible"] {
         let mut a = table(&env);
         let filtered = mode.starts_with("filtered");
-        let s = a.wb.sheet_mut(1);
+        let s = a.wb.fixture_sheet_mut(1);
         if filtered {
             let mut f = Filter::new(0, 0, 2, 1);
             f.allows
@@ -204,14 +204,14 @@ fn secondary_warning_is_not_an_approval_of_a_later_stop_for_the_same_cell() {
     let env = fixture("m2-grp-warning-target");
     for replace_rule in [false, true] {
         let mut a = table(&env);
-        limit(a.wb.sheet_mut(1), DvStyle::Warning);
+        limit(a.wb.fixture_sheet_mut(1), DvStyle::Warning);
         assert!(!input(&mut a, "88"), "{}", a.status);
         check_amounts(&a.wb, 1., 1.);
         let pending = a.editor.dv_alert.as_ref().expect("secondary warning");
         assert_eq!((pending.r, pending.c, pending.buf.as_str()), (1, 0, "88"));
         if replace_rule {
             // 模拟应答前规则更新，目标坐标、两格内容、组和文档 UID 均未换。
-            a.wb.sheet_mut(1).dv[0].error_style = DvStyle::Stop;
+            a.wb.fixture_sheet_mut(1).dv[0].error_style = DvStyle::Stop;
         }
         let before = (a.doc_gen, a.wb.dirty, a.undo.depth());
         a.resolve_dv_alert(DvAlertChoice::Primary);
@@ -240,9 +240,9 @@ fn secondary_stop_evaluates_the_candidate_formula_on_its_own_sheet() {
     let _lang = env.chinese_controls();
     for second in [88., 5.] {
         let mut a = table(&env);
-        a.wb.sheet_mut(0).set(1, 2, number(4.));
-        a.wb.sheet_mut(1).set(1, 2, number(second));
-        limit(a.wb.sheet_mut(1), DvStyle::Stop);
+        a.wb.fixture_sheet_mut(0).set(1, 2, number(4.));
+        a.wb.fixture_sheet_mut(1).set(1, 2, number(second));
+        limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
         let before = (a.doc_gen, a.wb.dirty, a.undo.depth());
         let ok = input(&mut a, "=C2");
         if second > 10. {
@@ -275,7 +275,7 @@ fn grouped_filtered_secondary_does_not_expand_a_table_on_primary() {
     let env = fixture("m2-grp-filter-table");
     for grouped_edit in [false, true] {
         let mut a = table(&env);
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.tables.push(sheetcore::table::Table {
             name: "Sales".into(),
             display: "Sales".into(),
@@ -288,7 +288,7 @@ fn grouped_filtered_secondary_does_not_expand_a_table_on_primary() {
         s.remove(1, 1);
         s.remove(2, 1);
         s.set(3, 0, number(3.));
-        let s = a.wb.sheet_mut(1);
+        let s = a.wb.fixture_sheet_mut(1);
         let mut filter = Filter::new(0, 0, 2, 1);
         filter
             .allows
@@ -336,7 +336,7 @@ fn grouped_enter_rejects_a_secondary_fixed_array_tail_before_changing_primary() 
     let _lang = env.chinese_controls();
     for (si, filtered) in [(1, false), (1, true), (0, false)] {
         let mut a = table(&env);
-        let s = a.wb.sheet_mut(si);
+        let s = a.wb.fixture_sheet_mut(si);
         s.set(0, 3, number(11.));
         s.set(1, 3, number(12.));
         s.set(1, 0, Cell::default());
@@ -395,7 +395,7 @@ fn grouped_stop_formula_sees_both_pending_inputs_in_either_direction() {
             let mut a = table(&env);
             a.wb.calc_manual = manual;
             a.doc.calc.manual_calc = manual;
-            let s = a.wb.sheet_mut(1);
+            let s = a.wb.fixture_sheet_mut(1);
             s.dv = vec![DataValidation {
                 ranges: vec![(1, 0, 1, 0)],
                 kind: DvKind::Custom,
@@ -448,7 +448,7 @@ fn grouped_stop_and_history_agree_on_the_literal_after_display_precision() {
                 format: "0".into(),
                 ..Default::default()
             });
-            let s = a.wb.sheet_mut(1);
+            let s = a.wb.fixture_sheet_mut(1);
             s.set(1, 0, number(10.));
             s.set_style(1, 0, sid);
             s.set(
@@ -510,7 +510,7 @@ fn grouped_stop_rechecks_the_only_visible_member_with_displayed_precision() {
     for grouped in [true, false] {
         let mut a = table(&env);
         if grouped {
-            let s = a.wb.sheet_mut(1);
+            let s = a.wb.fixture_sheet_mut(1);
             let mut f = Filter::new(0, 0, 2, 1);
             f.allows
                 .insert(1, std::iter::once("Show".to_owned()).collect());
@@ -526,7 +526,7 @@ fn grouped_stop_rechecks_the_only_visible_member_with_displayed_precision() {
             format: "0".into(),
             ..Default::default()
         });
-        let s = a.wb.sheet_mut(0);
+        let s = a.wb.fixture_sheet_mut(0);
         s.set_style(1, 0, sid);
         s.set(1, 0, number(10.));
         s.dv.push(DataValidation {
@@ -559,7 +559,7 @@ fn grouped_formula_stop_uses_fresh_precedents_without_settling_manual_caches() {
             let mut a = table(&env);
             let cached = if second == 5. { 88. } else { 5. };
             for (si, n) in [(0, 4.), (1, second)] {
-                let s = a.wb.sheet_mut(si);
+                let s = a.wb.fixture_sheet_mut(si);
                 s.set(1, 3, number(n - 1.));
                 let precedent = if stale {
                     Cell { value: Value::Number(cached), formula: Some("=D2+1".into()) }
@@ -568,7 +568,7 @@ fn grouped_formula_stop_uses_fresh_precedents_without_settling_manual_caches() {
                 };
                 s.set(1, 2, precedent);
             }
-            limit(a.wb.sheet_mut(1), DvStyle::Stop);
+            limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
             a.wb.calc_manual = true;
             a.doc.calc.manual_calc = true;
             a.wb.calc_pending = stale;
@@ -604,13 +604,13 @@ fn grouped_formula_stop_evaluates_the_cross_sheet_predecessor_after_both_inputs(
         for (before, after, accept) in [(1., 88., false), (88., 5., true)] {
             let mut a = table(&env);
             assert_eq!(a.wb.sheet(0).name, "Data");
-            a.wb.sheet_mut(0).set(1, 0, number(before));
-            a.wb.sheet_mut(0).set(1, 2, number(after));
-            a.wb.sheet_mut(1).set(1, 2, Cell {
+            a.wb.fixture_sheet_mut(0).set(1, 0, number(before));
+            a.wb.fixture_sheet_mut(0).set(1, 2, number(after));
+            a.wb.fixture_sheet_mut(1).set(1, 2, Cell {
                 value: Value::Empty,
                 formula: Some("=Data!A2".into()),
             });
-            limit(a.wb.sheet_mut(1), DvStyle::Stop);
+            limit(a.wb.fixture_sheet_mut(1), DvStyle::Stop);
             sheetcore::formula::recalc_all_force(&mut a.wb);
             a.recalc_all_and_deps_adaptive();
             assert_eq!(a.wb.sheet(1).value(1, 2), Value::Number(before));
