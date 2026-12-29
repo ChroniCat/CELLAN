@@ -2850,6 +2850,8 @@ fn execute_combine_as_sheets(
         sheet.layout_dirty = true;
         sheet.merges_dirty = !sheet.merges.is_empty();
         sheet.rich_dirty = !sheet.rich.is_empty();
+        // 本页会脱离原包，保存到已有工作簿也须为独立形状创建新绘图关系。
+        sheet.textboxes_dirty = !sheet.textboxes.is_empty();
         sheet.hyperlinks_dirty = !sheet.hyperlinks.is_empty();
         sheet.notes_dirty = !sheet.notes.is_empty();
         sheet.threads_dirty = !sheet.threads.is_empty();

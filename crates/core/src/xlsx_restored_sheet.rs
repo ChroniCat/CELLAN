@@ -1,6 +1,11 @@
 //! Proof that a saved deletion, rather than a mismatched source package, removed
-//! an undoable worksheet. Keep only names, part identities and a reason for refusing
-//! reconstruction. Do not keep old cells, notes, XML or a second package alive.
+//! an undoable worksheet. Preserve only the original parts of a removed object,
+//! tied to the lifetime of the matching undo record. Never hold the whole old
+//! workbook or a second copy of its cell model.
+
+#[path = "xlsx_retained_parts.rs"]
+mod parts;
+pub(crate) use parts::Generation;
 
 use super::{SavedSheet, SourceCells, delta, read_zip_text};
 use crate::{Sheet, Workbook, model::BasePackage, package_rels};
@@ -24,9 +29,10 @@ struct Origin {
     name: String,
     part: String,
     signature: (u32, u64),
-    generation: Weak<()>,
-    snapshot_source: Weak<()>,
+    generation: Weak<Generation>,
+    snapshot_source: Weak<Generation>,
     picture_check: Option<Check<VerifiedDrawing>>,
+    archive: Option<parts::Retained>,
 }
 
 impl Origin {
@@ -38,6 +44,7 @@ impl Origin {
             generation: Arc::downgrade(&source.origin),
             snapshot_source: Weak::new(),
             picture_check: None,
+            archive: None,
         }
     }
 
@@ -53,6 +60,7 @@ impl Origin {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SheetOrigins {
     active: HashMap<u64, Origin>,
+    pivots: HashMap<String, parts::PivotOwner>,
     retired: HashMap<u64, (Origin, Option<&'static str>)>,
 }
 
@@ -79,6 +87,7 @@ impl SheetOrigins {
             .collect();
         Arc::new(Self {
             active,
+            pivots: parts::active_pivots(wb),
             ..Self::default()
         })
     }
@@ -120,17 +129,23 @@ impl SheetOrigins {
         let mut previous = None;
         for (&id, origin) in &prior.active {
             if absent(id, origin) {
-                let reason =
-                    inspect_removed_part(previous.get_or_insert_with(|| previous_zip(wb)), origin)
-                        .err();
+                let original = previous.get_or_insert_with(|| verified_previous(wb));
+                let reason = inspect_removed_part(original, origin).err();
                 // A receipt of this workbook proved that the tab and its part
                 // were both removed. This covers any verified notes as well.
                 let mut confirmed = origin.clone();
                 confirmed.picture_check = None;
+                if let Some(source) = original
+                    && (reason.is_some()
+                        || source.zip.index_for_name(&package_rels::part_for(&origin.part)).is_some())
+                {
+                    confirmed.archive = parts::capture_sheet(&mut source.zip, origin).ok();
+                }
                 retired.insert(id, (confirmed, reason));
             }
         }
-        Arc::new(Self { active, retired })
+        let pivots = parts::saved_pivots(wb, zip, &mut previous);
+        Arc::new(Self { active, retired, pivots })
     }
 
     pub(super) fn adopting(self: &Arc<Self>, wb: &Workbook) -> Arc<Self> {
@@ -246,6 +261,12 @@ type Check<T> = Result<T, &'static str>;
 struct RetainedZip {
     package: Weak<BasePackage>,
     zip: ZipArchive<BufReader<File>>,
+}
+
+fn verified_previous(wb: &Workbook) -> Option<RetainedZip> {
+    let source = wb.package_revision.template(None).filter(|p| p.delegated.is_none())?;
+    let zip = parts::verified_zip(&source.preserved.ready_path()?, source.wait_digest()?).ok()?;
+    Some(RetainedZip { package: Arc::downgrade(&source.preserved), zip })
 }
 
 fn previous_zip(wb: &Workbook) -> Option<RetainedZip> {
@@ -588,7 +609,9 @@ mod tests {
                     "the retired grid must be checked exactly once"
                 );
                 undo.undo_workbook(&mut book, |_, _, _, _| true).unwrap();
-                if opaque {
+                // M0's compact copy has no proof of ownership of the old raw
+                // grid. Only a real same-document receipt may restore that grid.
+                if opaque && compact {
                     let last = std::fs::read(&target).unwrap();
                     let error = xlsx::save_atomic(&target, &book).unwrap_err();
                     assert!(format!("{error:#}").contains("extLst"), "{error:#}");
@@ -596,6 +619,11 @@ mod tests {
                 } else {
                     xlsx::save_atomic(&target, &book).unwrap();
                     let loaded = xlsx::load(&target).unwrap();
+                    if opaque {
+                        let part = loaded.sheet(1).source_part.as_deref().unwrap();
+                        let xml = String::from_utf8(crate::fixups::read_part_file(&target, part).unwrap()).unwrap();
+                        assert_eq!(xml.matches(">keep</m:test>").count(), 1);
+                    }
                     let pic = &loaded.sheet(1).pictures[0];
                     assert_eq!(loaded.read_picture_bytes(pic).as_ref(), Some(png.as_ref()));
                 }
@@ -604,3 +632,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "xlsx_restore_lifecycle_tests.rs"]
+mod lifecycle;

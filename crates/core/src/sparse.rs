@@ -70,7 +70,8 @@ pub fn shared_strings_checked(path: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let file = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file)?;
-    let mut f = zip.by_name("xl/sharedStrings.xml")?;
+    let part = crate::package_rels::shared_strings_part(&mut zip)?;
+    let mut f = zip.by_name(&part)?;
     let xml = crate::fixups::read_zip_entry_string_limited(&mut f, crate::fixups::MAX_SHEET_PART_BYTES)?;
     let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(false);
@@ -357,7 +358,8 @@ pub(crate) fn shared_strings_from_zip<R: std::io::Read + std::io::Seek>(
 ) -> Result<Vec<String>> {
     #[cfg(test)]
     STREAM_SST_LOADS.with(|c| c.set(c.get() + 1));
-    let entry = match zip.by_name("xl/sharedStrings.xml") {
+    let part = crate::package_rels::shared_strings_part(zip)?;
+    let entry = match zip.by_name(&part) {
         Ok(f) => f,
         Err(zip::result::ZipError::FileNotFound) => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),

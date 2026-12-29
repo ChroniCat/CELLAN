@@ -830,13 +830,21 @@ fn restored_note_and_validation_must_roundtrip_before_rebuilding() {
             "width" => "列宽",
             _ => "批注",
         };
-        let message = format!("{:#}", xlsx::save_atomic(&path, &book).unwrap_err());
+        // M0 still refuses to reconstruct opaque metadata when the user
+        // also edits it. A verified raw restore can keep an untouched part.
+        let mut edited = book.clone();
+        put_note(&mut edited.sheets[1], "edited");
+        let message = format!("{:#}", xlsx::save_atomic(&path, &edited).unwrap_err());
         assert!(
             message.contains("Report") && message.contains(cause),
             "{variant}: {message}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), prior_save);
         assert_eq!(book.sheet(1).value(0, 0), Value::Number(77.));
+        save(&path, &mut book);
+        assert_eq!(read_part_file(&path, part).unwrap(), raw, "{variant}");
+        let back = xlsx::load(&path).unwrap();
+        assert_eq!(back.sheet(1).value(0, 0), Value::Number(77.));
     }
 }
 
@@ -910,10 +918,9 @@ fn restored_native_picture_requires_an_exact_drawing_and_media_match() {
         if matches!(kind, "after" | "stored-edited" | "drawing-attribute") {
             put_note(&mut book.sheets[1], kind);
         }
-        if matches!(
-            kind,
-            "normal" | "before" | "after" | "stored" | "stored-edited"
-        ) {
+        // A worksheet extension and unmodified drawing can now return as
+        // originals. Keep the refusal control for a simultaneous note edit.
+        if kind != "drawing-attribute" {
             save(&path, &mut book);
             let back = xlsx::load(&path).unwrap();
             assert_eq!(back.sheet(1).value(0, 0), Value::Number(77.));
@@ -922,19 +929,17 @@ fn restored_native_picture_requires_an_exact_drawing_and_media_match() {
             assert_eq!(pic.rect, (1, 1, 4, 3));
             assert_eq!(pic.name, "LazyPic");
             assert_eq!(back.read_picture_bytes(pic).as_ref(), Some(&png));
-            if kind != "normal" {
+            if kind == "sheet-extension" {
+                let part = &sheet_targets(&path).unwrap()["Report"];
+                assert_eq!(xml(&path, part).matches(EXT).count(), 1);
+            } else if kind != "normal" {
                 let key = sheetcore::model::CellRef::new(3, 2);
                 assert_eq!(back.sheet(1).notes.get(&key).unwrap().text, kind);
             }
         } else {
             let message = format!("{:#}", xlsx::save_atomic(&path, &book).unwrap_err());
-            let what = if kind == "drawing-attribute" {
-                "图片"
-            } else {
-                "extLst"
-            };
             assert!(
-                message.contains("Report") && message.contains(what),
+                message.contains("Report") && message.contains("图片"),
                 "{message}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), last);
@@ -1861,3 +1866,6 @@ mod xml12_encoding {
         }
     }
 }
+
+#[path = "components13/mod.rs"]
+mod components13;

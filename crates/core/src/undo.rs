@@ -11163,6 +11163,7 @@ fn restore_structure(
     let offline_capped = !full_touched && current.cells().len().max(target.cells().len()) > 4_096;
     let mut total_touched = 0usize;
     if offline_capped {
+        let had_clears = !cleared.is_empty();
         let cur_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
             current.cells().iter_pages().collect();
         let tgt_pages: Vec<(u32, &std::sync::Arc<crate::store::Page>)> =
@@ -11221,6 +11222,12 @@ fn restore_structure(
                 ];
                 if vac != [0; 4] {
                     cleared.or_page_mask(pi, col, vac);
+                }
+                // Match diff_both_sides even after the offline touched list fills:
+                // restored occupied slots no longer represent pending deletions.
+                if had_clears {
+                    let restored = std::array::from_fn(|w| tgt_mask[w] & !cur_mask[w]);
+                    cleared.clear_page_mask(pi, col, restored);
                 }
                 if touched.len() < OFFLINE_TOUCHED_CAP {
                     for w in 0..4usize {

@@ -1229,7 +1229,7 @@ fn parse_edit_as_attr(open_tag: &str) -> AnchorEditAs {
     }
 }
 
-type MarkerPoint = ((u32, u32), (i64, i64));
+pub(crate) type MarkerPoint = ((u32, u32), (i64, i64));
 const MARKER_FIELDS: [&str; 4] = ["row", "col", "colOff", "rowOff"];
 
 fn marker_point([row, col, x, y]: [Option<i64>; 4]) -> Option<MarkerPoint> {
@@ -1406,17 +1406,37 @@ fn parse_picture_with_points(
 /// 与写回一致，只接管 wsDr → 直接锚点 → 直接 pic。跳过整个扩展子树，
 /// 不为加载再建一棵绘图 DOM。公开的片段解析接口也接受独立锚点。
 fn parse_drawing_entries(xml: &str, in_package: bool) -> Vec<ParsedDrawingPic> {
+    let mut out = Vec::new();
+    visit_drawing_objects(xml, in_package, "pic", |range, points| {
+        let chunk = &xml[range];
+        if let Some(points) = points {
+            out.extend(parse_picture_with_points(chunk, |which| points[usize::from(which == "to")]));
+        } else {
+            out.extend(parse_pic_anchor_entry(chunk));
+        }
+    });
+    out
+}
+
+/// 图片与独立形状共用直接子节点和坐标的判定。整体跳过兼容分支、组合与
+/// 未知子树。返回原文范围供局部写回，未声明命名空间的旧片段没有坐标凭据。
+pub(crate) fn visit_drawing_objects(
+    xml: &str,
+    in_package: bool,
+    kind: &str,
+    mut visit: impl FnMut(std::ops::Range<usize>, Option<[Option<MarkerPoint>; 2]>),
+) {
     use quick_xml::{NsReader, events::Event, name::ResolveResult};
-    if !xml.contains("pic") {
-        return Vec::new();
+    if !xml.contains(kind) {
+        return;
     }
-    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let mut reader = NsReader::from_str(xml);
+    let raw = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let bom = xml.len() - raw.len();
+    let mut reader = NsReader::from_str(raw);
     let mut xdr = None;
     let mut anchor = None;
-    let mut has_pic = false;
+    let mut has_object = false;
     let mut points = [None; 2];
-    let mut out = Vec::new();
     loop {
         let start = reader.buffer_position() as usize;
         let Ok((ns, event)) = reader.read_resolved_event() else { break };
@@ -1437,14 +1457,14 @@ fn parse_drawing_entries(xml: &str, in_package: bool) -> Vec<ParsedDrawingPic> {
                         continue;
                     }
                     if !in_package && is_anchor && paired && reader.read_to_end(tag.name()).is_ok() {
-                        out.extend(parse_pic_anchor_entry(&xml[start..reader.buffer_position() as usize]));
+                        visit(bom + start..bom + reader.buffer_position() as usize, None);
                         continue;
                     }
                     break;
                 };
                 if anchor.is_none() && paired && is_anchor && root_uri == uri {
                     anchor = Some(start);
-                    has_pic = false;
+                    has_object = false;
                     points = [None; 2];
                     continue;
                 }
@@ -1456,27 +1476,22 @@ fn parse_drawing_entries(xml: &str, in_package: bool) -> Vec<ParsedDrawingPic> {
                     points[usize::from(local.as_ref() == "to")] = point;
                     continue;
                 }
-                has_pic |= anchor.is_some() && root_uri == uri && local.as_ref() == "pic";
+                has_object |= anchor.is_some() && root_uri == uri && local.as_ref() == kind;
                 if paired && reader.read_to_end(tag.name()).is_err() {
                     break;
                 }
             }
             Event::End(_) => {
                 let Some(start) = anchor.take() else { break };
-                if has_pic {
-                    let chunk = &xml[start..reader.buffer_position() as usize];
-                    if xdr.as_deref().and_then(crate::xml_scope::drawing_main).is_some() {
-                        out.extend(parse_picture_with_points(chunk, |which| points[usize::from(which == "to")]));
-                    } else {
-                        out.extend(parse_pic_anchor_entry(chunk));
-                    }
+                if has_object {
+                    let scoped = xdr.as_deref().and_then(crate::xml_scope::drawing_main).is_some();
+                    visit(bom + start..bom + reader.buffer_position() as usize, scoped.then_some(points));
                 }
             }
             Event::Eof => break,
             _ => {}
         }
     }
-    out
 }
 
 /// 从 drawing XML 里挑出图片（不含图表与组合形状），带旋转与裁剪元数据。

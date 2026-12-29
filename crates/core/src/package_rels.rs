@@ -73,6 +73,52 @@ impl Rel {
     }
 }
 
+/// Only packages without an explicit workbook link use the conventional
+/// filename. Never let an orphan at that path shadow a linked dictionary.
+pub(crate) const SST_PART: &str = "xl/sharedStrings.xml";
+
+/// Resolve the relationship even if the ZIP member is absent. The worksheet
+/// loader needs the declared path so a missing index can surface as a fatal
+/// diagnostic while still opening the readable sheets (C14).
+pub(crate) fn shared_strings_target(links: &[Rel]) -> Result<Option<String>> {
+    let mut native = links.iter().filter(|r| matches!(r.kind.as_str(),
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+        | "http://purl.oclc.org/ooxml/officeDocument/relationships/sharedStrings"
+    ));
+    let Some(link) = native.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        native.next().is_none() && !link.id.is_empty()
+            && links.iter().filter(|r| r.id == link.id).count() == 1,
+        "工作簿的共享字符串关系不唯一"
+    );
+    let part = link.part(WORKBOOK).context("共享字符串必须指向工作簿内部的部件")?;
+    Ok(Some(part))
+}
+
+pub(crate) fn shared_strings<R: std::io::Read + std::io::Seek>(
+    zip: &zip::ZipArchive<R>,
+    links: &[Rel],
+) -> Result<std::sync::Arc<str>> {
+    let Some(part) = shared_strings_target(links)? else {
+        return Ok(SST_PART.into());
+    };
+    ensure!(zip.index_for_name(&part).is_some(), "缺少工作簿指定的共享字符串部件 {part}");
+    Ok(part.into())
+}
+
+/// Use this only if the caller has not already read the workbook relationships.
+pub(crate) fn shared_strings_part<R: std::io::Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<std::sync::Arc<str>> {
+    if zip.index_for_name(WORKBOOK).is_none() {
+        return Ok(SST_PART.into());
+    }
+    let xml = crate::xlsx::read_zip_text(zip, WORKBOOK)?;
+    shared_strings(zip, &list(&xml))
+}
+
 /// The `<Relationship>` elements of a parsed part.
 pub(crate) fn elements<'a, 'i>(doc: &'a Document<'i>) -> Result<impl DoubleEndedIterator<Item = Node<'a, 'i>>> {
     let root = doc.root_element();

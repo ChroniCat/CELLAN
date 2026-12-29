@@ -4316,8 +4316,15 @@ fn absolute_box(
     }
 }
 
+pub(crate) fn cell_marker(node: Node<'_, '_>, name: &str) -> Option<(u32, i64, u32, i64)> {
+    let n = child(node, name)?;
+    let read = |s| child(n, s)?.text()?.trim().parse::<i64>().ok();
+    Some((read("col")?.try_into().ok()?, read("colOff").unwrap_or(0),
+          read("row")?.try_into().ok()?, read("rowOff").unwrap_or(0)))
+}
+
 /// 只切换必要的几何类型。框架、MC、关系和两层锚点声明保持原字节位置。
-fn edit_chart_geometry(
+pub(crate) fn edit_chart_geometry(
     xml: &str,
     node: Node<'_, '_>,
     (r1, c1, r2, c2): (u32, u32, u32, u32),
@@ -4370,14 +4377,8 @@ fn edit_chart_geometry(
             )));
         }
         ChartPlacement::CellFit => {
-            let point = |name| -> Option<(u32, i64, u32, i64)> {
-                let n = child(node, name)?;
-                let read = |s| child(n, s)?.text()?.trim().parse::<i64>().ok();
-                Some((read("col")?.try_into().ok()?, read("colOff").unwrap_or(0),
-                      read("row")?.try_into().ok()?, read("rowOff").unwrap_or(0)))
-            };
             // 同跨度平移保留原始 EMU 偏移。部分小图两个角都落在同一单元格内。
-            let (from, to) = match (point("from"), point("to")) {
+            let (from, to) = match (cell_marker(node, "from"), cell_marker(node, "to")) {
                 (Some((x, dx, y, dy)), Some((u, du, v, dv)))
                     if u.saturating_sub(x).max(1) == c2 - c1 && v.saturating_sub(y).max(1) == r2 - r1 =>
                 {
