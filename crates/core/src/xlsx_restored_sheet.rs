@@ -33,6 +33,7 @@ struct Origin {
     snapshot_source: Weak<Generation>,
     picture_check: Option<Check<VerifiedDrawing>>,
     archive: Option<parts::Retained>,
+    delayed: Option<parts::DelayedReceipt>,
 }
 
 impl Origin {
@@ -45,6 +46,7 @@ impl Origin {
             snapshot_source: Weak::new(),
             picture_check: None,
             archive: None,
+            delayed: None,
         }
     }
 
@@ -148,10 +150,13 @@ impl SheetOrigins {
         Arc::new(Self { active, retired, pivots })
     }
 
-    pub(super) fn adopting(self: &Arc<Self>, wb: &Workbook) -> Arc<Self> {
+    pub(super) fn adopting(
+        self: &Arc<Self>, wb: &Workbook, sheets: &HashMap<u64, SavedSheet>,
+    ) -> Arc<Self> {
         let mut next = self.clone();
+        let prior = &wb.package_revision.sheet_origins;
         if self.active.is_empty()
-            || wb.package_revision.sheet_origins.active.is_empty()
+            || (prior.active.is_empty() && prior.retired.is_empty())
             || (wb.sheets.len() == self.active.len()
                 && wb
                     .sheets
@@ -167,7 +172,12 @@ impl SheetOrigins {
                 .keys()
                 .all(|id| !wb.package_revision.sheet_origins.active.contains_key(id));
         let mut previous = None;
-        for (&id, old) in &wb.package_revision.sheet_origins.active {
+        // A restored sheet can be deleted again before the receipt for its
+        // restoration arrives. Only that receipt can promote a retired part.
+        let reinstated = prior.retired.iter().filter_map(|(id, (o, _))| {
+            (self.active.contains_key(id) && !prior.active.contains_key(id)).then_some((id, o))
+        });
+        for (&id, old) in prior.active.iter().chain(reinstated) {
             if live.contains(&id) || old.generation.strong_count() == 0 {
                 continue;
             }
@@ -177,6 +187,8 @@ impl SheetOrigins {
                 // Bind that exact snapshot predecessor to the actual saved bytes.
                 if saved.part == old.part && saved.snapshot_source.ptr_eq(&old.generation) {
                     let mut source = saved.clone();
+                    source.delayed = sheets.get(&id)
+                        .and_then(|s| parts::DelayedReceipt::keep(old, saved, s));
                     source.generation = old.generation.clone();
                     Arc::make_mut(&mut next).active.insert(id, source);
                 }
@@ -196,6 +208,18 @@ impl SheetOrigins {
             }
         }
         next
+    }
+
+    /// The receipt arrived while this tab was absent. Match the same part and
+    /// undo token before updating only its file baseline, never its live values.
+    pub(crate) fn adopt_restored_source(&self, sheet: &mut Sheet) {
+        let origin = self.active.get(&sheet.identity)
+            .or_else(|| self.retired.get(&sheet.identity).map(|(o, _)| o));
+        if let Some(source) = origin.filter(|o| o.matches(sheet))
+            && let Some(delayed) = &source.delayed
+        {
+            delayed.apply(sheet);
+        }
     }
 
     pub(crate) fn check_hydrated_pictures(wb: &mut Workbook, sheet: &Sheet) {

@@ -27,7 +27,10 @@ const TYPES: &str = "[Content_Types].xml";
 const STYLES: &str = "xl/styles.xml";
 
 #[derive(Default, Debug)]
-pub(crate) struct Generation(Mutex<Vec<Weak<Slot>>>);
+pub(crate) struct Generation {
+    archives: Leases<Archive>,
+    receipts: Leases<DeferredSource>,
+}
 
 // 来源只用于文件归属。业务值相等不依赖来源，归属必须用指针检查。
 impl PartialEq for Generation {
@@ -37,32 +40,91 @@ impl PartialEq for Generation {
 }
 impl Eq for Generation {}
 
-type Slot = Mutex<Option<Arc<Archive>>>;
-impl Generation {
-    fn keep(&self, a: Archive) -> Arc<Slot> {
-        let slot = Arc::new(Mutex::new(Some(Arc::new(a))));
+type Slot<T> = Mutex<Option<Arc<T>>>;
+
+#[derive(Debug)]
+struct Leases<T>(Mutex<Vec<Weak<Slot<T>>>>);
+
+impl<T> Default for Leases<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+}
+
+impl<T> Leases<T> {
+    fn keep(&self, value: T) -> Arc<Slot<T>> {
+        let slot = Arc::new(Mutex::new(Some(Arc::new(value))));
         let mut weak = self.0.lock().unwrap_or_else(|e| e.into_inner());
         weak.retain(|w| w.strong_count() != 0);
         weak.push(Arc::downgrade(&slot));
         slot
     }
 }
-impl Drop for Generation {
+
+impl<T> Drop for Leases<T> {
     fn drop(&mut self) {
-        for slot in self
-            .0
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(Weak::upgrade)
-        {
+        for slot in self.0.get_mut().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade) {
             slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 }
 
+#[derive(Debug)]
+struct DeferredSource {
+    predecessor: (u32, u64),
+    source: SourceCells,
+    cleared: crate::model::CellJournal,
+    needs_repair: bool,
+    comments: super::super::SavedComments,
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct Retained(Arc<Slot>);
+pub(super) struct DelayedReceipt(Arc<Slot<DeferredSource>>);
+
+impl DelayedReceipt {
+    pub(super) fn keep(
+        old: &Origin, written: &Origin, saved: &super::SavedSheet,
+    ) -> Option<Self> {
+        let lifetime = old.generation.upgrade()?;
+        let src = saved.source_cells.as_ref()?;
+        // Only the confirmed successor can be kept here. Keeping the predecessor
+        // itself would pin this deletion history after its last undo entry died.
+        if saved.part != written.part || !written.generation.ptr_eq(&Arc::downgrade(&src.origin))
+            || Arc::ptr_eq(&lifetime, &src.origin) || src.store.version != saved.cells
+        {
+            return None;
+        }
+        Some(Self(lifetime.receipts.keep(DeferredSource {
+            predecessor: old.signature,
+            source: src.clone(),
+            cleared: saved.cleared.clone(),
+            needs_repair: saved.source_needs_dom_repair,
+            comments: saved.dirty.comments.clone(),
+        })))
+    }
+
+    pub(super) fn apply(&self, sheet: &mut Sheet) {
+        let Some(old) = sheet.source_cells.as_ref() else { return };
+        let Some(saved) = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        if old.trusted_signatures().0 != saved.predecessor {
+            return;
+        }
+        // Preserve the original undo token only in the restored tab. The
+        // receipt owns a different token and never points back to the old one.
+        let mut source = saved.source.clone();
+        source.origin = old.origin.clone();
+        sheet.saved_cells = Some(source.store.version.clone());
+        sheet.source_cells = Some(source);
+        sheet.source_needs_dom_repair = saved.needs_repair;
+        saved.comments.reconcile(sheet);
+        if !saved.cleared.is_empty() {
+            sheet.cleared.subtract(&saved.cleared);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Retained(Arc<Slot<Archive>>);
 impl Retained {
     fn open(&self) -> Result<Arc<Archive>> {
         self.0
@@ -471,7 +533,7 @@ impl Archive {
         }
         out.finish()?.flush()?;
         let digest = fingerprint(&mut File::open(&path)?)?;
-        Ok(Retained(pin.keep(Archive {
+        Ok(Retained(pin.archives.keep(Archive {
             dir,
             digest,
             owner,

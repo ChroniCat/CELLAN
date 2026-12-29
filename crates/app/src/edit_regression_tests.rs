@@ -5583,8 +5583,13 @@ fn worksheet_save_validation_preserves_comment_grid_and_new_used_range() {
 fn worksheet_save_deleted_tab_undo_restores_cells_or_refuses_opaque_content() {
     use sheetcore::{Sheet, Workbook, fixups::read_part_file, patch::append_entry, xlsx};
     let env = crate::test_env::TestEnv::new("save-restored-tab");
-    for opaque in [false, true] {
-        let path = env.path(if opaque { "extension.xlsx" } else { "plain.xlsx" });
+    const MARKER: &str = r#"<extLst><ext uri="urn:fixture"><x:tag xmlns:x="urn:fixture">keep</x:tag></ext></extLst>"#;
+    for (file, opaque, new_note) in [
+        ("plain.xlsx", false, false),
+        ("extension.xlsx", true, false),
+        ("extension-note.xlsx", true, true),
+    ] {
+        let path = env.path(file);
         let mut wb = Workbook::new_blank();
         wb.sheets[0].name = "Report".into();
         wb.sheets[0].set(5, 2, number(17.0));
@@ -5595,8 +5600,7 @@ fn worksheet_save_deleted_tab_undo_restores_cells_or_refuses_opaque_content() {
         if opaque {
             let part = "xl/worksheets/sheet1.xml";
             let xml = String::from_utf8(read_part_file(&path, part).unwrap()).unwrap();
-            let data = xml.replace("</worksheet>",
-                r#"<extLst><ext uri="urn:fixture"><x:tag xmlns:x="urn:fixture">keep</x:tag></ext></extLst></worksheet>"#);
+            let data = xml.replace("</worksheet>", &format!("{MARKER}</worksheet>"));
             assert_ne!(data, xml);
             append_entry(&path, part, data.as_bytes()).unwrap();
         }
@@ -5610,11 +5614,17 @@ fn worksheet_save_deleted_tab_undo_restores_cells_or_refuses_opaque_content() {
         let deleted = std::fs::read(&path).unwrap();
         assert!(a.apply_undo(false));
         assert_eq!(a.wb.sheet(0).value(5, 2), Value::Number(17.0));
+        // An unchanged extension can return verbatim. Editing the restored
+        // drawing/notes at the same time still needs a reconstruction proof.
+        if new_note {
+            assert!(a.set_comment_cell(0, 5, 2, "later", Some("QC"), false).unwrap());
+        }
         a.save(false);
         wait_save(&mut a);
-        assert_eq!(a.wb.dirty, opaque, "{}", a.status);
+        assert_eq!(a.wb.dirty, new_note, "{}", a.status);
         assert_eq!(a.wb.sheet(0).value(6, 3), Value::Text("QC".into()));
-        if opaque {
+        if new_note {
+            assert_eq!(a.wb.sheet(0).notes.get(&sheetcore::CellRef::new(5, 2)).unwrap().text, "later");
             assert_eq!(std::fs::read(&path).unwrap(), deleted);
             let notice = a.doc.load.notice.as_ref().expect("refusal must be visible");
             assert!(notice.detail.contains("Report") && notice.detail.contains("重建"), "{notice:?}");
@@ -5624,6 +5634,9 @@ fn worksheet_save_deleted_tab_undo_restores_cells_or_refuses_opaque_content() {
             assert_eq!(b.wb.sheet(0).value(5, 2), Value::Number(17.0));
             assert_eq!(b.wb.sheet(0).value(6, 3), Value::Text("QC".into()));
             assert_eq!(b.wb.sheet(1).value(0, 0), Value::Number(4.0));
+            let part = &sheetcore::patch::sheet_targets(&path).unwrap()["Report"];
+            let xml = String::from_utf8(read_part_file(&path, part).unwrap()).unwrap();
+            assert_eq!(xml.matches(MARKER).count(), usize::from(opaque));
         }
     }
 }

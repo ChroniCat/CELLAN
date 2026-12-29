@@ -466,6 +466,7 @@ pub(crate) fn restore_deleted_sheet(
     if idx > wb.sheets.len() || !valid_name(wb, None, &sheet.name) {
         return false;
     }
+    wb.package_revision.sheet_origins.adopt_restored_source(&mut sheet);
     // Hydration for H16 is not an image edit. A sourced worksheet can reuse
     // its verified drawing (including unknown blip extensions). If the part
     // is actually missing, detach_restored_sheet forces full reconstruction.

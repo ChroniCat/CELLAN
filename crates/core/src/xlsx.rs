@@ -2692,6 +2692,30 @@ fn reconcile_biff8_dirty_flag(
 /// save snapshot. During `SaveReceipt::adopt_document_disposing_old`, a dirty flag is cleared ONLY
 /// if the live workbook's current state for that subsystem still matches what was committed to disk.
 #[derive(Clone, Debug, Default)]
+struct SavedComments {
+    notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
+    threads: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::ThreadedComment>>,
+}
+
+impl SavedComments {
+    fn capture(sh: &Sheet) -> Self {
+        Self {
+            notes: sh.notes_dirty.then(|| sh.notes.clone()),
+            threads: sh.threads_dirty.then(|| sh.threads.clone()),
+        }
+    }
+
+    fn reconcile(&self, sheet: &mut Sheet) {
+        if self.notes.as_ref().is_some_and(|s| *s == sheet.notes) {
+            sheet.notes_dirty = false;
+        }
+        if self.threads.as_ref().is_some_and(|s| *s == sheet.threads) {
+            sheet.threads_dirty = false;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct OoxmlSheetDirtySnapshot {
     styles_dirty: bool,
     row_styles_dirty: bool,
@@ -2702,8 +2726,7 @@ struct OoxmlSheetDirtySnapshot {
     merges: Option<crate::merges::Merges>,
     cf: Option<crate::cf::CfSheet>,
     dv: Option<Vec<crate::dv::DataValidation>>,
-    notes: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::Note>>,
-    threads: Option<crate::model::CellMetadata<crate::model::CellRef, crate::notes::ThreadedComment>>,
+    comments: SavedComments,
     ignored_errors: Option<crate::model::CellSet<(u32, u32)>>,
     freeze: Option<Option<(u32, u32)>>,
     layout: Option<Biff8LayoutSnapshot>,
@@ -2743,8 +2766,7 @@ impl OoxmlSheetDirtySnapshot {
             merges: sh.merges_dirty.then(|| sh.merges.clone()),
             cf: sh.cf_dirty.then(|| sh.cf.clone()),
             dv: sh.dv_dirty.then(|| sh.dv.clone()),
-            notes: sh.notes_dirty.then(|| sh.notes.clone()),
-            threads: sh.threads_dirty.then(|| sh.threads.clone()),
+            comments: SavedComments::capture(sh),
             ignored_errors: sh.ignored_errors_dirty.then(|| sh.ignored_errors.clone()),
             freeze: sh.freeze_dirty.then_some(sh.freeze),
             layout: sh.layout_dirty.then(|| Biff8LayoutSnapshot::capture(sh)),
@@ -2978,7 +3000,7 @@ impl SaveReceipt {
         Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     ) {
         wb.source_encryption.clone_from(&self.source_encryption);
-        let sheet_origins = self.sheet_origins.adopting(wb);
+        let sheet_origins = self.sheet_origins.adopting(wb, &self.sheets);
         let (package_template, package_current) = wb.package_revision.replace(self.package_revision.clone());
         wb.package_revision.sheet_origins = sheet_origins;
         wb.package_revision.xls_columns.clone_from(&self.xls_columns);
@@ -3812,12 +3834,7 @@ impl SaveReceipt {
             }) {
                 sheet.merges_dirty = false;
             }
-            if dirty.notes.as_ref().is_some_and(|s| *s == sheet.notes) {
-                sheet.notes_dirty = false;
-            }
-            if dirty.threads.as_ref().is_some_and(|s| *s == sheet.threads) {
-                sheet.threads_dirty = false;
-            }
+            dirty.comments.reconcile(sheet);
             if dirty.cf.as_ref().is_some_and(|s| *s == sheet.cf) {
                 sheet.cf_dirty = false;
             }

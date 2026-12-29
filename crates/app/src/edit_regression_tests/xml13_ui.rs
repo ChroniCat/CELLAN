@@ -221,6 +221,7 @@ fn restored_380_ctrl_s_undo_rename_and_edit_preserve_original_extensions_and_not
     let mut a = open_sheet(&p);
     let id = a.wb.sheet(1).identity();
     let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
     ui_frame(&mut a, &ctx, vec![]);
     let persist = |a: &mut SheetApp| {
         settle(a);

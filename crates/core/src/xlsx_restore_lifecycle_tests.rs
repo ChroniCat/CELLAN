@@ -247,3 +247,216 @@ fn retained_380_large_sheet_is_not_scanned_at_delete_or_archived_as_a_second_wor
     let body = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
     assert_eq!(body.matches(EXT).count(), 1);
 }
+
+fn set_number(w: &mut Workbook, r: u32, c: u32, v: f64) {
+    w.sheet_mut(1).set(r, c, Cell { value: Value::Number(v), formula: None });
+    w.dirty = true;
+}
+
+#[test]
+fn retained_380_deleted_before_receipt_uses_saved_baseline_but_keeps_later_edits() {
+    for (i, next) in [Some(88.), Some(99.), Some(77.), None].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(format!("arriving-{i}.xlsx"));
+        let mut w = make(&p);
+        let id = w.sheet(1).identity;
+        let mut h = UndoStack::new();
+        set_number(&mut w, 0, 0, 88.);
+        let snapshot = w.clone();
+        if let Some(n) = next {
+            if n != 88. { set_number(&mut w, 0, 0, n); }
+        } else {
+            w.sheet_mut(1).remove(0, 0);
+        }
+        assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+        let (prior, _) = xlsx::save_snapshot_with_receipt(&p, snapshot).unwrap();
+        assert_eq!(xlsx::load(&p).unwrap().sheet(1).value(0, 0), Value::Number(88.));
+        prior.adopt_document(&mut w, &p, false);
+        drop(prior);
+        assert_eq!(w.sheets.len(), 1);
+        save(&p, &mut w);
+        save(&p, &mut w);
+        assert_eq!(xlsx::load(&p).unwrap().sheets.len(), 1);
+        h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+        let expected = next.map_or(Value::Empty, Value::Number);
+        assert_eq!(w.sheet(1).identity, id);
+        assert_eq!(w.sheet(1).value(0, 0), expected);
+        set_number(&mut w, 2, 1, 123.);
+        save(&p, &mut w);
+        let (_, part) = w.committed_sheet_binding(id).unwrap();
+        let raw = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
+        assert_eq!(raw.matches(EXT).count(), 1);
+        let back = xlsx::load(&p).unwrap();
+        assert_eq!(back.sheet(1).value(0, 0), expected);
+        assert_eq!(back.sheet(1).value(2, 1), Value::Number(123.));
+    }
+}
+
+#[test]
+fn retained_380_history_drop_releases_delayed_source_even_after_deleted_save() {
+    for save_deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("pending-release.xlsx");
+        let mut w = make(&p);
+        let mut h = UndoStack::new();
+        let id = w.sheet(1).identity;
+        let source = Arc::downgrade(&w.sheet(1).source_cells.as_ref().unwrap().origin);
+        set_number(&mut w, 0, 0, 88.);
+        let (prior, _) = xlsx::save_snapshot_with_receipt(&p, w.clone()).unwrap();
+        let written = Arc::downgrade(&prior.sheets[&id].source_cells.as_ref().unwrap().store);
+        assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+        prior.adopt_document(&mut w, &p, false);
+        drop(prior);
+        if save_deleted { save(&p, &mut w); }
+        assert!(source.upgrade().is_some());
+        assert!(written.upgrade().is_some());
+        h.clear();
+        assert!(source.upgrade().is_none(), "the receipt must not own its predecessor");
+        assert!(written.upgrade().is_none(), "the retired source follows the last undo snapshot");
+    }
+}
+
+#[test]
+fn retained_380_delayed_receipt_then_immediate_undo_redo_does_not_resurrect_stale_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("pending-redo.xlsx");
+    let mut w = make(&p);
+    let mut h = UndoStack::new();
+    let id = w.sheet(1).identity;
+    set_number(&mut w, 0, 0, 88.);
+    let (receipt, _) = xlsx::save_snapshot_with_receipt(&p, w.clone()).unwrap();
+    set_number(&mut w, 0, 0, 99.);
+    assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+    receipt.adopt_document(&mut w, &p, false);
+    drop(receipt);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    assert_eq!(w.sheet(1).value(0, 0), Value::Number(99.));
+    h.redo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    save(&p, &mut w);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    assert_eq!(w.sheet(1).value(0, 0), Value::Number(99.));
+    fail_replace(&p, &w);
+    assert_eq!(xlsx::load(&p).unwrap().sheets.len(), 1);
+    save(&p, &mut w);
+    let (_, part) = w.committed_sheet_binding(id).unwrap();
+    let raw = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
+    assert_eq!(raw.matches(EXT).count(), 1);
+    assert_eq!(xlsx::load(&p).unwrap().sheet(1).value(0, 0), Value::Number(99.));
+}
+
+#[test]
+fn retained_380_delayed_group_delete_rebases_only_the_matched_sheet_sources() {
+    use crate::tx::{SheetTabIntent, TxIntent, WorkbookTx};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("delayed-group.xlsx");
+    let mut w = make(&p);
+    let mut peer = Sheet::new("Peer");
+    peer.set(0, 0, Cell { value: Value::Number(31.), formula: None });
+    w.sheets.push(peer);
+    save(&p, &mut w);
+    let id = w.sheet(1).identity;
+    let mut other = xlsx::load(&p).unwrap().sheets.remove(1);
+    other.identity = id;
+    let original = other.source_cells.as_ref().unwrap().trusted_signatures();
+    let mut h = UndoStack::new();
+    set_number(&mut w, 0, 0, 88.);
+    let (receipt, _) = xlsx::save_snapshot_with_receipt(&p, w.clone()).unwrap();
+    set_number(&mut w, 1, 1, 44.);
+    let op = TxIntent::from_sheet_tab(SheetTabIntent::DeleteMany { indices: vec![1, 2] });
+    let tx = WorkbookTx::execute(&mut w, op, (1, 0, 0)).unwrap();
+    assert!(h.push_tx(tx) > 0);
+    receipt.adopt_document(&mut w, &p, false);
+    drop(receipt);
+    save(&p, &mut w);
+    assert_eq!(w.sheets.len(), 1);
+    w.package_revision.sheet_origins.adopt_restored_source(&mut other);
+    assert_eq!(other.source_cells.as_ref().unwrap().trusted_signatures(), original);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    assert_eq!(w.sheets.len(), 3);
+    assert_eq!(w.sheet(1).identity, id);
+    assert_eq!(w.sheet(1).value(0, 0), Value::Number(88.));
+    assert_eq!(w.sheet(1).value(1, 1), Value::Number(44.));
+    assert_eq!(w.sheet(2).value(0, 0), Value::Number(31.));
+    save(&p, &mut w);
+    let (_, part) = w.committed_sheet_binding(id).unwrap();
+    let raw = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
+    assert_eq!(raw.matches(EXT).count(), 1);
+    let back = xlsx::load(&p).unwrap();
+    assert_eq!(back.sheet(1).value(0, 0), Value::Number(88.));
+    assert_eq!(back.sheet(1).value(1, 1), Value::Number(44.));
+    assert_eq!(back.sheet(2).value(0, 0), Value::Number(31.));
+}
+
+#[test]
+fn retained_380_redelete_while_the_restored_sheet_is_being_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("returning.xlsx");
+    let mut w = make(&p);
+    let id = w.sheet(1).identity;
+    let mut h = UndoStack::new();
+    assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+    save(&p, &mut w);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    set_number(&mut w, 0, 0, 88.);
+    let snapshot = w.clone();
+    set_number(&mut w, 0, 0, 99.);
+    assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+    let (receipt, _) = xlsx::save_snapshot_with_receipt(&p, snapshot).unwrap();
+    receipt.adopt_document(&mut w, &p, false);
+    drop(receipt);
+    save(&p, &mut w);
+    h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+    assert_eq!(w.sheet(1).value(0, 0), Value::Number(99.));
+    save(&p, &mut w);
+    let (_, part) = w.committed_sheet_binding(id).unwrap();
+    let xml = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
+    assert_eq!(xml.matches(EXT).count(), 1);
+    assert_eq!(xlsx::load(&p).unwrap().sheet(1).value(0, 0), Value::Number(99.));
+}
+
+#[test]
+fn retained_380_late_receipt_acknowledges_only_the_notes_it_actually_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    for later in [false, true] {
+        let p = dir.path().join(format!("before-notes-{later}.xlsx"));
+        let mut w = make(&p);
+        let mut h = UndoStack::new();
+        let id = w.sheet(1).identity;
+        let key = crate::CellRef::new(1, 1);
+        let write_note = |w: &mut Workbook, value: &str| {
+            let sh = w.sheet_mut(1);
+            sh.notes.insert(key, crate::notes::Note {
+                r: 1, c: 1, author: "QC".into(), text: value.into(),
+            });
+            sh.notes_dirty = true;
+            w.dirty = true;
+        };
+        write_note(&mut w, "written");
+        let (prior, _) = xlsx::save_snapshot_with_receipt(&p, w.clone()).unwrap();
+        assert_eq!(xlsx::load(&p).unwrap().sheet(1).notes.get(&key).unwrap().text, "written");
+        if later {
+            write_note(&mut w, "later");
+        }
+        assert!(h.delete_sheet(&mut w, 1, (1, 0, 0)));
+        prior.adopt_document(&mut w, &p, false);
+        drop(prior);
+        save(&p, &mut w);
+        let deleted = fs::read(&p).unwrap();
+        h.undo_workbook(&mut w, |_, _, _, _| true).unwrap();
+        assert_eq!(w.sheet(1).notes_dirty, later);
+        if later {
+            let err = xlsx::save_atomic(&p, &w).unwrap_err();
+            assert!(format!("{err:#}").contains("Report"));
+            assert_eq!(fs::read(&p).unwrap(), deleted);
+            assert_eq!(w.sheet(1).notes.get(&key).unwrap().text, "later");
+        } else {
+            save(&p, &mut w);
+            let (_, part) = w.committed_sheet_binding(id).unwrap();
+            let xml = String::from_utf8(crate::fixups::read_part_file(&p, part).unwrap()).unwrap();
+            assert_eq!(xml.matches(EXT).count(), 1);
+            let back = xlsx::load(&p).unwrap();
+            assert_eq!(back.sheet(1).notes.get(&key).unwrap().text, "written");
+            assert_eq!(back.sheet(1).value(0, 0), Value::Number(77.));
+        }
+    }
+}
