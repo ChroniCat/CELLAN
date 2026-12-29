@@ -325,6 +325,8 @@ pub(crate) fn append_content_types<'a>(
         }
     }
     for (part, ty) in overrides {
+        anyhow::ensure!(!part.is_empty() && !part.starts_with('/'),
+            "内容类型需要包内相对路径，不能使用空路径或前导斜杠：{part}");
         if let Some(old) = known.insert(part.to_ascii_lowercase(), ty) {
             anyhow::ensure!(old == ty, "部件 {part} 的内容类型冲突");
         } else {
@@ -1516,6 +1518,22 @@ mod types_tests {
         assert_eq!(count, 1);
         assert!(!xml.contains("xl/keep.xml"));
         assert!(xml.contains("/xl/new.xml"));
+    }
+
+    #[test]
+    fn content_types_require_zip_names_and_write_exactly_one_leading_slash() {
+        let src = format!(r#"<p:Types xmlns:p="{TYPES_NS}"/>"#);
+        for invalid in ["", "/xl/connections.xml", "//xl/connections.xml"] {
+            assert!(append_content_types(&src, None, [("xl/valid.xml", "app/xml"), (invalid, "app/xml")]).is_err());
+        }
+        let paths = [("xl/connections.xml", "app/xml"), ("xl/queryTables/queryTable1.xml", "app/query")];
+        let out = append_content_types(&src, None, paths).unwrap().unwrap();
+        let doc = types_document(&out).unwrap();
+        let declared: Vec<_> = doc.root_element().children()
+            .filter(|n| n.has_tag_name((TYPES_NS, "Override")))
+            .map(|n| n.unqualified_attr("PartName").unwrap()).collect();
+        assert_eq!(declared, ["/xl/connections.xml", "/xl/queryTables/queryTable1.xml"]);
+        assert!(append_content_types(&out, None, paths).unwrap().is_none());
     }
 
     #[test]

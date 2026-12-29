@@ -1185,6 +1185,18 @@ fn attaching_csv_uses_the_declared_connections_and_keeps_each_query_on_its_sourc
         Document::parse(&original).unwrap();
         append_entry(&book, CONNECTIONS, original.as_bytes()).unwrap();
         let inspect = |count: usize| {
+            const TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+            let types = xml(&book, "[Content_Types].xml");
+            let declarations = Document::parse(&types).unwrap();
+            let overrides: Vec<_> = declarations.root_element().children()
+                .filter(|n| n.has_tag_name((TYPES, "Override")))
+                .map(|n| plain(n, "PartName").unwrap()).collect();
+            assert!(!overrides.iter().any(|s| s.starts_with("//")), "{mode} {overrides:?}");
+            let declared_once = |name: &str| {
+                assert_eq!(overrides.iter().filter(|s| s.strip_prefix('/') == Some(name)).count(), 1,
+                    "{mode} {name} {overrides:?}");
+            };
+            declared_once(CONNECTIONS);
             let raw = xml(&book, CONNECTIONS);
             if mode == "foreign" {
                 assert!(raw.contains(foreign));
@@ -1201,6 +1213,7 @@ fn attaching_csv_uses_the_declared_connections_and_keeps_each_query_on_its_sourc
             let sheets = sheet_targets(&book).unwrap();
             for i in 0..count {
                 let qt = format!("xl/queryTables/queryTable{}.xml", i + 1);
+                declared_once(&qt);
                 let rel = format!(
                     "xl/worksheets/_rels/{}.rels",
                     sheets[["QA", "QB", "QC"][i]].rsplit('/').next().unwrap()
@@ -1250,6 +1263,11 @@ fn attaching_csv_uses_the_declared_connections_and_keeps_each_query_on_its_sourc
         attach(2);
         inspect(3);
         attach(1);
+        inspect(3);
+        let mut changed = xlsx::load(&book).unwrap();
+        changed.sheets[0].set(9, 3, number(77.));
+        save(&book, &mut changed);
+        assert_eq!(xlsx::load(&book).unwrap().sheet(0).value(9, 3), Value::Number(77.));
         inspect(3);
 
         // Never switch a declared target silently, or attach a new query

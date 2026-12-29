@@ -193,10 +193,9 @@ applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"0\"/>"
     anyhow::ensure!(wb_out != wb_xml, "无法定位查询区域定义名称");
     let ct = fixups::read_part(path, "[Content_Types].xml").context("没有 [Content_Types].xml")?;
     let types = crate::xlsx::patch_xml_text(&ct, "[Content_Types].xml")?;
-    let qt_override = format!("/{qt_part}");
     let types = fixups::append_content_types(&types, None, [
-        ("/xl/connections.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"),
-        (qt_override.as_str(), "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"),
+        (PART, "application/vnd.openxmlformats-officedocument.spreadsheetml.connections+xml"),
+        (qt_part.as_str(), "application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml"),
     ])?;
 
     // 所有编号和部件都核对完，再一次提交到同一包。

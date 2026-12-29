@@ -4,3 +4,6 @@ core-lib xlinks::tests::offline_cache_266_ignores_extension_cells_and_same_uri_d
 core-lib xlinks::tests::offline_cache_266_matches_scoped_tags_and_unqualified_fields_for_both_dialects
 core-lib xlinks::tests::offline_cache_266_legacy_fragments_keep_split_text_and_reject_rebound_children
 app-bin edit_regression_tests::xml12_ui::offline_link_266_f9_and_resave_read_only_native_values_from_the_second_part
+# M1-12 #459. Content types must refer to the exact ZIP entry after adding a query.
+core-lib fixups::types_tests::content_types_require_zip_names_and_write_exactly_one_leading_slash
+core-test:core_io format_contracts::cat2_xlsx_office_passthrough_unknown_parts_s0_s1_s2_s3
