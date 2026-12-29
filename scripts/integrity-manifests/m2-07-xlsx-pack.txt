@@ -1,0 +1,3 @@
+# Optional per-test workbook capture is confined to a fresh local pack.
+app-bin test_env::tests::retain_xlsx_without_pack_ignores_even_a_missing_source
+app-bin test_env::tests::retain_xlsx_rejects_paths_as_tokens_or_output_keys
