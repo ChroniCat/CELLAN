@@ -11,6 +11,29 @@ struct ValidationDestination {
     identity: u64,
     coordinates: u64,
     source: DraftSource,
+    at: (u32, u32),
+    visible: bool,
+    rule: Option<sheetcore::dv::DataValidation>,
+}
+
+// The visible coordinate can be a covered cell on a different sheet. Resolve
+// the anchor once, then use it for inspection, validation, writing and undo.
+fn grouped_destination(sh: &sheetcore::Sheet, pos: (u32, u32)) -> ((u32, u32), bool) {
+    let at = sh.merge_at(pos.0, pos.1).map_or(pos, |v| (v.0, v.1));
+    let visible =
+        !sh.is_hidden() && !sh.hidden_rows.contains(&pos.0) && !sh.hidden_rows.contains(&at.0);
+    (at, visible)
+}
+
+type EditStyle = Option<(u16, sheetcore::style::CellStyle)>;
+
+struct SecondaryEdit {
+    sheet: usize,
+    row: u32,
+    col: u32,
+    cell: Cell,
+    style: EditStyle,
+    external: Option<String>,
 }
 
 #[derive(Clone)]
@@ -35,11 +58,15 @@ impl ValidationTarget {
         });
         let destinations = std::iter::once(app.sheet_idx).chain(other).filter_map(|si| {
             let sh = app.wb.sheets.get(si)?;
+            let (at, visible) = grouped_destination(sh, app.sel);
             Some(ValidationDestination {
+                at,
+                visible,
+                rule: sheetcore::dv::find(&sh.dv, at.0, at.1).cloned(),
                 sheet: si,
                 identity: sh.identity,
                 coordinates: sh.coordinate_revision(),
-                source: DraftSource::capture(&app.wb, sh, app.sel),
+                source: DraftSource::capture(&app.wb, sh, at),
             })
         }).collect();
         let rule = sheetcore::dv::find(&app.wb.sheet(app.sheet_idx).dv, alert.r, alert.c).cloned();
@@ -56,7 +83,7 @@ impl ValidationTarget {
     }
 
     pub(crate) fn moved_by(&self, touched: impl Fn(usize, u32, u32) -> bool) -> bool {
-        self.destinations.iter().any(|d| touched(d.sheet, self.edit.at.0, self.edit.at.1))
+        self.destinations.iter().any(|d| touched(d.sheet, d.at.0, d.at.1))
     }
 
     fn valid(&self, app: &SheetApp, alert: &DvAlert) -> bool {
@@ -65,8 +92,10 @@ impl ValidationTarget {
             && self.destinations.iter().all(|d| {
                 app.wb.sheets.get(d.sheet).is_some_and(|sh| {
                     sh.identity == d.identity && !sh.hidden
+                        && (d.at, d.visible) == grouped_destination(sh, self.edit.at)
+                        && d.rule.as_ref() == sheetcore::dv::find(&sh.dv, d.at.0, d.at.1)
                         && sh.coordinate_revision() == d.coordinates
-                        && d.source == DraftSource::capture(&app.wb, sh, self.edit.at)
+                        && d.source == DraftSource::capture(&app.wb, sh, d.at)
                 })
             })
             && self.rule.as_ref() == sheetcore::dv::find(&app.wb.sheet(app.sheet_idx).dv, alert.r, alert.c)
@@ -242,6 +271,10 @@ impl SheetApp {
     }
 
     fn formula_input_at(&self, row: u32, col: u32, draft: &str) -> Option<String> {
+        self.formula_input_on(self.sheet_idx, row, col, draft)
+    }
+
+    fn formula_input_on(&self, si: usize, row: u32, col: u32, draft: &str) -> Option<String> {
         let trimmed = draft.trim_end();
         let input = if trimmed.starts_with('=') {
             auto_close_formula_parens(trimmed)
@@ -250,7 +283,7 @@ impl SheetApp {
         };
         // The editor shows Excel's readable spelling. Accepting that same text
         // must keep the imported distinction between a callback and a built-in.
-        if let Some(original) = self.wb.sheet(self.sheet_idx).formula_of(row, col)
+        if let Some(original) = self.wb.sheet(si).formula_of(row, col)
             && (original.as_bytes().windows(6).any(|p| p.eq_ignore_ascii_case(b"_xlpm."))
                 || (self.editor.edit_picked_books.is_empty()
                     && sheetcore::xlinks::is_external_formula(original)))
@@ -863,6 +896,76 @@ impl SheetApp {
         })
     }
 
+    fn parse_edit_target(
+        &mut self,
+        si: usize,
+        (r, c): (u32, u32),
+        ed: &EditState,
+        normalized_formula: Option<String>,
+        cascade_option: bool,
+    ) -> (Cell, EditStyle, Option<String>) {
+        let old_sid_for_fmt = self.wb.sheet(si).style_of(r, c);
+        let mut style_update: EditStyle = None;
+        let mut pending_ext_formula: Option<String> = None;
+        let cell_st_for_rich = self.wb.styles.get(old_sid_for_fmt).clone();
+        let cell = if let Some(mut text) = normalized_formula {
+            // 跨工作簿引用（点选或手输 `[货柜跟踪表.xlsx]Sheet1!$A:$A`）：
+            // 延迟到全部门禁/房间预检通过后再登记外部工作簿，避免被拒编辑污染 `wb.links` 或误广播。
+            if sheetcore::xlinks::is_external_formula(&text) {
+                pending_ext_formula = Some(text.clone());
+                text = self.raw_edited_formula(&text);
+            }
+            let old_sid = self.wb.sheet(si).style_of(r, c);
+            if self.wb.styles.quote_of(old_sid) {
+                let st = self.wb.styles.get(old_sid).clone();
+                let new_sid = self.wb.styles.intern_with_quote(st.clone(), false);
+                if new_sid != old_sid {
+                    style_update = Some((new_sid, st));
+                }
+            }
+            Cell {
+                value: Value::Text(text.as_str().into()),
+                formula: Some(text.as_str().into()),
+            }
+        } else {
+            let (mut val, mut st_upd) = if cascade_option {
+                (Value::Text(ed.buf.as_str().into()), None)
+            } else {
+                self.parse_input_for_cell(si, r, c, &ed.buf)
+            };
+            if ed.resolved_runs(&ed.buf, &cell_st_for_rich).is_some()
+                && !ed.buf.is_empty()
+                && !matches!(val, Value::Text(_))
+            {
+                val = Value::Text(ed.buf.as_str().into());
+                st_upd = None;
+            }
+            // Alt+Enter 多行文本自动开启自动换行（随后自动撑高行高）
+            if ed.buf.contains('\n') {
+                let cur_sid = st_upd
+                    .as_ref()
+                    .map(|(sid, _)| *sid)
+                    .unwrap_or_else(|| self.wb.sheet(si).style_of(r, c));
+                let cur_quote = self.wb.styles.quote_of(cur_sid);
+                let mut st = st_upd
+                    .as_ref()
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
+                if !st.wrap {
+                    st.wrap = true;
+                    let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
+                    st_upd = Some((new_sid, st));
+                }
+            }
+            style_update = st_upd;
+            Cell {
+                value: val,
+                formula: None,
+            }
+        };
+        (cell, style_update, pending_ext_formula)
+    }
+
     pub(crate) fn commit_edit(&mut self, advance: Option<(i32, i32)>) -> bool {
         // Save and pointer commands can reach this point before the grid
         // editor draws. An idle IME candidate has no authored value yet.
@@ -956,45 +1059,118 @@ impl SheetApp {
             // 联动上级的选项按原文保存，它本来就在列表里，不必再按数值校验。
             let cascade_option =
                 normalized_formula.is_none() && self.typed_cascade_option(r, c, &ed.buf);
-            if !force && !cascade_option {
-                let dv_probe_buf = normalized_formula.as_deref().unwrap_or(effective_buf);
-                if let Err((rejected, pending_alert)) = self.check_dv_for_cell(r, c, dv_probe_buf, false) {
-                    if let Some(mut alert) = pending_alert {
-                        alert.buf = ed.buf.clone();
-                        alert.draft = Some(ed);
-                        self.defer_validation(alert);
-                        self.editing = None;
-                        return false;
+            let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
+            let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
+            // Filtering can hide every projected secondary. The operation is
+            // still grouped, so it must not expand a table or clear dependants
+            // outside the selected cell on the primary.
+            let mut grouped = false;
+            let extra_sheets = if is_cse {
+                Vec::new()
+            } else {
+                crate::cell_edit_ops::grouped_extra_sheets(
+                    &self.wb,
+                    &self.interaction.selected_sheets,
+                    self.sheet_idx,
+                )
+                .filter_map(|si| {
+                    grouped = true;
+                    let sheet = self.wb.sheet(si);
+                    let ((row, col), visible) = grouped_destination(sheet, (r, c));
+                    if !visible {
+                        return None;
                     }
+                    let as_text = self.wb.styles.get(sheet.style_of(row, col)).format.trim() == "@";
+                    let formula = if as_text {
+                        None
+                    } else if is_text_fmt && ed.buf.starts_with('=') {
+                        self.formula_input_on(si, row, col, &auto_close_formula_parens(&ed.buf))
+                    } else {
+                        self.formula_input_on(si, row, col, effective_buf)
+                    };
+                    let option =
+                        formula.is_none() && self.typed_cascade_option_on(si, row, col, &ed.buf);
+                    Some((si, row, col, formula, option))
+                })
+                .collect()
+            };
+            // First check every stop rule on the actual sheet and anchor. Confirmation
+            // can acknowledge the displayed warnings, never an additional stop.
+            let mut warning: Option<DvAlert> = None;
+            let primary = (
+                self.sheet_idx,
+                r,
+                c,
+                normalized_formula.as_deref(),
+                cascade_option,
+            );
+            let others = extra_sheets
+                .iter()
+                .map(|(si, row, col, f, opt)| (*si, *row, *col, f.as_deref(), *opt));
+            for (si, row, col, formula, option) in std::iter::once(primary).chain(others) {
+                if si != self.sheet_idx && !self.picked_sources_ready(formula, false) {
+                    self.editing = Some(ed);
+                    self.restore_edit_origin_markers();
+                    return false;
+                }
+                if option {
+                    continue;
+                }
+                let mut note = None;
+                let probe = formula.unwrap_or(if si == self.sheet_idx {
+                    effective_buf
+                } else {
+                    &ed.buf
+                });
+                let result = Self::check_dv_for_cell_in(
+                    &self.wb, si, row, col, probe, false, None, &mut note,
+                );
+                if let Some(msg) = note {
+                    self.status = msg;
+                }
+                if let Err((rejected, alert)) = result {
+                    let describe = |msg: String| {
+                        if extra_sheets.is_empty() {
+                            msg
+                        } else {
+                            format!(
+                                "{}!{}  {msg}",
+                                self.wb.sheet(si).name,
+                                sheetcore::cell_name(row, col)
+                            )
+                        }
+                    };
                     if let Some(msg) = rejected {
+                        let msg = describe(msg);
                         self.status = msg.clone();
-                        let mut again = ed.clone();
-                        again.buf = ed.buf.clone();
-                        again.dv_error = Some(msg);
-                        again.focus_requested = true;
-                        self.editing = Some(again);
+                        ed.dv_error = Some(msg);
+                        ed.focus_requested = true;
+                        self.editing = Some(ed);
                         self.restore_edit_origin_markers();
                         return false;
                     }
+                    if !force && let Some(mut alert) = alert {
+                        alert.msg = describe(alert.msg);
+                        if let Some(first) = &mut warning {
+                            first.info_only &= alert.info_only;
+                            first.msg.push('\n');
+                            first.msg.push_str(&alert.msg);
+                        } else {
+                            warning = Some(alert);
+                        }
+                    }
                 }
             }
-            let is_cse = !is_text_fmt && cse_requested && normalized_formula.is_some();
-            let (cse_r1, cse_c1, cse_r2, cse_c2) = self.sel_rect();
-            let extra_sheets: Vec<usize> = if !is_cse
-                && self.interaction.selected_sheets.len() > 1
-                && self.interaction.selected_sheets.contains(&self.sheet_idx)
-            {
-                self.interaction.selected_sheets
-                    .iter()
-                    .copied()
-                    .filter(|&si| {
-                        si != self.sheet_idx
-                            && self.wb.sheets.get(si).is_some_and(|sh| !sh.is_hidden())
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            if let Some(mut alert) = warning {
+                // The draft and its selection belong to the primary. The secondary
+                // can have a different merged anchor, captured by ValidationTarget.
+                alert.r = r;
+                alert.c = c;
+                alert.buf = ed.buf.clone();
+                alert.draft = Some(ed);
+                self.defer_validation(alert);
+                return false;
+            }
             // 成组多表写入与 CSE 数组写入都必须在修改前通过保护与协作锁门禁
             if is_cse {
                 if let Err(msg) = crate::doc_io::xls_bounds_guard::check_rect_target(
@@ -1059,7 +1235,7 @@ impl SheetApp {
                     return false;
                 }
             } else {
-                for &si in &extra_sheets {
+                for &(si, r, c, _, _) in &extra_sheets {
                     if self.cell_in_any_pivot(si, r, c) {
                         self.status = "成组工作表的目标单元格位于数据透视表内，不能修改".into();
                         self.editing = Some(ed);
@@ -1073,71 +1249,50 @@ impl SheetApp {
                     }
                 }
             }
-            let target_sheets = std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied());
-            if ed.rich_format_changed && target_sheets.clone().any(|si| self.wb.sheet(si).protection.as_ref()
-                .is_some_and(|p| p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells))) {
+            let target_sheets = std::iter::once((self.sheet_idx, r, c))
+                .chain(extra_sheets.iter().map(|x| (x.0, x.1, x.2)));
+            if ed.rich_format_changed
+                && target_sheets.clone().any(|(si, _, _)| {
+                    self.wb.sheet(si).protection.as_ref().is_some_and(|p| {
+                        p.sheet && !p.can(sheetcore::protection::ProtOp::FormatCells)
+                    })
+                })
+            {
                 self.status = "工作表受保护，不能更改文字格式".into();
                 self.editing = Some(ed);
                 self.restore_edit_origin_markers();
                 return false;
             }
-            let rich_edit = !is_cse && (ed.rich.borrow().is_some() ||
-                target_sheets.clone().any(|si| self.wb.sheet(si).rich.contains_key(&(r, c))));
-            let mut style_update: Option<(u16, sheetcore::style::CellStyle)> = None;
-            let mut has_ext_formula = false;
-            let mut pending_ext_formula: Option<String> = None;
-            let cell_st_for_rich = self.wb.styles.get(old_sid_for_fmt).clone();
-            let mut cell = if let Some(mut text) = normalized_formula {
-                // 跨工作簿引用（点选或手输 `[货柜跟踪表.xlsx]Sheet1!$A:$A`）：
-                // 延迟到全部门禁/房间预检通过后再登记外部工作簿，避免被拒编辑污染 `wb.links` 或误广播。
-                if sheetcore::xlinks::is_external_formula(&text) {
-                    has_ext_formula = true;
-                    pending_ext_formula = Some(text.clone());
-                    text = self.raw_edited_formula(&text);
-                }
-                let old_sid = self.wb.sheet(self.sheet_idx).style_of(r, c);
-                if self.wb.styles.quote_of(old_sid) {
-                    let st = self.wb.styles.get(old_sid).clone();
-                    let new_sid = self.wb.styles.intern_with_quote(st.clone(), false);
-                    if new_sid != old_sid {
-                        style_update = Some((new_sid, st));
-                    }
-                }
-                Cell { value: Value::Text(text.as_str().into()), formula: Some(text.as_str().into()) }
-            } else {
-                let (mut val, mut st_upd) = if cascade_option {
-                    (Value::Text(ed.buf.as_str().into()), None)
-                } else {
-                    self.parse_input_for_cell(self.sheet_idx, r, c, &ed.buf)
-                };
-                if ed.resolved_runs(&ed.buf, &cell_st_for_rich).is_some()
-                    && !ed.buf.is_empty() && !matches!(val, Value::Text(_)) {
-                    val = Value::Text(ed.buf.as_str().into());
-                    st_upd = None;
-                }
-                // Alt+Enter 多行文本自动开启自动换行（随后自动撑高行高）
-                if ed.buf.contains('\n') {
-                    let cur_sid = st_upd
-                        .as_ref()
-                        .map(|(sid, _)| *sid)
-                        .unwrap_or_else(|| self.wb.sheet(self.sheet_idx).style_of(r, c));
-                    let cur_quote = self.wb.styles.quote_of(cur_sid);
-                    let mut st = st_upd
-                        .as_ref()
-                        .map(|(_, s)| s.clone())
-                        .unwrap_or_else(|| self.wb.styles.get(cur_sid).clone());
-                    if !st.wrap {
-                        st.wrap = true;
-                        let new_sid = self.wb.styles.intern_with_quote(st.clone(), cur_quote);
-                        st_upd = Some((new_sid, st));
-                    }
-                }
-                style_update = st_upd;
-                Cell { value: val, formula: None }
-            };
+            let rich_edit = !is_cse
+                && (ed.rich.borrow().is_some()
+                    || target_sheets
+                        .clone()
+                        .any(|(si, r, c)| self.wb.sheet(si).rich.contains_key(&(r, c))));
+            let (mut cell, style_update, mut pending_ext_formula) = self.parse_edit_target(
+                self.sheet_idx,
+                (r, c),
+                &ed,
+                normalized_formula,
+                cascade_option,
+            );
+            let mut extra_edits = Vec::with_capacity(extra_sheets.len());
+            for (sheet, row, col, formula, option) in extra_sheets {
+                let (cell, style, external) =
+                    self.parse_edit_target(sheet, (row, col), &ed, formula, option);
+                extra_edits.push(SecondaryEdit {
+                    sheet,
+                    row,
+                    col,
+                    cell,
+                    style,
+                    external,
+                });
+            }
+            let has_ext_formula =
+                pending_ext_formula.is_some() || extra_edits.iter().any(|e| e.external.is_some());
             let mut cell_clone = cell.clone();
             // 统一事务：把主表、CSE 锚点与所有成组工作表的改动收进同一条撤销步骤
-            let mut growth = if !is_cse && !cell_clone.is_blank() && extra_sheets.is_empty() {
+            let mut growth = if !is_cse && !cell_clone.is_blank() && !grouped {
                 if self.wb.sheet(self.sheet_idx).protection.is_none() {
                     let extend_dv = self.net.as_ref().is_none_or(|n| n.supports_validation_sync())
                         && !self.doc.collab.room_lost;
@@ -1196,7 +1351,7 @@ impl SheetApp {
                 }
             }
             let table_grew = growth.is_some();
-            if predicted && !is_cse && extra_sheets.is_empty() && !table_grew && !rich_edit
+            if predicted && !is_cse && extra_edits.is_empty() && !table_grew && !rich_edit
                 && self.wb.sheet(self.sheet_idx).authored_input(r, c).as_deref() == Some(&cell)
             {
                 self.editor.edit_picked_books.clear();
@@ -1209,7 +1364,7 @@ impl SheetApp {
             let untouched_link = has_ext_formula && matches!(ed.mode, EditMode::Edit)
                 && self.editor.edit_picked_books.is_empty();
             if ((skip_unchanged_formula && !has_ext_formula) || untouched_link)
-                && !is_cse && extra_sheets.is_empty() && !table_grew
+                && !is_cse && extra_edits.is_empty() && !table_grew
                 && !rich_edit && style_update.is_none()
                 && let Some(input) = cell.formula.as_deref()
                 && self.wb.sheet(self.sheet_idx).formula_of(r, c) == Some(input)
@@ -1224,7 +1379,7 @@ impl SheetApp {
             }
             // 改表格标题行的文字 = 原子重命名该列（含跨表结构化引用改写、1步撤销与全对等协作同步）
             if !is_cse
-                && extra_sheets.is_empty()
+                && !grouped
                 && growth.is_none()
                 && cell.formula.is_none()
                 && let Value::Text(ref new_hdr) = cell.value
@@ -1273,30 +1428,37 @@ impl SheetApp {
                     }
                 }
             }
-            let next_runs_for = |si: usize| -> Option<Vec<sheetcore::richtext::RichRun>> {
-                if cell.formula.is_none()
-                    && let Value::Text(text) = &cell.value
-                {
-                    let st = style_update
-                        .as_ref()
-                        .map(|(_, s)| s)
-                        .unwrap_or_else(|| self.wb.styles.get(self.wb.sheet(si).style_of(r, c)));
-                    ed.resolved_runs(text, st)
-                } else {
-                    None
-                }
-            };
             let mut rich_changes = Vec::new();
             if rich_edit {
-                for si in std::iter::once(self.sheet_idx).chain(extra_sheets.iter().copied()) {
-                    let next_runs = next_runs_for(si);
+                let primary = (self.sheet_idx, r, c, &cell, &style_update);
+                let others = extra_edits
+                    .iter()
+                    .map(|e| (e.sheet, e.row, e.col, &e.cell, &e.style));
+                for (si, r, c, cell, style) in std::iter::once(primary).chain(others) {
                     let sheet = self.wb.sheet(si);
+                    let next_runs = if let (None, Value::Text(text)) = (&cell.formula, &cell.value)
+                    {
+                        let st = style
+                            .as_ref()
+                            .map(|(_, s)| s)
+                            .unwrap_or_else(|| self.wb.styles.get(sheet.style_of(r, c)));
+                        ed.resolved_runs(text, st)
+                    } else {
+                        None
+                    };
                     let previous = sheet.rich.get(&(r, c));
                     if previous != next_runs.as_ref() {
                         rich_changes.push(sheetcore::tx::CellRichDelta {
-                            sheet: si, row: r, col: c,
-                            before_cell: sheet.authored_input(r, c).map(|v| v.into_owned()).unwrap_or_default(),
-                            after_cell: cell.clone(), before_runs: previous.cloned(), after_runs: next_runs,
+                            sheet: si,
+                            row: r,
+                            col: c,
+                            before_cell: sheet
+                                .authored_input(r, c)
+                                .map(|v| v.into_owned())
+                                .unwrap_or_default(),
+                            after_cell: cell.clone(),
+                            before_runs: previous.cloned(),
+                            after_runs: next_runs,
                         });
                     }
                 }
@@ -1305,7 +1467,7 @@ impl SheetApp {
             // evaluate formula preview cleanly so typing e.g. `="北京市"` never falsely wipes valid
             // children while genuinely stale downstream `cascade_clear` cells auto-clear in 1 step.
             if !is_cse
-                && extra_sheets.is_empty()
+                && !grouped
                 && growth.is_none()
                 && !rich_edit
                 && !has_ext_formula
@@ -1356,7 +1518,7 @@ impl SheetApp {
                 }
             }
             let submit_via_room = (self.net.is_some() || self.doc.collab.room_lost)
-                && (table_grew || !rich_changes.is_empty());
+                && (table_grew || !rich_changes.is_empty() || !extra_edits.is_empty());
             if submit_via_room && (self.net.is_none() || self.doc.collab.room_lost) {
                 self.status = "协作会话已关闭，已保留输入".into();
                 self.editing = Some(ed);
@@ -1364,7 +1526,7 @@ impl SheetApp {
                 return false;
             }
             if submit_via_room
-                && pending_ext_formula.is_some()
+                && (has_ext_formula || !extra_edits.is_empty())
                 && self.net.as_ref().is_some_and(|n| !n.supports_conditional_paste())
             {
                 self.status = "协作主持人版本较旧，请升级后再执行此编辑".into();
@@ -1372,8 +1534,8 @@ impl SheetApp {
                 self.restore_edit_origin_markers();
                 return false;
             }
-            let before_ext_links =
-                pending_ext_formula.as_ref().map(|_| self.link_registration_snapshot());
+            let before_ext_links = has_ext_formula.then(|| self.link_registration_snapshot());
+            let primary_link = pending_ext_formula.clone();
             if let Some(ext_text) = pending_ext_formula.take() {
                 let added = self.register_external_books_for_formula(&ext_text);
                 if added > 0 {
@@ -1407,13 +1569,25 @@ impl SheetApp {
                     };
                 }
             }
+            for e in &mut extra_edits {
+                if let Some(text) = e.external.take() {
+                    if primary_link.as_ref() != Some(&text) {
+                        self.register_external_books_for_formula(&text);
+                    }
+                    let formula: std::sync::Arc<str> = self.raw_edited_formula(&text).into();
+                    e.cell = Cell {
+                        value: Value::Text(formula.clone().into()),
+                        formula: Some(formula),
+                    };
+                }
+            }
             // Large offline Table calculated column (> COW_BATCH_THRESHOLD = 16,384 rows): commit
             // via CoW batch + SharedFormula slabs instead of materializing 200k+ `fill_keys` & `CellDelta`s.
             let large_calc_cow_before = if !submit_via_room
                 && self.net.is_none()
                 && !self.doc.collab.room_lost
                 && !is_cse
-                && extra_sheets.is_empty()
+                && extra_edits.is_empty()
                 && growth.as_ref().and_then(|g| g.large_calc_col_rect()).is_some()
             {
                 Some(self.wb.sheet(self.sheet_idx).clone())
@@ -1452,9 +1626,18 @@ impl SheetApp {
                     self.sheet_idx,
                     &main_keys,
                 );
-                let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_sheets
+                let before_extras: Vec<(usize, Vec<sheetcore::undo::CellDelta>)> = extra_edits
                     .iter()
-                    .map(|&si| (si, sheetcore::undo::capture(self.wb.sheet(si), si, &[(r, c)])))
+                    .map(|e| {
+                        (
+                            e.sheet,
+                            sheetcore::undo::capture(
+                                self.wb.sheet(e.sheet),
+                                e.sheet,
+                                &[(e.row, e.col)],
+                            ),
+                        )
+                    })
                     .collect();
                 (before_main, before_extras)
             };
@@ -1511,8 +1694,10 @@ impl SheetApp {
             if let Some((new_sid, _)) = &style_update {
                 self.wb.sheet_mut(self.sheet_idx).set_style(r, c, *new_sid);
             }
-            for &si in &extra_sheets {
-                let style_update = style_update.as_ref().map(|(sid, st)| {
+            for e in &extra_edits {
+                let (si, r, c) = (e.sheet, e.row, e.col);
+                let cell_clone = &e.cell;
+                let style_update = e.style.as_ref().map(|(sid, st)| {
                     let old = self.wb.sheet(si).style_of(r, c);
                     (self.paste_only_format_id_on(si, old, *sid), st)
                 });
@@ -1524,6 +1709,7 @@ impl SheetApp {
             }
             for change in &rich_changes {
                 let sheet = self.wb.sheet_mut(change.sheet);
+                let (r, c) = (change.row, change.col);
                 if let Some(runs) = &change.after_runs { sheet.rich.insert((r,c), runs.clone()); }
                 else { sheet.rich.remove(&(r,c)); }
                 sheet.rich_dirty = true;
@@ -1618,8 +1804,10 @@ impl SheetApp {
             }
             if let Some((_, st)) = &style_update {
                 let _ = self.enqueue_collab_styles(self.sheet_idx, vec![(r, c, st.clone())]);
-                for &si in &extra_sheets {
-                    let _ = self.enqueue_collab_styles(si, vec![(r, c, st.clone())]);
+            }
+            for e in &extra_edits {
+                if let Some((_, st)) = &e.style {
+                    let _ = self.enqueue_collab_styles(e.sheet, vec![(e.row, e.col, st.clone())]);
                 }
             }
             self.wb.dirty = true;
@@ -1629,9 +1817,7 @@ impl SheetApp {
             if is_cse && (cse_r1, cse_c1) != (r, c) {
                 touched_keys.push((self.sheet_idx, cse_r1, cse_c1));
             }
-            for &si in &extra_sheets {
-                touched_keys.push((si, r, c));
-            }
+            touched_keys.extend(extra_edits.iter().map(|e| (e.sheet, e.row, e.col)));
             self.doc_gen = self.doc_gen.wrapping_add(1);
             self.set_repeat_action(RepeatAction::CommitText(ed.buf.clone()));
             self.tasks.last_edit = Some(std::time::Instant::now());

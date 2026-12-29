@@ -4134,7 +4134,11 @@ impl SheetApp {
                     .iter()
                     .any(|s| !s.hidden_rows_user.is_empty() || !s.row_heights.is_empty());
                 let carries_formula_values = p.carries_formula_values();
-                let previously_shared = (p.uses_table_or_image()
+                // Grouped typing and formatting use the same ordered cell
+                // transaction. Advance coverage only from a fully shared version.
+                let plain_cells = !record_move && p.is_plain_cell_edit();
+                let previously_shared = (plain_cells
+                    || p.uses_table_or_image()
                     || p.uses_validations()
                     || p.uses_cf()
                     || record_move
@@ -4243,7 +4247,9 @@ impl SheetApp {
                 } else {
                     self.record_remote_note_revision(site, label, p.destination, label.into());
                 }
-                if previously_shared {
+                // A newer local operation can win on one sheet. In that case
+                // this cell transaction alone cannot certify the new generation.
+                if previously_shared && (!plain_cells || newer.is_empty()) {
                     for s in &p.sheets {
                         if record_move {
                             let sh = self.wb.sheet(s.sheet);

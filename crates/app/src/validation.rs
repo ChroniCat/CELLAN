@@ -1540,7 +1540,10 @@ impl SheetApp {
     /// differently as a number (`001`, `80%`, a date). Children look up the option text, so it is
     /// stored as text, as when it is picked from the dropdown.
     pub(crate) fn typed_cascade_option(&self, r: u32, c: u32, raw: &str) -> bool {
-        let si = self.sheet_idx;
+        self.typed_cascade_option_on(self.sheet_idx, r, c, raw)
+    }
+
+    pub(crate) fn typed_cascade_option_on(&self, si: usize, r: u32, c: u32, raw: &str) -> bool {
         let sheet = self.wb.sheet(si);
         let Some(rule) = dv::find(&sheet.dv, r, c) else {
             return false;
