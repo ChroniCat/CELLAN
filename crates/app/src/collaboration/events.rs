@@ -1246,7 +1246,9 @@ impl SheetApp {
         if let Some(n) = self.net.as_mut().filter(|n| !n.hosting)
             && self.doc.collab.joined_doc
         {
-            n.takeover.reconnecting_guest = Some((self.doc_uid, self.doc.collab.room_lost));
+            if !n.takeover.replacing_connection {
+                n.takeover.reconnecting_guest = Some((self.doc_uid, self.doc.collab.room_lost));
+            }
             self.doc.collab.joined_doc = false;
         }
     }
@@ -1429,6 +1431,15 @@ impl SheetApp {
                 && (stage_for_native || verify_takeover || !n.takeover.intro.is_empty()
                     || (first_file_join && !n.hosting && matches!(e, NetEvent::Welcome { .. })))
             {
+                // Only the same room can resume the old guest. A successor even
+                // on the same address must go through the takeover/retry path.
+                if n.takeover.intro.is_empty()
+                    && let NetEvent::Welcome { room_id, .. } = &e
+                    && (verify_takeover || first_file_join || room_id.is_empty()
+                        || *room_id != self.doc.collab.shift_intro.room_id)
+                {
+                    n.takeover.reconnecting_guest = None;
+                }
                 // 增量快照的后台构建器可在收取期间请求当前基线，回复不修改工作簿。
                 if let NetEvent::CaptureDeltaBase(reply) = &e
                     && matches!(n.takeover.intro.first(), Some(NetEvent::Welcome { delta_sync: true, .. }))
@@ -1502,8 +1513,6 @@ impl SheetApp {
                     e = NetEvent::Denied(net::UNCONFIRMED_TAKEOVER.into());
                 }
             }
-            // Keep the corresponding host write outstanding through the entire
-            // dispatch, including early returns and across deferred frame tails.
             if matches!(e, NetEvent::Disconnected(_) | NetEvent::HostClosing { .. } | NetEvent::Denied(_))
                 && let Some((uid, lost)) = self.net.as_mut().and_then(|n| n.takeover.reconnecting_guest.take())
                 && uid == self.doc_uid
@@ -1511,6 +1520,8 @@ impl SheetApp {
                 self.doc.collab.joined_doc = true;
                 self.doc.collab.room_lost = lost;
             }
+            // Keep the corresponding host write outstanding through the entire
+            // dispatch, including early returns and across deferred frame tails.
             let _applying = self.net.as_ref().and_then(|net| net.mark_event_applying(&e));
             match e {
                 net::NetEvent::CaptureCellShiftOverlay(reply) => {

@@ -2183,10 +2183,10 @@ fn legacy_restart_avoids_stale_port_and_demotes_without_losing_edits_or_leaving_
 #[test]
 fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge_on_promote() {
     let env = crate::test_env::TestEnv::new("dual-host-guards");
-    // 强制使用本机回环地址写入占用卡，确保测试在任何网卡环境下可确定性连入
-    unsafe {
-        std::env::set_var("SC_HOST_ADDR", "127.0.0.1");
-    }
+    // The old host must be unreachable after shutdown. A different test process
+    // can immediately start a new host on the first free default port.
+    env.sc("SC_HOST_ADDR", "127.0.0.1");
+    env.sc("SC_NET_PORT", "0");
     let path = env.path("team-budget.xlsx");
     sheetcore::xlsx::save(&path, &book(10.0)).unwrap();
 
@@ -2198,6 +2198,9 @@ fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge
     host_a.start_host();
     assert!(host_a.net.as_ref().is_some_and(|n| n.hosting), "甲应当成功开房");
     let lock_a = session_lock::read(&path).expect("甲应写出占用卡");
+    let assigned = host_a.net.as_ref().unwrap().port;
+    assert_ne!(assigned, 0);
+    assert_eq!(lock_a.host, format!("127.0.0.1:{assigned}"));
     assert!(!lock_a.session.is_empty());
 
     let mut peer_b = app();
@@ -2248,7 +2251,7 @@ fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge
     std::thread::sleep(Duration::from_millis(80));
 
     peer_b.promote_to_host();
-    assert!(peer_b.net.as_ref().is_some_and(|n| n.hosting), "乙应成功接任新宿主");
+    assert!(peer_b.net.as_ref().is_some_and(|n| n.hosting), "乙应成功接任新宿主: {}", peer_b.status);
     let lock_b = session_lock::read(&path).expect("乙应写出新占用卡");
     assert_ne!(lock_b.session, lock_a.session);
 
@@ -2310,9 +2313,6 @@ fn dual_host_guards_block_duplicate_manual_host_resolve_split_brain_and_converge
 
     peer_c.leave_session();
     peer_b.leave_session();
-    unsafe {
-        std::env::remove_var("SC_HOST_ADDR");
-    }
 }
 
 #[test]
