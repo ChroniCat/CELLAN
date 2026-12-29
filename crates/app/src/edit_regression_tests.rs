@@ -28500,6 +28500,50 @@ mod import_size_cases {
     }
 
     #[test]
+    fn quoted_empty_records_do_not_shift_a_refresh_over_the_last_bound_cell() {
+        let env = TestEnv::new("csv-quoted-record-edges");
+        let _lang = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("edge.csv");
+        let ctx = egui::Context::default();
+        const LAST: u32 = 1_048_575;
+        for (delim, quote) in [(',', '"'), ('，', '"'), (',', '＂'), ('，', '＂')] {
+            let mut a = local();
+            a.sel = (LAST, 0);
+            a.sel_end = a.sel;
+            a.wb.sheet_mut(0).set(LAST, 1, number(71.));
+            std::fs::write(&path, "11").unwrap();
+            a.import_csv_choice(&path, delim, false, None, quote, &[]);
+            a.finish_csv_probe();
+            assert_eq!(a.wb.sources.len(), 1, "{}", a.status);
+            let before = a.wb.sources.clone();
+            let stamp = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            for text in [format!("{quote}{quote}\n22"), format!("22\r\n{quote}{quote}")] {
+                std::fs::write(&path, &text).unwrap();
+                a.ribbon_action("RefreshImport", &ctx);
+                a.finish_csv_probe();
+                let value = a.wb.sheet(0).value(LAST, 0);
+                eprintln!("delimiter={delim} input={text:?} A1048576={value:?} status={}", a.status);
+                assert_eq!(value, Value::Number(11.));
+                assert_eq!(a.wb.sheet(0).value(LAST, 1), Value::Number(71.));
+                assert_eq!(a.wb.sources, before);
+                assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), stamp);
+                assert!(a.status.contains(sheetcore::csv::CSV_OUT_OF_GRID_ERR), "{}", a.status);
+            }
+            // 单独的空行与空白行仍跳过，剩余一条记录恰好容纳。
+            std::fs::write(&path, "\r\n \n22\n").unwrap();
+            a.ribbon_action("RefreshImport", &ctx);
+            a.finish_csv_probe();
+            assert_eq!(a.wb.sheet(0).value(LAST, 0), Value::Number(22.));
+            assert_eq!(a.wb.sheet(0).value(LAST, 1), Value::Number(71.));
+            assert_eq!(a.undo.depth().0, stamp.0.0 + 1);
+            a.do_undo_now(false);
+            assert_eq!(a.wb.sheet(0).value(LAST, 0), Value::Number(11.));
+            assert_eq!(a.wb.sources, before);
+        }
+    }
+
+    #[test]
     fn refresh_checks_original_rows_and_columns_before_replacing_bound_cells() {
         let env = TestEnv::new("refresh-grid-edges");
         env.sc("SC_AUTO_SHARE", "0");
@@ -28663,6 +28707,74 @@ mod import_size_cases {
             assert_eq!(a.undo.depth(), depth);
             assert!(!a.status.contains("已刷新"));
             assert_eq!(std::fs::read(&path).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn xls_insert_counts_explicit_default_style_only_when_its_cell_moves() {
+        use crate::doc_io::xls_bounds_guard::check_cell_shift_bounds;
+        let env = TestEnv::new("xls-explicit-zero-insert");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("styles.xls");
+        let mut seed = Workbook::new_blank();
+        seed.sheet_mut(0).set(0, 0, number(41.));
+        seed.mark_recalc_synced();
+        sheetcore::xls_write::write(&path, &seed).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for rows in [false, true] {
+            let limit = if rows { 65_535 } else { 255 };
+            let cell = |index| if rows { (index, 0) } else { (0, index) };
+            let shift = |i| CellShift::new(
+                (i, i, i, i), if rows { Shift::Vertical } else { Shift::Horizontal }, true,
+            );
+            for edge in [None, Some(limit - 1), Some(limit)] {
+                let mut a = local();
+                a.wb = xlsx::load(&path).unwrap();
+                let bold = a.wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+                let sh = a.wb.sheet_mut(0);
+                if rows {
+                    sh.set_col_style(0, bold);
+                } else {
+                    sh.set_row_style(0, bold);
+                }
+                let (r, c) = cell(edge.unwrap_or(limit));
+                assert_eq!(sh.style_of(r, c), bold);
+                if edge.is_some() {
+                    sh.set_style(r, c, 0);
+                    assert_eq!(sh.explicit_style_of(r, c), Some(0));
+                    assert_eq!(sh.style_of(r, c), 0);
+                } else {
+                    assert_eq!(sh.explicit_style_of(r, c), None);
+                }
+                assert_eq!(sh.value(r, c), Value::Empty);
+                // 局部移动只看命中行/列，不能因为另一行/列有显式样式而拒绝。
+                assert!(check_cell_shift_bounds(&a.wb, 0, &shift(3)).is_ok());
+                let blocked = check_cell_shift_bounds(&a.wb, 0, &shift(0)).is_err();
+                let stamp = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+                a.structural(if rows {
+                    Structural::InsertRows { at: 0, n: 1 }
+                } else {
+                    Structural::InsertCols { at: 0, n: 1 }
+                });
+                let (last_r, last_c) = cell(limit);
+                if edge == Some(limit) {
+                    let (over_r, over_c) = cell(limit + 1);
+                    assert!(blocked);
+                    assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), stamp);
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(last_r, last_c), Some(0));
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(over_r, over_c), None);
+                    assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(41.));
+                } else {
+                    assert!(!blocked);
+                    assert_eq!(a.undo.depth().0, stamp.0.0 + 1);
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(last_r, last_c), edge.map(|_| 0));
+                    let (rr, cc) = cell(1);
+                    assert_eq!(a.wb.sheet(0).value(rr, cc), Value::Number(41.));
+                    a.do_undo_now(false);
+                    assert_eq!(a.wb.sheet(0).explicit_style_of(r, c), edge.map(|_| 0));
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
         }
     }
 

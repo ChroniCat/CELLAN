@@ -92,52 +92,10 @@ pub fn sniff(text: &str) -> char {
     delimiter
 }
 
-/// 解析成二维字符串；空行跳过
+/// 解析成二维字符串。跳过空行，保留显式写出的带引号空字段。
 pub fn parse(text: &str, delim: char) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    field.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '"' if field.is_empty() => in_quotes = true,
-            c if c == delim => {
-                row.push(std::mem::take(&mut field));
-            }
-            '\r' => {}
-            '\n' => {
-                row.push(std::mem::take(&mut field));
-                if !(row.len() == 1 && row[0].is_empty()) {
-                    rows.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
-            }
-            c => field.push(c),
-        }
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        if !(row.len() == 1 && row[0].is_empty()) {
-            rows.push(row);
-        }
-    }
-    rows
+    parse_rows_while(text, delim, '"', false, false, || true)
+        .expect("permissive CSV parsing without cancellation cannot fail")
 }
 
 /// 一次性：自动判分隔符再解析
@@ -577,7 +535,7 @@ pub fn parse_strict(text: &str, delim: char) -> Result<Vec<Vec<String>>, String>
 
 /// 同 `parse_strict`，但可指定引号字符（部分德语/法语 CSV 用 `'`）。
 pub fn parse_strict_q(text: &str, delim: char, quote: char) -> Result<Vec<Vec<String>>, String> {
-    parse_strict_while(text, delim, quote, false, || true)
+    parse_rows_while(text, delim, quote, true, false, || true)
 }
 
 /// Keep empty logical records so row numbers in a diagnostic still identify the
@@ -616,23 +574,30 @@ pub fn bounded_records(
 
 /// Strict record parsing with cooperative cancellation, including inside multiline fields.
 pub fn records_strict_while(text: &str, delim: char, quote: char, keep_going: impl FnMut() -> bool) -> Result<Vec<Vec<String>>, String> {
-    parse_strict_while(text, delim, quote, true, keep_going)
+    parse_rows_while(text, delim, quote, true, true, keep_going)
 }
 
-fn parse_strict_while(
+/// 带引号的空串和空白均是用户显式给出的字段。只有整条记录只有一个未加引号的空字段时才跳过。
+#[inline]
+pub(crate) fn skip_blank_record(cols: usize, quoted: bool, blank: bool) -> bool {
+    cols == 1 && !quoted && blank
+}
+
+fn parse_rows_while(
     text: &str,
     delim: char,
     quote: char,
+    strict: bool,
     skip_whitespace: bool,
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<Vec<Vec<String>>, String> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
-    visit_fields_while(
+    visit_fields_with_quotes(
         text,
         delim,
         quote,
-        true,
+        strict,
         || {
             if keep_going() {
                 Ok(())
@@ -640,11 +605,10 @@ fn parse_strict_while(
                 Err("CSV 读取已取消".to_owned())
             }
         },
-        |field, last| {
-            if last
-                && row.is_empty()
-                && (field.is_empty() || (skip_whitespace && field.trim().is_empty()))
-            {
+        |field, last, quoted| {
+            if last && skip_blank_record(
+                row.len() + 1, quoted, field.is_empty() || (skip_whitespace && field.trim().is_empty()),
+            ) {
                 return Ok(());
             }
             row.push(field);
@@ -674,8 +638,20 @@ pub(crate) fn visit_fields_while<E>(
     delim: char,
     quote: char,
     strict: bool,
-    mut check: impl FnMut() -> Result<(), E>,
+    check: impl FnMut() -> Result<(), E>,
     mut visit: impl FnMut(String, bool) -> Result<(), E>,
+) -> Result<(), FieldScanError<E>> {
+    visit_fields_with_quotes(text, delim, quote, strict, check, |value, last, _| visit(value, last))
+}
+
+/// 保留字段是否被引号包围，不能仅凭解码后的空字符串判断是否跳行。
+fn visit_fields_with_quotes<E>(
+    text: &str,
+    delim: char,
+    quote: char,
+    strict: bool,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(String, bool, bool) -> Result<(), E>,
 ) -> Result<(), FieldScanError<E>> {
     let mut field = String::new();
     let mut in_quotes = false;
@@ -723,14 +699,14 @@ pub(crate) fn visit_fields_while<E>(
                 )));
             }
             c if c == delim => {
-                visit(std::mem::take(&mut field), false).map_err(FieldScanError::Stopped)?;
+                visit(std::mem::take(&mut field), false, quoted_field).map_err(FieldScanError::Stopped)?;
                 has_delimiter = true;
                 quoted_field = false;
                 closed = false;
             }
             '\r' => {}
             '\n' => {
-                visit(std::mem::take(&mut field), true).map_err(FieldScanError::Stopped)?;
+                visit(std::mem::take(&mut field), true, quoted_field).map_err(FieldScanError::Stopped)?;
                 has_delimiter = false;
                 quoted_field = false;
                 closed = false;
@@ -745,8 +721,8 @@ pub(crate) fn visit_fields_while<E>(
             "第 {line} 行：引号没有闭合"
         )));
     }
-    if !field.is_empty() || has_delimiter {
-        visit(field, true).map_err(FieldScanError::Stopped)?;
+    if !field.is_empty() || has_delimiter || closed {
+        visit(field, true, quoted_field).map_err(FieldScanError::Stopped)?;
     }
     Ok(())
 }
@@ -1208,7 +1184,7 @@ pub fn scan_summary_bounded(
                     preview_row.push(std::mem::take(&mut preview_field));
                 }
                 cur_cols += 1;
-                let skip_row = cur_cols == 1 && !quoted_field && !field_non_ws;
+                let skip_row = skip_blank_record(cur_cols, quoted_field, !field_non_ws);
                 if !skip_row {
                     max_cols = max_cols.max(cur_cols);
                     if collecting {
@@ -1258,7 +1234,7 @@ pub fn scan_summary_bounded(
                 preview_row.push(preview_field);
             }
             cur_cols += 1;
-            let skip_row = cur_cols == 1 && !quoted_field && !field_non_ws;
+            let skip_row = skip_blank_record(cur_cols, quoted_field, !field_non_ws);
             if !skip_row {
                 max_cols = max_cols.max(cur_cols);
                 if collecting {
@@ -1281,11 +1257,11 @@ pub fn scan_summary_bounded(
 
     // 非 ASCII 也按逻辑记录判界。字段结束符已经证明后面还有一列，
     // 不必等待超宽行的其余字段，更不必在预览之外留存整份记录。
-    visit_fields_while(
+    visit_fields_with_quotes(
         text, delim, quote, true,
         || keep_going().then_some(()).ok_or_else(|| "CSV 读取已取消".to_owned()),
-        |field, last| {
-            if last && cur_cols == 0 && field.trim().is_empty() {
+        |field, last, quoted| {
+            if last && skip_blank_record(cur_cols + 1, quoted, field.trim().is_empty()) {
                 return Ok(());
             }
             cur_cols += 1;
@@ -1412,7 +1388,7 @@ pub fn partition_csv_chunks(
         }
         if b == b'\n' {
             cur_cols += 1;
-            let skip_row = cur_cols == 1 && !quoted_field && !field_non_ws;
+            let skip_row = skip_blank_record(cur_cols, quoted_field, !field_non_ws);
             if !skip_row {
                 row_count += 1;
             }
@@ -1453,10 +1429,8 @@ pub fn partition_csv_chunks(
 
 /// 记录模式：跳过完全空行，但**保留**字段内的换行与引号。
 pub fn records(text: &str, delim: char) -> Vec<Vec<String>> {
-    parse(text, delim)
-        .into_iter()
-        .filter(|r| !(r.len() == 1 && r[0].trim().is_empty()))
-        .collect()
+    parse_rows_while(text, delim, '"', false, true, || true)
+        .expect("permissive CSV parsing without cancellation cannot fail")
 }
 
 fn write_csv_escaped_bytes(out: &mut Vec<u8>, s: &str, delim: char) {
@@ -1714,6 +1688,45 @@ pub fn export_sheet_csv_to_target(
 mod bounded_summary_cases {
     use super::*;
     use crate::capacity::expansion_cost::observe;
+
+    #[test]
+    fn quoted_empty_records_keep_positions_in_preview_and_strict_readers() {
+        for (d, q) in [(',', '"'), ('，', '"'), (',', '＂'), ('，', '＂')] {
+            for ending in ["", "\n", "\r\n"] {
+                let text = format!("{q}{q}\n\n22\r\n{q} \t{q}\n{q}{q}{ending}");
+                let expected = vec![vec![""], vec!["22"], vec![" \t"], vec![""]];
+                for limit in [0, 1, 4] {
+                    let seen = scan_summary_bounded(&text, d, q, Encoding::Utf8, limit, (4, 1), || true).unwrap();
+                    assert_eq!((seen.row_count, seen.cols), (4, 1), "{d} {text:?}");
+                    assert_eq!(seen.preview_rows, expected[..limit]);
+                }
+                let overflow = scan_summary_bounded(&text, d, q, Encoding::Utf8, 1, (3, 1), || true);
+                assert_eq!(overflow.err().as_deref(), Some(CSV_OUT_OF_GRID_ERR));
+                assert_eq!(records_strict_q(&text, d, q).unwrap(), expected);
+                assert_eq!(parse_strict_q(&text, d, q).unwrap(), expected);
+            }
+            let pair = format!("{q}{q}{d}{q}{q}");
+            assert_eq!(records_strict_q(&pair, d, q).unwrap(), [vec!["", ""]]);
+            let overflow = format!("22\n{q}{q}\n{q}unfinished");
+            let stop = scan_summary_bounded(&overflow, d, q, Encoding::Utf8, 0, (1, 1), || true);
+            assert_eq!(stop.err().as_deref(), Some(CSV_OUT_OF_GRID_ERR));
+        }
+        // 保留诊断记录号的读取器不跳过物理空行。带引号的空字段也是一行，即使 EOF 没有换行。
+        let text = "\n\"\"\n22\n\"\"";
+        assert_eq!(
+            bounded_records(text, ',', 4, 1, 4, || true).unwrap(),
+            [vec![""], vec![""], vec!["22"], vec![""]]
+        );
+        assert!(bounded_records(text, ',', 3, 1, 3, || true).is_err());
+        for read in [parse, records] {
+            assert_eq!(read(text, ','), [vec![""], vec!["22"], vec![""]]);
+        }
+        let space = "  \n\" \"";
+        assert_eq!(parse(space, ','), [vec!["  "], vec![" "]]);
+        assert_eq!(parse_strict(space, ',').unwrap(), [vec!["  "], vec![" "]]);
+        assert_eq!(records(space, ','), [vec![" "]]);
+        assert_eq!(records_strict(space, ',').unwrap(), [vec![" "]]);
+    }
 
     #[test]
     fn summary_stops_before_the_unread_tail_for_wide_quotes_and_delimiters() {
