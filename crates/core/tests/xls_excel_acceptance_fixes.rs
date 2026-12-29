@@ -971,6 +971,75 @@ fn filters_with_many_ticked_values_can_be_changed_in_an_original_wps_file() {
     assert!(bodies(&path, 0x087E).is_empty() && bodies(&path, 0x087F).is_empty());
 }
 
+#[test]
+fn removing_a_filter_checks_the_actual_name_tokens_inside_embedded_charts() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source.xls");
+    std::fs::copy(LEDGER, &src).unwrap();
+    let mut w = xlsx::load(&src).unwrap();
+    let (r1, _, r2, _) = w.sheet(0).used_bounds().unwrap();
+    w.sheets[0].filter = Some(sheetcore::sort_filter::Filter::new(r1, 0, r2, 3));
+    w.sheets[0].filter_dirty = true;
+    xlsx::save_atomic(&src, &w).unwrap();
+
+    let names = bodies(&src, 0x18);
+    let slot = u16::try_from(names.len()).unwrap();
+    let filter = names.last().unwrap();
+    assert!(slot > 1 && word(filter, 0) & 0x20 != 0 && filter[15] == 0x0d);
+    let [lo, hi] = slot.to_le_bytes();
+    let original = stream(&src);
+    let pos = records(&original)
+        .into_iter()
+        .find(|&(_, tag, b)| tag == 0x1051 && b.len() == 15 && b[1] == 2 && b[8] == 0x3a)
+        .expect("embedded chart with a seven-byte cell link").0 + 4;
+    // Change only a source link. Keep record lengths, sheet offsets and all
+    // worksheet formulas intact so only the chart can refer to the filter.
+    for (case, allow) in [
+        ("range", true), ("earlier", true), ("name", false), ("name-x", false),
+        ("truncated", false), ("unknown-source", false), ("opaque", false),
+    ] {
+        let p = temp.path().join(format!("{case}.xls"));
+        std::fs::copy(&src, &p).unwrap();
+        let mut bytes = original.clone();
+        let link = &mut bytes[pos..pos + 15];
+        match case {
+            "range" => {}
+            "earlier" => link[8..].copy_from_slice(&[0x23, 1, 0, 0, 0, 0x15, 0x15]),
+            "name" => link[8..].copy_from_slice(&[0x23, lo, hi, 0, 0, 0x15, 0x15]),
+            "name-x" => link[8..].copy_from_slice(&[0x39, 0, 0, lo, hi, 0, 0]),
+            "truncated" => link[6] = 8,
+            "unknown-source" => link[1] = 4,
+            "opaque" => {
+                let bof = records(&original).into_iter()
+                    .find(|&(_, tag, b)| tag == BOF && word(b, 2) == 0x20).unwrap().0;
+                bytes[bof + 6] = 0x40;
+            }
+            _ => unreachable!(),
+        }
+        store(&p, &bytes);
+        let saved = std::fs::read(&p).unwrap();
+        let sources = bodies(&p, 0x1051);
+        let mut book = xlsx::load(&p).unwrap();
+        assert!(book.sheet(0).filter.is_some());
+        assert!(xlsx::will_preserve_biff8_container(&book, &p));
+        book.sheets[0].filter = None;
+        book.sheets[0].filter_dirty = true;
+        book.dirty = true;
+        let outcome = xlsx::save_atomic(&p, &book);
+        if allow {
+            outcome.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert!(xlsx::load(&p).unwrap().sheet(0).filter.is_none());
+            assert_eq!(bodies(&p, 0x1051), sources);
+            assert_eq!(bodies(&p, 0x18), names[..names.len() - 1]);
+        } else {
+            let reason = format!("{:#}", outcome.unwrap_err());
+            assert!(reason.contains("自动筛选名称"), "{case}: {reason}");
+            assert_eq!(std::fs::read(&p).unwrap(), saved);
+            assert!(book.dirty && book.sheet(0).filter.is_none());
+        }
+    }
+}
+
 /// Everything of a sheet that moves with its columns, as the user sees it.
 fn layout(wb: &Workbook, index: usize) -> Vec<String> {
     let sheet = &wb.sheets[index];

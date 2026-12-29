@@ -3823,8 +3823,11 @@ fn stream_may_reference_ptg_name_above(
             let body = &data[br];
             if id == BOF {
                 depth += 1;
-                if depth > 1 {
-                    // Nested chart/object substream may hold AI formula references.
+                // A worksheet may contain BIFF8 chart substreams (BOF type 0x20).
+                // Only these have a known link layout. Other nested objects remain opaque.
+                if depth > 1 && (depth != 2 || body.len() < 4
+                    || word(body, 0)? != 0x0600 || word(body, 2)? != 0x0020)
+                {
                     return Ok(true);
                 }
                 continue;
@@ -3837,6 +3840,23 @@ fn stream_may_reference_ptg_name_above(
                 continue;
             }
             match id {
+                // BRAI (chart source link). A worksheet link carries a formula
+                // at offset 8, whereas automatic and literal sources carry none.
+                0x1051 => {
+                    if depth != 2 || body.len() < 8 || body[0] > 3 {
+                        return Ok(true);
+                    }
+                    let cce = usize::from(word(body, 6)?);
+                    match body[1] {
+                        0 | 1 if cce == 0 && body.len() == 8 => {}
+                        2 if cce > 0 && body.len() == 8 + cce => {
+                            if rgce_references_ptg_name_above(globals, &body[8..], min_1based_excl)? {
+                                return Ok(true);
+                            }
+                        }
+                        _ => return Ok(true),
+                    }
+                }
                 // FORMULA (0x0006): cce at 20..22, rgce at 22..22+cce
                 0x0006 => {
                     if body.len() < 22 {
