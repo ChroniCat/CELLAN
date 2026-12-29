@@ -238,8 +238,9 @@ fn max_occupied_row_in_band(
         .max_coords()
         .is_some_and(|(mr, _)| mr >= from_row && mr.saturating_add(shift_by) > XLS_LAST_ROW);
     if styles_could_overflow {
-        for (pos, &sid) in sh.styles.iter() {
-            if sid != 0 && in_cols(pos.col) {
+        // 显式 0 也随单元格移动，它能覆盖整列的默认样式。
+        for (pos, _) in sh.styles.iter() {
+            if in_cols(pos.col) {
                 observe(pos.row);
             }
         }
@@ -310,8 +311,9 @@ fn max_occupied_col_in_band(
         .max_coords()
         .is_some_and(|(_, mc)| mc >= from_col && mc.saturating_add(shift_by) > XLS_LAST_COL);
     if styles_could_overflow {
-        for (pos, &sid) in sh.styles.iter() {
-            if sid != 0 && in_rows(pos.row) {
+        // 与插行相同，空白单元格上的显式 0 也可能覆盖整行样式。
+        for (pos, _) in sh.styles.iter() {
+            if in_rows(pos.row) {
                 observe(pos.col);
             }
         }

@@ -1,0 +1,5 @@
+# CSV refresh and native XLS insertion preserve explicit cells at the grid edge.
+app-bin edit_regression_tests::import_size_cases::xls_insert_counts_explicit_default_style_only_when_its_cell_moves
+app-bin edit_regression_tests::import_size_cases::quoted_empty_records_do_not_shift_a_refresh_over_the_last_bound_cell
+core-lib csv::bounded_summary_cases::quoted_empty_records_keep_positions_in_preview_and_strict_readers
+core-lib external::tests::quoted_empty_records_count_for_import_bounds_and_exact_fit_clear_only_their_own_cell

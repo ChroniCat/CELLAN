@@ -1095,7 +1095,7 @@ fn parse_csv_slice_chunk<'a>(
                          row_cells: &mut Vec<Cell>,
                          row_formats: &mut Vec<(u32, FieldFormat)>|
      -> Result<(), String> {
-        let skip = row_cells.len() == 1 && !first_was_quoted && first_raw_ws_only;
+        let skip = crate::csv::skip_blank_record(row_cells.len(), first_was_quoted, first_raw_ws_only);
         if skip {
             row_cells.clear();
             return Ok(());
@@ -1903,6 +1903,34 @@ mod tests {
         let saved = merge_source_properties(Some(&empty), sources).unwrap().unwrap();
         assert_eq!(parse_sources_from_props_xml(&saved).as_slice(), sources);
         assert!(merge_source_properties(Some("<p:Properties/>"), sources).is_err());
+    }
+
+    #[test]
+    fn quoted_empty_records_count_for_import_bounds_and_exact_fit_clear_only_their_own_cell() {
+        for (d, q) in [(',', '"'), ('，', '"'), (',', '＂'), ('，', '＂')] {
+            for first in [false, true] {
+                let body = if first { format!("{q}{q}\n22") } else { format!("22\n{q}{q}") };
+                let mut sh = Sheet::new("Data");
+                for (r, c) in [(1, 0), (2, 0), (2, 1)] {
+                    sh.set(r, c, Cell { value: Value::Number(11.), formula: None });
+                }
+                let run = |sh: &mut Sheet, r| {
+                    import_csv_str_parallel_bounded(
+                        sh, &body, d, q, false, &[], (1, 1), (r, 0), (3, 2), None, None, &|| true,
+                    )
+                };
+                let error = run(&mut sh, 2).err();
+                assert_eq!(error.as_deref(), Some(crate::csv::CSV_OUT_OF_GRID_ERR), "{d} {body:?}");
+                assert_eq!(sh.value(2, 0), Value::Number(11.));
+                let fit = run(&mut sh, 1).unwrap();
+                assert_eq!((fit.rows, fit.cols, fit.total_cells), (2, 1, 2));
+                assert_eq!(fit.keys.unwrap(), [(1, 0), (2, 0)]);
+                let (empty, amount) = if first { (1, 2) } else { (2, 1) };
+                assert_eq!(sh.value(empty, 0), Value::Empty);
+                assert_eq!(sh.value(amount, 0), Value::Number(22.));
+                assert_eq!(sh.value(2, 1), Value::Number(11.));
+            }
+        }
     }
 
     #[test]
