@@ -3740,6 +3740,7 @@ impl SheetApp {
                 let awaits_rejoin = crate::collab_session::parked_tab_awaits_rejoin(doc);
                 Some(SessionMonitorConfig {
                     doc_uid: doc.core.doc_uid,
+                    editor: Default::default(),
                     path: doc.core.wb.path.clone(),
                     auto_share: doc.state.collab.auto_share,
                     auto_share_forced: forced,
@@ -3768,6 +3769,7 @@ impl SheetApp {
             }
             let cfg = SessionMonitorConfig {
                 doc_uid: self.doc_uid,
+                editor: crate::collab_session::EditorSnapshot::capture(&self.doc.collab, &self.tasks),
                 path: self.wb.path.clone(),
                 auto_share: self.doc.collab.auto_share,
                 auto_share_forced: forced,
@@ -3790,6 +3792,7 @@ impl SheetApp {
         let mut parked_events: Vec<(u64, SessionMonitorEvent)> = Vec::new();
         if let Some(mon) = self.app.session_monitor.as_mut() {
             let same_active = mon.last_cfg.doc_uid == self.doc_uid
+                && mon.last_cfg.editor.matches(&self.doc.collab, &self.tasks)
                 && mon.last_cfg.path.as_deref() == self.wb.path.as_deref()
                 && mon.last_cfg.auto_share == self.doc.collab.auto_share
                 && mon.last_cfg.auto_share_forced == forced
@@ -3807,6 +3810,7 @@ impl SheetApp {
             if !same_active || !same_parked {
                 let cfg = SessionMonitorConfig {
                     doc_uid: self.doc_uid,
+                    editor: crate::collab_session::EditorSnapshot::capture(&self.doc.collab, &self.tasks),
                     path: self.wb.path.clone(),
                     auto_share: self.doc.collab.auto_share,
                     auto_share_forced: forced,
@@ -3829,7 +3833,7 @@ impl SheetApp {
             }
             while let Ok((source, ev)) = mon.evt_rx.try_recv() {
                 if source.matches_session_context(&mon.last_cfg) {
-                    active_events.push(ev);
+                    active_events.push((source.editor, ev));
                 } else if mon
                     .last_parked
                     .iter()
@@ -3839,10 +3843,13 @@ impl SheetApp {
                 }
             }
         }
-        for ev in active_events {
+        for (editor, ev) in active_events {
+            // Check again at delivery. An earlier event in this same frame can
+            // have installed a new host block after the worker read the file.
+            let current = editor.matches(&self.doc.collab, &self.tasks);
             match ev {
                 SessionMonitorEvent::RemoteEditor(ed) => {
-                    if self.net.is_none() {
+                    if self.net.is_none() && current {
                         let cleared = ed.is_none();
                         self.doc.collab.remote_editor = ed.clone();
                         if cleared {
@@ -3954,7 +3961,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::AutoHost { prev_expired } => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() {
+                    if self.net.is_none() && current {
                         self.clear_foreign_host_gone_state();
                         if self.doc.collab.auto_share {
                             self.start_host_with_options_and_ctx(
@@ -3968,7 +3975,7 @@ impl SheetApp {
                 }
                 SessionMonitorEvent::InitialDiscoveryDone => {
                     self.doc.collab.awaiting_initial_discovery = false;
-                    if self.net.is_none() {
+                    if self.net.is_none() && current {
                         self.clear_foreign_host_gone_state();
                     }
                 }

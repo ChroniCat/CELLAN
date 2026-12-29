@@ -17510,6 +17510,7 @@ impl Drop for HostHeartbeat {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct SessionMonitorConfig {
     doc_uid: u64,
+    editor: collab_session::EditorSnapshot,
     path: Option<PathBuf>,
     auto_share: bool,
     auto_share_forced: bool,
@@ -17624,9 +17625,9 @@ impl SessionMonitor {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
             let mut cfg = worker_cfg;
             let mut parked = worker_parked;
-            // None means not observed for this context. Some(None) is a
-            // real observation and must clear an old name on a returning tab.
-            let mut last_editor: Option<Option<String>> = None;
+            // Seed from this document. An empty first read can retire an old
+            // displayed name, but is not by itself a host departure.
+            let mut last_editor = cfg.editor.name.clone();
             let mut active_discovery_settled: Option<(u64, PathBuf)> = None;
             // 按 doc_uid 记录 `(last_auto_check, fast_retry)`，支持活动与多后台标签独立节流与快速重试
             let mut timing: HashMap<u64, (Option<std::time::Instant>, bool)> = HashMap::new();
@@ -17634,11 +17635,11 @@ impl SessionMonitor {
                                 parked: &mut Vec<SessionMonitorConfig>,
                                 timing: &mut HashMap<u64, (Option<std::time::Instant>, bool)>,
                                 active_discovery_settled: &mut Option<(u64, PathBuf)>,
-                                last_editor: &mut Option<Option<String>>,
+                                last_editor: &mut Option<String>,
                                 next_active: SessionMonitorConfig,
                                 next_parked: Vec<SessionMonitorConfig>| {
-                if !cfg.matches_session_context(&next_active) {
-                    *last_editor = None;
+                if !cfg.matches_session_context(&next_active) || cfg.editor != next_active.editor {
+                    *last_editor = next_active.editor.name.clone();
                 }
                 if cfg.doc_uid != next_active.doc_uid
                     || cfg.reset_needed(&next_active)
@@ -17861,10 +17862,8 @@ impl SessionMonitor {
                                     })
                                 }
                             };
-                            if let Some(ed) = ed_update
-                                && last_editor.as_ref() != Some(&ed)
-                            {
-                                last_editor = Some(ed.clone());
+                            if let Some(ed) = ed_update && last_editor != ed {
+                                last_editor = ed.clone();
                                 if send_event(SessionMonitorEvent::RemoteEditor(ed)).is_err() {
                                     break;
                                 }

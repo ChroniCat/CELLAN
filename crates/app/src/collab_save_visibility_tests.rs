@@ -162,6 +162,7 @@ impl UiHarness {
 fn monitor_cfg(doc_uid: u64, path: &std::path::Path, auto_share: bool) -> SessionMonitorConfig {
     SessionMonitorConfig {
         doc_uid,
+        editor: Default::default(),
         path: Some(path.to_path_buf()),
         auto_share,
         auto_share_forced: false,
@@ -345,7 +346,6 @@ fn h1_foreign_host_save_failure_pauses_autosave_preserves_root_banner_and_resume
     let ctx = egui::Context::default();
     app.tick_session_monitor(&ctx);
     // Inject the real `SessionMonitorEvent::RemoteEditor(None)` event observed when host departs.
-    let uid = app.doc_uid;
     let monitor = app
         .app
         .session_monitor
@@ -353,8 +353,11 @@ fn h1_foreign_host_save_failure_pauses_autosave_preserves_root_banner_and_resume
         .expect("session monitor should be running");
     let (tx, rx) = mpsc::channel();
     monitor.evt_rx = rx;
+    assert_eq!(monitor.last_cfg.doc_uid, app.doc_uid);
+    assert_eq!(monitor.last_cfg.path.as_ref(), Some(&path));
+    assert!(monitor.last_cfg.editor.matches(&app.doc.collab, &app.tasks));
     tx.send((
-        monitor_cfg(uid, &path, app.doc.collab.auto_share),
+        monitor.last_cfg.clone(),
         SessionMonitorEvent::RemoteEditor(None),
     ))
     .unwrap();
@@ -1519,6 +1522,101 @@ fn m2_collab_save_status_and_headless_chrome_surface_foreign_host_pause_alert_an
         ),
         CollabSaveStatus::DetachedSharedSource { dirty: true }
     );
+}
+
+#[test]
+fn old_editor_delivery_cannot_release_another_session_or_a_later_save_pause() {
+    let env = TestEnv::new("monitor-save-order");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("sample.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book_with_num(55.)).unwrap();
+    let mut h = UiHarness::new();
+    let app = h.app.as_mut();
+    app.doc.collab.auto_share = false;
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    let block = |app: &mut SheetApp, session: &str| {
+        app.doc.collab.remote_editor = Some("Echo".into());
+        app.doc.collab.set_foreign_host_block(
+            path.clone(), "127.0.0.1:7878".into(), "Echo".into(), session.into(),
+            ForeignHostBlockReason::DirtyAutoJoinBlocked,
+        );
+    };
+    block(app, "first");
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let (tx, evt_rx) = mpsc::channel();
+    let mut cfg = monitor_cfg(app.doc_uid, &path, false);
+    cfg.editor = crate::collab_session::EditorSnapshot::capture(&app.doc.collab, &app.tasks);
+    app.app.session_monitor = Some(SessionMonitor {
+        cmd_tx, evt_rx, last_cfg: cfg.clone(), last_parked: Vec::new(),
+    });
+
+    // Same display name, file and address. Only the session has changed.
+    block(app, "second");
+    for event in [
+        SessionMonitorEvent::RemoteEditor(None),
+        SessionMonitorEvent::RemoteEditor(Some("old response".into())),
+        SessionMonitorEvent::InitialDiscoveryDone,
+        SessionMonitorEvent::AutoHost { prev_expired: None },
+    ] {
+        tx.send((cfg.clone(), event)).unwrap();
+    }
+    app.tick_session_monitor(&h.ctx);
+    assert_eq!(app.doc.collab.remote_editor.as_deref(), Some("Echo"));
+    assert_eq!(app.doc.collab.foreign_host_for_path(Some(&path)).unwrap().session, "second");
+    assert!(app.net.is_none());
+    let second = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+    assert!(second.editor.matches(&app.doc.collab, &app.tasks));
+
+    // The rejected write installed its own pause after this check began.
+    app.tasks.autosave_paused_for_foreign_host = Some(Box::new(
+        crate::document_tasks::ForeignHostSavePause {
+            target: path.clone(), host: "127.0.0.1:7878".into(), user: "Echo".into(),
+        }
+    ));
+    tx.send((second, SessionMonitorEvent::RemoteEditor(None))).unwrap();
+    app.tick_session_monitor(&h.ctx);
+    assert!(app.tasks.foreign_host_autosave_paused_for(Some(&path)));
+    assert_eq!(app.doc.collab.foreign_host_for_path(Some(&path)).unwrap().session, "second");
+    assert_eq!(app.doc.collab.remote_editor.as_deref(), Some("Echo"));
+
+    let current = app.app.session_monitor.as_ref().unwrap().last_cfg.clone();
+    tx.send((current, SessionMonitorEvent::RemoteEditor(None))).unwrap();
+    app.tick_session_monitor(&h.ctx);
+    assert!(app.doc.collab.remote_editor.is_none());
+    assert!(app.doc.collab.foreign_host_for_path(Some(&path)).is_none());
+    assert!(!app.tasks.foreign_host_autosave_paused_for(Some(&path)));
+    app.app.session_monitor.take().unwrap().stop();
+}
+
+#[test]
+fn a_new_report_on_the_same_idle_document_is_checked_even_without_a_tab_switch() {
+    let env = TestEnv::new("monitor-single-return");
+    env.sc("SC_AUTO_SHARE", "0");
+    let path = env.path("local.xlsx");
+    sheetcore::xlsx::save_atomic(&path, &book_with_num(55.)).unwrap();
+    let mut h = UiHarness::new();
+    let app = h.app.as_mut();
+    app.doc.collab.auto_share = false;
+    app.wb = sheetcore::xlsx::load(&path).unwrap();
+    app.tick_session_monitor(&h.ctx);
+    assert!(app.app.session_monitor.as_ref().unwrap().last_cfg.editor.name.is_none());
+    for user in ["Echo", "Bravo"] {
+        app.doc.collab.remote_editor = Some(user.into());
+        app.doc.collab.set_foreign_host_block(
+            path.clone(), "127.0.0.1:7878".into(), user.into(), String::new(),
+            ForeignHostBlockReason::SaveIntercepted,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while app.doc.collab.remote_editor.is_some() {
+            app.tick_session_monitor(&h.ctx);
+            assert!(Instant::now() < deadline, "current idle check did not clear {user}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.doc.collab.foreign_host_for_path(Some(&path)).is_none());
+        assert!(app.net.is_none());
+        app.tick_session_monitor(&h.ctx);
+    }
+    app.app.session_monitor.take().unwrap().stop();
 }
 
 #[test]

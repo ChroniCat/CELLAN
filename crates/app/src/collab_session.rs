@@ -11,6 +11,31 @@ use crate::doc_session::{DocCollabState, DocSession, ForeignHostBlockReason};
 use crate::document_tasks::DocumentTasks;
 use crate::net;
 
+/// What the active document knew before a background editor check. The same user
+/// can start another room, and a failed save can install its own pause meanwhile.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct EditorSnapshot {
+    pub(crate) name: Option<String>,
+    block: Option<Box<crate::doc_session::ForeignHostBlock>>,
+    pause: Option<Box<crate::document_tasks::ForeignHostSavePause>>,
+}
+
+impl EditorSnapshot {
+    pub(crate) fn capture(collab: &DocCollabState, tasks: &DocumentTasks) -> Self {
+        Self {
+            name: collab.remote_editor.clone(),
+            block: collab.foreign_host_block.clone(),
+            pause: tasks.autosave_paused_for_foreign_host.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, collab: &DocCollabState, tasks: &DocumentTasks) -> bool {
+        self.name == collab.remote_editor
+            && self.block == collab.foreign_host_block
+            && self.pause == tasks.autosave_paused_for_foreign_host
+    }
+}
+
 /// 顶部文档标签页的协作状态指示（活动与后台标签页统一渲染）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabCollabBadge {
