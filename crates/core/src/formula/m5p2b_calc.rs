@@ -17,21 +17,31 @@ fn put(w: &mut Workbook, r: u32, c: u32, value: Value) {
 fn m5p2b_67_wildcard_suffix_is_exhausted_once() {
     let mut w = Workbook::new_blank();
     for (f, unit, width) in [
-        ("SEARCH", "a", 1),
         ("SEARCH", "中", 1),
+        ("SEARCH", "a", 1),
         ("SEARCHB", "a", 1),
         ("SEARCHB", "中", 2),
     ] {
-        for n in [256usize, 512, 1024] {
+        for n in [1024usize, 256, 512] {
             put(&mut w, 0, 0, Value::text(unit.repeat(n)));
             let formula = format!(r#"={f}("*Due",A1)"#);
             let (value, work) = observe(None, || eval_formula(&w, 0, &formula));
             assert_eq!(value, FValue::Error(ErrKind::Value));
             let steps = work.get("wildcard.transitions");
+            eprintln!("#67 f={f} unit={unit} n={n} steps={steps}");
             assert!(
                 steps <= 8 * n * width + 16,
                 "{f} {unit} n={n}, steps={steps}"
             );
+        }
+        put(&mut w, 0, 0, Value::text("ab~abXabbc"));
+        for (pattern, expected) in [
+            ("a*b*c", FValue::Number(1.)),
+            ("b*~?b", FValue::Error(ErrKind::Value)),
+            ("a*X*bc", FValue::Number(1.)),
+        ] {
+            let formula = format!(r#"={f}("{pattern}",A1)"#);
+            assert_eq!(eval_formula(&w, 0, &formula), expected);
         }
         put(&mut w, 0, 0, Value::text(format!("{unit}{unit}*Due")));
         for (pattern, start, expected) in [
@@ -52,7 +62,7 @@ fn m5p2b_67_wildcard_suffix_is_exhausted_once() {
 #[test]
 fn m5p2b_81_duplicate_criteria_accumulate_once_per_row_without_reordering() {
     let n = 512u32;
-    for classes in [n, 8, 1] {
+    for classes in [1, 8, n] {
         let mut w = Workbook::new_blank();
         for r in 0..n {
             put(&mut w, r, 0, Value::Number(((r * 13) % classes + 1) as f64));
@@ -84,6 +94,7 @@ fn m5p2b_81_duplicate_criteria_accumulate_once_per_row_without_reordering() {
                 );
             }
             let updates = work.get("criteria.updates");
+            eprintln!("#81 f={formula} classes={classes} updates={updates}");
             assert!(
                 (1..=n as usize).contains(&updates),
                 "{formula}, {classes} keys, {updates} updates"
@@ -100,8 +111,8 @@ fn m5p2b_83_cancelled_or_expired_lookup_cannot_publish_at_any_page_offset() {
         put(&mut w, r, 0, Value::Number(1.));
         put(&mut w, r, 1, Value::Number(2.));
     }
-    for r in [0i64, 1, 255, 256, 257] {
-        for n in [4095i64, 4096, 4097, 8193] {
+    for r in [1i64, 0, 255, 256, 257] {
+        for n in [8193i64, 4095, 4096, 4097] {
             let key: CompositeLookupKey = (0..2).map(|c| (0, r, c, r + n - 1, c)).collect();
             for expire in [false, true] {
                 let shared = SharedCalcCaches::default();
@@ -125,6 +136,16 @@ fn m5p2b_83_cancelled_or_expired_lookup_cannot_publish_at_any_page_offset() {
                 );
             }
         }
+        let shared = SharedCalcCaches::default();
+        let key: CompositeLookupKey = (0..2).map(|c| (0, r, c, r + 8192, c)).collect();
+        let mut calc = Calc::new(&w);
+        calc.shared = Some(&shared);
+        assert!(calc.build_composite_lookup_index(&key).is_some());
+        assert!(shared.get_composite_lookup(&key).is_some());
+        let stop = AtomicBool::new(true);
+        calc.cancel = Some(&stop);
+        assert!(calc.build_composite_lookup_index(&key).is_none());
+        assert!(calc.aborted);
         let (first, last) = (r + 1, r + 8193);
         let expr = parse(&format!(
             "XMATCH(1,(A{first}:A{last}=1)*(B{first}:B{last}=2),0,1)"
@@ -140,7 +161,7 @@ fn m5p2b_83_cancelled_or_expired_lookup_cannot_publish_at_any_page_offset() {
 fn m5p2b_117_sort_does_not_rebuild_a_key_for_each_repeated_index() {
     let w = Workbook::new_blank();
     for horizontal in [false, true] {
-        for repeats in [1, 32, 256] {
+        for repeats in [256, 32, 1] {
             let data = if horizontal {
                 "SEQUENCE(1,512,512,-1)"
             } else {
@@ -159,9 +180,14 @@ fn m5p2b_117_sort_does_not_rebuild_a_key_for_each_repeated_index() {
                 assert_eq!(*v, FValue::Number((i + 1) as f64));
             }
             let keys = work.get("sort.elements");
+            eprintln!("#117 horizontal={horizontal} repeats={repeats} keys={keys}");
             assert!((1..=512).contains(&keys), "{f}, {keys} retained elements");
         }
     }
+    assert_eq!(
+        eval_formula(&w, 0, "=SORT({3;2;1},{1;1},{1;0})"),
+        FValue::Error(ErrKind::Value)
+    );
     let FValue::Array(result) = eval_formula(&w, 0, "=SORT({3,2;1,4;1,3;1,2},{1;1;2},{1;-1;1})")
     else {
         panic!()
@@ -202,6 +228,10 @@ fn m5p2b_83_stop_after_lock_or_mid_page_prevents_caching() {
             assert!(shared.get_composite_lookup(&key).is_none());
             assert!(!calc.composite_lookup_index.contains_key(&key));
             assert!(work.get("lookup.rows") <= offset + 4096);
+            eprintln!(
+                "#83 row={r} offset={offset} visited={}",
+                work.get("lookup.rows")
+            );
         }
     }
 }

@@ -299,7 +299,8 @@ impl<'a> WideByteText<'a> {
                 }
                 let Some((last, suffix)) = star else { break };
                 if last == hay.len() {
-                    break;
+                    // Every later start would try a subset of these byte suffixes.
+                    return None;
                 }
                 j = last + 1;
                 k = suffix;

@@ -40,7 +40,7 @@ fn opt_bool_arg(args: &[Arg], i: usize, default: bool) -> Result<bool, ErrKind> 
 enum FastSortElem {
     Empty,
     Number(f64),
-    Text(u32, u32),
+    Text(usize),
     Bool(bool),
     Error,
     Lambda,
@@ -51,7 +51,7 @@ impl FastSortElem {
     fn rank(self) -> u8 {
         match self {
             Self::Number(_) => 0,
-            Self::Text(_, _) => 1,
+            Self::Text(_) => 1,
             Self::Bool(_) => 2,
             Self::Error => 3,
             Self::Lambda => 4,
@@ -63,6 +63,8 @@ impl FastSortElem {
 struct PrecomputedSortCol {
     elems: Vec<FastSortElem>,
     arena: Vec<u8>,
+    // One native-width boundary per distinct encoded text, no added cost for numeric keys.
+    text_ends: Vec<usize>,
     desc: bool,
 }
 
@@ -72,8 +74,9 @@ impl PrecomputedSortCol {
         crate::capacity::expansion_cost::add("sort.elements", len);
         let mut elems = Vec::with_capacity(len);
         let mut arena = Vec::new();
+        let mut text_ends = Vec::new();
         // Pointer-dedup cache for repeated `Arc<str>` values (e.g. DictText / category columns).
-        let mut seen: super::fxhash::FxHashMap<(usize, usize), (u32, u32)> =
+        let mut seen: super::fxhash::FxHashMap<(usize, usize), usize> =
             super::fxhash::FxHashMap::default();
         for i in 0..len {
             let elem = match unbox_scalar(at(i)) {
@@ -81,19 +84,19 @@ impl PrecomputedSortCol {
                 FValue::Number(n) => FastSortElem::Number(if *n == 0.0 { 0.0 } else { *n }),
                 FValue::Text(s) => {
                     let pkey = (s.as_ptr() as usize, s.len());
-                    let (start, end) = if let Some(&span) = seen.get(&pkey) {
+                    let id = if let Some(&span) = seen.get(&pkey) {
                         span
                     } else {
                         let key = crate::collate::formula_text_key(s, false);
-                        let start = arena.len() as u32;
+                        let id = text_ends.len();
                         arena.extend_from_slice(&key);
-                        let end = arena.len() as u32;
+                        text_ends.push(arena.len());
                         if seen.len() < 4096 {
-                            seen.insert(pkey, (start, end));
+                            seen.insert(pkey, id);
                         }
-                        (start, end)
+                        id
                     };
-                    FastSortElem::Text(start, end)
+                    FastSortElem::Text(id)
                 }
                 FValue::Bool(b) => FastSortElem::Bool(*b),
                 FValue::Error(_) => FastSortElem::Error,
@@ -101,7 +104,13 @@ impl PrecomputedSortCol {
             };
             elems.push(elem);
         }
-        Self { elems, arena, desc }
+        Self { elems, arena, text_ends, desc }
+    }
+
+    #[inline]
+    fn text_key(&self, id: usize) -> &[u8] {
+        let start = if id == 0 { 0 } else { self.text_ends[id - 1] };
+        &self.arena[start..self.text_ends[id]]
     }
 
     #[inline]
@@ -121,9 +130,7 @@ impl PrecomputedSortCol {
         } else {
             match (ea, eb) {
                 (FastSortElem::Number(x), FastSortElem::Number(y)) => x.total_cmp(&y),
-                (FastSortElem::Text(s1, e1), FastSortElem::Text(s2, e2)) => {
-                    self.arena[s1 as usize..e1 as usize].cmp(&self.arena[s2 as usize..e2 as usize])
-                }
+                (FastSortElem::Text(x), FastSortElem::Text(y)) => self.text_key(x).cmp(self.text_key(y)),
                 (FastSortElem::Bool(x), FastSortElem::Bool(y)) => x.cmp(&y),
                 _ => Ordering::Equal,
             }
@@ -495,14 +502,21 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             if orders.len() != 1 && orders.len() != indices.len() {
                 return Err(ErrKind::Value);
             }
+            // A repeated index can only compare rows tied on its first occurrence.
+            // Validate all directions before removing redundant comparison keys.
+            let mut keys = Vec::new();
+            let mut seen = super::fxhash::FxHashSet::default();
+            for (ki, &idx) in indices.iter().enumerate() {
+                if seen.insert(idx) {
+                    keys.push((idx, orders.get(ki).copied().unwrap_or(orders[0])));
+                }
+            }
             if by_col {
                 let mut order: Vec<usize> = (0..cols).collect();
                 if cols >= 16 {
-                    let pre: Vec<PrecomputedSortCol> = indices
+                    let pre: Vec<PrecomputedSortCol> = keys
                         .iter()
-                        .enumerate()
-                        .map(|(ki, &idx)| {
-                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                        .map(|&(idx, desc)| {
                             PrecomputedSortCol::build(cols, desc, |c| &data[idx * cols + c])
                         })
                         .collect();
@@ -517,8 +531,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                     });
                 } else {
                     order.sort_by(|&a, &b| {
-                        for (ki, &idx) in indices.iter().enumerate() {
-                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                        for &(idx, desc) in &keys {
                             let ord = sort_key_cmp_dir(&data[idx * cols + a], &data[idx * cols + b], desc);
                             if ord != Ordering::Equal {
                                 return ord;
@@ -537,11 +550,9 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             } else {
                 let mut order: Vec<usize> = (0..rows).collect();
                 if rows >= 16 {
-                    let pre: Vec<PrecomputedSortCol> = indices
+                    let pre: Vec<PrecomputedSortCol> = keys
                         .iter()
-                        .enumerate()
-                        .map(|(ki, &idx)| {
-                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                        .map(|&(idx, desc)| {
                             PrecomputedSortCol::build(rows, desc, |r| &data[r * cols + idx])
                         })
                         .collect();
@@ -556,8 +567,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                     });
                 } else {
                     order.sort_by(|&a, &b| {
-                        for (ki, &idx) in indices.iter().enumerate() {
-                            let desc = orders.get(ki).copied().unwrap_or(orders[0]);
+                        for &(idx, desc) in &keys {
                             let ord = sort_key_cmp_dir(&data[a * cols + idx], &data[b * cols + idx], desc);
                             if ord != Ordering::Equal {
                                 return ord;

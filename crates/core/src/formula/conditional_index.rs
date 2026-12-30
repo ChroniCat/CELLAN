@@ -4451,6 +4451,31 @@ impl MatchIndexes {
         self.mask_clock
     }
 
+    // Reserve space for the maximum queue capacity up front, including
+    // hit-only bursts between insertions. The threshold is a power of two.
+    fn mask_payload_limit<K>(_: &VecDeque<(u64, K)>) -> usize {
+        MAX_MASK_CACHE_BYTES - 4 * MAX_MASK_CACHE_ENTRIES * size_of::<(u64, K)>()
+    }
+
+    fn record_mask_access<K: Eq + std::hash::Hash>(
+        order: &mut VecDeque<(u64, K)>,
+        masks: &FxHashMap<K, (u64, Arc<[u64]>)>,
+        tick: u64,
+        key: K,
+    ) {
+        if let Some((last, previous)) = order.back_mut()
+            && *previous == key
+        {
+            *last = tick;
+            return;
+        }
+        // A sequence of cache hits may never reach insertion or eviction.
+        if order.len() >= 4 * masks.len().max(2) {
+            order.retain(|(t, k)| masks.get(k).is_some_and(|(stamp, _)| stamp == t));
+        }
+        order.push_back((tick, key));
+    }
+
     fn get_mask(&mut self, range: RangeKey, pattern: &str) -> Option<Arc<[u64]>> {
         let key = (range, pattern.to_owned());
         if let Some(entry) = self.masks.get_mut(&key) {
@@ -4458,14 +4483,18 @@ impl MatchIndexes {
             let tick = self.mask_clock;
             entry.0 = tick;
             let hit = entry.1.clone();
-            self.mask_order.push_back((tick, key));
+            Self::record_mask_access(&mut self.mask_order, &self.masks, tick, key);
             return Some(hit);
         }
         None
     }
 
     fn put_mask(&mut self, range: RangeKey, pattern: String, bits: Arc<[u64]>) {
-        let entry_bytes = bits.len() * std::mem::size_of::<u64>();
+        let entry_bytes = std::mem::size_of_val(bits.as_ref());
+        let limit = Self::mask_payload_limit(&self.mask_order);
+        if entry_bytes > limit {
+            return;
+        }
         let key = (range, pattern);
         if let Some(old) = self.masks.remove(&key) {
             self.masks_bytes = self
@@ -4474,7 +4503,7 @@ impl MatchIndexes {
         }
         while !self.masks.is_empty()
             && (self.masks.len() >= MAX_MASK_CACHE_ENTRIES
-                || self.masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
+                || self.masks_bytes + entry_bytes > limit)
         {
             let mut evicted_any = false;
             while let Some((queued_tick, queued_key)) = self.mask_order.pop_front() {
@@ -4501,13 +4530,8 @@ impl MatchIndexes {
         }
         let tick = self.next_clock();
         self.masks_bytes += entry_bytes;
-        self.mask_order.push_back((tick, key.clone()));
-        self.masks.insert(key, (tick, bits));
-        if self.mask_order.len() > MAX_MASK_CACHE_ENTRIES * 4 {
-            let masks = &self.masks;
-            self.mask_order
-                .retain(|(t, k)| masks.get(k).is_some_and(|(ct, _)| *ct == *t));
-        }
+        self.masks.insert(key.clone(), (tick, bits));
+        Self::record_mask_access(&mut self.mask_order, &self.masks, tick, key);
     }
 
     #[allow(dead_code)]
@@ -4518,7 +4542,7 @@ impl MatchIndexes {
             let tick = self.mask_clock;
             entry.0 = tick;
             let hit = entry.1.clone();
-            self.typed_mask_order.push_back((tick, key));
+            Self::record_mask_access(&mut self.typed_mask_order, &self.typed_masks, tick, key);
             return Some(hit);
         }
         None
@@ -4526,7 +4550,11 @@ impl MatchIndexes {
 
     #[allow(dead_code)]
     fn put_typed_mask(&mut self, range: RangeKey, crit: &CondCrit, bits: Arc<[u64]>) {
-        let entry_bytes = bits.len() * std::mem::size_of::<u64>();
+        let entry_bytes = std::mem::size_of_val(bits.as_ref());
+        let limit = Self::mask_payload_limit(&self.typed_mask_order);
+        if entry_bytes > limit {
+            return;
+        }
         let key = (range, CondCritCacheKey::from_crit(crit));
         if let Some(old) = self.typed_masks.remove(&key) {
             self.typed_masks_bytes = self
@@ -4535,7 +4563,7 @@ impl MatchIndexes {
         }
         while !self.typed_masks.is_empty()
             && (self.typed_masks.len() >= MAX_MASK_CACHE_ENTRIES
-                || self.typed_masks_bytes + entry_bytes > MAX_MASK_CACHE_BYTES)
+                || self.typed_masks_bytes + entry_bytes > limit)
         {
             let mut evicted_any = false;
             while let Some((queued_tick, queued_key)) = self.typed_mask_order.pop_front() {
@@ -4562,13 +4590,8 @@ impl MatchIndexes {
         }
         let tick = self.next_clock();
         self.typed_masks_bytes += entry_bytes;
-        self.typed_mask_order.push_back((tick, key.clone()));
-        self.typed_masks.insert(key, (tick, bits));
-        if self.typed_mask_order.len() > MAX_MASK_CACHE_ENTRIES * 4 {
-            let typed = &self.typed_masks;
-            self.typed_mask_order
-                .retain(|(t, k)| typed.get(k).is_some_and(|(ct, _)| *ct == *t));
-        }
+        self.typed_masks.insert(key.clone(), (tick, bits));
+        Self::record_mask_access(&mut self.typed_mask_order, &self.typed_masks, tick, key);
     }
 
     #[cfg(test)]

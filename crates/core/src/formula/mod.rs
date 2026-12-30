@@ -15279,6 +15279,9 @@ impl<'a> Calc<'a> {
         &mut self,
         ckey: &CompositeLookupKey,
     ) -> Option<lookup_cache::CompositeIndex> {
+        if self.check_abort() {
+            return None;
+        }
         if let Some(ix) = self.get_cached_composite_lookup(ckey) {
             return Some(ix);
         }
@@ -15296,6 +15299,9 @@ impl<'a> Calc<'a> {
             let pages = self.wb.sheets[si].cf_pages((r1_u, col_u, r2_u, col_u));
             let mut to_eval: Vec<u32> = Vec::new();
             for p in &pages {
+                if self.check_abort() {
+                    return None;
+                }
                 let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                     continue;
                 };
@@ -15336,6 +15342,9 @@ impl<'a> Calc<'a> {
         {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if self.check_abort() {
+            return None;
+        }
         if let Some(shared) = self.shared
             && let Some(ix) = shared.get_composite_lookup(ckey)
         {
@@ -15363,7 +15372,8 @@ impl<'a> Calc<'a> {
         let mut slab_pages: Vec<u32> = vec![u32::MAX; arity];
 
         while off < eff_len {
-            if (off & 4095) == 0 && off > 0 && self.check_abort() {
+            // A range can start at any row. Check each page, including a partial one.
+            if self.check_abort() {
                 return None;
             }
             let page_rem =
@@ -15447,6 +15457,9 @@ impl<'a> Calc<'a> {
             off += n;
         }
 
+        if self.check_abort() {
+            return None;
+        }
         self.range_reads += eff_len.saturating_mul(arity);
         let ix = std::sync::Arc::new(cmap);
         if self.requested.is_none() && !self.aborted {

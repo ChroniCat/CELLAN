@@ -686,34 +686,26 @@ impl Calc<'_> {
                     match v {
                         FValue::Empty => {
                             if let Some(ks) = single_buckets.get(&ExactCritKey::Empty) {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                         FValue::Number(n) if n.is_finite() => {
                             if let Some(ks) =
                                 single_buckets.get(&ExactCritKey::Num(canon_num_bits(*n)))
                             {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                         FValue::Bool(b) => {
                             if let Some(ks) = single_buckets.get(&ExactCritKey::Bool(*b)) {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                         FValue::Error(e) => {
                             if let Some(ks) = single_buckets.get(&ExactCritKey::Error(
                                 conditional_index::canonical_criteria_err(*e),
                             )) {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                         FValue::Text(s) => {
@@ -728,9 +720,7 @@ impl Calc<'_> {
                                     computed
                                 };
                                 if let Some(ks) = single_buckets.get(&ExactCritKey::Text(tk)) {
-                                    for &k in ks {
-                                        accumulate_k!(k);
-                                    }
+                                    accumulate_k!(ks[0]);
                                 }
                             }
                             if col_has_num_crit[0]
@@ -739,9 +729,7 @@ impl Calc<'_> {
                                 && let Some(ks) =
                                     single_buckets.get(&ExactCritKey::Num(canon_num_bits(x)))
                             {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                         _ => {}
@@ -751,9 +739,7 @@ impl Calc<'_> {
                     && (matches!(v, FValue::Empty)
                         || matches!(v, FValue::Text(s) if s.is_empty()))
                 {
-                    for &k in &single_blank_or_empty_str {
-                        accumulate_k!(k);
-                    }
+                    accumulate_k!(single_blank_or_empty_str[0]);
                 }
                 for &k in &residual {
                     if matches!(accs[k], Acc::Err(_)) {
@@ -838,22 +824,19 @@ impl Calc<'_> {
                                 }
                             }
                             if let Some(ks) = multi_buckets.get(&multi_probe_key) {
-                                for &k in ks {
-                                    accumulate_k!(k);
-                                }
+                                accumulate_k!(ks[0]);
                             }
                         }
                     } else if possible {
                         // Extremely rare >6 numeric-string columns simultaneously: direct fallback over multi_buckets.
                         for ks in multi_buckets.values() {
-                            for &k in ks {
-                                if matches!(accs[k], Acc::Err(_)) {
-                                    continue;
-                                }
-                                let crits = crit_tuples[k].as_ref().unwrap();
-                                if row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
-                                    accumulate_k!(k);
-                                }
+                            let k = ks[0];
+                            if matches!(accs[k], Acc::Err(_)) {
+                                continue;
+                            }
+                            let crits = crit_tuples[k].as_ref().unwrap();
+                            if row_vals.iter().zip(crits).all(|(v, c)| c.matches(v)) {
+                                accumulate_k!(k);
                             }
                         }
                     }
@@ -870,6 +853,18 @@ impl Calc<'_> {
             }
         }
 
+        // All positions in an exact bucket see the same rows in the same order.
+        // Copy the result once, including any error, before handling implicit blanks.
+        for group in single_buckets.values()
+            .chain(multi_buckets.values())
+            .chain(std::iter::once(&single_blank_or_empty_str))
+        {
+            if let Some((&first, rest)) = group.split_first() {
+                for &k in rest {
+                    accs[k] = accs[first];
+                }
+            }
+        }
         let untouched = area.saturating_sub(visited);
         let mut out = Vec::with_capacity(accs.len());
         for (k, acc) in accs.into_iter().enumerate() {
