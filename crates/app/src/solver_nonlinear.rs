@@ -128,14 +128,14 @@ pub(super) fn optimize(
     let mut ranges: Vec<_> = positions
         .iter()
         .map(|p| {
-            let binary = domains.get(p) == Some(&true);
+            let (lower, upper) = match domains.get(p) {
+                Some(true) => (0., 1.),
+                Some(false) => (i32::MIN as f64, i32::MAX as f64),
+                None => (f64::NEG_INFINITY, f64::INFINITY),
+            };
             Interval {
-                lower: if binary || model.nonnegative {
-                    0.
-                } else {
-                    f64::NEG_INFINITY
-                },
-                upper: if binary { 1. } else { f64::INFINITY },
+                lower: if model.nonnegative { 0. } else { lower },
+                upper,
                 integer: domains.contains_key(p),
             }
         })
@@ -304,15 +304,17 @@ fn evolution(e: &mut Evaluator<'_>, initial: &[f64], ranges: &[Interval]) {
             .zip(ranges)
             .map(|(&v, &r)| {
                 let radius = (1. + v.abs()) * 8.;
-                let lo = if r.lower.is_finite() {
+                // Keep unconstrained integer searches local; the machine
+                // limits are feasibility bounds, not a useful initial radius.
+                let lo = if !r.lower.is_finite() || (r.integer && r.lower == i32::MIN as f64) {
+                    (v - radius).max(r.lower)
+                } else {
                     r.lower
-                } else {
-                    v - radius
                 };
-                let hi = if r.upper.is_finite() {
-                    r.upper
+                let hi = if !r.upper.is_finite() || (r.integer && r.upper == i32::MAX as f64) {
+                    (v + radius).min(r.upper)
                 } else {
-                    v + radius
+                    r.upper
                 };
                 if i == 0 {
                     v

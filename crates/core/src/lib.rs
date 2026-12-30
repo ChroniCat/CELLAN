@@ -71,6 +71,7 @@ pub mod forecast;
 pub mod subtotal;
 pub mod flashfill;
 pub mod consolidate;
+pub mod numeric_total;
 pub mod solver_report;
 pub mod a11y;
 pub mod richtext;

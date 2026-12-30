@@ -2385,7 +2385,7 @@ fn execute_by_position(
 struct AggBucket {
     non_blank: u64,
     num_count: u64,
-    sum: f64,
+    total: crate::numeric_total::NumericTotal,
     min: f64,
     max: f64,
 }
@@ -2395,7 +2395,7 @@ impl Default for AggBucket {
         Self {
             non_blank: 0,
             num_count: 0,
-            sum: 0.0,
+            total: Default::default(),
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
         }
@@ -2420,7 +2420,7 @@ impl AggBucket {
 
     fn push_number(&mut self, n: f64) {
         self.num_count += 1;
-        self.sum += n;
+        self.total.push(n);
         self.min = self.min.min(n);
         self.max = self.max.max(n);
     }
@@ -2428,8 +2428,8 @@ impl AggBucket {
     fn finish(&self, func: AggregateFunc) -> Option<f64> {
         match func {
             AggregateFunc::Count => Some(self.non_blank as f64),
-            AggregateFunc::Sum => Some(if self.num_count == 0 { 0.0 } else { self.sum }),
-            AggregateFunc::Average => (self.num_count > 0).then(|| self.sum / (self.num_count as f64)),
+            AggregateFunc::Sum => Some(if self.num_count == 0 { 0.0 } else { self.total.sum() }),
+            AggregateFunc::Average => (self.num_count > 0).then(|| self.total.mean(self.num_count)),
             AggregateFunc::Max => (self.num_count > 0).then_some(self.max),
             AggregateFunc::Min => (self.num_count > 0).then_some(self.min),
         }
@@ -2733,6 +2733,7 @@ fn execute_aggregate(
             if vi % CHECK_ROWS == 0 { ensure!(!ctl.is_cancelled(), "已取消合并"); }
             let dc = (key_cols.len() + vi) as u32;
             if let Some(v) = entry.buckets[vi].finish(spec.func) {
+                ensure!(v.is_finite(), "「{}」分组结果超出数值范围，请检查来源金额", spec.title);
                 out.set(r, dc, Cell { value: Value::Number(v), formula: None });
                 if let Some(grand) = &mut grand {
                     #[cfg(test)]
@@ -2760,7 +2761,9 @@ fn execute_aggregate(
             let formula = format!("={}({col_s}2:{col_s}{last_data_1based})", spec.func.excel_func());
             // 计数汇总行沿用公式 SUM，不能再对计数结果做一次 COUNT。
             let func = if spec.func == AggregateFunc::Count { AggregateFunc::Sum } else { spec.func };
-            let cached = grand[vi].finish(func).map_or(Value::Empty, Value::Number);
+            let total = grand[vi].finish(func);
+            ensure!(total.is_none_or(f64::is_finite), "「{}」总计超出数值范围，请检查来源金额", spec.title);
+            let cached = total.map_or(Value::Empty, Value::Number);
             out.set(
                 total_row,
                 dc,

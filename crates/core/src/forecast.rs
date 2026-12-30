@@ -40,22 +40,16 @@ pub fn linear(xs: &[f64], ys: &[f64], periods: usize) -> Option<Forecast> {
     let a = my - b * mx;
     let fitted: Vec<f64> = xs.iter().map(|x| a + b * x).collect();
     let mut ss_res = 0.0;
-    let mut ss_tot = 0.0;
     for i in 0..n {
         let e = ys[i] - fitted[i];
         ss_res += e * e;
-        ss_tot += (ys[i] - my) * (ys[i] - my);
     }
     let sigma = if n > 2 {
         (ss_res / (n as f64 - 2.0)).sqrt()
     } else {
         0.0
     };
-    let r2 = if ss_tot.abs() < f64::EPSILON {
-        1.0
-    } else {
-        1.0 - ss_res / ss_tot
-    };
+    let r2 = fit_score(ys, &fitted);
     let last_x = xs[n - 1];
     let future: Vec<f64> = (1..=periods)
         .map(|k| a + b * (last_x + k as f64))
@@ -88,12 +82,33 @@ pub struct EtsForecast {
     pub r2: f64,
 }
 
+/// Score in relative units. A constant series is a separate case, not
+/// a threshold on the sum of squares in the current display units.
+pub(crate) fn fit_score(ys: &[f64], fitted: &[f64]) -> f64 {
+    let scale = ys.iter().map(|y| y.abs()).fold(0.0, f64::max);
+    if scale == 0.0 || ys.iter().all(|y| *y == ys[0]) {
+        return 1.0;
+    }
+    let mean = ys.iter().map(|y| y / scale).sum::<f64>() / ys.len() as f64;
+    let mut ss_total = 0.0;
+    let mut ss_residual = 0.0;
+    for (y, f) in ys.iter().zip(fitted) {
+        ss_total += (y / scale - mean).powi(2);
+        ss_residual += ((y - f) / scale).powi(2);
+    }
+    1.0 - ss_residual / ss_total
+}
+
 /// 通过自相关自动探测季节周期（如 4 季度、7 天、12 个月）
 pub fn detect_seasonality(ys: &[f64]) -> usize {
     let n = ys.len();
     if n < 8 {
         return 1;
     }
+    let scale = ys.iter().map(|y| y.abs()).fold(0.0, f64::max);
+    if scale == 0.0 { return 1; }
+    let scaled: Vec<_> = ys.iter().map(|y| y / scale).collect();
+    let ys = scaled.as_slice();
     let mean = ys.iter().sum::<f64>() / n as f64;
     // 去线性趋势后计算自相关
     let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
@@ -103,7 +118,7 @@ pub fn detect_seasonality(ys: &[f64]) -> usize {
         ys.iter().map(|y| y - mean).collect()
     };
     let denom: f64 = detrended.iter().map(|v| v * v).sum();
-    if denom <= 1e-12 {
+    if denom <= n as f64 * (8.0 * f64::EPSILON).powi(2) {
         return 1;
     }
     let max_lag = (n / 2).min(24);
@@ -215,10 +230,7 @@ pub fn ets(ys: &[f64], periods: usize, season_len: Option<usize>, confidence: f6
     let mae = sae / eval_n as f64;
     let dof = eval_n.saturating_sub(2).max(1) as f64;
     let sigma = (sse / dof).sqrt();
-    let mean = ys.iter().sum::<f64>() / n as f64;
-    let ss_tot: f64 = ys.iter().map(|y| (y - mean) * (y - mean)).sum();
-    let ss_all: f64 = ys.iter().zip(&fitted).map(|(y, f)| (y - f) * (y - f)).sum();
-    let r2 = if ss_tot.abs() < f64::EPSILON { 1.0 } else { (1.0 - ss_all / ss_tot).clamp(-1.0, 1.0) };
+    let r2 = fit_score(ys, &fitted).clamp(-1.0, 1.0);
     // 0 和 1 没有有限的分位数，非数字按常用的 95% 处理。
     let confidence = if confidence.is_nan() { 0.95 } else { confidence.clamp(1e-6, 1.0 - 1e-9) };
     let z = crate::formula::dist::norm_inv(0.5 + confidence / 2.0);

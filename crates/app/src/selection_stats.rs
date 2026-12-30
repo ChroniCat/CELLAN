@@ -212,11 +212,15 @@ pub(crate) struct StatsAcc {
     pub(super) count: u64,
     pub(super) nums: u64,
     pub(super) sum: f64,
+    total: sheetcore::numeric_total::NumericTotal,
     pub(super) skipped_manual: usize,
     min: f64,
     max: f64,
     format: Option<StatFormat>,
 }
+
+#[cfg(test)]
+mod m5p2a_b;
 
 impl StatsAcc {
     fn add_cell(
@@ -251,7 +255,8 @@ impl StatsAcc {
                 self.max = self.max.max(v);
             }
             self.nums += 1;
-            self.sum += v;
+            self.total.push(v);
+            self.sum = self.total.sum();
         }
     }
 
@@ -273,13 +278,14 @@ impl StatsAcc {
                 self.max = self.max.max(other.max);
             }
             self.nums += other.nums;
-            self.sum += other.sum;
+            self.total.merge(other.total);
+            self.sum = self.total.sum();
         }
     }
 
     fn stat_text(&self, bit: u8, sep: StatNumberSep) -> (String, String) {
         let v = match bit {
-            1 if self.nums > 0 => self.sum / self.nums as f64,
+            1 if self.nums > 0 => self.total.mean(self.nums),
             8 if self.nums > 0 => self.sum,
             16 if self.nums > 0 => self.min,
             32 if self.nums > 0 => self.max,

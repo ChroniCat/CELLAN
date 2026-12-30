@@ -54,6 +54,8 @@ mod performance_tests;
 mod calc_pipeline_tests;
 #[cfg(test)]
 pub(crate) mod m5p1;
+#[cfg(test)]
+mod m5p2a_b;
 pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
@@ -11626,10 +11628,13 @@ impl<'a> Calc<'a> {
                 Some(a) => a.data.iter().any(|v| matches!(v, FValue::Empty)),
                 None => matches!(key_val.scalar(), FValue::Empty),
             };
-            let maybe_rev_next = mm_arr.is_some()
-                || sm_arr.is_some()
-                || matches!(parse_modes(&mm_val.scalar(), &sm_val.scalar()), Ok((1, -1)));
-            let (prep_mm, prep_sm) = if maybe_rev_next { (1, -1) } else { (0, 1) };
+            // A hash of computed keys supports exact and wildcard lookups
+            // only. Array modes can vary per key and require the ordered data.
+            let (prep_mm, prep_sm) = if mm_arr.is_some() || sm_arr.is_some() {
+                (1, -1)
+            } else {
+                parse_modes(&mm_val.scalar(), &sm_val.scalar()).unwrap_or((1, -1))
+            };
             let mut src = match self.prepare_xlookup_source(
                 &nodes[1],
                 si,
@@ -12809,6 +12814,9 @@ impl<'a> Calc<'a> {
             }
             return None;
         }
+        if id == FuncId::Average && !sum.finish().is_finite() {
+            return None;
+        }
         self.range_reads += reads;
         Some(Self::finish_streamed_agg(
             id,
@@ -12968,6 +12976,9 @@ impl<'a> Calc<'a> {
             }
         }
         if !saw_large_range {
+            return None;
+        }
+        if id == FuncId::Average && !sum.finish().is_finite() {
             return None;
         }
         self.range_reads += reads;
@@ -16493,7 +16504,7 @@ impl<'a> Calc<'a> {
             }
             // 17 = QUARTILE / QUARTILE.INC
             17 => {
-                if !k_f.is_finite() {
+                if !k_f.is_finite() || k_f < 0.0 {
                     return FValue::Error(ErrKind::Num);
                 }
                 let q = k_f.trunc() as i64;
@@ -19831,6 +19842,40 @@ impl<'a> Calc<'a> {
         index
     }
 
+    // An index stores normalized keys. Read only the matched row again to
+    // return the original text and case, even for wildcard searches.
+    fn virtual_key_value(&mut self, terms: &[ExprColTerm], index: usize) -> FValue {
+        let mut result = String::new();
+        for term in terms {
+            if let Some((si, first, col, last, _)) = term.range_key() {
+                let row = if first == last { first } else { first + index as i64 };
+                let value = self.cell_value(si, row as u32, col as u32).scalar();
+                let value = if let ExprColTerm::Transformed(op, _) = term {
+                    let transformed = op.apply(self.ctx, &value);
+                    if terms.len() == 1 {
+                        return transformed;
+                    }
+                    transformed
+                } else {
+                    value
+                };
+                match concat_operand_text(&value) {
+                    Ok(piece) => result.push_str(piece.as_ref()),
+                    Err(e) => return FValue::Error(e),
+                }
+            } else if let ExprColTerm::Lit(s) = term {
+                result.push_str(s);
+            }
+            if result.len() > crate::cell_text::CELL_TEXT_MAX_UTF16 * 3 {
+                return FValue::Error(ErrKind::Value);
+            }
+        }
+        if !crate::cell_text::str_within_cell_text_limit(&result) {
+            return FValue::Error(ErrKind::Value);
+        }
+        FValue::Text(result.into())
+    }
+
     /// Fast path for reverse/multi-key `VLOOKUP` with expression-constructed `table_array`:
     /// - `VLOOKUP(k, IF({1,0}, B:B, A:A), 2, 0)`
     /// - `VLOOKUP(k1&k2, IF({1,0}, A:A&B:B, C:C), 2, 0)`
@@ -20203,6 +20248,9 @@ impl<'a> Calc<'a> {
             let col_idx = col_idx_f.trunc() as usize;
             if col_idx > total_cols {
                 return FValue::Error(ErrKind::Ref);
+            }
+            if col_idx == 1 && let Some(terms) = &key_concat_terms {
+                return this.virtual_key_value(terms, i);
             }
             let Some(((r_si, rr1, rc1, _, _), rh)) = target_ret_col else {
                 return FValue::Error(ErrKind::Ref);

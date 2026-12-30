@@ -239,6 +239,7 @@ mod perf_app_probe_tests;
 #[cfg(test)] mod collab_save_fuzz_tests;
 #[cfg(test)] mod perf_stalls_tests;
 #[cfg(test)] mod m5p1_core_tests;
+#[cfg(test)] mod m5p2a_b;
 mod net;
 mod protected_axis;
 mod net_sort;

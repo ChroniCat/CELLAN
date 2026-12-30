@@ -39,6 +39,7 @@ impl ConsFn {
 pub struct ConsAcc {
     pub count: u64,
     pub sum: f64,
+    total: crate::numeric_total::NumericTotal,
     pub min: f64,
     pub max: f64,
     pub product: f64,
@@ -58,6 +59,7 @@ impl ConsAcc {
         Self {
             count: 0,
             sum: 0.0,
+            total: crate::numeric_total::NumericTotal::new(),
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             product: 1.0,
@@ -69,7 +71,8 @@ impl ConsAcc {
     #[inline]
     pub fn push(&mut self, x: f64) {
         self.count += 1;
-        self.sum += x;
+        self.total.push(x);
+        self.sum = self.total.sum();
         if self.count == 1 {
             self.min = x;
             self.max = x;
@@ -80,7 +83,7 @@ impl ConsAcc {
             self.product *= x;
         }
         let delta = x - self.mean;
-        self.mean += delta / (self.count as f64);
+        self.mean = self.total.mean(self.count);
         let delta2 = x - self.mean;
         self.m2 += delta * delta2;
     }
@@ -93,7 +96,7 @@ impl ConsAcc {
         match f {
             ConsFn::Sum => self.sum,
             ConsFn::Count => self.count as f64,
-            ConsFn::Average => self.sum / (self.count as f64),
+            ConsFn::Average => self.mean,
             ConsFn::Max => self.max,
             ConsFn::Min => self.min,
         }
@@ -434,6 +437,9 @@ pub fn plan_consolidate_at(
             let v = acc_map
                 .get(&(row_prefix | (j as u64)))
                 .map_or(0.0, |acc| acc.finish(f));
+            if !v.is_finite() {
+                return Err("合并结果超出数值范围，请检查来源金额或更换汇总方式".into());
+            }
             writes.push((
                 (rr, ac + label_cols + j as u32),
                 Cell {

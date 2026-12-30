@@ -2,6 +2,8 @@
 //! variable products and unsupported functions cannot silently produce a false optimum.
 #[path = "solver_nonlinear.rs"]
 mod nonlinear;
+#[cfg(test)]
+mod m5p2a_b;
 
 use super::{Cell, SheetApp, Value, Workbook};
 use eframe::egui;
@@ -880,6 +882,29 @@ fn solve(mut wb: Workbook, si: usize, m: Model) -> R<Answer> {
     )
 }
 
+impl Answer {
+    fn check_domains(&self) -> R<()> {
+        if self.values.len() != self.report.vars.len() {
+            return Err("可变单元格已改变，请重新求解".into());
+        }
+        for (&(pos, v), var) in self.values.iter().zip(&self.report.vars) {
+            if pos != var.pos || !v.is_finite() {
+                return Err("可变单元格或求解结果无效，请重新求解".into());
+            }
+            let allowed = match var.domain {
+                Some(true) => v == 0.0 || v == 1.0,
+                Some(false) => v.fract() == 0.0 && (i32::MIN as f64..=i32::MAX as f64).contains(&v),
+                None => true,
+            };
+            if !allowed {
+                return Err(format!("{} 的求解结果超出整数或二元约束，请检查取值范围",
+                    sheetcore::model::cell_name(pos.0, pos.1)));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn verify(
     mut wb: Workbook,
     si: usize,
@@ -887,6 +912,7 @@ fn verify(
     target: Bound,
     answer: Answer,
 ) -> R<Answer> {
+    answer.check_domains()?;
     let Answer {
         method,
         values,
@@ -1084,6 +1110,7 @@ impl SheetApp {
         revision: (u64, u64, u64),
         source_revisions: &[(u64, u64, u64)],
     ) -> R<()> {
+        result.check_domains()?;
         if !self.finish_pending_edit() {
             return Err("请先完成当前单元格编辑".into());
         }

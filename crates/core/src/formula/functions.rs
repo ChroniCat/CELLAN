@@ -3279,61 +3279,71 @@ pub(super) fn call_by_id_in(
 
         // ---------------- 统计
         FuncId::Average => r(|| {
-            let mut sum = super::ExcelSum::default();
-            let mut n = 0usize;
-            for a in args {
-                match a {
-                    Arg::Range { values, .. } => {
-                        for v in values.iter() {
-                            match v {
-                                FValue::Number(x) => {
-                                    sum.push(*x);
-                                    n += 1;
+            let visit = |add: &mut dyn FnMut(f64)| -> Result<(), ErrKind> {
+                for a in args {
+                    match a {
+                        Arg::Range { values, .. } => {
+                            for v in values.iter() {
+                                match v {
+                                    FValue::Number(x) => {
+                                        add(*x);
+                                    }
+                                    FValue::Error(e) => return Err(*e),
+                                    _ => {}
                                 }
-                                FValue::Error(e) => return Err(*e),
-                                _ => {}
                             }
                         }
-                    }
-                    Arg::Val(FValue::Array(arr)) => {
-                        for v in arr.data.iter() {
-                            match v {
-                                FValue::Number(x) => {
-                                    sum.push(*x);
-                                    n += 1;
+                        Arg::Val(FValue::Array(arr)) => {
+                            for v in arr.data.iter() {
+                                match v {
+                                    FValue::Number(x) => {
+                                        add(*x);
+                                    }
+                                    FValue::Error(e) => return Err(*e),
+                                    _ => {}
                                 }
-                                FValue::Error(e) => return Err(*e),
-                                _ => {}
                             }
                         }
+                        Arg::Val(v) => match v {
+                            FValue::Number(x) => {
+                                add(*x);
+                            }
+                            FValue::Bool(b) => {
+                                add(f64::from(*b));
+                            }
+                            FValue::Text(_) => {
+                                add(v.to_number()?);
+                            }
+                            FValue::Empty => {
+                                add(0.0);
+                            }
+                            FValue::Error(e) => return Err(*e),
+                            FValue::Lambda(_) => return Err(ErrKind::Value),
+                            FValue::Array(_) => unreachable!(),
+                        },
                     }
-                    Arg::Val(v) => match v {
-                        FValue::Number(x) => {
-                            sum.push(*x);
-                            n += 1;
-                        }
-                        FValue::Bool(b) => {
-                            sum.push(f64::from(*b));
-                            n += 1;
-                        }
-                        FValue::Text(_) => {
-                            sum.push(v.to_number()?);
-                            n += 1;
-                        }
-                        FValue::Empty => {
-                            sum.push(0.0);
-                            n += 1;
-                        }
-                        FValue::Error(e) => return Err(*e),
-                        FValue::Lambda(_) => return Err(ErrKind::Value),
-                        FValue::Array(_) => unreachable!(),
-                    },
                 }
-            }
+                Ok(())
+            };
+            let mut sum = super::ExcelSum::default();
+            let mut n = 0u64;
+            visit(&mut |v| {
+                sum.push(v);
+                n += 1;
+            })?;
             if n == 0 {
                 return Err(ErrKind::Div0);
             }
-            Ok(FValue::number(sum.finish() / n as f64))
+            let total = sum.finish();
+            let mean = if total.is_finite() {
+                total / n as f64
+            } else {
+                // Revisit the already evaluated arguments only on overflow.
+                let mut wide = crate::numeric_total::NumericTotal::new();
+                visit(&mut |v| wide.push(v))?;
+                wide.mean(n)
+            };
+            Ok(FValue::number(mean))
         }),
         FuncId::AverageA => r(|| {
             let mut sum = super::ExcelSum::default();
@@ -5301,11 +5311,11 @@ pub(super) fn call_by_id_in(
             // 使用代数消元闭式 `-(r*(pv+fv))*q^exp / (q^n - 1)`，避免 `p - interest` 在大利率下发生灾难性相消
             let q = 1.0 + rate;
             let exp = if t != 0.0 { per - 2.0 } else { per - 1.0 };
-            let p_n = q.powf(nper);
+            let (p_n, installments) = annuity_factors(rate, nper, 0.0);
             let principal = if p_n.is_infinite() {
                 -(rate * (pv_ + fv_)) * q.powf(exp - nper)
             } else {
-                -(rate * (pv_ + fv_)) * q.powf(exp) / (p_n - 1.0)
+                -(pv_ + fv_) * q.powf(exp) / installments
             };
             Ok(FValue::number(principal))
         }),
@@ -5448,12 +5458,27 @@ pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, t: f64) -> f64 {
+// Keep the growth factor and the accumulated installments separate:
+// 1 + rate can round to 1 even when the installments are substantial.
+fn annuity_factors(rate: f64, nper: f64, t: f64) -> (f64, f64) {
     if rate == 0.0 {
-        return -(pv + fv) / nper;
+        return (1.0, nper);
+    }
+    let due = 1.0 + rate * t;
+    if nper == 1.0 {
+        return (1.0 + rate, due);
+    }
+    if rate.abs() < 1e-4 {
+        let log = rate.ln_1p() * nper;
+        return (log.exp(), due * (log.exp_m1() / rate));
     }
     let p = (1.0 + rate).powf(nper);
-    -(rate * (pv * p + fv)) / ((1.0 + rate * t) * (p - 1.0))
+    (p, due * ((p - 1.0) / rate))
+}
+
+fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, t: f64) -> f64 {
+    let (p, installments) = annuity_factors(rate, nper, t);
+    -(pv * p + fv) / installments
 }
 
 pub(super) fn year_fraction_in(sys: DateSystem, start: f64, end: f64, basis: i32) -> Result<f64, ErrKind> {
@@ -5505,22 +5530,16 @@ pub(super) fn year_fraction_in(sys: DateSystem, start: f64, end: f64, basis: i32
 }
 
 fn fv(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {
-    if rate == 0.0 {
-        return -(pv + pmt_v * nper);
-    }
-    let p = (1.0 + rate).powf(nper);
-    -(pv * p + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate)
+    let (p, installments) = annuity_factors(rate, nper, t);
+    -(pv * p + pmt_v * installments)
 }
 
 fn pv(rate: f64, nper: f64, pmt_v: f64, fv: f64, t: f64) -> Result<f64, ErrKind> {
-    if rate == 0.0 {
-        return Ok(-(fv + pmt_v * nper));
-    }
-    let p = (1.0 + rate).powf(nper);
+    let (p, installments) = annuity_factors(rate, nper, t);
     if p == 0.0 {
         return Err(ErrKind::Div0);
     }
-    Ok(-(fv + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate) / p)
+    Ok(-(fv + pmt_v * installments) / p)
 }
 
 fn fv_after(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {

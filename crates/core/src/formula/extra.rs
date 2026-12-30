@@ -4,6 +4,7 @@
 use super::dist;
 mod bessel;
 mod binomial_inverse;
+mod regression;
 mod regex;
 use super::functions::{
     arg, current_date_system, date_to_serial_in, first_numbers, int_arg, num,
@@ -463,8 +464,7 @@ fn binom_pmf_safe(k: f64, n: f64, p: f64) -> f64 {
     if p == 1.0 {
         return if k == n { 1.0 } else { 0.0 };
     }
-    let ln_c = dist::gamma_ln(n + 1.0) - dist::gamma_ln(k + 1.0) - dist::gamma_ln(n - k + 1.0);
-    (ln_c + k * p.ln() + (n - k) * (1.0 - p).ln()).exp()
+    dist::binomial_mass(k, n, p)
 }
 
 /// Evaluate the short binomial tails directly. Working in log-odds form keeps
@@ -2707,8 +2707,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 (v2 / v1, (b.len() - 1) as f64, (a.len() - 1) as f64)
             };
-            let p = super::dist::f_sf(f, d1, d2);
-            Ok(FValue::number((2.0 * p).min(1.0)))
+            let upper = dist::f_sf(f, d1, d2);
+            let lower = dist::f_cdf(f, d1, d2);
+            if !upper.is_finite() || !lower.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(2.0 * upper.min(lower)))
         }),
         "CHISQ.TEST" | "CHITEST" => r(|| {
             let a0 = args.first().ok_or(ErrKind::Value)?;
@@ -3827,13 +3831,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "PERCENTOF" => r(|| {
             let sum_percentof = |a: &Arg| -> Result<f64, ErrKind> {
-                let mut total = 0.0;
+                let mut total = super::ExcelSum::default();
                 match a {
                     Arg::Range { values, .. } => {
                         for v in values.iter() {
                             match v {
                                 FValue::Error(_) => return Err(ErrKind::Num),
-                                FValue::Number(n) => total += *n,
+                                FValue::Number(n) => total.push(*n),
                                 _ => {}
                             }
                         }
@@ -3842,21 +3846,21 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         for v in arr.data.iter() {
                             match v {
                                 FValue::Error(_) => return Err(ErrKind::Num),
-                                FValue::Number(n) => total += *n,
+                                FValue::Number(n) => total.push(*n),
                                 _ => {}
                             }
                         }
                     }
                     Arg::Val(FValue::Error(_)) => return Err(ErrKind::Num),
                     Arg::Val(v) => match v {
-                        FValue::Number(n) => total += *n,
-                        FValue::Bool(b) => total += if *b { 1.0 } else { 0.0 },
-                        FValue::Text(_) => total += v.to_number()?,
+                        FValue::Number(n) => total.push(*n),
+                        FValue::Bool(b) => total.push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => total.push(v.to_number()?),
                         FValue::Empty => {}
                         _ => return Err(ErrKind::Value),
                     },
                 }
-                Ok(total)
+                Ok(total.finish())
             };
             let sub = sum_percentof(args.first().ok_or(ErrKind::Value)?)?;
             let all = sum_percentof(args.get(1).ok_or(ErrKind::Value)?)?;
@@ -3938,17 +3942,23 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             }
             let n = rows;
             let mut m = vec![vec![0.0; n]; n];
-            let mut norm_inf = 0.0f64;
+            // Scale each equation separately, then judge each pivot relative
+            // to its own column. A change of units must not change the rank.
+            let mut scales = vec![0.0_f64; n];
+            let mut column_max = vec![0.0_f64; n];
             for r in 0..n {
-                let mut row_sum = 0.0;
                 for c in 0..n {
                     let v = strict_num(&data[r * n + c])?;
+                    scales[r] = scales[r].max(v.abs());
                     m[r][c] = v;
-                    row_sum += v.abs();
                 }
-                norm_inf = norm_inf.max(row_sum);
+                if scales[r] != 0.0 {
+                    for c in 0..n {
+                        m[r][c] /= scales[r];
+                        column_max[c] = column_max[c].max(m[r][c].abs());
+                    }
+                }
             }
-            let tol = norm_inf * 1e-14;
             if name == "MDETERM" {
                 let mut det = 1.0;
                 for i in 0..n {
@@ -3958,14 +3968,14 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                             piv = r;
                         }
                     }
-                    if m[piv][i].abs() <= tol {
+                    if m[piv][i].abs() <= column_max[i] * 1e-14 {
                         return Ok(FValue::number(0.0));
                     }
                     if piv != i {
                         m.swap(piv, i);
                         det = -det;
                     }
-                    det *= m[i][i];
+                    det *= m[i][i] * scales[i];
                     let d = m[i][i];
                     for r in i + 1..n {
                         let f = m[r][i] / d;
@@ -3987,7 +3997,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         piv = r;
                     }
                 }
-                if m[piv][i].abs() <= tol {
+                if m[piv][i].abs() <= column_max[i] * 1e-14 {
                     return Err(ErrKind::Num);
                 }
                 m.swap(i, piv);
@@ -4010,7 +4020,9 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                     }
                 }
             }
-            let out: Vec<FValue> = inv.iter().flatten().map(|v| FValue::number(*v)).collect();
+            let out = inv.iter().flat_map(|row| {
+                row.iter().zip(&scales).map(|(v, scale)| FValue::number(v / scale))
+            }).collect();
             Ok(FValue::Array(Arc::new(super::value::Array::new(n, n, out))))
         }),
 
@@ -4563,19 +4575,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 0.0 || !n.is_finite() {
                 return Err(ErrKind::Num);
             }
-            let iv = super::functions::round_sig15(n).round() as u64;
-            let s = match kind {
-                1 => {
-                    if iv == 0 {
-                        "○".to_string()
-                    } else {
-                        format_cn_number(iv, false, false)
-                    }
-                }
-                2 => format_cn_number(iv, true, false),
-                3 => format_cn_digits(iv),
-                _ => return Err(ErrKind::Num),
-            };
+            let s = number_string(n, kind)?;
             Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)))
         }),
 
@@ -6794,6 +6794,46 @@ fn delimiter_equal_ci(left: &[u16], right: &[u16]) -> bool {
     text.next().is_none()
 }
 
+fn number_string(n: f64, kind: i64) -> Result<String, ErrKind> {
+    if !(1..=3).contains(&kind) {
+        return Err(ErrKind::Num);
+    }
+    let rounded = super::functions::round_sig15(n).round();
+    if rounded < 1e16 {
+        let iv = rounded as u64;
+        return Ok(match kind {
+            1 if iv == 0 => "○".to_string(),
+            3 => format_cn_digits(iv),
+            _ => format_cn_number(iv, kind == 2, false),
+        });
+    }
+    // Excel uses at most 15 significant decimal digits. Above 9999 兆
+    // the prefix is read digit by digit, without further magnitude units.
+    let scientific = format!("{n:.14e}");
+    let (head, exponent) = scientific.split_once('e').ok_or(ErrKind::Num)?;
+    let len = exponent.parse::<usize>().map_err(|_| ErrKind::Num)? + 1;
+    let mut digits = head.replace('.', "");
+    digits.extend(std::iter::repeat_n('0', len.saturating_sub(digits.len())));
+    let alphabet: Vec<_> = match kind {
+        1 => "零一二三四五六七八九",
+        2 => "零壹贰叁肆伍陆柒捌玖",
+        _ => "〇一二三四五六七八九",
+    }.chars().collect();
+    let (prefix, rest) = digits.split_at(if kind == 3 { digits.len() } else { digits.len() - 12 });
+    let mut out: String = prefix.bytes().map(|b| alphabet[(b-b'0') as usize]).collect();
+    if !rest.is_empty() {
+        out.push('兆');
+        let tail: u64 = rest.parse().map_err(|_| ErrKind::Num)?;
+        if tail != 0 {
+            if rest.starts_with('0') {
+                out.push('零');
+            }
+            out.push_str(&format_cn_number(tail, kind == 2, false));
+        }
+    }
+    Ok(out)
+}
+
 fn format_cn_digits(n: u64) -> String {
     const DIG: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
     n.to_string()
@@ -7006,8 +7046,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     }
     let p = k + usize::from(with_const);
     // A design with fewer observations than coefficients is rank deficient.
-    // Bound all four p² scratch blocks (XᵀX, augmented matrix, inverse) and
-    // the dominant inner loops of the normal equations and Gauss-Jordan pass.
+    // Bound scratch space and the leading O(np² + p³) work of the QR solve.
     if p > n {
         return Err(ErrKind::Num);
     }
@@ -7016,83 +7055,9 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     if square.saturating_mul(n.saturating_add(2 * p)) > MAX_OLS_WORK {
         return Err(ErrKind::Num);
     }
-    // 构建正规方程 X^T X 和 X^T y
-    let mut xtx = vec![0.0f64; square];
-    let mut xty = vec![0.0f64; p];
-    for i in 0..n {
-        let row = &xs_rows[i];
-        for a in 0..p {
-            let xa = if a < k { row[a] } else { 1.0 };
-            xty[a] += xa * ys[i];
-            for b in a..p {
-                let xb = if b < k { row[b] } else { 1.0 };
-                xtx[a * p + b] += xa * xb;
-            }
-        }
-    }
-    for a in 0..p {
-        for b in 0..a {
-            xtx[a * p + b] = xtx[b * p + a];
-        }
-    }
-    let mut xtx_norm = 0.0f64;
-    for i in 0..p {
-        let rs: f64 = (0..p).map(|j| xtx[i * p + j].abs()).sum();
-        xtx_norm = xtx_norm.max(rs);
-    }
-    let piv_tol = xtx_norm * 1e-15;
-    // Gauss-Jordan 求 (X^T X)^-1，同时求解 beta = (X^T X)^-1 X^T y
-    let mut aug = vec![0.0f64; 2 * square];
-    for i in 0..p {
-        for j in 0..p {
-            aug[i * 2 * p + j] = xtx[i * p + j];
-        }
-        aug[i * 2 * p + p + i] = 1.0;
-    }
-    for col in 0..p {
-        let mut piv = col;
-        let mut best = aug[col * 2 * p + col].abs();
-        for r in (col + 1)..p {
-            let v = aug[r * 2 * p + col].abs();
-            if v > best {
-                best = v;
-                piv = r;
-            }
-        }
-        if best <= piv_tol {
-            return Err(ErrKind::Num);
-        }
-        if piv != col {
-            for j in 0..(2 * p) {
-                aug.swap(col * 2 * p + j, piv * 2 * p + j);
-            }
-        }
-        let diag = aug[col * 2 * p + col];
-        for j in 0..(2 * p) {
-            aug[col * 2 * p + j] /= diag;
-        }
-        for r in 0..p {
-            if r == col {
-                continue;
-            }
-            let factor = aug[r * 2 * p + col];
-            if factor != 0.0 {
-                for j in 0..(2 * p) {
-                    aug[r * 2 * p + j] -= factor * aug[col * 2 * p + j];
-                }
-            }
-        }
-    }
-    let mut inv = vec![0.0f64; square];
-    let mut beta = vec![0.0f64; p];
-    for i in 0..p {
-        for j in 0..p {
-            inv[i * p + j] = aug[i * 2 * p + p + j];
-            beta[i] += inv[i * p + j] * xty[j];
-        }
-    }
-    let slopes = beta[..k].to_vec();
-    let intercept = if with_const { beta[k] } else { 0.0 };
+    let fit = regression::fit(ys, xs_rows, with_const, p, square)?;
+    let slopes = fit.slopes;
+    let intercept = fit.intercept;
     let y_mean = ys.iter().sum::<f64>() / n as f64;
     let mut ss_resid = 0.0f64;
     let mut ss_tot = 0.0f64;
@@ -7108,7 +7073,7 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
             ys[i].powi(2)
         };
     }
-    // 精确拟合时消除正规方程机器精度残差，避免 F 统计量落入伪有限大数
+    // 精确拟合时消除机器精度残差，避免 F 统计量落入伪有限大数
     if ss_tot > 0.0 && ss_resid <= 1e-26 * ss_tot {
         ss_resid = 0.0;
     }
@@ -7121,14 +7086,8 @@ fn ols_fit(ys: &[f64], xs_rows: &[Vec<f64>], k: usize, with_const: bool) -> Resu
     let df = n.saturating_sub(p) as f64;
     let mse = if df > 0.0 { ss_resid / df } else { 0.0 };
     let sey = mse.sqrt();
-    let se_slopes: Vec<f64> = (0..k)
-        .map(|j| (mse * inv[j * p + j].max(0.0)).sqrt())
-        .collect();
-    let se_intercept = if with_const {
-        (mse * inv[k * p + k].max(0.0)).sqrt()
-    } else {
-        0.0
-    };
+    let se_slopes = fit.slope_errors.iter().map(|x| sey * x).collect();
+    let se_intercept = sey * fit.intercept_error;
     let f_stat = if df > 0.0 && mse > 0.0 {
         (ss_reg / k as f64) / mse
     } else {

@@ -4772,15 +4772,15 @@ impl Filter {
             }
             let compiled = match *df {
                 DynamicFilter::AboveAverage | DynamicFilter::BelowAverage => {
-                    let mut sum = 0.0;
-                    let mut cnt = 0usize;
+                    let mut sum = crate::numeric_total::NumericTotal::new();
+                    let mut cnt = 0u64;
                     if let Some(cm) = col_merges.get(&col) {
                         for r in first..=r2 {
                             let (er, ec) = cm.resolve(r, col);
                             if let Value::Number(n) = sheet.value_ref(er, ec).as_ref()
                                 && n.is_finite()
                             {
-                                sum += *n;
+                                sum.push(*n);
                                 cnt += 1;
                             }
                         }
@@ -4790,12 +4790,12 @@ impl Filter {
                             if let Value::Number(n) = v.as_ref()
                                 && n.is_finite()
                             {
-                                sum += *n;
+                                sum.push(*n);
                                 cnt += 1;
                             }
                         }
                     }
-                    let avg = (cnt > 0).then_some(sum / cnt as f64);
+                    let avg = (cnt > 0).then(|| sum.mean(cnt));
                     if matches!(df, DynamicFilter::AboveAverage) {
                         CompiledDynamic::AboveAvg(avg)
                     } else {
