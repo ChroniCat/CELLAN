@@ -1,5 +1,8 @@
 app-bin ai_agent::turn::m5p2c_m::m5p2c_855_rebinding_a_failed_conversation_does_not_offer_a_stale_retry
 app-bin ai_agent::turn::m5p2c_m::m5p2c_899_report_failed_history_rotation_before_normal_completion
+app-bin ai_agent::turn::m5p2c_m_retry_ui::m5p2c_855_retry_card_never_sends_a_previous_workbooks_request
+app-bin ai_agent::turn::m5p2c_m_retry_ui::m5p2c_855_retry_card_restores_visible_text_only_after_returning_to_original_book
+app-bin ai_agent::turn::m5p2c_m_retry_ui::m5p2c_855_retry_card_reuses_only_the_valid_turn_and_preserves_new_images
 app-bin audit_store::m5p2c_m::m5p2c_828_readable_store_write_failure_warns_once_and_recovers
 app-bin backup_center::m5p2c_m::m5p2c_839_selection_and_snapshots_survive_an_older_catalog
 app-bin chart_view::m5p2c_m::m5p2c_1311_box_statistics_follow_each_category_after_overlay_refresh

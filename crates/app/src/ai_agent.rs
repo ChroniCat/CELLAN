@@ -807,7 +807,6 @@ pub struct AiState {
     pub(crate) attach_menu_open: bool,
     pub(crate) confirm_new_chat: bool,
     pub(crate) pending_turbo_confirm: Option<PendingTurboConfirm>,
-    pub(crate) last_quick_action_wire: Option<(String, String)>,
     pub(crate) persisted_exec_mode: AiExecutionMode,
     pub(crate) draft_mode_explicitly_set: bool,
     pub cfg: AiConfig,
@@ -1173,7 +1172,6 @@ impl Default for AiState {
             attach_menu_open: false,
             confirm_new_chat: false,
             pending_turbo_confirm: None,
-            last_quick_action_wire: None,
             persisted_exec_mode: cfg.execution_mode.persisted_mode(),
             draft_mode_explicitly_set: false,
             draft_cfg: cfg.clone(),
@@ -1754,7 +1752,6 @@ impl AiState {
         self.attach_menu_open = false;
         self.confirm_new_chat = false;
         self.pending_turbo_confirm = None;
-        self.last_quick_action_wire = None;
         self.clear_pending_images();
         self.bound_session_key = None;
         self.clear_render_caches();
@@ -3646,6 +3643,7 @@ impl SheetApp {
         let mut send_prompt: Option<(String, Option<String>)> = None;
         let mut steer_prompt: Option<String> = None;
         let mut retry_requested = false;
+        let mut restore_prompt: Option<String> = None;
         let mut compact_requested = false;
         let mut resume_rollout_path: Option<std::path::PathBuf> = None;
         if !self.ai.busy {
@@ -6255,6 +6253,7 @@ impl SheetApp {
 
                                 // 4b. 卡片式对话消息流
                                 let last_can_retry = self.can_retry_ai_round_ui();
+                                let can_restore = self.ai_session_matches_active_doc();
                                 let last_edited_idx = self
                                     .ai
                                     .messages
@@ -6599,6 +6598,7 @@ impl SheetApp {
                                                 }
                                                 (
                                                     can_retry,
+                                                    can_restore,
                                                     can_undo,
                                                     has_prior_edits,
                                                     avail_msg_w.to_bits(),
@@ -6631,7 +6631,6 @@ impl SheetApp {
                                                 confirmation_label,
                                                 status_hint,
                                                 runtime_sandbox_running,
-                                                last_quick_action_wire,
                                                 ..
                                             } = &mut *self.ai;
                                             let msg = &messages[idx];
@@ -7247,13 +7246,14 @@ impl SheetApp {
                                                         }
                                                     }
 
-                                                    // d) 错误提示内嵌卡片（含内联「重试」按钮）
-                                                    let inline_retry_fallback = if msg
+                                                    // 失去原回合读取依据后只能取回界面文字。
+                                                    // 不能替用户把新选区、草稿图片或附件发给旧请求。
+                                                    let draft_source = if msg
                                                         .error
                                                         .is_some()
                                                         && is_last
                                                         && !ai_busy
-                                                        && !can_retry
+                                                        && !can_retry && can_restore
                                                     {
                                                         messages[..idx]
                                                             .iter()
@@ -7262,15 +7262,15 @@ impl SheetApp {
                                                                 m.role == AiRole::User
                                                                     && !m.content.trim().is_empty()
                                                             })
-                                                            .map(|m| m.content.clone())
+                                                            .map(|m| m.content.as_str())
                                                     } else {
                                                         None
                                                     };
-                                                    let error_has_inline_retry = msg
+                                                    let error_has_action = msg
                                                         .error
                                                         .is_some()
                                                         && (can_retry
-                                                            || inline_retry_fallback.is_some());
+                                                            || draft_source.is_some());
                                                     if let Some(err) = msg.error.as_deref() {
                                                         let (err_summary, err_details) =
                                                             split_ai_error(err);
@@ -7395,41 +7395,31 @@ impl SheetApp {
                                                                             });
                                                                     }
                                                                 }
-                                                                if error_has_inline_retry {
+                                                                if error_has_action {
                                                                     ui.horizontal(|ui| {
-                                                                        let tip = if can_retry {
-                                                                            "从失败的模型回合继续，保留已执行的编辑"
+                                                                        let (label, tip) = if can_retry {
+                                                                            (
+                                                                                crate::i18n::pick("重试", "Retry"),
+                                                                                crate::i18n::pick("从失败的模型回合继续，保留已执行的编辑", "Continue the failed turn and keep previous edits"),
+                                                                            )
                                                                         } else {
-                                                                            "重新发送上一条请求"
+                                                                            (
+                                                                                crate::i18n::pick("带回草稿", "Add to Draft"),
+                                                                                crate::i18n::pick("将上次提问附加到草稿，核对选区和附件后再发送", "Append the previous question to the draft. Check the selection and attachments before sending."),
+                                                                            )
                                                                         };
                                                                         if ai_micro_action(
                                                                             ui,
-                                                                            egui::Id::new((
-                                                                                "ai_err_retry_act",
-                                                                                idx,
-                                                                            )),
+                                                                            egui::Id::new(("ai_err_retry_act", idx)),
                                                                             Icon::Refresh,
-                                                                            "重试",
+                                                                            label,
                                                                             true,
                                                                             tip,
-                                                                        )
-                                                                        .clicked()
-                                                                        {
+                                                                        ).clicked() {
                                                                             if can_retry {
-                                                                                retry_requested =
-                                                                                    true;
-                                                                            } else if let Some(
-                                                                                prev,
-                                                                            ) =
-                                                                                inline_retry_fallback
-                                                                                    .clone()
-                                                                            {
-                                                                                let wire = last_quick_action_wire
-                                                                                    .as_ref()
-                                                                                    .filter(|(disp, _)| disp == &prev)
-                                                                                    .map(|(_, w)| w.clone());
-                                                                                send_prompt =
-                                                                                    Some((prev, wire));
+                                                                                retry_requested = true;
+                                                                            } else {
+                                                                                restore_prompt = draft_source.map(str::to_owned);
                                                                             }
                                                                         }
                                                                     });
@@ -7624,7 +7614,7 @@ impl SheetApp {
                                                 let can_copy = !msg.content.is_empty()
                                                     && !(is_last && ai_busy);
                                                 let show_footer_retry =
-                                                    can_retry && !error_has_inline_retry;
+                                                    can_retry && !error_has_action;
                                                 if can_copy
                                                     || show_footer_retry
                                                     || can_undo
@@ -8114,7 +8104,19 @@ impl SheetApp {
         } else if let Some(approved) = tool_approval {
             self.answer_ai_confirmation(approved, ctx);
         }
-        if retry_requested {
+        if let Some(prompt) = restore_prompt {
+            if !self.ai.busy && self.ai_session_matches_active_doc() {
+                if !self.ai.draft.is_empty() && !self.ai.draft.ends_with('\n') {
+                    self.ai.draft.push('\n');
+                }
+                self.ai.draft.push_str(&prompt);
+                self.ai.request_input_focus = true;
+                self.ai.status_hint = crate::i18n::pick(
+                    "提问已带回草稿，请核对当前工作表、选区和附件后发送。",
+                    "Question added to the draft. Check the sheet, selection and attachments before sending.",
+                ).to_owned();
+            }
+        } else if retry_requested {
             self.retry_failed_ai_round();
         } else if let Some(steer_msg) = steer_prompt {
             self.steer_ai_turn(steer_msg);
