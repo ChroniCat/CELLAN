@@ -2628,6 +2628,7 @@ impl DocumentTasks {
                 }
             } else if let Some(ctx) = audit_ctx
                 && !target.extension().is_some_and(|ext|["xlsb","et","ett"].iter().any(|fmt|ext.eq_ignore_ascii_case(fmt))) {
+                sheetcore::xlsx::prepare_manual_spills_for_save(&mut snapshot);
                 let now_ms = sheetcore::revision::now_ms();
                 let mut precomputed_cur_state_hash: Option<String> = None;
                 // 显式开启审计：仅当用户在工作簿上主动开启（`ctx.auto_enable`）且无损坏/严格剥离异常时，

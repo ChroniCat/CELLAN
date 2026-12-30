@@ -3191,6 +3191,10 @@ impl AuditLog {
         if let Some(si) = sheet.audit_sheet_idx {
             return Some(si);
         }
+        // Current logs bind sheet slots on load/save. A new sheet with a reused name has no slot.
+        if !self.live_sheet_slots.is_empty() {
+            return None;
+        }
         let cand = self.resolve_sheet_slot_by_name(&sheet.name)?;
         if wb
             .sheets
@@ -8349,3 +8353,6 @@ mod m3x_h_authors {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;
