@@ -373,10 +373,10 @@ pub(crate) fn build_batch_plan(
         let eff_base = effective_page_setup(wb, si);
         let setup = config.apply_to_setup(&eff_base);
         let layout = paginate(sh, &setup);
-        let sheet_total = layout.pages.len();
         let page_indices = if config.batch_scope == BatchScope::ActiveSheet
             && !config.batch_page_range.trim().is_empty()
         {
+            let sheet_total = layout.total_pages();
             let parsed = parse_page_ranges(&config.batch_page_range, sheet_total);
             if parsed.is_empty() {
                 return Err(if en {
@@ -393,7 +393,7 @@ pub(crate) fn build_batch_plan(
             }
             parsed
         } else {
-            (0..sheet_total).collect()
+            (0..layout.pages.len()).collect()
         };
 
         let include_comments = (config.batch_scope == BatchScope::WholeWorkbook
@@ -401,7 +401,7 @@ pub(crate) fn build_batch_plan(
             && setup.print_comments == 1
             && (!sh.notes.is_empty() || !sh.threads.is_empty());
         let comment_summary_count = if include_comments {
-            comment_summary_pages(wb, si, &layout).len()
+            layout.total_pages() - layout.pages.len()
         } else {
             0
         };

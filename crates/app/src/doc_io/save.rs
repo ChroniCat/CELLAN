@@ -185,7 +185,9 @@ fn answer_requested_save(host: &mut impl DocIoHost, clock: u64, watermark_seq: O
             && c.wb.dirty
             && c.tasks.saving.is_none()
             && clock >= need_clock
-            && watermark_seq.map_or(need_wm == 0, |seq| seq >= need_wm);
+            && watermark_seq.unwrap_or(0) >= need_wm.max(
+                c.net.as_ref().map_or(0, |n| n.requested_save_watermark()),
+            );
         if !answered {
             return;
         }
@@ -222,7 +224,7 @@ pub(crate) fn receive_host_save_with_watermark(
         && c.doc.collab.joined_doc
         && c.wb.path.is_none();
     let remote_request = remote_guest && was_waiting;
-    let peer_covered = c.doc.collab.peer.as_ref().is_some_and(|p| p.clock <= clock);
+    let peer_covered = c.doc.collab.required_save_clock().is_some_and(|required| required <= clock);
     let receipt_base_ok = wm_ok
         && c.tasks.saving.is_none()
         && c.wb.biff8_row_ops.is_empty()
@@ -2286,6 +2288,17 @@ const SEPARATE_COPY: &str = "副本已另存。工作簿或协作状态已变化
 /// Poll each save against the workbook that owns its channel, even off-screen.
 pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
     host.poll_history_warnings();
+    // Close and mandatory update handle their own timeout and retry prompts.
+    {
+        let (c, _) = host.io_mut();
+        if !c.workspace.save_all_before_exit && c.workspace.tab_close_confirm.is_none()
+            && c.workspace.pending_tab_closes.is_empty()
+        {
+            crate::mandatory_update::expire_unconfirmed_saves(
+                *c.doc_uid, &mut c.doc.collab, &mut c.workspace.tabs, c.status,
+            );
+        }
+    }
     if host.io_ref().0.tasks.saving.is_some()
         && !host.io_ref().0.doc.calc.pending_dep_updates.is_empty()
     {

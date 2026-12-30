@@ -519,12 +519,10 @@ impl SheetApp {
         }
         if self.dialogs.page_setup.print_range == 2 {
             let eff_page = sheetcore::print::effective_page_setup(&self.wb, self.sheet_idx);
-            let total = self.cached_page_setup_layout(&eff_page).pages.len().max(1) as u32;
-            self.dialogs.page_setup.print_to = self
-                .dialogs
-                .page_setup
-                .print_to
-                .clamp(self.dialogs.page_setup.print_from.max(1), total);
+            let total = self.cached_page_setup_layout(&eff_page).total_pages().max(1) as u32;
+            let ps = &mut self.dialogs.page_setup;
+            ps.print_from = ps.print_from.clamp(1, total);
+            ps.print_to = ps.print_to.clamp(ps.print_from, total);
         }
     }
 
@@ -744,7 +742,7 @@ impl SheetApp {
         let used_bounds = self.wb.sheet(self.sheet_idx).used_bounds();
         let hctx = make_header_ctx(&self.wb, self.sheet_idx);
         let layout = self.cached_page_setup_draft_layout();
-        let total_pages = layout.pages.len().max(1) as u32;
+        let total_pages = layout.total_pages().max(1) as u32;
         let eff_scale_pct = (layout.scale * 100.0).round();
         let (print_w_mm, print_h_mm) = {
             let (pw_pt, ph_pt) = layout.printable;

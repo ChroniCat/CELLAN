@@ -1039,6 +1039,11 @@ impl PartialEq for Series {
 }
 
 impl Series {
+    /// The denominator for pie slices and the total of one doughnut ring.
+    pub fn slice_total(&self) -> f64 {
+        self.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum()
+    }
+
     pub fn effective_kind(&self, chart_kind: ChartKind) -> ChartKind {
         match self.kind.filter(|kind| *kind != ChartKind::Combo).unwrap_or(chart_kind) {
             ChartKind::Combo if self.secondary => ChartKind::Line,
@@ -2129,6 +2134,13 @@ impl Chart {
                 (nr1, nc1, nr2, nc2)
             }
         }
+    }
+
+    /// Keep source indices for colours, references and labels. A pie has a
+    /// single plot series. Doughnut rings run from the inside out.
+    pub fn visible_plot_series(&self) -> impl Iterator<Item = (usize, &Series)> {
+        let limit = if self.kind == ChartKind::Pie { 1 } else { self.series.len() };
+        self.series.iter().enumerate().filter(|(_, s)| !s.hidden).take(limit)
     }
 
     /// 是否有任何可见系列挂在次坐标轴上

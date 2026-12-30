@@ -6,14 +6,14 @@
 //! - 零豆腐块多字体回退链 PDF（自动加载 Windows `.ttc` CJK 字体 + 整簿侧边栏 `/Outlines` 书签目录）；
 //! - 150 / 300 DPI 高清 PNG 出版图导出 + 可视化左/中/右三区页眉页脚设计器 + 水印工作室。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use sheetcore::page::{PageSetup, PAPER_SIZES};
 use sheetcore::print::{
-    comment_summary_pages, header_parts_with_ctx, page_ops_with, paginate_regions, parse_page_ranges,
+    header_parts_with_ctx, page_ops_with, paginate_regions, parse_page_ranges,
     HeaderContext, Layout, Out, PdfFontPack,
 };
 
@@ -477,6 +477,7 @@ pub(crate) fn paint_out_on_egui(
     // 4. 真实图片（按内容指纹有界 LRU 缓存 TextureHandle + 解码图像，完整还原裁剪比例、翻转与顺时针旋转角度）
     for (idx, (x, y, w, h, name, bytes, _ext)) in ops.images.iter().enumerate() {
         let sheetcore::print::PrintImageTransform {
+            clip,
             crop,
             rot_deg,
             flip_h,
@@ -486,6 +487,10 @@ pub(crate) fn paint_out_on_egui(
             .get(idx)
             .copied()
             .unwrap_or_default();
+        let p = match clip {
+            Some([x, y, w, h]) => p.with_clip_rect(Rect::from_min_max(to_xy(x, y + h), to_xy(x + w, y))),
+            None => p.clone(),
+        };
         let key = format!("print_img:{name}:{}", bytes.len());
         let dest = Rect::from_min_max(to_xy(*x, *y + *h), to_xy(*x + *w, *y));
         if let Some(tex) = textures.get_or_load(ctx, &key, bytes) {
@@ -871,9 +876,8 @@ struct NativePrintPageStream<'a> {
     plans: Vec<SheetPrintPlan>,
     plan_idx: usize,
     page_cursor: usize,
-    comments_emitted: bool,
     renderer: Option<sheetcore::print::SheetPageRenderer<'a>>,
-    pending_comments: VecDeque<(native_print::PrintPageSpec, Out)>,
+    pending_comments: std::ops::Range<usize>,
 }
 
 impl<'a> NativePrintPageStream<'a> {
@@ -883,9 +887,8 @@ impl<'a> NativePrintPageStream<'a> {
             plans,
             plan_idx: 0,
             page_cursor: 0,
-            comments_emitted: false,
             renderer: None,
-            pending_comments: VecDeque::new(),
+            pending_comments: 0..0,
         }
     }
 }
@@ -895,16 +898,17 @@ impl<'a> Iterator for NativePrintPageStream<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some((spec, out)) = self.pending_comments.pop_front() {
-                return Some(Ok(native_print::StreamingPage {
-                    spec,
-                    out: native_print::PageOut::Owned(out),
-                }));
-            }
             let plan = self.plans.get(self.plan_idx)?;
-            if self.page_cursor < plan.page_indices.len() {
-                let pi = plan.page_indices[self.page_cursor];
+            let next = if let Some(&pi) = plan.page_indices.get(self.page_cursor) {
                 self.page_cursor += 1;
+                if self.page_cursor == plan.page_indices.len() && plan.include_comment_summary {
+                    self.pending_comments = plan.layout.pages.len()..plan.layout.total_pages();
+                }
+                Some(pi)
+            } else {
+                self.pending_comments.next()
+            };
+            if let Some(pi) = next {
                 let sheet_idx = plan.sheet_idx;
                 let renderer = self
                     .renderer
@@ -915,24 +919,9 @@ impl<'a> Iterator for NativePrintPageStream<'a> {
                     out: native_print::PageOut::Owned(out),
                 }));
             }
-            // 本表常规页渲染完毕，立即释放整表渲染器（CfStats/Calc 等）
             self.renderer = None;
-            if plan.include_comment_summary && !self.comments_emitted {
-                self.comments_emitted = true;
-                let spec = plan.spec;
-                for cp in comment_summary_pages(self.wb, plan.sheet_idx, &plan.layout) {
-                    self.pending_comments.push_back((spec, cp));
-                }
-                if let Some((spec, out)) = self.pending_comments.pop_front() {
-                    return Some(Ok(native_print::StreamingPage {
-                        spec,
-                        out: native_print::PageOut::Owned(out),
-                    }));
-                }
-            }
             self.plan_idx += 1;
             self.page_cursor = 0;
-            self.comments_emitted = false;
         }
     }
 }
@@ -977,7 +966,7 @@ fn build_native_print_plan(
         let layout = paginate_regions(sh, &eff_base, if scope == 2 { regions } else { &[] });
         let setup = layout.setup();
         let (pw, ph) = layout.page_size;
-        let page_list = if scope == 1 {
+        let page_list = if scope == 1 || print_range == 0 {
             (0..layout.pages.len()).collect::<Vec<_>>()
         } else {
             selected_page_indices(
@@ -986,11 +975,11 @@ fn build_native_print_plan(
                 print_from,
                 print_to,
                 range_text,
-                layout.pages.len(),
+                layout.total_pages(),
             )
         };
         if scope != 1 && print_range == 2 && page_list.is_empty() {
-            let total_pages = layout.pages.len().max(1);
+            let total_pages = layout.total_pages().max(1);
             return Err(if en {
                 let unit = if total_pages == 1 { "page" } else { "pages" };
                 format!(
@@ -1001,11 +990,7 @@ fn build_native_print_plan(
             });
         }
         let include_comment_summary = scope == 1 || print_range == 0;
-        let has_any_pages = !page_list.is_empty()
-            || (include_comment_summary
-                && setup.print_comments == 1
-                && (!sh.notes.is_empty() || !sh.threads.is_empty()));
-        if !has_any_pages {
+        if page_list.is_empty() {
             continue;
         }
         let spec = native_print::PrintPageSpec {
@@ -1059,8 +1044,12 @@ pub(crate) fn sheet_print_objects_fingerprint(sheet: &sheetcore::Sheet) -> u64 {
         tb.from.hash(&mut h);
         tb.to.hash(&mut h);
     }
-    sheet.notes.len().hash(&mut h);
-    sheet.threads.len().hash(&mut h);
+    sheet.notes.revision().hash(&mut h);
+    sheet.threads.revision().hash(&mut h);
+    for d in &sheet.display_shapes {
+        d.from.hash(&mut h);
+        d.to.hash(&mut h);
+    }
     sheet.sparklines.len().hash(&mut h);
     sheet.cf.blocks.len().hash(&mut h);
     sheet.rich.len().hash(&mut h);
@@ -1239,7 +1228,7 @@ impl SheetApp {
             .unwrap()
             .layout
             .clone();
-        let total = layout.pages.len().max(1);
+        let total = layout.total_pages().max(1);
         let page_no = req_page.min(total - 1);
         let ops = self.cached_preview_page_ops(&layout, page_no);
         (layout, ops, total)
@@ -1597,8 +1586,7 @@ impl SheetApp {
         let regions = self.print_regions();
         let eff_pdf_page = sheetcore::print::effective_page_setup(&wb_snap, si);
         let total = paginate_regions(&wb_snap.sheets[si], &eff_pdf_page, &regions)
-            .pages
-            .len()
+            .total_pages()
             .max(1);
         let indices = if self.dialogs.page_setup.print_range == 0 {
             None
@@ -1731,7 +1719,7 @@ impl SheetApp {
             .as_ref()
             .filter(|c| c.key == cache_key)
             .and_then(|c| {
-                let pi = req_page.min(c.layout.pages.len().saturating_sub(1));
+                let pi = req_page.min(c.layout.total_pages().saturating_sub(1));
                 c.page_ops
                     .get(&pi)
                     .map(|(_, out)| (c.layout.page_size, out.clone()))
@@ -4551,6 +4539,9 @@ impl SheetApp {
         }
     }
 }
+
+#[cfg(test)]
+mod m4_19;
 
 #[cfg(test)]
 mod calculation_readiness_tests;

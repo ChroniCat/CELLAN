@@ -5392,6 +5392,7 @@ pub(crate) struct NativeIntroEpoch {
 pub(crate) struct GuestTakeover {
     // Retain only one verified shared-file baseline, with CoW cell and style pages.
     pub(crate) saved: Vec<sheetcore::Sheet>,
+    pub(crate) saved_settings: Option<sheetcore::cell_shift_patch::TakeoverSettings>,
     pub(crate) intro: Vec<NetEvent>,
     // Extra staging for a full replacement that would otherwise clear local
     // content before its native-image lineage had arrived. Never cross sockets.
@@ -5418,6 +5419,7 @@ impl GuestTakeover {
         // Never transfer queued events between connections.
         Self {
             saved: std::mem::take(&mut self.saved),
+            saved_settings: self.saved_settings.take(),
             replacing_connection: true,
             local_metadata: AtomicBool::new(*self.local_metadata.get_mut()),
             intro: Vec::new(),
@@ -5470,6 +5472,9 @@ pub struct Net {
     unconfirmed_styles: Arc<AtomicU64>,
     last_watermark_seq: Arc<AtomicU64>,
     min_saved_watermark: Arc<AtomicU64>,
+    // Frozen at Ctrl+S. Only intervening remote operations move this floor,
+    // not our subsequent edits, which belong to the next save.
+    requested_watermark: Arc<AtomicU64>,
     acked_op_ts: Arc<AtomicU64>,
     connected_room_id: Arc<Mutex<String>>,
     connected_doc_title: Arc<Mutex<String>>,
@@ -11617,10 +11622,18 @@ impl Net {
         self.min_saved_watermark.load(Ordering::Acquire)
     }
 
+    pub(crate) fn requested_save_watermark(&self) -> u64 {
+        self.requested_watermark.load(Ordering::Acquire)
+    }
+
     /// 客户端请求宿主代为将权威合并状态写入共享原文件
     pub fn request_save(&self) {
         if self.hosting {
             return;
+        }
+        {
+            let _room = lock_unpoison(&self.connected_room_id);
+            self.requested_watermark.store(self.needed_save_watermark(), Ordering::Release);
         }
         let msg = Msg::SaveReq { site: self.site };
         if let Ok(s) = serde_json::to_string(&msg) {
@@ -17805,7 +17818,9 @@ fn host_initialized(
                                     .unwrap()
                                     .record_merge(sheet, (r1, c1, r2, c2), on);
                                 let struct_rev = structs.lock().unwrap_or_else(|e| e.into_inner()).len();
-                                queue_room_change(&cmd, &roster, Some(conn_site), RoomChange::Message(Msg::MergeOp {
+                                // Include the author: a concurrent intersecting merge may
+                                // have displaced its optimistic result before this turn.
+                                queue_room_change(&cmd, &roster, None, RoomChange::Message(Msg::MergeOp {
                                     site: conn_site,
                                     sheet,
                                     ts,
@@ -18671,6 +18686,7 @@ fn host_initialized(
         unconfirmed_styles: Default::default(),
         last_watermark_seq: Default::default(),
         min_saved_watermark: Default::default(),
+        requested_watermark: Default::default(),
         acked_op_ts: Default::default(),
         connected_room_id: Default::default(),
         connected_doc_title: Default::default(),
@@ -19426,6 +19442,8 @@ fn join_session_with_preauth_timeout(
     let last_wm_for_reader = last_watermark_seq.clone();
     let min_saved_watermark = Arc::new(AtomicU64::new(0));
     let min_saved_wm_for_reader = min_saved_watermark.clone();
+    let requested_watermark = Arc::new(AtomicU64::new(0));
+    let requested_for_reader = requested_watermark.clone();
     let acked_op_ts = Arc::new(AtomicU64::new(0));
     let acked_op_ts_for_reader = acked_op_ts.clone();
     let acked_op_ts_for_writer = acked_op_ts.clone();
@@ -19955,7 +19973,12 @@ fn join_session_with_preauth_timeout(
                     let mut min = min_saved_wm_for_reader.load(Ordering::Acquire);
                     let was_unconfirmed = min > last;
                     if unrelated && min > last {
-                        min = min.saturating_add(seq.saturating_sub(last));
+                        let advance = seq.saturating_sub(last);
+                        min = min.saturating_add(advance);
+                        let requested = requested_for_reader.load(Ordering::Acquire);
+                        if requested > last {
+                            requested_for_reader.store(requested.saturating_add(advance), Ordering::Release);
+                        }
                     }
                     if committed {
                         min = min.max(seq);
@@ -20523,7 +20546,9 @@ fn join_session_with_preauth_timeout(
                                     }
                                 }
                             } else if !ops.is_empty() {
-                                // Live cell batches also use nonterminal SnapshotChunk frames.
+                                // A live batch, like Op/Ops, precedes its own room watermark.
+                                // It cannot acknowledge our pending layout/metadata edit.
+                                unrelated_change = true;
                                 let _ = evt_tx.send(NetEvent::Ops(ops));
                             }
                         }
@@ -20859,21 +20884,23 @@ fn join_session_with_preauth_timeout(
                             unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
-                            } else {
-                                let _ = evt_tx.send(NetEvent::AxisStyles {
-                                    site: author,
-                                    sheet,
-                                    patch,
-                                    snapshot: false,
-                                });
                             }
+                            // Acknowledgement settles delivery. Replay even our own
+                            // patch in room order, just as we do for individual cells.
+                            let _ = evt_tx.send(NetEvent::AxisStyles {
+                                site: author,
+                                sheet,
+                                patch,
+                                snapshot: false,
+                            });
                         }
                         Msg::AxisStyleSpanOp { site: author, sheet, patch, .. } => {
                             if !axis_spans { break; }
                             unrelated_change |= !in_initial_snapshot && author != site;
                             if author == site {
                                 confirm_guest_style(&pending_exit, &acked_op_ts_for_reader, &unconfirmed_styles_for_reader);
-                            } else if patch.is_within_limits() {
+                            }
+                            if patch.is_within_limits() {
                                 let _ = evt_tx.send(NetEvent::AxisStyleSpans {
                                     site: author,
                                     sheet,
@@ -21570,6 +21597,7 @@ fn join_session_with_preauth_timeout(
         unconfirmed_styles,
         last_watermark_seq,
         min_saved_watermark,
+        requested_watermark,
         acked_op_ts,
         connected_room_id,
         connected_doc_title,

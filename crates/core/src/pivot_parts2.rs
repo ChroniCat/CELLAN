@@ -898,6 +898,9 @@ pub(crate) fn build_table_xml_from_cache(
                 positions[index] = position;
             }
             item_positions.insert(i, positions);
+            // Cache items keep the first live spelling; the saved exclusion
+            // can have a spelling no longer found anywhere in the column.
+            let excluded: crate::pivot::MemberSelection<'_> = hidden_set.iter().copied().collect();
             let mut items_xml = String::new();
             for k_idx in ordered_indices {
                 let s = &items[k_idx];
@@ -915,7 +918,7 @@ pub(crate) fn build_table_xml_from_cache(
                     caption
                 };
                 let folded = if group.map_or_else(|| member_is_selected(s, &closed), |g| g.hidden(k_idx, &closed)) { r#" sd="0""# } else { "" };
-                if group.map_or_else(|| member_is_selected(s, &hidden_set), |g| g.hidden(k_idx, &hidden_set)) {
+                if group.map_or_else(|| excluded.contains(s), |g| g.hidden(k_idx, &hidden_set)) {
                     let _ = write!(items_xml, "<item{caption}{folded} h=\"1\" x=\"{k_idx}\"/>");
                 } else {
                     let _ = write!(items_xml, "<item{caption}{folded} x=\"{k_idx}\"/>");

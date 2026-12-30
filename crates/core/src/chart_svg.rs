@@ -151,12 +151,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
         bottom -= 18.0;
     }
 
-    let vis_series: Vec<(usize, &Series)> = chart
-        .series
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.hidden)
-        .collect();
+    let vis_series: Vec<_> = chart.visible_plot_series().collect();
 
     // 图例（支持全部图型与 t/b/l/r 四个方位）
     let mut left_extra = 0.0f32;
@@ -322,7 +317,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
 
     match chart.kind {
         ChartKind::Pie | ChartKind::Doughnut => {
-            render_pie_svg(&mut out, chart, px0, py0, pw, ph, sys);
+            render_pie_svg(&mut out, chart, &vis_series, px0, py0, pw, ph, sys);
         }
         ChartKind::Treemap => {
             if let Some((_, s)) = vis_series.first() {
@@ -1168,7 +1163,6 @@ fn render_cartesian_svg(
         .collect();
     let mut pos_acc = vec![0.0f64; n];
     let mut neg_acc = vec![0.0f64; n];
-    let zero_y = py0 + ph * (1.0 - sc1.zero_norm());
 
     let caps = chart_label_capabilities(chart);
     let has_lbl = chart_has_visible_data_labels(chart);
@@ -1183,6 +1177,7 @@ fn render_cartesian_svg(
         let ser_name = svg_ser_name(s, si);
         let val_fmt = svg_val_fmt(chart, s, &y_ax.num_fmt);
         let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
+        let zero_y = py0 + ph * (1.0 - sc.zero_norm());
         if matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100) {
             let mut raw_xy: Vec<(f64, f64)> = Vec::with_capacity(n.min(4096));
             let mut label_pts: Vec<(usize, f32, f32, f64)> = Vec::new();
@@ -1580,192 +1575,195 @@ fn render_scatter_bubble_svg(
 fn render_pie_svg(
     out: &mut String,
     chart: &Chart,
+    rings: &[(usize, &Series)],
     px0: f32,
     py0: f32,
     pw: f32,
     ph: f32,
     sys: DateSystem,
 ) {
-    let Some(s) = chart.series.first() else {
-        return;
-    };
     let th = theme_spec(chart.style.theme);
-    let total: f64 = s
-        .vals
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .sum();
-    if total <= 0.0 {
-        return;
-    }
     let cx = px0 + pw * 0.5;
     let cy = py0 + ph * 0.5;
-    let caps = chart_label_capabilities(chart);
-    let any_label = chart_has_visible_data_labels(chart);
-    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let show_callout = pie_labels_use_callout(chart);
-    let inside_slice = any_label && !show_callout;
-    let radius = pw.min(ph) * if show_callout { 0.34 } else { 0.40 };
-    let inner = if chart.kind == ChartKind::Doughnut {
-        radius * (chart.style.hole_size.clamp(10, 88) as f32 / 100.0)
+    let outer = pw.min(ph) * if show_callout { 0.34 } else { 0.40 };
+    let hole = if chart.kind == ChartKind::Doughnut {
+        outer * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0)
     } else {
         0.0
     };
+    let thickness = (outer - hole) / rings.len().max(1) as f32;
+    let caps = chart_label_capabilities(chart);
+    let any_label = chart_has_visible_data_labels(chart);
+    let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
+    let inside_slice = any_label && !show_callout;
     let raw_y_fmt = chart.effective_y_axis().num_fmt;
-    let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
-    let ser_name = svg_ser_name(s, 0);
-    let mut start = -std::f32::consts::FRAC_PI_2
-        + (chart.style.first_slice_ang as f32).to_radians();
-    let mut callout_inputs = Vec::new();
-    let mut inside_labels: Vec<(f32, f32, String, &'static str)> = Vec::new();
-    for (i, &v) in s.vals.iter().enumerate() {
-        if !v.is_finite() || v <= 0.0 {
+    for (ri, &(si, s)) in rings.iter().enumerate() {
+        let total = s.slice_total();
+        if total <= 0.0 {
             continue;
         }
-        let sweep = (v / total) as f32 * std::f32::consts::TAU;
-        let end = start + sweep.min(std::f32::consts::TAU - 0.001);
-        let mid = start + sweep * 0.5;
-        let exp_off = radius * (chart.style.pie_explosion as f32 / 100.0) * 0.35;
-        let ox = cx + exp_off * mid.cos();
-        let oy = cy + exp_off * mid.sin();
-        let large = if sweep > std::f32::consts::PI { 1 } else { 0 };
-        let col_rgb = th.palette[i % th.palette.len()];
-        let col = hex(col_rgb);
-        if inner <= 0.5 {
-            let x1 = ox + radius * start.cos();
-            let y1 = oy + radius * start.sin();
-            let x2 = ox + radius * end.cos();
-            let y2 = oy + radius * end.sin();
-            let _ = writeln!(
-                out,
-                "<path d=\"M {ox:.1} {oy:.1} L {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large} 1 {x2:.1} {y2:.1} Z\" fill=\"{col}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
-                hex(th.bg)
-            );
-        } else {
-            let x1 = ox + radius * start.cos();
-            let y1 = oy + radius * start.sin();
-            let x2 = ox + radius * end.cos();
-            let y2 = oy + radius * end.sin();
-            let ix1 = ox + inner * end.cos();
-            let iy1 = oy + inner * end.sin();
-            let ix2 = ox + inner * start.cos();
-            let iy2 = oy + inner * start.sin();
-            let _ = writeln!(
-                out,
-                "<path d=\"M {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large} 1 {x2:.1} {y2:.1} L {ix1:.1} {iy1:.1} A {inner:.1} {inner:.1} 0 {large} 0 {ix2:.1} {iy2:.1} Z\" fill=\"{col}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
-                hex(th.bg)
-            );
-        }
-        if any_label {
-            let cat_s = s
-                .cats
-                .get(i)
-                .filter(|c| !c.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("项 {}", i + 1));
-            let val_s = format_chart_number(v, val_fmt, sys);
-            let pct_s = format_percent(v / total);
-            let lbl = compose_data_label(
-                chart,
-                caps,
-                Some(&ser_name),
-                Some(&cat_s),
-                Some(&val_s),
-                Some(&pct_s),
-                " ",
-            );
-            if !lbl.is_empty() {
-                if show_callout {
-                    callout_inputs.push((i, mid, lbl));
-                } else if inside_slice {
-                    let r_lbl = if pos_code == "inEnd" {
-                        inner + (radius - inner) * 0.76
-                    } else if inner <= 0.5 {
-                        radius * 0.58
-                    } else {
-                        (inner + radius) * 0.5
-                    };
-                    inside_labels.push((
-                        ox + r_lbl * mid.cos(),
-                        oy + r_lbl * mid.sin(),
-                        lbl,
-                        contrast_hex(col_rgb),
-                    ));
-                }
+        let inner = hole + thickness * ri as f32;
+        let radius = inner + thickness;
+        let is_outer = ri + 1 == rings.len();
+        let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
+        let ser_name = svg_ser_name(s, si);
+        let mut start = -std::f32::consts::FRAC_PI_2
+            + (chart.style.first_slice_ang as f32).to_radians();
+        let mut callout_inputs = Vec::new();
+        let mut inside_labels: Vec<(f32, f32, String, &'static str)> = Vec::new();
+        for (i, &v) in s.vals.iter().enumerate() {
+            if !v.is_finite() || v <= 0.0 {
+                continue;
             }
-        }
-        start += sweep;
-    }
-    for (lx, ly, txt, fg) in inside_labels {
-        let _ = writeln!(
-            out,
-            "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\">{}</text>",
-            ly + 3.5,
-            crate::xml_text::text(&txt)
-        );
-    }
-    if !callout_inputs.is_empty() {
-        let callouts = layout_pie_callouts(
-            &callout_inputs,
-            cx,
-            cy,
-            radius,
-            py0 + 10.0,
-            py0 + ph - 10.0,
-            14.0,
-        );
-        for c in callouts {
-            let lx = if chart.label_opts.leader_lines {
+            let sweep = (v / total) as f32 * std::f32::consts::TAU;
+            let end = start + sweep.min(std::f32::consts::TAU - 0.001);
+            let mid = start + sweep * 0.5;
+            let exp_off = if rings.len() == 1 {
+                radius * (chart.style.pie_explosion as f32 / 100.0) * 0.35
+            } else {
+                0.0
+            };
+            let ox = cx + exp_off * mid.cos();
+            let oy = cy + exp_off * mid.sin();
+            let large = if sweep > std::f32::consts::PI { 1 } else { 0 };
+            let col_rgb = th.palette[i % th.palette.len()];
+            let col = hex(col_rgb);
+            if inner <= 0.5 {
+                let x1 = ox + radius * start.cos();
+                let y1 = oy + radius * start.sin();
+                let x2 = ox + radius * end.cos();
+                let y2 = oy + radius * end.sin();
                 let _ = writeln!(
                     out,
-                    "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"0.9\" points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\"/>",
-                    hex(th.axis_line),
-                    c.anchor_x,
-                    c.anchor_y,
-                    c.elbow_x,
-                    c.elbow_y,
-                    c.label_x,
-                    c.label_y
+                    "<path d=\"M {ox:.1} {oy:.1} L {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large} 1 {x2:.1} {y2:.1} Z\" fill=\"{col}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
+                    hex(th.bg)
                 );
-                c.label_x
-            } else if c.on_right {
-                cx + radius + 6.0
             } else {
-                cx - radius - 6.0
-            };
-            let align = if c.on_right { "start" } else { "end" };
-            let tx = if c.on_right { lx + 3.0 } else { lx - 3.0 };
+                let x1 = ox + radius * start.cos();
+                let y1 = oy + radius * start.sin();
+                let x2 = ox + radius * end.cos();
+                let y2 = oy + radius * end.sin();
+                let ix1 = ox + inner * end.cos();
+                let iy1 = oy + inner * end.sin();
+                let ix2 = ox + inner * start.cos();
+                let iy2 = oy + inner * start.sin();
+                let _ = writeln!(
+                    out,
+                    "<path d=\"M {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large} 1 {x2:.1} {y2:.1} L {ix1:.1} {iy1:.1} A {inner:.1} {inner:.1} 0 {large} 0 {ix2:.1} {iy2:.1} Z\" fill=\"{col}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
+                    hex(th.bg)
+                );
+            }
+            if any_label {
+                let cat_s = s
+                    .cats
+                    .get(i)
+                    .filter(|c| !c.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("项 {}", i + 1));
+                let val_s = format_chart_number(v, val_fmt, sys);
+                let pct_s = format_percent(v / total);
+                let lbl = compose_data_label(
+                    chart,
+                    caps,
+                    Some(&ser_name),
+                    Some(&cat_s),
+                    Some(&val_s),
+                    Some(&pct_s),
+                    " ",
+                );
+                if !lbl.is_empty() {
+                    if show_callout && is_outer {
+                        callout_inputs.push((i, mid, lbl));
+                    } else if inside_slice {
+                        let r_lbl = if pos_code == "inEnd" {
+                            inner + (radius - inner) * 0.76
+                        } else if inner <= 0.5 {
+                            radius * 0.58
+                        } else {
+                            (inner + radius) * 0.5
+                        };
+                        inside_labels.push((
+                            ox + r_lbl * mid.cos(),
+                            oy + r_lbl * mid.sin(),
+                            lbl,
+                            contrast_hex(col_rgb),
+                        ));
+                    }
+                }
+            }
+            start += sweep;
+        }
+        for (lx, ly, txt, fg) in inside_labels {
             let _ = writeln!(
                 out,
-                "<text x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{align}\" font-size=\"10\" fill=\"{}\">{}</text>",
-                c.label_y + 3.5,
-                hex(th.text_fg),
-                crate::xml_text::text(&c.text)
+                "<text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{fg}\">{}</text>",
+                ly + 3.5,
+                crate::xml_text::text(&txt)
             );
         }
-    }
-    if chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi {
-        let kpi_val = format_chart_number(total, &raw_y_fmt, sys);
-        let kpi_lbl = if chart.analytics.center_kpi_title.is_empty() {
-            "总计"
-        } else {
-            chart.analytics.center_kpi_title.as_str()
-        };
-        let _ = writeln!(
-            out,
-            "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"{}\">{}</text>",
-            cy + 2.0,
-            hex(th.title_fg),
-            crate::xml_text::text(&kpi_val)
-        );
-        let _ = writeln!(
-            out,
-            "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
-            cy + 16.0,
-            hex(th.muted_fg),
-            crate::xml_text::text(kpi_lbl)
-        );
+        if !callout_inputs.is_empty() {
+            let callouts = layout_pie_callouts(
+                &callout_inputs,
+                cx,
+                cy,
+                radius,
+                py0 + 10.0,
+                py0 + ph - 10.0,
+                14.0,
+            );
+            for c in callouts {
+                let lx = if chart.label_opts.leader_lines {
+                    let _ = writeln!(
+                        out,
+                        "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"0.9\" points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\"/>",
+                        hex(th.axis_line),
+                        c.anchor_x,
+                        c.anchor_y,
+                        c.elbow_x,
+                        c.elbow_y,
+                        c.label_x,
+                        c.label_y
+                    );
+                    c.label_x
+                } else if c.on_right {
+                    cx + radius + 6.0
+                } else {
+                    cx - radius - 6.0
+                };
+                let align = if c.on_right { "start" } else { "end" };
+                let tx = if c.on_right { lx + 3.0 } else { lx - 3.0 };
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{align}\" font-size=\"10\" fill=\"{}\">{}</text>",
+                    c.label_y + 3.5,
+                    hex(th.text_fg),
+                    crate::xml_text::text(&c.text)
+                );
+            }
+        }
+        if is_outer && chart.kind == ChartKind::Doughnut && chart.analytics.show_center_kpi {
+            let kpi_val = format_chart_number(total, &raw_y_fmt, sys);
+            let kpi_lbl = if chart.analytics.center_kpi_title.is_empty() {
+                "总计"
+            } else {
+                chart.analytics.center_kpi_title.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"15\" font-weight=\"700\" fill=\"{}\">{}</text>",
+                cy + 2.0,
+                hex(th.title_fg),
+                crate::xml_text::text(&kpi_val)
+            );
+            let _ = writeln!(
+                out,
+                "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
+                cy + 16.0,
+                hex(th.muted_fg),
+                crate::xml_text::text(kpi_lbl)
+            );
+        }
     }
 }
 
@@ -1885,6 +1883,9 @@ fn render_radar_svg(
         }
     }
 }
+
+#[cfg(test)]
+mod m4_18;
 
 #[cfg(test)]
 mod perf_svg_tests {

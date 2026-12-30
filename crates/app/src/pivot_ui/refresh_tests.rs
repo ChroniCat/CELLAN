@@ -2,6 +2,8 @@ use super::*;
 use super::wps_interact::PivotCellContext;
 use crate::test_env::TestEnv;
 
+mod m417;
+
 #[cfg(test)]
 #[test]
 fn classic_field_drag_does_not_reinterpret_another_reports_column() {

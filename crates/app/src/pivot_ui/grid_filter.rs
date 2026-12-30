@@ -264,12 +264,18 @@ pub(super) fn selected_member_keys(
     saved: &[String],
     saved_are_inclusions: bool,
 ) -> HashSet<String> {
-    let saved: HashSet<&str> = saved.iter().map(String::as_str).collect();
+    if saved_are_inclusions {
+        let keep: HashSet<&str> = saved.iter().map(String::as_str).collect();
+        return items
+            .iter()
+            .filter(|it| keep.is_empty() || member_is_selected(&it.key, &keep))
+            .map(|it| it.key.clone())
+            .collect();
+    }
+    let hidden: sheetcore::pivot::MemberSelection<'_> = saved.iter().map(String::as_str).collect();
     items
         .iter()
-        .filter(|it| {
-            saved.is_empty() || member_is_selected(&it.key, &saved) == saved_are_inclusions
-        })
+        .filter(|it| !hidden.contains(&it.key))
         .map(|it| it.key.clone())
         .collect()
 }

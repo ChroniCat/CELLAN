@@ -526,6 +526,13 @@ impl StyleTable {
         self.0.snapshot_id
     }
 
+    /// Cheap proof that all IDs in a recorded prefix still have their original
+    /// meaning. Unknown lineage invalidates the cache without retaining a table.
+    pub(crate) fn contains_prefix(&self, snapshot: u64, count: usize) -> bool {
+        self.snapshot_id() == snapshot
+            || self.0.ancestors.iter().rev().any(|&(id, len)| id == snapshot && len >= count)
+    }
+
     /// Every ID of this table still means the same style in `later`, which may have
     /// gained new ones.
     pub fn is_unchanged_in(&self, later: &Self) -> bool {

@@ -55,6 +55,7 @@ use sheetcore::pivot_engine::{
 };
 use sheetcore::pivot_multi::{AxisField, FilterField, PivotLayout, PivotSpec2, ShowAs, ValueField};
 use sheetcore::pivot_parse::parse_a1_range;
+use sheetcore::pivot_source::SourceFormats;
 use sheetcore::undo::{CellDelta, PivotUndoEdit};
 
 fn format_union_cols_ref(sheet_name: &str, col_start: u32, col_end: u32, rows: &[u32]) -> String {
@@ -1045,7 +1046,7 @@ pub(crate) struct PivotUiState {
     pub last_grid_origin: Option<(f32, f32, f32, Rect)>,
     /// 隐藏数据透视图上的交互式字段筛选按钮
     pub hide_chart_field_buttons: bool,
-    pub profiles_cache: Option<(u64, u64, u64, (u32, u32, u32, u32), Vec<FieldProfile>)>,
+    pub profiles_cache: Option<(u64, u64, (u64, SourceFormats), Region, Vec<FieldProfile>)>,
     /// 去重字段项缓存（`Arc` 共享、就地按修订号覆写并受总字节与条目上限 LRU 约束）
     pub distinct_items_cache: std::collections::HashMap<
         DistinctItemsCacheKey,
@@ -1094,7 +1095,7 @@ pub(crate) struct PivotUiState {
     running_before: Option<(u64, PivotRefreshBefore)>,
     slicer_batches: Vec<SlicerRefreshBatch>,
     pub(super) save_after_refresh: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
-    pub last_auto_check_rev: std::collections::HashMap<u64, u64>,
+    pub last_auto_check_rev: std::collections::HashMap<u64, (u64, SourceFormats)>,
     /// 源表扩展行探测缓存：pivot_id -> (src_sheet_identity, src_cell_rev, source_rect, excluded_fp, extra_rows)
     source_expand_cache: std::collections::HashMap<u64, (u64, u64, (u32, u32, u32, u32), u64, u32)>,
     /// 修改透视表规格前捕获的 `wb.pivots` 快照，保证 `Ctrl+Z` 精确还原所有选项/字段改动
@@ -1447,22 +1448,31 @@ impl SheetApp {
             .position(|s| s.name.eq_ignore_ascii_case(&model.source_sheet))
     }
 
+    fn pivot_source_changed(&self, model: &PivotTableModel, sheet: &Sheet) -> bool {
+        sheet.cell_revision() != model.last_source_rev || model.last_meta.source_formats
+            .is_some_and(|f| !f.matches(sheet, &self.wb.styles, self.wb.date_system))
+    }
+
     fn profiles_for_pivot(&mut self, model: &PivotTableModel) -> Vec<FieldProfile> {
         let Some(si) = self.source_sheet_index_of(model) else {
             return Vec::new();
         };
         let sheet_id = self.wb.sheets[si].identity;
-        let rev = self.wb.sheets[si].cell_revision();
+        let sheet = &self.wb.sheets[si];
+        let rev = (sheet.cell_revision(), SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system));
         let src = model.spec.source;
         if let Some((uid, cached_sid, cached_rev, cached_src, profs)) = &self.pivot_ui.profiles_cache
             && *uid == self.doc_uid
             && *cached_sid == sheet_id
-            && *cached_rev == rev
+            && cached_rev.0 == rev.0
+            && cached_rev.1.matches(sheet, &self.wb.styles, self.wb.date_system)
             && *cached_src == src
         {
             return profs.clone();
         }
-        let profs = profile_source_fields(&self.wb.sheets[si], &self.wb.styles, src);
+        let profs = sheetcore::formula::with_date_system(self.wb.date_system, || {
+            profile_source_fields(sheet, &self.wb.styles, src)
+        });
         self.pivot_ui.profiles_cache = Some((self.doc_uid, sheet_id, rev, src, profs.clone()));
         profs
     }
@@ -1473,7 +1483,8 @@ impl SheetApp {
         let src = model.spec.source;
         let idx = col.wrapping_sub(src.1) as usize;
         if let Some((doc, sid, rev, rect, fields)) = &self.pivot_ui.profiles_cache
-            && (*doc, *sid, *rev, *rect) == (self.doc_uid, sheet.identity, sheet.cell_revision(), src)
+            && (*doc, *sid, rev.0, *rect) == (self.doc_uid, sheet.identity, sheet.cell_revision(), src)
+            && rev.1.matches(sheet, &self.wb.styles, self.wb.date_system)
             && let Some(field) = fields.get(idx) {
             return field.name.clone();
         }
@@ -1801,6 +1812,7 @@ impl SheetApp {
             capture_rect_cells(sheet, est_rect),
             capture_col_widths(sheet, est_rect.1, est_rect.3),
         ));
+        let formats_before = SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system);
         let rev_before_write = sheet.cell_revision();
         let rect = Self::write_pivot_report(sheet, &mut self.wb.styles, &model, &computed);
         let (deltas, col_widths) = before.map(|(cells, widths)| (
@@ -1817,6 +1829,11 @@ impl SheetApp {
         };
         model.last_meta = computed.meta;
         model.last_meta.rect = rect;
+        if !wiz.dest_new_sheet && target_sheet_idx == src_idx {
+            model.last_meta.source_formats = Some(SourceFormats::capture(
+                self.wb.sheet(src_idx), &self.wb.styles, self.wb.date_system,
+            ));
+        }
         model.last_meta.record_written_styles(&self.wb.sheets[target_sheet_idx]);
         let new_id = model.id;
         self.wb.pivots.push(model);
@@ -1824,6 +1841,7 @@ impl SheetApp {
             new_id,
             target_sheet_idx,
             rect,
+            formats_before,
             rev_before_write,
             rev_after_write,
         );
@@ -3163,6 +3181,9 @@ impl SheetApp {
         }
         self.wb.pivots[pidx].ensure_ext_synced();
         let need_full_deltas = record_undo || self.net.is_some() || self.doc.collab.room_lost;
+        let formats_before = SourceFormats::capture(
+            &self.wb.sheets[target_sheet], &self.wb.styles, self.wb.date_system,
+        );
         let rev_before_write = self.wb.sheets[target_sheet].cell_revision();
         let can_adopt_prepared = prepared.as_ref().is_some_and(|p| {
             p.target_sheet == target_sheet
@@ -3241,7 +3262,8 @@ impl SheetApp {
             (new_rect, full_r, diff, false)
         };
         let rev_after_write = self.wb.sheets[target_sheet].cell_revision();
-        let src_is_target = self.source_sheet_index_of(&self.wb.pivots[pidx]) == Some(target_sheet);
+        let source_idx = self.source_sheet_index_of(&self.wb.pivots[pidx]);
+        let src_is_target = source_idx == Some(target_sheet);
 
         let prev_theme_palette = self.wb.pivots[pidx].last_meta.theme_accent_palette;
         let model = &mut self.wb.pivots[pidx];
@@ -3255,6 +3277,9 @@ impl SheetApp {
         model.modified = true;
         model.last_meta = computed.meta;
         model.last_meta.rect = new_rect;
+        model.last_meta.source_formats = source_idx.map(|si| SourceFormats::capture(
+            &self.wb.sheets[si], &self.wb.styles, self.wb.date_system,
+        ));
         if model.last_meta.theme_accent_palette.is_none() {
             model.last_meta.theme_accent_palette = prev_theme_palette;
         }
@@ -3268,6 +3293,7 @@ impl SheetApp {
             pivot_id,
             target_sheet,
             full_r,
+            formats_before,
             rev_before_write,
             rev_after_write,
         );
@@ -3756,10 +3782,13 @@ impl SheetApp {
         written_pivot_id: u64,
         target_sheet: usize,
         written_rect: Region,
+        formats_before: SourceFormats,
         rev_before_write: u64,
         rev_after_write: u64,
     ) {
-        if rev_after_write == rev_before_write {
+        let sheet = &self.wb.sheets[target_sheet];
+        let formats_after = SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system);
+        if rev_after_write == rev_before_write && formats_after == formats_before {
             return;
         }
         let target_identity = self.wb.sheets.get(target_sheet).map(|s| s.identity);
@@ -3776,6 +3805,11 @@ impl SheetApp {
             };
             if sourced_from_target && !rect_overlaps(written_rect, pivot_source_watch_rect(p)) {
                 p.last_source_rev = rev_after_write;
+                // Only advance a sibling that was fresh before this write.
+                // A pending format change in its own source must still refresh.
+                if p.last_meta.source_formats.is_some_and(|old| old == formats_before) {
+                    p.last_meta.source_formats = Some(formats_after);
+                }
             }
         }
     }
@@ -3917,8 +3951,9 @@ impl SheetApp {
                 continue;
             }
             if let Some(si) = self.source_sheet_index_of(p) {
-                let rev = self.wb.sheets[si].cell_revision();
-                if rev != p.last_source_rev
+                let sheet = &self.wb.sheets[si];
+                let rev = (sheet.cell_revision(), SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system));
+                if self.pivot_source_changed(p, sheet)
                     && self.pivot_ui.last_auto_check_rev.get(&p.id) != Some(&rev)
                     && self.check_pivot_write(p.target_sheet, p.rect).is_ok()
                 {
@@ -10522,7 +10557,8 @@ impl SheetApp {
             {
                 let src_sh = &self.wb.sheets[src_idx];
                 let rev = src_sh.cell_revision();
-                let rev_changed = rev != model.last_source_rev;
+                let formats = SourceFormats::capture(src_sh, &self.wb.styles, self.wb.date_system);
+                let rev_changed = self.pivot_source_changed(model, src_sh);
                 let whole_columns = model.options.source_whole_columns;
                 let extra_rows = if model.options.auto_expand_source || whole_columns {
                     let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
@@ -10566,7 +10602,7 @@ impl SheetApp {
                     && self.wb.document_signature_source.is_none()
                     && !self.is_pivot_sync_deferred_guest()
                     && self.wb.sheet(sheet_idx).protection.is_none()
-                    && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&rev);
+                    && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&(rev, formats));
                 if can_auto_now {
                     // F48: Converge visible auto-refresh onto `tick_pivot_auto_refresh_with_ctx`'s
                     // 200 ms debounce queue instead of bypassing debounce on the first render frame.
@@ -11174,7 +11210,7 @@ impl SheetApp {
                 if already_has_slicer || has_explicit_keep {
                     continue;
                 }
-                let hidden_set: std::collections::HashSet<&str> = snapshot
+                let hidden_set: sheetcore::pivot::MemberSelection<'_> = snapshot
                     .spec
                     .rows
                     .iter()
@@ -11197,7 +11233,7 @@ impl SheetApp {
                     let visible: Vec<String> = all_items
                         .iter()
                         .filter(|item| {
-                            !sheetcore::pivot::member_is_selected(&item.key, &hidden_set)
+                            !hidden_set.contains(&item.key)
                         })
                         .map(|item| item.key.clone())
                         .collect();

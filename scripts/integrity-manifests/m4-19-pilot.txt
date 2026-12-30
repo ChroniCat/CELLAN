@@ -1,0 +1,10 @@
+core-lib print::m4_19::m4_1275_titles_beyond_print_area_never_add_an_outside_value
+core-lib print::m4_19::m4_1276_middle_title_keeps_leading_amounts_and_repeats_only_on_following_pages
+core-lib print::m4_19::m4_1256_title_image_repeats_and_crossing_picture_reaches_both_pages
+core-lib print::m4_19::m4_1257_oversized_explicit_areas_keep_only_in_scope_images
+core-lib print::m4_19::m4_1272_sparkline_in_empty_tail_cell_extends_default_bounds
+core-lib print::m4_19::m4_1475_imported_group_and_independent_shape_keep_separate_labels_in_pdf
+app-bin print_studio::m4_19::m4_1450_summary_is_selectable_in_preview_native_print_and_pdf
+app-bin print_studio::m4_19::m4_1450_batch_images_export_the_summary_page_alone
+app-bin print_studio::m4_19::m4_1465_page_setup_clamps_both_ends_after_fit_to_one_page
+app-bin print_studio::m4_19::m4_1256_native_pages_show_only_the_requested_half_of_a_picture

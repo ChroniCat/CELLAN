@@ -47,6 +47,7 @@ pub struct Layout {
     setup: PageSetup,
     // Only explicit selections may change scale between areas.
     region_scales: Vec<RegionScale>,
+    summary: summary::Summary,
     pub pages: Vec<PageSpan>,
     /// 首区实际缩放（1.0 = 100%）。指定页面请使用 page_scale。
     pub scale: f32,
@@ -54,7 +55,20 @@ pub struct Layout {
     pub page_size: (f32, f32),
 }
 
+mod summary;
+
 impl Layout {
+    /// Body spans stay addressable separately for grid and page-break consumers.
+    /// This is the final page range for preview, print and PDF.
+    pub fn total_pages(&self) -> usize {
+        self.pages.len() + self.summary.len()
+    }
+
+    fn with_summary(mut self, sheet: &Sheet) -> Self {
+        self.summary = summary::Summary::plan(sheet, &self.setup, self.page_size);
+        self
+    }
+
     pub fn setup(&self) -> &PageSetup {
         &self.setup
     }
@@ -185,7 +199,8 @@ fn paginate_axis(
     start_idx: u32,
     end_idx: u32,
     px: f32,
-    body_limit: f32,
+    available: f32,
+    title: Option<(u32, u32)>,
 ) -> Vec<(u32, u32)> {
     if start_idx > end_idx {
         return Vec::new();
@@ -193,7 +208,11 @@ fn paginate_axis(
     let mut out = Vec::new();
     let mut page_start = start_idx;
     let mut break_cursor = sorted_breaks.partition_point(|&b| b <= start_idx);
+    let title_extent = title.map_or(0.0, |(a, b)| sum_axis_px(axis, h1, h2, a, b) * px);
     while page_start <= end_idx {
+        // A title embedded in this page already consumes space in the body.
+        let reserve = if repeated_band(title, page_start).is_some() { title_extent } else { 0.0 };
+        let body_limit = (available - reserve).max(24.0);
         while break_cursor < sorted_breaks.len() && sorted_breaks[break_cursor] <= page_start {
             break_cursor += 1;
         }
@@ -530,24 +549,7 @@ impl PageContentIndex {
                 }
             }
         }
-        for ch in &sheet.charts {
-            let bounds = ch.bounding_cells_on_sheet(sheet);
-            if rects_overlap(bounds, body_bounds) {
-                rects.push(bounds);
-            }
-        }
-        for pic in &sheet.pictures {
-            let bounds = pic.bounding_cells_on_sheet(sheet);
-            if rects_overlap(bounds, body_bounds) {
-                rects.push(bounds);
-            }
-        }
-        for tb in &sheet.textboxes {
-            let r = (tb.from.2, tb.from.0, tb.to.2, tb.to.0);
-            if rects_overlap(r, body_bounds) {
-                rects.push(r);
-            }
-        }
+        rects.extend(printable_objects(sheet).filter(|&r| rects_overlap(r, body_bounds)));
 
         Self {
             point_pages,
@@ -590,9 +592,9 @@ pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect])
     // A selection supersedes the complete saved area, even when its
     // first member is identical to the workbook's primary print area.
     scoped.replace_print_area(Some(*first));
-    let mut layout = paginate(sheet, &scoped);
+    let mut layout = paginate_body(sheet, &scoped);
     if rest.is_empty() {
-        return layout;
+        return layout.with_summary(sheet);
     }
     // Keep one effective list for page consumers and comment summaries.
     // Each transient selection is fitted independently. The workbook is unchanged.
@@ -600,14 +602,14 @@ pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect])
     layout.region_scales.reserve(rest.len());
     for &area in rest {
         scoped.replace_print_area(Some(area));
-        let mut next = paginate(sheet, &scoped);
+        let mut next = paginate_body(sheet, &scoped);
         layout.region_scales.push(RegionScale {
             first_page: layout.pages.len(),
             scale: next.scale,
         });
         layout.pages.append(&mut next.pages);
     }
-    layout
+    layout.with_summary(sheet)
 }
 
 /// 分页：按列宽/行高累加，超出可打印区就换页。
@@ -615,6 +617,10 @@ pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect])
 /// 完整支持：fitToWidth=0(自动)/fitToHeight=0(自动)、行列号表头占位、
 /// 重复标题行与标题列扣减、手动分页符，以及先行后列 / 先列后行分页顺序。
 pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
+    paginate_body(sheet, setup).with_summary(sheet)
+}
+
+fn paginate_body(sheet: &Sheet, setup: &PageSetup) -> Layout {
     let (pw, ph) = paper_size(setup.paper);
     let (pw, ph) = if setup.landscape { (ph, pw) } else { (pw, ph) };
     let (left, right, top, bottom) = margins_pt(setup);
@@ -669,6 +675,7 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     }
     Layout {
         region_scales: Vec::new(),
+        summary: summary::Summary::default(),
         setup: setup.clone(),
         pages,
         scale,
@@ -677,46 +684,68 @@ pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
     }
 }
 
-fn print_bounds(sheet: &Sheet, area: Option<(u32, u32, u32, u32)>) -> (u32, u32, u32, u32) {
-    let (r1, c1, mut r2, mut c2) = match area {
-        Some((ar1, ac1, ar2, ac2)) => {
-            if (ar2.saturating_sub(ar1) as u64 + 1) * (ac2.saturating_sub(ac1) as u64 + 1)
-                > 500_000
-            {
-                if let Some((_, _, ur2, uc2)) = sheet.used_bounds() {
-                    (ar1, ac1, ar2.min(ur2.max(ar1)), ac2.min(uc2.max(ac1)))
-                } else {
-                    (ar1, ac1, ar1, ac1)
-                }
-            } else {
-                (ar1, ac1, ar2, ac2)
-            }
-        }
-        None => {
-            let (mut max_r, mut max_c) = sheet
-                .used_bounds()
-                .map(|(_, _, r, c)| (r, c))
-                .unwrap_or((0, 0));
-            for ch in &sheet.charts {
-                let (_, _, br2, bc2) = ch.bounding_cells_on_sheet(sheet);
-                max_r = max_r.max(br2);
-                max_c = max_c.max(bc2);
-            }
-            for pic in &sheet.pictures {
-                let (_, _, br2, bc2) = pic.bounding_cells_on_sheet(sheet);
-                max_r = max_r.max(br2);
-                max_c = max_c.max(bc2);
-            }
-            for tb in &sheet.textboxes {
-                max_r = max_r.max(tb.to.2);
-                max_c = max_c.max(tb.to.0);
-            }
-            (0, 0, max_r, max_c)
-        }
+/// The same object extents drive area trimming, empty-page pruning and visual exports.
+fn printable_objects(sheet: &Sheet) -> impl Iterator<Item = PrintRect> + '_ {
+    let anchor = |from: (u32, i64, u32, i64), to: (u32, i64, u32, i64)| {
+        (
+            from.2.min(to.2),
+            from.0.min(to.0),
+            from.2.max(to.2),
+            from.0.max(to.0),
+        )
     };
-    r2 = r2.max(r1);
-    c2 = c2.max(c1);
-    (r1, c1, r2, c2)
+    sheet
+        .charts
+        .iter()
+        .map(|ch| ch.bounding_cells_on_sheet(sheet))
+        .chain(
+            sheet
+                .pictures
+                .iter()
+                .map(|p| p.bounding_cells_on_sheet(sheet)),
+        )
+        .chain(sheet.textboxes.iter().map(move |t| anchor(t.from, t.to)))
+        .chain(
+            sheet
+                .display_shapes
+                .iter()
+                .map(move |t| anchor(t.from, t.to)),
+        )
+}
+
+fn print_bounds(sheet: &Sheet, area: Option<PrintRect>) -> PrintRect {
+    let (r1, c1, end_r, end_c) = area.unwrap_or((0, 0, u32::MAX, u32::MAX));
+    if area.is_some()
+        && (end_r.saturating_sub(r1) as u64 + 1).saturating_mul(end_c.saturating_sub(c1) as u64 + 1)
+            <= 500_000
+    {
+        return (r1, c1, end_r.max(r1), end_c.max(c1));
+    }
+    let (mut r2, mut c2) = sheet
+        .used_bounds()
+        .map_or((r1, c1), |(_, _, r, c)| (r.max(r1), c.max(c1)));
+    let scope = (r1, c1, end_r, end_c);
+    let sparks = sheet.sparklines.iter().map(|s| (s.r, s.c, s.r, s.c));
+    for rect in printable_objects(sheet).chain(sparks) {
+        if rects_overlap(rect, scope) {
+            r2 = r2.max(rect.2);
+            c2 = c2.max(rect.3);
+        }
+    }
+    (r1, c1, r2.min(end_r).max(r1), c2.min(end_c).max(c1))
+}
+
+// A leading band is rendered separately only if some body follows. In all other
+// cases the first page contains the original cells in their natural order.
+fn body_start(title: Option<(u32, u32)>, first: u32, last: u32) -> u32 {
+    match title {
+        Some((a, b)) if a <= first && first <= b && b < last => b + 1,
+        _ => first,
+    }
+}
+
+fn repeated_band(title: Option<(u32, u32)>, start: u32) -> Option<(u32, u32)> {
+    title.filter(|&(a, b)| a <= b && b < start)
 }
 
 fn paginate_region(
@@ -732,27 +761,10 @@ fn paginate_region(
     let px = scale * 0.75;
     let (hdr_w, hdr_h) = headings_reserve(setup, scale);
 
-    let title_rows = setup
-        .title_rows
-        .map(|(a, b)| (a, b.min(r2)))
-        .filter(|(a, b)| a <= b);
-    let title_cols = setup
-        .title_cols
-        .map(|(a, b)| (a, b.min(c2)))
-        .filter(|(a, b)| a <= b);
-    let head_rows_h: f32 = match title_rows {
-        Some((a, b)) => sum_axis_px(&sheet.rows, hr1, hr2, a, b) * px,
-        None => 0.0,
-    };
-    let head_cols_w: f32 = match title_cols {
-        Some((a, b)) => sum_axis_px(&sheet.cols, hc1, &[], a, b) * px,
-        None => 0.0,
-    };
-
-    let body_top = (printable.1 - hdr_h - head_rows_h).max(24.0);
-    let body_left = (printable.0 - hdr_w - head_cols_w).max(24.0);
-    let br1 = title_rows.map(|(_, b)| b + 1).unwrap_or(r1).max(r1).min(r2);
-    let bc1 = title_cols.map(|(_, b)| b + 1).unwrap_or(c1).max(c1).min(c2);
+    let title_rows = setup.title_rows.filter(|&(a, b)| a <= b && b < r2);
+    let title_cols = setup.title_cols.filter(|&(a, b)| a <= b && b < c2);
+    let br1 = body_start(title_rows, r1, r2);
+    let bc1 = body_start(title_cols, c1, c2);
 
     let mut row_breaks: Vec<u32> = setup
         .row_breaks
@@ -772,8 +784,8 @@ fn paginate_region(
     col_breaks.sort_unstable();
     col_breaks.dedup();
 
-    let row_spans = paginate_axis(&sheet.rows, hr1, hr2, &row_breaks, br1, r2, px, body_top);
-    let col_spans = paginate_axis(&sheet.cols, hc1, &[], &col_breaks, bc1, c2, px, body_left);
+    let row_spans = paginate_axis(&sheet.rows, hr1, hr2, &row_breaks, br1, r2, px, printable.1 - hdr_h, title_rows);
+    let col_spans = paginate_axis(&sheet.cols, hc1, &[], &col_breaks, bc1, c2, px, printable.0 - hdr_w, title_cols);
 
     let prune_empty = setup.print_area.is_none()
         && !setup.gridlines
@@ -911,16 +923,8 @@ pub fn sheet_visual_export_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)>
             None => (ra, ca, rb, cb),
         });
     };
-    for pic in &sheet.pictures {
-        let b = pic.bounding_cells_on_sheet(sheet);
-        include_rect(b.0, b.1, b.2, b.3);
-    }
-    for ch in &sheet.charts {
-        let b = ch.bounding_cells_on_sheet(sheet);
-        include_rect(b.0, b.1, b.2, b.3);
-    }
-    for tb in &sheet.textboxes {
-        include_rect(tb.from.2, tb.from.0, tb.to.2, tb.to.0);
+    for (r1, c1, r2, c2) in printable_objects(sheet) {
+        include_rect(r1, c1, r2, c2);
     }
     for sp in &sheet.sparklines {
         include_rect(sp.r, sp.c, sp.r, sp.c);
@@ -977,6 +981,7 @@ pub fn continuous_layout(
 
     Layout {
         region_scales: Vec::new(),
+        summary: summary::Summary::default(),
         setup: eff,
         pages: vec![PageSpan {
             rows: (r1, r2),
@@ -1291,6 +1296,8 @@ impl PartialEq<[u8]> for SharedImageBytes {
 /// 与 `Out::images` 一一对应的图片裁剪、旋转与翻转参数。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PrintImageTransform {
+    /// Destination page clip, independent of the source crop and rotation.
+    pub clip: Option<[f32; 4]>,
     pub crop: [f32; 4],
     pub rot_deg: f32,
     pub flip_h: bool,
@@ -1407,11 +1414,11 @@ pub struct SheetRenderCache {
     media_archive: Option<crate::pic::MediaZipSource>,
     media_cache: std::collections::HashMap<String, std::sync::Arc<Vec<u8>>>,
     media_cache_bytes: usize,
-    /// 按锚点首行排序的浮动对象桶 `(anchor_row, anchor_col, index)`，多页导出/预览按页行区间二分裁剪。
-    pics_by_row: Vec<(u32, u32, usize)>,
+    /// (bounds, index, maximum end row up through this entry) sorted by first row.
+    pics_by_row: Vec<(PrintRect, usize, u32)>,
     charts_by_row: Vec<(u32, usize)>,
     textboxes_by_row: Vec<(u32, usize)>,
-    obj_counts: (usize, usize, usize),
+    obj_counts: (usize, usize, usize, usize),
     #[cfg(test)]
     pub media_archive_opens: usize,
 }
@@ -1446,7 +1453,7 @@ impl SheetRenderCache {
             pics_by_row: Vec::new(),
             charts_by_row: Vec::new(),
             textboxes_by_row: Vec::new(),
-            obj_counts: (usize::MAX, usize::MAX, usize::MAX),
+            obj_counts: (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
             clashing_parts: None,
             #[cfg(test)]
             media_archive_opens: 0,
@@ -1456,20 +1463,21 @@ impl SheetRenderCache {
     }
 
     fn ensure_object_buckets(&mut self, sheet: &Sheet) {
-        let counts = (sheet.pictures.len(), sheet.charts.len(), sheet.textboxes.len());
+        let counts = (sheet.pictures.len(), sheet.charts.len(), sheet.textboxes.len(), sheet.display_shapes.len());
         if self.obj_counts == counts {
             return;
         }
         self.obj_counts = counts;
         self.clashing_parts = None;
         self.pics_by_row.clear();
-        self.pics_by_row.extend(
-            sheet.pictures.iter().enumerate().map(|(i, p)| {
-                let (r1, c1, _, _) = p.bounding_cells_on_sheet(sheet);
-                (r1, c1, i)
-            }),
-        );
-        self.pics_by_row.sort_unstable_by_key(|&(r, _, i)| (r, i));
+        self.pics_by_row.extend(sheet.pictures.iter().enumerate()
+            .map(|(i, p)| (p.bounding_cells_on_sheet(sheet), i, 0)));
+        self.pics_by_row.sort_unstable_by_key(|&(bounds, i, _)| (bounds.0, i));
+        let mut last_row = 0;
+        for (bounds, _, through) in &mut self.pics_by_row {
+            last_row = last_row.max(bounds.2);
+            *through = last_row;
+        }
         self.charts_by_row.clear();
         self.charts_by_row.extend(
             sheet
@@ -1487,6 +1495,8 @@ impl SheetRenderCache {
                 .enumerate()
                 .map(|(i, tb)| (tb.from.2, i)),
         );
+        self.textboxes_by_row.extend(sheet.display_shapes.iter().enumerate()
+            .map(|(i, d)| (d.from.2, sheet.textboxes.len() + i)));
         self.textboxes_by_row.sort_unstable_by_key(|&(r, i)| (r, i));
     }
 
@@ -3388,12 +3398,7 @@ fn draw_chart_content(
         top -= fs * 1.4;
     }
 
-    let vis_series: Vec<(usize, &crate::charts::Series)> = ch
-        .series
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.hidden)
-        .collect();
+    let vis_series: Vec<_> = ch.visible_plot_series().collect();
     let n = vis_series.iter().map(|(_, s)| s.vals.len()).max().unwrap_or(0);
     let is_horizontal = ch.kind.is_horizontal();
     let is_percent_stacked = ch.kind.is_percent_stacked();
@@ -3760,46 +3765,111 @@ fn draw_chart_content(
     }
 
     if is_pie_like {
-        let vals = vis_series.first().map(|(_, s)| s.vals.clone()).unwrap_or_default();
-        let cats = vis_series.first().map(|(_, s)| s.cats.clone()).unwrap_or_default();
-        let total: f64 = vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum::<f64>().max(1e-9);
         let cx = px0 + pw / 2.0;
         let cy = py0 + ph / 2.0;
-        let rad = (pw.min(ph) / 2.0 - 4.0).max(4.0);
-        let mut start_a = std::f32::consts::FRAC_PI_2 - (ch.style.first_slice_ang as f32).to_radians();
-        let mut slice_labels: Vec<(usize, f32, f64, [u8; 3])> = Vec::new();
-        for (i, v) in vals.iter().enumerate() {
-            if !v.is_finite() || *v <= 0.0 {
+        let outer = (pw.min(ph) / 2.0 - 4.0).max(4.0);
+        let hole = if ch.kind == ChartKind::Doughnut {
+            outer * ch.style.hole_size.clamp(15, 86) as f32 / 100.0
+        } else {
+            0.0
+        };
+        let step = (outer - hole) / vis_series.len().max(1) as f32;
+        let mut outer_total = 0.0;
+        // Preview triangulates a fan from the first vertex. Draw the outer
+        // disk first and cover its centre with each inner disk in turn.
+        for (ri, &(si, s)) in vis_series.iter().enumerate().rev() {
+            let vals = &s.vals;
+            let cats = &s.cats;
+            let total = s.slice_total();
+            if ri + 1 == vis_series.len() {
+                outer_total = total;
+            }
+            let inner_r = hole + ri as f32 * step;
+            let rad = inner_r + step;
+            if ri > 0 {
+                // Equal proportions in successive years still need a visible boundary.
+                let mut pts = circle_polygon(cx, cy, inner_r, 72);
+                pts.push(pts[0]);
+                out.stroke_polys.push(StrokePoly {
+                    pts,
+                    width: 0.9_f32.min(step * 0.25),
+                    color: bg_col,
+                    dash: Vec::new(),
+                });
+            }
+            if total <= 0.0 {
+                out.polys.push((circle_polygon(cx, cy, rad, 36), bg_col));
                 continue;
             }
-            let sweep = (*v / total) as f32 * std::f32::consts::TAU;
-            let mid_a = start_a - sweep * 0.5;
-            let steps = ((sweep / 0.15).ceil() as usize).max(2);
-            let mut pts = vec![(cx, cy)];
-            for k in 0..=steps {
-                let t = start_a - sweep * (k as f32 / steps as f32);
-                pts.push((cx + rad * t.cos(), cy + rad * t.sin()));
+            let mut start_a = std::f32::consts::FRAC_PI_2 - (ch.style.first_slice_ang as f32).to_radians();
+            let mut slice_labels: Vec<(usize, f32, f64, [u8; 3])> = Vec::new();
+            for (i, v) in vals.iter().enumerate() {
+                if !v.is_finite() || *v <= 0.0 {
+                    continue;
+                }
+                let sweep = (*v / total) as f32 * std::f32::consts::TAU;
+                let mid_a = start_a - sweep * 0.5;
+                let steps = ((sweep / 0.15).ceil() as usize).max(2);
+                let mut pts = vec![(cx, cy)];
+                for k in 0..=steps {
+                    let t = start_a - sweep * (k as f32 / steps as f32);
+                    pts.push((cx + rad * t.cos(), cy + rad * t.sin()));
+                }
+                let scol = gray_shade(i, th.palette[i % th.palette.len()]);
+                out.polys.push((pts, scol));
+                slice_labels.push((i, mid_a, *v, scol));
+                start_a -= sweep;
             }
-            let scol = gray_shade(i, th.palette[i % th.palette.len()]);
-            out.polys.push((pts, scol));
-            slice_labels.push((i, mid_a, *v, scol));
-            start_a -= sweep;
+            if has_data_labels && rad >= 14.0 {
+                let ser_name = pdf_ser_name(s, si);
+                let lr = if lbl_pos == "inEnd" {
+                    inner_r + (rad - inner_r) * 0.78
+                } else if ch.kind == ChartKind::Doughnut {
+                    (rad + inner_r) * 0.5
+                } else if lbl_pos == "ctr" {
+                    rad * 0.58
+                } else {
+                    rad * 0.65
+                };
+                for (i, mid_a, v, scol) in slice_labels {
+                    if v / total < 0.04 {
+                        continue;
+                    }
+                    let cat_s = cats
+                        .get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("项 {}", i + 1));
+                    let val_s = fmt_data_label(v);
+                    let pct_s = crate::chart_engine::format_percent(v / total);
+                    let txt = crate::chart_engine::compose_data_label(
+                        ch,
+                        lbl_caps,
+                        Some(&ser_name),
+                        Some(&cat_s),
+                        Some(&val_s),
+                        Some(&pct_s),
+                        " ",
+                    );
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    let tw = out.tw(&txt, 6.5);
+                    let lx = cx + lr * mid_a.cos() - tw * 0.5;
+                    let ly = cy + lr * mid_a.sin() - 2.2;
+                    chart_text(out, lx, ly, 6.5, &txt, contrast_on(scol));
+                }
+            }
         }
-        let inner_r = if ch.kind == ChartKind::Doughnut {
-            let hole_frac = if ch.style.hole_size > 0 {
-                (ch.style.hole_size.clamp(15, 85) as f32) / 100.0
-            } else {
-                0.52
-            };
-            let ir = (rad * hole_frac).max(2.0);
+        if hole > 0.0 && !vis_series.is_empty() {
             let hole_col = if bw || ch.style.transparent_bg {
                 [255, 255, 255]
             } else {
                 th.bg
             };
-            out.polys.push((circle_polygon(cx, cy, ir, 36), hole_col));
-            if ch.analytics.show_center_kpi && ir >= 16.0 {
-                let kpi_val = fmt_data_label(total);
+            out.polys.push((circle_polygon(cx, cy, hole, 36), hole_col));
+            if ch.analytics.show_center_kpi && hole >= 16.0 && outer_total > 0.0 {
+                let kpi_val = fmt_data_label(outer_total);
                 let vw = out.tw(&kpi_val, 8.0);
                 chart_text(out, cx - vw * 0.5, cy + 1.0, 8.0, &kpi_val, title_fg);
                 let kpi_lbl = if ch.analytics.center_kpi_title.is_empty() {
@@ -3809,52 +3879,6 @@ fn draw_chart_content(
                 };
                 let lw = out.tw(kpi_lbl, 6.5);
                 chart_text(out, cx - lw * 0.5, cy - 8.0, 6.5, kpi_lbl, muted_fg);
-            }
-            ir
-        } else {
-            0.0
-        };
-        if has_data_labels && rad >= 14.0 {
-            let ser_name = vis_series
-                .first()
-                .map(|&(si, s)| pdf_ser_name(s, si))
-                .unwrap_or_default();
-            let lr = if lbl_pos == "inEnd" {
-                inner_r + (rad - inner_r) * 0.78
-            } else if ch.kind == ChartKind::Doughnut {
-                (rad + inner_r) * 0.5
-            } else if lbl_pos == "ctr" {
-                rad * 0.58
-            } else {
-                rad * 0.65
-            };
-            for (i, mid_a, v, scol) in slice_labels {
-                if v / total < 0.04 {
-                    continue;
-                }
-                let cat_s = cats
-                    .get(i)
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("项 {}", i + 1));
-                let val_s = fmt_data_label(v);
-                let pct_s = crate::chart_engine::format_percent(v / total);
-                let txt = crate::chart_engine::compose_data_label(
-                    ch,
-                    lbl_caps,
-                    Some(&ser_name),
-                    Some(&cat_s),
-                    Some(&val_s),
-                    Some(&pct_s),
-                    " ",
-                );
-                if txt.is_empty() {
-                    continue;
-                }
-                let tw = out.tw(&txt, 6.5);
-                let lx = cx + lr * mid_a.cos() - tw * 0.5;
-                let ly = cy + lr * mid_a.sin() - 2.2;
-                chart_text(out, lx, ly, 6.5, &txt, contrast_on(scol));
             }
         }
     } else if matches!(ch.kind, ChartKind::Radar) {
@@ -4917,6 +4941,41 @@ fn pdf_picture_xobject_name(pic: &crate::pic::Picture) -> String {
     name
 }
 
+// Imported groups and connectors are read-only and have no editable TextBox.
+fn display_textbox(d: &crate::textbox::DisplayShape) -> crate::textbox::TextBox {
+    use crate::textbox::{ShapeArrowEnd, ShapeKind, TextBox};
+    let arrow = |on| {
+        if on {
+            ShapeArrowEnd::Triangle
+        } else {
+            ShapeArrowEnd::None
+        }
+    };
+    TextBox {
+        from: d.from,
+        to: d.to,
+        kind: if d.is_connector && !d.kind.is_line_like() {
+            ShapeKind::Line
+        } else {
+            d.kind
+        },
+        text: d.text.clone(),
+        size: d.size,
+        bold: d.bold,
+        italic: d.italic,
+        fill: d.fill,
+        color: d.color,
+        line: d.line,
+        line_width_pt: d.line_width_px * 0.75,
+        flip_h: d.flip_h,
+        flip_v: d.flip_v,
+        head_arrow: arrow(d.head_arrow),
+        tail_arrow: arrow(d.tail_arrow),
+        align: d.align,
+        ..Default::default()
+    }
+}
+
 /// 图片/图表/文本框：按行区间桶二分裁剪 + 复用 `MediaArchive` 缓存，草稿模式跳过图片与图表以极速出稿
 #[allow(clippy::too_many_arguments)]
 fn draw_objects(
@@ -4927,6 +4986,8 @@ fn draw_objects(
     span: &PageSpan,
     sx: f32,
     sy: f32,
+    width: f32,
+    height: f32,
     px: f32,
     source: Option<&Path>,
     date_system: crate::model::DateSystem,
@@ -4935,20 +4996,28 @@ fn draw_objects(
     state.cache.ensure_object_buckets(sheet);
     let col_ok = |c: u32| c >= span.cols.0 && c <= span.cols.1;
     if !setup.draft {
-        // 收集落在当前页行区间内的图片索引（借用排序桶，随后可安全可变借用 `state.cache.load_media`）。
-        let pic_start = state
-            .cache
-            .pics_by_row
-            .partition_point(|&(r1, _, _)| r1 < span.rows.0);
-        let pic_end = state.cache.pics_by_row[pic_start..]
-            .partition_point(|&(r1, _, _)| r1 <= span.rows.1)
-            + pic_start;
-        let page_pics: Vec<usize> = state.cache.pics_by_row[pic_start..pic_end]
-            .iter()
-            .filter_map(|&(_, c1, idx)| col_ok(c1).then_some(idx))
+        // A picture may begin on an earlier page. Narrow the candidates by
+        // both ends, then clip its transformed destination to this sheet band.
+        let area = (span.rows.0, span.cols.0, span.rows.1, span.cols.1);
+        let pics = &state.cache.pics_by_row;
+        let first = pics.partition_point(|&(_, _, through)| through < area.0);
+        let end = pics.partition_point(|&(r, _, _)| r.0 <= area.2);
+        let page_pics: Vec<_> = pics[first..end].iter()
+            .filter_map(|&(r, idx, _)| rects_overlap(r, area).then_some(idx))
             .collect();
         for idx in page_pics {
             let pic = &sheet.pictures[idx];
+            let (x, y, w, h) = picture_rect_in_page(sheet, span, pic, sx, sy, px);
+            let (sin, cos) = pic.rot_deg.to_radians().sin_cos();
+            let dx = ((cos.abs() - 1.) * w + sin.abs() * h) * 0.5;
+            let dy = ((cos.abs() - 1.) * h + sin.abs() * w) * 0.5;
+            let x0 = (x - dx).max(sx);
+            let x1 = (x + w + dx).min(sx + width);
+            let y0 = (y - dy).max(sy - height);
+            let y1 = (y + h + dy).min(sy);
+            if x1 - x0 <= 0.001 || y1 - y0 <= 0.001 {
+                continue;
+            }
             let name = state.cache.picture_name(wb, source, pic);
             let bytes = if state.skip_image_bytes.is_some_and(|f| f(&name)) {
                 Some(empty_image_bytes())
@@ -4962,9 +5031,10 @@ fn draw_objects(
                 }
             };
             let Some(bytes) = bytes else { continue };
-            let (x, y, w, h) = picture_rect_in_page(sheet, span, pic, sx, sy, px);
             out.images.push((x, y, w, h, name, bytes, pic.ext.clone()));
             out.image_transforms.push(PrintImageTransform {
+                clip: (x0 > x - dx || x1 < x + w + dx || y0 > y - dy || y1 < y + h + dy)
+                    .then_some([x0, y0, x1 - x0, y1 - y0]),
                 crop: pic.crop,
                 rot_deg: pic.rot_deg,
                 flip_h: pic.flip_h,
@@ -4994,7 +5064,14 @@ fn draw_objects(
         if r1 > span.rows.1 {
             break;
         }
-        let tb = &sheet.textboxes[idx];
+        let imported;
+        let (tb, sub_rect) = if let Some(t) = sheet.textboxes.get(idx) {
+            (t, None)
+        } else {
+            let d = &sheet.display_shapes[idx - sheet.textboxes.len()];
+            imported = display_textbox(d);
+            (&imported, d.sub_rect)
+        };
         let (c1, dx1, _, dy1) = tb.from;
         let (c2, dx2, r2, dy2) = tb.to;
         if !col_ok(c1) {
@@ -5012,6 +5089,11 @@ fn draw_objects(
             sy,
             px,
         );
+        let (x, yy, raw_w, raw_h) = match sub_rect {
+            Some([l, t, r, b]) => (x + l * raw_w, yy + (1. - b) * raw_h,
+                raw_w * (r - l).abs(), raw_h * (b - t).abs()),
+            None => (x, yy, raw_w, raw_h),
+        };
         let stroke_w = (tb.line_width_pt * (px / 0.75)).clamp(0.4, 8.0);
         if tb.kind.is_line_like() {
             let lc = bw_color(tb.line.unwrap_or([0x2F, 0x55, 0x97]), setup.black_and_white);
@@ -5384,156 +5466,12 @@ fn draw_page_comment_callouts(
 
 /// 当 `print_comments == 1 (AtEnd)` 时，生成工作表末尾的批注汇总页列表（同时涵盖传统批注与 Excel 365 线程批注）
 pub fn comment_summary_pages(wb: &Workbook, sheet_idx: usize, layout: &Layout) -> Vec<Out> {
-    let sheet = &wb.sheets[sheet_idx];
-    if layout.setup.print_comments != 1 || (sheet.notes.is_empty() && sheet.threads.is_empty()) {
-        return Vec::new();
-    }
-    let areas = layout.setup.print_areas();
-    let mut keys: Vec<crate::model::CellRef> =
-        Vec::with_capacity(sheet.notes.len() + sheet.threads.len());
-    keys.extend(sheet.notes.keys().copied());
-    keys.extend(sheet.threads.keys().copied());
-    keys.sort_unstable();
-    keys.dedup();
-    keys.retain(|k| {
-        if !areas.is_empty()
-            && !areas
-                .iter()
-                .any(|&(r1, c1, r2, c2)| r1 <= k.row && k.row <= r2 && c1 <= k.col && k.col <= c2)
-        {
-            return false;
-        }
-        !sheet.hidden_rows.contains(&k.row)
-            && !sheet.hidden_rows_user.contains(&k.row)
-            && !sheet.hidden_cols.contains(&k.col)
-    });
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let total_items = keys.len();
-    let (pw, ph) = layout.page_size;
-    let (ml, mr, mt, mb) = margins_pt(&layout.setup);
-    let avail_w = (pw - ml - mr).max(80.0);
-    let mut pages = Vec::new();
-    let mut cur = Out::default();
-    let mut y = ph - mt - 18.0;
-    let emit_title = |out: &mut Out, y_top: f32| {
-        out.texts.push(TextOp::simple(
-            ml,
-            y_top,
-            12.0,
-            format!("{} — 批注汇总（共 {} 条）", sheet.name, total_items),
-            [30, 41, 59],
-            true,
-            false,
-            0.0,
-        ));
-        out.lines.push((ml, y_top - 5.0, pw - mr, y_top - 5.0, 0.8, [180, 190, 204]));
-    };
-    emit_title(&mut cur, y);
-    y -= 22.0;
-
-    for (idx, k) in keys.into_iter().enumerate() {
-        let cell_val = sheet
-            .get(k.row, k.col)
-            .filter(|c| !matches!(c.value, crate::model::Value::Empty))
-            .map(|c| {
-                let st = wb.styles.get(sheet.style_of(k.row, k.col));
-                crate::style::format_value_in(wb.date_system, &c.value, &st.format)
-            })
-            .unwrap_or_default();
-        let val_suffix = if cell_val.is_empty() {
-            String::new()
-        } else {
-            let clipped: String = cell_val.chars().take(28).collect();
-            format!("  ·  格值: {clipped}")
-        };
-        let (head, body_lines): (String, Vec<String>) = if let Some(tc) = sheet.threads.get(&k) {
-            let status = if tc.resolved { "已解决" } else { "未解决" };
-            let head = format!(
-                "{}. 单元格 {} [线程·{} · {} 条]{}",
-                idx + 1,
-                crate::model::cell_name(k.row, k.col),
-                status,
-                tc.entries.len(),
-                val_suffix
-            );
-            let mut lines = Vec::new();
-            for entry in &tc.entries {
-                let prefix = if entry.timestamp.is_empty() {
-                    format!("{}: ", entry.author)
-                } else {
-                    format!("{} ({}): ", entry.author, entry.timestamp)
-                };
-                let full = format!("{prefix}{}", entry.text);
-                lines.extend(display::wrap_lines(&full, avail_w - 16.0, 9.5));
-            }
-            (head, lines)
-        } else if let Some(note) = sheet.notes.get(&k) {
-            let head = format!(
-                "{}. 单元格 {}{}{}",
-                idx + 1,
-                crate::model::cell_name(k.row, k.col),
-                if note.author.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{}）", note.author)
-                },
-                val_suffix
-            );
-            let lines = display::wrap_lines(&note.text, avail_w - 16.0, 9.5);
-            (head, lines)
-        } else {
-            continue;
-        };
-
-        let block_h = 15.0 + body_lines.len().max(1) as f32 * 13.0 + 12.0;
-        if y - block_h < mb && !cur.texts.is_empty() {
-            emit_watermarks(&layout.setup, pw, ph, &mut cur);
-            pages.push(cur);
-            cur = Out::default();
-            y = ph - mt - 18.0;
-            emit_title(&mut cur, y);
-            y -= 22.0;
-        }
-        cur.texts.push(TextOp::simple(
-            ml,
-            y,
-            10.0,
-            head,
-            [24, 34, 52],
-            true,
-            false,
-            0.0,
-        ));
-        y -= 14.0;
-        for line in body_lines {
-            if y < mb + 14.0 {
-                emit_watermarks(&layout.setup, pw, ph, &mut cur);
-                pages.push(cur);
-                cur = Out::default();
-                y = ph - mt - 18.0;
-                emit_title(&mut cur, y);
-                y -= 22.0;
-            }
-            cur.texts.push(TextOp::simple(
-                ml + 12.0,
-                y,
-                9.5,
-                line,
-                [60, 70, 85],
-                false,
-                false,
-                0.0,
-            ));
-            y -= 13.0;
-        }
-        cur.lines.push((ml, y + 3.0, pw - mr, y + 3.0, 0.35, [226, 232, 240]));
-        y -= 8.0;
-    }
-    emit_watermarks(&layout.setup, pw, ph, &mut cur);
-    pages.push(cur);
-    pages
+    // This standalone API also accepts an old layout after the sheet's notes
+    // have changed. Reuse its geometry and scope, never its earlier note text.
+    let summary = summary::Summary::plan(wb.sheet(sheet_idx), layout.setup(), layout.page_size);
+    (0..summary.len())
+        .map(|i| summary.render(wb, sheet_idx, layout, i))
+        .collect()
 }
 
 /// 按工作表复用的打印页面渲染器：整表共享同一份条件格式统计 `CfStats`、合并索引与公式求值上下文，
@@ -5659,6 +5597,9 @@ fn render_page<'a>(
     vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
     state: &mut PageState<'_, 'a>,
 ) -> Out {
+    if let Some(i) = page_index.checked_sub(layout.pages.len()) {
+        return layout.summary.render(wb, sheet_idx, layout, i);
+    }
     let sheet = &wb.sheets[sheet_idx];
     let setup = &layout.setup;
     let (pw, ph) = layout.page_size;
@@ -5674,7 +5615,7 @@ fn render_page<'a>(
         .first_page_number
         .map(|start| start as usize + page_index)
         .unwrap_or(page_index + 1);
-    let total_pages = layout.pages.len();
+    let total_pages = layout.total_pages();
     let (raw_header, raw_footer) = setup.header_footer_for_page(page_index + 1);
 
     // 页眉（遵守 margins[4] 页眉边距并支持全部 Excel 宏代码）
@@ -5708,12 +5649,8 @@ fn render_page<'a>(
     }
 
     // 计算标题行/标题列/正文尺寸，用于精确水平/垂直居中与行列号绘制
-    let title_rows = setup
-        .title_rows
-        .map(|(a, b)| (a, b.min(span.rows.1).max(a)));
-    let title_cols = setup
-        .title_cols
-        .map(|(a, b)| (a, b.min(span.cols.1).max(a)));
+    let title_rows = repeated_band(setup.title_rows, span.rows.0);
+    let title_cols = repeated_band(setup.title_cols, span.cols.0);
 
     let hr1 = sheet.hidden_rows.intervals();
     let hr2 = sheet.hidden_rows_user.intervals();
@@ -6128,7 +6065,17 @@ fn render_page<'a>(
     }
 
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
-    draw_objects(wb, sheet, setup, state, span, body_x0, y, px, source, wb.date_system, &mut out);
+    // Render the same four non-overlapping bands as the cells above.
+    let row_bands = [(title_rows, grid_top, title_rows_h), (Some(span.rows), y, body_h)];
+    let col_bands = [(title_cols, grid_x0, title_cols_w), (Some(span.cols), body_x0, body_w)];
+    for (rows, top, height) in row_bands {
+        for (cols, left, width) in col_bands {
+            if let (Some(rows), Some(cols)) = (rows, cols) {
+                draw_objects(wb, sheet, setup, state, &PageSpan { rows, cols },
+                    left, top, width, height, px, source, wb.date_system, &mut out);
+            }
+        }
+    }
     draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
     // 8. 矢量水印层
@@ -6166,6 +6113,7 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             crate::image_embed::exif_orientation(&bytes)
         };
         let PrintImageTransform {
+            clip,
             crop,
             rot_deg,
             flip_h,
@@ -6176,6 +6124,9 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             .copied()
             .unwrap_or_default();
         let has_crop = crop.iter().any(|&v| v > 1e-4);
+        if let Some([x, y, w, h]) = clip {
+            doc.page_mut().push_clip(x, y, w, h);
+        }
         if let Some(baked_crop) = doc.image_baked_crop(&name) {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
             doc.page_mut().image_oriented(
@@ -6190,6 +6141,9 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             doc.page_mut().image_oriented(
                 &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
             );
+        }
+        if clip.is_some() {
+            doc.page_mut().pop_clip();
         }
     }
     for t in out.texts {
@@ -6307,7 +6261,7 @@ pub fn export_pdf_areas_with_pack(
     };
     let eff_setup = effective_page_setup(wb, sheet_idx);
     let layout = paginate_regions(sheet, &eff_setup, regions);
-    let total = layout.pages.len();
+    let total = layout.total_pages();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list.iter().copied().filter(|&i| i < total).collect(),
         None => (0..total).collect(),
@@ -6342,15 +6296,6 @@ pub fn export_pdf_areas_with_pack(
         });
         emit_out_to_pdf_page(&mut doc, out);
         doc.finish_page();
-    }
-    if page_indices.is_none() {
-        for cpage in comment_summary_pages(wb, sheet_idx, &layout) {
-            exported += 1;
-            let (pw, ph) = layout.page_size;
-            doc.add_page(pw, ph);
-            emit_out_to_pdf_page(&mut doc, cpage);
-            doc.finish_page();
-        }
     }
     doc.write(path)?;
     Ok(exported)
@@ -6389,7 +6334,7 @@ pub fn export_workbook_pdf_with_pack(
         let first_pdf_page = exported;
         doc.add_bookmark(&sheet.name, first_pdf_page);
         let mut renderer = SheetPageRenderer::new(wb, si);
-        for pi in 0..layout.pages.len() {
+        for pi in 0..layout.total_pages() {
             exported += 1;
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
@@ -6397,13 +6342,6 @@ pub fn export_workbook_pdf_with_pack(
                 doc.image_baked_crop(name).is_some()
             });
             emit_out_to_pdf_page(&mut doc, out);
-            doc.finish_page();
-        }
-        for cpage in comment_summary_pages(wb, si, &layout) {
-            exported += 1;
-            let (pw, ph) = layout.page_size;
-            doc.add_page(pw, ph);
-            emit_out_to_pdf_page(&mut doc, cpage);
             doc.finish_page();
         }
     }
@@ -6455,6 +6393,9 @@ fn nice_max(v: f64) -> f64 {
     }
     base * 10.0
 }
+
+#[cfg(test)]
+mod m4_19;
 
 #[cfg(test)]
 mod wave5_print_tests {

@@ -19,7 +19,7 @@ impl SheetApp {
         let (id, target) = (p.id, p.target_sheet);
         let stale = self
             .source_sheet_index_of(p)
-            .is_some_and(|si| self.wb.sheet(si).cell_revision() != p.last_source_rev);
+            .is_some_and(|si| self.pivot_source_changed(p, self.wb.sheet(si)));
         let before = self.wb.pivots.clone();
         self.wb.pivots[index].options.auto_refresh = enabled;
         self.wb.pivots[index].modified = true;
@@ -223,7 +223,7 @@ impl SheetApp {
             .filter_map(|(i, p)| {
                 let si = self.source_sheet_index_of(p)?;
                 let watch = pivot_source_watch_rect(p);
-                (p.last_source_rev == self.wb.sheet(si).cell_revision()
+                (!self.pivot_source_changed(p, self.wb.sheet(si))
                     && !(src == si && rect_overlaps(watch, from)
                         || dst == si && rect_overlaps(watch, to))
                     && !rewrites
@@ -304,7 +304,10 @@ impl SheetApp {
         workbook_refs.install_cut_rich(&mut self.wb, rich);
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &annotations.links);
         for (i, si) in fresh_sources {
-            self.wb.pivots[i].last_source_rev = self.wb.sheet(si).cell_revision();
+            let sheet = &self.wb.sheets[si];
+            let p = &mut self.wb.pivots[i];
+            p.last_source_rev = sheet.cell_revision();
+            p.last_meta.source_formats = Some(SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system));
         }
         let mut deltas = build_rect_deltas(src, &source_cells, self.wb.sheet(src), from);
         let mut col_widths = Vec::new();

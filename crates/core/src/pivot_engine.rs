@@ -3,7 +3,7 @@
 
 use crate::capacity::checked_total;
 use crate::model::{col_label, Cell, Sheet, Value};
-use crate::pivot::{group_key, member_caption, member_class, member_is_selected, member_key,
+use crate::pivot::{MemberSelection, group_key, member_caption, member_class, member_is_selected, member_key,
     member_matches, member_number, parse_date_ymd, typed_member_value, Agg, GroupBy};
 use crate::pivot_multi::{
     AxisField, AxisSort, ItemOp, PivotGrid, PivotLayout,
@@ -1187,24 +1187,28 @@ impl PivotGridMetaInner {
 
 /// 透视表渲染与交互元数据（`Arc` CoW 共享：`Workbook::clone()` / `PivotTableModel::clone()` O(1) 零深拷贝）。
 #[derive(Clone, Debug)]
-pub struct PivotGridMeta(std::sync::Arc<PivotGridMetaInner>);
+pub struct PivotGridMeta {
+    inner: std::sync::Arc<PivotGridMetaInner>,
+    // Process-local freshness, excluded from report equality and sync. Updating
+    // a sibling after a write outside its source must not clone the whole grid.
+    pub source_formats: Option<crate::pivot_source::SourceFormats>,
+}
 
 impl Default for PivotGridMeta {
     fn default() -> Self {
         static EMPTY: std::sync::OnceLock<std::sync::Arc<PivotGridMetaInner>> =
             std::sync::OnceLock::new();
-        Self(
-            EMPTY
-                .get_or_init(|| std::sync::Arc::new(PivotGridMetaInner::default()))
-                .clone(),
-        )
+        Self {
+            inner: EMPTY.get_or_init(|| std::sync::Arc::new(PivotGridMetaInner::default())).clone(),
+            source_formats: None,
+        }
     }
 }
 
 impl PartialEq for PivotGridMeta {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
     }
 }
 
@@ -1213,14 +1217,14 @@ impl std::ops::Deref for PivotGridMeta {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
 impl std::ops::DerefMut for PivotGridMeta {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let inner = std::sync::Arc::make_mut(&mut self.inner);
         inner.lookup_index.0.take();
         inner
     }
@@ -1229,12 +1233,12 @@ impl std::ops::DerefMut for PivotGridMeta {
 impl PivotGridMeta {
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     #[inline]
     pub fn from_inner(inner: PivotGridMetaInner) -> Self {
-        Self(std::sync::Arc::new(inner))
+        Self { inner: std::sync::Arc::new(inner), source_formats: None }
     }
 
     pub fn label_merge_ranges(&self) -> impl Iterator<Item = crate::merges::MergeRect> + '_ {
@@ -6620,7 +6624,7 @@ fn grouped_key_matches_date_filter(
 struct AxisFieldEncoder<'a> {
     col: u32,
     group: &'a GroupBy,
-    hidden: &'a FxHashSet<&'a str>,
+    hidden: &'a MemberSelection<'a>,
     track_hidden: bool,
     ext: Option<&'a AxisFieldExt>,
     fmt_is_date_col: bool,
@@ -6643,7 +6647,7 @@ impl<'a> AxisFieldEncoder<'a> {
     fn new(
         col: u32,
         group: &'a GroupBy,
-        hidden: &'a FxHashSet<&'a str>,
+        hidden: &'a MemberSelection<'a>,
         track_hidden: bool,
         ext: Option<&'a AxisFieldExt>,
         fmt_is_date_col: bool,
@@ -6675,7 +6679,7 @@ impl<'a> AxisFieldEncoder<'a> {
         if !matches_axis_label(self.ext, &k, self.fmt_is_date_col, self.group) {
             return Self::REJECTED;
         }
-        let is_hid = !self.hidden.is_empty() && member_is_selected(&k, self.hidden);
+        let is_hid = !self.hidden.is_empty() && self.hidden.contains(&k);
         if is_hid && !self.track_hidden {
             return Self::REJECTED;
         }
@@ -7362,9 +7366,13 @@ pub fn compute_filter_pages_with_styles(
     if k_pages == 1 {
         return vec![compute_table_inner(source_sheet, styles, &page_models[0], None)];
     }
-    if crate::pivot_source::effective(source_sheet, styles, base_model).is_some() {
+    let mut pages = std::borrow::Cow::Borrowed(page_models);
+    let Some((source, base)) = crate::pivot_source::partition_source(source_sheet, styles, base_model, &mut pages) else {
         return page_models.iter().map(|model| compute_table_inner(source_sheet, styles, model, None)).collect();
-    }
+    };
+    let source_sheet = source.as_ref();
+    let page_models = pages.as_ref();
+    let base_model = &base;
 
     let spec = &base_model.spec;
     let opts = &base_model.options;
@@ -7452,7 +7460,7 @@ pub fn compute_filter_pages_with_styles(
         .collect();
     let date_styles = live_date_styles.or_else(|| base_model.last_meta.date_styles.clone());
 
-    let row_hidden: Vec<FxHashSet<&str>> = spec
+    let row_hidden: Vec<MemberSelection<'_>> = spec
         .rows
         .iter()
         .enumerate()
@@ -7463,7 +7471,7 @@ pub fn compute_filter_pages_with_styles(
                 .unwrap_or_default()
         })
         .collect();
-    let col_hidden: Vec<FxHashSet<&str>> = spec
+    let col_hidden: Vec<MemberSelection<'_>> = spec
         .cols
         .iter()
         .enumerate()
@@ -7518,6 +7526,8 @@ pub fn compute_filter_pages_with_styles(
         .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
 
     if first_row <= scan_r2 {
+        #[cfg(test)]
+        AGGREGATION_SCANS.set(AGGREGATION_SCANS.get() + 1);
         let p_lo = first_row / PAGE_ROWS;
         let p_hi = scan_r2 / PAGE_ROWS;
         let occupied_pages: Vec<(u32, &crate::store::Page)> = source_sheet
@@ -9039,8 +9049,12 @@ fn compute_table_with_preagg(
     preagg: Option<(&PreaggregatedShared, PreaggregatedPivot)>,
     calc_members: &[String],
 ) -> ComputedPivot {
-    try_compute_table_with_preagg(source_sheet, styles, model, cached_date, preagg, calc_members)
-        .unwrap_or_else(|error| ComputedPivot::rejected(model, error))
+    let mut result = try_compute_table_with_preagg(source_sheet, styles, model, cached_date, preagg, calc_members)
+        .unwrap_or_else(|error| ComputedPivot::rejected(model, error));
+    result.meta.source_formats = styles.map(|styles| crate::pivot_source::SourceFormats::capture(
+        source_sheet, styles, crate::formula::current_date_system(),
+    ));
+    result
 }
 
 fn try_compute_table_with_preagg(
@@ -9264,7 +9278,7 @@ fn try_compute_table_with_preagg(
         Some(s) => s.date_styles.clone(),
         None => live_date_styles.or_else(|| model.last_meta.date_styles.clone()),
     };
-    let row_hidden: Vec<FxHashSet<&str>> = spec
+    let row_hidden: Vec<MemberSelection<'_>> = spec
         .rows
         .iter()
         .enumerate()
@@ -9275,7 +9289,7 @@ fn try_compute_table_with_preagg(
                 .unwrap_or_default()
         })
         .collect();
-    let col_hidden: Vec<FxHashSet<&str>> = spec
+    let col_hidden: Vec<MemberSelection<'_>> = spec
         .cols
         .iter()
         .enumerate()
@@ -9340,6 +9354,8 @@ fn try_compute_table_with_preagg(
             .map_or(r1, |(_, _, ur2, _)| ur2.min(r2));
 
         if first_row <= scan_r2 {
+            #[cfg(test)]
+            AGGREGATION_SCANS.set(AGGREGATION_SCANS.get() + 1);
         let p_lo = first_row / PAGE_ROWS;
         let p_hi = scan_r2 / PAGE_ROWS;
         let occupied_pages: Vec<(u32, &crate::store::Page)> = source_sheet
@@ -11363,7 +11379,7 @@ fn try_compute_table_with_preagg(
     // 「显示无数据的项目」：在排名与值筛选之后补齐，空项目没有数值，不参与也不受其影响；
     // 但必须遵守已激活的日期筛选（date_filter），不得把被筛掉的日期重新插回空行/空列。
     let has_styled_dates = date_styles.as_ref().is_some_and(|ds| ds.has_dates());
-    let visible_members = |members: &[Vec<DistinctFieldItem>], fields: &[AxisField], exts: &[AxisFieldExt], hidden: &[FxHashSet<&str>]| -> Vec<Vec<String>> {
+    let visible_members = |members: &[Vec<DistinctFieldItem>], fields: &[AxisField], exts: &[AxisFieldExt], hidden: &[MemberSelection<'_>]| -> Vec<Vec<String>> {
         fields.iter().enumerate().map(|(d, field)| {
             let ext = exts.get(d);
             if ext.is_some_and(|e| e.top_n.is_some() || e.value_filter.is_some()) {
@@ -11373,7 +11389,7 @@ fn try_compute_table_with_preagg(
                 .and_then(|e| e.date_filter)
                 .and_then(|df| df.prepare(date_system, date_reference_day?));
             members[d].iter().filter(|item| {
-                !member_is_selected(&item.key, &hidden[d])
+                !hidden[d].contains(&item.key)
                     && matches_axis_label(ext, &item.key, date_cols.contains(&field.col), &field.group)
                     && prepared_date.is_none_or(|pred| {
                         grouped_key_matches_date_filter(
@@ -16179,7 +16195,7 @@ impl crate::model::Workbook {
 struct DrillAxisMatcher<'a> {
     col: u32,
     group: &'a GroupBy,
-    hidden: &'a FxHashSet<&'a str>,
+    hidden: &'a MemberSelection<'a>,
     target: Option<&'a str>,
     ext: Option<&'a AxisFieldExt>,
     fmt_is_date_col: bool,
@@ -16196,7 +16212,7 @@ impl<'a> DrillAxisMatcher<'a> {
     fn new(
         col: u32,
         group: &'a GroupBy,
-        hidden: &'a FxHashSet<&'a str>,
+        hidden: &'a MemberSelection<'a>,
         target: Option<&'a str>,
         ext: Option<&'a AxisFieldExt>,
         fmt_is_date_col: bool,
@@ -16220,7 +16236,7 @@ impl<'a> DrillAxisMatcher<'a> {
 
     #[inline]
     fn check_key(&self, k: &str) -> bool {
-        !member_is_selected(k, self.hidden)
+        !self.hidden.contains(k)
             && matches_axis_label(self.ext, k, self.fmt_is_date_col, self.group)
             && self.target.is_none_or(|t| member_matches(k, t))
     }
@@ -16605,7 +16621,7 @@ pub fn drill_down_row_indices_with_styles(
             compiled_page_filters.push((col, keep.iter().map(String::as_str).collect()));
         }
     }
-    let row_hidden: Vec<FxHashSet<&str>> = spec
+    let row_hidden: Vec<MemberSelection<'_>> = spec
         .rows
         .iter()
         .enumerate()
@@ -16616,7 +16632,7 @@ pub fn drill_down_row_indices_with_styles(
                 .unwrap_or_default()
         })
         .collect();
-    let col_hidden: Vec<FxHashSet<&str>> = spec
+    let col_hidden: Vec<MemberSelection<'_>> = spec
         .cols
         .iter()
         .enumerate()
@@ -16689,7 +16705,7 @@ pub fn drill_down_row_indices_with_styles(
         .map(|(c, _)| col_is_fb_date(*c))
         .collect();
 
-    let empty_hidden: FxHashSet<&str> = FxHashSet::default();
+    let empty_hidden = MemberSelection::default();
     let mut row_matchers: Vec<DrillAxisMatcher<'_>> = spec
         .rows
         .iter()
@@ -17654,6 +17670,12 @@ pub fn drill_down_rows(
 }
 
 #[cfg(test)]
+std::thread_local! {
+    // Count starts of aggregation scans on the calling thread, before chunking.
+    static AGGREGATION_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod capacity_tests;
 
 #[cfg(test)]
@@ -18305,6 +18327,54 @@ mod tests {
             (as_num(&grand_row[grand_col]) - total_all).abs() < 1e-6,
             "Grand total must include all hidden items when subtotal_hidden_items=true"
         );
+    }
+
+    #[test]
+    fn m417_page_partition_scans_once_after_case_normalization() {
+        let styles = StyleTable::default();
+        let mut sh = Sheet::new("Sales");
+        let text = |s: &str| Cell { value: Value::text(s), formula: None };
+        for (c, field) in ["Store", "Product", "Sales"].iter().enumerate() {
+            sh.set(0, c as u32, text(field));
+        }
+        let base = PivotTableModel::new(
+            "Report".into(), "Sales".into(), Some(sh.identity), 0, (0, 0),
+            PivotSpec2 {
+                source: (0, 0, 4096, 2),
+                rows: vec![AxisField::plain(1)],
+                cols: vec![],
+                filters: vec![crate::pivot_multi::FilterField { col: 0, keep: vec![] }],
+                values: vec![ValueField {
+                    col: 2, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None,
+                }],
+                layout: Default::default(),
+            },
+        );
+        for count in [4, 16, 32] {
+            for r in 1..=4096 {
+                sh.set(r, 0, text(&format!("p{}", r % count)));
+                sh.set(r, 1, text("abc"));
+                sh.set(r, 2, Cell { value: Value::Number(f64::from(r % count + 1)), formula: None });
+            }
+            let models: Vec<_> = (0..count).map(|i| {
+                let mut model = base.clone();
+                model.spec.filters[0].keep = vec![format!("p{i}")];
+                model
+            }).collect();
+            for last in ["abc", "ABC"] {
+                sh.set(4096, 1, text(last));
+                AGGREGATION_SCANS.set(0);
+                let pages = compute_filter_pages_with_styles(&sh, Some(&styles), &base, 0, &models);
+                assert_eq!(pages.len(), count as usize);
+                for (i, page) in pages.iter().enumerate() {
+                    assert_eq!(page.meta.matched_row_count, 4096 / count as usize);
+                    let amount = ((i + 1) * 4096 / count as usize) as f64;
+                    assert_eq!(page.grid.rows.last().unwrap().last(), Some(&Value::Number(amount)));
+                }
+                assert_eq!(AGGREGATION_SCANS.get(), 1, "{count} pages with {last}");
+                assert_eq!(sh.value(4096, 1), Value::text(last));
+            }
+        }
     }
 
     #[test]

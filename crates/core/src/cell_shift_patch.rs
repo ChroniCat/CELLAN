@@ -6,7 +6,7 @@ mod overlay;
 mod native;
 use merge_history::MergeHistory;
 pub use overlay::{
-    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES,
+    CURRENT_OVERLAY_FORMAT_VERSION, CellShiftOverlay, TakeoverSettings, MAX_OVERLAY_MEDIA_MANIFEST_ENTRIES,
     MAX_OVERLAY_PICTURES_PER_SHEET, OverlayCellImageMeta, OverlayFilter, OverlayMediaEntry,
     OverlayScenario as PortableScenario,
 };

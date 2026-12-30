@@ -46,6 +46,7 @@ pub(super) fn load<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     wb: &Workbook,
     sheets: &[(String, String)],
+    sheet_ids: &HashMap<String, String>,
     rels: &[(String, String, String)],
     models: &mut [PivotTableModel],
     drawing_cache: Option<&crate::xlsx::DrawingXmlCache>,
@@ -93,7 +94,13 @@ pub(super) fn load<R: Read + Seek>(
         let targets: Vec<_> = root
             .descendants()
             .filter(|n| n.has_tag_name("pivotTable"))
-            .map(|n| attr(n, "name").to_owned())
+            // tabId is workbook.xml's sheetId, not the tab position or the
+            // sheet containing the drawing. Never broaden an unknown target.
+            .filter_map(|n| {
+                let sheet = sheet_ids.get(attr(n, "tabId"))?;
+                let name = crate::xlsx::decode_xstring(n.attribute("name")?).into_owned();
+                Some((sheet, name))
+            })
             .collect();
         let field = attr(root, "sourceName").to_owned();
         let indices = d_selected(root);
@@ -217,7 +224,11 @@ pub(super) fn load<R: Read + Seek>(
                 };
                 for model in models
                     .iter_mut()
-                    .filter(|m| pivots.iter().any(|s| s.eq_ignore_ascii_case(&m.name)))
+                    .filter(|m| wb.sheets.get(m.target_sheet).is_some_and(|target| {
+                        pivots.iter().any(|(sheet, name)| {
+                            **sheet == target.name && name.eq_ignore_ascii_case(&m.name)
+                        })
+                    }))
                 {
                     let Some(src) = wb.sheets.iter().find(|s| s.name == model.source_sheet) else {
                         continue;
@@ -2104,6 +2115,54 @@ mod rt_controls_tests {
         let (caches, objects) = save(&mut wb, "4.xlsx");
         assert_eq!((caches.len(), objects.matches("<slicer ").count()), (1, 1), "{objects}");
         assert_eq!(caches[0].matches("<pivotTable ").count(), 2, "{caches:?}");
+    }
+
+    fn verify_one_connection(name: &str, other: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = make_base_wb();
+        wb.sheets.push(Sheet::new("Second"));
+        let mut connected = make_pivot(&wb, name, (0, 0));
+        connected.options.slicers.push(shared_slicer("Region"));
+        connected.options.slicer_filters.insert(0, vec!["East".into()]);
+        let mut detached = make_pivot(&wb, other, (0, 0));
+        detached.target_sheet = 2;
+        for p in [&mut connected, &mut detached] {
+            p.imported_cache = Some("shared".into());
+            p.spec.rows[0] = AxisField::plain(1);
+        }
+        wb.pivots = vec![connected, detached];
+        for round in 0..2 {
+            let path = dir.path().join(format!("pass{round}.xlsx"));
+            crate::xlsx::save(&path, &wb).unwrap();
+            let cache = zip_parts(&path, "xl/slicerCaches/");
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache[0].matches("<pivotTable ").count(), 1);
+            wb = crate::xlsx::load(&path).unwrap();
+            assert_eq!(wb.pivots.len(), 2);
+            for p in &wb.pivots {
+                let linked = p.target_sheet == 1;
+                assert_eq!(p.name, if linked { name } else { other });
+                assert_eq!(p.options.slicers.len(), usize::from(linked), "sheet {}", p.target_sheet);
+                assert_eq!(p.options.slicer_filters.contains_key(&0), linked);
+                let cp = crate::pivot_engine::compute_table_with_styles(wb.sheet(0), &wb.styles, p);
+                assert_eq!(cp.grid.rows.last().unwrap().last(), Some(&Value::Number(if linked { 100. } else { 300. })));
+            }
+            wb.pivots[0].modified = true;
+            wb.pivots[0].options.banded_rows = true;
+            wb.dirty = true;
+        }
+    }
+
+    #[test]
+    fn m417_slicer_target_uses_sheet_id_and_name() {
+        verify_one_connection("Pivot", "Other");
+        verify_one_connection("Pivot", "Pivot");
+    }
+
+    #[test]
+    fn m417_slicer_target_decodes_xstring_once() {
+        verify_one_connection("P_Sales", "Other");
+        verify_one_connection("P_x0041_", "PA");
     }
 
     /// Two sheets may hold pivots of the same name. Only the deleted one leaves the slicer.

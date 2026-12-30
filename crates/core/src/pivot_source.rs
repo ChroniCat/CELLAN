@@ -17,6 +17,33 @@ use std::borrow::Cow;
 
 type Range = (u32, u32, u32, u32);
 
+/// A cell, row or column format can turn the same serial into a different
+/// pivot member. Keep only local versions, without pinning old style tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceFormats {
+    display: u64,
+    table: u64,
+    count: usize,
+    dates: DateSystem,
+}
+
+impl SourceFormats {
+    pub fn capture(sheet: &Sheet, styles: &StyleTable, dates: DateSystem) -> Self {
+        Self {
+            display: sheet.display_style_revision(),
+            table: styles.snapshot_id(),
+            count: styles.len(),
+            dates,
+        }
+    }
+
+    pub fn matches(self, sheet: &Sheet, styles: &StyleTable, dates: DateSystem) -> bool {
+        self.display == sheet.display_style_revision()
+            && self.dates == dates
+            && styles.contains_prefix(self.table, self.count)
+    }
+}
+
 pub(crate) struct EffectivePivot<'a> {
     pub sheet: Cow<'a, Sheet>,
     pub model: PivotTableModel,
@@ -86,24 +113,59 @@ pub(crate) fn effective<'a>(
     model: &PivotTableModel,
 ) -> Option<EffectivePivot<'a>> {
     let mut out = EffectivePivot { sheet: Cow::Borrowed(sheet), model: model.clone_for_compute(), calc_members: Vec::new(), calc_items: Vec::new() };
-    let source = model.spec.source;
-    let mut changed = follow_selections(sheet, styles, &mut out.model);
-    changed |= follow_number_ranges(sheet, &mut out.model);
-    changed |= merge_page_slicers(&mut out.model);
-    changed |= show_empty_axes(&mut out.model);
-    let fields = member_columns(&out.model);
-    for col in fields {
-        if let Some(variants) = case_variants(sheet, source, col) {
-            unify_case(out.sheet.to_mut(), source, col, &variants);
-            rename_members(&mut out.model, col, &variants);
-            changed = true;
-        }
-    }
+    let mut changed = prepare_rules(sheet, styles, &mut out.model);
+    changed |= normalize_case(&mut out.sheet, &mut out.model, &mut Cow::Borrowed(&[]));
     if !model.options.calc_items.is_empty() {
         let fallback = StyleTable::default();
         changed |= add_calculated_items(&mut out, styles.unwrap_or(&fallback));
     }
     changed.then_some(out)
+}
+
+fn prepare_rules(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut PivotTableModel) -> bool {
+    let mut changed = follow_selections(sheet, styles, model);
+    changed |= follow_number_ranges(sheet, model);
+    changed |= merge_page_slicers(model);
+    changed | show_empty_axes(model)
+}
+
+/// A page-specific date selection or calculated record can require separate
+/// evaluation. A spelling change can always share one source and field map.
+pub(crate) fn partition_source<'a>(
+    sheet: &'a Sheet,
+    styles: Option<&StyleTable>,
+    model: &PivotTableModel,
+    pages: &mut Cow<'_, [PivotTableModel]>,
+) -> Option<(Cow<'a, Sheet>, PivotTableModel)> {
+    let mut base = model.clone_for_compute();
+    if prepare_rules(sheet, styles, &mut base) || !base.options.calc_items.is_empty() {
+        return None;
+    }
+    let mut source = Cow::Borrowed(sheet);
+    normalize_case(&mut source, &mut base, pages);
+    Some((source, base))
+}
+
+fn normalize_case(
+    sheet: &mut Cow<'_, Sheet>,
+    model: &mut PivotTableModel,
+    pages: &mut Cow<'_, [PivotTableModel]>,
+) -> bool {
+    let source = model.spec.source;
+    let mut changed = false;
+    for col in member_columns(model) {
+        if let Some(variants) = case_variants(sheet, source, col) {
+            unify_case(sheet.to_mut(), source, col, &variants);
+            let key = |text: &str| member_key(&Value::text(text), &GroupBy::None);
+            let names = variants.iter().map(|(from, to)| (key(from), key(to))).collect();
+            rename_members(model, col, &names);
+            for page in pages.to_mut() {
+                rename_members(page, col, &names);
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// The used part of a source given as whole columns: from its header to the last filled row,
@@ -246,9 +308,7 @@ fn unify_case(sheet: &mut Sheet, source: Range, col: u32, variants: &FxHashMap<B
 }
 
 /// Points saved selections, captions and orders at the spelling the report now uses.
-fn rename_members(model: &mut PivotTableModel, col: u32, variants: &FxHashMap<Box<str>, Box<str>>) {
-    let key = |text: &str| member_key(&Value::text(text), &GroupBy::None);
-    let names: FxHashMap<String, String> = variants.iter().map(|(from, to)| (key(from), key(to))).collect();
+fn rename_members(model: &mut PivotTableModel, col: u32, names: &FxHashMap<String, String>) {
     let rename = |name: &mut String| if let Some(to) = names.get(name) { name.clone_from(to) };
     // Both spellings may be listed. For exclusions one of them is enough to hide the item.
     let rename_all = |list: &mut Vec<String>| {
@@ -275,7 +335,7 @@ fn rename_members(model: &mut PivotTableModel, col: u32, variants: &FxHashMap<Bo
         for (depth, field) in axis.iter_mut().enumerate().filter(|(_, f)| f.col == col) {
             if let GroupBy::Manual(groups) = &mut field.group {
                 let mut merged = groups.as_ref().clone();
-                for (from, to) in &names {
+                for (from, to) in names {
                     if let Some(group) = merged.remove(from) {
                         merged.entry(to.clone()).or_insert(group);
                     }
@@ -289,7 +349,7 @@ fn rename_members(model: &mut PivotTableModel, col: u32, variants: &FxHashMap<Bo
                 rename_all(&mut ext.hidden_items);
                 rename_all(&mut ext.manual_order);
                 rename_all(&mut ext.collapsed_items);
-                for (from, to) in &names {
+                for (from, to) in names {
                     if let Some(caption) = ext.item_captions.remove(from) {
                         ext.item_captions.entry(to.clone()).or_insert(caption);
                     }

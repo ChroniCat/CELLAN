@@ -3241,3 +3241,6 @@ fn m314x_disconnected_hint_never_claims_unsaved_edits_are_saved() {
         assert_eq!(hint[0].contains("还没有保存到文件"), dirty, "{hint:?}");
     }
 }
+
+#[path = "takeover_settings_tests.rs"]
+mod takeover_settings_tests;

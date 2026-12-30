@@ -546,7 +546,7 @@ pub(crate) fn load_all_from_zip_with_cache<R: Read + Seek>(
         }
     }
     external::load_controls(zip,wb,&external_sheet_ids,&wb_rels,&mut external_pivots);
-    controls::load(zip, wb, &sheet_parts, &wb_rels, &mut out, drawing_cache);
+    controls::load(zip, wb, &sheet_parts, &external_sheet_ids, &wb_rels, &mut out, drawing_cache);
     (out, external_pivots)
 }
 

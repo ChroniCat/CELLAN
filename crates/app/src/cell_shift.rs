@@ -209,6 +209,9 @@ pub(super) struct ShiftIntro {
     pub(super) committed_shift_ts_ranges: Vec<(u64, u64)>,
     /// Count of stale unconfirmed edits discarded across a delta->full resync cycle.
     pub(super) pending_cancelled_edits: usize,
+    /// A full introduction can retire a local logical timestamp without
+    /// submitting it. Keep the original clock for ordering subsequent edits.
+    pub(super) rejoin_save_clock: Option<(u64, u64)>,
     /// True when stale optimistic local writes were discarded before a delta snapshot
     /// settled, so `SnapshotDone` must trigger a full authoritative resync.
     pub(super) needs_delta_resync_for_stale: bool,

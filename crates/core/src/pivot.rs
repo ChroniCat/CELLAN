@@ -7,7 +7,7 @@ use crate::model::Value;
 
 #[path = "pivot_members.rs"]
 mod members;
-pub use members::{fold_case, member_caption, member_date, member_is_selected, member_key, member_matches, member_number, typed_member_key};
+pub use members::{MemberSelection, fold_case, member_caption, member_date, member_is_selected, member_key, member_matches, member_number, typed_member_key};
 pub(crate) use members::{legacy_ambiguous, legacy_number_key, member_class, typed_member_value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

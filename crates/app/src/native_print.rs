@@ -969,6 +969,7 @@ mod win_gdi {
                 SetStretchBltMode(hdc, HALFTONE);
                 for (idx, (x, y, w, h, _name, bytes, _ext)) in out.images.iter().enumerate() {
                     let sheetcore::print::PrintImageTransform {
+                        clip,
                         crop,
                         rot_deg,
                         flip_h,
@@ -1073,6 +1074,19 @@ mod win_gdi {
                             },
                             bmi_colors: [0],
                         };
+                        let saved = if let Some([x, y, w, h]) = clip {
+                            let id = SaveDC(hdc);
+                            if id <= 0 {
+                                continue;
+                            }
+                            if IntersectClipRect(hdc, to_x(x), to_y(y + h), to_x(x + w), to_y(y)) == 0 {
+                                RestoreDC(hdc, id);
+                                continue;
+                            }
+                            id
+                        } else {
+                            0
+                        };
                         StretchDIBits(
                             hdc,
                             dx,
@@ -1088,6 +1102,9 @@ mod win_gdi {
                             DIB_RGB_COLORS,
                             SRCCOPY,
                         );
+                        if saved > 0 {
+                            RestoreDC(hdc, saved);
+                        }
                     }
                 }
 

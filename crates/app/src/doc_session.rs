@@ -885,6 +885,7 @@ pub(crate) struct GuestRejoin {
     pub(crate) takeover: net::GuestTakeover,
     /// 离开原房间时的内容，当时的修改均已由原宿主确认。此后的改动都要单独核对。
     pub(crate) confirmed: Vec<sheetcore::Sheet>,
+    pub(crate) confirmed_settings: sheetcore::cell_shift_patch::TakeoverSettings,
     /// 最近一次尝试的占用卡 `(会话号, 地址)`
     pub(crate) card: (String, String),
     pub(crate) failures: u32,

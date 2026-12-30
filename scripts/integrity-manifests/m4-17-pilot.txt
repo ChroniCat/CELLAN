@@ -1,0 +1,10 @@
+# M4 mechanism 17. Member identity, source formats and control targets.
+app-bin pivot_ui::refresh_tests::m417::hidden_member_survives_case_change_and_reopened_refresh
+core-lib pivot_engine::tests::m417_page_partition_scans_once_after_case_normalization
+core-lib pivot_parse::controls::rt_controls_tests::m417_slicer_target_uses_sheet_id_and_name
+core-lib pivot_parse::controls::rt_controls_tests::m417_slicer_target_decodes_xstring_once
+app-bin pivot_ui::refresh_tests::m417::format_alone_refreshes_grouping_and_undo_restores_the_member
+app-bin pivot_ui::refresh_tests::m417::refreshing_a_report_on_the_source_sheet_leaves_a_stale_sibling_pending
+app-bin pivot_ui::refresh_tests::m417::refresh_rejects_a_late_result_with_old_date_format
+app-bin pivot_ui::refresh_tests::m417::timeline_reprofiles_after_a_format_only_edit
+app-bin pivot_ui::refresh_tests::m417::inherited_dates_and_epoch_invalidate_both_consumers_but_an_append_does_not

@@ -124,6 +124,47 @@ pub fn member_is_selected<S: BuildHasher>(actual: &str, selected: &HashSet<&str,
     tagged(&caption).is_none() && selected.contains(caption.as_ref())
 }
 
+/// Selections outlive the first spelling of a text item in the source.
+/// Keep the original keys for legacy captions, and fold only text. In
+/// particular a date and a number with the same serial remain distinct.
+#[derive(Default)]
+pub struct MemberSelection<'a> {
+    exact: crate::sort_filter::FxHashSet<&'a str>,
+    text: crate::sort_filter::FxHashSet<Cow<'a, str>>,
+}
+
+fn text_identity(key: &str) -> Option<Cow<'_, str>> {
+    match tagged(key) {
+        None => Some(fold_case(key)),
+        Some((b's', text)) => Some(fold_case(text)),
+        _ => None,
+    }
+}
+
+impl<'a> FromIterator<&'a str> for MemberSelection<'a> {
+    fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> Self {
+        let mut out = Self::default();
+        for key in iter {
+            out.exact.insert(key);
+            if let Some(text) = text_identity(key) {
+                out.text.insert(text);
+            }
+        }
+        out
+    }
+}
+
+impl MemberSelection<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        member_is_selected(key, &self.exact)
+            || (!self.text.is_empty() && text_identity(key).is_some_and(|t| self.text.contains(&t)))
+    }
+}
+
 pub fn member_number(key: &str) -> Option<f64> {
     tagged(key).and_then(|(tag, raw)| {
         matches!(tag, b'n' | b'g' | b'd')

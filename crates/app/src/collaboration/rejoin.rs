@@ -1476,6 +1476,9 @@ impl SheetApp {
                         }
                     }
                     if !keys.is_empty() {
+                        if let Some((_, required)) = &mut self.doc.collab.shift_intro.rejoin_save_clock {
+                            *required = (*required).max(to_send.iter().map(|op| op.ts).max().unwrap_or(0));
+                        }
                         if let Some(peer) = self.doc.collab.peer.as_ref() {
                             peer.apply_list_to_workbook(&mut self.wb, &keys);
                         }

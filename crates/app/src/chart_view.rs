@@ -1535,7 +1535,7 @@ fn compute_chart_layout_uncached(
         // 按图型构建图例：饼/环/漏斗/树图展示分类色块，瀑布展示增/减/汇总，直方图展示频数/帕累托，其余展示系列
         let mut raw_entries: Vec<(usize, String, Color32, bool, bool, LegendSwatch)> = Vec::new();
         if matches!(chart.kind, ChartKind::Pie | ChartKind::Doughnut) {
-            if let Some(s) = chart.series.iter().find(|s| !s.hidden).or_else(|| chart.series.first()) {
+            if let Some((_, s)) = chart.visible_plot_series().next() {
                 for (i, &v) in s.vals.iter().enumerate() {
                     if !v.is_finite() || v <= 0.0 {
                         continue;
@@ -2483,88 +2483,91 @@ fn stepped_points(pts: &[Pos2]) -> Vec<Pos2> {
     out
 }
 
-/// 像素桶包络降采样（first / min / max / last）：十万/百万点 O(N) 视觉零失真压缩
-pub(crate) fn decimate_line_points(
-    vals: &[f64],
-    total_n: usize,
-    lo: f64,
-    hi: f64,
+/// All series share category boundaries. A shorter series may end inside a
+/// bucket or have no samples at all after filtering.
+fn category_buckets(
+    categories: usize, buckets: usize, len: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    (0..buckets).map_while(move |b| {
+        let start = b * categories / buckets;
+        let end = ((b + 1) * categories / buckets).min(len);
+        (start < end).then_some((b, start, end))
+    })
+}
+
+/// Allow a pixel per visible series so that clustered bars neither overlap
+/// the next bucket nor disappear between pixel centres during rasterization.
+fn cluster_buckets(pixels: f32, series: usize) -> usize {
+    (pixels.floor() as usize / series.max(1)).clamp(1, 2048)
+}
+
+/// Keep the first, low, high and last sample per bucket, in source order.
+/// A gap ends a path even inside one pixel. Reuse the same buffer for the
+/// next path and never bridge the gap in either the line or the area fill.
+fn decimate_line_points(
+    raw: &[f64],
+    stacked: Option<&[f64]>,
+    policy: BlankPolicy,
+    categories: usize,
+    buckets: usize,
     plot: Rect,
-) -> Vec<Pos2> {
-    let len = vals.len();
-    if len == 0 {
-        return Vec::new();
-    }
-    let denom = total_n.max(len).max(1) as f32;
-    let scale_x = total_n.max(1) as f32 / len as f32;
-    let span = (hi - lo).max(1e-12);
-    let x_of = |i: usize| -> f32 {
-        (plot.min.x + plot.width() * (i as f32 + 0.5) / denom * scale_x)
-            .clamp(plot.min.x, plot.max.x)
-    };
-    let y_of = |v: f64| -> f32 {
-        let t = ((v - lo) / span).clamp(0.0, 1.0) as f32;
-        plot.max.y - plot.height() * t
-    };
-    let max_buckets = (plot.width().ceil() as usize).clamp(64, 2048);
-    if len <= max_buckets * 2 {
-        let mut pts = Vec::with_capacity(len);
-        for (i, &v) in vals.iter().enumerate() {
-            if v.is_finite() {
-                pts.push(Pos2::new(x_of(i), y_of(v)));
-            }
-        }
-        return pts;
-    }
-    let mut pts = Vec::with_capacity(max_buckets * 4);
-    for b in 0..max_buckets {
-        let start = b * len / max_buckets;
-        let end = ((b + 1) * len / max_buckets).min(len);
-        if start >= end {
-            continue;
-        }
-        let mut first_idx = None;
-        let mut last_idx = start;
-        let mut min_idx = start;
-        let mut max_idx = start;
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        for i in start..end {
-            let v = vals[i];
-            if !v.is_finite() {
+    sc: &AxisScale,
+    mut draw: impl FnMut(&[Pos2]),
+) {
+    let slot = plot.width() / categories as f32;
+    let mut points = Vec::with_capacity(buckets * 4);
+    for (_, start, end) in category_buckets(categories, buckets, raw.len()) {
+        let mut i = start;
+        while i < end {
+            if !raw[i].is_finite() && policy == BlankPolicy::Gap {
+                if points.len() >= 2 {
+                    draw(&points);
+                }
+                points.clear();
+                i += 1;
                 continue;
             }
-            if first_idx.is_none() {
-                first_idx = Some(i);
+            let mut first = None;
+            let mut last = (i, 0.0);
+            let mut low = (i, f64::INFINITY);
+            let mut high = (i, f64::NEG_INFINITY);
+            while i < end {
+                let mut v = raw[i];
+                if !v.is_finite() {
+                    match policy {
+                        BlankPolicy::Gap => break,
+                        BlankPolicy::Span => {
+                            i += 1;
+                            continue;
+                        }
+                        BlankPolicy::Zero => v = 0.0,
+                    }
+                }
+                let sample = (i, stacked.map_or(v, |values| values[i]));
+                first.get_or_insert(sample);
+                if sample.1 < low.1 { low = sample; }
+                if sample.1 > high.1 { high = sample; }
+                last = sample;
+                i += 1;
             }
-            last_idx = i;
-            if v < min_v {
-                min_v = v;
-                min_idx = i;
+            if let Some(first) = first {
+                if low.0 > high.0 { std::mem::swap(&mut low, &mut high); }
+                let mut previous = None;
+                for (index, value) in [first, low, high, last] {
+                    if previous != Some(index) {
+                        points.push(Pos2::new(
+                            plot.min.x + (index as f32 + 0.5) * slot,
+                            plot.max.y - plot.height() * sc.norm(value),
+                        ));
+                        previous = Some(index);
+                    }
+                }
             }
-            if v > max_v {
-                max_v = v;
-                max_idx = i;
-            }
-        }
-        let Some(f_idx) = first_idx else { continue };
-        pts.push(Pos2::new(x_of(f_idx), y_of(vals[f_idx])));
-        let (a, z) = if min_idx <= max_idx {
-            (min_idx, max_idx)
-        } else {
-            (max_idx, min_idx)
-        };
-        if a != f_idx && a != last_idx {
-            pts.push(Pos2::new(x_of(a), y_of(vals[a])));
-        }
-        if z != a && z != f_idx && z != last_idx {
-            pts.push(Pos2::new(x_of(z), y_of(vals[z])));
-        }
-        if last_idx != f_idx {
-            pts.push(Pos2::new(x_of(last_idx), y_of(vals[last_idx])));
         }
     }
-    pts
+    if points.len() >= 2 {
+        draw(&points);
+    }
 }
 
 fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisScale, AxisScale, Vec<f64>) {
@@ -2891,6 +2894,12 @@ fn paint_cartesian(
                 let skip_draw_this_stacked = trans_focus_only && is_dimmed;
                 let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
                 let zero_y = plot.max.y - plot.height() * sc.zero_norm();
+                let mut error_anchors = Vec::new();
+                let mut record_bar = |i: usize, r: Rect, end: f64| {
+                    if s.error_bars.is_some() {
+                        error_anchors.push((i, r.center().x, end));
+                    }
+                };
                 let val_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
                 let ser_name = series_label_name(s, si);
 
@@ -2911,9 +2920,9 @@ fn paint_cartesian(
                     } else {
                         0.0
                     };
-                    // 百万点走降采样（含堆积/百分比堆积）；中小型数据集保留精确 Gap/Zero/Span 分段与平滑/阶梯控制
+                    // 降采样保留原分类和空值策略。逐点模式另支持平滑和阶梯。
                     if s.vals.len() > max_buckets * 2 {
-                        let pts = if skind.is_stacked() {
+                        if skind.is_stacked() {
                             for (i, &raw) in s.vals.iter().enumerate().take(n) {
                                 if raw.is_finite() {
                                     let denom = totals.get(i).copied().unwrap_or(1.0).max(1e-12);
@@ -2925,24 +2934,21 @@ fn paint_cartesian(
                                     line_acc[i] += v;
                                 }
                             }
-                            decimate_line_points(
-                                &line_acc[..s.vals.len().min(n)],
-                                n,
-                                sc.min,
-                                sc.max,
-                                plot,
-                            )
-                        } else {
-                            decimate_line_points(&s.vals, n, sc.min, sc.max, plot)
-                        };
+                        }
                         if !skip_draw_this_stacked {
-                            if is_area && pts.len() >= 2 {
-                                paint_area_mesh(cv, &pts, zero_y, col);
-                            }
                             let lw =
                                 (if s.line_width > 0.0 { s.line_width } else { 2.0 })
                                     + focus_lw_boost;
-                            cv.dashed_polyline(&pts, Stroke::new(lw, col), s.dash);
+                            decimate_line_points(
+                                &s.vals, skind.is_stacked().then_some(line_acc.as_slice()),
+                                chart.style.blank_policy, n, max_buckets, plot, sc,
+                                |pts| {
+                                    if is_area {
+                                        paint_area_mesh(cv, pts, zero_y, col);
+                                    }
+                                    cv.dashed_polyline(pts, Stroke::new(lw, col), s.dash);
+                                },
+                            );
                             if has_data_labels {
                                 let len = s.vals.len().min(n);
                                 let stride = (len / 24).max(1);
@@ -3082,13 +3088,11 @@ fn paint_cartesian(
                     // 柱形（簇状 / 堆积 / 百分比堆积）
                     if n > max_buckets * 2 {
                         let mut mesh = egui::Mesh::default();
-                        let len = s.vals.len().min(n).max(1);
+                        let len = s.vals.len().min(n);
                         if skind.is_stacked() {
                             let bslot = plot.width() / max_buckets as f32;
                             let bw = bslot.max(1.0);
-                            for b in 0..max_buckets {
-                                let start = b * len / max_buckets;
-                                let end = ((b + 1) * len / max_buckets).min(len);
+                            for (b, start, end) in category_buckets(n, max_buckets, len) {
                                 let mut peak_span: Option<(usize, f64, f64, f64)> = None;
                                 for i in start..end {
                                     let raw = s.vals[i];
@@ -3127,6 +3131,7 @@ fn paint_cartesian(
                                         Pos2::new(x + bw, y0.max(y1).max(y0.min(y1) + 1.0)),
                                     );
                                     mesh.add_colored_rect(bar_r, col);
+                                    record_bar(pi, bar_r, if raw >= 0.0 { v1 } else { v0 });
                                     if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
                                         let denom =
                                             totals.get(pi).copied().unwrap_or(1.0).max(1e-12);
@@ -3145,7 +3150,7 @@ fn paint_cartesian(
                                         if !txt.is_empty() {
                                             let (lp, al, fg) = vertical_bar_label_anchor(
                                                 bar_r,
-                                                raw >= 0.0,
+                                                (raw >= 0.0) ^ sc.reverse,
                                                 true,
                                                 pos_code,
                                                 base_col,
@@ -3162,11 +3167,10 @@ fn paint_cartesian(
                             let b_pos =
                                 bar_vis_indices.iter().position(|&k| k == vis_i).unwrap_or(0);
                             let b_cnt = bar_vis_indices.len().max(1);
-                            let bslot = plot.width() / max_buckets as f32;
-                            let bw = (bslot / b_cnt as f32).max(1.0);
-                            for b in 0..max_buckets {
-                                let start = b * len / max_buckets;
-                                let end = ((b + 1) * len / max_buckets).min(len);
+                            let buckets = cluster_buckets(plot.width(), b_cnt);
+                            let bslot = plot.width() / buckets as f32;
+                            let bw = bslot / b_cnt as f32;
+                            for (b, start, end) in category_buckets(n, buckets, len) {
                                 let mut peak = 0.0f64;
                                 let mut peak_i = start;
                                 let mut found = false;
@@ -3187,7 +3191,8 @@ fn paint_cartesian(
                                     Vec2::new(bw, (vy - zero_y).abs().max(1.0)),
                                 );
                                 mesh.add_colored_rect(bar_r, col);
-                                if has_data_labels && b % (max_buckets / 24).max(1) == 0 {
+                                record_bar(peak_i, bar_r, peak);
+                                if has_data_labels && b % (buckets / 24).max(1) == 0 {
                                     let cat_s = cat_label_name(s, peak_i);
                                     let val_s = format_chart_number(peak, val_fmt, sys);
                                     let txt = compose_data_label(
@@ -3202,7 +3207,7 @@ fn paint_cartesian(
                                     if !txt.is_empty() {
                                         let (lp, al, fg) = vertical_bar_label_anchor(
                                             bar_r,
-                                            peak >= 0.0,
+                                            (peak >= 0.0) ^ sc.reverse,
                                             false,
                                             pos_code,
                                             base_col,
@@ -3292,6 +3297,14 @@ fn paint_cartesian(
                                 continue;
                             }
                             cv.rect_filled(bar_r, bar_cr, col);
+                            let end = if !skind.is_stacked() {
+                                raw
+                            } else if raw >= 0.0 {
+                                pos_acc[i]
+                            } else {
+                                neg_acc[i]
+                            };
+                            record_bar(i, bar_r, end);
                             if has_data_labels && i % lbl_stride == 0 {
                                 let cat_s = cat_label_name(s, i);
                                 let val_s = format_chart_number(raw, val_fmt, sys);
@@ -3310,7 +3323,7 @@ fn paint_cartesian(
                                 if !txt.is_empty() {
                                     let (lp, al, fg) = vertical_bar_label_anchor(
                                         bar_r,
-                                        raw >= 0.0,
+                                        (raw >= 0.0) ^ sc.reverse,
                                         skind.is_stacked(),
                                         pos_code,
                                         base_col,
@@ -3332,19 +3345,27 @@ fn paint_cartesian(
                     let base_ecol = eb.color.map(rgb).unwrap_or(rgb(th.axis_line));
                     let ecol = focus.map_or(base_ecol, |f| f.apply_series_color(si, base_ecol));
                     let estroke = Stroke::new(1.2_f32, ecol);
-                    let eb_step = (n / max_buckets).max(1);
-                    for (i, (&v, &d)) in s
-                        .vals
-                        .iter()
-                        .zip(deltas.iter())
-                        .enumerate()
-                        .take(n)
-                        .step_by(eb_step)
+                    if matches!(skind, ChartKind::Line | ChartKind::LineStacked
+                        | ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100)
                     {
-                        if !v.is_finite() || d <= 0.0 {
+                        let step = (n / max_buckets).max(1);
+                        for (i, &raw) in s.vals.iter().enumerate().take(n).step_by(step) {
+                            if raw.is_finite() {
+                                let v = if skind.is_stacked() { line_acc[i] } else { raw };
+                                error_anchors.push((i, plot.min.x + (i as f32 + 0.5) * slot, v));
+                            }
+                        }
+                    }
+                    for (i, cx, v) in error_anchors {
+                        let Some(&delta) = deltas.get(i) else { continue };
+                        let d = if skind.is_percent_stacked() {
+                            delta / totals.get(i).copied().unwrap_or(1.0).max(1e-12)
+                        } else {
+                            delta
+                        };
+                        if !d.is_finite() || d <= 0.0 {
                             continue;
                         }
-                        let cx = plot.min.x + (i as f32 + 0.5) * slot;
                         let y_hi = y_of(v + d);
                         let y_lo = y_of(v - d);
                         let y_mid = y_of(v);
@@ -3689,7 +3710,8 @@ fn paint_horizontal_bars(
     if n > max_h_buckets * 2 {
         let mut pos_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
         let mut neg_acc = if stacked { vec![0.0f64; n] } else { Vec::new() };
-        let bslot = plot.height() / max_h_buckets as f32;
+        let buckets = if stacked { max_h_buckets } else { cluster_buckets(plot.height(), vis.len()) };
+        let bslot = plot.height() / buckets as f32;
         for (vi, &(si, s)) in vis.iter().enumerate() {
             let is_dimmed = focus.is_some_and(|f| !f.is_focused_series(si));
             let skip_draw_this = trans_focus_only && is_dimmed;
@@ -3701,11 +3723,9 @@ fn paint_horizontal_bars(
             });
             let val_fmt = chart_value_label_fmt(chart, s, raw_y1_fmt);
             let ser_name = series_label_name(s, si);
-            let len = s.vals.len().min(n).max(1);
+            let len = s.vals.len().min(n);
             let mut mesh = egui::Mesh::default();
-            for b in 0..max_h_buckets {
-                let start = b * len / max_h_buckets;
-                let end = ((b + 1) * len / max_h_buckets).min(len);
+            for (b, start, end) in category_buckets(n, buckets, len) {
                 if stacked {
                     let mut peak_span: Option<(usize, f64, f64, f64)> = None;
                     for i in start..end {
@@ -3739,7 +3759,7 @@ fn paint_horizontal_bars(
                             Pos2::new(x0.max(x1).max(x0.min(x1) + 1.0), y + bslot.max(1.0)),
                         );
                         mesh.add_colored_rect(bar_r, col);
-                        if has_data_labels && b % (max_h_buckets / 20).max(1) == 0 {
+                        if has_data_labels && b % (buckets / 20).max(1) == 0 {
                             let denom = totals.get(pi).copied().unwrap_or(1.0).max(1e-12);
                             let cat_s = cat_label_name(s, pi);
                             let val_s = format_chart_number(raw, val_fmt, sys);
@@ -3756,7 +3776,7 @@ fn paint_horizontal_bars(
                             if !txt.is_empty() {
                                 let (lp, al, fg) = horizontal_bar_label_anchor(
                                     bar_r,
-                                    raw >= 0.0,
+                                    (raw >= 0.0) ^ sc.reverse,
                                     true,
                                     pos_code,
                                     base_col,
@@ -3784,7 +3804,7 @@ fn paint_horizontal_bars(
                     if !found {
                         continue;
                     }
-                    let bh = (bslot / vis.len().max(1) as f32).max(1.0);
+                    let bh = bslot / vis.len().max(1) as f32;
                     let y = plot.min.y + bslot * b as f32 + bh * vi as f32;
                     let vx = plot.min.x + plot.width() * sc.norm(peak);
                     let bar_r = Rect::from_min_max(
@@ -3792,7 +3812,7 @@ fn paint_horizontal_bars(
                         Pos2::new(zero_x.max(vx).max(zero_x.min(vx) + 1.0), y + bh),
                     );
                     mesh.add_colored_rect(bar_r, col);
-                    if has_data_labels && b % (max_h_buckets / 20).max(1) == 0 {
+                    if has_data_labels && b % (buckets / 20).max(1) == 0 {
                         let cat_s = cat_label_name(s, peak_i);
                         let val_s = format_chart_number(peak, val_fmt, sys);
                         let txt = compose_data_label(
@@ -3807,7 +3827,7 @@ fn paint_horizontal_bars(
                         if !txt.is_empty() {
                             let (lp, al, fg) = horizontal_bar_label_anchor(
                                 bar_r,
-                                peak >= 0.0,
+                                (peak >= 0.0) ^ sc.reverse,
                                 false,
                                 pos_code,
                                 base_col,
@@ -3955,7 +3975,7 @@ fn paint_horizontal_bars(
                     if !txt.is_empty() {
                         let (lp, al, fg) = horizontal_bar_label_anchor(
                             r,
-                            raw >= 0.0,
+                            (raw >= 0.0) ^ sc.reverse,
                             stacked,
                             pos_code,
                             base_col,
@@ -4433,11 +4453,12 @@ fn paint_histogram(
     let mut placer = LabelPlacer::new(64);
     let bounds = inner.union(plot);
     let mut pareto_pts = Vec::new();
+    let zero = plot.max.y - plot.height() * sc.zero_norm();
     for (i, b) in bins.iter().enumerate() {
         let bx = plot.min.x + i as f32 * slot + 1.5;
         let bw = (slot - 3.0).max(2.0);
         let vy = plot.max.y - plot.height() * sc.norm(b.count as f64);
-        let r = Rect::from_min_max(Pos2::new(bx, vy), Pos2::new(bx + bw, plot.max.y));
+        let r = Rect::from_two_pos(Pos2::new(bx, vy), Pos2::new(bx + bw, zero));
         let bar_cr = single_end_bar_corner_radius(r, true, !sc.reverse, chart.style.rounded_bars, 3);
         cv.rect_filled(r, bar_cr, col);
         if has_data_labels {
@@ -4453,7 +4474,7 @@ fn paint_histogram(
                 " · ",
             );
             if !txt.is_empty() {
-                let (lp, al, fg) = vertical_bar_label_anchor(r, true, false, pos_code, col, rgb(th.text_fg));
+                let (lp, al, fg) = vertical_bar_label_anchor(r, !sc.reverse, false, pos_code, col, rgb(th.text_fg));
                 placer.try_place_text(cv, lp, al, txt, FontId::proportional(10.0), fg, bounds, 1.5);
             }
         }
@@ -5518,28 +5539,7 @@ fn paint_pie(
     plot_only: bool,
     mut layers_out: Option<&mut CachedPlotLayers>,
 ) {
-    let rings: Vec<(usize, &sheetcore::charts::Series)> = if chart.kind == ChartKind::Doughnut {
-        let vis: Vec<_> = chart
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.hidden)
-            .collect();
-        if vis.is_empty() {
-            chart.series.first().map(|s| (0, s)).into_iter().collect()
-        } else {
-            vis
-        }
-    } else {
-        chart
-            .series
-            .iter()
-            .enumerate()
-            .find(|(_, s)| !s.hidden)
-            .or_else(|| chart.series.first().map(|s| (0, s)))
-            .into_iter()
-            .collect()
-    };
+    let rings: Vec<_> = chart.visible_plot_series().collect();
     if rings.is_empty() {
         return;
     }
@@ -5591,7 +5591,7 @@ fn paint_pie(
 
     for (ri, &(si, s)) in rings.iter().enumerate() {
         let vals = &s.vals;
-        let total: f64 = vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
+        let total = s.slice_total();
         if total <= 0.0 {
             continue;
         }
@@ -8604,6 +8604,9 @@ fn paint_hover_tooltip(
 }
 
 #[cfg(test)]
+mod m4_18;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -8699,7 +8702,12 @@ mod tests {
         vals[12_345] = 999.0;
         vals[87_654] = -50.0;
         let plot = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(300.0, 200.0));
-        let pts = decimate_line_points(&vals, vals.len(), -50.0, 999.0, plot);
+        let axis = AxisConfig { min: Some(-50.), max: Some(999.), ..Default::default() };
+        let sc = compute_axis_scale(-50., 999., &axis, false, 5);
+        let mut pts = Vec::new();
+        decimate_line_points(&vals, None, BlankPolicy::Gap, vals.len(), 300, plot, &sc, |part| {
+            pts.extend_from_slice(part);
+        });
         assert!(pts.len() <= 300 * 4);
         assert!(pts.iter().any(|p| (p.y - plot.min.y).abs() < 0.01));
         assert!(pts.iter().any(|p| (p.y - plot.max.y).abs() < 0.01));

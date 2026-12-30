@@ -128,6 +128,7 @@ impl net::Net {
 
     pub(crate) fn remember_saved_inputs(&mut self, wb: &sheetcore::Workbook) {
         *self.takeover.local_metadata.get_mut() = false;
+        self.takeover.saved_settings = Some(sheetcore::cell_shift_patch::TakeoverSettings::capture(wb));
         let mut disposed: Vec<sheetcore::Sheet> = Vec::new();
         let same_topology = self.takeover.saved.len() == wb.sheets.len()
             && self
@@ -1492,13 +1493,15 @@ impl SheetApp {
                     pending.iter().rev().find_map(|ev| match ev {
                         NetEvent::CellShiftOverlay { overlay, .. } => Some(overlay),
                         _ => None,
-                    }).is_some_and(|overlay| overlay.covers_pending_edits(
-                        &self.wb, &snapshot.sheets, &n.takeover.saved,
+                    }).is_some_and(|overlay| overlay.covers_pending_edits_since(
+                        &self.wb, &snapshot.sheets, &n.takeover.saved, n.takeover.saved_settings.as_ref(),
                     )
                     // 重试前的断线期间可能又改过内容，甚至改回已保存的值。
                     // 与离开原房间时相比有变化的地方，接任者也必须一致。
                     && self.doc.collab.guest_rejoin.as_ref().filter(|r| r.retrying).is_none_or(|r|
-                        overlay.covers_pending_edits(&self.wb, &snapshot.sheets, &r.confirmed)))
+                        overlay.covers_pending_edits_since(
+                            &self.wb, &snapshot.sheets, &r.confirmed, Some(&r.confirmed_settings),
+                        )))
                 } else {
                     false
                 };
@@ -2312,6 +2315,7 @@ impl SheetApp {
                         let allow_cols = prot
                             .as_ref()
                             .is_none_or(|p| p.can(sheetcore::protection::ProtOp::FormatColumns));
+                        let own = !snapshot && !hosting && self.net.as_ref().is_some_and(|n| n.site == site);
                         let mut applied = 0usize;
                         let patch = if let Some(span_patch) = span_opt {
                             if prot.is_none() {
@@ -2344,6 +2348,7 @@ impl SheetApp {
                                 let (col_ranges, col_count) = build_ranges(&span_patch.cols);
                                 if let Some(sh) = self.wb.sheets.get_mut(sheet) {
                                     let prev_loading = sh.loading;
+                                    let revision = sh.display_style_revision();
                                     if snapshot {
                                         sh.loading = true;
                                     }
@@ -2369,6 +2374,8 @@ impl SheetApp {
                                     }
                                     if snapshot {
                                         sh.loading = prev_loading;
+                                    } else if own && revision == sh.display_style_revision() {
+                                        continue;
                                     }
                                 }
                                 sheetcore::sync::AxisStylePatch::default()
@@ -2512,6 +2519,7 @@ impl SheetApp {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
+                            if own && old_row_sid == id { continue; }
                             let unchanged_snapshot = snapshot
                                 && ((old_row_sid == 0 && id == 0)
                                     || (old_row_sid != 0
@@ -2572,6 +2580,7 @@ impl SheetApp {
                                 Some(st) => self.wb.styles.intern(st),
                                 None => 0,
                             };
+                            if own && old_col_sid == id { continue; }
                             let unchanged_snapshot = snapshot
                                 && ((old_col_sid == 0 && id == 0)
                                     || (old_col_sid != 0
@@ -2651,12 +2660,19 @@ impl SheetApp {
                                 }
                             }
                         } else {
+                            let own = self.net.as_ref().is_some_and(|n| n.site == site);
                             let sh = self.wb.sheet_mut(sheet);
+                            if own && on && sh.merges.at(rect.0, rect.1) == Some(rect) {
+                                continue;
+                            }
                             let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(rect.0, rect.1, rect.2, rect.3);
                             } else {
                                 sh.unmerge_range(rect.0, rect.1, rect.2, rect.3);
+                            }
+                            if own && rev == sh.merges_revision() {
+                                continue;
                             }
                             merged_result_changed = merged_result_changed
                                 || (rev != sh.merges_revision()
@@ -3016,6 +3032,12 @@ impl SheetApp {
                             peer.cells.clear();
                         }
                         peer.clock = if !same_room && !delta_sync { clock } else { peer.clock.max(clock) };
+                        if !delta_sync {
+                            // A full introduction replaces the working copy. Only operations
+                            // actually replayed below can raise this snapshot's save floor.
+                            self.doc.collab.shift_intro.rejoin_save_clock =
+                                (peer.clock > clock).then_some((peer.clock, clock));
+                        }
                     }
                     let me = self.doc.collab.peer.as_ref().map(|p| p.site).unwrap_or(0);
                     self.doc.collab.peers_list = peers
@@ -3817,6 +3839,9 @@ impl SheetApp {
                                     touched.push(key);
                                 }
                             } else if peer.apply(op.clone()) {
+                                if let Some((_, required)) = &mut self.doc.collab.shift_intro.rejoin_save_clock {
+                                    *required = (*required).max(op.ts);
+                                }
                                 let new_cell = sheetcore::model::Cell {
                                     value: sheetcore::model::Value::from(&op.value),
                                     formula: op.formula.clone(),
@@ -4544,9 +4569,8 @@ impl SheetApp {
                                 && self
                                     .doc
                                     .collab
-                                    .peer
-                                    .as_ref()
-                                    .is_some_and(|p| p.clock <= clock);
+                                    .required_save_clock()
+                                    .is_some_and(|required| required <= clock);
                             if (dirty && !self.wb.dirty) || clean_receipt_covers {
                                 if clean_receipt_covers
                                     && let Some(net) = self.net.as_ref()

@@ -673,7 +673,11 @@ impl SheetApp {
             {
                 let rev = self.wb.sheets[si].cell_revision();
                 p.last_source_rev = rev;
-                self.pivot_ui.last_auto_check_rev.insert(p.id, rev);
+                let formats = sheetcore::pivot_source::SourceFormats::capture(
+                    &self.wb.sheets[si], &self.wb.styles, self.wb.date_system,
+                );
+                p.last_meta.source_formats = Some(formats);
+                self.pivot_ui.last_auto_check_rev.insert(p.id, (rev, formats));
             }
         }
     }

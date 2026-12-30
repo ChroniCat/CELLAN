@@ -662,14 +662,14 @@ fn visible_raw_items(
     }
     let sheet = &*sheetcore::pivot_source::canonical_source(sheet, source, field.col);
     let mut kept = BTreeSet::new();
-    let hidden: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+    let hidden: sheetcore::pivot::MemberSelection<'_> = hidden.iter().map(String::as_str).collect();
     let mut visit = |row: Option<u32>| {
         let key = |group| row.map_or_else(
             || sheetcore::pivot::member_key(&Value::Empty, group),
             |row| sheetcore::pivot_engine::source_member_key(sheet, styles, row, field.col, group),
         );
         let grouped = key(&field.group);
-        if !sheetcore::pivot::member_is_selected(&grouped, &hidden) {
+        if !hidden.contains(&grouped) {
             kept.insert(key(&GroupBy::None));
         }
     };

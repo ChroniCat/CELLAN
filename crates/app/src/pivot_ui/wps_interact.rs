@@ -2480,15 +2480,15 @@ impl SheetApp {
             all_items.iter().filter(|it| !member_is_selected(&it.key, &picked_set))
                 .map(|it| it.key.clone()).collect()
         } else {
-            let saved: HashSet<&str> = hidden.iter().map(String::as_str).collect();
+            let saved: sheetcore::pivot::MemberSelection<'_> = hidden.iter().map(String::as_str).collect();
             let mut next = hidden.to_vec();
-            next.extend(picked.iter().filter(|key| !member_is_selected(key, &saved)).cloned());
+            next.extend(picked.iter().filter(|key| !saved.contains(key)).cloned());
             next
         };
-        let excluded: HashSet<&str> = next.iter().map(String::as_str).collect();
-        if all_items.iter().all(|it| member_is_selected(&it.key, &excluded))
+        let excluded: sheetcore::pivot::MemberSelection<'_> = next.iter().map(String::as_str).collect();
+        if all_items.iter().all(|it| excluded.contains(&it.key))
             || (!keep_only && visible_axis_keys(&self.wb.pivots[pidx], is_row, fi)
-                .iter().all(|key| member_is_selected(key, &excluded)))
+                .iter().all(|key| excluded.contains(key)))
         {
             self.status = "至少需要保留一个可见项目，无法隐藏全部项目".into();
             return;

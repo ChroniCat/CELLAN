@@ -384,6 +384,16 @@ fn series_body(ch: &Chart) -> String {
 }
 
 fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
+    let ordered = ch.series.iter().enumerate()
+        .map(|(slot, s)| (indices.get(slot).copied().unwrap_or(slot), s));
+    series_xml(ch, ordered, "c:ser")
+}
+
+fn series_xml<'a>(
+    ch: &Chart,
+    series: impl Iterator<Item = (usize, &'a Series)>,
+    tag: &str,
+) -> String {
     let theme = crate::chart_engine::theme_spec(ch.style.theme);
     let mut out = String::new();
     let is_radar = ch.kind == ChartKind::Radar;
@@ -391,13 +401,12 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
     let is_smooth_line = matches!(ch.kind, ChartKind::Line | ChartKind::LineStacked);
     let is_pie = matches!(ch.kind, ChartKind::Pie | ChartKind::Doughnut);
     let is_horiz = ch.kind.is_horizontal();
-    for (i0, s) in ch.series.iter().enumerate() {
-        let i = indices.get(i0).copied().unwrap_or(i0);
+    for (i, s) in series {
         let color = match s.color {
             Some(c) => hex_rgb(c),
             None => hex_rgb(theme.palette[i % theme.palette.len()]),
         };
-        out.push_str(&format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"));
+        out.push_str(&format!("<{tag}><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"));
         if !s.name_ref.is_empty() {
             out.push_str(&format!(
                 "<c:tx><c:strRef><c:f>{}</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>",
@@ -496,7 +505,7 @@ fn series_body_at(ch: &Chart, indices: &[usize]) -> String {
         if !s.raw_ser_ext.is_empty() {
             out.push_str(&s.raw_ser_ext);
         }
-        out.push_str("</c:ser>");
+        out.push_str(&format!("</{tag}>"));
     }
     out
 }
@@ -1427,11 +1436,7 @@ fn chart_xml_with_preserved(
                 };
                 out.push_str(&format!("<c:{tag}><c:varyColors val=\"1\"/>"));
                 if matches!(ch.kind, Pie) {
-                    let one = Chart {
-                        series: ch.series.first().cloned().into_iter().collect(),
-                        ..ch.clone()
-                    };
-                    out.push_str(&series_body(&one));
+                    out.push_str(&series_xml(ch, ch.visible_plot_series(), "c:ser"));
                 } else {
                     out.push_str(&series_body(ch));
                 }
@@ -1444,6 +1449,19 @@ fn chart_xml_with_preserved(
                         "<c:holeSize val=\"{}\"/>",
                         ch.style.hole_size.clamp(10, 90)
                     ));
+                }
+                if matches!(ch.kind, Pie) {
+                    // Only the visible slice source belongs in the standard pie.
+                    // Keep the others in the plot extension with their original order.
+                    // The parser and in-place reference updates both use c:order, so
+                    // sheet edits can still move the other series' references.
+                    let active = ch.visible_plot_series().next().map(|(i, _)| i);
+                    if ch.series.len() > usize::from(active.is_some()) {
+                        let others = ch.series.iter().enumerate().filter(|(i, _)| Some(*i) != active);
+                        out.push_str(r#"<c:extLst><c:ext uri="{8B62D2D1-4C5E-4A91-9A63-CELLANCHART1}" xmlns:cellan="urn:cellan:chart:v1"><cellan:pieAlternates>"#);
+                        out.push_str(&series_xml(ch, others, "cellan:ser"));
+                        out.push_str("</cellan:pieAlternates></c:ext></c:extLst>");
+                    }
                 }
                 out.push_str(&format!("</c:{tag}>"));
             }

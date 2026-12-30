@@ -1920,6 +1920,29 @@ impl SheetOverlay {
     }
 }
 
+/// Metadata replaced by a full introduction, excluding the potentially huge
+/// link caches. Link order determines the meaning of numbered formula references.
+#[derive(Clone)]
+pub struct TakeoverSettings {
+    links: Vec<(usize, String, Option<String>)>,
+    calc: crate::sync::CalcSettings,
+}
+
+impl TakeoverSettings {
+    pub fn capture(wb: &Workbook) -> Self {
+        Self {
+            links: wb.links.iter().map(|b| (b.index, b.target.clone(), b.abs.clone())).collect(),
+            calc: wb.capture_calc_settings(),
+        }
+    }
+
+    fn same_links(&self, wb: &Workbook) -> bool {
+        self.links.len() == wb.links.len() && self.links.iter().zip(&wb.links).all(|((id, target, abs), b)| {
+            *id == b.index && target == &b.target && abs == &b.abs
+        })
+    }
+}
+
 impl CellShiftOverlay {
     #[inline]
     pub fn format_version(&self) -> u8 {
@@ -1991,6 +2014,35 @@ impl CellShiftOverlay {
     /// inherited the unsaved edits. Check the actual cells and final overlay
     /// before installing either. No workbook copy or file access is needed.
     pub fn covers_pending_edits(&self, wb: &Workbook, incoming: &[Sheet], saved: &[Sheet]) -> bool {
+        self.covers_pending_edits_since(wb, incoming, saved, None)
+    }
+
+    /// Compare against the saved file and, on retry, against the last confirmed
+    /// room independently. Changes made only by the successor are allowed.
+    pub fn covers_pending_edits_since(
+        &self, wb: &Workbook, incoming: &[Sheet], saved: &[Sheet], prior: Option<&TakeoverSettings>,
+    ) -> bool {
+        if !prior.is_some_and(|old| old.same_links(wb)) {
+            let remote = self.external_links.as_deref().unwrap_or_default();
+            if self.external_links_omitted || remote.len() != wb.links.len()
+                || remote.iter().zip(&wb.links).any(|(a, b)| {
+                    a.index != b.index || a.target != b.target || a.abs != b.abs
+                })
+            {
+                return false;
+            }
+        }
+        let calc = wb.capture_calc_settings();
+        if !prior.is_some_and(|old| old.calc == calc)
+            && (self.calc_manual != Some(calc.calc_manual)
+                || self.calc_iterate != Some(calc.calc_iterate)
+                || self.calc_max_iterations != Some(calc.calc_max_iterations)
+                || self.calc_max_change != Some(calc.calc_max_change)
+                || self.precision_as_displayed != Some(calc.precision_as_displayed)
+                || self.date_system_1904.unwrap_or(false) != calc.date_1904)
+        {
+            return false;
+        }
         // A deleted final tab has no surviving local sheet to check below.
         let tabs_unchanged = saved.iter().map(|s| &s.name).eq(wb.sheets.iter().map(|s| &s.name));
         if !self.is_full_state()
@@ -5560,5 +5612,45 @@ mod pivot_overlay_tests {
         assert!(biff_ov.wire_valid());
         assert_eq!(biff_ov.biff8_source(), Some([0x7C; 32]));
         assert!(biff_ov.ooxml_source().is_none());
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use crate::xlinks::ExternalBook;
+
+    #[test]
+    fn m4_478_735_compare_both_baselines_without_link_cache_or_personal_zoom() {
+        let mut saved = Workbook::new_blank();
+        for (i, name) in ["one.xlsx", "two.xlsx"].into_iter().enumerate() {
+            saved.links.push(ExternalBook {
+                index: i + 1, target: name.into(), sheets: vec!["Sheet1".into()],
+                ..Default::default()
+            });
+        }
+        let mut confirmed = saved.clone();
+        confirmed.links[1].target = "changed.xlsx".into();
+        confirmed.calc_manual = true;
+        let covers = |local: &Workbook, host: &Workbook, prior: &Workbook| {
+            CellShiftOverlay::capture(host).covers_pending_edits_since(
+                local, &host.sheets, &prior.sheets, Some(&TakeoverSettings::capture(prior)),
+            )
+        };
+        assert!(!covers(&confirmed, &saved, &saved));
+        assert!(covers(&saved, &confirmed, &saved));
+        assert!(!covers(&saved, &confirmed, &confirmed));
+        let mut local = saved.clone();
+        local.links[0].cache.insert((0, 0, 0), crate::Value::Number(42.0));
+        local.sheets[0].zoom_scale = 150;
+        assert!(covers(&local, &saved, &saved));
+        local.links.swap(0, 1);
+        assert!(!covers(&local, &saved, &saved));
+        local.links.swap(0, 1);
+        local.links[1].abs = Some("file:///C:/other/two.xlsx".into());
+        assert!(!covers(&local, &saved, &saved));
+        local.links[1].abs = None;
+        local.precision_as_displayed = true;
+        assert!(!covers(&local, &saved, &saved));
     }
 }

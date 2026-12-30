@@ -361,12 +361,22 @@ fn dispatch_host_payload_to_net(
 }
 
 impl crate::doc_session::DocCollabState {
+    /// A draft removed during full resync must not make the host save a
+    /// timestamp it never received. Any fresh edit advances the logical clock.
+    pub(crate) fn required_save_clock(&self) -> Option<u64> {
+        let clock = self.peer.as_ref()?.clock;
+        Some(match self.shift_intro.rejoin_save_clock {
+            Some((local, required)) if clock == local => required,
+            _ => clock,
+        })
+    }
+
     /// Ask the host to save, and remember what its save has to contain to answer this request.
     pub(crate) fn request_host_save(&mut self, doc_uid: u64, net: &net::Net) {
         net.request_save();
         self.delegated_save_pending = Some((doc_uid, std::time::Instant::now()));
         self.delegated_save_covers =
-            (self.peer.as_ref().map_or(0, |p| p.clock), net.needed_save_watermark());
+            (self.required_save_clock().unwrap_or(0), net.needed_save_watermark());
     }
 
     /// A synchronous metadata write can be rejected immediately (for example,
@@ -3097,6 +3107,7 @@ impl SheetApp {
                     room_id: self.doc.collab.shift_intro.room_id.clone(),
                     takeover: Default::default(),
                     confirmed: self.wb.sheets.clone(),
+                    confirmed_settings: sheetcore::cell_shift_patch::TakeoverSettings::capture(&self.wb),
                     card,
                     failures: 0,
                     retrying: false,
@@ -3145,6 +3156,7 @@ impl SheetApp {
                 room_id: self.doc.collab.shift_intro.room_id.clone(),
                 takeover: Default::default(),
                 confirmed: self.wb.sheets.clone(),
+                confirmed_settings: sheetcore::cell_shift_patch::TakeoverSettings::capture(&self.wb),
                 card: Default::default(),
                 failures: 0,
                 retrying: false,
@@ -6499,6 +6511,7 @@ mod collab_outbox_session_tests {
             room_id: "orig-room".into(),
             takeover: Default::default(),
             confirmed: guest.wb.sheets.clone(),
+            confirmed_settings: sheetcore::cell_shift_patch::TakeoverSettings::capture(&guest.wb),
             card: (card.session.clone(), card.join_spec()),
             failures: 1,
             retrying: true,

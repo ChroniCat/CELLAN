@@ -1,0 +1,15 @@
+# M4 mechanism 18. Chart projections, filtered series and saved output.
+app-bin chart_view::m4_18::m4_1514_dense_line_and_area_keep_the_axis_projection
+app-bin chart_view::m4_18::m4_1515_gap_zero_and_span_survive_single_and_whole_empty_buckets
+app-bin chart_view::m4_18::m4_1516_short_series_stops_at_its_last_date_after_zoom
+app-bin chart_view::m4_18::m4_1521_filter_and_undo_can_leave_zero_or_one_point_in_a_bar_series
+app-bin chart_view::m4_18::m4_1517_error_bars_use_their_column_center_and_stack_units
+app-bin chart_view::m4_18::m4_1517_negative_stack_anchors_errors_at_the_lower_endpoint
+app-bin chart_view::m4_18::m4_1525_histogram_reversal_preserves_frequencies_and_pareto
+app-bin chart_view::m4_18::m4_1534_reversed_vertical_and_horizontal_labels_follow_projected_ends
+app-bin chart_view::m4_18::m4_1260_canvas_uses_last_visible_ring_and_does_not_draw_hidden_values
+app-bin chart_view::m4_18::m4_1517_dense_errors_anchor_to_the_peak_chosen_for_each_bucket
+core-lib chart_svg::m4_18::m4_1260_both_rings_and_outer_total_reach_preview_and_pdf
+core-lib chart_svg::m4_18::m4_1427_svg_legend_slices_and_total_use_visible_rings
+core-lib chart_svg::m4_18::m4_1430_svg_secondary_bars_keep_their_own_zero
+core-lib chart_svg::m4_18::m4_1400_filtered_pie_writes_visible_values_and_keeps_other_series

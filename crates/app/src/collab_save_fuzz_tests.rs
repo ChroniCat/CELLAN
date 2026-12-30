@@ -205,6 +205,7 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
         }
         let who = rng.below(3) as usize;
         let who = if apps[who].wb.dirty { who } else { 0 };
+        let drafts: Vec<_> = apps.iter().map(|a| a.export_cancelled_offline_drafts_tsv()).collect();
         apps[who].save(false);
         log.push(format!("r{round} app{who} FINAL SAVE [{}]", apps[who].status));
         if !settle(&mut apps, true) {
@@ -212,8 +213,14 @@ fn run_seed(seed: u64, autosave: bool, handover: bool) -> Result<(), String> {
             if !st[0].starts_with("dirty=false") {
                 return fail(format!("host stays unsaved {st:#?}"), &log);
             }
-            if st.iter().any(|s| s.contains("covers=false") || s.contains("pending=true")) {
+            if apps.iter().any(|a| a.wb.dirty && !a.doc.collab.cancelled_offline_drafts.is_empty())
+                || st.iter().any(|s| s.contains("covers=false") || s.contains("pending=true")) {
                 return fail(format!("save never finishes {st:#?}"), &log);
+            }
+        }
+        for (app, before) in apps.iter().zip(drafts) {
+            if !app.doc.collab.cancelled_offline_drafts.is_empty() || !before.is_empty() {
+                assert_eq!(app.export_cancelled_offline_drafts_tsv(), before, "local drafts changed on save");
             }
         }
         let host_now = describe(&apps[0].wb);
@@ -266,3 +273,6 @@ fn random_edits_saves_and_handovers_keep_every_copy_and_the_file_equal() {
         }
     }
 }
+
+#[path = "room_order_tests.rs"]
+mod room_order_tests;
