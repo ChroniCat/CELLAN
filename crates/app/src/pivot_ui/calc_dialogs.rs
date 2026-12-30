@@ -31,6 +31,13 @@ pub(crate) struct PivotCalcItemDialog {
     pub name: String,
     pub formula: String,
     pub selected_item_idx: usize,
+    // Owned only for the life of this dialog, even if a very long field
+    // cannot enter the bounded cross-dialog cache.
+    displayed: Option<(
+        super::DistinctItemsCacheKey,
+        super::DistinctItemsRev,
+        std::sync::Arc<[sheetcore::pivot_engine::DistinctFieldItem]>,
+    )>,
     pub error_msg: Option<String>,
     edited: bool,
 }
@@ -78,6 +85,7 @@ impl SheetApp {
             },
             formula: "= 0".into(),
             selected_item_idx: 0,
+            displayed: None,
             error_msg: None,
             edited: false,
         });
@@ -559,39 +567,62 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == dlg.pivot_id) else {
             return;
         };
-        let model = self.wb.pivots[pidx].clone();
+        let model = &self.wb.pivots[pidx];
+        let si = self.source_sheet_index_of(model);
+        let source = model.spec.source;
+        let existing_items = model.options.calc_items.clone();
         let axis_fields: Vec<(String, u32, sheetcore::pivot::GroupBy)> = model
             .spec
             .rows
             .iter()
             .chain(&model.spec.cols)
-            .map(|af| (self.field_header_name(&model, af.col), af.col, af.group.clone()))
+            .map(|af| (self.field_header_name(model, af.col), af.col, af.group.clone()))
             .collect();
         dlg.axis_field_idx = dlg
             .axis_field_idx
             .min(axis_fields.len().saturating_sub(1));
-        let field_items: Vec<String> = axis_fields
-            .get(dlg.axis_field_idx)
-            .map(|(_, col, grp)| {
-                self.distinct_items_for_col(&model, *col, grp)
-                    .into_iter()
-                    .map(|it| it.label)
-                    .collect()
-            })
-            .unwrap_or_default();
-        dlg.selected_item_idx = dlg
-            .selected_item_idx
-            .min(field_items.len().saturating_sub(1));
-        // Items that another field has as well are inserted together with their field.
-        let shared_items: std::collections::HashSet<String> = axis_fields
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != dlg.axis_field_idx)
-            .flat_map(|(_, (_, col, grp))| self.distinct_items_for_col(&model, *col, grp))
-            .map(|it| it.label)
-            .collect();
+        let loaded_axis = dlg.axis_field_idx;
+        let field_items = match (si, axis_fields.get(loaded_axis)) {
+            (Some(si), Some((_, col, grp))) => {
+                let key = (self.doc_uid, self.wb.sheets[si].identity, source, *col, super::GroupByCacheKey::from_group(grp));
+                let rev = self.distinct_items_rev_for_sheet(si);
+                if let Some((saved, stamp, items)) = &dlg.displayed
+                    && saved == &key && *stamp == rev
+                {
+                    items.clone()
+                } else {
+                    let items = self.distinct_items_for_source_arc(Some(si), source, *col, grp);
+                    dlg.displayed = Some((key, rev, items.clone()));
+                    items
+                }
+            }
+            _ => {
+                dlg.displayed = None;
+                Default::default()
+            }
+        };
+        dlg.selected_item_idx = dlg.selected_item_idx.min(field_items.len().saturating_sub(1));
 
-        let existing_items = model.options.calc_items.clone();
+        // Other fields only matter when inserting a token. Never stage a set of
+        // every caption just to repaint the list.
+        let mut insert = |dlg: &mut PivotCalcItemDialog, label: &str| {
+            if loaded_axis != dlg.axis_field_idx {
+                return;
+            }
+            let shared = axis_fields.iter().enumerate()
+                .filter(|(i, _)| *i != loaded_axis)
+                .find_map(|(_, (_, col, grp))| {
+                    self.distinct_items_for_source_arc(si, source, *col, grp).iter()
+                        .find(|item| item.label == label)
+                        .map(|item| item.label.clone())
+                })
+                .into_iter()
+                .collect();
+            append_item_token(&mut dlg.formula, &axis_fields[loaded_axis].0, label, &shared);
+            dlg.edited = true;
+            dlg.error_msg = None;
+        };
+
         let trimmed_name = dlg.name.trim().to_string();
         let existing_pos = existing_items
             .iter()
@@ -723,20 +754,22 @@ impl SheetApp {
                             ui_kit::dialog_section_title(ui, pick("项目(T)：", "Items:"));
                             ui.add_space(2.0);
                             let base_widgets = ui.visuals().widgets.clone();
-                            ui_kit::scroll_list_frame(ui, "pci_items_list", 145.0, |ui| {
+                            ui_kit::scroll_list_rows(ui, ("pci_items_list", loaded_axis), 145.0, field_items.len(), |ui, rows| {
                                 ui.visuals_mut().widgets = base_widgets;
                                 ui.set_min_width(if en { 186.0_f32 } else { 176.0_f32 });
-                                for (i, it_lbl) in field_items.iter().enumerate() {
+                                for i in rows {
+                                    let it_lbl = &field_items[i].label;
+                                    #[cfg(test)]
+                                    crate::m5p2b_s_work::add(1);
                                     let resp =
-                                        ui_kit::selectable_item(ui, dlg.selected_item_idx == i, it_lbl);
+                                        ui_kit::selectable_item(ui, dlg.selected_item_idx == i, it_lbl)
+                                            .on_hover_text(it_lbl);
                                     if resp.clicked() {
                                         dlg.selected_item_idx = i;
                                     }
                                     if resp.double_clicked() {
                                         dlg.selected_item_idx = i;
-                                        append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it_lbl, &shared_items);
-                                        dlg.edited = true;
-                                        dlg.error_msg = None;
+                                        insert(&mut dlg, it_lbl);
                                     }
                                 }
                             });
@@ -747,9 +780,7 @@ impl SheetApp {
                                 .clicked()
                                 && let Some(it) = field_items.get(dlg.selected_item_idx)
                             {
-                                append_item_token(&mut dlg.formula, &axis_fields[dlg.axis_field_idx].0, it, &shared_items);
-                                dlg.edited = true;
-                                dlg.error_msg = None;
+                                insert(&mut dlg, &it.label);
                             }
                             ui.add_space(6.0);
                             let add_lbl = if existing_pos.is_some() {

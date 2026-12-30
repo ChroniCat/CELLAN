@@ -872,7 +872,7 @@ fn paint_pattern_preview(
         }
         .to_fill_pattern(bg);
         let mut mesh = egui::Mesh::default();
-        SheetApp::append_pattern_to_mesh(&mut mesh, rect, &fp);
+        SheetApp::append_pattern_to_mesh(&mut mesh, rect, &fp, rect);
         if !mesh.is_empty() {
             painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
         }

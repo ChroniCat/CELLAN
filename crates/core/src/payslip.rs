@@ -340,23 +340,35 @@ pub fn columns(
     let (c1, c2) = layout.cols;
     let (h0, h1) = layout.header_rows;
     let first_data = layout.first_data_row();
-    let mut out = Vec::new();
-    for col in c1..=c2 {
-        let mut parts = Vec::new();
-        let mut last_anchor = None;
-        for row in h0..=h1 {
-            let (r, c) = sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1));
-            if last_anchor == Some((r, c)) {
-                continue;
-            }
-            last_anchor = Some((r, c));
-            let text = format_cell_display(sh, styles, sys, r, c);
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !text.is_empty() {
-                parts.push(text);
+    let mut headers = std::collections::BTreeMap::<u32, Vec<(u32, String)>>::new();
+    let mut add = |r: u32, c: u32, first: u32, last: u32| {
+        let text = format_cell_display(sh, styles, sys, r, c);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            for col in first..=last {
+                headers.entry(col).or_default().push((r, text.clone()));
             }
         }
-        let has_data = first_data <= layout.rows.1
+    };
+    // Visit merged titles once, including those anchored outside the chosen header.
+    for (r, c, _, end) in sh.merges.overlapping_rect(h0, c1, h1, c2) {
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(1);
+        add(r, c, c.max(c1), end.min(c2));
+    }
+    for (p, _) in sh.iter_rect_views((h0, c1, h1, c2)) {
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(1);
+        if sh.merges.at(p.row, p.col).is_none() {
+            add(p.row, p.col, p.col, p.col);
+        }
+    }
+    let mut out = Vec::new();
+    for col in c1..=c2 {
+        let mut entries = headers.remove(&col).unwrap_or_default();
+        entries.sort_unstable_by_key(|&(row, _)| row);
+        let parts: Vec<_> = entries.into_iter().map(|(_, text)| text).collect();
+        let has_data = parts.is_empty() && first_data <= layout.rows.1
             && sh
                 .iter_rect_views((first_data, col, layout.rows.1, col))
                 .any(|(_, v)| !view_is_blank(&v));

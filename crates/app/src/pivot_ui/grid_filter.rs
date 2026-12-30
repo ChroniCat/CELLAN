@@ -462,6 +462,8 @@ pub(super) struct GridFilterField {
     pub(super) field_name: String,
     original: FieldFilterSettings,
     pub(super) items: Vec<DistinctFieldItem>,
+    // Rebuilt with the field whenever a candidate snapshot is replaced.
+    preview: dialogs::RulePreview,
     item_counts: HashMap<String, u32>,
     item_dates: Vec<Option<(i32, u32, u32)>>,
     has_date_items: bool,
@@ -556,6 +558,7 @@ impl GridFilterField {
                 || (!original.items.is_empty() && is_page && selected.len() > 1),
             original,
             items,
+            preview: Default::default(),
             item_counts,
             item_dates,
             has_date_items,
@@ -3593,11 +3596,12 @@ impl SheetApp {
                     field.date.as_ref().and_then(DateDraft::value).is_some()
                 }
             };
-            match draw_rule_dialog(
+            match dialogs::draw_rule_dialog_cached(
                 ctx,
                 &mut dlg,
                 &field.field_name,
                 &field.items,
+                &mut field.preview,
                 &st.value_names,
                 field.date_system,
                 has_existing,

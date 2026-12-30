@@ -566,6 +566,11 @@ impl SheetApp {
     }
 
     pub(super) fn pivot_cell_context_at(&self, pidx: usize, r: u32, c: u32) -> PivotCellContext {
+        self.pivot_cell_context(pidx, r, c, true)
+    }
+
+    // A selection needs member keys, not the collapse state displayed by a context menu.
+    fn pivot_cell_context(&self, pidx: usize, r: u32, c: u32, buttons: bool) -> PivotCellContext {
         let model = &self.wb.pivots[pidx];
         if !pivot_has_fields(model) {
             return PivotCellContext::EmptyPlaceholder;
@@ -663,13 +668,18 @@ impl SheetApp {
             {
                 let path = cp[..=fi].to_vec();
                 let item_key = cp.get(fi).cloned();
-                let cb = meta
-                    .collapse_buttons
-                    .iter()
-                    .find(|b| !b.is_row && b.path == path);
+                let cb = if buttons {
+                    meta.collapse_buttons.iter().find(|b| {
+                        #[cfg(test)]
+                        crate::m5p2b_s_work::add(1);
+                        !b.is_row && b.path == path
+                    })
+                } else {
+                    None
+                };
                 let collapsible = cb.is_some() || fi + 1 < model.spec.cols.len();
                 let collapsed = cb.is_some_and(|b| b.collapsed)
-                    || axis_path_is_collapsed(model, false, fi, &path);
+                    || (buttons && axis_path_is_collapsed(model, false, fi, &path));
                 return PivotCellContext::AxisLabel {
                     is_row: false,
                     field_idx: fi,
@@ -779,19 +789,31 @@ impl SheetApp {
                 };
                 let has_exact_depth = path.len() == effective_fi + 1;
                 let item_key = path.get(effective_fi).cloned();
-                let cb = meta
-                    .collapse_buttons
-                    .iter()
-                    .find(|b| b.is_row && b.row == r && b.col == c)
-                    .or_else(|| {
-                        meta.collapse_buttons
-                            .iter()
-                            .find(|b| b.is_row && has_exact_depth && b.path == path)
-                    });
+                let cb = if buttons {
+                    meta
+                        .collapse_buttons
+                        .iter()
+                        .find(|b| {
+                            #[cfg(test)]
+                            crate::m5p2b_s_work::add(1);
+                            b.is_row && b.row == r && b.col == c
+                        })
+                        .or_else(|| {
+                            meta.collapse_buttons
+                                .iter()
+                                .find(|b| {
+                                    #[cfg(test)]
+                                    crate::m5p2b_s_work::add(1);
+                                    b.is_row && has_exact_depth && b.path == path
+                                })
+                        })
+                } else {
+                    None
+                };
                 let collapsible = cb.is_some()
                     || (has_exact_depth && effective_fi + 1 < model.spec.rows.len());
                 let collapsed = cb.is_some_and(|b| b.collapsed)
-                    || (has_exact_depth && axis_path_is_collapsed(model, true, effective_fi, &path));
+                    || (buttons && has_exact_depth && axis_path_is_collapsed(model, true, effective_fi, &path));
                 return PivotCellContext::AxisLabel {
                     is_row: true,
                     field_idx: effective_fi,
@@ -2438,7 +2460,7 @@ impl SheetApp {
                         field_idx: fi,
                         item_key: Some(k),
                         ..
-                    } = self.pivot_cell_context_at(pidx, r, c)
+                    } = self.pivot_cell_context(pidx, r, c, false)
                         && ir == is_row
                         && fi == field_idx
                         && seen.insert(k.clone())
@@ -6513,3 +6535,6 @@ mod perf_budget_tests {
         assert_eq!(row_regions, vec!["South", "核心大区", "West"]);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

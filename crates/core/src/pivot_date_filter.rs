@@ -245,6 +245,12 @@ pub(crate) fn cached_reference(
 }
 
 impl DateFilter {
+    /// Prepare the same calendar predicate once for an entire list of pivot date captions.
+    pub fn serial_matcher(self, sys: DateSystem, reference: f64) -> impl Fn(f64) -> bool {
+        let filter = self.prepare(sys, reference);
+        move |serial| filter.is_some_and(|test| test.matches(&Value::Number(serial), sys))
+    }
+
     pub(crate) fn prepare(self, sys: DateSystem, reference: f64) -> Option<PreparedDate> {
         match self.kind {
             K::InMonth(m) if (1..=12).contains(&m) => Some(PreparedDate::Month(m)),

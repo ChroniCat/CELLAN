@@ -245,7 +245,7 @@ pub(crate) struct PreparedSharedCache {
     missing_items_limit: Option<u32>,
     n_records: usize,
     caches_xml: String,
-    pub(crate) records_xml: Option<String>,
+    pub(crate) records_xml: Option<RecordStream>,
 }
 
 impl PreparedSharedCache {
@@ -285,7 +285,7 @@ pub fn build_model_wb(
 ) -> Result<(String, String, String)> {
     let (def, records, table) =
         build_model_with_formats(wb, model, cache_id, table_name, refreshed_by, &[])?;
-    Ok((def, records.unwrap_or_default(), table))
+    Ok((def, records.map(|r| r.xml()).unwrap_or_default(), table))
 }
 
 pub(crate) fn build_model_with_formats(
@@ -295,7 +295,7 @@ pub(crate) fn build_model_with_formats(
     table_name: &str,
     refreshed_by: &str,
     value_formats: &[Option<u32>],
-) -> Result<(String, Option<String>, String)> {
+) -> Result<(String, Option<RecordStream>, String)> {
     let cache = build_shared_cache(wb, model, &[model])?;
     let def = cache.build_cache_def_xml(wb, refreshed_by);
     let table =
@@ -399,13 +399,13 @@ pub(crate) fn build_shared_cache(
     };
     for (i, cd) in col_data.into_iter().enumerate() {
         match cd {
-            ColBuildOut::Numeric { vals, present, bounds: b, has_blank } => {
+            ColBuildOut::Numeric { vals, bounds: b, has_blank } => {
                 blanks[i] = has_blank;
                 numeric[i] = true;
                 bounds[i] = b;
                 shared.push(CacheItems::default());
                 if opts.save_data {
-                    rec_cols.push(RecCol::Numeric { vals, present });
+                    rec_cols.push(RecCol::Numeric { vals });
                 }
             }
             ColBuildOut::Shared { items, ids, blank_id } => {
@@ -516,13 +516,7 @@ pub(crate) fn build_shared_cache(
     }
     let total_cache_fields = calc_field_base_idx + valid_calc_fields.len();
 
-    let records_xml = if opts.save_data {
-        let xml = build_records_xml(n_records, &rec_cols);
-        drop(rec_cols);
-        Some(xml)
-    } else {
-        None
-    };
+    let records_xml = opts.save_data.then_some(RecordStream { n_records, cols: rec_cols });
 
     Ok(PreparedSharedCache {
         source_sheet_idx,
@@ -2074,23 +2068,80 @@ fn show_as_xml(mode: ShowAs) -> (String, String) {
     (attributes, end)
 }
 
+// Slab scans append rows in order. A column with a few values near the sheet
+// limits must not reserve a row-sized vector for every empty field.
+enum RecordValues<T> {
+    Sparse(Vec<(u32, T)>),
+    Dense { values: Vec<T>, present: Vec<u64> },
+}
+
+impl<T: Copy + Default> RecordValues<T> {
+    fn new() -> Self {
+        Self::Sparse(Vec::new())
+    }
+
+    fn put(&mut self, row: usize, value: T, len: usize) {
+        match self {
+            Self::Sparse(entries) => {
+                debug_assert!(entries.last().is_none_or(|&(r, _)| (r as usize) < row));
+                entries.push((row as u32, value));
+                if entries.len() * 4 >= len {
+                    let mut values = vec![T::default(); len];
+                    let mut present = vec![0u64; len.div_ceil(64)];
+                    for &(i, v) in entries.iter() {
+                        let i = i as usize;
+                        values[i] = v;
+                        present[i / 64] |= 1 << (i % 64);
+                    }
+                    *self = Self::Dense { values, present };
+                }
+            }
+            Self::Dense { values, present } => {
+                values[row] = value;
+                present[row / 64] |= 1 << (row % 64);
+            }
+        }
+    }
+
+    fn get(&self, row: usize) -> Option<T> {
+        match self {
+            Self::Sparse(entries) => entries
+                .binary_search_by_key(&(row as u32), |&(i, _)| i)
+                .ok()
+                .map(|i| entries[i].1),
+            Self::Dense { values, present } => {
+                (present[row / 64] & (1 << (row % 64)) != 0).then(|| values[row])
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Sparse(entries) => entries.capacity() * size_of::<(u32, T)>(),
+            Self::Dense { values, present } => {
+                values.capacity() * size_of::<T>() + present.capacity() * size_of::<u64>()
+            }
+        }
+    }
+}
+
 enum ColBuildOut {
     Numeric {
-        vals: Vec<f64>,
-        present: Vec<u64>,
+        vals: RecordValues<f64>,
         bounds: Option<(f64, f64)>,
         has_blank: bool,
     },
     Shared {
         items: CacheItems,
-        ids: Vec<u32>,
+        ids: RecordValues<u32>,
         blank_id: Option<u32>,
     },
 }
 
 enum RecCol {
-    Numeric { vals: Vec<f64>, present: Vec<u64> },
-    Shared { ids: Vec<u32>, blank_id: Option<u32> },
+    Numeric { vals: RecordValues<f64> },
+    Shared { ids: RecordValues<u32>, blank_id: Option<u32> },
 }
 
 pub(crate) fn trim_trailing_empty_rows(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> u32 {
@@ -2254,15 +2305,14 @@ fn build_one_column(
     if n_records == 0 {
         return if value_only {
             ColBuildOut::Numeric {
-                vals: Vec::new(),
-                present: Vec::new(),
+                vals: RecordValues::new(),
                 bounds: None,
                 has_blank: false,
             }
         } else {
             ColBuildOut::Shared {
                 items: CacheItems::default(),
-                ids: Vec::new(),
+                ids: RecordValues::new(),
                 blank_id: None,
             }
         };
@@ -2274,16 +2324,7 @@ fn build_one_column(
     let is_numeric = value_only && col_slabs_pure_numeric(&col_slabs, p_lo, first_rec_row, rec_r2);
 
     if is_numeric {
-        let mut vals = if collect_records {
-            vec![0.0f64; n_records]
-        } else {
-            Vec::new()
-        };
-        let mut present = if collect_records {
-            vec![0u64; n_records.div_ceil(64)]
-        } else {
-            Vec::new()
-        };
+        let mut vals = RecordValues::new();
         let mut bounds: Option<(f64, f64)> = None;
         let mut found = 0usize;
         for (page_idx, slab_opt) in col_slabs.iter().enumerate() {
@@ -2316,8 +2357,7 @@ fn build_one_column(
                             let n = ns.get_present(r_off);
                             if collect_records {
                                 let row_idx = (base + r_off as u32 - first_rec_row) as usize;
-                                vals[row_idx] = n;
-                                present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                                vals.put(row_idx, n, n_records);
                             }
                             found += 1;
                             bounds = Some(match bounds {
@@ -2343,8 +2383,7 @@ fn build_one_column(
                             if let Some(Value::Number(n)) = vs.get_val(r_off) {
                                 if collect_records {
                                     let row_idx = (base + r_off as u32 - first_rec_row) as usize;
-                                    vals[row_idx] = *n;
-                                    present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                                    vals.put(row_idx, *n, n_records);
                                 }
                                 found += 1;
                             bounds = Some(match bounds {
@@ -2374,8 +2413,7 @@ fn build_one_column(
                             {
                                 if collect_records {
                                     let row_idx = (base + r_off as u32 - first_rec_row) as usize;
-                                    vals[row_idx] = n;
-                                    present[row_idx / 64] |= 1u64 << (row_idx % 64);
+                                    vals.put(row_idx, n, n_records);
                                 }
                                 found += 1;
                             bounds = Some(match bounds {
@@ -2388,16 +2426,12 @@ fn build_one_column(
                 }
             }
         }
-        return ColBuildOut::Numeric { vals, present, bounds, has_blank: found < n_records };
+        return ColBuildOut::Numeric { vals, bounds, has_blank: found < n_records };
     }
 
     // Shared dictionary column: single columnar pass with fast FxHash dedup + cached date styles.
     let mut items = CacheItems::default();
-    let mut ids = if collect_records {
-        vec![u32::MAX; n_records]
-    } else {
-        Vec::new()
-    };
+    let mut ids = RecordValues::new();
     let mut blank_id: Option<u32> = None;
     let mut ptr_cache: FxHashMap<usize, u32> = FxHashMap::default();
     let mut str_cache: FxHashMap<&str, u32> = FxHashMap::default();
@@ -2524,7 +2558,7 @@ fn build_one_column(
                         dict_to_id[code] = cid;
                     }
                     if collect_records {
-                        ids[row_idx] = cid;
+                        ids.put(row_idx, cid, n_records);
                     }
                 }
             }
@@ -2545,7 +2579,7 @@ fn build_one_column(
                     };
                     let id = intern_num(ns.get_present(r_off), is_d, &mut items);
                     if collect_records {
-                        ids[row_idx] = id;
+                        ids.put(row_idx, id, n_records);
                     }
                 }
             }
@@ -2569,7 +2603,7 @@ fn build_one_column(
                             };
                             let id = intern_num(*n, is_d, &mut items);
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Text(s) => {
@@ -2593,7 +2627,7 @@ fn build_one_column(
                                 id
                             };
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Bool(b) => {
@@ -2603,7 +2637,7 @@ fn build_one_column(
                                 id
                             });
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Error(e) => {
@@ -2616,7 +2650,7 @@ fn build_one_column(
                                 id
                             };
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                     }
@@ -2642,7 +2676,7 @@ fn build_one_column(
                             };
                             let id = intern_num(*n, is_d, &mut items);
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Text(s) => {
@@ -2666,7 +2700,7 @@ fn build_one_column(
                                 id
                             };
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Bool(b) => {
@@ -2676,7 +2710,7 @@ fn build_one_column(
                                 id
                             });
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                         Value::Error(e) => {
@@ -2689,7 +2723,7 @@ fn build_one_column(
                                 id
                             };
                             if collect_records {
-                                ids[row_idx] = id;
+                                ids.put(row_idx, id, n_records);
                             }
                         }
                     }
@@ -2875,19 +2909,17 @@ fn write_record_rows_chunk(out: &mut Vec<u8>, cols: &[RecCol], r_start: usize, r
         out.extend_from_slice(b"<r>");
         for col in cols {
             match col {
-                RecCol::Numeric { vals, present } => {
-                    if (present[r / 64] & (1u64 << (r % 64))) != 0 {
+                RecCol::Numeric { vals } => {
+                    if let Some(value) = vals.get(r) {
                         out.extend_from_slice(b"<n v=\"");
-                        push_f64_bytes(out, vals[r]);
+                        push_f64_bytes(out, value);
                         out.extend_from_slice(b"\"/>");
                     } else {
                         out.extend_from_slice(b"<m/>");
                     }
                 }
                 RecCol::Shared { ids, blank_id } => {
-                    let raw = ids[r];
-                    let idx_opt = if raw == u32::MAX { *blank_id } else { Some(raw) };
-                    match idx_opt {
+                    match ids.get(r).or(*blank_id) {
                         Some(idx) => {
                             out.extend_from_slice(b"<x v=\"");
                             push_u32_bytes(out, idx);
@@ -2902,62 +2934,58 @@ fn write_record_rows_chunk(out: &mut Vec<u8>, cols: &[RecCol], r_start: usize, r
     }
 }
 
-fn build_records_xml(n_records: usize, cols: &[RecCol]) -> String {
-    let prefix = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{n_records}\">"
-    );
-    const SUFFIX: &[u8] = b"</pivotCacheRecords>";
-    let n_fields = cols.len();
-    if n_records == 0 {
-        let mut s = String::with_capacity(prefix.len() + SUFFIX.len());
-        s.push_str(&prefix);
-        s.push_str("</pivotCacheRecords>");
-        return s;
+/// Keep only field values during package staging. Record XML contains only
+/// generated indices and numbers, so the ZIP writer needs no text sanitization.
+pub(crate) struct RecordStream {
+    n_records: usize,
+    cols: Vec<RecCol>,
+}
+
+impl RecordStream {
+    pub(crate) fn write(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let n_records = self.n_records;
+        let prefix = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><pivotCacheRecords xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" count=\"{n_records}\">"
+        );
+        out.write_all(prefix.as_bytes())?;
+        const CHUNK_BYTES: usize = 32 * 1024;
+        let rows = (CHUNK_BYTES / (self.cols.len() * 16 + 8)).max(1);
+        let mut buf = Vec::with_capacity(CHUNK_BYTES.min((self.cols.len() * 16 + 8).saturating_mul(n_records)));
+        for start in (0..n_records).step_by(rows) {
+            buf.clear();
+            write_record_rows_chunk(&mut buf, &self.cols, start, (start + rows).min(n_records));
+            out.write_all(&buf)?;
+        }
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(
+            buf.capacity() + self.cols.capacity() * size_of::<RecCol>()
+                + self.cols.iter().map(|col| match col {
+                    RecCol::Numeric { vals } => vals.bytes(),
+                    RecCol::Shared { ids, .. } => ids.bytes(),
+                }).sum::<usize>()
+        );
+        out.write_all(b"</pivotCacheRecords>")
     }
 
-    let workers = data_pool::max_workers().min(n_records / 2_048);
-    if workers >= 2 {
-        let n_chunks = (workers * 2).min(n_records.div_ceil(2_048));
-        let chunk_rows = n_records.div_ceil(n_chunks);
-        let mut chunks: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
-        let chunks_ptr = chunks.as_mut_ptr() as usize;
-        let next_chunk = AtomicUsize::new(0);
-        data_pool::run_parallel(workers, |_| {
-            loop {
-                let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
-                if ci >= n_chunks {
-                    break;
-                }
-                let r_start = ci * chunk_rows;
-                if r_start >= n_records {
-                    continue;
-                }
-                let r_end = (r_start + chunk_rows).min(n_records);
-                let mut local =
-                    Vec::with_capacity((r_end - r_start).saturating_mul(n_fields * 14 + 8));
-                write_record_rows_chunk(&mut local, cols, r_start, r_end);
-                // Safety: each chunk index `ci` is claimed at most once.
-                unsafe {
-                    *(chunks_ptr as *mut Vec<u8>).add(ci) = local;
-                }
-            }
-        });
-        let total_bytes =
-            prefix.len() + chunks.iter().map(Vec::len).sum::<usize>() + SUFFIX.len();
-        let mut final_buf = Vec::with_capacity(total_bytes);
-        final_buf.extend_from_slice(prefix.as_bytes());
-        for c in chunks {
-            final_buf.extend_from_slice(&c);
+    // Only callers explicitly requesting an XML string pay for materializing it.
+    pub(crate) fn xml(&self) -> String {
+        let mut buf = Vec::new();
+        self.write(&mut buf).expect("in-memory pivot records");
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(buf.capacity());
+        String::from_utf8(buf).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
+    }
+
+    pub(crate) fn head(&self, limit: usize) -> Vec<u8> {
+        let mut buf = vec![0; limit];
+        let mut target = buf.as_mut_slice();
+        // A full slice stops the stream with WriteZero.
+        if let Err(err) = self.write(&mut target) {
+            debug_assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         }
-        final_buf.extend_from_slice(SUFFIX);
-        String::from_utf8(final_buf).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
-    } else {
-        let mut out =
-            Vec::with_capacity(prefix.len() + n_records.saturating_mul(n_fields * 14 + 8) + SUFFIX.len());
-        out.extend_from_slice(prefix.as_bytes());
-        write_record_rows_chunk(&mut out, cols, 0, n_records);
-        out.extend_from_slice(SUFFIX);
-        String::from_utf8(out).expect("pivotCacheRecords XML is pure ASCII/UTF-8")
+        let read = limit - target.len();
+        buf.truncate(read);
+        buf
     }
 }
 

@@ -13179,43 +13179,35 @@ impl SheetApp {
         let Some((r1, c1, r2, c2)) = self.clamp_rect_to_used(raw_rect) else {
             return Err("选区内没有数据".into());
         };
-        // 若选区有 >=2 列且第一列是日期/递增序号轴，则第一列作时间轴、第二列作数值列；否则取第一个数值列
+        // 每列至少两个数字才参与预测。按列号取前两列分别作时间轴和数值，只有一列时按样本序号外推。
         let sh_src = self.wb.sheet(self.sheet_idx);
-        let mut date_col: Option<u32> = None;
-        let mut val_col: Option<u32> = None;
-        let mut num_cols: Vec<u32> = Vec::new();
-        for c in c1..=c2 {
-            let n = (r1..=r2)
-                .filter(|r| matches!(sh_src.value(*r, c), Value::Number(_)))
-                .count();
-            if n >= 2 {
-                num_cols.push(c);
+        let mut counts = vec![0u8; (c2 - c1 + 1) as usize];
+        for (pos, cell) in sh_src.iter_rect_views((r1, c1, r2, c2)) {
+            #[cfg(test)]
+            crate::m5p2b_s_work::add(1);
+            if matches!(cell.value().as_ref(), Value::Number(_)) {
+                let count = &mut counts[(pos.col - c1) as usize];
+                *count = count.saturating_add(1);
             }
         }
-        if num_cols.len() >= 2 {
-            let c0 = num_cols[0];
-            let looks_date = (r1..=r2).any(|r| {
-                matches!(sh_src.value(r, c0), Value::Number(_))
-                    && sheetcore::style::is_date_format(&self.wb.styles.get(sh_src.style_of(r, c0)).format)
-            });
-            if looks_date {
-                date_col = Some(c0);
-                val_col = Some(num_cols[1]);
-            } else {
-                date_col = Some(c0);
-                val_col = Some(num_cols[1]);
-            }
-        } else if let Some(&c) = num_cols.first() {
-            val_col = Some(c);
-        }
-        let Some(vc) = val_col else {
+        let mut numeric_cols = (c1..=c2).zip(counts).filter_map(|(c, n)| (n >= 2).then_some(c));
+        let Some(first) = numeric_cols.next() else {
             return Err("选区内没有至少两个数字的列".into());
+        };
+        let (date_col, vc) = match numeric_cols.next() {
+            Some(second) => (Some(first), second),
+            None => (None, first),
         };
         let mut xs: Vec<f64> = Vec::new();
         let mut ys: Vec<f64> = Vec::new();
         let mut date_fmt: Option<String> = None;
-        for r in r1..=r2 {
-            if let Value::Number(y) = sh_src.value(r, vc) {
+        // A single-column page iterator visits rows in increasing order. Missing
+        // time values still fall back to the one-based ordinal of the observed Y.
+        for (pos, cell) in sh_src.iter_rect_views((r1, vc, r2, vc)) {
+            #[cfg(test)]
+            crate::m5p2b_s_work::add(1);
+            let r = pos.row;
+            if let Value::Number(y) = cell.value().into_owned() {
                 let x = if let Some(dc) = date_col {
                     if date_fmt.is_none() {
                         let f = &self.wb.styles.get(sh_src.style_of(r, dc)).format;
@@ -19021,6 +19013,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         if show_slicers {
             self.draw_modern_pivot_slicers(ctx);
         } else {
+            self.pivot_ui.finish_slicer_displays();
+            self.poll_bg_distinct_items();
             self.pivot_ui.slicer_drag_before = None;
         }
     }
@@ -23901,3 +23895,7 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2b_history;
+#[cfg(test)]
+mod m5p2b_s_view;
+#[cfg(test)]
+mod m5p2b_s_work;

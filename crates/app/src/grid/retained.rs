@@ -1257,7 +1257,13 @@ impl SheetApp {
         mesh: &mut egui::Mesh,
         rect: Rect,
         pat: &sheetcore::style_ext::FillPattern,
+        clip: Rect,
     ) {
+        use sheetcore::pattern::{diagonals, ticks};
+        let visible = clip.intersect(rect);
+        if !visible.is_positive() {
+            return;
+        }
         let kind = pat.kind.as_str();
         if kind == "solid" || kind == "none" || kind.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
             return;
@@ -1274,54 +1280,31 @@ impl SheetApp {
         let diag_up = kind.contains("Up") || kind.contains("Trellis");
         let diag_dn = kind.contains("Down") || kind.contains("Trellis");
         let line_style = if is_dark { 2u8 } else { 7u8 };
+        let (x0, y0, x1, y1) = (visible.left(), visible.top(), visible.right(), visible.bottom());
         if horiz {
-            let mut y = rect.min.y + step * 0.5;
-            while y < rect.max.y {
+            for (_, y) in ticks(rect.top() + step * 0.5, step, y0 - stroke_w, y1) {
                 mesh.add_colored_rect(
-                    Rect::from_min_max(
-                        egui::pos2(rect.min.x, y),
-                        egui::pos2(rect.max.x, (y + stroke_w).min(rect.max.y)),
-                    ),
+                    Rect::from_min_max(egui::pos2(x0, y.max(y0)), egui::pos2(x1, (y + stroke_w).min(y1))),
                     col,
                 );
-                y += step;
             }
         }
         if vert {
-            let mut x = rect.min.x + step * 0.5;
-            while x < rect.max.x {
+            for (_, x) in ticks(rect.left() + step * 0.5, step, x0 - stroke_w, x1) {
                 mesh.add_colored_rect(
-                    Rect::from_min_max(
-                        egui::pos2(x, rect.min.y),
-                        egui::pos2((x + stroke_w).min(rect.max.x), rect.max.y),
-                    ),
+                    Rect::from_min_max(egui::pos2(x.max(x0), y0), egui::pos2((x + stroke_w).min(x1), y1)),
                     col,
                 );
-                x += step;
             }
         }
-        if diag_up || diag_dn {
-            let dstep = step * 1.4;
-            let cw = rect.width();
-            let ch = rect.height();
-            let span = cw + ch;
-            let mut d = 0.0f32;
-            while d < span {
-                if diag_up {
-                    let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.min.y + d.min(ch));
-                    let p2 = egui::pos2(rect.min.x + d.min(cw), rect.min.y + (d - cw).max(0.0));
+        for (enabled, mirror, base) in [(diag_up, false, rect.top()), (diag_dn, true, rect.bottom())] {
+            if enabled {
+                diagonals((rect.left(), base), [x0, y0, x1, y1], step * 1.4, mirror, |x, y, x2, y2| {
+                    let (p1, p2) = (egui::pos2(x, y), egui::pos2(x2, y2));
                     if p1.distance_sq(p2) > 0.25 {
                         border_lines::append_to_mesh(mesh, p1, p2, line_style, col, 1.0);
                     }
-                }
-                if diag_dn {
-                    let p1 = egui::pos2(rect.min.x + (d - ch).max(0.0), rect.max.y - d.min(ch));
-                    let p2 = egui::pos2(rect.min.x + d.min(cw), rect.max.y - (d - cw).max(0.0));
-                    if p1.distance_sq(p2) > 0.25 {
-                        border_lines::append_to_mesh(mesh, p1, p2, line_style, col, 1.0);
-                    }
-                }
-                d += dstep;
+                });
             }
         }
         if !horiz && !vert && !diag_up && !diag_dn {
@@ -1334,23 +1317,15 @@ impl SheetApp {
                 "gray0625" => (6.5f32, 1.0f32),
                 _ => (4.0f32, 1.1f32),
             };
-            let mut row = 0usize;
-            let mut y = rect.min.y + 1.0;
-            while y < rect.max.y - 0.5 {
-                let mut x = rect.min.x + if row % 2 == 0 { 1.0 } else { 1.0 + dot_step * 0.5 };
-                while x < rect.max.x - 0.5 {
-                    let w = dot_sz.min((rect.max.x - x).max(0.0));
-                    let h = dot_sz.min((rect.max.y - y).max(0.0));
-                    if w > 0.1 && h > 0.1 {
-                        mesh.add_colored_rect(
-                            Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
-                            col,
-                        );
+            for (row, y) in ticks(rect.top() + 1., dot_step, y0 - dot_sz, y1.min(rect.bottom() - 0.5)) {
+                let x_start = rect.left() + 1. + if row % 2 == 0 { 0. } else { dot_step * 0.5 };
+                for (_, x) in ticks(x_start, dot_step, x0 - dot_sz, x1.min(rect.right() - 0.5)) {
+                    let dot = Rect::from_min_size(egui::pos2(x, y), egui::vec2(dot_sz, dot_sz));
+                    let clipped = dot.intersect(visible);
+                    if clipped.width() > 0.1 && clipped.height() > 0.1 {
+                        mesh.add_colored_rect(clipped, col);
                     }
-                    x += dot_step;
                 }
-                y += dot_step;
-                row += 1;
             }
         }
     }
@@ -2462,7 +2437,7 @@ impl SheetApp {
             fills_mesh.add_colored_rect(rect, fill);
         }
         if let Some(pat) = &entry.pattern {
-            Self::append_pattern_to_mesh(fills_mesh, rect, pat);
+            Self::append_pattern_to_mesh(fills_mesh, rect, pat, quad_clip);
         }
         if let Some(bar) = entry.cf_bar {
             let _ = append_cf_data_bar_to_mesh(fills_mesh, rect, bar, rc.grid_pal);

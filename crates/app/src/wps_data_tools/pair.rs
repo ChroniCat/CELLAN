@@ -470,7 +470,9 @@ pub(super) fn column_combo(
     current: u32,
     width: f32,
 ) -> Option<u32> {
-    let text = columns.iter().find(|c| c.col == current).map(column_caption).unwrap_or_default();
+    // sheet_split::columns keeps physical column order and may omit blank columns.
+    let text = columns.binary_search_by_key(&current, |c| c.col)
+        .ok().map(|idx| column_caption(&columns[idx])).unwrap_or_default();
     let mut picked = None;
     let _ = ui_kit::combo_box_custom(ui, salt, &text, width, |ui, close| {
         for c in columns {

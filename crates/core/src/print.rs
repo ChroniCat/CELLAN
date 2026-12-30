@@ -41,6 +41,32 @@ struct RegionScale {
     scale: f32,
 }
 
+/// Grid previews store only the two axes. first is the logical page offset,
+/// skipped is the cumulative number of compact pages through this run.
+#[derive(Clone, Debug)]
+struct PageGrid {
+    first: usize,
+    skipped: usize,
+    rows: Vec<(u32, u32)>,
+    cols: Vec<(u32, u32)>,
+    over: bool,
+}
+
+impl PageGrid {
+    fn len(&self) -> usize {
+        self.rows.len() * self.cols.len()
+    }
+
+    fn at(&self, i: usize) -> PageSpan {
+        let (r, c) = if self.over {
+            (i / self.cols.len(), i % self.cols.len())
+        } else {
+            (i % self.rows.len(), i / self.rows.len())
+        };
+        PageSpan { rows: self.rows[r], cols: self.cols[c] }
+    }
+}
+
 /// 分页结果
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -48,6 +74,8 @@ pub struct Layout {
     // Only explicit selections may change scale between areas.
     region_scales: Vec<RegionScale>,
     summary: summary::Summary,
+    grids: Vec<PageGrid>,
+    /// Materialized spans. Use body_page() for a lazy preview.
     pub pages: Vec<PageSpan>,
     /// 首区实际缩放（1.0 = 100%）。指定页面请使用 page_scale。
     pub scale: f32,
@@ -61,7 +89,35 @@ impl Layout {
     /// Body spans stay addressable separately for grid and page-break consumers.
     /// This is the final page range for preview, print and PDF.
     pub fn total_pages(&self) -> usize {
-        self.pages.len() + self.summary.len()
+        self.body_count() + self.summary.len()
+    }
+
+    fn skipped(&self) -> usize {
+        self.grids.last().map_or(0, |grid| grid.skipped)
+    }
+
+    fn body_count(&self) -> usize {
+        self.pages.len() + self.skipped()
+    }
+
+    pub fn body_page(&self, page: usize) -> Option<PageSpan> {
+        let n = self.grids.partition_point(|g| g.first <= page);
+        if n == 0 {
+            return self.pages.get(page).cloned();
+        }
+        let grid = &self.grids[n - 1];
+        let offset = page - grid.first;
+        if offset < grid.len() {
+            Some(grid.at(offset))
+        } else {
+            self.pages.get(page - grid.skipped).cloned()
+        }
+    }
+
+    /// Capacity of body spans and compact axes, excluding unrelated render caches.
+    pub fn span_storage_bytes(&self) -> usize {
+        self.pages.capacity() * size_of::<PageSpan>() + self.grids.capacity() * size_of::<PageGrid>()
+            + self.grids.iter().map(|g| (g.rows.capacity() + g.cols.capacity()) * size_of::<(u32, u32)>()).sum::<usize>()
     }
 
     fn with_summary(mut self, sheet: &Sheet) -> Self {
@@ -557,6 +613,39 @@ impl PageContentIndex {
         }
     }
 
+    /// Expand rectangles only while the page hits are sparse. Locating the
+    /// first and last intersecting spans also handles gaps between hidden axes.
+    fn add_sparse_ranges(
+        &mut self,
+        sheet: &Sheet,
+        rows: &[(u32, u32)],
+        cols: &[(u32, u32)],
+        mut budget: usize,
+    ) -> bool {
+        let hits = |axis: &[(u32, u32)], lo, hi| {
+            axis.partition_point(|&(_, end)| end < lo)..axis.partition_point(|&(start, _)| start <= hi)
+        };
+        let row_styles = sheet.row_styles.spans().iter().map(|s| (s.start, 0, s.end, u32::MAX));
+        let col_styles = sheet.col_styles.spans().iter().map(|s| (0, s.start, u32::MAX, s.end));
+        let rects = self.rects.by_row.iter().chain(sheet.merges.iter()).copied()
+            .chain(row_styles).chain(col_styles);
+        for (r1, c1, r2, c2) in rects {
+            let rr = hits(rows, r1, r2);
+            let cc = hits(cols, c1, c2);
+            let cost = rr.len().saturating_mul(cc.len()).max(1);
+            if cost > budget {
+                return false;
+            }
+            budget -= cost;
+            if !cc.is_empty() {
+                for ri in rr {
+                    self.point_pages.extend(cc.clone().map(|ci| (ri, ci)));
+                }
+            }
+        }
+        true
+    }
+
     fn span_has_any_content(
         &self,
         sheet: &Sheet,
@@ -564,6 +653,8 @@ impl PageContentIndex {
         ci: usize,
         span: &PageSpan,
     ) -> bool {
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(1);
         let (r1, r2) = span.rows;
         let (c1, c2) = span.cols;
         if sheet.row_styles.intersects_range(r1, r2) || sheet.col_styles.intersects_range(c1, c2) {
@@ -585,14 +676,23 @@ impl PageContentIndex {
 /// Region order comes from the selection. Do not form a bounding rectangle:
 /// intervening data is outside the request. An empty slice keeps regular printing.
 pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect]) -> Layout {
+    paginate_regions_impl(sheet, setup, regions, false)
+}
+
+/// Preview consumers address individual pages by index, never the entire page list.
+pub fn paginate_preview_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect]) -> Layout {
+    paginate_regions_impl(sheet, setup, regions, true)
+}
+
+fn paginate_regions_impl(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect], preview: bool) -> Layout {
     let Some((first, rest)) = regions.split_first() else {
-        return paginate(sheet, setup);
+        return paginate_body(sheet, setup, preview).with_summary(sheet);
     };
     let mut scoped = setup.clone();
     // A selection supersedes the complete saved area, even when its
     // first member is identical to the workbook's primary print area.
     scoped.replace_print_area(Some(*first));
-    let mut layout = paginate_body(sheet, &scoped);
+    let mut layout = paginate_body(sheet, &scoped, preview);
     if rest.is_empty() {
         return layout.with_summary(sheet);
     }
@@ -602,9 +702,16 @@ pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect])
     layout.region_scales.reserve(rest.len());
     for &area in rest {
         scoped.replace_print_area(Some(area));
-        let mut next = paginate_body(sheet, &scoped);
+        let mut next = paginate_body(sheet, &scoped, preview);
+        let first_page = layout.body_count();
+        let skipped = layout.skipped();
+        layout.grids.extend(next.grids.into_iter().map(|mut g| {
+            g.first += first_page;
+            g.skipped += skipped;
+            g
+        }));
         layout.region_scales.push(RegionScale {
-            first_page: layout.pages.len(),
+            first_page,
             scale: next.scale,
         });
         layout.pages.append(&mut next.pages);
@@ -617,10 +724,10 @@ pub fn paginate_regions(sheet: &Sheet, setup: &PageSetup, regions: &[PrintRect])
 /// 完整支持：fitToWidth=0(自动)/fitToHeight=0(自动)、行列号表头占位、
 /// 重复标题行与标题列扣减、手动分页符，以及先行后列 / 先列后行分页顺序。
 pub fn paginate(sheet: &Sheet, setup: &PageSetup) -> Layout {
-    paginate_body(sheet, setup).with_summary(sheet)
+    paginate_body(sheet, setup, false).with_summary(sheet)
 }
 
-fn paginate_body(sheet: &Sheet, setup: &PageSetup) -> Layout {
+fn paginate_body(sheet: &Sheet, setup: &PageSetup, preview: bool) -> Layout {
     let (pw, ph) = paper_size(setup.paper);
     let (pw, ph) = if setup.landscape { (ph, pw) } else { (pw, ph) };
     let (left, right, top, bottom) = margins_pt(setup);
@@ -669,11 +776,13 @@ fn paginate_body(sheet: &Sheet, setup: &PageSetup) -> Layout {
     } else {
         (setup.scale.clamp(10, 400) as f32) / 100.0
     };
-    let mut pages = paginate_region(sheet, setup, first, printable, scale);
-    for bounds in remaining {
-        pages.extend(paginate_region(sheet, setup, bounds, printable, scale));
+    let mut pages = Vec::new();
+    let mut grids = Vec::new();
+    for bounds in std::iter::once(first).chain(remaining) {
+        pages.extend(paginate_region(sheet, setup, bounds, printable, scale, preview, pages.len(), &mut grids));
     }
     Layout {
+        grids,
         region_scales: Vec::new(),
         summary: summary::Summary::default(),
         setup: setup.clone(),
@@ -754,6 +863,9 @@ fn paginate_region(
     (r1, c1, r2, c2): (u32, u32, u32, u32),
     printable: (f32, f32),
     scale: f32,
+    preview: bool,
+    materialized: usize,
+    grids: &mut Vec<PageGrid>,
 ) -> Vec<PageSpan> {
     let hr1 = sheet.hidden_rows.intervals();
     let hr2 = sheet.hidden_rows_user.intervals();
@@ -787,14 +899,48 @@ fn paginate_region(
     let row_spans = paginate_axis(&sheet.rows, hr1, hr2, &row_breaks, br1, r2, px, printable.1 - hdr_h, title_rows);
     let col_spans = paginate_axis(&sheet.cols, hc1, &[], &col_breaks, bc1, c2, px, printable.0 - hdr_w, title_cols);
 
+    let count = row_spans.len().checked_mul(col_spans.len()).expect("sheet page count fits usize");
     let prune_empty = setup.print_area.is_none()
         && !setup.gridlines
         && !setup.headings
-        && row_spans.len().saturating_mul(col_spans.len()) > 1;
+        && count > 1;
+    if preview && !prune_empty && count > 4096 {
+        let skipped = grids.last().map_or(0, |g| g.skipped);
+        grids.push(PageGrid {
+            first: materialized + skipped,
+            skipped: skipped + count,
+            rows: row_spans,
+            cols: col_spans,
+            over: setup.page_order_over_then_down,
+        });
+        return Vec::new();
+    }
     let mut pages = if prune_empty {
-        let index = PageContentIndex::build(sheet, &row_spans, &col_spans, br1, r2, bc1, c2);
+        let mut index = PageContentIndex::build(sheet, &row_spans, &col_spans, br1, r2, bc1, c2);
         let mut kept = Vec::new();
-        if setup.page_order_over_then_down {
+        // Sparse pages use the same lookup as notes and sparklines. Limit the
+        // auxiliary hash table for dense sheets and wide formatting ranges.
+        let budget = count.min(65_536);
+        let points = sheet.len().saturating_add(sheet.styles.len());
+        if points < budget && index.add_sparse_ranges(sheet, &row_spans, &col_spans, budget - points) {
+            let bounds = (br1, bc1, r2, c2);
+            let cells = sheet.iter_rect_views(bounds).map(|(p, _)| p);
+            let styles = sheet.styles.iter_rect(bounds).map(|(p, _)| p);
+            for p in cells.chain(styles) {
+                if let (Some(ri), Some(ci)) = (locate_span(&row_spans, p.row), locate_span(&col_spans, p.col)) {
+                    index.point_pages.insert((ri, ci));
+                }
+            }
+            #[cfg(test)]
+            crate::m5p2b_s_work::add(index.point_pages.len());
+            kept.extend(index.point_pages.into_iter().map(|(ri, ci)| PageSpan {
+                rows: row_spans[ri],
+                cols: col_spans[ci],
+            }));
+            kept.sort_unstable_by_key(|p| {
+                if setup.page_order_over_then_down { (p.rows.0, p.cols.0) } else { (p.cols.0, p.rows.0) }
+            });
+        } else if setup.page_order_over_then_down {
             // 先行后列（overThenDown）
             for (ri, &rows) in row_spans.iter().enumerate() {
                 for (ci, &cols) in col_spans.iter().enumerate() {
@@ -817,7 +963,7 @@ fn paginate_region(
         }
         kept
     } else {
-        let mut all = Vec::with_capacity(row_spans.len() * col_spans.len());
+        let mut all = Vec::with_capacity(count);
         if setup.page_order_over_then_down {
             // 先行后列（overThenDown）
             for &rows in &row_spans {
@@ -980,6 +1126,7 @@ pub fn continuous_layout(
     let page_h = (content_h + pad * 2.0).max(16.0);
 
     Layout {
+        grids: Vec::new(),
         region_scales: Vec::new(),
         summary: summary::Summary::default(),
         setup: eff,
@@ -1637,6 +1784,7 @@ impl SheetRenderCache {
             calc: &mut calc,
             skip_image_bytes: None,
             last_col: 0,
+            pattern_clip: [0.0; 4],
         };
         render_page(
             wb,
@@ -1675,6 +1823,7 @@ struct PageState<'c, 'a> {
     skip_image_bytes: Option<&'c dyn Fn(&str) -> bool>,
     /// 跨列居中最多借用到哪一列，下一页的空格不算。
     last_col: u32,
+    pattern_clip: [f32; 4],
 }
 
 impl<'c, 'a> PageState<'c, 'a> {
@@ -2242,7 +2391,7 @@ fn draw_cell<'a>(
     };
     draw_view(
         wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, shown.as_ref(), across,
-        spark, out,
+        spark, state.pattern_clip, out,
     );
     if let Some(collapsed) = printed_drill_button(wb, si, r, c) {
         // The report leaves two indent levels in front of the label for this button.
@@ -2328,6 +2477,7 @@ fn draw_view(
     value: Option<&crate::model::Value>,
     across: f32,
     spark: Option<&crate::sparkline::Sparkline>,
+    pattern_clip: [f32; 4],
     out: &mut Out,
 ) {
     let bw = setup.black_and_white;
@@ -2341,7 +2491,7 @@ fn draw_view(
             out.rects.push((x, top, cw, ch, fill));
         }
         if let Some(pat) = &view.pattern {
-            draw_fill_pattern(pat, x, top, cw, ch, scale, out);
+            draw_fill_pattern(pat, x, top, cw, ch, scale, pattern_clip, out);
         }
     }
 
@@ -2824,8 +2974,15 @@ fn draw_fill_pattern(
     cw: f32,
     ch: f32,
     scale: f32,
+    clip: [f32; 4],
     out: &mut Out,
 ) {
+    use crate::pattern::{diagonals, ticks};
+    let (x0, y0) = (clip[0].max(x), clip[1].max(top));
+    let (x1, y1) = (clip[2].min(x + cw), clip[3].min(top + ch));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     let kind = pat.kind.as_str();
     if kind == "solid" || kind == "none" || kind.is_empty() || cw < 2.0 || ch < 2.0 {
         return;
@@ -2838,59 +2995,37 @@ fn draw_fill_pattern(
     let diag_up = kind.contains("Up") || kind.contains("Trellis");
     let diag_dn = kind.contains("Down") || kind.contains("Trellis");
     if horiz {
-        let mut y = top + step * 0.5;
-        while y < top + ch {
-            out.lines.push((x, y, x + cw, y, lw, col));
-            y += step;
+        for (_, y) in ticks(top + step * 0.5, step, y0, y1) {
+            out.lines.push((x0, y, x1, y, lw, col));
         }
     }
     if vert {
-        let mut xx = x + step * 0.5;
-        while xx < x + cw {
-            out.lines.push((xx, top, xx, top + ch, lw, col));
-            xx += step;
+        for (_, xx) in ticks(x + step * 0.5, step, x0, x1) {
+            out.lines.push((xx, y0, xx, y1, lw, col));
         }
     }
-    if diag_up || diag_dn {
-        let dstep = step * 1.35;
-        let span = cw + ch;
-        let mut d = 0.0f32;
-        while d < span {
-            if diag_up {
-                let x1 = x + (d - ch).max(0.0);
-                let y1 = top + (ch - d).max(0.0);
-                let x2 = x + d.min(cw);
-                let y2 = top + (ch - (d - cw).max(0.0)).min(ch);
-                if (x2 - x1).abs() > 0.2 || (y2 - y1).abs() > 0.2 {
-                    out.lines.push((x1, y1, x2, y2, lw, col));
+    for (enabled, mirror, base) in [(diag_up, true, top + ch), (diag_dn, false, top)] {
+        if enabled {
+            diagonals((x, base), [x0, y0, x1, y1], step * 1.35, mirror, |x, y, xx, yy| {
+                if (x - xx).abs() > 0.2 || (y - yy).abs() > 0.2 {
+                    out.lines.push((x, y, xx, yy, lw, col));
                 }
-            }
-            if diag_dn {
-                let x1 = x + (d - ch).max(0.0);
-                let y1 = top + d.min(ch);
-                let x2 = x + d.min(cw);
-                let y2 = top + (d - cw).max(0.0);
-                if (x2 - x1).abs() > 0.2 || (y2 - y1).abs() > 0.2 {
-                    out.lines.push((x1, y1, x2, y2, lw, col));
-                }
-            }
-            d += dstep;
+            });
         }
     }
     if !horiz && !vert && !diag_up && !diag_dn {
-        // gray125 / gray0625 / darkGray / mediumGray / lightGray 等点阵
         let dot_step = if kind.contains("0625") { step * 1.5 } else { step };
-        let dot_sz = (lw * 1.4).max(0.55);
-        let mut row = 0usize;
-        let mut y = top + dot_step * 0.5;
-        while y < top + ch - dot_sz {
-            let mut xx = x + if row % 2 == 0 { dot_step * 0.25 } else { dot_step * 0.75 };
-            while xx < x + cw - dot_sz {
-                out.rects.push((xx, y, dot_sz, dot_sz, col));
-                xx += dot_step;
+        let size = (lw * 1.4).max(0.55);
+        for (row, y) in ticks(top + dot_step * 0.5, dot_step, y0 - size, y1.min(top + ch - size)) {
+            let first = x + if row % 2 == 0 { dot_step * 0.25 } else { dot_step * 0.75 };
+            for (_, xx) in ticks(first, dot_step, x0 - size, x1.min(x + cw - size)) {
+                let (left, bottom) = (xx.max(x0), y.max(y0));
+                let w = (xx + size).min(x1) - left;
+                let h = (y + size).min(y1) - bottom;
+                if w > 0. && h > 0. {
+                    out.rects.push((left, bottom, w, h, col));
+                }
             }
-            y += dot_step;
-            row += 1;
         }
     }
 }
@@ -5618,6 +5753,7 @@ impl<'a> SheetPageRenderer<'a> {
             calc: &mut self.calc,
             skip_image_bytes: None,
             last_col: 0,
+            pattern_clip: [0.0; 4],
         };
         render_page(
             self.wb,
@@ -5645,6 +5781,7 @@ impl<'a> SheetPageRenderer<'a> {
             calc: &mut self.calc,
             skip_image_bytes: Some(&is_embedded),
             last_col: 0,
+            pattern_clip: [0.0; 4],
         };
         render_page(
             self.wb,
@@ -5708,7 +5845,7 @@ fn render_page<'a>(
     vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
     state: &mut PageState<'_, 'a>,
 ) -> Out {
-    if let Some(i) = page_index.checked_sub(layout.pages.len()) {
+    if let Some(i) = page_index.checked_sub(layout.body_count()) {
         return layout.summary.render(wb, sheet_idx, layout, i);
     }
     let sheet = &wb.sheets[sheet_idx];
@@ -5717,9 +5854,9 @@ fn render_page<'a>(
     let (ml, mr, mt, mb) = margins_pt(setup);
     let page_scale = layout.page_scale(page_index);
     let px = page_scale * 0.75;
-    let span = &layout.pages[page_index];
+    let span = &layout.body_page(page_index).expect("invalid body page");
     // 末页右侧没有别的页，跨列居中可以用到打印内容以外的空格，除非打印区域已划定边界。
-    let rightmost = layout.pages.last().is_none_or(|p| p.cols.1 <= span.cols.1);
+    let rightmost = layout.body_page(layout.body_count() - 1).is_none_or(|p| p.cols.1 <= span.cols.1);
     state.last_col = if rightmost && setup.print_area.is_none() { u32::MAX } else { span.cols.1 };
     let mut out = Out::default();
     out.metric = metric;
@@ -5795,6 +5932,12 @@ fn render_page<'a>(
     // 1. 行号列标表头（setup.headings）
     let grid_x0 = origin_x + hdr_w;
     let grid_top = origin_top - hdr_h;
+    state.pattern_clip = [
+        grid_x0.max(0.0),
+        (origin_top - total_content_h).max(0.0),
+        (origin_x + total_content_w).min(pw),
+        grid_top.min(ph),
+    ];
     if setup.headings {
         let hbg = if setup.black_and_white {
             [240, 240, 240]
@@ -6107,6 +6250,7 @@ fn render_page<'a>(
                     None,
                     0.0,
                     None,
+                    state.pattern_clip,
                     &mut out,
                 );
             }

@@ -97,7 +97,7 @@ pub struct LookupPlan {
 }
 
 /// 比较列名时忽略空白和大小写。
-pub(crate) fn title_key(title: &str) -> String {
+pub fn title_key(title: &str) -> String {
     title.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 

@@ -306,33 +306,63 @@ fn paint_stroked_path(
         return;
     }
     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
-    let mut pat_idx = 0usize;
-    let mut pat_rem = pat[0] * scale;
-    let mut drawing = true;
+    let width = |i: usize| f64::from(pat[i] * scale);
+    let period: f64 = (0..pat.len()).map(width).sum();
+    let clip = painter.clip_rect().expand(stroke.width);
+    let mut phase = 0.0;
     for s in 0..seg_count {
         let a = pts[s];
         let b = pts[(s + 1) % pts.len()];
-        let delta = b - a;
-        let seg_len = delta.length();
-        if seg_len <= 1e-3 {
+        let (dx, dy) = (f64::from(b.x) - f64::from(a.x), f64::from(b.y) - f64::from(a.y));
+        let length = dx.hypot(dy);
+        if !length.is_finite() || length <= 1e-3 {
             continue;
         }
-        let dir = delta / seg_len;
-        let mut dist = 0.0f32;
-        while dist < seg_len {
-            let step = pat_rem.min(seg_len - dist);
-            let p0 = a + dir * dist;
-            let p1 = a + dir * (dist + step);
-            if drawing && step > 0.1 {
-                painter.line_segment([p0, p1], stroke);
+        let (ux, uy) = (dx / length, dy / length);
+        let (mut lo, mut hi) = (0.0_f64, length);
+        for (position, dir, min, max) in [
+            (a.x, ux, clip.left(), clip.right()),
+            (a.y, uy, clip.top(), clip.bottom()),
+        ] {
+            if dir == 0.0 {
+                if position < min || position > max {
+                    hi = 0.;
+                }
+                continue;
             }
-            dist += step;
-            pat_rem -= step;
-            if pat_rem <= 1e-3 {
-                pat_idx = (pat_idx + 1) % pat.len();
-                pat_rem = pat[pat_idx] * scale;
-                drawing = pat_idx % 2 == 0;
+            let m = (f64::from(min) - f64::from(position)) / dir;
+            let n = (f64::from(max) - f64::from(position)) / dir;
+            lo = lo.max(m.min(n));
+            hi = hi.min(m.max(n));
+        }
+        // Skip entire pattern cycles outside the viewport, carrying the full
+        // path length (including invisible segments) across every corner.
+        let mut offset = (phase + lo).rem_euclid(period);
+        phase = (phase + length).rem_euclid(period);
+        if hi <= lo {
+            continue;
+        }
+        let mut i = 0;
+        while i + 1 < pat.len() && offset >= width(i) {
+            offset -= width(i);
+            i += 1;
+        }
+        let point = |t: f64| Pos2::new(
+            ux.mul_add(t, f64::from(a.x)) as f32,
+            uy.mul_add(t, f64::from(a.y)) as f32,
+        );
+        let mut t = lo;
+        while t < hi {
+            let end = (t + (width(i) - offset)).min(hi);
+            if end <= t {
+                break;
             }
+            if i % 2 == 0 && end - t > 0.1 {
+                painter.line_segment([point(t), point(end)], stroke);
+            }
+            t = end;
+            offset = 0.0;
+            i = (i + 1) % pat.len();
         }
     }
 }
@@ -2509,3 +2539,6 @@ mod tests {
         assert!(hit_test_shape_body(cr, &callout, tip), "callout tip must remain hittable");
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

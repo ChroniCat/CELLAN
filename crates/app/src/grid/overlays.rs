@@ -284,15 +284,16 @@ impl SheetApp {
                     if inner.width() > 4.0 && inner.height() > 4.0 {
                         let sp = painter.with_clip_rect(inner.intersect(grid_overlay_clip));
                         let st_s = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(wf.r(), wf.g(), wf.b(), 44));
-                        let h = inner.height();
-                        let mut x0 = inner.left() - h;
-                        while x0 < inner.right() {
-                            sp.line_segment(
-                                [egui::pos2(x0, inner.bottom()), egui::pos2(x0 + h, inner.top())],
-                                st_s,
-                            );
-                            x0 += 9.0;
-                        }
+                        let clip = sp.clip_rect();
+                        sheetcore::pattern::diagonals(
+                            (inner.left(), inner.top()),
+                            [clip.left(), clip.top(), clip.right(), clip.bottom()],
+                            9.0,
+                            false,
+                            |x, y, x2, y2| {
+                                sp.line_segment([egui::pos2(x, y), egui::pos2(x2, y2)], st_s);
+                            },
+                        );
                     }
                     lock_painter.rect_stroke(
                         crect,

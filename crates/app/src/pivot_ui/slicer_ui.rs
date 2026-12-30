@@ -2165,6 +2165,7 @@ impl SheetApp {
             });
         }
 
+        self.pivot_ui.finish_slicer_displays();
         if let Some((pid, sid, cache_name)) = remove_slicer
             && !self.edit_blocked()
             && let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid)

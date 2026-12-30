@@ -398,7 +398,7 @@ fn write_parts(
     cache_id: u32,
     table_idx: u32,
     def: String,
-    records: Option<String>,
+    records: Option<crate::pivot_parts2::RecordStream>,
     def_table: String,
     styles: Option<(String, Vec<u8>)>,
 ) -> Result<u32> {
@@ -441,15 +441,14 @@ fn write_parts(
         ("xl/workbook.xml".into(), workbook), ("xl/_rels/workbook.xml.rels".into(), workbook_rels),
         (rels_path(&plan.sheet_part), sheet_rels), ("[Content_Types].xml".into(), types),
     ];
-    if let Some(records_xml) = records {
+    if records.is_some() {
         let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
         let cache_conn =
             rels::document(&[rels::Rel::office("rId1", "pivotCacheRecords", format!("pivotCacheRecords{cache_id}.xml"))]);
-        entries.push((records_part, records_xml.into_bytes()));
         entries.push((cache_rels, cache_conn.into_bytes()));
     }
     entries.extend(styles);
-    crate::patch::append_entries(path, &entries)?;
+    crate::patch::append_entries_with_records(path, &entries, records.map(|r| (records_part, r)))?;
     Ok(cache_id)
 }
 
@@ -816,11 +815,10 @@ pub(crate) fn attach_shared_group_for_session_wb(
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(planned.len() * 2 + 8);
     entries.push((cache_part.clone(), def.into_bytes()));
-    if let Some(records_xml) = &prepared.records_xml {
+    if prepared.records_xml.is_some() {
         let cache_rels = format!("xl/pivotCache/_rels/pivotCacheDefinition{cache_id}.xml.rels");
         let cache_conn =
             rels::document(&[rels::Rel::office("rId1", "pivotCacheRecords", format!("pivotCacheRecords{cache_id}.xml"))]);
-        entries.push((records_part, records_xml.as_bytes().to_vec()));
         entries.push((cache_rels, cache_conn.into_bytes()));
     }
 
@@ -881,7 +879,9 @@ pub(crate) fn attach_shared_group_for_session_wb(
     }
     entries.push(("[Content_Types].xml".into(), types));
     entries.extend(formats.replacement);
-    crate::patch::append_entries(path, &entries)?;
+    crate::patch::append_entries_with_records(
+        path, &entries, prepared.records_xml.map(|r| (records_part, r)),
+    )?;
 
     let slicer_models: Vec<&crate::pivot_engine::PivotTableModel> = planned
         .iter()

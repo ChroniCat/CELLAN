@@ -13,7 +13,16 @@ const WORKER_ZIP_MAX_PART_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 struct ImgJobQueue {
     queue: std::collections::VecDeque<ImgDecodeJob>,
+    running: std::collections::HashSet<DecodeTicket>,
     closed: bool,
+}
+
+impl ImgJobQueue {
+    fn start_next(&mut self) -> Option<ImgDecodeJob> {
+        let job = self.queue.pop_front()?;
+        self.running.insert(job.ticket().clone());
+        Some(job)
+    }
 }
 
 #[derive(Clone)]
@@ -119,6 +128,14 @@ enum ImgDecodeJob {
     },
 }
 
+impl ImgDecodeJob {
+    fn ticket(&self) -> &DecodeTicket {
+        match self {
+            Self::ZipPart { key, .. } | Self::MemBytes { key, .. } => key,
+        }
+    }
+}
+
 pub(super) enum ImgTexState {
     Ready(egui::TextureHandle),
     Loading,
@@ -146,6 +163,8 @@ impl Drop for ImgCache {
             && let Ok(mut q) = tx.shared.0.lock()
         {
             q.closed = true;
+            q.queue.clear();
+            q.running.clear();
             tx.shared.1.notify_all();
         }
     }
@@ -213,7 +232,7 @@ impl ImgCache {
                                 let (lock, cvar) = &*shared_c;
                                 let Ok(mut q) = lock.lock() else { break };
                                 loop {
-                                    if let Some(j) = q.queue.pop_front() {
+                                    if let Some(j) = q.start_next() {
                                         break Some(j);
                                     }
                                     if q.closed {
@@ -270,9 +289,18 @@ impl ImgCache {
                                     (key, decoded, wake)
                                 }
                             };
-                            if dtx_c.send((key, img)).is_err() {
-                                zip_reader.drop_handle();
-                                break;
+                            // Serialize only the nonblocking send with retirement. No image
+                            // decoding or repaint callback runs under the queue lock.
+                            {
+                                let Ok(mut q) = shared_c.0.lock() else { break };
+                                if !q.running.remove(&key) {
+                                    drop(q);
+                                    zip_reader.drop_handle();
+                                    continue;
+                                }
+                                if dtx_c.send((key, img)).is_err() {
+                                    break;
+                                }
                             }
                             wake.request_repaint();
                         }
@@ -356,6 +384,14 @@ impl ImgCache {
         }
         let evict_set: std::collections::HashSet<&str> =
             evicted.iter().map(String::as_str).collect();
+        // Retire both pending and running tickets before draining delivered replies.
+        // After the last document closes, the canvas may never poll again.
+        if let Some(tx) = &self.job_tx
+            && let Ok(mut q) = tx.shared.0.lock()
+        {
+            q.queue.retain(|job| !evict_set.contains(job.ticket().0.as_str()));
+            q.running.retain(|(name, _)| !evict_set.contains(name.as_str()));
+        }
         self.lru.retain(|k| !evict_set.contains(k.as_str()));
         for key in &evicted {
             self.entries.remove(key);
@@ -365,6 +401,28 @@ impl ImgCache {
                 self.bytes_used = self.bytes_used.saturating_sub(b);
             }
         }
+        self.discard_retired_results();
+    }
+
+    fn discard_retired_results(&self) {
+        if self.in_flight.is_empty() && let Some(rx) = &self.done_rx {
+            for _ in rx.try_iter() {}
+        }
+    }
+
+    /// A synchronous replacement can be evicted before the tab closes. Retire
+    /// the old ticket now, while this key still has a document association.
+    fn cancel_decode(&mut self, key: &str) {
+        let Some(ticket) = self.in_flight.remove(key) else { return };
+        if let Some(tx) = &self.job_tx
+            && let Ok(mut q) = tx.shared.0.lock()
+        {
+            let old = (key.to_owned(), ticket);
+            if !q.running.remove(&old) {
+                q.queue.retain(|job| job.ticket() != &old);
+            }
+        }
+        self.discard_retired_results();
     }
 
     fn begin_decode(&mut self, key: &str) -> Option<DecodeTicket> {
@@ -415,11 +473,12 @@ impl ImgCache {
             };
         }
         let Some(path) = wb_path else {
+            self.cancel_decode(key);
             self.insert_lru(key.to_owned(), None);
             return ImgTexState::Failed;
         };
         if sync_now {
-            self.in_flight.remove(key);
+            self.cancel_decode(key);
             let loaded = sheetcore::pic::read_part(path, part)
                 .and_then(|bytes| Self::decode_color_image(&bytes, max_dim))
                 .map(|color| ctx.load_texture(key.to_owned(), color, egui::TextureOptions::LINEAR));
@@ -461,7 +520,7 @@ impl ImgCache {
             };
         }
         if sync_now {
-            self.in_flight.remove(key);
+            self.cancel_decode(key);
             let loaded = Self::decode_color_image(bytes, max_dim)
                 .map(|color| ctx.load_texture(key.to_owned(), color, egui::TextureOptions::LINEAR));
             self.insert_lru(key.to_owned(), loaded.clone());
@@ -557,7 +616,7 @@ impl SheetApp {
             if !cache.memory_assets.get(&owned).is_some_and(|old| old.ptr_eq(&handle)) {
                 if cache.memory_assets.insert(owned.clone(), handle).is_some() {
                     cache.entries.remove(&owned);
-                    cache.in_flight.remove(&owned);
+                    cache.cancel_decode(&owned);
                     cache.lru.retain(|entry| entry != &owned);
                     if let Some(n) = cache.entry_bytes.remove(&owned) {
                         cache.bytes_used = cache.bytes_used.saturating_sub(n);
@@ -1257,3 +1316,6 @@ mod texture_receipts {
         v.export(&path, &env.path("out"), &blue);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

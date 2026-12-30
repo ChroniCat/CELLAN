@@ -14221,6 +14221,7 @@ pub(crate) fn apply_base_field(
         }
     };
 
+    let rank = matches!(mode, ShowAs::RankAsc | ShowAs::RankDesc);
     // Ordered domain of base-field members per outer prefix `path[..axis]` so sparse inner
     // members still see their true previous/next base item instead of skipping empty parents.
     let mut domain_by_outer: HashMap<&[String], Vec<&str>> = HashMap::new();
@@ -14238,7 +14239,7 @@ pub(crate) fn apply_base_field(
         }
         let outer = &path[..axis];
         let member = path[axis].as_str();
-        if known_by_outer.entry(outer).or_default().insert(member) {
+        if !rank && known_by_outer.entry(outer).or_default().insert(member) {
             domain_by_outer.entry(outer).or_default().push(member);
         }
         let inner: Vec<&str> = path[axis + 1..].iter().map(String::as_str).collect();
@@ -14300,16 +14301,21 @@ pub(crate) fn apply_base_field(
     };
 
     for ((outer, _, _), pos_by_member) in &groups {
-        let Some(domain) = domain_by_outer.get(outer) else {
-            continue;
+        // Rank sorts its own numeric values and writes back by position. Missing siblings
+        // cannot affect it. Previous/next and cumulative operations still use the full order.
+        let (slot_pos, explicit): (Vec<Option<usize>>, _) = if rank {
+            (pos_by_member.values().copied().map(Some).collect(), None)
+        } else {
+            let Some(domain) = domain_by_outer.get(outer) else {
+                continue;
+            };
+            let explicit = domain
+                .iter()
+                .position(|v| member_matches(v, target) || v.eq_ignore_ascii_case(target));
+            (domain.iter().map(|m| pos_by_member.get(m).copied()).collect(), explicit)
         };
-        let slot_pos: Vec<Option<usize>> = domain
-            .iter()
-            .map(|m| pos_by_member.get(m).copied())
-            .collect();
-        let explicit = domain
-            .iter()
-            .position(|v| member_matches(v, target) || v.eq_ignore_ascii_case(target));
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(slot_pos.len());
         // Files store no name for a base item they do not use. That is not a missing item.
         let is_explicit = !target.is_empty() && target != PREVIOUS_ITEM && target != NEXT_ITEM;
 
@@ -14413,7 +14419,7 @@ pub(crate) fn apply_base_field(
                     ShowAs::DifferencePrev | ShowAs::PercentDifferencePrev | ShowAs::PercentOfItem => {
                         let j = match target {
                             PREVIOUS_ITEM => i.checked_sub(1),
-                            NEXT_ITEM => (i + 1 < domain.len()).then_some(i + 1),
+                            NEXT_ITEM => (i + 1 < slot_pos.len()).then_some(i + 1),
                             _ => explicit,
                         };
                         match j {

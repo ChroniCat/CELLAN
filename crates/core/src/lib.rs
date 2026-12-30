@@ -113,6 +113,7 @@ pub mod number_format_catalog;
 pub mod input_parse;
 pub mod style;
 pub mod style_ext;
+pub mod pattern;
 pub mod style_theme;
 pub mod sort_filter;
 mod table_filters;
@@ -2938,3 +2939,7 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2b_calc;
+#[cfg(test)]
+mod m5p2b_s_view;
+#[cfg(test)]
+mod m5p2b_s_work;
