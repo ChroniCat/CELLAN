@@ -715,9 +715,17 @@ impl SheetApp {
                 self.draw_grid_pane(ui, ctx, false);
             });
             ui.separator();
-            ui.allocate_ui(Vec2::new(half, avail.y), |ui| {
-                self.draw_compare_pane(ui, ctx);
-                self.draw_read_only_drop_hint(ui, ctx);
+            ui.allocate_ui_with_layout(Vec2::new(half, avail.y), egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                let close = ui_kit::compact_button(ui, crate::i18n::pick("关闭比较", "Close Compare")).clicked();
+                if close {
+                    crate::small_dialogs::workspace_info::close_compare(self);
+                    ctx.request_repaint();
+                } else {
+                    ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        self.draw_compare_pane(ui, ctx);
+                        self.draw_read_only_drop_hint(ui, ctx);
+                    });
+                }
             });
         });
         self.flush_dump();

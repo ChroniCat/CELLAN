@@ -2365,17 +2365,15 @@ impl SheetApp {
                 }
             }
             "ZoomDialog" => self.dialogs.cell_sheet.zoom_dlg = Some(self.doc.view.zoom),
-            "NormalView" => {
-                self.doc.view.view_mode = 0;
-                self.doc.view.scroll = egui::Vec2::ZERO;
-            }
-            "PageLayoutView" => {
-                self.doc.view.view_mode = 1;
-                self.doc.view.scroll = egui::Vec2::ZERO;
-            }
-            "PageBreakPreview" => {
-                self.doc.view.view_mode = 2;
-                self.doc.view.scroll = egui::Vec2::ZERO;
+            "NormalView" | "PageLayoutView" | "PageBreakPreview" => {
+                let mode = match action {
+                    "NormalView" => 0,
+                    "PageLayoutView" => 1,
+                    _ => 2,
+                };
+                if self.doc.view.select_view_mode(mode, &self.wb.sheet(self.sheet_idx).page) {
+                    self.ensure_visible();
+                }
             }
 
             // ---------------------------------------------------- 帮助

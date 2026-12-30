@@ -1313,14 +1313,11 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
     });
     if redundant_with_banner {
         let translated = crate::i18n::tr_status(&notice.text);
-        ctx.data_mut(|d| {
-            let id = floating_toast_state_id();
-            if d.get_temp::<FloatingToastState>(id).is_some_and(|toast| {
-                toast.message == translated || toast.message == notice.text
-            }) {
-                d.remove_temp::<FloatingToastState>(id);
-            }
-        });
+        if ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id())).is_some_and(|toast| {
+            toast.message == translated || toast.message == notice.text
+        }) {
+            dismiss_floating_toast(ctx);
+        }
         return;
     }
     // Workbook titles, paths and worker errors in an output receipt are never
@@ -1365,11 +1362,16 @@ fn surface_action_notice(host: &mut impl FramePipelineHost, ctx: &egui::Context)
     );
 }
 
+fn dismiss_floating_toast(ctx: &egui::Context) {
+    ui_kit::clear_toast_action_hit(ctx);
+    ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+}
+
 /// 绘制当前通知，返回用户点击的下一步命令。
 fn draw_active_floating_toast(ctx: &egui::Context, st: FramePipelineRef<'_>) -> Option<&'static str> {
     let state = ctx.data(|d| d.get_temp::<FloatingToastState>(floating_toast_state_id()))?;
     if state.next_step.as_ref().is_some_and(|step| !step.current(&st)) {
-        ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+        dismiss_floating_toast(ctx);
         return None;
     }
     let now = ctx.input(|i| i.time);
@@ -1386,7 +1388,7 @@ fn draw_active_floating_toast(ctx: &egui::Context, st: FramePipelineRef<'_>) -> 
         }),
     );
     if !active || clicked {
-        ctx.data_mut(|d| d.remove_temp::<FloatingToastState>(floating_toast_state_id()));
+        dismiss_floating_toast(ctx);
     }
     let step = state.next_step.filter(|_| clicked && !ui_kit::is_dialog_blocking(ctx))?;
     // A large value checklist may be shared. Compare it only on click,
@@ -5986,10 +5988,18 @@ pub(crate) fn update_phase3_top_chrome_and_formula_bar(
                                 if let Some(ed) = st.editing.as_mut() {
                                     let pass = ui.ctx().cumulative_pass_nr();
                                     if ed.alt_frame != pass {
-                                        let mut rb =
-                                            rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
-                                        egui::TextBuffer::insert_text(&mut rb, "\n", ed.caret);
-                                        ed.caret += 1;
+                                        let len = ed.buf.chars().count();
+                                        let (a, b) = ed.selection_override.take()
+                                            .or(ed.text_selection.take())
+                                            .unwrap_or((ed.caret, ed.caret));
+                                        let start = a.min(b).min(len);
+                                        let end = a.max(b).min(len);
+                                        let mut rb = rich_edit::RunBuffer::new(&mut ed.buf, &ed.rich);
+                                        if start < end {
+                                            egui::TextBuffer::delete_char_range(&mut rb, start..end);
+                                        }
+                                        egui::TextBuffer::insert_text(&mut rb, "\n", start);
+                                        ed.caret = start + 1;
                                         ed.caret_override = Some(ed.caret);
                                         ed.alt_frame = pass;
                                         if !st.editor.fx_expanded {
@@ -7067,22 +7077,8 @@ pub(crate) fn update_phase4_status_bar_and_sidebars(
                         let resp = resp.on_hover_text(*tip);
                         if resp.clicked() {
                             let st = host.ctx_mut();
-                            match i {
-                                0 => {
-                                    st.doc.view.view_mode = 0;
-                                    st.doc.view.show_pages = false;
-                                    st.doc.view.scroll = Vec2::ZERO;
-                                }
-                                1 => {
-                                    st.doc.view.view_mode = 1;
-                                    st.doc.view.show_pages = false;
-                                    st.doc.view.scroll = Vec2::ZERO;
-                                }
-                                _ => {
-                                    st.doc.view.view_mode = 2;
-                                    st.doc.view.show_pages = true;
-                                    st.doc.view.scroll = Vec2::ZERO;
-                                }
+                            if st.doc.view.select_view_mode(i as u8, &st.wb.sheet(*st.sheet_idx).page) {
+                                host.ensure_visible();
                             }
                         }
                     }

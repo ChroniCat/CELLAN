@@ -180,11 +180,13 @@ struct ShowAllCommentKeysKey {
 struct ShowAllCommentKeysCache {
     key: ShowAllCommentKeysKey,
     keys: std::sync::Arc<[(u32, u32)]>,
+    all: std::sync::Arc<[(u32, u32)]>,
     builds: u64,
 }
 
 impl SheetApp {
-    /// 缓存当前工作表「显示全部批注」模式下已排序去重的前 64 个批注坐标，避免 60fps 稳态帧重复全表收集与排序。
+    /// 缓存当前表排序去重后的批注索引，保留前 64 项用于小表和已有调用。
+    /// 大表绘制要按可见区域查找，不能在视口裁剪前截断。
     pub(crate) fn cached_show_all_comment_keys(
         &self,
         ctx: &egui::Context,
@@ -209,9 +211,12 @@ impl SheetApp {
         if let Some(keys) = hit {
             return keys;
         }
-        let mut keys = self.sheet_comment_keys(self.sheet_idx);
-        keys.truncate(SHOW_ALL_COMMENTS_CAP);
-        let arc: std::sync::Arc<[(u32, u32)]> = std::sync::Arc::from(keys);
+        let all: std::sync::Arc<[(u32, u32)]> = self.sheet_comment_keys(self.sheet_idx).into();
+        let arc = if all.len() <= SHOW_ALL_COMMENTS_CAP {
+            all.clone()
+        } else {
+            std::sync::Arc::from(&all[..SHOW_ALL_COMMENTS_CAP])
+        };
         ctx.data_mut(|d| {
             let prev_builds = d
                 .get_temp::<ShowAllCommentKeysCache>(id)
@@ -220,12 +225,24 @@ impl SheetApp {
                 id,
                 ShowAllCommentKeysCache {
                     key: cache_key,
+                    all,
                     keys: std::sync::Arc::clone(&arc),
                     builds: prev_builds.saturating_add(1),
                 },
             );
         });
         arc
+    }
+
+    fn all_comment_anchors(&self, ctx: &egui::Context) -> std::sync::Arc<[(u32, u32)]> {
+        let head = self.cached_show_all_comment_keys(ctx);
+        if head.len() < SHOW_ALL_COMMENTS_CAP {
+            return head;
+        }
+        ctx.data(|d| {
+            d.get_temp::<ShowAllCommentKeysCache>(egui::Id::new(SHOW_ALL_COMMENTS_CACHE_ID))
+                .map(|cache| cache.all).unwrap_or(head)
+        })
     }
 
     /// 显式重新显示批注浮签（取消同格的关闭抑制与「显示全部」隐藏状态）。
@@ -265,7 +282,7 @@ impl SheetApp {
             }
             if self.app.show_all_comments {
                 self.doc.comments.hidden_in_show_all.insert((sid, key));
-                let keys = self.cached_show_all_comment_keys(ctx);
+                let keys = self.all_comment_anchors(ctx);
                 let sh = self.wb.sheet(self.sheet_idx);
                 let any_remaining = keys.iter().any(|&(kr, kc)| {
                     let (mr1, mc1, _, _) = sh.merge_at(kr, kc).unwrap_or((kr, kc, kr, kc));
@@ -384,7 +401,9 @@ impl SheetApp {
                     resp.rect.bottom(),
                 )
             };
-            if right > clip_l && left < clip_r && bottom > clip_t && top < clip_b {
+            if right > left && bottom > top
+                && right > clip_l && left < clip_r && bottom > clip_t && top < clip_b
+            {
                 Some((
                     Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom)),
                     Rect::from_min_max(egui::pos2(clip_l, clip_t), egui::pos2(clip_r, clip_b)),
@@ -455,8 +474,23 @@ impl SheetApp {
             let mut slots: Vec<VisibleCommentSlot> = Vec::new();
             let mut seen_keys = std::collections::HashSet::new();
             if self.app.show_all_comments && !readonly {
-                let keys = self.cached_show_all_comment_keys(ctx);
-                for &(kr, kc) in keys.iter() {
+                let keys = self.all_comment_anchors(ctx);
+                let sheet = self.wb.sheet(self.sheet_idx);
+                // Skip rows above the body while preserving frozen rows and merged
+                // anchors that extend into the viewport. Split panes have independent scrolls.
+                let mut first = view.y.index_at(body_y);
+                let last = view.y.index_at(resp.rect.bottom()).max(fy);
+                if !is_split && first > 0 && !sheet.merges.is_empty() {
+                    for (top, _, _, _) in sheet.merges.overlapping_rect(first, 0, first, sheetcore::sync::MAX_COLS - 1) {
+                        first = first.min(top);
+                    }
+                }
+                let start = if is_split { 0 } else { keys.partition_point(|&(r, _)| r < first) };
+                let frozen = keys[..start].partition_point(|&(r, _)| r < fy);
+                for &(kr, kc) in keys[..frozen].iter().chain(&keys[start..]) {
+                    if slots.len() >= SHOW_ALL_COMMENTS_CAP || (kr > last && !is_split) {
+                        break;
+                    }
                     let Some((mr1, mc1, mr2, mc2)) = find_comment_anchor(kr, kc) else {
                         continue;
                     };
@@ -469,12 +503,12 @@ impl SheetApp {
                     {
                         continue;
                     }
-                    if !seen_keys.insert((mr1, mc1)) {
-                        continue;
-                    }
                     let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2) else {
                         continue;
                     };
+                    if !seen_keys.insert((mr1, mc1)) {
+                        continue;
+                    }
                     let pinned = self
                         .doc
                         .comments
@@ -499,17 +533,20 @@ impl SheetApp {
                         .map(|&(_, k)| (k.row, k.col))
                         .collect();
                     pin_keys.sort_unstable();
-                    for (kr, kc) in pin_keys.into_iter().take(32) {
+                    for (kr, kc) in pin_keys {
+                        if slots.len() >= 32 {
+                            break;
+                        }
                         let Some((mr1, mc1, mr2, mc2)) = find_comment_anchor(kr, kc) else {
+                            continue;
+                        };
+                        let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2)
+                        else {
                             continue;
                         };
                         if !seen_keys.insert((mr1, mc1)) {
                             continue;
                         }
-                        let Some((cell_rect, clip_rect)) = cell_screen_bounds(mr1, mc1, mr2, mc2)
-                        else {
-                            continue;
-                        };
                         slots.push(VisibleCommentSlot {
                             mr1,
                             mc1,

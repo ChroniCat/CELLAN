@@ -251,9 +251,7 @@ impl SheetApp {
             });
             node.set_label(make_label());
             node.set_bounds(bounds);
-            if selected {
-                node.set_selected(true);
-            }
+            node.set_selected(selected);
         });
     }
 
@@ -281,9 +279,10 @@ impl SheetApp {
             });
             node.set_label(label);
             node.set_bounds(bounds);
-            if selected {
-                node.set_selected(true);
-            }
+            node.set_selected(selected);
         });
     }
 }
+
+#[cfg(test)]
+mod m5p2c_n1001;

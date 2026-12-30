@@ -268,24 +268,37 @@ pub(crate) fn layout_cell_pills(
     }
 
     if overflow_count > 0 {
-        let more_txt = format!("+{overflow_count}");
         let more_vis = PillVisual {
             fill: pal.hover,
             border: pal.card_border,
             text: pal.text_weak,
         };
-        let galley = painter.layout_no_wrap(more_txt, font, more_vis.text);
-        let pw = (galley.size().x + 8.0).min(avail_w);
-        // If needed, pop last pill to fit `+N` cleanly inside cell width.
-        while pills.len() > 1 && cur_x + pw > avail_w {
-            if let Some(last) = pills.pop() {
-                overflow_count += 1;
-                cur_x = last.offset.x;
+        let (galley, pw) = loop {
+            let galley = painter.layout_no_wrap(format!("+{overflow_count}"), font.clone(), more_vis.text);
+            let pw = (galley.size().x + 8.0).min(avail_w);
+            if cur_x + pw <= avail_w || pills.is_empty() {
+                break (galley, pw);
             }
-        }
-        let more_txt = format!("+{overflow_count}");
-        let galley = painter.layout_no_wrap(more_txt, FontId::proportional(pill_font_sz), more_vis.text);
-        let pw = (galley.size().x + 8.0).min((avail_w - cur_x).max(16.0));
+            // If only the first pill remains, shorten its text before giving up its place.
+            let remaining = avail_w - gap_x - pw;
+            if !wrap && pills.len() == 1 && remaining >= 12.0 {
+                let last = &mut pills[0];
+                let padding = pad_x.min((remaining - 8.0) * 0.5);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    last.galley.text().to_owned(), font.clone(), last.visual.text,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(remaining - 2.0 * padding);
+                last.galley = painter.layout_job(job);
+                last.text_offset.x = padding;
+                last.size.x = remaining;
+                cur_x = last.offset.x + remaining + gap_x;
+                break (galley, pw);
+            }
+            let last = pills.pop().unwrap();
+            overflow_count += 1;
+            cur_x = last.offset.x;
+            cur_y = last.offset.y;
+        };
         let text_off = Vec2::new(
             ((pw - galley.size().x) * 0.5).max(2.0),
             ((pill_h - galley.size().y) * 0.5).max(0.0),
@@ -543,3 +556,6 @@ pub(crate) fn show_dv_pill_color_editor(
             }
         });
 }
+
+#[cfg(test)]
+mod m5p2c_n1055;

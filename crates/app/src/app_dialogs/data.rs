@@ -484,6 +484,7 @@ impl SheetApp {
                                     ui.visuals_mut().widgets = base_widgets.clone();
                                     for row in visible {
                                         ui.horizontal(|ui| {
+                                            let width = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0) * 0.5;
                                             for i in row * 2..(row * 2 + 2).min(columns) {
                                                 let col = c1 + i as u32;
                                                 let name = self.wb.display_cell(self.sheet_idx, dlg.rect.0, col);
@@ -498,7 +499,11 @@ impl SheetApp {
                                                 } else {
                                                     format!("{} 列", col_label(col))
                                                 };
-                                                ui.checkbox(&mut dlg.cols[i], label);
+                                                ui.allocate_ui(egui::vec2(width, row_height), |ui| {
+                                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                                    ui.checkbox(&mut dlg.cols[i], label.replace(['\r', '\n'], " "))
+                                                        .on_hover_text(label);
+                                                });
                                             }
                                         });
                                     }
@@ -4878,3 +4883,6 @@ fn consolidate_late_result_cannot_discard_an_edited_label_option() {
 
 #[cfg(test)]
 mod m5p2b_calc;
+
+#[cfg(test)]
+mod m5p2c_n1173;

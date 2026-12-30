@@ -1685,15 +1685,20 @@ pub(crate) fn show_compare_window<H: CompareWindowHost>(host: &mut H, ctx: &egui
         }
     });
     if closed {
-        let c = host.compare_ctx_mut();
-        c.compare.compare_window = false;
-        if let Some((old_wb, _, _)) = c.compare.compare.take() {
-            crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
-        }
-        c.compare.interaction = None;
-        c.caches.normal_page_breaks.reset_compare_cache();
-        *c.status = tr("已关闭比较窗口", "Compare window closed").into();
+        close_compare(host);
     }
+}
+
+pub(crate) fn close_compare<H: CompareWindowHost>(host: &mut H) {
+    let c = host.compare_ctx_mut();
+    c.compare.compare_window = false;
+    c.compare.loading = None;
+    if let Some((old_wb, _, _)) = c.compare.compare.take() {
+        crate::recalc_sched::drop_large_workbook_and_collect(*old_wb);
+    }
+    c.compare.interaction = None;
+    c.caches.normal_page_breaks.reset_compare_cache();
+    *c.status = crate::i18n::pick("已关闭比较窗口", "Compare window closed").into();
 }
 
 /// 选一个文件放到右半边并排比较。

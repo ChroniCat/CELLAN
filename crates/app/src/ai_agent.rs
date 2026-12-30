@@ -5185,14 +5185,21 @@ impl SheetApp {
                                             .show(ui, |ui| {
                                                 ui.set_width((ui.available_width() - 2.0).max(60.0));
                                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(ro_scope)
-                                                            .size(11.0)
-                                                            .color(pal.text),
-                                                    )
-                                                    .wrap(),
-                                                );
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("ai_python_read_only_scope")
+                                                    .min_scrolled_height(0.0)
+                                                    .max_height(((body_rect.height() - 390.0) * 0.25).clamp(24.0, 104.0))
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(ro_scope)
+                                                                    .size(11.0)
+                                                                    .color(pal.text),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(out_scope)
@@ -5267,7 +5274,8 @@ impl SheetApp {
                                                     ui.set_width((ui.available_width() - 2.0).max(60.0));
                                                     egui::ScrollArea::both()
                                                         .id_salt("ai_python_code_preview")
-                                                        .max_height(preview_cap_h.min(180.0))
+                                                        .min_scrolled_height(0.0)
+                                                        .max_height((body_rect.height() - 416.0).clamp(32.0, 180.0))
                                                         .auto_shrink([false, true])
                                                         .show(ui, |ui| {
                                                             ui.add(
@@ -8146,7 +8154,10 @@ impl SheetApp {
                 );
             }
         } else {
-            self.ai.draft = prompt.wire_text;
+            if !self.ai.draft.is_empty() && !self.ai.draft.ends_with('\n') {
+                self.ai.draft.push('\n');
+            }
+            self.ai.draft.push_str(&prompt.wire_text);
             self.ai.request_input_focus = true;
         }
     }
@@ -13463,3 +13474,9 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2b_jobs;
+
+#[cfg(test)]
+mod m5p2c_n919;
+
+#[cfg(test)]
+mod m5p2c_n957;

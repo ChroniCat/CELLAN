@@ -273,6 +273,18 @@ pub(crate) struct DocViewState {
 }
 
 impl DocViewState {
+    pub(crate) fn select_view_mode(&mut self, mode: u8, page: &sheetcore::page::PageSetup) -> bool {
+        if self.view_mode == mode {
+            return false;
+        }
+        // Keep explicit breaks draggable in Normal view after a preview.
+        // A preview with only automatic breaks should not leave a guide behind.
+        let manual = !page.row_breaks.is_empty() || !page.col_breaks.is_empty();
+        self.show_pages = mode == 2 || (mode == 0 && self.view_mode == 2 && manual);
+        self.view_mode = mode;
+        true
+    }
+
     #[inline]
     pub(crate) fn bump_extra_sel_rev(&mut self) {
         self.extra_sel_rev = self.extra_sel_rev.wrapping_add(1);
