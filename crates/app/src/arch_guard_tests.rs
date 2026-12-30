@@ -2125,7 +2125,7 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
 /// 粘贴/剪切/填充/查找替换家族已全部清零并受防回流守卫锁死）。
 const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/cell_edit.rs", 1),
-    ("crates/app/src/cell_edit_ops.rs", 3),
+    ("crates/app/src/cell_edit_ops.rs", 2),
     ("crates/app/src/chart_ui.rs", 1),
     ("crates/app/src/collaboration/events.rs", 4),
     ("crates/app/src/collaboration/rejoin.rs", 2),
@@ -2149,7 +2149,7 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/ai_sandbox/host_ops.rs", 2), // 仅计在线 app.wb；working_wb 沙箱工作副本已豁免
     ("crates/app/src/canvas_objects.rs", 12),
     ("crates/app/src/cell_edit.rs", 10), // 仅计在线 self.wb；preview_wb/cloned 预演副本已豁免
-    ("crates/app/src/cell_edit_ops.rs", 3),
+    ("crates/app/src/cell_edit_ops.rs", 2),
     ("crates/app/src/cell_images.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
     ("crates/app/src/cell_shift.rs", 2),
     ("crates/app/src/chart_ui.rs", 5),

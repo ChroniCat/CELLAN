@@ -2366,6 +2366,9 @@ fn parse_cell_input_value(v: &JsonValue) -> Result<CellInputValue, String> {
     match v {
         JsonValue::Null => Ok(CellInputValue::Empty),
         JsonValue::Bool(b) => Ok(CellInputValue::Bool(*b)),
+        JsonValue::Number(n) if crate::ai_sandbox::io_helpers::integer_loses_precision(n) => {
+            Ok(CellInputValue::Text(n.to_string()))
+        }
         JsonValue::Number(n) => {
             let f = n
                 .as_f64()
@@ -2375,6 +2378,12 @@ fn parse_cell_input_value(v: &JsonValue) -> Result<CellInputValue, String> {
         }
         JsonValue::String(s) => Ok(CellInputValue::Text(s.clone())),
         JsonValue::Object(map) if map.contains_key("kind") => {
+            if map.get("kind").and_then(JsonValue::as_str) == Some("number")
+                && let Some(JsonValue::Number(n)) = map.get("value")
+                && crate::ai_sandbox::io_helpers::integer_loses_precision(n)
+            {
+                return Ok(CellInputValue::Text(n.to_string()));
+            }
             serde_json::from_value::<CellInputValue>(v.clone())
                 .map_err(|e| format!("单元格值格式无效：{e}"))
         }

@@ -3567,6 +3567,9 @@ impl SheetApp {
                                             ("会计单下划线", "Single Accounting", true, false, true),
                                             ("会计双下划线", "Double Accounting", true, true, true),
                                         ] {
+                                            if rich_edit_mode && (double || accounting) {
+                                                continue;
+                                            }
                                             let selected = !underline_mixed
                                                 && self.dialogs.format.fmt_state.double_underline == double
                                                 && self.dialogs.format.fmt_state.underline == single

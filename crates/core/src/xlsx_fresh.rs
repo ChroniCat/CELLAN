@@ -131,12 +131,25 @@ fn encode_formula_xml(raw: &str, formula_names: &crate::FormulaNames, source_for
     crate::xml_text::text_keep_quotes(&formula)
 }
 
-fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String {
+pub(super) fn encode_rich_inline(
+    runs: &[crate::richtext::RichRun],
+    prefix: &str,
+    cell: &Cell,
+) -> String {
+    let sources = match &cell.value {
+        Value::Text(text) => text.run_sources(),
+        _ => &[],
+    };
     use std::fmt::Write as _;
     let mut out = format!("<{prefix}is>");
-    for run in runs {
+    let mut sources = sources.iter().peekable();
+    for (index, run) in runs.iter().enumerate() {
+        let source = sources
+            .next_if(|s| s.index == index)
+            .filter(|s| s.text == run.text);
         let _ = write!(out, "<{prefix}r>");
-        let has_pr = run.bold
+        let has_pr = source.is_some()
+            || run.bold
             || run.italic
             || run.underline
             || run.strikethrough
@@ -148,6 +161,8 @@ fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String
             let _ = write!(out, "<{prefix}rPr>");
             if run.bold {
                 let _ = write!(out, "<{prefix}b/>");
+            } else if source.is_some_and(|s| s.bold_off) {
+                let _ = write!(out, r#"<{prefix}b val="0"/>"#);
             }
             if run.italic {
                 let _ = write!(out, "<{prefix}i/>");
@@ -167,7 +182,18 @@ fn encode_rich_inline(runs: &[crate::richtext::RichRun], prefix: &str) -> String
                 }
                 _ => {}
             }
-            if let Some([r, g, b]) = run.color {
+            if let Some(s) = source.filter(|s| s.resolved.get() == Some(&run.color)) {
+                let _ = write!(out, "<{prefix}color");
+                if let Some(theme) = s.theme {
+                    let _ = write!(out, r#" theme="{theme}""#);
+                } else if let Some(index) = s.indexed {
+                    let _ = write!(out, r#" indexed="{index}""#);
+                }
+                if s.tint != 0.0 {
+                    let _ = write!(out, r#" tint="{}""#, s.tint);
+                }
+                out.push_str("/>");
+            } else if let Some([r, g, b]) = run.color {
                 let _ = write!(out, "<{prefix}color rgb=\"FF{r:02X}{g:02X}{b:02X}\"/>");
             }
             if let Some(sz) = run.size.filter(|v| v.is_finite() && *v > 0.0) {
@@ -5336,7 +5362,7 @@ fn write_value_buf(
         let runs = runs.unwrap();
         buf.extend_from_slice(start.as_bytes());
         buf.extend_from_slice(b" t=\"inlineStr\">");
-        buf.extend_from_slice(encode_rich_inline(runs, prefix).as_bytes());
+        buf.extend_from_slice(encode_rich_inline(runs, prefix, cell).as_bytes());
         buf.extend_from_slice(b"</");
         buf.extend_from_slice(prefix.as_bytes());
         buf.extend_from_slice(b"c>");

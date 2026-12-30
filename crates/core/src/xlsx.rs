@@ -1964,7 +1964,16 @@ fn load_rust_inner_opts<'a>(
                 }
             })
         };
+        let xf_zero = header
+            .as_ref()
+            .map(|h| h.parsed_styles.resolve_xf(0).0)
+            .or_else(|| fallback_parsed.as_ref().map(|p| p.resolve_xf(0).0))
+            .or_else(|| ooxml_styles.first().map(convert_style));
+        let custom_zero = is_ooxml && xf_zero.as_ref().is_some_and(custom_value_default);
         for sheet in wb_sheets.iter_mut() {
+            if custom_zero {
+                sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
+            }
             if let Some(lay) = layouts.get(&sheet.name) {
                 sheet.source_needs_dom_repair |= lay.invalid_column_bounds;
                 // .xls 没有 XML 版面，合并区来自 apply_xls_meta，别被空值覆盖
@@ -2028,9 +2037,20 @@ fn load_rust_inner_opts<'a>(
                         }
                     }
                 }
-                if is_ooxml && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()) {
-                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles));
+                if is_ooxml
+                    && !custom_zero
+                    && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty())
+                {
+                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), false);
                 }
+                sheets::finish_rich_sources(
+                    sheet,
+                    wb_styles,
+                    header
+                        .as_ref()
+                        .map(|h| &h.parsed_styles)
+                        .or(fallback_parsed.as_ref()),
+                );
                 sheet.tab_color = lay.tab_color;
                 sheet.protection = lay.protection.clone();
                 sheet.protected_ranges = lay.protected_ranges.clone();
@@ -8736,7 +8756,11 @@ fn try_load_ooxml_from_memory(
                 header.parsed_styles.intern_xf(styles, idx)
             })
         };
+        let custom_zero = custom_value_default(&header.parsed_styles.resolve_xf(0).0);
         for sheet in wb_sheets.iter_mut() {
+            if custom_zero {
+                sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
+            }
             if let Some(lay) = layouts.get(&sheet.name) {
                 sheet.source_needs_dom_repair |= lay.invalid_column_bounds;
                 sheet.merges = lay.merges.clone();
@@ -8796,9 +8820,10 @@ fn try_load_ooxml_from_memory(
                         }
                     }
                 }
-                if !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty() {
-                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles));
+                if !custom_zero && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()) {
+                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), false);
                 }
+                sheets::finish_rich_sources(sheet, wb_styles, Some(&header.parsed_styles));
                 sheet.tab_color = lay.tab_color;
                 sheet.protection = lay.protection.clone();
                 sheet.protected_ranges = lay.protected_ranges.clone();
@@ -18465,3 +18490,14 @@ mod m5p2d_fresh;
 
 #[cfg(test)]
 mod m5p2d_height;
+
+#[cfg(test)]
+mod m5p2d_edits_218;
+
+/// The display font is handled separately by implicit_display. The model
+/// needs a real style for number formats or non-default protection bits.
+fn custom_value_default(style: &crate::style::CellStyle) -> bool {
+    !style.locked
+        || style.hidden
+        || (!style.format.is_empty() && !style.format.eq_ignore_ascii_case("General"))
+}

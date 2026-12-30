@@ -1993,7 +1993,7 @@ pub(super) fn cell_with_runs(
         return model_cell_xml(out, cell, original_formula, formula_names);
     };
     if !supports_runs(cell,runs) { return None; }
-    Some(format!("{out} t=\"inlineStr\">{}</c>", crate::richtext::runs_to_inline(runs)))
+    Some(format!("{out} t=\"inlineStr\">{}</c>", super::fresh::encode_rich_inline(runs, "", cell)))
 }
 
 pub(super) fn model_cell_xml(

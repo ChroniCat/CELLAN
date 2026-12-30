@@ -557,6 +557,7 @@ fn parse_sparse_table_fast(
                 if ri < row_cursor {
                     return Err(FastTableErr::Reject);
                 }
+                if sty_attr.is_some() {return Err(FastTableErr::Fallback);}
                 include_bounds(ri.checked_add(span).ok_or(FastTableErr::Reject)?, 1, max_rows, max_cols)?;
                 if self_closing {
                     row_cursor = ri + span;
@@ -1718,6 +1719,7 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
     let mut style_collector = StyleCollector::default();
     let mut col_styles: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut cells: Vec<SparseCell> = Vec::new();
+    let mut row_styles = Vec::<(usize, usize, u32)>::new();
 
     let mut r = Reader::from_str(xml);
     r.config_mut().trim_text(false);
@@ -1908,6 +1910,9 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                         row_style_idx = attr_cow(&e, b"StyleID")
                             .and_then(|id| style_lookup.get(id.as_ref()).copied())
                             .filter(|&id| id != 0);
+                        if let Some(sid) = row_style_idx {
+                            row_styles.push((ri, span, sid));
+                        }
                         next_col = 0;
                         in_row = true;
                     }
@@ -2005,6 +2010,12 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
                                 return None;
                             }
                             include_bounds(ri.checked_add(span)?, 1, &mut max_rows, &mut max_cols)?;
+                            if let Some(sid) = attr_cow(&e, b"StyleID")
+                                .and_then(|id| style_lookup.get(id.as_ref()).copied())
+                                .filter(|&id| id != 0)
+                            {
+                                row_styles.push((ri, span, sid));
+                            }
                             row_cursor = ri + span;
                         }
                         b"Cell" => {
@@ -2131,6 +2142,53 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
         || max_cols == 0
     {
         return None;
+    }
+    // If every row uses one style, retain the sparse full-column representation.
+    // Explicit cell styles keep their precedence over these column defaults.
+    if let Some(&(_, _, sid)) = row_styles.first()
+        && full_columns
+        && row_styles.iter().try_fold(0, |next, &(start, span, id)| {
+            (next == start && id == sid).then_some(start + span)
+        }) == Some(max_rows)
+    {
+        col_styles = (0..max_cols as u32).map(|c| (c, sid)).collect();
+    } else if !row_styles.is_empty() {
+        // Only intervals carrying an explicit row style participate. Never
+        // expand a sparse table's declared height or an unbounded pattern.
+        let limit=crate::undo::MAX_DENSE_RECT_KEYS;
+        let styled=row_styles.iter().try_fold(0usize,|sum,(_,span,_)|
+            sum.checked_add(span.checked_mul(max_cols)?))?;
+        if styled>limit{return None;}
+        let original=cells.len();
+        let mut index=0;
+        for (first,span,style_idx) in row_styles{
+            for row in first..first+span {
+                while index<original && cells[index].row<row as u32 {index+=1;}
+                let mut next=0;
+                for col in 0..max_cols as u32{
+                    if col<next{continue;}
+                    if index<original && (cells[index].row,cells[index].col)==(row as u32,col){
+                        next=col.saturating_add(cells[index].colspan.max(1));
+                        index+=1;
+                        continue;
+                    }
+                    if cells.len() >= limit {
+                        return None;
+                    }
+                    cells.push(SparseCell {
+                        row: row as u32,
+                        col,
+                        style_idx,
+                        has_explicit_style: true,
+                        kind: Kind::Text,
+                        colspan: 1,
+                        rowspan: 1,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        cells.sort_unstable_by_key(|cell| (cell.row, cell.col));
     }
     Some(SparseBlock {
         rows: max_rows as u32,
@@ -2494,6 +2552,9 @@ pub fn parse_sparse_borrowed<'a>(xml: &'a str, values_only: bool) -> Option<Borr
                 max_cols = max_cols.max(1);
                 if max_rows > MAX_R || max_cols > MAX_C {
                     return None;
+                }
+                if !values_only && sty_attr.is_some() {
+                    return parse_sparse(xml).map(|owned| owned_sparse_to_borrowed(owned, false));
                 }
                 if self_closing {
                     row_cursor = ri + span;

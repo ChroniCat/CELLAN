@@ -5209,6 +5209,18 @@ impl SheetApp {
         }
         let mut search_rects: Vec<(u32, u32, u32, u32)> = if multi {
             sel_rects
+        } else if matches!(
+            target,
+            SpecialTarget::CondFormats | SpecialTarget::DataValidation
+        ) {
+            // This branch intersects indexed rule rectangles only. Do not crop them
+            // to the generic scan budget or expand a full sheet to cell addresses.
+            vec![(
+                0,
+                0,
+                sheetcore::sync::MAX_ROWS - 1,
+                sheetcore::sync::MAX_COLS - 1,
+            )]
         } else {
             let (mut mr, mut mc) = (used_mr, used_mc);
             for k in sh.notes.keys().chain(sh.threads.keys()) {

@@ -84,6 +84,8 @@ pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const NATIVE_SHIFT_NEEDS_UPGRADE: &str =
     "本次操作涉及单元格图片、手动计算结果或动态数组声明，请所有成员升级客户端后再试";
+pub(crate) const PIVOT_DYNAMIC_NEEDS_UPGRADE: &str =
+    "透视表操作涉及动态数组公式，请所有协作成员更新客户端后重试";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
     "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
 const LEGACY_PIVOT_SYNC_NEEDS_UPGRADE: &str =
@@ -146,6 +148,7 @@ pub(super) struct ShiftJournal {
     used_subtotal_tx: bool,
     used_band_delete_tx: bool,
     used_paste_arrays_links: bool,
+    used_pivot_dynamic: bool,
     // Not a Hello flag. The maximum generation required by committed document state
     // survives eviction of individual receipts (including an undo of the last image).
     min_content_gen: u16,
@@ -4610,6 +4613,7 @@ impl CellShiftHost {
             journal.seq = seq;
             journal.record_layout(patch.needs_extended_layout());
             journal.used_paste_arrays_links |= patch.needs_moved_rules_gen13();
+            journal.used_pivot_dynamic |= patch.needs_pivot_dynamic();
             journal.used_pivot_sheet_or_recompute |= patch.changes_sheets() || has_recompute;
             if patch.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -4678,6 +4682,11 @@ impl CellShiftHost {
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_extended_layout())
         {
             return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_pivot_dynamic()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_pivot_dynamic())
+        {
+            return Err(PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
         }
         if patch.needs_moved_rules_gen13()
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_paste_arrays_links())
@@ -4847,6 +4856,7 @@ impl CellShiftHost {
             journal.remote_pivot_seq = seq;
             journal.record_layout(canonical.needs_extended_layout());
             journal.used_paste_arrays_links |= canonical.needs_moved_rules_gen13();
+            journal.used_pivot_dynamic |= canonical.needs_pivot_dynamic();
             journal.used_pivot_sheet_or_recompute |= canonical.changes_sheets() || has_recompute;
             if canonical.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -5012,6 +5022,9 @@ impl CellShiftHost {
                 }
                 if j.used_band_delete_tx && !caps.supports_band_delete_tx() {
                     return Err("该房间已使用多段单元格删除同步，请升级客户端后加入".into());
+                }
+                if j.used_pivot_dynamic && !caps.supports_pivot_dynamic() {
+                    return Err(PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
                 }
                 if j.used_paste_arrays_links && !caps.supports_paste_arrays_links() {
                     return Err("该房间已同步数组公式覆盖或断开外部链接，请升级客户端后加入".into());
@@ -5889,6 +5902,9 @@ impl Net {
         }
         if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
             return Err((false, "协作连接不可用或宿主不支持透视表同步".into()));
+        }
+        if patch.needs_pivot_dynamic() && !self.supports_pivot_dynamic() {
+            return Err((true, PIVOT_DYNAMIC_NEEDS_UPGRADE.into()));
         }
         if patch.needs_extended_layout() && !self.supports_extended_layout() {
             return Err((false, EXTENDED_LAYOUT_NEEDS_UPGRADE.into()));

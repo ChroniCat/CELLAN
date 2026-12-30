@@ -501,7 +501,7 @@ impl VisionJob {
                 },
             );
             let outcome = match res {
-                Ok(raw) => vision_table::parse_vision_table(&raw).map_err(|e| VisionJobError {
+                Ok(raw) => vision_table::parse_vision_table(&raw).map(|mut table| {table.resolve_recognized_merges(); table}).map_err(|e| VisionJobError {
                     message: format!("{e:#}"),
                     vision_unsupported: false,
                 }),
@@ -1482,6 +1482,13 @@ impl ImageTablePanel {
                     } else {
                         stats.push_str(&format!(" · {} 处合并", table.merges.len()));
                     }
+                }
+                if self.keep_merges && table.dropped_merges>0 {
+                    stats.push_str(&if is_en() {
+                        format!(" · {} conflicting or invalid merges skipped",table.dropped_merges)
+                    } else {
+                        format!(" · 已跳过 {} 处冲突或无效合并",table.dropped_merges)
+                    });
                 }
                 if table.source != ParseSource::Json {
                     let src_label = match table.source {

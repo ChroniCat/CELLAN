@@ -1371,6 +1371,13 @@ pub struct PivotSyncPatch {
     /// the index in cells. Computed values can change independently.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_formulas: Vec<(usize, String)>,
+    /// Gen 15: sparse (cell index, before, after) declarations. The before
+    /// bit distinguishes an intentional clear from a peer omitting metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_cells: Vec<(usize, bool, bool)>,
+    /// (inserted_sheets index, index within that sheet's cells).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_insertions: Vec<(usize, usize)>,
     /// Column width updates `(sheet, col, width_opt)` (`None` restores sheet default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub col_widths: Vec<(usize, u32, Option<f32>)>,
@@ -1466,7 +1473,17 @@ pub fn pivot_sheet_removal_digest(wb: &Workbook, index: usize, sh: &Sheet) -> Op
         cell.style_idx = cell.style_idx.map(|sid| styles.intern(sid));
     }
     portable.merges.sort_unstable();
-    let bytes = serde_json::to_vec(&(portable, styles.palette)).ok()?;
+    let dynamic = portable
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| sh.is_declared_dynamic_formula(c.row, c.col).then_some(i))
+        .collect::<Vec<_>>();
+    let bytes = if dynamic.is_empty() {
+        serde_json::to_vec(&(portable, styles.palette)).ok()?
+    } else {
+        serde_json::to_vec(&(portable, styles.palette, dynamic)).ok()?
+    };
     Some(Sha256::digest(bytes).into())
 }
 
@@ -1508,6 +1525,44 @@ impl PivotSyncPatch {
             self.map_post_sheet_to_pre(c.sheet)
                 .and_then(|si| wb.sheets.get(si))
                 .is_some_and(|sh| sh.formula_of(c.row, c.col) == Some(expected.as_str()))
+        })
+    }
+
+    fn inserted_declarations(
+        book: &Workbook,
+        inserted: &[PortableNewSheet],
+    ) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for (i, item) in inserted.iter().enumerate() {
+            if let Some(sh) = book.sheets.get(item.index)
+                && !sh.dynamic_formula_declarations().is_empty()
+            {
+                found.extend(item.cells.iter().enumerate().filter_map(|(j, c)| {
+                    sh.is_declared_dynamic_formula(c.row, c.col)
+                        .then_some((i, j))
+                }));
+            }
+        }
+        found
+    }
+
+    pub fn needs_pivot_dynamic(&self) -> bool {
+        !self.dynamic_cells.is_empty() || !self.dynamic_insertions.is_empty()
+    }
+
+    fn declaration(&self, i: usize) -> (bool, bool) {
+        self.dynamic_cells
+            .binary_search_by_key(&i, |entry| entry.0)
+            .map(|at| (self.dynamic_cells[at].1, self.dynamic_cells[at].2))
+            .unwrap_or_default()
+    }
+
+    pub fn declarations_match(&self, wb: &Workbook) -> bool {
+        self.cells.iter().enumerate().all(|(i, c)| {
+            let Some(pre) = self.map_post_sheet_to_pre(c.sheet) else { return true };
+            wb.sheets.get(pre).is_some_and(|sh| {
+                sh.is_declared_dynamic_formula(c.row, c.col) == self.declaration(i).0
+            })
         })
     }
 
@@ -1578,6 +1633,11 @@ impl PivotSyncPatch {
             removed_sheets: Vec::new(),
             removed_sheet_digests: Vec::new(),
             refresh_after_replay: false,
+            dynamic_cells: Vec::new(),
+            dynamic_insertions: Self::inserted_declarations(
+                wb_after,
+                std::slice::from_ref(&portable),
+            ),
             inserted_sheets: vec![portable],
             style_palette: pb.palette,
             previous_formulas: Vec::new(),
@@ -1624,7 +1684,7 @@ impl PivotSyncPatch {
         }
 
         // Deduplicate cell deltas in exact replay order (forward for redo, reverse for undo).
-        let mut dedup_cells: BTreeMap<(usize, u32, u32), (ShiftValue, Option<u16>)> =
+        let mut dedup_cells: BTreeMap<(usize, u32, u32), (ShiftValue, Option<u16>, bool, bool)> =
             BTreeMap::new();
         let mut record_delta = |d: &crate::undo::CellDelta| {
             let (cell, style_id) = if forward {
@@ -1633,22 +1693,38 @@ impl PivotSyncPatch {
                 (&d.before, d.before_style)
             };
             let style_idx = (style_id != 0).then(|| pb.intern(style_id));
-            dedup_cells.insert((d.sheet, d.row, d.col), (shift_value_from_cell(cell), style_idx));
+            let (was, now) = d.dynamic.unwrap_or_default();
+            let (before, after) = if forward { (was, now) } else { (now, was) };
+            let key = (d.sheet, d.row, d.col);
+            let initial = dedup_cells.get(&key).map_or(before, |v| v.2);
+            dedup_cells.insert(
+                key,
+                (shift_value_from_cell(cell), style_idx, initial, after),
+            );
         };
         if forward {
             edit.deltas.iter().for_each(&mut record_delta);
         } else {
             edit.deltas.iter().rev().for_each(&mut record_delta);
         }
+        let mut dynamic_cells = Vec::new();
         let cells: Vec<PivotCellPatch> = dedup_cells
             .into_iter()
-            .map(|((sheet, row, col), (value, style_idx))| PivotCellPatch {
-                sheet,
-                row,
-                col,
-                value,
-                style_idx,
-            })
+            .enumerate()
+            .map(
+                |(i, ((sheet, row, col), (value, style_idx, before, after)))| {
+                    if before || after {
+                        dynamic_cells.push((i, before, after));
+                    }
+                    PivotCellPatch {
+                        sheet,
+                        row,
+                        col,
+                        value,
+                        style_idx,
+                    }
+                },
+            )
             .collect();
 
         let col_widths = if edit.inserted_sheets.is_empty() {
@@ -1805,6 +1881,8 @@ impl PivotSyncPatch {
             removed_sheets,
             removed_sheet_digests,
             refresh_after_replay: false,
+            dynamic_insertions: Self::inserted_declarations(wb_after, &inserted_sheets),
+            dynamic_cells,
             inserted_sheets,
             style_palette: pb.palette,
             previous_formulas,
@@ -1826,8 +1904,8 @@ impl PivotSyncPatch {
         let too_large = total_cells > MAX_PIVOT_SYNC_CELLS
             || json_exceeds_limit(&patch, MAX_PIVOT_SYNC_PAYLOAD_BYTES);
         if too_large {
-            // Re-rendering a report cannot reproduce reference edits.
-            if !patch.previous_formulas.is_empty() {
+            // Recomputing cannot recover rewritten inputs or their array declarations.
+            if !patch.previous_formulas.is_empty() || patch.needs_pivot_dynamic() {
                 return patch;
             }
             let old_reports = if forward {
@@ -1915,6 +1993,25 @@ impl PivotSyncPatch {
 
     pub fn wire_valid(&self) -> bool {
         if self.label.len() > MAX_SHORT_TEXT
+            || self.dynamic_cells.len() > self.cells.len()
+            || self
+                .dynamic_cells
+                .windows(2)
+                .any(|pair| pair[0].0 >= pair[1].0)
+            || self.dynamic_cells.iter().any(|&(i, before, after)| {
+                (!before && !after) || self.cells.get(i)
+                    .is_none_or(|c| after && c.value.formula.as_ref().is_none_or(|f| f.is_empty()))
+            })
+            || self
+                .dynamic_insertions
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || self.dynamic_insertions.iter().any(|&(i, j)| {
+                self.inserted_sheets
+                    .get(i)
+                    .and_then(|s| s.cells.get(j))
+                    .is_none_or(|c| c.value.formula.as_ref().is_none_or(|f| f.is_empty()))
+            })
             || self.removed_sheets.len() > MAX_PIVOT_NEW_SHEETS
             || (!self.removed_sheet_digests.is_empty()
                 && self.removed_sheet_digests.len() != self.removed_sheets.len())
@@ -1961,6 +2058,9 @@ impl PivotSyncPatch {
         let mut total_items = self
             .cells
             .len()
+            .saturating_add(self.previous_formulas.len())
+            .saturating_add(self.dynamic_cells.len())
+            .saturating_add(self.dynamic_insertions.len())
             .saturating_add(self.col_widths.len())
             .saturating_add(self.linked_charts.len())
             .saturating_add(self.recompute_targets.len())
@@ -2076,13 +2176,21 @@ impl PivotSyncPatch {
         if !self.moved_rules_match(wb) {
             return Err("pivot sync rules changed meanwhile");
         }
+        if !self.declarations_match(wb) {
+            return Err("pivot sync formula declarations changed meanwhile");
+        }
 
         // A fallback render depends on the post-change sheets and can fail
         // after clearing old ranges or rendering a previous report. Only this
         // path needs an isolated copy. Direct cell patches keep their fast path.
-        if self.recompute_targets.iter().any(|t| t.pivot_id.is_some()) {
+        if self.recompute_targets.iter().any(|t| t.pivot_id.is_some())
+            || self.style_palette.len() > (u16::MAX as usize).saturating_sub(wb.styles.len())
+        {
             let mut staged = wb.clone();
             let result = self.apply_validated(&mut staged)?;
+            if staged.styles.allocation_failures() != wb.styles.allocation_failures() {
+                return Err("样式数量已达上限，透视表未更改");
+            }
             *wb = staged;
             Ok(result)
         } else {
@@ -2149,8 +2257,13 @@ impl PivotSyncPatch {
             .collect();
 
         // 5. Insert new sheets in ascending index order.
-        for ins in &self.inserted_sheets {
-            let sh = ins.to_sheet(&palette_ids);
+        let mut declarations = self.dynamic_insertions.iter().peekable();
+        for (i, ins) in self.inserted_sheets.iter().enumerate() {
+            let mut sh = ins.to_sheet(&palette_ids);
+            while let Some(&(_, j)) = declarations.next_if(|entry| entry.0 == i) {
+                let c = &ins.cells[j];
+                sh.set_with_dynamic_declaration(c.row, c.col, c.value.to_cell(), true);
+            }
             if !crate::sheet_ops::insert_sheet(wb, ins.index, sh) {
                 return Err("failed to insert pivot sheet");
             }
@@ -2161,9 +2274,14 @@ impl PivotSyncPatch {
 
         // 6. Apply cell & explicit style patches on existing sheets.
         let mut styled_sheets: HashSet<usize> = HashSet::new();
-        for c in &self.cells {
+        for (i, c) in self.cells.iter().enumerate() {
             if let Some(sh) = wb.sheets.get_mut(c.sheet) {
-                sh.set(c.row, c.col, c.value.to_cell());
+                sh.set_with_dynamic_declaration(
+                    c.row,
+                    c.col,
+                    c.value.to_cell(),
+                    self.declaration(i).1,
+                );
                 let target_sid = c.style_idx.map(|idx| palette_ids[idx as usize]);
                 if sh.explicit_style_of(c.row, c.col) != target_sid {
                     let key = CellRef::new(c.row, c.col);

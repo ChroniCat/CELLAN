@@ -727,14 +727,7 @@ pub(crate) fn show_backstage(
                                                 addr,
                                                 &share.secret,
                                             );
-                                            ctx.copy_text(msg);
-                                            actions.push(BackstageAction::CopyShareInvite(
-                                                pick(
-                                                    "已复制邀请消息，其他用户粘贴即可加入",
-                                                    "Invite copied—teammates can paste it on Home to join",
-                                                )
-                                                .into(),
-                                            ));
+                                            actions.push(BackstageAction::CopyShareInvite(msg));
                                         }
                                     });
                                 }
@@ -2833,3 +2826,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_1157;

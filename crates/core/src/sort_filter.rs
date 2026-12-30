@@ -498,8 +498,7 @@ where
     }
 }
 
-/// 排序不能拆开合并格或数组。动态数组目前没有独立的锚点索引，
-/// 因此也保护选区中紧邻已登记溢出尾格的公式，避免只搬走锚点。
+/// 排序不能拆开合并格或数组。动态数组仅保护真实锚点、覆盖矩形及已登记尾格。
 pub fn validate_sort_region(sheet: &Sheet, region: (u32, u32, u32, u32)) -> Result<(), String> {
     let (r1, c1, r2, c2) = region;
     let inside = |r: u32, c: u32| r >= r1 && r <= r2 && c >= c1 && c <= c2;
@@ -508,9 +507,13 @@ pub fn validate_sort_region(sheet: &Sheet, region: (u32, u32, u32, u32)) -> Resu
     }
     let array_range = sheet.arrays.iter().any(|&(_, (a, b, c, d))| a <= r2 && c >= r1 && b <= c2 && d >= c1);
     let spill_tail = sheet.spilled.iter().any(|key| inside(key.row, key.col));
-    let spill_anchor = !sheet.spilled.is_empty() && sheet.formula_cells().any(|(key, _)| inside(key.row, key.col)
-        && (sheet.spilled.contains(&crate::CellRef::new(key.row.saturating_add(1), key.col))
-            || sheet.spilled.contains(&crate::CellRef::new(key.row, key.col.saturating_add(1)))));
+    let spill_anchor = sheet.spill_shapes.iter().any(|(anchor, &(h, w))| {
+        (h > 1 || w > 1)
+            && anchor.row <= r2
+            && anchor.col <= c2
+            && anchor.row.saturating_add(h.saturating_sub(1)) >= r1
+            && anchor.col.saturating_add(w.saturating_sub(1)) >= c1
+    });
     if array_range || spill_tail || spill_anchor {
         return Err("选区涉及数组公式或溢出结果，先将数组转换为数值再排序".into());
     }

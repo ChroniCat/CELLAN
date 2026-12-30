@@ -3291,13 +3291,14 @@ impl SheetApp {
                                 *slot = tb_draft.clone();
                             } else {
                                 let caps = slot.capabilities();
-                                if caps.supports_fill && o.fill != tb_draft.fill {
+                                if caps.supports_fill && (out.chose_fill || o.fill != tb_draft.fill)
+                                {
                                     slot.fill = tb_draft.fill;
                                 }
                                 if caps.supports_fill && o.fill_alpha != tb_draft.fill_alpha {
                                     slot.fill_alpha = tb_draft.fill_alpha;
                                 }
-                                if o.line != tb_draft.line
+                                if (out.chose_line || o.line != tb_draft.line)
                                     && (tb_draft.line.is_some() || caps.supports_no_outline)
                                 {
                                     slot.line = tb_draft.line;
@@ -3323,7 +3324,7 @@ impl SheetApp {
                                 if !caps.supports_text {
                                     continue;
                                 }
-                                if o.color != tb_draft.color {
+                                if out.chose_text_color || o.color != tb_draft.color {
                                     slot.color = tb_draft.color;
                                 }
                                 if (o.size - tb_draft.size).abs() > 0.01 {
@@ -5281,3 +5282,6 @@ mod collab_canvas_ui_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_1462;

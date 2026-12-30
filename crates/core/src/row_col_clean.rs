@@ -735,6 +735,12 @@ impl InsertPlan {
 fn mark_occupied_rows(sheet: &Sheet, r1: u32, r2: u32, col_hi: u32) -> Vec<bool> {
     let span = (r2 - r1 + 1) as usize;
     let mut occupied = vec![false; span];
+    // 删除整行同样会删除选择列之外的批注。仅含回复或摘要的行也要保留。
+    for pos in sheet.notes.keys().chain(sheet.threads.keys()) {
+        if (r1..=r2).contains(&pos.row) {
+            occupied[(pos.row - r1) as usize] = true;
+        }
+    }
     for (pos, view) in sheet.iter_rect_views((r1, 0, r2, col_hi)) {
         let non_blank = view.has_formula()
             || match view.as_str() {
@@ -2010,3 +2016,6 @@ mod tests {
         assert_eq!(ik.skipped_hidden, 2);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_407;

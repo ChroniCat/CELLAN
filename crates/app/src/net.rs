@@ -23,7 +23,7 @@ mod net_cursor;
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
     ATOMIC_XLINKS_NEEDS_UPGRADE, AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
-    BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
+    BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PIVOT_DYNAMIC_NEEDS_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
 use cell_shift::{
@@ -5462,6 +5462,7 @@ pub struct Net {
     pivot_sync_cap: Arc<AtomicBool>,
     style_wire_cap: Arc<std::sync::atomic::AtomicU16>,
     axis_wire_cap: Arc<std::sync::atomic::AtomicU16>,
+    pivot_wire_cap: Arc<std::sync::atomic::AtomicU16>,
     row_height_auto_cap: Arc<AtomicBool>,
     chart_filter_sync_cap: Arc<AtomicBool>,
     cell_float_cap: Arc<AtomicBool>,
@@ -11224,6 +11225,24 @@ impl Net {
             })
         }
     }
+    #[cfg(test)]
+    pub(crate) fn set_pivot_wire_version_for_test(&self, version: u16) {
+        self.pivot_wire_cap.store(version, Ordering::Release);
+    }
+
+    pub(crate) fn supports_pivot_dynamic(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_pivot_dynamic())
+            })
+        } else {
+            self.supports_pivot_sync()
+                && self.pivot_wire_cap.load(Ordering::Acquire) >= 1
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_PIVOT_DYNAMIC
+                })
+        }
+    }
     pub(crate) fn supports_atomic_xlinks(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_some_and(|host| {
@@ -12820,24 +12839,27 @@ impl Net {
         }
     }
 
-    /// Reject an oversized protected-sheet guest axis-span update by publishing the host's
-    /// authoritative axis spans and notifying the sender without expanding 1M rows on host UI.
-    pub(super) fn reject_protected_axis_spans(
+    /// Publish authoritative axes and the rejection under the same room lock.
+    /// A protected-axis limit and full style palette have different remedies.
+    pub(super) fn reject_axis_styles(
         &self,
         sheet: usize,
-        authoritative_spans: AxisStyleSpanPatch,
+        authoritative_spans: impl IntoIterator<Item = AxisStyleSpanPatch>,
         rejected_site: u32,
+        reason: &'static str,
     ) {
         if !self.hosting {
             return;
         }
         let _order = self.room_order.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        if !authoritative_spans.is_empty() {
-            self.send_axis_style_spans_under_order(sheet, authoritative_spans, None);
+        for spans in authoritative_spans {
+            if !spans.is_empty() {
+                self.send_axis_style_spans_under_order(sheet, spans, None);
+            }
         }
         let msg = Msg::WriteDeny {
             holder: 0,
-            holder_name: crate::protected_axis::LIMIT_MESSAGE.into(),
+            holder_name: reason.into(),
             sheet,
             row: 0,
             col: 0,
@@ -15641,13 +15663,14 @@ fn host_initialized(
                             break;
                         };
                         let mut raw_json_line: Option<String> = None;
+                        let mut versions = sheetcore::sync::HandshakeVersions::default();
                         let decoded_msg: Option<Msg> = match frame {
                             WireFrame::Text(line) => {
                                 let opened = sess.open(&line);
                                 drop(line);
                                 match opened {
                                     Some(plain) => {
-                                        let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                        let parsed = versions.decode(
                                             plain.as_bytes(),
                                         );
                                         if matches!(
@@ -15673,7 +15696,7 @@ fn host_initialized(
                             }
                             WireFrame::Binary(body) => match sess.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    let parsed = sheetcore::sync::decode_msg_json_bounded(
+                                    let parsed = versions.decode(
                                         plain.as_bytes(),
                                     );
                                     if matches!(
@@ -15857,7 +15880,7 @@ fn host_initialized(
                                     table_filter_sync,
                                     binary_v3,
                                     compact_v3,
-                                );
+                                ).with_handshake_versions(versions);
                                 can_sort.store(caps.sort_permutation, Ordering::Release);
                                 peer_binary_v3 = caps.binary_v3;
                                 let use_compact_v3 = caps.uses_compact_v3();
@@ -16095,7 +16118,7 @@ fn host_initialized(
                                     if let Some(run) = hook { run(); }
                                 }
                                 let _ = tx.send(IntroFrame::Line(
-                                    serde_json::to_string(&Msg::Welcome {
+                                    caps.handshake_versions().encode(&Msg::Welcome {
                                         site,
                                         doc: doc_name.clone(),
                                         peers: known,
@@ -16763,7 +16786,7 @@ fn host_initialized(
                                         *neg_slot = Some(negotiation);
                                     }
                                 }
-                                let hello = serde_json::to_string(&Msg::Hello {
+                                let hello = caps.handshake_versions().encode(&Msg::Hello {
                                     site,
                                     name: canonical_name,
                                     doc: doc_name.clone(),
@@ -18845,6 +18868,7 @@ fn host_initialized(
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
         style_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::STYLE_WIRE_VERSION)),
         axis_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::AXIS_STRUCTURAL_VERSION)),
+        pivot_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::PIVOT_WIRE_VERSION)),
         row_height_auto_cap: Arc::new(AtomicBool::new(true)),
         chart_filter_sync_cap: Arc::new(AtomicBool::new(true)),
         cell_float_cap: Arc::new(AtomicBool::new(true)),
@@ -19530,6 +19554,8 @@ fn join_session_with_preauth_timeout(
     let style_wire_cap_reader = style_wire_cap.clone();
     let axis_wire_cap = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let axis_wire_cap_reader = axis_wire_cap.clone();
+    let pivot_wire_cap = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let pivot_wire_cap_reader = pivot_wire_cap.clone();
     let row_height_auto_cap = Arc::new(AtomicBool::new(false));
     let row_height_auto_cap_reader = row_height_auto_cap.clone();
     let chart_filter_sync_cap = Arc::new(AtomicBool::new(false));
@@ -20189,12 +20215,13 @@ fn join_session_with_preauth_timeout(
                         break;
                     };
                     let mut plaintext_denied = false;
+                    let mut versions = sheetcore::sync::HandshakeVersions::default();
                     let msg: Option<Msg> = match frame {
                         WireFrame::Binary(body) => {
                             let Some(se) = recv_sess.as_mut() else { break };
                             match se.open_binary_frame_owned(body) {
                                 Some(sheetcore::wire::DecodedWireFrame::Text(plain)) => {
-                                    sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
+                                    versions.decode(plain.as_bytes())
                                 }
                                 Some(sheetcore::wire::DecodedWireFrame::Compact(bytes)) => {
                                     sheetcore::sync::decode_msg_compact(&bytes)
@@ -20208,9 +20235,9 @@ fn join_session_with_preauth_timeout(
                                 match opened {
                                     Some(plain) => {
                                         drop(line);
-                                        sheetcore::sync::decode_msg_json_bounded(plain.as_bytes())
+                                        versions.decode(plain.as_bytes())
                                     }
-                                    None => match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                    None => match versions.decode(line.as_bytes()) {
                                         Some(msg @ Msg::Denied { .. }) if !got_welcome => {
                                             plaintext_denied = true;
                                             Some(msg)
@@ -20219,7 +20246,7 @@ fn join_session_with_preauth_timeout(
                                     },
                                 }
                             } else {
-                                match sheetcore::sync::decode_msg_json_bounded(line.as_bytes()) {
+                                match versions.decode(line.as_bytes()) {
                                     Some(msg @ (Msg::ChallengeSalt { .. } | Msg::Challenge { .. })) => Some(msg),
                                     _ => break,
                                 }
@@ -20361,7 +20388,8 @@ fn join_session_with_preauth_timeout(
                                     initial_base_hash.clone()
                                 },
                             };
-                            let frame = sender_sess.seal(&serde_json::to_string(&hello).unwrap());
+                            let offer = sheetcore::sync::HandshakeVersions::CURRENT;
+                            let frame = sender_sess.seal(&offer.encode(&hello).unwrap());
                             if write_line(&mut write_half, &frame).is_err() {
                                 break;
                             }
@@ -20459,7 +20487,7 @@ fn join_session_with_preauth_timeout(
                                 thread_changes,
                                 binary_v3,
                                 compact_v3,
-                            );
+                            ).with_handshake_versions(versions);
                             let same_document_title = {
                                 #[cfg(windows)]
                                 {
@@ -20566,6 +20594,7 @@ fn join_session_with_preauth_timeout(
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
                             style_wire_cap_reader.store(caps.style_wire_version, Ordering::Release);
                             axis_wire_cap_reader.store(caps.axis_structural_version, Ordering::Release);
+                            pivot_wire_cap_reader.store(caps.pivot_wire_version, Ordering::Release);
                             row_height_auto_cap_reader.store(caps.supports_auto_row_heights(), Ordering::Release);
                             chart_filter_sync_cap_reader.store(caps.supports_chart_filter_sync(), Ordering::Release);
                             cell_float_cap_reader.store(caps.supports_cell_float(), Ordering::Release);
@@ -21784,7 +21813,7 @@ fn join_session_with_preauth_timeout(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, style_wire_cap, axis_wire_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, style_wire_cap, axis_wire_cap, pivot_wire_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,

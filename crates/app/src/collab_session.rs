@@ -449,6 +449,10 @@ pub(crate) fn mark_sent_pivot_widths(
     }
 }
 
+pub(crate) fn drops_pivot_dynamic(net: Option<&crate::net::Net>, room_lost: bool) -> bool {
+    !room_lost && net.is_some_and(|n| n.is_live() && !n.supports_pivot_dynamic())
+}
+
 /// Whether the room cannot take rules that follow a moved pivot report: a member with an older version would keep the rules as they were.
 pub(crate) fn drops_moved_rules(net: Option<&crate::net::Net>, room_lost: bool) -> bool {
     // Offline the version is checked when the edit is sent after reconnecting.

@@ -958,14 +958,34 @@ impl Sheet {
                     let nk = if link.span == (0, 0) {
                         if rows { (perm(r), c) } else { (r, perm(c)) }
                     } else {
-                        let rect = (r, c, r.saturating_add(link.span.0), c.saturating_add(link.span.1));
-                        if let Some((nr1, nc1, nr2, nc2)) = transform.map_rect(rect) {
-                            link.span = (nr2 - nr1, nc2 - nc1);
-                            (nr1, nc1)
+                        let (a, b) = if rows {
+                            (r, r.saturating_add(link.span.0))
                         } else {
-                            link.span = (0, 0);
+                            (c, c.saturating_add(link.span.1))
+                        };
+                        let pieces = crate::transform::permute_axis_range_split(a, b, from, n, at);
+                        if pieces.len() > 1 {
+                            for (lo, hi) in pieces {
+                                let mut piece = link.clone();
+                                let anchor = if rows {
+                                    piece.span.0 = hi - lo;
+                                    (lo, c)
+                                } else {
+                                    piece.span.1 = hi - lo;
+                                    (r, lo)
+                                };
+                                next.insert(anchor, piece);
+                            }
                             changed = true;
-                            if rows { (perm(r), c) } else { (r, perm(c)) }
+                            continue;
+                        }
+                        let (lo, hi) = pieces[0];
+                        if rows {
+                            link.span.0 = hi - lo;
+                            (lo, c)
+                        } else {
+                            link.span.1 = hi - lo;
+                            (r, lo)
                         }
                     };
                     if nk != (r, c) {

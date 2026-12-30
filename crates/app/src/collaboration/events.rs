@@ -2123,6 +2123,18 @@ impl SheetApp {
                         }
                         _ => unreachable!(),
                     };
+                    // A palette can additionally produce one sanitized
+                    // locked/hidden variant per target. Keep the old IDs until
+                    // the entire frame fits; never apply the fallback ID 0.
+                    let max_allocations = match &ev {
+                        crate::net::NetEvent::StylePalette { items, palette, .. } => {
+                            palette.len().saturating_add(if hosting && !snapshot { items.len() } else { 0 })
+                        }
+                        crate::net::NetEvent::Styles { items, .. } => items.len(),
+                        _ => unreachable!(),
+                    };
+                    let old_styles = (max_allocations > (u16::MAX as usize).saturating_sub(self.wb.styles.len()))
+                        .then(|| self.wb.styles.clone());
                     let mut resolved: Vec<(usize, u32, u32, u16)> = Vec::new();
                     match ev {
                         crate::net::NetEvent::StylePalette {
@@ -2264,6 +2276,30 @@ impl SheetApp {
                         }
                         _ => unreachable!(),
                     }
+                    if let Some(old) = old_styles
+                        && old.allocation_failures() != self.wb.styles.allocation_failures()
+                    {
+                        self.wb.styles = old;
+                        if hosting && !snapshot {
+                            for (sheet, row, col, _) in resolved.drain(..) {
+                                let sid = self.wb.sheets[sheet].style_of(row, col);
+                                revert_by_sheet.entry(sheet).or_default()
+                                    .push((row, col, self.wb.styles.get(sid).clone()));
+                            }
+                            for (sheet, items) in &mut revert_by_sheet {
+                                // Discard attempted sanitized styles too.
+                                for (r, c, st) in items.iter_mut() {
+                                    *st = self.wb.styles.get(self.wb.sheets[*sheet].style_of(*r, *c)).clone();
+                                }
+                                items.sort_unstable_by_key(|x| (x.0,x.1));
+                                items.dedup_by_key(|x| (x.0,x.1));
+                            }
+                        } else {
+                            self.set_status_warn("样式数量已达上限，协作样式未应用。请联系主持人核对原文件");
+                            continue;
+                        }
+                        self.set_status_warn("样式数量已达上限，协作样式未应用");
+                    }
                     for (sheet, row, col, id) in resolved {
                         self.wb.sheet_mut(sheet).set_style(row, col, id);
                         if first_sheet.is_none() {
@@ -2353,7 +2389,23 @@ impl SheetApp {
                         let own = !snapshot && !hosting && self.net.as_ref().is_some_and(|n| n.site == site);
                         let mut applied = 0usize;
                         let patch = if let Some(span_patch) = span_opt {
-                            if prot.is_none() {
+                            let mut palette_overflow = false;
+                            if prot.is_none()
+                                && span_patch.palette.len() > (u16::MAX as usize).saturating_sub(self.wb.styles.len())
+                            {
+                                let mut candidate = self.wb.styles.clone();
+                                for st in &span_patch.palette {
+                                    candidate.intern(st.clone());
+                                }
+                                palette_overflow = candidate.allocation_failures() != self.wb.styles.allocation_failures();
+                                if !palette_overflow {
+                                    self.wb.styles = candidate;
+                                } else if !hosting || snapshot {
+                                    self.set_status_warn("样式数量已达上限，协作行列格式未应用。请联系主持人核对原文件");
+                                    continue;
+                                }
+                            }
+                            if prot.is_none() && !palette_overflow {
                                 let pal_ids: Vec<u16> = span_patch
                                     .palette
                                     .iter()
@@ -2414,7 +2466,7 @@ impl SheetApp {
                                     }
                                 }
                                 sheetcore::sync::AxisStylePatch::default()
-                            } else if span_patch.total_indices() > 2_048 {
+                            } else if palette_overflow || span_patch.total_indices() > 2_048 {
                                 let mut rev_pal: Vec<sheetcore::style::CellStyle> = Vec::new();
                                 let mut rev_map: std::collections::HashMap<u16, u16> =
                                     std::collections::HashMap::new();
@@ -2471,10 +2523,15 @@ impl SheetApp {
                                     rows: rev_rows,
                                     cols: rev_cols,
                                 };
+                                let reason = if palette_overflow {
+                                    protected_axis::STYLE_LIMIT_MESSAGE
+                                } else {
+                                    protected_axis::LIMIT_MESSAGE
+                                };
                                 if let Some(net) = &self.net {
-                                    net.reject_protected_axis_spans(sheet, rev_span, site);
+                                    net.reject_axis_styles(sheet, [rev_span], site, reason);
                                 }
-                                self.status = protected_axis::LIMIT_MESSAGE.into();
+                                self.status = reason.into();
                                 continue;
                             } else {
                                 let mut first = sheetcore::sync::AxisStylePatch::default();
@@ -2512,6 +2569,18 @@ impl SheetApp {
                                 continue;
                             }
                         }
+                        let remaining = (u16::MAX as usize).saturating_sub(self.wb.styles.len());
+                        let axis_count = patch.rows.len().saturating_add(patch.cols.len());
+                        let crossing_bound = if prot.is_some() && allow_rows {
+                            patch.rows.len().saturating_mul(self.wb.sheet(sheet).col_styles.len())
+                        } else {
+                            0
+                        };
+                        let saved = (axis_count.saturating_add(crossing_bound) > remaining).then(|| {
+                            let rows = patch.rows.iter().map(|entry| entry.0).collect::<Vec<_>>();
+                            let cols = patch.cols.iter().map(|entry| entry.0).collect::<Vec<_>>();
+                            (self.wb.styles.clone(), self.wb.sheet(sheet).clone(), rows, cols)
+                        });
                         for (r, st_opt) in patch.rows {
                             if !allow_rows {
                                 let cur = self.wb.sheets[sheet].row_styles.get(&r).copied().unwrap_or(0);
@@ -2630,6 +2699,24 @@ impl SheetApp {
                                 self.wb.sheet_mut(sheet).set_col_style(c, id);
                             }
                             applied += 1;
+                        }
+                        if let Some((styles, old, rows, cols)) = saved
+                            && styles.allocation_failures() != self.wb.styles.allocation_failures()
+                        {
+                            self.wb.sheets[sheet] = old;
+                            self.wb.styles = styles;
+                            self.set_status_warn(protected_axis::STYLE_LIMIT_MESSAGE);
+                            if let Some(net) = self.net.as_ref().filter(|_| hosting && !snapshot) {
+                                // Restore the full patch, including changes that used an
+                                // existing style. Never send intersections from tentative ids.
+                                let sh = self.wb.sheet(sheet);
+                                let prior = |id: Option<&u16>| id.map(|&sid| self.wb.styles.get(sid).clone());
+                                revert_patch.rows = rows.into_iter().map(|r| (r, prior(sh.row_styles.get(&r)))).collect();
+                                revert_patch.cols = cols.into_iter().map(|c| (c, prior(sh.col_styles.get(&c)))).collect();
+                                let chunks = sheetcore::sync::AxisStyleSpanPatch::from_legacy_chunks(&revert_patch);
+                                net.reject_axis_styles(sheet, chunks, site, protected_axis::STYLE_LIMIT_MESSAGE);
+                            }
+                            continue;
                         }
                         if let Some(net) = self.net.as_ref().filter(|_| prot.is_some()) {
                             net.broadcast_protected_axis_corrections(
@@ -2806,8 +2893,10 @@ impl SheetApp {
                     // The legacy style repair carries the base CellStyle only. A stale
                     // coordinate write may need the host's explicit/inherited style,
                     // theme, pattern or quote prefix as well.
+                    let axis_limit = holder == 0 && matches!(holder_name.as_str(),
+                        protected_axis::LIMIT_MESSAGE | protected_axis::STYLE_LIMIT_MESSAGE);
                     let refresh_shift_styles = (holder == 0 && !revert_styles.is_empty())
-                        || ((revert_axis_styles.is_some() || holder_name == protected_axis::LIMIT_MESSAGE)
+                        || ((revert_axis_styles.is_some() || axis_limit)
                             && self.net.as_ref().is_some_and(|n| !n.hosting)
                             && self.wb.sheets.get(sheet).is_some_and(|s| s.protection.as_ref().is_some_and(|p| p.sheet)));
                     if sheet < self.wb.sheets.len() {
@@ -2920,7 +3009,7 @@ impl SheetApp {
                     if resent {
                         continue;
                     }
-                    self.status = if holder == 0 && holder_name == protected_axis::LIMIT_MESSAGE {
+                    self.status = if axis_limit {
                         holder_name
                     } else if holder == 0 && holder_name == net::STALE_WRITE_MESSAGE {
                         format!("{}：{holder_name}", cell_name(row, col))
