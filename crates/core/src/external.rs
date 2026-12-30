@@ -1995,6 +1995,15 @@ pub fn refresh(wb: &mut crate::model::Workbook, sheet_idx: usize, src: &Source) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csv_external_formula_text_is_never_executed() {
+        let mut sheet = crate::model::Sheet::new("CSV");
+        let input = "=[src.xlsx]Data!A1";
+        super::import_csv_str_parallel(&mut sheet, input, ',', '"', false, &[], (0, 0), (0, 0), &|| true).unwrap();
+        assert_eq!(sheet.value(0, 0), crate::Value::Text(input.into()));
+        assert!(sheet.formula_of(0, 0).is_none());
+    }
+
     use super::*;
 
     #[test]

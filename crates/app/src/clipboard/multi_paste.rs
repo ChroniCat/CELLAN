@@ -902,7 +902,8 @@ pub(super) fn build_multi_paste(
                         } else {
                             a1
                         }
-                    } else if let Some(cb) = cross_book.as_deref_mut()
+                    } else if !source.text.is_some_and(|text| text.plain || text.has_book_candidates())
+                        && let Some(cb) = cross_book.as_deref_mut()
                         && sheetcore::xlinks::is_external_formula(f)
                     {
                         cb.normalize_xmlss_formula(f)
@@ -925,6 +926,13 @@ pub(super) fn build_multi_paste(
                 text.settle(pre_ij.0, pre_ij.1, cell_write.as_mut()?, current)
             });
         let plain_cell = policy.writes_cells() && source.text.is_some_and(|text| text.plain);
+        // Plain text copies formulas verbatim. Resolve file names only after
+        // the destination format has converted any literal fields to text.
+        if source.ps_op == 0
+            && let (Some(text), Some(cell)) = (source.text, cell_write.as_mut())
+        {
+            text.bind_landed_formula(cell, cross_book.as_deref_mut());
+        }
 
         // 3b. Dynamic array declaration flag.
         let dynamic = if policy.writes_cells() {

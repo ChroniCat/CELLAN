@@ -363,3 +363,6 @@ fn csv_import_follows_the_same_rule_and_respects_format_locks() {
     }
     assert_eq!(format_at(&app, 9, 9), "0.000");
 }
+
+#[path = "external_special_input.rs"]
+mod external_special_input;

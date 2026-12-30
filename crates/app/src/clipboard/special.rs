@@ -853,7 +853,7 @@ impl SheetApp {
                 deferred_remap
                     .as_ref()
                     .and_then(|range| self.cross_book_session_for_deferred(range))
-                    .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+                    .or_else(|| (xmlss_formulas || clip_text.has_book_candidates()).then(|| self.cross_book_session_for_xmlss()))
             } else {
                 None
             };
@@ -1527,7 +1527,7 @@ impl SheetApp {
         let room_original = self.room_paste_original(
             native.changed() || carry_cf || carry_dv || carry_runs || carries_cell_images
                 || (!arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values()
-                    && (deferred_remap.is_some() || xmlss_formulas)
+                    && (deferred_remap.is_some() || xmlss_formulas || clip_text.has_book_candidates())
                     && matrix.iter().flatten().any(|(cell,_)| cell.formula.as_deref()
                         .is_some_and(|f| f.contains('!'))))
                 || array_edit.is_some() || !spills.is_empty(),
@@ -1557,7 +1557,7 @@ impl SheetApp {
             deferred_remap
                 .as_ref()
                 .and_then(|range| self.cross_book_session_for_deferred(range))
-                .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+                .or_else(|| (xmlss_formulas || clip_text.has_book_candidates()).then(|| self.cross_book_session_for_xmlss()))
         } else {
             None
         };
@@ -1640,6 +1640,9 @@ impl SheetApp {
                     clip_text.land(source, cell.as_mut()?, dst_sid, &mut self.wb.styles)
                 })
                 .flatten();
+                if !arithmetic && let Some(input) = cell.as_mut() {
+                    clip_text.bind_landed_formula(input, cross_book.as_mut());
+                }
                 let sheet = self.wb.sheet_mut(self.sheet_idx);
                 let writes_cell = cell.is_some();
                 if let Some(cell) = cell {

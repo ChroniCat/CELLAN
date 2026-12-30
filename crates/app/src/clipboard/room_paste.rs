@@ -121,7 +121,7 @@ impl SheetApp {
         self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows)
     }
 
-    pub(super) fn submit_room_paste_with_sources(
+    pub(crate) fn submit_room_paste_with_sources(
         &mut self, original: Workbook, cut: bool, badge: Option<LastPasteState>,
         cut_targets: impl IntoIterator<Item = (u32,u32)>,
         sources: Option<super::cross_book::CrossBookPasteSession>,

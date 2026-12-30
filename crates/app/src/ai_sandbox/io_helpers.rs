@@ -18,6 +18,7 @@ use image::ImageFormat;
 use serde_json::{Value as JsonValue, json};
 use sheetcore::capacity::checked_total;
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
+use crate::clipboard::cross_book::{CrossBookPasteSession, CrossBookTargetView};
 
 use super::SandboxCancel;
 use super::fs_guard::{CreateOnlyOutputDir, CreatedOutputFile, GuardError, ReadOnlyMounts};
@@ -1966,6 +1967,40 @@ pub(crate) fn export_new_xlsx_file_with_progress(
 
     if let Some(p) = progress {
         p.touch_activity();
+    }
+    // Exports have no access to the active workbook or open tabs. Use the
+    // virtual destination only. Relative book names must stay relative to
+    // the final XLSX, never to the temporary ZIP or the process directory.
+    let mut sources = CrossBookPasteSession::for_xmlss(CrossBookTargetView {
+        doc_uid: 0,
+        path: Some(Path::new(&norm_rel)),
+        title: norm_rel.rsplit('/').next().unwrap_or_default().to_owned(),
+        links: &[],
+        tabs: &[],
+        xlink_tab_uids: &HashMap::new(),
+        xlink_resolved: &HashMap::new(),
+        cell_images: &wb.cell_images,
+        cell_image_catalog: &wb.cell_image_catalog,
+        retired_cell_images: &wb.retired_cell_images,
+    });
+    let mut rewrites = Vec::new();
+    for (si, sheet) in wb.sheets.iter().enumerate() {
+        if !sheet.has_formulas() { continue; }
+        for (at, cell) in sheet.formula_cells() {
+            let Some(reference) = cell.formula_ref() else { continue };
+            let raw = reference.as_cow();
+            if raw.contains('[') && raw.contains('!') {
+                let resolved = sources.normalize_input_formula(&raw);
+                if resolved != raw.as_ref() {
+                    rewrites.push((si, at.row, at.col, resolved));
+                }
+            }
+        }
+    }
+    // Keep the original value cache, formula declarations and formatting.
+    wb.apply_move_formula_rewrites(&rewrites);
+    if let Some(commit) = sources.into_commit() {
+        wb.links = commit.links;
     }
     let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
     let tmp = TempFileGuard::reserve("xlsx")?;

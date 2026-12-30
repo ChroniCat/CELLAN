@@ -3102,6 +3102,7 @@ pub(crate) fn parse_a1_range(range: &str) -> Option<(u32, u32, u32, u32)> {
 
 #[cfg(test)]
 mod unit_tests {
+    mod external_formulas;
     mod staged_readiness;
 
     use super::*;

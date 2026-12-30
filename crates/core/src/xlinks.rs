@@ -4126,7 +4126,15 @@ pub fn raw_formula_with_bindings(
     f: &str,
     picked: impl Fn(&str) -> Option<usize>,
 ) -> String {
-    map_books(f, |tok| match picked(tok).filter(|i| *i < wb.links.len()).or_else(|| resolve_book(wb, tok)) {
+    raw_formula_with_indices(f, |tok| {
+        picked(tok).filter(|i| *i < wb.links.len()).or_else(|| resolve_book(wb, tok))
+    })
+}
+
+/// Apply zero-based link slots staged by a batch without changing the workbook.
+/// Use the same quoting rules as the formula editor.
+pub fn raw_formula_with_indices(f: &str, resolve: impl Fn(&str) -> Option<usize>) -> String {
+    map_books(f, |tok| match resolve(tok) {
         Some(i) => (i + 1).to_string(),
         None => tok.to_string(),
     })

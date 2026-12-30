@@ -1,0 +1,5 @@
+app-bin ai_sandbox::host_ops::unit_tests::external_formulas::python_single_and_bulk_resolve_only_final_formulas_across_sheets
+app-bin ai_sandbox::host_ops::unit_tests::external_formulas::embedded_image_and_external_formula_commit_as_one_edit
+app-bin ai_sandbox::host_ops::unit_tests::external_formulas::protected_target_leaves_no_link_history_or_staged_style
+app-bin ai_sandbox::host_ops::unit_tests::external_formulas::shared_python_rejects_new_sources_and_reuses_an_existing_link
+app-bin ai_sandbox::host_ops::unit_tests::external_formulas::export_uses_the_new_files_own_link_table_without_reading_sources

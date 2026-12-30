@@ -175,6 +175,28 @@ mod tests {
     }
 
     #[test]
+    fn external_source_is_rebound_if_a_link_arrives_during_background_paste() {
+        let env = TestEnv::new("external-text-worker");
+        let mut app = app();
+        app.wb.path = Some(env.path("dst.xlsx"));
+        let table = text().replacen('5', "=[src.xlsx]Data!A1", 1);
+        app.clip_paste(false, Some(table));
+        assert!(app.clipboard.bg_paste.as_ref().is_some_and(|p| p.is_pending()));
+        assert!(app.wb.links.is_empty());
+        app.wb.links.push(sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "other.xlsx".into(),
+            ..Default::default()
+        });
+        settle(&mut app);
+        assert_eq!(app.wb.links.len(), 2, "{}", app.status);
+        assert_eq!(app.wb.links[0].target, "other.xlsx");
+        assert!(app.wb.links[1].target.ends_with("src.xlsx"));
+        assert_eq!(app.wb.sheet(0).formula_of(1, 0).unwrap().trim_start_matches('='), "[2]Data!A1");
+        assert_eq!(app.wb.sheet(0).value(ROWS, COLS - 1), Value::Number(7.));
+    }
+
+    #[test]
     fn a_change_while_the_worker_writes_keeps_its_pages_out() {
         let _env = TestEnv::new("land-stale");
         let mut app = app();

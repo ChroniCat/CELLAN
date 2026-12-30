@@ -2530,6 +2530,7 @@ impl SheetApp {
             return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
         }
 
+        let original_styles = self.wb.styles.clone();
         let mut writes = Vec::with_capacity(parsed.len());
         let mut pending_styles: std::collections::HashMap<(u32, u32), u16> =
             std::collections::HashMap::new();
@@ -2556,18 +2557,24 @@ impl SheetApp {
             }
         }
         let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
-        let outcome = match self.execute_cell_batch_tx_detailed(
+        let outcome = match self.execute_ai_formula_batch(
             intent,
-            Some("AI 写入".into()),
+            "AI 写入",
             (si, keys[0].0, keys[0].1),
             defer_recalc,
-            true,
         ) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                if outcome.entry_id == 0 {
+                    self.wb.styles = original_styles;
+                }
+                outcome
+            }
             Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                self.wb.styles = original_styles;
                 return Err(("写入被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
             }
             Err(err) => {
+                self.wb.styles = original_styles;
                 return Err(("写入失败".into(), json!({"ok": false, "error": err.message()})));
             }
         };
@@ -2704,6 +2711,7 @@ impl SheetApp {
                 return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
             }
         }
+        let original_styles = self.wb.styles.clone();
         if let (Some(fstr), Some((cell_sids, unique_sids))) =
             (prepared.fmt.as_ref(), prepared.style_sids.take())
         {
@@ -2733,18 +2741,24 @@ impl SheetApp {
             sheet: si,
             writes: prepared.writes,
         };
-        let outcome = match self.execute_cell_batch_tx_detailed(
+        let outcome = match self.execute_ai_formula_batch(
             intent,
-            Some("AI 填充公式".into()),
+            "AI 填充公式",
             (si, r1, c1),
             defer_recalc,
-            true,
         ) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                if outcome.entry_id == 0 {
+                    self.wb.styles = original_styles;
+                }
+                outcome
+            }
             Err(sheetcore::tx::TxError::CollabRejected | sheetcore::tx::TxError::WriteBlocked) => {
+                self.wb.styles = original_styles;
                 return Err(("填充被保护/锁定拒绝".into(), json!({"ok": false, "error": self.status})));
             }
             Err(err) => {
+                self.wb.styles = original_styles;
                 return Err(("填充公式失败".into(), json!({"ok": false, "error": err.message()})));
             }
         };

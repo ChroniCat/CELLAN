@@ -47,6 +47,9 @@ pub(crate) struct ClipText {
     size: (u32, u32),
     /// 整块都是纯文本，没有任何来源样式。
     pub(crate) plain: bool,
+    /// Unquoted formulas with a possible workbook qualifier. Keep ordinary
+    /// large text tables out of the link pass on the UI thread.
+    pub(super) external_candidates: Vec<(u32, u32)>,
     /// 目标表受保护且不许改格式。日期没有格式会显示成五位数字，这时保留原文。
     pub(super) formats_locked: bool,
 }
@@ -64,6 +67,31 @@ struct Entry {
 impl ClipText {
     pub(crate) fn plain() -> Self {
         Self { plain: true, ..Default::default() }
+    }
+
+    pub(crate) fn has_book_candidates(&self) -> bool {
+        !self.external_candidates.is_empty()
+    }
+
+    /// Resolve only formulas that survived the paste policy and the target
+    /// text format. This also handles a transposed or repeated source tile.
+    pub(crate) fn bind_landed_formula(
+        &self,
+        cell: &mut Cell,
+        session: Option<&mut super::cross_book::CrossBookPasteSession>,
+    ) {
+        if self.has_book_candidates()
+            && let Some(session) = session
+            && let Some(f) = cell.formula.as_mut()
+            && f.contains('[') && f.contains('!')
+        {
+            *f = if self.plain {
+                session.normalize_input_formula(f)
+            } else {
+                // Dense Office blocks already contain A1, unlike sparse XMLSS.
+                session.normalize_xmlss_formula(f)
+            }.into();
+        }
     }
 
     /// 解析一个外来字段。必须按行列顺序调用。

@@ -342,10 +342,38 @@ pub(super) struct CompoundCommitState {
     orig_sheet_id: u64,
     orig_undo_top: Option<u64>,
     orig_turn_view: Option<AiView>,
+    /// Exact suffix added by local formula commits, never the pre-existing links.
+    appended_books: Option<(usize, Vec<sheetcore::xlinks::ExternalBook>)>,
     /// Sheet shown when the patch last waited for a background job.
     suspended_sheet_id: Option<u64>,
 }
 
+impl CompoundCommitState {
+    fn record_appended_books(&mut self, app: &SheetApp, before: usize) {
+        if self.single_op || app.net.is_some() || app.doc.collab.room_lost || before >= app.wb.links.len() {
+            return;
+        }
+        let (start, owned) = self.appended_books.get_or_insert_with(|| (before, Vec::new()));
+        if *start + owned.len() == before {
+            owned.extend_from_slice(&app.wb.links[before..]);
+        }
+    }
+
+    fn rollback_books(&self, app: &SheetApp) -> Option<(usize, &[sheetcore::xlinks::ExternalBook])> {
+        let (start, owned) = self.appended_books.as_ref()?;
+        // An intervening edit can adopt an index while the patch is waiting.
+        // Never renumber other books, undo a refresh, or detach a live consumer.
+        if app.net.is_some() || app.doc.collab.room_lost
+            || app.undo.top_undo_id() != self.orig_undo_top
+            || app.wb.links.get(*start..) != Some(owned.as_slice())
+            || (self.suspended_sheet_id.is_some()
+                && sheetcore::xlinks::build_book_filters(&app.wb).iter().skip(*start).any(|f| f.any_ref))
+        {
+            return None;
+        }
+        Some((*start, owned))
+    }
+}
 
 fn eval_preview_is_self_contained(wb: &sheetcore::Workbook, si: usize, f: &str) -> bool {
     if f.is_empty() || !wb.names.is_empty() || f.contains('!') {
@@ -4311,6 +4339,7 @@ impl SheetApp {
                         }
                         Ok(Some(prepared)) => {
                             let op_cp = self.undo.checkpoint();
+                            let prior_books = self.wb.links.len();
                             match self.commit_prepared_fill_formula_range(prepared, true, true) {
                                 Err((_, err_json)) => {
                                     let msg = err_json["error"]
@@ -4323,6 +4352,7 @@ impl SheetApp {
                                 Ok((written, touched)) => {
                                     state.committed_undo_ids.extend(self.undo.ids_since(op_cp));
                                     self.fast_recalc_cells(&touched);
+                                    state.record_appended_books(self, prior_books);
                                     let count = written.keys.len();
                                     self.note_ai_written_cells(
                                         op_before_rev,
@@ -7382,7 +7412,7 @@ impl SheetApp {
         let focus = first_focus.unwrap_or((self.sheet_idx, self.sel.0, self.sel.1));
         // Only swap staged style table after EVERY sheet preflight succeeded.
         let prev_styles = std::mem::replace(&mut self.wb.styles, staged_styles);
-        let outcome = match self.commit_sheet_batches(prepared, label, focus) {
+        let outcome = match self.commit_ai_formula_batches(prepared, label, focus, false) {
             Ok(outcome) if outcome.entry_id != 0 => outcome,
             Ok(_) => {
                 self.wb.styles = prev_styles;
@@ -7876,6 +7906,7 @@ impl SheetApp {
             orig_sheet_id: self.wb.sheets.get(self.sheet_idx).map_or(0, |s| s.identity),
             orig_undo_top: self.undo.top_undo_id(),
             orig_turn_view: self.ai.runtime_turn_view,
+            appended_books: None,
             suspended_sheet_id: None,
         };
         // Only the synchronous local part can restore a previous redo
@@ -7918,10 +7949,12 @@ impl SheetApp {
             let op_before_rev = self.ai_calc_revision();
             let op_cp = self.undo.checkpoint();
             let op = state.patch.ops[op_idx].clone();
+            let prior_books = self.wb.links.len();
             match &op {
                 PatchOp::SetCells { .. } => {
                     match self.commit_patch_set_cells_atomic(&[&op], "AI 写入") {
                         Ok((n, counts, writtens)) => {
+                            state.record_appended_books(self, prior_books);
                             state.stats.cells_written = state.stats.cells_written.saturating_add(n);
                             for w in &writtens {
                                 self.note_ai_written_cells(op_before_rev, w.sheet_id, &w.keys);
@@ -7973,6 +8006,7 @@ impl SheetApp {
                     }
                     match self.tool_fill_formula_range(&spec.arguments, false) {
                         Ok((written, _)) => {
+                            state.record_appended_books(self, prior_books);
                             let count = written.keys.len();
                             state.stats.cells_written =
                                 state.stats.cells_written.saturating_add(count);
@@ -9044,6 +9078,18 @@ impl SheetApp {
             state.committed_undo_ids.clone()
         };
         if same_doc && remaining.is_empty() {
+            if !state.committed_undo_ids.is_empty()
+                && let Some((start, owned)) = state.rollback_books(self)
+            {
+                self.wb.links.truncate(start);
+                for book in owned {
+                    let key = (self.doc_uid, book.index);
+                    self.app.xlink_tab_uids.remove(&key);
+                    self.app.xlink_tab_gens.remove(&key);
+                    self.app.xlink_resolved.remove(&key);
+                    self.app.xlink_stamps.remove(&key);
+                }
+            }
             if state.suspended_sheet_id.is_none() {
                 self.undo
                     .local_redo_attempt_reverted(&state.committed_undo_ids);
@@ -11540,6 +11586,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_compound_patch_discards_only_its_new_external_books() {
+        let env = crate::test_env::TestEnv::new("external-compound-rollback");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.ai.cfg.execution_mode = AiExecutionMode::Turbo;
+        app.wb.path = Some(env.path("dst.xlsx"));
+        app.wb.links.push(sheetcore::xlinks::ExternalBook {
+            index: 1,
+            target: "keep.xlsx".into(),
+            ..Default::default()
+        });
+        let uid = app.doc_uid;
+        app.app.xlink_resolved.insert((uid, 1), Some(env.path("keep.xlsx")));
+        let before = app.wb.capture_external_links();
+        let resolved = app.app.xlink_resolved.clone();
+        let bindings = app.app.xlink_tab_uids.clone();
+        let dirty = app.wb.dirty;
+        let depth = app.undo.depth();
+        let harness = RuntimeToolHarness::attach(&mut app, &ctx);
+        let result = harness.run_tool(
+            &mut app,
+            &ctx,
+            "external_compound_rollback",
+            "apply_workbook_patch",
+            json!({"summary":"写入外部公式后重命名不存在的工作表","ops":[
+                {"op":"set_cells","edits":[
+                    {"cell":"A1","formula":"=[src.xlsx]Data!A1"},
+                    {"cell":"A2","formula":"=[keep.xlsx]Data!A1"}
+                ]},
+                {"op":"manage_sheet","action":"rename","name":"NoSuchSheet","new_name":"Renamed"}
+            ]}),
+        );
+        assert!(!result.ok && result.output.to_string().contains("已自动回滚"), "{:?}", result.output);
+        assert!(app.wb.sheet(0).get(0, 0).is_none());
+        assert!(app.wb.sheet(0).get(1, 0).is_none());
+        assert_eq!(app.wb.capture_external_links(), before);
+        assert_eq!(app.app.xlink_resolved, resolved);
+        assert_eq!(app.app.xlink_tab_uids, bindings);
+        assert_eq!(app.wb.dirty, dirty);
+        assert_eq!(app.undo.depth(), depth);
+    }
+
+    #[test]
     fn wave3_compound_patch_rejects_mixed_room_async_ops_and_rolls_back_partial_failure() {
         let env = crate::test_env::TestEnv::new("wave3_compound_patch_safety");
         let ctx = egui::Context::default();
@@ -13497,6 +13586,7 @@ mod tests {
                         orig_sheet_id,
                         orig_undo_top: orig_top,
                         orig_turn_view: app.ai.runtime_turn_view,
+                        appended_books: None,
                         suspended_sheet_id: None,
                     }),
                     cancel: CancelToken::new(),
@@ -13587,6 +13677,7 @@ mod tests {
                         orig_sheet_id,
                         orig_undo_top: None,
                         orig_turn_view: app.ai.runtime_turn_view,
+                        appended_books: None,
                         suspended_sheet_id: None,
                     }),
                     cancel: CancelToken::new(),
@@ -14761,3 +14852,7 @@ fn m309_compound_first_undo_conflict_preserves_the_entire_group() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "external_input_tests.rs"]
+mod external_input_tests;

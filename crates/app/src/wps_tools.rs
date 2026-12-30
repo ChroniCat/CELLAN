@@ -3181,7 +3181,15 @@ impl SheetApp {
         }
         let change_runs = lp.before_runs.has_runs()
             || lp.declarations.touches_runs(self.wb.sheet(si), &affected, matches!(mode, 0 | 4 | 6 | 7 | 8));
-        let room_original = self.room_paste_original(change_cf || change_dv || change_runs || groups.is_some());
+        // Changing "values" to "formulas" or transpose can introduce a new
+        // workbook reference that did not exist at the first paste.
+        let mut sources = (lp.text.has_book_candidates() && !matches!(mode, 1 | 3 | 5 | 6 | 9))
+            .then(|| self.cross_book_session_for_xmlss());
+        let room_original = self.room_paste_original(
+            change_cf || change_dv || change_runs || groups.is_some() || sources.is_some(),
+        );
+        let prior_links = sources.as_ref()
+            .map(|_| (self.wb.capture_external_links(), self.only_shared_cell_edits()));
         let before_sheet = (change_cf || change_dv || groups.is_some() || room_original.is_some()).then(|| self.wb.sheet(si).clone());
         let txn = self.txn_begin(&affected);
         let mut undo_runs = crate::clipboard::PasteRunHistory::capture(&self.wb,txn.iter());
@@ -3230,6 +3238,7 @@ impl SheetApp {
                         let base = self.wb.sheet(si).style_of(rr, cc);
                         text_style = lp.text.land((src_i, src_j), &mut input, base, &mut self.wb.styles);
                     }
+                    lp.text.bind_landed_formula(&mut input, sources.as_mut());
                     let sh = self.wb.sheet_mut(si);
                     if !sh.is_redundant_spill_clear(rr, cc, &input) {
                         let declared = if transpose { lp.declarations.at(j, i) } else { lp.declarations.at(i, j) };
@@ -3318,7 +3327,7 @@ impl SheetApp {
                 lp.before_runs = before_runs;
                 lp.before_declarations = before_declarations;
                 lp.popup_open = false;
-                if !self.submit_room_paste_with_badge(original, false, false, Some(lp)) {
+                if !self.submit_room_paste_with_sources(original, false, Some(lp), [], sources) {
                     self.editor.last_paste = previous_badge;
                 }
                 return;
@@ -3330,6 +3339,11 @@ impl SheetApp {
             };
             self.commit_cow_batch_tx("更改粘贴方式",si,&before,(si,r0,c0),recalc,true);
         } else { undo_runs.record(self,"更改粘贴方式",deltas); }
+        if self.undo.top_undo_id() != undo_id_before
+            && let (Some(session), Some((before, shared))) = (sources, prior_links)
+        {
+            self.commit_cross_book_links(session, before, shared);
+        }
         // An array option already returned through the room transaction, or
         // committed locally with full recalculation. It needs no second pass.
         if groups.is_none() && self.undo.top_undo_id() != undo_id_before && !touched.is_empty() {

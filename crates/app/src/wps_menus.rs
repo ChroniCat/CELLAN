@@ -2553,7 +2553,7 @@ impl SheetApp {
                 deferred_remap
                     .as_ref()
                     .and_then(|range| self.cross_book_session_for_deferred(range))
-                    .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+                    .or_else(|| (xmlss_formulas || clip_text.has_book_candidates()).then(|| self.cross_book_session_for_xmlss()))
             } else {
                 None
             };
@@ -2757,7 +2757,11 @@ impl SheetApp {
             && mode != PasteMode::Formats
             && deferred_remap.as_ref().is_some_and(|range| !range.cell_images().is_empty());
         let room_original = self.room_paste_original(
-            carry_cf || carry_dv || carry_runs || change_widths || carries_cell_images,
+            carry_cf || carry_dv || carry_runs || change_widths || carries_cell_images
+                || (!values_only_rich && mode != PasteMode::Formats
+                    && (clip_text.has_book_candidates() || xmlss_formulas || deferred_remap.is_some())
+                    && matrix.iter().flatten().any(|(cell, _)| cell.formula.as_deref()
+                        .is_some_and(|f| f.contains('!')))),
         );
         self.wb.styles = paste_styles;
         let before_rules = (carry_cf || carry_dv || change_widths).then(|| self.wb.sheet(si).clone());
@@ -2769,7 +2773,7 @@ impl SheetApp {
             deferred_remap
                 .as_ref()
                 .and_then(|range| self.cross_book_session_for_deferred(range))
-                .or_else(|| xmlss_formulas.then(|| self.cross_book_session_for_xmlss()))
+                .or_else(|| (xmlss_formulas || clip_text.has_book_candidates()).then(|| self.cross_book_session_for_xmlss()))
         } else {
             None
         };
@@ -2850,6 +2854,9 @@ impl SheetApp {
                 if write_cell && (clip_text.plain || new_style_id.is_none()) {
                     new_style_id = clip_text.land((i, j), &mut cell, dst_sid, &mut self.wb.styles);
                 }
+                if write_cell {
+                    clip_text.bind_landed_formula(&mut cell, cross_book.as_mut());
+                }
                 if write_cell && self.wb.sheet(si).is_redundant_spill_clear(r, c, &cell) {
                     write_cell = false;
                 }
@@ -2918,10 +2925,7 @@ impl SheetApp {
         });
         let img_stage = cross_book.as_ref().and_then(|cb| self.stage_cross_book_cell_images(cb));
         if let Some(original) = room_original {
-            let submitted = self.submit_room_paste_with_badge(original, false, false, badge);
-            if submitted && let Some(cb) = cross_book {
-                self.commit_cross_book_links(cb, before_links, was_shared_links);
-            }
+            self.submit_room_paste_with_sources(original, false, badge, [], cross_book);
             return;
         }
         let undo_id_before = self.undo.top_undo_id();

@@ -1,0 +1,9 @@
+app-bin ai_agent::turn::external_input_tests::external_text_paste_registers_one_source_and_preserves_literals
+app-bin ai_agent::turn::external_input_tests::ai_set_cells_and_fill_register_only_committed_external_formulas
+core-lib external::tests::csv_external_formula_text_is_never_executed
+app-bin ai_agent::turn::external_input_tests::overwritten_or_rejected_input_does_not_register_a_book
+app-bin ai_agent::turn::external_input_tests::shared_external_paste_carries_source_and_formula_together
+app-bin ai_agent::turn::external_input_tests::an_open_namesake_does_not_rebind_a_registered_book
+app-bin ai_agent::turn::external_input_tests::scattered_text_paste_resolves_only_the_formula_destinations
+app-bin clipboard::landing::tests::external_source_is_rebound_if_a_link_arrives_during_background_paste
+app-bin ai_agent::turn::tests::failed_compound_patch_discards_only_its_new_external_books

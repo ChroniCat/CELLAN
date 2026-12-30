@@ -566,10 +566,16 @@ impl LinkStager {
             .cloned();
         let tab_uid = matched_tab.as_ref().map(|t| t.doc_uid);
         let tab_path = matched_tab.as_ref().and_then(|t| t.path.as_deref());
-        let existing = self
-            .find_existing_dst_link(tab_uid, tab_path, "")
-            .or_else(|| resolve_link_in_slice(&self.links, trimmed));
-        if let Some(li) = existing {
+        // A file name alone must not rebind an existing index to a parked
+        // workbook with the same name in another folder. Only attach a tab
+        // when its identity or path matches the registered source.
+        let exact = self.find_existing_dst_link(tab_uid, tab_path, "");
+        if let Some(li) = resolve_link_in_slice(&self.links, trimmed)
+            && exact != Some(li)
+        {
+            return CrossBookQualifierTarget::ExternalIndex(self.links[li].index);
+        }
+        if let Some(li) = exact {
             let idx = self.links[li].index;
             if let Some(ref tab) = matched_tab {
                 self.dst_tab_uids.insert(idx, tab.doc_uid);
@@ -1134,6 +1140,30 @@ impl CrossBookPasteSession {
         )
     }
 
+    /// User-entered A1 text keeps the editor's spelling. File paths and
+    /// self-references need the full qualifier rewrite, including the sheet.
+    pub(crate) fn normalize_input_formula(&mut self, formula: &str) -> String {
+        if formula.contains('\\') || formula.contains("/[") {
+            return self.normalize_xmlss_formula(formula);
+        }
+        let books = sheetcore::xlinks::books_in_formula(formula);
+        if books.iter().any(|name| {
+            name.contains('/') || self.stager.is_destination_book(None, None, name.trim())
+        }) {
+            return self.normalize_xmlss_formula(formula);
+        }
+        let bindings: Vec<_> = books.into_iter().filter_map(|name| {
+            match self.stager.map_xmlss_book_token(&name) {
+                CrossBookQualifierTarget::ExternalIndex(i) => Some((name, i - 1)),
+                _ => None,
+            }
+        }).collect();
+        sheetcore::xlinks::raw_formula_with_indices(formula, |tok| {
+            bindings.iter().find(|(name, _)| sheetcore::path_norm::eq_nfc_case_insensitive(name, tok))
+                .map(|(_, index)| *index)
+        })
+    }
+
     /// Normalize an A1 formula converted from XMLSS `ss:Formula`.
     pub(crate) fn normalize_xmlss_formula(&mut self, formula: &str) -> String {
         if !formula.as_bytes().contains(&b'!') || !sheetcore::xlinks::is_external_formula(formula) {
@@ -1149,6 +1179,10 @@ impl CrossBookPasteSession {
             },
             |_| false,
         )
+    }
+
+    pub(crate) fn adds_books(&self, previous: usize) -> bool {
+        self.stager.links.len() > previous
     }
 
     pub(crate) fn has_staged_links(&self) -> bool {

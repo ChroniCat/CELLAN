@@ -81,6 +81,8 @@ pub(crate) struct PreparedEdit {
     /// The same writes already carried out on a copy. Only [`SheetApp::commit_selection_plan`]
     /// fills this, having checked that the live sheet is still what the copy was made from.
     executed: Option<ExecutedBatch>,
+    /// These formulas originate outside the workbook and may name a file.
+    resolve_external_books: bool,
 }
 
 /// A large batch a worker carried out on a snapshot, see [`WorkbookTx::prepare_batch_on_copy`].
@@ -3495,6 +3497,7 @@ impl SheetApp {
             rich_updates: Vec::new(),
             more: Vec::new(),
             executed: None,
+            resolve_external_books: false,
         })
     }
 
@@ -3986,23 +3989,36 @@ impl SheetApp {
         self.run_selection_plan("去除首尾空格", plan, SelectionReport::Trim);
     }
 
+    fn prepare_sandbox_image_sources(
+        &mut self,
+        batches: &mut [PreparedEdit],
+    ) -> Result<Option<crate::clipboard::cross_book::CrossBookPasteSession>, String> {
+        for batch in batches.iter() {
+            batch.guard.verify(self).map_err(|e| e.message().to_owned())?;
+        }
+        self.resolve_ai_formula_sources(batches.iter_mut().map(|batch| &mut batch.intent))
+            .map_err(|_| self.status.clone())
+    }
+
     /// Apply the final DISPIMG formulas, original inputs, styles and gallery additions
     /// as one edit. All gates are verified before the first write, including other sheets.
     pub(crate) fn commit_sandbox_image_batches(
         &mut self,
-        batches: Vec<PreparedEdit>,
+        mut batches: Vec<PreparedEdit>,
         images: sheetcore::cell_images::Assets,
     ) -> Result<bool, String> {
         let Some(first) = batches.first().map(|batch| &batch.intent) else { return Ok(false) };
         let Some(write) = first.writes.first() else { return Ok(false) };
         let focus = (first.sheet, write.row, write.col);
-        for batch in &batches {
-            batch.guard.verify(self).map_err(|e| e.message().to_owned())?;
-        }
+        let sources = self.prepare_sandbox_image_sources(&mut batches)?
+            .map(|s| (s, self.wb.capture_external_links(), self.only_shared_cell_edits()));
         let (commit, added) = self.wb.apply_cell_image_batches(
             batches.into_iter().map(|b| b.intent).collect(), images, focus,
         ).map_err(|e| e.message().to_owned())?;
         if commit.is_noop() { return Ok(false); }
+        if let Some((session, before, shared)) = sources {
+            self.commit_cross_book_links(session, before, shared);
+        }
         let outcome = self.finalize_local_commit(commit, LocalCommitOptions::local_only());
         self.undo.attach_added_images(outcome.entry_id, added);
         Ok(true)
@@ -4270,7 +4286,7 @@ impl SheetApp {
     /// a standalone DISPIMG formula before peers have the matching image bytes.
     pub(crate) fn submit_sandbox_image_batches(
         &mut self,
-        batches: Vec<PreparedEdit>,
+        mut batches: Vec<PreparedEdit>,
         images: sheetcore::cell_images::Assets,
         destination: usize,
         styles: sheetcore::style::StyleTable,
@@ -4282,9 +4298,9 @@ impl SheetApp {
         {
             return Err("请等待协作连接和之前的编辑确认后再插入图片".into());
         }
-        for batch in &batches {
-            batch.guard.verify(self).map_err(|e| e.message().to_owned())?;
-        }
+        // Room patches may reuse a registered index, but cannot publish new
+        // sources. The resolver rejects new ones before anything is queued.
+        self.prepare_sandbox_image_sources(&mut batches)?;
         let patch = self.wb.prepare_cell_image_paste(
             batches.into_iter().map(|b| b.intent).collect(), images, destination, styles, widths,
         ).map_err(|e| e.message().to_owned())?;
@@ -4306,8 +4322,11 @@ impl SheetApp {
         let intent = &batch.intent;
         let Some(first) = intent.writes.first() else { return Ok(None) };
         let focus = (intent.sheet, first.row, first.col);
-        let result = self.commit_prepared_cell_batch_tx(batch, Some(label.into()), focus, false, true)
-            .map_err(|err| err.message().to_owned())?;
+        let result = self.commit_ai_formula_batches(batch, label, focus, false)
+            .map_err(|err| match err {
+                TxError::CollabRejected if !self.status.is_empty() => self.status.clone(),
+                _ => err.message().to_owned(),
+            })?;
         Ok((result.entry_id > 0).then_some(result.entry_id))
     }
 
@@ -4467,6 +4486,72 @@ impl SheetApp {
         }
     }
 
+    /// Resolve final, preflighted writes against one shared set of source indices.
+    /// Publication waits for the cell or embedded-image transaction to succeed.
+    fn resolve_ai_formula_sources<'a>(
+        &mut self,
+        intents: impl IntoIterator<Item = &'a mut CellBatchIntent>,
+    ) -> Result<Option<crate::clipboard::cross_book::CrossBookPasteSession>, TxError> {
+        let mut sources = None;
+        for intent in intents {
+            // Keep the original write sequence: intermediate values may strip
+            // rich runs even if the final text matches the initial text. Only
+            // the last content write at each address can require a source.
+            let mut pending = std::collections::HashMap::new();
+            for (i, write) in intent.writes.iter().enumerate() {
+                let Some(cell) = &write.cell else { continue };
+                let at = (write.row, write.col);
+                if cell.formula.as_deref().is_some_and(|f| f.contains('[') && f.contains('!')) {
+                    pending.insert(at, i);
+                } else if !pending.is_empty() {
+                    pending.remove(&at);
+                }
+            }
+            if pending.is_empty() { continue; }
+            let session = sources.get_or_insert_with(|| self.cross_book_session_for_xmlss());
+            for (i, write) in intent.writes.iter_mut().enumerate() {
+                if pending.get(&(write.row, write.col)) == Some(&i)
+                    && let Some(formula) = write.cell.as_mut().and_then(|c| c.formula.as_mut())
+                {
+                    *formula = session.normalize_input_formula(formula).into();
+                }
+            }
+        }
+        let sources = sources.filter(|s| s.has_staged_links());
+        if let Some(source) = &sources
+            && (self.net.is_some() || self.doc.collab.room_lost)
+            && source.adds_books(self.wb.links.len())
+        {
+            // The synchronous AI receipt cannot attest to a pending room
+            // paste. Never publish a numbered reference before its book.
+            self.status = "共享工作簿中请先通过粘贴或直接输入登记外部链接，再让 AI 写入公式。".into();
+            return Err(TxError::CollabRejected);
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn commit_ai_formula_batches(
+        &mut self,
+        mut batch: PreparedEdit,
+        label: &str,
+        focus: (usize, u32, u32),
+        defer_recalc: bool,
+    ) -> Result<TxBatchOutcome, TxError> {
+        batch.resolve_external_books = true;
+        self.commit_prepared_cell_batch_tx(batch, Some(label.into()), focus, defer_recalc, true)
+    }
+
+    pub(crate) fn execute_ai_formula_batch(
+        &mut self,
+        intent: CellBatchIntent,
+        label: &str,
+        focus: (usize, u32, u32),
+        defer_recalc: bool,
+    ) -> Result<TxBatchOutcome, TxError> {
+        let prepared = self.prepare_cell_batch_tx(intent, label, None)?;
+        self.commit_ai_formula_batches(prepared, label, focus, defer_recalc)
+    }
+
     /// Consume exactly the writes admitted on this UI turn. Earlier batches may
     /// already have started a background recalc, so do not repeat dynamic gates.
     fn commit_prepared_cell_batch_tx(
@@ -4481,6 +4566,15 @@ impl SheetApp {
         for (guard, _) in &batch.more {
             guard.verify(self)?;
         }
+        let mut batch = batch;
+        let sources = if batch.resolve_external_books {
+            self.resolve_ai_formula_sources(
+                std::iter::once(&mut batch.intent).chain(batch.more.iter_mut().map(|(_, b)| b)),
+            )?
+        } else {
+            None
+        };
+        let sources = sources.map(|s| (s, self.wb.capture_external_links(), self.only_shared_cell_edits()));
         let rich_covered: Vec<_> = std::iter::once(&batch.intent)
             .chain(batch.more.iter().map(|(_, intent)| intent))
             .map(|intent| {
@@ -4533,6 +4627,9 @@ impl SheetApp {
             .with_delivery(delivery);
         // Freeing the old cells takes long, and this holds on to them until here.
         crate::recalc_sched::dispose_large_value(leftovers);
+        if !commit.is_noop() && let Some((session, before, shared)) = sources {
+            self.commit_cross_book_links(session, before, shared);
+        }
         let outcome = self.finalize_local_commit(
             commit,
             LocalCommitOptions {

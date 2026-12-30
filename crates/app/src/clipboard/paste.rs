@@ -747,6 +747,17 @@ impl SheetApp {
             return;
         }
         self.lock_clip_text_formats(&mut clip_text);
+        if values_only {
+            // TSV has no cached value for a workbook reference. Keep the
+            // original field as text without establishing a data source.
+            for &(i, j) in &clip_text.external_candidates {
+                if let Some((cell, _)) = rows.get_mut(i as usize).and_then(|row| row.get_mut(j as usize))
+                    && cell.formula.as_deref().is_some_and(sheetcore::xlinks::is_external_formula)
+                {
+                    cell.formula = None;
+                }
+            }
+        }
         if !self.doc.view.extra_sel.is_empty() {
             self.clip_paste_tsv_multi(&rows, &clip_text, values_only);
             return;
@@ -1623,6 +1634,32 @@ impl SheetApp {
             self.status = "不能粘贴覆盖数据透视表区域".into();
             return;
         }
+        // Plain text formulas have no source workbook. Resolve their book names
+        // only at the destination, where @ cells are known to remain literal.
+        let mut links_changed_during_write = false;
+        if tsv_paste && !values_only {
+            for &(i, j) in &clip_text.external_candidates {
+                let Some((cell, _)) = rows.get_mut(i as usize).and_then(|row| row.get_mut(j as usize)) else {
+                    continue;
+                };
+                // A worker may have prepared a numbered formula before another
+                // link was registered. Rebind from the original TSV field.
+                let (Some(previous), sheetcore::Value::Text(raw)) = (cell.formula.as_deref(), &cell.value) else {
+                    continue;
+                };
+                let sid = self.wb.sheet(si).style_of(final_mapped_rows.at(i), c + j);
+                let resolved = if self.wb.styles.get(sid).format.trim() == "@" {
+                    raw.to_string()
+                } else {
+                    let session = cross_book.get_or_insert_with(|| self.cross_book_session_for_xmlss());
+                    session.normalize_input_formula(raw)
+                };
+                if previous != resolved {
+                    cell.formula = Some(resolved.into());
+                    links_changed_during_write = true;
+                }
+            }
+        }
         let plan = CellTransferPlan::new(
             policy,
             src_sheet_opt,
@@ -1806,7 +1843,8 @@ impl SheetApp {
                 let mapping = mapped.as_ref().map(super::PasteRows::as_mapped);
                 match landed {
                     Some(mut landed)
-                        if landed.fits(sh, &styles, &target, mapping, clip_text.formats_locked) =>
+                        if !links_changed_during_write
+                            && landed.fits(sh, &styles, &target, mapping, clip_text.formats_locked) =>
                     {
                         changes = landed.cells.install(sh, &mut styles);
                         crate::recalc_sched::dispose_large_value(landed);
@@ -2285,6 +2323,18 @@ impl SheetApp {
         {
             if carry_cf && let Some(rules) = &mut last_rules {
                 rules.expected = std::sync::Arc::new(self.wb.sheet(si).cf.clone());
+            }
+            if values_only && clip_text.has_book_candidates() {
+                // The first write kept the TSV field literal. Keep the source
+                // formula in the badge so a later option can resolve it.
+                for &(i, j) in &clip_text.external_candidates {
+                    if let Some((cell, _)) = rows.get_mut(i as usize).and_then(|row| row.get_mut(j as usize))
+                        && let sheetcore::Value::Text(raw) = &cell.value
+                        && sheetcore::xlinks::is_external_formula(raw)
+                    {
+                        cell.formula = Some(std::sync::Arc::clone(raw));
+                    }
+                }
             }
             if values_only && use_internal && let Some(clip) = &self.clipboard.clip {
                 // Retain the source styles and formulas for later paste-option switches.
@@ -3466,7 +3516,9 @@ impl SheetApp {
             comments_only_threads: None,
             src_col_widths: &[],
         };
-        self.paste_multi_selection_exec(source, None, "粘贴", "已粘贴到", "Pasted");
+        let sources = (!values_only && !text.external_candidates.is_empty())
+            .then(|| self.cross_book_session_for_xmlss());
+        self.paste_multi_selection_exec(source, sources, "粘贴", "已粘贴到", "Pasted");
     }
 
     pub(super) fn paste_merge_edit(
@@ -3577,6 +3629,9 @@ impl SheetApp {
         let mut clip_text = super::text::ClipText::plain();
         let mut cell_of = |at: (usize, usize), field: &str, quoted: bool| {
             let formula = !quoted && field.starts_with('=');
+            if formula && field.contains('[') && field.contains('!') {
+                clip_text.external_candidates.push((at.0 as u32, at.1 as u32));
+            }
             let value = if quoted || formula {
                 sheetcore::model::Value::Text(field.into())
             } else {

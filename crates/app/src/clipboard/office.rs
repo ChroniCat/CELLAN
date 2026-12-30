@@ -466,7 +466,10 @@ impl SheetApp {
             let Ok(edit) = self.paste_array_edit(si, &written, &cleared) else { return true };
             edit
         };
-        let room_original = self.room_paste_original(change_runs || array_edit.is_some());
+        let has_sources = block.rows.iter().flatten().any(|c| {
+            c.formula.as_deref().is_some_and(sheetcore::xlinks::is_external_formula)
+        });
+        let room_original = self.room_paste_original(change_runs || array_edit.is_some() || has_sources);
         let before_cow = (use_cow || array_edit.is_some()).then(|| self.wb.sheet(si).clone());
         let mut added_merges: Vec<(u32, u32, u32, u32)> = Vec::new();
         if let Some(edit) = &merge_edit {
@@ -520,17 +523,7 @@ impl SheetApp {
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
         let mut xmlss_links = self.cross_book_session_for_xmlss();
-        let normalized_block = block
-            .rows
-            .iter()
-            .any(|row| {
-                row.iter().any(|c| {
-                    c.formula
-                        .as_deref()
-                        .is_some_and(sheetcore::xlinks::is_external_formula)
-                })
-            })
-            .then(|| {
+        let normalized_block = has_sources.then(|| {
                 let mut cloned = block.clone();
                 for row in &mut cloned.rows {
                     for c in row {
@@ -612,10 +605,7 @@ impl SheetApp {
             self.wb.apply_array_edits(std::slice::from_ref(edit));
         }
         if let Some(original) = room_original {
-            let submitted = self.submit_room_paste(original, false, false);
-            if submitted {
-                self.commit_cross_book_links(xmlss_links, before_links, was_shared_links);
-            }
+            self.submit_room_paste_with_sources(original, false, None, [], Some(xmlss_links));
             return true;
         }
         // Constants are precedents too. Replacing a formula also removes its old edges.
@@ -871,6 +861,9 @@ impl SheetApp {
                         let (val, suggested) = cell.clip_value("", date_sys);
                         if let Some(format) = &suggested {
                             sid = styles.derive_format(sid, format).unwrap_or(sid);
+                        }
+                        if cell.formula.as_deref().is_some_and(sheetcore::xlinks::is_external_formula) {
+                            clip_text.external_candidates.push((grid.len() as u32, out_row.len() as u32));
                         }
                         if cell.kind == 5 {
                             // 只粘贴数值时不带来源样式，要按目标格重新落格。
