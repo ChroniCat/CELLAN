@@ -3940,8 +3940,7 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
         let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
         let cells = crate::sparse::read_link_values_from_zip(
             zip,
-            date_system,
-            part,
+            crate::sparse::LinkSheet { part, date_system },
             &include,
             max_wanted_row,
             &mut shared_ss,

@@ -425,20 +425,32 @@ fn escaped_text(s: &str) -> Option<Value> {
     s.contains("_x").then(|| Value::Text(crate::xlsx::sheets::office_cell_text(s)))
 }
 
+/// A standalone worksheet part has no workbook epoch. A workbook caller supplies its own.
+pub(crate) struct LinkSheet<'a> {
+    pub part: &'a str,
+    pub date_system: DateSystem,
+}
+
+impl<'a> From<&'a str> for LinkSheet<'a> {
+    fn from(part: &'a str) -> Self {
+        Self { part, date_system: DateSystem::D1900 }
+    }
+}
+
 /// Stream-scan a single worksheet part from an already-open `ZipArchive` for external link values:
 /// - Never opens the ZIP again or allocates a whole-sheet XML `String`.
 /// - Lazily loads `xl/sharedStrings.xml` ONLY if at least one wanted cell has `t="s"`.
 /// - Stops scanning immediately once `row > max_wanted_row` (skipping trailing rows & sheet tail XML).
 /// - Yields the values an open workbook has: ISO dates as serials in the source's `date_system`,
 ///   and `_xHHHH_` escapes decoded once.
-pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
+pub(crate) fn read_link_values_from_zip<'a, R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
-    date_system: DateSystem,
-    part: &str,
+    sheet: impl Into<LinkSheet<'a>>,
     include: &dyn Fn(u32, u32) -> bool,
     max_wanted_row: Option<u32>,
     shared_ss: &mut Option<Vec<String>>,
 ) -> Result<Vec<((u32, u32), Value)>> {
+    let LinkSheet { part, date_system } = sheet.into();
     let mut out: Vec<((u32, u32), Value)> = Vec::new();
     let mut pending_sst: Vec<(u32, u32, usize)> = Vec::new();
     let mut pool = crate::model::StringPool::with_capacity(256);
@@ -1147,7 +1159,6 @@ mod tests {
         let mut ss_cache: Option<Vec<String>> = None;
         let out = read_link_values_from_zip(
             &mut zip,
-            DateSystem::D1900,
             "xl/worksheets/sheet1.xml",
             &|_, _| true,
             Some(5),
