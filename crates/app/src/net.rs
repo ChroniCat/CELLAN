@@ -23,7 +23,7 @@ mod net_cursor;
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
     ATOMIC_XLINKS_NEEDS_UPGRADE, AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
-    BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
+    BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PIVOT_DYNAMIC_NEEDS_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
 use cell_shift::{
@@ -11190,6 +11190,18 @@ impl Net {
             self.protocol_negotiation().is_some_and(|n| {
                 n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT
             })
+        }
+    }
+    pub(crate) fn supports_pivot_dynamic(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_pivot_dynamic())
+            })
+        } else {
+            self.supports_pivot_sync()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_PIVOT_DYNAMIC
+                })
         }
     }
     pub(crate) fn supports_atomic_xlinks(&self) -> bool {

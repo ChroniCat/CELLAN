@@ -2816,6 +2816,13 @@ pub(crate) fn toggle_detail(host: &mut impl StructuralOpsHost, hide: bool) {
                     }
                 }
             }
+            if hide
+                && !out.is_empty()
+                && sh.hidden_cols.len().saturating_add(out.len()) >= MAX_COLS as usize
+            {
+                *ctx.status = "工作表至少要保留一列可见".into();
+                return;
+            }
             if ctx.net.is_some() && out.len() > 100_000 {
                 *ctx.status = "协作模式下单次最多更改 100,000 项，请分组收展".into();
                 return;
@@ -6382,6 +6389,19 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
             let rules_ok = rules
                 .iter()
                 .all(|r| ctx.wb.sheets.get(r.sheet).is_some_and(|sh| r.matches(sh)));
+            if (edit
+                .deltas
+                .iter()
+                .any(|d| d.dynamic.is_some_and(|(a, b)| a || b))
+                || edit
+                    .inserted_sheets
+                    .iter()
+                    .any(|(_, sh)| !sh.dynamic_formula_declarations().is_empty()))
+                && crate::collab_session::drops_pivot_dynamic(ctx.net, ctx.collab.room_lost)
+            {
+                *ctx.status = crate::net::PIVOT_DYNAMIC_NEEDS_UPGRADE.into();
+                return false;
+            }
             if !rules.is_empty()
                 && crate::collab_session::drops_moved_rules(ctx.net, ctx.collab.room_lost)
             {

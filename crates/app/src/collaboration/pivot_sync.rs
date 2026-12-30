@@ -1136,6 +1136,11 @@ impl SheetApp {
         }
 
         self.check_pivot_targets(&patch)?;
+        if !patch.declarations_match(&self.wb) {
+            return Err(
+                "动态数组公式已更改或成员版本过旧，已保留当前内容。请更新并同步后重试".into(),
+            );
+        }
         if !patch.moved_rules_match(&self.wb) {
             return Err("条件格式、数据验证或计算列已由其他成员更新，已自动同步最新状态".into());
         }
@@ -1592,6 +1597,14 @@ impl SheetApp {
             self.doc.collab.shift_intro.replay_pivot_queue.clear();
             self.release_held_replay();
             self.status = "断线期间工作表列表已变化，部分离线透视表改动已跳过".into();
+            return;
+        }
+        if !restoring && entry.patch.needs_pivot_dynamic() && !net.supports_pivot_dynamic() {
+            self.doc.collab.shift_intro.replay_pivot_queue.clear();
+            self.release_held_replay();
+            let reason = net::PIVOT_DYNAMIC_NEEDS_UPGRADE;
+            self.set_notice(pivot_refused_notice(self.doc_uid, reason));
+            self.status = reason.into();
             return;
         }
         if restoring || !net.supports_pivot_sync() {

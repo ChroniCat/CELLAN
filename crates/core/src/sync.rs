@@ -2060,6 +2060,8 @@ pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 14;
 
 /// ConditionalPaste carrying the external book list and its formula consumers.
 pub const PROTOCOL_GEN_ATOMIC_XLINKS: u16 = 15;
+/// PivotSyncPatch preserves explicit dynamic declarations, including on undo.
+pub const PROTOCOL_GEN_PIVOT_DYNAMIC: u16 = 15;
 
 /// 保证支持 255 Unicode 字符表格/保护区名称快照校验（`overlay_unicode_labels`）的最低协议代际。
 pub const PROTOCOL_GEN_OVERLAY_UNICODE_LABELS: u16 = 3;
@@ -2787,6 +2789,13 @@ impl ProtocolCapabilities {
     pub const fn supports_extended_layout(&self) -> bool {
         PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_EXTENDED_LAYOUT
             && self.protocol_gen >= PROTOCOL_GEN_EXTENDED_LAYOUT
+    }
+
+    #[inline]
+    pub const fn supports_pivot_dynamic(&self) -> bool {
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_PIVOT_DYNAMIC
+            && self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC
+            && self.pivot_sync
     }
 
     #[inline]
