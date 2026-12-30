@@ -32,4 +32,16 @@ fn m5p2d_873_ambiguous_recognized_merges_preserve_all_text_and_valid_spans() {
             .unwrap();
         assert_eq!(second.cell.as_ref().unwrap().value, Value::text("姓名"));
     }
+
+    let mut ambiguous = parse_vision_table(
+        r#"{
+        "rows":[["A","B","C"],["","甲","乙"]],
+        "merges":[{"r1":1,"c1":0,"r2":1,"c2":2}]
+    }"#,
+    )
+    .unwrap();
+    ambiguous.resolve_recognized_merges();
+    assert_eq!(ambiguous.dropped_merges, 1);
+    assert!(ambiguous.merges.is_empty());
+    assert_eq!(&ambiguous.rows[1], &["", "甲", "乙"]);
 }

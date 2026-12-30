@@ -161,6 +161,29 @@ struct StagedPicture {
     contain_dims: Option<(u32, u32)>,
 }
 
+impl StagedPicture {
+    fn resolve(self, sh: &sheetcore::Sheet) -> Picture {
+        let mut picture = self.picture;
+        let (r, c, r2, c2) = picture.rect;
+        if let Some((img_w, img_h)) = self.contain_dims {
+            picture.rect = (r, c, r, c);
+            picture.off =
+                compute_contain_picture_off(sh.cols.size(c), sh.rows.size(r), img_w, img_h);
+        } else {
+            // A clamped end marker at the grid boundary cannot reach the
+            // next cell. Use the real final cell size, in EMU, on that axis.
+            let extent=|px:f32| (f64::from(px)*super::io_helpers::EMU_PER_PX).round().max(1.) as i64;
+            if c2==c && picture.off[2]<=picture.off[0] {
+                picture.off[2]=picture.off[0].saturating_add(extent(sh.cols.size(c)));
+            }
+            if r2 == r && picture.off[3] <= picture.off[1] {
+                picture.off[3] = picture.off[1].saturating_add(extent(sh.rows.size(r)));
+            }
+        }
+        picture
+    }
+}
+
 /// Input item for off-UI-thread [`StagedWorkbookPatch::prepare_insert_images_off_thread`].
 #[derive(Clone, Debug)]
 pub(crate) struct InsertImagePrepSpec {
@@ -707,7 +730,11 @@ impl StagedWorkbookPatch {
                 let sid = sheet.style_of(r, c);
                 let mut st = styles.get(sid).clone();
                 edit.apply_style(&mut st);
-                Some(styles.intern(st))
+                Some(
+                    styles
+                        .try_intern_derived(sid, st)
+                        .ok_or_else(|| "工作簿格式数量已达上限，未写入本次修改".to_owned())?,
+                )
             } else {
                 None
             };
@@ -913,19 +940,8 @@ impl StagedWorkbookPatch {
                 }
                 let sh = app.wb.sheet(si);
                 let mut after = sh.pictures.clone();
-                for mut sp in staged_pics {
-                    if let Some((img_w, img_h)) = sp.contain_dims {
-                        let r = sp.picture.rect.0;
-                        let c = sp.picture.rect.1;
-                        sp.picture.rect = (r, c, r, c);
-                        sp.picture.off = compute_contain_picture_off(
-                            sh.cols.size(c),
-                            sh.rows.size(r),
-                            img_w,
-                            img_h,
-                        );
-                    }
-                    after.push(sp.picture);
+                for sp in staged_pics {
+                    after.push(sp.resolve(sh));
                 }
                 edits.push((si, after, Vec::new()));
             }
@@ -1130,19 +1146,8 @@ impl StagedWorkbookPatch {
             {
                 let sh = app.wb.sheet_mut(si);
                 let mut resolved_pics = Vec::with_capacity(staged_pics.len());
-                for mut sp in staged_pics {
-                    if let Some((img_w, img_h)) = sp.contain_dims {
-                        let r = sp.picture.rect.0;
-                        let c = sp.picture.rect.1;
-                        sp.picture.rect = (r, c, r, c);
-                        sp.picture.off = compute_contain_picture_off(
-                            sh.cols.size(c),
-                            sh.rows.size(r),
-                            img_w,
-                            img_h,
-                        );
-                    }
-                    resolved_pics.push(sp.picture);
+                for sp in staged_pics {
+                    resolved_pics.push(sp.resolve(sh));
                 }
                 sh.pictures.extend(resolved_pics);
                 sh.pictures_dirty = true;
@@ -1649,7 +1654,7 @@ impl WorkbookBridge {
             let sid = self.working_wb.sheet(si).style_of(r, c);
             let mut st = self.working_wb.styles.get(sid).clone();
             edit.apply_style(&mut st);
-            let nsid = self.working_wb.styles.intern(st);
+            let nsid = self.working_wb.styles.intern_derived(sid, st);
             self.working_wb.sheet_mut(si).set_style(r, c, nsid);
         }
         self.cell_edits

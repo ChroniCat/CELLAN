@@ -63,7 +63,7 @@ pub fn system_prompt(keep_merges: bool) -> String {
            \"title\": \"表格标题（无则为空字符串）\",\n\
            \"headers\": 1,\n\
            \"rows\": [\n\
-             [\"列1\", \"列2\", \"列3\"],\n\
+             [\"汇总标题\", \"\", \"\"],\n\
              [\"示例\", \"1,234.56\", \"00123\"]\n\
            ],\n\
            \"merges\": [\n\
@@ -152,6 +152,9 @@ pub struct VisionTable {
     pub source: ParseSource,
     /// Number of out-of-bounds or overlapping merges dropped during validation.
     pub dropped_merges: usize,
+    // Model suggestions are untrusted. Keep raw candidates for inspection
+    // separately from explicit merge instructions added by an editor.
+    recognized_merges: std::collections::HashSet<VisionMerge>,
 }
 
 impl VisionTable {
@@ -379,20 +382,47 @@ impl VisionTable {
                 self.dropped_merges += 1;
                 continue;
             }
-            // If anchor cell is blank, hoist first non-empty interior cell text so no content is lost.
-            if self.rows[r1][c1].trim().is_empty() {
-                'hoist: for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        if (r, c) != (r1, c1) && !self.rows[r][c].trim().is_empty() {
-                            self.rows[r1][c1] = std::mem::take(&mut self.rows[r][c]);
-                            break 'hoist;
-                        }
-                    }
+            // A sole label belongs at the merged anchor. Two distinct cells
+            // mean the OCR suggestion is ambiguous: leave both coordinates intact.
+            if self.rows[r1][c1].is_empty() {
+                let mut occupied = (r1..=r2)
+                    .flat_map(|r| (c1..=c2).map(move |c| (r, c)))
+                    .filter(|&(r, c)| !self.rows[r][c].is_empty());
+                if let Some((r, c)) = occupied.next()
+                    && occupied.next().is_none()
+                {
+                    self.rows[r1][c1] = std::mem::take(&mut self.rows[r][c]);
                 }
             }
             accepted.push(candidate);
         }
+        self.recognized_merges = accepted.iter().copied().collect();
         self.merges = accepted;
+    }
+
+    fn output_merges(&self, keep: bool) -> Vec<VisionMerge> {
+        if !keep {
+            return Vec::new();
+        }
+        self.merges
+            .iter()
+            .copied()
+            .filter(|m| {
+                !self.recognized_merges.contains(m)
+                    || !(m.r1..=m.r2).any(|r| {
+                        (m.c1..=m.c2).any(|c| (r, c) != (m.r1, m.c1) && !self.cell(r, c).is_empty())
+                    })
+            })
+            .collect()
+    }
+
+    /// Keep the editable preview and the exported table in agreement.
+    pub fn resolve_recognized_merges(&mut self) {
+        let allowed = self.output_merges(true);
+        self.dropped_merges = self
+            .dropped_merges
+            .saturating_add(self.merges.len() - allowed.len());
+        self.merges = allowed;
     }
 }
 
@@ -645,6 +675,7 @@ fn parse_table_from_json_value(val: &JsonValue) -> Option<VisionTable> {
             notes,
             source: ParseSource::Json,
             dropped_merges: 0,
+            recognized_merges: Default::default(),
         };
         table.normalize();
         return (!table.is_empty()).then_some(table);
@@ -661,6 +692,7 @@ fn parse_table_from_json_value(val: &JsonValue) -> Option<VisionTable> {
             notes: String::new(),
             source: ParseSource::Json,
             dropped_merges: 0,
+            recognized_merges: Default::default(),
         };
         table.normalize();
         return (!table.is_empty()).then_some(table);
@@ -785,6 +817,7 @@ fn try_parse_markdown_table(text: &str) -> Option<VisionTable> {
         notes: String::new(),
         source: ParseSource::MarkdownTable,
         dropped_merges: 0,
+        recognized_merges: Default::default(),
     };
     table.normalize();
     (!table.is_empty()).then_some(table)
@@ -814,6 +847,7 @@ fn try_parse_delimited_grid(text: &str) -> Option<VisionTable> {
                 notes: String::new(),
                 source: ParseSource::DelimitedText,
                 dropped_merges: 0,
+                recognized_merges: Default::default(),
             };
             table.normalize();
             if !table.is_empty() {
@@ -1022,7 +1056,7 @@ fn display_width_units(text: &str) -> f32 {
         .fold(0.0_f32, f32::max)
 }
 
-fn estimate_column_widths(table: &VisionTable, keep_merges: bool) -> Vec<f32> {
+fn estimate_column_widths(table: &VisionTable, merges: &[VisionMerge]) -> Vec<f32> {
     let ncols = table.col_count();
     let mut widths = vec![72.0_f32; ncols];
     for (r, row) in table.rows.iter().enumerate() {
@@ -1032,9 +1066,7 @@ fn estimate_column_widths(table: &VisionTable, keep_merges: bool) -> Vec<f32> {
                 continue;
             }
             // Skip cells spanning multiple columns so wide merged titles do not bloat column A.
-            if keep_merges
-                && table
-                    .merges
+            if merges
                     .iter()
                     .any(|m| m.contains(r, c) && m.c2 > m.c1)
             {
@@ -1099,7 +1131,8 @@ pub fn build_sheet(
     let name = sanitize_sheet_name(raw_name, "图片识别表格");
     let mut sheet = Sheet::new(&name);
 
-    let keep_merges = opts.keep_merges && !table.merges.is_empty();
+    let merges = table.output_merges(opts.keep_merges);
+    let keep_merges = !merges.is_empty();
     let nrows = table.row_count();
     let ncols = table.col_count();
 
@@ -1109,7 +1142,9 @@ pub fn build_sheet(
             sheet.rows.set(r as u32, 26.0_f32);
         }
         for c in 0..ncols {
-            let non_anchor = keep_merges && table.is_merged_non_anchor(r, c);
+            let non_anchor = merges
+                .iter()
+                .any(|m| m.contains(r, c) && (r, c) != (m.r1, m.c1));
             let raw_text = if non_anchor { "" } else { table.cell(r, c) };
             let (cell, num_fmt) = if non_anchor {
                 (
@@ -1140,8 +1175,7 @@ pub fn build_sheet(
     }
 
     if keep_merges {
-        let rects: Vec<MergeRect> = table
-            .merges
+        let rects: Vec<MergeRect> = merges
             .iter()
             .map(|m| (m.r1 as u32, m.c1 as u32, m.r2 as u32, m.c2 as u32))
             .collect();
@@ -1153,7 +1187,7 @@ pub fn build_sheet(
     }
 
     if opts.autofit_columns {
-        for (c, width) in estimate_column_widths(table, keep_merges)
+        for (c, width) in estimate_column_widths(table, &merges)
             .into_iter()
             .enumerate()
         {
@@ -1202,7 +1236,8 @@ pub fn build_paste_writes(
         "插入区域超出工作表行列上限"
     );
 
-    let keep_merges = opts.keep_merges && !table.merges.is_empty();
+    let merges = table.output_merges(opts.keep_merges);
+    let keep_merges = !merges.is_empty();
     let mut intent = SheetPasteIntent::new(target_sheet_idx);
     intent.writes.reserve(nrows * ncols);
 
@@ -1210,8 +1245,7 @@ pub fn build_paste_writes(
         .merges
         .overlapping_rect(anchor.0, anchor.1, end_row, end_col);
     let added_merges: Vec<MergeRect> = if keep_merges {
-        table
-            .merges
+        merges
             .iter()
             .map(|m| {
                 (
@@ -1236,7 +1270,9 @@ pub fn build_paste_writes(
         for c in 0..ncols {
             let dst_r = anchor.0 + r as u32;
             let dst_c = anchor.1 + c as u32;
-            let non_anchor = keep_merges && table.is_merged_non_anchor(r, c);
+            let non_anchor = merges
+                .iter()
+                .any(|m| m.contains(r, c) && (r, c) != (m.r1, m.c1));
             let raw_text = if non_anchor { "" } else { table.cell(r, c) };
             let (cell, num_fmt) = if non_anchor {
                 (
@@ -1271,7 +1307,7 @@ pub fn build_paste_writes(
     }
 
     if opts.autofit_columns {
-        for (c, width) in estimate_column_widths(table, keep_merges)
+        for (c, width) in estimate_column_widths(table, &merges)
             .into_iter()
             .enumerate()
         {

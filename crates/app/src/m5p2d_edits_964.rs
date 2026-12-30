@@ -81,6 +81,9 @@ fn m5p2d_964_derived_styles_preserve_theme_and_quote_after_reopen() {
         }
         let dst = env.path(&format!("edited-{i}.xlsx"));
         sheetcore::xlsx::save_atomic(&dst, &a.wb).unwrap();
+        if i == 1 {
+            env.retain_xlsx("edits-964-theme", &dst);
+        }
         let disk = sheetcore::xlsx::load(&dst).unwrap();
         for w in [&a.wb, &disk] {
             let (theme, quote, b, fmt, display) = state(w);

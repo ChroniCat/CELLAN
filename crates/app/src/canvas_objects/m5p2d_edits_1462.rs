@@ -120,6 +120,15 @@ fn m5p2d_1462_palette_click_on_primary_color_applies_to_all_selected() {
         click(&mut a, &ctx, false, point, egui::PointerButton::Primary);
         assert_eq!(values(&a.wb), vec![rgb, rgb], "{tab} {swatch}");
         assert!(a.wb.dirty);
+        let depth = a.undo.depth();
+        click(&mut a, &ctx, false, point, egui::PointerButton::Primary);
+        assert_eq!(a.undo.depth(), depth, "reselecting a uniform color");
+        a.tb_select_single(Some(1));
+        for _ in 0..3 {
+            frame(&mut a, &ctx, false, vec![]);
+        }
+        click(&mut a, &ctx, false, point, egui::PointerButton::Primary);
+        assert_eq!(a.undo.depth(), depth, "reselecting a single object's color");
         a.do_undo(false);
         assert_eq!(values(&a.wb), old);
     }

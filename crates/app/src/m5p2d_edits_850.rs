@@ -26,6 +26,9 @@ fn m5p2d_850_integer_ids_keep_all_digits_across_json_tools_and_disk() {
         assert!(h.run_tool(&mut a, &ctx, "large", tool, args).ok);
         let p = env.path(&format!("{tool}.xlsx"));
         sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+        if tool == "set_cells" {
+            env.retain_xlsx("edits-850-id", &p);
+        }
         let disk = sheetcore::xlsx::load(&p).unwrap();
         for wb in [&a.wb, &disk] {
             let s = &wb.sheets[0];

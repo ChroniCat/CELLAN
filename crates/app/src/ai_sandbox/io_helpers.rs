@@ -263,11 +263,21 @@ pub(crate) fn cell_value_to_json(val: &Value) -> JsonValue {
     }
 }
 
+/// Preserve integer IDs before any lossy f64 conversion. Compare in i128
+/// so a rounded positive maximum cannot pass via saturating casts.
+pub(crate) fn integer_loses_precision(n: &serde_json::Number) -> bool {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+        .is_some_and(|i| (i as f64) as i128 != i)
+}
+
 /// Convert a JSON value into a spreadsheet `Value` (preserving strings literally).
 pub(crate) fn json_to_cell_value(v: &JsonValue) -> Value {
     match v {
         JsonValue::Null => Value::Empty,
         JsonValue::Bool(b) => Value::Bool(*b),
+        JsonValue::Number(n) if integer_loses_precision(n) => Value::Text(n.to_string().into()),
         JsonValue::Number(n) => n
             .as_f64()
             .filter(|x| x.is_finite())
