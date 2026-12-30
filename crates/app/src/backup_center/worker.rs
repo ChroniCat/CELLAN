@@ -41,6 +41,24 @@ pub(crate) struct AutosavePostSaveJob {
     pub(crate) policy: RetentionPolicy,
 }
 
+impl AutosavePostSaveJob {
+    fn into_command(self) -> BackupWorkerCmd {
+        BackupWorkerCmd::RekeyAndCaptureSaved {
+            doc_uid: self.doc_uid,
+            doc_id: self.doc_id,
+            untitled_key: None,
+            new_path: self.new_path,
+            title: self.title,
+            capture_on_save: self.capture_on_save,
+            is_autosave: true,
+            path_moved: false,
+            local_source: self.local_source,
+            saved_fingerprint: self.saved_fingerprint,
+            policy: self.policy,
+        }
+    }
+}
+
 /// Result of enqueueing a coalesced autosave `PostSave` onto [`BackupWorker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoalesceEnqueue {
@@ -54,7 +72,7 @@ pub(crate) enum BackupWorkerCmd {
     CaptureWorkbook {
         doc_uid: u64,
         capture_id: u64,
-        fingerprint: u64,
+        fingerprint: (u64, Option<u64>),
         book: Box<Workbook>,
         req: CaptureWorkbookRequest,
         policy: Option<RetentionPolicy>,
@@ -69,6 +87,7 @@ pub(crate) enum BackupWorkerCmd {
         title: String,
         capture_on_save: bool,
         is_autosave: bool,
+        path_moved: bool,
         local_source: Option<LocalPackageSource>,
         saved_fingerprint: Option<u64>,
         policy: RetentionPolicy,
@@ -177,7 +196,7 @@ pub(crate) enum BackupWorkerResult {
     CapturedWorkbook {
         doc_uid: u64,
         capture_id: u64,
-        fingerprint: u64,
+        fingerprint: (u64, Option<u64>),
         manual: bool,
         pre_slim: bool,
         outcome: Result<CaptureOutcome, String>,
@@ -418,6 +437,24 @@ impl BackupWorker {
         if q.closed {
             return false;
         }
+        if let BackupWorkerCmd::RekeyPath { old_path, new_path, .. } = &cmd {
+            let old_id = sheetcore::backup::vault::doc_id_for_path(old_path);
+            if let Some(job) = q.coalesced_autosaves.remove(&old_id) {
+                q.coalesced_order.retain(|id| *id != old_id);
+                q.cmds.push_back(job.into_command());
+            }
+            if old_id != sheetcore::backup::vault::doc_id_for_path(new_path) {
+                // The old filename may already name a different file. All
+                // jobs still queued for this key must use their own bytes.
+                for queued in &mut q.cmds {
+                    if let BackupWorkerCmd::RekeyAndCaptureSaved { doc_id, path_moved, .. } = queued
+                        && *doc_id == old_id
+                    {
+                        *path_moved = true;
+                    }
+                }
+            }
+        }
         q.cmds.push_back(cmd);
         self.queue.wake.notify_one();
         true
@@ -514,18 +551,7 @@ fn worker_loop(
                 }
                 if let Some(doc_id) = q.coalesced_order.pop_front() {
                     if let Some(job) = q.coalesced_autosaves.remove(&doc_id) {
-                        break BackupWorkerCmd::RekeyAndCaptureSaved {
-                            doc_uid: job.doc_uid,
-                            doc_id: job.doc_id,
-                            untitled_key: None,
-                            new_path: job.new_path,
-                            title: job.title,
-                            capture_on_save: job.capture_on_save,
-                            is_autosave: true,
-                            local_source: job.local_source,
-                            saved_fingerprint: job.saved_fingerprint,
-                            policy: job.policy,
-                        };
+                        break job.into_command();
                     }
                     continue;
                 }
@@ -812,6 +838,7 @@ fn handle_cmd(
             title,
             capture_on_save,
             is_autosave,
+            path_moved,
             local_source,
             saved_fingerprint,
             policy,
@@ -823,7 +850,7 @@ fn handle_cmd(
                     rekeyed_doc_id = vault.rekey_untitled(&key, &new_path, &title)
                         .map_err(|e| crate::i18n::format_ui!("未能迁移此草稿的备份历史：{e}", "Could not transfer the backup history for this draft. {e}"))?;
                 }
-                if !capture_on_save || (local_source.is_none() && !new_path.is_file()) {
+                if !capture_on_save || (!path_moved && local_source.is_none() && !new_path.is_file()) {
                     drop(local_source);
                     return Ok(None);
                 }
@@ -844,9 +871,15 @@ fn handle_cmd(
                     load_incomplete: false,
                     sheet_names: Vec::new(),
                 };
-                let out = vault
-                    .capture_post_save(req, local_source.as_ref(), is_autosave)
-                    .map_err(|e| e.to_string())?;
+                let out = if path_moved {
+                    let source = local_source.as_ref().ok_or_else(|| crate::i18n::pick(
+                        "文件已改名，无法核实原保存版本。现有历史仍将迁移，请在新路径手动备份",
+                        "Renamed before backup. Existing history will move. Back up the new path manually.",
+                    ).to_string())?;
+                    vault.capture_retained_post_save(req, source, is_autosave)
+                } else {
+                    vault.capture_post_save(req, local_source.as_ref(), is_autosave)
+                }.map_err(|e| e.to_string())?;
                 drop(local_source);
                 if out.is_created() {
                     maybe_run_auto_retention(vault, out.meta(), &policy, retention, false)?;
@@ -873,9 +906,11 @@ fn handle_cmd(
             let mut rekeyed_doc_id = None;
             let outcome = (|| -> Result<Option<CaptureOutcome>, String> {
                 let vault = open_or_reuse_vault(root, cached_vault).map_err(|e| e.to_string())?;
-                if let Ok(Some(new_id)) = vault.rekey_path(&old_path, &new_path, &title) {
-                    rekeyed_doc_id = Some(new_id);
-                }
+                rekeyed_doc_id = vault.rekey_path(&old_path, &new_path, &title)
+                    .map_err(|e| crate::i18n::format_ui!(
+                        "文件已改名，原路径的备份历史未能完整迁移：{e}",
+                        "File renamed, but transferring the backup history did not finish. {e}"
+                    ))?;
                 Ok(None)
             })();
             if outcome.is_err() {
@@ -2250,7 +2285,7 @@ mod m3_restore_points {
                     let cmd = BackupWorkerCmd::CaptureWorkbook {
                         doc_uid: 1,
                         capture_id: 2 + attempt,
-                        fingerprint: 3,
+                        fingerprint: (3, None),
                         book: Box::new(book(42.)),
                         req: request(&DocKey::Untitled("m3".into()), trigger, None),
                         policy: Some(policy),
@@ -2329,7 +2364,7 @@ mod m3_restore_points {
         let mut tracker = AutoRetentionTracker::new_at(Instant::now());
         // The new backup succeeds although cleanup has to wait.
         let reply = run(BackupWorkerCmd::CaptureWorkbook {
-            doc_uid: 1, capture_id: 2, fingerprint: 3, book: Box::new(book(44.)),
+            doc_uid: 1, capture_id: 2, fingerprint: (3, None), book: Box::new(book(44.)),
             req: request(&DocKey::Untitled("mixed".into()), BackupTrigger::Manual, None),
             policy: Some(policy.clone()), manual: true, pre_slim: false,
         }, &mut tracker);
@@ -2484,7 +2519,7 @@ mod m3_restore_points {
             let cmd = BackupWorkerCmd::CaptureWorkbook {
                 doc_uid: 1,
                 capture_id: 3,
-                fingerprint: 11,
+                fingerprint: (11, None),
                 book: Box::new(current),
                 req: request(&key, trigger, None),
                 manual: true,

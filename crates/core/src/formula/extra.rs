@@ -5392,7 +5392,7 @@ pub(super) fn match_db_criteria(target: &FValue, cond: &FValue) -> bool {
     CompiledDbMatcher::compile(cond).matches(target)
 }
 
-pub(super) fn is_database_function(name: &str) -> bool {
+pub fn is_database_function(name: &str) -> bool {
     matches!(
         name,
         "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DGET" | "DMAX" | "DMIN" | "DPRODUCT"

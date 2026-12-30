@@ -1165,13 +1165,13 @@ fn room_break_link_refuses_names_and_rules_and_syncs_plain_formulas() {
     assert_eq!(reply["t"], "Denied", "{reply}");
     assert!(reply["reason"].as_str().unwrap().contains("升级"));
     let joining = std::thread::spawn(move || handshake_peer(port, "room_break.xlsx", 8,
-        sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS, true));
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, true));
     poll_until(&mut [&mut host, &mut guest], 6000, "minimum member joins", |_| joining.is_finished());
     let (_stream,_session,welcome) = joining.join().unwrap();
     assert_eq!(welcome["t"],"Welcome","{welcome}");
     assert!(host.net.as_ref().unwrap().supports_paste_arrays_links());
     // Gen12 no longer negotiates. Keep the refusal path under an explicit
-    // historical roster fixture after the real Gen13 handshake above.
+    // historical roster fixture after the real minimum-generation handshake above.
     host.net
         .as_ref()
         .unwrap()
@@ -3957,6 +3957,58 @@ fn comments_fan_in_roundtrips_the_preexisting_anchor_through_one_room_undo() {
         env.retain_xlsx(&format!("04-merge598-{guest_writes}"), &path);
         host.leave_session();
         guest.leave_session();
+    }
+}
+
+#[test]
+fn parked_move_captures_computed_image_id_before_identity_renewal() {
+    use crate::doc_session::TabSlot;
+    use crate::test_env::{FixtureSheets, TestEnv};
+    use sheetcore::{formula::recalc_all_force, cell_images::{CellImage,resolve}};
+    let env=TestEnv::new("m3-computed-images");
+    env.sc("SC_HOST_ADDR","127.0.0.1");
+    env.sc("SC_AUTO_SHARE","0");
+    let asset=|v:u8| CellImage { data:std::sync::Arc::new(vec![v;12]),ext:"png".into(),width:1,height:1,alt:v.to_string() };
+    for conflict in [false,true] {
+        let mut src=Workbook::new_blank();
+        src.cell_images.insert("ID_A".into(),asset(32));
+        src.cell_image_catalog.insert("ID_A".into());
+        let sh=src.fixture_sheet_mut(0);
+        sh.name="Source".into();
+        sh.set(0,0,Cell { value:Value::text("ID_A"),formula:None });
+        sh.set(0,1,cell_formula("=DISPIMG(A1,1)"));
+        src.sheets.push(Sheet::new("Keep"));
+        recalc_all_force(&mut src);
+        let mut dst=Workbook::new_blank();
+        if conflict {
+            dst.cell_images.insert("ID_A".into(),asset(16));
+            dst.cell_image_catalog.insert("ID_A".into());
+        }
+        let (mut h,mut guest,_) = connect_room(dst, "ImageOwner.xlsx",None);
+        let mut a=make_app(src,"Mover");
+        a.workspace.tabs.push(TabSlot::Parked(guest.park_current()));
+        let i=a.workspace.tabs.len()-1;
+        let ok=crate::structural_ops::transfer_sheet_to_workbook(&mut *a,0,i,false);
+        assert_eq!(ok,!conflict,"{}",a.status);
+        assert_eq!(a.wb.sheets.len(),2);
+        if conflict {
+            assert_eq!(h.wb.sheets.len(),1);
+            assert!(a.status.contains("图片"));
+            let TabSlot::Parked(t)=&a.workspace.tabs[i] else { panic!() };
+            assert!(t.state.collab.pending_transfer_move.is_none());
+            assert_eq!(t.core.wb.sheets.len(),1);
+        } else {
+            poll_until(&mut [&mut h,&mut a],10000,"image move",|p| {
+                p[0].wb.sheets.len()==2 && p[1].wb.sheets.len()==1 &&
+                matches!(&p[1].workspace.tabs[i],TabSlot::Parked(t) if t.state.collab.pending_transfer_move.is_none() && t.core.wb.sheets.len()==2)
+            });
+            let TabSlot::Parked(t)=&a.workspace.tabs[i] else { panic!() };
+            for w in [&h.wb,&t.core.wb] {
+                let f=w.sheet(1).formula_of(0,1).unwrap();
+                let spec=resolve(w,1,0,1,f).unwrap();
+                assert_eq!(w.cell_images[&spec.source],asset(32));
+            }
+        }
     }
 }
 

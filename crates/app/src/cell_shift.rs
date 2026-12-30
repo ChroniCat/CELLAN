@@ -2760,6 +2760,9 @@ impl SheetApp {
         if patch.needs_band_delete_gen10() && !net.supports_band_delete_tx() {
             return Err(crate::net::BAND_DELETE_NEEDS_UPGRADE.into());
         }
+        if patch.needs_atomic_xlinks() && !net.supports_atomic_xlinks() {
+            return Err(crate::net::ATOMIC_XLINKS_NEEDS_UPGRADE.into());
+        }
         if patch.needs_arrays_links_gen13() && !net.supports_paste_arrays_links() {
             return Err(crate::net::PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
         }
@@ -4250,7 +4253,7 @@ impl SheetApp {
                     );
                 // Names, rules, arrays and links of one edit stay covered by the host's receipt.
                 let coverage =
-                    p.needs_arrays_links_gen13().then(|| self.capture_pre_structural_coverage());
+                    (p.needs_arrays_links_gen13() || p.needs_atomic_xlinks()).then(|| self.capture_pre_structural_coverage());
                 if local && !p.cells.is_empty() {
                     self.doc.collab.shift_intro
                         .committed_shift_ts_ranges
@@ -4308,6 +4311,17 @@ impl SheetApp {
                 if p.uses_validations() {
                     self.caches.invalid_gen = u64::MAX;
                 }
+                if p.needs_atomic_xlinks() {
+                    // Keep unrelated untitled-source identities. Remove bindings for
+                    // indices removed by an inverse instead of lending them to a new link.
+                    let uid = self.doc_uid;
+                    let count = self.wb.links.len();
+                    self.app.xlink_tab_uids.retain(|&(doc, index), _| doc != uid || index <= count);
+                    self.app.xlink_resolved.retain(|&(doc, index), _| doc != uid || index <= count);
+                    self.app.xlink_tab_gens.retain(|&(doc, _), _| doc != uid);
+                    self.app.xlink_stamps.retain(|&(doc, _), _| doc != uid);
+                    self.app.xlink_bg_rx = None;
+                }
                 if p.breaks_link() {
                     // The remaining links were renumbered; they are resolved again on demand.
                     self.clear_doc_xlink_tracking(self.doc_uid);
@@ -4351,7 +4365,7 @@ impl SheetApp {
                 }
                 // A newer local operation can win on one sheet. In that case
                 // this cell transaction alone cannot certify the new generation.
-                if previously_shared && (!(plain_cells || carries_native) || newer.is_empty()) {
+                if previously_shared && (!(plain_cells || carries_native || p.needs_atomic_xlinks()) || newer.is_empty()) {
                     for s in &p.sheets {
                         if record_move {
                             let sh = self.wb.sheet(s.sheet);
@@ -4383,7 +4397,7 @@ impl SheetApp {
                     }
                     self.doc.collab.shared_cell_generation = Some((self.doc_uid, self.doc_gen));
                 }
-                if let Some(pre) = coverage.filter(|_| !carries_native || newer.is_empty()) {
+                if let Some(pre) = coverage.filter(|_| !(carries_native || p.needs_atomic_xlinks()) || newer.is_empty()) {
                     self.record_post_structural_coverage(pre);
                 }
                 self.status = format!(

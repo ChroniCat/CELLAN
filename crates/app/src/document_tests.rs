@@ -8937,3 +8937,287 @@ fn save_to_another_busy_path_must_not_pause_the_original_document() {
         }
     }
 }
+
+#[test]
+fn o15_queued_history_uses_real_save_order_without_deduping_a_deliberate_revert() {
+    use crate::audit_history_tests::{open, save, type_in};
+    let env = crate::test_env::TestEnv::new("o15-history");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (idx, backlog, edits) in [
+        (3, false, &[1, 2, 3][..]),
+        (4, true, &[1, 2, 3][..]),
+        (0, false, &[1, 2, 3, 4, 5, 6, 7, 8][..]),
+        (1, true, &[1, 2, 3, 4, 5, 6, 7, 8][..]),
+        (2, true, &[1, 2, 1][..]),
+    ] {
+        let path = env.path(&format!("timeline-{idx}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &book(0.)).unwrap();
+        let root = crate::version_history::storage_root().unwrap();
+        let mut a = open(&path, "测试甲");
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        a.app.prefs.autorecover = false;
+        a.app.prefs.local_history = true;
+        let hold = backlog.then(crate::document_tasks::hold_async_legacy_timeline_for_test);
+        for &n in edits {
+            type_in(&mut a, 0, 0, &n.to_string());
+            save(&mut a);
+            assert!(!a.wb.dirty, "{}", a.status);
+            assert_eq!(
+                sheetcore::xlsx::load(&path).unwrap().sheet(0).value(0, 0),
+                Value::Number(f64::from(n))
+            );
+            if !backlog {
+                crate::document_tasks::flush_async_legacy_timeline_for_test();
+            }
+        }
+        let before_release = sheetcore::backup::timeline::list(&root, &path).unwrap();
+        if backlog {
+            // A blocked post-capture cannot delay Ctrl+S or pre-capture.
+            assert_eq!(before_release.len(), edits.len());
+            let expected = Value::Number(f64::from(edits[edits.len() - 2]));
+            assert_eq!(
+                before_release[0]
+                    .preview(&path, |x| Ok(sheetcore::xlsx::load(x)?.sheet(0).value(0, 0)))
+                    .unwrap(),
+                expected
+            );
+        }
+        drop(hold);
+        crate::document_tasks::flush_async_legacy_timeline_for_test();
+        let list = sheetcore::backup::timeline::list(&root, &path).unwrap();
+        let values = list
+            .iter()
+            .map(|v| {
+                v.preview(&path, |x| Ok(sheetcore::xlsx::load(x)?.sheet(0).value(0, 0)))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected = edits
+            .iter()
+            .copied()
+            .rev()
+            .chain(std::iter::once(0))
+            .map(|n| Value::Number(f64::from(n)))
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected, "case {idx}");
+    }
+}
+
+fn o14_settle_background(app: &mut SheetApp, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let prefs = app.app.prefs.clone();
+    while !app.app.recovery_inflight_gen.is_empty() || app.app.backup_center.is_busy() {
+        assert!(Instant::now() < deadline, "checkpoint or history still pending");
+        app.tick_recovery(ctx);
+        let _ = app.app.backup_center.poll_worker(Some(ctx), None, None, &prefs);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn o14_renamed_checkpoint(saved: bool, in_flight: bool, parked: bool) {
+    let env = crate::test_env::TestEnv::new("o14-title");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    let ctx = egui::Context::default();
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = true;
+    a.app.prefs.autorecover_secs = 10;
+    a.app.prefs.backup_enabled = false;
+    let before = env.path("old-title.xlsx");
+    if saved {
+        sheetcore::xlsx::save_atomic(&before, &book(11.)).unwrap();
+        a.wb = sheetcore::xlsx::load(&before).unwrap();
+    } else {
+        a.wb = book(11.);
+        a.wb.draft_title = Some("old-title".into());
+    }
+    crate::audit_history_tests::type_in(&mut a, 0, 0, "77");
+    a.tasks.last_edit = Some(Instant::now() - Duration::from_secs(90));
+    a.tasks.autosave_dirty_since = a.tasks.last_edit;
+    let uid = a.doc_uid;
+    let entry = crate::recovery::build_entry(uid, "probe", None, false);
+    a.app.recovery_last_tick = Instant::now() - Duration::from_secs(120);
+    a.tick_recovery(&ctx);
+    assert!(a.app.recovery_inflight_gen.contains_key(&uid));
+    if !in_flight {
+        o14_settle_background(&mut a, &ctx);
+        let original = std::fs::read_to_string(entry.meta_path()).unwrap();
+        assert!(
+            original
+                .lines()
+                .any(|l| l.starts_with("title=") && l.contains("old-title"))
+        );
+    }
+    if parked {
+        a.open_in_new_tab(std::path::PathBuf::new());
+    }
+    assert_eq!(a.doc_uid != uid, parked);
+    let current = a.doc_uid;
+    assert_eq!(a.app.recovery_inflight_gen.contains_key(&uid), in_flight);
+    crate::doc_io::tabs::rename_tab_by_uid(&mut *a, uid, "new-title").unwrap();
+    o14_settle_background(&mut a, &ctx);
+    assert_eq!(a.doc_uid, current);
+    if in_flight {
+        assert!(
+            !a.app.recovery_saved_gen.contains_key(&uid),
+            "stale receipt marked the new title"
+        );
+    }
+    a.app.recovery_last_tick = Instant::now() - Duration::from_secs(120);
+    a.tick_recovery(&ctx);
+    o14_settle_background(&mut a, &ctx);
+    let text = std::fs::read_to_string(entry.meta_path()).unwrap();
+    let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).unwrap();
+    assert!(
+        field("title=").contains("new-title"),
+        "{saved}/{in_flight}/{parked}"
+    );
+    if saved {
+        let target = env.path("new-title.xlsx");
+        assert!(!before.try_exists().unwrap() && target.is_file());
+        assert_eq!(std::path::Path::new(field("original_path=")), target.as_path());
+        assert_eq!(
+            sheetcore::xlsx::load(&target).unwrap().sheet(0).value(0, 0),
+            Value::Number(11.)
+        );
+    } else {
+        assert_eq!(field("original_path="), "");
+        assert!(!field("backup_draft_id=").is_empty());
+    }
+    let crate::recovery::LoadRecoveryOutcome::Ready(recovered) =
+        crate::recovery::load_recovery_workbook(&entry, None).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(recovered.sheet(0).value(0, 0), Value::Number(77.));
+    assert!(a.app.recovery_saved_gen.contains_key(&uid));
+}
+
+#[test]
+fn o14_path_rename_cannot_accept_an_old_recovery_receipt() {
+    for (flight, parked) in [(false, false), (true, false), (true, true)] {
+        o14_renamed_checkpoint(true, flight, parked);
+    }
+}
+
+#[test]
+fn o14_ordinary_untitled_rename_after_durable_checkpoint_keeps_the_new_title() {
+    for flight in [false, true] {
+        o14_renamed_checkpoint(false, flight, false);
+    }
+}
+
+#[test]
+fn o14_tab_rename_moves_persisted_views_without_requiring_a_dirty_save() {
+    let env = crate::test_env::TestEnv::new("o14-view");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    let ctx = egui::Context::default();
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    let old = env.path("alpha.xlsx");
+    let new = env.path("beta.xlsx");
+    sheetcore::xlsx::save_atomic(&old, &book(11.)).unwrap();
+    a.wb = sheetcore::xlsx::load(&old).unwrap();
+    let v = a.view_capture("V1");
+    a.doc.analysis.views = vec![v];
+    crate::ui_prefs::save_views(&old.to_string_lossy(), &a.doc.analysis.views);
+    assert_eq!(crate::ui_prefs::load_views(&old.to_string_lossy()).len(), 1);
+    let uid = a.doc_uid;
+    let occupied = env.path("conflict.xlsx");
+    sheetcore::xlsx::save_atomic(&occupied, &book(33.)).unwrap();
+    assert!(a.rename_doc_tab_by_uid(uid, "conflict.xlsx").is_err());
+    assert_eq!(a.wb.path.as_ref(), Some(&old));
+    assert_eq!(crate::ui_prefs::load_views(&old.to_string_lossy()).len(), 1);
+    assert_eq!(
+        sheetcore::xlsx::load(&occupied).unwrap().sheet(0).value(0, 0),
+        Value::Number(33.)
+    );
+    a.rename_doc_tab_by_uid(uid, "beta.xlsx").unwrap();
+    o14_settle_background(&mut a, &ctx);
+    assert!(new.is_file() && !old.try_exists().unwrap());
+    assert!(!a.wb.dirty);
+    let reopened = sheetcore::xlsx::load(&new).unwrap();
+    let stored = crate::ui_prefs::bind_views(&reopened, crate::ui_prefs::load_views(&new.to_string_lossy()));
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].name, "V1");
+    assert_eq!(stored[0].target(&reopened), Some(0));
+    assert!(crate::ui_prefs::load_views(&old.to_string_lossy()).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn o14_parked_case_only_rename_keeps_the_active_book_and_the_parked_view() {
+    let env = crate::test_env::TestEnv::new("o14-view-case");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let old = env.path("StateA.xlsx");
+    let new = env.path("statea.xlsx");
+    sheetcore::xlsx::save_atomic(&old, &book(77.)).unwrap();
+    let bytes = std::fs::read(&old).unwrap();
+    let mut a = app();
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    a.wb = sheetcore::xlsx::load(&old).unwrap();
+    a.sel = (5, 6);
+    a.doc.analysis.views = vec![a.view_capture("Rotation")];
+    crate::ui_prefs::save_views(&old.to_string_lossy(), &a.doc.analysis.views);
+    let uid = a.doc_uid;
+    a.open_in_new_tab(std::path::PathBuf::new());
+    assert_ne!(uid, a.doc_uid);
+    let active = a.doc_uid;
+    a.rename_doc_tab_by_uid(uid, "statea.xlsx").unwrap();
+    o14_settle_background(&mut a, &ctx);
+    assert_eq!(a.doc_uid, active);
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    let wb = sheetcore::xlsx::load(&new).unwrap();
+    let stored = crate::ui_prefs::bind_views(&wb, crate::ui_prefs::load_views(&new.to_string_lossy()));
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].sel, (5, 6));
+    assert_eq!(stored[0].target(&wb), Some(0));
+    assert!(crate::ui_prefs::load_views(&old.to_string_lossy()).is_empty());
+}
+
+#[test]
+fn o14_rename_preserves_view_bytes_including_unknown_lines_and_never_claims_old_keys() {
+    let env = crate::test_env::TestEnv::new("o14-opaque-view");
+    env.sc("SC_AUTO_SHARE", "0");
+    let mut a = app();
+    a.workspace.has_open_workbook = true;
+    a.workspace.show_start = false;
+    a.app.autosave = false;
+    a.app.prefs.autorecover = false;
+    a.app.prefs.backup_enabled = false;
+    let src = env.path("state.xlsx");
+    let target = env.path("next.xlsx");
+    sheetcore::xlsx::save_atomic(&src, &book(42.)).unwrap();
+    a.wb = sheetcore::xlsx::load(&src).unwrap();
+    let old = crate::ui_prefs::views_path(&src.to_string_lossy()).unwrap();
+    let new = crate::ui_prefs::views_path(&target.to_string_lossy()).unwrap();
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"opaque\r\n").unwrap();
+    std::fs::write(&new, b"previous\r\n").unwrap();
+    let uid = a.doc_uid;
+    assert!(a.rename_doc_tab_by_uid(uid, "next.xlsx").is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), b"opaque\r\n");
+    assert_eq!(std::fs::read(&new).unwrap(), b"previous\r\n");
+    assert!(src.exists() && !target.exists());
+    let next = env.path("next-safe.xlsx");
+    a.rename_doc_tab_by_uid(uid, "next-safe.xlsx").unwrap();
+    let ctx = egui::Context::default();
+    o14_settle_background(&mut a, &ctx);
+    let next_ini = crate::ui_prefs::views_path(&next.to_string_lossy()).unwrap();
+    assert_eq!(std::fs::read(next_ini).unwrap(), b"opaque\r\n");
+    assert_eq!(std::fs::read(&new).unwrap(), b"previous\r\n");
+    assert!(!old.exists());
+}

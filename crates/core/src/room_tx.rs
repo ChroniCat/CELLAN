@@ -1407,7 +1407,26 @@ impl SheetTabPatch {
         sheet: &Sheet,
         index: usize,
     ) -> Option<Self> {
-        let mut portable = PortableNewSheet::from_sheet(src_wb, sheet);
+        let portable = PortableNewSheet::from_sheet(src_wb, sheet);
+        Self::prepare_insert_portable(dst_wb,portable,index)
+    }
+
+    pub fn prepare_insert_with_images(
+        dst_wb: &Workbook,
+        src_wb: &Workbook,
+        sheet: &Sheet,
+        index: usize,
+        ids: HashSet<String>,
+    ) -> Option<Self> {
+        let portable = PortableNewSheet::capture_with_images(&src_wb.styles,&src_wb.cell_images,sheet,ids);
+        Self::prepare_insert_portable(dst_wb,portable,index)
+    }
+
+    fn prepare_insert_portable(
+        dst_wb: &Workbook,
+        mut portable: PortableNewSheet,
+        index: usize,
+    ) -> Option<Self> {
         if !portable.cell_images.is_empty() {
             let mut used: HashSet<String> = dst_wb
                 .cell_images
@@ -2738,6 +2757,10 @@ impl RoomTxPatch {
                 .any(|op| matches!(op, SheetTabOp::Insert { sheet, .. } if sheet.page.is_some())),
             _ => false,
         }
+    }
+
+    pub fn needs_atomic_xlinks(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.needs_atomic_xlinks())
     }
 
     /// Must be negotiated before publication and rechecked under the room's order lock.

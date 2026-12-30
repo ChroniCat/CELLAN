@@ -1992,8 +1992,8 @@ impl ManagePanel {
 
         let hint = match self.export_mode {
             ExportContentMode::PreserveFormulas => pick(
-                "保留样式、合并、列宽行高、打印与自包含图表；跨表公式自动固化为当前结果，避免断链。",
-                "Keeps styles, layout, self-contained charts & formulas; freezes cross-sheet formulas to avoid broken links.",
+                "保留样式、合并、列宽行高、打印与自包含图表；跨表公式、名称调用和依赖已固化数组的溢出引用会转为当前值。",
+                "Keeps styles, layout, self-contained charts & formulas; freezes external formulas, named calls and references to frozen spills.",
             ),
             ExportContentMode::ValuesOnly => pick(
                 "全部公式转为静态结果，单元格内嵌图片自动固化随表带走；导出的独立目录绝不覆盖已有文件。",

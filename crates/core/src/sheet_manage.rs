@@ -1091,6 +1091,12 @@ fn is_image_formula(f: &str) -> bool {
 /// 检查公式是否完全自包含在 `own_sheet` 内（不依赖其他工作表、三维引用、外部工作簿、
 /// 定义名称或动态间接函数）。
 pub fn formula_is_self_contained(formula: &str, own_sheet: &str) -> bool {
+    standalone_dependencies(formula, own_sheet, &HashSet::new(), &mut Vec::new())
+}
+
+fn standalone_dependencies(
+    formula: &str, own_sheet: &str, defined: &HashSet<String>, spill: &mut Vec<CellRef>,
+) -> bool {
     fn ref_ok(r: &RefExpr, own: &str) -> bool {
         if r.book.is_some() || r.sheet2.is_some() {
             return false;
@@ -1100,22 +1106,28 @@ pub fn formula_is_self_contained(formula: &str, own_sheet: &str) -> bool {
             Some(s) => s.eq_ignore_ascii_case(own),
         }
     }
-    fn walk(node: &Node, own: &str) -> bool {
+    fn walk(node: &Node, own: &str, defined: &HashSet<String>, spill: &mut Vec<CellRef>) -> bool {
         match node {
             Node::Ref(r) => ref_ok(r, own),
             Node::Range(a, b) => ref_ok(a, own) && ref_ok(b, own),
             Node::Func(name, args) => {
-                !matches!(
+                (defined.is_empty() || !defined.contains(&name.as_str().to_ascii_uppercase()))
+                    && !matches!(
                     name.as_str(),
                     "INDIRECT" | "OFFSET" | "GETPIVOTDATA" | "SHEETS" | "SHEET"
-                ) && args.iter().all(|a| walk(a, own))
+                ) && args.iter().all(|a| walk(a, own, defined, spill))
             }
-            Node::Union(args) => args.iter().all(|a| walk(a, own)),
-            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => walk(x, own),
-            Node::Binary(_, l, r) | Node::Intersect(l, r) => walk(l, own) && walk(r, own),
+            Node::Union(args) => args.iter().all(|a| walk(a, own, defined, spill)),
+            Node::Unary(_, x) | Node::Percent(x) | Node::Implicit(x) => walk(x, own, defined, spill),
+            Node::Binary(_, l, r) | Node::Intersect(l, r) => walk(l, own, defined, spill) && walk(r, own, defined, spill),
             Node::Name(_) | Node::ScopedName { .. } => false,
-            Node::Spill(r) => ref_ok(r, own),
-            Node::DynRange(a, b) => walk(a, own) && walk(b, own),
+            Node::Spill(r) => {
+                let (Ok(row),Ok(col)) = (u32::try_from(r.row),u32::try_from(r.col))
+                    else { return false };
+                spill.push(CellRef::new(row,col));
+                ref_ok(r,own)
+            }
+            Node::DynRange(a, b) => walk(a, own, defined, spill) && walk(b, own, defined, spill),
             Node::Empty
             | Node::Number(_)
             | Node::Text(_)
@@ -1124,7 +1136,7 @@ pub fn formula_is_self_contained(formula: &str, own_sheet: &str) -> bool {
             | Node::Array(..) => true,
         }
     }
-    crate::formula::parse(formula.trim_start_matches('=')).is_ok_and(|n| walk(&n, own_sheet))
+    crate::formula::parse(formula.trim_start_matches('=')).is_ok_and(|n| walk(&n, own_sheet, defined, spill))
 }
 
 /// 检查图表引用字符串（如 `Sheet1!$A$1:$B$5` 或 `'1月'!$A$1:$A$5`）是否只指向 `own_sheet`。
@@ -1208,8 +1220,12 @@ pub fn build_standalone_workbook(
 
     // 1. 先固化动态内嵌图片公式（如 DISPIMG(A2, 1) -> _xlfn.DISPIMG("id", 1)）
     let mut assets = book.cell_images.clone();
+    let defined: HashSet<String> = book.names.iter()
+        .filter(|(_,scope,_)| scope.is_none_or(|i| i == sheet_idx))
+        .map(|(name,_,_)| name.to_ascii_uppercase()).collect();
     let keep = |f: &str| {
-        mode == ExportContentMode::PreserveFormulas && formula_is_self_contained(f, &orig_name)
+        mode == ExportContentMode::PreserveFormulas
+            && standalone_dependencies(f, &orig_name, &defined, &mut Vec::new())
     };
     let mut sh = image_live_sheet(book, sheet_idx, &mut assets, &keep).into_owned();
     sh.renew_identity();
@@ -1226,6 +1242,8 @@ pub fn build_standalone_workbook(
 
     // 2. 处理公式：ValuesOnly 固化全部非图片公式；PreserveFormulas 仅固化跨表/外部/不透明公式
     let mut frozen_coords: Vec<(u32, u32, Value)> = Vec::new();
+    let mut readers: HashMap<CellRef, Vec<CellRef>> = HashMap::new();
+    let mut spills = Vec::new();
     for (pos, view) in sh.formula_cells() {
         let Some(fr) = view.formula_ref() else {
             continue;
@@ -1235,17 +1253,34 @@ pub fn build_standalone_workbook(
         if is_image_formula(f_str) {
             continue;
         }
-        let freeze = match mode {
-            ExportContentMode::ValuesOnly => true,
-            ExportContentMode::PreserveFormulas => !formula_is_self_contained(f_str, &orig_name),
-        };
-        if freeze {
-            frozen_coords.push((pos.row, pos.col, view.value_owned()));
+        spills.clear();
+        if mode == ExportContentMode::ValuesOnly
+            || !standalone_dependencies(f_str, &orig_name, &defined, &mut spills)
+        {
+            frozen_coords.push((pos.row,pos.col,view.value_owned()));
+        } else {
+            for &anchor in &spills {
+                readers.entry(anchor).or_default().push(pos);
+            }
         }
     }
     if !frozen_coords.is_empty() {
-        let frozen_set: HashSet<(u32, u32)> =
+        let mut frozen_set: HashSet<(u32, u32)> =
             frozen_coords.iter().map(|&(r, c, _)| (r, c)).collect();
+        // A1:A2 can still read frozen values. A1# requires a live formula at A1.
+        // Walk each affected reader once, including chained spill anchors.
+        let mut next = 0;
+        while !readers.is_empty() && next < frozen_coords.len() {
+            let (r,c,_) = frozen_coords[next];
+            if let Some(dependents) = readers.remove(&CellRef::new(r,c)) {
+                for pos in dependents {
+                    if frozen_set.insert((pos.row,pos.col)) {
+                        frozen_coords.push((pos.row,pos.col,sh.value(pos.row,pos.col)));
+                    }
+                }
+            }
+            next += 1;
+        }
         for &(r, c, _) in &frozen_coords {
             let anchor = CellRef::new(r, c);
             if let Some(&(rows, cols)) = sh.spill_shapes.get(&anchor) {
@@ -2565,5 +2600,53 @@ mod tests {
             prot_replace_idx, None,
             "worksheet-protected sheet must not be selected for directory replacement"
         );
+    }
+}
+
+#[cfg(test)]
+mod projection_dependencies {
+    use super::*;
+    use crate::{formula::recalc_all_force,xlsx};
+
+    #[test]
+    fn standalone_keeps_ranges_but_not_readers_of_a_frozen_spill_or_missing_lambda() {
+        let dir = tempfile::tempdir().unwrap();
+        for local in [true,false] {
+            let mut w=Workbook::new_blank();
+            w.sheets[0].name="Data".into();
+            w.sheets[0].set(0,0,Cell{value:Value::Number(2.),formula:None});
+            w.sheets[0].set(0,1,Cell{value:Value::Number(6.),formula:None});
+            w.sheets.push(Sheet::new("Report"));
+            w.names.extend([
+                ("ReadTarget".into(),None,"_xlfn.LAMBDA(_xlpm.addr,INDIRECT(_xlpm.addr))".into()),
+                ("ReadAlias".into(),None,"ReadTarget".into()),
+                ("ReadTotal".into(),Some(1),"LAMBDA(addr,ReadAlias(addr)+1)".into())
+            ]);
+            w.names_dirty=true;
+            for (col,f) in [
+                if local { "=SEQUENCE(2)" } else { "=SEQUENCE(Data!A1)" },
+                "=SUM(A1#)", "=SUM(A1:A2)", r#"=ReadTotal("Data!B1")"#, "=D1*10",
+            ].into_iter().enumerate() {
+                w.sheets[1].set(0,col as u32,Cell{value:Value::Empty,formula:Some(f.into())});
+            }
+            recalc_all_force(&mut w);
+            let row=|w:&Workbook,i:usize| [1,2,3,4].map(|c| w.sheet(i).value(0,c));
+            let expected=[3.,3.,7.,70.].map(Value::Number);
+            assert_eq!(row(&w,1),expected);
+            for values in [true,false] {
+                let mode=if values {ExportContentMode::ValuesOnly} else {ExportContentMode::PreserveFormulas};
+                let copy=build_standalone_workbook(&w,1,mode).unwrap();
+                let q=dir.path().join(format!("{local}-{values}.xlsx"));
+                xlsx::save_atomic(&q,&copy).unwrap();
+                let mut out=xlsx::load(&q).unwrap();
+                assert_eq!(row(&out,0),expected);
+                recalc_all_force(&mut out);
+                assert_eq!(row(&out,0),expected);
+                for (c,retained) in [local,local,true,false,true].into_iter().enumerate() {
+                    assert_eq!(out.sheet(0).formula_of(0,c as u32).is_some(), retained && !values);
+                }
+            }
+            assert!(w.sheet(1).formula_of(0,3).is_some());
+        }
     }
 }

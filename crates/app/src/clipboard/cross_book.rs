@@ -498,10 +498,45 @@ impl LinkStager {
         out
     }
 
+
+
     fn map_xmlss_book_token(&mut self, book_tok: &str) -> CrossBookQualifierTarget {
         let trimmed = book_tok.trim();
         if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
             return CrossBookQualifierTarget::KeepOriginal;
+        }
+        if trimmed.contains(['/', '\\']) {
+            let Some(path) = sheetcore::xlinks::target_to_path(trimmed,self.dst_path.as_deref().and_then(Path::parent)) else {
+                return CrossBookQualifierTarget::KeepOriginal;
+            };
+            let path = normalize_path_lexical(&path);
+            if self.dst_path.as_deref().is_some_and(|p| paths_match_for_xlink(p,&path)) {
+                return CrossBookQualifierTarget::LocalSheet;
+            }
+            let tab = self.parked_tabs.iter().find(|t| t.path.as_deref()
+                .is_some_and(|p| paths_match_for_xlink(p,&path))).cloned();
+            let existing = self.find_existing_dst_link(tab.as_ref().map(|t| t.doc_uid),Some(&path),"");
+            let index = if let Some(pos) = existing {
+                self.links[pos].index
+            } else {
+                let Some((target,abs)) = xlink_file_targets(self.dst_path.as_deref(),&path) else {
+                    return CrossBookQualifierTarget::KeepOriginal;
+                };
+                let index = self.links.len()+1;
+                self.links.push(ExternalBook { index,target,abs:Some(abs),
+                    sheets:tab.as_ref().map(|t| t.sheets.clone()).unwrap_or_default(),
+                    defined_names:tab.as_ref().map(|t| t.defined_names.clone()).unwrap_or_default(),
+                    ..Default::default() });
+                index
+            };
+            self.dst_resolved.insert(index,path.clone());
+            self.new_resolved.push((index,path));
+            if let Some(t) = tab {
+                self.dst_tab_uids.insert(index,t.doc_uid);
+                self.new_tab_uids.push((index,t.doc_uid));
+            }
+            self.touched_links = true;
+            return CrossBookQualifierTarget::ExternalIndex(index);
         }
         let want_fname = trimmed
             .rsplit(['/', '\\'])
@@ -1116,6 +1151,10 @@ impl CrossBookPasteSession {
         )
     }
 
+    pub(crate) fn has_staged_links(&self) -> bool {
+        self.stager.touched_links
+    }
+
     /// Extract staged link updates if any pasted formula referenced an external workbook.
     pub(crate) fn into_commit(self) -> Option<CrossBookLinkCommit> {
         self.stager.touched_links.then_some(CrossBookLinkCommit {
@@ -1135,5 +1174,73 @@ mod template_tests {
         let toks = extract_cross_book_a1_tokens("=收入A1+A1总计+Sheet2!B1").expect("B1 extracted");
         assert_eq!(toks.len(), 1);
         assert_eq!(&"=收入A1+A1总计+Sheet2!B1"[toks[0].start..toks[0].end], "B1");
+    }
+}
+
+#[cfg(test)]
+mod source_identity {
+    use super::*;
+    #[test]
+    fn xmlss_binding_distinguishes_explicit_paths_before_file_labels() {
+        let env = crate::test_env::TestEnv::new("m3-xmlss-owner");
+        let mut app = crate::SheetApp::new_with_context(&eframe::egui::Context::default(),None);
+        let north = env.path("north").join("Budget.xlsx");
+        let south = env.path("south").join("Budget.xlsx");
+        app.wb.path = Some(south.clone());
+        let mut session = app.cross_book_session_for_xmlss();
+        let f = |p: &Path| format!("='{}{}[Budget.xlsx]Fiscal'!$A$1",
+            p.parent().unwrap().display(),std::path::MAIN_SEPARATOR);
+        let external = session.normalize_xmlss_formula(&f(&north));
+        assert!(external.contains("[1]Fiscal"),"{external}");
+        assert!(!session.normalize_xmlss_formula(&f(&south)).contains('['));
+        let staged = session.into_commit().unwrap();
+        assert_eq!(staged.links.len(),1);
+        assert!(staged.links[0].target.contains("north"),"{:?}",staged.links[0].target);
+        assert!(staged.new_resolved.iter().any(|(i,p)| *i==1 && paths_match_for_xlink(p,&north)));
+    }
+}
+
+#[cfg(test)]
+mod asset_owner {
+    #[test]
+    fn computed_picture_id_requires_unambiguous_destination_before_paste() {
+        use crate::test_env::{FixtureSheets,TestEnv};
+        use sheetcore::{Cell,Value,cell_images::{CellImage,resolve}};
+        let env=TestEnv::new("m3-clip-owner");
+        env.sc("SC_AUTO_SHARE","0");
+        let ctx=eframe::egui::Context::default();
+        let asset=|value:u8| CellImage { data:std::sync::Arc::new(vec![value;10]),ext:"png".into(),width:1,height:1,alt:value.to_string() };
+        for (lit,conflict) in [(false,true),(false,false),(true,true)] {
+            let mut a=crate::SheetApp::new_with_context(&ctx,None);
+            a.workspace.show_start=false;
+            a.workspace.has_open_workbook=true;
+            a.app.autosave=false;
+            a.doc.collab.auto_share=false;
+            a.wb.cell_images.insert("ID_A".into(),asset(11));
+            a.wb.cell_image_catalog.insert("ID_A".into());
+            let sh=a.wb.fixture_sheet_mut(0);
+            sh.set(0,0,Cell { value:Value::text("ID_A"),formula:None });
+            sh.set(0,1,Cell { value:Value::Empty,formula:Some(if lit {r#"=DISPIMG(("ID_A"),1)"#}else{"=DISPIMG(A1,1)"}.into()) });
+            sheetcore::formula::recalc_all_force(&mut a.wb);
+            a.sel=(0,0); a.sel_end=(0,1);
+            a.clip_copy(false,&ctx);
+            let old=a.doc_uid;
+            a.open_new_tab_right_of(old);
+            if conflict { a.wb.cell_images.insert("ID_A".into(),asset(93)); a.wb.cell_image_catalog.insert("ID_A".into()); }
+            a.sel=(1,2); a.sel_end=a.sel;
+            a.clip_paste(false,None);
+            if !lit && conflict {
+                assert_eq!(a.wb.cell_images.len(),1);
+                assert_eq!(a.wb.sheet(0).value(1,2),Value::Empty);
+                assert!(a.wb.sheet(0).formula_of(1,3).is_none());
+                assert!(!a.undo.can_undo());
+                assert!(a.status.contains("图片"));
+            } else {
+                sheetcore::formula::recalc_all_force(&mut a.wb);
+                let f=a.wb.sheet(0).formula_of(1,3).unwrap();
+                let image=resolve(&a.wb,0,1,3,f).unwrap();
+                assert_eq!(a.wb.cell_images[&image.source],asset(11));
+            }
+        }
     }
 }

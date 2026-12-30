@@ -13,7 +13,7 @@ use crate::model::{Cell, CellRef, Sheet, SheetVisibility, Value, Workbook};
 use crate::richtext::RichRun;
 use crate::xls_formula::{
     DecodeContext, DecodeScratch, DecodedSupBook, parse_externname, parse_externsheet,
-    parse_name_record, parse_supbook,
+    parse_name_record, parse_supbook_with_target as parse_supbook,
 };
 use crate::xls_layout::{SCL, WINDOW2};
 use crate::xls_style::{BiffStyleBuilder, ResolvedFont};
@@ -940,7 +940,7 @@ fn parse_supbook_with_continuations(
     let Some(raw_path) = read_str(&mut input, u16_scratch) else {
         return (DecodedSupBook::Unknown, input.after);
     };
-    let file = crate::xls_formula::clean_virtual_path(&raw_path);
+    let file = crate::xls_formula::decode_virtual_path(&raw_path);
     let mut sheets = Vec::with_capacity(usize::from(ctab).min(256));
     for _ in 0..ctab {
         let Some(sh) = read_str(&mut input, u16_scratch) else {
@@ -2957,6 +2957,24 @@ fn read_biff8_masked(
         || wb_protection.has_password())
     .then_some(wb_protection);
     wb.file_sharing = file_sharing;
+    // Bind path owners, including the bare owner of a duplicate leaf, by SUPBOOK
+    // order. A unique bare name keeps the historical [file] expression.
+    if !ext_links.is_empty() {
+        let mut leaf_count = HashMap::new();
+        for book in &ext_links {
+            *leaf_count.entry(book.file_name().to_lowercase()).or_insert(0usize) += 1;
+        }
+        let mut ext = ext_links.iter();
+        for sb in &mut formula_ctx.supbooks {
+            if let DecodedSupBook::External { file, .. } = sb
+                && !file.is_empty() && file.as_str() != " "
+                && let Some(book) = ext.next()
+                && (file.contains(['/', '\\']) || leaf_count[&book.file_name().to_lowercase()] > 1)
+            {
+                *file = book.index.to_string();
+            }
+        }
+    }
     wb.links = ext_links;
 
     let (xf_ids, resolved_fonts) = style_builder.finish_interned(&mut wb.styles);

@@ -2061,6 +2061,38 @@ pub(crate) fn poll_remote_rename(host: &mut impl DocIoHost, ctx: &egui::Context)
     }
 }
 
+/// Call only after owner and sharing checks, for actual file renames. Never
+/// reinterpret the saved view file. Preserve fields unknown to this version.
+fn rename_owned_path(old: &std::path::Path, new: &std::path::Path, case_only: bool) -> Result<bool, String> {
+    let views = crate::ui_prefs::views_path(&old.to_string_lossy())
+        .zip(crate::ui_prefs::views_path(&new.to_string_lossy()))
+        .filter(|(a, b)| a != b);
+    let conflict = crate::i18n::pick(
+        "新名称已有本机保存的自定义视图，请选择其他名称",
+        "There are already saved local views for this name. Choose a different name.",
+    );
+    let views = match views {
+        Some((_, dest)) if dest.try_exists().map_err(|e| e.to_string())? => return Err(conflict.into()),
+        Some((src, dest)) if sheetcore::atomic_file::preflight_remove(&src).map_err(|e| e.to_string())? => {
+            Some((src, dest))
+        }
+        _ => None,
+    };
+    rename_file_no_overwrite(old, new, case_only)?;
+    recent::rename(old, new);
+    crate::open_positions::rename_path(old, new);
+    // The file has already moved. A later local failure must not leave the
+    // live workbook pointing to the missing original or permit overwriting.
+    Ok(views.is_none_or(|(src, dest)| rename_file_no_overwrite(&src, &dest, false).is_ok()))
+}
+
+fn views_move_warning() -> &'static str {
+    crate::i18n::pick(
+        "文件已重命名，自定义视图仍保留在旧名称下",
+        "File renamed. The saved views remain under the old name.",
+    )
+}
+
 fn rename_tab<H: DocIoHost>(
     host: &mut H,
     uid: u64,
@@ -2097,9 +2129,11 @@ fn rename_tab<H: DocIoHost>(
         match &mut c.workspace.tabs[idx] {
             TabSlot::Active => {
                 c.wb.draft_title = desired.clone();
+                c.tasks.recovery_name_revision = c.tasks.recovery_name_revision.wrapping_add(1).max(1);
             }
             TabSlot::Parked(doc) => {
                 doc.core.wb.draft_title = desired.clone();
+                doc.core.tasks.recovery_name_revision = doc.core.tasks.recovery_name_revision.wrapping_add(1).max(1);
                 doc.title = desired.clone().unwrap_or_else(|| "未命名".into());
             }
         }
@@ -2172,13 +2206,14 @@ fn rename_tab<H: DocIoHost>(
     if !collab_checked {
         check_rename_collab(&old_path, &new_path)?;
     }
-    rename_file_no_overwrite(&old_path, &new_path, same_file_case_only)?;
+    let views_moved = rename_owned_path(&old_path, &new_path, same_file_case_only)?;
 
     {
         let (c, a) = host.io_mut();
         match &mut c.workspace.tabs[idx] {
             TabSlot::Active => {
                 c.wb.rebind_renamed_path(&old_path, &new_path);
+                c.tasks.recovery_name_revision = c.tasks.recovery_name_revision.wrapping_add(1).max(1);
                 c.tasks.base_hash_rx = None;
                 c.doc.collab.wb_base_hash.clear();
                 c.doc.collab.collab_ui_cache = None;
@@ -2191,6 +2226,7 @@ fn rename_tab<H: DocIoHost>(
             }
             TabSlot::Parked(doc) => {
                 doc.core.wb.rebind_renamed_path(&old_path, &new_path);
+                doc.core.tasks.recovery_name_revision = doc.core.tasks.recovery_name_revision.wrapping_add(1).max(1);
                 doc.core.tasks.base_hash_rx = None;
                 doc.state.collab.wb_base_hash.clear();
                 doc.state.collab.collab_ui_cache = None;
@@ -2203,12 +2239,12 @@ fn rename_tab<H: DocIoHost>(
                 }
             }
         }
-        recent::rename(&old_path, &new_path);
-        crate::open_positions::rename_path(&old_path, &new_path);
         *a.recent_cache = None;
         a.recovery_saved_gen.remove(&uid);
         *a.xlink_last_check = None;
-        *c.status = if crate::i18n::is_en() {
+        *c.status = if !views_moved {
+            views_move_warning().into()
+        } else if crate::i18n::is_en() {
             format!("Renamed file to {final_name}")
         } else {
             format!("已将文件重命名为 {final_name}")
@@ -2948,7 +2984,15 @@ pub(crate) fn close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
     force_close_tab(host, idx);
 }
 
-pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
+pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, idx: usize) {
+    close_ready_tab(host,idx,false)
+}
+
+pub(crate) fn discard_confirmed_tab<H: DocIoHost>(host: &mut H, idx: usize) {
+    close_ready_tab(host,idx,true)
+}
+
+fn close_ready_tab<H: DocIoHost>(host:&mut H, mut idx:usize, discard:bool) {
     let Some(closing_uid) = tab_uid(host, idx) else {
         return;
     };
@@ -3017,6 +3061,7 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
         };
         idx = new_idx;
         host.remember_closing_picks(idx);
+        if discard { host.discard_source_links(idx); }
         let (c, a) = host.io_mut();
         c.workspace
             .split_grids
@@ -3053,6 +3098,16 @@ pub(crate) fn force_close_tab<H: DocIoHost>(host: &mut H, mut idx: usize) {
             .collab
             .rejoin_pivot_outbox
             .retain(|e| e.doc_uid != closing_uid);
+        // Tab caches may contain unsaved inputs while disk still has exactly
+        // its previous stamp. Restore disk ownership before dropping the bindings.
+        let mut retry = false;
+        for (key,source) in a.xlink_tab_uids.iter() {
+            if *source == closing_uid {
+                a.xlink_stamps.remove(key);
+                retry |= key.0 == *c.doc_uid;
+            }
+        }
+        if retry { *a.xlink_last_check = None; }
         a.xlink_stamps.retain(|&(doc, _), _| doc != closing_uid);
         a.xlink_resolved.retain(|&(doc, _), _| doc != closing_uid);
         a.xlink_tab_gens

@@ -260,7 +260,9 @@ pub(crate) struct BackupCenterState {
     pending_jobs: usize,
     last_timed_tick: Instant,
     /// 各文档上次已成功入库的工作簿指纹（空闲跳过避免无效写入）。
-    last_captured_fp: HashMap<u64, u64>,
+    last_captured_fp: HashMap<u64, (u64, Option<u64>)>,
+    // Current live document revision, never updated from an asynchronous receipt.
+    edit_revisions: HashMap<u64, u64>,
     /// 各文档最近一次保存后快照（PostSave）的派发/完成时间（按 `doc_id` 节流连续自动保存备份）。
     last_post_save_at: HashMap<String, Instant>,
     /// 正在后台写入增量快照的文档集合（防止并发重复排队）。
@@ -316,6 +318,7 @@ impl Default for BackupCenterState {
             pending_jobs: 0,
             last_timed_tick: Instant::now(),
             last_captured_fp: HashMap::new(),
+            edit_revisions: HashMap::new(),
             last_post_save_at: HashMap::new(),
             inflight_capture_uids: HashSet::new(),
             next_capture_id: 1,
@@ -358,7 +361,19 @@ impl BackupCenterState {
 
     pub(crate) fn forget_draft_id(&mut self, uid: u64) {
         self.recovered_drafts.remove(&uid);
+        self.edit_revisions.remove(&uid);
         self.badges.remove(&uid);
+    }
+
+    pub(crate) fn note_edit_revision(&mut self, doc_uid: u64, doc_gen: u64) {
+        self.edit_revisions.insert(doc_uid, doc_gen);
+    }
+
+    fn capture_fingerprint(&self, doc_uid: u64, wb: &Workbook) -> (u64, Option<u64>) {
+        // A clean save receipt has the public fingerprint and no unsaved
+        // generation. Keep the two components distinct across the worker.
+        let revision = if wb.dirty { self.edit_revisions.get(&doc_uid).copied() } else { None };
+        (workbook_fingerprint(wb), revision)
     }
 
     fn track_badge(&mut self, uid: u64, doc_id: &str, path: Option<&Path>) {
@@ -548,7 +563,7 @@ impl BackupCenterState {
 
     #[cfg(test)]
     pub(crate) fn last_captured_fp_for_test(&self, doc_uid: u64) -> Option<u64> {
-        self.last_captured_fp.get(&doc_uid).copied()
+        self.last_captured_fp.get(&doc_uid).map(|(fp, _)| *fp)
     }
 
     fn autosave_post_save_cooldown(&self, prefs: &UiPrefs) -> Duration {
@@ -666,7 +681,7 @@ impl BackupCenterState {
         }
         let (doc_key, doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
         self.track_badge(doc_uid, &doc_id, wb.path.as_deref());
-        let fp = workbook_fingerprint(wb);
+        let fp = self.capture_fingerprint(doc_uid, wb);
         let ext = wb
             .path
             .as_ref()
@@ -726,7 +741,7 @@ impl BackupCenterState {
         }
         let (doc_key, doc_id) = self.doc_key_and_id(doc_uid, wb.path.as_deref());
         self.track_badge(doc_uid, &doc_id, wb.path.as_deref());
-        let fp = workbook_fingerprint(wb);
+        let fp = self.capture_fingerprint(doc_uid, wb);
         let ext = wb
             .path
             .as_ref()
@@ -843,7 +858,7 @@ impl BackupCenterState {
                     .is_some_and(|t| t.elapsed() < cooldown)
             {
                 if let Some(fp) = saved_fingerprint {
-                    self.last_captured_fp.insert(doc_uid, fp);
+                    self.last_captured_fp.insert(doc_uid, (fp, None));
                 }
                 if let Some(src) = local_source {
                     crate::recalc_sched::dispose_large_value(src);
@@ -898,6 +913,7 @@ impl BackupCenterState {
             title,
             capture_on_save: prefs.backup_on_save,
             is_autosave: false,
+            path_moved: false,
             local_source,
             saved_fingerprint,
             policy,
@@ -926,6 +942,8 @@ impl BackupCenterState {
         old_path: PathBuf,
         new_path: PathBuf,
     ) {
+        // A new document can immediately reuse the old path.
+        self.last_post_save_at.remove(&doc_id_for_path(&old_path));
         let title = new_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1059,7 +1077,7 @@ impl BackupCenterState {
         if !self.inflight_capture_uids.is_empty() {
             return;
         }
-        let mut eligible: Vec<(&TimedBackupCandidate<'_>, u64, usize)> = Vec::new();
+        let mut eligible: Vec<(&TimedBackupCandidate<'_>, (u64, Option<u64>), usize)> = Vec::new();
         let mut total_cells: usize = 0;
         let mut any_io = false;
         for cand in candidates {
@@ -1081,7 +1099,7 @@ impl BackupCenterState {
             if !has_content {
                 continue;
             }
-            let fp = workbook_fingerprint(cand.wb);
+            let fp = self.capture_fingerprint(cand.doc_uid, cand.wb);
             // Seed the initial baseline fingerprint for cleanly opened, completely unedited
             // disk workbooks so read-only open tabs never trigger redundant timed captures at T=5m.
             let unedited_clean_disk_book = !cand.wb.dirty
@@ -1357,7 +1375,7 @@ impl BackupCenterState {
                 } => match outcome {
                     Ok(Some(out)) => {
                         if let Some(fp) = saved_fingerprint {
-                            self.last_captured_fp.insert(doc_uid, fp);
+                            self.last_captured_fp.insert(doc_uid, (fp, None));
                         }
                         self.last_backup_error = None;
                         let hhmm = format_unix_ms_hhmm(out.meta().created_unix_ms);
@@ -1373,6 +1391,7 @@ impl BackupCenterState {
                     }
                     Err(err) => {
                         self.last_post_save_at.remove(&doc_id);
+                        self.set_feedback(err.clone(), true);
                         self.last_backup_error = Some(err);
                     }
                 },

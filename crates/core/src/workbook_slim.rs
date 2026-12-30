@@ -266,6 +266,9 @@ pub struct SlimAnalysis {
     pub referenced_broken_names: Vec<SlimNameItem>,
     pub unreferenced_names: Vec<SlimNameItem>,
     pub has_indirect_formulas: bool,
+    // Keep only the graph already discovered by the analysis pass. No cell
+    // scanning or recompilation is needed when changing the selected items.
+    name_edges: std::sync::Arc<HashMap<usize, Vec<usize>>>,
     pub total_style_entries: usize,
     pub used_style_entries: usize,
     pub unused_style_entries: usize,
@@ -293,6 +296,31 @@ pub struct SlimAnalysis {
 }
 
 impl SlimAnalysis {
+    pub fn removable_names(&self, opts: &SlimOptions) -> HashSet<usize> {
+        let mut remove = HashSet::new();
+        if opts.clean_broken_names {
+            remove.extend(self.broken_names.iter().map(|item| item.index));
+        }
+        if opts.clean_unreferenced_names {
+            remove.extend(self.unreferenced_names.iter()
+                .filter(|it| !opts.excluded_unreferenced_names.contains(&it.index))
+                .map(|it| it.index));
+        }
+        if remove.is_empty() || self.name_edges.is_empty() {
+            return remove;
+        }
+        // A disconnected cycle can be removed. Keeping any parent, including a
+        // hidden or system name, pins every descendant exactly once.
+        let mut work: Vec<_> = self.name_edges.keys().copied()
+            .filter(|i| !remove.contains(i)).collect();
+        while let Some(i) = work.pop() {
+            if let Some(children) = self.name_edges.get(&i) {
+                work.extend(children.iter().copied().filter(|j| remove.remove(j)));
+            }
+        }
+        remove
+    }
+
     pub fn ghost_sheet_count(&self) -> usize {
         self.sheet_reports.iter().filter(|r| r.has_ghost_bloat()).count()
     }
@@ -341,20 +369,7 @@ impl SlimAnalysis {
             0
         };
 
-        let selected_unref = if opts.clean_unreferenced_names {
-            self.unreferenced_names
-                .iter()
-                .filter(|it| !opts.excluded_unreferenced_names.contains(&it.index))
-                .count()
-        } else {
-            0
-        };
-        let selected_broken = if opts.clean_broken_names {
-            self.broken_names.len()
-        } else {
-            0
-        };
-        let estimated_name_bytes = ((selected_broken + selected_unref) as u64).saturating_mul(64);
+        let estimated_name_bytes = (self.removable_names(opts).len() as u64).saturating_mul(64);
 
         let estimated_style_bytes = if opts.clean_styles {
             (self.total_redundant_styles() as u64).saturating_mul(42)
@@ -1065,6 +1080,7 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
         referenced_broken_names,
         unreferenced_names,
         has_indirect_formulas: ref_collector.has_indirect,
+        name_edges: std::sync::Arc::new(ref_collector.name_edges),
         total_style_entries: style_stats.total_entries,
         used_style_entries: style_stats.used_entries,
         unused_style_entries: style_stats.unused_entries,
@@ -2503,19 +2519,7 @@ pub fn build_slim_intent(
     }
 
     // 3. 冗余定义名称清理
-    let mut remove_name_indices: HashSet<usize> = HashSet::new();
-    if opts.clean_broken_names {
-        for item in &analysis.broken_names {
-            remove_name_indices.insert(item.index);
-        }
-    }
-    if opts.clean_unreferenced_names {
-        for item in &analysis.unreferenced_names {
-            if !opts.excluded_unreferenced_names.contains(&item.index) {
-                remove_name_indices.insert(item.index);
-            }
-        }
-    }
+    let remove_name_indices = analysis.removable_names(opts);
     let next_names = if !remove_name_indices.is_empty() {
         let filtered: Vec<(String, Option<usize>, String)> = wb
             .names
@@ -3320,6 +3324,86 @@ mod tests {
     use crate::style::CellStyle;
     use crate::tx::{TxIntent, WorkbookTx};
     use crate::undo::UndoStack;
+
+    #[test]
+    fn slim_keeps_transitive_children_of_every_surviving_name() {
+        use crate::{formula::recalc_all_force, xlsx};
+        let dir=tempfile::tempdir().unwrap();
+        for rule in ["default","checked","hidden","live","cycle"] {
+            let mut wb=Workbook::new_blank();
+            let scope = (rule=="checked").then_some(0);
+            let broken = !matches!(rule, "checked" | "cycle");
+            wb.names.push(("RateBase".into(),scope, if broken {"IFERROR(#REF!,10)"} else {"10"}.into()));
+            wb.names.push(("MiddleRate".into(),scope,"RateBase".into()));
+            wb.names.push(("BudgetRate".into(),scope,"MiddleRate*2".into()));
+            wb.names.push(("UnusedEntry".into(),None,"#REF!".into()));
+            if rule=="hidden" { wb.hidden_names.insert(("budgetrate".into(),scope)); }
+            if rule=="cycle" {
+                wb.names.push(("PairA".into(),None,"PairB".into()));
+                wb.names.push(("PairB".into(),None,"PairA".into()));
+            }
+            let expression = Cell{formula:Some("=BudgetRate".into()), value:Value::Empty};
+            if rule=="live" { wb.sheets[0].set(0,0,expression.clone()); }
+            let mut opts=SlimOptions{
+                clean_unreferenced_names:rule!="default",
+                ..Default::default()
+            };
+            if matches!(rule,"checked"|"cycle") { opts.excluded_unreferenced_names.insert(2); }
+            if rule=="cycle" { opts.excluded_unreferenced_names.insert(4); }
+            let scan=analyze_workbook(&wb,None);
+            let intent=build_slim_intent(&wb,&scan,&opts,&[]);
+            let names=intent.next_names.as_ref().unwrap();
+            assert_eq!(names.len(),if rule=="cycle" {5} else {3},"{rule} {names:?}");
+            assert!(!names.iter().any(|n|n.0=="UnusedEntry"));
+            WorkbookTx::execute_with_label(&mut wb,TxIntent::WorkbookSlim(Box::new(intent)),None,(0,0,0)).unwrap();
+            let p=dir.path().join(format!("{rule}.xlsx"));
+            xlsx::save_atomic(&p,&wb).unwrap();
+            let mut live=xlsx::load(&p).unwrap();
+            live.sheets[0].set(0,0,expression);
+            recalc_all_force(&mut live);
+            assert_eq!(live.sheet(0).value(0,0),Value::Number(20.),"{rule}");
+        }
+    }
+
+    #[test]
+    fn slim_keeps_image_ids_reached_through_local_and_global_names() {
+        use crate::{formula::recalc_all_force, xlsx};
+        let dir=tempfile::tempdir().unwrap();
+        for scope in [None,Some(0)] {
+            let mut wb=Workbook::new_blank();
+            for id in ["ID_A","ID_UNUSED"] {
+                wb.cell_images.insert(id.into(), CellImage {
+                    data: std::sync::Arc::new(sample_png_bytes(4,3)),
+                    ext:"png".into(),alt:id.to_owned(),width:4,height:3,
+                });
+                wb.cell_image_catalog.insert(id.into());
+            }
+            wb.names.push(("Seal".into(),scope,r#"_xlfn.DISPIMG("ID_A",1)"#.into()));
+            wb.sheets[0].set(0,0,Cell{value:Value::Empty,formula:Some("=Seal".into())});
+            recalc_all_force(&mut wb);
+            let p=dir.path().join(format!("picture-{}.xlsx",scope.is_some()));
+            xlsx::save_atomic(&p,&wb).unwrap();
+            let mut wb=xlsx::load(&p).unwrap();
+            recalc_all_force(&mut wb);
+            let old=wb.sheet(0).value(0,0);
+            assert_eq!(old,Value::text("ID_A"));
+            let scan=analyze_workbook(&wb,None);
+            let opts=SlimOptions{clean_orphan_cell_images:true,compress_images:false,dedup_media:false,..Default::default()};
+            let mut intent=build_slim_intent(&wb,&scan,&opts,&[]);
+            assert_eq!(intent.remove_orphan_cell_images,vec![String::from("ID_UNUSED")]);
+            intent.remove_orphan_cell_images.push("ID_A".into());
+            assert!(preflight_slim(&wb,&intent).is_err());
+            intent.remove_orphan_cell_images.pop();
+            WorkbookTx::execute_with_label(&mut wb,TxIntent::WorkbookSlim(Box::new(intent)),None,(0,0,0)).unwrap();
+            let q=dir.path().join(format!("clean-{}.xlsx",scope.is_some()));
+            xlsx::save_atomic(&q,&wb).unwrap();
+            let mut out=xlsx::load(&q).unwrap();
+            recalc_all_force(&mut out);
+            assert!(out.cell_images.contains_key("ID_A"));
+            assert!(!out.cell_images.contains_key("ID_UNUSED"));
+            assert_eq!(out.sheet(0).value(0,0),old);
+        }
+    }
 
     fn sample_png_bytes(width: u32, height: u32) -> Vec<u8> {
         // 生成合法的未压缩 zlib RGB PNG（供核心无 `image` crate 测试使用）

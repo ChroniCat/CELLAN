@@ -5649,7 +5649,7 @@ impl TxAction {
                         if !crate::sheet_ops::insert_sheet(wb, *index, sh) {
                             return None;
                         }
-                        crate::sheet_ops::restore_sheet_pivots(wb, *index, pivots);
+                        crate::sheet_ops::restore_insert_metadata(wb, *index, pivots);
                         focus = (*index, 0, 0);
                     }
                     SheetTabChange::Insert { removed, pivots } => {
@@ -5662,6 +5662,7 @@ impl TxAction {
                         let rec = crate::sheet_ops::delete_with_history(wb, *index)?;
                         *removed = Some(Box::new(rec.sheet));
                         *pivots = rec.pivots;
+                        pivots.insertion_definitions = rec.local_names;
                         wb.calc_pending_sheets.remove(index);
                     }
                     SheetTabChange::Replace {
@@ -5826,7 +5827,7 @@ impl TxAction {
                             if !crate::sheet_ops::insert_sheet(wb, step.index, sh) {
                                 return None;
                             }
-                            crate::sheet_ops::restore_sheet_pivots(wb, step.index, &mut step.pivots);
+                            crate::sheet_ops::restore_insert_metadata(wb, step.index, &mut step.pivots);
                         }
                         focus = (*index, 0, 0);
                     }
@@ -5854,6 +5855,7 @@ impl TxAction {
                             let rec = crate::sheet_ops::delete_with_history(wb, step.index)?;
                             step.removed = Some(Box::new(rec.sheet));
                             step.pivots = rec.pivots;
+                            step.pivots.insertion_definitions = rec.local_names;
                             wb.calc_pending_sheets.remove(&step.index);
                         }
                         focus = *previous_focus;
@@ -14347,6 +14349,12 @@ impl UndoStack {
             .chain(self.done.iter().rev())
             .find(|e| e.id() == id)
             .map(Entry::step_info)
+    }
+
+
+
+    pub fn retained_entry_ids(&self) -> std::collections::HashSet<u64> {
+        self.done.iter().chain(&self.undone).map(Entry::id).collect()
     }
 
     pub fn ids_since(&self, checkpoint: u64) -> Vec<u64> {

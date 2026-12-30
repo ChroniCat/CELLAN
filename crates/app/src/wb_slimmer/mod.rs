@@ -1083,18 +1083,14 @@ impl WbSlimmerDialog {
 
 fn has_actionable_selection(opts: &SlimOptions, a: &SlimAnalysis) -> bool {
     let ghost = opts.clean_ghost_ranges && a.total_ghost_items() > 0;
-    let broken = opts.clean_broken_names && !a.broken_names.is_empty();
-    let unref = opts.clean_unreferenced_names
-        && a.unreferenced_names
-            .iter()
-            .any(|it| !opts.excluded_unreferenced_names.contains(&it.index));
+    let names = !a.removable_names(opts).is_empty();
     let styles = opts.clean_styles && a.total_redundant_styles() > 0;
     let compress = opts.compress_images
         && opts.image_preset != ImageQualityPreset::DedupOnly
         && a.compressible_image_count > 0;
     let dedup = opts.dedup_media && a.duplicate_media_items > 0;
     let orphans = opts.clean_orphan_cell_images && !a.orphan_cell_image_ids.is_empty();
-    ghost || broken || unref || styles || compress || dedup || orphans
+    ghost || names || styles || compress || dedup || orphans
 }
 
 fn draw_size_summary_strip(

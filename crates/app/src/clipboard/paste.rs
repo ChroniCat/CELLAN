@@ -298,6 +298,7 @@ impl SheetApp {
         plan: &CellTransferPlan,
         movement: Option<&super::cut::CutRange>,
         history: &mut sheetcore::undo::MoveReferences,
+        cross_book: Option<&mut super::cross_book::CrossBookPasteSession>,
     ) {
         if !plan.policy.writes_data_validation() {
             return;
@@ -326,7 +327,7 @@ impl SheetApp {
                 |f| movement.moved_formula(f),
             );
         } else {
-            self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), plan);
+            self.clipboard.clip_dv.bound(cross_book).paste_plan(self.wb.sheet_mut(si), plan);
         }
         history.record_pasted_dv(self.wb.sheet(si), before);
     }
@@ -575,6 +576,10 @@ impl SheetApp {
             (text, use_internal)
         };
         let values_only = values_only || (use_internal && self.clipboard.clip_outline.values_only);
+        if use_internal && !values_only && let Some(reason) = self.computed_image_conflict() {
+            self.status = reason.into();
+            return;
+        }
         let (r, c) = self.sel;
         let si = self.sheet_idx;
         if use_internal {
@@ -906,6 +911,11 @@ impl SheetApp {
                     .clipboard
                     .clip_cf
                     .touches_plan(&self.wb.sheet(si).cf, &oversized_plan);
+            if cross_doc_deferred.is_some() && ((carry_cf && !self.clipboard.clip_cf.is_empty())
+                || (carry_dv && !self.clipboard.clip_dv.is_empty())) {
+                self.status = "跨工作簿规则粘贴范围过大，请缩小范围后重试".into();
+                return;
+            }
             if !self.can_paste_validations_for_paste(carry_dv) || !self.can_paste_rules(carry_cf) {
                 return;
             }
@@ -1837,10 +1847,10 @@ impl SheetApp {
                 );
             }
             if carry_cf {
-                self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             let img_stage = cross_book
                 .as_ref()
@@ -2120,7 +2130,8 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|cb| cb.has_staged_cell_images());
         let room_original = self.room_paste_original(
-            native.changed() || cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
+            native.changed() || cut_src.is_some() || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed
+                || cross_book.as_ref().is_some_and(|cb| cb.has_staged_links()),
         );
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -2236,10 +2247,10 @@ impl SheetApp {
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
-            self.paste_rules_with_plan(&plan, &mut move_refs);
+            self.paste_rules_with_plan(&plan, &mut move_refs, cross_book.as_mut());
         }
         if carry_dv {
-            self.paste_validations_with_plan(&plan, cut_move.as_ref(), &mut move_refs);
+            self.paste_validations_with_plan(&plan, cut_move.as_ref(), &mut move_refs, cross_book.as_mut());
             if let Some(dv) = &mut last_dv {
                 dv.record_applied(self.wb.sheet(si));
             }
@@ -2320,11 +2331,8 @@ impl SheetApp {
                     movement.to_external_ref_change(),
                 )
             });
-            let submitted = self.submit_room_paste_to_cells(original, cut_src.is_some(), false, badge, target_keys);
+            self.submit_room_paste_with_sources(original, cut_src.is_some(), badge, target_keys, cross_book);
             self.doc.collab.shift_intro.pending_room_move_range = None;
-            if submitted && let Some(cb) = cross_book {
-                self.commit_cross_book_links(cb, before_links, was_shared_links);
-            }
             return;
         }
         let label = if cut_src.is_some() { "剪切粘贴" } else if values_only { "粘贴数值" } else { "粘贴" };
@@ -2346,7 +2354,7 @@ impl SheetApp {
                     .and_then(|cb| self.stage_cross_book_cell_images(cb))
             })
             .flatten();
-        if !deltas.is_empty() && let Some(cb) = cross_book {
+        if (!deltas.is_empty() || carry_cf || carry_dv) && let Some(cb) = cross_book {
             self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
@@ -3110,8 +3118,6 @@ impl SheetApp {
                 return false;
             }
         }
-        let before_links = self.wb.capture_external_links();
-        let was_shared_links = self.only_shared_cell_edits();
         let first_pos = target.bounds().map_or(self.sel, |(first, _)| first);
         let edited_cells: Vec<(u32, u32)> = if built.intent.writes.len() <= 65_536 {
             built.intent.writes.iter().map(|w| (w.row, w.col)).collect()
@@ -3122,63 +3128,6 @@ impl SheetApp {
         let has_staged_images = cross_book
             .as_ref()
             .is_some_and(|cb| cb.has_staged_cell_images());
-        if in_room && has_staged_images {
-            if let Err(msg) =
-                crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &built.intent, label)
-            {
-                self.status = msg.clone();
-                self.doc.load.push_notice(
-                    crate::doc_io::xls_bounds_guard::bounds_exceeded_notice(self.doc_uid, msg),
-                );
-                return false;
-            }
-            if !self.preflight_paste_access(&built.req, label) {
-                return false;
-            }
-            let tx = sheetcore::tx::TxIntent::SheetPaste(Box::new(built.intent));
-            if let Err(err) = sheetcore::tx::WorkbookTx::preflight(&self.wb, &tx) {
-                self.status = err.message().into();
-                return false;
-            }
-            let mut draft = self.wb.clone();
-            if let Some(cb) = cross_book.as_ref() {
-                for (id, asset) in cb.staged_cell_images() {
-                    draft.retired_cell_images.remove(id);
-                    draft.cell_image_catalog.insert(id.clone());
-                    draft
-                        .cell_images
-                        .entry(id.clone())
-                        .or_insert_with(|| asset.clone());
-                }
-            }
-            match sheetcore::tx::WorkbookTx::execute_with_label(
-                &mut draft,
-                tx,
-                Some(label.into()),
-                (si, first_pos.0, first_pos.1),
-            ) {
-                Ok(commit) if commit.is_noop() => {
-                    self.editor.last_paste = None;
-                    self.status =
-                        crate::i18n::pick("所选单元格内容无变化", "Selected cells unchanged").into();
-                    return true;
-                }
-                Ok(_) => {
-                    let submitted = self.submit_room_paste_draft(draft, false, false);
-                    if submitted {
-                        if let Some(cb) = cross_book {
-                            self.commit_cross_book_links(cb, before_links, was_shared_links);
-                        }
-                        self.editor.last_paste = None;
-                    }
-                    return submitted;
-                }
-                Err(err) => {
-                    self.status = err.message().into();
-                    return false;
-                }
-            }
-        }
         let img_stage = (!in_room && has_staged_images)
             .then(|| {
                 cross_book
@@ -3186,13 +3135,13 @@ impl SheetApp {
                     .and_then(|cb| self.stage_cross_book_cell_images(cb))
             })
             .flatten();
-        match self.execute_sheet_paste_edit(built.intent, &built.req, label, (si, first_pos.0, first_pos.1)) {
+        let sources = cross_book.filter(|cb| cb.has_staged_links() || (in_room && has_staged_images));
+        match self.execute_sheet_paste_with_sources(
+            built.intent, &built.req, label, (si, first_pos.0, first_pos.1), sources
+        ) {
             Ok(crate::tx_exec::ValuesBatchOutcome::Committed(outcome)) => {
                 if let Some(stage) = img_stage {
                     self.finalize_staged_cell_images(outcome.entry_id, stage);
-                }
-                if let Some(cb) = cross_book {
-                    self.commit_cross_book_links(cb, before_links, was_shared_links);
                 }
                 if outcome.entry_id > 0 {
                     if !edited_cols.is_empty() {

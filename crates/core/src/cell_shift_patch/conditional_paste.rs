@@ -260,6 +260,57 @@ impl PortableMoveRange {
     }
 }
 
+/// The formulas and the identity of their [N] sources are one edit. The previous
+/// format knew how to break one link, not how to attach or update sources.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AtomicLinks {
+    before: Vec<crate::xlinks::ExternalBook>,
+    after: Vec<crate::xlinks::ExternalBook>,
+    removed_before: bool,
+    removed_after: bool,
+}
+
+impl AtomicLinks {
+    fn between(before: &Workbook, after: &Workbook) -> Option<Box<Self>> {
+        (before.links_removed != after.links_removed || before.links != after.links).then(|| Box::new(Self {
+            before: before.links.clone(),
+            after: after.links.clone(),
+            removed_before: before.links_removed,
+            removed_after: after.links_removed,
+        }))
+    }
+    fn valid(&self) -> bool {
+        use crate::peer_meta::{external_links_cache_budget_ok, valid_external_links_list};
+        valid_external_links_list(&self.before)
+            && valid_external_links_list(&self.after)
+            && external_links_cache_budget_ok(self.before.iter().chain(&self.after))
+            && (self.removed_before != self.removed_after || self.before != self.after)
+    }
+    fn matches(&self, wb: &Workbook, forward: bool) -> bool {
+        if forward {
+            wb.links_removed == self.removed_before && wb.links == self.before
+        } else {
+            wb.links_removed == self.removed_after && wb.links == self.after
+        }
+    }
+    fn apply(&self, wb: &mut Workbook, forward: bool) {
+        wb.links.clone_from(if forward { &self.after } else { &self.before });
+        wb.links_removed = if forward { self.removed_after } else { self.removed_before };
+    }
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.before.iter().chain(&self.after).map(|book| {
+            std::mem::size_of_val(book) + book.target.len() + book.part.len()
+                + book.abs.as_ref().map_or(0, String::len)
+                + book.sheets.iter().map(|s| 24 + s.len()).sum::<usize>()
+                + book.defined_names.iter().map(|(n,_,f)| 64 + n.len() + f.len()).sum::<usize>()
+                + book.cache.values().map(|v| 64 + match v {
+                    crate::model::Value::Text(t) => t.len(),
+                    _ => 0,
+                }).sum::<usize>()
+        }).sum::<usize>()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ConditionalPastePatchWire")]
 pub struct ConditionalPastePatch {
@@ -288,6 +339,8 @@ pub struct ConditionalPastePatch {
     // Gen 13. The external link this edit broke, together with everything that read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     broken_link: Option<Box<BrokenLink>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    atomic_links: Option<Box<AtomicLinks>>,
     pub sheets: Vec<PasteSheet>,
 }
 
@@ -312,6 +365,8 @@ struct ConditionalPastePatchWire {
     declarations: Option<Vec<(u32, bool, bool)>>,
     #[serde(default)]
     broken_link: Option<Box<BrokenLink>>,
+    #[serde(default)]
+    atomic_links: Option<Box<AtomicLinks>>,
     sheets: Vec<PasteSheet>,
 }
 
@@ -331,6 +386,7 @@ impl From<ConditionalPastePatchWire> for ConditionalPastePatch {
             cells: w.cells,
             declarations: w.declarations,
             broken_link: w.broken_link,
+            atomic_links: w.atomic_links,
             sheets: w.sheets,
         }
     }
@@ -362,6 +418,7 @@ impl ConditionalPastePatch {
                 .as_deref()
                 .map_or(0, PortableMoveRange::estimated_bytes)
             + self.broken_link.as_deref().map_or(0, BrokenLink::estimated_bytes)
+            + self.atomic_links.as_deref().map_or(0, AtomicLinks::estimated_bytes)
             + images_bytes
             + added_bytes
             + self.references.estimated_bytes()
@@ -1009,6 +1066,7 @@ impl ConditionalPastePatch {
             style_palette: palette,
             cells,
             declarations,
+            atomic_links: if broken_link.is_none() { AtomicLinks::between(before, after) } else { None },
             broken_link,
             sheets,
         };
@@ -1099,6 +1157,20 @@ impl ConditionalPastePatch {
     /// a part of this patch.
     pub fn needs_arrays_links_gen13(&self) -> bool {
         self.broken_link.is_some() || self.sheets.iter().any(|s| s.arrays.is_some())
+    }
+
+    /// A delayed local binding is meaningful only for the accepted source table.
+    pub fn source_state_installed(&self, wb: &Workbook) -> bool {
+        self.atomic_links.as_deref().is_none_or(|links| links.matches(wb, false))
+    }
+
+    pub fn changes_source(&self, index: usize) -> bool {
+        let Some(slot) = index.checked_sub(1) else { return false };
+        self.atomic_links.as_ref().is_some_and(|a| a.before.get(slot) != a.after.get(slot))
+    }
+
+    pub fn needs_atomic_xlinks(&self) -> bool {
+        self.atomic_links.is_some()
     }
 
     pub fn needs_native_shift(&self) -> bool {
@@ -1219,6 +1291,8 @@ impl ConditionalPastePatch {
             && self.reorder.as_ref().is_none_or(|g| valid_rect(&g.rect) && !self.cut && !self.rich_edit)
             && self.move_range.as_deref().is_none_or(|m| self.cut && m.valid())
             && self.references.valid(self.column_rewrite())
+            && self.atomic_links.as_deref().is_none_or(|links| self.broken_link.is_none() && links.valid()
+                && (!self.cells.is_empty() || !self.no_metadata_changes()))
             && self.broken_link.as_deref().is_none_or(|link| {
                 !self.cut && !self.rich_edit && self.reorder.is_none() && link.valid()
             })
@@ -1363,6 +1437,7 @@ impl ConditionalPastePatch {
         self.can_install(wb)
             && self.reorder.as_ref().is_none_or(|g| g.matches(wb, self.destination, forward))
             && self.references.matches(wb, forward)
+            && self.atomic_links.as_deref().is_none_or(|links| links.matches(wb, forward))
             && self.broken_link.as_deref().is_none_or(|link| link.matches(wb, forward))
             && self.cells.iter().enumerate().all(|(i, c)| {
                 // A newly spilled value can equal the requested literal. Legacy
@@ -1445,6 +1520,18 @@ impl ConditionalPastePatch {
                             && sh.auto_row_heights.contains(r) == auto
                     })
             })
+            && self.keeps_late_dependencies(wb, forward)
+    }
+
+    fn keeps_late_dependencies(&self, wb: &Workbook, forward: bool) -> bool {
+        let Some(links) = self.atomic_links.as_deref() else { return true };
+        let retained = if forward { links.after.len() } else { links.before.len() };
+        if retained >= wb.links.len() { return true; }
+        // Only the inverse of an attachment normally takes this path. Do not
+        // treat consumers removed by the *same* undo as late dependencies.
+        let mut projected = wb.clone();
+        self.apply_committed(&mut projected, forward)
+            && !crate::xlinks::uses_removed_sources(wb, &projected)
     }
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
         // Reject bindings absent from the shared book. Inverse replay can restore
@@ -1610,6 +1697,7 @@ impl ConditionalPastePatch {
             }
         }
         self.references.apply(wb, forward);
+        if let Some(links) = self.atomic_links.as_deref() { links.apply(wb, forward); }
         if let Some(link) = self.broken_link.as_deref() {
             link.apply(wb, forward);
         }
@@ -1628,6 +1716,7 @@ impl ConditionalPastePatch {
             && self.reorder.is_none()
             && self.move_range.is_none()
             && !self.needs_dynamic_array_sync()
+            && !self.needs_atomic_xlinks()
             && self.no_metadata_changes()
     }
 
@@ -2427,4 +2516,61 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         make_sheet(base, head_del_swap_tail_add).changed_validation_ranges(),
         vec![(0, 0, 0, 0), (51, 0, 51, 0), (52, 0, 52, 0), (300, 0, 300, 0)]
     );
+}
+
+#[cfg(test)]
+mod linked_input_tests {
+    use super::ConditionalPastePatch;
+    use crate::{Workbook, Cell, Value};
+    use crate::xlinks::ExternalBook;
+
+    #[test]
+    fn copied_link_and_formula_roundtrip_together_or_reject_stale_link_state() {
+        let before = Workbook::new_blank();
+        let mut draft = before.clone();
+        let mut price = ExternalBook {
+            index: 1, target: "Prices.xlsx".into(), sheets: vec!["Prices".into()],
+            ..Default::default()
+        };
+        price.cache.insert((0,0,0), Value::Number(371.0));
+        draft.links.push(price);
+        draft.sheet_mut(0).set(0, 2, Cell {
+            formula: Some("=[1]Prices!$A$1".into()), ..Default::default()
+        });
+        let patch = ConditionalPastePatch::between(&before, &draft, 0, false, false).unwrap();
+        let patch: ConditionalPastePatch = serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+        let mut host = before.clone();
+        host.links.push(ExternalBook { index: 1, target: "Different.xlsx".into(), ..Default::default() });
+        assert!(!patch.apply(&mut host, true), "a reused link index must not retarget the formula");
+        assert!(host.sheet(0).get(0,2).is_none());
+        assert_eq!(host.links[0].target, "Different.xlsx");
+
+        let mut accepted = before.clone();
+        assert!(patch.apply(&mut accepted, true));
+        assert_eq!(accepted.links, draft.links);
+        assert_eq!(accepted.sheet(0).get(0,2).unwrap().formula, draft.sheet(0).get(0,2).unwrap().formula);
+        let mut model14 = serde_json::to_value(&patch).unwrap();
+        assert!(model14.as_object_mut().unwrap().remove("atomic_links").is_some());
+        let old_fields: ConditionalPastePatch = serde_json::from_value(model14).unwrap();
+        assert!(old_fields.wire_valid());
+        let mut incomplete = before.clone();
+        assert!(old_fields.apply(&mut incomplete, true));
+        assert!(incomplete.links.is_empty() && incomplete.sheet(0).formula_of(0,2).is_some());
+        let mut late = accepted.clone();
+        late.sheet_mut(0).set(2, 1, Cell { formula: Some("=[1]Prices!$A$1+1".into()), ..Default::default() });
+        assert!(!patch.apply(&mut late, false), "undo cannot drop a source used by a later cell");
+        assert_eq!(late.links, accepted.links);
+        let mut late_name = accepted.clone();
+        late_name.names.push(("LateRate".into(), None, "=[1]Prices!A1".into()));
+        assert!(!patch.apply(&mut late_name, false));
+        assert_eq!(late_name.links, accepted.links);
+        let mut newer = accepted.clone();
+        newer.links[0].cache.insert((0,0,0), Value::Number(719.0));
+        assert!(!patch.apply(&mut newer, false));
+        assert_eq!(newer.links[0].cache.get(&(0,0,0)), Some(&Value::Number(719.0)));
+        assert!(patch.apply(&mut accepted, false));
+        assert!(accepted.links.is_empty());
+        assert!(patch.apply(&mut accepted, true));
+        assert_eq!(accepted.links, draft.links);
+    }
 }

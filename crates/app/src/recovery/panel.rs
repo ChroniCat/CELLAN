@@ -243,7 +243,7 @@ pub(crate) struct PendingRestore {
 
 enum RestoreOutcome {
     Password(String),
-    Ready(Workbook),
+    Ready(Workbook, super::ObservedIndex),
 }
 
 impl PendingRestore {
@@ -284,7 +284,7 @@ impl PendingRestore {
         sheetcore::xlsx::detach_as_base_package(&mut wb, &path)?;
         super::publish_observed(entry, &index, std::process::id(), uid)?;
         wb.dirty = true;
-        Ok(RestoreOutcome::Ready(wb))
+        Ok(RestoreOutcome::Ready(wb, index))
     }
 }
 
@@ -514,10 +514,30 @@ impl SheetApp {
         self.poll_restore();
         if let Some(worker) = self.app.recovery_worker.as_ref() {
             for res in worker.poll_results() {
+                // The panel dispatches at most one job at a time. Discard can
+                // invalidate that slot before a newer save of the same uid/gen.
+                if res.dispatch != worker.last_dispatch.get() {
+                    continue;
+                }
                 if self.app.recovery_inflight_gen.get(&res.doc_uid).copied() != Some(res.doc_gen) {
                     continue;
                 }
                 self.app.recovery_inflight_gen.remove(&res.doc_uid);
+                // Keep backpressure until this receipt arrives. During rename, doc_gen
+                // stays the same, even if the tab was parked or renamed twice.
+                let current = if res.doc_uid == self.doc_uid {
+                    Some(self.tasks.recovery_name_revision)
+                } else {
+                    self.workspace.tabs.iter().find_map(|slot| match slot {
+                        TabSlot::Parked(d) if d.core.doc_uid == res.doc_uid => {
+                            Some(d.core.tasks.recovery_name_revision)
+                        }
+                        _ => None,
+                    })
+                };
+                if current != Some(res.name_revision) {
+                    continue;
+                }
                 match res.err {
                     None => {
                         self.app.recovery_saved_gen.insert(res.doc_uid, res.doc_gen);
@@ -529,6 +549,10 @@ impl SheetApp {
                 }
             }
         }
+        let confirming = self.workspace.tab_close_confirm;
+        if confirming != Some(self.doc_uid) {
+            self.tasks.pending_discard = None;
+        }
         if !self.wb.dirty
             || !self
                 .net
@@ -539,6 +563,9 @@ impl SheetApp {
         }
         for tab in &mut self.workspace.tabs {
             let TabSlot::Parked(doc) = tab else { continue };
+            if confirming != Some(doc.core.doc_uid) {
+                doc.core.tasks.pending_discard = None;
+            }
             if !doc.core.wb.dirty
                 || !doc
                     .core
@@ -599,7 +626,7 @@ impl SheetApp {
             self.doc_uid,
             self.doc_gen,
             self.wb.dirty,
-            self.tasks.open_rx.is_some(),
+            self.tasks.open_rx.is_some() || self.tasks.pending_discard.is_some(),
         ) && !is_synced_collab_guest_fast(
             self.doc_uid,
             self.doc_gen,
@@ -658,7 +685,7 @@ impl SheetApp {
                 doc.core.doc_uid,
                 doc.core.doc_gen,
                 doc.core.wb.dirty,
-                doc.core.tasks.open_rx.is_some(),
+                doc.core.tasks.open_rx.is_some() || doc.core.tasks.pending_discard.is_some(),
             ) && !is_synced_collab_guest_fast(
                 doc.core.doc_uid,
                 doc.core.doc_gen,
@@ -813,13 +840,14 @@ impl SheetApp {
         } else {
             self.app.recovery_last_tick = now;
         }
-        let (uid, title, orig, wb, doc_gen_now) = match chosen.pick {
+        let (uid, title, orig, wb, doc_gen_now, name_revision) = match chosen.pick {
             RecoveryPick::Active => (
                 self.doc_uid,
                 self.tab_title(self.workspace.active_tab),
                 self.wb.path.clone(),
                 self.wb.clone(),
                 self.doc_gen,
+                self.tasks.recovery_name_revision,
             ),
             RecoveryPick::Parked(idx) => {
                 let TabSlot::Parked(doc) = &self.workspace.tabs[idx] else {
@@ -831,6 +859,7 @@ impl SheetApp {
                     doc.core.wb.path.clone(),
                     doc.core.wb.clone(),
                     doc.core.doc_gen,
+                    doc.core.tasks.recovery_name_revision,
                 )
             }
         };
@@ -842,7 +871,7 @@ impl SheetApp {
         if orig.is_none() {
             entry.backup_draft_id = Some(self.app.backup_center.draft_id(uid));
         }
-        if worker.enqueue_save(entry, wb, doc_gen_now) {
+        if worker.enqueue_named(entry, wb, doc_gen_now, name_revision) {
             self.app.recovery_inflight_gen.insert(uid, doc_gen_now);
         } else {
             self.app.recovery_worker = None;
@@ -909,7 +938,7 @@ impl SheetApp {
                     self.app.backup_center.reopen_crash_error(msg);
                 }
             }
-            Ok(RestoreOutcome::Ready(wb)) => {
+            Ok(RestoreOutcome::Ready(wb, observed)) => {
                 if !self.finish_pending_edit() {
                     recovery::remove_for_doc(uid);
                     return;
@@ -924,8 +953,17 @@ impl SheetApp {
                 self.workspace.wb_epoch = self.workspace.wb_epoch.wrapping_add(1);
                 self.doc_gen = self.doc_gen.wrapping_add(1);
                 self.app.recovery_scan.invalidate_inflight();
-                self.app.recovery_orphans.retain(|o| o.token != entry.token);
-                recovery::remove_entry(&entry);
+                let retired = observed.verify(&entry.snapshot_path())
+                    .and_then(|_| recovery::remove_checked(&entry.token));
+                if retired.is_ok() {
+                    self.app.recovery_orphans.retain(|o| o.token != entry.token);
+                } else {
+                    self.status = crate::i18n::pick(
+                        "已恢复为未保存副本，旧草稿已变化或仍在使用中，请刷新后确认",
+                        "Recovered as a new copy. The old draft changed or is busy. Refresh before deleting it.",
+                    ).into();
+                    self.app.backup_center.set_feedback(self.status.clone(), true);
+                }
                 self.app.recovery_pw = None;
                 self.on_workbook_recovered_audit(entry.original_path.as_deref());
                 self.recalc_all_and_deps_adaptive();
@@ -940,6 +978,44 @@ impl SheetApp {
                 });
             }
         }
+    }
+
+    /// Backup Center and the legacy panel share the same per-draft outcome.
+    /// A failed item remains selectable, including during Clear All.
+    pub(crate) fn delete_orphan_drafts(&mut self, token: Option<&str>) -> bool {
+        self.app.recovery_scan.invalidate_inflight();
+        let selected = |entry: &recovery::RecoveryEntry| token.is_none_or(|t| t == entry.token);
+        let mut batch = recovery::DraftFiles::collect(
+            self.app.recovery_orphans.iter().filter(|entry| selected(entry)).map(|e| e.token.as_str()),
+        );
+        let mut failed = 0usize;
+        self.app.recovery_orphans.retain(|entry| {
+            if !selected(entry) {
+                return true;
+            }
+            if batch.as_mut().is_ok_and(|files| files.remove(&entry.token, Some(entry)).is_ok()) {
+                return false;
+            }
+            failed += 1;
+            true
+        });
+        if let Some((pending, _, _)) = &self.app.recovery_pw
+            && !self.app.recovery_orphans.iter().any(|e| &e.token == pending)
+        {
+            self.app.recovery_pw = None;
+        }
+        if self.app.recovery_orphans.is_empty() {
+            self.clear_notice_tag("recovery");
+        }
+        if failed == 0 {
+            return true;
+        }
+        self.status = crate::i18n::format_ui!(
+            "有 {failed} 份恢复草稿未能完整删除，请关闭占用的文件，刷新后重试",
+            "{failed} recovery drafts could not be fully deleted. Close any open copies, refresh and retry."
+        );
+        self.app.backup_center.set_feedback(self.status.clone(), true);
+        false
     }
 
     pub(crate) fn recovery_dialog(&mut self, ctx: &egui::Context) {
@@ -1504,22 +1580,10 @@ impl SheetApp {
                 Err(e) => self.status = crate::i18n::format_ui!("无法启动恢复读取（已保留草稿）：{e}", "Could not start recovery. Draft retained. {e}"),
             }
         } else if let Some(idx) = discard_idx.filter(|_| open) {
-            self.app.recovery_scan.invalidate_inflight();
-            let entry = self.app.recovery_orphans.remove(idx);
-            if self
-                .app.recovery_pw
-                .as_ref()
-                .is_some_and(|(t, _, _)| t == &entry.token)
-            {
-                self.app.recovery_pw = None;
-            }
-            recovery::remove_entry(&entry);
+            let token = self.app.recovery_orphans[idx].token.clone();
+            self.delete_orphan_drafts(Some(&token));
         } else if open && discard_all {
-            self.app.recovery_scan.invalidate_inflight();
-            self.app.recovery_pw = None;
-            for entry in self.app.recovery_orphans.drain(..) {
-                recovery::remove_entry(&entry);
-            }
+            self.delete_orphan_drafts(None);
         }
         if self.app.recovery_orphans.is_empty() {
             self.clear_notice_tag("recovery");
@@ -2813,4 +2877,90 @@ fn restore_783_keeps_orphan_on_a_busy_index_and_can_retry_into_a_second_recovery
             .any(|l| l == "wal_epoch=2")
     );
     assert_eq!(twice.sheets[0].value(0, 0), Value::Number(11.));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn o13_restore_773_retains_a_changed_or_busy_source_after_the_successor_was_published() {
+    use crate::test_env::{FixtureSheets, TestEnv};
+    use std::{
+        fs,
+        os::windows::fs::OpenOptionsExt,
+        time::{Duration, Instant},
+    };
+    let env = TestEnv::new("o13-late-source");
+    env.sc("SC_AUTO_SHARE", "0");
+    for mode in 0..3 {
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.app.autosave = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.backup_enabled = false;
+        let mut wb = Workbook::new_blank();
+        wb.fixture_sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(42.),
+                formula: None,
+            },
+        );
+        let mut source = recovery::build_entry(3300 + mode, "before", None, false);
+        source.pid = 0;
+        source.token = recovery::make_token(0, source.doc_uid);
+        recovery::write_recovery_snapshot(&source, &wb).unwrap();
+        app.app.recovery_orphans = vec![source.clone()];
+        let pending = PendingRestore::start(source.clone(), None, ctx.clone()).unwrap();
+        let next = recovery::build_entry(pending.uid, "before", None, false);
+        let start = Instant::now();
+        while !next.meta_path().is_file() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "new recovery file not ready"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        if mode == 1 {
+            // A later provenance edit. Keep the same uid and same snapshot.
+            let text = fs::read_to_string(source.meta_path()).unwrap();
+            let newer = text.replace("title=before\n", "title=updated\n");
+            assert_ne!(newer, text);
+            fs::write(source.meta_path(), newer).unwrap();
+        }
+        let pin = (mode == 2).then(|| {
+            fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(source.meta_path())
+                .unwrap()
+        });
+        let index = fs::read(source.meta_path()).unwrap();
+        let payload = fs::read(source.snapshot_path()).unwrap();
+        app.app.recovery_open = Some(pending);
+        while app.app.recovery_open.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            app.poll_restore();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        drop(pin);
+        assert_eq!(app.doc_uid, next.doc_uid);
+        assert!(app.wb.path.is_none() && app.wb.dirty);
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(42.));
+        assert!(next.meta_path().is_file() && next.snapshot_path().is_file());
+        assert_eq!(fs::read(next.snapshot_path()).unwrap(), payload);
+        if mode == 0 {
+            assert!(app.app.recovery_orphans.is_empty());
+            assert!(!source.meta_path().exists() && !source.snapshot_path().exists());
+        } else {
+            assert_eq!(fs::read(source.meta_path()).unwrap(), index);
+            assert_eq!(fs::read(source.snapshot_path()).unwrap(), payload);
+            assert_eq!(app.app.recovery_orphans.len(), 1);
+            assert!(
+                app.app
+                    .backup_center
+                    .last_feedback_for_test()
+                    .is_some_and(|(_, err)| err)
+            );
+        }
+    }
 }

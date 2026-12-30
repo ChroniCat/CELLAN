@@ -22,7 +22,7 @@ mod net_cursor;
 #[path = "net_snapshot_cache.rs"]
 mod net_snapshot_cache;
 pub(crate) use cell_shift::{
-    AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
+    ATOMIC_XLINKS_NEEDS_UPGRADE, AXIS_INVERSE_NEEDS_UPGRADE, NATIVE_SHIFT_NEEDS_UPGRADE,
     BAND_DELETE_NEEDS_UPGRADE, CELL_FLOAT_NEEDS_UPGRADE, MOVED_RULES_NEED_UPGRADE, PASTE_ARRAYS_LINKS_NEEDS_UPGRADE, ROOM_EDIT_RACED, cell_shift_ops,
     paste_cell_ops, pivot_sync_ops,
 };
@@ -11140,6 +11140,19 @@ impl Net {
             })
         }
     }
+    pub(crate) fn supports_atomic_xlinks(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_atomic_xlinks())
+            })
+        } else {
+            self.supports_conditional_paste()
+                && self.protocol_negotiation().is_some_and(|n| {
+                    n.is_allowed() && n.peer_gen() >= sheetcore::sync::PROTOCOL_GEN_ATOMIC_XLINKS
+                })
+        }
+    }
+
     pub(crate) fn supports_native_shift(&self) -> bool {
         if self.hosting {
             self.shift_host.as_ref().is_some_and(|host| {
@@ -11171,7 +11184,7 @@ impl Net {
         let (_, caps) = roster.peer_caps.get_mut(&site).unwrap();
         assert_eq!(
             caps.protocol_gen,
-            sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS
+            sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
         );
         caps.protocol_gen = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
     }
@@ -19952,7 +19965,8 @@ fn join_session_with_preauth_timeout(
                 let mut shift_seq = 0;
                 let mut room_tx_seq = 0;
                 let mut dynamic_array_tx = false;
-                let mut paste_arrays_links = false;
+                let mut atomic_xlinks = false;
+            let mut paste_arrays_links = false;
                 let mut peer_layout_gen = 0u16;
                 let mut filter_time = false;
                 let mut shift_receipt = false;
@@ -20367,6 +20381,7 @@ fn join_session_with_preauth_timeout(
                             let upgrade_notice = negotiation
                                 .upgrade_notice(sheetcore::sync::ProtocolRole::Guest, None);
                             dynamic_array_tx = caps.supports_dynamic_array_tx();
+                            atomic_xlinks = caps.supports_atomic_xlinks();
                             paste_arrays_links = caps.supports_paste_arrays_links();
                             peer_layout_gen = caps.protocol_gen;
                             filter_time = caps.supports_filter_time();
@@ -20664,6 +20679,7 @@ fn join_session_with_preauth_timeout(
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
+                            if patch.needs_atomic_xlinks() && !atomic_xlinks { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if !filter_time && patch.needs_filter_time() { break; }
@@ -20691,6 +20707,7 @@ fn join_session_with_preauth_timeout(
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_dynamic_array_sync() && !dynamic_array_tx { break; }
+                            if patch.needs_atomic_xlinks() && !atomic_xlinks { break; }
                             if patch.needs_arrays_links_gen13() && !paste_arrays_links { break; }
                             if peer_layout_gen < sheetcore::sync::PROTOCOL_GEN_EXTENDED_LAYOUT && patch.needs_extended_layout() { break; }
                             if !filter_time && patch.needs_filter_time() { break; }
@@ -27611,7 +27628,7 @@ mod integrity_tests {
             let hello: Msg = serde_json::from_str(&session.open(&hello).unwrap()).unwrap();
             assert!(hello.effective_capabilities().unwrap().supports_axis_spans());
             // Literal old Welcome deliberately has no knowledge of the new field.
-            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":13,"min_protocol_gen":12}"#;
+            let welcome = r#"{"t":"Welcome","site":2,"doc":"AxisDoc","peers":[[1,"Host",1]],"protocol_gen":14,"min_protocol_gen":13}"#;
             write_line(&mut w, &session.seal(welcome)).unwrap();
             write_line(&mut w, &session.seal(r#"{"t":"Snapshot","ops":[]}"#)).unwrap();
             let mut cols = 0;

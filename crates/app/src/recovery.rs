@@ -587,7 +587,7 @@ struct DraftJournalState {
     last_used_seq: u64,
 }
 
-fn resolve_entry_provenance(entry: &RecoveryEntry) -> RecoveryEntry {
+fn resolve_entry_provenance(entry: &RecoveryEntry, explicit_title: bool) -> RecoveryEntry {
     let mut entry = entry.clone();
     if entry.original_path.is_none()
         && let Ok(text) = std::fs::read_to_string(entry.meta_path())
@@ -598,7 +598,9 @@ fn resolve_entry_provenance(entry: &RecoveryEntry) -> RecoveryEntry {
         // provenance and macro extension through every subsequent checkpoint.
         entry.original_path = previous.original_path;
         entry.backup_draft_id = entry.backup_draft_id.or(previous.backup_draft_id);
-        entry.title = previous.title;
+        if !explicit_title {
+            entry.title = previous.title;
+        }
         if matches!(previous.ext.as_str(), "xlsm" | "xls") {
             entry.ext = previous.ext;
         }
@@ -620,7 +622,7 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     let dir = recovery_dir();
     note_written_recovery_doc(dir.clone(), entry.pid, entry.doc_uid);
     sheetcore::backup::timeline::protect_directory(&dir)?;
-    let mut entry = resolve_entry_provenance(entry);
+    let mut entry = resolve_entry_provenance(entry, false);
     if entry.ext != "xls" && wb.biff8_source.is_some() {
         entry.ext = "xls".into();
     }
@@ -666,20 +668,31 @@ pub fn write_recovery_snapshot(entry: &RecoveryEntry, wb: &Workbook) -> anyhow::
     Ok(())
 }
 
-/// 后台自动恢复线程专用增量写盘入口：
-/// - 首次落盘或结构/样式表/加密/签名/WAL 超限时，使用低核预算 `save_autosave_snapshot_to_target`
-///   写出完整基准 `.xlsx`/`.xlsm`，并绑定 `(base_sha256, wal_epoch)`；
-/// - 后续仅改动单元格值/公式/已有样式的周期，基于 CoW `Sheet` 快照 O(变更页) 增量差分，
-///   仅向 `<token>.wal` 追加一条带 SHA-256 校验和的紧凑帧并单次 `sync_all()`，免除全量重建 ZIP 与双 `sync_all()`。
+#[cfg(test)]
 fn write_recovery_checkpoint_owned(
     entry: &RecoveryEntry,
     wb: Workbook,
     journals: &mut HashMap<String, DraftJournalState>,
     seq_counter: &mut u64,
 ) -> anyhow::Result<()> {
+    write_named_checkpoint(entry, wb, journals, seq_counter, false)
+}
+
+/// 后台自动恢复线程专用增量写盘入口：
+/// - 首次落盘或结构/样式表/加密/签名/WAL 超限时，使用低核预算 `save_autosave_snapshot_to_target`
+///   写出完整基准 `.xlsx`/`.xlsm`，并绑定 `(base_sha256, wal_epoch)`；
+/// - 后续仅改动单元格值/公式/已有样式的周期，基于 CoW `Sheet` 快照 O(变更页) 增量差分，
+///   仅向 `<token>.wal` 追加一条带 SHA-256 校验和的紧凑帧并单次 `sync_all()`，免除全量重建 ZIP 与双 `sync_all()`。
+fn write_named_checkpoint(
+    entry: &RecoveryEntry,
+    wb: Workbook,
+    journals: &mut HashMap<String, DraftJournalState>,
+    seq_counter: &mut u64,
+    explicit_title: bool,
+) -> anyhow::Result<()> {
     let dir = recovery_dir();
     sheetcore::backup::timeline::protect_directory(&dir)?;
-    let mut entry = resolve_entry_provenance(entry);
+    let mut entry = resolve_entry_provenance(entry, explicit_title);
     if entry.ext != "xls" && wb.biff8_source.is_some() {
         entry.ext = "xls".into();
     }
@@ -1067,25 +1080,84 @@ fn publish_observed(
     Ok(())
 }
 
-/// 删除指定 token 的恢复草稿与元数据。
-pub fn remove_recovery(token: &str) {
-    let dir = recovery_dir();
-    let _ = std::fs::remove_file(dir.join(format!("{token}.xlsx")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.xlsm")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.xls")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.wal")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.wal.tmp")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.meta")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.meta.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{token}.meta.tmp")));
-    // 换名前中断会留下写到一半的草稿，内容与正式草稿相同，一并删掉。
-    let prefix = format!("{token}.draft-");
-    let old_base = format!("{token}.wal-base-");
-    for item in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        if item.file_name().to_str().is_some_and(|n| n.starts_with(&prefix) || n.starts_with(&old_base)) {
-            let _ = std::fs::remove_file(item.path());
+/// Group only CELLAN's own files. In particular rec-X-1 must not match
+/// rec-X-10, and a file of unknown type is not evidence of ownership.
+struct DraftFiles {
+    files: HashMap<String, Vec<PathBuf>>,
+}
+
+impl DraftFiles {
+    fn collect<'a>(tokens: impl Iterator<Item = &'a str>) -> std::io::Result<Self> {
+        let mut files: HashMap<String, Vec<PathBuf>> =
+            tokens.map(|token| (token.to_owned(), Vec::new())).collect();
+        if files.is_empty() {
+            return Ok(Self { files });
         }
+        let entries = match std::fs::read_dir(recovery_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self { files }),
+            Err(e) => return Err(e),
+        };
+        let nonce = |s: &str| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit());
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((id, suffix)) = name.to_str().and_then(|s| s.split_once('.')) else { continue };
+            let Some(list) = files.get_mut(id) else { continue };
+            if matches!(suffix, "xlsx" | "xlsm" | "xls" | "wal" | "wal.tmp" | "meta" | "meta.json" | "meta.tmp")
+                || suffix.strip_prefix("wal-base-").is_some_and(nonce)
+                || suffix.strip_prefix("draft-").and_then(|s| s.split_once('.')).is_some_and(|(n, ext)| {
+                    nonce(n) && matches!(ext, "xlsx" | "xlsm" | "xls" | "wal-base")
+                })
+            {
+                list.push(entry.path());
+            }
+        }
+        Ok(Self { files })
     }
+
+    fn remove(&mut self, token: &str, approved: Option<&RecoveryEntry>) -> anyhow::Result<()> {
+        let dir = recovery_dir();
+        let Some(mut files) = self.files.remove(token) else { anyhow::bail!("未选择该草稿") };
+        if let Some(selected) = approved {
+            // Scanning can advance the displayed time to that of the latest
+            // WAL frame. Do not replay a workbook just to delete its files.
+            let index = ObservedIndex::for_entry(selected)?;
+            let mut current = index.indexed;
+            if index.has_wal && current.saved_unix_secs <= selected.saved_unix_secs {
+                current.saved_unix_secs = selected.saved_unix_secs;
+            }
+            anyhow::ensure!(&current == selected, "异常退出草稿已变化，请刷新后确认");
+            anyhow::ensure!(files.contains(&selected.meta_path()), "恢复索引已变化，请刷新后确认");
+        }
+        let meta = dir.join(format!("{token}.meta"));
+        let wal = dir.join(format!("{token}.wal"));
+        // Check *every* existing member without truncation or deletion first.
+        for path in &files {
+            anyhow::ensure!(sheetcore::atomic_file::preflight_remove(path)?, "恢复文件已变化，请重试");
+        }
+        // No directory-wide transaction is promised. Retire the index last,
+        // and never turn a later sharing error into a successful receipt.
+        files.sort_unstable_by_key(|p| {
+            if *p == meta { 3 } else if *p == wal { 2 }
+            else if matches!(p.extension().and_then(|s| s.to_str()), Some("xlsx" | "xls" | "xlsm")) { 1 }
+            else { 0 }
+        });
+        for path in files {
+            std::fs::remove_file(&path)?;
+            anyhow::ensure!(!path.try_exists()?, "恢复文件仍在使用中");
+        }
+        Ok(())
+    }
+}
+
+fn remove_checked(token: &str) -> anyhow::Result<()> {
+    DraftFiles::collect(std::iter::once(token))?.remove(token, None)
+}
+
+/// Only for automatic retirement after a successor or save is already durable.
+pub fn remove_recovery(token: &str) {
+    let _ = remove_checked(token);
 }
 
 /// 从 `<token>.draft-<nonce>.<ext>` 认出它属于哪份草稿。
@@ -1100,6 +1172,66 @@ fn draft_staging_owner(name: &str) -> Option<RecoveryEntry> {
 pub fn remove_for_doc(doc_uid: u64) {
     remove_recovery(&make_token(std::process::id(), doc_uid));
     let _ = take_written_recovery_doc(&recovery_dir(), doc_uid);
+}
+
+/// The receiver belongs to the same document as its confirmation. The
+/// generation changes if the user or a collaborator edits during cleanup.
+pub(crate) struct PendingDiscard {
+    owner: (u64, u64, u64),
+    receipt: mpsc::Receiver<Result<(), String>>,
+}
+
+/// Trigger at most one FIFO retirement. A false result keeps the tab and
+/// window open. Only consume the written marker after acknowledgement.
+pub(crate) fn discard_before_close(
+    worker: Option<&RecoveryWorker>,
+    pending: &mut Option<PendingDiscard>,
+    owner: (u64, u64, u64),
+) -> Result<bool, String> {
+    let uid = owner.0;
+    if let Some(job) = pending.take() {
+        let done = match job.receipt.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                *pending = Some(job);
+                return Ok(false);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(crate::i18n::pick(
+                "自动恢复线程已中断，请重试", "AutoRecover stopped. Please try again.",
+            ).into()),
+        };
+        done?;
+        if job.owner != owner {
+            return Err(crate::i18n::pick(
+                "工作簿已变化，请重新确认", "The workbook changed. Confirm again.",
+            ).into());
+        }
+        let _ = take_written_recovery_doc(&recovery_dir(), uid);
+        return Ok(true);
+    }
+    if !ANY_WRITTEN_RECOVERY_DOC.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let dir = recovery_dir();
+    if !WRITTEN_RECOVERY_DOCS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(dir.clone(), uid)) {
+        return Ok(true);
+    }
+    let token = make_token(std::process::id(), uid);
+    if let Some(worker) = worker {
+        let (done, receipt) = mpsc::channel();
+        if worker.tx.send(WorkerCmd::Remove(token, Some(done))).is_err() {
+            return Err(crate::i18n::pick(
+                "无法确认草稿删除，请重试", "Could not confirm recovery file removal. Please retry.",
+            ).into());
+        }
+        *pending = Some(PendingDiscard { owner, receipt });
+        return Ok(false);
+    }
+    // As in retire(None), this path covers a locally adopted draft with
+    // no worker or earlier save pending. Propagate errors rather than exit.
+    remove_checked(&token).map_err(|e| e.to_string())?;
+    let _ = take_written_recovery_doc(&dir, uid);
+    Ok(true)
 }
 
 pub fn retire(worker: Option<&RecoveryWorker>, uid: u64) {
@@ -1121,6 +1253,7 @@ pub fn retire(worker: Option<&RecoveryWorker>, uid: u64) {
     remove_recovery(&token);
 }
 
+#[cfg(test)]
 pub fn remove_entry(entry: &RecoveryEntry) {
     remove_recovery(&entry.token);
 }
@@ -1322,11 +1455,15 @@ pub fn build_entry(
 }
 
 enum WorkerCmd {
-    Save(RecoveryEntry, Workbook, u64),
-    Remove(String),
+    #[cfg(test)]
+    HoldForDiscard(mpsc::Sender<()>, mpsc::Receiver<()>),
+    Save(RecoveryEntry, Workbook, u64, u64, u64),
+    Remove(String, Option<mpsc::Sender<Result<(), String>>>),
 }
 
 pub struct RecoveryResult {
+    dispatch: u64,
+    name_revision: u64,
     pub doc_uid: u64,
     pub doc_gen: u64,
     pub err: Option<String>,
@@ -1334,6 +1471,7 @@ pub struct RecoveryResult {
 
 /// 常驻轻量后台写盘线程：把恢复草稿序列化与压缩移出界面线程。
 pub struct RecoveryWorker {
+    last_dispatch: std::cell::Cell<u64>,
     tx: mpsc::Sender<WorkerCmd>,
     rx: mpsc::Receiver<RecoveryResult>,
 }
@@ -1349,15 +1487,21 @@ impl RecoveryWorker {
                 let mut seq_counter: u64 = 0;
                 while let Ok(cmd) = rx_cmd.recv() {
                     match cmd {
-                        WorkerCmd::Save(entry, wb, doc_gen) => {
+                        #[cfg(test)]
+                        WorkerCmd::HoldForDiscard(ready, release) => {
+                            let _ = ready.send(());
+                            let _ = release.recv_timeout(std::time::Duration::from_secs(15));
+                        }
+                        WorkerCmd::Save(entry, wb, doc_gen, name_revision, dispatch) => {
                             let doc_uid = entry.doc_uid;
                             let _prio = crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
                             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                write_recovery_checkpoint_owned(
+                                write_named_checkpoint(
                                     &entry,
                                     wb,
                                     &mut journals,
                                     &mut seq_counter,
+                                    name_revision != 0,
                                 )
                             }));
                             drop(_prio);
@@ -1368,27 +1512,40 @@ impl RecoveryWorker {
                                 Err(_) => Some("自动恢复写入线程异常".into()),
                             };
                             let _ = tx_res.send(RecoveryResult {
+                                dispatch,
+                                name_revision,
                                 doc_uid,
                                 doc_gen,
                                 err,
                             });
                             if let Some(ctx) = &wake { ctx.request_repaint(); }
                         }
-                        WorkerCmd::Remove(token) => {
+                        WorkerCmd::Remove(token, confirm) => {
                             journals.remove(&token);
-                            remove_recovery(&token);
+                            let removed = remove_checked(&token);
+                            if let Some(done) = confirm {
+                                let _ = done.send(removed.map_err(|e| e.to_string()));
+                                if let Some(ctx) = &wake { ctx.request_repaint(); }
+                            }
                         }
                     }
                 }
             });
-        Self { tx, rx }
+        Self { tx, rx, last_dispatch: std::cell::Cell::new(0) }
     }
 
+    #[cfg(test)]
     pub fn enqueue_save(&self, entry: RecoveryEntry, wb: Workbook, doc_gen: u64) -> bool {
+        self.enqueue_named(entry, wb, doc_gen, 0)
+    }
+
+    fn enqueue_named(&self, entry: RecoveryEntry, wb: Workbook, doc_gen: u64, name_revision: u64) -> bool {
         let pid = entry.pid;
         let uid = entry.doc_uid;
-        let sent = self.tx.send(WorkerCmd::Save(entry, wb, doc_gen)).is_ok();
+        let dispatch = self.last_dispatch.get().wrapping_add(1);
+        let sent = self.tx.send(WorkerCmd::Save(entry, wb, doc_gen, name_revision, dispatch)).is_ok();
         if sent {
+            self.last_dispatch.set(dispatch);
             note_written_recovery_doc(recovery_dir(), pid, uid);
         }
         sent
@@ -1403,7 +1560,7 @@ impl RecoveryWorker {
     }
 
     pub fn enqueue_remove(&self, token: String) -> bool {
-        self.tx.send(WorkerCmd::Remove(token)).is_ok()
+        self.tx.send(WorkerCmd::Remove(token, None)).is_ok()
     }
 }
 
@@ -2926,4 +3083,702 @@ mod m3_orphan_scan {
         assert!(scan_orphaned_entries_with(|_| Ok(false), metadata).is_empty());
         assert!(!e.meta_path().exists() && !e.wal_path().exists());
     }
+}
+
+#[cfg(test)]
+mod m3_o09 {
+    use super::{
+        LoadRecoveryOutcome, RecoveryEntry, build_entry, load_recovery_workbook,
+        write_recovery_checkpoint_owned,
+    };
+    use crate::test_env::{FixtureSheets, TestEnv};
+    use sheetcore::backup::recovery_wal::{DeltaOutcome, compute_wal_delta};
+    use sheetcore::{Cell, CellRef, Value, Workbook, xlsx};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn number(n: f64) -> Cell {
+        Cell {
+            value: Value::Number(n),
+            formula: None,
+        }
+    }
+    fn reopen(e: &RecoveryEntry) -> Workbook {
+        let LoadRecoveryOutcome::Ready(w) = load_recovery_workbook(e, None).unwrap() else {
+            panic!("plain fixture expected")
+        };
+        w
+    }
+
+    #[test]
+    fn checkpoint_after_compression_undo_restores_dispimg_bytes_and_neighbour_amount() {
+        use sheetcore::workbook_slim::{
+            CompressedMediaResult, MediaRefKind, SlimOptions, analyze_workbook_with_disk, build_slim_intent,
+        };
+        let env = TestEnv::new("o09-dispimg");
+        let png = |n| {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(n, n, image::Rgb([42u8, 51, 8]))
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .unwrap();
+            Arc::new(cur.into_inner())
+        };
+        let (big, small) = (png(320), png(24));
+        let id = "ID_LIVE_1";
+        let path = env.path("photo.xlsx");
+        let mut original = Workbook::new_blank();
+        original.cell_images.insert(
+            id.into(),
+            sheetcore::cell_images::CellImage {
+                data: big.clone(),
+                ext: "png".into(),
+                alt: "sample".into(),
+                width: 320,
+                height: 320,
+            },
+        );
+        original.cell_image_catalog.insert(id.into());
+        original.fixture_sheet_mut(0).set(
+            0,
+            5,
+            Cell {
+                value: Value::Empty,
+                formula: Some("=DISPIMG(\"ID_LIVE_1\",1)".into()),
+            },
+        );
+        xlsx::save_atomic(&path, &original).unwrap();
+        let mut w = xlsx::load(&path).unwrap();
+        let opts = SlimOptions {
+            clean_ghost_ranges: false,
+            clean_broken_names: false,
+            clean_unreferenced_names: false,
+            clean_styles: false,
+            compress_images: true,
+            dedup_media: false,
+            clean_orphan_cell_images: false,
+            ..Default::default()
+        };
+        let media = CompressedMediaResult {
+            kind: MediaRefKind::CellImage { id: id.into() },
+            original_bytes: big.clone(),
+            new_bytes: small.clone(),
+            new_ext: "png".into(),
+            new_width: Some(24),
+            new_height: Some(24),
+            was_compressed: true,
+            was_deduplicated: false,
+        };
+        let plan = build_slim_intent(&w, &analyze_workbook_with_disk(&w), &opts, &[media]);
+        let tx = sheetcore::tx::WorkbookTx::execute_with_label(
+            &mut w,
+            sheetcore::tx::TxIntent::WorkbookSlim(Box::new(plan)),
+            Some("工作簿瘦身".into()),
+            (0, 0, 0),
+        )
+        .unwrap();
+        let mut undo = sheetcore::undo::UndoStack::new();
+        undo.push_tx(tx);
+        assert_eq!(w.cell_images[id].data, small);
+        let compressed = w.clone();
+        assert!(undo.undo_workbook(&mut w, |_, _, _, _| true).is_some());
+        assert_eq!(w.cell_images[id].data, big);
+        assert_eq!(w.cell_image_catalog, compressed.cell_image_catalog);
+        let mut observations = Vec::new();
+        for (i, amount) in [false, true].into_iter().enumerate() {
+            let mut seq = 0;
+            let mut journals = HashMap::new();
+            let e = build_entry(390 + i as u64, "unchanged-id", None, false);
+            write_recovery_checkpoint_owned(&e, compressed.clone(), &mut journals, &mut seq).unwrap();
+            assert_eq!(reopen(&e).cell_images[id].data, small);
+            let mut next = w.clone();
+            if amount {
+                next.fixture_sheet_mut(0).set(0, 0, number(99.));
+            }
+            let full = matches!(compute_wal_delta(&compressed, &next), DeltaOutcome::FullSnapshot);
+            write_recovery_checkpoint_owned(&e, next.clone(), &mut journals, &mut seq).unwrap();
+            let got = reopen(&e);
+            let full_entry = build_entry(395 + i as u64, "independent", None, false);
+            write_recovery_checkpoint_owned(&full_entry, next, &mut HashMap::new(), &mut seq).unwrap();
+            assert_eq!(reopen(&full_entry).cell_images[id].data, big);
+            assert_eq!(
+                got.sheet(0).value(0, 0),
+                if amount { Value::Number(99.) } else { Value::Empty }
+            );
+            observations.push((full, got.cell_images[id].data == big));
+        }
+        assert_eq!(observations, [(true, true), (true, true)]);
+    }
+
+    // Keep a valid amount delta in front of a full media replacement. A failed
+    // publication must preserve the original old-image + WAL pairing and support retry.
+    #[cfg(windows)]
+    #[test]
+    fn wal_766_failed_native_rebind_with_live_frames_keeps_prior_epoch_and_retries() {
+        use crate::data_reorder::vm05;
+        use std::os::windows::fs::OpenOptionsExt;
+        let env = TestEnv::new("o09-epoch");
+        let path = env.path("prior-rows.xlsx");
+        let mut w = vm05::source(&path, vm05::Seed::Rows);
+        let e = build_entry(407, "binding boundary", None, false);
+        let mut seq = 0;
+        let mut journals = HashMap::new();
+        write_recovery_checkpoint_owned(&e, w.clone(), &mut journals, &mut seq).unwrap();
+        w.fixture_sheet_mut(0).set(0, 2, number(42.));
+        w.dirty = true;
+        write_recovery_checkpoint_owned(&e, w.clone(), &mut journals, &mut seq).unwrap();
+        let old_meta = std::fs::read(e.meta_path()).unwrap();
+        let old_wal = std::fs::read(e.wal_path()).unwrap();
+        let old_base = std::fs::read(e.snapshot_path()).unwrap();
+        assert!(!old_wal.is_empty());
+        let check = |v, ids: [usize; 3]| {
+            let back = reopen(&e);
+            assert_eq!(back.sheet(0).value(0, 2), Value::Number(v));
+            let actual = [0u32, 1, 2].map(|r| vm05::rgb(&e.snapshot_path(), &back, 0, r, 0));
+            assert_eq!(actual, ids.map(vm05::rgb_for));
+        };
+        check(42., [0, 1, 2]);
+        let sh = w.fixture_sheet_mut(0);
+        sh.rich_vm.insert(CellRef::new(0, 0), 2);
+        sh.rich_vm.insert(CellRef::new(1, 0), 1);
+        sh.set(0, 2, number(99.));
+        sh.edited = true;
+        let pin = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(e.meta_path())
+            .unwrap();
+        let failed = write_recovery_checkpoint_owned(&e, w.clone(), &mut journals, &mut seq);
+        drop(pin);
+        assert!(
+            failed.is_err(),
+            "unrepresentable image edit was incorrectly accepted as a value frame"
+        );
+        assert!(!journals.contains_key(&e.token));
+        assert_eq!(std::fs::read(e.meta_path()).unwrap(), old_meta);
+        assert_eq!(std::fs::read(e.wal_path()).unwrap(), old_wal);
+        assert_eq!(std::fs::read(e.snapshot_path()).unwrap(), old_base);
+        check(42., [0, 1, 2]);
+        write_recovery_checkpoint_owned(&e, w, &mut journals, &mut seq).unwrap();
+        assert!(!e.wal_path().try_exists().unwrap());
+        assert_ne!(std::fs::read(e.meta_path()).unwrap(), old_meta);
+        check(99., [1, 0, 2]);
+    }
+
+    // Independent O09/M2 interaction. The same placeholders can point to different photographs
+    // without changing the text, formula, style or page revision.
+    #[test]
+    fn checkpoint_after_native_binding_change_reopens_the_bound_photos_in_slot_order() {
+        use crate::data_reorder::vm05;
+        let env = TestEnv::new("o09-native");
+        let path = env.path("rows.xlsx");
+        let before = vm05::source(&path, vm05::Seed::Rows);
+        let mut observations = Vec::new();
+        for (i, changed) in [false, true, true].into_iter().enumerate() {
+            let e = build_entry(401 + i as u64, "native", None, false);
+            let mut seq = 0;
+            let mut journals = HashMap::new();
+            write_recovery_checkpoint_owned(&e, before.clone(), &mut journals, &mut seq).unwrap();
+            let mut after = before.clone();
+            if changed {
+                let sh = after.fixture_sheet_mut(0);
+                sh.rich_vm.insert(CellRef::new(0, 0), 2);
+                sh.rich_vm.insert(CellRef::new(1, 0), 1);
+                sh.edited = true;
+                assert_eq!(sh.cell_version(), before.sheet(0).cell_version());
+            }
+            if i != 1 {
+                after.fixture_sheet_mut(0).set(0, 2, number(99.));
+            }
+            after.dirty = true;
+            let decision = compute_wal_delta(&before, &after);
+            let correct_kind = if changed {
+                matches!(decision, DeltaOutcome::FullSnapshot)
+            } else {
+                matches!(decision, DeltaOutcome::Delta(_))
+            };
+            write_recovery_checkpoint_owned(&e, after, &mut journals, &mut seq).unwrap();
+            let got = reopen(&e);
+            let colors = [0u32, 1, 2].map(|r| vm05::rgb(&e.snapshot_path(), &got, 0, r, 0));
+            let expected = (if changed { [1, 0, 2] } else { [0, 1, 2] }).map(vm05::rgb_for);
+            assert_eq!(
+                got.sheet(0).value(0, 2),
+                if i == 1 { Value::Empty } else { Value::Number(99.) }
+            );
+            observations.push((correct_kind, colors == expected));
+        }
+        assert_eq!(observations, [(true, true); 3]);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn o13_held_wal_during_clear_all_retires_only_completed_owners() {
+    use crate::{
+        SheetApp,
+        backup_center::{BackupHostEffect, types::CrashDraftItem},
+        test_env::{FixtureSheets, TestEnv},
+    };
+    use eframe::egui;
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = TestEnv::new("o13-wal-busy");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    let mut seq = 0;
+    let mut journals = HashMap::new();
+    let mut wb = Workbook::new_blank();
+    let mut amount = |v: f64| {
+        wb.fixture_sheet_mut(0).set(
+            0,
+            0,
+            sheetcore::Cell {
+                value: sheetcore::Value::Number(v),
+                formula: None,
+            },
+        );
+        wb.clone()
+    };
+    let draft = |uid: u64| {
+        let mut e = build_entry(uid, "claim", None, false);
+        e.pid = 0;
+        e.token = make_token(0, uid);
+        e
+    };
+    let locked = draft(43);
+    let easy = draft(430);
+    let unchosen = draft(4300);
+    write_recovery_checkpoint_owned(&locked, amount(5.), &mut journals, &mut seq).unwrap();
+    write_recovery_checkpoint_owned(&locked, amount(8.), &mut journals, &mut seq).unwrap();
+    write_recovery_snapshot(&easy, &amount(2.)).unwrap();
+    write_recovery_snapshot(&unchosen, &amount(3.)).unwrap();
+    let data =
+        || [locked.meta_path(), locked.snapshot_path(), locked.wal_path()].map(|p| std::fs::read(p).unwrap());
+    let before = data();
+    assert!(!before[2].is_empty());
+    let unknown = locked.meta_path().with_extension("draft-keep.xlsx");
+    std::fs::write(&unknown, b"unowned").unwrap();
+    let item = |e: &RecoveryEntry| CrashDraftItem {
+        token: e.token.clone(),
+        ext: e.ext.clone(),
+        title: e.title.clone(),
+        saved_unix_secs: e.saved_unix_secs,
+        backup_draft_id: e.backup_draft_id,
+        original_path: e.original_path.clone(),
+        ..Default::default()
+    };
+    app.app.recovery_orphans = vec![easy.clone(), locked.clone()];
+    let pin = std::fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(locked.wal_path())
+        .unwrap();
+    app.apply_backup_host_effects(
+        &ctx,
+        vec![BackupHostEffect::ClearAllCrashDrafts(vec![
+            item(&easy),
+            item(&locked),
+        ])],
+    );
+    drop(pin);
+    assert!(!easy.snapshot_path().exists() && !easy.meta_path().exists());
+    assert_eq!(app.app.recovery_orphans, vec![locked.clone()]);
+    assert_eq!(data(), before);
+    assert!(
+        app.app
+            .backup_center
+            .last_feedback_for_test()
+            .is_some_and(|(_, error)| error)
+    );
+    let LoadRecoveryOutcome::Ready(check) = load_recovery_workbook(&locked, None).unwrap() else {
+        panic!()
+    };
+    assert_eq!(check.sheet(0).value(0, 0), sheetcore::Value::Number(8.));
+    drop(check);
+    // Stale bulk confirmation is still refused after the successful sibling goes away.
+    app.apply_backup_host_effects(
+        &ctx,
+        vec![BackupHostEffect::ClearAllCrashDrafts(vec![
+            item(&easy),
+            item(&locked),
+        ])],
+    );
+    assert_eq!(data(), before);
+    app.apply_backup_host_effects(
+        &ctx,
+        vec![BackupHostEffect::ClearAllCrashDrafts(vec![item(&locked)])],
+    );
+    assert!(!locked.meta_path().exists() && !locked.snapshot_path().exists() && !locked.wal_path().exists());
+    assert!(unchosen.meta_path().is_file() && unchosen.snapshot_path().is_file());
+    assert_eq!(std::fs::read(&unknown).unwrap(), b"unowned");
+}
+
+#[cfg(test)]
+fn o13_window_discard_case(pin_draft: bool, edit: bool, abort: bool) {
+    use crate::{SheetApp, test_env::TestEnv};
+    use eframe::egui::{
+        self,
+        accesskit::{Action, ActionRequest, Role},
+    };
+    use std::time::{Duration, Instant};
+    let env = TestEnv::new("o13-close");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = SheetApp::new_with_context(&ctx, None);
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.app.autosave = false;
+    app.app.prefs.autorecover = true;
+    app.app.prefs.autorecover_secs = 10;
+    app.app.prefs.backup_enabled = false;
+    app.doc.collab.auto_share = false;
+    let uid = app.doc_uid;
+    let e = build_entry(uid, "held", None, false);
+    assert!(e.snapshot_path().starts_with(env.profile()));
+    let dispatch = |a: &mut SheetApp, val: &str| {
+        crate::audit_history_tests::type_in(a, 0, 0, val);
+        a.app.recovery_last_tick = Instant::now() - Duration::from_secs(600);
+        a.tick_recovery(&ctx);
+        assert_eq!(a.app.recovery_inflight_gen.get(&uid), Some(&a.doc_gen));
+    };
+    dispatch(&mut app, "42");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while app.app.recovery_saved_gen.get(&uid) != Some(&app.doc_gen) {
+        assert!(Instant::now() < deadline);
+        app.tick_recovery(&ctx);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(
+        sheetcore::xlsx::load(&e.snapshot_path())
+            .unwrap()
+            .sheet(0)
+            .value(0, 0),
+        sheetcore::Value::Number(42.)
+    );
+    let (ready, entered) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    assert!(
+        app.app
+            .recovery_worker
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(WorkerCmd::HoldForDiscard(ready, hold))
+            .is_ok()
+    );
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    dispatch(&mut app, "84");
+
+    let raw = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(980., 720.),
+        )),
+        ..Default::default()
+    };
+    let mut close = raw();
+    close
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let cancelled = ctx.run(close, |c| app.commit_edit_before_close(c));
+    assert!(
+        cancelled.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    let _ = ctx.run(raw(), |c| app.advance_save_and_exit(c));
+    assert_eq!(app.workspace.tab_close_confirm, Some(uid));
+    let _ = ctx.run(raw(), |c| app.tab_close_confirm_dialog(c));
+    let nodes = ctx
+        .run(raw(), |c| app.tab_close_confirm_dialog(c))
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    let target = nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == Role::Button && matches!(n.label(), Some("不保存" | "Don't Save")) && !n.is_disabled()
+        })
+        .unwrap()
+        .0;
+    let mut click = raw();
+    click
+        .events
+        .push(egui::Event::AccessKitActionRequest(ActionRequest {
+            target,
+            action: Action::Click,
+            data: None,
+        }));
+    let close_sent = |o: egui::FullOutput| {
+        o.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    };
+    #[cfg(windows)]
+    let pin = pin_draft.then(|| {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(e.snapshot_path())
+            .unwrap()
+    });
+    let click_output = ctx.run(click, |c| app.tab_close_confirm_dialog(c));
+    let frame = ctx.run(raw(), |c| app.advance_save_and_exit(c));
+    let early = close_sent(click_output) || close_sent(frame);
+    if edit && !early {
+        crate::audit_history_tests::type_in(&mut app, 0, 0, "99");
+    }
+    let mut stale_result_gate = None;
+    if abort && !early {
+        // Keep the next checkpoint out until the older completion with the
+        // same doc_uid + doc_gen is actually read by the UI.
+        let (sent, entered) = mpsc::channel();
+        let (go, receive) = mpsc::channel();
+        assert!(
+            app.app
+                .recovery_worker
+                .as_ref()
+                .unwrap()
+                .tx
+                .send(WorkerCmd::HoldForDiscard(sent, receive))
+                .is_ok()
+        );
+        stale_result_gate = Some((entered, go));
+        let mut cancel = raw();
+        cancel.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
+        let _ = ctx.run(cancel, |c| app.tab_close_confirm_dialog(c));
+        app.app.recovery_last_tick = Instant::now() - Duration::from_secs(600);
+        app.tick_recovery(&ctx);
+    }
+    let explicitly_released = release.send(()).is_ok();
+    let limit = Instant::now() + Duration::from_secs(20);
+    let mut final_close = early;
+    if let Some((entered, go)) = stale_result_gate {
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.tick_recovery(&ctx);
+        let stale = app.app.recovery_saved_gen.contains_key(&uid);
+        let busy = app.app.recovery_inflight_gen.get(&uid) == Some(&app.doc_gen);
+        go.send(()).unwrap();
+        assert!(busy && !stale);
+    }
+    if pin_draft || edit || abort {
+        while app.workspace.tab_close_confirm.is_some() || !app.app.recovery_inflight_gen.is_empty() {
+            assert!(Instant::now() < limit, "no discard receipt");
+            app.tick_recovery(&ctx);
+            final_close |= close_sent(ctx.run(raw(), |c| {
+                app.tab_close_confirm_dialog(c);
+                app.advance_save_and_exit(c);
+            }));
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(!final_close && explicitly_released);
+        assert_eq!(app.doc_uid, uid);
+        assert!(app.wb.dirty);
+        let expected = if edit { 99. } else { 84. };
+        assert_eq!(app.wb.sheet(0).value(0, 0), sheetcore::Value::Number(expected));
+        #[cfg(windows)]
+        drop(pin);
+        if pin_draft {
+            let LoadRecoveryOutcome::Ready(current) = load_recovery_workbook(&e, None).unwrap() else {
+                panic!()
+            };
+            assert_eq!(current.sheet(0).value(0, 0), sheetcore::Value::Number(84.));
+            drop(current);
+        }
+        if !abort {
+            // The unresolved draft must remain eligible; a newer checkpoint
+            // for an intervening edit may already have started.
+            app.app.recovery_last_tick = Instant::now() - Duration::from_secs(600);
+            app.tick_recovery(&ctx);
+        }
+        while app.app.recovery_saved_gen.get(&uid) != Some(&app.doc_gen) {
+            assert!(Instant::now() < limit, "no retry after discard stopped");
+            app.tick_recovery(&ctx);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        // A UI ack of the earlier 84 while removal and rewrite are still
+        // queued must not count as proof. Read after the worker FIFO barrier.
+        let (sent, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        assert!(
+            app.app
+                .recovery_worker
+                .as_ref()
+                .unwrap()
+                .tx
+                .send(WorkerCmd::HoldForDiscard(sent, held))
+                .is_ok()
+        );
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        let LoadRecoveryOutcome::Ready(current) = load_recovery_workbook(&e, None).unwrap() else {
+            panic!()
+        };
+        assert_eq!(current.sheet(0).value(0, 0), sheetcore::Value::Number(expected));
+        return;
+    }
+    while !final_close
+        || [e.meta_path(), e.snapshot_path(), e.wal_path()]
+            .iter()
+            .any(|p| p.try_exists().unwrap())
+    {
+        assert!(Instant::now() < limit, "no confirmed retirement");
+        app.tick_recovery(&ctx);
+        final_close |= close_sent(ctx.run(raw(), |c| {
+            app.tab_close_confirm_dialog(c);
+            app.advance_save_and_exit(c);
+        }));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(
+        explicitly_released,
+        "worker watchdog expired instead of a UI-side release"
+    );
+    assert!(
+        !early,
+        "window could exit while 42 was visible and 84 had not been processed"
+    );
+    assert!(!app.app.recovery_inflight_gen.contains_key(&uid));
+    assert!(!app.app.recovery_saved_gen.contains_key(&uid));
+}
+
+#[cfg(test)]
+#[test]
+fn o13_window_discard_waits_for_earlier_checkpoint_before_acknowledging_exit() {
+    o13_window_discard_case(false, false, false);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn o13_window_discard_sharing_failure_keeps_active_book_dirty_and_recoverable() {
+    o13_window_discard_case(true, false, false);
+}
+
+#[cfg(test)]
+#[test]
+fn o13_window_discard_never_closes_a_newer_edit_or_cancelled_prompt() {
+    o13_window_discard_case(false, true, false);
+    o13_window_discard_case(false, false, true);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn o09_766_picture_change_at_last_wal_slot_publishes_only_the_new_epoch() {
+    use crate::{
+        data_reorder::vm05,
+        test_env::{FixtureSheets, TestEnv},
+    };
+    use sheetcore::{Cell, CellRef, Value};
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    let env = TestEnv::new("o09-photo-last-slot");
+    let seed = vm05::source(&env.path("input.xlsx"), vm05::Seed::Rows);
+    let mut outcomes = Vec::new();
+    let amount = |book: &mut Workbook, value: f64| {
+        book.fixture_sheet_mut(0).set(
+            0,
+            2,
+            Cell {
+                value: Value::Number(value),
+                formula: None,
+            },
+        );
+        book.dirty = true;
+    };
+    assert_eq!(
+        MAX_WAL_FRAMES, 32,
+        "revisit the last-slot checkpoint when the configured limit changes"
+    );
+    // The control reaches the unconditional compaction branch even on the old build.
+    for count in [MAX_WAL_FRAMES, MAX_WAL_FRAMES - 1] {
+        let mut wb = seed.clone();
+        let entry = build_entry(10009 + u64::from(count), "last-slot", None, false);
+        let mut seq = 0;
+        let mut cache = HashMap::new();
+        let checkpoint = |w: &Workbook, cache: &mut HashMap<String, DraftJournalState>, seq: &mut u64| {
+            write_recovery_checkpoint_owned(&entry, w.clone(), cache, seq).unwrap();
+        };
+        checkpoint(&wb, &mut cache, &mut seq);
+        for n in 1..=count {
+            amount(&mut wb, f64::from(n));
+            checkpoint(&wb, &mut cache, &mut seq);
+        }
+        assert_eq!(cache[&entry.token].wal_frames, count);
+        let inspect = |expected: f64| {
+            let LoadRecoveryOutcome::Ready(got) = load_recovery_workbook(&entry, None).unwrap() else {
+                panic!()
+            };
+            assert_eq!(got.sheet(0).value(0, 2), Value::Number(expected));
+            [0, 1, 2].map(|r| vm05::rgb(&entry.snapshot_path(), &got, 0, r, 0))
+        };
+        assert_eq!(inspect(f64::from(count)), [0, 1, 2].map(vm05::rgb_for));
+        let old_epoch = cache[&entry.token].wal_epoch;
+        let stale = fs::read(entry.wal_path()).unwrap();
+        let pin = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(entry.wal_path())
+            .unwrap();
+        let sh = wb.fixture_sheet_mut(0);
+        sh.rich_vm.insert(CellRef::new(0, 0), 2);
+        sh.rich_vm.insert(CellRef::new(1, 0), 1);
+        sh.edited = true;
+        amount(&mut wb, 99.);
+        checkpoint(&wb, &mut cache, &mut seq);
+        drop(pin);
+        let isolated = cache[&entry.token].wal_epoch != old_epoch
+            && cache[&entry.token].wal_frames == 0
+            && fs::read(entry.wal_path()).unwrap() == stale;
+        let rebound = [1, 0, 2].map(vm05::rgb_for);
+        let first = inspect(99.) == rebound;
+        amount(&mut wb, 101.);
+        checkpoint(&wb, &mut cache, &mut seq);
+        let incremental = cache[&entry.token].wal_frames == 1 && inspect(101.) == rebound;
+        outcomes.push((count, isolated, first, incremental));
+    }
+    assert_eq!(outcomes, [(32, true, true, true), (31, true, true, true)]);
+}
+
+#[cfg(test)]
+#[test]
+fn o14_renaming_a_restored_draft_preserves_source_and_new_checkpoint_name() {
+    let env = crate::test_env::TestEnv::new("o14-source-title");
+    let path = env.path("ledger.xlsx");
+    let mut wb = Workbook::new_blank();
+    sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let entry = build_entry(25143, "ledger.xlsx", Some(&path), false);
+    write_recovery_snapshot(&entry, &wb).unwrap();
+    let mut next = build_entry(entry.doc_uid, "Saved as a draft", None, false);
+    next.backup_draft_id = Some(137431);
+    use crate::test_env::FixtureSheets;
+    wb.fixture_sheet_mut(0).set(
+        0,
+        0,
+        sheetcore::Cell {
+            value: sheetcore::Value::Number(77.),
+            formula: None,
+        },
+    );
+    let mut journals = HashMap::new();
+    let mut generation = 0;
+    write_named_checkpoint(&next, wb, &mut journals, &mut generation, true).unwrap();
+    let observed = ObservedIndex::for_entry(&entry).unwrap().indexed;
+    assert_eq!(observed.original_path, entry.original_path);
+    assert_eq!(observed.title, next.title);
+    assert_eq!(observed.backup_draft_id, next.backup_draft_id);
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }

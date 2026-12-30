@@ -417,6 +417,21 @@ fn audit_unchanged(
     }
 }
 
+// A DISPIMG name can survive a byte replacement (e.g. compression and Undo).
+// Compare keys and dimensions even when backing bytes are shared. No hashing
+// or traversal of shared image data during a typical checkpoint.
+fn same_cell_media(a: &crate::cell_images::Assets, b: &crate::cell_images::Assets) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((ka, x), (kb, y))| {
+            ka == kb
+                && x.ext == y.ext
+                && x.alt == y.alt
+                && x.width == y.width
+                && x.height == y.height
+                && (std::sync::Arc::ptr_eq(&x.data, &y.data) || x.data == y.data)
+        })
+}
+
 fn workbook_wal_eligible(prev: &Workbook, cur: &Workbook) -> bool {
     // Never write plaintext WAL frames for encrypted, host-password-protected, or digitally signed workbooks.
     if prev.encryption.is_some()
@@ -461,6 +476,7 @@ fn workbook_wal_eligible(prev: &Workbook, cur: &Workbook) -> bool {
         || prev.chart_edits != cur.chart_edits
         || prev.cell_image_catalog != cur.cell_image_catalog
         || prev.retired_cell_images != cur.retired_cell_images
+        || !same_cell_media(&prev.cell_images, &cur.cell_images)
         || prev.biff8_row_ops != cur.biff8_row_ops
         || prev.draft_title != cur.draft_title
         || !audit_unchanged(&prev.audit, &cur.audit)
@@ -509,6 +525,10 @@ fn workbook_wal_eligible(prev: &Workbook, cur: &Workbook) -> bool {
             && p.protection == c.protection
             && p.protected_ranges == c.protected_ranges
             && p.rich == c.rich
+            // Native placeholders may be identical while their bindings
+            // changed. Both maps are sparse, with shared-map fast paths.
+            && p.rich_vm == c.rich_vm
+            && p.native_images == c.native_images
             && p.hyperlinks == c.hyperlinks
             && p.sparklines == c.sparklines
             && p.hidden == c.hidden
@@ -1182,4 +1202,52 @@ mod frame_cost_tests {
         many.push(op);
         assert!(encode_wal_frame(7, 123, [0; 32], &many).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn o09_wal_766_respects_cell_image_identity_bytes_metadata_and_noop_reallocation() {
+    use crate::cell_images::CellImage;
+    use std::sync::Arc;
+    let mut base = Workbook::new_blank();
+    let key = "ID_MEDIA";
+    base.cell_image_catalog.insert(key.into());
+    base.cell_images.insert(
+        key.into(),
+        CellImage {
+            data: Arc::new(vec![3, 1, 4]),
+            ext: "png".into(),
+            alt: "receipt".into(),
+            width: 9,
+            height: 12,
+        },
+    );
+    let mut same = base.clone();
+    let a = same.cell_images.get_mut(key).unwrap();
+    a.data = Arc::new(a.data.as_ref().clone());
+    assert!(matches!(compute_wal_delta(&base, &same), DeltaOutcome::NoChange));
+    let mut outcomes = Vec::new();
+    for which in 0..7 {
+        let mut edited = same.clone();
+        let item = edited.cell_images.get_mut(key).unwrap();
+        match which {
+            0 => item.data = Arc::new(vec![3, 1, 5]),
+            1 => item.ext = "jpeg".into(),
+            2 => item.alt.push('!'),
+            3 => item.width += 1,
+            4 => item.height += 1,
+            5 => {
+                edited.cell_images.remove(key);
+            }
+            _ => {
+                let item = edited.cell_images.remove(key).unwrap();
+                edited.cell_images.insert("ID_OTHER".into(), item);
+            }
+        }
+        outcomes.push(matches!(
+            compute_wal_delta(&base, &edited),
+            DeltaOutcome::FullSnapshot
+        ));
+    }
+    assert_eq!(outcomes, vec![true; 7]);
 }

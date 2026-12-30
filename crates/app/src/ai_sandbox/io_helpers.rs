@@ -2275,6 +2275,16 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                 return Err(limit_error());
             }
             let cell = view.to_cell();
+            if let Some(rows) = &formula_rows
+                && let Some(text) = cell.formula.as_deref()
+                && !src_wb.is_formula_hidden(sheet_idx, pos.row, c)
+                && let Some(reason) = rows.unsupported_dependency(src_sh, text)
+            {
+                return Err(guard_err(HostExcType::ValueError, format!(
+                    "{}!{}：{}。请保留完整来源，或确认仅导出值（values_only=True）",
+                    sheet_name, crate::cell_name(pos.row, c), reason,
+                )));
+            }
             let local_dispimg = cell
                 .formula
                 .as_deref()
@@ -2514,7 +2524,10 @@ pub fn export_filtered_xlsx_file_cancelable<'a>(
                 &mut media_archive,
                 &mut media_cache,
             ) else {
-                continue;
+                return Err(guard_err(
+                    HostExcType::RuntimeError,
+                    format!("无法读取所选图片 {}，请恢复源文件或选择不含图片导出", crate::cell_name(r1, c1)),
+                ));
             };
             let part = sheetcore::pic_write::memory_part(&bytes, &pic.ext);
             dst_sh.pictures.push(sheetcore::pic::Picture {
@@ -2985,6 +2998,130 @@ mod perf_tests {
             }
         }
         assert_eq!(json!(joined), all["rows"]);
+    }
+
+    fn filter_destination(env: &TestEnv) -> (std::path::PathBuf, CreateOnlyOutputDir) {
+        let out=env.path("filtered");
+        std::fs::create_dir_all(&out).unwrap();
+        let guard=CreateOnlyOutputDir::new(OutputDirSpec::new_lazy(out.clone())).unwrap();
+        (out,guard)
+    }
+
+    fn filtered_amount_source() -> Workbook {
+        use crate::test_env::FixtureSheets as _;
+        let mut w=Workbook::new_blank();
+        let s=w.fixture_sheet_mut(0);
+        s.name="Ledger".into();
+        for (r,c,v) in [(0,0,"区域"),(0,1,"金额"),(1,0,"甲"),(2,0,"乙")] {
+            s.set(r,c,Cell{value:Value::text(v),formula:None});
+        }
+        for (r,n) in [(1,10.),(2,20.)] {
+            s.set(r,1,Cell{value:Value::Number(n),formula:None});
+        }
+        w
+    }
+
+    #[test]
+    fn filtered_database_requires_the_implicit_condition_rows_or_explicit_values() {
+        use crate::test_env::FixtureSheets as _;
+        let env=TestEnv::new("filter-db-condition");
+        let (out,mut guard)=filter_destination(&env);
+        let mut w=filtered_amount_source();
+        let sh=w.fixture_sheet_mut(0);
+        sh.set(0,4,Cell{value:Value::text("Condition"),formula:None});
+        for (r,n) in [(4,1.),(5,1.),(6,0.)] {
+            sh.set(r,2,Cell{value:Value::Number(n),formula:None});
+        }
+        sh.set(1,4,Cell{value:Value::Empty,formula:Some("=C5>0".into())});
+        sh.set(0,6,Cell{value:Value::Empty,formula:Some("=DSUM(A1:B3,2,E1:E2)".into())});
+        sheetcore::formula::recalc_all_force(&mut w);
+        assert_eq!(w.sheet(0).value(0,6),Value::Number(30.));
+        for (file,rows,values) in [
+            ("intact.xlsx",&[1,2,3,5,6,7][..],false),
+            ("snapshot.xlsx",&[1,2,3,5,7][..],true),
+            ("gap.xlsx",&[1,2,3,5,7][..],false),
+        ] {
+            let save=export_filtered_xlsx_file(&mut guard,&w,0,std::iter::empty(),file,rows,0,true,values,None);
+            let path=out.join(file);
+            if file=="gap.xlsx" {
+                assert!(save.is_err());
+                assert!(!path.exists());
+                continue;
+            }
+            assert_eq!(save.unwrap().formulas_as_values,0);
+            let mut b=sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(b.sheet(0).formula_of(0,6).is_some(),!values);
+            assert_eq!(b.sheet(0).value(0,6),Value::Number(30.));
+            sheetcore::formula::recalc_all_force(&mut b);
+            assert_eq!(b.sheet(0).value(0,6),Value::Number(30.));
+        }
+    }
+
+    #[test]
+    fn filtered_pivot_formula_requires_a_model_even_with_its_visible_anchor() {
+        use sheetcore::pivot::{Agg,GroupBy};
+        use sheetcore::pivot_engine::{PivotTableModel,compute_table_with_styles,write_table_styled};
+        use sheetcore::pivot_multi::{AxisField,PivotLayout,PivotSpec2,ShowAs,ValueField};
+        use crate::test_env::FixtureSheets as _;
+        let env=TestEnv::new("filter-pivot-source");
+        let (out,mut guard)=filter_destination(&env);
+        let mut w=filtered_amount_source();
+        let spec=PivotSpec2{
+            source:(0,0,2,1),rows:vec![AxisField{col:0,group:GroupBy::None}],
+            cols:vec![],values:vec![ValueField{col:1,agg:Agg::Sum,label:None,
+                show_as:ShowAs::Normal,base:None}],filters:vec![],layout:PivotLayout::default()
+        };
+        let mut model=PivotTableModel::new("Pivot1".into(),"Ledger".into(),None,0,(0,6),spec);
+        let comp=compute_table_with_styles(w.sheet(0),&w.styles,&model);
+        let mut styles=w.styles.clone();
+        model.rect=write_table_styled(w.fixture_sheet_mut(0),&mut styles,model.anchor,&comp,&model);
+        w.styles=styles;
+        model.last_meta=comp.meta;
+        w.pivots.push(model);
+        w.fixture_sheet_mut(0).set(0,3,Cell{value:Value::Empty,
+            formula:Some(r#"=GETPIVOTDATA("金额",$G$1)"#.into())});
+        sheetcore::formula::recalc_all_force(&mut w);
+        assert_eq!(w.sheet(0).value(0,3),Value::Number(30.));
+        let rows=&[1,2,3,4,5];
+        let path="pivot.xlsx";
+        let save=export_filtered_xlsx_file(&mut guard,&w,0,std::iter::empty(),path,rows,0,false,false,None);
+        assert!(save.is_err() && !out.join(path).exists());
+        export_filtered_xlsx_file(&mut guard,&w,0,std::iter::empty(),path,rows,0,false,true,None).unwrap();
+        let mut disk=sheetcore::xlsx::load(&out.join(path)).unwrap();
+        sheetcore::formula::recalc_all_force(&mut disk);
+        assert!(disk.sheet(0).formula_of(0,3).is_none());
+        assert_eq!(disk.sheet(0).value(0,3),Value::Number(30.));
+    }
+
+    #[test]
+    fn filtered_selected_picture_needs_bytes_only_for_a_selected_anchor() {
+        use crate::test_env::FixtureSheets as _;
+        let env=TestEnv::new("filter-picture");
+        let (out,mut guard)=filter_destination(&env);
+        let mut w=filtered_amount_source();
+        let sh=w.fixture_sheet_mut(0);
+        sh.pictures.push(sheetcore::pic::Picture {
+            rect:(0,2,1,3),part:"xl/media/image1.png".into(),data:None,
+            ext:"png".into(),name:"Receipt".into(),..Default::default()
+        });
+        for (file,rows,images) in [
+            ("off.xlsx", &[1],false), ("outside.xlsx",&[2],true), ("missing.xlsx",&[1],true)
+        ] {
+            let result=export_filtered_xlsx_file(&mut guard,&w,0,std::iter::empty(),file,rows,0,images,true,None);
+            if file=="missing.xlsx" {
+                assert!(result.is_err() && !out.join(file).exists());
+            } else {
+                assert_eq!(result.unwrap().images_copied,0);
+            }
+        }
+        let rgb=image::RgbaImage::from_pixel(8,8,image::Rgba([19,50,90,255]));
+        let mut buf=std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut buf,image::ImageFormat::Png).unwrap();
+        w.fixture_sheet_mut(0).pictures[0].data=Some(std::sync::Arc::new(buf.into_inner()));
+        let ok=export_filtered_xlsx_file(&mut guard,&w,0,std::iter::empty(),"missing.xlsx",&[1],0,true,true,None);
+        assert_eq!(ok.unwrap().images_copied,1);
+        let disk=sheetcore::xlsx::load(&out.join("missing.xlsx")).unwrap();
+        assert_eq!(disk.sheet(0).pictures.len(),1);
     }
 
     #[test]

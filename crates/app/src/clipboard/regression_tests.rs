@@ -5,6 +5,84 @@ use sheetcore::{
     charts::{Chart, Series},
 };
 
+#[test]
+fn cross_book_rules_and_cells_share_price_source_for_one_or_many_areas() {
+    use crate::test_env::FixtureSheets;
+    use sheetcore::{cf::{CfBlock,CfRule,CfKind,Dxf},dv::{DataValidation,DvKind,DvOp,DvStyle}};
+    let env=TestEnv::new("m3-rule-paste");
+    env.sc("SC_AUTO_SHARE","0");
+    let ctx=egui::Context::default();
+    for many in [false,true] {
+        crate::clear_test_clipboard();
+        let mut app=SheetApp::new_with_context(&ctx,None);
+        app.workspace.show_start=false; app.workspace.has_open_workbook=true;
+        app.app.autosave=false; app.doc.collab.auto_share=false;
+        app.wb.sheets.push(Sheet::new("Prices"));
+        app.wb.fixture_sheet_mut(1).set(0,0,number(371.));
+        let src=app.wb.fixture_sheet_mut(0);
+        src.set(0,0,formula("=Prices!$A$1"));
+        src.dv.push(DataValidation {
+    ranges: vec![(0, 0, 0, 0)],
+    kind: DvKind::Custom,
+    op: DvOp::Between,
+    f1: "=Prices!$A$1>100".into(),
+    f2: String::new(),
+    allow_blank: true,
+    show_dropdown: true,
+    multi_select: false,
+    pill_style: false,
+    option_colors: Vec::new(),
+    cascade_clear: false,
+    error_style: DvStyle::Stop,
+    show_error: true,
+    show_prompt: false,
+    error_title: String::new(),
+    error_msg: String::new(),
+    prompt_title: String::new(),
+    prompt_msg: String::new(),
+});
+        src.cf.dxfs.push(Dxf::default());
+        src.cf.blocks.push(CfBlock { ranges:vec![(0,0,0,0)],pivot:false,rules:vec![CfRule {
+            priority:1,stop:false,kind:CfKind::Expr { formula:"Prices!$A$1>100".into(),dxf:0 },
+        }]});
+        let from=env.path(&format!("source-{many}.xlsx"));
+        sheetcore::formula::recalc_all_force(&mut app.wb);
+        sheetcore::xlsx::save_atomic(&from,&app.wb).unwrap();
+        app.wb.path=Some(from);
+        app.sel=(0,0); app.sel_end=(1024,0);
+        app.clip_copy(false,&ctx);
+        let uid=app.doc_uid;
+        app.open_new_tab_right_of(uid);
+        app.wb.path=Some(env.path(&format!("dest-{many}.xlsx")));
+        app.wb.sheets.push(Sheet::new("Prices"));
+        app.wb.fixture_sheet_mut(1).set(0,0,number(17.));
+        app.sel=(0,2); app.sel_end=(1024,2);
+        if many { app.doc.view.extra_sel=vec![(0,4,1024,4)]; app.doc.view.bump_extra_sel_rev(); }
+        app.clip_paste(false,None);
+        let inspect=|book:&sheetcore::Workbook| {
+            assert_eq!(book.links.len(),1);
+            let sheet=book.sheet(0);
+            for col in if many { vec![2,4] } else { vec![2] } {
+                assert!(sheet.formula_of(0,col).unwrap().contains("[1]Prices"));
+                let contains=|r:&(u32,u32,u32,u32)| r.0==0 && r.1<=col && col<=r.3;
+                let dv=sheet.dv.iter().find(|dv| dv.ranges.iter().any(contains)).unwrap();
+                assert!(dv.f1.contains("[1]Prices"),"{}",dv.f1);
+                let cf=sheet.cf.blocks.iter().find(|b| b.ranges.iter().any(contains)).unwrap();
+                let CfKind::Expr{formula,..}=&cf.rules[0].kind else {panic!("expression rule")};
+                assert!(formula.contains("[1]Prices"),"{formula}");
+            }
+        };
+        inspect(&app.wb);
+        assert!(app.apply_undo_single(false));
+        assert!(app.wb.sheet(0).dv.is_empty());
+        assert!(app.apply_undo_single(true));
+        inspect(&app.wb);
+        let out=env.path(&format!("out-{many}.xlsx"));
+        sheetcore::xlsx::save_atomic(&out,&app.wb).unwrap();
+        inspect(&sheetcore::xlsx::load(&out).unwrap());
+    }
+}
+
 fn number(n: f64) -> Cell {
     Cell {
         value: Value::Number(n),
@@ -5681,6 +5759,11 @@ fn cross_workbook_filtered_paste_syncs_external_links_and_cells_in_collab_room()
         loop {
             host.poll_net();
             guest.poll_net();
+            for a in [&mut *host,&mut *guest] {
+                a.poll_queued_paste();
+                a.start_silent_recalc(&ctx);
+                a.poll_silent_recalc();
+            }
             if pred(host, guest) {
                 return;
             }
@@ -5701,6 +5784,10 @@ fn cross_workbook_filtered_paste_syncs_external_links_and_cells_in_collab_room()
     host.sel = (0, 0);
     host.sel_end = (0, 0);
     host.clip_paste(false, None);
+    assert!(host.wb.links.is_empty() && host.last_forward_paste_tx().is_some());
+    poll_pair(&mut host,&mut guest,5000,&|h,_| {
+        h.doc.collab.shift_intro.conditional_queue.is_empty() && h.wb.sheet(0).value(1,1)==Value::Number(42.5)
+    });
     assert_eq!(host.wb.sheet(0).value(1, 1), Value::Number(42.5));
     assert_eq!(host.wb.links.len(), 1);
 

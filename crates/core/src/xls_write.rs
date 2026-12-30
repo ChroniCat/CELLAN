@@ -268,7 +268,7 @@ fn long_crn_warning(wb: &Workbook) -> bool {
                 let filters = filters.get_or_insert_with(|| crate::xlinks::build_book_filters(wb));
                 filters[index].resolve(&link.sheets, &link.defined_names)
             }).includes_cell(sid, r, c)
-        }) && wb.links.iter().filter(|other| other.file_name().eq_ignore_ascii_case(&link.file_name())).count() == 1
+        })
     })
 }
 
@@ -2963,6 +2963,46 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
     crate::ole_write::to_bytes(&workbook_stream(wb)?)
 }
 
+// A bare leaf remains interoperable for a single owner. Only duplicate
+// leaves require a VirtualPath (MS-XLS 2.5.277) and an explicit owner map.
+fn biff_link_names(wb: &Workbook) -> (Vec<crate::xls_formula::BookSheets>, HashMap<String,Option<usize>>) {
+    fn virtual_path(link: &crate::xlinks::ExternalBook) -> Option<String> {
+        let raw = crate::xlinks::target_to_path(&link.target,Some(std::path::Path::new("")))?;
+        let normalized = raw.to_str()?.replace('\\',"/");
+        let s = normalized.as_str();
+        if !s.contains('/') || s.starts_with('/') || s.chars().any(char::is_control) {
+            return None;
+        }
+        let mut out = String::from("\u{1}");
+        let path = if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.get(1..3)==Some(":/") {
+            out.push('\u{1}');
+            out.push(s.as_bytes()[0] as char);
+            &s[3..]
+        } else { s };
+        let mut dirs = path.split('/').peekable();
+        while let Some(segment) = dirs.next() {
+            if segment == "." { continue; }
+            if segment.is_empty() || segment.contains(':') { return None; }
+            if segment == ".." { out.push('\u{4}'); continue; }
+            out.push_str(segment);
+            if dirs.peek().is_some() { out.push('\u{3}'); }
+        }
+        Some(out)
+    }
+    let mut counts = HashMap::new();
+    for link in &wb.links { *counts.entry(link.file_name().to_lowercase()).or_insert(0usize) += 1; }
+    let mut owners = HashMap::new();
+    let books = wb.links.iter().enumerate().map(|(i,link)| {
+        let leaf = link.file_name();
+        let file = if counts.get(&leaf.to_lowercase()).copied().unwrap_or_default() > 1 {
+            virtual_path(link).unwrap_or(leaf)
+        } else { leaf };
+        owners.entry(file.to_lowercase()).and_modify(|v| *v=None).or_insert(Some(i));
+        crate::xls_formula::BookSheets { file, sheets:link.sheets.clone() }
+    }).collect();
+    (books,owners)
+}
+
 fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let trimmed=crate::xls_layout::within_xls_columns(wb)?;
     let wb=trimmed.as_ref().unwrap_or(wb);
@@ -3112,14 +3152,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let mut externs = crate::xls_formula::Externs::default();
 
     // 外部簿的表清单：跨簿引用要靠它写 SUPBOOK 和表号
-    let books: Vec<crate::xls_formula::BookSheets> = wb
-        .links
-        .iter()
-        .map(|l| crate::xls_formula::BookSheets {
-            file: l.file_name(),
-            sheets: l.sheets.clone(),
-        })
-        .collect();
+    let (books,book_owners) = biff_link_names(wb);
 
     // 定义名称：先把索引排好（1 起），再按各自作用域编译定义
     // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用经同表 SUPBOOK 解析）
@@ -3470,16 +3503,11 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
         let book_filters = (!externs.books.is_empty()).then(|| crate::xlinks::build_book_filters(wb));
         for b in &externs.books {
             emit_external_supbook(&mut g, b)?;
-            let mut same_name = wb
-                .links
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| l.file_name().eq_ignore_ascii_case(&b.file));
-            // BIFF8 books are matched by file name here. Workbooks of the same name in different
-            // folders share this record, and no cache is better than the other book's numbers.
-            if let Some((link_idx, link)) = same_name.next()
-                && same_name.next().is_none()
+            let Some(&Some(link_idx)) = book_owners.get(&b.file.to_lowercase()) else {
+                bail!("无法区分同名外部工作簿的来源，未生成 XLS。请核对来源后另存为 XLSX");
+            };
             {
+                let link = &wb.links[link_idx];
                 let resolved = book_filters
                     .as_ref()
                     .and_then(|fs| fs.get(link_idx))
@@ -4768,6 +4796,51 @@ mod tests {
     }
 
     #[test]
+    fn biff_rebuild_preserves_two_path_owners_and_distinct_sheet_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Reports.xls");
+        let mut wb = Workbook::new_blank();
+        for (i,(target,name)) in [("north/Rates.xls","April"),("south/Rates.xls","May"),("Other.xls","June")].into_iter().enumerate() {
+            let mut link = crate::xlinks::ExternalBook {
+                index:i+1,target:target.into(),sheets:vec![name.into()],..Default::default()
+            };
+            link.cache.insert((0,0,0),Value::Number(111.+i as f64));
+            wb.links.push(link);
+            wb.sheet_mut(0).set(0,i as u32,crate::Cell {
+                formula:Some(format!("=[{}]{name}!A1",i+1).into()),value:Value::Empty
+            });
+        }
+        crate::formula::recalc_all_force(&mut wb);
+        write(&path,&wb).unwrap();
+        let stream = crate::cfb::read_workbook_stream_file(&path).unwrap();
+        let (mut pos, mut external_count) = (0usize, 0);
+        while pos + 4 <= stream.len() {
+            let kind = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let len = usize::from(u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]));
+            let data = &stream[pos + 4..pos + 4 + len];
+            pos += 4 + len;
+            if kind == 0x000a { break; } // global EOF
+            if kind == SUPBOOK && !(len == 4 && (data[2..] == [1,4] || data[2..] == [1,0x3a])) {
+                external_count += 1;
+            }
+        }
+        assert_eq!(external_count, 3, "raw BIFF globals");
+        let mut back = crate::xlsx::load(&path).unwrap();
+        assert_eq!(back.links.len(),3, "one external SUPBOOK per source");
+        crate::formula::recalc_all_force(&mut back);
+        for (i,link) in wb.links.iter().enumerate() {
+            assert_eq!(back.links[i].target.replace('\\',"/"),link.target);
+            assert_eq!(back.links[i].sheets,link.sheets);
+            assert_eq!(back.sheet(0).value(0,i as u32),Value::Number(111.+i as f64));
+        }
+        // A truly ambiguous owner is not a reason to lend the first book to the second.
+        wb.links[1].target = wb.links[0].target.clone();
+        let intact = std::fs::read(&path).unwrap();
+        assert!(write(&path,&wb).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(),intact);
+    }
+
+    #[test]
     fn same_named_external_books_do_not_lend_each_other_cached_values() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("same_name.xls");
@@ -4795,7 +4868,11 @@ mod tests {
         let mut loaded = crate::xlsx::load(&path).unwrap();
         assert_eq!(loaded.sheet(0).value(1, 0), Value::Number(2.0), "saved result is kept");
         crate::formula::recalc_all_force(&mut loaded);
-        assert_eq!(loaded.sheet(0).value(1, 0), Value::Error(crate::formula::ErrKind::Ref));
+        assert_eq!(loaded.links.len(),3);
+        assert_eq!(loaded.links[0].target.replace('\\',"/"),"2024/rates.xlsx");
+        assert_eq!(loaded.links[1].target.replace('\\',"/"),"2025/rates.xlsx");
+        assert_eq!(loaded.sheet(0).value(0, 0), Value::Number(1.0));
+        assert_eq!(loaded.sheet(0).value(1, 0), Value::Number(2.0));
         assert_eq!(loaded.sheet(0).value(2, 0), Value::Number(3.0));
     }
 

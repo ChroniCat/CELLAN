@@ -2355,6 +2355,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                     let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
                         prev_path_for_backup.as_ref() == Some(&join.original));
                     let receipt_check = c.tasks.take_last_save_receipt_check();
+                    if !is_rescue_rejoin && !picture_copy && let Some(entries) = a.xlink_ref_history.get_mut(&uid_for_backup) {
+                        for e in entries {
+                            e.mark_saved(receipt_check.and_then(|check| check.save_start_gen));
+                        }
+                    }
                     if new_path && !is_rescue_rejoin && !picture_copy
                         && prev_path_for_backup.is_none() && c.wb.path.as_ref() == Some(&path)
                     {
@@ -2710,6 +2715,11 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
                         let source_matches = rescue_rejoin.as_ref().is_some_and(|join|
                             parked_prev_path.as_ref() == Some(&join.original));
                         let receipt_check = doc.core.tasks.take_last_save_receipt_check();
+                        if !is_rescue_rejoin && !picture_copy && let Some(entries) = a.xlink_ref_history.get_mut(&parked_uid) {
+                            for e in entries {
+                                e.mark_saved(receipt_check.and_then(|check| check.save_start_gen));
+                            }
+                        }
                         if new_path && !is_rescue_rejoin && !picture_copy
                             && parked_prev_path.is_none() && doc.core.wb.path.as_ref() == Some(&path)
                         {

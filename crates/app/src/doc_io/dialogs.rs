@@ -755,6 +755,70 @@ fn remove_password_ui(host: &mut impl DocIoHost, ctx: &egui::Context, dlg: Encry
     }
 }
 
+/// Wait in the existing close flow. A user choice is not a successful
+/// retirement, and a late result cannot authorize closing a changed book.
+fn advance_discard(
+    host: &mut impl DocIoHost,
+    uid: u64,
+    idx: usize,
+    ctx: &egui::Context,
+    waiting: bool,
+) {
+    let cancelled = waiting && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || host.is_editing() || host.is_note_editing()
+        || host.workbook_draft_window(Some(uid)).is_some()
+        || host.tab_has_queued_edits(idx));
+    let progress = {
+        let (c, a) = host.io_mut();
+        let (tasks, generation) = match &mut c.workspace.tabs[idx] {
+            TabSlot::Active => (c.tasks.as_mut(), *c.doc_gen),
+            TabSlot::Parked(doc) => (doc.core.tasks.as_mut(), doc.core.doc_gen),
+        };
+        // A cancelled close needs a fresh checkpoint even if its old one
+        // happened to be acknowledged before this request.
+        a.recovery_inflight_gen.remove(&uid);
+        a.recovery_saved_gen.remove(&uid);
+        if cancelled {
+            tasks.pending_discard = None;
+            Err(crate::i18n::pick("已取消关闭", "Close cancelled").into())
+        } else {
+            recovery::discard_before_close(
+                a.recovery_worker,
+                &mut tasks.pending_discard,
+                (uid, generation, tasks.recovery_name_revision),
+            )
+        }
+    };
+    match progress {
+        Ok(false) => {
+            *host.io_mut().0.status = crate::i18n::pick(
+                "正在清理恢复草稿，按 Esc 取消关闭", "Removing recovery draft. Press Esc to cancel closing.",
+            ).into();
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        Err(detail) => {
+            save::stop_closing(host, uid);
+            let (c, _) = host.io_mut();
+            c.workspace.batch_close_queue.clear();
+            *c.status = crate::i18n::format_ui!(
+                "工作簿仍保持打开。{detail}", "The workbook is still open. {detail}"
+            );
+            ctx.request_repaint();
+        }
+        Ok(true) => {
+            {
+                let (c, _) = host.io_mut();
+                c.workspace.save_all_before_exit = std::mem::take(&mut c.workspace.resume_exit_after_close_choice);
+                c.workspace.tab_close_confirm = None;
+                c.workspace.close_save_error = None;
+                c.workspace.close_confirmed_uids.remove(&uid);
+            }
+            tabs::discard_confirmed_tab(host, idx);
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// 关闭含未保存改动工作簿时的「保存 / 另存为 / 不保存 / 取消」确认对话框。
 pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::Context) {
     let Some(uid) = host.io_ref().0.workspace.tab_close_confirm else {
@@ -771,6 +835,17 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
     let mut open_win = true;
     let mut action = 0;
     if super::conflict_close::show_if_needed(host, idx, ctx) {
+        return;
+    }
+    let waiting = {
+        let (c, _) = host.io_ref();
+        match &c.workspace.tabs[idx] {
+            TabSlot::Active => c.tasks.pending_discard.is_some(),
+            TabSlot::Parked(doc) => doc.core.tasks.pending_discard.is_some(),
+        }
+    };
+    if waiting {
+        advance_discard(host, uid, idx, ctx, true);
         return;
     }
     let title = tabs::tab_title(host, idx);
@@ -902,6 +977,10 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         host.io_mut().0.workspace.batch_close_queue.clear();
         return;
     }
+    if action == 2 {
+        advance_discard(host, uid, idx, ctx, false);
+        return;
+    }
     let exiting = {
         let (c, _) = host.io_mut();
         let exiting = std::mem::take(&mut c.workspace.resume_exit_after_close_choice);
@@ -921,26 +1000,15 @@ pub(crate) fn tab_close_confirm_dialog<H: DocIoHost>(host: &mut H, ctx: &egui::C
         ctx.request_repaint();
         return;
     }
-    if action == 2 {
-        {
-            let (c, a) = host.io_mut();
-            c.workspace.close_confirmed_uids.remove(&uid);
-            recovery::retire(a.recovery_worker, uid);
-            a.recovery_inflight_gen.remove(&uid);
-            a.recovery_saved_gen.remove(&uid);
+    {
+        let (c, _) = host.io_mut();
+        c.workspace.close_confirmed_uids.insert(uid);
+        if !exiting && !c.workspace.pending_tab_closes.contains(&uid) {
+            c.workspace.pending_tab_closes.push(uid);
         }
-        tabs::force_close_tab(host, idx);
-    } else {
-        {
-            let (c, _) = host.io_mut();
-            c.workspace.close_confirmed_uids.insert(uid);
-            if !exiting && !c.workspace.pending_tab_closes.contains(&uid) {
-                c.workspace.pending_tab_closes.push(uid);
-            }
-        }
-        let choose_path = action == 4 || save_picks_path;
-        save::save_closing_document(host, idx, choose_path);
     }
+    let choose_path = action == 4 || save_picks_path;
+    save::save_closing_document(host, idx, choose_path);
     ctx.request_repaint();
 }
 

@@ -8409,7 +8409,7 @@ mod save_ocr_h16_m16_tests {
             assert_eq!(selected(&guest.wb), Some(local));
             let before_rows = guest.wb.sheet(0).hidden_rows.clone();
             let n = guest.net.as_ref().unwrap();
-            let old = negotiate_with_current(13, 13);
+            let old = sheetcore::sync::negotiate_protocol(14, 13, 13, 13);
             n.set_protocol_negotiation_for_test(Some(old));
             n.inject_event_for_test(NetEvent::Connected);
             n.inject_event_for_test(NetEvent::Welcome {
@@ -8476,7 +8476,7 @@ mod save_ocr_h16_m16_tests {
             assert_eq!(guest.wb.sheet(0).page.print_areas().len(), 2);
             guest.doc.collab.shift_intro.room_id.clear();
             let n = guest.net.as_ref().unwrap();
-            n.set_protocol_negotiation_for_test(Some(negotiate_with_current(13, 13)));
+            n.set_protocol_negotiation_for_test(Some(sheetcore::sync::negotiate_protocol(14, 13, 13, 13)));
             n.inject_event_for_test(NetEvent::Connected);
             n.inject_event_for_test(NetEvent::Welcome {
                 room_id: n.connected_room_id(), peers: vec![], delta_sync: false, clock: 2,
@@ -8532,7 +8532,7 @@ mod save_ocr_h16_m16_tests {
             // net.rs emits Connected immediately before Welcome, possibly in a separate frame.
             post(&mut guest, NetEvent::Connected);
             assert!(!guest.doc.collab.joined_doc, "inter-frame editing must stay gated");
-            let old = negotiate_with_current(13, 13);
+            let old = sheetcore::sync::negotiate_protocol(14, 13, 13, 13);
             assert!(old.is_allowed());
             guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(old));
             post(&mut guest, welcome());

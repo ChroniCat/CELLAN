@@ -364,6 +364,11 @@ impl SheetApp {
             op
         };
         let policy = CellTransferPolicy::for_op(op);
+        if use_internal && policy.writes_cells() && !policy.evaluates_formulas_to_values()
+            && let Some(reason) = self.computed_image_conflict() {
+            self.status = reason.into();
+            return;
+        }
         if let Some(clip) = internal {
             if !self.doc.view.extra_sel.is_empty() && clip.cut {
                 self.status = crate::i18n::pick(
@@ -843,7 +848,8 @@ impl SheetApp {
             } else {
                 (None, None)
             };
-            let cross_book = if !arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+            let cross_book = if (!arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values())
+                || policy.writes_data_validation() || policy.writes_conditional_format() {
                 deferred_remap
                     .as_ref()
                     .and_then(|range| self.cross_book_session_for_deferred(range))
@@ -1007,16 +1013,22 @@ impl SheetApp {
                         return;
                     }
                     let room_original = self.room_paste_original(true);
+                    let mut owner = deferred_remap.as_ref().and_then(|r| self.cross_book_session_for_deferred(r));
                     let before_dv = self.wb.sheet(si_cur).dv.clone();
                     self.clipboard
-                        .clip_dv
+                        .clip_dv.bound(owner.as_mut())
                         .paste_plan(self.wb.sheet_mut(si_cur), &oversized_plan);
                     if let Some(original) = room_original {
-                        self.submit_room_paste(original, false, false);
+                        self.submit_room_paste_with_sources(original, false, None, [], owner);
                         return;
                     }
                     let after_dv = self.wb.sheet(si_cur).dv.clone();
                     if before_dv != after_dv {
+                        if let Some(cb) = owner {
+                            let old = self.wb.capture_external_links();
+                            let shared = self.only_shared_cell_edits();
+                            self.commit_cross_book_links(cb,old,shared);
+                        }
                         self.commit_meta_tx(
                             "选择性粘贴数据验证",
                             (si_cur, sel_r1, sel_c1),
@@ -1514,6 +1526,10 @@ impl SheetApp {
                 .is_some_and(|r| !r.cell_images().is_empty());
         let room_original = self.room_paste_original(
             native.changed() || carry_cf || carry_dv || carry_runs || carries_cell_images
+                || (!arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values()
+                    && (deferred_remap.is_some() || xmlss_formulas)
+                    && matrix.iter().flatten().any(|(cell,_)| cell.formula.as_deref()
+                        .is_some_and(|f| f.contains('!'))))
                 || array_edit.is_some() || !spills.is_empty(),
         );
         let before_rules = (carry_cf || carry_dv || array_edit.is_some() || !spills.is_empty() || room_original.is_some())
@@ -1536,7 +1552,8 @@ impl SheetApp {
         let mut wrap_cells: Vec<(u32, u32)> = Vec::new();
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
-        let mut cross_book = if !arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values() {
+        let mut cross_book = if (!arithmetic && policy.writes_cells() && !policy.evaluates_formulas_to_values())
+            || carry_cf || carry_dv {
             deferred_remap
                 .as_ref()
                 .and_then(|range| self.cross_book_session_for_deferred(range))
@@ -1784,19 +1801,16 @@ impl SheetApp {
             }
             spills.bind_written_results(sh);
             if carry_cf {
-                self.clipboard.clip_cf.paste_plan(sh, &plan);
+                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(sh, &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste_plan(sh, &plan);
+                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(sh, &plan);
             }
             if let Some(original) = room_original {
                 if let Some(cb) = cross_book.as_ref() {
                     let _ = self.stage_cross_book_cell_images(cb);
                 }
-                let submitted = self.submit_room_paste(original, false, false);
-                if submitted && let Some(cb) = cross_book {
-                    self.commit_cross_book_links(cb, before_links, was_shared_links);
-                }
+                self.submit_room_paste_with_sources(original, false, None, [], cross_book);
                 return;
             }
             let img_stage = cross_book

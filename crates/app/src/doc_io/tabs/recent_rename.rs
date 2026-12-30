@@ -254,9 +254,11 @@ impl Form {
             return Ok(None);
         }
         let target = &checked.target;
-        super::rename_file_no_overwrite(&self.path, target, recent::same(&self.path, target))?;
-        recent::rename(&self.path, target);
+        let views_moved = super::rename_owned_path(&self.path, target, recent::same(&self.path, target))?;
         let (c, a) = host.io_mut();
+        if !views_moved {
+            *c.status = super::views_move_warning().into();
+        }
         *a.recent_cache = None;
         for path in &mut c.workspace.recently_closed_tabs {
             if recent::same(path, &self.path) {
@@ -471,4 +473,86 @@ mod tests {
             sheetcore::Value::Number(77.0)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn o14_closed_home_rename_moves_sheet_selection_and_scroll_to_new_position_key() {
+    use crate::open_positions::{capture_from_doc, lookup, resolve_open_view, save_position};
+    let env = crate::test_env::TestEnv::new("o14-closed");
+    env.sc("SC_AUTO_SHARE", "0");
+    let old = env.path("before.xlsx");
+    let new = env.path("after.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    let mut source = sheetcore::Workbook::new_blank();
+    source.sheets.push(sheetcore::model::Sheet::new("Detail"));
+    sheetcore::xlsx::save_atomic(&old, &source).unwrap();
+    let wb = sheetcore::xlsx::load(&old).unwrap();
+    recent::touch(&old);
+    let pos = capture_from_doc(&wb, 1, (72, 3), egui::vec2(40., 900.), &Default::default(), false).unwrap();
+    save_position(pos);
+    let original = lookup(&old).unwrap();
+    let before = resolve_open_view(&wb, 0, Some(&original));
+    assert_eq!((before.sheet_idx, before.sel), (1, (72, 3)));
+    drop(wb);
+    let form = Form {
+        path: old.clone(),
+        original: Arc::new(OnceLock::from(Ok(identity(&old).unwrap()))),
+        draft: "after".into(),
+        ..Default::default()
+    };
+    let checked = check(&old, new.clone(), protected_paths(&*app, None), true).unwrap();
+    assert_eq!(
+        form.commit(&mut *app, &checked).unwrap(),
+        Some((old.clone(), new.clone()))
+    );
+    assert!(recent::load().contains(&new));
+    assert!(!old.try_exists().unwrap() && new.is_file());
+    let next = lookup(&new).expect("migrated position");
+    let disk = sheetcore::xlsx::load(&new).unwrap();
+    let after = resolve_open_view(&disk, 0, Some(&next));
+    assert_eq!(
+        (after.sheet_idx, after.sel, after.scroll),
+        (1, (72, 3), before.scroll)
+    );
+    assert!(lookup(&old).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn o14_home_replaced_after_approval_does_not_move_the_position_or_views() {
+    use crate::open_positions::{capture_from_doc, lookup, save_position};
+    let env = crate::test_env::TestEnv::new("o14-stale");
+    env.sc("SC_AUTO_SHARE", "0");
+    let old = env.path("origin.xlsx");
+    let saved = env.path("kept.xlsx");
+    let new = env.path("new.xlsx");
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    let mut source = sheetcore::Workbook::new_blank();
+    source.sheets.push(sheetcore::model::Sheet::new("Detail"));
+    sheetcore::xlsx::save_atomic(&old, &source).unwrap();
+    let wb = sheetcore::xlsx::load(&old).unwrap();
+    let pos = capture_from_doc(&wb, 1, (72, 3), egui::vec2(40., 900.), &Default::default(), false).unwrap();
+    save_position(pos);
+    drop(wb);
+    recent::touch(&old);
+    let form = Form {
+        path: old.clone(),
+        original: Arc::new(OnceLock::from(Ok(identity(&old).unwrap()))),
+        draft: "new".into(),
+        ..Default::default()
+    };
+    let checked = check(&old, new.clone(), protected_paths(&*app, None), true).unwrap();
+    let views = vec![app.view_capture("V1")];
+    crate::ui_prefs::save_views(&old.to_string_lossy(), &views);
+    assert_eq!(crate::ui_prefs::load_views(&old.to_string_lossy()).len(), 1);
+    std::fs::rename(&old, &saved).unwrap();
+    sheetcore::xlsx::save_atomic(&old, &sheetcore::Workbook::new_blank()).unwrap();
+    assert!(form.commit(&mut *app, &checked).is_err());
+    assert!(old.is_file() && saved.is_file() && !new.exists());
+    assert!(lookup(&old).is_some() && lookup(&new).is_none());
+    assert_eq!(crate::ui_prefs::load_views(&old.to_string_lossy()).len(), 1);
+    assert!(crate::ui_prefs::load_views(&new.to_string_lossy()).is_empty());
 }

@@ -1050,7 +1050,7 @@ pub struct SavedView {
     pub sel: (u32, u32),
 }
 
-fn views_path(key: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn views_path(key: &str) -> Option<std::path::PathBuf> {
     // 文件名用「路径的十六进制摘要」，避免中文/空格/超长路径出问题
     let mut h: u64 = 1469598103934665603;
     for b in key.as_bytes() {

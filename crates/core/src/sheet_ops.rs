@@ -191,6 +191,9 @@ pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
 #[derive(Clone, Default)]
 pub struct DeletedSheetPivots {
     pub(crate) row_ops: Vec<(usize, crate::model::BiffRowOp)>,
+    // Only an insertion stores its removed definitions here. Deletion has
+    // a separate journal with the same positions and hidden attributes.
+    pub(crate) insertion_definitions: Vec<(String,Option<usize>,String)>,
     pub(crate) local_name_positions: Vec<usize>,
     pub(crate) local_hidden_names: Vec<String>,
     pub(crate) pivots: Vec<(usize, crate::pivot_engine::PivotTableModel)>,
@@ -419,6 +422,7 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
         local_names,
         references,
         pivots: DeletedSheetPivots {
+            insertion_definitions: Vec::new(),
             row_ops,
             local_name_positions,
             local_hidden_names,
@@ -429,6 +433,33 @@ pub(crate) fn delete_with_history(wb: &mut Workbook, idx: usize) -> Option<Delet
             detached_slicers,
         },
     })
+}
+
+pub(crate) fn restore_insert_metadata(wb: &mut Workbook, idx: usize, deleted: &DeletedSheetPivots) {
+    restore_local_names(wb,idx,&deleted.insertion_definitions,deleted);
+    restore_sheet_pivots(wb,idx,deleted);
+}
+
+fn restore_local_names(
+    wb: &mut Workbook, idx: usize, local_names: &[(String,Option<usize>,String)],
+    deleted_pivots: &DeletedSheetPivots,
+) {
+    // Restore original sheet-scoped names at their exact original positions.
+    for (k, (n, _, f)) in local_names.iter().enumerate() {
+        let item = (n.clone(), Some(idx), f.clone());
+        if let Some(&orig_pos) = deleted_pivots.local_name_positions.get(k) {
+            let pos = orig_pos.min(wb.names.len());
+            wb.names.insert(pos, item);
+        } else {
+            wb.names.push(item);
+        }
+        wb.names_dirty = true;
+    }
+    for hidden_key in &deleted_pivots.local_hidden_names {
+        wb.hidden_names.insert((hidden_key.clone(), Some(idx)));
+        wb.names_dirty = true;
+    }
+
 }
 
 /// Puts the pivot tables of a removed sheet back at their original positions.
@@ -531,21 +562,7 @@ pub(crate) fn restore_deleted_sheet(
         }
     }
 
-    // Restore original sheet-scoped names at their exact original positions.
-    for (k, (n, _, f)) in local_names.iter().enumerate() {
-        let item = (n.clone(), Some(idx), f.clone());
-        if let Some(&orig_pos) = deleted_pivots.local_name_positions.get(k) {
-            let pos = orig_pos.min(wb.names.len());
-            wb.names.insert(pos, item);
-        } else {
-            wb.names.push(item);
-        }
-        wb.names_dirty = true;
-    }
-    for hidden_key in &deleted_pivots.local_hidden_names {
-        wb.hidden_names.insert((hidden_key.clone(), Some(idx)));
-        wb.names_dirty = true;
-    }
+    restore_local_names(wb, idx, local_names, deleted_pivots);
 
     // Restore pivots and pivot metadata that belonged to the deleted sheet at original positions.
     restore_sheet_pivots(wb, idx, deleted_pivots);
@@ -777,6 +794,10 @@ impl ImportNames {
         }
         if bindings.changed_tables() || bindings.changed_sheets {
             bindings.reserve_names(source);
+            for (_, owner, formula) in &mut source.names {
+                bindings.source_sheet = *owner;
+                *formula = bindings.rewrite(formula);
+            }
             for (si, sheet) in source.sheets.iter_mut().enumerate() {
                 bindings.source_sheet = Some(si);
                 bindings.apply(sheet);
@@ -785,12 +806,69 @@ impl ImportNames {
     }
 }
 
+/// Keep global definitions global except for colliding constants. A literal
+/// may be made local without changing its evaluation context. A non-constant
+/// or a dependent global needs a full definition graph before it can move.
+pub fn prepare_import_definitions(target: &Workbook, source: &mut Workbook) -> Result<(), &'static str> {
+    if source.names.is_empty() { return Ok(()); }
+    let taken = used_table_names(target);
+    let clashes = |n: &str| taken.contains(&n.to_ascii_lowercase());
+    let mut localize = false;
+    let mut scalar_only = true;
+    let mut locals = std::collections::HashSet::new();
+    for (n,owner,f) in &source.names {
+        if let Some(i) = *owner {
+            if i >= source.sheets.len() { return Err("来源名称的工作表无效，未导入"); }
+            locals.insert((i,n.to_ascii_lowercase()));
+        } else {
+            localize |= clashes(n);
+            scalar_only &= matches!(crate::formula::parse(f.trim_start_matches('=')),
+                Ok(crate::formula::Node::Number(_) | crate::formula::Node::Text(_) |
+                   crate::formula::Node::Bool(_)));
+        }
+    }
+    if !localize { return Ok(()); }
+    if !scalar_only { return Err("无法无损处理重名的工作簿公式定义，未导入。请先为重名项改名"); }
+    let mut projected = source.names.len();
+    let names = std::mem::take(&mut source.names);
+    for (n,scope,f) in names {
+        if scope.is_some() || !clashes(&n) {
+            source.names.push((n,scope,f));
+            continue;
+        }
+        projected = projected.saturating_add(source.sheets.len().saturating_sub(1));
+        if projected > 65_536 { return Err("导入后的同名定义过多，未导入。请先更名"); }
+        let key = n.to_ascii_lowercase();
+        let hidden = source.is_name_hidden(&n,None);
+        source.hidden_names.remove(&(n.clone(),None));
+        source.hidden_names.remove(&(key.clone(),None));
+        for i in 0..source.sheets.len() {
+            if locals.contains(&(i,key.clone())) { continue; }
+            source.names.push((n.clone(),Some(i),f.clone()));
+            if hidden { source.mark_name_hidden(&n,Some(i)); }
+        }
+    }
+    Ok(())
+}
+
+pub fn append_import_definitions(target: &mut Workbook, source: &mut Workbook, offset: usize) {
+    if source.names.is_empty() { return; }
+    for (n,scope,f) in std::mem::take(&mut source.names) {
+        let dest = scope.map(|i| i + offset);
+        if source.is_name_hidden(&n,scope) {
+            target.mark_name_hidden(&n,dest);
+        }
+        target.names.push((n,dest,f));
+    }
+    target.names_dirty = true;
+}
+
 /// 为复制/导入的工作表准备独立部件身份、唯一表名与可落盘的新图表副本。
 pub fn prepare_cloned_sheet_objects(wb: &Workbook, sheet: &mut Sheet, orig_name: &str) {
     prepare_single_clone(wb, sheet, orig_name, None);
 }
 
-fn prepare_single_clone(wb: &Workbook, sheet: &mut Sheet, orig_name: &str, from: Option<usize>) {
+fn prepare_single_clone(wb: &Workbook, sheet: &mut Sheet, orig_name: &str, from: Option<usize>) -> TransferBindings {
     let mut bindings = TransferBindings::default();
     let mut taken = if sheet.tables.is_empty() { Default::default() } else { used_table_names(wb) };
     bindings.add(orig_name, sheet, &mut taken);
@@ -800,6 +878,7 @@ fn prepare_single_clone(wb: &Workbook, sheet: &mut Sheet, orig_name: &str, from:
     }
     bindings.apply(sheet);
     prepare_bound_sheet_objects(wb, sheet);
+    bindings
 }
 
 /// 批量导入已预先分配名称和改写引用，此处不得以新名称再次改写。
@@ -941,13 +1020,23 @@ pub fn duplicate_sheet_in_workbook(wb: &mut Workbook, from: usize, to: usize, na
     copy.hidden = false;
     copy.very_hidden = false;
     copy.source_part = None;
-    prepare_single_clone(wb, &mut copy, &orig_name, Some(from));
+    let bindings = prepare_single_clone(wb, &mut copy, &orig_name, Some(from));
+    // Use the original scope, before insert_sheet shifts the following sheets.
+    let definitions = wb.names.iter().filter(|(_,si,_)| *si == Some(from))
+        .map(|(n,scope,f)| (n.clone(), bindings.rewrite(f),
+            wb.is_name_hidden(n,*scope)))
+        .collect::<Vec<_>>();
     let mut reports = cloned_reports(wb, from, &mut copy);
     if !insert_sheet(wb, to, copy) {
         return false;
     }
     for report in &mut reports {
         report.target_sheet = to;
+    }
+    for (n, f, hidden) in definitions {
+        if hidden { wb.mark_name_hidden(&n,Some(to)); }
+        wb.names.push((n,Some(to),f));
+        wb.names_dirty = true;
     }
     wb.pivots.append(&mut reports);
     true

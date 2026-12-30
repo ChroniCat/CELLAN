@@ -2003,18 +2003,22 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 /// - Gen 12（v2.16，`< PROTOCOL_GEN_MIN_SUPPORTED`）：统一引用改写。改名、插删行列等操作由各端本地重放，新版会同步改写计算列、
 ///   内部超链接、条件格式和数据验证的锚点及翻转区域的 `$`，单元格位移与粘贴补丁也携带这些变化。
 ///   Gen 10 端按旧规则重放并忽略新字段，两边会静默分歧，所以入房时直接要求升级。
-/// - Gen 13（`N - 1`）：粘贴补丁携带被整体替换的数组公式区域，以及断开的外部链接。旧端会忽略这两项而静默
+/// - Gen 13：粘贴补丁携带被整体替换的数组公式区域，以及断开的外部链接。旧端会忽略这两项而静默
 ///   分歧，所以房间内还有 Gen 12 成员时整笔拒绝。主持人也从这一代起接受受保护表上只跟随剪切的规则文本。
 ///   `cell_float_version` 独立协商单元格图片转为浮动图片并清空原格。v2.17.3 及更早的 Gen 13 未声明该字段，
 ///   会忽略清空部分，所以房间内有这类成员时整笔拒绝。
-/// - Gen 14（`N`）：位移、重排、带状删除回放和整包快照共享原生图片绑定，
+/// - Gen 14（`N - 1`）：位移、重排、带状删除回放和整包快照共享原生图片绑定，
 ///   同步手动计算下保留的结果和原址声明。筛选支持小时、分钟和秒级条件。
 ///   多区域打印和条件格式的开区间阈值、等于平均值及标准差条件也从本代开始保留。
-///   以上状态独立判断，仍可与 Gen 13 编辑不需要它们的工作簿。
-pub const PROTOCOL_GEN_CURRENT: u16 = 14;
+/// - Gen 15（N）：外链与引用改动同一条件事务。Gen 14 仍可参加普通编辑，
+///   但会忽略该事务的来源字段，故须在发送和主持人仲裁前整笔拒绝。
+pub const PROTOCOL_GEN_CURRENT: u16 = 15;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
-pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 13;
+pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 14;
+
+/// ConditionalPaste carrying the external book list and its formula consumers.
+pub const PROTOCOL_GEN_ATOMIC_XLINKS: u16 = 15;
 
 /// 保证支持 255 Unicode 字符表格/保护区名称快照校验（`overlay_unicode_labels`）的最低协议代际。
 pub const PROTOCOL_GEN_OVERLAY_UNICODE_LABELS: u16 = 3;
@@ -2737,6 +2741,11 @@ impl ProtocolCapabilities {
     pub const fn supports_extended_layout(&self) -> bool {
         PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_EXTENDED_LAYOUT
             && self.protocol_gen >= PROTOCOL_GEN_EXTENDED_LAYOUT
+    }
+
+    #[inline]
+    pub const fn supports_atomic_xlinks(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_ATOMIC_XLINKS && self.supports_conditional_paste_bundle()
     }
 
     #[inline]
@@ -11245,8 +11254,8 @@ mod tests {
     #[test]
     fn protocol_generation_negotiation_matrix_and_copy() {
         // Window invariant: current generation N supports N and N - 1.
-        assert_eq!(PROTOCOL_GEN_CURRENT, 14);
-        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 13);
+        assert_eq!(PROTOCOL_GEN_CURRENT, 15);
+        assert_eq!(PROTOCOL_GEN_MIN_SUPPORTED, 14);
         assert_eq!(PROTOCOL_GEN_CANVAS_OBJECT_TX, 5);
         assert_eq!(PROTOCOL_GEN_SHEET_FILTER_SYNC, 6);
         assert_eq!(PROTOCOL_GEN_PEER_EQ_META, 6);
@@ -11256,6 +11265,7 @@ mod tests {
         assert_eq!(PROTOCOL_GEN_BAND_DELETE, 10);
         assert_eq!(PROTOCOL_GEN_PASTE_ARRAYS_LINKS, 13);
         assert_eq!(PROTOCOL_GEN_NATIVE_SHIFT, 14);
+        assert_eq!(PROTOCOL_GEN_ATOMIC_XLINKS, 15);
         assert_eq!(PROTOCOL_GEN_CURRENT - PROTOCOL_GEN_MIN_SUPPORTED, 1);
 
         // N <-> N: Compatible, no denial, no upgrade notice.
@@ -11273,8 +11283,8 @@ mod tests {
         assert!(same.upgrade_notice(ProtocolRole::Host, Some("张三")).is_none());
         assert!(same.upgrade_notice(ProtocolRole::Guest, None).is_none());
 
-        // N <-> N - 1 (Gen 13): UpgradeRecommended, allowed with clear Chinese guidance.
-        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 12);
+        // N <-> N - 1 (Gen 14): UpgradeRecommended, allowed with clear Chinese guidance.
+        let prev = negotiate_with_current(PROTOCOL_GEN_MIN_SUPPORTED, 13);
         assert_eq!(
             prev,
             ProtocolNegotiation::UpgradeRecommended {
@@ -11286,9 +11296,9 @@ mod tests {
         assert!(prev.is_upgrade_recommended() && prev.is_allowed() && !prev.is_rejected());
         assert!(prev.denial_message(ProtocolRole::Host).is_none());
         let host_notice = prev.upgrade_notice(ProtocolRole::Host, Some("李四")).unwrap();
-        assert!(host_notice.contains("李四") && host_notice.contains("第 13 代") && host_notice.contains("升级"));
+        assert!(host_notice.contains("李四") && host_notice.contains("第 14 代") && host_notice.contains("升级"));
         let guest_notice = prev.upgrade_notice(ProtocolRole::Guest, None).unwrap();
-        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 13 代") && guest_notice.contains("升级"));
+        assert!(guest_notice.contains("宿主") && guest_notice.contains("第 14 代") && guest_notice.contains("升级"));
 
         // N <-> N + 1 (future peer that still accepts N): UpgradeRecommended.
         let next = negotiate_with_current(PROTOCOL_GEN_CURRENT + 1, PROTOCOL_GEN_CURRENT);
@@ -11296,6 +11306,8 @@ mod tests {
         let guest_upgrade_self = next.upgrade_notice(ProtocolRole::Guest, None).unwrap();
         assert!(guest_upgrade_self.contains("新版协作协议") && guest_upgrade_self.contains("升级本机"));
 
+        assert!(negotiate_with_current(13, 12).is_rejected());
+        assert!(negotiate_protocol(13, 12, PROTOCOL_GEN_CURRENT, PROTOCOL_GEN_MIN_SUPPORTED).is_rejected());
         let gen12 = negotiate_with_current(12, 10);
         assert!(gen12.is_rejected() && !gen12.is_allowed());
         assert!(
@@ -11613,24 +11625,24 @@ mod tests {
 
     #[test]
     fn protocol_handshake_messages_effective_capabilities_and_registry_completeness() {
-        // 1. Minimal Gen 14 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
-        //    plus Gen 4..14 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
+        // 1. Minimal Gen 15 Hello JSON (omitting individual baseline bools) guarantees all 12 baseline capabilities
+        //    plus Gen 4..15 capabilities, while preserving optional transport negotiation (binary_v3 / compact_v3).
         let minimal_current_text: Msg = serde_json::from_str(
-            r#"{"t":"Hello","site":2,"name":"Gen14Text","doc":"d","proof":"p","protocol_gen":14,"min_protocol_gen":13,"binary_v3":false,"compact_v3":false}"#,
+            r#"{"t":"Hello","site":2,"name":"Gen15Text","doc":"d","proof":"p","protocol_gen":15,"min_protocol_gen":14,"binary_v3":false,"compact_v3":false}"#,
         )
         .unwrap();
-        assert_eq!(minimal_current_text.effective_protocol_gen(), Some(14));
-        assert_eq!(minimal_current_text.effective_min_protocol_gen(), Some(13));
+        assert_eq!(minimal_current_text.effective_protocol_gen(), Some(15));
+        assert_eq!(minimal_current_text.effective_min_protocol_gen(), Some(14));
         assert_eq!(
             minimal_current_text.negotiate_protocol(),
             Some(ProtocolNegotiation::Compatible {
-                local_gen: 14,
-                peer_gen: 14,
+                local_gen: 15,
+                peer_gen: 15,
             })
         );
         let caps = minimal_current_text.effective_capabilities().unwrap();
-        assert_eq!(caps.protocol_gen, 14);
-        assert!(caps.supports_native_shift());
+        assert_eq!(caps.protocol_gen, 15);
+        assert!(caps.supports_native_shift() && caps.supports_atomic_xlinks());
         assert!(caps.reorder_tx && caps.cell_shifts && caps.room_tx && caps.full_tx_overlay);
         assert!(caps.conditional_paste && caps.table_image_sync && caps.overlay_unicode_labels);
         assert!(caps.pivot_sync && caps.validation_sync && caps.table_filter_sync);
@@ -11667,17 +11679,17 @@ mod tests {
                 && gen9_compact.supports_compact_media_v9()
         );
 
-        // 2. Both directions preserve Gen 13 (N - 1) features with UpgradeRecommended.
+        // 2. Both directions preserve Gen 14 (N - 1) features with UpgradeRecommended.
         for kind in ["Hello", "Welcome"] {
             let mut wire = serde_json::json!({
-                "t": kind, "site": 3, "doc": "d", "protocol_gen": 13, "min_protocol_gen": 12,
+                "t": kind, "site": 3, "doc": "d", "protocol_gen": 14, "min_protocol_gen": 13,
                 "reorder_tx": true, "cell_shifts_v2": true, "room_tx": true, "full_tx_overlay": true,
                 "conditional_paste": true, "table_image_sync": true, "sort_permutation": true,
                 "palette_styles": true, "pivot_sync": true, "validation_sync": true,
                 "table_filter_sync": true, "binary_v3": true, "compact_v3": true,
             });
             if kind == "Hello" {
-                wire["name"] = "Gen13".into();
+                wire["name"] = "Gen14".into();
                 wire["proof"] = "p".into();
                 wire["overlay_unicode_labels"] = true.into();
             } else {
@@ -11686,22 +11698,30 @@ mod tests {
                 wire["structural_ack"] = true.into();
                 wire["thread_changes"] = true.into();
             }
-            let gen13: Msg = serde_json::from_value(wire.clone()).unwrap();
-            assert!(gen13.negotiate_protocol().unwrap().is_upgrade_recommended());
-            let caps13 = gen13.effective_capabilities().unwrap();
-            assert_eq!(caps13.protocol_gen, 13);
-            assert!(caps13.supports_sheet_tab_tx() && caps13.supports_canvas_object_tx());
-            assert!(caps13.supports_full_reorder_tx() && caps13.supports_sheet_filter_sync());
-            assert!(caps13.supports_peer_eq_meta() && caps13.supports_dynamic_array_tx());
-            assert!(caps13.binary_v3 && caps13.uses_compact_v3());
+            let gen14: Msg = serde_json::from_value(wire.clone()).unwrap();
+            assert!(gen14.negotiate_protocol().unwrap().is_upgrade_recommended());
+            let caps14 = gen14.effective_capabilities().unwrap();
+            assert_eq!(caps14.protocol_gen, 14);
+            assert!(caps14.supports_sheet_tab_tx() && caps14.supports_canvas_object_tx());
+            assert!(caps14.supports_full_reorder_tx() && caps14.supports_sheet_filter_sync());
+            assert!(caps14.supports_peer_eq_meta() && caps14.supports_dynamic_array_tx());
+            assert!(caps14.binary_v3 && caps14.uses_compact_v3());
             assert!(
-                caps13.supports_lz4_v3()
-                    && caps13.supports_compact_perf_v8()
-                    && caps13.supports_merge_snapshot()
+                caps14.supports_lz4_v3()
+                    && caps14.supports_compact_perf_v8()
+                    && caps14.supports_merge_snapshot()
             );
-            assert!(caps13.supports_media_channel() && caps13.supports_compact_media_v9());
-            assert!(caps13.supports_band_delete_tx() && caps13.supports_paste_arrays_links());
-            assert!(!caps13.supports_native_shift());
+            assert!(caps14.supports_media_channel() && caps14.supports_compact_media_v9());
+            assert!(caps14.supports_band_delete_tx() && caps14.supports_paste_arrays_links());
+            assert!(caps14.supports_native_shift() && !caps14.supports_atomic_xlinks());
+            let mut previous = wire.clone();
+            previous["protocol_gen"] = 13.into();
+            previous["min_protocol_gen"] = 12.into();
+            let previous: Msg = serde_json::from_value(previous).unwrap();
+            assert!(previous.negotiate_protocol().unwrap().is_rejected());
+            let caps13 = previous.effective_capabilities().unwrap();
+            assert_eq!(caps13.protocol_gen, 13);
+            assert!(caps13.supports_paste_arrays_links() && !caps13.supports_native_shift());
             let mut retired = wire.clone();
             retired["protocol_gen"] = 12.into();
             retired["min_protocol_gen"] = 11.into();

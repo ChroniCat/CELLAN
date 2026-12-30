@@ -1170,7 +1170,7 @@ pub(super) fn build_multi_paste(
             mask_ref,
         )
     {
-        let next_cf = clip_cf.build_pasted_multi(
+        let next_cf = clip_cf.bound(cross_book.as_deref_mut()).build_pasted_multi(
             &sh.cf,
             target_sheet_name,
             target,
@@ -1196,7 +1196,7 @@ pub(super) fn build_multi_paste(
             mask_ref,
         )
     {
-        let next_dv = clip_dv.build_pasted_multi(
+        let next_dv = clip_dv.bound(cross_book.as_deref_mut()).build_pasted_multi(
             &sh.dv,
             target_sheet_name,
             target,

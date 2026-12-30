@@ -1331,8 +1331,8 @@ fn b2_zero_host_only_functional_edit_restrictions_sweep() {
 
 fn structural_and_menu_guest_guard_sites() {
     // 1. Protocol generation advances independently from the overlay format.
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 14);
-    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 13);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_CURRENT, 15);
+    assert_eq!(sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED, 14);
     assert_eq!(
         sheetcore::cell_shift_patch::CURRENT_OVERLAY_FORMAT_VERSION,
         1

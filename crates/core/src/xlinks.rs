@@ -1688,10 +1688,12 @@ static SHEET_FORMULA_SCAN_COUNT: std::sync::atomic::AtomicUsize =
 #[inline]
 fn for_each_dv_cf_bang_formula<'a>(sheet: &'a crate::model::Sheet, mut visit: impl FnMut(&'a str)) {
     for dv in &sheet.dv {
-        if dv.f1.starts_with('=') && dv.f1.as_bytes().contains(&b'!') {
+        if dv.f1.as_bytes().contains(&b'!')
+            && !(dv.kind == crate::dv::DvKind::List && crate::dv::inline_list_literal(&dv.f1).is_some()) {
             visit(&dv.f1);
         }
-        if dv.f2.starts_with('=') && dv.f2.as_bytes().contains(&b'!') {
+        if dv.f2.as_bytes().contains(&b'!')
+            && !(dv.kind == crate::dv::DvKind::List && crate::dv::inline_list_literal(&dv.f2).is_some()) {
             visit(&dv.f2);
         }
     }
@@ -1699,10 +1701,10 @@ fn for_each_dv_cf_bang_formula<'a>(sheet: &'a crate::model::Sheet, mut visit: im
         for rule in &block.rules {
             match &rule.kind {
                 crate::cf::CfKind::CellIs { a, b, .. } => {
-                    if a.starts_with('=') && a.as_bytes().contains(&b'!') {
+                    if a.as_bytes().contains(&b'!') {
                         visit(a);
                     }
-                    if b.starts_with('=') && b.as_bytes().contains(&b'!') {
+                    if b.as_bytes().contains(&b'!') {
                         visit(b);
                     }
                 }
@@ -4649,6 +4651,31 @@ fn link_cells(wb: &Workbook, link_idx: usize, renumbers: bool) -> Vec<(usize, Ve
         }
     }
     out
+}
+
+pub(crate) fn uses_removed_sources(lookup: &Workbook, projected: &Workbook) -> bool {
+    let retained = projected.links.len();
+    let affected = |f: &str| {
+        f.contains('!') && book_tokens(f).iter().any(|tok| {
+            let book = tok.decoded(f);
+            (tok.bracketed || !wb_has_sheet(projected, &book))
+                && resolve_book(lookup, &book).is_some_and(|idx| idx >= retained)
+        })
+    };
+    projected.names.iter().any(|(_, _, f)| affected(f))
+        || projected.sheets.iter().any(|sh| {
+            let mut found = false;
+            for rule in sh.cf.blocks.iter().flat_map(|b| &b.rules) {
+                rule.kind.visit_formulas(|_, f| found |= affected(f));
+                if found { return true; }
+            }
+            sh.dv.iter().any(|dv| affected(&dv.f1) || affected(&dv.f2))
+                || sh.tables.iter().flat_map(|t| t.calculated_columns.values()).any(|f| affected(f))
+                || sh.charts.iter().any(|ch| crate::charts::ChartFormula::fields(ch)
+                    .into_iter().any(|field| field.get(ch).is_some_and(|f| affected(f))))
+                || sh.formula_cells().any(|(_, v)| v.formula_ref()
+                    .is_some_and(|f| f.contains_bang() && affected(f.as_cow().as_ref())))
+        })
 }
 
 /// True when breaking `link_idx` rewrites a defined name, conditional format, data validation or
@@ -9325,5 +9352,57 @@ mod external_name_edges {
         let mut reordered = names("4", "7");
         reordered.reverse();
         assert!(!changed(Some(&reordered)));
+    }
+}
+
+#[cfg(test)]
+mod filter_rules {
+    use super::*;
+    use crate::cf::{CfBlock,CfRule,CfKind,CfOp};
+    use crate::dv::{DataValidation,DvKind,DvOp,DvStyle};
+    #[test]
+    fn refresh_filter_keeps_validation_and_cell_is_bounds_without_leading_equals() {
+        for eq in ["","="] {
+            let mut w=Workbook::new_blank();
+            w.links.push(ExternalBook {
+                target:"Prices.xlsx".into(),index:1,sheets:vec!["Prices".into()],..Default::default()
+            });
+            let sh=&mut w.sheets[0];
+            sh.set(0,0,crate::Cell { formula:Some("=[1]Prices!$A$1".into()),value:Value::Empty });
+            sh.dv.push(DataValidation {
+        ranges: vec![(1, 1, 3, 1)],
+        kind: DvKind::List,
+        op: DvOp::Between,
+        f1: format!("{eq}[1]Prices!$B$1:$B$2"),
+        f2: String::new(),
+        allow_blank: true,
+        show_dropdown: true,
+        multi_select: false,
+        pill_style: false,
+        option_colors: Vec::new(),
+        cascade_clear: false,
+        error_style: DvStyle::Stop,
+        show_error: true,
+        show_prompt: false,
+        error_title: String::new(),
+        error_msg: String::new(),
+        prompt_title: String::new(),
+        prompt_msg: String::new(),
+    });
+            sh.cf.blocks.push(CfBlock { ranges:vec![(1,2,1,2)],pivot:false,rules:vec![CfRule {
+                priority:1,stop:false,kind:CfKind::CellIs { op:CfOp::Between,a:format!("{eq}[1]Prices!$C$1"),b:format!("{eq}[1]Prices!$D$2"),dxf:0 },
+            }]});
+            let fs=build_book_filters(&w);
+            let resolved=fs[0].resolve(&w.links[0].sheets,&[]);
+            for (r,c) in [(0,0),(0,1),(1,1),(0,2),(1,3)] {
+                assert!(resolved.includes_cell(0,r,c),"missing {r},{c} for {eq:?}");
+            }
+            assert!(!resolved.includes_cell(0,40,500));
+            w.sheets[0].dv[0].f1 = r#""[1]Prices!$E$1,ok""#.into();
+            let fs=build_book_filters(&w);
+            let resolved=fs[0].resolve(&w.links[0].sheets,&[]);
+            assert!(!resolved.includes_cell(0,0,1));
+            assert!(!resolved.includes_cell(0,0,4));
+        }
     }
 }

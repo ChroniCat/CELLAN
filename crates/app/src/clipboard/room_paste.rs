@@ -14,12 +14,18 @@ enum State {
     Submitted,
     Conflict(String),
 }
+struct PasteBindings {
+    tabs: Vec<(usize, u64)>,
+    paths: Vec<(usize, std::path::PathBuf)>,
+}
+
 pub(crate) struct QueuedPaste {
     id: u64,
     phase: CellShiftPhase,
     doc: u64,
     clipboard_generation: u64,
     preserve_clipboard: bool,
+    bindings: Option<Box<PasteBindings>>,
     patch: Arc<RoomTxPatch>,
     coord: crate::cell_shift::OutboxCoord,
     state: State,
@@ -29,6 +35,12 @@ pub(crate) struct QueuedPaste {
     ai_undo: Option<(usize, u64)>,
     /// The AI was already told this edit could not be confirmed: never resubmit it later.
     abandoned: bool,
+}
+
+impl QueuedPaste {
+    pub(crate) fn stages_source(&self, index: usize) -> bool {
+        matches!(&*self.patch, RoomTxPatch::ConditionalPaste(p) if p.changes_source(index))
+    }
 }
 
 #[cfg(test)]
@@ -91,7 +103,7 @@ impl SheetApp {
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets, &[])
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets, &[], None)
     }
 
     pub(crate) fn submit_room_paste_draft(
@@ -100,23 +112,39 @@ impl SheetApp {
         cut: bool,
         rich_edit: bool,
     ) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [], &[])
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [], &[], None)
     }
 
     /// Submit an edit on the active sheet together with the height of `rows`, so a refusal
     /// or an undo covers both.
     pub(crate) fn submit_room_draft_with_row_heights(&mut self, draft: Workbook, rows: &[u32]) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows)
+        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows, None)
+    }
+
+    pub(super) fn submit_room_paste_with_sources(
+        &mut self, original: Workbook, cut: bool, badge: Option<LastPasteState>,
+        cut_targets: impl IntoIterator<Item = (u32,u32)>,
+        sources: Option<super::cross_book::CrossBookPasteSession>,
+    ) -> bool {
+        let draft = std::mem::replace(&mut self.wb, original);
+        self.submit_room_paste_draft_to_cells(draft, cut, false, badge, cut_targets, &[], sources)
+    }
+
+    pub(crate) fn submit_linked_room_draft(
+        &mut self, draft: Workbook, source: super::cross_book::CrossBookPasteSession,
+    ) -> bool {
+        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], &[], Some(source))
     }
 
     fn submit_room_paste_draft_to_cells(
         &mut self,
-        draft: Workbook,
+        mut draft: Workbook,
         cut: bool,
         rich_edit: bool,
         badge: Option<LastPasteState>,
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
         height_rows: &[u32],
+        sources: Option<super::cross_book::CrossBookPasteSession>,
     ) -> bool {
         let move_range = self.doc.collab.shift_intro.pending_room_move_range.take();
         let Some(net) = &self.net else {
@@ -127,6 +155,26 @@ impl SheetApp {
             self.status = "协作主持人版本较旧，请升级后再执行此编辑".into();
             return false;
         }
+        let bindings = sources.and_then(|session| session.into_commit()).map(|commit| {
+            draft.links = commit.links;
+            // Index the final consumer cells/rules, not the empty destination.
+            // No I/O and no publication of live bindings while the request can still fail.
+            if !commit.new_tab_uids.is_empty() {
+                let filters = sheetcore::xlinks::build_book_filters(&draft);
+                for &(index, uid) in &commit.new_tab_uids {
+                    let Some(source) = self.workspace.tabs.iter().find_map(|tab| match tab {
+                        crate::TabSlot::Parked(doc) if doc.core.doc_uid == uid => Some(&doc.core.wb),
+                        _ => None,
+                    }) else { continue };
+                    let Some(pos) = index.checked_sub(1) else { continue };
+                    let Some(book) = draft.links.get_mut(pos).filter(|l| l.index == index) else { continue };
+                    if let Some(filter) = filters.get(pos) {
+                        sheetcore::xlinks::sync_link_from_workbook_filtered(book, source, Some(filter));
+                    }
+                }
+            }
+            Box::new(PasteBindings { tabs: commit.new_tab_uids, paths: commit.new_resolved })
+        });
         let Some(p) = ConditionalPastePatch::between_with_cut_targets(
             &self.wb, &draft, self.sheet_idx, cut, rich_edit, cut_targets,
         )
@@ -145,12 +193,20 @@ impl SheetApp {
             self.status = "无法创建协作事务，请重试".into();
             return false;
         };
-        self.queue_room_paste(
+        if !self.queue_room_paste(
             id,
             CellShiftPhase::Forward,
             Arc::new(RoomTxPatch::ConditionalPaste(p)),
             badge,
-        )
+        ) {
+            return false;
+        }
+        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.back_mut()
+            && q.id == id && q.phase == CellShiftPhase::Forward
+        {
+            q.bindings = bindings;
+        }
+        true
     }
 
     /// A drag is the same guarded source/target move as a cut, without clipboard ownership.
@@ -204,6 +260,10 @@ impl SheetApp {
             self.status = "协作成员版本较旧，无法同步动态数组声明。请所有成员升级后重试".into();
             return false;
         }
+        if patch.needs_atomic_xlinks() && !net.supports_atomic_xlinks() {
+            self.status = crate::net::ATOMIC_XLINKS_NEEDS_UPGRADE.into();
+            return false;
+        }
         if patch.needs_arrays_links_gen13() && !net.supports_paste_arrays_links() {
             self.status = crate::net::PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into();
             return false;
@@ -244,6 +304,7 @@ impl SheetApp {
             doc: self.doc_uid,
             clipboard_generation: self.clipboard.clip_generation,
             preserve_clipboard: false,
+            bindings: None,
             patch,
             coord,
             state,
@@ -347,6 +408,19 @@ impl SheetApp {
             .is_some_and(|q| q.id == id && q.phase == phase)
         {
             let pending = self.doc.collab.shift_intro.conditional_queue.pop_front().unwrap();
+            if let Some(bindings) = pending.bindings
+                && pending.doc == self.doc_uid && phase == CellShiftPhase::Forward
+                && let RoomTxPatch::ConditionalPaste(p) = &*pending.patch
+                && p.source_state_installed(&self.wb)
+            {
+                for (idx, uid) in bindings.tabs {
+                    self.app.xlink_tab_gens.remove(&(pending.doc, idx));
+                    self.app.xlink_tab_uids.insert((pending.doc, idx), uid);
+                }
+                for (idx, path) in bindings.paths {
+                    self.app.xlink_resolved.insert((pending.doc, idx), Some(path));
+                }
+            }
             if let RoomTxPatch::ConditionalPaste(p) = &*pending.patch
                 && !pending.preserve_clipboard && !p.rich_edit && p.reorder_rect().is_none()
                 && phase == CellShiftPhase::Forward

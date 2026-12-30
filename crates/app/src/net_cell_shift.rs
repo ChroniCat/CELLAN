@@ -72,6 +72,8 @@ pub(crate) const BAND_DELETE_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再一次删除多段单元格";
 pub(crate) const CELL_FLOAT_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请改用「提取为浮动图片（保留原格）」，或等所有成员升级后再转换";
+pub(crate) const ATOMIC_XLINKS_NEEDS_UPGRADE: &str =
+    "需所有协作成员升级后才能一起更新外部链接和引用";
 pub(crate) const FILTER_TIME_NEEDS_UPGRADE: &str =
     "当前协作版本不支持时分秒筛选，请所有成员升级后重试";
 pub(crate) const EXTENDED_LAYOUT_NEEDS_UPGRADE: &str =
@@ -2244,6 +2246,11 @@ impl CellShiftHost {
             && !roster.all_peers_have_cap(|c| c.supports_band_delete_tx())
         {
             return Err(BAND_DELETE_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_atomic_xlinks()
+            && !roster.all_peers_have_cap(|c| c.supports_atomic_xlinks())
+        {
+            return Err(ATOMIC_XLINKS_NEEDS_UPGRADE.into());
         }
         if patch.needs_arrays_links_gen13()
             && !roster.all_peers_have_cap(|c| c.supports_paste_arrays_links())
@@ -4874,6 +4881,11 @@ impl CellShiftHost {
                 if j.used_pivot_sheet_or_recompute && !caps.pivot_sync {
                     return Err("该房间已同步增删工作表或超大透视表，请升级客户端后加入".into());
                 }
+                if !caps.supports_atomic_xlinks() && j.latest.get(&site).is_some_and(|receipt|
+                    matches!(&receipt.payload, CommittedPayload::RoomTx(p) if p.needs_atomic_xlinks()))
+                {
+                    return Err(ATOMIC_XLINKS_NEEDS_UPGRADE.into());
+                }
                 let rec = j.latest.get_mut(&site).map(|receipt| {
                     receipt.departed_at = None;
                     let (phase, first_ts, rseq) = receipt.stamp;
@@ -5463,6 +5475,9 @@ impl Net {
         }
         if patch.needs_band_delete_gen10() && !self.supports_band_delete_tx() {
             return Err(BAND_DELETE_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_atomic_xlinks() && !self.supports_atomic_xlinks() {
+            return Err(ATOMIC_XLINKS_NEEDS_UPGRADE.into());
         }
         if patch.needs_arrays_links_gen13() && !self.supports_paste_arrays_links() {
             return Err(PASTE_ARRAYS_LINKS_NEEDS_UPGRADE.into());
@@ -7419,6 +7434,71 @@ mod shift_journal_tests {
             Err(e) => e,
         };
         assert!(gen12_err.contains("升级"), "unexpected gen12 error: {gen12_err}");
+    }
+
+    #[test]
+    fn gen15_atomic_link_payload_is_guarded_but_ordinary_room_edits_remain_available() {
+        use crate::test_env::FixtureSheets as _;
+        use sheetcore::cell_shift_patch::ConditionalPastePatch;
+        use sheetcore::sync::{Cursor, ProtocolCapabilities};
+        let _env = crate::test_env::TestEnv::new("atomic-link-generation");
+        let wb = sheetcore::Workbook::new_blank();
+        let (host, _) = crate::net::tests::host_for_test(1, "Local", "Links", "synthetic");
+        host.seed_snapshot(&sheetcore::sync::Peer::new(1), &wb, Cursor {
+            site: 1, name: "Local".into(), color: 1, sheet: 0,
+            row: 0, col: 0, end_row: None, end_col: None,
+        });
+        let shift = host.shift_host.as_ref().unwrap();
+        let mut after = wb.clone();
+        after.fixture_sheet_mut(0).set(0,0,sheetcore::Cell {
+            value: sheetcore::Value::Number(5.0), ..Default::default()
+        });
+        let build = |draft: &sheetcore::Workbook| RoomTxPatch::ConditionalPaste(
+            ConditionalPastePatch::between(&wb, draft, 0, false, false).unwrap()
+        );
+        let plain = build(&after);
+        assert!(!plain.needs_atomic_xlinks());
+        assert!(serde_json::to_string(&plain).unwrap().find("atomic_links").is_none());
+        after.links.push(sheetcore::xlinks::ExternalBook {
+            index: 1, target: "Prices.xlsx".into(), sheets: vec!["Prices".into()], ..Default::default()
+        });
+        after.fixture_sheet_mut(0).set(0,0,sheetcore::Cell {
+            formula: Some("=[1]Prices!$A$1".into()), ..Default::default()
+        });
+        let linked = build(&after);
+        assert!(linked.needs_atomic_xlinks() && linked.wire_valid());
+        let current = ProtocolCapabilities::current_with_transport(true, true);
+        let mut prev = current;
+        prev.protocol_gen = 14;
+        let queue = PeerLiveQueue::new(64, 128, 1024 * 1024, Duration::from_secs(5), false);
+        let (sender, _low_prio) = LiveSender::new(queue, Arc::new(AtomicBool::new(false)));
+        {
+            let mut r = lock_unpoison(&shift.roster);
+            r.peers.insert(2, (100, sender, Weak::new()));
+            r.set_peer_caps(2, 100, prev);
+            r.refresh_senders_snapshot();
+        }
+        let initial = lock_unpoison(&shift.wm).seq;
+        shift.check_room_tx(2, Some(100), 0, true, &plain).unwrap();
+        assert_eq!(shift.check_room_tx(2, Some(100), 0, true, &linked).unwrap_err(), ATOMIC_XLINKS_NEEDS_UPGRADE);
+        for phase in [CellShiftPhase::Forward, CellShiftPhase::Undo, CellShiftPhase::Redo] {
+            assert_eq!(host.request_room_tx(851, phase, Arc::new(linked.clone())).unwrap_err(), ATOMIC_XLINKS_NEEDS_UPGRADE);
+            assert_eq!(lock_unpoison(&shift.wm).seq, initial);
+            assert!(!host.pending_structure.load(Ordering::Acquire));
+        }
+        lock_unpoison(&shift.roster).set_peer_caps(2,100,current);
+        assert!(host.supports_atomic_xlinks());
+        shift.check_room_tx(2, Some(100), 0, true, &linked).unwrap();
+        // A previous-generation member may read a clean overlay. Simulate an
+        // outstanding per-site receipt using the existing journal fixture.
+        let mut record = dummy_committed(851, 1);
+        record.payload = CommittedPayload::RoomTx(Arc::new(linked));
+        lock_unpoison(&shift.transactions).record_latest(3, record, std::time::Instant::now());
+        let intro = |site, caps| shift.capture_intro(lock_unpoison(&shift.order),site,caps)
+            .map(|(_, view)| view.receipt);
+        assert_eq!(intro(3,prev).err().as_deref(), Some(ATOMIC_XLINKS_NEEDS_UPGRADE));
+        assert!(intro(4,prev).unwrap().is_none());
+        assert!(matches!(intro(3,current).unwrap(),Some(Msg::RoomTxReceipt { id:851, .. })));
     }
 
     #[test]

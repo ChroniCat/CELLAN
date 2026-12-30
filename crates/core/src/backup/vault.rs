@@ -1490,14 +1490,17 @@ impl Vault {
             Err(e) => return Err(VaultError::Io(e)),
         };
         let mut out = Vec::new();
-        for entry in iter.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e == "snap")
-                && entry.file_type().is_ok_and(|t| t.is_file())
-            {
-                if let Ok(manifest) = read_manifest(&p) {
-                    out.push(manifest);
+        // Used only for rekey. Confirm every source before publishing
+        // any renamed manifest, including snapshots held by active restores.
+        for entry in iter {
+            let p = entry?.path();
+            if p.extension().is_some_and(|e| e == "snap") {
+                if !crate::atomic_file::preflight_remove(&p)? {
+                    return Err(VaultError::Busy);
                 }
+                let id = p.file_stem().and_then(|name| name.to_str())
+                    .ok_or_else(|| VaultError::Other("备份清单名称无效".into()))?;
+                out.push(Self::read_owned_manifest(&p, doc_id, id)?);
             }
         }
         out.sort_by(|a, b| {
@@ -1545,6 +1548,29 @@ impl Vault {
             },
             open_capture_source,
         )
+    }
+
+    /// The original pathname is no longer a source after rename. Accept
+    /// only the retained, committed copy for this queued job.
+    pub fn capture_retained_post_save(
+        &self,
+        mut req: CaptureFileRequest,
+        source: &LocalPackageSource,
+        low_cpu: bool,
+    ) -> Result<CaptureOutcome, VaultError> {
+        let Some((path, digest)) = source.ready_path().zip(source.ready_digest()) else {
+            return Err(VaultError::Other("文件已改名，无法核实原保存版本，请在新路径手动备份".into()));
+        };
+        req.source_path = path;
+        self.capture_with_options(
+            req,
+            CaptureOptions {
+                low_cpu,
+                require_source_digest: Some(digest),
+                ..Default::default()
+            },
+            open_capture_source,
+        ).map_err(|e| VaultError::Other(format!("原保存副本不可用，请在新路径手动备份。{e}")))
     }
 
     /// Capture a newly saved workbook (`PostSave`), preferring a verified local retained copy in
@@ -3485,7 +3511,12 @@ impl Vault {
             }
 
             write_manifest_noclobber(&new_doc_dir, &target_path, &manifest)?;
-            let _ = fs::remove_file(&old_snap_path);
+            if let Err(error) = fs::remove_file(&old_snap_path) {
+                // This exact target was newly created under both document
+                // locks. Never remove a manifest that existed before rekey.
+                fs::remove_file(&target_path)?;
+                return Err(error.into());
+            }
             migrated += 1;
         }
 

@@ -700,17 +700,21 @@ pub fn plan_payslip(
             (c.col, short)
         })
         .collect();
-    let label_col = req
-        .name_col
-        .filter(|c| (layout.cols.0..=layout.cols.1).contains(c))
-        .or_else(|| req.included_cols.first().copied());
+    // A selected label may come from a column omitted from the output.
+    // An invalid explicit selection must not fall through to a different field.
+    let label_col = req.name_col.or_else(|| req.included_cols.first().copied())
+        .filter(|c| (layout.cols.0..=layout.cols.1).contains(c));
 
     let mut record_labels = Vec::with_capacity(record_rows.len());
     for (idx, &row) in record_rows.iter().enumerate() {
         if idx & 1023 == 0 {
             ctl.check()?;
         }
-        let label = extract_record_label(sh, styles, sys, row, label_col, &req.included_cols);
+        let mut label = extract_record_label(sh, styles, sys, row, label_col, first_data);
+        if label.is_empty() {
+            let width = record_rows.len().to_string().len().max(2);
+            label = format!("员工{:0width$}", idx + 1);
+        }
         record_labels.push(label);
     }
 
@@ -804,7 +808,8 @@ pub fn plan_payslip(
         for (index, &src_row) in record_rows.iter().enumerate() {
             if index % 1024 == 0 { ctl.check()?; }
             for &src_c in &req.included_cols {
-                let (er, ec) = resolve_data_anchor(sh, src_row, src_c, first_data);
+                let Some((er, ec)) = resolve_data_anchor(sh, src_row, src_c, first_data, &req.included_cols)
+                    else { continue };
                 observe_record(er, ec, (er, ec) == (src_row, src_c));
             }
         }
@@ -833,14 +838,13 @@ pub fn plan_payslip(
         let cells = preview_cols
             .iter()
             .map(|&col| {
-                let (er, ec) = resolve_data_anchor(sh, src_row, col, first_data);
+                let anchor = resolve_data_anchor(sh, src_row, col, first_data, &req.included_cols);
                 let title = col_title_map
                     .get(&col)
                     .cloned()
                     .unwrap_or_else(|| col_label(col));
-                let val = format_cell_display(sh, styles, sys, er, ec)
-                    .trim()
-                    .to_owned();
+                let val = anchor.map(|(r,c)| format_cell_display(sh, styles, sys, r, c)
+                    .trim().to_owned()).unwrap_or_default();
                 (title, val)
             })
             .collect();
@@ -870,42 +874,27 @@ pub fn plan_payslip(
     })
 }
 
-fn resolve_data_anchor(sh: &Sheet, row: u32, col: u32, first_data: u32) -> (u32, u32) {
-    if let Some((mr1, mc1, _, _)) = sh.merges.at(row, col)
-        && mr1 >= first_data
+/// Only selected data anchors can supply values to a record. Header groups
+/// have their own projection and may still move to the first retained field.
+fn resolve_data_anchor(
+    sh: &Sheet, row: u32, col: u32, first_data: u32, included: &[u32],
+) -> Option<(u32,u32)> {
+    if let Some((r,c,_,_)) = sh.merges.at(row,col)
+        && r >= first_data
     {
-        return (mr1, mc1);
+        return (col == c || included.binary_search(&c).is_ok()).then_some((r,c));
     }
-    (row, col)
+    Some((row,col))
 }
 
 fn extract_record_label(
-    sh: &Sheet,
-    styles: &StyleTable,
-    sys: DateSystem,
-    row: u32,
-    label_col: Option<u32>,
-    included_cols: &[u32],
+    sh: &Sheet, styles: &StyleTable, sys: DateSystem,
+    row: u32, label_col: Option<u32>, first_data: u32,
 ) -> String {
-    if let Some(col) = label_col {
-        let (er, ec) = sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1));
-        let text = format_cell_display(sh, styles, sys, er, ec)
-            .trim()
-            .to_owned();
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    for &col in included_cols {
-        let (er, ec) = sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1));
-        let text = format_cell_display(sh, styles, sys, er, ec)
-            .trim()
-            .to_owned();
-        if !text.is_empty() {
-            return text;
-        }
-    }
-    String::new()
+    let Some(col) = label_col else { return String::new() };
+    let Some((r,c)) = resolve_data_anchor(sh, row, col, first_data, &[col])
+        else { return String::new() };
+    format_cell_display(sh, styles, sys, r, c).trim().to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1282,28 +1271,18 @@ impl PayslipTemplate {
         for &(src_c, dst_c) in &self.col_map {
             // 若数据单元格位于数据区内的合并块（如跨多行合并的「部门」列或同行水平合并），
             // 取出左上锚点的值与样式，确保每条个人工资条字段完整。
-            let mut eff_r = src_row;
-            let mut eff_c = src_c;
+            let Some((eff_r, eff_c)) = resolve_data_anchor(
+                src, src_row, src_c, first_data_row, &self.included_cols,
+            ) else { continue };
             let mut skip_covered_right = false;
-            if let Some((mr1, mc1, _, mc2)) = src.merges.at(src_row, src_c)
-                && mr1 >= first_data_row
+            if let Some((mr1,mc1,_,mc2)) = src.merges.at(src_row, src_c)
+                && mr1 >= first_data_row && mc2 > mc1
+                && let Some((dc1,dc2)) = project_col_span(&self.included_cols, mc1, mc2)
             {
-                if mc2 > mc1 {
-                    if let Some((dc1, dc2)) = project_col_span(&self.included_cols, mc1, mc2) {
-                        if dc2 > dc1 && emitted_h_merges.insert((dc1, dc2)) {
-                            merges.push((rec_dst, dc1, rec_dst, dc2));
-                        }
-                        if dst_c == dc1 {
-                            eff_r = mr1;
-                            eff_c = mc1;
-                        } else {
-                            skip_covered_right = true;
-                        }
-                    }
-                } else if mr1 < src_row {
-                    eff_r = mr1;
-                    eff_c = mc1;
+                if dc2 > dc1 && emitted_h_merges.insert((dc1,dc2)) {
+                    merges.push((rec_dst,dc1,rec_dst,dc2));
                 }
+                skip_covered_right = dst_c != dc1;
             }
 
             if !skip_covered_right
@@ -2362,5 +2341,80 @@ mod tests {
         // 2 records * (1 banner merge + 3 header merges) = 8 merges; 2 unique DISPIMG IDs.
         assert_eq!(plan.estimated_merges, 8);
         assert_eq!(plan.estimated_images, 2);
+    }
+}
+
+#[cfg(test)]
+mod record_projection {
+    use super::*;
+    use crate::model::Value;
+
+    fn generated(horizontal: bool, both_columns: bool, template: &str) -> (PayslipPlan, Workbook, Workbook) {
+        let mut book = Workbook::new_blank();
+        let sheet = &mut book.sheets[0];
+        for (r, values) in [
+            ["姓名","金额","备注"],
+            ["A","120","normal"],
+            ["","12345","normal"],
+            ["C","40","normal"],
+            ["D","DROP-VALUE",""],
+        ].into_iter().enumerate() {
+            for (c,s) in values.into_iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+                let value = s.parse().map_or_else(|_| Value::text(s), Value::Number);
+                sheet.set(r as u32,c as u32,Cell { value, formula: None });
+            }
+        }
+        if horizontal { sheet.merge_range(4,1,4,2); }
+        let sh = book.sheet(0);
+        let layout = detect_layout(sh, &book.styles, book.date_system, (0,0)).unwrap();
+        let request = PayslipRequest {
+            layout, included_cols: if both_columns { vec![0,1,2] } else { vec![0,2] },
+            skip_totals: true, skip_blank_rows: true, visible_only: false, keep_formulas: false,
+            spacer_rows: 1, cut_line: false, records_per_page: 0, fit_to_width: true,
+            name_col: Some(0), file_template: template.into(), banner: None,
+        };
+        let control = PayslipControl::default();
+        let plan = plan_payslip(sh, &book.styles, book.date_system, &request, &control).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let written = export_per_person_files(&book, sh, &plan, dir.path(), &control).unwrap();
+        assert_eq!(written,4);
+        let names = render_file_stems(&plan, &sh.name);
+        let open = |k: usize| crate::xlsx::load(&dir.path().join(format!("{}.xlsx",names[k]))).unwrap();
+        let second = open(1);
+        let fourth = open(3);
+        assert_eq!(sh.value(4,1),Value::text("DROP-VALUE"));
+        (plan,second,fourth)
+    }
+
+    #[test]
+    fn horizontal_data_merge_cannot_copy_a_deselected_amount_into_remarks() {
+        for merged in [false,true] {
+            for included in [true,false] {
+                let (_,_,fourth) = generated(merged,included,DEFAULT_FILE_TEMPLATE);
+                let row = fourth.sheet(0);
+                assert_eq!(row.value(1,0),Value::text("D"));
+                if included {
+                    assert_eq!(row.value(1,1),Value::text("DROP-VALUE"));
+                } else {
+                    assert_eq!(row.value(0,1),Value::text("备注"));
+                    assert_eq!(row.value(1,1),Value::Empty);
+                    assert!(row.formula_of(1,1).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_selected_name_uses_the_record_number_for_both_outputs() {
+        for tpl in [DEFAULT_FILE_TEMPLATE,"{序号}"] {
+            let (plan,second,_) = generated(false,true,tpl);
+            let stems = render_file_stems(&plan,"明细");
+            assert_eq!(plan.record_labels[0],"A");
+            assert_eq!(plan.record_labels[1],"员工02");
+            assert!(!stems[1].contains("12345"));
+            if tpl == "{序号}" { assert_eq!(stems[1],"02"); }
+            assert_eq!(second.sheet(0).name, "员工02");
+            assert_eq!(second.sheet(0).value(1,1),Value::Number(12345.));
+        }
     }
 }

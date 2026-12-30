@@ -60,6 +60,8 @@ use crate::{
 pub(crate) struct DependentXlinkRollback {
     pub(crate) dep_doc_uid: u64,
     pub(crate) link_indices: Vec<usize>,
+    /// Positions and the declaration that originally owned the linked formulas.
+    pub(crate) owners: Vec<(usize,String,Option<String>)>,
     pub(crate) rollback: sheetcore::xlinks::ExternalRefRollback,
 }
 
@@ -74,6 +76,25 @@ pub(crate) enum XlinkHistoryKey {
 pub(crate) struct SourceXlinkHistoryEntry {
     pub(crate) key: XlinkHistoryKey,
     pub(crate) dependents: Vec<DependentXlinkRollback>,
+    pub(crate) applied: bool,
+    pub(crate) saved: bool,
+    pub(crate) at_snapshot: Option<(u64,bool)>,
+}
+
+impl SourceXlinkHistoryEntry {
+    pub(crate) fn applying(&mut self, forward: bool, saving: Option<u64>) {
+        // The first transition after a save started knows what that snapshot contains.
+        // A second undo/redo while the save runs must keep that same frozen value.
+        if let Some(g) = saving && self.at_snapshot.is_none_or(|(old,_)| old != g) {
+            self.at_snapshot = Some((g,self.applied));
+        }
+        self.applied = forward;
+    }
+
+    pub(crate) fn mark_saved(&mut self, generation: Option<u64>) {
+        self.saved = self.at_snapshot.take().filter(|(g,_)| generation == Some(*g))
+            .map_or(self.applied, |(_,state)| state);
+    }
 }
 
 /// 顶部文档标签页双击内联重命名会话（按稳定 `doc_uid` 绑定，避免切页/重排/关闭时误改其他工作簿）。
@@ -896,7 +917,7 @@ pub(crate) struct ClipboardState {
     /// 内部形状/文本框对象剪贴板（支持跨表 Ctrl+C / Ctrl+X / Ctrl+V）
     pub(crate) tb_clip_objs: Vec<sheetcore::textbox::TextBox>,
     /// 内部图表对象剪贴板 `(source_sheet_name, chart)`（支持跨表 Ctrl+C / Ctrl+X / Ctrl+V，堆分配避免撑大 SheetApp 栈帧）
-    pub(crate) chart_clip_obj: Option<Box<(String, sheetcore::charts::Chart)>>,
+    pub(crate) chart_clip_obj: Option<Box<(u64, u64, String, sheetcore::charts::Chart, bool)>>,
     pub(crate) eager_cut_source: Option<Box<office_clipboard::delayed::Range>>,
     pub(crate) clip_stamp: Option<String>,
     pub(crate) clip_generation: u64,
@@ -1853,4 +1874,25 @@ pub(crate) struct ProbeState {
     // ProbeState 最后析构，所有文档和后台组件都先释放。
     #[cfg(test)]
     pub(crate) _test_env: Option<crate::test_env::TestEnv>,
+}
+
+#[cfg(test)]
+mod linked_snapshot_boundary {
+    use super::*;
+    #[test]
+    fn an_edit_after_the_save_capture_is_not_promoted_by_its_late_receipt() {
+        let mut e=SourceXlinkHistoryEntry {
+            key:XlinkHistoryKey::LocalEntry(1),dependents:vec![],applied:true,saved:false,at_snapshot:None
+        };
+        e.applying(false,Some(17));
+        e.applying(true,Some(17));
+        e.applying(false,Some(17));
+        e.mark_saved(Some(17));
+        assert!(e.saved);
+        assert!(!e.applied);
+        e.mark_saved(Some(29));
+        assert!(!e.saved);
+        e.applying(true,None);
+        assert!(!e.saved);
+    }
 }

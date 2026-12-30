@@ -1415,7 +1415,7 @@ impl SheetApp {
             || !res.changed_dv_sheets.is_empty()
             || !res.changed_table_sheets.is_empty();
 
-        if !has_non_cell {
+        if !has_non_cell && (!needs_links_sync || res.changed_cells.is_empty()) {
             if needs_links_sync && !self.sync_external_links_meta(links_before, was_shared_only) {
                 self.wb = orig_wb;
                 return false;
@@ -1470,7 +1470,6 @@ impl SheetApp {
             self.wb = orig_wb;
             return false;
         }
-        let after_links_state = needs_links_sync.then(|| (self.wb.links.clone(), self.wb.links_removed));
         let Ok(tx_id) = getrandom::u64() else {
             self.wb = orig_wb;
             return false;
@@ -1486,17 +1485,6 @@ impl SheetApp {
             return false;
         }
         self.mark_last_queued_paste_preserve_clipboard();
-        if let Some((after_links, after_removed)) = after_links_state {
-            let saved_links = std::mem::replace(&mut self.wb.links, after_links);
-            let saved_removed = std::mem::replace(&mut self.wb.links_removed, after_removed);
-            if !self.sync_external_links_meta(links_before, was_shared_only) {
-                self.wb.links = saved_links;
-                self.wb.links_removed = saved_removed;
-            }
-        }
-        for &lidx in link_indices {
-            self.app.xlink_tab_gens.remove(&(dep_uid, lidx));
-        }
         true
     }
 
@@ -1748,6 +1736,12 @@ impl SheetApp {
                 let before_links = in_room.then(|| dep_app.wb.capture_external_links());
                 let was_shared_only = in_room && dep_app.only_shared_or_pending_outbox_edits();
                 let need_rb = history_key.is_some();
+                let owners = if need_rb {
+                    positions.iter().map(|&pos| {
+                        let link = &dep_app.wb.links[pos];
+                        (pos,link.target.clone(),link.abs.clone())
+                    }).collect()
+                } else { Vec::new() };
                 let apply_res = dep_app.wb.apply_external_ref_changes(
                     &positions,
                     changes,
@@ -1774,6 +1768,7 @@ impl SheetApp {
                         .map(|rollback| crate::app_state::DependentXlinkRollback {
                             dep_doc_uid: dep_uid,
                             link_indices: link_indices.clone(),
+                            owners,
                             rollback,
                         })
                 })
@@ -1786,13 +1781,25 @@ impl SheetApp {
         if let Some(key) = history_key
             && !dependents.is_empty()
         {
-            const MAX_XLINK_REF_HISTORY_PER_DOC: usize = 32;
+            use crate::app_state::XlinkHistoryKey::{LocalEntry,RoomTx};
             let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
             entries.retain(|e| e.key != key);
-            while entries.len() >= MAX_XLINK_REF_HISTORY_PER_DOC {
-                entries.pop_front();
+            if entries.len() >= 32 {
+                let retained = self.undo.retained_entry_ids();
+                entries.retain(|e| match e.key {
+                    LocalEntry(id) => retained.contains(&id),
+                    RoomTx(_) => true,
+                });
+                if matches!(key, RoomTx(_)) && entries.iter().filter(|e| matches!(e.key, RoomTx(_))).count() >= 32
+                    && let Some(i) = entries.iter().position(|e| matches!(e.key,RoomTx(_)))
+                {
+                    entries.remove(i);
+                }
             }
-            entries.push_back(crate::app_state::SourceXlinkHistoryEntry { key, dependents });
+            entries.push_back(crate::app_state::SourceXlinkHistoryEntry {
+                key,dependents,applied:true,saved:false,
+                at_snapshot:self.tasks.active_save_generation().map(|g| (g,false)),
+            });
         }
     }
 
@@ -1822,10 +1829,22 @@ impl SheetApp {
         let Some(mut entry) = extracted else {
             return false;
         };
+        let source = self.wb.path.clone();
+        self.replay_dependent_links(src_uid,source.as_deref(),&mut entry,redo);
+        entry.applying(redo,self.tasks.active_save_generation());
+        let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
+        entries.push_back(entry);
+        true
+    }
+
+    fn replay_dependent_links(
+        &mut self, src_uid:u64, src_path:Option<&std::path::Path>,
+        entry:&mut crate::app_state::SourceXlinkHistoryEntry, redo:bool,
+    ) {
         let prev_polling = self.workspace.polling_parked_collab;
         for dep in &mut entry.dependents {
             let dep_uid = dep.dep_doc_uid;
-            let Some(ti) = self.workspace.tabs.iter().enumerate().position(|(i, tab)| {
+            let parked = self.workspace.tabs.iter().enumerate().position(|(i, tab)| {
                 i != self.workspace.active_tab
                     && matches!(
                         tab,
@@ -1837,12 +1856,28 @@ impl SheetApp {
                                         || doc.state.collab.in_snapshot
                                         || !doc.state.collab.joined_doc))
                     )
-            }) else {
-                continue;
-            };
+            });
             let link_indices = dep.link_indices.clone();
             let rb = &mut dep.rollback;
-            let _ = self.with_parked_doc_shielded(ti, |dep_app| {
+            let mut replay = |dep_app: &mut Self| {
+                // When a source has been replaced, slot 1 can still be slot 1.
+                // Do not use the old positional journal for a new owner.
+                if dep_app.tasks.open_rx.is_some() || dep.owners.len() != link_indices.len()
+                    || !dep.owners.iter().zip(&link_indices).all(|((pos,target,abs),&idx)| {
+                        let Some(link) = dep_app.wb.links.get(*pos) else { return false; };
+                        if link.index != idx { return false; }
+                        let bound = dep_app.app.xlink_tab_uids.get(&(dep_uid,idx)).copied();
+                        if bound.is_some_and(|uid| uid != src_uid) { return false; }
+                        if link.target == *target && link.abs == *abs { return true; }
+                        // Permit the original document's first save or URI normalization.
+                        bound == Some(src_uid) && src_path.is_some_and(|path| {
+                            sheetcore::xlinks::resolve_link_target_lexical(link,dep_app.wb.path.as_deref())
+                                .is_some_and(|p| crate::doc_io::xlinks::paths_match_for_xlink(&p,path))
+                        })
+                    })
+                {
+                    return;
+                }
                 let in_room = dep_app.net.is_some();
                 let has_protection = dep_app.wb.protection.is_some()
                     || dep_app.wb.sheets.iter().any(|sh| sh.protection.is_some());
@@ -1870,11 +1905,35 @@ impl SheetApp {
                         *rb = orig_rb;
                     }
                 }
-            });
+            };
+            if self.doc_uid == dep_uid {
+                replay(self);
+            } else if let Some(ti) = parked {
+                let _ = self.with_parked_doc_shielded(ti,replay);
+            }
         }
-        let entries = self.app.xlink_ref_history.entry(src_uid).or_default();
-        entries.push_back(entry);
-        true
+    }
+
+    /// Only an explicit local discard can retract unsaved local propagation.
+    /// Undo/redo already put the most recently touched entry at the back.
+    pub(crate) fn discard_unsaved_source_links(&mut self, index:usize) {
+        use crate::doc_session::TabSlot;
+        let Some(tab)=self.workspace.tabs.get(index) else { return; };
+        let (uid,source) = match tab {
+            TabSlot::Active if self.net.is_none() && !self.doc.collab.room_lost =>
+                (self.doc_uid,self.wb.path.clone()),
+            TabSlot::Parked(t) if t.core.net.is_none() && !t.state.collab.room_lost =>
+                (t.core.doc_uid,t.core.wb.path.clone()),
+            _ => return,
+        };
+        let Some(source) = source else { return; };
+        let Some(mut entries) = self.app.xlink_ref_history.remove(&uid) else { return; };
+        for entry in entries.iter_mut().rev() {
+            if matches!(entry.key,crate::app_state::XlinkHistoryKey::LocalEntry(_)) && entry.saved != entry.applied {
+                let saved = entry.saved;
+                self.replay_dependent_links(uid,Some(&source),entry,saved);
+            }
+        }
     }
 
     /// Idempotently apply a remote collaborative [`TxCollabPayload`] onto `self.wb`.
@@ -3733,6 +3792,17 @@ impl SheetApp {
         label: &str,
         focus: (usize, u32, u32),
     ) -> Result<ValuesBatchOutcome, TxError> {
+        self.execute_sheet_paste_with_sources(intent, req, label, focus, None)
+    }
+
+    pub(crate) fn execute_sheet_paste_with_sources(
+        &mut self,
+        intent: sheetcore::tx::SheetPasteIntent,
+        req: &AccessRequirements,
+        label: &str,
+        focus: (usize, u32, u32),
+        sources: Option<crate::clipboard::cross_book::CrossBookPasteSession>,
+    ) -> Result<ValuesBatchOutcome, TxError> {
         if let Err(msg) =
             crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &intent, label)
         {
@@ -3755,7 +3825,7 @@ impl SheetApp {
                         .sheet(intent.sheet)
                         .is_declared_dynamic_formula(w.row, w.col)
             });
-        if intent.is_simple_cell_batch() && !has_dynamic_clear {
+        if sources.is_none() && intent.is_simple_cell_batch() && !has_dynamic_clear {
             let strip_rich = intent.strips_rich_uniformly();
             let batch = intent.into_cell_batch();
             if strip_rich {
@@ -3772,16 +3842,38 @@ impl SheetApp {
         WorkbookTx::preflight(&self.wb, &tx)?;
         if in_room {
             let mut draft = self.wb.clone();
+            if let Some(source) = sources.as_ref() {
+                for (id, asset) in source.staged_cell_images() {
+                    draft.retired_cell_images.remove(id);
+                    draft.cell_image_catalog.insert(id.clone());
+                    draft.cell_images.entry(id.clone()).or_insert_with(|| asset.clone());
+                }
+            }
             let commit =
                 WorkbookTx::execute_with_label(&mut draft, tx, Some(label.into()), focus)?;
             if commit.is_noop() {
                 return Ok(ValuesBatchOutcome::NoOp);
             }
-            return if self.submit_room_paste_draft(draft, false, false) {
+            let submitted = match sources {
+                Some(source) => self.submit_linked_room_draft(draft, source),
+                None => self.submit_room_paste_draft(draft, false, false),
+            };
+            return if submitted {
                 Ok(ValuesBatchOutcome::QueuedInRoom)
             } else {
                 Err(TxError::CollabRejected)
             };
+        }
+        if let Some(source) = sources {
+            let links = self.wb.capture_external_links();
+            let shared = self.only_shared_cell_edits();
+            let commit = WorkbookTx::execute_with_label(&mut self.wb, tx, Some(label.into()), focus)?;
+            if commit.is_noop() { return Ok(ValuesBatchOutcome::NoOp); }
+            // The same first calculation will now see both the formulas and their source caches.
+            self.commit_cross_book_links(source, links, shared);
+            return Ok(ValuesBatchOutcome::Committed(
+                self.finalize_local_commit(commit, LocalCommitOptions::local_only())
+            ));
         }
         let (entry_id, effects) = self.execute_local_tx(tx, Some(label.into()), focus)?;
         if entry_id == 0 {

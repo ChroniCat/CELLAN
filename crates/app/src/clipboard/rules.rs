@@ -19,6 +19,17 @@ pub(crate) struct CopiedRules {
 }
 
 impl CopiedRules {
+    pub(super) fn bound(&self, owner: Option<&mut super::cross_book::CrossBookPasteSession>) -> std::borrow::Cow<'_,Self> {
+        let Some(owner) = owner else { return std::borrow::Cow::Borrowed(self); };
+        let mut out = self.clone();
+        for (_,block) in &mut out.blocks {
+            for rule in &mut block.rules {
+                rule.kind.rewrite_formulas(|f| owner.rewrite_deferred_qualifiers(f));
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     pub(crate) fn capture(
         sh: &Sheet,
         rect: Rect,
@@ -722,6 +733,7 @@ impl SheetApp {
         &mut self,
         plan: &CellTransferPlan,
         history: &mut sheetcore::undo::MoveReferences,
+        cross_book: Option<&mut super::cross_book::CrossBookPasteSession>,
     ) {
         if !plan.policy.writes_conditional_format() {
             return;
@@ -834,7 +846,7 @@ impl SheetApp {
             return;
         }
         let cut = self.cut_rules();
-        self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), plan);
+        self.clipboard.clip_cf.bound(cross_book).paste_plan(self.wb.sheet_mut(si), plan);
         if let Some((source, old)) = cut
             && source != si
         {

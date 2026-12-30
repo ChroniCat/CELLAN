@@ -1192,6 +1192,23 @@ pub fn preview_sources(
     }
 }
 
+fn check_sheet_projection(src: &MergeSource<'_>, ctl: &SplitControl) -> Result<()> {
+    let sh = &src.book.sheets[src.sheet_index];
+    ensure!(!sh.charts.iter().any(|c| matches!(c.kind,crate::charts::ChartKind::Unknown)),
+        "「{} / {}」含不能跨簿重建的图表，请先处理原图表。未合并", src.book_label,sh.name);
+    let mut literals = HashSet::new();
+    for (i,(at,v)) in sh.formula_cells().enumerate() {
+        if i % 4096 == 0 { ensure!(!ctl.is_cancelled(),"已取消合并"); }
+        let Some(f) = v.formula_cow() else { continue; };
+        literals.clear();
+        crate::cell_images::referenced_ids(&f,at.row,at.col,&mut literals);
+        if let Some(id) = literals.iter().find(|id| !src.book.cell_images.contains_key(*id)) {
+            anyhow::bail!("「{} / {}」格内图片 {id} 缺少来源，未合并",src.book_label,sh.name);
+        }
+    }
+    Ok(())
+}
+
 fn preview_combine_as_sheets(
     sources: &[MergeSource<'_>],
     opts: &MergeOptions,
@@ -1200,6 +1217,7 @@ fn preview_combine_as_sheets(
     let mut preview = MergePreview::default();
     for src in sources {
         ensure!(!ctl.is_cancelled(), "已取消合并");
+        check_sheet_projection(src,ctl)?;
         let sh = &src.book.sheets[src.sheet_index];
         let (rows, cols) = match sh.used_bounds() {
             Some((r1, c1, r2, c2)) => ((r2 - r1 + 1) as usize, (c2 - c1 + 1) as usize),
@@ -2843,6 +2861,7 @@ fn execute_combine_as_sheets(
     let mut native = NativeProjection::default();
     for src in sources {
         ensure!(!ctl.is_cancelled(), "已取消合并");
+        check_sheet_projection(src,ctl)?;
         let orig_name = src.book.sheets[src.sheet_index].name.clone();
         // 冻结单元格图片公式，并在跨工作簿合并时对冲突的图片资产 ID 去重
         // 图片套在 IF 等函数里且只引用本表的公式继续保留，它用到的图片一起带走。
@@ -3133,6 +3152,48 @@ mod tests {
             }
         }
         sh
+    }
+
+    #[test]
+    fn combine_rejects_unknown_chart_and_missing_image_owner_in_preview_and_execution() {
+        let opts = MergeOptions { mode:MergeMode::CombineAsSheets,..Default::default() };
+        let ctl = SplitControl::default();
+        for input in [None,Some(r#"=DISPIMG("p",1)"#),Some(r#"=IF(1,DISPIMG("p",1),"")"#)] {
+            let mut photo = Workbook::new_blank();
+            photo.sheets[0].set(0,0,Cell { formula:Some(r#"=DISPIMG("p",1)"#.into()),value:Value::Empty });
+            photo.cell_images.insert("p".into(),CellImage {
+                data:Arc::new(vec![92;9]),alt:"destination".into(),width:1,height:1,ext:"png".into(),
+            });
+            let mut src_book = Workbook::new_blank();
+            if let Some(f) = input {
+                src_book.sheets[0].set(0,0,Cell { formula:Some(f.into()),value:Value::Empty });
+            } else {
+                src_book.sheets[0].set(0,0,num(12.));
+                src_book.sheets[0].charts.push(crate::charts::Chart {
+                    kind:crate::charts::ChartKind::Unknown,part:"xl/charts/chart1.xml".into(),..Default::default()
+                });
+            }
+            let sources = [src("A","A",&photo,0),src("B","B",&src_book,0)];
+            assert!(preview_sources(&sources,DateSystem::D1900,&opts,&ctl).is_err(),"{input:?}");
+            assert!(execute_sources(&sources,DateSystem::D1900,&opts,&ctl).is_err(),"{input:?}");
+            if input.is_some() {
+                src_book.cell_images.insert("p".into(),CellImage {
+                    data:Arc::new(vec![18;9]),alt:"source".into(),width:1,height:1,ext:"png".into(),
+                });
+            } else {
+                src_book.sheets[0].charts[0].kind = crate::charts::ChartKind::Column;
+            }
+            crate::formula::recalc_all_force(&mut src_book);
+            let sources = [src("A","A",&photo,0),src("B","B",&src_book,0)];
+            preview_sources(&sources,DateSystem::D1900,&opts,&ctl).unwrap();
+            let out = execute_sources(&sources,DateSystem::D1900,&opts,&ctl).unwrap();
+            if input.is_some() {
+                assert!(out.images.values().any(|asset| asset.alt=="source"));
+                assert!(out.images.values().any(|asset| asset.alt=="destination"));
+            } else {
+                assert_eq!(out.sheets[1].charts.len(),1);
+            }
+        }
     }
 
     fn make_book(sheets: Vec<Sheet>) -> Workbook {

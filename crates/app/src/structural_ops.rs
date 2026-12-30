@@ -3527,7 +3527,15 @@ pub(crate) fn transfer_sheet_to_workbook(
                 .external_pivots
                 .iter()
                 .any(|p| p.sheet_id == ctx.wb.sheets[from].identity);
-        let src_img_ids = sheetcore::cell_images::sheet_image_ids(ctx.wb, from);
+        if !target_is_collab && src_has_pivots {
+            *ctx.status = "跨簿转移暂不能保留数据透视表的定义，原工作表已保留".into();
+            return false;
+        }
+        if !ctx.wb.sheets[from].rich_vm.is_empty() {
+            *ctx.status = "跨簿转移暂不能保留原生格内图片及富值，原工作表已保留".into();
+            return false;
+        }
+        let (src_img_ids, computed_images) = sheetcore::cell_images::sheet_image_dependencies(ctx.wb,from);
         let src_cell_images: sheetcore::cell_images::Assets = src_img_ids
             .iter()
             .filter_map(|id| {
@@ -3538,6 +3546,19 @@ pub(crate) fn transfer_sheet_to_workbook(
                     .map(|img| (id.clone(), img))
             })
             .collect();
+        if src_img_ids.len() != src_cell_images.len() {
+            *ctx.status = "无法取得来源中的格内图片，原工作表已保留".into();
+            return false;
+        }
+        if computed_images && let Some(TabSlot::Parked(doc)) = ctx.tabs.get(target_doc)
+            && (sheetcore::cell_images::conflicting_assets(&doc.core.wb.cell_images,&src_cell_images)
+                // A listed picture whose content has not arrived yet cannot be compared.
+                || src_cell_images.keys().any(|id| doc.core.wb.cell_image_catalog.contains(id)
+                    && !doc.core.wb.cell_images.contains_key(id)))
+        {
+            *ctx.status = "计算取得的格内图片编号与目标冲突，原工作表已保留。请先在来源中更改编号".into();
+            return false;
+        }
         let mut cloned = ctx.wb.sheets[from].clone();
         let unsupported = cloned
             .charts
@@ -3566,6 +3587,10 @@ pub(crate) fn transfer_sheet_to_workbook(
                     pic.data = Some(std::sync::Arc::new(bytes));
                 }
             }
+        }
+        if cloned.pictures.iter().any(|pic| pic.data.as_ref().is_none_or(|bytes| bytes.is_empty())) {
+            *ctx.status = "无法从来源工作簿读取全部图片，未转移，原工作表已保留".into();
+            return false;
         }
         (
             cloned,
@@ -3778,11 +3803,12 @@ pub(crate) fn transfer_sheet_to_workbook(
         sh.very_hidden = false;
         sh.rich_vm.clear();
         host.prepare_cloned_sheet_objects(&dst_snapshot, &mut sh, &orig_name);
-        let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_insert_sheet(
+        let Some(patch) = sheetcore::tx::SheetTabPatch::prepare_insert_with_images(
             &dst_snapshot,
             &src_wb,
             &sh,
             insert_idx,
+            src_img_ids,
         ) else {
             *host.ctx_mut().status = format!("无法为目标工作簿「{dst_title}」构造工作表写入事务");
             return false;
@@ -9703,5 +9729,105 @@ mod tests {
             }
         }
         target_host.leave_session();
+    }
+}
+
+#[cfg(test)]
+mod transfer_sources {
+    use super::*;
+    use crate::test_env::{FixtureSheets,TestEnv};
+    use crate::doc_session::TabSlot;
+    use sheetcore::cell_images::{CellImage,resolve};
+
+    fn asset(tag: &str, c:u8) -> CellImage {
+        CellImage { alt:tag.into(),data:std::sync::Arc::new(vec![c;12]),ext:"png".into(),width:1,height:1 }
+    }
+
+    #[test]
+    fn transfer_resolves_wrapped_ids_and_fails_before_deleting_unportable_sources() {
+        let env=TestEnv::new("m3-asset-transfer");
+        env.sc("SC_AUTO_SHARE","0");
+        let ctx=eframe::egui::Context::default();
+        for copy in [true,false] {
+            for kind in ["wrapped","dynamic","vm","missing-media","pivot"] {
+                let mut app=crate::SheetApp::new_with_context(&ctx,None);
+                app.workspace.show_start=false;
+                app.workspace.has_open_workbook=true;
+                app.app.autosave=false;
+                app.doc.collab.auto_share=false;
+                app.wb.cell_images.insert("ID_A".into(),asset("dest",93));
+                app.wb.cell_image_catalog.insert("ID_A".into());
+                let dest=app.workspace.active_tab;
+                let uid=app.doc_uid;
+                app.open_new_tab_right_of(uid);
+                assert_ne!(uid,app.doc_uid);
+                app.wb.sheets.push(Sheet::new("From"));
+                app.wb.cell_images.insert("ID_A".into(),asset("source",13));
+                app.wb.cell_image_catalog.insert("ID_A".into());
+                let sh=app.wb.fixture_sheet_mut(1);
+                sh.set(0,0,Cell { value:Value::text("ID_A"),formula:None });
+                match kind {
+                    "wrapped"|"dynamic" => {
+                        let f=if kind=="wrapped" { r#"=DISPIMG( ( ("ID_A") ),1)"# } else { "=DISPIMG(A1,1)" };
+                        sh.set(0,1,Cell { value:Value::Empty,formula:Some(f.into()) });
+                        sh.set(0,2,Cell { value:Value::Empty,formula:Some(r#"=DISPIMG("ID_A",1)"#.into()) });
+                    },
+                    "vm" => {
+                        sh.set(1,0,Cell {value:Value::Error(sheetcore::formula::ErrKind::Value),formula:None});
+                        sh.rich_vm.insert(sheetcore::CellRef::new(1,0),1);
+                    },
+                    "pivot" => {
+                        let wb = &mut app.wb;
+                        let model = sheetcore::pivot_engine::PivotTableModel::new(
+                "PivotTable1".into(),
+                "From".into(),
+                Some(wb.sheet(1).identity()),
+                1,
+                (0, 0),
+                sheetcore::pivot_multi::PivotSpec2 {
+                    source: (0, 0, 5, 2),
+                    rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+                    cols: Vec::new(),
+                    values: vec![sheetcore::pivot_multi::ValueField {
+                        col: 1,
+                        agg: sheetcore::pivot::Agg::Sum,
+                        label: None,
+                        show_as: sheetcore::pivot_multi::ShowAs::Normal,
+                        base: None,
+                    }],
+                    filters: Vec::new(),
+                    layout: sheetcore::pivot_multi::PivotLayout::default(),
+                },
+            );
+                        wb.pivots.push(model);
+                    },
+                    _ => sh.pictures.push(sheetcore::pic::Picture {
+                        rect:(2,0,4,2),part:"xl/media/image1.png".into(),ext:"png".into(),name:"source".into(),..Default::default()
+                    }),
+                }
+                let history=app.undo.depth();
+                sheetcore::formula::recalc_all_force(&mut app.wb);
+                let ok=transfer_sheet_to_workbook(&mut *app,1,dest,copy);
+                assert_eq!(ok,kind=="wrapped","{copy}/{kind}: {}",app.status);
+                let TabSlot::Parked(doc)=&app.workspace.tabs[dest] else { panic!("parked target") };
+                if !ok {
+                    assert_eq!(app.wb.sheets.len(),2);
+                    assert_eq!(doc.core.wb.sheets.len(),1);
+                    assert_eq!(doc.core.wb.cell_images.len(),1);
+                    assert_eq!(app.undo.depth(),history);
+                    if kind=="pivot" { assert_eq!(app.wb.pivots.len(),1); }
+                    continue;
+                }
+                assert_eq!(app.wb.sheets.len(),1 + usize::from(copy));
+                let mut wb=doc.core.wb.clone();
+                sheetcore::formula::recalc_all_force(&mut wb);
+                for c in [1,2] {
+                    let f=wb.sheet(1).formula_of(0,c).unwrap();
+                    let image=resolve(&wb,1,0,c,f).unwrap();
+                    assert_eq!(wb.cell_images[&image.source].alt,"source","{f}");
+                }
+                assert_eq!(wb.cell_images["ID_A"].alt,"dest");
+            }
+        }
     }
 }

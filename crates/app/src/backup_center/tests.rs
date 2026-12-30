@@ -2642,6 +2642,342 @@ fn legacy_preview_export_and_open_are_scoped_to_the_selected_book() {
     }
 }
 
+#[test]
+fn o09_timed_backup_760_detects_immediate_and_inflight_rotations_without_idle_repeats() {
+    use crate::test_env::FixtureSheets;
+    let env = TestEnv::new("o09-timed-angle");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    let mut prefs = UiPrefs::default();
+    prefs.backup_enabled = true;
+    prefs.backup_interval_secs = 60;
+    app.workspace.has_open_workbook = true;
+    app.workspace.show_start = false;
+    app.app.autosave = false;
+    app.app.prefs = prefs.clone();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(17, 12, image::Rgb([18u8, 56, 78]))
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    let bytes = out.into_inner();
+    let sh = app.wb.fixture_sheet_mut(0);
+    sh.pictures.push(sheetcore::pic::Picture {
+        rect: (1, 4, 2, 5),
+        part: sheetcore::pic_write::memory_part(&bytes, "png"),
+        data: Some(std::sync::Arc::new(bytes)),
+        ext: "png".into(),
+        name: "o09".into(),
+        ..Default::default()
+    });
+    sh.pictures_dirty = true;
+
+    let uid = app.doc_uid;
+    let (_, id) = app.app.backup_center.doc_key_and_id(uid, None);
+    let pending = |app: &mut crate::SheetApp| {
+        app.app.backup_center.set_worker_paused_for_test(Some(&ctx), true);
+        app.app
+            .backup_center
+            .rewind_timed_tick_for_test(Duration::from_secs(300));
+        app.tick_backup_center(&ctx);
+        app.app.backup_center.is_busy()
+    };
+    let inspect = |app: &mut crate::SheetApp| {
+        app.app
+            .backup_center
+            .set_worker_paused_for_test(Some(&ctx), false);
+        let _ = poll_until_idle(&mut app.app.backup_center, &ctx, None, None, &prefs);
+        let v = Vault::open(storage_root().unwrap()).unwrap();
+        let snaps = v.list_snapshots(&id).unwrap();
+        let f = v.materialize_to_temp(&id, &snaps[0].snap_id).unwrap();
+        let wb = sheetcore::xlsx::load(f.path()).unwrap();
+        (
+            snaps.len(),
+            wb.sheet(0).pictures[0].rot_deg,
+            wb.sheet(0).value(0, 0),
+        )
+    };
+    let mut seen = Vec::new();
+    app.pic_rotate_90(0);
+    assert!(app.wb.dirty);
+    let before_rotation = app.doc_gen;
+    assert!(pending(&mut app));
+    assert_eq!(inspect(&mut app), (1, 90., Value::Empty));
+    app.pic_rotate_90(0);
+    assert_ne!(app.doc_gen, before_rotation);
+    let queued = pending(&mut app);
+    // Another rotation after dispatch must not be acknowledged by the older worker.
+    app.pic_rotate_90(0);
+    seen.push((queued, inspect(&mut app)));
+    for _ in 0..2 {
+        let queued = pending(&mut app);
+        seen.push((queued, inspect(&mut app)));
+    }
+    crate::audit_history_tests::type_in(&mut app, 0, 0, "42");
+    let queued = pending(&mut app);
+    seen.push((queued, inspect(&mut app)));
+    app.pic_rotate_90(0);
+    app.open_in_new_tab(PathBuf::new());
+    assert_ne!(app.doc_uid, uid);
+    let queued = pending(&mut app);
+    seen.push((queued, inspect(&mut app)));
+    assert_eq!(
+        seen,
+        [
+            (true, (2, 180., Value::Empty)),
+            (true, (3, 270., Value::Empty)),
+            (false, (3, 270., Value::Empty)),
+            (true, (4, 270., Value::Number(42.))),
+            (true, (5, 0., Value::Number(42.))),
+        ]
+    );
+}
+
+#[test]
+fn o15_rekey_after_queued_post_save_moves_first_and_last_exactly_once() {
+    let env = TestEnv::new("o15-queue-key");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut prefs = UiPrefs::default();
+    prefs.backup_enabled = true;
+    prefs.backup_on_save = true;
+    let store = Vault::open(storage_root().unwrap()).unwrap();
+    for (auto, chain) in [(false, false), (true, false), (true, true)] {
+        let a = env.path(&format!("a-{auto}-{chain}.xlsx"));
+        let b = env.path(&format!("b-{auto}-{chain}.xlsx"));
+        let first = doc_id_for_path(&a);
+        let last = doc_id_for_path(&b);
+        capture_history(&store, 1, Some(&a), &make_sample_book(10., "First"));
+        let mut current = make_sample_book(11., "Last");
+        let receipt = sheetcore::xlsx::save_atomic_with_receipt(&a, &current).unwrap();
+        receipt.adopt_document(&mut current, &a, true);
+        let source = sheetcore::backup::vault::local_package_source_for_path(&current, &a).unwrap();
+        let mut state = BackupCenterState::default();
+        state.set_worker_paused_for_test(Some(&ctx), true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            1,
+            Some(a.clone()),
+            a.clone(),
+            &prefs,
+            auto,
+            Some(source),
+            Some(sheetcore::backup::vault::workbook_fingerprint(&current)),
+        );
+        assert_eq!(state.pending_job_count_for_test(), 1);
+        std::fs::rename(&a, &b).unwrap();
+        state.on_doc_renamed(Some(&ctx), a.clone(), b.clone());
+        assert_eq!(state.pending_job_count_for_test(), 2);
+        let c = if chain {
+            let c = env.path(&format!("c-{auto}.xlsx"));
+            std::fs::rename(&b, &c).unwrap();
+            state.on_doc_renamed(Some(&ctx), b.clone(), c.clone());
+            c
+        } else {
+            b.clone()
+        };
+        // An unrelated newly created file must not be archived as a predecessor.
+        sheetcore::xlsx::save_atomic(&a, &make_sample_book(99., "Other")).unwrap();
+        let final_id = doc_id_for_path(&c);
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        let _ = poll_until_idle(&mut state, &ctx, Some(final_id.clone()), Some(c.clone()), &prefs);
+        let vals = |id: &str| {
+            store
+                .list_snapshots(id)
+                .unwrap()
+                .into_iter()
+                .map(|s| {
+                    let tmp = store.materialize_to_temp(id, &s.snap_id).unwrap();
+                    let w = sheetcore::xlsx::load(tmp.path()).unwrap();
+                    (w.sheet(0).value(0, 0), w.sheet(0).value(0, 1))
+                })
+                .collect::<Vec<_>>()
+        };
+        if chain {
+            assert!(vals(&last).is_empty());
+        }
+        let pair = (vals(&first), vals(&final_id));
+        assert!(store.list_snapshots(&final_id).unwrap().iter().all(|s| {
+            s.original_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p) == c)
+        }));
+        assert_eq!(
+            sheetcore::xlsx::load(&a).unwrap().sheet(0).value(0, 1),
+            Value::Number(99.)
+        );
+        assert_eq!(
+            pair,
+            (
+                vec![],
+                vec![
+                    (Value::text("Last"), Value::Number(11.)),
+                    (Value::text("First"), Value::Number(10.)),
+                ]
+            ),
+            "auto={auto}"
+        );
+        assert_eq!(state.pending_job_count_for_test(), 0);
+    }
+}
+
+#[test]
+fn o15_rekey_838_never_captures_a_reused_path_as_the_unverified_prior_version() {
+    let env = TestEnv::new("o15-reused");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut prefs = UiPrefs::default();
+    prefs.backup_enabled = true;
+    prefs.backup_on_save = true;
+    let store = Vault::open(storage_root().unwrap()).unwrap();
+    let mut seen = Vec::new();
+    for auto in [false, true] {
+        let a = env.path(&format!("a-{auto}.xlsx"));
+        let b = env.path(&format!("b-{auto}.xlsx"));
+        let mut state = BackupCenterState::default();
+        let first = doc_id_for_path(&a);
+        let next = doc_id_for_path(&b);
+        capture_history(&store, 1, Some(&a), &make_sample_book(10., "First"));
+        sheetcore::xlsx::save_atomic(&a, &make_sample_book(11., "Last")).unwrap();
+        state.set_worker_paused_for_test(Some(&ctx), true);
+        state.on_doc_saved_with_options(
+            Some(&ctx),
+            1,
+            Some(a.clone()),
+            a.clone(),
+            &prefs,
+            auto,
+            None,
+            None,
+        );
+        std::fs::rename(&a, &b).unwrap();
+        state.on_doc_renamed(Some(&ctx), a.clone(), b.clone());
+        sheetcore::xlsx::save_atomic(&a, &make_sample_book(99., "Not the source")).unwrap();
+        state.set_worker_paused_for_test(Some(&ctx), false);
+        let _ = poll_until_idle(&mut state, &ctx, Some(next.clone()), Some(b.clone()), &prefs);
+        let past = store.list_snapshots(&next).unwrap();
+        let count = store.list_snapshots(&first).unwrap().len();
+        let mut values = Vec::new();
+        for info in past {
+            let copy = store.materialize_to_temp(&next, &info.snap_id).unwrap();
+            values.push(sheetcore::xlsx::load(copy.path()).unwrap().sheet(0).value(0, 1));
+        }
+        assert_eq!(state.pending_job_count_for_test(), 0);
+        seen.push((
+            count,
+            values,
+            state.last_feedback_for_test().is_some_and(|(_, error)| error),
+        ));
+    }
+    assert_eq!(seen, vec![(0, vec![Value::Number(10.)], true); 2]);
+}
+
+#[cfg(windows)]
+#[test]
+fn o15_rekey_838_held_manifest_refuses_the_group_and_can_retry_exactly_once() {
+    let env = TestEnv::new("o15-held");
+    let a = env.path("before.xlsx");
+    let b = env.path("after.xlsx");
+    let store = Vault::open(storage_root().unwrap()).unwrap();
+    let first = capture_history(&store, 1, Some(&a), &make_sample_book(10., "First"));
+    let _last = capture_history(&store, 1, Some(&a), &make_sample_book(11., "Last"));
+    let pin = store.hold_verified_snapshot(&first).unwrap();
+    let dest = doc_id_for_path(&b);
+    let result = store.rekey_path(&a, &b, "after.xlsx");
+    let old_count = store.list_snapshots(&first.doc_id).unwrap().len();
+    let new_count = store.list_snapshots(&dest).unwrap().len();
+    let still_readable = store.materialize_to_temp(&first.doc_id, &first.snap_id).is_ok();
+    drop(pin);
+    assert!(result.is_err() && still_readable);
+    assert_eq!((old_count, new_count), (2, 0));
+    assert_eq!(
+        store.rekey_path(&a, &b, "after.xlsx").unwrap(),
+        Some(dest.clone())
+    );
+    assert!(store.rekey_path(&a, &b, "after.xlsx").unwrap().is_none());
+    assert!(store.list_snapshots(&first.doc_id).unwrap().is_empty());
+    assert_eq!(store.list_snapshots(&dest).unwrap().len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
+fn o13_held_orphan_remains_readable_and_retryable_after_single_or_bulk_delete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let env = TestEnv::new("o13-held-orphan");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    let mut app = crate::SheetApp::new_with_context(&ctx, None);
+    app.app.autosave = false;
+    app.app.prefs.autorecover = false;
+    app.app.prefs.backup_enabled = false;
+    for (i, all) in [false, true].into_iter().enumerate() {
+        let uid = 33291 + i as u64;
+        let mut entry = recovery::build_entry(uid, "only", None, false);
+        entry.pid = 0;
+        entry.token = recovery::make_token(0, uid);
+        assert!(entry.snapshot_path().starts_with(env.profile()));
+        recovery::write_recovery_snapshot(&entry, &make_sample_book(42., "only")).unwrap();
+        app.app.recovery_orphans = vec![entry.clone()];
+        let action = || {
+            if all {
+                BackupHostEffect::ClearAllCrashDrafts(vec![CrashDraftItem {
+                    token: entry.token.clone(),
+                    title: entry.title.clone(),
+                    original_path: entry.original_path.clone(),
+                    ext: entry.ext.clone(),
+                    saved_unix_secs: entry.saved_unix_secs,
+                    backup_draft_id: entry.backup_draft_id,
+                    ..Default::default()
+                }])
+            } else {
+                BackupHostEffect::DeleteCrashDraft {
+                    token: entry.token.clone(),
+                }
+            }
+        };
+        let pin = std::fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(entry.snapshot_path())
+            .unwrap();
+        app.apply_backup_host_effects(&ctx, vec![action()]);
+        drop(pin);
+        assert!(
+            entry.snapshot_path().is_file() && entry.meta_path().is_file(),
+            "all={all}"
+        );
+        assert!(
+            app.app
+                .backup_center
+                .last_feedback_for_test()
+                .is_some_and(|(_, err)| err)
+        );
+        assert!(app.app.recovery_orphans.iter().any(|e| e.token == entry.token));
+        assert!(
+            recovery::scan_orphaned_entries()
+                .iter()
+                .any(|e| e.token == entry.token)
+        );
+        let recovery::LoadRecoveryOutcome::Ready(wb) = recovery::load_recovery_workbook(&entry, None).unwrap()
+        else {
+            panic!("load draft")
+        };
+        assert_eq!(wb.sheet(0).value(0, 1), Value::Number(42.));
+        drop(wb);
+        app.apply_backup_host_effects(&ctx, vec![action()]);
+        assert!(
+            app.app
+                .backup_center
+                .last_feedback_for_test()
+                .is_some_and(|(_, err)| !err)
+        );
+        assert!(app.app.recovery_orphans.is_empty());
+        for p in [entry.snapshot_path(), entry.wal_path(), entry.meta_path()] {
+            assert!(!p.try_exists().unwrap(), "{}", p.display());
+        }
+    }
+}
+
 mod o05_shapes {
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, ViewportCommand, ViewportId};

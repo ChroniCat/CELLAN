@@ -574,6 +574,9 @@ impl MemberJoin {
 
 #[derive(Default)]
 pub(crate) struct DocumentTasks {
+    /// A tab rename can change the next checkpoint without changing doc_gen.
+    pub(crate) recovery_name_revision: u64,
+    pub(crate) pending_discard: Option<crate::recovery::PendingDiscard>,
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
     pub open_rx: Option<Receiver<OpenMsg>>,
     /// Park with the destination tab. Closing it drops the receiver and any late import.
@@ -833,6 +836,12 @@ impl DocumentTasks {
 
     pub(crate) fn clear_foreign_host_autosave_pause(&mut self) {
         self.autosave_paused_for_foreign_host = None;
+    }
+
+
+
+    pub(crate) fn active_save_generation(&self) -> Option<u64> {
+        self.saving.as_ref().and(self.save_start_generation)
     }
 
     #[cfg(test)]
@@ -2164,13 +2173,46 @@ const LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// How long process exit waits for post-save history copies still queued on `cellan-history`.
 pub(crate) const LEGACY_TIMELINE_EXIT_DRAIN: Duration = Duration::from_secs(30);
 
+struct QueuedHistory {
+    root: PathBuf,
+    target: PathBuf,
+    local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
+    digest: Option<[u8; 32]>,
+    order: sheetcore::backup::timeline::PostSaveOrder,
+}
+
+impl QueuedHistory {
+    fn new(root: PathBuf, target: PathBuf, receipt: &sheetcore::xlsx::SaveReceipt) -> Self {
+        let mut probe = Workbook::new_blank();
+        probe.sheets.clear();
+        probe.path = Some(target.clone());
+        receipt.apply_to(&mut probe);
+        let local_source = sheetcore::backup::vault::local_package_source_for_path(&probe, &target);
+        Self {
+            root,
+            target,
+            local_source,
+            // The retained copy may still be in flight. Resolve it on
+            // cellan-history, never before acknowledging Ctrl+S.
+            digest: probe.try_shared_disk_digest_for_current_path(),
+            order: sheetcore::backup::timeline::PostSaveOrder::reserve(),
+        }
+    }
+
+    fn publish(self, history_tx: mpsc::Sender<String>) {
+        let ready = self.local_source.as_ref().and_then(|s| s.ready_digest());
+        let known = self.digest.or(ready);
+        let local = self.local_source.as_ref()
+            .filter(|_| known.is_some() && known == ready)
+            .and_then(|s| s.ready_path());
+        if let Err(error) = self.order.capture(&self.root, &self.target, local.as_deref().zip(known), known) {
+            let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
+        }
+    }
+}
+
 enum AsyncTimelineMsg {
-    Capture {
-        root: PathBuf,
-        target: PathBuf,
-        local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
-        history_tx: mpsc::Sender<String>,
-    },
+    Capture(QueuedHistory, mpsc::Sender<String>),
     Barrier(mpsc::Sender<()>),
     #[cfg(test)]
     Hold(mpsc::Receiver<()>),
@@ -2187,31 +2229,10 @@ fn async_timeline_worker() -> Option<&'static std::sync::Mutex<mpsc::Sender<Asyn
                 .spawn(move || {
                     for msg in rx {
                         match msg {
-                            AsyncTimelineMsg::Capture {
-                                root,
-                                target,
-                                local_source,
-                                history_tx,
-                            } => {
+                            AsyncTimelineMsg::Capture(job, history_tx) => {
                                 let _prio =
                                     crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
-                                let verified_local = local_source.as_ref().and_then(|src| {
-                                    let d = src.ready_digest()?;
-                                    src.ready_path().map(|p| (p, d))
-                                });
-                                let read_src =
-                                    verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
-                                let known = verified_local.as_ref().map(|(_, d)| *d);
-                                if let Err(error) =
-                                    sheetcore::backup::timeline::capture_from_verified_source(
-                                        &root, &target, read_src, known, false,
-                                    )
-                                {
-                                    let _ = history_tx.send(format!(
-                                        "工作簿已保存，本地版本历史提示：{error:#}"
-                                    ));
-                                }
-                                drop(local_source);
+                                job.publish(history_tx);
                                 crate::recalc_sched::collect_current_thread_heap_light();
                             }
                             AsyncTimelineMsg::Barrier(ack) => {
@@ -2230,35 +2251,18 @@ fn async_timeline_worker() -> Option<&'static std::sync::Mutex<mpsc::Sender<Asyn
         .as_ref()
 }
 
-fn submit_async_legacy_timeline_capture(
-    root: PathBuf,
-    target: PathBuf,
-    local_source: Option<sheetcore::backup::vault::LocalPackageSource>,
-    history_tx: mpsc::Sender<String>,
-) {
+fn submit_async_legacy_timeline_capture(job: QueuedHistory, history_tx: mpsc::Sender<String>) {
+    let mut msg = AsyncTimelineMsg::Capture(job, history_tx);
     if let Some(worker) = async_timeline_worker()
         && let Ok(tx) = worker.lock()
-        && tx
-            .send(AsyncTimelineMsg::Capture {
-                root: root.clone(),
-                target: target.clone(),
-                local_source: local_source.clone(),
-                history_tx: history_tx.clone(),
-            })
-            .is_ok()
     {
-        return;
+        match tx.send(msg) {
+            Ok(()) => return,
+            Err(err) => msg = err.0,
+        }
     }
-    let verified_local = local_source.as_ref().and_then(|src| {
-        let d = src.ready_digest()?;
-        src.ready_path().map(|p| (p, d))
-    });
-    let read_src = verified_local.as_ref().map(|(p, d)| (p.as_path(), *d));
-    let known = verified_local.as_ref().map(|(_, d)| *d);
-    if let Err(error) = sheetcore::backup::timeline::capture_from_verified_source(
-        &root, &target, read_src, known, false,
-    ) {
-        let _ = history_tx.send(format!("工作簿已保存，本地版本历史提示：{error:#}"));
+    if let AsyncTimelineMsg::Capture(job, history_tx) = msg {
+        job.publish(history_tx);
     }
 }
 
@@ -2284,17 +2288,6 @@ pub(crate) fn hold_async_legacy_timeline_for_test() -> mpsc::Sender<()> {
     let tx = async_timeline_worker().expect("history worker").lock().unwrap();
     tx.send(AsyncTimelineMsg::Hold(release_rx)).unwrap();
     release_tx
-}
-
-fn extract_receipt_local_source(
-    receipt: &sheetcore::xlsx::SaveReceipt,
-    target: &Path,
-) -> Option<sheetcore::backup::vault::LocalPackageSource> {
-    let mut probe = Workbook::new_blank();
-    probe.sheets.clear();
-    probe.path = Some(target.to_path_buf());
-    receipt.apply_to(&mut probe);
-    sheetcore::backup::vault::local_package_source_for_path(&probe, target)
 }
 
 #[inline]
@@ -3051,11 +3044,7 @@ impl DocumentTasks {
                 }
             }
             drop(pre_save_local);
-            let mut deferred_post_save_timeline: Option<(
-                PathBuf,
-                PathBuf,
-                Option<sheetcore::backup::vault::LocalPackageSource>,
-            )> = None;
+            let mut deferred_post_save_timeline = None;
             let write_started = Instant::now();
             let result = match signing_certificate {
                 Some(cert) if snapshot.path.as_deref() == Some(target.as_path()) =>
@@ -3078,11 +3067,7 @@ impl DocumentTasks {
                             && saved_len
                                 .is_some_and(|len| len > LEGACY_TIMELINE_WITH_VAULT_MAX_BYTES);
                         if !skip_large_with_vault {
-                            deferred_post_save_timeline = Some((
-                                root.clone(),
-                                target.clone(),
-                                extract_receipt_local_source(&receipt, &target),
-                            ));
+                            deferred_post_save_timeline = Some(QueuedHistory::new(root.clone(), target.clone(), &receipt));
                         }
                     }
                     if saved_elsewhere
@@ -3173,8 +3158,8 @@ impl DocumentTasks {
                 .map_err(|e| humanize_save_anyhow(&e));
             // Queue the history copy before publishing the receipt: the UI may close the app as
             // soon as it sees "已保存", and the exit drain only covers jobs already queued.
-            if let Some((root, logical_target, local_source)) = deferred_post_save_timeline {
-                submit_async_legacy_timeline_capture(root, logical_target, local_source, history_tx);
+            if let Some(job) = deferred_post_save_timeline {
+                submit_async_legacy_timeline_capture(job, history_tx);
             }
             let _ = tx.send(result);
         }) {

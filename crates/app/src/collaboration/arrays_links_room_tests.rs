@@ -311,7 +311,7 @@ fn v217_older_members_keep_arrays_and_links_out_of_one_paste() {
     let (_, _, denied) = joining.join().unwrap();
     assert_eq!(denied["t"], "Denied", "{denied}");
     assert!(denied["reason"].as_str().unwrap().contains("升级"));
-    let joining = std::thread::spawn(move || handshake_peer(port,"links.xlsx",8,PROTOCOL_GEN_PASTE_ARRAYS_LINKS,true));
+    let joining = std::thread::spawn(move || handshake_peer(port,"links.xlsx",8,sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,true));
     poll_until(&mut [&mut host, &mut guest],WAIT,"minimum supported member",|_| joining.is_finished());
     let (_stream,_session,reply) = joining.join().unwrap();
     assert_eq!(reply["t"], "Welcome", "{reply}");

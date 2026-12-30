@@ -178,6 +178,18 @@ pub(crate) fn prepare_cloned_sheet_objects(
     sheetcore::sheet_ops::prepare_cloned_sheet_objects(wb, sheet, orig_name);
 }
 
+fn can_append_import(host: &mut impl DocIoHost) -> bool {
+    let (c,_) = host.io_mut();
+    if let Some(reason) = crate::structural_ops::sheet_structure_unavailable_reason(
+        c.wb,c.doc.collab.room_lost,c.net.as_ref().is_none_or(|n| n.supports_sheet_tab_tx()),
+        c.tasks.open_rx.is_some(),
+    ) {
+        *c.status = reason.into();
+        return false;
+    }
+    true
+}
+
 /// 选一个工作簿，把它的每张表复制到当前工作簿末尾（后台读取不冻结界面，值 + 公式 + 样式重映射 + 图表/表格保真）
 pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
     {
@@ -198,6 +210,7 @@ pub(crate) fn import_workbook(host: &mut impl DocIoHost) {
 
 /// 在后台读取选好的文件。有打开密码时当场问用户。
 pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::PathBuf) {
+    if !can_append_import(host) || !host.finish_pending_edit() { return; }
     let asker = host.file_password_asker(crate::file_password::Reader::Import);
     let (tx, rx) = std::sync::mpsc::channel();
     let (target_epoch, reserved) = {
@@ -209,10 +222,13 @@ pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::
     crate::bg_gate::spawn_named("cellan-doc-io-export-import", move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             sheetcore::other_book::load_workbook(&path, &|path, wrong| asker.ask(path, wrong))
-                .map(|(book, _)| {
+                .and_then(|(book, diag)| {
+                    if book.load_incomplete || diag.has_fatal() {
+                        anyhow::bail!("没有完整读出这个文件：{}",diag.summary());
+                    }
                     let mut book = sheetcore::merge_tables::prepare_sheet_import(book, target_epoch);
                     reserved.bind(&mut book);
-                    book
+                    Ok(book)
                 })
                 .map_err(|e| format!("导入失败：{e:#}"))
         }))
@@ -221,7 +237,22 @@ pub(crate) fn start_import_workbook(host: &mut impl DocIoHost, path: std::path::
     });
 }
 
+
+
 pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook) {
+    if !can_append_import(host) { return; }
+    if host.is_editing() || host.is_note_editing() || host.workbook_draft_window(Some(host.io_ref().0.doc_uid)).is_some() {
+        *host.io_mut().0.status = "有尚未提交的编辑。请完成编辑后重新导入".into();
+        return;
+    }
+    if other.load_incomplete {
+        *host.io_mut().0.status = "工作簿没有完整读出，未导入".into();
+        return;
+    }
+    if host.io_mut().0.net.is_none() && (!other.pivots.is_empty() || !other.external_pivots.is_empty()) {
+        *host.io_mut().0.status = "导入不能保留数据透视表的定义，请直接打开原工作簿。未导入".into();
+        return;
+    }
     // Also accept callers that already hold an in-memory source. Normal
     // async imports are in the correct epoch before the UI takes the receipt.
     let mut other =
@@ -229,6 +260,17 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
     // Cover in-memory callers and names occupied while the worker was busy.
     // The normal path has no remaining collisions and does not revisit any formulas.
     sheetcore::sheet_ops::ImportNames::capture(host.io_mut().0.wb).bind(&mut other);
+    if !other.names.is_empty() {
+        let (c,_) = host.io_mut();
+        if c.net.is_some() {
+            *c.status = "协作插入不能保留来源名称，未导入。请在本地副本中导入".into();
+            return;
+        }
+        if let Err(reason) = sheetcore::sheet_ops::prepare_import_definitions(c.wb,&mut other) {
+            *c.status = reason.into();
+            return;
+        }
+    }
     let collab_check = {
         let (c, _) = host.io_mut();
         if c.net.is_some() {
@@ -385,6 +427,10 @@ pub(crate) fn finish_import_workbook(host: &mut impl DocIoHost, other: Workbook)
         }
         let n = added.len();
         let first_added = c.wb.sheets.len().checked_sub(n);
+        if n == other.sheets.len() && n != 0 {
+            let offset = c.wb.sheets.len() - n;
+            sheetcore::sheet_ops::append_import_definitions(c.wb,&mut other,offset);
+        }
         (added, first_added)
     };
     let n = added.len();
@@ -468,6 +514,168 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_local_rate_survives_shadow_undo_and_xlsx() {
+        use crate::test_env::{FixtureSheets, TestEnv};
+        use sheetcore::{Cell, Sheet, Value, xlsx, formula::recalc_all_force};
+        let env = TestEnv::new("m3-rate-copy");
+        env.sc("SC_AUTO_SHARE", "0");
+        for shadow in [true, false] {
+            let mut app = crate::SheetApp::new_with_context(&egui::Context::default(), None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.app.autosave = false;
+            app.doc.collab.auto_share = false;
+            let wb = &mut app.wb;
+            wb.fixture_sheet_mut(0).name = "Rates".into();
+            wb.sheets.push(Sheet::new("Other"));
+            if shadow { wb.names.push(("LocalRate".into(),None,"0.03".into())); }
+            wb.names.push(("LocalRate".into(),Some(0),"Rates!$B$1".into()));
+            wb.mark_name_hidden("LocalRate",Some(0));
+            wb.names.push(("LocalRate".into(),Some(1),"0.06".into()));
+            wb.names_dirty = true;
+            wb.fixture_sheet_mut(0).set(0,1,Cell { value:Value::Number(0.10), formula:None });
+            for i in 0..2 {
+                wb.fixture_sheet_mut(i).set(0,0,Cell { value:Value::Empty, formula:Some("=1000*LocalRate".into()) });
+            }
+            recalc_all_force(wb);
+            let inspect = |w: &mut Workbook, copy_rate: f64| {
+                recalc_all_force(w);
+                assert_eq!(w.sheets.len(),3);
+                for (i,expected) in [100.,copy_rate,60.].into_iter().enumerate() {
+                    assert_eq!(w.sheet(i).value(0,0),Value::Number(expected));
+                    assert_eq!(w.names.iter().filter(|(n,s,_)| n == "LocalRate" && *s==Some(i)).count(),1);
+                }
+                assert!(w.is_name_hidden("LocalRate",Some(1)) && !w.is_name_hidden("LocalRate",Some(2)));
+            };
+            app.duplicate_sheet(0);
+            inspect(&mut app.wb,100.);
+            assert!(app.apply_undo_single(false));
+            assert_eq!(app.wb.sheets.len(),2);
+            assert!(app.apply_undo_single(true));
+            inspect(&mut app.wb,100.);
+            app.wb.fixture_sheet_mut(1).set(0,1,Cell { value:Value::Number(0.17), formula:None });
+            inspect(&mut app.wb,170.);
+            let path = env.path(&format!("rate-{shadow}.xlsx"));
+            xlsx::save_atomic(&path,&app.wb).unwrap();
+            inspect(&mut xlsx::load(&path).unwrap(),170.);
+        }
+    }
+
+    #[test]
+    fn import_preserves_the_source_name_scope_and_destination_rate() {
+        use crate::test_env::{FixtureSheets, TestEnv};
+        use sheetcore::{Cell, Value, xlsx, formula::recalc_all_force};
+        let env = TestEnv::new("m3-names-import");
+        env.sc("SC_AUTO_SHARE", "0");
+        for clash in [true,false] {
+            let mut app = crate::SheetApp::new_with_context(&egui::Context::default(),None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.app.autosave = false;
+            app.doc.collab.auto_share = false;
+            app.wb.fixture_sheet_mut(0).name = "Foreign".into();
+            if clash {
+                app.wb.names.push(("Factor_Tax".into(),None,"90".into()));
+                app.wb.names_dirty = true;
+                app.wb.fixture_sheet_mut(0).set(0,0,Cell { value:Value::Empty,formula:Some("=Factor_Tax+1".into()) });
+            }
+            let mut w = Workbook::new_blank();
+            w.fixture_sheet_mut(0).name = "Foreign".into();
+            w.names.push(("Factor_Tax".into(),None,"10".into()));
+            w.names.push(("Local_Tax".into(),Some(0),"Foreign!$C$1".into()));
+            w.names_dirty = true;
+            w.fixture_sheet_mut(0).set(0,2,Cell { value:Value::Number(12.),formula:None });
+            for (j,name) in ["Factor_Tax","Local_Tax"].into_iter().enumerate() {
+                w.fixture_sheet_mut(0).set(0,j as u32,Cell { value:Value::Empty,formula:Some(format!("={name}+1").into()) });
+            }
+            recalc_all_force(&mut w);
+            finish_import_workbook(&mut *app,w);
+            assert_eq!(app.wb.sheets.len(),2,"{}",app.status);
+            recalc_all_force(&mut app.wb);
+            let path = env.path(&format!("import-{clash}.xlsx"));
+            xlsx::save_atomic(&path,&app.wb).unwrap();
+            let mut back = xlsx::load(&path).unwrap();
+            recalc_all_force(&mut back);
+            for w in [&app.wb,&back] {
+                if clash { assert_eq!(w.sheet(0).value(0,0),Value::Number(91.)); }
+                assert_eq!(w.sheet(1).value(0,0),Value::Number(11.));
+                assert_eq!(w.sheet(1).value(0,1),Value::Number(13.));
+            }
+        }
+    }
+
+    #[test]
+    fn import_checks_receipt_completeness_structure_and_pivot_before_append() {
+        use crate::test_env::{FixtureSheets, TestEnv};
+        use sheetcore::{Cell, Value, xlsx};
+        let env = TestEnv::new("m3-import-check");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut app = crate::SheetApp::new_with_context(&ctx,None);
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        app.app.autosave = false;
+        app.doc.collab.auto_share = false;
+        let mut w = Workbook::new_blank();
+        w.fixture_sheet_mut(0).name = "Orig".into();
+        w.fixture_sheet_mut(0).set(0,0,Cell { value:Value::text("check20"),formula:None });
+        let path = env.path("normal.xlsx");
+        xlsx::save_atomic(&path,&w).unwrap();
+        let mut incomplete = w.clone();
+        incomplete.load_incomplete = true;
+        finish_import_workbook(&mut *app,incomplete);
+        assert!(app.status.contains("完整"),"{}",app.status);
+        assert_eq!(app.wb.sheets.len(),1);
+        let mut wb = w.clone();
+        let model = sheetcore::pivot_engine::PivotTableModel::new(
+                "PivotTable1".into(),
+                "Orig".into(),
+                Some(wb.sheet(0).identity),
+                0,
+                (0, 0),
+                sheetcore::pivot_multi::PivotSpec2 {
+                    source: (0, 0, 5, 2),
+                    rows: vec![sheetcore::pivot_multi::AxisField::plain(0)],
+                    cols: Vec::new(),
+                    values: vec![sheetcore::pivot_multi::ValueField {
+                        col: 1,
+                        agg: sheetcore::pivot::Agg::Sum,
+                        label: None,
+                        show_as: sheetcore::pivot_multi::ShowAs::Normal,
+                        base: None,
+                    }],
+                    filters: Vec::new(),
+                    layout: sheetcore::pivot_multi::PivotLayout::default(),
+                },
+            );
+        wb.pivots.push(model);
+        finish_import_workbook(&mut *app,wb);
+        assert!(app.status.contains("透视"),"{}",app.status);
+        assert_eq!(app.wb.sheets.len(),1);
+        let lock = sheetcore::protection::WorkbookProtection { lock_structure:true,..Default::default() };
+        app.wb.protection = Some(lock.clone());
+        start_import_workbook(&mut *app,path.clone());
+        assert!(app.tasks.import_wb_rx.is_none());
+        assert_eq!(app.wb.sheets.len(),1);
+        app.wb.protection = None;
+        start_import_workbook(&mut *app,path);
+        assert!(app.tasks.import_wb_rx.is_some());
+        app.wb.protection = Some(lock);
+        let start = std::time::Instant::now();
+        while app.tasks.import_wb_rx.is_some() {
+            poll_bg_import_and_macro(&mut *app,&ctx);
+            crate::open_formula_tests::recalc_receipts::wait_step(start);
+        }
+        assert_eq!(app.wb.sheets.len(),1);
+        assert!(app.status.contains("结构"));
+        assert!(!app.undo.can_undo());
+        app.wb.protection = None;
+        finish_import_workbook(&mut *app,w);
+        assert_eq!(app.wb.sheets.len(),2);
+        assert_eq!(app.wb.sheet(1).value(0,0),Value::text("check20"));
+    }
 
     fn imported_sibling_order(room: bool, reverse: bool) {
         use crate::test_env::{FixtureSheets, TestEnv};

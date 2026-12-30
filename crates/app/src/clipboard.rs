@@ -1001,6 +1001,18 @@ impl SheetApp {
             .is_some_and(|(doc, _)| doc != self.doc_uid)
     }
 
+
+
+    fn computed_image_conflict(&self) -> Option<&'static str> {
+        if !self.is_cross_doc_clip() || self.wb.cell_image_catalog.is_empty() && self.wb.cell_images.is_empty() { return None; }
+        let range = self.clipboard.clip.as_ref()?.deferred.as_ref()?;
+        ((sheetcore::cell_images::conflicting_assets(&self.wb.cell_images,range.cell_images())
+            || range.cell_images().keys().any(|id| self.wb.cell_image_catalog.contains(id)
+                && !self.wb.cell_images.contains_key(id))) &&
+            sheetcore::cell_images::has_dynamic_dispimg_formulas(range.book()))
+            .then_some("来源含动态取得的格内图片编号，和目标图片冲突。未粘贴，请先更改来源编号或仅粘贴数值")
+    }
+
     pub(crate) fn cross_book_session_for_deferred(
         &self,
         range: &office_clipboard::delayed::Range,

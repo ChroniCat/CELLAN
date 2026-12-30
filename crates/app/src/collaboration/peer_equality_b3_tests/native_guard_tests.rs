@@ -79,7 +79,7 @@ fn full_overlay_disambiguates_removed_native_map_missing_field_and_wrong_package
 fn native_successor_denial_stashes_only_unsent_normal_cell_in_original_room() {
     use crate::net::NetEvent;
     use crate::test_env::FixtureSheets as _;
-    use sheetcore::sync::{Op, ValueWire, negotiate_with_current};
+    use sheetcore::sync::{Op, ValueWire};
 
     let env = TestEnv::new("vm05-legacy-successor");
     env.sc("SC_AUTO_SHARE", "0");
@@ -118,7 +118,7 @@ fn native_successor_denial_stashes_only_unsent_normal_cell_in_original_room() {
     post(&mut guest, NetEvent::Disconnected("断开".into()));
     post(&mut guest, NetEvent::Connected);
     assert!(!guest.doc.collab.room_lost && !guest.doc.collab.joined_doc);
-    let old = negotiate_with_current(13, 13);
+    let old = sheetcore::sync::negotiate_protocol(14, 13, 13, 13);
     guest.net.as_ref().unwrap().set_protocol_negotiation_for_test(Some(old));
     post(&mut guest, NetEvent::Welcome {
         room_id: format!("{room}-successor"), peers: vec![], delta_sync: false, clock: 8,
@@ -314,7 +314,7 @@ fn legacy_request(wb: &Workbook) -> std::sync::Arc<sheetcore::cell_shift_patch::
 #[test]
 fn legacy_host_replay_cannot_silently_discard_manual_results_or_stationary_declarations() {
     use crate::test_env::FixtureSheets as _;
-    use sheetcore::sync::{CellShiftPhase, negotiate_with_current};
+    use sheetcore::sync::CellShiftPhase;
     let env = TestEnv::new("vm05-g13-replay");
     env.sc("SC_AUTO_SHARE", "0");
     for (manual, declared) in [(false, false), (false, true), (true, false)] {
@@ -377,7 +377,7 @@ fn legacy_host_replay_cannot_silently_discard_manual_results_or_stationary_decla
         g.net
             .as_ref()
             .unwrap()
-            .set_protocol_negotiation_for_test(Some(negotiate_with_current(13, 12)));
+            .set_protocol_negotiation_for_test(Some(sheetcore::sync::negotiate_protocol(14, 13, 13, 12)));
         let before = (
             g.undo.depth(),
             g.doc_gen,

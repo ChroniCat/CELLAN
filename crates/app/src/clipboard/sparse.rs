@@ -557,6 +557,11 @@ impl SheetApp {
             .with(|slot| slot.take())
             .unwrap_or_else(|| TransferOpKind::for_paste(clip_cut, values_only, false));
         let policy = CellTransferPolicy::for_op(op);
+        if policy.writes_cells() && !policy.evaluates_formulas_to_values()
+            && let Some(reason) = self.computed_image_conflict() {
+            self.status = reason.into();
+            return;
+        }
         let plan = CellTransferPlan::new(
             policy,
             Some(clip_sheet),
@@ -778,7 +783,11 @@ impl SheetApp {
                 && !policy.evaluates_formulas_to_values()
                 && self.is_cross_doc_clip()
                 && !range.cell_images().is_empty();
-            let room_original = self.room_paste_original(native.changed() || room_columns || carries_cell_images || array_edit.is_some());
+            let needs_receipt = native.changed() || room_columns || carries_cell_images || array_edit.is_some();
+            let maybe_linked = self.is_cross_doc_clip() && !policy.clears_source()
+                && ((policy.writes_cells() && !policy.evaluates_formulas_to_values() && range.book().sheet(0).has_formulas())
+                    || carry_cf || carry_dv);
+            let room_original = self.room_paste_original(needs_receipt || maybe_linked);
             let before_sheet = self.wb.sheet(si).clone();
             if let Some(edit) = &merge_edit {
                 if edit.apply(&mut self.wb.sheets, true).is_none() {
@@ -807,7 +816,7 @@ impl SheetApp {
             };
             let before_links = self.wb.capture_external_links();
             let was_shared_links = self.only_shared_cell_edits();
-            let mut cross_book = (policy.writes_cells() && !policy.evaluates_formulas_to_values())
+            let mut cross_book = ((policy.writes_cells() && !policy.evaluates_formulas_to_values()) || carry_cf || carry_dv)
                 .then(|| self.cross_book_session_for_deferred(&range))
                 .flatten();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
@@ -1012,20 +1021,18 @@ impl SheetApp {
                 );
             }
             if carry_cf {
-                self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
-            if let Some(original) = room_original {
+            if let Some(original) = room_original.filter(|_| needs_receipt
+                || cross_book.as_ref().is_some_and(|cb| cb.has_staged_links())) {
                 if let Some(cb) = cross_book.as_ref() {
                     let _ = self.stage_cross_book_cell_images(cb);
                 }
-                let submitted = self.submit_room_paste(original, false, false);
-                if submitted && let Some(cb) = cross_book {
-                    self.commit_cross_book_links(cb, before_links, was_shared_links);
-                }
+                self.submit_room_paste_with_sources(original, false, None, [], cross_book);
                 return;
             }
             let img_stage = cross_book
@@ -1168,7 +1175,7 @@ impl SheetApp {
             let mut style_map: HashMap<u16, u16> = HashMap::new();
             let before_links = self.wb.capture_external_links();
             let was_shared_links = self.only_shared_cell_edits();
-            let mut cross_book = (policy.writes_cells() && !policy.evaluates_formulas_to_values())
+            let mut cross_book = ((policy.writes_cells() && !policy.evaluates_formulas_to_values()) || carry_cf || carry_dv)
                 .then(|| self.cross_book_session_for_deferred(&range))
                 .flatten();
             let mut fill_cache = sheetcore::refs::FillFormulas::default();
@@ -1228,10 +1235,10 @@ impl SheetApp {
                     h, w, h, w, &notes, &threads, None);
             }
             if carry_cf {
-                self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
             }
             self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             let img_stage = cross_book
@@ -1462,9 +1469,11 @@ impl SheetApp {
             && !policy.evaluates_formulas_to_values()
             && self.is_cross_doc_clip()
             && !range.cell_images().is_empty();
-        let room_original = self.room_paste_original(
-            native.changed() || clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed,
-        );
+        let needs_receipt = native.changed() || clip_cut || carry_cf || carry_dv || carries_runs || carries_cell_images || arrays_changed;
+        let maybe_linked = self.is_cross_doc_clip() && !policy.clears_source()
+            && ((policy.writes_cells() && !policy.evaluates_formulas_to_values() && range.book().sheet(0).has_formulas())
+                || carry_cf || carry_dv);
+        let room_original = self.room_paste_original(needs_receipt || maybe_linked);
         let merge_changes = if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
                 self.status = "粘贴区域中的合并单元格相互冲突".into();
@@ -1544,9 +1553,8 @@ impl SheetApp {
 
         let before_links = self.wb.capture_external_links();
         let was_shared_links = self.only_shared_cell_edits();
-        let mut cross_book = (policy.writes_cells()
-            && !policy.evaluates_formulas_to_values()
-            && movement.is_none())
+        let mut cross_book = (((policy.writes_cells() && !policy.evaluates_formulas_to_values())
+            || carry_cf || carry_dv) && movement.is_none())
             .then(|| self.cross_book_session_for_deferred(&range))
             .flatten();
         let mut fill_cache = sheetcore::refs::FillFormulas::default();
@@ -1613,10 +1621,10 @@ impl SheetApp {
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
         if carry_cf {
-            self.paste_rules_with_plan(&plan, &mut move_refs);
+            self.paste_rules_with_plan(&plan, &mut move_refs, cross_book.as_mut());
         }
         if carry_dv {
-            self.paste_validations_with_plan(&plan, movement.as_ref(), &mut move_refs);
+            self.paste_validations_with_plan(&plan, movement.as_ref(), &mut move_refs, cross_book.as_mut());
         }
         let mut deferred_note_edit = if policy.writes_comments() {
             let (cn, ct, cut_rows) = if let Some(clip) = self.clipboard.clip.as_ref() {
@@ -1647,7 +1655,8 @@ impl SheetApp {
             deferred_note_edit.vm.extend(native.new_bindings());
         }
         self.install_paste_arrays(si, array_plan, &spills, &mut move_refs);
-        if let Some(original) = room_original {
+        if let Some(original) = room_original.filter(|_| needs_receipt
+            || cross_book.as_ref().is_some_and(|cb| cb.has_staged_links())) {
             if let Some(cb) = cross_book.as_ref() {
                 let _ = self.stage_cross_book_cell_images(cb);
             }
@@ -1656,11 +1665,8 @@ impl SheetApp {
                     m.to_external_ref_change(),
                 )
             });
-            let submitted = self.submit_room_paste_to_cells(original, clip_cut, false, None, target_coord_set);
+            self.submit_room_paste_with_sources(original, clip_cut, None, target_coord_set, cross_book);
             self.doc.collab.shift_intro.pending_room_move_range = None;
-            if submitted && let Some(cb) = cross_book {
-                self.commit_cross_book_links(cb, before_links, was_shared_links);
-            }
             return;
         }
         let label = if cut_keys.is_some() {
@@ -1695,7 +1701,7 @@ impl SheetApp {
                     .and_then(|cb| self.stage_cross_book_cell_images(cb))
             })
             .flatten();
-        if !deltas.is_empty() && let Some(cb) = cross_book {
+        if (!deltas.is_empty() || carry_cf || carry_dv) && let Some(cb) = cross_book {
             self.commit_cross_book_links(cb, before_links, was_shared_links);
         }
         let paste_delegated_eligible = self.tasks.saving.is_none()
@@ -2072,7 +2078,9 @@ impl SheetApp {
         let Ok(array_edit) = self.paste_array_edit(si, &[], &req.content_rects) else {
             return true;
         };
-        let room_original = self.room_paste_original(change_runs || array_edit.is_some());
+        let room_original = self.room_paste_original(change_runs || array_edit.is_some()
+            || (in_room && !policy.evaluates_formulas_to_values()
+                && block.cells.iter().any(|c| c.r1c1_formula.as_ref().is_some_and(|f| f.contains('[')))));
         let before_cow = (use_cow || array_edit.is_some()).then(|| self.wb.sheet(si).clone());
         if let Some(edit) = &merge_edit {
             let Some(changes) = edit.apply(&mut self.wb.sheets, true) else {
@@ -2270,10 +2278,7 @@ impl SheetApp {
             self.wb.apply_array_edits(std::slice::from_ref(edit));
         }
         if let Some(original) = room_original {
-            let submitted = self.submit_room_paste(original, false, false);
-            if submitted && let Some(cb) = xmlss_links {
-                self.commit_cross_book_links(cb, before_links, was_shared_links);
-            }
+            self.submit_room_paste_with_sources(original, false, None, [], xmlss_links);
             return true;
         }
         self.editor.last_paste = None;

@@ -219,6 +219,10 @@ pub fn referenced_ids(formula: &str, row: u32, col: u32, ids: &mut HashSet<Strin
 /// uses these IDs to copy only the photos belonging to its output sheets.
 pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
     let (mut ids, mut calc) = (HashSet::new(), None);
+    // A surviving name is callable even before any cell refers to it.
+    for (_, _, formula) in &book.names {
+        referenced_ids(formula, 0, 0, &mut ids);
+    }
     for si in 0..book.sheets.len() {
         collect_sheet_image_ids(book, si, &mut calc, &mut ids);
     }
@@ -227,9 +231,17 @@ pub fn formula_image_ids(book: &Workbook) -> HashSet<String> {
 
 /// Embedded image IDs that the formulas of one sheet reference.
 pub fn sheet_image_ids(book: &Workbook, si: usize) -> HashSet<String> {
+    sheet_image_dependencies(book,si).0
+}
+
+pub fn sheet_image_dependencies(book: &Workbook, si: usize) -> (HashSet<String>,bool) {
     let mut ids = HashSet::new();
-    collect_sheet_image_ids(book, si, &mut None, &mut ids);
-    ids
+    let computed = collect_sheet_image_ids(book,si,&mut None,&mut ids);
+    (ids,computed)
+}
+
+pub fn conflicting_assets(current: &Assets, incoming: &Assets) -> bool {
+    incoming.iter().any(|(id,asset)| current.get(id).is_some_and(|other| other != asset))
 }
 
 /// Returns `true` when any formula in any sheet (or defined name) calls `DISPIMG`
@@ -397,6 +409,12 @@ pub fn rewrite_formula_image_ids(formula: &str, remap: &HashMap<String, String>)
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
+                    let mut wrapped = 0usize;
+                    while bytes.get(j) == Some(&b'(') {
+                        wrapped += 1;
+                        j += 1;
+                        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) { j += 1; }
+                    }
                     if bytes.get(j) == Some(&b'"') {
                         let lit_start = j;
                         j += 1;
@@ -429,7 +447,12 @@ pub fn rewrite_formula_image_ids(formula: &str, remap: &HashMap<String, String>)
                             while after < bytes.len() && bytes[after].is_ascii_whitespace() {
                                 after += 1;
                             }
-                            if matches!(bytes.get(after), Some(b',' | b')'))
+                            while wrapped != 0 && bytes.get(after) == Some(&b')') {
+                                after += 1;
+                                wrapped -= 1;
+                                while bytes.get(after).is_some_and(u8::is_ascii_whitespace) { after += 1; }
+                            }
+                            if wrapped == 0 && matches!(bytes.get(after), Some(b',' | b')' | b';'))
                                 && let Some(new_id) = remap.get(&decoded)
                             {
                                 replacements
@@ -579,7 +602,7 @@ fn collect_sheet_image_ids<'a>(
     si: usize,
     calc: &mut Option<Calc<'a>>,
     ids: &mut HashSet<String>,
-) {
+) -> bool {
     let mut computed = false;
     for (loc, cell) in book.sheets[si].formula_cells() {
         if let Some(fr) = cell.formula_ref()
@@ -601,6 +624,7 @@ fn collect_sheet_image_ids<'a>(
             }
         }
     }
+    computed
 }
 
 pub(crate) fn used_assets(book: &Workbook) -> Assets {

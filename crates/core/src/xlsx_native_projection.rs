@@ -922,3 +922,54 @@ pub(super) fn assign<R: Read + Seek>(
     }
     Ok(map)
 }
+
+#[cfg(test)]
+mod merge_photo_owners {
+    use super::*;
+    use crate::merge_tables::{MergeMode,MergeOptions,MergeSource,execute_sources};
+    use crate::sheet_split::SplitControl;
+
+    #[test]
+    fn same_vm_in_different_books_keeps_each_photos_bytes_when_combined_and_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = [vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 213, 13, 2, 0, 0, 215, 0, 141, 194, 60, 40, 149, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130],vec![137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 8, 210, 13, 2, 0, 1, 166, 0, 210, 95, 76, 43, 24, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]];
+        let make = |i:usize| {
+            let path = dir.path().join(format!("book-{i}.xlsx"));
+            let mut w = Workbook::new_blank();
+            let k = CellRef::new(0,0);
+            let sh = &mut w.sheets[0];
+            sh.set(0,0,crate::Cell { value:Value::Error(ErrKind::Value),formula:None });
+            let id = next_handle().unwrap();
+            let bytes = Arc::new(png[i].clone());
+            sh.rich_vm.insert(k,id);
+            sh.native_images.insert(id,NativeImage {
+                fields:Fields{origin:0,text:None},digest:MediaDigest::of_arc(&bytes),
+                bytes,ext:"png",mime:"image/png",
+            });
+            crate::xlsx::save_atomic(&path,&w).unwrap();
+            crate::xlsx::load(&path).unwrap()
+        };
+        let sources = [make(0),make(1)];
+        let k=CellRef::new(0,0);
+        assert_eq!(sources[0].sheets[0].rich_vm.get(&k),Some(&1));
+        assert_eq!(sources[1].sheets[0].rich_vm.get(&k),Some(&1));
+        let refs: Vec<_> = sources.iter().enumerate().map(|(i,book)| MergeSource {
+            book_label:format!("b{i}"),book_stem:format!("b{i}"),book,sheet_index:0,is_current_book:false,
+        }).collect();
+        let result = execute_sources(&refs,sources[0].date_system,
+            &MergeOptions { mode:MergeMode::CombineAsSheets,..Default::default() },&SplitControl::default()).unwrap();
+        let mut joined = Workbook::new_blank();
+        joined.sheets = result.sheets;
+        joined.styles = result.styles;
+        let path = dir.path().join("joined.xlsx");
+        crate::xlsx::save_atomic(&path,&joined).unwrap();
+        let back = crate::xlsx::load(&path).unwrap();
+        let mut source = Source::open(&back).unwrap();
+        assert_eq!(back.sheets.len(),2);
+        for (i,sh) in back.sheets.iter().enumerate() {
+            let id = *sh.rich_vm.get(&k).unwrap();
+            let photo = source.load(id).unwrap();
+            assert_eq!(&*photo.bytes,&png[i]);
+        }
+    }
+}

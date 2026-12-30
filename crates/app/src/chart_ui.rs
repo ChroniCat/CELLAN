@@ -2340,32 +2340,22 @@ impl SheetApp {
         }
         let src_sheet_name = sh.name.clone();
         ch.qualify_unqualified_refs_with_sheet(&src_sheet_name);
-        self.clipboard.chart_clip_obj = Some(Box::new((src_sheet_name, ch)));
+        self.clipboard.chart_clip_obj = Some(Box::new((self.doc_uid, sh.identity(), src_sheet_name, ch, cut)));
         self.clipboard.pic_clip_obj = None;
         self.clipboard.tb_clip_objs.clear();
         self.clear_internal_clip();
-        if cut {
-            self.delete_chart_at(ci);
-            if self.net.is_none() || self.doc.collab.room_lost {
-                self.status = pick(
-                    "已剪切图表（Ctrl+V 可粘贴到任意工作表）",
-                    "Chart cut (Ctrl+V to paste on any worksheet)",
-                )
-                .into();
-            }
+        self.status = if cut {
+            pick("已选中待移动图表，请在本工作簿内粘贴。原图保留到移动成功",
+                "Paste in this workbook to move the chart. The original stays until then.")
         } else {
-            self.status = pick(
-                "已复制图表（Ctrl+V 可粘贴到任意工作表）",
-                "Chart copied (Ctrl+V to paste on any worksheet)",
-            )
-            .into();
-        }
+            pick("已复制图表，可在本工作簿内粘贴", "Chart copied for this workbook.")
+        }.into();
         true
     }
 
     /// 粘贴内部图表剪贴板到当前工作表（跨表粘贴自动落于当前选区并保留自由尺寸与数据源链接）。
     pub(crate) fn paste_chart_clipboard(&mut self) -> bool {
-        let Some((src_sheet_name, mut copy)) = self.clipboard.chart_clip_obj.as_deref().cloned() else {
+        let Some((uid, sid, src_sheet_name, mut copy, cut)) = self.clipboard.chart_clip_obj.as_deref().cloned() else {
             return false;
         };
         if !self.object_edit_allowed("粘贴图表") {
@@ -2378,11 +2368,17 @@ impl SheetApp {
             ));
             return true;
         }
-        let same_sheet = self
-            .wb
-            .sheet(self.sheet_idx)
-            .name
-            .eq_ignore_ascii_case(&src_sheet_name);
+        let Some(src) = self.wb.sheets.iter().position(|s| {
+            uid == self.doc_uid && s.identity() == sid && s.name == src_sheet_name
+        }) else {
+            self.set_status_warn(pick(
+                "图表仍引用原工作簿。请回到原表粘贴，或复制为图片后跨簿粘贴。",
+                "Chart data belongs to the original workbook. Return there, or copy as a picture.",
+            ));
+            return true;
+        };
+        let same_sheet = src == self.sheet_idx;
+        let origin = copy.uid;
         copy.uid = sheetcore::charts::ChartUid::next();
         copy.part.clear();
         copy.drawing.clear();
@@ -2417,6 +2413,28 @@ impl SheetApp {
         }
         if copy.placement.is_free() {
             copy.sync_free_anchor_span_on_sheet(self.wb.sheet(self.sheet_idx));
+        }
+        if cut {
+            let Some(ci) = self.wb.sheet(src).charts.iter().position(|ch| ch.uid == origin) else {
+                self.set_status_warn(pick("原图表已变动，请重新剪切", "Chart changed. Cut it again."));
+                return true;
+            };
+            if self.wb.sheet(src).is_hidden() {
+                self.set_status_warn(pick("原工作表已隐藏，请先取消隐藏", "Unhide the original sheet first."));
+                return true;
+            }
+            self.flush_chart_pending_undo();
+            let moved = if same_sheet {
+                self.mutate_chart_at(ci,"移动图表",|ch| {
+                    ch.anchor = copy.anchor;
+                    ch.placement = copy.placement;
+                    true
+                })
+            } else {
+                self.move_chart_from_sheet(src,ci,self.sheet_idx,(self.sheet_idx,self.sel.0,self.sel.1))
+            };
+            if moved { self.clipboard.chart_clip_obj = None; }
+            return true;
         }
         if self.insert_chart_in_memory(copy).is_some() {
             self.status = pick("已粘贴图表（可撤销）", "Chart pasted (Ctrl+Z to undo)").into();
@@ -8456,6 +8474,49 @@ mod tests {
     use crate::test_env::TestEnv;
     use sheetcore::{Cell, Value};
 
+    #[test]
+    fn chart_clipboard_does_not_rebind_to_a_same_named_sheet_in_another_document() {
+        use crate::test_env::FixtureSheets;
+        let env = TestEnv::new("m3-chart-source");
+        env.sc("SC_AUTO_SHARE","0");
+        for cut in [false,true] {
+            for destination in ["Report","Other"] {
+                let mut app = SheetApp::new_with_context(&egui::Context::default(),None);
+                app.workspace.show_start = false;
+                app.workspace.has_open_workbook = true;
+                app.app.autosave = false;
+                app.doc.collab.auto_share = false;
+                app.wb.fixture_sheet_mut(0).name = "Report".into();
+                seed_sales_sheet(&mut app);
+                app.wb.sheets.push(sheetcore::Sheet::new("Dashboard"));
+                let ch = build_smart_chart(app.wb.sheet(0),"Report",(0,0,4,2),"Sales",ChartKind::Column,false,Some(&app.wb.styles),app.wb.date_system);
+                let ci = app.insert_chart_in_memory(ch).unwrap();
+                let source = app.doc_uid;
+                assert!(app.copy_chart_at(ci,cut));
+                assert!(app.clipboard.chart_clip_obj.is_some());
+                app.open_new_tab_right_of(source);
+                assert_ne!(app.doc_uid,source);
+                app.wb.fixture_sheet_mut(0).name = destination.into();
+                app.wb.fixture_sheet_mut(0).set(1,1,Cell { value:Value::Number(-300.), formula:None });
+                assert!(app.paste_chart_clipboard());
+                assert!(app.wb.sheet(0).charts.is_empty(),"{}",app.status);
+                assert!(!app.undo.can_undo());
+                assert!(app.clipboard.chart_clip_obj.is_some());
+                app.switch_tab(0);
+                assert_eq!(app.doc_uid,source);
+                assert_eq!(app.wb.sheet(0).charts.len(),1);
+                app.switch_sheet_view(1);
+                assert!(app.paste_chart_clipboard());
+                assert_eq!(app.wb.sheet(1).charts.len(),1,"{}",app.status);
+                assert_eq!(app.wb.sheet(0).charts.len(),usize::from(!cut));
+                assert!(app.wb.sheet(1).charts[0].source_range.contains("Report"));
+                assert!(app.apply_undo_single(false));
+                assert_eq!(app.wb.sheet(0).charts.len(),1);
+                assert!(app.wb.sheet(1).charts.is_empty());
+            }
+        }
+    }
+
     fn seed_sales_sheet(app: &mut SheetApp) {
         let sh = app.wb.sheet_mut(0);
         let headers = ["月份", "营收", "利润率"];
@@ -11610,8 +11671,8 @@ mod tests {
         assert!(app.copy_chart_at(0, false));
         assert!(app.clipboard.chart_clip_obj.is_none(), "Unknown chart must not enter clipboard");
         app.clipboard.chart_clip_obj = Some(Box::new((
-            "Sheet1".into(),
-            Chart { kind: ChartKind::Unknown, ..Chart::default() },
+            app.doc_uid, app.wb.sheet(0).identity(), "Sheet1".into(),
+            Chart { kind: ChartKind::Unknown, ..Chart::default() }, false,
         )));
         assert!(app.paste_chart_clipboard());
         assert_eq!(app.wb.sheet(0).charts.len(), 1, "Unknown chart must not be pasted");

@@ -3930,6 +3930,7 @@ impl SheetApp {
             return;
         }
         let title = self.tab_title(self.workspace.active_tab);
+        self.app.backup_center.note_edit_revision(self.doc_uid, self.doc_gen);
         if self.app.backup_center.trigger_manual_backup(
             None,
             self.doc_uid,
@@ -4042,6 +4043,7 @@ impl SheetApp {
                 )
             {
                 let active_title = self.tab_title(self.workspace.active_tab);
+                self.app.backup_center.note_edit_revision(self.doc_uid, self.doc_gen);
                 candidates.push(backup_center::TimedBackupCandidate {
                     doc_uid: self.doc_uid,
                     title: active_title,
@@ -4059,6 +4061,7 @@ impl SheetApp {
                         &doc.state.collab,
                     )
                 {
+                    self.app.backup_center.note_edit_revision(doc.core.doc_uid, doc.core.doc_gen);
                     candidates.push(backup_center::TimedBackupCandidate {
                         doc_uid: doc.core.doc_uid,
                         title: doc.title.clone(),
@@ -4469,18 +4472,9 @@ impl SheetApp {
                     }
                 }
                 BackupHostEffect::DeleteCrashDraft { token } => {
-                    if let Some(pos) = self
-                        .app
-                        .recovery_orphans
-                        .iter()
-                        .position(|e| e.token == token)
+                    if self.app.recovery_orphans.iter().any(|e| e.token == token)
+                        && self.delete_orphan_drafts(Some(&token))
                     {
-                        self.app.recovery_scan.invalidate_inflight();
-                        let entry = self.app.recovery_orphans.remove(pos);
-                        recovery::remove_entry(&entry);
-                        if self.app.recovery_orphans.is_empty() {
-                            self.clear_notice_tag("recovery");
-                        }
                         self.app.backup_center.set_feedback("已删除指定的异常退出草稿", false);
                     }
                 }
@@ -4489,12 +4483,9 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("草稿列表已更新，请重新确认清空", true);
                         continue;
                     }
-                    self.app.recovery_scan.invalidate_inflight();
-                    for entry in self.app.recovery_orphans.drain(..) {
-                        recovery::remove_entry(&entry);
+                    if self.delete_orphan_drafts(None) {
+                        self.app.backup_center.set_feedback("已清空全部异常退出草稿", false);
                     }
-                    self.clear_notice_tag("recovery");
-                    self.app.backup_center.set_feedback("已清空全部异常退出草稿", false);
                 }
                 BackupHostEffect::RequestManualBackup { note } => {
                     self.trigger_manual_backup_now(note);
@@ -14516,6 +14507,7 @@ impl SheetApp {
                 wb_slimmer::WbSlimmerEvent::RequestPreSlimBackup => {
                     dlg.bind_pre_slim_source(self.backup_restore_version(), self.wb.path.as_deref());
                     let title = self.tab_title(self.workspace.active_tab);
+                    self.app.backup_center.note_edit_revision(self.doc_uid, self.doc_gen);
                     let _ = self.app.backup_center.trigger_pre_slim_backup(
                         Some(ctx),
                         self.doc_uid,
@@ -21561,6 +21553,7 @@ impl doc_io::DocIoHost for SheetApp {
         self.editor.edit_picked_books.get(name_lower)
     }
 
+    fn discard_source_links(&mut self, idx: usize) { self.discard_unsaved_source_links(idx); }
     fn remember_closing_picks(&mut self, idx: usize) {
         use doc_io::xlinks::PickedBook;
         let Some(TabSlot::Parked(source)) = self.workspace.tabs.get(idx) else { return; };

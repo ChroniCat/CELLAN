@@ -687,7 +687,9 @@ fn sync_open_sources(
     for li in 0..c.wb.links.len() {
         let Some(bf) = filters.get(li) else { continue };
         let link_idx = c.wb.links[li].index;
-        if only.is_some_and(|idx| idx != link_idx) {
+        if only.is_some_and(|idx| idx != link_idx)
+            || c.doc.collab.shift_intro.conditional_queue.iter().any(|q| q.stages_source(link_idx))
+        {
             continue;
         }
         let key = (uid, link_idx);

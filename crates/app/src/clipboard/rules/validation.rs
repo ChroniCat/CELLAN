@@ -20,6 +20,20 @@ struct CopiedValidation {
 }
 
 impl CopiedValidations {
+    pub(in crate::clipboard) fn bound(&self, owner: Option<&mut crate::clipboard::cross_book::CrossBookPasteSession>) -> Cow<'_,Self> {
+        let Some(owner) = owner else { return Cow::Borrowed(self); };
+        let mut out = self.clone();
+        for item in &mut out.0 {
+            let rule = &mut item.rule;
+            for f in [&mut rule.f1,&mut rule.f2] {
+                if f.contains('!') && !literal_list(rule.kind,f) {
+                    *f = owner.rewrite_deferred_qualifiers(f);
+                }
+            }
+        }
+        Cow::Owned(out)
+    }
+
     pub(crate) fn capture(
         sh: &Sheet,
         rect: Rect,

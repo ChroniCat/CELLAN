@@ -12,6 +12,27 @@ use std::time::Duration;
 /// Waits between attempts while another program holds the file.
 const BACKOFF_MS: [u64; 8] = [5, 10, 20, 40, 80, 100, 150, 200];
 
+/// Non-destructive preflight for a locally owned file before retiring a set.
+/// Returns false for a missing path, never unlinks anything. Recheck the
+/// actual deletion result: another process can change sharing after return.
+pub fn preflight_remove(path: &Path) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err(std::io::Error::new(ErrorKind::PermissionDenied, "文件只读或并非常规文件"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        OpenOptions::new().access_mode(DELETE).share_mode(1 | 4).open(path)?;
+    }
+    Ok(true)
+}
+
 /// Moves `from` over `to`. `from` must be closed and already flushed to disk.
 pub fn replace(from: &Path, to: &Path) -> Result<()> {
     // The standard rename also gets past readers that share delete access.

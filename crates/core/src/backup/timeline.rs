@@ -247,6 +247,37 @@ fn reclaim_idle_preparation(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// Consecutive saves can share a Windows clock tick. Reserve a strict order
+// before a success receipt is visible to the next save. Existing files keep
+// their on-disk time format. The counter is never held across I/O.
+fn capture_order(floor: u128) -> u128 {
+    static LAST: Mutex<u128> = Mutex::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = now.max(floor).max(last.saturating_add(1));
+    *last
+}
+
+/// Position of a completed save whose history copy can be written later.
+#[derive(Clone, Copy)]
+pub struct PostSaveOrder(u128);
+
+impl PostSaveOrder {
+    pub fn reserve() -> Self {
+        Self(capture_order(0))
+    }
+
+    pub fn capture(
+        self,
+        root: &Path,
+        target: &Path,
+        local: Option<(&Path, [u8; 32])>,
+        committed: Option<[u8; 32]>,
+    ) -> Result<()> {
+        capture_ordered(root, target, local, committed, MAX_VERSIONS, MAX_BYTES, false, Some(self))
+    }
+}
+
 /// Capture a newly saved version, sealing and hashing the same stream in one pass
 /// using `CLNHIST2` envelope encryption (1 DPAPI key wrap + ChaCha20 + HMAC-SHA256).
 pub fn capture(root: &Path, source: &Path) -> Result<()> {
@@ -384,6 +415,20 @@ fn capture_with_limits_and_source(
     budget: u64,
     check_existing: bool,
 ) -> Result<()> {
+    capture_ordered(root, logical_target, read_source, known_digest, count, budget, check_existing, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_ordered(
+    root: &Path,
+    logical_target: &Path,
+    read_source: Option<(&Path, [u8; 32])>,
+    known_digest: Option<[u8; 32]>,
+    count: usize,
+    budget: u64,
+    check_existing: bool,
+    post: Option<PostSaveOrder>,
+) -> Result<()> {
     ensure!(count > 0, "本地历史至少需保留一个版本");
     // Canonical Windows paths use the extended-length prefix, including on redirected profiles.
     let root = protect_directory_canonical(root)?;
@@ -398,10 +443,27 @@ fn capture_with_limits_and_source(
     // Never rotate on a name match alone. Read only this document's candidate
     // outside the global lock. On Windows keep it stable across the final check.
     // Only another document's rotation can evict the latest entry under our capture lock.
-    let latest = entries(&dir)?.into_iter().next().map(|(_, version)| version);
+    let history = entries(&dir)?;
+    let expected_post = post.and(known_digest.or_else(|| read_source.map(|(_, d)| d)))
+        .map(|d| crate::audit::hex_encode(&d));
+    let latest = if let Some(order) = post {
+        let later = history.partition_point(|(ts, _)| *ts > order.0);
+        ensure!(
+            expected_post.is_some(),
+            "无法核实该次保存的来源，已保留原有历史，请检查本地副本"
+        );
+        // The next save's synchronous pre-capture may have already
+        // archived these bytes. Only adjacent versions can subsume this
+        // post-capture. A deliberate A -> B -> A must keep the second A.
+        later.checked_sub(1).and_then(|i| history.get(i))
+            .filter(|(_, v)| Some(&v.sha256) == expected_post.as_ref())
+            .or_else(|| history.get(later))
+    } else {
+        history.first()
+    }.map(|(_, v)| v);
     let mut rebuild = false;
     let mut reuse = |expected: &str| -> Result<bool> {
-        let Some(previous) = latest.as_ref().filter(|v| !rebuild && v.sha256 == expected) else {
+        let Some(previous) = latest.filter(|v| !rebuild && v.sha256 == expected) else {
             return Ok(false);
         };
         let mut opts = OpenOptions::new();
@@ -429,12 +491,22 @@ fn capture_with_limits_and_source(
             return Err(error);
         }
         let _publish = exclusive_lock(&global_lock)?;
-        if entries(&dir)?.first().is_some_and(|(_, v)| v.path == previous.path) {
-            prune_after_capture(&root, &dir, &previous.path, count, budget)?;
+        let present = entries(&dir)?;
+        if let Some((_, head)) = present.first()
+            && (head.path == previous.path
+                || (post.is_some() && present.iter().any(|(_, v)| v.path == previous.path)))
+        {
+            prune_after_capture(&root, &dir, &head.path, count, budget)?;
             return Ok(true);
         }
         Ok(false)
     };
+
+    if let Some(expected) = expected_post.as_deref()
+        && reuse(expected)?
+    {
+        return Ok(());
+    }
 
     // A known digest avoids reading the workbook, not validating its archive.
     if check_existing && let Some(expected_bytes) = known_digest {
@@ -498,6 +570,10 @@ fn capture_with_limits_and_source(
         seal_stream_v2(&mut input, &dir, budget)?
     };
 
+    ensure!(
+        expected_post.as_ref().is_none_or(|expected| expected == &digest),
+        "保存目标或暂存副本已改变，未将其他版本误记为本次历史"
+    );
     if reuse(&digest)? {
         return Ok(());
     }
@@ -519,14 +595,22 @@ fn capture_with_limits_and_source(
     }
     let _publish = exclusive_lock(&global_lock)?;
     let previous = entries(&dir)?;
-    let newest = previous.first().map_or(0, |v| v.0 + 1);
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_micros()
-        .max(newest);
+    let ts = match post {
+        Some(_) if rebuild && previous.first().is_some_and(|(_, v)| {
+            latest.is_some_and(|broken| v.path == broken.path)
+        }) => capture_order(previous[0].0.saturating_add(1)),
+        Some(order) => {
+            ensure!(!previous.iter().any(|(ts, _)| *ts == order.0), "历史版本次序已变化，未覆盖其他版本");
+            order.0
+        }
+        None => capture_order(previous.first().map_or(0, |v| v.0.saturating_add(1))),
+    };
     let newest_file = dir.join(format!("{ts}-{digest}.clv"));
     tmp.persist_noclobber(&newest_file)?;
-    prune_after_capture(&root, &dir, &newest_file, count, budget)?;
+    // The job that finishes last need not be the latest save.
+    let protect = previous.first().filter(|(head, _)| *head > ts)
+        .map_or(&newest_file, |(_, v)| &v.path);
+    prune_after_capture(&root, &dir, protect, count, budget)?;
     if rebuild {
         bail!("历史版本已保留，原同内容版本损坏，已重建可读取的副本");
     }
@@ -1179,5 +1263,107 @@ mod m3_restore_points {
             assert_eq!(fs::read(&versions[0].path).unwrap(), opaque);
             assert_eq!(fs::read(&versions[1].path).unwrap(), older);
         }
+    }
+}
+
+#[cfg(test)]
+mod m3_delayed_history {
+    use super::*;
+
+    #[test]
+    fn queued_post_806_tracks_the_adjacent_preimage_and_preserves_the_ordered_revert() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("history");
+        let target = temp.path().join("report.xlsx");
+        let mut tasks = Vec::new();
+        fs::write(&target, b"0").unwrap();
+        for n in [1u8, 2, 1, 3, 4, 5, 6, 7, 8, 9, 0, 1] {
+            capture_existing(&root, &target).unwrap();
+            let data = [b'0' + n];
+            fs::write(&target, data).unwrap();
+            let digest: [u8; 32] = Sha256::digest(data).into();
+            let local = temp.path().join(format!("save-{}", tasks.len()));
+            fs::write(&local, data).unwrap();
+            tasks.push((PostSaveOrder::reserve(), local, digest));
+        }
+        for (order, local, digest) in tasks {
+            order
+                .capture(&root, &target, Some((&local, digest)), Some(digest))
+                .unwrap();
+        }
+        let mut actual = Vec::new();
+        for (i, v) in list(&root, &target).unwrap().iter().enumerate() {
+            let out = temp.path().join(format!("version-{i}"));
+            v.export_new(&out).unwrap();
+            actual.extend(fs::read(out).unwrap());
+        }
+        assert_eq!(&actual, b"1098765431");
+    }
+
+    #[test]
+    fn queued_post_806_rejects_a_different_reused_path_without_promoting_or_dropping_newer_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("history");
+        let path = temp.path().join("x.xlsx");
+        let old = PostSaveOrder::reserve();
+        let digest: [u8; 32] = Sha256::digest(b"A").into();
+        fs::write(&path, b"B").unwrap();
+        assert!(old.capture(&root, &path, None, None).is_err());
+        assert!(list(&root, &path).unwrap().is_empty());
+        capture_existing(&root, &path).unwrap();
+        let latest = list(&root, &path).unwrap()[0].id().to_string();
+        assert!(old.capture(&root, &path, None, Some(digest)).is_err());
+        assert!(old.capture(&root, &path, None, None).is_err());
+        let actual = list(&root, &path).unwrap();
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].id(), latest);
+        let retained = temp.path().join("prior.tmp");
+        fs::write(&retained, b"A").unwrap();
+        old.capture(&root, &path, Some((&retained, digest)), Some(digest))
+            .unwrap();
+        let actual = list(&root, &path).unwrap();
+        assert_eq!(actual.len(), 2);
+        assert_eq!(actual[0].id(), latest);
+        actual[1].export_new(&temp.path().join("one")).unwrap();
+        assert_eq!(fs::read(temp.path().join("one")).unwrap(), b"A");
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn o15_806_repair_an_unreadable_adjacent_preimage_without_superseding_a_later_save() {
+    for later in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ledger.xlsx");
+        let retained = dir.path().join("prior.bin");
+        let root = dir.path().join("history");
+        let digest: [u8; 32] = Sha256::digest(b"1").into();
+        let pending = PostSaveOrder::reserve();
+        fs::write(&file, b"1").unwrap();
+        fs::write(&retained, b"1").unwrap();
+        capture_existing(&root, &file).unwrap();
+        let bad = list(&root, &file).unwrap().remove(0);
+        if later {
+            fs::write(&file, b"2").unwrap();
+            capture_existing(&root, &file).unwrap();
+        }
+        fs::write(&bad.path, b"").unwrap();
+        let report = pending
+            .capture(&root, &file, Some((&retained, digest)), Some(digest))
+            .unwrap_err();
+        assert!(format!("{report:#}").contains("已重建"));
+        let history = list(&root, &file).unwrap();
+        let check = dir.path().join("head");
+        history[0].export_new(&check).unwrap();
+        assert_eq!(fs::read(check).unwrap(), if later { b"2" } else { b"1" });
+        assert!(bad.path.exists());
+        let healthy = history
+            .iter()
+            .filter(|v| v.path != bad.path && v.sha256 == bad.sha256)
+            .collect::<Vec<_>>();
+        assert_eq!(healthy.len(), 1);
+        let restored = dir.path().join("prior");
+        healthy[0].export_new(&restored).unwrap();
+        assert_eq!(fs::read(restored).unwrap(), b"1");
     }
 }

@@ -173,6 +173,7 @@ pub(crate) trait DocIoHost {
     ) -> Option<(Option<(usize, u32, u32)>, Option<(usize, u32, u32)>)>;
     fn edit_picked_book(&self, name_lower: &str) -> Option<&xlinks::PickedBook>;
     fn remember_closing_picks(&mut self, idx: usize);
+    fn discard_source_links(&mut self, _idx: usize) {}
     fn wiz_pick_active(&self) -> bool;
     fn fn_wizard_orig_doc_uid(&self) -> Option<u64>;
     fn clear_fn_wizard(&mut self);

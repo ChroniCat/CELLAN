@@ -1649,6 +1649,16 @@ pub struct DecodeContext {
 }
 
 pub(crate) fn clean_virtual_path(raw: &str) -> String {
+    let out = decode_virtual_path(raw);
+    // Extract leaf file name for standard Excel `[file.xls]Sheet!A1` reference syntax when path exists.
+    out.rsplit(['\\', '/'])
+        .next()
+        .filter(|leaf| !leaf.is_empty())
+        .unwrap_or(&out)
+        .to_string()
+}
+
+pub(crate) fn decode_virtual_path(raw: &str) -> String {
     // MS-XLS §2.5.277 VirtualPath: optional 0x01 prefix followed by encoded drive/path markers.
     let mut s = raw;
     if let Some(rest) = s.strip_prefix('\u{0001}') {
@@ -1671,12 +1681,7 @@ pub(crate) fn clean_virtual_path(raw: &str) -> String {
             _ => out.push(ch),
         }
     }
-    // Extract leaf file name for standard Excel `[file.xls]Sheet!A1` reference syntax when path exists.
-    out.rsplit(['\\', '/'])
-        .next()
-        .filter(|leaf| !leaf.is_empty())
-        .unwrap_or(&out)
-        .to_string()
+    out
 }
 
 pub(crate) fn is_same_sheet_supbook(body: &[u8]) -> bool {
@@ -1686,6 +1691,14 @@ pub(crate) fn is_same_sheet_supbook(body: &[u8]) -> bool {
 }
 
 pub fn parse_supbook(body: &[u8]) -> DecodedSupBook {
+    parse_supbook_using(body,clean_virtual_path)
+}
+
+pub(crate) fn parse_supbook_with_target(body: &[u8]) -> DecodedSupBook {
+    parse_supbook_using(body,decode_virtual_path)
+}
+
+fn parse_supbook_using(body: &[u8], decode:fn(&str) -> String) -> DecodedSupBook {
     if is_same_sheet_supbook(body) {
         return DecodedSupBook::SameSheet;
     }
@@ -1703,7 +1716,7 @@ pub fn parse_supbook(body: &[u8]) -> DecodedSupBook {
     let Some((raw_path, consumed)) = read_xl_unicode_string(body, 2) else {
         return DecodedSupBook::Unknown;
     };
-    let file = clean_virtual_path(&raw_path);
+    let file = decode(&raw_path);
     let mut pos = 2 + consumed;
     let mut sheets = Vec::with_capacity(usize::from(ctab).min(256));
     for _ in 0..ctab {
