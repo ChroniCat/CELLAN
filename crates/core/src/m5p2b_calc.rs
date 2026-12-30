@@ -41,6 +41,7 @@ fn m5p2b_48_alternating_visible_rows_do_not_rescan_all_style_pairs() {
                 assert_eq!(s.style_edits.rects().len(), 1);
             }
             let checks = work.get("style.neighbors");
+            eprintln!("#48 n={n} width={width} step={step} checks={checks}");
             assert!(
                 checks <= 2 * (n * n) as usize,
                 "width={width}, step={step}, n={n}, candidates={checks}"
@@ -80,6 +81,7 @@ fn m5p2b_393_sparse_criteria_skip_blank_spans_and_respect_cancellation() {
         });
         assert_eq!(out.rows, expected);
         let terms = work.get("advanced.terms");
+        eprintln!("#393 terms={terms}");
         assert!(terms <= 512, "inspected {terms} terms");
         if s.value(2048, 53) == Value::Empty {
             s.set(2048, 53, number(2.));
@@ -122,6 +124,7 @@ fn m5p2b_396_single_array_difference_and_replay_preserve_unrelated_arrays() {
         assert!(patch.apply(&mut host, true));
         assert_eq!(host.sheet(0).arrays, next.sheet(0).arrays);
         let comparisons = work.get("array.difference");
+        eprintln!("#396 n={n} comparisons={comparisons}");
         assert!(
             (1..=8 * n as usize).contains(&comparisons),
             "n={n} comparisons={comparisons}"
@@ -132,7 +135,7 @@ fn m5p2b_396_single_array_difference_and_replay_preserve_unrelated_arrays() {
 #[test]
 fn m5p2b_410_grouped_preview_shares_the_third_level_per_common_parent() {
     use crate::cascade_dv::{GroupedSourceSpec, build_tree_from_grouped};
-    for parents in [1u32, 20, 200] {
+    for parents in [200u32, 1, 20] {
         let mut w = Workbook::new_blank();
         let s = w.sheet_mut(0);
         for c in 0..parents {
@@ -167,6 +170,34 @@ fn m5p2b_410_grouped_preview_shares_the_third_level_per_common_parent() {
         }
         let snapshot = tree.clone();
         assert!(std::ptr::eq(first, snapshot.level3_for(0, 0)));
+        use crate::cascade_dv::{
+            CascadeApplyOptions, CascadeHelperPlacement, plan_cascade_validation,
+        };
+        let mut opts = CascadeApplyOptions {
+            target_sheet: 0,
+            range_l1: (1, 252, 10, 252),
+            range_l2: (1, 253, 10, 253),
+            range_l3: Some((1, 254, 10, 254)),
+            helper: CascadeHelperPlacement::NewHiddenSheet {
+                name: "choices".into(),
+            },
+            cascade_clear: true,
+            pill_style: true,
+            allow_blank: true,
+            show_dropdown: true,
+        };
+        let (result, _) = observe(Some(("cascade.options", 4096)), || {
+            plan_cascade_validation(&w, &tree, &opts)
+        });
+        assert!(result.err().is_some_and(|msg| msg.contains("128 MiB")));
+        assert_eq!(w.sheets.len(), 1);
+        if parents == 1 {
+            plan_cascade_validation(&w, &tree, &opts).unwrap();
+        }
+        opts.range_l3 = None;
+        observe(Some(("cascade.options", 4096)), || {
+            plan_cascade_validation(&w, &tree, &opts).unwrap()
+        });
     }
 }
 
@@ -186,6 +217,7 @@ fn m5p2b_435_filter_extension_skips_unrelated_merges_and_stops_at_pivots() {
         let (rect, work) = observe(None, || expand(&s, base, &[]));
         assert_eq!(rect, (0, 0, n - 1, 1));
         let checks = work.get("filter.merge");
+        eprintln!("#435 rows={n} checks={checks}");
         assert!(checks <= 4 * n as usize, "rows={n} checks={checks}");
         s.merges.push((n - 1, 0, n + 3, 0));
         assert_eq!(expand(&s, base, &[]), (0, 0, n + 3, 1));
@@ -213,7 +245,8 @@ fn m5p2b_439_styled_blank_search_preserves_the_first_hits_in_query_order() {
     assert!(query.matches_cell(&w, 0, 39999, 1));
     for order in [SearchOrder::RowMajor, SearchOrder::ColumnMajor] {
         for _ in 0..3 {
-            let hits = query.all_hits(&w, order);
+            let (hits, clipped) = query.scoped_hits_with_status(&w, order, &AtomicBool::new(false));
+            assert!(clipped);
             assert_eq!(hits.len(), CAP);
             for (i, h) in hits.iter().enumerate() {
                 let i = i as u32;
@@ -257,6 +290,7 @@ fn m5p2b_460_sequential_sheet_moves_are_bounded_and_reject_an_oversized_chain_ea
         };
         let (out, work) = observe(None, || plan_rename(&w, &ids, &mode));
         let visits = work.get("rename.candidates");
+        eprintln!("#460 sheets={n} candidates={visits}");
         if n > MAX_SHEET_TAB_OPS {
             assert!(out.is_err());
             assert_eq!(
@@ -320,6 +354,10 @@ fn m5p2b_477_text_and_collation_spans_survive_virtual_4gib_chunk_offsets() {
     for local in [1usize, 2, 31, 65536] {
         let expected = u32::MAX as usize - 1 + local;
         assert_eq!(virtual_base(keys[0].0, local), expected);
+        assert_eq!(
+            crate::collate::rebase_sort_span(u32::MAX as usize - 1, (local, keys[0].1)),
+            (expected, keys[0].1)
+        );
         assert_eq!(virtual_base(spans[0].0, local), expected);
     }
 }
@@ -352,6 +390,7 @@ fn m5p2b_1348_filtered_duplicate_removal_probes_only_sparse_rows() {
             assert_eq!(s.hidden_rows.contains(&25), filtered);
             if filtered {
                 let visited = work.get("dedup.positions");
+                eprintln!("#1348 cols={cols} positions={visited}");
                 assert!(
                     (6..=64).contains(&visited),
                     "{cols} columns, {visited} positions"
@@ -412,6 +451,7 @@ fn m5p2b_1369_position_dedup_keeps_offsets_without_scanning_gaps() {
             assert_eq!(out.sheets[0].value(n, col), Value::Number(7.));
             for work in [pwork, ework] {
                 let reads = work.get("merge.signature");
+                eprintln!("#1369 cols={} dedup={dedup} reads={reads}", col + 1);
                 if dedup {
                     assert!(
                         (n as usize..=4 * expected).contains(&reads),
@@ -423,4 +463,132 @@ fn m5p2b_1369_position_dedup_keeps_offsets_without_scanning_gaps() {
             }
         }
     }
+}
+
+#[test]
+fn m5p2b_439_exact_cap_is_complete_and_occupied_cells_never_consume_the_blank_limit() {
+    use crate::search::{
+        CompiledSearch, MAX_STYLED_BLANK_SEARCH_HITS as CAP, SearchOpts, SearchOrder,
+    };
+    let mut w = Workbook::new_blank();
+    let color = [1, 2, 3];
+    let mut style = w.styles.get(0).clone();
+    style.fill = Some(color);
+    let id = w.styles.intern(style);
+    let end = CAP as u32;
+    let opts = SearchOpts {
+        match_fill: Some(Some(color)),
+        skip_hidden: true,
+        ..Default::default()
+    };
+    let sheet = w.sheet_mut(0);
+    sheet.set_style_rect(0, 0, end + 2, 0, id);
+    sheet.set_style(103, 2, id);
+    sheet.set(70, 0, number(9.));
+    sheet.set(end + 2, 0, number(7.));
+    sheet.hidden_rows.insert(129);
+    sheet.hidden_cols.insert(2);
+    for extra in [false, true] {
+        if extra {
+            w.sheet_mut(0).set_style(99, 1, id);
+        }
+        let rects = [(100, 0, end + 2, 2), (0, 0, 255, 2), (50, 1, 200, 2)];
+        let q = CompiledSearch::new(&w, Some(0), &rects, "", &opts);
+        for order in [SearchOrder::RowMajor, SearchOrder::ColumnMajor] {
+            let (hits, clipped) = q.scoped_hits_with_status(&w, order, &AtomicBool::new(false));
+            assert_eq!(clipped, extra);
+            assert_eq!(hits.len(), CAP + 2);
+            assert!(hits.iter().all(|h| h.row != 129 && h.col != 2));
+            assert_eq!(hits.iter().filter(|h| h.row == 70).count(), 1);
+            assert_eq!(hits.last().unwrap().row, end + 2);
+            assert_eq!(
+                hits.iter().any(|h| h.col == 1),
+                extra && order == SearchOrder::RowMajor
+            );
+        }
+    }
+}
+
+#[test]
+fn m5p2b_393_criteria_with_blank_formula_still_require_a_matching_header() {
+    use crate::sort_filter::find_advanced_filter_matches;
+    let mut s = Sheet::new("S");
+    s.set(0, 0, label("ID"));
+    s.set(1, 0, number(1.));
+    s.set(
+        1000,
+        3,
+        Cell {
+            value: Value::Empty,
+            formula: Some("=A99".into()),
+        },
+    );
+    let err = find_advanced_filter_matches(
+        &s,
+        (0, 0, 1, 0),
+        Some((0, 3, 1000, 3)),
+        false,
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("D1"), "{err}");
+}
+
+#[test]
+fn m5p2b_435_vertical_bridges_stop_before_crossing_a_pivot() {
+    use crate::sort_filter::expanded_ordinary_autofilter_range as expand;
+    let mut s = Sheet::new("S");
+    s.set(2, 0, number(12.));
+    s.set(5, 1, number(4.));
+    s.set(10, 0, number(1.));
+    let base = (0, 0, 1, 1);
+    s.merges.extend([(5, 1, 9, 1), (2, 0, 5, 0)]);
+    assert_eq!(expand(&s, base, &[]), (0, 0, 10, 1));
+    assert_eq!(expand(&s, base, &[(7, 0, 7, 1)]), base);
+}
+
+#[test]
+fn m5p2b_1348_visible_dedup_preserves_hidden_notes_styles_and_shifted_formulas() {
+    use crate::data_tools::remove_duplicates_with_sample;
+    let mut s = Sheet::new("S");
+    s.set(0, 0, number(1.));
+    s.set(1, 0, number(1.));
+    s.set(2, 0, number(1.));
+    s.hidden_rows.insert(2);
+    s.set(3, 0, number(2.));
+    s.set(
+        3,
+        500,
+        Cell {
+            value: Value::Number(3.),
+            formula: Some("=A4+1".into()),
+        },
+    );
+    s.set_style(3, 501, 4);
+    s.set_style(2, 501, 8);
+    for (r, msg) in [(2, "hidden"), (3, "move")] {
+        s.notes.insert(
+            CellRef::new(r, 503),
+            crate::notes::Note {
+                r,
+                c: 503,
+                text: msg.into(),
+                author: "u".into(),
+            },
+        );
+    }
+    s.set_style(1, 502, 6);
+    let report = remove_duplicates_with_sample(&mut s, 0, (0, 0, 100, 510), &[0], false, 0);
+    assert!(report.removed_rows > 1);
+    assert_eq!(s.value(1, 0), Value::Number(2.));
+    assert_eq!(s.formula_of(1, 500), Some("=A2+1"));
+    assert_eq!(s.style_of(1, 501), 4);
+    assert_eq!(s.style_of(1, 502), 0);
+    assert_eq!(s.style_of(2, 501), 8);
+    assert_eq!(s.notes[&CellRef::new(2, 503)].text, "hidden");
+    assert_eq!(s.notes[&CellRef::new(1, 503)].text, "move");
+    assert!(!s.notes.contains_key(&CellRef::new(3, 503)));
+    assert_eq!(s.style_of(3, 501), 0);
+    assert_eq!(s.value(2, 0), Value::Number(1.));
 }
