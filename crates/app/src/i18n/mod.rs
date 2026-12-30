@@ -372,11 +372,20 @@ pub fn tr_status(raw: &str) -> String {
         "正在保存…" => return "Saving…".to_string(),
         "已保存并重新签名" => return "Saved & re-signed".to_string(),
         "原文件已同步保存" => return "Shared workbook saved".to_string(),
+        "主持人已保存已提交的内容，正在输入的内容还没有保存" => {
+            return "Host saved the committed edits; what you are typing is not saved yet".to_string();
+        }
+        "已请求主持人保存已提交的内容，正在输入的内容不会写入" => {
+            return "Asked the host to save the committed edits; what you are typing is not included".to_string();
+        }
         "主持人已保存共享工作簿" => return "Host saved shared workbook".to_string(),
         "已向主持人发送保存请求…" => return "Save request sent to host…".to_string(),
         "已退出局域网协作会话" => return "Left LAN collaboration session".to_string(),
         "已另存本地副本，正在重新加载原文件并加入协作…" => {
             return "Local copy saved; reloading original file to join collaboration…".to_string();
+        }
+        "结束当前输入后，将先撤销再自动保存" => {
+            return "Finish the current entry. The undo runs first, then the save".to_string();
         }
         "已取消保存" => return "Save cancelled".to_string(),
         "已取消打开" => return "Open cancelled".to_string(),

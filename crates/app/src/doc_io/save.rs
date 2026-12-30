@@ -206,6 +206,7 @@ pub(crate) fn receive_host_save_with_watermark(
     watermark_seq: Option<u64>,
 ) {
     let delegated = host.is_delegated_collab_client();
+    let uncommitted = host.has_uncommitted_save_input();
     let (c, _) = host.io_ref();
     let was_waiting = c
         .doc
@@ -451,7 +452,9 @@ pub(crate) fn receive_host_save_with_watermark(
         c.doc.collab.last_host_saved_hhmm = Some(crate::app_state::local_now_hhmm());
         if was_waiting {
             c.doc.collab.delegated_save_pending = None;
-            *c.status = if delegated {
+            *c.status = if uncommitted {
+                "主持人已保存已提交的内容，正在输入的内容还没有保存".into()
+            } else if delegated {
                 "原文件已同步保存".into()
             } else {
                 "主持人已保存共享工作簿".into()
@@ -610,10 +613,16 @@ pub(crate) fn request_host_save<H: DocIoHost>(host: &mut H) -> bool {
         return false;
     }
     host.guest_send_audit_attest_before_save();
+    let uncommitted = host.has_uncommitted_save_input();
     let (c, _) = host.io_mut();
     if let Some(net) = c.net.as_ref() {
         c.doc.collab.request_host_save(doc_uid, net);
-        *c.status = "已向主持人发送保存请求…".into();
+        *c.status = if uncommitted {
+            "已请求主持人保存已提交的内容，正在输入的内容不会写入"
+        } else {
+            "已向主持人发送保存请求…"
+        }
+        .into();
         return true;
     }
     false
@@ -895,10 +904,16 @@ pub(crate) fn save_committed<H: DocIoHost>(
     if !force_dialog && c.tasks.close_save_as_uid == Some(c.doc_uid) {
         return;
     }
-    if host.pivot_bg_running() {
+    let undo_first = host.undo_goes_before_save();
+    if undo_first || host.pivot_bg_running() {
         let uid = *host.io_mut().0.doc_uid;
         host.set_pivot_save_after_refresh(uid, force_dialog, certificate);
-        *host.io_mut().0.status = "正在刷新透视表，完成后将自动保存".into();
+        *host.io_mut().0.status = if host.pivot_bg_running() {
+            "正在刷新透视表，完成后将自动保存"
+        } else {
+            "结束当前输入后，将先撤销再自动保存"
+        }
+        .into();
         return;
     }
     let delegated = host.is_delegated_collab_client();
@@ -2993,10 +3008,7 @@ pub(crate) fn poll_save<H: DocIoHost>(host: &mut H) {
             doc.core.tasks.save_poll_deps = None;
         }
         if export_failed {
-            c.workspace.save_all_before_exit = false;
-            c.workspace.prompt_next_dirty_on_exit = false;
-            c.workspace.resume_exit_after_close_choice = false;
-            clear_aborted_close_copies(&mut c);
+            abort_exit(&mut c);
         }
         if let Some((banner, quiet_parked)) = parked_save_err {
             if quiet_parked {
@@ -3817,7 +3829,8 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
     .iter()
     .any(|key| std::env::var_os(key).is_some());
     let pivot_running = host.pivot_bg_running();
-    let pending_save = has_pending_save(host);
+    let pending_output = host.has_pending_file_output();
+    let pending_save = has_pending_save(host) || pending_output;
     let (c, _) = host.io_mut();
     let dirty = c.workspace.has_open_workbook
         && (c.wb.dirty
@@ -3836,6 +3849,13 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
         } else {
             c.workspace.prompt_next_dirty_on_exit = true;
             c.workspace.save_all_before_exit = true;
+            if pending_output {
+                *c.status = crate::i18n::pick(
+                    "正在写入导出文件或模板，完成后自动关闭",
+                    "Finishing an export or template. The window closes when it is done",
+                )
+                .into();
+            }
         }
         ctx.request_repaint();
     }
@@ -3859,6 +3879,22 @@ fn clear_aborted_close_copies(c: &mut super::DocIoCore<'_>) {
         if let TabSlot::Parked(doc) = tab {
             clear(&mut doc.core.tasks);
         }
+    }
+}
+
+fn abort_exit(c: &mut super::DocIoCore<'_>) {
+    c.workspace.save_all_before_exit = false;
+    c.workspace.prompt_next_dirty_on_exit = false;
+    c.workspace.resume_exit_after_close_choice = false;
+    clear_aborted_close_copies(c);
+}
+
+/// A file the user asked for could not be written. Stop a window exit that was waiting for it,
+/// so the reason stays readable.
+pub(crate) fn keep_window_open_after_failure(host: &mut impl DocIoHost) {
+    let (mut c, _) = host.io_mut();
+    if c.workspace.save_all_before_exit {
+        abort_exit(&mut c);
     }
 }
 
@@ -4011,6 +4047,10 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
     let save_all = host.io_mut().0.workspace.save_all_before_exit;
     if save_all {
         if has_pending_save(host) {
+            return;
+        }
+        if host.has_pending_file_output() {
+            ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
         // The user can begin a new composition while the previous save is in flight.

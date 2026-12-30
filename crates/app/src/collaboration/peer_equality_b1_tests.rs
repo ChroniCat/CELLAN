@@ -3117,3 +3117,127 @@ mod proof_receipt_tests {
         }
     }
 }
+
+/// Every visible text of one full frame.
+fn frame_texts(app: &mut SheetApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+    fn visit(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                egui::Rect::from_min_size(t.pos, t.galley.size()).center(),
+            )),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| visit(s, out)),
+            _ => {}
+        }
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800., 900.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ctx| eframe::App::update(app, ctx, &mut frame),
+    );
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|s| visit(&s.shape, &mut texts));
+    texts
+}
+
+#[test]
+fn m314x_host_save_hints_do_not_cover_what_the_guest_is_still_typing() {
+    let env = crate::test_env::TestEnv::new("m314x-guest-draft");
+    env.sc("SC_AUTO_SHARE", "0");
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+    for shared in [true, false] {
+        let path = env.path(&format!("ledger-{shared}.xlsx"));
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, cell_num(10.));
+        wb.sheets[0].set(1, 1, cell_num(2.));
+        sheetcore::xlsx::save_atomic(&path, &wb).unwrap();
+        let wb = sheetcore::xlsx::load(&path).unwrap();
+        let (mut host, mut guest, _) = connect_room(wb, "guest.xlsx", shared.then(|| path.clone()));
+        for a in [&mut host, &mut guest] {
+            a.app.autosave = false;
+            a.doc.collab.auto_share = false;
+            a.app.prefs.name_onboarded = true;
+        }
+        assert_eq!(guest.is_delegated_collab_client(), shared);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let pill = |g: &mut SheetApp, t: f64| {
+            frame_texts(g, &ctx, t, vec![]);
+            frame_texts(g, &ctx, t + 0.1, vec![]).into_iter().map(|x| x.0).collect::<Vec<_>>()
+        };
+        guest.sel = (0, 0);
+        guest.sel_end = (0, 0);
+        guest.begin_edit(Some("11".into()));
+        assert!(guest.commit_edit(None));
+        poll_until(&mut [&mut host, &mut guest], 8000, "A1 reaches the host", |p| {
+            p[0].wb.sheet(0).value(0, 0) == Value::Number(11.) && p[1].host_receipt_covers_workbook()
+        });
+        guest.sel = (1, 1);
+        guest.sel_end = (1, 1);
+        guest.begin_edit(Some("=3+4".into()));
+        assert!(guest.editing.is_some());
+        assert!(guest.request_host_save(), "{}", guest.status);
+        assert_eq!(guest.status, "已请求主持人保存已提交的内容，正在输入的内容不会写入");
+        poll_until(&mut [&mut host, &mut guest], 8000, "host saves", |p| {
+            p[1].doc.collab.delegated_save_pending.is_none() && !p[0].has_pending_save()
+        });
+        assert_eq!(guest.status, "主持人已保存已提交的内容，正在输入的内容还没有保存");
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        assert_eq!((disk.sheet(0).value(0, 0), disk.sheet(0).value(1, 1)), (Value::Number(11.), Value::Number(2.)));
+        assert_eq!(guest.editing.as_ref().unwrap().buf, "=3+4");
+        let texts = pill(&mut guest, 1.);
+        assert!(texts.iter().any(|t| t == "编辑中 · 仅保存已提交的内容"), "{shared}: {texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("已同步 · 主持人已保存")), "{shared}: {texts:?}");
+        // Committed: the ordinary hints are back and the next host save writes the value.
+        assert!(guest.commit_edit(None));
+        poll_until(&mut [&mut host, &mut guest], 8000, "B2 reaches the host", |p| {
+            p[0].wb.sheet(0).value(1, 1) == Value::Number(7.) && p[1].host_receipt_covers_workbook()
+        });
+        assert!(guest.request_host_save(), "{}", guest.status);
+        assert_eq!(guest.status, "已向主持人发送保存请求…");
+        poll_until(&mut [&mut host, &mut guest], 8000, "host saves again", |p| {
+            p[1].doc.collab.delegated_save_pending.is_none() && !p[0].has_pending_save()
+        });
+        assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).value(1, 1), Value::Number(7.));
+        let texts = pill(&mut guest, 2.);
+        assert!(!texts.iter().any(|t| t.contains("仅保存已提交")), "{shared}: {texts:?}");
+    }
+}
+
+#[test]
+fn m314x_disconnected_hint_never_claims_unsaved_edits_are_saved() {
+    let env = crate::test_env::TestEnv::new("m314x-room-lost");
+    env.sc("SC_AUTO_SHARE", "0");
+    crate::i18n::set_current_lang(crate::i18n::AppLang::ZhCn);
+    for dirty in [true, false] {
+        let mut app = make_app(Workbook::new_blank(), "Guest");
+        app.app.autosave = false;
+        app.app.prefs.autorecover = false;
+        app.app.prefs.name_onboarded = true;
+        app.wb.sheets[0].set(0, 0, cell_num(9.));
+        app.wb.dirty = dirty;
+        app.doc.collab.auto_share = false;
+        app.doc.collab.room_lost = true;
+        app.doc.collab.joined_doc = true;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        for i in 0..6 {
+            frame_texts(&mut app, &ctx, 1. + f64::from(i) * 0.1, vec![]);
+        }
+        let texts = frame_texts(&mut app, &ctx, 2., vec![]);
+        let at = texts.iter().find(|(t, p)| t.contains("断开") && p.y < 90.).unwrap_or_else(|| panic!("{texts:?}")).1;
+        frame_texts(&mut app, &ctx, 2.1, vec![egui::Event::PointerMoved(at)]);
+        for i in 0..15 {
+            frame_texts(&mut app, &ctx, 2.2 + f64::from(i) * 0.1, vec![]);
+        }
+        let hint: Vec<_> = frame_texts(&mut app, &ctx, 3.9, vec![]).into_iter().map(|t| t.0.replace('\n', "")).filter(|t| t.contains("协作连接已断开")).collect();
+        assert_eq!(hint.len(), 1, "{hint:?}");
+        assert!(!hint[0].contains("仅在本地保存"), "{hint:?}");
+        assert_eq!(hint[0].contains("还没有保存到文件"), dirty, "{hint:?}");
+    }
+}

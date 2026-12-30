@@ -2132,13 +2132,20 @@ impl GuestMediaState {
     /// belongs to a stale `conn_gen` / `req_id` or whether every target for `sha256` is already
     /// gone/hydrated from the live workbook. Returns `true` when handled/dropped cleanly (no
     /// retry burned, no `failed` entry inserted, no error banner shown).
+    ///
+    /// A `DISPIMG` whose bytes never arrived (`cell_image_missing`) keeps its save guard even while
+    /// no formula shows it, because undo can bring the formula back. While retries remain it also
+    /// stays queued, so the picture is there when the formula returns.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn drop_if_stale_or_unreferenced(
         &mut self,
         conn_gen: u64,
         req_id: u64,
         sha256: [u8; 32],
+        retryable: bool,
         part_needed: impl Fn(&str) -> bool,
         cell_image_needed: impl Fn(&str) -> bool,
+        cell_image_missing: impl Fn(&str) -> bool,
     ) -> bool {
         if conn_gen != self.conn_gen {
             return true;
@@ -2150,9 +2157,11 @@ impl GuestMediaState {
             return true;
         }
         item.parts.retain(|p| part_needed(p));
+        let will_retry = retryable && item.retries < GUEST_MEDIA_MAX_RETRIES;
         item.cell_images.retain(|ci| {
-            let keep = cell_image_needed(&ci.id);
-            if !keep && let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
+            let missing = cell_image_missing(&ci.id);
+            let keep = cell_image_needed(&ci.id) || (missing && will_retry);
+            if !missing && let Some(set) = self.unhydrated_remote_dispimg.as_deref_mut() {
                 set.remove(&ci.id);
             }
             keep
@@ -3005,7 +3014,9 @@ mod tests {
             9,
             late_req,
             sha_late,
+            false,
             |p| p == "xl/media/keep.png",
+            |_| false,
             |_| false,
         ));
         assert_eq!(sched.failed_count(), 0);

@@ -612,6 +612,7 @@ pub(crate) fn can_manual_restart_after_update(host: &impl DocIoHost) -> bool {
         && !host.has_pending_update_writes()
         && !host.pivot_bg_running()
         && !save::has_pending_save(host)
+        && !host.has_pending_file_output()
         && c.workspace.tab_close_confirm.is_none()
         && !c.workspace.save_all_before_exit
         && c.tasks.open_rx.is_none()
@@ -1978,12 +1979,84 @@ pub(crate) fn check_rename_collab(old_path: &Path, new_path: &Path) -> Result<()
     Ok(())
 }
 
+/// 重命名开始时绑定的磁盘文件。与主页重命名使用同一套文件标识。
+#[derive(Clone)]
+pub(crate) struct RenameSource {
+    path: PathBuf,
+    file: Arc<OnceLock<Option<same_file::Handle>>>,
+}
+
+impl std::fmt::Debug for RenameSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenameSource").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+impl RenameSource {
+    /// 未保存过的工作簿没有原文件，返回 `None`。共享盘在后台读取标识。
+    pub(crate) fn bind(host: &impl DocIoHost, ctx: &egui::Context, uid: u64) -> Option<Self> {
+        let path = saved_tab_path(host, uid)?;
+        let file = Arc::new(OnceLock::new());
+        if crate::session_lock::is_remote_network_share(&path) {
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            let (slot, old, wake) = (file.clone(), path.clone(), ctx.clone());
+            // 没能开始就保持未知，提交时要求重新发起。
+            let _ = recent::spawn_file_action(&BUSY, move || {
+                let _ = slot.set(recent_rename::identity(&old).ok());
+                wake.request_repaint();
+            });
+        } else {
+            let _ = file.set(recent_rename::identity(&path).ok());
+        }
+        Some(Self { path, file })
+    }
+
+    fn check(&self, host: &impl DocIoHost, uid: u64) -> Result<(), String> {
+        let Some(idx) = find_tab_by_uid(host, uid) else { return Err(recent_rename::changed()) };
+        let (c, _) = host.io_ref();
+        let wb = match &c.workspace.tabs[idx] {
+            TabSlot::Active => c.wb,
+            TabSlot::Parked(doc) => &doc.core.wb,
+        };
+        if wb.path.as_deref() != Some(self.path.as_path()) {
+            return Err(recent_rename::changed());
+        }
+        let bound = self.file.get().and_then(Option::as_ref);
+        if bound.is_some() && recent_rename::identity(&self.path).ok().as_ref() == bound {
+            return Ok(());
+        }
+        // 输入期间自动保存会换成新的文件。内容仍是本工作簿最后读取或写入的版本，就是同一份。
+        let own = sheetcore::xlsx::SaveTarget::prepare_deferred(wb, &self.path)
+            .ok()
+            .filter(|t| !t.is_deferred())
+            .and_then(|t| t.expected_digest());
+        let disk = own.and_then(|_| {
+            sheetcore::xlsx::SaveTarget::capture(&self.path).ok()?.expected_digest()
+        });
+        if own.is_some() && own == disk { Ok(()) } else { Err(recent_rename::changed()) }
+    }
+}
+
+/// 提交内联重命名。输入期间原路径换成了另一份文件时拒绝，不移动它，也不改绑工作簿。
+pub(crate) fn rename_bound_tab<H: DocIoHost>(
+    host: &mut H,
+    uid: u64,
+    raw_input: &str,
+    source: Option<&RenameSource>,
+) -> Result<TabRenameOutcome, String> {
+    if let Some(source) = source {
+        source.check(host, uid)?;
+    }
+    rename_tab_by_uid(host, uid, raw_input)
+}
+
 /// 等待后台核对的标签重命名。标签切换不影响它，提交前会重新核对标签状态与路径。
 #[derive(Clone)]
 struct RemoteRename {
     uid: u64,
     old_path: PathBuf,
     draft: String,
+    source: Option<RenameSource>,
     checked: Arc<OnceLock<Result<(), String>>>,
 }
 
@@ -2006,13 +2079,14 @@ pub(crate) fn start_remote_rename(
     ctx: &egui::Context,
     uid: u64,
     raw_input: &str,
+    source: Option<RenameSource>,
 ) -> Result<bool, String> {
     let Some(old_path) =
         saved_tab_path(host, uid).filter(|p| crate::session_lock::is_remote_network_share(p))
     else {
         return Ok(false);
     };
-    queue_remote_rename(host, ctx, uid, old_path, raw_input)
+    queue_remote_rename(host, ctx, uid, old_path, raw_input, source)
 }
 
 fn queue_remote_rename(
@@ -2021,6 +2095,7 @@ fn queue_remote_rename(
     uid: u64,
     old_path: PathBuf,
     raw_input: &str,
+    source: Option<RenameSource>,
 ) -> Result<bool, String> {
     can_rename_tab(host, uid)?;
     let name = resolve_saved_file_name(&old_path, raw_input).map_err(str::to_owned)?;
@@ -2035,7 +2110,7 @@ fn queue_remote_rename(
         let _ = slot.set(check_rename_collab(&old, &new_path));
         wake.request_repaint();
     })?;
-    let job = RemoteRename { uid, old_path, draft: raw_input.to_owned(), checked };
+    let job = RemoteRename { uid, old_path, draft: raw_input.to_owned(), source, checked };
     ctx.data_mut(|d| d.insert_temp(remote_rename_id(), job));
     Ok(true)
 }
@@ -2054,7 +2129,11 @@ pub(crate) fn poll_remote_rename(host: &mut impl DocIoHost, ctx: &egui::Context)
             )
             .into())
         }
-        Ok(()) => rename_tab(host, job.uid, &job.draft, true).map(|_| ()),
+        Ok(()) => job
+            .source
+            .as_ref()
+            .map_or(Ok(()), |source| source.check(host, job.uid))
+            .and_then(|()| rename_tab(host, job.uid, &job.draft, true).map(|_| ())),
     };
     if let Err(msg) = result {
         *host.io_mut().0.status = msg;
@@ -3217,7 +3296,7 @@ mod remote_rename_tests {
         app.wb.path = Some(old.clone());
         let uid = app.doc_uid;
         let run = |app: &mut crate::SheetApp, name: &str| {
-            assert_eq!(queue_remote_rename(&*app, &ctx, uid, old.clone(), name), Ok(true));
+            assert_eq!(queue_remote_rename(&*app, &ctx, uid, old.clone(), name, None), Ok(true));
             let end = Instant::now() + Duration::from_secs(10);
             while ctx.data(|d| d.get_temp::<RemoteRename>(remote_rename_id())).is_some() {
                 assert!(Instant::now() < end);

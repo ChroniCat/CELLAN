@@ -22,7 +22,7 @@ use crate::print::PdfFontPack;
 use crate::sheet_split::unique_file_stem;
 use crate::style::{Border, BorderSide, CellStyle, StyleTable};
 use crate::wps_data::text_cell;
-use crate::xlsx::SaveTarget;
+use crate::xlsx::{PublishedFile, SaveTarget, StagedVersion, TakeBack};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -725,6 +725,8 @@ pub fn run_batch(
                         elapsed_ms,
                     }
                 }
+                // 停止时有文件没有撤回，要告诉用户。
+                SingleOutcome::Completed(FileStatus::Skipped(reason)) => FileStatus::Skipped(reason),
                 _ => FileStatus::Skipped("已取消".into()),
             };
             ctl.finish_item(idx, status.clone());
@@ -994,7 +996,7 @@ enum ExportOutcome {
 }
 
 enum PublishOutcome {
-    Written(PathBuf),
+    Written(PublishedFile),
     Skipped(PathBuf),
 }
 
@@ -1042,6 +1044,7 @@ fn write_and_publish_atomic(
 
     match publish_staged_file(&staged_temp, target_dir, stem, ext, collision)? {
         PublishOutcome::Written(dest) => {
+            let dest = dest.into_path();
             staged_temp.disable_cleanup(true);
             Ok(ExportOutcome::Written(vec![dest]))
         }
@@ -1078,15 +1081,36 @@ fn remove_file_with_retry(path: &Path) -> bool {
 }
 
 /// 撤回已写入目标目录的文件。有文件被占用而删不掉时返回提示，由调用方告诉用户。
-fn rollback_published_files(published: &[PathBuf]) -> Option<String> {
-    let left: Vec<String> = published
-        .iter()
-        .filter(|path| !remove_file_with_retry(path))
-        .map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned())
-        .collect();
-    (!left.is_empty()).then(|| {
-        format!("以下已导出的文件被占用，未能撤回，请手动删除：{}", left.join("、"))
-    })
+///
+/// 只删除本次写出且之后没有变化的文件。同名位置上换入或改过的内容属于别人，原样保留。
+fn rollback_published_files(published: &[PublishedFile]) -> Option<String> {
+    let (mut busy, mut changed) = (Vec::new(), Vec::new());
+    for file in published {
+        let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
+        let left = loop {
+            match file.take_back() {
+                Ok(TakeBack::Removed) => break None,
+                Ok(TakeBack::Changed) => break Some(&mut changed),
+                Ok(TakeBack::Busy) => match waits.next() {
+                    Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    None => break Some(&mut busy),
+                },
+                Err(_) => break Some(&mut busy),
+            }
+        };
+        if let Some(left) = left {
+            let path = file.path();
+            left.push(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned());
+        }
+    }
+    let mut notes = Vec::new();
+    if !busy.is_empty() {
+        notes.push(format!("以下已导出的文件被占用，未能撤回，请手动删除：{}", busy.join("、")));
+    }
+    if !changed.is_empty() {
+        notes.push(format!("以下文件在导出后被其他程序更改，已保留：{}", changed.join("、")));
+    }
+    (!notes.is_empty()).then(|| notes.join("。"))
 }
 
 fn publish_staged_file(
@@ -1109,6 +1133,7 @@ fn publish_staged_file(
                 CollisionPolicy::AutoRename => continue,
             }
         }
+        let staged = StagedVersion::of(staged_path);
         let mut temp = tempfile::TempPath::try_from_path(staged_path.to_path_buf())
             .with_context(|| format!("准备提交暂存文件失败：{}", staged_path.display()))?;
         // 失败时保留 staged_path，供下一轮编号重试或由外层 `TempPath`/`TempDir` 统一清理。
@@ -1116,7 +1141,7 @@ fn publish_staged_file(
         let mut waits = [15u64, 25, 40, 60, 90, 120, 150].into_iter();
         loop {
             match temp.persist_noclobber(&dest) {
-                Ok(()) => return Ok(PublishOutcome::Written(dest)),
+                Ok(()) => return Ok(PublishOutcome::Written(staged.published(dest))),
                 Err(fail)
                     if fail.error.kind() == ErrorKind::AlreadyExists
                         || dest.try_exists().unwrap_or(false) =>
@@ -1302,7 +1327,7 @@ fn export_single_csv(
                 #[cfg(test)]
                 TEST_AFTER_CSV_PUBLISH.with(|hook| {
                     if let Some(cb) = hook.borrow_mut().as_mut() {
-                        cb(published.len() + 1, &dest, stage_dir.path());
+                        cb(published.len() + 1, dest.path(), stage_dir.path());
                     }
                 });
                 published.push(dest);
@@ -1322,7 +1347,7 @@ fn export_single_csv(
             "目标文件已存在（已跳过 {skipped_existing} 个）"
         )))
     } else {
-        Ok(ExportOutcome::Written(published))
+        Ok(ExportOutcome::Written(published.into_iter().map(PublishedFile::into_path).collect()))
     }
 }
 
@@ -2292,11 +2317,77 @@ mod tests {
         std::fs::write(&free, "1").unwrap();
         std::fs::write(&locked, "2").unwrap();
         let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&locked).unwrap();
-        let note = rollback_published_files(&[free.clone(), locked.clone()]).unwrap();
+        let own = |p: &PathBuf| StagedVersion::of(p).published(p.clone());
+        let note = rollback_published_files(&[own(&free), own(&locked)]).unwrap();
         assert!(note.contains("b.csv") && !note.contains("a.csv"), "{note}");
         assert!(!free.exists());
         drop(hold);
-        assert_eq!(rollback_published_files(&[locked]), None);
+        assert_eq!(rollback_published_files(&[own(&locked)]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn m314x_split_export_cancel_keeps_a_file_someone_else_put_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.xlsx");
+        let mut wb = Workbook::new_blank();
+        wb.sheets[0].set(0, 0, crate::model::Cell { value: crate::model::Value::Number(1.), formula: None });
+        let mut second = wb.sheets[0].clone();
+        second.name = "Second".into();
+        second.identity = crate::Sheet::new("x").identity;
+        wb.sheets.push(second);
+        crate::xlsx::save_atomic(&src, &wb).unwrap();
+        // replace: another file moved over the name. rewrite: new contents of the same size with
+        // the old write time. none: nobody touched it, so cancelling leaves nothing behind.
+        for mode in ["replace", "rewrite", "none"] {
+            let out = dir.path().join(mode);
+            let options = ConvertOptions {
+                format: ConvertFormat::Csv,
+                output_dir: out.clone(),
+                csv_scope: CsvSheetScope::AllVisibleSheets,
+                ..Default::default()
+            };
+            let ctl = std::sync::Arc::new(ConvertControl::new(1));
+            let (hook, spare) = (ctl.clone(), dir.path().join(format!("{mode}.new")));
+            TEST_AFTER_CSV_PUBLISH.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |count, dest, _| {
+                    if count != 1 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    if mode == "replace" {
+                        std::fs::write(&spare, "replacement").unwrap();
+                        std::fs::rename(&spare, dest).unwrap();
+                    } else if mode == "rewrite" {
+                        let meta = std::fs::metadata(dest).unwrap();
+                        std::fs::write(dest, vec![b'7'; meta.len() as usize]).unwrap();
+                        std::fs::File::options().write(true).open(dest).unwrap()
+                            .set_modified(meta.modified().unwrap()).unwrap();
+                    }
+                    hook.cancel();
+                }));
+            });
+            let result = run_batch(
+                &[ConvertInput::from_path(src.clone(), PathBuf::new())],
+                &options,
+                &ctl,
+                &|_, _| None,
+                None,
+            )
+            .unwrap();
+            TEST_AFTER_CSV_PUBLISH.with(|h| *h.borrow_mut() = None);
+            assert_eq!(result.summary.succeeded, 0, "{mode}");
+            let left: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).collect();
+            if mode == "none" {
+                assert!(left.is_empty(), "{left:?}");
+                continue;
+            }
+            assert_eq!(left.len(), 1, "{mode}: {left:?}");
+            let kept = std::fs::read(&left[0]).unwrap();
+            assert!(if mode == "replace" { kept == b"replacement" } else { kept.iter().all(|b| *b == b'7') });
+            let FileStatus::Skipped(why) = &result.records[0].status else { panic!("{mode}") };
+            assert!(why.contains("已保留"), "{mode}: {why}");
+        }
     }
 
     #[test]
@@ -2421,6 +2512,7 @@ mod tests {
         releaser.join().unwrap();
         match outcome {
             PublishOutcome::Written(dest) => {
+                let dest = dest.into_path();
                 assert_eq!(dest, dir.path().join("report.xlsx"));
                 assert_eq!(std::fs::read(&dest).unwrap(), b"payload-ok");
                 assert!(!staged.exists());

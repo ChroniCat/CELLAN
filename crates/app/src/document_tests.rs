@@ -8937,3 +8937,150 @@ fn save_to_another_busy_path_must_not_pause_the_original_document() {
         }
     }
 }
+
+/// One frame of the real window that also delivers a close request.
+fn close_frame(app: &mut SheetApp, ctx: &egui::Context, close: bool) -> Vec<egui::ViewportCommand> {
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 800.))),
+        ..Default::default()
+    };
+    if close {
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut out = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut frame));
+    out.viewport_output.remove(&egui::ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+}
+
+#[test]
+fn m314x_window_close_waits_for_every_background_export_and_stops_when_one_fails() {
+    let env = crate::test_env::TestEnv::new("m314x-close-exports");
+    env.sc("SC_AUTO_SHARE", "0");
+    for (kind, parked, fails) in [
+        ("pdf", false, false),
+        ("pdf", true, true),
+        ("png", false, false),
+        ("png", true, false),
+        ("png", true, true),
+        ("copy", false, true),
+        ("copy", true, false),
+        ("copy", true, true),
+        ("svg", false, false),
+        ("svg", false, true),
+    ] {
+        let name = format!("{kind} parked={parked} fails={fails}");
+        let mut app = app();
+        app.app.autosave = false;
+        app.app.prefs.name_onboarded = true;
+        app.doc.collab.auto_share = false;
+        app.workspace.show_start = false;
+        app.workspace.has_open_workbook = true;
+        let out = env.path("out.bin");
+        let failed = || Err::<(), _>("磁盘已满".to_string());
+        let deliver: Box<dyn FnOnce()> = match kind {
+            "pdf" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.app.outputs.register_pdf(app.doc_uid, &app.wb, out.clone(), rx).unwrap();
+                Box::new(move || tx.send(if fails { failed().map(|_| unreachable!()) } else { Ok((out, 1)) }).unwrap())
+            }
+            "png" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.tasks.png_export = Some(rx);
+                Box::new(move || tx.send(if fails { failed().map(|_| unreachable!()) } else { Ok((out, 300)) }).unwrap())
+            }
+            "copy" => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.tasks.multiselect_export = Some(rx);
+                Box::new(move || tx.send(if fails { failed().map(|_| unreachable!()) } else { Ok((out, 1)) }).unwrap())
+            }
+            _ => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.chart_studio.bg_svg_export_rx = Some(rx);
+                Box::new(move || tx.send(if fails { failed().map(|_| unreachable!()) } else { Ok(out) }).unwrap())
+            }
+        };
+        if parked {
+            // An untouched blank tab would be reused instead of parked.
+            put(&mut app.wb, 1.0);
+            app.wb.dirty = false;
+            crate::doc_io::tabs::open_detached_workbook_in_new_tab(
+                &mut *app,
+                sheetcore::Workbook::new_blank(),
+                String::new(),
+                None,
+            );
+        }
+        app.wb.dirty = false;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let cancelled = close_frame(&mut app, &ctx, true);
+        assert!(cancelled.contains(&egui::ViewportCommand::CancelClose), "{name}: closed at once");
+        assert!(app.workspace.save_all_before_exit, "{name}");
+        for _ in 0..4 {
+            let commands = close_frame(&mut app, &ctx, false);
+            assert!(!commands.contains(&egui::ViewportCommand::Close), "{name}: closed before the receipt");
+        }
+        deliver();
+        let commands: Vec<_> = (0..4).flat_map(|_| close_frame(&mut app, &ctx, false)).collect();
+        assert_eq!(commands.contains(&egui::ViewportCommand::Close), !fails, "{name}: {}", app.status);
+        assert!(!app.workspace.save_all_before_exit, "{name}");
+        if fails {
+            assert!(app.status.contains("磁盘已满"), "{name}: {}", app.status);
+            // Nothing is pending any more, so the next request closes normally.
+            let commands = close_frame(&mut app, &ctx, true);
+            assert!(!commands.contains(&egui::ViewportCommand::CancelClose), "{name}");
+        }
+    }
+}
+
+#[test]
+fn m314x_tab_rename_refuses_a_file_that_took_the_original_place() {
+    use crate::doc_io::tabs::{RenameSource, rename_bound_tab};
+    let env = crate::test_env::TestEnv::new("m314x-tab-rename");
+    env.sc("SC_AUTO_SHARE", "0");
+    let ctx = egui::Context::default();
+    // replaced: another workbook moved onto the path. autosave: this workbook saved itself.
+    // edited: someone else saved a new version over it.
+    for mode in ["untouched", "replaced", "autosave", "edited"] {
+        let mut app = app();
+        app.app.prefs.backup_enabled = false;
+        put(&mut app.wb, 11.0);
+        let old = env.path(&format!("{mode}.xlsx"));
+        let new = env.path(&format!("{mode}-renamed.xlsx"));
+        sheetcore::xlsx::save_atomic(&old, &app.wb).unwrap();
+        app.wb = sheetcore::xlsx::load(&old).unwrap();
+        app.workspace.has_open_workbook = true;
+        let uid = app.doc_uid;
+        let source = RenameSource::bind(&*app, &ctx, uid);
+        assert!(source.is_some());
+        match mode {
+            "replaced" | "edited" => {
+                let mut other = sheetcore::Workbook::new_blank();
+                put(&mut other, 22.0);
+                if mode == "replaced" {
+                    std::fs::rename(&old, env.path("moved-away.xlsx")).unwrap();
+                }
+                sheetcore::xlsx::save_atomic(&old, &other).unwrap();
+            }
+            "autosave" => {
+                put(&mut app.wb, 33.0);
+                app.wb.dirty = true;
+                app.save(false);
+                wait_for_background_saves(&mut app);
+            }
+            _ => {}
+        }
+        let before = std::fs::read(&old).unwrap();
+        let result = rename_bound_tab(&mut *app, uid, &format!("{mode}-renamed"), source.as_ref());
+        if matches!(mode, "replaced" | "edited") {
+            assert!(result.unwrap_err().contains("已变化"), "{mode}");
+            assert_eq!(std::fs::read(&old).unwrap(), before, "{mode}");
+            assert!(!new.exists(), "{mode}");
+            assert_eq!(app.wb.path.as_deref(), Some(old.as_path()), "{mode}");
+        } else {
+            result.unwrap_or_else(|e| panic!("{mode}: {e}"));
+            assert_eq!(std::fs::read(&new).unwrap(), before, "{mode}");
+            assert!(!old.exists() && app.wb.path.as_deref() == Some(new.as_path()), "{mode}");
+        }
+    }
+}

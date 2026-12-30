@@ -5115,11 +5115,13 @@ impl SheetApp {
             conn_gen,
             req_id,
             sha256,
+            retryable,
             |part| live_unhydrated_parts.contains(part),
             |id| {
                 !self.wb.cell_images.contains_key(id)
                     && (has_dynamic_dispimg || live_formula_ids.contains(id))
             },
+            |id| !self.wb.cell_images.contains_key(id),
         );
         if dropped {
             if self.doc.collab.media.failed_count() == 0 {
@@ -7395,6 +7397,65 @@ mod ocr_media_collab_tests {
                 guest.status
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Undo can bring back a cell picture whose download ended while the cell was overwritten.
+    #[test]
+    fn m314x_a_cell_picture_restored_by_undo_is_still_known_to_be_missing() {
+        let env = crate::test_env::TestEnv::new("m314x-undo-missing-dispimg");
+        let ctx = egui::Context::default();
+        for (mode, retryable) in [("failed", Some(false)), ("retry", Some(true)), ("untouched", None)] {
+            for live in [false, true] {
+                let name = format!("{mode} live={live}");
+                let path = env.path(&format!("{mode}-{live}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                app.workspace.show_start = false;
+                app.workspace.has_open_workbook = true;
+                app.wb = sheetcore::xlsx::load(&path).unwrap();
+                app.wb.sheet_mut(0).set(0, 0, Cell {
+                    value: Value::Empty,
+                    formula: Some(r#"=DISPIMG("ID_LATE",1)"#.into()),
+                });
+                let sha = [0x5A; 32];
+                app.doc.collab.media.reset_from_manifest(
+                    42,
+                    true,
+                    Vec::new(),
+                    vec![crate::collab_media::PendingCellImageMeta {
+                        id: "ID_LATE".into(),
+                        ext: "png".into(),
+                        alt: String::new(),
+                        width: 16,
+                        height: 16,
+                        sha256: sha,
+                        byte_len: 128,
+                        needs_fetch: true,
+                    }],
+                    false,
+                );
+                let req = app.doc.collab.media.next_requests_to_dispatch(Instant::now(), 1)[0].req_id;
+                if !live {
+                    app.sel = (0, 0);
+                    app.sel_end = (0, 0);
+                    app.begin_edit(Some("37".into()));
+                    assert!(app.commit_edit(None), "{name}");
+                }
+                if let Some(retryable) = retryable {
+                    app.handle_guest_media_failed(42, req, sha, retryable, "迟到的失败".into(), None);
+                }
+                if !live {
+                    // Nothing shows the picture now, so it must not hold up a save.
+                    assert!(!app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb), "{name}");
+                    app.do_undo(false);
+                }
+                assert!(app.wb.sheet(0).get(0, 0).unwrap().formula.is_some(), "{name}");
+                assert!(app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb), "{name}");
+                app.wb.dirty = true;
+                app.save(false);
+                assert!(app.tasks.saving.is_none() && app.status.contains("远端图片"), "{name}: {}", app.status);
+            }
         }
     }
 

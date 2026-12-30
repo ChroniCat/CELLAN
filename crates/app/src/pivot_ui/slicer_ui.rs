@@ -2304,6 +2304,7 @@ mod tests {
         app.pivot_ui.running_before = Some((id, super::super::PivotRefreshBefore {
             captured: true,
             undoable_definition: true,
+            records: true,
             changed: std::collections::HashMap::from([(id, old)]),
         }));
     }

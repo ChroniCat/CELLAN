@@ -127,6 +127,8 @@ pub(crate) trait DocIoHost {
     fn is_note_editing(&self) -> bool { false }
     /// Observation only. Async joins must not submit a draft to test whether a tab may be replaced.
     fn has_pending_join_input(&self) -> bool { false }
+    /// Cell input of this workbook that a host save will not include because it is not committed.
+    fn has_uncommitted_save_input(&self) -> bool { false }
     /// A parked save must not redirect input destined for the active tab.
     fn foreground_action_pending(&self) -> bool { false }
     fn editing_is_formula(&self) -> bool;
@@ -148,6 +150,10 @@ pub(crate) trait DocIoHost {
     fn try_drop_dirs_to_ai(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, only_dirs: bool) -> bool;
     fn pivot_bg_running(&self) -> bool;
     fn pivot_has_save_after_refresh(&self) -> bool;
+    /// Exports and templates the user asked for that are still being written. The window waits.
+    fn has_pending_file_output(&self) -> bool { false }
+    /// Runs an undo asked for before this save. True while it still has to wait for an open draft.
+    fn undo_goes_before_save(&mut self) -> bool { false }
     fn set_pivot_save_after_refresh(
         &mut self,
         doc_uid: u64,
