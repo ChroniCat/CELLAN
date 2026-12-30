@@ -46,6 +46,15 @@ class Bench(unittest.TestCase):
                            "print('[boot] first_frame 0.1s',file=sys.stderr);time.sleep(2.3)")
         self.assertEqual(r['open_editable_ms'], r['first_frame_ms'])
 
+    def test_blank_excel_trial_omits_file_argument(self):
+        with patch.object(subprocess, 'check_output', return_value='{"launch_and_open_ms":1}') as call:
+            bench.run_excel_trial(None)
+            self.assertNotIn("-FilePath", call.call_args.args[0])
+            sample = Path("path with spaces.xlsx")
+            bench.run_excel_trial(sample)
+            args = call.call_args.args[0]
+            self.assertEqual(args[args.index("-FilePath") + 1], str(sample))
+
     def test_com_timing_starts_inside_activation(self):
         host = (here / 'office-session.ps1').read_text('utf-8')
         start = host.index('$LaunchTimer.Start()')

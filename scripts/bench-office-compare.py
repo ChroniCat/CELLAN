@@ -525,7 +525,7 @@ try {
     $launchMs = $swTotal.Elapsed.TotalMilliseconds
 
     $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
-    if ($FilePath -eq '-') {
+    if ([string]::IsNullOrEmpty($FilePath)) {
         $wb = $excel.Workbooks.Add()
     } else {
         $wb = $excel.Workbooks.Open($FilePath, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
@@ -590,8 +590,7 @@ try {
                 str(ps_file),
                 "-SessionScript",
                 str(Path(__file__).resolve().with_name("office-session.ps1")),
-                "-FilePath",
-                str(xlsx_path) if xlsx_path is not None else "-",
+                *(["-FilePath", str(xlsx_path)] if xlsx_path is not None else []),
                 "-SettleSecs",
                 str(settle_secs),
             ],
