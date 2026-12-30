@@ -158,6 +158,10 @@ try {
      } finally { $other.Close($false) }
      if (!$method.Invoke($add,[Object[]]@($cell))) {throw 'Closing another workbook cleared recovery'}
      if ($label -eq 'formula text') {
+       $cell.Formula='=D2'
+       $rec=$method.Invoke($add,[Object[]]@($cell))
+       if (!$cell.HasFormula -or $cell.Formula -cne '=D2' -or $rec.Original -cne $lit) {throw 'Formula changed while recovering original'}
+       Write-Output "Recovery retains current formula $($cell.Formula) and previous $($rec.Original.Length) units."
        $closing=$add.GetType().GetMethod('BookClosing',([Reflection.BindingFlags]'Instance,NonPublic'))
        $null=$closing.Invoke($add,[Object[]]@($wb,$false))
        if ($method.Invoke($add,[Object[]]@($cell))) {throw 'Workbook close retained recovery'}

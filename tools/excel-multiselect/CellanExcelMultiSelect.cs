@@ -264,21 +264,30 @@ namespace Cellan.ExcelTools
             return new TextBox{ReadOnly=true,Multiline=true,WordWrap=false,ScrollBars=ScrollBars.Both,
                 Dock=DockStyle.Fill,MaxLength=0,Text=original};
         }
+        private void ShowRecoveredOriginal(Recovery pending,TextBox text,bool hasFormula) {
+            string title=hasFormula
+                ? "当前公式不会被更改。请按 Ctrl+C 复制原文，关闭工作簿后失效"
+                : "请按 Ctrl+C 复制原文，关闭工作簿后失效";
+            using(var view=new Form{Text=title,Width=510,Height=260,StartPosition=FormStartPosition.CenterScreen})
+            using(var clear=new Button{Text="已复制，清除这份原文",Dock=DockStyle.Bottom,DialogResult=DialogResult.OK}) {
+                view.Controls.Add(text);view.Controls.Add(clear);
+                view.Shown+=(s,e)=>{text.Focus();text.SelectAll();};
+                if(view.ShowDialog()==DialogResult.OK)recoveries.Remove(pending);
+            }
+        }
         private void Picker(Excel.Range cell) {
             try {
+                bool hasFormula=cell!=null && Convert.ToBoolean(cell.HasFormula);
                 var pending=RecoveryFor(cell);
                 if(pending!=null) {
-                    using(var f=new Form{Text="请按 Ctrl+C 复制原文，关闭工作簿后失效", Width=510, Height=260, StartPosition=FormStartPosition.CenterScreen})
+                    // Retrieval is read-only even when the cell has since
+                    // acquired a formula or its validation was removed.
                     using(var text=RecoveryText(pending.Original))
-                    using(var clear=new Button{Text="已复制，清除这份原文",Dock=DockStyle.Bottom,DialogResult=DialogResult.OK}) {
-                        f.Controls.Add(text);f.Controls.Add(clear);
-                        f.Shown+=(s,e)=>{text.Focus();text.SelectAll();};
-                        if(f.ShowDialog()==DialogResult.OK)recoveries.Remove(pending);
-                    }
+                        ShowRecoveredOriginal(pending,text,hasFormula);
                     return;
                 }
                 if(!IsMarked(cell)){application.StatusBar="请先选中 CELLAN 多选验证单元格";return;}
-                if(Convert.ToBoolean(cell.HasFormula)){
+                if(hasFormula){
                     application.StatusBar="公式单元格不能使用多选窗口，请先确认是否需要转换为普通文本";
                     return;
                 }
