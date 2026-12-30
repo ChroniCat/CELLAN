@@ -4673,6 +4673,7 @@ impl SheetApp {
     pub(crate) fn poll_async_ui_jobs(&mut self) {
         self.poll_firewall_job();
         self.poll_system_print();
+        self.poll_clean_targets();
         // Record every terminal status, even when several jobs complete in the same frame.
         while let Some(done) = self.app.outputs.poll_next() {
             if done.clean_copy && done.uid == self.doc_uid {
@@ -21501,6 +21502,10 @@ impl doc_io::DocIoHost for SheetApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("已选项目")
                 .to_owned();
+            if ai_paths.len() > 8 {
+                self.queue_read_only_attachments(ai_paths);
+                return true;
+            }
             let mounted = self.ai.mount_dropped_sandbox_dirs(self.doc_uid, ai_paths);
             if !mounted.is_empty() {
                 self.ai.status_hint = if count == 1 {
@@ -21535,6 +21540,10 @@ impl doc_io::DocIoHost for SheetApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("文件夹")
                 .to_owned();
+            if dirs.len() > 8 {
+                self.queue_read_only_attachments(dirs);
+                return true;
+            }
             let mounted = self.ai.mount_dropped_sandbox_dirs(self.doc_uid, dirs);
             if !mounted.is_empty() {
                 self.ai.status_hint = if count == 1 {

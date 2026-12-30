@@ -1763,6 +1763,19 @@ impl MontyBackend {
             }
             return guarded_host.rejected_reads(snapshot_revision, err, session_reset);
         }
+        // The final progress notification and read receipt can both call
+        // back into reset. Never turn a retired execution into a fresh patch.
+        if requested_epoch.is_some_and(|epoch| {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).session_epoch != epoch
+        }) {
+            return Ok(classify_monty_error(
+                SandboxError::Cancelled,
+                guarded_host.into_bridge(),
+                snapshot_revision,
+                true,
+                started,
+            ));
+        }
         let cleared_non_blank = guarded_host.cleared_non_blank_cells(wb);
         let bridge = guarded_host.into_bridge();
         match run_res {

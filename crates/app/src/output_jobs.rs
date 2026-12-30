@@ -33,6 +33,7 @@ pub(crate) struct OutputJobs {
     serial: u64,
     pdf: Vec<Export<(PathBuf, usize)>>,
     clean: Vec<Export<PathBuf>>,
+    checks: Vec<Export<(u64, SaveTarget)>>,
     print: Option<(Owner, ResultRx<String>)>,
 }
 
@@ -42,12 +43,15 @@ impl OutputJobs {
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.is_printing() || !self.pdf.is_empty() || !self.clean.is_empty()
+        self.is_printing()
+            || !self.pdf.is_empty()
+            || !self.clean.is_empty()
+            || !self.checks.is_empty()
     }
 
     /// Files the user asked for that are not complete yet. A print job writes none.
     pub(crate) fn writes_files(&self) -> bool {
-        !self.pdf.is_empty() || !self.clean.is_empty()
+        !self.pdf.is_empty() || !self.clean.is_empty() || !self.checks.is_empty()
     }
 
     fn owner(&mut self, uid: u64, wb: &Workbook) -> Owner {
@@ -66,7 +70,7 @@ impl OutputJobs {
 
     // Limit workbook snapshots retained by queued jobs even if the worker pool is busy.
     fn check_slot(&self) -> Result<(), String> {
-        if self.pdf.len() + self.clean.len() >= 8 {
+        if self.pdf.len() + self.clean.len() + self.checks.len() >= 8 {
             return Err(crate::i18n::pick(
                 "后台导出任务已满，请等待现有任务完成后重试",
                 "The export queue is full. Wait for a job to finish and try again.",
@@ -74,6 +78,35 @@ impl OutputJobs {
             .to_owned());
         }
         Ok(())
+    }
+
+    pub(crate) fn check_clean_target(
+        &mut self,
+        uid: u64,
+        generation: u64,
+        wb: &Workbook,
+        selection: SaveTarget,
+    ) -> Result<(), String> {
+        self.check_slot()?;
+        let dest = selection.path().to_owned();
+        let (tx, rx) = mpsc::channel();
+        crate::recalc_sched::save_worker_pool()
+            .submit(move || {
+                let result = selection
+                    .resolve()
+                    .map(|target| (generation, target))
+                    .map_err(|err| format!("无法核验导出目标：{err:#}"));
+                let _ = tx.send(result);
+            })
+            .map_err(|err| format!("未能启动副本目标检查：{err}"))?;
+        let owner = self.owner(uid, wb);
+        self.checks.push(Export { owner, dest, rx });
+        Ok(())
+    }
+
+    pub(crate) fn take_clean_target(&mut self) -> Option<(u64, Result<(u64, SaveTarget), String>)> {
+        let (owner, _, result) = next_result(&mut self.checks)?;
+        Some((owner.uid, result))
     }
 
     pub(crate) fn register_clean(

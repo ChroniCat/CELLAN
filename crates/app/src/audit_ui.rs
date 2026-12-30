@@ -4813,11 +4813,60 @@ impl SheetApp {
     }
 
     pub(crate) fn export_clean_copy_to_path(&mut self, dest: PathBuf, sync_override: bool) {
-        if let Err(msg) = self.check_clean_copy_export_guards() {
-            self.status = msg.clone();
-            self.dialogs.review.audit_archive_msg = Some((false, msg));
-            return;
+        self.export_checked_copy(dest, sync_override, None);
+    }
+
+    pub(crate) fn poll_clean_targets(&mut self) {
+        while let Some((uid, result)) = self.app.outputs.take_clean_target() {
+            let msg = match result {
+                Ok((generation, selection))
+                    if uid == self.doc_uid && generation == self.doc_gen =>
+                {
+                    self.export_checked_copy(selection.path().to_owned(), false, Some(selection));
+                    continue;
+                }
+                Ok(_) => "工作簿已切换或更改，请重新选择干净副本的导出位置".to_owned(),
+                Err(msg) => msg,
+            };
+            self.report_clean_copy_failure(uid, msg);
         }
+    }
+
+    fn report_clean_copy_failure(&mut self, uid: u64, msg: String) {
+        if self.doc_uid == uid {
+            self.dialogs.review.audit_archive_msg = Some((false, msg.clone()));
+        }
+        self.app.apply_explicit_status(
+            crate::app_state::StatusLevel::Error,
+            &msg,
+            crate::app_state::StatusSource::Output,
+        );
+        self.status = msg;
+        crate::doc_io::save::keep_window_open_after_failure(self);
+    }
+
+    fn export_checked_copy(
+        &mut self,
+        dest: PathBuf,
+        sync_override: bool,
+        checked: Option<sheetcore::xlsx::SaveTarget>,
+    ) {
+        match self.try_export_checked_copy(dest, sync_override, checked) {
+            Ok(msg) => {
+                self.status = msg.clone();
+                self.dialogs.review.audit_archive_msg = Some((true, msg));
+            }
+            Err(msg) => self.report_clean_copy_failure(self.doc_uid, msg),
+        }
+    }
+
+    fn try_export_checked_copy(
+        &mut self,
+        dest: PathBuf,
+        sync_override: bool,
+        checked: Option<sheetcore::xlsx::SaveTarget>,
+    ) -> Result<String, String> {
+        self.check_clean_copy_export_guards()?;
         let mut protected_paths: Vec<PathBuf> = Vec::new();
         protected_paths.extend(self.wb.path.iter().cloned());
         protected_paths.extend(self.tasks.open_path.iter().cloned());
@@ -4859,23 +4908,42 @@ impl SheetApp {
                 "对外干净副本不能直接覆盖已打开、正在保存或协作中的工作簿文件，请另选路径"
                     .to_string()
             };
-            self.status = msg.clone();
-            self.dialogs.review.audit_archive_msg = Some((false, msg));
-            return;
+            return Err(msg);
         }
-        let selection = match sheetcore::xlsx::SaveTarget::for_workbook(&self.wb, &dest) {
-            Ok(selection) => selection,
-            Err(e) => {
-                let msg = format!("无法核验导出目标：{e:#}");
-                self.status = msg.clone();
-                self.dialogs.review.audit_archive_msg = Some((false, msg));
-                return;
+        #[cfg(test)]
+        let test_delivery = COPY_TEST_DELIVERY.with_borrow(Clone::clone);
+        #[cfg(test)]
+        let use_background = test_delivery.is_some();
+        #[cfg(not(test))]
+        let use_background = true;
+        // An existing file needs an authoritative digest before asking for
+        // overwrite approval. Keep the chosen identity across both handoffs.
+        let selection = if let Some(target) = checked {
+            target
+        } else {
+            let result = if use_background && !sync_override {
+                sheetcore::xlsx::SaveTarget::prepare_deferred(&self.wb, &dest)
+            } else {
+                #[cfg(test)]
+                m5p2b_jobs::record();
+                sheetcore::xlsx::SaveTarget::for_workbook(&self.wb, &dest)
+            };
+            match result {
+                Ok(target) if use_background && !sync_override && target.exists_at_selection() => {
+                    let (uid, generation) = (self.doc_uid, self.doc_gen);
+                    self.app.outputs.check_clean_target(uid, generation, &self.wb, target)?;
+                    return Ok("正在后台核验现有副本，完成后确认是否替换…".to_owned());
+                }
+                Ok(target) => target,
+                Err(e) => return Err(format!("无法核验导出目标：{e:#}")),
             }
         };
         let selection = if sync_override {
             selection
         } else {
-            let Some(approved) = Self::confirm_bound_export(selection) else { return };
+            let Some(approved) = Self::confirm_bound_export(selection) else {
+                return Ok("已取消导出干净副本".to_owned());
+            };
             approved
         };
         let my_host_session = self
@@ -4899,24 +4967,12 @@ impl SheetApp {
             }
             Ok(())
         };
-        #[cfg(test)]
-        let test_delivery = COPY_TEST_DELIVERY.with_borrow(Clone::clone);
-        #[cfg(test)]
-        let use_background = test_delivery.is_some();
-        #[cfg(not(test))]
-        let use_background = true;
         if use_background && !sync_override {
             let (tx, rx) = std::sync::mpsc::channel();
-            if let Err(msg) = self.app.outputs.register_clean(self.doc_uid, &self.wb, dest.clone(), rx) {
-                self.status = msg.clone();
-                self.dialogs.review.audit_archive_msg = Some((false, msg));
-                return;
-            }
+            self.app.outputs.register_clean(self.doc_uid, &self.wb, dest.clone(), rx)?;
             let wb_snap = self.wb.clone();
             let dest_bg = dest.clone();
             let msg = format!("正在后台导出对外干净副本：{}…", dest.display());
-            self.status = msg.clone();
-            self.dialogs.review.audit_archive_msg = Some((true, msg));
             let tx_err = tx.clone();
             if let Err(err) = crate::recalc_sched::save_worker_pool().submit(move || {
                 let res = check_collab(&dest_bg, my_host_session.as_deref()).and_then(|()| {
@@ -4934,25 +4990,12 @@ impl SheetApp {
             }) {
                 let _ = tx_err.send(Err(format!("无法启动后台导出线程：{err}")));
             }
-            return;
+            return Ok(msg);
         }
-        if let Err(msg) = check_collab(&dest, my_host_session.as_deref()) {
-            self.status = msg.clone();
-            self.dialogs.review.audit_archive_msg = Some((false, msg));
-            return;
-        }
-        match sheetcore::audit::save_clean_copy_to(&selection, &self.wb) {
-            Ok(()) => {
-                let msg = format!("已导出对外干净副本（不含审计记录）：{}", dest.display());
-                self.status = msg.clone();
-                self.dialogs.review.audit_archive_msg = Some((true, msg));
-            }
-            Err(e) => {
-                let msg = format!("导出干净副本失败：{e:#}");
-                self.status = msg.clone();
-                self.dialogs.review.audit_archive_msg = Some((false, msg));
-            }
-        }
+        check_collab(&dest, my_host_session.as_deref())?;
+        sheetcore::audit::save_clean_copy_to(&selection, &self.wb)
+            .map_err(|e| format!("导出干净副本失败：{e:#}"))?;
+        Ok(format!("已导出对外干净副本（不含审计记录）：{}", dest.display()))
     }
 
     /// 导出已折叠明细的 `.cellan-audit` 冷归档包：本机只有一批时另存单个文件，多批时选文件夹全部导出
@@ -10747,3 +10790,6 @@ pub(crate) fn dispatch_copy_for_delivery_test(
     app.export_clean_copy_to_path(dest, false);
     rx
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

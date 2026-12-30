@@ -29,6 +29,7 @@ pub(crate) use markdown::{
     reset_test_perf_counters as reset_md_perf_counters,
 };
 mod pasted_paths;
+mod attachment_batch;
 mod profile;
 mod style;
 use style::{ai_style_modifier, AiStyleSpec, AI_STYLE_RANGE_MAX_CELLS};
@@ -759,6 +760,8 @@ fn classify_mount_hint_ext(path: &std::path::Path, stats: &mut MountHintStats) {
 fn scan_mount_hint_stats(mounts: &[std::path::PathBuf]) -> MountHintStats {
     let mut stats = MountHintStats::default();
     for mount in crate::ai_sandbox::mount_specs_from_paths(mounts) {
+        #[cfg(test)]
+        m5p2b_jobs::scanning();
         let path = &mount.host_path;
         let before = (stats.image_count, stats.table_count);
         if mount.virtual_path.starts_with("/files/") {
@@ -827,6 +830,8 @@ pub struct AiState {
     pending_preview_index: usize,
     /// 当前会话用户显式授权的只读挂载目录列表（映射为 /input、/input_2…）
     pub sandbox_mounts: Vec<std::path::PathBuf>,
+    mount_info: std::collections::HashMap<std::path::PathBuf, attachment_batch::Identified>,
+    pending_mounts: Option<Box<attachment_batch::Pending>>,
     /// 挂载条目元数据缓存（避免 UI 每帧查询文件系统）
     pub(crate) sandbox_mount_meta: std::collections::HashMap<std::path::PathBuf, CachedMountMeta>,
     /// 当前会话可选授权的「仅新建」输出目录（映射为 /output，严禁覆盖或删除已有文件）
@@ -910,6 +915,7 @@ pub struct AiState {
     pending_rollout_resume: Option<turn::PendingRolloutResume>,
     pub(crate) last_compaction_notice: Option<String>,
     /// Multimodal image attachments staged in the AI sidebar composer for the next turn.
+    pending_image_epoch: u64,
     pub(crate) pending_images: Vec<crate::ai_runtime::protocol::ImageAttachment>,
     /// Document UID that owns `pending_images` to prevent cross-tab leakage.
     pub(crate) pending_images_doc_uid: Option<u64>,
@@ -1186,6 +1192,8 @@ impl Default for AiState {
             pending_preview: None,
             pending_preview_index: 0,
             sandbox_mounts: Vec::new(),
+            mount_info: Default::default(),
+            pending_mounts: None,
             sandbox_mount_meta: std::collections::HashMap::new(),
             sandbox_output_dir: None,
             sandbox_mounts_doc_uid: None,
@@ -1247,6 +1255,7 @@ impl Default for AiState {
             rollouts_scanned_doc: None,
             pending_rollout_resume: None,
             last_compaction_notice: None,
+            pending_image_epoch: 0,
             pending_images: Vec::new(),
             pending_images_doc_uid: None,
             pending_image_load: None,
@@ -1309,7 +1318,10 @@ impl AiState {
     }
 
     pub(crate) fn sandbox_virtual_path_for(&self, idx: usize) -> String {
-        crate::ai_sandbox::virtual_path_for_mount(&self.sandbox_mounts, idx)
+        self.cached_specs()
+            .into_iter()
+            .nth(idx)
+            .map(|s| s.virtual_path)
             .unwrap_or_else(|| Self::sandbox_virtual_path(idx))
     }
 
@@ -1326,12 +1338,17 @@ impl AiState {
         self.sandbox_drop_epoch = self.sandbox_drop_epoch.wrapping_add(1);
         self.sandbox_mounts.clear();
         self.sandbox_mount_meta.clear();
+        self.mount_info.clear();
+        self.pending_mounts = None;
         self.sandbox_output_dir = None;
         self.sandbox_mounts_doc_uid = None;
         self.mount_hint_stats = MountHintStats::default();
     }
 
     pub(crate) fn clear_pending_images(&mut self) {
+        if !self.pending_images.is_empty() {
+            self.pending_image_epoch = self.pending_image_epoch.wrapping_add(1);
+        }
         self.pending_images.clear();
         self.pending_images_doc_uid = None;
         self.pending_image_load = None;
@@ -1343,6 +1360,7 @@ impl AiState {
         attachment: crate::ai_runtime::protocol::ImageAttachment,
     ) {
         self.sync_pending_images_for_doc(doc_uid);
+        self.pending_image_epoch = self.pending_image_epoch.wrapping_add(1);
         self.pending_images.push(attachment);
         self.pending_images_doc_uid = Some(doc_uid);
     }
@@ -1535,41 +1553,22 @@ impl AiState {
         }
     }
 
-    pub(super) fn find_sandbox_mount_idx(&self, path: &std::path::Path) -> Option<usize> {
-        let norm = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.sandbox_mounts.iter().position(|existing| {
-            std::fs::canonicalize(existing)
-                .map(|c| c == norm)
-                .unwrap_or_else(|_| existing == path)
-        })
-    }
-
+    #[cfg(test)]
     pub(super) fn add_sandbox_mount_no_scan(
         &mut self,
         doc_uid: u64,
         path: std::path::PathBuf,
     ) -> usize {
         self.sync_sandbox_mounts_for_doc(doc_uid);
-        let meta = probe_mount_meta(&path);
-        self.sandbox_mount_meta.insert(path.clone(), meta);
-        let idx = if let Some(existing) = self.find_sandbox_mount_idx(&path) {
-            existing
-        } else {
-            self.invalidate_mount_retry();
-            self.sandbox_mounts.push(path);
-            self.sandbox_mounts.len() - 1
-        };
-        self.sandbox_mounts_doc_uid = Some(doc_uid);
+        let mut batch = attachment_batch::MountBatch::new(self);
+        let idx = batch.add(path);
+        batch.apply(self, doc_uid);
         idx
     }
 
-    pub(super) fn refresh_mount_hint_stats(&mut self) {
-        self.mount_hint_stats = scan_mount_hint_stats(&self.sandbox_mounts);
-    }
-
+    #[cfg(test)]
     pub(crate) fn add_sandbox_mount(&mut self, doc_uid: u64, path: std::path::PathBuf) {
         self.add_sandbox_mount_no_scan(doc_uid, path);
-        self.refresh_mount_hint_stats();
     }
 
     pub(crate) fn mount_dropped_sandbox_dirs(
@@ -1577,20 +1576,25 @@ impl AiState {
         doc_uid: u64,
         paths: impl IntoIterator<Item = std::path::PathBuf>,
     ) -> Vec<String> {
-        let mut virtual_paths = Vec::new();
-        let mut mounted_any = false;
-        for path in paths {
-            let idx = self.add_sandbox_mount_no_scan(doc_uid, path);
-            mounted_any = true;
-            let vp = self.sandbox_virtual_path_for(idx);
-            if !virtual_paths.contains(&vp) {
-                virtual_paths.push(vp);
+        self.sync_sandbox_mounts_for_doc(doc_uid);
+        let mut batch = attachment_batch::MountBatch::new(self);
+        let mut indices = Vec::new();
+        for p in paths {
+            let i = batch.add(p);
+            if !indices.contains(&i) {
+                indices.push(i);
             }
         }
-        if mounted_any {
-            self.refresh_mount_hint_stats();
+        if let Some(message) = batch.issue {
+            self.status_hint = message.into();
+            return Vec::new();
         }
-        virtual_paths
+        let specs = batch.specs();
+        batch.apply(self, doc_uid);
+        indices
+            .into_iter()
+            .map(|i| specs[i].virtual_path.clone())
+            .collect()
     }
 
     pub(crate) fn remove_sandbox_mount(&mut self, idx: usize) {
@@ -1599,11 +1603,12 @@ impl AiState {
             self.invalidate_mount_retry();
             let removed = self.sandbox_mounts.remove(idx);
             self.sandbox_mount_meta.remove(&removed);
+            self.mount_info.remove(&removed);
         }
         if self.sandbox_mounts.is_empty() && self.sandbox_output_dir.is_none() {
             self.sandbox_mounts_doc_uid = None;
         }
-        self.mount_hint_stats = scan_mount_hint_stats(&self.sandbox_mounts);
+        self.refresh_mount_hint_stats();
     }
 
     /// 根据当前挂载的只读目录顶层文件类型及 `/output` 授权状态，生成本地快捷建议芯片。
@@ -1680,6 +1685,7 @@ impl AiState {
 
     /// 释放后台 `AgentSession`、MCP 服务器与所有待处理宿主 RPC（严禁调用 `.shutdown()`）。
     pub(crate) fn stop_runtime_resources(&mut self) {
+        self.pending_mounts = None;
         self.runtime_stopping
             .store(true, std::sync::atomic::Ordering::Release);
         if let Some(handle) = self.runtime_session.take() {
@@ -5928,7 +5934,7 @@ impl SheetApp {
                                         ui,
                                         egui::Id::new("ai_attach_plus_btn"),
                                         self.ai.attach_menu_open,
-                                        !self.ai.busy,
+                                        !self.ai.busy && self.ai.pending_mounts.is_none(),
                                         crate::i18n::pick(
                                             "添加只读文件/文件夹或自定义导出目录（也可直接拖入或粘贴路径）",
                                             "Attach read-only files/folders or set export directory (or drop/paste paths)",
@@ -5958,7 +5964,12 @@ impl SheetApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if self.ai.busy {
+                                            if self.ai.pending_mounts.is_some() && !self.ai.busy {
+                                                if ai_send_stop_btn(ui, true, true).clicked() {
+                                                    self.cancel_pending_mounts();
+                                                    composer_control_clicked = true;
+                                                }
+                                            } else if self.ai.busy {
                                                 if ai_send_stop_btn(ui, true, true).clicked() {
                                                     self.stop_ai_generation();
                                                     composer_control_clicked = true;
@@ -8010,9 +8021,7 @@ impl SheetApp {
                 .set_title("选择要附带的只读文件")
                 .pick_files()
             {
-                for file in files {
-                    self.ai.add_sandbox_mount(self.doc_uid, file);
-                }
+                self.queue_read_only_attachments(files);
             }
         }
         if pick_ro_mount && !self.ai.busy {
@@ -8020,7 +8029,7 @@ impl SheetApp {
                 .set_title("选择要附带的只读文件夹")
                 .pick_folder()
             {
-                self.ai.add_sandbox_mount(self.doc_uid, dir);
+                self.queue_read_only_attachments(vec![dir]);
             }
         }
         if cancel_vision_image_load {
@@ -8031,6 +8040,7 @@ impl SheetApp {
             && !self.ai.busy
             && idx < self.ai.pending_images.len()
         {
+            self.ai.pending_image_epoch = self.ai.pending_image_epoch.wrapping_add(1);
             self.ai.pending_images.remove(idx);
             if self.ai.pending_images.is_empty() {
                 self.ai.pending_images_doc_uid = None;
@@ -13450,3 +13460,6 @@ fn preview_jump_replaces_reverse_selection_expanded_by_a_merge() {
 
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2b_jobs;

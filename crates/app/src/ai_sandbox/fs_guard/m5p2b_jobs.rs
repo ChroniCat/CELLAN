@@ -100,3 +100,29 @@ fn m5p2b_886_filtered_offsets_share_rows_without_reusing_other_cursors() {
         .unwrap();
     assert_eq!(prior.entries[0].name, "001.xls");
 }
+
+#[test]
+fn m5p2b_886_over_budget_page_cannot_silently_shift_a_changed_directory() {
+    let env = crate::test_env::TestEnv::new("m5p2b_paging_overflow");
+    let dir = env.path("overflow");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..256 {
+        fs::write(dir.join(format!("{i:03}.csv")), []).unwrap();
+    }
+    let specs = mount_specs_from_paths(std::slice::from_ref(&dir));
+    let root = specs[0].virtual_path.as_str();
+    let mut mounts = ReadOnlyMounts::from_specs(&specs).unwrap();
+    mounts.listing_budget = 2048;
+    let first = mounts
+        .list_files_page(root, false, None, 8, false, 0, None, None)
+        .unwrap();
+    assert!(first.has_more && !first.incomplete);
+    assert!(mounts.listing.directories.is_empty() && mounts.listing.bytes <= 2048);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(dir.join("000-new.csv"), []).unwrap();
+    let next = mounts.list_files_page(root, false, None, 8, false, 8, None, None);
+    assert!(
+        next.is_err() || next.unwrap().incomplete,
+        "directory changed between uncached pages"
+    );
+}

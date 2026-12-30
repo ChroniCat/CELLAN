@@ -277,6 +277,9 @@ struct ListingIndex {
     // Resume at the lookahead entry for a sequential, non-recursive query.
     cursor: Option<ListingCursor>,
     directories: std::collections::HashMap<PathBuf, SortedDirectory>,
+    // Oversize folders are enumerated afresh, but a continuation must
+    // still reject an offset from a different version of the directory.
+    uncached_stamps: std::collections::HashMap<PathBuf, SystemTime>,
     bytes: usize,
 }
 
@@ -303,6 +306,7 @@ pub struct ReadOnlyMounts {
     min_scrub_prefix_len: usize,
     all_scrub_prefixes_have_sep: bool,
     listing: ListingIndex,
+    listing_budget: usize,
 }
 
 impl ReadOnlyMounts {
@@ -325,6 +329,12 @@ impl ReadOnlyMounts {
                     format!("挂载目标不存在或无法访问: {vpath}"),
                 )
             })?;
+            if vpath.starts_with("/files/") && !meta.is_file() {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!("所选文件的类型已改变，请移除后重新选择：{vpath}"),
+                ));
+            }
             let kind = if meta.is_dir() {
                 MountKind::Directory
             } else if meta.is_file() {
@@ -398,6 +408,7 @@ impl ReadOnlyMounts {
             min_scrub_prefix_len,
             all_scrub_prefixes_have_sep,
             listing: ListingIndex::default(),
+            listing_budget: LISTING_RETAIN_BYTES,
         })
     }
 
@@ -991,6 +1002,12 @@ impl ReadOnlyMounts {
             let modified = fs::metadata(&dir_host).and_then(|m| m.modified()).ok();
             let uncached;
             let mut retained = true;
+            if index.uncached_stamps.get(&dir_host).is_some_and(|stamp| Some(*stamp) != modified) {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!("目录 {dir_vpath} 已变化，请从 offset=0 重新读取"),
+                ));
+            }
             let rows = if let Some(cached) = index.directories.get(&dir_host) {
                 if modified != Some(cached.modified) {
                     return Err(GuardError::new(
@@ -1072,7 +1089,7 @@ impl ReadOnlyMounts {
                     ));
                 }
                 if let Some(modified) = modified
-                    && index.bytes.saturating_add(bytes) <= LISTING_RETAIN_BYTES
+                    && index.bytes.saturating_add(bytes) <= self.listing_budget
                 {
                     index.bytes += bytes;
                     &index
@@ -1086,6 +1103,18 @@ impl ReadOnlyMounts {
                         .entries
                 } else {
                     retained = false;
+                    if !index.uncached_stamps.contains_key(&dir_host) {
+                        let overhead = dir_host.as_os_str().len().saturating_add(256);
+                        if let Some(stamp) = modified
+                            && index.bytes.saturating_add(overhead) <= self.listing_budget
+                        {
+                            index.bytes += overhead;
+                            index.uncached_stamps.insert(dir_host.clone(), stamp);
+                        } else {
+                            // No trustworthy identity or no space for even a stamp.
+                            results.incomplete = true;
+                        }
+                    }
                     uncached = raw_entries;
                     &uncached
                 }

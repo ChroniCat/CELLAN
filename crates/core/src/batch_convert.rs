@@ -261,6 +261,9 @@ impl ConvertInput {
 #[derive(Clone, Debug, Default)]
 pub struct FolderScanResult {
     pub items: Vec<ConvertInput>,
+    /// Deduplication identities captured while scanning. These never grant
+    /// access to files or replace validation at conversion time.
+    pub keys: std::collections::HashMap<PathBuf, String>,
     pub truncated: bool,
     pub skipped_temp: usize,
     pub warnings: Vec<String>,
@@ -524,7 +527,15 @@ pub fn deduplicate_inputs(
     existing: &[ConvertInput],
     incoming: Vec<ConvertInput>,
 ) -> (Vec<ConvertInput>, usize, bool) {
-    let mut seen: HashSet<String> = existing.iter().map(|it| path_dedup_key(&it.path)).collect();
+    deduplicate_inputs_by(existing, incoming, path_dedup_key)
+}
+
+pub fn deduplicate_inputs_by(
+    existing: &[ConvertInput],
+    incoming: Vec<ConvertInput>,
+    key_for: impl Fn(&Path) -> String,
+) -> (Vec<ConvertInput>, usize, bool) {
+    let mut seen: HashSet<String> = existing.iter().map(|it| key_for(&it.path)).collect();
     let mut added = Vec::new();
     let mut skipped_dups = 0usize;
     let mut truncated = false;
@@ -534,7 +545,7 @@ pub fn deduplicate_inputs(
         if !is_convertible_path(&item.path) {
             continue;
         }
-        let key = path_dedup_key(&item.path);
+        let key = key_for(&item.path);
         if !seen.insert(key) {
             skipped_dups += 1;
             continue;
@@ -638,7 +649,7 @@ pub fn scan_convertible_files_with_cancel(
                 continue;
             }
             let key = path_dedup_key(&path);
-            if !seen_files.insert(key) {
+            if !seen_files.insert(key.clone()) {
                 continue;
             }
             if out.items.len() >= MAX_BATCH_FILES {
@@ -653,6 +664,7 @@ pub fn scan_convertible_files_with_cancel(
                 .and_then(|p| p.strip_prefix(folder).ok())
                 .map(Path::to_path_buf)
                 .unwrap_or_default();
+            out.keys.insert(path.clone(), key);
             out.items.push(ConvertInput::from_path(path, rel_dir));
         }
 

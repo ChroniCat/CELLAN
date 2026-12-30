@@ -3662,15 +3662,17 @@ impl SheetApp {
         let max_cells = limits.map(|(_, c)| c);
         let bytes = text.as_bytes();
         let est_rows = (bytes.iter().filter(|&&b| b == b'\n').count() + 1).min(1_048_576);
-        let first_line_end = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
-        let mut est_cols = (bytes[..first_line_end]
+        // The first row can be thousands of columns wider than all the
+        // others. Predict from the preceding row, without retaining slack.
+        let first_cols = bytes
             .iter()
+            .take_while(|&&b| b != b'\n')
             .filter(|&&b| b == b'\t')
+            .take(63)
             .count()
-            + 1)
-        .min(16_384);
+            + 1;
         let mut rows = Vec::with_capacity(est_rows.min(65_536));
-        let mut row: Vec<(sheetcore::model::Cell, u16)> = Vec::with_capacity(est_cols);
+        let mut row: Vec<(sheetcore::model::Cell, u16)> = Vec::with_capacity(first_cols);
         let mut field = String::new();
         let mut using_buf = false;
         let mut field_start = 0usize;
@@ -3699,8 +3701,11 @@ impl SheetApp {
                 if max_cells.is_some() && rows.len() >= 1_048_576 {
                     return Err("剪贴板文本超出工作表行上限，已中止粘贴".to_string());
                 }
-                est_cols = est_cols.max(row.len());
-                rows.push(std::mem::replace(&mut row, Vec::with_capacity(est_cols)));
+                let next = row.len().min(64);
+                if row.capacity() > row.len().saturating_mul(2) {
+                    row.shrink_to_fit();
+                }
+                rows.push(std::mem::replace(&mut row, Vec::with_capacity(next)));
             }};
         }
         let closed_field = |mut pos: usize| {
@@ -4469,3 +4474,6 @@ mod tsv_tests {
         assert_eq!(rows[1][2].0.value, Value::Empty);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;
