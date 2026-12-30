@@ -3084,6 +3084,44 @@ pub fn infer_source_rect(chart: &Chart) -> Option<(Option<String>, (u32, u32, u3
     }
 }
 
+/// 雷达图一个系列的轮廓。屏幕、SVG 与打印共用，空值不会各画各的。
+pub struct RadarOutline {
+    /// 每条辐条上的取值，`None` 表示该处没有点。
+    pub points: Vec<Option<f64>>,
+    /// 要画的边（辐条下标）。
+    pub edges: Vec<(usize, usize)>,
+}
+
+impl RadarOutline {
+    /// `vals` 中的非有限值以及不足 `spokes` 的部分都是空值。填充雷达图没有可断开的线，空值落在圆心。
+    pub fn new(vals: impl IntoIterator<Item = f64>, spokes: usize, chart: &crate::charts::Chart) -> Self {
+        use crate::charts::BlankPolicy;
+        let policy = chart.style.blank_policy;
+        let blank = match policy {
+            BlankPolicy::Zero => Some(0.0),
+            BlankPolicy::Gap if chart.radar_style == "filled" => Some(0.0),
+            _ => None,
+        };
+        let points: Vec<Option<f64>> = vals
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::repeat(None))
+            .take(spokes)
+            .map(|v| v.filter(|v| v.is_finite()).or(blank))
+            .collect();
+        let present: Vec<usize> = (0..spokes).filter(|&k| points[k].is_some()).collect();
+        let edges = if present.len() < 2 {
+            Vec::new()
+        } else {
+            (0..present.len())
+                .map(|i| (present[i], present[(i + 1) % present.len()]))
+                .filter(|&(a, b)| policy == BlankPolicy::Span || (a + 1) % spokes == b)
+                .collect()
+        };
+        Self { points, edges }
+    }
+}
+
 /// Input indices are the original category slots. Split *before* reducing the
 /// number of vertices so that a missing value cannot be bridged by a sampler.
 pub(crate) fn line_runs(

@@ -1883,28 +1883,48 @@ fn render_radar_svg(
         let col = hex(series_rgb(chart, si));
         let ser_name = svg_ser_name(s, si);
         let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
-        let mut pts = String::new();
+        let outline = crate::chart_engine::RadarOutline::new(s.vals.iter().copied(), n, chart);
         let mut lbl_pts: Vec<(f32, f32, f32, usize, f64)> = Vec::new();
-        for k in 0..n {
-            let v = s.vals.get(k).copied().unwrap_or(0.0);
-            let frac = if v.is_finite() {
-                (v / max_v).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
+        let mut pts: Vec<Option<(f32, f32)>> = Vec::with_capacity(n);
+        for (k, v) in outline.points.iter().enumerate() {
             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
-            let px = cx + rad * frac * a.cos();
-            let py = cy + rad * frac * a.sin();
-            let _ = write!(pts, "{px:.1},{py:.1} ");
-            if has_lbl && v.is_finite() {
+            pts.push(v.map(|v| {
+                let frac = (v / max_v).clamp(0.0, 1.0) as f32;
+                (cx + rad * frac * a.cos(), cy + rad * frac * a.sin())
+            }));
+            if has_lbl
+                && let Some((px, py)) = pts[k]
+                && let Some(v) = s.vals.get(k).copied().filter(|v| v.is_finite())
+            {
                 lbl_pts.push((px, py, a, k, v));
             }
         }
         let fill_op = if chart.radar_style == "filled" { "0.35" } else { "0.10" };
-        let _ = writeln!(
-            out,
-            "<polygon points=\"{pts}\" fill=\"{col}\" fill-opacity=\"{fill_op}\" stroke=\"{col}\" stroke-width=\"2\"/>"
-        );
+        let closed = outline.edges.len() == pts.iter().flatten().count();
+        if closed {
+            let mut points = String::new();
+            for (px, py) in pts.iter().flatten() {
+                let _ = write!(points, "{px:.1},{py:.1} ");
+            }
+            let _ = writeln!(
+                out,
+                "<polygon points=\"{points}\" fill=\"{col}\" fill-opacity=\"{fill_op}\" stroke=\"{col}\" stroke-width=\"2\"/>"
+            );
+        } else {
+            for &(a, b) in &outline.edges {
+                if let (Some(a), Some(b)) = (pts[a], pts[b]) {
+                    let _ = writeln!(
+                        out,
+                        "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{col}\" stroke-width=\"2\"/>",
+                        a.0, a.1, b.0, b.1
+                    );
+                }
+            }
+            // 断开后孤立的点没有边，不标出来就完全看不到。
+            for (px, py) in pts.iter().flatten() {
+                let _ = writeln!(out, "<circle cx=\"{px:.1}\" cy=\"{py:.1}\" r=\"2.5\" fill=\"{col}\"/>");
+            }
+        }
         for (px, py, a, k, v) in lbl_pts {
             let cat_s = cats
                 .get(k)

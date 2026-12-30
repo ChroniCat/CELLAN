@@ -706,6 +706,7 @@ fn page_ranges_parser_and_workbook_pdf_with_bookmarks_and_cjk_fallback() {
         bold: Some(bold),
         fallback,
         fallback_bold: None,
+        symbols: None,
     };
 
     let tmp = std::env::temp_dir().join(format!("cellan_wb_bookmarks_{}.pdf", std::process::id()));

@@ -1408,6 +1408,45 @@ impl TextBox {
             false
         }
     }
+
+    /// 形状此刻应显示的文字：链接到本工作簿单元格时取该格的当前显示值，与 Excel 相同；
+    /// 没有链接，或链接指向外部工作簿、已删除的单元格时，用随形状保存的文字。
+    pub fn shown_text<'a>(
+        &'a self,
+        wb: &crate::model::Workbook,
+        sheet_idx: usize,
+    ) -> std::borrow::Cow<'a, str> {
+        match linked_cell(wb, sheet_idx, &self.textlink) {
+            Some((si, r, c)) => wb.display_cell(si, r, c).into(),
+            None => self.text.as_str().into(),
+        }
+    }
+}
+
+/// 形状链接（`Sheet1!$A$1`、`='表 1'!B2`、`$A$1` 或指向单元格的名称）所指的单元格。
+fn linked_cell(wb: &crate::model::Workbook, sheet_idx: usize, link: &str) -> Option<(usize, u32, u32)> {
+    let direct = |link: &str| {
+        let (sheet, (r, c, _, _)) = crate::sparkline::parse_ref(link.trim().trim_start_matches('='))?;
+        let si = match sheet {
+            Some(name) => {
+                let name = name.to_lowercase();
+                wb.sheets.iter().position(|sh| sh.name.to_lowercase() == name)?
+            }
+            None => sheet_idx,
+        };
+        Some((si, r, c))
+    };
+    if link.trim().is_empty() {
+        return None;
+    }
+    direct(link).or_else(|| {
+        let name = link.trim().trim_start_matches('=');
+        let name = name.rsplit_once('!').map_or(name, |(_, name)| name).to_lowercase();
+        let of = |scope| {
+            wb.names.iter().find(|(n, local, _)| *local == scope && n.to_lowercase() == name)
+        };
+        direct(&of(Some(sheet_idx)).or_else(|| of(None))?.2)
+    })
 }
 
 /// OOXML `twoCellAnchor/@editAs` 行为（行/列增删时对象的跟随模式）。

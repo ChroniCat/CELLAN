@@ -1636,6 +1636,7 @@ impl SheetRenderCache {
             cache: self,
             calc: &mut calc,
             skip_image_bytes: None,
+            last_col: 0,
         };
         render_page(
             wb,
@@ -1672,6 +1673,8 @@ struct PageState<'c, 'a> {
     calc: &'c mut Option<crate::formula::Calc<'a>>,
     /// PDF 导出时跳过已内嵌图片 XObject 的字节读取/克隆。
     skip_image_bytes: Option<&'c dyn Fn(&str) -> bool>,
+    /// 跨列居中最多借用到哪一列，下一页的空格不算。
+    last_col: u32,
 }
 
 impl<'c, 'a> PageState<'c, 'a> {
@@ -1711,6 +1714,57 @@ fn bw_color(rgb: [u8; 3], bw: bool) -> [u8; 3] {
     }
     let lum = (rgb[0] as u32 * 299 + rgb[1] as u32 * 587 + rgb[2] as u32 * 114) / 1000;
     if lum > 220 { [255, 255, 255] } else { [0, 0, 0] }
+}
+
+/// 文字落在白纸上的颜色。黑白打印的文字一律为黑；草稿省去底色后，原来衬在底色上的浅色字改黑，
+/// 否则白字深底的金额会从纸面上消失。没有底色的浅色字是用户自己的选择，照原样输出。
+fn ink_color(rgb: [u8; 3], bw: bool, fill_dropped: bool) -> [u8; 3] {
+    let lum = (rgb[0] as u32 * 299 + rgb[1] as u32 * 587 + rgb[2] as u32 * 114) / 1000;
+    if bw || (fill_dropped && lum > 150) { [0; 3] } else { rgb }
+}
+
+/// 旋转文字在单元格内最多能有多长。
+fn rotated_room(degrees: f32, size: f32, cw: f32, ch: f32) -> f32 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (sin, cos, height) = (sin.abs(), cos.abs(), size * 0.75);
+    let along = |space: f32, unit: f32, across: f32| {
+        if unit < 1e-3 { f32::INFINITY } else { (space - height * across) / unit }
+    };
+    along(cw, cos, sin).min(along(ch, sin, cos)).max(0.0)
+}
+
+/// 右侧到 `last_col` 为止，连续的空白跨列居中格一共有多宽（未缩放的像素）。
+fn blank_span_right(wb: &Workbook, sheet: &Sheet, r: u32, c: u32, last_col: u32) -> f32 {
+    (c + 1..=last_col.min(c.saturating_add(32)))
+        .take_while(|&next| {
+            sheet.get(r, next).is_none_or(|cell| cell.is_blank())
+                && wb.styles.get(sheet.style_of(r, next)).halign == 4
+        })
+        .map(|next| col_w(sheet, next))
+        .sum()
+}
+
+/// 数值在 `room` 内的写法：常规格式先少写几位小数或改用科学计数，仍放不下就填井号。
+fn fitted_number(
+    wb: &Workbook,
+    value: &crate::model::Value,
+    format: &str,
+    text: &str,
+    room: f32,
+    width: impl Fn(&str) -> f32,
+) -> String {
+    if let crate::model::Value::Number(n) = value
+        && n.is_finite()
+        && crate::style::format_uses_general_for_number(format, *n)
+    {
+        for cap in (1..text.chars().count()).rev() {
+            let short = crate::style::format_value_in_fit(wb.date_system, value, format, cap);
+            if width(&short) <= room {
+                return short;
+            }
+        }
+    }
+    "#".repeat(((room / width("#").max(0.1)).floor() as usize).clamp(1, 255))
 }
 
 /// 按全部 13 种 OOXML 边框样式发射矢量直线（实线/粗线/细发丝/双平行线/虚线/点线/点划线）
@@ -2180,7 +2234,16 @@ fn draw_cell<'a>(
         view.text.clear();
     }
 
-    draw_view(wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, spark, out);
+    let shown = eff.or_else(|| sheet.get_view(r, c).map(|cell| cell.value().into_owned()));
+    let across = if view.merge.is_none() && wb.styles.get(sheet.style_of(r, c)).halign == 4 {
+        blank_span_right(wb, sheet, r, c, state.last_col) * px
+    } else {
+        0.0
+    };
+    draw_view(
+        wb, sheet, si, setup, r, c, x, box_bottom, cw, ch, scale, &view, shown.as_ref(), across,
+        spark, out,
+    );
     if let Some(collapsed) = printed_drill_button(wb, si, r, c) {
         // The report leaves two indent levels in front of the label for this button.
         let level = 3.0 * display::char_width('0', (view.size * scale).max(3.0));
@@ -2262,11 +2325,15 @@ fn draw_view(
     ch: f32,
     scale: f32,
     view: &CellView,
+    value: Option<&crate::model::Value>,
+    across: f32,
     spark: Option<&crate::sparkline::Sparkline>,
     out: &mut Out,
 ) {
     let bw = setup.black_and_white;
     let draft = setup.draft;
+    let bare = draft && (view.fill.is_some() || view.pattern.is_some());
+    let ink = |rgb| ink_color(rgb, bw, bare);
 
     // 1. 背景色与图案填充（黑白或草稿模式跳过浅色填充，保证激光打印极高可读性）
     if !bw && !draft {
@@ -2382,7 +2449,7 @@ fn draw_view(
     }
 
     // 错误值替换策略（setup.print_errors）
-    let effective_text: String = if view.is_error {
+    let mut effective_text: String = if view.is_error {
         match setup.print_errors {
             1 => String::new(),
             2 => "--".to_string(),
@@ -2401,13 +2468,18 @@ fn draw_view(
     let pad = 2.0 * scale;
     let indent = view.indent as f32 * 3.0 * display::char_width('0', size);
     let avail_w = (cw - pad * 2.0 - indent - icon_gutter).max(4.0);
-    let text_color = bw_color(view.color, bw);
+    let text_color = ink(view.color);
+    // 数值与屏幕一致：不折行，也不越出本格。放不下时整格显示井号，不裁掉负号、币种或小数。
+    let number = value.filter(|v| {
+        matches!(v, crate::model::Value::Number(_)) && !view.is_error && view.rich_runs.is_none()
+    });
+    let wrap = view.wrap && (number.is_none() || effective_text.contains('\n'));
 
     // 缩小字体填充（shrink_to_fit）
-    if view.shrink_to_fit && !view.wrap && !view.vertical_text {
+    if view.shrink_to_fit && !wrap && !view.vertical_text {
         let full_w = out.tw(&effective_text, size);
         if full_w > avail_w && full_w > 0.0 {
-            size = (size * (avail_w / full_w)).max(3.5);
+            size = (size * (avail_w / full_w)).max(if number.is_some() { 1.0 } else { 3.5 });
         }
     }
 
@@ -2437,7 +2509,9 @@ fn draw_view(
             runs.iter().flat_map(|run| run.text.chars().map(move |c| (c, Some(run))))
                 .filter(|(c, _)| *c != '\n').take(fit).collect()
         } else {
-            effective_text.chars().filter(|&c| c != '\n').take(fit).map(|c| (c, None)).collect()
+            let whole = effective_text.chars().filter(|&c| c != '\n').count() <= fit;
+            effective_text.chars().filter(|&c| c != '\n').take(fit)
+                .map(|c| (if number.is_some() && !whole { '#' } else { c }, None)).collect()
         };
         let total_h = line_h * chars.len() as f32;
         let mut ty = cell_baseline(view.valign, top, ch, total_h, line_h, asc, desc);
@@ -2445,7 +2519,7 @@ fn draw_view(
         for (ch_c, run) in chars {
             let s = ch_c.to_string();
             let sz = run.and_then(|r| r.size).map_or(size, |v| (v * scale).max(3.0));
-            let color = run.and_then(|r| r.color).map_or(text_color, |col| bw_color(col, bw));
+            let color = run.and_then(|r| r.color).map_or(text_color, ink);
             let tw = out.tw(&s, sz);
             let tx = x + (cw - tw) * 0.5;
             let plain = run.is_none_or(|r| r.is_plain());
@@ -2468,9 +2542,21 @@ fn draw_view(
     // 单元格水平裁剪：仅当右邻格有内容或自动换行或显式右/居中对齐超宽时裁剪，保持 Excel 溢出习惯
     let right_col = view.merge.map(|(_, _, _, c2)| c2).unwrap_or(c) + 1;
     let right_occupied = sheet.get(r, right_col).is_some_and(|cell| !cell.value.is_empty());
-    let need_clip = view.wrap || right_occupied || view.halign != 0 || view.rotation != 0;
-    let clip_box = need_clip.then_some([x, top, cw, ch]);
+    let need_clip =
+        wrap || right_occupied || view.halign != 0 || view.rotation != 0 || number.is_some();
     let rotation = f32::from(view.rotation);
+    // 旋转后的文字块先在格内居中，再按垂直对齐沿纸面上下移动。
+    let valign = if view.rotation == 0 { view.valign } else { 1 };
+    let lift = |block_w: f32, block_h: f32| {
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let slack = ((ch - block_w * sin.abs() - block_h * cos.abs()) * 0.5).max(0.0);
+        match view.valign {
+            _ if view.rotation == 0 => 0.0,
+            0 => slack,
+            1 => 0.0,
+            _ => -slack,
+        }
+    };
     let rotate = |tx: f32, baseline: f32| {
         if view.rotation == 0 { return (tx, baseline); }
         let (sin, cos) = rotation.to_radians().sin_cos();
@@ -2478,11 +2564,30 @@ fn draw_view(
         let (dx, dy) = (tx - cx, baseline - cy);
         (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
     };
+    let mut accounting = view.accounting.as_ref();
+    // 跨列居中：右侧同为跨列居中的空格一起算作可用宽度，与屏幕相同。
+    let cw = if view.rotation == 0 { cw + across } else { cw };
+    if let Some(number) = number {
+        let digits = if view.vert_align == 0 { size } else { (size * 0.68).max(2.5) };
+        let room = if view.rotation == 0 {
+            (cw - pad - indent - icon_gutter).max(0.0)
+        } else {
+            rotated_room(rotation, digits, cw, ch)
+        };
+        let width = |out: &Out, text: &str| {
+            text.split('\n').map(|line| out.tw(line, digits)).fold(0.0f32, f32::max)
+        };
+        if width(out, &effective_text) > room {
+            effective_text = fitted_number(wb, number, &st.format, &effective_text, room, |text| width(out, text));
+            accounting = None;
+        }
+    }
+    let clip_box = need_clip.then_some([x, top, cw, ch]);
 
     // 会计/重复填充拆分（`*<ch>`：左段靠左、右段靠右、中间用重复字符填满）
-    if let Some((left, rep, right)) = &view.accounting
+    if let Some((left, rep, right)) = accounting
         && !view.is_error
-        && !view.wrap
+        && !wrap
         && view.rotation == 0
         && view.rich_runs.is_none()
     {
@@ -2585,7 +2690,7 @@ fn draw_view(
                 if part.is_empty() {
                     continue;
                 }
-                if !view.wrap {
+                if !wrap {
                     let pw = out.tw(part, eff_rsz);
                     rich_lines.last_mut().unwrap().push((part.to_string(), rr, eff_rsz, pw));
                     cur_w += pw;
@@ -2621,7 +2726,9 @@ fn draw_view(
             rich_lines.truncate(fit);
         }
         let total_h = line_h * rich_lines.len() as f32;
-        let mut ty = cell_baseline(view.valign, top, ch, total_h, line_h, asc, desc);
+        let mut ty = cell_baseline(valign, top, ch, total_h, line_h, asc, desc);
+        let widest = rich_lines.iter().map(|l| l.iter().map(|s| s.3).sum::<f32>()).fold(0.0, f32::max);
+        let shift = lift(widest, total_h);
         for line_segs in rich_lines {
             let line_w: f32 = line_segs.iter().map(|s| s.3).sum();
             let mut cur_x = match view.halign {
@@ -2632,7 +2739,7 @@ fn draw_view(
             };
             for (seg_txt, rr, eff_rsz, rw) in line_segs {
                 let plain = rr.is_plain();
-                let rc = bw_color(rr.color.unwrap_or(view.color), bw);
+                let rc = ink(rr.color.unwrap_or(view.color));
                 let eff_va = if plain { view.vert_align } else { rr.vert_align };
                 let dy_va = match eff_va {
                     1 => eff_rsz * 0.48,
@@ -2642,7 +2749,7 @@ fn draw_view(
                 let (tx, base_y) = rotate(cur_x, ty + dy_va);
                 emit_text_with_decorations(
                     tx,
-                    base_y,
+                    base_y + shift,
                     eff_rsz,
                     rw,
                     seg_txt,
@@ -2668,7 +2775,7 @@ fn draw_view(
         2 => ((size * 0.68).max(2.5), -size * 0.14),
         _ => (size, 0.0),
     };
-    let mut lines_txt = if view.wrap {
+    let mut lines_txt = if wrap {
         display::wrap_lines_excel(&effective_text, avail_w, eff_size, out.metric.as_deref())
     } else {
         effective_text.split('\n').map(|s| s.to_string()).collect()
@@ -2678,7 +2785,8 @@ fn draw_view(
         lines_txt.truncate(fit);
     }
     let total_h = line_h * lines_txt.len() as f32;
-    let mut ty = cell_baseline(view.valign, top, ch, total_h, line_h, asc, desc);
+    let mut ty = cell_baseline(valign, top, ch, total_h, line_h, asc, desc);
+    let shift = lift(lines_txt.iter().map(|l| out.tw(l, eff_size)).fold(0.0, f32::max), total_h);
     for line in &lines_txt {
         let tw = out.tw(line, eff_size);
         let lx = match view.halign {
@@ -2690,7 +2798,7 @@ fn draw_view(
         let (tx, base_y) = rotate(lx, ty + dy_va);
         emit_text_with_decorations(
             tx,
-            base_y,
+            base_y + shift,
             eff_size,
             tw,
             line.to_string(),
@@ -3895,41 +4003,46 @@ fn draw_chart_content(
         }
         for &(si, se) in &vis_series {
             let color = gray_shade(si, crate::chart_engine::series_rgb(ch, si));
-            let pts: Vec<(f32, f32)> = se
-                .vals
+            let outline =
+                crate::chart_engine::RadarOutline::new(se.vals.iter().copied(), groups, ch);
+            let pts: Vec<Option<(f32, f32)>> = outline
+                .points
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
                     let ang = std::f32::consts::FRAC_PI_2
                         - i as f32 * std::f32::consts::TAU / groups as f32;
-                    let r = rad * norm_main(*v);
-                    (cx + r * ang.cos(), cy + r * ang.sin())
+                    let r = rad * norm_main((*v)?);
+                    Some((cx + r * ang.cos(), cy + r * ang.sin()))
                 })
                 .collect();
-            if ch.radar_style == "filled" && pts.len() >= 3 {
+            let area: Vec<(f32, f32)> = pts.iter().flatten().copied().collect();
+            if ch.radar_style == "filled" && area.len() >= 3 {
                 let mix = |c: u8, bg_c: u8| ((c as u16 + bg_c as u16) / 2) as u8;
                 let fill = [
                     mix(color[0], bg_col[0]),
                     mix(color[1], bg_col[1]),
                     mix(color[2], bg_col[2]),
                 ];
-                out.polys.push((pts.clone(), fill));
+                out.polys.push((area.clone(), fill));
             }
-            for k in 0..pts.len() {
-                let a = pts[k];
-                let b = pts[(k + 1) % pts.len()];
-                out.lines.push((a.0, a.1, b.0, b.1, 1.2, color));
-                if ch.radar_style != "filled" {
+            for &(a, b) in &outline.edges {
+                if let (Some(a), Some(b)) = (pts[a], pts[b]) {
+                    out.lines.push((a.0, a.1, b.0, b.1, 1.2, color));
+                }
+            }
+            if ch.radar_style != "filled" {
+                for a in &area {
                     out.rects.push((a.0 - 1.5, a.1 - 1.5, 3.0, 3.0, color));
                 }
             }
             if has_data_labels {
                 let ser_name = pdf_ser_name(se, si);
                 let cats = vis_series.first().map(|(_, s)| s.cats.as_slice()).unwrap_or(&[]);
-                for (i, (&v, &(px, py))) in se.vals.iter().zip(pts.iter()).enumerate() {
-                    if !v.is_finite() {
+                for (i, (&v, pt)) in se.vals.iter().zip(&pts).enumerate() {
+                    let Some((px, py)) = pt.filter(|_| v.is_finite()) else {
                         continue;
-                    }
+                    };
                     let cat_s = cats
                         .get(i)
                         .filter(|c| !c.is_empty())
@@ -4966,6 +5079,7 @@ fn display_textbox(d: &crate::textbox::DisplayShape) -> crate::textbox::TextBox 
 #[allow(clippy::too_many_arguments)]
 fn draw_objects(
     wb: &Workbook,
+    sheet_idx: usize,
     sheet: &Sheet,
     setup: &PageSetup,
     state: &mut PageState<'_, '_>,
@@ -5149,7 +5263,8 @@ fn draw_objects(
             Some(f) => f(size),
             None => (size * 0.92, size * 0.26),
         };
-        let wrapped = display::wrap_lines_with(&tb.text, (w - 4.0).max(4.0), size, out.metric.as_deref());
+        let text = tb.shown_text(wb, sheet_idx);
+        let wrapped = display::wrap_lines_with(&text, (w - 4.0).max(4.0), size, out.metric.as_deref());
         let line_h = tb_asc + tb_desc;
         let total_h = wrapped.len() as f32 * line_h;
         let mut ty = match tb.v_align {
@@ -5170,7 +5285,11 @@ fn draw_objects(
                 baseline: ty,
                 size,
                 text: line,
-                color: bw_color(tb.color, setup.black_and_white),
+                color: ink_color(
+                    tb.color,
+                    setup.black_and_white,
+                    setup.draft && !tb.kind.is_open_stroke() && tb.fill.is_some(),
+                ),
                 bold: tb.bold,
                 italic: tb.italic,
                 rotation: 0.0,
@@ -5498,6 +5617,7 @@ impl<'a> SheetPageRenderer<'a> {
             cache: &mut self.cache,
             calc: &mut self.calc,
             skip_image_bytes: None,
+            last_col: 0,
         };
         render_page(
             self.wb,
@@ -5516,6 +5636,7 @@ impl<'a> SheetPageRenderer<'a> {
         layout: &Layout,
         page_index: usize,
         source: Option<&Path>,
+        metric: TextMetric,
         vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>>,
         is_embedded: impl Fn(&str) -> bool,
     ) -> Out {
@@ -5523,6 +5644,7 @@ impl<'a> SheetPageRenderer<'a> {
             cache: &mut self.cache,
             calc: &mut self.calc,
             skip_image_bytes: Some(&is_embedded),
+            last_col: 0,
         };
         render_page(
             self.wb,
@@ -5530,7 +5652,7 @@ impl<'a> SheetPageRenderer<'a> {
             layout,
             page_index,
             source,
-            None,
+            Some(metric),
             vmetric,
             &mut state,
         )
@@ -5596,6 +5718,9 @@ fn render_page<'a>(
     let page_scale = layout.page_scale(page_index);
     let px = page_scale * 0.75;
     let span = &layout.pages[page_index];
+    // 末页右侧没有别的页，跨列居中可以用到打印内容以外的空格，除非打印区域已划定边界。
+    let rightmost = layout.pages.last().is_none_or(|p| p.cols.1 <= span.cols.1);
+    state.last_col = if rightmost && setup.print_area.is_none() { u32::MAX } else { span.cols.1 };
     let mut out = Out::default();
     out.metric = metric;
     out.vmetric = vmetric;
@@ -5980,6 +6105,8 @@ fn render_page<'a>(
                     page_scale,
                     &view,
                     None,
+                    0.0,
+                    None,
                     &mut out,
                 );
             }
@@ -6060,7 +6187,7 @@ fn render_page<'a>(
     for (rows, top, height) in row_bands {
         for (cols, left, width) in col_bands {
             if let (Some(rows), Some(cols)) = (rows, cols) {
-                draw_objects(wb, sheet, setup, state, &PageSpan { rows, cols },
+                draw_objects(wb, sheet_idx, sheet, setup, state, &PageSpan { rows, cols },
                     left, top, width, height, px, source, wb.date_system, &mut out);
             }
         }
@@ -6176,6 +6303,32 @@ pub struct PdfFontPack {
     pub bold: Option<Font>,
     pub fallback: Option<Font>,
     pub fallback_bold: Option<Font>,
+    /// 前几种字库缺字时补用的符号字库（如 Segoe UI 的泰铢、卢比、卢布）。
+    pub symbols: Option<Font>,
+}
+
+type TextMetric = std::sync::Arc<dyn Fn(char, f32) -> f32 + Send + Sync>;
+
+/// 按字体套装建立文档。排版度量与屏幕相同，只有画不出的货币符号按改写后的 ISO 代码计宽。
+fn open_doc(pack: PdfFontPack) -> (Doc, TextMetric) {
+    let mut doc = Doc::new(pack.regular);
+    if let Some(b) = pack.bold {
+        doc.set_bold_font(b);
+    }
+    if let Some(fb) = pack.fallback {
+        doc.set_fallback_font(fb);
+    }
+    if let Some(fbb) = pack.fallback_bold {
+        doc.set_fallback_bold_font(fbb);
+    }
+    if let Some(symbols) = pack.symbols {
+        doc.set_symbol_font(symbols);
+    }
+    let missing = doc.missing_currency_code();
+    let metric = std::sync::Arc::new(move |ch: char, size: f32| {
+        missing(ch).map_or_else(|| display::char_width(ch, size), |code| display::text_width(code, size))
+    });
+    (doc, metric)
 }
 
 /// 导出单表 PDF；返回导出页数
@@ -6219,6 +6372,7 @@ pub fn export_pdf_pages_with_fonts(
         bold,
         fallback: None,
         fallback_bold: None,
+        symbols: None,
     };
     let list = pages.map(|(a, b)| (a..=b).collect::<Vec<_>>());
     export_pdf_sheet_with_pack(wb, sheet_idx, path, pack, source, list.as_deref())
@@ -6262,16 +6416,7 @@ pub fn export_pdf_areas_with_pack(
     let vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>> = Some(
         std::sync::Arc::new(move |size: f32| (asc_em * size, desc_em * size)),
     );
-    let mut doc = Doc::new(pack.regular);
-    if let Some(b) = pack.bold {
-        doc.set_bold_font(b);
-    }
-    if let Some(fb) = pack.fallback {
-        doc.set_fallback_font(fb);
-    }
-    if let Some(fbb) = pack.fallback_bold {
-        doc.set_fallback_bold_font(fbb);
-    }
+    let (mut doc, metric) = open_doc(pack);
     doc.set_metadata(wb.title(), "", &sheet.name);
 
     let mut renderer = SheetPageRenderer::new(wb, sheet_idx);
@@ -6280,7 +6425,7 @@ pub fn export_pdf_areas_with_pack(
         exported += 1;
         let (pw, ph) = layout.page_size;
         doc.add_page(pw, ph);
-        let out = renderer.page_ops_for_pdf(&layout, pi, source, vmetric.clone(), |name| {
+        let out = renderer.page_ops_for_pdf(&layout, pi, source, metric.clone(), vmetric.clone(), |name| {
             doc.image_baked_crop(name).is_some()
         });
         emit_out_to_pdf_page(&mut doc, out);
@@ -6301,16 +6446,7 @@ pub fn export_workbook_pdf_with_pack(
     let vmetric: Option<std::sync::Arc<dyn Fn(f32) -> (f32, f32) + Send + Sync>> = Some(
         std::sync::Arc::new(move |size: f32| (asc_em * size, desc_em * size)),
     );
-    let mut doc = Doc::new(pack.regular);
-    if let Some(b) = pack.bold {
-        doc.set_bold_font(b);
-    }
-    if let Some(fb) = pack.fallback {
-        doc.set_fallback_font(fb);
-    }
-    if let Some(fbb) = pack.fallback_bold {
-        doc.set_fallback_bold_font(fbb);
-    }
+    let (mut doc, metric) = open_doc(pack);
     doc.set_metadata(wb.title(), "", "Workbook PDF Export");
 
     let mut exported = 0usize;
@@ -6327,7 +6463,7 @@ pub fn export_workbook_pdf_with_pack(
             exported += 1;
             let (pw, ph) = layout.page_size;
             doc.add_page(pw, ph);
-            let out = renderer.page_ops_for_pdf(&layout, pi, source, vmetric.clone(), |name| {
+            let out = renderer.page_ops_for_pdf(&layout, pi, source, metric.clone(), vmetric.clone(), |name| {
                 doc.image_baked_crop(name).is_some()
             });
             emit_out_to_pdf_page(&mut doc, out);
@@ -7305,3 +7441,5 @@ mod wave5_print_tests {
 
 #[cfg(test)]
 mod m4x18;
+#[cfg(test)]
+mod m5p1;

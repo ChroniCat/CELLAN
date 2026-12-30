@@ -226,6 +226,9 @@ pub(crate) struct PrintStudioState {
 
     #[cfg(test)]
     pub preview_test_print_calls: Option<usize>,
+    /// 每次打印送出的各页文字，用于核对打印内容而不接触打印机。
+    #[cfg(test)]
+    pub test_printed: Option<Vec<Vec<String>>>,
 }
 
 impl Default for PrintStudioState {
@@ -259,6 +262,8 @@ impl Default for PrintStudioState {
 
             #[cfg(test)]
             preview_test_print_calls: None,
+            #[cfg(test)]
+            test_printed: None,
         }
     }
 }
@@ -354,6 +359,17 @@ fn cached_system_cjk_fallback() -> Option<(sheetcore::pdf::Font, Option<sheetcor
         .clone()
 }
 
+/// 界面用的 Segoe UI。内嵌字体与中文字库都没有泰铢、卢比、卢布等货币符号，导出时从这里补。
+fn cached_symbol_font() -> Option<sheetcore::pdf::Font> {
+    static SYMBOLS: OnceLock<Option<sheetcore::pdf::Font>> = OnceLock::new();
+    SYMBOLS
+        .get_or_init(|| {
+            let win = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+            sheetcore::pdf::Font::load(&PathBuf::from(win).join(r"Fonts\segoeui.ttf")).ok()
+        })
+        .clone()
+}
+
 /// 组装完整的出版级 PDF 字体包：内嵌 `NotoSansSC Regular/Bold` + 自动系统 CJK `.ttc` 回退链
 pub(crate) fn build_pdf_font_pack() -> anyhow::Result<PdfFontPack> {
     let regular = sheetcore::pdf::Font::parse_static(FONT_SANS)?;
@@ -367,6 +383,7 @@ pub(crate) fn build_pdf_font_pack() -> anyhow::Result<PdfFontPack> {
         bold,
         fallback,
         fallback_bold,
+        symbols: cached_symbol_font(),
     })
 }
 
@@ -1417,6 +1434,20 @@ impl SheetApp {
         let wb_snap = self.wb.clone();
         let si = self.sheet_idx;
         let doc_title = wb_snap.title();
+        #[cfg(test)]
+        if self.print_studio.test_printed.is_some() {
+            let plan = build_native_print_plan(
+                &wb_snap, si, scope, &regions, print_range, preview_page, print_from, print_to,
+                &range_text, en,
+            );
+            self.print_studio.test_printed = Some(match plan {
+                Ok(plan) => NativePrintPageStream::new(&wb_snap, plan.sheets)
+                    .map(|p| p.unwrap().out.texts.iter().map(|t| t.text.to_string()).collect())
+                    .collect(),
+                Err(err) => vec![vec![err]],
+            });
+            return;
+        }
 
         let run_print = move || -> Result<String, String> {
             let plan = build_native_print_plan(
