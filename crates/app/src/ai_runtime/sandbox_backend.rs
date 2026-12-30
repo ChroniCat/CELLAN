@@ -1368,6 +1368,8 @@ struct MontySessionState {
 /// Default built-in Python execution backend powered by CELLAN's `monty` worker.
 pub struct MontyBackend {
     state: Mutex<MontySessionState>,
+    // One warm owner, separate from the short lock used by reset and status.
+    warm_owner: Mutex<()>,
     worker_exe: Option<PathBuf>,
     worker_args: Vec<String>,
 }
@@ -1383,6 +1385,7 @@ impl MontyBackend {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(MontySessionState::default()),
+            warm_owner: Mutex::new(()),
             worker_exe: None,
             worker_args: Vec::new(),
         }
@@ -1393,6 +1396,7 @@ impl MontyBackend {
     pub fn with_worker_override(worker_exe: Option<PathBuf>, worker_args: Vec<String>) -> Self {
         Self {
             state: Mutex::new(MontySessionState::default()),
+            warm_owner: Mutex::new(()),
             worker_exe,
             worker_args,
         }
@@ -1404,6 +1408,8 @@ impl MontyBackend {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = state.session.as_mut() {
             session.reject_last_exec();
+        } else {
+            state.session_epoch = state.session_epoch.wrapping_add(1);
         }
         state.cached_preflight = None;
     }
@@ -1426,6 +1432,21 @@ impl MontyBackend {
         slice_session: Option<&mut Option<(SandboxSession, usize)>>,
     ) -> Result<SliceAttemptOutcome, String> {
         let started = Instant::now();
+        let _owner = if req.warm_session && slice_session.is_none() {
+            Some(
+                self.warm_owner
+                    .try_lock()
+                    .map_err(|_| "内置脚本会话正在使用，请稍后再试")?,
+            )
+        } else {
+            None
+        };
+        let requested_epoch = _owner.as_ref().map(|_| {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_epoch
+        });
         if cancel.is_cancelled() {
             return Ok(SliceAttemptOutcome {
                 exec: cancelled_outcome(0),
@@ -1654,18 +1675,30 @@ impl MontyBackend {
             }
             exec_res
         } else if req.warm_session {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mem_matches = state.max_process_memory_bytes == limits.max_process_memory_bytes;
-            let reusable = mem_matches
-                && state
-                    .session
+            // Spawn, worker IPC, and host callbacks may block. Reset only needs
+            // the epoch and the parked state, never the running worker.
+            let (epoch, prior, mem_matches) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if requested_epoch != Some(state.session_epoch) {
+                    return Err("内置脚本会话已重置".into());
+                }
+                (
+                    state.session_epoch,
+                    state.session.take(),
+                    state.max_process_memory_bytes == limits.max_process_memory_bytes,
+                )
+            };
+            let had_prior = prior.is_some();
+            let mut prior = prior;
+            let reused = mem_matches
+                && prior
                     .as_mut()
                     .is_some_and(|s| s.ready_for_retry() && s.mounts_match(&mount_specs));
-            if !reusable {
-                if state.session.take().is_some() {
-                    session_reset = true;
-                }
-                state.shadowed_builtins.clear();
+            let mut session = if reused {
+                prior.take().expect("checked live session")
+            } else {
+                drop(prior);
+                session_reset |= had_prior;
                 match SandboxSession::spawn_with_worker(
                     mount_specs.clone(),
                     limits.max_process_memory_bytes,
@@ -1674,9 +1707,7 @@ impl MontyBackend {
                 ) {
                     Ok(mut session) => {
                         session.enable_background_cleanup();
-                        state.session = Some(session);
-                        state.mounts = mount_specs.clone();
-                        state.max_process_memory_bytes = limits.max_process_memory_bytes;
+                        session
                     }
                     Err(err) => {
                         return Ok(classify_monty_error(
@@ -1688,28 +1719,39 @@ impl MontyBackend {
                         ));
                     }
                 }
+            };
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_epoch
+                != epoch
+            {
+                return Err("内置脚本会话已重置".into());
             }
-            let exec_res = state
-                .session
-                .as_mut()
-                .expect("warm session initialized")
-                .exec(&cfg, &mut guarded_host, &sbx_cancel);
-            match &exec_res {
-                Ok(_) => {
-                    if let Some(shadowed) = next_shadowed {
+            let exec_res = session.exec(&cfg, &mut guarded_host, &sbx_cancel);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.session_epoch != epoch || state.session.is_some() {
+                Err(SandboxError::Cancelled)
+            } else {
+                if !reused {
+                    state.shadowed_builtins.clear();
+                }
+                if matches!(exec_res, Ok(_) | Err(SandboxError::ScriptError { .. })) {
+                    state.session = Some(session);
+                    state.mounts = mount_specs.clone();
+                    state.max_process_memory_bytes = limits.max_process_memory_bytes;
+                    if exec_res.is_ok()
+                        && let Some(shadowed) = next_shadowed
+                    {
                         state.shadowed_builtins = shadowed;
                     }
-                }
-                Err(SandboxError::ScriptError { .. }) => {
-                    // Recoverable script error: SandboxSession already scheduled rollback.
-                }
-                Err(_) => {
-                    state.session = None;
+                } else {
                     state.shadowed_builtins.clear();
                     session_reset = true;
                 }
+                exec_res
             }
-            exec_res
         } else {
             run_sandbox_subprocess(&cfg, &mut guarded_host, &sbx_cancel)
         };
@@ -1997,6 +2039,15 @@ impl CodeExecutionBackend for MontyBackend {
         sheet_names: &[String],
         cancel: &CancelToken,
     ) -> Result<(), String> {
+        let _owner = if req.warm_session && req.slice.is_none() {
+            Some(
+                self.warm_owner
+                    .try_lock()
+                    .map_err(|_| "内置脚本会话正在使用，请稍后再试")?,
+            )
+        } else {
+            None
+        };
         if let Some(ref spec) = req.slice {
             ValidatedSliceSpec::validate(
                 spec,
@@ -2361,6 +2412,7 @@ impl CodeExecutionBackend for CompositeCodeBackend {
 
 #[cfg(test)]
 mod tests {
+    mod m5p2b_jobs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use sheetcore::model::{Cell, Sheet, Value, Workbook};
