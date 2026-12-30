@@ -5157,20 +5157,17 @@ fn pdf_picture_xobject_name(pic: &crate::pic::Picture) -> String {
         hasher.update(ext_lower.as_bytes());
     }
     let digest = hasher.finalize();
-    let mut name = String::with_capacity(2 + 24 + 20);
+    let mut name = String::with_capacity(2 + 24 + 33);
     name.push_str("Im");
     for b in &digest[..12] {
         let _ = write!(&mut name, "{b:02x}");
     }
-    if pic.crop.iter().any(|&v| v > 1e-4) {
-        let _ = write!(
-            &mut name,
-            "c{}x{}x{}x{}",
-            (pic.crop[0].clamp(0.0, 0.9) * 1000.0).round() as u32,
-            (pic.crop[1].clamp(0.0, 0.9) * 1000.0).round() as u32,
-            (pic.crop[2].clamp(0.0, 0.9) * 1000.0).round() as u32,
-            (pic.crop[3].clamp(0.0, 0.9) * 1000.0).round() as u32,
-        );
+    // Even a sub-per-mille change can move the first visible pixel.
+    if pic.crop.iter().any(|&v| v != 0.0) {
+        name.push('c');
+        for edge in pic.crop {
+            let _ = write!(&mut name, "{:08x}", edge.to_bits());
+        }
     }
     name
 }
@@ -6656,6 +6653,10 @@ fn nice_max(v: f64) -> f64 {
     }
     base * 10.0
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_print.rs"]
+mod m5p2c_m;
 
 #[cfg(test)]
 mod m4_19;
