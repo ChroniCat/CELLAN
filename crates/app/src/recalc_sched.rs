@@ -7,7 +7,7 @@
 //!   在调用宿主回调（外链同步、AI 重算通知、协作广播、切换视图等）前释放，避免双 `&mut self` 冲突；
 //! - 保留 `wb` 字段名以确保既有 `wb.sheet_mut(` 裸写计数与 `arch_guard_tests` 棘轮 1:1 严格对齐。
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
@@ -1212,6 +1212,20 @@ pub(crate) fn poll_silent_recalc(host: &mut impl RecalcSchedHost) {
         let today_serial = ctx.calc.bg_recalc_today_serial.take();
         let follow = match outcome {
             ApplyOutcome::FullySynced => {
+                // A dirty worker calculates the complete queued seed set but inherits
+                // the snapshot's pending flags. Only certify the accepted revision.
+                if !ctx.calc.manual_calc
+                    && !ctx.wb.calc_manual
+                    && !ctx.tasks.needs_full
+                    && !ctx.tasks.dirty_recalc_seeds.is_empty()
+                    && deps_fresh
+                    && concurrent.is_empty()
+                    && (ctx.wb.calc_pending || !ctx.wb.calc_pending_sheets.is_empty())
+                {
+                    ctx.wb.calc_pending = false;
+                    ctx.wb.calc_pending_sheets.clear();
+                    ctx.wb.mark_recalc_synced();
+                }
                 if let Some(serial) = today_serial
                     && Arc::strong_count(&ctx.calc.deps) == 1
                 {
@@ -2579,6 +2593,7 @@ pub(crate) fn jump_precedents_or_dependents(
         let (ar, ac) = *ctx.sel;
         // 引用单元格逐格读选区里的公式（单格时即 sel，多格时上限 4096 格防整列卡死）。
         let mut seeds: Vec<(u32, u32)> = Vec::new();
+        let mut cut_off = false;
         let sh_used = ctx.wb.sheet(si).used_bounds().filter(|_| precedents);
         'seed_loop: for &(mut r1, mut c1, mut r2, mut c2) in &rects {
             if !precedents {
@@ -2599,10 +2614,11 @@ pub(crate) fn jump_precedents_or_dependents(
             }
             for r in r1..=r2 {
                 for c in c1..=c2 {
-                    seeds.push((r, c));
                     if seeds.len() >= 4096 {
+                        cut_off = true;
                         break 'seed_loop;
                     }
+                    seeds.push((r, c));
                 }
             }
         }
@@ -2610,14 +2626,14 @@ pub(crate) fn jump_precedents_or_dependents(
             seeds.push((ar, ac));
         }
         let mut targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
-        let mut cut_off = false;
         if precedents {
             let mut formulas_found = 0usize;
-            let push_refs = |wb: &Workbook,
-                             src_si: usize,
+            let mut unique = HashSet::new();
+            let mut push_refs = |wb: &Workbook,
+                             (src_si, row, col): CellKey,
                              formula: &str,
                              out: &mut Vec<(usize, u32, u32, u32, u32)>| {
-                for rr in sheetcore::formula::deps::refs_of(wb, src_si, formula) {
+                for rr in sheetcore::formula::deps::refs_of_at(wb, src_si, row, col, formula) {
                     if rr.r1 < 0 || rr.c1 < 0 {
                         continue;
                     }
@@ -2628,64 +2644,66 @@ pub(crate) fn jump_precedents_or_dependents(
                         rr.r2.max(rr.r1) as u32,
                         rr.c2.max(rr.c1) as u32,
                     );
-                    if !out.contains(&t) {
+                    if unique.insert(t) {
                         out.push(t);
+                        if out.len() > 4096 {
+                            break;
+                        }
                     }
                 }
             };
             for &(sr, sc) in &seeds {
                 if let Some(f) = ctx.wb.sheet(si).get(sr, sc).and_then(|x| x.formula.clone()) {
                     formulas_found += 1;
-                    push_refs(ctx.wb, si, &f, &mut targets);
+                    push_refs(ctx.wb, (si, sr, sc), &f, &mut targets);
                     if targets.len() > 4096 {
                         break;
                     }
                 }
             }
-            if formulas_found == 0 {
+            if formulas_found == 0 && !cut_off {
                 *ctx.status = "选中单元格没有公式".into();
                 return;
             }
             if all_levels {
-                let mut seen: HashSet<(usize, u32, u32)> = HashSet::new();
-                let mut queue: VecDeque<(usize, u32, u32)> = VecDeque::new();
-                for &(tsi, r1, c1, r2, c2) in &targets {
-                    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) <= 256 {
-                        for rr in r1..=r2 {
-                            for cc in c1..=c2 {
-                                if seen.insert((tsi, rr, cc)) {
-                                    queue.push_back((tsi, rr, cc));
-                                }
-                            }
+                // Traverse only occupied cells in each rectangle. The UI budget is
+                // shared across all levels, including overlapping rectangles.
+                let mut seen: HashSet<CellKey> = HashSet::new();
+                let mut scanned = 0usize;
+                let mut cursor = 0usize;
+                'walk: while cursor < targets.len() && targets.len() <= 4096 {
+                    let (sheet, r1, c1, r2, c2) = targets[cursor];
+                    cursor += 1;
+                    let Some(sh) = ctx.wb.sheets.get(sheet) else {
+                        continue;
+                    };
+                    for (at, cell) in sh.iter_rect_views((r1, c1, r2, c2)) {
+                        if scanned >= 65_536 {
+                            cut_off = true;
+                            break 'walk;
+                        }
+                        scanned += 1;
+                        let Some(formula) = cell.formula_ref() else {
+                            continue;
+                        };
+                        let key = (sheet, at.row, at.col);
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        if seen.len() > 4096 {
+                            cut_off = true;
+                            break 'walk;
+                        }
+                        push_refs(ctx.wb, key, formula.as_cow().as_ref(), &mut targets);
+                        if targets.len() > 4096 {
+                            break 'walk;
                         }
                     }
                 }
-                while let Some((qsi, qr, qc)) = queue.pop_front() {
-                    if targets.len() > 4096 {
-                        break;
-                    }
-                    if let Some(qf) = ctx
-                        .wb
-                        .sheets
-                        .get(qsi)
-                        .and_then(|s| s.get(qr, qc))
-                        .and_then(|x| x.formula.clone())
-                    {
-                        let prev_len = targets.len();
-                        push_refs(ctx.wb, qsi, &qf, &mut targets);
-                        for t in targets[prev_len..].to_vec() {
-                            if u64::from(t.3 - t.1 + 1) * u64::from(t.4 - t.2 + 1) <= 64 {
-                                for rr in t.1..=t.3 {
-                                    for cc in t.2..=t.4 {
-                                        if seen.insert((t.0, rr, cc)) {
-                                            queue.push_back((t.0, rr, cc));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            }
+            if targets.len() > 4096 {
+                cut_off = true;
+                targets.truncate(4096);
             }
         } else {
             let (cells, more) = dependents_by_reference(ctx.wb, &ctx.calc.deps, si, &rects, all_levels);
@@ -2693,7 +2711,9 @@ pub(crate) fn jump_precedents_or_dependents(
             cut_off = more;
         }
         if targets.is_empty() {
-            *ctx.status = if precedents {
+            *ctx.status = if cut_off {
+                crate::structural_ops::PARTIAL_SELECTION_MSG.into()
+            } else if precedents {
                 "选中的单元格未引用其他单元格".into()
             } else {
                 "没有其他单元格引用选中的单元格".into()
@@ -2788,24 +2808,15 @@ pub(crate) fn trace_precedents(host: &mut impl RecalcSchedHost) {
             else {
                 continue;
             };
-            for rect in sheetcore::formula::deps::refs_of(ctx.wb, ctx.sheet_idx, &f) {
+            for rect in sheetcore::formula::deps::refs_of_at(ctx.wb, ctx.sheet_idx, r, c, &f) {
                 if rect.r1 < 0 || rect.c1 < 0 {
                     continue;
                 }
                 let (mut fr1, mut fc1) = (rect.r1 as u32, rect.c1 as u32);
                 let (mut fr2, mut fc2) = (rect.r2.max(0) as u32, rect.c2.max(0) as u32);
                 if rect.sheet != ctx.sheet_idx {
-                    if let Some(target_sh) = ctx.wb.sheets.get(rect.sheet) {
-                        if let Some((_, _, ur2, uc2)) = target_sh.used_bounds() {
-                            fr2 = fr2.min(ur2);
-                            fc2 = fc2.min(uc2);
-                            if fr1 > fr2 {
-                                fr1 = fr2;
-                            }
-                            if fc1 > fc2 {
-                                fc1 = fc2;
-                            }
-                        }
+                    // These coordinates drive navigation, not just rendering.
+                    if rect.sheet < ctx.wb.sheets.len() {
                         let list = cross_map.entry((r, c)).or_default();
                         let item = (rect.sheet, fr1, fc1, fr2, fc2);
                         if !list.contains(&item) && list.len() < 64 {
@@ -2894,7 +2905,8 @@ pub(crate) fn trace_dependents(host: &mut impl RecalcSchedHost) {
                     continue;
                 };
                 let f_cow = f_ref.as_cow();
-                let refs = sheetcore::formula::deps::refs_of(ctx.wb, si, f_cow.as_ref());
+                let refs =
+                    sheetcore::formula::deps::refs_of_at(ctx.wb, si, k.row, k.col, f_cow.as_ref());
                 let hit = refs.iter().any(|x| {
                     x.sheet == cur_si
                         && x.r1 <= r2 as i64

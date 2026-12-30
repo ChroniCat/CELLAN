@@ -1270,16 +1270,38 @@ pub(crate) fn draw_table_styles_gallery_popup(
     picked
 }
 
-fn quote_sheet_name(name: &str) -> String {
-    let simple = !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-    if simple {
-        name.to_string()
-    } else {
-        format!("'{}'", name.replace('\'', "''"))
+fn difference_formula_key(f: &str) -> String {
+    let mut key = String::with_capacity(f.len());
+    let mut quoted = None;
+    let mut brackets = 0usize;
+    let mut chars = f.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(delimiter) = quoted {
+            key.push(if delimiter == '"' {
+                c
+            } else {
+                c.to_ascii_uppercase()
+            });
+            if c == delimiter {
+                if chars.peek() == Some(&delimiter) {
+                    chars.next();
+                    key.push(c);
+                } else {
+                    quoted = None;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' if brackets == 0 => quoted = Some(c),
+            '[' => brackets += 1,
+            ']' => brackets = brackets.saturating_sub(1),
+            c if brackets == 0 && c.is_whitespace() => continue,
+            _ => {}
+        }
+        key.push(c.to_ascii_uppercase());
     }
+    key
 }
 
 pub(crate) fn ensure_cf_dxf(cf: &mut sheetcore::cf::CfSheet, want: sheetcore::cf::Dxf) -> usize {
@@ -3166,7 +3188,11 @@ impl SheetApp {
                     let target_ref = if source_sheet == si {
                         format!("={}", cell_name(sr, sc))
                     } else {
-                        format!("={}!{}", quote_sheet_name(&src_sheet_name), cell_name(sr, sc))
+                        format!(
+                            "={}!{}",
+                            crate::sheet_ref_name(&src_sheet_name),
+                            cell_name(sr, sc)
+                        )
                     };
                     let src_val = src_sh
                         .get(sr, sc)
@@ -3297,7 +3323,11 @@ impl SheetApp {
                 let target_ref = if source_sheet == si {
                     format!("={}", cell_name(sr, sc))
                 } else {
-                    format!("={}!{}", quote_sheet_name(&src_sheet_name), cell_name(sr, sc))
+                    format!(
+                        "={}!{}",
+                        crate::sheet_ref_name(&src_sheet_name),
+                        cell_name(sr, sc)
+                    )
                 };
                 let src_val = self
                     .wb
@@ -5487,12 +5517,6 @@ impl SheetApp {
         } else {
             let has_merges = !sh.merges.is_empty();
             let mut fill_formulas = sheetcore::refs::FillFormulas::default();
-            let norm_formula = |f: &str| -> String {
-                f.chars()
-                    .filter(|c| !c.is_whitespace())
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect()
-            };
             let cells_same = |r: u32,
                               c: u32,
                               br: u32,
@@ -5507,7 +5531,7 @@ impl SheetApp {
                 ) {
                     (Some(fa), Some(fb)) => {
                         let shifted = ff.translate(fa, i64::from(br) - i64::from(r), i64::from(bc) - i64::from(c));
-                        norm_formula(&shifted) == norm_formula(fb)
+                        difference_formula_key(&shifted) == difference_formula_key(fb)
                     }
                     (Some(_), None) | (None, Some(_)) => false,
                     (None, None) => {

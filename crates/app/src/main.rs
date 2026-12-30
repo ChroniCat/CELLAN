@@ -23908,3 +23908,15 @@ mod m5p2b_history;
 mod m5p2b_s_view;
 #[cfg(test)]
 mod m5p2b_s_work;
+
+#[cfg(test)]
+mod m5p2d_height_dialog;
+
+#[cfg(test)]
+mod m5p2d_calc;
+
+#[cfg(test)]
+mod m5p2d_input;
+
+#[cfg(test)]
+mod m5p2d_trace;
