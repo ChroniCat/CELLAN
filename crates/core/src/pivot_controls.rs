@@ -344,10 +344,14 @@ impl<R: Read + Seek> Parts<'_, R> {
         item: &str,
         ns: &str,
         rid: &str,
+        grid: Option<&mut ControlGrid<'_>>,
     ) -> Result<()> {
         let mut x = self.read(part).context("缺少切片器宿主部件")?;
         let child = format!(r#"<p:{item} xmlns:p="{ns}" xmlns:r="{REL}" r:id="{rid}"/>"#);
         let doc = roxmltree::Document::parse(&x)?;
+        if let Some(grid) = grid {
+            grid.project_saved_rows(doc.root_element());
+        }
         if let Some(l) = doc.descendants().find(|n| n.has_tag_name((ns, list))) {
             if l.children().any(|n| n.attribute((REL, "id")) == Some(rid)) {
                 return Ok(());
@@ -521,6 +525,31 @@ impl<'a> ControlGrid<'a> {
                 &sheet.hidden_rows,
                 Some(&sheet.hidden_rows_user),
             ),
+        }
+    }
+
+    // 新簿写出的默认行高可能与内存值不同。只投影默认尺寸，保留显式行高和隐藏段。
+    fn project_saved_rows(&mut self, root: roxmltree::Node<'_, '_>) {
+        use crate::xml_scope::UnqualifiedAttrs;
+        let Some(format) = crate::xml_scope::child(root, "sheetFormatPr") else {
+            return;
+        };
+        let px = if format
+            .unqualified_attr("zeroHeight")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            0.
+        } else if let Some(pt) = format
+            .unqualified_attr("defaultRowHeight")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.)
+        {
+            crate::layout::pt_to_px(pt)
+        } else {
+            return;
+        };
+        if (px - self.rows.default_size()).abs() > 0.01 {
+            self.rows.to_mut().set_default(px);
         }
     }
 
@@ -1055,7 +1084,7 @@ pub(crate) fn save(
         let pivot_list = format!("<pivotTables>{}</pivotTables>", peers.concat());
         pkg.put(&cache_path,format!(r#"<{ckind}Definition xmlns="{ns}" name="{}" sourceName="{}">{pivot_list}{data}</{ckind}Definition>"#,esc(&cache),esc(&field)));
         let cr = pkg.link(WB, &cache_path, &format!("{prefix}{ckind}"))?;
-        pkg.register(WB, cguid, clist, cref, ns, &cr)?;
+        pkg.register(WB, cguid, clist, cref, ns, &cr, None)?;
         pkg.override_part(
             &cache_path,
             &format!("application/vnd.ms-excel.{ckind}+xml"),
@@ -1086,7 +1115,8 @@ pub(crate) fn save(
         }
         pkg.put(&op, x);
         let rid = pkg.link(sheet, &op, &format!("{prefix}{kind}"))?;
-        pkg.register(sheet, sguid, slist, sref, ns, &rid)?;
+        let grid = grids.entry(host.identity).or_insert_with(|| ControlGrid::new(host));
+        pkg.register(sheet, sguid, slist, sref, ns, &rid, Some(grid))?;
         pkg.override_part(&op, &format!("application/vnd.ms-excel.{kind}+xml"))?;
         let drawing = linked
             .iter()
@@ -1097,7 +1127,6 @@ pub(crate) fn save(
             .read(&drawing)
             .unwrap_or_else(|| format!(r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAW}"/>"#));
         let dd = roxmltree::Document::parse(&dx)?;
-        let grid = grids.entry(host.identity).or_insert_with(|| ControlGrid::new(host));
         let matched = dd.root_element().descendants().filter(is_control_anchor).find(|n| {
             n.descendants().any(|q| {
                 (q.has_tag_name("slicer") || q.has_tag_name("timeslicer"))

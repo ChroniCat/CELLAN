@@ -90,3 +90,36 @@ fn m5p2d_sync_630_unrelated_source_edit_preserves_csv_binding() {
     assert!(guest.apply_local_sheet_meta(0, &change).is_some());
     assert_eq!(guest.sources, other);
 }
+
+#[test]
+fn m5p2d_441_ordered_removal_requires_lossless_link_reconstruction() {
+    use crate::hyperlinks::{Hyperlink, sync_kind};
+    let pos = (3, 2);
+    let mut w = Workbook::new_blank();
+    let clear = sync_kind(pos, None);
+    let plain = Hyperlink::retarget(None, "https://example.invalid/budget", "文档".into());
+    for link in [
+        Hyperlink { span: (0, 1), ..plain.clone() },
+        Hyperlink { attributes: vec![("display".into(), "Budget".into())], ..plain.clone() },
+        Hyperlink { location: "Data!E1".into(), ..plain.clone() },
+        Hyperlink { tooltip: "a".repeat(1025), ..plain.clone() },
+        Hyperlink { external: false, ..plain.clone() },
+    ] {
+        w.sheets[0].hyperlinks.insert(pos, link.clone());
+        w.dirty = false;
+        w.sheets[0].hyperlinks_dirty = false;
+        assert!(w.apply_local_sheet_meta(0, &clear).is_none());
+        assert_eq!(w.sheet(0).hyperlinks.get(&pos), Some(&link));
+        assert!(!w.dirty && !w.sheet(0).hyperlinks_dirty);
+    }
+    for link in [plain, Hyperlink::retarget(None, "#Data!D5", "内部".into())] {
+        w.sheets[0].hyperlinks.insert(pos, link.clone());
+        let edit = w.apply_local_sheet_meta(0, &clear).unwrap();
+        assert_eq!(edit.hyperlinks, vec![(pos, Some(link), None)]);
+        assert!(!w.sheet(0).hyperlinks.contains_key(&pos));
+        assert!(w.dirty && w.sheet(0).hyperlinks_dirty);
+        w.dirty = false;
+        assert!(w.apply_local_sheet_meta(0, &clear).is_none());
+        assert!(!w.dirty);
+    }
+}

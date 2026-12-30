@@ -5082,7 +5082,7 @@ impl SheetApp {
         )
     }
 
-    /// Metadata-only changes must retain the same full link and conditional history as labelled links.
+    /// Keep complete link metadata across both immediate and host-confirmed edits.
     pub(crate) fn commit_hyperlinks(
         &mut self,
         at: (usize, u32, u32),
@@ -5125,6 +5125,44 @@ impl SheetApp {
             }
         }
         intent.hyperlinks = links;
+        // A caller can undo and request a delegated save in the same UI frame.
+        // For a losslessly representable single removal, record it immediately
+        // in the ordered metadata stream so undo cannot target the previous edit.
+        if intent.writes.is_empty()
+            && let [(anchor, None)] = intent.hyperlinks.as_slice()
+            && self.net.as_ref().is_some_and(|n| {
+                n.is_live() && (n.hosting || self.doc.collab.joined_doc)
+                    && n.supports_conditional_paste() && n.supports_paste_arrays_links()
+            })
+            && !self.doc.collab.room_lost
+            && !self.doc.collab.in_snapshot
+            && self.doc.collab.shift_intro.conditional_queue.is_empty()
+            && crate::doc_io::xls_bounds_guard::check_sheet_paste(&self.wb, &intent, label).is_ok()
+        {
+            if !self.preflight_paste_access(&req, label) {
+                return None;
+            }
+            let pos = *anchor;
+            let clear = sheetcore::hyperlinks::sync_kind(pos, None);
+            if self.net.as_ref().is_some_and(|n| n.can_send_peer_eq_meta(si, &clear))
+                && let Some(edit) = self.wb.apply_local_sheet_meta(si, &clear)
+            {
+                let entry_id = self.commit_meta_tx(
+                    label, at, edit, RecalcScope::None, true, vec![(si, clear)],
+                );
+                return Some(ValuesBatchOutcome::Committed(TxBatchOutcome {
+                    entry_id,
+                    delivery: self.local_tx_delivery_state(),
+                    effects: TxEffects {
+                        invalidate_render_caches: true,
+                        touched_sheets: vec![si],
+                        ..TxEffects::default()
+                    },
+                    deferred_recalc_cells: Vec::new(),
+                    collab_sync: TxCollabSync::default(),
+                }));
+            }
+        }
         match self.execute_sheet_paste_edit(intent, &req, label, at) {
             Ok(outcome) => {
                 if matches!(&outcome, ValuesBatchOutcome::QueuedInRoom) {
