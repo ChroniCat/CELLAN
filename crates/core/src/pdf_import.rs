@@ -3464,6 +3464,20 @@ impl PageExtractor {
         self.page_xform.apply(ux, uy)
     }
 
+    fn intersect_clip(&self, parent: [f64; 4], ctm: Matrix, rect: [f64; 4]) -> [f64; 4] {
+        let [x0, y0, x1, y1] = rect;
+        let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+            .map(|(x,y)| self.to_page(ctm, x, y));
+        let xs = corners.map(|p| p.0);
+        let ys = corners.map(|p| p.1);
+        [
+            parent[0].max(xs.into_iter().fold(f64::INFINITY, f64::min)),
+            parent[1].max(ys.into_iter().fold(f64::INFINITY, f64::min)),
+            parent[2].min(xs.into_iter().fold(f64::NEG_INFINITY, f64::max)),
+            parent[3].min(ys.into_iter().fold(f64::NEG_INFINITY, f64::max)),
+        ]
+    }
+
     fn push_segment(&mut self, p0: (f64, f64), p1: (f64, f64)) {
         let dx = (p1.0 - p0.0).abs();
         let dy = (p1.1 - p0.1).abs();
@@ -3796,14 +3810,7 @@ impl PageExtractor {
                 "W" | "W*" => {
                     // 保守处理单矩形裁剪。路径仍留给后续绘制或 n，q/Q 复原父级裁剪区。
                     if let [PathSeg::Rect(x, y, w, h)] = path[..] {
-                        let corners = [(x,y), (x+w,y), (x,y+h), (x+w,y+h)]
-                            .map(|(x,y)| self.to_page(gs.ctm, x, y));
-                        let xs = corners.map(|p| p.0);
-                        let ys = corners.map(|p| p.1);
-                        gs.clip[0] = gs.clip[0].max(xs.into_iter().fold(f64::INFINITY, f64::min));
-                        gs.clip[1] = gs.clip[1].max(ys.into_iter().fold(f64::INFINITY, f64::min));
-                        gs.clip[2] = gs.clip[2].min(xs.into_iter().fold(f64::NEG_INFINITY, f64::max));
-                        gs.clip[3] = gs.clip[3].min(ys.into_iter().fold(f64::NEG_INFINITY, f64::max));
+                        gs.clip = self.intersect_clip(gs.clip, gs.ctm, [x, y, x + w, y + h]);
                     }
                 }
                 "n" => {
@@ -3981,6 +3988,13 @@ impl PageExtractor {
                                         })
                                         .unwrap_or(Matrix::IDENTITY);
                                     let form_ctm = form_matrix.concat(gs.ctm);
+                                    let clip = xdict.get("BBox")
+                                        .and_then(|o| doc.resolve(o, 0).ok())
+                                        .and_then(|o| {
+                                            let [l, b, r, t] = o.as_array()? else { return None };
+                                            Some([l.as_f64()?, b.as_f64()?, r.as_f64()?, t.as_f64()?])
+                                        })
+                                        .map_or(gs.clip, |rect| self.intersect_clip(gs.clip, form_ctm, rect));
                                     let form_res = xdict
                                         .get("Resources")
                                         .and_then(|r| doc.resolve(r, 0).ok())
@@ -4008,7 +4022,7 @@ impl PageExtractor {
                                         &decoded,
                                         &form_res,
                                         form_ctm,
-                                        Some(gs.clip),
+                                        Some(clip),
                                         depth + 1,
                                         visited_forms,
                                         &mut sub_fonts,

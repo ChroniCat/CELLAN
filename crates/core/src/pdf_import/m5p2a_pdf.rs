@@ -129,6 +129,7 @@ fn m5p2a_1379_pdf_page_and_graphics_clips_exclude_invisible_transactions() {
     for (rect, control) in [
         ("", false),
         ("/CropBox [30 560 290 790]", false),
+        ("form", false),
         ("", true),
     ] {
         let mut text = String::new();
@@ -143,7 +144,18 @@ fn m5p2a_1379_pdf_page_and_graphics_clips_exclude_invisible_transactions() {
             text.push_str("Q\n")
         }
         text += &row(if control { 410 } else { 600 }, "sale", 300);
-        let bytes = make_pdf(vec![text], rect, None);
+        let bytes = if rect == "form" {
+            objvec(vec![
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 3200 1250] /Resources << /XObject << /Fm 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+                stream("",b"/Fm Do"),
+                stream("/Type /XObject /Subtype /Form /BBox [30 560 290 790] /Matrix [1 0 0 1 8 16] /Resources << /Font << /F1 3 0 R >> >>", text.as_bytes()),
+            ])
+        } else {
+            make_pdf(vec![text], rect, None)
+        };
         for mode in [PdfTableMode::TextLayout, PdfTableMode::Auto] {
             let opts = PdfImportOptions {
                 mode,
@@ -180,7 +192,15 @@ fn m5p2a_1379_pdf_page_and_graphics_clips_exclude_invisible_transactions() {
 #[test]
 fn m5p2a_1384_pdf_reports_actual_page_count_and_truncation_for_all_ranges() {
     for count in [501, 1001] {
-        let bytes = make_pdf((1..=count).map(|n| text_line(50, 750, "id") + &text_line(150, 750, "value") + &row(700, "inv", n)).collect(), "", None);
+        let bytes = make_pdf(
+            (1..=count)
+                .map(|n| {
+                    text_line(50, 750, "id") + &text_line(150, 750, "value") + &row(700, "inv", n)
+                })
+                .collect(),
+            "",
+            None,
+        );
         for range in if count == 501 {
             vec!["全部", "all", "*", "1-501", "", "501", "1-500"]
         } else {
