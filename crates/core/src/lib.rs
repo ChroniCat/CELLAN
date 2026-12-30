@@ -2951,3 +2951,9 @@ mod m5p2d_native;
 
 #[cfg(test)]
 mod m5p2d_slicer;
+
+#[cfg(test)]
+mod m5p2d_qa_provider;
+
+#[cfg(test)]
+mod m5p2d_qa_contracts;

@@ -626,25 +626,33 @@ function Run-StatefulEngine {
         $workbooks = $app.Workbooks
         $calcMethod = $null
 
+        # Probe capabilities once, before opening any plan input. Never
+        # overwrite an existing formula or value to discover Formula2.
+        $probeBook = $workbooks.Add()
+        $s0 = $null
+        $p0 = $null
+        try {
+            $s0 = $probeBook.Worksheets.Item(1)
+            $p0 = $s0.Range('A1')
+            try { $p0.Formula2 = '=1+1'; $meta.formula2_supported = $true } catch { $meta.formula2_supported = $false }
+            try { $null = $p0.HasSpill; $meta.has_spill_supported = $true } catch { $meta.has_spill_supported = $false }
+        } finally {
+            Release-ComObj $p0
+            Release-ComObj $s0
+            try { $probeBook.Close($false) } finally { FinalRelease-ComObj $probeBook }
+        }
+
         foreach ($planObj in $Plans) {
             $wb = $null
             try {
                 if ($planObj.PSObject.Properties['workbook'] -and $planObj.workbook -and (Test-Path -LiteralPath ([string]$planObj.workbook))) {
-                    $wb = $workbooks.Open([string]$planObj.workbook, 0, $true)
+                    $wb = $workbooks.Open([string]$planObj.workbook, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
                 } else {
                     $wb = $workbooks.Add()
                 }
                 try { $app.Calculation = -4105 } catch { }
                 try { $wb.ForceFullCalculation = $false } catch { }
 
-                # Probe Formula2 & HasSpill once
-                if (-not $meta.formula2_supported -and -not $calcMethod) {
-                    $s0 = $wb.Worksheets.Item(1); $p0 = $s0.Range('A1')
-                    try { $p0.Formula2 = '=1+1'; $meta.formula2_supported = $true } catch { $meta.formula2_supported = $false }
-                    try { $null = $p0.HasSpill; $meta.has_spill_supported = $true } catch { $meta.has_spill_supported = $false }
-                    $p0.ClearContents()
-                    Release-ComObj $p0; Release-ComObj $s0
-                }
                 $useF2 = [bool]$meta.formula2_supported
 
                 # Build inline sheets

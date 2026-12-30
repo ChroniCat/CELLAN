@@ -909,10 +909,13 @@ fn load_document_contents_inner(
             let mut office_error: Option<anyhow::Error> = None;
 
             // Pure Rust FIRST for BIFF8 `.xls` (format == 56): never spawn fragile Office COM
-            // on open for `.xls` by default. Only `.et`/`.ett` (or non-BIFF8 legacy containers)
-            // route through preflighted Office COM on open.
+            // on open for .xls by default. The independent provider comparison
+            // can explicitly request Office on a passive, inspected source.
             let is_biff8_xls = pf.format == 56 && pf.is_biff8;
-            if office_enabled && pf.can_use_office_directly() && !is_biff8_xls {
+            let compare_provider = cfg!(feature = "office-provider-comparison") && is_biff8_xls && office_enabled
+                && !pf.has_vba && pf.biff8_relocatable
+                && std::env::var("CELLAN_BIFF8_PROVIDER").as_deref() == Ok("office");
+            if office_enabled && pf.can_use_office_directly() && (!is_biff8_xls || compare_provider) {
                 crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {

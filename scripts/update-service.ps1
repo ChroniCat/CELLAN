@@ -51,13 +51,40 @@ function Move-CellanFileWithRetry([string]$Source, [string]$Destination, [double
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try {
-            [IO.File]::Delete($Destination)
-            [IO.File]::Move($Source, $Destination)
+            if ([IO.File]::Exists($Destination)) {
+                # Replace in one filesystem operation. A locked staging file
+                # must leave a startable program at the previous path.
+                [IO.File]::Replace($Source, $Destination, [NullString]::Value)
+            } else {
+                [IO.File]::Move($Source, $Destination)
+            }
             return $true
         } catch [IO.IOException], [UnauthorizedAccessException] {
             if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { return $false }
             Start-Sleep -Milliseconds 250
         }
+    }
+}
+
+function Get-CellanUpdateArguments([string]$ServeDir, [int]$Port) {
+    if ($ServeDir.EndsWith('\')) { $ServeDir += '.' }
+    return ('"--serve-updates=' + $ServeDir + '" --port=' + $Port)
+}
+
+function Assert-CellanServicePort([string]$CommandLine, [int]$Port) {
+    $ports = [regex]::Matches($CommandLine, '(?:^|\s)"?--port=(\d+)"?(?=\s|$)')
+    if ($ports.Count -ne 1 -or [int]$ports[0].Groups[1].Value -ne $Port) {
+        throw "Cannot replace an update service using a different or unknown port. Preserve the previous listener before migrating to port $Port."
+    }
+}
+
+function Get-CellanUpdateProcesses([string]$ServerBin, [int]$Port) {
+    $processName = [IO.Path]::GetFileNameWithoutExtension($ServerBin)
+    foreach ($proc in @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ServerBin })) {
+        $row = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.Id)" -ErrorAction Stop
+        if ($row.ExecutablePath -ne $ServerBin -or $proc.HasExited) { throw 'Cannot establish update service identity.' }
+        Assert-CellanServicePort $row.CommandLine $Port
+        $proc
     }
 }
 
@@ -76,8 +103,7 @@ function Install-CellanUpdateService {
     $ErrorActionPreference = 'Stop'
     $health = Get-CellanUpdateHealth $Port
     if ($health -match 'CELLAN-UPDATE-OK resume') { return }
-    $processName = [IO.Path]::GetFileNameWithoutExtension($ServerBin)
-    $old = @(Get-Process -Name $processName -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ServerBin })
+    $old = @(Get-CellanUpdateProcesses $ServerBin $Port)
     if ($health -match 'CELLAN-UPDATE-OK' -and $old.Count -eq 0) {
         Write-Warning "[serve] Port $Port is served by an older update service that is not $ServerBin; it was left running and cannot resume downloads."
         return
@@ -97,7 +123,7 @@ function Install-CellanUpdateService {
             Write-Warning "[serve] $ServerBin is still in use. The previous update service program was started again; the next publish retries the replacement."
         }
         # The working directory of a running process cannot be deleted, so keep it out of the release worktree.
-        Start-Process -FilePath $ServerBin -ArgumentList @("--serve-updates=$ServeDir", "--port=$Port") -WorkingDirectory (Split-Path -Parent $ServerBin) -WindowStyle Hidden
+        Start-Process -FilePath $ServerBin -ArgumentList (Get-CellanUpdateArguments $ServeDir $Port) -WorkingDirectory (Split-Path -Parent $ServerBin) -WindowStyle Hidden
     } finally {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     }
@@ -105,5 +131,25 @@ function Install-CellanUpdateService {
     while ((Get-CellanUpdateHealth $Port) -notmatch 'CELLAN-UPDATE-OK') {
         if ($watch.Elapsed.TotalSeconds -ge $StartTimeoutSeconds) { throw "The update service did not start on port $Port" }
         Start-Sleep -Milliseconds 250
+    }
+}
+
+function Assert-CellanUpdateUrl([string]$Url) {
+    if (!$Url) { return }
+    $uri = $null
+    if (!$Url.StartsWith('http://', [StringComparison]::Ordinal) -or
+        $Url -match '[\s\\?#]' -or ![Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
+        !$uri.Host -or $uri.Port -lt 1 -or $uri.UserInfo) {
+        throw 'The CELLAN update client supports an HTTP base URL only. Supply http://host:port or an HTTP base path.'
+    }
+}
+
+function Assert-CellanPublishPort([string]$PreviousVersion, [int]$Port) {
+    if ($Port -lt 1 -or $Port -gt 65535) { throw 'Invalid update service port.' }
+    if ($PreviousVersion -match '(?m)^UpdateURL:[ \t]*(http://\S+)') {
+        $oldPort = ([Uri]$Matches[1]).Port
+        if ($oldPort -ne $Port) {
+            throw "Previous clients use port $oldPort. Keep the existing update port until a separate migration is arranged."
+        }
     }
 }

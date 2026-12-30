@@ -123,7 +123,7 @@ function Test-CellanOfficeIdle($App, [switch]$AllowVisible) {
     }
 }
 
-function New-CellanOfficeSession([string[]]$ProgIds, [switch]$WithJob) {
+function New-CellanOfficeSession([string[]]$ProgIds, [switch]$WithJob, [Diagnostics.Stopwatch]$LaunchTimer) {
     $lock = [Threading.Mutex]::new($false, 'Local\CELLAN.NativeOffice.' + $ProgIds[0])
     $held = $false
     $app = $null
@@ -136,10 +136,12 @@ function New-CellanOfficeSession([string[]]$ProgIds, [switch]$WithJob) {
         $prior = @(Get-Process -ErrorAction Stop | ForEach-Object Id)
         if (!$prior.Count) { throw 'Cannot determine existing Office processes.' }
         $started = [DateTime]::UtcNow
+        if ($LaunchTimer) { $LaunchTimer.Start() }
         foreach ($name in $ProgIds) {
             try { $app = New-Object -ComObject $name -ErrorAction Stop } catch { continue }
             if ($null -ne $app) { break }
         }
+        if ($LaunchTimer) { $LaunchTimer.Stop() }
         if ($null -eq $app) { throw "COM unavailable: $ProgIds" }
         $window = [long]$app.Hwnd
         if (!$window) { throw 'Missing Office window.' }

@@ -1657,7 +1657,7 @@ pub(crate) fn a_group_probe(host: &mut impl HeadlessProbeHost, ctx: &egui::Conte
     // 查找替换
     host.set_find_replace_terms("研发".into(), "技术".into());
     host.replace_all();
-    let (replaced, status_find, before) = {
+    let (replaced, status_find, before, original) = {
         let c = host.core_mut();
         let replaced = c
             .wb
@@ -1665,28 +1665,34 @@ pub(crate) fn a_group_probe(host: &mut impl HeadlessProbeHost, ctx: &egui::Conte
             .get(1, 1)
             .map(|cell| cell.value.display())
             .unwrap_or_default();
-        (replaced, c.status.clone(), c.wb.sheets.len())
+        let original: std::collections::HashSet<_> =
+            c.wb.sheets.iter().map(|s| s.identity).collect();
+        (replaced, c.status.clone(), c.wb.sheets.len(), original)
     };
-    // 工作表
+    // 新增、移动与删除都走现有命令。禁止在新增被拒绝后改动原表。
     host.add_sheet();
-    let (new_name, last_idx) = {
+    let created = {
         let c = host.core_mut();
-        let new_name = c.wb.sheets.last().map(|s| s.name.clone()).unwrap_or_default();
-        c.wb.sheets.last_mut().unwrap().name = "新表".into();
-        (new_name, c.wb.sheets.len() - 1)
+        if c.wb.sheets.len() == before + 1 {
+            c.wb.sheets
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !original.contains(&s.identity))
+                .map(|(idx, s)| (idx, s.identity, s.name.clone()))
+        } else {
+            None
+        }
     };
-    host.move_sheet(last_idx, -1);
-    let (moved_to, del_idx) = {
-        let c = host.core_mut();
-        (
-            *c.sheet_idx,
-            c.wb.sheets.iter().position(|s| s.name == "新表"),
-        )
+    let (new_name, moved_to) = if let Some((idx, id, name)) = created {
+        host.move_sheet(idx, -1);
+        let pos = host.core_mut().wb.sheets.iter().position(|s| s.identity == id);
+        if let Some(i) = pos {
+            host.delete_sheet(i);
+        }
+        (name, pos.map_or_else(|| "未找到新表".to_owned(), |i| i.to_string()))
+    } else {
+        ("新增失败".to_string(), "未移动".to_string())
     };
-    // 删掉刚建的那张（按名字找），别把原表删了
-    if let Some(i) = del_idx {
-        host.delete_sheet(i);
-    }
     // 数据工具：排序 / 删除重复 / 分列（先回到第一张表，前面动过工作表）
     {
         let c = host.core_mut();
