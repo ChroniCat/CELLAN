@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "kind": "structural_ratchet_baseline",
-  "captured_from_commit": "3b9b1004793b2829ed558ffd3357e5c84e6ea94b",
-  "note": "Current tight structural ceilings for -Mode Metrics (-FailOnRegression). Performance wave references remain in docs/architecture-baseline-m0.json and docs/performance-fixed.json.",
+  "captured_from_commit": "b4dc6992abdf231d59bfeef162e9d2352d6826a9",
+  "note": "Rust sources at the recorded commit, excluding module-level #![cfg(test)] files. Tight structural ceilings for -Mode Metrics (-FailOnRegression). Performance wave references remain in docs/architecture-baseline-m0.json and docs/performance-fixed.json.",
   "metrics": {
     "sheet_app_struct": {
       "fields": 28
     },
     "sheet_get_mut_2arg_prod": 0,
-    "app_wb_sheet_mut_prod": 264,
-    "app_undo_push_raw_prod": 12,
-    "app_wb_dirty_raw_prod": 44,
+    "app_wb_sheet_mut_prod": 220,
+    "app_undo_push_raw_prod": 8,
+    "app_wb_dirty_raw_prod": 27,
     "sync_hello_bool_flag_count": 14
   }
 }

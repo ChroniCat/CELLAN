@@ -37,6 +37,16 @@ if (-not (Test-Path -LiteralPath $cargo)) {
 function Strip-RustCommentsAndTests {
     param([string[]]$Lines)
 
+    # Rust inner attributes apply to the enclosing module. Only accept a test-only
+    # header before any source tokens, never text in a literal or nested module.
+    # Treat ambiguous headers (including block comments) as production.
+    foreach ($line in $Lines) {
+        $header = $line.Trim()
+        if (!$header.Length -or $header.StartsWith('//')) { continue }
+        if ($header -cmatch '^#!\[cfg\(test\)\]\s*(?://.*)?$') { return }
+        break
+    }
+
     $out = New-Object System.Collections.Generic.List[object]
     $inBlockComment = $false
     $inTestBlock = $false
