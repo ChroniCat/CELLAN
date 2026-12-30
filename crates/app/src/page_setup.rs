@@ -458,9 +458,10 @@ impl SheetApp {
             return cached.layout.clone();
         }
         let key = self.page_setup_pagination_key(setup);
-        let layout = std::sync::Arc::new(sheetcore::print::paginate(
+        let layout = std::sync::Arc::new(sheetcore::print::paginate_preview_regions(
             self.wb.sheet(self.sheet_idx),
             setup,
+            &[],
         ));
         #[cfg(test)]
         {
@@ -484,9 +485,10 @@ impl SheetApp {
             return cached.layout.clone();
         }
         let key = self.page_setup_pagination_key(&self.dialogs.page_setup.page_setup_draft);
-        let layout = std::sync::Arc::new(sheetcore::print::paginate(
+        let layout = std::sync::Arc::new(sheetcore::print::paginate_preview_regions(
             self.wb.sheet(self.sheet_idx),
             &self.dialogs.page_setup.page_setup_draft,
+            &[],
         ));
         #[cfg(test)]
         {

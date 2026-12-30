@@ -1217,7 +1217,7 @@ impl SheetApp {
             .as_ref()
             .is_some_and(|c| c.key == cache_key);
         if !hit {
-            let built = std::sync::Arc::new(paginate_regions(
+            let built = std::sync::Arc::new(sheetcore::print::paginate_preview_regions(
                 self.wb.sheet(self.sheet_idx),
                 setup,
                 &cache_key.10.1,
@@ -1623,7 +1623,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let regions = self.print_regions();
         let eff_pdf_page = sheetcore::print::effective_page_setup(&wb_snap, si);
-        let total = paginate_regions(&wb_snap.sheets[si], &eff_pdf_page, &regions)
+        let total = sheetcore::print::paginate_preview_regions(&wb_snap.sheets[si], &eff_pdf_page, &regions)
             .total_pages()
             .max(1);
         let indices = if self.dialogs.page_setup.print_range == 0 {
@@ -6232,3 +6232,6 @@ fn print_1478_selection_replaces_286_union_in_preview_native_plan_and_pdf() {
         assert_eq!(a.wb.sheet(0).page, original);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;
