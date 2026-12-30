@@ -31,7 +31,7 @@ pub enum CascadeDataLayout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CascadeLevel2Node {
     pub label: String,
-    pub children: Vec<String>,
+    pub children: std::sync::Arc<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -682,14 +682,14 @@ pub fn build_tree_from_detail(
             l2_indices[i1].insert(t2.to_string(), idx);
             nodes[i1].children.push(CascadeLevel2Node {
                 label: t2.to_string(),
-                children: Vec::new(),
+                children: Default::default(),
             });
             l3_sets[i1].push(HashSet::new());
             idx
         };
 
         if levels == 3 && !t3.is_empty() && l3_sets[i1][i2].insert(t3.to_string()) {
-            nodes[i1].children[i2].children.push(t3.to_string());
+            std::sync::Arc::make_mut(&mut nodes[i1].children[i2].children).push(t3.to_string());
         }
     }
 
@@ -733,7 +733,7 @@ pub fn build_tree_from_grouped(
     }
 
     // Optional Level-2 -> Level-3 grouped block.
-    let mut l3_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut l3_map: HashMap<String, std::sync::Arc<Vec<String>>> = HashMap::new();
     let levels = if let Some((s23, rect23)) = spec.rect_l23 {
         let Some(sh23) = wb.sheets.get(s23) else {
             return Err("三级分组数据源工作表不存在".into());
@@ -752,6 +752,8 @@ pub fn build_tree_from_grouped(
                 MAX_CASCADE_SCAN_ROWS
             ));
         }
+        let mut seen_values = HashMap::<String, HashSet<String>>::new();
+        let mut bytes = 0;
         for c in b1..=b2 {
             let hdr_raw = wb.display_cell(s23, a1, c);
             let hdr = hdr_raw.trim();
@@ -759,12 +761,13 @@ pub fn build_tree_from_grouped(
                 continue;
             }
             let entry = l3_map.entry(hdr.to_string()).or_default();
-            let mut seen: HashSet<String> = entry.iter().cloned().collect();
+            let seen = seen_values.entry(hdr.to_string()).or_default();
             for r in (a1 + 1)..=eff_a2 {
                 let raw = wb.display_cell(s23, r, c);
                 let t = raw.trim();
                 if !t.is_empty() && seen.insert(t.to_string()) {
-                    entry.push(t.to_string());
+                    bytes = cascade_option_bytes(bytes, 1, size_of::<String>(), t.len())?;
+                    std::sync::Arc::make_mut(entry).push(t.to_string());
                 }
             }
         }
@@ -779,6 +782,7 @@ pub fn build_tree_from_grouped(
     let mut total_rows_scanned = 0usize;
     let mut skipped_blank_rows = 0usize;
 
+    let mut total_l2 = 0;
     for c in c1..=c2 {
         let hdr_raw = wb.display_cell(spec.sheet, r1, c);
         let hdr = hdr_raw.trim();
@@ -813,11 +817,11 @@ pub fn build_tree_from_grouped(
                 continue;
             }
             if l2_seen[i1].insert(t.to_string()) {
-                let l3_children = if levels == 3 {
-                    l3_map.get(t).cloned().unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                total_l2 += 1;
+                if total_l2 > MAX_CASCADE_LEVEL2_GROUPS {
+                    return Err(format!("二级分组超过 {} 组上限", MAX_CASCADE_LEVEL2_GROUPS));
+                }
+                let l3_children = l3_map.get(t).cloned().unwrap_or_default();
                 nodes[i1].children.push(CascadeLevel2Node {
                     label: t.to_string(),
                     children: l3_children,
@@ -1071,6 +1075,15 @@ pub fn plan_cascade_validation(
         return Err("当前数据源仅包含二级数据，无法配置三级目标区域".into());
     }
 
+    if r_l3.is_some() {
+        let mut sizes = HashMap::new();
+        let mut used = 0;
+        for list in tree.nodes.iter().flat_map(|node| node.children.iter().map(|child| &child.children)) {
+            let &mut text = sizes.entry(std::sync::Arc::as_ptr(list))
+                .or_insert_with(|| list.iter().map(String::len).sum());
+            used = cascade_option_bytes(used, list.len().max(1), size_of::<CellWrite>(), text)?;
+        }
+    }
     let prefix = allocate_cascade_prefix(wb);
     let anchor_l1 = cell_name(r_l1.0, r_l1.1);
     let anchor_l2 = cell_name(r_l2.0, r_l2.1);
@@ -1094,9 +1107,9 @@ pub fn plan_cascade_validation(
     }
 
     // Build lookup columns: Vec<(header, Vec<values>, Option<defined_name>)>
-    struct HelperColumn {
+    struct HelperColumn<'a> {
         header: String,
-        values: Vec<String>,
+        values: std::borrow::Cow<'a, [String]>,
         defined_name: Option<String>,
     }
 
@@ -1104,7 +1117,7 @@ pub fn plan_cascade_validation(
     // Col 0: Level 1 list
     columns.push(HelperColumn {
         header: "一级列表".into(),
-        values: tree.nodes.iter().map(|n| n.label.clone()).collect(),
+        values: tree.nodes.iter().map(|n| n.label.clone()).collect::<Vec<_>>().into(),
         defined_name: Some(l1_name),
     });
 
@@ -1116,7 +1129,7 @@ pub fn plan_cascade_validation(
                 .group_names
                 .iter()
                 .map(|(label, _)| label.clone())
-                .collect(),
+                .collect::<Vec<_>>().into(),
             defined_name: Some(map_k.clone()),
         });
         columns.push(HelperColumn {
@@ -1125,7 +1138,7 @@ pub fn plan_cascade_validation(
                 .group_names
                 .iter()
                 .map(|(_, nm)| nm.clone())
-                .collect(),
+                .collect::<Vec<_>>().into(),
             defined_name: Some(map_v.clone()),
         });
     }
@@ -1134,7 +1147,7 @@ pub fn plan_cascade_validation(
     for (node, (_, nm)) in tree.nodes.iter().zip(l2_plan.group_names.iter()) {
         columns.push(HelperColumn {
             header: format!("二级: {}", node.label),
-            values: node.children.iter().map(|c| c.label.clone()).collect(),
+            values: node.children.iter().map(|c| c.label.clone()).collect::<Vec<_>>().into(),
             defined_name: Some(nm.clone()),
         });
     }
@@ -1148,7 +1161,7 @@ pub fn plan_cascade_validation(
                     .group_names
                     .iter()
                     .map(|(p1, p2, _)| format!("{p1}{delim}{p2}"))
-                    .collect(),
+                    .collect::<Vec<_>>().into(),
                 defined_name: Some(map_k.clone()),
             });
             columns.push(HelperColumn {
@@ -1157,7 +1170,7 @@ pub fn plan_cascade_validation(
                     .group_names
                     .iter()
                     .map(|(_, _, nm)| nm.clone())
-                    .collect(),
+                    .collect::<Vec<_>>().into(),
                 defined_name: Some(map_v.clone()),
             });
         }
@@ -1169,7 +1182,11 @@ pub fn plan_cascade_validation(
                 {
                     columns.push(HelperColumn {
                         header: format!("三级: {} / {}", n1.label, n2.label),
-                        values: if n2.children.is_empty() { vec![String::new()] } else { n2.children.clone() },
+                        values: if n2.children.is_empty() {
+                            vec![String::new()].into()
+                        } else {
+                            n2.children.as_slice().into()
+                        },
                         defined_name: Some(nm.clone()),
                     });
                 }
@@ -2097,6 +2114,17 @@ pub fn find_stale_cascade_children(
     CascadePreview::new(wb, si, ParentChanges::Values(proposed_edits))
         .map(|p| p.plan(|_, _| true).0)
         .unwrap_or_default()
+}
+
+// Count retained list text and slots during preview, then the logical
+// helper-sheet expansion before allocating any writable copies.
+fn cascade_option_bytes(used: usize, count: usize, size: usize, text: usize) -> Result<usize, String> {
+    let limit = crate::capacity::REPORT_LAYOUT_BYTES;
+    #[cfg(test)]
+    let limit = crate::capacity::expansion_cost::limit("cascade.options", limit);
+    crate::capacity::checked_total(used, count, size, limit)
+        .and_then(|n| crate::capacity::checked_total(n, 1, text, limit))
+        .ok_or_else(|| "三级选项超过 128 MiB 布局预算，请减少选项或父项数量".into())
 }
 
 #[derive(Clone, Copy)]

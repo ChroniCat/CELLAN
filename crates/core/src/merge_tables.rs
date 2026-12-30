@@ -1356,7 +1356,10 @@ fn preview_by_position(
             }
             if opts.deduplicate_rows {
                 row_buf.clear();
-                for col in min_c1..=max_c2 {
+                for col in layout.cols.0..=layout.cols.1 {
+                    if (col - layout.cols.0) % 1024 == 1023 {
+                        ensure!(!ctl.is_cancelled(), "已取消合并");
+                    }
                     #[cfg(test)]
                     crate::capacity::expansion_cost::add("merge.signature", 1);
                     let (ar, ac) = vertical_merge_anchor(&sh, row, col, first_data);
@@ -2231,7 +2234,7 @@ fn execute_by_position(
     }
 
     let mut col_widths: HashMap<u32, f32> = HashMap::new();
-    let mut dedup_index: FxHashMap<u64, Vec<u32>> = Default::default();
+    let mut dedup_index: FxHashMap<u64, Vec<(u32, u32, u32)>> = Default::default();
     let mut native = NativeProjection::default();
     let mut row_sig_buf: Vec<(u32, Value, Option<String>, Option<u32>)> = Vec::new();
     let mut source_tables = 0usize;
@@ -2271,7 +2274,10 @@ fn execute_by_position(
             }
             if opts.deduplicate_rows {
                 row_sig_buf.clear();
-                for abs_c in min_c1..=max_c2 {
+                for abs_c in layout.cols.0..=layout.cols.1 {
+                    if (abs_c - layout.cols.0) % 1024 == 1023 {
+                        ensure!(!ctl.is_cancelled(), "已取消合并");
+                    }
                     #[cfg(test)]
                     crate::capacity::expansion_cost::add("merge.signature", 1);
                     let dc = (abs_c - min_c1) + src_offset;
@@ -2297,11 +2303,19 @@ fn execute_by_position(
                 }
                 let hash = row_fingerprint_128(&row_sig_buf)[0];
                 let mut dup = false;
+                let first_col = layout.cols.0 - min_c1 + src_offset;
+                let last_col = layout.cols.1 - min_c1 + src_offset;
                 if let Some(bucket) = dedup_index.get(&hash) {
-                    for &prev_row in bucket {
+                    for &(prev_row, prev_first, prev_last) in bucket {
                         let mut same = true;
                         let mut sig_i = 0usize;
-                        for dc in src_offset..total_cols {
+                        // Compare the union of the two original column ranges even on a
+                        // hash collision. Neither row can have data in an intervening gap.
+                        let current = first_col..=last_col;
+                        let previous_only = (prev_first..=prev_last).filter(|c| !current.contains(c));
+                        for dc in current.clone().chain(previous_only) {
+                            #[cfg(test)]
+                            crate::capacity::expansion_cost::add("merge.signature", 1);
                             let (bv, bf, photo) = if sig_i < row_sig_buf.len() && row_sig_buf[sig_i].0 == dc {
                                 let item = &row_sig_buf[sig_i];
                                 sig_i += 1;
@@ -2326,7 +2340,7 @@ fn execute_by_position(
                     skipped_duplicates += 1;
                     continue;
                 }
-                dedup_index.entry(hash).or_default().push(out_row);
+                dedup_index.entry(hash).or_default().push((out_row, first_col, last_col));
             }
 
             ensure!(out_row < MAX_ROWS, "合并后的记录超过工作表 {MAX_ROWS} 行上限");

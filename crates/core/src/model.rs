@@ -860,39 +860,50 @@ fn journal_subtract_rects(
     cur
 }
 
+/// The existing rectangles are disjoint and already coalesced. Only the
+/// incoming rectangle can create a new neighbour, even after a merge.
+fn push_journal_rect(
+    rects: &mut Vec<(u32, u32, u32, u32)>,
+    mut piece: (u32, u32, u32, u32),
+) {
+    while let Some(index) = rects.iter().position(|&(r1, c1, r2, c2)| {
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("style.neighbors", 1);
+        let (a, b, x, y) = piece;
+        (r1 == a && r2 == x && (c2.checked_add(1) == Some(b) || y.checked_add(1) == Some(c1)))
+            || (c1 == b && c2 == y && (r2.checked_add(1) == Some(a) || x.checked_add(1) == Some(r1)))
+    }) {
+        let (a, b, x, y) = rects.swap_remove(index);
+        piece = (a.min(piece.0), b.min(piece.1), x.max(piece.2), y.max(piece.3));
+    }
+    rects.push(piece);
+}
+
 fn coalesce_journal_rects(rects: &mut Vec<(u32, u32, u32, u32)>) {
     if rects.len() <= 1 {
         return;
     }
     loop {
-        let mut merged = false;
-        'outer: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                #[cfg(test)]
-                crate::capacity::expansion_cost::add("style.neighbors", 1);
-                let (ar1, ac1, ar2, ac2) = rects[i];
-                let (br1, bc1, br2, bc2) = rects[j];
-                if ar1 == br1
-                    && ar2 == br2
-                    && (ac2.checked_add(1) == Some(bc1) || bc2.checked_add(1) == Some(ac1))
-                {
-                    rects[i] = (ar1, ac1.min(bc1), ar2, ac2.max(bc2));
-                    rects.swap_remove(j);
-                    merged = true;
-                    break 'outer;
-                }
-                if ac1 == bc1
-                    && ac2 == bc2
-                    && (ar2.checked_add(1) == Some(br1) || br2.checked_add(1) == Some(ar1))
-                {
-                    rects[i] = (ar1.min(br1), ac1, ar2.max(br2), ac2);
-                    rects.swap_remove(j);
-                    merged = true;
-                    break 'outer;
-                }
+        let before = rects.len();
+        rects.sort_unstable_by_key(|&(r1, c1, r2, _)| (r1, r2, c1));
+        rects.dedup_by(|next, prev| {
+            if prev.0 == next.0 && prev.2 == next.2 && prev.3.checked_add(1) == Some(next.1) {
+                prev.3 = next.3;
+                true
+            } else {
+                false
             }
-        }
-        if !merged {
+        });
+        rects.sort_unstable_by_key(|&(r1, c1, _, c2)| (c1, c2, r1));
+        rects.dedup_by(|next, prev| {
+            if prev.1 == next.1 && prev.3 == next.3 && prev.2.checked_add(1) == Some(next.0) {
+                prev.2 = next.2;
+                true
+            } else {
+                false
+            }
+        });
+        if rects.len() == before {
             break;
         }
     }
@@ -1122,9 +1133,8 @@ impl CellJournal {
             let rects = std::sync::Arc::make_mut(&mut self.rects);
             for piece in pieces {
                 self.len += journal_rect_area(piece);
-                rects.push(piece);
+                push_journal_rect(rects, piece);
             }
-            coalesce_journal_rects(rects);
             return;
         }
 

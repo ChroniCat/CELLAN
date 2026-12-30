@@ -31,15 +31,26 @@ impl ArrayRegions {
             canonical_legacy_arrays(&before.arrays),
             canonical_legacy_arrays(&after.arrays),
         );
+        // Both lists use canonical_legacy_arrays order. Leave an equal
+        // element in place so repeated input entries keep set semantics.
         let missing = |from: &[Region], other: &[Region]| {
-            from.iter().filter(|r| {
-                #[cfg(test)]
-                if crate::capacity::expansion_cost::limit("array.trace", 1) == 0 {
-                    let inspected = other.iter().position(|item| item == *r).map_or(other.len(), |i| i + 1);
-                    crate::capacity::expansion_cost::add("array.difference", inspected);
+            let key = |&(anchor, rect): &Region| (anchor.row, anchor.col, rect);
+            let mut rest = other;
+            let mut result = Vec::new();
+            for region in from {
+                while let Some(first) = rest.first() {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("array.difference", 1);
+                    if key(first) >= key(region) {
+                        break;
+                    }
+                    rest = &rest[1..];
                 }
-                !other.contains(r)
-            }).copied().collect::<Vec<_>>()
+                if rest.first() != Some(region) {
+                    result.push(*region);
+                }
+            }
+            result
         };
         let out = Self { removed: missing(&old, &new), added: missing(&new, &old) };
         (!out.removed.is_empty() || !out.added.is_empty()).then_some(out)
