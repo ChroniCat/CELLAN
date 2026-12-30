@@ -645,17 +645,7 @@ fn r2_score(ys: &[f64], preds: &[f64]) -> Option<f64> {
     if ys.len() < 2 || ys.len() != preds.len() {
         return None;
     }
-    let mean = ys.iter().sum::<f64>() / ys.len() as f64;
-    let ss_tot: f64 = ys.iter().map(|y| (y - mean).powi(2)).sum();
-    let ss_res: f64 = ys
-        .iter()
-        .zip(preds.iter())
-        .map(|(y, p)| (y - p).powi(2))
-        .sum();
-    if ss_tot < 1e-14 {
-        return Some(1.0);
-    }
-    Some((1.0 - ss_res / ss_tot).clamp(0.0, 1.0))
+    Some(crate::forecast::fit_score(ys, preds).clamp(0.0, 1.0))
 }
 
 fn fmt_coeff(v: f64) -> String {

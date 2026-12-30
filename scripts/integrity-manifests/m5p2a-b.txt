@@ -14,3 +14,5 @@ core-lib formula::m5p2a_b::m5p2a_120_large_beta_and_f_tails_are_monotone_and_com
 core-lib formula::m5p2a_b::m5p2a_142_gamma_and_chi_square_converge_on_both_sides_of_the_mean
 core-lib formula::m5p2a_b::m5p2a_143_tiny_quantiles_keep_relative_accuracy
 core-lib formula::m5p2a_b::paths::m5p2a_148_ordered_sumif_uses_source_order_with_partial_blocks
+core-lib formula::m5p2a_b::tools::m5p2a_1326_r_squared_for_a_flat_trend_is_independent_of_units
+core-lib formula::m5p2a_b::tools::m5p2a_1353_small_series_keep_their_season_and_explain_only_the_fitted_variation
