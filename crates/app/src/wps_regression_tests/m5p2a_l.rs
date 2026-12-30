@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 #[test]
 fn m5p2a_l_1697_separate_duplicate_ranges_survive_confirming_the_rule_editor() {

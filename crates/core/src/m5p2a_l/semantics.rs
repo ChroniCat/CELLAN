@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::{
     data_tools::{SortKey, SortMode, sort_multi},

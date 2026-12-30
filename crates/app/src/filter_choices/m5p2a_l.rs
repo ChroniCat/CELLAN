@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 #[test]
 fn m5p2a_l_507_color_switch_resets_large_list_counters() {

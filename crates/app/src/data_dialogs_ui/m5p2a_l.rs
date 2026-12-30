@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 #[test]
 fn m5p2a_l_1167_moving_down_one_group_does_not_skip_an_interleaved_rule() {

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::m5p1::{check_everywhere, formula, num, text};
 use super::*;
 use crate::model::Value;

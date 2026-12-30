@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 fn fixture(name: &str, color: &str, override_fmt: bool) -> Workbook {
     let dir = tempfile::tempdir().unwrap();

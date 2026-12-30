@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::test_env::TestEnv;
 
