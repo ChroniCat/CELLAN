@@ -11178,14 +11178,14 @@ impl Net {
     /// Test the older post-admission refusal in isolation. This never amends
     /// live negotiation and cannot admit a retired participant.
     #[cfg(test)]
-    pub(crate) fn simulate_retired_link_reader_for_test(&self, site: u32) {
+    pub(crate) fn simulate_retired_reader_for_test(&self, site: u32, generation: u16) {
         let mut roster = lock_unpoison(&self.shift_host.as_ref().unwrap().roster);
         let (_, caps) = roster.peer_caps.get_mut(&site).unwrap();
         assert_eq!(
             caps.protocol_gen,
             sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED
         );
-        caps.protocol_gen = sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1;
+        caps.protocol_gen = generation;
     }
 
     pub(crate) fn supports_paste_arrays_links(&self) -> bool {

@@ -1043,15 +1043,17 @@ impl SheetApp {
                     w,
                     &notes,
                     &threads,
-                    None, false,
+                    None,
                 );
             }
+            let copied = self.bind_clip_rules(carry_cf, carry_dv, cross_book.as_mut());
             if carry_cf {
-                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
+            self.restore_clip_rules(copied);
             self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             if let Some(original) = room_original.filter(|_| needs_receipt
                 || cross_book.as_ref().is_some_and(|cb| cb.has_staged_links())) {
@@ -1261,14 +1263,16 @@ impl SheetApp {
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
-                    h, w, h, w, &notes, &threads, None, false);
+                    h, w, h, w, &notes, &threads, None);
             }
+            let copied = self.bind_clip_rules(carry_cf, carry_dv, cross_book.as_mut());
             if carry_cf {
-                self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), &plan);
             }
             if carry_dv {
-                self.clipboard.clip_dv.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
+                self.clipboard.clip_dv.paste_plan(self.wb.sheet_mut(si), &plan);
             }
+            self.restore_clip_rules(copied);
             self.install_overwrite_arrays(si, array_edit.as_ref(), &spills);
             let img_stage = cross_book
                 .as_ref()
@@ -1652,12 +1656,14 @@ impl SheetApp {
         self.install_copied_character_data(&plan, copy_runs, &native);
         before_runs.complete_deltas(&self.wb,before.iter().flat_map(|(_,cells)|cells));
         before_runs.attach(&mut self.wb,&mut move_refs,cut_rich);
+        let copied = self.bind_clip_rules(carry_cf, carry_dv, cross_book.as_mut());
         if carry_cf {
-            self.paste_rules_with_plan(&plan, &mut move_refs, cross_book.as_mut());
+            self.paste_rules_with_plan(&plan, &mut move_refs);
         }
         if carry_dv {
-            self.paste_validations_with_plan(&plan, movement.as_ref(), &mut move_refs, cross_book.as_mut());
+            self.paste_validations_with_plan(&plan, movement.as_ref(), &mut move_refs);
         }
+        self.restore_clip_rules(copied);
         let mut deferred_note_edit = if policy.writes_comments() {
             let (cn, ct, cut_rows) = if let Some(clip) = self.clipboard.clip.as_ref() {
                 let (cn, ct) = self.resolve_clip_notes_for_paste(clip);
@@ -1675,7 +1681,7 @@ impl SheetApp {
                 w,
                 &cn,
                 &ct,
-                clip_cut.then_some((clip_sheet, clip_rect, cut_rows.as_deref())), false,
+                clip_cut.then_some((clip_sheet, clip_rect, cut_rows.as_deref())),
             )
         } else {
             sheetcore::undo::NoteUndoEdit::default()

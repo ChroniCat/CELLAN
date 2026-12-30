@@ -7,6 +7,8 @@ use crate::SheetApp;
 pub(super) enum NoteRows<'a> {
     Explicit(&'a [u32]),
     Sparse(&'a super::sparse::PasteRows),
+    /// A moved report: `height` rows from `first`, written whether or not a filter hides them.
+    Moved { first: u32, height: u32 },
 }
 
 impl NoteRows<'_> {
@@ -14,12 +16,14 @@ impl NoteRows<'_> {
         match self {
             Self::Explicit(rows) => rows.binary_search(&row).is_ok(),
             Self::Sparse(rows) => rows.contains(row),
+            Self::Moved { first, height } => row.checked_sub(first).is_some_and(|i| i < height),
         }
     }
     fn at(self, offset: u32) -> u32 {
         match self {
             Self::Explicit(rows) => rows[offset as usize],
             Self::Sparse(rows) => rows.at(offset),
+            Self::Moved { first, .. } => first + offset,
         }
     }
 }
@@ -52,8 +56,9 @@ impl SheetApp {
         let notes: Vec<_> = sheet.notes.iter().filter_map(|(&p, n)| offset(p).map(|(r,c)| (r,c,n.clone()))).collect();
         let threads: Vec<_> = sheet.threads.iter().filter_map(|(&p, t)| offset(p).map(|(r,c)| (r,c,t.clone()))).collect();
         let (height, width) = (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1);
-        self.apply_pasted_notes(destination, anchor, None, height, width, height, width, &notes, &threads,
-            Some((source, rect, None)), true)
+        let rows = NoteRows::Moved { first: anchor.0, height };
+        self.apply_pasted_notes(destination, anchor, Some(rows), height, width, height, width, &notes, &threads,
+            Some((source, rect, None)))
     }
 
     pub(super) fn capture_clip_metadata(
@@ -326,14 +331,13 @@ impl SheetApp {
         src_notes: &[(u32, u32, sheetcore::notes::Note)],
         src_threads: &[(u32, u32, sheetcore::notes::ThreadedComment)],
         cut_src: Option<(usize, (u32, u32, u32, u32), Option<&[u32]>)>,
-        // A moved report writes its rows whether or not a filter hides them, notes included.
-        into_hidden: bool,
     ) -> sheetcore::undo::NoteUndoEdit {
         use std::collections::{BTreeMap, HashSet};
         let mut out = sheetcore::undo::NoteUndoEdit::default();
         if h == 0 || w == 0 || base_h == 0 || base_w == 0 {
             return out;
         }
+        let into_hidden = matches!(target_rows, Some(NoteRows::Moved { .. }));
         let target_has_any = {
             let sh = self.wb.sheet(target_sheet);
             !sh.notes.is_empty() || !sh.threads.is_empty()

@@ -6298,10 +6298,7 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                                     )
                             })
                         })
-                        && !sheetcore::sheet_ops::has_outside_consumers(
-                            ctx.wb,
-                            &edit.inserted_sheets.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
-                        )
+                        && !edit.undo_strands_readers(ctx.wb)
                 } else {
                     let mut sim: Vec<String> = ctx
                         .wb

@@ -1116,7 +1116,7 @@ impl DraftFiles {
         Ok(Self { files })
     }
 
-    fn remove(&mut self, token: &str, approved: Option<&RecoveryEntry>) -> anyhow::Result<()> {
+    fn delete(&mut self, token: &str, approved: Option<&RecoveryEntry>) -> anyhow::Result<()> {
         let dir = recovery_dir();
         let Some(mut files) = self.files.remove(token) else { anyhow::bail!("未选择该草稿") };
         if let Some(selected) = approved {
@@ -1152,7 +1152,7 @@ impl DraftFiles {
 }
 
 fn remove_checked(token: &str) -> anyhow::Result<()> {
-    DraftFiles::collect(std::iter::once(token))?.remove(token, None)
+    DraftFiles::collect(std::iter::once(token))?.delete(token, None)
 }
 
 /// Only for automatic retirement after a successor or save is already durable.

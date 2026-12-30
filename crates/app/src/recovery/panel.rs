@@ -993,7 +993,7 @@ impl SheetApp {
             if !selected(entry) {
                 return true;
             }
-            if batch.as_mut().is_ok_and(|files| files.remove(&entry.token, Some(entry)).is_ok()) {
+            if batch.as_mut().is_ok_and(|files| files.delete(&entry.token, Some(entry)).is_ok()) {
                 return false;
             }
             failed += 1;

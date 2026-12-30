@@ -408,8 +408,8 @@ struct Registration {
     opts: CsvOpts,
 }
 
-/// Returns the binding that was replaced, if any, and the one now stored.
-fn store_source(wb: &mut Workbook, registration: Registration) -> (Option<Source>, Source) {
+/// The binding of an import, and which stored one it replaces.
+fn import_source(wb: &Workbook, registration: Registration) -> (Option<usize>, Source) {
     let Registration {
         file,
         target_sheet,
@@ -423,7 +423,7 @@ fn store_source(wb: &mut Workbook, registration: Registration) -> (Option<Source
     let stored = external::store_path(wb, &file);
     // A first save can turn the same absolute filename into a workbook-relative path.
     let same_file = |path: &str| path == stored || Path::new(path) == file;
-    let sources = &mut wb.sources;
+    let sources = &wb.sources;
     let existing = sources.iter().position(|s| {
         s.at == at
             && s.target_sheet.as_deref() == target_sheet_name.as_deref()
@@ -460,15 +460,7 @@ fn store_source(wb: &mut Workbook, registration: Registration) -> (Option<Source
         cols: size.1,
         csv_opts: Some(opts),
     };
-    let stored = src.clone();
-    let before = match existing {
-        Some(i) => Some(std::mem::replace(&mut sources[i], src)),
-        None => {
-            sources.push(src);
-            None
-        }
-    };
-    (before, stored)
+    (existing, src)
 }
 
 /// Sample up to `sheetcore::revision::MAX_CELLS` leading changed cells across `rects` directly
@@ -1327,7 +1319,15 @@ impl SheetApp {
             registered_link = Some(source.clone());
             self.wb.sources.push(source);
         } else if let Some(registration) = update.registration {
-            import_binding = Some(store_source(&mut self.wb, registration));
+            let (replaced, source) = import_source(&self.wb, registration);
+            let before = match replaced {
+                Some(i) => Some(std::mem::replace(&mut self.wb.sources[i], source.clone())),
+                None => {
+                    self.wb.sources.push(source.clone());
+                    None
+                }
+            };
+            import_binding = Some((before, source));
         } else {
             self.wb.sources = update.sources;
         }

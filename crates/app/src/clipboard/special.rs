@@ -1686,7 +1686,7 @@ impl SheetApp {
                 base_cols,
                 &all_clip_notes,
                 &all_clip_threads,
-                None, false,
+                None,
             )
         } else {
             sheetcore::undo::NoteUndoEdit::default()

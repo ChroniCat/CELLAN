@@ -1789,6 +1789,8 @@ pub(crate) struct GlobalsAppend {
     pub(crate) new_xfexts: Vec<Vec<u8>>,
     /// New `SUPBOOK (0x01AE)` record bodies appended after the last existing `SUPBOOK` group.
     pub(crate) new_supbooks: Vec<Vec<u8>>,
+    /// Existing `SUPBOOK` spans (with their `CONTINUE`s) and the complete records replacing them.
+    pub(crate) patched_supbooks: Vec<(Range<usize>, Vec<u8>)>,
     /// Full `EXTERNSHEET (0x0017)` XTI list (existing + appended) when any new XTI was added.
     pub(crate) updated_extern_sheets: Option<Vec<crate::xls_formula::DecodedExternSheet>>,
     /// In-place `NAME (0x0018)` record replacements (`Some(body)`) or deletions (`None`)
@@ -1806,6 +1808,7 @@ impl GlobalsAppend {
             && self.new_xfs.is_empty()
             && self.new_xfexts.is_empty()
             && self.new_supbooks.is_empty()
+            && self.patched_supbooks.is_empty()
             && self.updated_extern_sheets.is_none()
             && self.patched_names.is_empty()
             && self.new_names.is_empty()
@@ -2401,6 +2404,14 @@ impl WorkbookLayout {
             })
             .or(self.last_boundsheet_end)
             .unwrap_or(self.globals_eof_pos);
+
+        for (old_range, records) in &globals_append.patched_supbooks {
+            splices.push(GlobalsSplice {
+                old_range: old_range.clone(),
+                priority: 38,
+                kind: SpliceKind::Bytes(records.clone()),
+            });
+        }
 
         if !globals_append.new_supbooks.is_empty() {
             if let Some(es_r) = &self.externsheet_range {

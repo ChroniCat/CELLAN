@@ -3097,6 +3097,17 @@ fn hyperlink_confirm_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Con
     host.ctx_mut().cell_sheet.hyper_confirm_dlg = Some(target);
 }
 
+fn link_inserted<H: CellSheetHost>(host: &mut H, url: &str) {
+    let ctx = host.ctx_mut();
+    *ctx.status = if crate::i18n::is_en() {
+        format!("Inserted hyperlink {url}")
+    } else {
+        format!("已插入超链接 {url}")
+    };
+    ctx.cell_sheet.hyper_dlg = None;
+    ctx.formula_dlg.link_err.clear();
+}
+
 /// 插入/编辑超链接对话框（支持编辑预填、悬停提示 ScreenTip 与移除链接）。
 pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context) {
     hyperlink_confirm_dialog(host, egui_ctx);
@@ -3295,42 +3306,36 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 if !host.commit_labelled_link((si, r, c), show, anchor, &new_link) {
                     return;
                 }
-            } else {
-                {
-                    let ctx = host.ctx_mut();
-                    let sh = ctx.wb.sheet_mut(si);
-                    sh.hyperlinks.insert(anchor, new_link.clone());
-                    sh.hyperlinks_dirty = true;
-                }
-                host.commit_meta_tx(
-                    tr("插入超链接", "Insert hyperlink"),
-                    (si, r, c),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hyperlinks: vec![(anchor, before_link, Some(new_link))],
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    vec![(
-                        si,
-                        sheetcore::sync::SheetMetaKind::Hyperlink {
-                            row: anchor.0,
-                            col: anchor.1,
-                            target: Some(normalized_url.clone()),
-                            tooltip: tip,
-                        },
-                    )],
-                );
+                link_inserted(host, &normalized_url);
+                return;
             }
-            let ctx = host.ctx_mut();
-            *ctx.status = if en {
-                format!("Inserted hyperlink {}", normalized_url)
-            } else {
-                format!("已插入超链接 {}", normalized_url)
-            };
-            ctx.cell_sheet.hyper_dlg = None;
-            ctx.formula_dlg.link_err.clear();
+            {
+                let ctx = host.ctx_mut();
+                let sh = ctx.wb.sheet_mut(si);
+                sh.hyperlinks.insert(anchor, new_link.clone());
+                sh.hyperlinks_dirty = true;
+            }
+            host.commit_meta_tx(
+                tr("插入超链接", "Insert hyperlink"),
+                (si, r, c),
+                sheetcore::undo::MetaEdit {
+                    sheet: si,
+                    hyperlinks: vec![(anchor, before_link, Some(new_link))],
+                    ..Default::default()
+                },
+                sheetcore::tx::RecalcScope::None,
+                false,
+                vec![(
+                    si,
+                    sheetcore::sync::SheetMetaKind::Hyperlink {
+                        row: anchor.0,
+                        col: anchor.1,
+                        target: Some(normalized_url.clone()),
+                        tooltip: tip,
+                    },
+                )],
+            );
+            link_inserted(host, &normalized_url);
             return;
         }
         url = url_trimmed;

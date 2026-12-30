@@ -544,6 +544,8 @@ fn h1_structural_shifts_respect_all_picture_placement_modes() {
         ..Default::default()
     };
 
+    let fixed_px = p_tc_abs.bounds_px(&sh.cols, &sh.rows);
+
     // 2: OneCell (anchored at row 2, col 1; exact 200x100 px)
     let mut p_one = Picture {
         rect: (2, 1, 2, 1),
@@ -596,7 +598,7 @@ fn h1_structural_shifts_respect_all_picture_placement_modes() {
         // Absolute & TwoCell(Absolute): untouched!
         assert_eq!(sh.pictures[0].placement, p_abs.placement);
         assert_eq!(sh.pictures[0].rect, p_abs.rect);
-        assert_eq!(sh.pictures[1].rect, (2, 1, 5, 3));
+        assert_eq!(sh.pictures[1].bounds_px(&sh.cols, &sh.rows), fixed_px);
         // OneCell: top-left shifts 2 -> 4, exact EMUs unchanged!
         assert_eq!((sh.pictures[2].rect.0, sh.pictures[2].rect.1), (4, 1));
         assert_eq!(sh.pictures[2].placement, p_one.placement);
@@ -613,7 +615,7 @@ fn h1_structural_shifts_respect_all_picture_placement_modes() {
         let sh = &wb.sheets[0];
         // Absolute & TwoCell(Absolute): untouched!
         assert_eq!(sh.pictures[0].placement, p_abs.placement);
-        assert_eq!(sh.pictures[1].rect, (2, 1, 5, 3));
+        assert_eq!(sh.pictures[1].bounds_px(&sh.cols, &sh.rows), fixed_px);
         // OneCell: top-left stays row 4, exact 200x100px unchanged!
         assert_eq!((sh.pictures[2].rect.0, sh.pictures[2].rect.1), (4, 1));
         let (x0, y0, x1, y1) = sh.pictures[2].bounds_px(&sh.cols, &sh.rows);
@@ -635,7 +637,7 @@ fn h1_structural_shifts_respect_all_picture_placement_modes() {
     {
         let sh = &wb.sheets[0];
         assert_eq!(sh.pictures[0].placement, p_abs.placement);
-        assert_eq!(sh.pictures[1].rect, (2, 1, 5, 3));
+        assert_eq!(sh.pictures[1].bounds_px(&sh.cols, &sh.rows), fixed_px);
         assert_eq!(sh.pictures[2].rect.1, 1);
         assert_eq!(sh.pictures[2].placement, p_one.placement);
         assert_eq!(sh.pictures[3].rect.1, 1);

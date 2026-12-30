@@ -103,7 +103,7 @@ impl SheetApp {
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
     ) -> bool {
         let draft = std::mem::replace(&mut self.wb, original);
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets, &[], None)
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, badge, cut_targets, &[])
     }
 
     pub(crate) fn submit_room_paste_draft(
@@ -112,13 +112,13 @@ impl SheetApp {
         cut: bool,
         rich_edit: bool,
     ) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [], &[], None)
+        self.submit_room_paste_draft_to_cells(draft, cut, rich_edit, None, [], &[])
     }
 
     /// Submit an edit on the active sheet together with the height of `rows`, so a refusal
     /// or an undo covers both.
     pub(crate) fn submit_room_draft_with_row_heights(&mut self, draft: Workbook, rows: &[u32]) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows, None)
+        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], rows)
     }
 
     pub(super) fn submit_room_paste_with_sources(
@@ -126,14 +126,15 @@ impl SheetApp {
         cut_targets: impl IntoIterator<Item = (u32,u32)>,
         sources: Option<super::cross_book::CrossBookPasteSession>,
     ) -> bool {
-        let draft = std::mem::replace(&mut self.wb, original);
-        self.submit_room_paste_draft_to_cells(draft, cut, false, badge, cut_targets, &[], sources)
+        self.clipboard.paste_sources = sources;
+        self.submit_room_paste_to_cells(original, cut, false, badge, cut_targets)
     }
 
     pub(crate) fn submit_linked_room_draft(
         &mut self, draft: Workbook, source: super::cross_book::CrossBookPasteSession,
     ) -> bool {
-        self.submit_room_paste_draft_to_cells(draft, false, false, None, [], &[], Some(source))
+        self.clipboard.paste_sources = Some(source);
+        self.submit_room_paste_draft(draft, false, false)
     }
 
     fn submit_room_paste_draft_to_cells(
@@ -144,8 +145,8 @@ impl SheetApp {
         badge: Option<LastPasteState>,
         cut_targets: impl IntoIterator<Item = (u32, u32)>,
         height_rows: &[u32],
-        sources: Option<super::cross_book::CrossBookPasteSession>,
     ) -> bool {
+        let sources = self.clipboard.paste_sources.take();
         let move_range = self.doc.collab.shift_intro.pending_room_move_range.take();
         let Some(net) = &self.net else {
             self.status = "协作会话已关闭，已保留输入".into();

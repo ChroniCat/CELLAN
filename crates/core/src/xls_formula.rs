@@ -1039,6 +1039,16 @@ impl Compiler<'_> {
                     || b.file.eq_ignore_ascii_case(&format!("{book}.xls"))
                     || b.file.eq_ignore_ascii_case(&format!("{book}.xlsx"))
             })
+            // A source written with its folder is still called by its file name, if that is unique.
+            .or_else(|| {
+                let mut named = self
+                    .books
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| clean_virtual_path(&b.file).eq_ignore_ascii_case(book));
+                let (i, _) = named.next()?;
+                named.next().is_none().then_some(i)
+            })
         };
         idx.and_then(|i| self.books.get(i))
             .cloned()
@@ -1669,9 +1679,13 @@ pub(crate) fn decode_virtual_path(raw: &str) -> String {
     while let Some(ch) = chars.next() {
         match ch {
             '\u{0001}' => {
-                if let Some(drive) = chars.next() {
-                    out.push(drive);
-                    out.push_str(":\\");
+                match chars.next() {
+                    Some('@') => out.push_str("\\\\"),
+                    Some(drive) => {
+                        out.push(drive);
+                        out.push_str(":\\");
+                    }
+                    None => {}
                 }
             }
             '\u{0002}' => out.push('\\'),
@@ -1682,6 +1696,41 @@ pub(crate) fn decode_virtual_path(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The `VirtualPath` (MS-XLS 2.5.277) of a relative, drive or UNC path, or `None` when it has no
+/// such form. [`decode_virtual_path`] returns the same path again.
+pub(crate) fn encode_virtual_path(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let mut rest = normalized.as_str();
+    if rest.is_empty() || rest.chars().any(char::is_control) {
+        return None;
+    }
+    let mut out = String::from("\u{1}");
+    if let Some(share) = rest.strip_prefix("//") {
+        out.push_str("\u{1}@");
+        rest = share;
+    } else if rest.as_bytes()[0].is_ascii_alphabetic() && rest.get(1..3) == Some(":/") {
+        out.push('\u{1}');
+        out.push_str(&rest[..1]);
+        rest = &rest[3..];
+    }
+    let mut segments = rest.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        match segment {
+            "." => {}
+            "" => return None,
+            ".." => out.push('\u{4}'),
+            _ if segment.contains(':') => return None,
+            _ => {
+                out.push_str(segment);
+                if segments.peek().is_some() {
+                    out.push('\u{3}');
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 pub(crate) fn is_same_sheet_supbook(body: &[u8]) -> bool {

@@ -24,6 +24,8 @@ pub(crate) mod xls_bounds_guard;
 #[cfg(test)]
 mod first_saved_source_tests;
 #[cfg(test)]
+mod link_history_tests;
+#[cfg(test)]
 mod open_path_tests;
 
 use std::collections::{HashMap, HashSet};

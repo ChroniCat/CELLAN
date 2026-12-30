@@ -807,7 +807,10 @@ fn m308_v1_inserted_borders_still_commit_and_rejoin_with_gen13_or_older_gen14() 
         style::{Border, CellStyle},
     };
     let _env = crate::test_env::TestEnv::new("m308-v1-positive");
-    for generation in [13, 14] {
+    for generation in [
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        sheetcore::sync::PROTOCOL_GEN_CURRENT,
+    ] {
         let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
         let mut wb = Workbook::new_blank();
         let b = Border { style: 1, color: [11, 22, 33] };
@@ -1247,7 +1250,10 @@ fn m308_mixed_axis_rooms_recheck_before_commit_and_remember_undo_version() {
         room_tx::{AxisPermutePatch, RoomTxPatch},
     };
     let _env = crate::test_env::TestEnv::new("m308-axis-mixed");
-    for old_gen in [13, 14] {
+    for old_gen in [
+        sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
+        sheetcore::sync::PROTOCOL_GEN_CURRENT,
+    ] {
         let (host, port) = tests::host_for_test(1, "Host", "doc", "test-pw");
         let mut wb = Workbook::new_blank();
         let sh = wb.fixture_sheet_mut(0);
@@ -1386,6 +1392,6 @@ fn m308_v1_arriving_while_owner_checks_axis_aborts_only_the_uncommitted_move() {
     assert!(!host.pending_structure());
     drop((r, w));
     wait_event(&host, |e| matches!(e, NetEvent::PeerLeft(2)));
-    let (_, _, _, ok) = handshake_room_with_axis(port, 3, 13, true, true, true, Some(1));
+    let (_, _, _, ok) = handshake_room_with_axis(port, 3, 14, true, true, true, Some(1));
     assert_eq!(ok["t"], "Welcome", "a rejection must not raise the journal minimum");
 }

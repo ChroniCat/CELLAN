@@ -280,12 +280,12 @@ pub fn write_outputs_with_jsonl<'a, T, const N: usize>(
             );
             versions.push(version);
         }
-        for (initial, selection) in sources {
-            verify_selection(selection, &initial, "输入文件")?;
-        }
         let mut paths = outputs.to_vec();
         paths.extend(staged.iter().map(PathBuf::as_path));
         check_paths(&inputs, &paths)?;
+        for (initial, selection) in sources {
+            verify_selection(selection, &initial, "输入文件")?;
+        }
         // Check the whole group before unwinding the first write_export.
         for (selection, target) in selections.into_iter().zip(&targets) {
             verify_selection(selection, target, "输出目标")?;

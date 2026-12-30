@@ -2835,6 +2835,16 @@ impl Workbook {
 }
 
 impl PivotUndoEdit {
+    /// Undoing would remove a report sheet that something this edit did not write still reads.
+    pub fn undo_strands_readers(&self, wb: &Workbook) -> bool {
+        let sheets: Vec<usize> = self.inserted_sheets.iter().map(|(i, _)| *i).collect();
+        crate::sheet_ops::leaves_outside_consumers(wb, &sheets, |after| {
+            let focus = (self.target_sheet, 0, 0);
+            self.clone().apply(after, "", focus, false);
+            true
+        })
+    }
+
     pub(crate) fn apply(
         &mut self,
         wb: &mut Workbook,

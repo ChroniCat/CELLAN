@@ -568,7 +568,7 @@ fn encode_xl_unicode_str_checked(s: &str, max_bytes: usize, err_msg: &str) -> Re
 
 /// Emit an external `SUPBOOK (0x01AE)` record, splitting cleanly across `CONTINUE (0x003C)`
 /// records on `XLUnicodeString` boundaries (MS-XLS §2.4.271) when > 8224 bytes.
-fn emit_external_supbook(g: &mut Vec<u8>, b: &crate::xls_formula::BookSheets) -> Result<()> {
+pub(crate) fn emit_external_supbook(g: &mut Vec<u8>, b: &crate::xls_formula::BookSheets) -> Result<()> {
     let ctab = u16::try_from(b.sheets.len()).with_context(|| {
         format!(
             "外部工作簿「{}」包含 {} 张工作表，超出 .xls SUPBOOK 上限 65535",
@@ -2963,40 +2963,19 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
     crate::ole_write::to_bytes(&workbook_stream(wb)?)
 }
 
-// A bare leaf remains interoperable for a single owner. Only duplicate
-// leaves require a VirtualPath (MS-XLS 2.5.277) and an explicit owner map.
+// A source in another folder keeps that folder as a VirtualPath (MS-XLS 2.5.277).
+// Without it the reopened file looks for a workbook of that name beside itself.
 fn biff_link_names(wb: &Workbook) -> (Vec<crate::xls_formula::BookSheets>, HashMap<String,Option<usize>>) {
     fn virtual_path(link: &crate::xlinks::ExternalBook) -> Option<String> {
-        let raw = crate::xlinks::target_to_path(&link.target,Some(std::path::Path::new("")))?;
-        let normalized = raw.to_str()?.replace('\\',"/");
-        let s = normalized.as_str();
-        if !s.contains('/') || s.starts_with('/') || s.chars().any(char::is_control) {
-            return None;
-        }
-        let mut out = String::from("\u{1}");
-        let path = if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && s.get(1..3)==Some(":/") {
-            out.push('\u{1}');
-            out.push(s.as_bytes()[0] as char);
-            &s[3..]
-        } else { s };
-        let mut dirs = path.split('/').peekable();
-        while let Some(segment) = dirs.next() {
-            if segment == "." { continue; }
-            if segment.is_empty() || segment.contains(':') { return None; }
-            if segment == ".." { out.push('\u{4}'); continue; }
-            out.push_str(segment);
-            if dirs.peek().is_some() { out.push('\u{3}'); }
-        }
-        Some(out)
+        let path = crate::xlinks::target_to_path(&link.target, Some(std::path::Path::new("")))?;
+        let path = path.to_str()?;
+        path.contains(['/', '\\']).then(|| crate::xls_formula::encode_virtual_path(path))?
+            .filter(|p| p.encode_utf16().count() <= 255)
     }
-    let mut counts = HashMap::new();
-    for link in &wb.links { *counts.entry(link.file_name().to_lowercase()).or_insert(0usize) += 1; }
     let mut owners = HashMap::new();
     let books = wb.links.iter().enumerate().map(|(i,link)| {
         let leaf = link.file_name();
-        let file = if counts.get(&leaf.to_lowercase()).copied().unwrap_or_default() > 1 {
-            virtual_path(link).unwrap_or(leaf)
-        } else { leaf };
+        let file = virtual_path(link).unwrap_or(leaf);
         owners.entry(file.to_lowercase()).and_modify(|v| *v=None).or_insert(Some(i));
         crate::xls_formula::BookSheets { file, sheets:link.sheets.clone() }
     }).collect();

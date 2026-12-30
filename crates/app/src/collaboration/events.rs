@@ -4973,7 +4973,7 @@ impl SheetApp {
     /// H-17: After undoing a `CanvasObjects` deletion of >8 MiB / batch >24 MiB floating
     /// pictures, restore bytes from Host undo backup (re-authorizing whitelist) or trigger
     /// Gen 9 `collab_media` hydration / cache lookup on Guests.
-    fn reconcile_canvas_undo_media(
+    pub(crate) fn reconcile_canvas_undo_media(
         &mut self,
         digests: &[(String, [u8; 32], u64)],
         ctx: Option<&egui::Context>,
@@ -4982,6 +4982,12 @@ impl SheetApp {
             return;
         }
         let Some(net) = self.net.as_ref() else {
+            // Outside a room only the history still has the bytes.
+            for (part, sha256, _) in digests {
+                if let Some(bytes) = self.undo.deleted_media(sha256) {
+                    self.wb.hydrate_picture_parts(std::slice::from_ref(part), bytes);
+                }
+            }
             return;
         };
         if net.hosting {
@@ -7406,6 +7412,53 @@ mod ocr_media_collab_tests {
                 guest.status
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Leaving because of a protocol mismatch still leaves the picture unfetched.
+    #[test]
+    fn m314x_a_protocol_mismatch_keeps_an_unfetched_cell_picture_from_being_saved_away() {
+        let env = crate::test_env::TestEnv::new("m314x-mismatch-missing-dispimg");
+        let ctx = egui::Context::default();
+        for left_first in [false, true] {
+            let path = env.path(&format!("mismatch-{left_first}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &Workbook::new_blank()).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.workspace.show_start = false;
+            app.workspace.has_open_workbook = true;
+            app.wb = sheetcore::xlsx::load(&path).unwrap();
+            app.wb.sheet_mut(0).set(0, 0, Cell {
+                value: Value::Empty,
+                formula: Some(r#"=DISPIMG("ID_LATE",1)"#.into()),
+            });
+            app.wb.dirty = true;
+            app.doc.collab.media.reset_from_manifest(
+                42,
+                true,
+                Vec::new(),
+                vec![crate::collab_media::PendingCellImageMeta {
+                    id: "ID_LATE".into(),
+                    ext: "png".into(),
+                    alt: String::new(),
+                    width: 16,
+                    height: 16,
+                    sha256: [0x5A; 32],
+                    byte_len: 128,
+                    needs_fetch: true,
+                }],
+                false,
+            );
+            if left_first {
+                app.leave_session();
+            }
+            app.handle_protocol_mismatch_rejection("版本较旧".into());
+            assert!(app.net.is_none());
+            assert!(app.doc.collab.media.has_unhydrated_remote_dispimg(&app.wb), "{left_first}");
+            app.save(false);
+            assert!(app.tasks.saving.is_none() && app.status.contains("远端图片"), "{}", app.status);
+            assert!(app.wb.dirty);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
 

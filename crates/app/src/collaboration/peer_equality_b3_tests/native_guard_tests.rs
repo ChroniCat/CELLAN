@@ -221,12 +221,16 @@ fn limited_room_refuses_manual_or_declared_shift_before_history_then_allows_plai
         for a in [&mut *h, &mut *g] {
             a.doc.calc.manual_calc = manual;
         }
-        let old = std::thread::spawn(move || handshake_peer(port, "Limited.xlsx", 7, 13, true));
-        poll_until(&mut [&mut h, &mut g], 8000, "register gen13", |p| {
-            old.is_finished() && !p[0].net.as_ref().unwrap().supports_native_shift()
+        let old = std::thread::spawn(move || handshake_peer(port, "Limited.xlsx", 7, 14, true));
+        poll_until(&mut [&mut h, &mut g], 8000, "register the third member", |_| {
+            old.is_finished()
         });
         let (_reader, _session, reply) = old.join().unwrap();
         assert_eq!(reply["t"], "Welcome", "{reply}");
+        // Such a member is refused at the door now. The later refusal must hold on its own.
+        let room = h.net.as_ref().unwrap();
+        room.simulate_retired_reader_for_test(7, sheetcore::sync::PROTOCOL_GEN_NATIVE_SHIFT - 1);
+        assert!(!room.supports_native_shift());
         assert!(h.net.as_ref().unwrap().supports_paste_arrays_links());
         // The previous writer did not know about these fields, so its
         // request itself cannot tell a mixed-generation host to refuse.

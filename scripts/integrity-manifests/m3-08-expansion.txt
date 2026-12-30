@@ -29,3 +29,4 @@ core-lib chart_engine::m3x_e_waterfall::m3x1336_marked_total_follows_its_categor
 app-bin data_reorder::picture_tests::m3x_e_native::m3x1340_an_outside_note_must_not_apply_the_picture_permutation_twice
 app-bin data_reorder::picture_tests::m3x_e_native::m3x1351_dedup_installs_the_binding_after_the_text_becomes_an_image
 app-bin wps_data_tools::payslip::m3x_e_payroll::m3x1466_payroll_cannot_include_the_excluded_amount_after_a_column_insert
+app-bin collaboration::peer_equality_b3_tests::m3x_h_peers::m3x195_records_inserted_in_a_room_reach_the_totals_on_both_peers

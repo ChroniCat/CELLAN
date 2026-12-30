@@ -320,7 +320,7 @@ fn v217_older_members_keep_arrays_and_links_out_of_one_paste() {
     host.net
         .as_ref()
         .unwrap()
-        .simulate_retired_link_reader_for_test(8);
+        .simulate_retired_reader_for_test(8, sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1);
     assert!(!host.net.as_ref().unwrap().supports_paste_arrays_links());
 
     let before = link_texts(&host.wb);

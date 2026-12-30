@@ -895,7 +895,7 @@ fn read_continued_xl_unicode_string(
 /// 解析可能跨 `CONTINUE (0x003C)` 续接的 `SUPBOOK (0x01AE)` 记录：
 /// 无 `CONTINUE` 时走零分配快路径；带 `CONTINUE` 时同时兼容 `XLUnicodeString` 边界分片
 /// 与字符串内部续接分片（MS-XLS §2.4.271）。
-fn parse_supbook_with_continuations(
+pub(crate) fn parse_supbook_with_continuations(
     stream: &[u8],
     body_start: usize,
     len: usize,
@@ -2958,7 +2958,8 @@ fn read_biff8_masked(
     .then_some(wb_protection);
     wb.file_sharing = file_sharing;
     // Bind path owners, including the bare owner of a duplicate leaf, by SUPBOOK
-    // order. A unique bare name keeps the historical [file] expression.
+    // order. A unique file name keeps the historical [file] expression, with or
+    // without a folder: moving the workbook must not rename its references.
     if !ext_links.is_empty() {
         let mut leaf_count = HashMap::new();
         for book in &ext_links {
@@ -2969,9 +2970,13 @@ fn read_biff8_masked(
             if let DecodedSupBook::External { file, .. } = sb
                 && !file.is_empty() && file.as_str() != " "
                 && let Some(book) = ext.next()
-                && (file.contains(['/', '\\']) || leaf_count[&book.file_name().to_lowercase()] > 1)
             {
-                *file = book.index.to_string();
+                let leaf = book.file_name();
+                if leaf_count[&leaf.to_lowercase()] > 1 || leaf.is_empty() || leaf.parse::<usize>().is_ok() {
+                    *file = book.index.to_string();
+                } else if file.contains(['/', '\\']) {
+                    *file = leaf;
+                }
             }
         }
     }

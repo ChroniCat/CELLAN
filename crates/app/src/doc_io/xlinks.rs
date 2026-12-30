@@ -17,7 +17,7 @@ use super::{DocIoHost, save};
 
 #[cfg(test)]
 #[path = "xlinks_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 // The slab budget in sheetcore is per relationship. Bound its total cost even
 // when a document contains many external books or their indices are recycled.

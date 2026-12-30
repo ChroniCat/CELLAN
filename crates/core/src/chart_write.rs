@@ -4975,6 +4975,7 @@ mod anchor_tests {
         let mut shape = crate::textbox::TextBox { id: 2, name: "说明".into(), ..Default::default() };
         let drawing = crate::textbox::new_drawing_xml(std::slice::from_ref(&shape))
             .replace("editAs=\"oneCell\"", "editAs=\"absolute\"");
+        shape.edit_as = crate::textbox::AnchorEditAs::Absolute;
         shape.rot_deg = 30.0;
         let redrawn = crate::textbox::rewrite_drawing(&drawing, &[shape]);
         assert!(redrawn.contains("rot=") && redrawn.contains("editAs=\"absolute\""), "{redrawn}");

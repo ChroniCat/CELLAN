@@ -997,24 +997,7 @@ impl SheetApp {
         if moved.is_empty() {
             return;
         }
-        let sh = self.wb.sheet_mut(sheet);
-        for &(old, _, _) in &moved {
-            if !patch.sets_ignored_error(old.0, old.1) {
-                sh.ignored_errors.remove_if_present(&old);
-            }
-        }
-        for (_, new, on) in moved {
-            match new {
-                Some(at) if on => {
-                    sh.ignored_errors.insert(at);
-                }
-                Some(at) => {
-                    sh.ignored_errors.remove_if_present(&at);
-                }
-                None => {}
-            }
-        }
-        sh.ignored_errors_dirty = true;
+        self.wb.apply_move_error_flags(sheet, &moved, |(r, c)| patch.sets_ignored_error(r, c));
     }
 
     /// Keep live collaboration coordinates, locks, active editing state, remote cursors,
@@ -2871,6 +2854,9 @@ impl SheetApp {
                     self.reconcile_canvas_ui_after_remote_mutation(ui_guard, None, redo, false);
                     self.status = "关联画布对象已更改，已保留历史记录".into();
                     return false;
+                }
+                if !redo {
+                    self.reconcile_canvas_undo_media(&co.deleted_unlined_picture_digests(), None);
                 }
                 self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), redo, true);
                 self.finish_room_tx_history_owned(id, phase, patch, false);

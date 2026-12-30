@@ -18,6 +18,13 @@ pub(crate) struct CopiedRules {
     dxfs: Vec<Dxf>,
 }
 
+/// The clipboard's own rules, set aside by [`SheetApp::bind_clip_rules`].
+#[derive(Default)]
+pub(super) struct CopiedAs {
+    cf: Option<CopiedRules>,
+    dv: Option<super::CopiedValidations>,
+}
+
 impl CopiedRules {
     pub(super) fn bound(&self, owner: Option<&mut super::cross_book::CrossBookPasteSession>) -> std::borrow::Cow<'_,Self> {
         let Some(owner) = owner else { return std::borrow::Cow::Borrowed(self); };
@@ -729,11 +736,41 @@ impl SheetApp {
         true
     }
 
+    /// Rules copied from another workbook name its sheets through links of this one while they
+    /// are pasted. Hand the result to `restore_clip_rules`: the next paste may go elsewhere.
+    pub(super) fn bind_clip_rules(
+        &mut self,
+        cf: bool,
+        dv: bool,
+        owner: Option<&mut super::cross_book::CrossBookPasteSession>,
+    ) -> CopiedAs {
+        let Some(owner) = owner else { return CopiedAs::default() };
+        let clip = &mut self.clipboard;
+        CopiedAs {
+            cf: cf.then(|| {
+                let bound = clip.clip_cf.bound(Some(&mut *owner)).into_owned();
+                std::mem::replace(&mut clip.clip_cf, bound)
+            }),
+            dv: dv.then(|| {
+                let bound = clip.clip_dv.bound(Some(&mut *owner)).into_owned();
+                std::mem::replace(&mut clip.clip_dv, bound)
+            }),
+        }
+    }
+
+    pub(super) fn restore_clip_rules(&mut self, copied: CopiedAs) {
+        if let Some(cf) = copied.cf {
+            self.clipboard.clip_cf = cf;
+        }
+        if let Some(dv) = copied.dv {
+            self.clipboard.clip_dv = dv;
+        }
+    }
+
     pub(super) fn paste_rules_with_plan(
         &mut self,
         plan: &CellTransferPlan,
         history: &mut sheetcore::undo::MoveReferences,
-        cross_book: Option<&mut super::cross_book::CrossBookPasteSession>,
     ) {
         if !plan.policy.writes_conditional_format() {
             return;
@@ -846,7 +883,7 @@ impl SheetApp {
             return;
         }
         let cut = self.cut_rules();
-        self.clipboard.clip_cf.bound(cross_book).paste_plan(self.wb.sheet_mut(si), plan);
+        self.clipboard.clip_cf.paste_plan(self.wb.sheet_mut(si), plan);
         if let Some((source, old)) = cut
             && source != si
         {

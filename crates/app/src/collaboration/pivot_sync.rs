@@ -1014,7 +1014,12 @@ impl SheetApp {
             }
         }
         if !patch.removed_sheets.is_empty()
-            && sheetcore::sheet_ops::has_outside_consumers(&self.wb, &patch.removed_sheets)
+            && patch.moved_rules_match(&self.wb)
+            && sheetcore::sheet_ops::leaves_outside_consumers(
+                &self.wb,
+                &patch.removed_sheets,
+                |after| patch.apply_to_workbook(after).is_ok(),
+            )
         {
             return Err("其他工作表已引用该透视表工作表，已保留工作表及其中的数据".into());
         }

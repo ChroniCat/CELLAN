@@ -3135,6 +3135,7 @@ impl SheetApp {
                 clip_dv: Default::default(),
                 clip_dynamic: Default::default(),
                 clip_runs: Default::default(),
+                paste_sources: None,
                 clip_pic: None,
                 pic_clip_obj: None,
                 tb_clip_objs: Vec::new(),

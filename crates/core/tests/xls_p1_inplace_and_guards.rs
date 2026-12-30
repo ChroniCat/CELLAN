@@ -502,6 +502,7 @@ fn p1_fixes_benign_filesharing_hidden_sheet0_and_cross_dir_relative_links() {
     assert!(receipt.biff8_source().is_some());
     let re_copy = xlsx::load(&copy_other_dir).unwrap();
     assert!(re_copy.has_vba);
+    assert_eq!(re_copy.links[0].target, r"..\src_dir\budget_2026.xls", "the source did not move");
     assert_eq!(re_copy.sheets[0].value(1, 0), Value::Number(88.0));
 
     // Backup Vault capture (stages into `%TEMP%`!) MUST capture native `.xls` preserving VBA!
@@ -526,4 +527,134 @@ fn p1_fixes_benign_filesharing_hidden_sheet0_and_cross_dir_relative_links() {
         "xls",
         "Vault capture on VBA .xls with relative external link must stay native .xls"
     );
+}
+
+fn linked_package(path: &std::path::Path, target: &str) -> Workbook {
+    let mut seed = Workbook::new_blank();
+    let mut link = ExternalBook {
+        index: 1,
+        target: target.into(),
+        sheets: vec!["Data".into()],
+        ..Default::default()
+    };
+    link.cache.insert((0, 0, 0), Value::Number(321.0));
+    seed.links.push(link);
+    seed.names.push(("Rate".into(), None, "[1]Data!$A$1".into()));
+    seed.sheets[0].set(0, 0, Cell { formula: Some("=[1]Data!A1".into()), value: Value::Number(321.0) });
+    seed.sheets[0].set(1, 0, Cell { value: Value::Number(5.0), formula: None });
+    seed.mark_recalc_synced();
+    xls_write::write(path, &seed).unwrap();
+    attach_vba_and_summary_streams(path);
+    let wb = xlsx::load(path).unwrap();
+    assert!(wb.biff8_source.is_some());
+    wb
+}
+
+#[test]
+fn m3x164_moving_an_xls_keeps_its_links_on_the_same_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|n| {
+        let d = dir.path().join(n);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    });
+    for (folder, value) in [(&one, 321.0), (&two, 876.0)] {
+        let mut rates = Workbook::new_blank();
+        rates.sheets[0].name = "Data".into();
+        rates.sheets[0].set(0, 0, Cell { value: Value::Number(value), formula: None });
+        xls_write::write(&folder.join("Rates.xls"), &rates).unwrap();
+    }
+    let source = |wb: &Workbook, at: &std::path::Path| {
+        sheetcore::xlinks::resolve_link_target_lexical(&wb.links[0], Some(at)).unwrap()
+    };
+    let (home, away) = (one.join("Total.xls"), two.join("Total.xls"));
+    let mut wb = linked_package(&home, "Rates.xls");
+    let formula = wb.sheets[0].get(0, 0).unwrap().formula.clone();
+    assert_eq!(source(&wb, &home), one.join("Rates.xls"));
+
+    wb.sheets[0].set(1, 0, Cell { value: Value::Number(6.0), formula: None });
+    let receipt = xlsx::save_atomic_with_receipt(&away, &wb).unwrap();
+    assert!(receipt.biff8_source().is_some(), "still the original package");
+    receipt.adopt_document(&mut wb, &away, true);
+    let moved = xlsx::load(&away).unwrap();
+    for wb in [&wb, &moved] {
+        assert_eq!(source(wb, &away), one.join("Rates.xls"), "a namesake beside the copy is another file");
+        assert_eq!(wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(321.0)));
+        assert_eq!(wb.sheets[0].get(0, 0).unwrap().formula, formula);
+        assert_eq!(wb.sheets[0].value(1, 0), Value::Number(6.0));
+    }
+    assert!(moved.has_vba);
+    assert_eq!(wb.names, moved.names, "later saves compare these");
+
+    // The live workbook and a reopened one can both go on saving, there and back home.
+    for (mut wb, value) in [(wb, 7.0), (moved, 8.0)] {
+        wb.sheets[0].set(1, 0, Cell { value: Value::Number(value), formula: None });
+        if value == 7.0 {
+            let receipt = xlsx::save_atomic_with_receipt(&away, &wb).unwrap();
+            receipt.adopt_document(&mut wb, &away, true);
+            assert_eq!(xlsx::load(&away).unwrap().sheets[0].value(1, 0), Value::Number(value));
+        } else {
+            wb = xlsx::load(&away).unwrap();
+        }
+        let back = one.join(format!("Back{value}.xls"));
+        xlsx::save_atomic_with_receipt(&back, &wb).unwrap().adopt_document(&mut wb, &back, true);
+        let back_wb = xlsx::load(&back).unwrap();
+        assert_eq!(back_wb.links[0].target, "Rates.xls");
+        assert_eq!(wb.links[0].target, "Rates.xls");
+        assert_eq!(source(&back_wb, &back), one.join("Rates.xls"));
+    }
+}
+
+#[test]
+fn m3x164_a_link_path_that_cannot_be_written_stops_the_save_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|n| {
+        let d = dir.path().join(n);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    });
+    // 251 characters fit in a SUPBOOK, the same path seen from the other folder does not.
+    let target = format!("{}/{}/Rates.xls", "a".repeat(120), "b".repeat(120));
+    let wb = linked_package(&one.join("Total.xls"), &target);
+    let away = two.join("Total.xls");
+    let err = format!("{:#}", xlsx::save_atomic(&away, &wb).unwrap_err());
+    assert!(err.contains("外部链接") && err.contains(".xlsx"), "got: {err}");
+    assert!(!away.exists());
+    assert_eq!(std::fs::read_dir(&two).unwrap().count(), 0, "nothing is left behind");
+    xlsx::save_atomic(&one.join("Copy.xls"), &wb).unwrap();
+}
+
+#[test]
+fn m3x164_a_rebuilt_xls_keeps_the_folder_of_a_single_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Rebuilt.xls");
+    for (target, expected) in [
+        ("rates/Rates.xls", r"rates\Rates.xls"),
+        ("../rates/Rates.xls", r"..\rates\Rates.xls"),
+        ("file:///D:/rates/Rates.xls", r"D:\rates\Rates.xls"),
+        ("file://server/share/Rates.xls", r"\\server\share\Rates.xls"),
+        ("Rates.xls", "Rates.xls"),
+    ] {
+        let mut wb = Workbook::new_blank();
+        let mut link = ExternalBook {
+            index: 1,
+            target: target.into(),
+            sheets: vec!["Data".into()],
+            ..Default::default()
+        };
+        link.cache.insert((0, 0, 0), Value::Number(9.0));
+        wb.links.push(link);
+        for (row, formula) in ["=[1]Data!A1", "='[Rates.xls]Data'!A1"].into_iter().enumerate() {
+            wb.sheets[0].set(row as u32, 0, Cell { formula: Some(formula.into()), value: Value::Number(9.0) });
+        }
+        wb.mark_recalc_synced();
+        xls_write::write(&path, &wb).unwrap();
+        let mut back = xlsx::load(&path).unwrap();
+        assert_eq!(back.links.len(), 1, "{target}");
+        assert_eq!(back.links[0].target, expected);
+        sheetcore::formula::recalc_all_force(&mut back);
+        for row in 0..2 {
+            assert_eq!(back.sheets[0].value(row, 0), Value::Number(9.0), "{target}");
+        }
+    }
 }

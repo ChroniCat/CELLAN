@@ -904,6 +904,9 @@ impl SheetApp {
             self.remember_sheet_view();
         }
 
+        let sources = self.clipboard.paste_sources.take().map(|source| {
+            (source, self.wb.capture_external_links(), self.only_shared_cell_edits())
+        });
         let commit = WorkbookTx::execute_with_label(&mut self.wb, intent, label, focus)?
             .with_delivery(delivery);
         if !commit.is_noop() {
@@ -913,6 +916,10 @@ impl SheetApp {
             if is_sheet_tab {
                 self.interaction.selected_sheets.clear();
                 self.clear_internal_clip();
+            }
+            // The first calculation has to see the pasted formulas and their source caches.
+            if let Some((source, links_before, shared_only)) = sources {
+                self.commit_cross_book_links(source, links_before, shared_only);
             }
         }
         let outcome = self.finalize_local_commit(
@@ -3866,18 +3873,10 @@ impl SheetApp {
                 Err(TxError::CollabRejected)
             };
         }
-        if let Some(source) = sources {
-            let links = self.wb.capture_external_links();
-            let shared = self.only_shared_cell_edits();
-            let commit = WorkbookTx::execute_with_label(&mut self.wb, tx, Some(label.into()), focus)?;
-            if commit.is_noop() { return Ok(ValuesBatchOutcome::NoOp); }
-            // The same first calculation will now see both the formulas and their source caches.
-            self.commit_cross_book_links(source, links, shared);
-            return Ok(ValuesBatchOutcome::Committed(
-                self.finalize_local_commit(commit, LocalCommitOptions::local_only())
-            ));
-        }
-        let (entry_id, effects) = self.execute_local_tx(tx, Some(label.into()), focus)?;
+        self.clipboard.paste_sources = sources;
+        let done = self.execute_local_tx(tx, Some(label.into()), focus);
+        self.clipboard.paste_sources = None;
+        let (entry_id, effects) = done?;
         if entry_id == 0 {
             Ok(ValuesBatchOutcome::NoOp)
         } else {
@@ -4925,58 +4924,30 @@ impl SheetApp {
         let label = crate::i18n::pick("插入超链接", "Insert hyperlink");
         let (si, pos) = (at.0, (at.1, at.2));
         let cell = sheetcore::Cell { value: sheetcore::Value::Text(text.into()), formula: None };
-        let intent = CellBatchIntent::new(si, vec![CellWrite::cell(pos.0, pos.1, cell.clone())]);
-        match self.prepare_cell_batch_edit(intent, label) {
-            Ok(_) => {}
-            Err(TxError::WriteBlocked | TxError::CollabRejected) => return false,
+        let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
+        intent.writes.push(sheetcore::tx::PasteCellWrite {
+            row: pos.0,
+            col: pos.1,
+            cell: Some(cell),
+            dynamic: None,
+            style: None,
+            rich: sheetcore::tx::PasteRichWrite::Clear,
+        });
+        intent.hyperlinks.push((anchor, Some(link.clone())));
+        let mut req = AccessRequirements::for_sheet(si);
+        req.content_cells.push(pos);
+        match self.execute_sheet_paste_edit(intent, &req, label, at) {
+            Ok(ValuesBatchOutcome::QueuedInRoom) => {
+                self.mark_last_queued_paste_preserve_clipboard();
+                true
+            }
+            Ok(_) => true,
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => false,
             Err(err) => {
                 self.set_status_warn(err.message());
-                return false;
+                false
             }
         }
-        let txn = self.txn_begin(&[pos]);
-        let sh = self.wb.sheet_mut(si);
-        let mut notes = sheetcore::undo::NoteUndoEdit::default();
-        if let Some(runs) = sh.rich.remove(&pos) {
-            sh.rich_dirty = true;
-            sh.bump_display_style_revision();
-            notes.rich.push((si, pos, Some(runs), None));
-        }
-        sh.set(pos.0, pos.1, cell);
-        let before = sh.hyperlinks.insert(anchor, link.clone());
-        let relinked = before.as_ref() != Some(link);
-        if relinked {
-            sh.hyperlinks_dirty = true;
-            notes.links.push((si, anchor, before, Some(link.clone())));
-        }
-        let deltas = sheetcore::undo::finish(txn, sh);
-        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
-        self.commit_fill_notes_tx(
-            sheetcore::undo::Action {
-                label: label.into(),
-                merges: None,
-                deltas,
-                focus: at,
-                snap_before: None,
-                snap_after: None,
-                by_site: 0,
-                pictures: None,
-                shapes: None,
-                refresh_sizes: None,
-            },
-            Some(notes),
-            true,
-            RecalcScope::None,
-            false,
-            &[],
-            true,
-        );
-        if relinked {
-            let kind = sheetcore::hyperlinks::sync_kind(anchor, Some(link));
-            let _ = self.enqueue_collab_sheet_meta(si, kind);
-        }
-        self.recalc_and_broadcast(&[at]);
-        true
     }
 
     // --- M5.4 / M5.3c Replace & Outbox commit exits ---

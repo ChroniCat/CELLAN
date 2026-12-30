@@ -911,6 +911,8 @@ pub(crate) struct ClipboardState {
     pub(crate) clip_metadata_captured: bool,
     pub(crate) clip_cf: clipboard::CopiedRules,
     pub(crate) clip_dv: clipboard::CopiedValidations,
+    /// Links to install with the paste being committed. Its commit takes them, or drops them.
+    pub(crate) paste_sources: Option<clipboard::cross_book::CrossBookPasteSession>,
     pub(crate) clip_runs: sheetcore::transfer::CopiedRuns,
     pub(crate) clip_dynamic: sheetcore::model::CellSet<(u32, u32)>,
     pub(crate) clip_pic: Option<(u32, u32, Vec<u8>)>,

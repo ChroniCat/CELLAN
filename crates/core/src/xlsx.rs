@@ -2879,6 +2879,8 @@ pub struct SaveReceipt {
     xlsb_source: Option<[u8;32]>,
     xlsb_baseline: Option<std::sync::Arc<crate::model::XlsbBaseline>>,
     biff8_source: Option<[u8;32]>,
+    /// Paths of external links rewritten because the file moved to another folder.
+    biff8_link_moves: Vec<biff8::links::LinkMove>,
     biff8_unmodeled_objects: Vec<String>,
     biff8_source_file_sharing: Option<crate::file_sharing::FileSharing>,
     biff8_committed_row_ops: Vec<crate::model::BiffRowOp>,
@@ -3641,6 +3643,7 @@ impl SaveReceipt {
             let old = old_path.to_owned();
             crate::xlinks::rebase_links_between_paths(&mut wb.links, &old, target);
         }
+        biff8::links::adopt_link_moves(&mut wb.links, &self.biff8_link_moves);
         wb.path = Some(target.to_owned());
         wb.draft_title = None;
         let retired_base_package = wb.base_package.take();
@@ -4247,6 +4250,7 @@ fn package_receipt_from_zip<R: std::io::Read + std::io::Seek>(
         xlsb_source:None,
         xlsb_baseline: None,
         biff8_source:None,
+        biff8_link_moves: Vec::new(),
         biff8_unmodeled_objects: Vec::new(),
         biff8_source_file_sharing: None,
         biff8_committed_row_ops: Vec::new(),
@@ -6231,6 +6235,10 @@ pub(crate) fn save_unsigned_working_copy(
     {
         crate::xlinks::rebase_links_between_paths(&mut copy.links, orig_path, path);
     }
+    let link_moves = match orig_path {
+        Some(orig) if copy.biff8_source.is_some() => biff8::links::link_moves(&copy, orig, path)?,
+        _ => Vec::new(),
+    };
     let source = copy.path.clone().context("缺少独立保存基准")?;
     // The offline binary patcher requires its original path and digest.
     // This source is the unsigned working copy in a private directory.
@@ -6240,13 +6248,18 @@ pub(crate) fn save_unsigned_working_copy(
             .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
     let mut model = Cow::Owned(copy);
     let mut receipt = if patch_original {
-        let receipt = save_atomic_model_inner(
+        let mut receipt = save_atomic_model_inner(
             &SaveTarget::for_workbook(&model, &source)?,
             &mut model,
             false,
             true,
         )?;
         std::fs::copy(source, &pending)?;
+        if !link_moves.is_empty() {
+            let digest = receipt.biff8_source.context("原包保存回执缺少摘要")?;
+            receipt.biff8_source = Some(biff8::links::move_links(&pending, digest, &link_moves)?.0);
+            receipt.biff8_link_moves = link_moves;
+        }
         receipt
     } else {
         save_atomic_model_inner(&SaveTarget::capture(&pending)?, &mut model, false, true)?
@@ -6845,12 +6858,25 @@ fn save_atomic_model_inner(
             .collect(),
         ..Default::default()
     };
+    // The patched package keeps its own link paths. Work out the moved ones first: a path that
+    // cannot be written must stop the save before anything reaches the disk.
+    let link_moves = match wb.path.as_deref() {
+        Some(old) if rebase_xlinks && patch_source.is_some() => {
+            biff8::links::link_moves(wb, old, path)?
+        }
+        _ => Vec::new(),
+    };
     let mut receipt = if let Some(source) = patch_source.as_deref() {
         match biff8::stage(source, &staged, wb) {
-            Ok((digest, staged_len)) => {
+            Ok((mut digest, mut staged_len)) => {
+                if !link_moves.is_empty() {
+                    (digest, staged_len) = biff8::links::move_links(&staged, digest, &link_moves)?;
+                }
                 patch_biff = true;
                 patch_biff_staged_len = Some(staged_len);
-                build_biff_receipt(digest, wb.biff8_unmodeled_objects.clone())
+                let mut receipt = build_biff_receipt(digest, wb.biff8_unmodeled_objects.clone());
+                receipt.biff8_link_moves = link_moves;
+                receipt
             }
             Err(err)
                 if allow_lossy_biff8_rebuild
@@ -6862,8 +6888,14 @@ fn save_atomic_model_inner(
                     && !biff8_stage_err_forbids_rebuild(&err) =>
             {
                 let _ = std::fs::remove_file(&staged);
-                crate::xls_write::write_atomic_payload(&staged, wb)?;
-                office::simple_biff_receipt(&staged, path, wb)?
+                let mut rebuilt = Cow::Borrowed(wb.as_ref());
+                if !link_moves.is_empty()
+                    && let Some(old) = wb.path.as_deref()
+                {
+                    crate::xlinks::rebase_links_between_paths(&mut rebuilt.to_mut().links, old, path);
+                }
+                crate::xls_write::write_atomic_payload(&staged, &rebuilt)?;
+                office::simple_biff_receipt(&staged, path, &rebuilt)?
             }
             Err(err)
                 if !is_orig_biff

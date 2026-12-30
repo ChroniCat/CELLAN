@@ -82,6 +82,29 @@ impl Workbook {
             sh.bump_display_style_revision();
         }
     }
+
+    /// Move `(old cell, new cell, value)` error flags during an active move transaction.
+    /// `settled` cells already hold their final flag and are not cleared.
+    pub fn apply_move_error_flags(
+        &mut self,
+        sheet: usize,
+        moved: &[((u32, u32), Option<(u32, u32)>, bool)],
+        settled: impl Fn((u32, u32)) -> bool,
+    ) {
+        let Some(sh) = self.sheets.get_mut(sheet) else { return };
+        for (old, _, _) in moved.iter().filter(|m| !settled(m.0)) {
+            sh.ignored_errors.remove_if_present(old);
+        }
+        for &(_, new, on) in moved {
+            let Some(at) = new else { continue };
+            if on {
+                sh.ignored_errors.insert(at);
+            } else {
+                sh.ignored_errors.remove_if_present(&at);
+            }
+        }
+        sh.ignored_errors_dirty = true;
+    }
 }
 
 #[derive(Clone, Debug)]

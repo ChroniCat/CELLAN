@@ -4255,6 +4255,8 @@ mod column_ops;
 pub(super) mod objects;
 #[path = "biff8_sheet_order.rs"]
 mod sheet_order;
+#[path = "biff8_links.rs"]
+pub(super) mod links;
 #[path = "biff8_pivot_storage.rs"]
 mod pivot_storage;
 

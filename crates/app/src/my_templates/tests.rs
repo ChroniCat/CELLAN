@@ -879,7 +879,12 @@ fn m314x_window_close_waits_for_a_template_that_is_still_being_saved() {
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         assert_eq!(closed, !fails);
-        assert!(!p.app.app.my_templates.busy());
+        // The reason of a failure arrives before the end of its job.
+        while p.app.app.my_templates.busy() {
+            assert!(!close(&mut p, false).contains(&egui::ViewportCommand::Close));
+            assert!(std::time::Instant::now() < deadline, "{}", p.app.status);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
         assert_eq!(d.join(format!("{name}.xlsx")).is_file(), !fails);
     }
 }

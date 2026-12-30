@@ -212,6 +212,29 @@ pub fn has_outside_consumers(wb: &Workbook, removed: &[usize]) -> bool {
     })
 }
 
+/// [`has_outside_consumers`] for an edit that removes sheets and also puts back what read them,
+/// such as undoing the move of a report to a new sheet. `edit` runs on a copy.
+pub fn leaves_outside_consumers(
+    wb: &Workbook,
+    removed: &[usize],
+    edit: impl FnOnce(&mut Workbook) -> bool,
+) -> bool {
+    let mut after = wb.clone();
+    if !edit(&mut after) {
+        return true;
+    }
+    let mut gone = Vec::with_capacity(removed.len());
+    for sheet in removed.iter().filter_map(|&i| wb.sheets.get(i)) {
+        let mut blank = Sheet::new(sheet.name.clone());
+        blank.identity = sheet.identity;
+        gone.push(after.sheets.len());
+        if !insert_sheet(&mut after, gone[gone.len() - 1], blank) {
+            return true;
+        }
+    }
+    has_outside_consumers(&after, &gone)
+}
+
 pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
     delete_with_history(wb, idx).is_some()
 }

@@ -1175,7 +1175,7 @@ fn room_break_link_refuses_names_and_rules_and_syncs_plain_formulas() {
     host.net
         .as_ref()
         .unwrap()
-        .simulate_retired_link_reader_for_test(8);
+        .simulate_retired_reader_for_test(8, sheetcore::sync::PROTOCOL_GEN_PASTE_ARRAYS_LINKS - 1);
     assert!(!host.net.as_ref().unwrap().supports_paste_arrays_links());
 
     // Breaking [1] renumbers the name on [2], which the older member would not receive.
@@ -4332,6 +4332,63 @@ mod m3x_h_peers {
         assert!(a.commit_edit(None), "{}", a.status);
     }
 
+    #[test]
+    fn m3x195_records_inserted_in_a_room_reach_the_totals_on_both_peers() {
+        let env = TestEnv::new("m3x195-room");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (at, guest) in [(1u32, false), (5, true), (3, true)] {
+            let mut seed = make_app(Workbook::new_blank(), "Seed");
+            for (c, title) in ["Account", "Qty", "Amount", "Double"].into_iter().enumerate() {
+                seed.wb.fixture_sheet_mut(0).set(0, c as u32, Cell { value: Value::text(title), formula: None });
+            }
+            for r in 1..=4u32 {
+                let sh = seed.wb.fixture_sheet_mut(0);
+                sh.set(r, 0, Cell { value: Value::text(format!("A{r}")), formula: None });
+                sh.set(r, 1, Cell { value: Value::Number(1.), formula: None });
+                sh.set(r, 2, Cell { value: Value::Number(f64::from(r * 100)), formula: None });
+                sh.set(r, 3, Cell { value: Value::Empty, formula: Some(format!("=C{}*2", r + 1).into()) });
+            }
+            seed.sel = (0, 0);
+            seed.sel_end = (4, 3);
+            seed.make_table();
+            let name = seed.wb.sheet(0).tables[0].name.clone();
+            seed.toggle_totals_row(&name);
+            sheetcore::formula::recalc_all_force(&mut seed.wb);
+            let (mut h, mut g) = peers(seed.wb.clone(), "TotalsRoom.xlsx");
+            let grid = |a: &SheetApp| -> Vec<(Value, Option<String>)> {
+                let sh = a.wb.sheet(0);
+                (0..=8u32)
+                    .flat_map(|r| (0..4u32).map(move |c| (r, c)))
+                    .map(|(r, c)| (sh.value(r, c), sh.formula_of(r, c).map(str::to_owned)))
+                    .collect()
+            };
+            let before = grid(&h);
+            assert_eq!(h.wb.sheet(0).value(5, 2), Value::Number(1000.));
+
+            let actor = if guest { &mut g } else { &mut h };
+            actor.structural(Structural::InsertRows { at, n: 2 });
+            both(&mut h, &mut g, "insert records", |a| a.wb.sheet(0).tables[0].range == (0, 0, 7, 3));
+            assert_eq!(grid(&h), grid(&g), "row {at}");
+            for (r, v) in [(at, "500"), (at + 1, "600")] {
+                edit(if guest { &mut g } else { &mut h }, r, 2, v);
+            }
+            both(&mut h, &mut g, "new amounts", |a| a.wb.sheet(0).value(7, 2) == Value::Number(2100.));
+            for a in [&h, &g] {
+                let footer = a.wb.sheet(0).formula_of(7, 2).unwrap().replace('$', "");
+                assert!(footer.contains("C2:C7"), "{footer}");
+            }
+            assert_eq!(grid(&h), grid(&g), "row {at}");
+            for _ in 0..3 {
+                (if guest { &mut g } else { &mut h }).do_undo(false);
+                both(&mut h, &mut g, "undo", |_| true);
+            }
+            both(&mut h, &mut g, "original table", |a| a.wb.sheet(0).tables[0].range == (0, 0, 5, 3));
+            assert_eq!(grid(&h), before, "row {at}");
+            assert_eq!(grid(&g), before, "row {at}");
+            g.leave_session();
+            h.leave_session();
+        }
+    }
     #[test]
     fn m3x377_leaving_after_a_peer_rewrites_the_same_value_does_not_erase_their_paste() {
         let env = TestEnv::new("m3x377");
