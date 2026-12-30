@@ -1,0 +1,3 @@
+core-lib axis_structural_sync::m5p2b_history::m5p2b_664_axis_undo_merges_short_and_long_height_runs_once
+core-lib axis_structural_sync::m5p2b_history::m5p2b_686_subtotal_checks_each_expected_cell_once_and_rejects_other_writes
+core-lib cell_shift_patch::m5p2b_history::m5p2b_475_sparkline_shift_validates_and_replays_with_bounded_visits
