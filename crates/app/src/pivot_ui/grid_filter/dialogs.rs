@@ -529,13 +529,70 @@ fn rule_footer(
     }
 }
 
-/// Draw the currently active modal condition dialog (Label / Value / TopN / Date).
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Debug, PartialEq)]
+enum RuleKey {
+    Label(PivotPredicate),
+    Date(DateFilter, DateSystem, f64),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct RulePreview {
+    key: Option<RuleKey>,
+    count: usize,
+    samples: Vec<String>,
+}
+
+impl RulePreview {
+    fn refresh(&mut self, key: RuleKey, items: &[DistinctFieldItem]) {
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.count = 0;
+        self.samples.clear();
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(items.len());
+        match &key {
+            RuleKey::Label(pred) => {
+                for it in items.iter().filter(|it| pred.matches_caption(&it.label)) {
+                    self.count += 1;
+                    if self.samples.len() < 3 {
+                        self.samples.push(it.label.clone());
+                    }
+                }
+            }
+            RuleKey::Date(df, sys, reference) => {
+                let matches = df.serial_matcher(*sys, *reference);
+                self.count = items.iter().filter(|it| {
+                    sheetcore::pivot::member_date(&it.key).is_some_and(&matches)
+                }).count();
+            }
+        }
+        self.key = Some(key);
+    }
+}
+
 pub(super) fn draw_rule_dialog(
     ctx: &egui::Context,
     dlg: &mut PivotRuleDialog,
     field_name: &str,
     items: &[DistinctFieldItem],
+    value_names: &[String],
+    date_system: Option<DateSystem>,
+    has_existing_rule: bool,
+) -> RuleDialogOutcome {
+    draw_rule_dialog_cached(
+        ctx, dlg, field_name, items, &mut RulePreview::default(), value_names, date_system, has_existing_rule,
+    )
+}
+
+/// Draw the currently active modal condition dialog (Label / Value / TopN / Date).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_rule_dialog_cached(
+    ctx: &egui::Context,
+    dlg: &mut PivotRuleDialog,
+    field_name: &str,
+    items: &[DistinctFieldItem],
+    cache: &mut RulePreview,
     value_names: &[String],
     date_system: Option<DateSystem>,
     has_existing_rule: bool,
@@ -652,23 +709,11 @@ pub(super) fn draw_rule_dialog(
                     }
                     let is_valid = pred.valid(false);
                     if is_valid {
-                        let matched: Vec<&str> = items
-                            .iter()
-                            .filter(|it| pred.matches_caption(&it.label))
-                            .map(|it| it.label.as_str())
-                            .collect();
-                        let preview_col = if matched.is_empty() {
-                            pal.warn_fg
-                        } else {
-                            pal.accent
-                        };
-                        let samples: String = matched
-                            .iter()
-                            .take(3)
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .join(if en { ", " } else { "、" });
-                        let preview = if matched.is_empty() {
+                        cache.refresh(RuleKey::Label(pred.clone()), items);
+                        let matched = cache.count;
+                        let preview_col = if matched == 0 { pal.warn_fg } else { pal.accent };
+                        let samples = cache.samples.join(if en { ", " } else { "、" });
+                        let preview = if matched == 0 {
                             pick(
                                 "预览：当前条件匹配 0 项（应用后将无显示项）",
                                 "Preview: matches 0 items",
@@ -677,18 +722,18 @@ pub(super) fn draw_rule_dialog(
                         } else if en {
                             format!(
                                 "Preview: matches {}/{} item(s) ({}{})",
-                                matched.len(),
+                                matched,
                                 items.len(),
                                 samples,
-                                if matched.len() > 3 { ", …" } else { "" }
+                                if matched > 3 { ", …" } else { "" }
                             )
                         } else {
                             format!(
                                 "预览：匹配 {}/{} 项（{}{}）",
-                                matched.len(),
+                                matched,
                                 items.len(),
                                 samples,
-                                if matched.len() > 3 { "…" } else { "" }
+                                if matched > 3 { "…" } else { "" }
                             )
                         };
                         ui.label(egui::RichText::new(preview).size(11.0).color(preview_col));
@@ -1199,16 +1244,8 @@ pub(super) fn draw_rule_dialog(
                         }),
                     };
                     if let Some(df) = built {
-                        let matched_n = items
-                            .iter()
-                            .filter(|it| {
-                                sheetcore::pivot::member_date(&it.key)
-                                    .is_some_and(|n| {
-                                        sheetcore::formula::serial_to_date_in(sys, n).is_some()
-                                            && date_filter_matches_serial(df, n)
-                                    })
-                            })
-                            .count();
+                        cache.refresh(RuleKey::Date(df, sys, today(sys)), items);
+                        let matched_n = cache.count;
                         let col = if matched_n == 0 {
                             pal.warn_fg
                         } else {
@@ -1246,22 +1283,6 @@ pub(super) fn draw_rule_dialog(
     outcome
 }
 
-fn date_filter_matches_serial(df: DateFilter, n: f64) -> bool {
-    let a = df.first.unwrap_or(0.0);
-    let b = df.last.unwrap_or(a);
-    match df.kind {
-        DateFilterKind::Equal => n == a,
-        DateFilterKind::NotEqual => n != a,
-        DateFilterKind::Before => n < a,
-        DateFilterKind::OnOrBefore => n <= a,
-        DateFilterKind::After => n > a,
-        DateFilterKind::OnOrAfter => n >= a,
-        DateFilterKind::Between => (a..=b).contains(&n),
-        DateFilterKind::NotBetween => !(a..=b).contains(&n),
-        _ => true,
-    }
-}
-
 /// Evaluate whether a `DistinctFieldItem` is a valid date serial for date hierarchy tree building.
 /// Matches `DateFilter` / `pivot_engine` semantics: only date-formatted serial keys (`\u{e000}pt:d...`)
 /// with a valid calendar date in `sys` belong in the date tree; plain numbers and text stay flat.
@@ -1272,3 +1293,6 @@ pub(super) fn item_date_ymd(it: &DistinctFieldItem, sys: DateSystem) -> Option<(
     }
     sheetcore::formula::serial_to_date_in(sys, serial)
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

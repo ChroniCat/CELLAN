@@ -8202,6 +8202,32 @@ pub fn scroll_list_frame<R>(
     max_height: f32,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
+    list_frame(ui, id_salt, max_height, |ui, area| area.show(ui, add_contents))
+}
+
+/// Use a fixed-height list when each row is a single, truncated label.
+pub fn scroll_list_rows<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    max_height: f32,
+    rows: usize,
+    add_rows: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    list_frame(ui, id_salt, max_height, |ui, area| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        let height = ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + ui.spacing().button_padding.y * 2.0,
+        );
+        area.show_rows(ui, height, rows, add_rows)
+    })
+}
+
+fn list_frame<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    max_height: f32,
+    show: impl FnOnce(&mut egui::Ui, egui::ScrollArea) -> egui::scroll_area::ScrollAreaOutput<R>,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
     let pal = crate::theme::palette();
     egui::Frame::NONE
         .fill(pal.page_bg)
@@ -8214,13 +8240,13 @@ pub fn scroll_list_frame<R>(
             ui.set_max_width(list_w);
             ui.spacing_mut().item_spacing.y = 1.0;
             style_list_scrollbar(ui);
-            egui::ScrollArea::vertical()
+            let area = egui::ScrollArea::vertical()
                 .id_salt(id_salt)
                 .max_height(max_height)
                 .min_scrolled_height(max_height.min(120.0))
                 .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, add_contents)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+            show(ui, area)
         })
         .inner
 }

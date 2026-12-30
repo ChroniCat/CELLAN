@@ -18975,6 +18975,8 @@ impl frame_pipeline::FramePipelineHost for SheetApp {
         if show_slicers {
             self.draw_modern_pivot_slicers(ctx);
         } else {
+            self.pivot_ui.finish_slicer_displays();
+            self.poll_bg_distinct_items();
             self.pivot_ui.slicer_drag_before = None;
         }
     }

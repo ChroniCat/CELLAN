@@ -2910,3 +2910,6 @@ mod tests {
         assert_eq!(added.formula_of(1, 0), Some(r#"=DISPIMG("IMG_DUP_2",1)"#));
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

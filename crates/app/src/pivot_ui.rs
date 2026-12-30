@@ -921,6 +921,14 @@ pub(crate) struct DistinctItemsCacheEntry {
     pub(crate) last_used: u64,
 }
 
+// A visible slicer owns a live result even if its field cannot fit in the LRU.
+// It is released on the first draw without that slicer, or on document change.
+#[derive(Default)]
+struct SlicerDisplay {
+    seen: bool,
+    result: Option<(DistinctItemsRev, std::sync::Arc<[DistinctFieldItem]>)>,
+}
+
 pub(crate) struct SlicerDistinctItems {
     pub(crate) items: std::sync::Arc<[DistinctFieldItem]>,
     pub(crate) loading: bool,
@@ -1020,6 +1028,7 @@ pub(crate) struct PivotUiState {
         DistinctItemsCacheEntry,
     >,
     pub(crate) distinct_items_cache_bytes: usize,
+    slicer_displays: std::collections::HashMap<DistinctItemsCacheKey, SlicerDisplay>,
     distinct_items_cache_clock: u64,
     distinct_items_cache_epoch: u64,
     bg_distinct_tx: Option<std::sync::mpsc::Sender<BgDistinctItemsDone>>,
@@ -1094,6 +1103,9 @@ impl PivotUiState {
                 crate::recalc_sched::dispose_large_value(old);
             }
         }
+        if !self.slicer_displays.is_empty() {
+            crate::recalc_sched::dispose_large_value(std::mem::take(&mut self.slicer_displays));
+        }
         self.distinct_items_cache_bytes = 0;
         self.distinct_items_cache_epoch = self.distinct_items_cache_epoch.wrapping_add(1);
         self.bg_distinct_in_flight.clear();
@@ -1106,6 +1118,16 @@ impl PivotUiState {
         if let Some(rx) = self.bg_distinct_rx.take() {
             crate::recalc_sched::dispose_large_value(rx);
         }
+    }
+
+    pub(crate) fn finish_slicer_displays(&mut self) {
+        self.slicer_displays.retain(|_, display| {
+            let visible = std::mem::take(&mut display.seen);
+            if !visible && let Some((_, old)) = display.result.take() {
+                crate::recalc_sched::dispose_large_value(old);
+            }
+            visible
+        });
     }
 
     fn touch_distinct_items_clock(&mut self) -> u64 {
@@ -1141,7 +1163,7 @@ impl PivotUiState {
                 crate::recalc_sched::dispose_large_value(old);
             }
         }
-        if max_entries == 0 || max_bytes == 0 {
+        if max_entries == 0 || max_bytes == 0 || entry.approx_bytes > max_bytes {
             return;
         }
         while !self.distinct_items_cache.is_empty()
@@ -7931,6 +7953,15 @@ impl SheetApp {
                 }
                 continue;
             }
+            if done.approx_bytes > DISTINCT_ITEMS_CACHE_MAX_BYTES {
+                if live_rev != Some(done.rev) || !self.pivot_ui.slicer_displays.contains_key(&done.key) {
+                    crate::recalc_sched::dispose_large_value(done.items);
+                    continue;
+                }
+                if let Some(display) = self.pivot_ui.slicer_displays.get_mut(&done.key) {
+                    display.result = Some((done.rev, done.items.clone()));
+                }
+            }
             let entry = DistinctItemsCacheEntry {
                 rev: done.rev,
                 items: done.items,
@@ -7970,6 +8001,16 @@ impl SheetApp {
             col,
             GroupByCacheKey::from_group(group),
         );
+        let display = self.pivot_ui.slicer_displays.entry(key.clone()).or_default();
+        display.seen = true;
+        if let Some((saved, items)) = &display.result
+            && *saved == rev
+        {
+            return SlicerDistinctItems { items: items.clone(), loading: false, stale: false };
+        }
+        if let Some((_, old)) = display.result.take() {
+            crate::recalc_sched::dispose_large_value(old);
+        }
         let mut stale_items = None;
         if let Some(cached) = self.pivot_ui.distinct_items_cache.get(&key) {
             if cached.rev == rev {
@@ -8055,7 +8096,7 @@ impl SheetApp {
                     })
                     .is_ok()
                     {
-                        self.pivot_ui.bg_distinct_in_flight.insert(key, rev);
+                        self.pivot_ui.bg_distinct_in_flight.insert(key.clone(), rev);
                         submitted_ok = true;
                     }
                 }
@@ -8078,6 +8119,11 @@ impl SheetApp {
         }
 
         let items = self.distinct_items_for_source_arc(src_si, source, col, group);
+        if !self.pivot_ui.distinct_items_cache.contains_key(&key)
+            && let Some(display) = self.pivot_ui.slicer_displays.get_mut(&key)
+        {
+            display.result = Some((rev, items.clone()));
+        }
         SlicerDistinctItems {
             items,
             loading: false,
@@ -8216,7 +8262,10 @@ impl SheetApp {
         col: u32,
         group: &GroupBy,
     ) -> Vec<DistinctFieldItem> {
-        self.distinct_items_for_col_arc(model, col, group).to_vec()
+        let items = self.distinct_items_for_col_arc(model, col, group);
+        #[cfg(test)]
+        crate::m5p2b_s_work::add(items.len());
+        items.to_vec()
     }
 
     // =========================================================================
@@ -15377,3 +15426,6 @@ mod tests {
         assert!(xml.contains("<c:multiLvlStrRef>"), "multi-level pivot chart must emit multiLvlStrRef:\n{xml}");
     }
 }
+
+#[cfg(test)]
+mod m5p2b_s_view;

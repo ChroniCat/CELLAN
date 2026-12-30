@@ -39,6 +39,7 @@ struct PlanKey {
 }
 
 struct Preview {
+    skipped: (Vec<String>, usize),
     key: PlanKey,
     plan: Result<Arc<ReconcilePlan>, String>,
 }
@@ -55,6 +56,8 @@ pub(super) struct ReconcilePanel {
     /// 左表和右表
     pub pair: SheetPair,
     choices: Vec<Choice>,
+    list_keys: Vec<(u32, u32)>,
+    list_indices: Option<Vec<usize>>,
     pub tolerance: f64,
     /// 生成结果表
     pub report: bool,
@@ -70,6 +73,8 @@ impl ReconcilePanel {
         Self {
             pair: SheetPair::new("reconcile", left, active, view),
             choices: Vec::new(),
+            list_keys: Vec::new(),
+            list_indices: None,
             tolerance: 0.0,
             report: true,
             mark: false,
@@ -90,16 +95,26 @@ impl ReconcilePanel {
             return;
         }
         let fresh = change == Refresh::Fresh;
-        let old = std::mem::take(&mut self.choices);
+        self.list_indices = None;
+        let old: std::collections::HashMap<_, _> = std::mem::take(&mut self.choices)
+            .into_iter().map(|c| (c.left, c)).collect();
+        let right_cols = self.pair.columns(RIGHT);
+        let mut titles = std::collections::HashMap::new();
+        for column in right_cols {
+            let key = lookup_fill::title_key(&column.title);
+            if !key.is_empty() {
+                titles.entry(key).or_insert(column.col);
+            }
+        }
         self.choices = self
             .pair
             .columns(LEFT)
             .iter()
             .map(|c| {
-                let same = lookup_fill::same_title(self.pair.columns(RIGHT), &c.title);
-                match old.iter().find(|o| !fresh && o.left == c.col) {
+                let same = titles.get(&lookup_fill::title_key(&c.title)).copied();
+                match old.get(&c.col).filter(|_| !fresh) {
                     Some(o) => {
-                        let right = o.right.filter(|&r| self.pair.has_column(RIGHT, r));
+                        let right = o.right.filter(|r| right_cols.binary_search_by_key(r, |c| c.col).is_ok());
                         Choice { left: c.col, on: o.on, right }
                     }
                     None => Choice {
@@ -157,7 +172,11 @@ impl ReconcilePanel {
             let key = key.clone();
             self.planning = None;
             if Some(&key) == wanted.as_ref() {
-                self.preview = Some(Preview { key, plan: result.map(Arc::new) });
+                let mut skipped = reconcile::uncompared_titles(self.pair.columns(RIGHT), &key.request);
+                let total = skipped.len();
+                skipped.truncate(5);
+                skipped.shrink_to_fit();
+                self.preview = Some(Preview { key, plan: result.map(Arc::new), skipped: (skipped, total) });
             }
         }
         let Some(key) = wanted else {
@@ -324,7 +343,15 @@ impl ReconcilePanel {
 
     fn choice_list(&mut self, ui: &mut egui::Ui) {
         ui_kit::dialog_section_title(ui, pick("要核对的列", "Columns to Compare"));
-        let keys = self.pair.keys.clone();
+        let keys = &self.pair.keys;
+        if self.list_indices.is_none() || self.list_keys != *keys {
+            self.list_keys.clone_from(keys);
+            self.list_indices = Some(self.choices.iter().enumerate()
+                .filter(|(_, c)| !keys.iter().any(|k| k.0 == c.left))
+                .map(|(i, _)| i).collect());
+        }
+        let indices = self.list_indices.as_deref().unwrap_or_default();
+        let height = ui.spacing().interact_size.y.max(26.0);
         let (left, right) = (self.pair.columns(LEFT), self.pair.columns(RIGHT));
         // 小屏上先压缩列表，保证底部按钮不用滚动就能看到。
         let extra = keys.len().saturating_sub(1)
@@ -336,16 +363,16 @@ impl ReconcilePanel {
             .id_salt("reconcile_columns")
             .max_height(room.clamp(90.0, 210.0))
             .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                for choice in &mut self.choices {
-                    if keys.iter().any(|k| k.0 == choice.left) {
-                        continue;
-                    }
-                    let Some(column) = left.iter().find(|c| c.col == choice.left) else {
+            .show_rows(ui, height, indices.len(), |ui, rows| {
+                for &index in &indices[rows] {
+                    let choice = &mut self.choices[index];
+                    #[cfg(test)]
+                    crate::m5p2b_s_work::add(1);
+                    let Some(column) = left.get(index).filter(|c| c.col == choice.left) else {
                         continue;
                     };
                     ui.horizontal(|ui| {
+                        ui.set_min_height(height);
                         let caption = column_caption(column);
                         if ui_kit::check_row(ui, &caption, choice.on, true, 230.0).clicked() {
                             choice.on = !choice.on;
@@ -435,10 +462,9 @@ impl ReconcilePanel {
             }
         };
         let mut lines = summary_lines(plan);
-        let skipped = reconcile::uncompared_titles(self.pair.columns(RIGHT), &preview.key.request);
-        if !skipped.is_empty() {
-            let shown = &skipped[..skipped.len().min(5)];
-            let names = listed(shown, skipped.len());
+        let (shown, total) = &preview.skipped;
+        if !shown.is_empty() {
+            let names = listed(shown, *total);
             lines.push(if is_en() {
                 format!("Right columns not compared: {names}")
             } else {

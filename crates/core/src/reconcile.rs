@@ -809,10 +809,11 @@ fn number(n: f64) -> Cell {
 
 /// 右表里没有对应、因此不会核对的列名。
 pub fn uncompared_titles(right: &[SplitColumn], req: &ReconcileRequest) -> Vec<String> {
+    let compared: std::collections::HashSet<_> = req.keys.iter().chain(&req.columns).map(|p| p.1).collect();
     right
         .iter()
         .filter(|c| !c.title.is_empty() && !is_serial_title(&c.title))
-        .filter(|c| req.keys.iter().chain(&req.columns).all(|p| p.1 != c.col))
+        .filter(|c| !compared.contains(&c.col))
         .map(|c| c.title.clone())
         .collect()
 }
