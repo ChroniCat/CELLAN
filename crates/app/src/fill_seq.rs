@@ -103,7 +103,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 
 /// Infer regular calendar periods only when the entire date axis agrees.
 /// A month-end sequence follows the last day even across a short February.
-pub(crate) fn monthly_axis(xs: &[f64], sys: DateSystem) -> Option<impl Fn(i64) -> f64> {
+pub(crate) fn monthly_axis(xs: &[f64], sys: DateSystem) -> Option<impl Fn(i64) -> f64 + use<>> {
     use sheetcore::formula::{date_to_serial_in, serial_to_date_in};
     let (year, month, day) = serial_to_date_in(sys, *xs.first()?)?;
     let first = i64::from(year) * 12 + i64::from(month - 1);
