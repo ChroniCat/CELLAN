@@ -54,7 +54,7 @@ impl RecentMenu {
         } else {
             pick("固定到顶部", "Pin to top")
         };
-        let items = [
+        let mut items = vec![
             (Open, Icon::Open, pick("打开", "Open")),
             (Rename, Icon::NameTag, pick("重命名", "Rename")),
             (
@@ -102,7 +102,12 @@ impl RecentMenu {
                 pick("清理失效记录", "Clean missing entries"),
             ),
         ];
-        let items = &items[..items.len() - usize::from(!allow_prune)];
+        if !allow_prune {
+            items.pop();
+        }
+        if crate::my_templates::store::is_xls(&entry.path) {
+            items.insert(2, (Convert, Icon::Sheet, pick("转换为 XLSX", "Convert to XLSX")));
+        }
         let ctx = ui.ctx();
         let pass = ctx.cumulative_pass_nr();
         let opening = self.last_pass == pass;
@@ -238,6 +243,7 @@ fn separator(ui: &mut egui::Ui) {
 #[derive(Clone, Copy)]
 enum Command {
     Open,
+    Convert,
     Rename,
     Reveal,
     Backups,
@@ -272,6 +278,10 @@ impl Command {
                 "仅移除记录，保留磁盘上的文件",
                 "Keep the file on disk",
             )),
+            Self::Convert => Some(pick(
+                "在原文件夹中生成已保存版本的 XLSX 副本，保留原件",
+                "Create an XLSX copy of the saved file in the same folder. The original stays unchanged.",
+            )),
             Self::Prune => Some(pick(
                 "清理整个列表中文件已不存在的记录，保留固定和暂时无法访问的记录",
                 "Keep pinned and unreachable entries when cleaning the list",
@@ -284,6 +294,7 @@ impl Command {
         use HomePageAction::*;
         match self {
             Self::Open => OpenRecent(path),
+            Self::Convert => ConvertXls(path),
             Self::Rename => RenameRecent(path),
             Self::Reveal => RecentShell(path, ShellAction::Reveal),
             Self::Backups => SearchBackups(path),

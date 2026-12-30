@@ -4496,6 +4496,9 @@ impl SheetApp {
                         self.app.backup_center.set_feedback("已删除指定的异常退出草稿", false);
                     }
                 }
+                BackupHostEffect::RefreshCrashDrafts => {
+                    self.app.recovery_scan.request_async_refresh(Some(ctx));
+                }
                 BackupHostEffect::ClearAllCrashDrafts(drafts) => {
                     if !backup_center::same_crash_drafts(&drafts, &self.app.recovery_orphans) {
                         self.app.backup_center.set_feedback("草稿列表已更新，请重新确认清空", true);
@@ -16513,6 +16516,7 @@ fn elide(s: &str, max_chars: usize) -> String {
                 has_open_workbook: self.workspace.has_open_workbook,
                 active_doc_name: active_doc_name.as_deref(),
                 modal_blocking_escape: renaming || self.chrome.dialog_modal
+                    || self.app.my_templates.dialog_open()
                     || ui_kit::is_dialog_blocking(ui.ctx())
                     || self.app.backup_center.open
                     || self.dialogs.collab_chart_app.options_dlg_open
@@ -16535,6 +16539,9 @@ fn elide(s: &str, max_chars: usize) -> String {
             if let Some((old, new)) = recent_rename::show(self, ctx) {
                 self.app.backup_center.on_doc_renamed(Some(ctx), old, new);
             }
+            return;
+        }
+        if self.app.my_templates.dialog_open() {
             return;
         }
         for act in actions {
@@ -16588,8 +16595,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                     self.app.recent_cache = None;
                     self.app.tree.set_recent(recent::load());
                 }
+                home_page::HomePageAction::ConvertXls(p) => self.app.my_templates.convert_recent(ctx, p),
                 home_page::HomePageAction::TogglePin(p) => {
-                    recent::toggle_pin(&p);
+                    if let Some(row) = self.app.recent_cache.as_deref().unwrap_or_default()
+                        .iter().find(|row| row.path == p)
+                    {
+                        recent::set_existing_pin(&p, !row.pinned);
+                    }
                     self.app.recent_cache = None;
                     self.app.tree.set_recent(recent::load());
                 }
@@ -16634,11 +16646,13 @@ fn elide(s: &str, max_chars: usize) -> String {
                         self.open_path(path);
                     }
                 }
+                home_page::HomePageAction::Preset(command) => self.app.my_templates.ask_preset(ctx, command),
                 home_page::HomePageAction::CreateFromTemplate(k) => {
                     self.create_from_template(k);
                 }
                 home_page::HomePageAction::MyTemplate(event) => match event {
                     my_templates::Event::Use(file) => self.app.my_templates.create(ctx, &file),
+                    my_templates::Event::Convert(file) => self.app.my_templates.convert_template(ctx, &file),
                     my_templates::Event::Rename(file) => self.app.my_templates.ask_rename(&file),
                     my_templates::Event::Delete(file) => self.app.my_templates.ask_delete(&file),
                 },
@@ -16667,6 +16681,10 @@ fn elide(s: &str, max_chars: usize) -> String {
             && !self.app.my_templates.dialog_open()
             && (self.editing.is_none() || self.workspace.show_start);
         let opened = self.app.my_templates.poll(ctx, can_open);
+        if self.app.my_templates.take_new_recent() {
+            self.app.recent_cache = None;
+            self.app.tree.set_recent(recent::load());
+        }
         if self.app.my_templates.take_failure() {
             doc_io::save::keep_window_open_after_failure(self);
         }
@@ -23942,3 +23960,9 @@ mod m5p2b_history;
 mod m5p2b_s_view;
 #[cfg(test)]
 mod m5p2b_s_work;
+
+#[cfg(test)]
+mod m5p2c_o_tabs;
+
+#[cfg(test)]
+mod m5p2c_o_unicode_io;

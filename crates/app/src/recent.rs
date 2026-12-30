@@ -903,14 +903,26 @@ pub fn touch(path: &Path) {
     let _ = op.save(&list, Some(path));
 }
 
-/// 切换某条目的固定状态，返回切换后的固定状态。
+/// 菜单提交绘制时的目标状态。条目已经移除时不再重建。
+pub(crate) fn set_existing_pin(path: &Path, pinned: bool) {
+    change_pin(path, Some(pinned));
+}
+
+#[cfg(test)]
 pub fn toggle_pin(path: &Path) -> bool {
+    change_pin(path, None)
+}
+
+fn change_pin(path: &Path, desired: Option<bool>) -> bool {
     let Ok(mut op) = RecentWrite::begin() else { return is_pinned(path) };
     let Ok(mut list) = read_entries() else { return false };
     let now_pinned;
     if let Some(pos) = list.iter().position(|e| same(&e.path, path)) {
         let mut entry = list.remove(pos);
-        entry.pinned = !entry.pinned;
+        if desired == Some(entry.pinned) {
+            return entry.pinned;
+        }
+        entry.pinned = desired.unwrap_or(!entry.pinned);
         now_pinned = entry.pinned;
         if entry.pinned {
             list.insert(0, entry);
@@ -919,6 +931,9 @@ pub fn toggle_pin(path: &Path) -> bool {
             list.insert(first_unpinned, entry);
         }
     } else {
+        if desired.is_some() {
+            return false;
+        }
         now_pinned = true;
         list.insert(
             0,
@@ -988,7 +1003,7 @@ pub fn rename(old_path: &Path, new_path: &Path) {
     let Ok(mut list) = read_entries() else { return };
     let mut updated = false;
     let mut pinned = false;
-    if let Some(pos) = list.iter().position(|e| same(&e.path, old_path)) {
+    if let Some(pos) = list.iter().position(|e| same_spelling(&e.path, old_path)) {
         pinned = list[pos].pinned;
         list[pos].path = new_path.to_path_buf();
         updated = true;
@@ -996,7 +1011,7 @@ pub fn rename(old_path: &Path, new_path: &Path) {
     if updated {
         let mut seen = false;
         list.retain(|e| {
-            if same(&e.path, new_path) {
+            if same_spelling(&e.path, new_path) {
                 if seen {
                     return false;
                 }
@@ -1005,13 +1020,13 @@ pub fn rename(old_path: &Path, new_path: &Path) {
             true
         });
         if pinned {
-            if let Some(entry) = list.iter_mut().find(|e| same(&e.path, new_path)) {
+            if let Some(entry) = list.iter_mut().find(|e| same_spelling(&e.path, new_path)) {
                 entry.pinned = true;
             }
         }
     } else {
-        let was_pinned = list.iter().any(|e| e.pinned && same(&e.path, new_path));
-        list.retain(|e| !same(&e.path, new_path));
+        let was_pinned = list.iter().any(|e| e.pinned && same_spelling(&e.path, new_path));
+        list.retain(|e| !same_spelling(&e.path, new_path));
         if was_pinned {
             list.insert(
                 0,
@@ -1162,10 +1177,28 @@ fn is_network_path(p: &Path) -> bool {
 /// - 折叠多余分隔符并词法消解 `.` / `..` 段；
 /// - Windows 下统一小写归一化。
 pub(crate) fn normalize_path_for_compare(p: &Path) -> String {
+    path_key(p, true)
+}
+
+/// 最近列表仍按 NFC 合并显示。将标签或数据源绑定到实际文件时，
+/// Windows 上必须区分目录项的组合与分解拼写，不能把另一份工作簿当成本文件。
+pub(crate) fn same_spelling(a: &Path, b: &Path) -> bool {
+    a == b || spelling_key(a) == spelling_key(b)
+}
+
+pub(crate) fn spelling_key(path: &Path) -> String {
+    path_key(path, false)
+}
+
+fn path_key(p: &Path, compose: bool) -> String {
     #[cfg(windows)]
     {
         let raw_lossy = p.to_string_lossy();
-        let mut raw = sheetcore::path_norm::normalize_nfc(&raw_lossy).replace('/', "\\");
+        let mut raw = if compose {
+            sheetcore::path_norm::normalize_nfc(&raw_lossy).replace('/', "\\")
+        } else {
+            raw_lossy.replace('/', "\\")
+        };
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
             if rest
                 .as_bytes()

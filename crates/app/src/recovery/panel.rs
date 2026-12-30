@@ -538,13 +538,21 @@ impl SheetApp {
                 if current != Some(res.name_revision) {
                     continue;
                 }
+                let attempted = Some(std::time::Instant::now());
+                if res.doc_uid == self.doc_uid {
+                    self.tasks.recovery_last_attempt = attempted;
+                } else if let Some(tasks) = self.workspace.tabs.iter_mut().find_map(|slot| match slot {
+                    TabSlot::Parked(doc) if doc.core.doc_uid == res.doc_uid => Some(&mut doc.core.tasks),
+                    _ => None,
+                }) {
+                    tasks.recovery_last_attempt = attempted;
+                }
                 match res.err {
                     None => {
                         self.app.recovery_saved_gen.insert(res.doc_uid, res.doc_gen);
                     }
                     Some(e) => {
                         self.status = crate::i18n::format_ui!("自动恢复草稿未写入，本轮修改仍需保存：{e}", "AutoRecover could not save a draft. Save your changes manually. {e}");
-                        self.app.recovery_last_tick = std::time::Instant::now();
                     }
                 }
             }
@@ -605,11 +613,12 @@ impl SheetApp {
             pick: RecoveryPick,
             uid: u64,
             cells: usize,
+            last_attempt: Option<std::time::Instant>,
             never_saved: bool,
             dirty_since: Option<std::time::Instant>,
         }
         let candidate_key = |c: &RecoveryCandidate| {
-            (!c.never_saved, c.dirty_since.is_none(), c.dirty_since, c.uid)
+            (c.last_attempt, !c.never_saved, c.dirty_since.is_none(), c.dirty_since, c.uid)
         };
         // Compute cell volume across ONLY the tabs that actually need a recovery snapshot so a
         // clean 30MB active tab never throttles a small dirty parked tab (and vice versa),
@@ -670,6 +679,7 @@ impl SheetApp {
                     pick: RecoveryPick::Active,
                     uid: self.doc_uid,
                     cells,
+                    last_attempt: self.tasks.recovery_last_attempt,
                     never_saved: !self.app.recovery_saved_gen.contains_key(&self.doc_uid),
                     dirty_since: self
                         .tasks
@@ -729,6 +739,7 @@ impl SheetApp {
                         pick: RecoveryPick::Parked(idx),
                         uid: doc.core.doc_uid,
                         cells,
+                        last_attempt: doc.core.tasks.recovery_last_attempt,
                         never_saved: !self.app.recovery_saved_gen.contains_key(&doc.core.doc_uid),
                         dirty_since: doc
                             .core
@@ -3022,3 +3033,6 @@ fn o13_restore_773_retains_a_changed_or_busy_source_after_the_successor_was_publ
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_recovery;

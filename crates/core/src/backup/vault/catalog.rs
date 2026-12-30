@@ -60,6 +60,10 @@ pub struct SnapshotMeta {
     pub title: String,
     #[serde(default)]
     pub original_path: Option<String>,
+    /// Missing in pre-split archives. Previous rename code applied NFC
+    /// even when it no longer described the actual on-disk spelling.
+    #[serde(default)]
+    pub path_spelling_recorded: bool,
     pub ext: String,
     pub trigger: BackupTrigger,
     pub created_unix_ms: u64,
@@ -85,6 +89,21 @@ pub struct SnapshotMeta {
     pub sheet_count: usize,
     #[serde(default)]
     pub sheet_names: Vec<String>,
+}
+
+impl SnapshotMeta {
+    /// Older normalized paths may describe either of two physical files.
+    /// These snapshots can still be opened as detached copies or exported.
+    pub fn requires_copy_for_path(&self) -> bool {
+        if !cfg!(windows) || self.doc_key.is_untitled() || self.path_spelling_recorded {
+            return false;
+        }
+        let DocKey::Path(key) = &self.doc_key else { return false; };
+        let name = self.original_path.as_deref().unwrap_or(key);
+        let ambiguous = |s: &str| !s.is_ascii() &&
+            (crate::path_norm::normalize_nfc(s) != s || crate::path_norm::normalize_nfd_owned(s) != s);
+        ambiguous(name) || (key.as_str() != name && ambiguous(key))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

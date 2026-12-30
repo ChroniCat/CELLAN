@@ -576,6 +576,8 @@ impl MemberJoin {
 pub(crate) struct DocumentTasks {
     /// A tab rename can change the next checkpoint without changing doc_gen.
     pub(crate) recovery_name_revision: u64,
+    /// 每个文档单独排队，失败的草稿排到尚未尝试的文档后面。
+    pub(crate) recovery_last_attempt: Option<Instant>,
     pub(crate) pending_discard: Option<crate::recovery::PendingDiscard>,
     pub(crate) schedule: crate::recalc_sched::BookSchedule,
     pub open_rx: Option<Receiver<OpenMsg>>,
@@ -696,6 +698,7 @@ pub(crate) struct DocumentTasks {
     pub(crate) save_backup_prefs: Option<SaveBackupPrefs>,
     /// Whether the currently in-flight `saving` job was dispatched as an automatic save.
     save_inflight_is_autosave: bool,
+    save_transient_error: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Whether the most recently completed `poll_save` was an automatic save (consumed by `on_backup_doc_saved`).
     last_save_was_autosave: bool,
     /// `(target_path, package_digest)` from this document's most recent successful save in this session.
@@ -911,6 +914,8 @@ fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) 
     }
     const TRANSIENT_HINTS: &[&str] = &[
         "文件可能正被其他程序",
+        "文件正被其他程序",
+        "无法访问网络共享盘或目标路径",
         "没有写入权限",
         "找不到目标目录或路径",
         "目标磁盘空间不足",
@@ -929,7 +934,6 @@ fn is_deterministic_biff8_save_error(wb: &Workbook, target: &Path, error: &str) 
         "超出",
         "超过 .xls",
         "上限",
-        "另存",
         "不支持",
         "无法保留",
         "无法原包",
@@ -2424,7 +2428,7 @@ impl DocumentTasks {
         let same_path = wb
             .path
             .as_deref()
-            .is_some_and(|p| crate::single_instance::same_path_text(p, &target));
+            .is_some_and(|p| crate::single_instance::same_save_spelling(p, &target));
         self.save_clean_copy = !wb.dirty
             && (self.picture_copy.is_some() || (wb.path.is_some() && !same_path));
         if same_path {
@@ -2490,6 +2494,8 @@ impl DocumentTasks {
         let revision_barrier = std::mem::take(&mut self.revision_barrier);
         let automatic_history_save = self.automatic_history_save;
         self.save_inflight_is_autosave = automatic_history_save;
+        let transient = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.save_transient_error = Some(transient.clone());
         self.last_save_was_autosave = false;
         let save_backup_prefs = self.save_backup_prefs.take();
         let prior_saved_digest = self.last_saved_target_digest.clone();
@@ -2511,6 +2517,16 @@ impl DocumentTasks {
         };
         if let Err(err) = pool.submit(move || {
             let recalc_active_guard = ClearAtomicFlagOnDrop(save_recalc_flag);
+            // 在转换为显示文案前保留本次失败的错误类别，与保存回执一同读取。
+            let report_error = |e: &anyhow::Error| {
+                if e.chain().any(|cause| cause.is::<sheetcore::xlsx::SaveOccupiedError>()
+                    || cause.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| humanize_save_io_error(io).is_some()))
+                {
+                    transient.store(true, std::sync::atomic::Ordering::Release);
+                }
+                humanize_save_anyhow(e)
+            };
             // Keep all automatic saves (including <=50k heavy-formula/audited workbooks on
             // `save_worker_pool`) at BELOW_NORMAL priority for in-save calculation, audit hashing,
             // PreSave backup, and ZIP compression while manual Ctrl+S saves run full-speed.
@@ -2520,12 +2536,12 @@ impl DocumentTasks {
                 Ok(approved) if approved.path() == target => match approved.resolve() {
                     Ok(resolved) => resolved,
                     Err(e) => {
-                        let _ = tx.send(Err(humanize_save_anyhow(&e)));
+                        let _ = tx.send(Err(report_error(&e)));
                         return;
                     }
                 },
                 Ok(_) => { let _ = tx.send(Err("保存目标与已确认路径不符".into())); return; }
-                Err(e) => { let _ = tx.send(Err(format!("{e:#}"))); return; }
+                Err(e) => { let _ = tx.send(Err(report_error(&e))); return; }
             };
             revision_barrier.wait();
             if let Some(omitted) = omitted {
@@ -2864,7 +2880,7 @@ impl DocumentTasks {
                                 Err(e) => {
                                     let _ = tx.send(Err(format!(
                                         "生成编辑审计签名失败：{}",
-                                        humanize_save_anyhow(&e)
+                                        report_error(&e)
                                     )));
                                     return;
                                 }
@@ -2995,7 +3011,7 @@ impl DocumentTasks {
             if let Some(vault_root) = &backup_root_for_presave {
                 if target_exists {
                     if let Ok(vault) = open_presave_vault_cached(vault_root) {
-                        let norm = sheetcore::backup::vault::normalize_doc_path(&target);
+                        let norm = sheetcore::backup::vault::saved_doc_path(&target);
                         let title = target
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
@@ -3160,7 +3176,7 @@ impl DocumentTasks {
                     }
                     (receipt, calculated, write_elapsed)
                 })
-                .map_err(|e| humanize_save_anyhow(&e));
+                .map_err(|e| report_error(&e));
             // Queue the history copy before publishing the receipt: the UI may close the app as
             // soon as it sees "已保存", and the exit drain only covers jobs already queued.
             if let Some(job) = deferred_post_save_timeline {
@@ -3183,6 +3199,8 @@ impl DocumentTasks {
         let picture_copy = self.picture_copy.take();
         self.large_autosave_running = false;
         let was_autosave = std::mem::take(&mut self.save_inflight_is_autosave);
+        let transient = self.save_transient_error.take()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire));
         let save_start_gen = self.save_start_generation.take();
         self.clean_save_generations = None;
         let audit_rx = self.audit_baseline_rx.take();
@@ -3211,7 +3229,7 @@ impl DocumentTasks {
             self.manual_save_queued = false;
             self.close_save_stall_count = 0;
             if picture_copy.is_none() || !was_clean {
-                self.pause_after_save_failure(wb, &pending.target, save_start_gen, error);
+                self.pause_after_save_failure(wb, &pending.target, save_start_gen, error, transient);
             }
         }
         Some(match result {
@@ -3452,6 +3470,7 @@ impl DocumentTasks {
         target: &Path,
         save_start_gen: Option<u64>,
         error: &str,
+        transient: bool,
     ) {
         if is_foreign_host_save_error(error) {
             let (user, host) = parse_foreign_host_save_error(error)
@@ -3462,7 +3481,7 @@ impl DocumentTasks {
                 user,
             }));
             self.autosave_retry_at = None;
-        } else if is_deterministic_biff8_save_error(wb, target, error) {
+        } else if !transient && is_deterministic_biff8_save_error(wb, target, error) {
             self.autosave_paused_for_format = Some(AutosaveFormatPause {
                 doc_gen: save_start_gen,
                 last_edit: self.last_edit,
@@ -5996,3 +6015,6 @@ fn whitespace_env_detection_and_cache_on_first_save_and_save_as() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_xls_retry;

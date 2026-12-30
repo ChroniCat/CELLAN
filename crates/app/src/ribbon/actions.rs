@@ -2150,11 +2150,16 @@ impl SheetApp {
                     let name = self.doc.analysis.views[i].name.clone();
                     let v = self.view_capture(&name);
                     let persistent = self.wb.path.is_some() && v.source_part.is_some();
-                    self.doc.analysis.views[i] = v;
-                    if persistent {
-                        ui_prefs::save_views(&self.views_key(), &self.doc.analysis.views);
+                    if let Err(e) = ui_prefs::edit_saved_view(
+                        &self.wb, &mut self.doc.analysis.views, &mut self.doc.analysis.view_active,
+                        &name, Some(v), persistent,
+                    ) {
+                        self.status = format!("{} ({e})", crate::i18n::pick("视图未保存，请重试", "View not saved. Try again."));
+                    } else if persistent {
+                        self.doc.analysis.views_edited = true;
                         self.status = format!("已保留「{name}」的当前状态");
                     } else {
+                        self.doc.analysis.views_edited = true;
                         self.status = crate::i18n::pick(
                             "已保留当前视图状态，仅本次会话可用",
                             "View updated for this session only.",

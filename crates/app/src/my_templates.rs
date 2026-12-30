@@ -22,14 +22,17 @@ mod view;
 
 pub(crate) use dialogs::SaveRequest;
 pub(crate) use store::Item;
+pub(crate) use store::presets::{PresetCommand, PresetVisibility};
 pub(crate) use view::{Event, HOME_ROW_H, HomeEvent, cards, home_row};
 
 /// 打开超过这个时长才提示，避免小文件一闪而过的消息。
 const SLOW_OPEN: Duration = Duration::from_millis(400);
 
 enum Msg {
+    Presets(Result<PresetVisibility, String>),
     Listed(Vec<Item>),
     Toast(String, ToastLevel),
+    Converted,
     Opened { file: String, name: String, book: Result<Box<Workbook>, String> },
     /// 一项后台改动结束。
     Done,
@@ -59,6 +62,7 @@ pub(crate) struct MyTemplates {
     pending: usize,
     /// 有改动失败或只完成一部分，等待中的关窗要停下来让人看到。
     failed: bool,
+    new_recent: bool,
     dialog: Option<dialogs::Dialog>,
 }
 
@@ -74,8 +78,25 @@ impl Default for MyTemplates {
             ready: None,
             pending: 0,
             failed: false,
+            new_recent: false,
             dialog: None,
         }
+    }
+}
+
+// 同一窗口的「模板库」和「新建」只读共享此快照。后台结果只由 poll 在 UI 线程发布。
+impl PresetVisibility {
+    fn view_id() -> egui::Id {
+        egui::Id::new("my_templates_preset_visibility")
+    }
+
+    fn publish(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::view_id(), self));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn current(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp::<Self>(Self::view_id()).unwrap_or_default())
     }
 }
 
@@ -88,10 +109,45 @@ impl MyTemplates {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
-        let Some(dir) = store::dir() else { return };
-        self.spawn(ctx, move |tx| {
+        let Some(dir) = store::dir() else {
+            PresetVisibility::default().publish(ctx);
+            return;
+        };
+        // 初次读取结束前只展示不可删除的空白，避免已删除卡片闪现并被误点。
+        PresetVisibility::loading().publish(ctx);
+        if !self.spawn(ctx, move |tx| {
             let _guard = store::lock();
-            let _ = tx.send(Msg::Listed(store::list(&dir)));
+            let presets = store::presets::read(&dir);
+            let items = store::list(&dir);
+            let _ = tx.send(Msg::Presets(presets));
+            let _ = tx.send(Msg::Listed(items));
+        }) {
+            PresetVisibility::default().publish(ctx);
+        }
+    }
+
+    fn change_preset(&mut self, ctx: &egui::Context, command: PresetCommand) {
+        if self.busy() || !PresetVisibility::current(ctx).permits(command) {
+            return;
+        }
+        if store::dir().is_none() {
+            let text = pick("无法使用模板文件夹", "The template folder is unavailable");
+            let _ = self.tx.send(Msg::Toast(text.into(), ToastLevel::Warn));
+            return;
+        }
+        let text = match command {
+            PresetCommand::Remove(_) => pick("已删除预设，可在模板库恢复", "Preset removed. Restore it in Templates."),
+            PresetCommand::Restore => pick("已恢复预设", "Presets restored"),
+        };
+        let tx = self.tx.clone();
+        self.change(ctx, move |dir| {
+            Some(match store::presets::update(dir, command) {
+                Ok(view) => {
+                    let _ = tx.send(Msg::Presets(Ok(view)));
+                    (text.into(), ToastLevel::Success)
+                }
+                Err(reason) => (reason, ToastLevel::Warn),
+            })
         });
     }
 
@@ -141,6 +197,38 @@ impl MyTemplates {
     ) {
         let Some(dir) = store::dir() else { return };
         if self.spawn(ctx, move |tx| run_change(&dir, tx, job)) {
+            self.pending += 1;
+        }
+    }
+
+    pub(crate) fn take_new_recent(&mut self) -> bool {
+        std::mem::take(&mut self.new_recent)
+    }
+
+    pub(crate) fn convert_template(&mut self, ctx: &egui::Context, file: &str) {
+        let Some(version) = self.items.iter().find(|i| i.file == file).and_then(|i| i.version.clone()) else {
+            self.refresh(ctx);
+            let msg = pick("模板已更改，请刷新后重试", "Template changed. Refresh and try again.");
+            let _ = self.tx.send(Msg::Toast(msg.into(), ToastLevel::Warn));
+            return;
+        };
+        let file = file.to_owned();
+        self.change(ctx, move |dir| {
+            Some(conversion_result(store::convert_xls(&dir.join(file), Some(&version))))
+        });
+    }
+
+    pub(crate) fn convert_recent(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.spawn(ctx, move |tx| {
+            let _finish = Finish(tx);
+            let result = store::convert_xls(&path, None);
+            if let Ok(copy) = &result {
+                crate::recent::touch(copy);
+                let _ = tx.send(Msg::Converted);
+            }
+            let (message, level) = conversion_result(result);
+            let _ = tx.send(Msg::Toast(message, level));
+        }) {
             self.pending += 1;
         }
     }
@@ -212,7 +300,13 @@ impl MyTemplates {
     pub(crate) fn poll(&mut self, ctx: &egui::Context, can_open: bool) -> Option<Opened> {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Presets(Ok(view)) => view.publish(ctx),
+                Msg::Presets(Err(reason)) => {
+                    PresetVisibility::default().publish(ctx);
+                    push_floating_toast(ctx, reason, ToastLevel::Warn, 6.0);
+                }
                 Msg::Listed(items) => self.items = items,
+                Msg::Converted => self.new_recent = true,
                 Msg::Toast(text, level) => {
                     self.failed |= matches!(level, ToastLevel::Warn);
                     let secs = if matches!(level, ToastLevel::Warn) { 6.0 } else { 2.5 };
@@ -255,18 +349,29 @@ impl MyTemplates {
     }
 }
 
+fn conversion_result(result: Result<PathBuf, String>) -> (String, ToastLevel) {
+    match result {
+        Ok(path) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            (format!("{} {name}", pick("已生成副本", "Copy created")), ToastLevel::Success)
+        }
+        Err(e) => (format!("{} {e}", pick("未能转换为 XLSX", "Could not convert to XLSX")), ToastLevel::Warn),
+    }
+}
+
+/// 任务异常退出也要把「进行中」清掉。
+struct Finish<'a>(&'a Sender<Msg>);
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(Msg::Done);
+    }
+}
+
 fn run_change(
     dir: &Path,
     tx: &Sender<Msg>,
     job: impl FnOnce(&Path) -> Option<(String, ToastLevel)>,
 ) {
-    /// 任务异常退出也要把「进行中」清掉。
-    struct Finish<'a>(&'a Sender<Msg>);
-    impl Drop for Finish<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.send(Msg::Done);
-        }
-    }
     let _finish = Finish(tx);
     let _guard = store::lock();
     if let Some((text, level)) = job(dir) {

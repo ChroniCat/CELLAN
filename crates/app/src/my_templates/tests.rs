@@ -12,6 +12,7 @@ use crate::SheetApp;
 use crate::test_env::TestEnv;
 
 mod m5p1;
+mod m5p2c_o_presets;
 
 const SCREEN: egui::Vec2 = egui::vec2(1360.0, 820.0);
 
@@ -890,3 +891,6 @@ fn m314x_window_close_waits_for_a_template_that_is_still_being_saved() {
         assert_eq!(d.join(format!("{name}.xlsx")).is_file(), !fails);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_convert_ui;

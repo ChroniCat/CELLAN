@@ -12,6 +12,8 @@ pub enum TemplateCategory {
 }
 
 pub struct Template {
+    /// 写入本机预设配置的固定键，不使用会翻译的名称或展示序号。空白工作簿不可删除。
+    pub(crate) preset_id: Option<&'static str>,
     pub name: &'static str,
     pub build: fn() -> Workbook,
 }
@@ -71,13 +73,13 @@ impl Template {
 }
 
 pub const ALL: [Template; 7] = [
-    Template { name: "空白工作簿", build: blank },
-    Template { name: "项目进度计划表", build: project_schedule },
-    Template { name: "销售业绩统计表", build: sales_summary },
-    Template { name: "月度收支预算表", build: monthly_budget },
-    Template { name: "费用报销单", build: expense_claim },
-    Template { name: "库存进销存台账", build: inventory_ledger },
-    Template { name: "员工考勤统计表", build: attendance_sheet },
+    Template { preset_id: None, name: "空白工作簿", build: blank },
+    Template { preset_id: Some("project-schedule"), name: "项目进度计划表", build: project_schedule },
+    Template { preset_id: Some("sales-summary"), name: "销售业绩统计表", build: sales_summary },
+    Template { preset_id: Some("monthly-budget"), name: "月度收支预算表", build: monthly_budget },
+    Template { preset_id: Some("expense-claim"), name: "费用报销单", build: expense_claim },
+    Template { preset_id: Some("inventory-ledger"), name: "库存进销存台账", build: inventory_ledger },
+    Template { preset_id: Some("attendance-sheet"), name: "员工考勤统计表", build: attendance_sheet },
 ];
 
 pub fn build(idx: usize) -> Workbook {

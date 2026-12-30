@@ -7,6 +7,7 @@ use crate::tokens::{dialog, text};
 enum Tone {
     Normal,
     Accent,
+    FlatAccent,
     Selected,
     Danger,
     DangerSolid,
@@ -56,7 +57,7 @@ fn action_sized(
     let is_hc = pal.theme == crate::theme::AppTheme::HighContrast;
     let is_dark = pal.theme.is_dark();
     let solid_rim = |fill: Color32| {
-        if is_hc {
+        if is_hc || tone == Tone::FlatAccent {
             Stroke::NONE
         } else if is_dark {
             outline(Color32::from_white_alpha(24))
@@ -65,7 +66,7 @@ fn action_sized(
         }
     };
     let (ink, idle, hover, pressed) = match tone {
-        Tone::Accent => {
+        Tone::Accent | Tone::FlatAccent => {
             let down = if is_hc {
                 Color32::from_rgb(220, 195, 0)
             } else {
@@ -123,7 +124,7 @@ fn action_sized(
                 text::BODY
             };
             let label = label.color(if enabled { ink } else { pal.text });
-            if matches!(tone, Tone::Accent | Tone::DangerSolid) {
+            if matches!(tone, Tone::Accent | Tone::FlatAccent | Tone::DangerSolid) {
                 label.font(medium_in(ui.ctx(), pt)).into()
             } else {
                 label.size(pt).into()
@@ -156,7 +157,7 @@ fn action_sized(
         button = button.small();
     }
     if !enabled {
-        let fill = if tone == Tone::Accent {
+        let fill = if matches!(tone, Tone::Accent | Tone::FlatAccent) {
             pal.surface_subtle()
         } else {
             pal.page_bg
@@ -251,6 +252,11 @@ pub(crate) fn compact_button(ui: &mut egui::Ui, label: &str) -> Response {
 
 pub(crate) fn compact_button_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
     action_sized(ui, label, Size::Compact, Tone::Normal, Some(min_size))
+}
+
+/// 工具条上的紧凑主操作。使用主题强调色，省去模态主按钮的边框与顶部高光。
+pub(crate) fn compact_flat_primary_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    action_sized(ui, label, Size::Compact, Tone::FlatAccent, Some(min_size))
 }
 
 pub(crate) fn compact_primary_button(ui: &mut egui::Ui, label: &str) -> Response {

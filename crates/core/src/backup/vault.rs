@@ -512,9 +512,28 @@ impl MaterializedSnapshot {
 /// Normalize a filesystem path consistently with `backup::timeline` (Windows case-insensitive,
 /// stripping extended-length `\\?\` / `\\?\UNC\` prefixes).
 pub fn normalize_doc_path(path: &Path) -> String {
+    doc_path_key(path, true)
+}
+
+/// The Windows document binding already carries a concrete spelling. Keep
+/// that spelling for saves, queue coalescing and backup lookups without
+/// probing a potentially disconnected share from the UI thread.
+pub fn saved_doc_path(path: &Path) -> String {
+    doc_path_key(path, !cfg!(windows))
+}
+
+pub fn saved_doc_id_for_path(path: &Path) -> String {
+    doc_id_from_normalized_path(&saved_doc_path(path))
+}
+
+fn doc_path_key(path: &Path, compose: bool) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = abs.to_string_lossy().replace('\\', "/");
-    let slash = crate::path_norm::normalize_nfc(&raw);
+    let slash = if compose {
+        crate::path_norm::normalize_nfc(&raw)
+    } else {
+        std::borrow::Cow::Borrowed(raw.as_str())
+    };
     if cfg!(windows) {
         let lower = slash.to_lowercase();
         match lower.strip_prefix("//?/") {
@@ -1985,7 +2004,7 @@ impl Vault {
     ) -> Result<CaptureOutcome, VaultError> {
         let _gc = self.acquire_gc_lock_shared(opts.non_blocking_locks, opts.lock_timeout)?;
         let doc_key = match req.doc_key {
-            DocKey::Path(p) => DocKey::Path(normalize_doc_path(Path::new(&p))),
+            DocKey::Path(p) => DocKey::Path(saved_doc_path(Path::new(&p))),
             DocKey::Untitled(u) => DocKey::Untitled(u),
         };
         let doc_id = doc_key.doc_id();
@@ -1995,6 +2014,7 @@ impl Vault {
         let latest_meta = existing
             .first()
             .filter(|e| e.meta.doc_id == doc_id && e.meta.doc_key == doc_key)
+            .filter(|e| !e.meta.requires_copy_for_path())
             .map(|e| &e.meta);
 
         // For subsequent automatic saves in a session that already protected this document,
@@ -2021,7 +2041,7 @@ impl Vault {
             && let Some(m_meta) = latest_meta
             && m_meta.logical_bytes == source_len
             && m_meta.file_sha256 == crate::audit::hex_encode(&expected)
-            && matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path))
+            && matches!(&doc_key, DocKey::Path(p) if *p == saved_doc_path(&req.source_path))
         {
             let m = read_manifest(&self.snap_path(&doc_id, &m_meta.snap_id)?)?;
             if self.presave_objects_available(&m)? {
@@ -2040,7 +2060,7 @@ impl Vault {
             .unwrap_or_else(|| "xlsx".to_owned());
         let ooxml_ext = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm");
         let path_matches_doc_key =
-            matches!(&doc_key, DocKey::Path(p) if *p == normalize_doc_path(&req.source_path));
+            matches!(&doc_key, DocKey::Path(p) if *p == saved_doc_path(&req.source_path));
         let first_package_for_autosave = opts.large_autosave
             && req.trigger == BackupTrigger::PreSave
             && existing.is_empty()
@@ -2339,6 +2359,11 @@ impl Vault {
 
         let snap_id = self.allocate_snap_id(&doc_id, &existing);
         let created_unix_ms = now_unix_ms();
+        let path_spelling_recorded = match &doc_key {
+            DocKey::Path(key) => req.original_path.as_deref()
+                .is_some_and(|p| saved_doc_path(p) == *key),
+            DocKey::Untitled(_) => false,
+        };
         let original_path = req
             .original_path
             .map(|p| p.to_string_lossy().into_owned())
@@ -2362,6 +2387,7 @@ impl Vault {
             doc_key,
             title,
             original_path,
+            path_spelling_recorded,
             ext,
             trigger: req.trigger,
             created_unix_ms,
@@ -3422,7 +3448,7 @@ impl Vault {
         new_path: &Path,
         new_title: &str,
     ) -> Result<Option<String>, VaultError> {
-        let old_doc_id = doc_id_for_path(old_path);
+        let old_doc_id = saved_doc_id_for_path(old_path);
         self.rekey_doc_id(&old_doc_id, new_path, new_title)
     }
 
@@ -3432,9 +3458,13 @@ impl Vault {
         saved_path: &Path,
         new_title: &str,
     ) -> Result<Option<String>, VaultError> {
-        let norm_saved = normalize_doc_path(saved_path);
+        let norm_saved = saved_doc_path(saved_path);
         let new_doc_id = doc_id_from_normalized_path(&norm_saved);
-        let saved_display = crate::path_norm::normalize_nfc_owned(&saved_path.to_string_lossy());
+        let saved_display = if cfg!(windows) {
+            saved_path.to_string_lossy().into_owned()
+        } else {
+            crate::path_norm::normalize_nfc_owned(&saved_path.to_string_lossy())
+        };
         let saved_ext = saved_path
             .extension()
             .and_then(|e| e.to_str())
@@ -3450,6 +3480,12 @@ impl Vault {
             let doc_dir = self.doc_dir(&new_doc_id)?;
             let mut updated = 0usize;
             for mut manifest in manifests {
+                // A previous release sometimes replaced NFD with NFC during rename.
+                // Leave ambiguous historical records at their original location.
+                if manifest.meta.requires_copy_for_path() {
+                    continue;
+                }
+                manifest.meta.path_spelling_recorded = true;
                 let snap_path = self.snap_path(&new_doc_id, &manifest.meta.snap_id)?;
                 manifest.meta.original_path = Some(saved_display.clone());
                 if !new_title.trim().is_empty() {
@@ -3458,8 +3494,11 @@ impl Vault {
                 write_manifest_replace(&doc_dir, &snap_path, &manifest)?;
                 updated += 1;
             }
+            if updated == 0 {
+                return Ok(None);
+            }
             self.update_catalog_for_doc(&new_doc_id, Some((0, 0)))?;
-            return Ok((updated > 0).then_some(new_doc_id));
+            return Ok(Some(new_doc_id));
         }
 
         // Lock the two doc buckets in lexicographical order to guarantee deadlock freedom.
@@ -3470,7 +3509,7 @@ impl Vault {
         };
 
         let old_manifests = self.load_doc_manifests_unlocked(old_doc_id)?;
-        if old_manifests.is_empty() {
+        if old_manifests.iter().all(|m| m.meta.requires_copy_for_path()) {
             return Ok(None);
         }
 
@@ -3479,6 +3518,12 @@ impl Vault {
 
         let mut migrated = 0usize;
         for mut manifest in old_manifests {
+            // A previous release sometimes replaced NFD with NFC during rename.
+            // Leave ambiguous historical records at their original location.
+            if manifest.meta.requires_copy_for_path() {
+                continue;
+            }
+            manifest.meta.path_spelling_recorded = true;
             let old_snap_path = self.snap_path(old_doc_id, &manifest.meta.snap_id)?;
             let mut target_snap_id = manifest.meta.snap_id.clone();
             let mut target_path = self.snap_path(&new_doc_id, &target_snap_id)?;
@@ -3959,10 +4004,10 @@ impl Vault {
         let _gc = self.gc_lock_exclusive()?;
 
         let mut docs: BTreeMap<String, DocCatalogEntry> = BTreeMap::new();
-        let mut snap_chunks: Vec<Vec<String>> = Vec::new();
+        let mut snap_chunks = Vec::new();
         let mut live_chunks: HashSet<String> = HashSet::new();
         let mut checked_snapshots = 0usize;
-        let mut corrupted_snapshots = 0usize;
+        let mut corrupted_ids = Vec::new();
 
         let mut removed_temp_files = self.visit_manifests(
             |manifest| {
@@ -3972,7 +4017,7 @@ impl Vault {
                     live_chunks.insert(id.to_owned());
                     chunks.push(id.to_owned());
                 });
-                snap_chunks.push(chunks);
+                snap_chunks.push((manifest.meta.doc_id.clone(), manifest.meta.snap_id.clone(), chunks));
                 manifest.meta
             },
             |doc_id, mut metas| {
@@ -4068,9 +4113,9 @@ impl Vault {
             }
         }
         if !bad_chunks.is_empty() {
-            for chunks in &snap_chunks {
+            for (doc_id, snap_id, chunks) in snap_chunks {
                 if chunks.iter().any(|id| bad_chunks.contains(id.as_str())) {
-                    corrupted_snapshots += 1;
+                    corrupted_ids.push((doc_id, snap_id));
                 }
             }
         }
@@ -4147,7 +4192,8 @@ impl Vault {
         Ok(VerifyAllDedupReport {
             stats,
             checked_snapshots,
-            corrupted_snapshots,
+            corrupted_snapshots: corrupted_ids.len(),
+            corrupted_ids,
             unique_chunks_verified,
             missing_chunks,
             corrupted_chunks,
@@ -4575,6 +4621,7 @@ pub struct VerifyAllDedupReport {
     pub stats: VaultStats,
     pub checked_snapshots: usize,
     pub corrupted_snapshots: usize,
+    pub corrupted_ids: Vec<(String, String)>,
     pub unique_chunks_verified: usize,
     pub missing_chunks: usize,
     pub corrupted_chunks: usize,

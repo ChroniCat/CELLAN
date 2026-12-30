@@ -523,14 +523,18 @@ pub(crate) fn show_backstage(
                                 ui.label(heading(pick("内置模板", "Built-in Templates")));
                                 ui.add_space(8.0);
                             }
+                            let presets = crate::my_templates::PresetVisibility::current(ctx);
                             let previews = templates::previews();
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(14.0, 14.0);
                                 for (ti, tpl) in templates::ALL.iter().enumerate() {
-                                    let (card_r, resp) = ui.allocate_exact_size(
-                                        Vec2::new(224.0, 132.0),
-                                        Sense::click(),
-                                    );
+                                    if !presets.allows(tpl) {
+                                        continue;
+                                    }
+                                    let (_, card_r) = ui.allocate_space(Vec2::new(224.0, 132.0));
+                                    let id = egui::Id::new(("backstage_builtin", tpl.preset_id));
+                                    let resp = ui.interact(card_r, id, Sense::click());
+                                    ui_kit::a11y_name(&resp, tpl.display_name(), true, None);
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
@@ -542,6 +546,7 @@ pub(crate) fn show_backstage(
                                         &previews[ti],
                                         resp.hovered(),
                                     );
+                                    ui_kit::focus_ring(ui, &resp, card_r, 10.0);
                                     if resp.clicked() {
                                         actions.push(BackstageAction::CreateFromTemplate(ti));
                                         close = true;

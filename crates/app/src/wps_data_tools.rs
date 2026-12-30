@@ -872,7 +872,7 @@ impl SheetApp {
 
     /// 已经在别的标签里打开的文件直接用打开着的内容，没保存的改动也算数。
     fn other_source(&self, path: PathBuf) -> Result<OtherSource, String> {
-        let same = |p: &PathBuf| crate::recent::same(p, &path);
+        let same = |p: &PathBuf| crate::recent::same_spelling(p, &path);
         if self.wb.path.as_ref().is_some_and(same) {
             return Err(crate::i18n::pick(
                 "这就是当前文件，直接在上面选工作表就行",

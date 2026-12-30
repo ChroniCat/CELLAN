@@ -226,7 +226,7 @@ pub(crate) fn position_key(path: &Path) -> Option<String> {
     } else {
         std::borrow::Cow::Borrowed(path)
     };
-    let key = crate::recent::normalize_path_for_compare(&resolved);
+    let key = crate::recent::spelling_key(&resolved);
     (!key.is_empty()).then_some(key)
 }
 

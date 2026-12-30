@@ -74,6 +74,20 @@ pub(crate) fn same_path_text(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A foreground save can reject the same spelling immediately. Different
+/// spellings (including composed/decomposed names) still go through the
+/// save worker's PathComparison before it is allowed to write anything.
+pub(crate) fn same_save_spelling(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if !cfg!(windows) {
+        return same_path_text(a, b);
+    }
+    let folded = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    folded(a) == folded(b)
+}
+
 // Resolve the requested file at most once per operation, never cache a network
 // path across requests: a symlink or the share behind it may have changed.
 pub(crate) struct PathComparison<'a> {
@@ -104,9 +118,8 @@ impl<'a> PathComparison<'a> {
         if let Some(requested) = self.canonical.get_or_init(|| canonical_path(self.requested))
             && let Some(candidate) = canonical_path(path)
         {
-            return requested == &candidate
-                || sheetcore::path_norm::normalize_path_nfc(requested)
-                    == sheetcore::path_norm::normalize_path_nfc(&candidate);
+            // 同一卷可同时存在预组合与分解拼写。已解析的实际文件名优先。
+            return requested == &candidate;
         }
         same_path_text(path, self.requested)
     }
@@ -115,12 +128,7 @@ impl<'a> PathComparison<'a> {
 fn accept_forward(state: &Mutex<InstanceState>, path: &Path) -> (bool, Option<eframe::egui::Context>) {
     let (files, wake) = {
         let Ok(st) = state.lock() else { return (false, None) };
-        if st.accept_new_tab
-            || st.open_files.iter().any(|p| {
-                p == path
-                    || sheetcore::path_norm::normalize_path_nfc(p)
-                        == sheetcore::path_norm::normalize_path_nfc(path)
-            })
+        if st.accept_new_tab || st.open_files.iter().any(|p| p == path)
         {
             return (true, st.wake_ctx.clone());
         }
@@ -636,3 +644,6 @@ mod tests {
         assert!(PathComparison::new(nfd).matches(nfc));
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_paths;

@@ -15,6 +15,8 @@ use crate::doc_io::tabs::{rename_file_no_overwrite, validate_workbook_tab_name};
 use crate::i18n::pick;
 use crate::templates::{Preview, preview_cell};
 
+pub(crate) mod presets;
+
 pub(crate) const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb", "et", "ett"];
 const INDEX: &str = "index.json";
 const STAGING: &str = ".staging-";
@@ -598,3 +600,78 @@ mod staging_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"next owner");
     }
 }
+
+#[cfg(test)]
+mod m5p2c_o_old_template;
+
+pub(crate) fn is_xls(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls"))
+}
+
+fn xlsx_copy_allowed(wb: &Workbook) -> Result<(), String> {
+    check(wb)?;
+    if wb.has_vba || sheetcore::xlsx::has_biff8_only_vba(wb) || wb.has_biff8_unmodeled_objects() {
+        return Err(pick(
+            "XLSX 无法完整保留此文件中的宏或旧版对象。请打开原文件，检查后再另存为。",
+            "This conversion cannot preserve macros or legacy objects. Open and review the file before saving a copy.",
+        ).into());
+    }
+    if wb.file_sharing.as_ref().is_some_and(|s| s.requires_password()) || has_history(wb) {
+        return Err(pick(
+            "请先打开原文件，确认修改权限与修订记录后再另存为。",
+            "Open this file and review its write permissions and history before saving a copy.",
+        ).into());
+    }
+    Ok(())
+}
+
+/// 只使用磁盘上已保存的版本。模板还要核对用户选中时的身份，转换不改动原件。
+pub(crate) fn convert_xls(path: &Path, version: Option<&TemplateVersion>) -> Result<PathBuf, String> {
+    let changed = || pick("源文件已更改，请刷新后重试", "Source changed. Refresh and try again.").to_string();
+    if !is_xls(path) || !path.is_file() {
+        return Err(pick("找不到所选 XLS 文件", "The selected XLS file was not found").into());
+    }
+    let dir = path.parent().ok_or_else(changed)?;
+    let original = match version {
+        Some(v) if v.0.path() == path => (*v.0).clone().resolve().map_err(|_| changed())?,
+        Some(_) => return Err(changed()),
+        None => SaveTarget::capture(path).map_err(|_| changed())?,
+    };
+    let digest = original.expected_digest().ok_or_else(changed)?;
+    if sheetcore::crypto::needs_password(path) {
+        return Err(pick("请先打开带密码的文件，再选择另存为", "Open the password-protected file and use Save As").into());
+    }
+    let (wb, diag) = sheetcore::xlsx::load_diag(path).map_err(|e| e.to_string())?;
+    xlsx_copy_allowed(&wb)?;
+    if wb.load_incomplete || diag.has_fatal() {
+        return Err(pick("文件未能完整读取，未生成副本", "The file could not be read completely. No copy created.").into());
+    }
+    if SaveTarget::capture(path).ok().and_then(|t| t.expected_digest()) != Some(digest) {
+        return Err(changed());
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(changed)?;
+    let name = if version.is_some() {
+        free_name(dir, &format!("{stem} (XLSX)"))
+    } else {
+        let mut name = stem.to_owned();
+        let mut index = 1u32;
+        while dir.join(format!("{name}.xlsx")).try_exists().map_err(|e| e.to_string())? {
+            index += 1;
+            name = format!("{stem} ({index})");
+        }
+        name
+    };
+    let file = format!("{name}.xlsx");
+    let destination = dir.join(&file);
+    // 最后一步由统一保存入口再核对目标，避免检查后出现的文件被覆盖。
+    let target = SaveTarget::new_file(&destination).map_err(|e| e.to_string())?;
+    let (_, written) = sheetcore::xlsx::save_snapshot_to_target(&target, wb)
+        .map_err(|e| e.to_string())?;
+    if version.is_some() {
+        remember(dir, file, preview(&written));
+    }
+    Ok(destination)
+}
+
+#[cfg(test)]
+mod m5p2c_o_convert;

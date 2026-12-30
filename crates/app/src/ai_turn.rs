@@ -1474,11 +1474,17 @@ impl SheetApp {
         self.update_runtime_approval_policy(mode);
         self.ai.cfg.execution_mode = mode;
         self.ai.draft_cfg.execution_mode = mode;
-        if persist && mode != AiExecutionMode::Turbo {
-            let persisted_changed = self.ai.persisted_exec_mode != mode;
-            self.ai.persisted_exec_mode = mode;
-            if changed || persisted_changed {
-                self.ai.cfg.save();
+        let mut saved = false;
+        let mut warning = None;
+        if persist && mode != AiExecutionMode::Turbo && self.ai.persisted_exec_mode != mode {
+            match self.ai.cfg.try_save_with_persisted_mode(mode) {
+                Ok(()) => {
+                    self.ai.persisted_exec_mode = mode;
+                    saved = true;
+                }
+                Err(e) => {
+                    warning = Some(format!("本次会话已切换，默认模式未保存，请再次点击当前模式重试（{e}）"));
+                }
             }
         }
         if let Some(req) = self.ai.pending_approval.as_ref() {
@@ -1499,10 +1505,13 @@ impl SheetApp {
                     crate::ai_runtime::protocol::ApprovalDecision::Approve,
                     ctx,
                 );
+                if let Some(msg) = warning { self.ai.status_hint = msg; }
                 return;
             }
         }
-        if changed && !self.ai.busy {
+        if let Some(msg) = warning {
+            self.ai.status_hint = msg;
+        } else if (changed || saved) && !self.ai.busy {
             self.ai.status_hint = match (mode, persist) {
                 (AiExecutionMode::Confirm, _) => "已切换至手动模式",
                 (AiExecutionMode::Auto, true) => "已切换至自动模式",

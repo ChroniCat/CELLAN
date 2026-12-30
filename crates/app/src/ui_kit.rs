@@ -4834,6 +4834,12 @@ pub(crate) fn close_icon_button_sized(ui: &mut egui::Ui, size: Vec2, tip: &str) 
     paint_close_button(ui, rect, resp, tip)
 }
 
+/// 在已分配的卡片中按稳定 ID 布置移除按钮，列表重新排版时不串用相邻卡片的点击状态。
+pub(crate) fn close_icon_button_at(ui: &egui::Ui, rect: Rect, id: egui::Id, tip: &str) -> Response {
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    paint_close_button(ui, rect, resp, tip)
+}
+
 fn paint_close_button(ui: &egui::Ui, rect: Rect, resp: Response, tip: &str) -> Response {
     let pal = crate::theme::palette();
     let hov_t = anim_hover(ui.ctx(), resp.id.with("close_hov"), resp.hovered());
