@@ -2263,14 +2263,21 @@ impl SheetApp {
                             let key = format!("{wb_tag}#{}@{dim}", pic.part);
                             match self.img_texture_state(&key, &pic.part, dim, false, ctx) {
                                 ImgTexState::Ready(tex) => {
-                                    let sz = tex.size();
-                                    let nat = (sz[0].max(1) as u32, sz[1].max(1) as u32);
-                                    if header_dims.is_none() {
-                                        header_dims = Some(nat);
-                                    }
-                                    viewer::ImageViewerMedia::Ready {
-                                        texture_id: tex.id(),
-                                        natural_size: nat,
+                                    header_dims = self.caches.img_cache.zip_source_size(self.doc_uid, &key);
+                                    if let Some(nat) = header_dims {
+                                        viewer::ImageViewerMedia::Ready {
+                                            texture_id: tex.id(),
+                                            natural_size: nat,
+                                        }
+                                    } else {
+                                        viewer::ImageViewerMedia::Error {
+                                            title: crate::i18n::pick(
+                                                "无法读取图片尺寸",
+                                                "Image Size Unavailable",
+                                            )
+                                            .into(),
+                                            detail: pic.part.clone(),
+                                        }
                                     }
                                 }
                                 ImgTexState::Loading => {
@@ -2953,3 +2960,6 @@ mod offscreen_image_tests {
 
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2c_q;

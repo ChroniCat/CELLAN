@@ -2511,7 +2511,7 @@ impl SheetApp {
                     let mut after = before.clone();
                     if let Some(tb) = after.get_mut(i) {
                         let (x, y, _, _) = tb.rect_px(&cols, &rows);
-                        tb.set_rect_px(&cols, &rows, x, y, w.max(16.0), h.max(12.0));
+                        tb.set_rect_px(&cols, &rows, x, y, w, h);
                     }
                     self.tb_commit_shapes_vec("调整形状大小", before, after, None);
                 }
@@ -5281,3 +5281,6 @@ mod collab_canvas_ui_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

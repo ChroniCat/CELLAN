@@ -1319,7 +1319,7 @@ fn inspect_image(
             format!("unsupported image format for '{virtual_path}'"),
         ));
     };
-    let (orig_width, orig_height) = reader.into_dimensions().map_err(|_| {
+    let (orig_width, orig_height) = crate::image_cache::oriented_dimensions(bytes).ok_or_else(|| {
         guard_err(
             HostExcType::ValueError,
             format!("corrupt image header in '{virtual_path}'"),
@@ -1364,7 +1364,7 @@ fn prepare_image_bytes(
     }
     touch_progress(progress);
     // Always decode to ensure the image payload is valid and non-corrupt.
-    let decoded = image::ImageReader::new(Cursor::new(&bytes))
+    let mut decoded = image::ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|_| {
             guard_err(
@@ -1396,6 +1396,7 @@ fn prepare_image_bytes(
         });
     }
 
+    decoded.apply_orientation(crate::image_cache::image_orientation(&bytes));
     let resized = if needs_resize {
         let filter = if orig_width.max(orig_height) > 1600 {
             image::imageops::FilterType::Triangle
@@ -2825,12 +2826,13 @@ pub(crate) fn export_sheet_image_file_with_extra_pictures(
     let out_bytes = if src_fmt == Some(target_fmt) {
         raw_bytes
     } else {
-        let decoded = reader.decode().map_err(|_| {
+        let mut decoded = reader.decode().map_err(|_| {
             guard_err(
                 HostExcType::RuntimeError,
                 "failed to decode workbook image for conversion",
             )
         })?;
+        decoded.apply_orientation(crate::image_cache::image_orientation(&raw_bytes));
         if target_fmt == ImageFormat::Jpeg {
             let mut buf = Vec::new();
             let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);

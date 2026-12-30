@@ -90,6 +90,8 @@ pub struct TextureAtlas {
 
     /// Set when someone requested more space than was available.
     overflowed: bool,
+    replacement: (usize, usize),
+    overflow_buffer: Option<FontImage>,
 
     /// pre-rasterized discs of radii `2^i`, where `i` is the index.
     discs: Vec<PrerasterizedDisc>,
@@ -119,6 +121,8 @@ impl TextureAtlas {
             cursor: (0, 0),
             row_height: 0,
             overflowed: false,
+            replacement: (0, 0),
+            overflow_buffer: None,
             discs: vec![], // will be filled in below
         };
 
@@ -164,6 +168,16 @@ impl TextureAtlas {
             });
         }
 
+        // Keep an immutable missing-glyph box available even when the last row fills.
+        let (pos, image) = atlas.allocate((8, 8));
+        for y in 0..8 {
+            for x in 0..8 {
+                if x == 0 || y == 0 || x == 7 || y == 7 {
+                    image.set_coverage_linear((pos.0 + x, pos.1 + y), 1.0);
+                }
+            }
+        }
+        atlas.replacement = pos;
         atlas
     }
 
@@ -246,8 +260,29 @@ impl TextureAtlas {
         }
     }
 
-    /// Returns the coordinates of where the rect ended up,
-    /// and invalidates the region.
+    pub(crate) fn replacement(&self) -> (usize, usize) {
+        self.replacement
+    }
+
+    pub(crate) fn try_allocate_glyph(
+        &mut self,
+        (w, h): (usize, usize),
+    ) -> Option<((usize, usize), &mut FontImage)> {
+        let needs_row = self.cursor.0.saturating_add(w) > self.image.width();
+        let end = if needs_row {
+            self.cursor.1.saturating_add(self.row_height).saturating_add(1).saturating_add(h)
+        } else {
+            self.cursor.1.saturating_add(self.row_height.max(h))
+        };
+        if w > self.image.width() || end > self.max_height() {
+            self.overflowed = true;
+            return None;
+        }
+        Some(self.allocate((w, h)))
+    }
+
+    /// A full atlas never recycles a live rectangle. Legacy raw writes go to
+    /// an isolated buffer on overflow. Fonts use the fallible path instead.
     pub fn allocate(&mut self, (w, h): (usize, usize)) -> ((usize, usize), &mut FontImage) {
         /// On some low-precision GPUs (my old iPad) characters get muddled up
         /// if we don't add some empty pixels between the characters.
@@ -273,20 +308,14 @@ impl TextureAtlas {
 
         let max_height = self.max_height();
         if required_height > max_height {
-            // This is a bad place to be - we need to start reusing space :/
-
-            #[cfg(feature = "log")]
-            log::warn!("epaint texture atlas overflowed!");
-
-            let restart_y = (self.image.height() / 3).min(max_height.saturating_sub(self.row_height));
-            self.cursor = (0, restart_y); // Restart a bit down - the top of the atlas has too many important things in it
-            self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
-            let reuse_required = self.cursor.1 + self.row_height;
-            if reuse_required <= max_height
-                && resize_to_min_height(&mut self.image, reuse_required, max_height)
-            {
-                self.dirty = Rectu::EVERYTHING;
-            }
+            self.overflowed = true;
+            let size = [w, h.min(max_height)];
+            let buffer = if self.image.is_subpixel() {
+                FontImage::new_subpixel(size)
+            } else {
+                FontImage::new(size)
+            };
+            return ((0, 0), self.overflow_buffer.insert(buffer));
         } else if resize_to_min_height(&mut self.image, required_height, max_height) {
             self.dirty = Rectu::EVERYTHING;
         }

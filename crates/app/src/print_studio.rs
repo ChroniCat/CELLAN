@@ -497,6 +497,63 @@ pub(crate) fn paint_out_on_egui(
         p.add(egui::Shape::mesh(mesh));
     }
 
+    let (base_text, labels) = ops.texts.split_at(ops.text_before_pictures.min(ops.texts.len()));
+    let paint_labels = |items: &[sheetcore::print::TextOp]| {
+        for t in items {
+            if t.text.is_empty() {
+                continue;
+            }
+            let px_size = (t.size * s_pt).max(if is_thumbnail { 1.5 } else { 3.0 });
+            if is_thumbnail && px_size < 1.8 {
+                continue;
+            }
+            let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+            let target_painter = match t.clip {
+                Some([cx, cy, cw, ch]) => {
+                    let cr = Rect::from_min_max(to_xy(cx, cy + ch), to_xy(cx + cw, cy)).intersect(page_clip);
+                    if cr.width() <= 0.2 || cr.height() <= 0.2 {
+                        continue;
+                    }
+                    p.with_clip_rect(cr)
+                }
+                None => p.with_clip_rect(page_clip),
+            };
+            let fam = if t.bold {
+                crate::family_named("default-bold")
+            } else {
+                crate::family_named("default")
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &t.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::new(px_size, fam),
+                    color: col,
+                    italics: t.italic,
+                    // Decorations are already emitted as clipped vector lines in `ops.lines`.
+                    underline: Stroke::NONE,
+                    strikethrough: Stroke::NONE,
+                    ..Default::default()
+                },
+            );
+            let mut galley = target_painter.layout_job(job);
+            if let Some(width) = t.layout_width {
+                fit_preview_advance(&mut galley, width * s_pt);
+            }
+            let base = to_xy(t.x, t.baseline);
+            let top_left = egui::pos2(base.x, base.y - galley.size().y * 0.84);
+            if t.rotation.abs() > 0.5 {
+                let angle = -t.rotation.to_radians();
+                target_painter.add(egui::Shape::Text(
+                    egui::epaint::TextShape::new(top_left, galley, col).with_angle(angle),
+                ));
+            } else {
+                target_painter.galley(top_left, galley, col);
+            }
+        }
+    };
+    paint_labels(base_text);
     // 4. 真实图片（按内容指纹有界 LRU 缓存 TextureHandle + 解码图像，完整还原裁剪比例、翻转与顺时针旋转角度）
     for (idx, (x, y, w, h, name, bytes, _ext)) in ops.images.iter().enumerate() {
         let sheetcore::print::PrintImageTransform {
@@ -609,61 +666,7 @@ pub(crate) fn paint_out_on_egui(
         }
     }
 
-    // 8. 矢量文字（含精准裁剪、粗体/斜体、下划线/双下划线/删除线、旋转角）
-    for t in &ops.texts {
-        if t.text.is_empty() {
-            continue;
-        }
-        let px_size = (t.size * s_pt).max(if is_thumbnail { 1.5 } else { 3.0 });
-        if is_thumbnail && px_size < 1.8 {
-            continue;
-        }
-        let col = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
-        let target_painter = match t.clip {
-            Some([cx, cy, cw, ch]) => {
-                let cr = Rect::from_min_max(to_xy(cx, cy + ch), to_xy(cx + cw, cy))
-                    .intersect(page_clip);
-                if cr.width() <= 0.2 || cr.height() <= 0.2 {
-                    continue;
-                }
-                p.with_clip_rect(cr)
-            }
-            None => p.with_clip_rect(page_clip),
-        };
-        let fam = if t.bold {
-            crate::family_named("default-bold")
-        } else {
-            crate::family_named("default")
-        };
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            &t.text,
-            0.0,
-            egui::TextFormat {
-                font_id: FontId::new(px_size, fam),
-                color: col,
-                italics: t.italic,
-                // Decorations are already emitted as clipped vector lines in `ops.lines`.
-                underline: Stroke::NONE,
-                strikethrough: Stroke::NONE,
-                ..Default::default()
-            },
-        );
-        let mut galley = target_painter.layout_job(job);
-        if let Some(width) = t.layout_width {
-            fit_preview_advance(&mut galley, width * s_pt);
-        }
-        let base = to_xy(t.x, t.baseline);
-        let top_left = egui::pos2(base.x, base.y - galley.size().y * 0.84);
-        if t.rotation.abs() > 0.5 {
-            let angle = -t.rotation.to_radians();
-            target_painter.add(egui::Shape::Text(
-                egui::epaint::TextShape::new(top_left, galley, col).with_angle(angle),
-            ));
-        } else {
-            target_painter.galley(top_left, galley, col);
-        }
-    }
+    paint_labels(labels);
 
     // 9. 半透明斜角 / 平铺矢量水印（`(wm.x, wm.y)` 已是旋转后左基线原点，只需沿法线抬升字高基线）
     let watermarks = watermark_override.unwrap_or(&ops.watermarks);

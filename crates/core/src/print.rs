@@ -121,7 +121,7 @@ impl Layout {
     }
 
     fn with_summary(mut self, sheet: &Sheet) -> Self {
-        self.summary = summary::Summary::plan(sheet, &self.setup, self.page_size);
+        self.summary = summary::Summary::plan(sheet, &self);
         self
     }
 
@@ -1459,6 +1459,8 @@ pub struct Out {
     pub lines: Vec<(f32, f32, f32, f32, f32, [u8; 3])>,
     pub styled_lines: Vec<StyledLine>,
     pub texts: Vec<TextOp>,
+    /// Sheet text laid out before floating objects. Object labels stay above pictures.
+    pub text_before_pictures: usize,
     /// 图片：(x, y, w, h, 名字, 原始字节共享引用, 扩展名)
     pub images: Vec<(f32, f32, f32, f32, String, SharedImageBytes, String)>,
     /// 与 `images` 一一对应的裁剪比例 `[l, t, r, b]`、顺时针旋转角度（度）与水平/垂直翻转
@@ -3792,7 +3794,8 @@ fn draw_chart_content(
     };
 
     let (min_main, max_main, step_main) = if is_percent_stacked {
-        (0.0, 1.0, 0.2)
+        let (lo, hi) = crate::chart_engine::percent_stack_bounds(&vis_series);
+        (lo, hi, 0.2)
     } else if ch.kind == ChartKind::Waterfall {
         let mut dmin = 0.0f64;
         let mut dmax = 0.0f64;
@@ -4104,6 +4107,7 @@ fn draw_chart_content(
         }
     } else if matches!(ch.kind, ChartKind::Radar) {
         let groups = n.max(2);
+        let (lo, hi) = crate::chart_engine::radar_bounds(&vis_series);
         let cx = px0 + pw / 2.0;
         let cy = py0 + ph / 2.0;
         let rad = (pw.min(ph) / 2.0 - 12.0).max(6.0);
@@ -4147,7 +4151,7 @@ fn draw_chart_content(
                 .map(|(i, v)| {
                     let ang = std::f32::consts::FRAC_PI_2
                         - i as f32 * std::f32::consts::TAU / groups as f32;
-                    let r = rad * norm_main((*v)?);
+                    let r = rad * (((*v)? - lo) / (hi - lo)).clamp(0., 1.) as f32;
                     Some((cx + r * ang.cos(), cy + r * ang.sin()))
                 })
                 .collect();
@@ -4410,7 +4414,10 @@ fn draw_chart_content(
         for (i, b) in bw_boxes.iter().enumerate() {
             let cx = px0 + (i as f32 + 0.5) * slot;
             let y_of = |v: f64| py0 + ph * norm_main(v);
-            let col = gray_shade(i, crate::chart_engine::series_rgb(ch, i));
+            let col = match b.series_index {
+                Some(si) => gray_shade(si, crate::chart_engine::series_rgb(ch, si)),
+                None => gray_shade(i, th.palette[i % th.palette.len()]),
+            };
             let y_lo = y_of(b.whisker_lo);
             let y_hi = y_of(b.whisker_hi);
             out.lines.push((cx, y_lo, cx, y_hi, 1.0, col));
@@ -4780,24 +4787,23 @@ fn draw_chart_content(
                         if !v.is_finite() {
                             continue;
                         }
-                        if sk == ChartKind::ColumnStacked100 && v <= 0.0 {
-                            continue;
-                        }
-                        let (v0, v1) = if sk == ChartKind::ColumnStacked100 {
+                        let dv = if sk == ChartKind::ColumnStacked100 {
                             let den = col_stack_tot[i];
-                            let frac = if den > 0.0 { v / den } else { 0.0 };
-                            let a = col_pos_acc[i];
-                            col_pos_acc[i] += frac;
-                            (a, col_pos_acc[i])
-                        } else if v >= 0.0 {
-                            let a = col_pos_acc[i];
-                            col_pos_acc[i] += v;
-                            (a, col_pos_acc[i])
+                            if den == 0.0 || v == 0.0 {
+                                continue;
+                            }
+                            v / den
                         } else {
-                            let a = col_neg_acc[i];
-                            col_neg_acc[i] += v;
-                            (col_neg_acc[i], a)
+                            v
                         };
+                        let acc = if dv >= 0.0 {
+                            &mut col_pos_acc[i]
+                        } else {
+                            &mut col_neg_acc[i]
+                        };
+                        let v0 = *acc;
+                        *acc += dv;
+                        let v1 = *acc;
                         let bx = px0 + gw * (i as f32 + 0.19);
                         let y0 = py0 + ph * norm_v(v0);
                         let y1 = py0 + ph * norm_v(v1);
@@ -4845,24 +4851,23 @@ fn draw_chart_content(
                         if !v.is_finite() {
                             continue;
                         }
-                        if sk == ChartKind::BarStacked100 && v <= 0.0 {
-                            continue;
-                        }
-                        let (v0, v1) = if sk == ChartKind::BarStacked100 {
+                        let dv = if sk == ChartKind::BarStacked100 {
                             let den = bar_stack_tot[i];
-                            let frac = if den > 0.0 { v / den } else { 0.0 };
-                            let a = bar_pos_acc[i];
-                            bar_pos_acc[i] += frac;
-                            (a, bar_pos_acc[i])
-                        } else if v >= 0.0 {
-                            let a = bar_pos_acc[i];
-                            bar_pos_acc[i] += v;
-                            (a, bar_pos_acc[i])
+                            if den == 0.0 || v == 0.0 {
+                                continue;
+                            }
+                            v / den
                         } else {
-                            let a = bar_neg_acc[i];
-                            bar_neg_acc[i] += v;
-                            (bar_neg_acc[i], a)
+                            v
                         };
+                        let acc = if dv >= 0.0 {
+                            &mut bar_pos_acc[i]
+                        } else {
+                            &mut bar_neg_acc[i]
+                        };
+                        let v0 = *acc;
+                        *acc += dv;
+                        let v1 = *acc;
                         let x0 = px0 + pw * norm_v(v0);
                         let x1 = px0 + pw * norm_v(v1);
                         let bx = x0.min(x1);
@@ -5329,28 +5334,37 @@ fn draw_objects(
         let stroke_w = (tb.line_width_pt * (px / 0.75)).clamp(0.4, 8.0);
         if tb.kind.is_line_like() {
             let lc = bw_color(tb.line.unwrap_or([0x2F, 0x55, 0x97]), setup.black_and_white);
-            let mut x0 = x;
-            let mut y0 = yy + raw_h;
-            let mut x1 = x + raw_w;
-            let mut y1 = yy;
-            if tb.flip_h {
-                std::mem::swap(&mut x0, &mut x1);
-            }
-            if tb.flip_v {
-                std::mem::swap(&mut y0, &mut y1);
-            }
-            if matches!(
+            use crate::shape_path::{ShapePrimitive, build_primitives};
+            let bounds = emath::Rect::from_min_size(emath::Pos2::ZERO, emath::Vec2::new(raw_w, raw_h));
+            let paths = build_primitives(
                 tb.kind,
-                crate::textbox::ShapeKind::ElbowConnector
-                    | crate::textbox::ShapeKind::ElbowArrowConnector
-                    | crate::textbox::ShapeKind::CurvedConnector
-            ) {
-                let mid_x = x0 + (x1 - x0) * tb.eff_adj1().unwrap_or(0.5).clamp(0.05, 0.95);
-                out.lines.push((x0, y0, mid_x, y0, stroke_w, lc));
-                out.lines.push((mid_x, y0, mid_x, y1, stroke_w, lc));
-                out.lines.push((mid_x, y1, x1, y1, stroke_w, lc));
-            } else {
-                out.lines.push((x0, y0, x1, y1, stroke_w, lc));
+                bounds,
+                tb.rot_deg,
+                tb.flip_h,
+                tb.flip_v,
+                tb.eff_adj1(),
+                tb.eff_adj2(),
+            );
+            let Some(ShapePrimitive::Polyline { pts, .. }) = paths.first() else {
+                continue;
+            };
+            if pts.len() < 2 {
+                continue;
+            }
+            let point = |p: emath::Pos2| (x + p.x, yy + raw_h - p.y);
+            for pair in pts.windows(2) {
+                let (x0, y0) = point(pair[0]);
+                let (x1, y1) = point(pair[1]);
+                // Straight connector segments are filled strips with square joins.
+                if (y1 - y0).abs() < 1e-4 && (x1 - x0).abs() > 1e-4 {
+                    out.rects
+                        .push((x0.min(x1), y0 - stroke_w * 0.5, (x1 - x0).abs(), stroke_w, lc));
+                } else if (x1 - x0).abs() < 1e-4 && (y1 - y0).abs() > 1e-4 {
+                    out.rects
+                        .push((x0 - stroke_w * 0.5, y0.min(y1), stroke_w, (y1 - y0).abs(), lc));
+                } else {
+                    out.lines.push((x0, y0, x1, y1, stroke_w, lc));
+                }
             }
             let emit_tip = |out: &mut Out, tip_x: f32, tip_y: f32, from_x: f32, from_y: f32| {
                 let dx = tip_x - from_x;
@@ -5362,34 +5376,123 @@ fn draw_objects(
                     let sz = (5.0 + stroke_w * 2.0).min(len * 0.4);
                     let bx = tip_x - ux * sz;
                     let by = tip_y - uy * sz;
-                    out.lines.push((tip_x, tip_y, bx + px_n * (sz * 0.5), by + py_n * (sz * 0.5), stroke_w, lc));
-                    out.lines.push((tip_x, tip_y, bx - px_n * (sz * 0.5), by - py_n * (sz * 0.5), stroke_w, lc));
+                    out.lines.push((
+                        tip_x,
+                        tip_y,
+                        bx + px_n * (sz * 0.5),
+                        by + py_n * (sz * 0.5),
+                        stroke_w,
+                        lc,
+                    ));
+                    out.lines.push((
+                        tip_x,
+                        tip_y,
+                        bx - px_n * (sz * 0.5),
+                        by - py_n * (sz * 0.5),
+                        stroke_w,
+                        lc,
+                    ));
                 }
             };
             if tb.head_arrow != crate::textbox::ShapeArrowEnd::None {
+                let (x0, y0) = point(pts[0]);
+                let (x1, y1) = point(pts[1]);
                 emit_tip(out, x0, y0, x1, y1);
             }
             if tb.tail_arrow != crate::textbox::ShapeArrowEnd::None {
+                let (x1, y1) = point(pts[pts.len() - 1]);
+                let (x0, y0) = point(pts[pts.len() - 2]);
                 emit_tip(out, x1, y1, x0, y0);
             }
             continue;
         }
         let w = raw_w.max(8.0);
         let h = raw_h.max(8.0);
-        if !setup.black_and_white
-            && !setup.draft
-            && !tb.kind.is_open_stroke()
-            && let Some(fill) = tb.fill
-        {
-            out.rects.push((x, yy, w, h, fill));
-        }
-        if let Some(line_rgb) = tb.line {
-            let lc = bw_color(line_rgb, setup.black_and_white);
-            out.lines.push((x, yy, x + w, yy, stroke_w, lc));
-            out.lines.push((x + w, yy, x + w, yy + h, stroke_w, lc));
-            out.lines.push((x + w, yy + h, x, yy + h, stroke_w, lc));
-            out.lines.push((x, yy + h, x, yy, stroke_w, lc));
-        }
+        let (sn, cs) = tb.rot_deg.to_radians().sin_cos();
+        let point = |p: emath::Pos2| (x + p.x, yy + h - p.y);
+        let text_clip = if tb.rot_deg == 0.
+            && matches!(
+                tb.kind,
+                crate::textbox::ShapeKind::TextBox
+                    | crate::textbox::ShapeKind::Rect
+                    | crate::textbox::ShapeKind::FlowProcess
+            ) {
+            if !setup.black_and_white
+                && !setup.draft
+                && !tb.kind.is_open_stroke()
+                && let Some(fill) = tb.fill
+            {
+                out.rects.push((x, yy, w, h, fill));
+            }
+            if let Some(line_rgb) = tb.line {
+                let lc = bw_color(line_rgb, setup.black_and_white);
+                out.lines.push((x, yy, x + w, yy, stroke_w, lc));
+                out.lines.push((x + w, yy, x + w, yy + h, stroke_w, lc));
+                out.lines.push((x + w, yy + h, x, yy + h, stroke_w, lc));
+                out.lines.push((x, yy + h, x, yy, stroke_w, lc));
+            }
+            [x, yy, w, h]
+        } else {
+            use crate::shape_path::{ShapePrimitive, build_primitives, triangulate_simple_polygon};
+            let bounds = emath::Rect::from_min_size(emath::Pos2::ZERO, emath::Vec2::new(w, h));
+            let paths = build_primitives(
+                tb.kind,
+                bounds,
+                tb.rot_deg,
+                tb.flip_h,
+                tb.flip_v,
+                tb.eff_adj1(),
+                tb.eff_adj2(),
+            );
+            let color = tb
+                .fill
+                .filter(|_| !setup.black_and_white && !setup.draft && !tb.kind.is_open_stroke());
+            let stroke = |out: &mut Out, pts: &[emath::Pos2], closed: bool| {
+                if let Some(rgb) = tb.line
+                    && pts.len() >= 2
+                {
+                    let line = bw_color(rgb, setup.black_and_white);
+                    let edge = |a, b| {
+                        let (x1, y1) = point(a);
+                        let (x2, y2) = point(b);
+                        (x1, y1, x2, y2, stroke_w, line)
+                    };
+                    out.lines.extend(pts.windows(2).map(|q| edge(q[0], q[1])));
+                    if closed {
+                        out.lines.push(edge(pts[pts.len() - 1], pts[0]));
+                    }
+                }
+            };
+            for path in paths {
+                match path {
+                    ShapePrimitive::Polygon(pts) => {
+                        if let Some(fill) = color {
+                            for tri in triangulate_simple_polygon(&pts) {
+                                out.polys
+                                    .push((tri.map(|i| point(pts[i as usize])).to_vec(), fill));
+                            }
+                        }
+                        stroke(out, &pts, true);
+                    }
+                    ShapePrimitive::Ring { outer, inner } => {
+                        if let Some(fill) = color {
+                            let n = outer.len().min(inner.len());
+                            for i in 0..n {
+                                let j = (i + 1) % n;
+                                out.polys
+                                    .push(([outer[i], outer[j], inner[j], inner[i]].map(point).to_vec(), fill));
+                            }
+                        }
+                        stroke(out, &outer, true);
+                        stroke(out, &inner, true);
+                    }
+                    ShapePrimitive::Polyline { pts, .. } => stroke(out, &pts, false),
+                }
+            }
+            let rw = w * cs.abs() + h * sn.abs();
+            let rh = h * cs.abs() + w * sn.abs();
+            [x + (w - rw) * 0.5, yy + (h - rh) * 0.5, rw, rh]
+        };
         let size = tb.size.max(4.0);
         let (tb_asc, tb_desc) = match &out.vmetric {
             Some(f) => f(size),
@@ -5411,10 +5514,12 @@ fn draw_objects(
                 2 => x + w - 2.0 - lw,
                 _ => x + 2.0,
             };
+            let (cx, cy) = (x + w * 0.5, yy + h * 0.5);
+            let (dx, dy) = (tx - cx, ty - cy);
             out.texts.push(TextOp {
-                x: tx,
+                x: cx + dx * cs + dy * sn,
                 layout_width: None,
-                baseline: ty,
+                baseline: cy + dy * cs - dx * sn,
                 size,
                 text: line,
                 color: ink_color(
@@ -5424,11 +5529,11 @@ fn draw_objects(
                 ),
                 bold: tb.bold,
                 italic: tb.italic,
-                rotation: 0.0,
+                rotation: -tb.rot_deg,
                 underline: tb.underline,
                 double_underline: false,
                 strikethrough: false,
-                clip: Some([x, yy, w, h]),
+                clip: Some(text_clip),
                 alpha: 1.0,
             });
             ty -= line_h;
@@ -5552,7 +5657,7 @@ fn draw_page_comment_callouts(
         .iter()
         .take_while(|k| k.row <= span.rows.1)
         .filter(|k| k.col >= span.cols.0 && k.col <= span.cols.1)
-        .take(24)
+        .take(summary::INLINE_LIMIT)
     {
         let (hdr, body, resolved) = if let Some(tc) = sheet.threads.get(&key) {
             let author = tc.root_author().trim();
@@ -5708,7 +5813,7 @@ fn draw_page_comment_callouts(
 pub fn comment_summary_pages(wb: &Workbook, sheet_idx: usize, layout: &Layout) -> Vec<Out> {
     // This standalone API also accepts an old layout after the sheet's notes
     // have changed. Reuse its geometry and scope, never its earlier note text.
-    let summary = summary::Summary::plan(wb.sheet(sheet_idx), layout.setup(), layout.page_size);
+    let summary = summary::Summary::plan(wb.sheet(sheet_idx), layout);
     (0..summary.len())
         .map(|i| summary.render(wb, sheet_idx, layout, i))
         .collect()
@@ -6321,6 +6426,8 @@ fn render_page<'a>(
         }
     }
 
+    let sheet_text_end = out.texts.len();
+    let sheet_images = out.images.len();
     // 7. 浮动对象（跨页精准锚点）与原位批注浮签
     // Render the same four non-overlapping bands as the cells above.
     let row_bands = [(title_rows, grid_top, title_rows_h), (Some(span.rows), y, body_h)];
@@ -6332,6 +6439,9 @@ fn render_page<'a>(
                     left, top, width, height, px, source, wb.date_system, &mut out);
             }
         }
+    }
+    if out.images.len() > sheet_images {
+        out.text_before_pictures = sheet_text_end;
     }
     draw_page_comment_callouts(sheet, setup, state, span, body_x0, y, px, pw, ph, &mut out);
 
@@ -6362,6 +6472,30 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
         doc.page_mut()
             .poly_styled(&sp.pts, sp.width, sp.color, &sp.dash, false, 1.0);
     }
+    let draw_text = |doc: &mut Doc, t: TextOp| {
+        if let Some([cx, cy, cw, ch]) = t.clip {
+            doc.page_mut().push_clip(cx, cy, cw, ch);
+        }
+        doc.draw_text_with_width(
+            t.x,
+            t.baseline,
+            t.size,
+            &t.text,
+            t.color,
+            t.bold,
+            t.italic,
+            t.rotation,
+            t.alpha,
+            t.layout_width,
+        );
+        if t.clip.is_some() {
+            doc.page_mut().pop_clip();
+        }
+    };
+    let mut texts = out.texts.into_iter();
+    for t in texts.by_ref().take(out.text_before_pictures) {
+        draw_text(doc, t);
+    }
     for (idx, (x, y, w, h, name, bytes, ext)) in out.images.into_iter().enumerate() {
         // The bytes are left out when the document already has the image.
         let orientation = if doc.has_image(&name) {
@@ -6389,39 +6523,33 @@ fn emit_out_to_pdf_page(doc: &mut Doc, out: Out) {
             doc.page_mut().image_oriented(
                 &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
             );
-        } else if let Some((img, baked_crop)) =
-            crate::image_embed::make_with_crop(&name, &ext, &bytes, crop)
+        } else if let Some((img, baked_crop, mask)) =
+            crate::image_embed::pdf_picture(&name, &ext, &bytes, crop)
         {
             let pdf_crop = (has_crop && !baked_crop).then_some(crop);
             let name = doc.add_image_with_baked_crop(img, baked_crop);
+            if let Some(data) = mask {
+                doc.set_image_mask(&name, data);
+            }
             doc.set_image_orientation(&name, orientation);
             doc.page_mut().image_oriented(
                 &name, x, y, w, h, pdf_crop, rot_deg, flip_h, flip_v, orientation,
             );
+        } else if w > 0. && h > 0. {
+            // A corrupt frame or decoder limit should be visible on the exported page.
+            doc.page_mut().push_clip(x, y, w, h);
+            let size = (w / 7.).min(h * 0.7).min(10.);
+            doc.draw_text_auto(
+                x, y + h * 0.5 - size * 0.3, size, "图片无法解码", [144, 46, 16], false, false, 0., 1.,
+            );
+            doc.page_mut().pop_clip();
         }
         if clip.is_some() {
             doc.page_mut().pop_clip();
         }
     }
-    for t in out.texts {
-        if let Some([cx, cy, cw, ch]) = t.clip {
-            doc.page_mut().push_clip(cx, cy, cw, ch);
-        }
-        doc.draw_text_with_width(
-            t.x,
-            t.baseline,
-            t.size,
-            &t.text,
-            t.color,
-            t.bold,
-            t.italic,
-            t.rotation,
-            t.alpha,
-            t.layout_width,
-        );
-        if t.clip.is_some() {
-            doc.page_mut().pop_clip();
-        }
+    for t in texts {
+        draw_text(doc, t);
     }
     for wm in out.watermarks {
         doc.draw_text_auto(
@@ -7582,3 +7710,6 @@ mod wave5_print_tests {
 mod m4x18;
 #[cfg(test)]
 mod m5p1;
+
+#[cfg(test)]
+mod m5p2c_q;

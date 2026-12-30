@@ -1,5 +1,50 @@
 use super::*;
 use crate::model::CellRef;
+pub(super) const INLINE_LIMIT: usize = 24;
+
+// Mark only keys outside the inline windows. Lazy grids can cover millions
+// of empty pages, so count notes by occupied axis pairs instead.
+fn overflow_notes(keys: &mut Vec<CellRef>, layout: &Layout) {
+    if keys.len() <= INLINE_LIMIT {
+        keys.clear();
+        return;
+    }
+    let mut extra = std::collections::HashSet::new();
+    let mut inline = std::collections::HashSet::new();
+    let mut consider = |key, index| {
+        if index >= INLINE_LIMIT {
+            extra.insert(key);
+        } else {
+            inline.insert(key);
+        }
+    };
+    for span in &layout.pages {
+        let start = keys.partition_point(|k| k.row < span.rows.0);
+        for (index, &key) in keys[start..]
+            .iter()
+            .take_while(|k| k.row <= span.rows.1)
+            .filter(|k| span.cols.0 <= k.col && k.col <= span.cols.1)
+            .enumerate()
+        {
+            consider(key, index);
+        }
+    }
+    for grid in &layout.grids {
+        let mut counts = std::collections::HashMap::new();
+        let locate = |spans: &[(u32, u32)], value| {
+            let i = spans.partition_point(|&(_, end)| end < value);
+            spans.get(i).filter(|span| span.0 <= value).map(|_| i)
+        };
+        for &key in keys.iter() {
+            if let (Some(row), Some(col)) = (locate(&grid.rows, key.row), locate(&grid.cols, key.col)) {
+                let i = counts.entry((row, col)).or_insert(0);
+                consider(key, *i);
+                *i += 1;
+            }
+        }
+    }
+    keys.retain(|k| extra.contains(k) && !inline.contains(k));
+}
 
 // Keep the page boundaries and text runs, not the drawing lists. Previews,
 // native streaming and PDF can then address a single summary page directly.
@@ -17,8 +62,10 @@ enum Line {
 }
 
 impl Summary {
-    pub(super) fn plan(sheet: &Sheet, setup: &PageSetup, (pw, ph): (f32, f32)) -> Self {
-        if setup.print_comments != 1 || (sheet.notes.is_empty() && sheet.threads.is_empty()) {
+    pub(super) fn plan(sheet: &Sheet, layout: &Layout) -> Self {
+        let setup = layout.setup();
+        let (pw, ph) = layout.page_size;
+        if !matches!(setup.print_comments, 1 | 2) || (sheet.notes.is_empty() && sheet.threads.is_empty()) {
             return Self::default();
         }
         let areas = setup.print_areas();
@@ -39,6 +86,9 @@ impl Summary {
             .collect();
         keys.sort_unstable();
         keys.dedup();
+        if setup.print_comments == 2 {
+            overflow_notes(&mut keys, layout);
+        }
         let (ml, mr, mt, mb) = margins_pt(setup);
         let width = (pw - ml - mr).max(80.) - 16.;
         let start_y = ph - mt - 40.;

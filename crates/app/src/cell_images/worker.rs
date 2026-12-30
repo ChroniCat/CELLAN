@@ -1176,12 +1176,12 @@ pub(crate) fn spawn_export_run_job(
                     if orig_is_png {
                         Ok(raw)
                     } else {
-                        image::load_from_memory(&raw)
+                        super::decode_image_for_transcode(&raw,None)
                             .context("解码原图失败")
                             .and_then(|img| encode_dynamic_image(&img, false, 90).map(|(b, _)| b))
                     }
                 }
-                ExportFormat::Jpeg => image::load_from_memory(&raw)
+                ExportFormat::Jpeg => super::decode_image_for_transcode(&raw,None)
                     .context("解码原图失败")
                     .and_then(|img| {
                         encode_dynamic_image(&img, true, opts.jpeg_quality).map(|(b, _)| b)

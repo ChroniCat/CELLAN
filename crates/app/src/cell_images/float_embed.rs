@@ -233,3 +233,7 @@ fn tilt(img: &DynamicImage, size: (u32, u32), origin: &PictureOrigin) -> RgbaIma
         Rgba([channel(0), channel(1), channel(2), alpha.round().min(255.0) as u8])
     })
 }
+
+
+#[cfg(test)]
+mod m5p2c_q;

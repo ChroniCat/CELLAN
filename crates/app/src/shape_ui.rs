@@ -906,6 +906,11 @@ pub(crate) fn draw_shape_studio_panel(
                                             .strong()
                                             .color(pal.text_weak),
                                     );
+                                    let (min_w, min_h) = if tb.kind.is_line_like() {
+                                        (0., 0.)
+                                    } else {
+                                        (16., 12.)
+                                    };
                                     let mut w = size_px.0 as f64;
                                     let mut h = size_px.1 as f64;
                                     let mut size_changed = false;
@@ -913,22 +918,22 @@ pub(crate) fn draw_shape_studio_panel(
                                         ui.label(
                                             egui::RichText::new(pick("宽", "W")).size(12.0).weak(),
                                         );
-                                        if ui_kit::spin(ui, &mut w, 16.0, 2400.0, 1.0, 74.0) {
+                                        if ui_kit::spin(ui, &mut w, min_w, 2400.0, 1.0, 74.0) {
                                             if tb.lock_aspect && size_px.0 > 1.0 {
                                                 h = (w * f64::from(size_px.1)
                                                     / f64::from(size_px.0))
-                                                .clamp(12.0, 2400.0);
+                                                .clamp(min_h, 2400.0);
                                             }
                                             size_changed = true;
                                         }
                                         ui.label(
                                             egui::RichText::new(pick("高", "H")).size(12.0).weak(),
                                         );
-                                        if ui_kit::spin(ui, &mut h, 12.0, 2400.0, 1.0, 74.0) {
+                                        if ui_kit::spin(ui, &mut h, min_h, 2400.0, 1.0, 74.0) {
                                             if tb.lock_aspect && size_px.1 > 1.0 {
                                                 w = (h * f64::from(size_px.0)
                                                     / f64::from(size_px.1))
-                                                .clamp(16.0, 2400.0);
+                                                .clamp(min_w, 2400.0);
                                             }
                                             size_changed = true;
                                         }

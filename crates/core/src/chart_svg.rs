@@ -74,8 +74,13 @@ fn dash_attr(d: LineDash) -> &'static str {
 pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem) -> String {
     let chart_cow = chart.effective_for_display();
     let chart = chart_cow.as_ref();
-    let w = width.max(240.0);
-    let h = height.max(180.0);
+    let (width, height) = if width.is_finite() && height.is_finite() && width > 0. && height > 0. {
+        (width.max(1.), height.max(1.))
+    } else {
+        (240., 180.)
+    };
+    let factor = (240.0 / width).max(180.0 / height).max(1.);
+    let (w, h) = (width * factor, height * factor);
     let mut th = theme_spec(chart.style.theme);
     crate::chart_engine::apply_custom_style_to_theme(&mut th, &chart.style);
     let font_scale = chart.style.effective_font_scale();
@@ -83,7 +88,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
     let _ = writeln!(
         out,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" \
+         <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" \
          style=\"font-family: 'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', sans-serif;\">"
     );
     let border_w = chart.style.effective_border_width_px();
@@ -686,7 +691,9 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
             for (i, b) in boxes.iter().enumerate() {
                 let cx = px0 + (i as f32 + 0.5) * slot;
                 let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
-                let col = hex(th.palette[i % th.palette.len()]);
+                let col = hex(b
+                    .series_index
+                    .map_or(th.palette[i % th.palette.len()], |si| series_rgb(chart, si)));
                 let y_lo = y_of(b.whisker_lo);
                 let y_hi = y_of(b.whisker_hi);
                 let y_q1 = y_of(b.q1);
@@ -808,25 +815,29 @@ fn draw_cartesian_grid_svg(
                 hex(th.grid)
             );
         }
-        let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
+        if !y_ax.hidden {
+            let lbl = format_chart_number(t, &y_ax.num_fmt, sys);
+            let _ = writeln!(
+                out,
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{}\">{}</text>",
+                px0 - 6.0,
+                y + 3.5,
+                hex(th.muted_fg),
+                crate::xml_text::text(&lbl)
+            );
+        }
+    }
+    if !chart.effective_x_axis().hidden {
         let _ = writeln!(
             out,
-            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{}\">{}</text>",
-            px0 - 6.0,
-            y + 3.5,
-            hex(th.muted_fg),
-            crate::xml_text::text(&lbl)
+            "<line x1=\"{px0:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
+            py0 + ph,
+            px0 + pw,
+            py0 + ph,
+            hex(th.axis_line)
         );
     }
-    let _ = writeln!(
-        out,
-        "<line x1=\"{px0:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1.2\"/>",
-        py0 + ph,
-        px0 + pw,
-        py0 + ph,
-        hex(th.axis_line)
-    );
-    if !y_ax.title.is_empty() {
+    if !y_ax.hidden && !y_ax.title.is_empty() {
         let _ = writeln!(
             out,
             "<text x=\"14\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{}\" transform=\"rotate(-90 14 {:.1})\">{}</text>",
@@ -837,7 +848,7 @@ fn draw_cartesian_grid_svg(
         );
     }
     let x_ax = chart.effective_x_axis();
-    if !x_ax.title.is_empty() {
+    if !x_ax.hidden && !x_ax.title.is_empty() {
         let _ = writeln!(
             out,
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\" fill=\"{}\">{}</text>",
@@ -871,7 +882,7 @@ fn render_cartesian_svg(
         .max(1);
 
     let (dmin, dmax) = if chart.kind.is_percent_stacked() {
-        (0.0, 1.0)
+        crate::chart_engine::percent_stack_bounds(&vis)
     } else if chart.kind.is_stacked() {
         let mut lo = 0.0f64;
         let mut hi = 0.0f64;
@@ -937,19 +948,23 @@ fn render_cartesian_svg(
         );
         for &t in &sc1.ticks {
             let x = px0 + pw * sc1.norm(t);
-            let _ = writeln!(
-                out,
-                "<line x1=\"{x:.1}\" y1=\"{py0:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
-                py0 + ph,
-                hex(th.grid)
-            );
-            let _ = writeln!(
-                out,
-                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
-                py0 + ph + 14.0,
-                hex(th.muted_fg),
-                crate::xml_text::text(&format_chart_number(t, &y_ax_eff.num_fmt, sys))
-            );
+            if y_ax_eff.show_major_grid {
+                let _ = writeln!(
+                    out,
+                    "<line x1=\"{x:.1}\" y1=\"{py0:.1}\" x2=\"{x:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
+                    py0 + ph,
+                    hex(th.grid)
+                );
+            }
+            if !y_ax_eff.hidden {
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
+                    py0 + ph + 14.0,
+                    hex(th.muted_fg),
+                    crate::xml_text::text(&format_chart_number(t, &y_ax_eff.num_fmt, sys))
+                );
+            }
         }
         let row_slot = ph / n as f32;
         let zero_x = px0 + pw * sc1.zero_norm();
@@ -1062,21 +1077,23 @@ fn render_cartesian_svg(
                 }
             }
         }
-        for (i, lbl) in cats.iter().enumerate().take(n) {
-            let y = py0 + (i as f32 + 0.5) * row_slot + 3.5;
-            let _ = writeln!(
-                out,
-                "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{}\">{}</text>",
-                px0 - 6.0,
-                hex(th.text_fg),
-                crate::xml_text::text(lbl)
-            );
+        if !chart.effective_x_axis().hidden {
+            for (i, lbl) in cats.iter().enumerate().take(n) {
+                let y = py0 + (i as f32 + 0.5) * row_slot + 3.5;
+                let _ = writeln!(
+                    out,
+                    "<text x=\"{:.1}\" y=\"{y:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{}\">{}</text>",
+                    px0 - 6.0,
+                    hex(th.text_fg),
+                    crate::xml_text::text(lbl)
+                );
+            }
         }
         return;
     }
 
     draw_cartesian_grid_svg(out, chart, &sc1, px0, py0, pw, ph, sys);
-    if chart.has_secondary_axis() {
+    if chart.has_secondary_axis() && !chart.y2_axis.hidden {
         for &t in &sc2.ticks {
             let y = py0 + ph * (1.0 - sc2.norm(t));
             let _ = writeln!(
@@ -1441,19 +1458,21 @@ fn render_cartesian_svg(
     }
 
     // X 轴分类标签
-    let step_lbl = (n / 12).max(1);
-    for (i, c) in cats.iter().enumerate().take(n) {
-        if i % step_lbl != 0 {
-            continue;
+    if !chart.effective_x_axis().hidden {
+        let step_lbl = (n / 12).max(1);
+        for (i, c) in cats.iter().enumerate().take(n) {
+            if i % step_lbl != 0 {
+                continue;
+            }
+            let x = px0 + (i as f32 + 0.5) * slot;
+            let _ = writeln!(
+                out,
+                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
+                py0 + ph + 15.0,
+                hex(th.text_fg),
+                crate::xml_text::text(c)
+            );
         }
-        let x = px0 + (i as f32 + 0.5) * slot;
-        let _ = writeln!(
-            out,
-            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
-            py0 + ph + 15.0,
-            hex(th.text_fg),
-            crate::xml_text::text(c)
-        );
     }
 }
 
@@ -1503,7 +1522,7 @@ fn render_scatter_bubble_svg(
     let primary = compute_axis_scale(ymin, ymax, &chart.effective_y_axis(), false, 6);
     let secondary = compute_axis_scale(y2min, y2max, &chart.y2_axis, false, 6);
     draw_cartesian_grid_svg(out, chart, &primary, px0, py0, pw, ph, sys);
-    if y2min.is_finite() {
+    if y2min.is_finite() && !chart.y2_axis.hidden {
         for &t in &secondary.ticks {
             let y = py0 + ph * (1.0 - secondary.norm(t));
             let _ = writeln!(out, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"{}\">{}</text>",
@@ -1511,15 +1530,17 @@ fn render_scatter_bubble_svg(
                 crate::xml_text::text(&format_chart_number(t, &chart.y2_axis.num_fmt, sys)));
         }
     }
-    for &tx in &xsc.ticks {
-        let x = px0 + pw * xsc.norm(tx);
-        let _ = writeln!(
-            out,
-            "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
-            py0 + ph + 15.0,
-            hex(th.muted_fg),
-            crate::xml_text::text(&format_chart_number(tx, &chart.effective_x_axis().num_fmt, sys))
-        );
+    if !chart.effective_x_axis().hidden {
+        for &tx in &xsc.ticks {
+            let x = px0 + pw * xsc.norm(tx);
+            let _ = writeln!(
+                out,
+                "<text x=\"{x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"10\" fill=\"{}\">{}</text>",
+                py0 + ph + 15.0,
+                hex(th.muted_fg),
+                crate::xml_text::text(&format_chart_number(tx, &chart.effective_x_axis().num_fmt, sys))
+            );
+        }
     }
     let is_bubble = chart.kind == ChartKind::Bubble;
     let caps = chart_label_capabilities(chart);
@@ -1534,13 +1555,36 @@ fn render_scatter_bubble_svg(
         let ser_name = svg_ser_name(s, si);
         let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
         let lbl_stride = (s.vals.len() / 32).max(1);
-        let dedupe_px = s.vals.len() > 2_000;
-        let mut seen_px: std::collections::HashSet<(i32, i32)> = if dedupe_px {
-            std::collections::HashSet::with_capacity(2048)
-        } else {
-            std::collections::HashSet::new()
-        };
-        let cell_px = if s.vals.len() > 10_000 { 4.0_f32 } else { 2.0_f32 };
+        let dedupe_px = (2_001..=4096).contains(&s.vals.len());
+        let mut seen_px = std::collections::HashSet::new();
+        let mut selected = std::collections::HashSet::new();
+        if s.vals.len() > 4096 {
+            // Pick one stable representative per tile, reserving space for all four extremes.
+            const SIDE: usize = 63;
+            let mut chosen = vec![None::<(f64, f64, usize)>; SIDE * SIDE];
+            let mut extrema = [None::<(f64, f64, usize)>; 4];
+            let bucket = |v: f32| ((v * SIDE as f32) as usize).min(SIDE - 1);
+            for (i, &y) in s.vals.iter().enumerate() {
+                let x = s.scatter_x(i);
+                if !xsc.contains(x) || !ysc.contains(y) {
+                    continue;
+                }
+                let key = bucket(xsc.norm(x)) + SIDE * bucket(ysc.norm(y));
+                let candidate = (x, y, i);
+                if chosen[key].is_none_or(|pt| candidate < pt) {
+                    chosen[key] = Some(candidate);
+                }
+                for (slot, value) in extrema
+                    .iter_mut()
+                    .zip([(x, y, i), (-x, y, i), (y, x, i), (-y, x, i)])
+                {
+                    if slot.is_none_or(|pt| value < pt) {
+                        *slot = Some(value);
+                    }
+                }
+            }
+            selected.extend(chosen.into_iter().chain(extrema).flatten().map(|(_, _, i)| i));
+        }
         for (i, &y) in s.vals.iter().enumerate() {
             let x = s.scatter_x(i);
             if !xsc.contains(x) || !ysc.contains(y) {
@@ -1549,12 +1593,11 @@ fn render_scatter_bubble_svg(
             if !s.trendlines.is_empty() { raw.push((x,y)); }
             let cx = px0 + pw * xsc.norm(x);
             let cy = py0 + ph * (1.0 - ysc.norm(y));
-            if dedupe_px {
-                if seen_px.len() >= 4_096
-                    || !seen_px.insert(((cx / cell_px).round() as i32, (cy / cell_px).round() as i32))
-                {
-                    continue;
-                }
+            if !selected.is_empty() && !selected.contains(&i) {
+                continue;
+            }
+            if dedupe_px && !seen_px.insert(((cx / 2.0).round() as i32, (cy / 2.0).round() as i32)) {
+                continue;
             }
             let r = if is_bubble {
                 let sz = s.sizes.get(i).copied().unwrap_or(10.0).max(0.1);
@@ -1832,12 +1875,7 @@ fn render_radar_svg(
         return;
     }
     let th = theme_spec(chart.style.theme);
-    let max_v = vis
-        .iter()
-        .flat_map(|(_, s)| s.vals.iter().copied())
-        .filter(|v| v.is_finite())
-        .fold(0.0f64, f64::max)
-        .max(1e-9);
+    let (lo, hi) = crate::chart_engine::radar_bounds(vis);
     let cx = px0 + pw * 0.5;
     let cy = py0 + ph * 0.5;
     let rad = pw.min(ph) * 0.36;
@@ -1889,7 +1927,7 @@ fn render_radar_svg(
         for (k, v) in outline.points.iter().enumerate() {
             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / n as f32;
             pts.push(v.map(|v| {
-                let frac = (v / max_v).clamp(0.0, 1.0) as f32;
+                let frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
                 (cx + rad * frac * a.cos(), cy + rad * frac * a.sin())
             }));
             if has_lbl
@@ -2008,3 +2046,6 @@ mod perf_svg_tests {
         assert!(svg_bw.len() < 50_000, "deduped boxwhisker SVG too large: {}", svg_bw.len());
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

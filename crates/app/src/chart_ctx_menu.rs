@@ -1989,8 +1989,8 @@ fn draw_submenu_elements(
         }
     }
     if trendline_capable_kind(ch.kind) {
-        let mut has_tl = ch.series.iter().any(|s| !s.trendlines.is_empty());
-        if ui_kit::checkbox(ui, &mut has_tl, pick("趋势线", "Trendline")).changed() {
+        let mut has_tl = ch.series.first().is_some_and(|s| !s.trendlines.is_empty());
+        if ui_kit::checkbox(ui, &mut has_tl, pick("首系列趋势线", "First series trendline")).changed() {
             *action = Some(ChartCtxAction::ToggleTrendline);
             *keep_open = true;
         }

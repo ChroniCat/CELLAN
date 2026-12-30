@@ -365,7 +365,7 @@ fn hit_test_picture_drag(
     }
     for (i, pic) in pictures.iter().enumerate().rev() {
         let r = view.picture_box(pic);
-        if r.contains(pos) {
+        if view.picture_contains(pic, pos) {
             return Some(PictureDragHit {
                 idx: i,
                 mode: 0,
@@ -544,14 +544,24 @@ impl SheetApp {
             tb_rects.push((i, r));
             // 外接扩展区裁剪：容许旋转、阴影、外探标注尖端与线条箭头完整显示而不被轴对齐框截断
             let expand_pad = (r.width().hypot(r.height()) * 0.5 + 48.0).max(48.0);
-            if !r.expand(expand_pad).intersects(grid_body_clip) {
+            if !r
+                .expand(expand_pad)
+                .union(crate::shape_geometry::shape_hit_aabb(r, tb))
+                .intersects(grid_body_clip)
+            {
                 continue;
             }
             crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.object_zoom(), canvas_pal.info_fg);
 
             let text = tb.shown_text(&self.wb, self.sheet_idx);
             if !text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
-                let text_clip = r.expand(if tb.rot_deg.abs() > 0.5 { 24.0 } else { 0.0 }).intersect(grid_body_clip);
+                let angle = tb.rot_deg.to_radians();
+                let rot = egui::emath::Rot2::from_angle(angle);
+                let rotate = |p: egui::Pos2| r.center() + rot * (p - r.center());
+                let text_clip = Rect::from_points(
+                    &[r.left_top(), r.left_bottom(), r.right_top(), r.right_bottom()].map(rotate),
+                )
+                .intersect(grid_body_clip);
                 let tpt = painter.with_clip_rect(text_clip);
                 let fs = (tb.size * 4.0 / 3.0 * view.object_zoom()).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
@@ -595,7 +605,9 @@ impl SheetApp {
                     2 => (r.bottom() - pad_y - galley.size().y).max(r.top() + pad_y),
                     _ => r.top() + pad_y,
                 };
-                tpt.galley(egui::pos2(gx0, gy0), galley, col);
+                tpt.add(
+                    egui::epaint::TextShape::new(rotate(egui::pos2(gx0, gy0)), galley, col).with_angle(angle),
+                );
             }
             if dumping {
                 dump.push(format!(
@@ -915,8 +927,13 @@ impl SheetApp {
                     );
                 }
                 ImgTexState::Failed => {
+                    let placeholder = if data.is_none() && part.is_empty() {
+                        pic_box_for(app.wb.sheet(app.sheet_idx), pic_idx).unwrap_or(rect)
+                    } else {
+                        rect
+                    };
                     p2.rect_stroke(
-                        rect,
+                        placeholder,
                         0.0,
                         Stroke::new(1.0_f32, grid_pal.canvas_ui_palette().err_fg),
                         egui::StrokeKind::Inside,
@@ -1117,7 +1134,8 @@ impl SheetApp {
                                 cx -= w + 4.0;
                             }
                             for (pr, txt, active, target) in pills {
-                                let hovered = ptr_pos.is_some_and(|p| pr.contains(p));
+                                let hovered = hovered_object == Some((true, ci))
+                                    && ptr_pos.is_some_and(|p| pr.contains(p));
                                 let bg = if active {
                                     pal.accent_tint
                                 } else if hovered {
@@ -1160,7 +1178,13 @@ impl SheetApp {
                                 if hovered {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                if !readonly && click_pos.is_some_and(|p| pr.contains(p)) {
+                                if !readonly
+                                    && click_pos.is_some_and(|p| {
+                                        pr.contains(p)
+                                            && view.top_object(self.wb.sheet(self.sheet_idx), p)
+                                                == Some((true, ci))
+                                    })
+                                {
                                     chart_ui_consumed = true;
                                     pending_pivot_chart_filter = Some((pid, target, egui::pos2(pr.left(), pr.bottom() + 2.0)));
                                 }
@@ -1783,7 +1807,13 @@ impl SheetApp {
                         &tb_rects,
                         self.interaction.selected_shape(),
                         start_pos,
-                    ) {
+                    )
+                    .filter(|hit| {
+                        matches!(hit, TextboxDragHit::Handle { .. })
+                            || view
+                                .top_object(self.wb.sheet(self.sheet_idx), start_pos)
+                                .is_none()
+                    }) {
                         match hit {
                             // 2b) 优先命中主选中形状的交互手柄（黄色变形点 / 线条端点 / 旋转柄 / 8 向旋转缩放柄）
                             TextboxDragHit::Handle {
@@ -3567,3 +3597,6 @@ mod tests {
         assert!((mhv.vertices[0].uv.x - 0.85).abs() < 1e-5 && (mhv.vertices[0].uv.y - 0.95).abs() < 1e-5);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

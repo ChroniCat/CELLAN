@@ -669,12 +669,14 @@ impl SheetApp {
                     let span_rect = if st.halign == 4 {
                         let sh = self.wb.sheet(self.sheet_idx);
                         let mut end_x = rect.max.x;
-                        let col_limit = (c + 32).min(16_383);
+                        let col_limit = 16_383;
                         for nc in (c + 1)..=col_limit {
                             let blank = sh.get(r, nc).is_none_or(|x| x.is_blank());
                             let nst = self.wb.styles.get(sh.style_of(r, nc));
                             if blank && nst.halign == 4 {
-                                end_x += sh.cols.size(nc) * self.doc.view.zoom * self.interaction.paint_scale;
+                                if !sh.hidden_cols.contains(&nc) {
+                                    end_x += sh.cols.size(nc) * self.doc.view.zoom * self.interaction.paint_scale;
+                                }
                             } else {
                                 break;
                             }

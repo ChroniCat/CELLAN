@@ -351,13 +351,10 @@ impl AxisScale {
 
     /// 将数值映射为归一化坐标 `[0.0, 1.0]`（0 = 起点/底部，1 = 终点/顶部；考虑对数轴与反转轴）
     pub fn norm(&self, v: f64) -> f32 {
-        let raw = if let Some(base) = self.log_base {
-            let lb = base.ln().max(1e-9);
-            let lo = self.min.max(1e-12).ln() / lb;
-            let hi = self.max.max(self.min * base).ln() / lb;
-            let span = (hi - lo).max(1e-12);
-            let lv = v.max(1e-12).ln() / lb;
-            ((lv - lo) / span).clamp(0.0, 1.0)
+        let raw = if self.log_base.is_some() {
+            let lo = self.min.ln();
+            let hi = self.max.ln();
+            ((v.max(self.min).ln() - lo) / (hi - lo).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0)
         } else {
             let span = (self.max - self.min).max(1e-12);
             ((v - self.min) / span).clamp(0.0, 1.0)
@@ -427,6 +424,33 @@ pub fn compute_axis_scale(
     )
 }
 
+pub fn radar_bounds(vis: &[(usize, &Series)]) -> (f64, f64) {
+    let (lo, hi) = vis
+        .iter()
+        .flat_map(|(_, s)| s.vals.iter().copied())
+        .filter(|v| v.is_finite())
+        .fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    if hi > lo { (lo, hi) } else { (0., 1.) }
+}
+
+pub fn percent_stack_bounds(vis: &[(usize, &Series)]) -> (f64, f64) {
+    let mut negative = false;
+    let mut positive = false;
+    for (_, s) in vis.iter().filter(|(_, s)| !s.secondary) {
+        for &v in &s.vals {
+            if !v.is_finite() {
+                continue;
+            }
+            negative |= v < 0.;
+            positive |= v > 0.;
+            if negative && positive {
+                return (-1., 1.);
+            }
+        }
+    }
+    if negative { (-1., 0.) } else { (0., 1.) }
+}
+
 /// 可显式控制顶部留白比例 `top_headroom`（例如百分比堆积图传 `0.0`，常规数值轴传 `0.11`）的刻度计算函数。
 pub fn compute_axis_scale_with_headroom(
     data_min: f64,
@@ -436,19 +460,42 @@ pub fn compute_axis_scale_with_headroom(
     target_ticks: usize,
     top_headroom: f64,
 ) -> AxisScale {
-    if let Some(base) = cfg.log_base.filter(|b| *b > 1.0) {
-        let pos_min = cfg.min.unwrap_or(data_min).max(1e-6);
-        let pos_max = cfg.max.unwrap_or(data_max).max(pos_min * base);
-        let lb = base.ln();
-        let e0 = (pos_min.ln() / lb).floor() as i32;
-        let e1 = (pos_max.ln() / lb).ceil().max((e0 + 1) as f64) as i32;
-        let mut ticks = Vec::new();
-        for e in e0..=e1.min(e0 + 12) {
-            ticks.push(base.powi(e));
+    if let Some(base) = cfg.log_base.filter(|b| b.is_finite() && *b > 1.0) {
+        // Limit labels, not the data domain. Explicit limits need not be powers of the base.
+        let positive = |v: &f64| v.is_finite() && *v > 0.0;
+        let top = cfg.max.filter(positive).unwrap_or(data_max);
+        let bottom = cfg
+            .min
+            .filter(positive)
+            .or_else(|| Some(data_min).filter(positive))
+            .unwrap_or_else(|| 1e-6_f64.min(top / base).max(f64::from_bits(1)));
+        let top = if top.is_finite() && top > bottom {
+            top
+        } else {
+            (bottom * base).min(f64::MAX)
+        };
+        let e0 = bottom.log(base).floor();
+        let e1 = top.log(base).ceil();
+        let min = cfg
+            .min
+            .filter(positive)
+            .unwrap_or_else(|| base.powf(e0).min(bottom).max(f64::from_bits(1)));
+        let max = cfg
+            .max
+            .filter(|v| positive(v) && *v > min)
+            .unwrap_or_else(|| base.powf(e1).max(top).min(f64::MAX));
+        let stride = ((e1 - e0) / 12.0).ceil().max(1.0);
+        let mut ticks = (0..=12)
+            .map(|i| base.powf((e0 + stride * i as f64).min(e1)))
+            .filter(|&x| x >= min && x <= max)
+            .collect::<Vec<_>>();
+        ticks.dedup();
+        if ticks.len() < 2 {
+            ticks = vec![min, max];
         }
         return AxisScale {
-            min: base.powi(e0),
-            max: base.powi(e1.min(e0 + 12)),
+            min,
+            max,
             step: base,
             ticks,
             log_base: Some(base),
@@ -1620,13 +1667,13 @@ pub fn compute_histogram(series: &Series, explicit_bins: Option<u32>, pareto: bo
     let n = vals.len();
     let bins = if let Some(b) = explicit_bins {
         (b as usize).clamp(2, 60)
-    } else if (mx - mn).abs() < 1e-12 {
+    } else if mx == mn {
         1
     } else {
         let q1 = quantile_sorted(&vals, 0.25);
         let q3 = quantile_sorted(&vals, 0.75);
         let iqr = (q3 - q1).max(0.0);
-        let fd = if iqr > 1e-12 {
+        let fd = if iqr > 0.0 {
             let h = 2.0 * iqr / (n as f64).cbrt();
             ((mx - mn) / h).ceil() as usize
         } else {
@@ -1634,7 +1681,7 @@ pub fn compute_histogram(series: &Series, explicit_bins: Option<u32>, pareto: bo
         };
         fd.clamp(4, 24)
     };
-    let span = (mx - mn).max(1.0);
+    let span = if mx > mn { mx - mn } else { 1.0 };
     let width = span / bins as f64;
     let mut counts = vec![0usize; bins];
     for &v in &vals {
@@ -1677,6 +1724,8 @@ pub fn compute_histogram(series: &Series, explicit_bins: Option<u32>, pareto: bo
 
 #[derive(Clone, Debug)]
 pub struct BoxStats {
+    /// None for category-grouped boxes, which use the category palette.
+    pub series_index: Option<usize>,
     pub label: String,
     pub whisker_lo: f64,
     pub q1: f64,
@@ -1737,6 +1786,7 @@ pub fn compute_box_whisker(chart: &Chart) -> Vec<BoxStats> {
             }
         }
         Some(BoxStats {
+            series_index: None,
             label,
             whisker_lo: w_lo,
             q1,
@@ -1777,15 +1827,21 @@ pub fn compute_box_whisker(chart: &Chart) -> Vec<BoxStats> {
         }
     }
 
-    vis.iter()
+    chart
+        .series
+        .iter()
         .enumerate()
+        .filter(|(_, s)| !s.hidden)
         .filter_map(|(i, s)| {
             let lbl = if s.name.is_empty() {
                 format!("系列{}", i + 1)
             } else {
                 s.name.clone()
             };
-            build(lbl, s.vals.clone())
+            build(lbl, s.vals.clone()).map(|mut b| {
+                b.series_index = Some(i);
+                b
+            })
         })
         .collect()
 }
@@ -2344,20 +2400,33 @@ pub fn build_smart_chart(
             ..Series::default()
         });
     } else if switch_row_col && r2 > r1 && c2 > c1 {
-        // 按行作为系列：首列为系列名，首行为分类轴
-        let cat_ref = format!(
-            "'{q_sheet}'!${}${}:${}${}",
-            col_label(c1 + 1),
-            r1 + 1,
-            col_label(c2),
-            r1 + 1
-        );
-        let cats: Vec<String> = ((c1 + 1)..=c2).map(|c| fmt_text(r1, c)).collect();
-        for r in (r1 + 1)..=r2 {
+        let has_header = kind == ChartKind::Scatter || cell_is_num(sheet, r1, c1 + 1).is_none();
+        let cat_ref = if has_header {
+            format!(
+                "'{q_sheet}'!${}${}:${}${}",
+                col_label(c1 + 1),
+                r1 + 1,
+                col_label(c2),
+                r1 + 1
+            )
+        } else {
+            String::new()
+        };
+        let cats: Vec<String> = ((c1 + 1)..=c2)
+            .map(|c| {
+                if has_header {
+                    fmt_text(r1, c)
+                } else {
+                    (c - c1).to_string()
+                }
+            })
+            .collect();
+        let first_row = r1 + u32::from(has_header);
+        for r in first_row..=r2 {
             let name = {
                 let t = fmt_text(r, c1);
                 if t.is_empty() {
-                    format!("系列{}", r - r1)
+                    format!("系列{}", r - first_row + 1)
                 } else {
                     t
                 }
@@ -3385,3 +3454,6 @@ mod m3x_e_waterfall {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

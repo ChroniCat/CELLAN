@@ -828,6 +828,7 @@ mod win_gdi {
                 monochrome,
                 true,
                 false,
+                None,
             );
         }
     }
@@ -851,6 +852,7 @@ mod win_gdi {
         monochrome: bool,
         draw_watermarks: bool,
         only_watermarks: bool,
+        band: Option<&super::DibBand>,
     ) {
         let sx = dpi_x / 72.0;
         let sy = dpi_y / 72.0;
@@ -965,6 +967,108 @@ mod win_gdi {
                     }
                 }
 
+                let (base_text, labels) = out.texts.split_at(out.text_before_pictures.min(out.texts.len()));
+                let paint_labels = |items: &[sheetcore::print::TextOp]| {
+                    SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
+                    for t in items {
+                        if t.text.is_empty() {
+                            continue;
+                        }
+                        let gx = to_x(t.x);
+                        let gy = to_y(t.baseline);
+                        let approx_h =
+                            ((t.size.max(0.0) * sy.max(0.0)).ceil() as i32).clamp(16, GDI_MAX_FONT_HEIGHT_PX);
+                        let clip_rect = t
+                            .clip
+                            .map(|[cx, cy, cw, ch]| (to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy)));
+                        if let Some((_, ctop, _, cbot)) = clip_rect {
+                            if !band_visible(ctop.min(cbot), ctop.max(cbot), 4) {
+                                continue;
+                            }
+                        } else if t.rotation.abs() <= 0.5
+                            && !band_visible(
+                                gy.saturating_sub(approx_h.saturating_mul(2)),
+                                gy.saturating_add(approx_h),
+                                8,
+                            )
+                        {
+                            continue;
+                        }
+                        let h_px =
+                            -((t.size.max(0.0) * sy.max(0.0)).round() as i32).clamp(1, GDI_MAX_FONT_HEIGHT_PX);
+                        let esc = if t.rotation.is_finite() {
+                            (t.rotation * 10.0).round() as i32
+                        } else {
+                            0
+                        };
+                        let text_color = colorref(t.color);
+                        let wide: Vec<u16> = t.text.encode_utf16().collect();
+                        let saved = if clip_rect.is_some() { SaveDC(hdc) } else { 0 };
+                        if saved > 0
+                            && let Some((cl, ct, cr, cb)) = clip_rect
+                        {
+                            IntersectClipRect(hdc, cl, ct, cr, cb);
+                        }
+                        let font = CreateFontW(
+                            h_px,
+                            0,
+                            esc,
+                            esc,
+                            if t.bold { FW_BOLD } else { FW_NORMAL },
+                            u32::from(t.italic),
+                            // Underline, double underline, and strikethrough are already emitted as clipped
+                            // vector primitives in `out.lines` by `sheetcore::print::emit_text_with_decorations`.
+                            0,
+                            0,
+                            DEFAULT_CHARSET,
+                            OUT_TT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,
+                            font_quality,
+                            DEFAULT_PITCH | FF_SWISS,
+                            face_w.as_ptr(),
+                        );
+                        if !font.is_null() {
+                            let old_font = SelectObject(hdc, font);
+                            if is_valid_gdi_obj(old_font) {
+                                SetTextColor(hdc, text_color);
+                                // Only transform within a saved DC. The device clip has
+                                // already been set, and RestoreDC resets the next run.
+                                if saved > 0
+                                    && esc == 0
+                                    && let Some(width) = t.layout_width
+                                {
+                                    let mut extent = PointI { x: 0, y: 0 };
+                                    let budget = width * sx;
+                                    const GM_ADVANCED: i32 = 2;
+                                    if GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut extent)
+                                        != 0
+                                        && extent.x as f32 > budget
+                                        && budget > 0.0
+                                        && SetGraphicsMode(hdc, GM_ADVANCED) != 0
+                                    {
+                                        let scale = budget / extent.x as f32;
+                                        let transform = Xform {
+                                            m11: scale,
+                                            m12: 0.0,
+                                            m21: 0.0,
+                                            m22: 1.0,
+                                            dx: gx as f32 * (1.0 - scale),
+                                            dy: 0.0,
+                                        };
+                                        SetWorldTransform(hdc, &transform);
+                                    }
+                                }
+                                ext_text_out_chunked(hdc, gx, gy, h_px, esc, &wide);
+                                SelectObject(hdc, old_font);
+                            }
+                            DeleteObject(font);
+                        }
+                        if saved > 0 {
+                            RestoreDC(hdc, saved);
+                        }
+                    }
+                };
+                paint_labels(base_text);
                 // 4. 嵌入图片（PNG 全色型/JPEG/BMP/GIF → 裁剪/翻转/旋转 → 32 位 BGRA DIB → HALFTONE StretchDIBits）
                 SetStretchBltMode(hdc, HALFTONE);
                 for (idx, (x, y, w, h, _name, bytes, _ext)) in out.images.iter().enumerate() {
@@ -986,7 +1090,13 @@ mod win_gdi {
                     if (360.0 - rot).abs() <= 0.5 {
                         rot_quarter = 0;
                     }
-                    let (rx, ry, rw, rh) = if near_ortho && (rot_quarter == 1 || rot_quarter == 3) {
+                    let arbitrary = band.is_some() && !near_ortho && rot.is_finite();
+                    let (rx, ry, rw, rh) = if arbitrary {
+                        let (sin, cos) = rot.to_radians().sin_cos();
+                        let rw = w * cos.abs() + h * sin.abs();
+                        let rh = h * cos.abs() + w * sin.abs();
+                        (*x + (*w - rw) * 0.5, *y + (*h - rh) * 0.5, rw, rh)
+                    } else if near_ortho && (rot_quarter == 1 || rot_quarter == 3) {
                         let cx = *x + *w * 0.5;
                         let cy = *y + *h * 0.5;
                         (cx - *h * 0.5, cy - *w * 0.5, *h, *w)
@@ -1037,27 +1147,104 @@ mod win_gdi {
                         if iw == 0 || ih == 0 {
                             continue;
                         }
+                        let needs_alpha = arbitrary || rgba.pixels().any(|p| p[3] != 255);
+                        let (dx, dy, dw, dh, iw, ih, bgra) = if needs_alpha
+                            && let (Some(band), Some(width), Some(height)) = (band, band_w_px, band_h_px)
+                        {
+                            let left = dx.max(0);
+                            let top = dy.max(0);
+                            let right = dx.saturating_add(dw).min(width);
+                            let bottom = dy.saturating_add(dh).min(height);
+                            if right <= left || bottom <= top {
+                                continue;
+                            }
+                            // DIB is owned by this render pass. Flush queued GDI commands before
+                            // reading its pixels. Release this read before writing back with GDI.
+                            if GdiFlush() == 0 {
+                                continue;
+                            }
+                            let backing = band.bytes(height as u32);
+                            let stride = band.width as usize * 4;
+                            let ow = right - left;
+                            let oh = bottom - top;
+                            let Some(total) = (ow as usize)
+                                .checked_mul(oh as usize)
+                                .and_then(|n| n.checked_mul(4))
+                            else {
+                                continue;
+                            };
+                            let mut result = Vec::new();
+                            if result.try_reserve_exact(total).is_err() {
+                                continue;
+                            }
+                            let (sin, cos) = rot.to_radians().sin_cos();
+                            for ty in top..bottom {
+                                let v = ((ty - dy) as f32 + 0.5) / dh as f32;
+                                for tx in left..right {
+                                    let u = ((tx - dx) as f32 + 0.5) / dw as f32;
+                                    let off = ty as usize * stride + tx as usize * 4;
+                                    let bg = &backing[off..off + 4];
+                                    let (u, v) = if arbitrary {
+                                        let (xx, yy) = ((u - 0.5) * rw, (v - 0.5) * rh);
+                                        ((cos * xx + sin * yy) / w + 0.5, (cos * yy - sin * xx) / h + 0.5)
+                                    } else {
+                                        (u, v)
+                                    };
+                                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                                        result.extend_from_slice(bg);
+                                        continue;
+                                    }
+                                    let sx = u * iw as f32 - 0.5;
+                                    let sy = v * ih as f32 - 0.5;
+                                    let (x0, y0) = (sx.floor(), sy.floor());
+                                    let (fx, fy) = (sx - x0, sy - y0);
+                                    let mut color = [0f32; 3];
+                                    let mut alpha = 0.;
+                                    for (ox, wx) in [(0., 1. - fx), (1., fx)] {
+                                        for (oy, wy) in [(0., 1. - fy), (1., fy)] {
+                                            let p = rgba.get_pixel(
+                                                ((x0 + ox) as u32).min(iw - 1),
+                                                ((y0 + oy) as u32).min(ih - 1),
+                                            );
+                                            let a = wx * wy * p[3] as f32 / 255.;
+                                            alpha += a;
+                                            let pixel = device_rgb([p[0], p[1], p[2]]);
+                                            for k in 0..3 {
+                                                color[k] += pixel[2 - k] as f32 * a;
+                                            }
+                                        }
+                                    }
+                                    for k in 0..3 {
+                                        result.push((color[k] + bg[k] as f32 * (1. - alpha)).round() as u8);
+                                    }
+                                    result.push(255);
+                                }
+                            }
+                            (left, top, ow, oh, ow as u32, oh as u32, result)
+                        } else {
+                            let Some(bgra_len) = (iw as usize)
+                                .checked_mul(ih as usize)
+                                .and_then(|n| n.checked_mul(4))
+                            else {
+                                continue;
+                            };
+                            let mut bgra = Vec::new();
+                            if bgra.try_reserve_exact(bgra_len).is_err() {
+                                continue;
+                            }
+                            for p in rgba.pixels() {
+                                let a = p[3] as f32 / 255.0;
+                                let [r, g, b] = device_rgb(blend_over_bg([p[0], p[1], p[2]], a, bg_rgb));
+                                bgra.extend_from_slice(&[b, g, r, 255]);
+                            }
+                            (dx, dy, dw, dh, iw, ih, bgra)
+                        };
                         let (Ok(iw_i32), Ok(ih_i32)) = (i32::try_from(iw), i32::try_from(ih)) else {
                             continue;
                         };
                         let Some(neg_ih_i32) = ih_i32.checked_neg() else {
                             continue;
                         };
-                        let Some(bgra_len) = (iw as usize)
-                            .checked_mul(ih as usize)
-                            .and_then(|n| n.checked_mul(4))
-                        else {
-                            continue;
-                        };
-                        let mut bgra = Vec::new();
-                        if bgra.try_reserve_exact(bgra_len).is_err() {
-                            continue;
-                        }
-                        for p in rgba.pixels() {
-                            let a = p[3] as f32 / 255.0;
-                            let [r, g, b] = device_rgb(blend_over_bg([p[0], p[1], p[2]], a, bg_rgb));
-                            bgra.extend_from_slice(&[b, g, r, 255]);
-                        }
                         let bmi = BitmapInfo {
                             bmi_header: BitmapInfoHeader {
                                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -1187,96 +1374,7 @@ mod win_gdi {
                     }
                 }
 
-                // 8. 硬件矢量文字（含精准裁剪、旋转角度、粗体/斜体/单双下划线/删除线）
-                SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
-                for t in &out.texts {
-                    if t.text.is_empty() {
-                        continue;
-                    }
-                    let gx = to_x(t.x);
-                    let gy = to_y(t.baseline);
-                    let approx_h =
-                        ((t.size.max(0.0) * sy.max(0.0)).ceil() as i32).clamp(16, GDI_MAX_FONT_HEIGHT_PX);
-                    let clip_rect = t
-                        .clip
-                        .map(|[cx, cy, cw, ch]| (to_x(cx), to_y(cy + ch), to_x(cx + cw), to_y(cy)));
-                    if let Some((_, ctop, _, cbot)) = clip_rect {
-                        if !band_visible(ctop.min(cbot), ctop.max(cbot), 4) {
-                            continue;
-                        }
-                    } else if t.rotation.abs() <= 0.5
-                        && !band_visible(
-                            gy.saturating_sub(approx_h.saturating_mul(2)),
-                            gy.saturating_add(approx_h),
-                            8,
-                        )
-                    {
-                        continue;
-                    }
-                    let h_px = -((t.size.max(0.0) * sy.max(0.0)).round() as i32)
-                        .clamp(1, GDI_MAX_FONT_HEIGHT_PX);
-                    let esc = if t.rotation.is_finite() {
-                        (t.rotation * 10.0).round() as i32
-                    } else {
-                        0
-                    };
-                    let text_color = colorref(t.color);
-                    let wide: Vec<u16> = t.text.encode_utf16().collect();
-                    let saved = if clip_rect.is_some() { SaveDC(hdc) } else { 0 };
-                    if saved > 0
-                        && let Some((cl, ct, cr, cb)) = clip_rect
-                    {
-                        IntersectClipRect(hdc, cl, ct, cr, cb);
-                    }
-                    let font = CreateFontW(
-                        h_px,
-                        0,
-                        esc,
-                        esc,
-                        if t.bold { FW_BOLD } else { FW_NORMAL },
-                        u32::from(t.italic),
-                        // Underline, double underline, and strikethrough are already emitted as clipped
-                        // vector primitives in `out.lines` by `sheetcore::print::emit_text_with_decorations`.
-                        0,
-                        0,
-                        DEFAULT_CHARSET,
-                        OUT_TT_PRECIS,
-                        CLIP_DEFAULT_PRECIS,
-                        font_quality,
-                        DEFAULT_PITCH | FF_SWISS,
-                        face_w.as_ptr(),
-                    );
-                    if !font.is_null() {
-                        let old_font = SelectObject(hdc, font);
-                        if is_valid_gdi_obj(old_font) {
-                            SetTextColor(hdc, text_color);
-                            // Only transform within a saved DC. The device clip has
-                            // already been set, and RestoreDC resets the next run.
-                            if saved > 0 && esc == 0 && let Some(width) = t.layout_width {
-                                let mut extent = PointI { x: 0, y: 0 };
-                                let budget = width * sx;
-                                const GM_ADVANCED: i32 = 2;
-                                if GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut extent) != 0
-                                    && extent.x as f32 > budget && budget > 0.0
-                                    && SetGraphicsMode(hdc, GM_ADVANCED) != 0
-                                {
-                                    let scale = budget / extent.x as f32;
-                                    let transform = Xform {
-                                        m11: scale, m12: 0.0, m21: 0.0, m22: 1.0,
-                                        dx: gx as f32 * (1.0 - scale), dy: 0.0,
-                                    };
-                                    SetWorldTransform(hdc, &transform);
-                                }
-                            }
-                            ext_text_out_chunked(hdc, gx, gy, h_px, esc, &wide);
-                            SelectObject(hdc, old_font);
-                        }
-                        DeleteObject(font);
-                    }
-                    if saved > 0 {
-                        RestoreDC(hdc, saved);
-                    }
-                }
+                paint_labels(labels);
             }
 
             // 9. 原生矢量水印（`emit_watermarks` 已把 `(wm.x, wm.y)` 换算为旋转后左基线原点，用 TA_LEFT 对齐 PDF）
@@ -1837,6 +1935,7 @@ fn rasterize_out_banded_raw(
                         monochrome,
                         false,
                         false,
+                        Some(black),
                     );
                     win_gdi::render_out_to_hdc_ex(
                         white_band.hdc,
@@ -1854,6 +1953,7 @@ fn rasterize_out_banded_raw(
                         monochrome,
                         false,
                         false,
+                        Some(&white_band),
                     );
                     win_gdi::GdiFlush();
                 }
@@ -1887,6 +1987,7 @@ fn rasterize_out_banded_raw(
                             monochrome,
                             true,
                             true,
+                            None,
                         );
                         win_gdi::render_out_to_hdc_ex(
                             white_band.hdc,
@@ -1904,6 +2005,7 @@ fn rasterize_out_banded_raw(
                             monochrome,
                             true,
                             true,
+                            None,
                         );
                         win_gdi::GdiFlush();
                     }
@@ -1935,6 +2037,7 @@ fn rasterize_out_banded_raw(
                         monochrome,
                         true,
                         false,
+                        Some(&white_band),
                     );
                     win_gdi::GdiFlush();
                 }

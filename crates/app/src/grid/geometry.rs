@@ -1644,6 +1644,17 @@ impl<'a> GridViewport<'a> {
         tb.to = to;
     }
 
+    /// Invert the same center rotation that is applied to the image mesh.
+    pub(super) fn picture_contains(&self, pic: &sheetcore::pic::Picture, pos: Pos2) -> bool {
+        if pic.data.is_none() && pic.part.is_empty() {
+            // No source to render. Keep the rectangular placeholder selectable.
+            return self.picture_box(pic).contains(pos);
+        }
+        let rect = self.picture_rect(pic);
+        let rotated = egui::emath::Rot2::from_angle(-pic.rot_deg.to_radians()) * (pos - rect.center());
+        rect.contains(rect.center() + rotated)
+    }
+
     /// A chart is behind the picture at its stored depth.
     pub(super) fn top_object(&self, sh: &sheetcore::Sheet, pos: Pos2) -> Option<(bool, usize)> {
         let cp = sh
@@ -1656,7 +1667,7 @@ impl<'a> GridViewport<'a> {
             .pictures
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.picture_box(p).contains(pos))
+            .filter(|(_, p)| self.picture_contains(p, pos))
             .map(|(i, _)| ((i, 1, i), (false, i)));
         cp.chain(pp).max_by_key(|o| o.0).map(|o| o.1)
     }
@@ -2089,3 +2100,6 @@ fn m4x_1130_free_chart_and_textbox_use_page_scale_for_offset_size_and_drag() {
         assert!((normal.size() - vec2(180., 96.)).length() < 0.01);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

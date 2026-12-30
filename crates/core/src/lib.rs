@@ -69,6 +69,7 @@ pub mod crypto;
 pub mod hyperlinks;
 pub mod sparkline;
 pub mod textbox;
+pub mod shape_path;
 pub mod forecast;
 pub mod subtotal;
 pub mod flashfill;

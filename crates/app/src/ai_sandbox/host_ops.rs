@@ -5481,3 +5481,6 @@ assert bad_type
 
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2c_q;

@@ -2584,13 +2584,26 @@ fn collect_grp_sp_node(
     else {
         return;
     };
-    let Some((ch_x, ch_y, ch_cx, ch_cy, _, _)) = xfrm_box(grp_pr, true) else {
+    let Some((ch_x, ch_y, ch_cx, ch_cy, group_h, group_v)) = xfrm_box(grp_pr, true) else {
         return;
     };
     if ch_cx <= 0.0 || ch_cy <= 0.0 {
         return;
     }
+    let mut parent_rect = parent_rect;
+    if group_h {
+        parent_rect.swap(0, 2);
+    }
+    if group_v {
+        parent_rect.swap(1, 3);
+    }
+    let mirror_h = parent_rect[0] > parent_rect[2];
+    let mirror_v = parent_rect[1] > parent_rect[3];
     let ch = (ch_x, ch_y, ch_cx, ch_cy);
+    let child_rect = |bounds| {
+        let [x, y, u, v] = map_sub_rect(parent_rect, ch, bounds);
+        [x.min(u), y.min(v), x.max(u), y.max(v)]
+    };
     for child in grp.children().filter(|n| n.is_element()) {
         match child.tag_name().name() {
             "sp" => {
@@ -2603,7 +2616,9 @@ fn collect_grp_sp_node(
                 let Some((x, y, cx, cy, flip_h, flip_v)) = xfrm_box(sp_pr, false) else {
                     continue;
                 };
-                let sub = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
+                let sub = child_rect((x, y, cx, cy));
+                let flip_h = flip_h ^ mirror_h;
+                let flip_v = flip_v ^ mirror_v;
                 let slice = &xml[child.range()];
                 let name = child
                     .descendants()
@@ -2682,8 +2697,10 @@ fn collect_grp_sp_node(
                 let Some((x, y, cx, cy, _, _)) = xfrm_box(sp_pr, false) else {
                     continue;
                 };
-                let sub = map_sub_rect(parent_rect, ch, (x, y, cx, cy));
-                if let Some(ds) = parse_cxn_sp_node(xml, child, from, to, edit_as, Some(sub), palette) {
+                let sub = child_rect((x, y, cx, cy));
+                if let Some(mut ds) = parse_cxn_sp_node(xml, child, from, to, edit_as, Some(sub), palette) {
+                    ds.flip_h ^= mirror_h;
+                    ds.flip_v ^= mirror_v;
                     out.push(ds);
                 }
             }
@@ -5043,3 +5060,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

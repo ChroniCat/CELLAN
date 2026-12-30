@@ -1,5 +1,5 @@
-//! 通用零依赖位图解码器（供 PDF 嵌入与矢量打印通道使用）：
-//! - JPEG：原始字节零拷贝直通 `DCTDecode`（自动解析 SOF0..SOF15 宽高与色彩分量）；
+//! 通用位图解码器（供 PDF 嵌入与矢量打印通道使用）：
+//! - JPEG：CMYK 转 RGB，灰度和 RGB 原始字节直通 `DCTDecode`（自动解析 SOF0..SOF15 宽高与色彩分量）；
 //! - PNG：完整支持全部 5 种色彩类型（灰度/RGB/索引调色板 PLTE+tRNS/灰度+Alpha/RGBA）、
 //!   1/2/4/8/16 位色深、全部 5 种滤波与 Adam7 隔行扫描；
 //! - BMP：支持 24-bit BGR、32-bit BGRA（白底合成）、8-bit 调色板、正/倒序扫描线；
@@ -23,6 +23,10 @@ pub fn make(name: &str, ext: &str, bytes: &[u8]) -> Option<PdfImage> {
     if bytes.len() >= 26 && &bytes[..2] == b"BM" {
         return bmp(name, bytes);
     }
+    if let Some(format) = extra_media_format(bytes) {
+        let (w, h, rgb) = decode_media_rgb(bytes, format)?;
+        return pack_rgb(name, w, h, &rgb);
+    }
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => jpeg(name, bytes),
         "png" => png(name, bytes),
@@ -37,14 +41,7 @@ pub fn crop_rgb8(w: u32, h: u32, rgb: &[u8], crop: [f32; 4]) -> (u32, u32, Vec<u
     if w == 0 || h == 0 || rgb.len() < (w as usize) * (h as usize) * 3 {
         return (w, h, rgb.to_vec());
     }
-    let u0 = crop[0].clamp(0.0, 0.9);
-    let v0 = crop[1].clamp(0.0, 0.9);
-    let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
-    let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
-    let x0 = ((u0 * w as f32).round() as u32).min(w.saturating_sub(1));
-    let x1 = ((u1 * w as f32).round() as u32).clamp(x0 + 1, w);
-    let y0 = ((v0 * h as f32).round() as u32).min(h.saturating_sub(1));
-    let y1 = ((v1 * h as f32).round() as u32).clamp(y0 + 1, h);
+    let (x0, y0, x1, y1) = crop_bounds(w, h, crop);
     let cw = x1 - x0;
     let ch = y1 - y0;
     let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
@@ -56,6 +53,18 @@ pub fn crop_rgb8(w: u32, h: u32, rgb: &[u8], crop: [f32; 4]) -> (u32, u32, Vec<u
         out.extend_from_slice(&rgb[base + row_start..base + row_end]);
     }
     (cw, ch, out)
+}
+
+fn crop_bounds(w: u32, h: u32, crop: [f32; 4]) -> (u32, u32, u32, u32) {
+    let u0 = crop[0].clamp(0.0, 0.9);
+    let v0 = crop[1].clamp(0.0, 0.9);
+    let u1 = (1.0 - crop[2]).clamp((u0 + 0.02).min(1.0), 1.0);
+    let v1 = (1.0 - crop[3]).clamp((v0 + 0.02).min(1.0), 1.0);
+    let x0 = ((u0 * w as f32).round() as u32).min(w.saturating_sub(1));
+    let x1 = ((u1 * w as f32).round() as u32).clamp(x0 + 1, w);
+    let y0 = ((v0 * h as f32).round() as u32).min(h.saturating_sub(1));
+    let y1 = ((v1 * h as f32).round() as u32).clamp(y0 + 1, h);
+    (x0, y0, x1, y1)
 }
 
 /// 生成供 PDF 嵌入的图像对象；若带裁剪且格式可像素解码（PNG/BMP/GIF），直接物理裁掉被裁区域并返回 `baked_crop = true`。
@@ -81,6 +90,9 @@ pub fn decode_rgb8(ext: &str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() >= 26 && &bytes[..2] == b"BM" {
         return decode_bmp_rgb(bytes);
     }
+    if let Some(format) = extra_media_format(bytes) {
+        return decode_media_rgb(bytes, format);
+    }
     match ext.to_ascii_lowercase().as_str() {
         "png" => decode_png_rgb(bytes),
         "bmp" | "dib" => decode_bmp_rgb(bytes),
@@ -89,10 +101,90 @@ pub fn decode_rgb8(ext: &str, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-fn pack_rgb(name: &str, w: u32, h: u32, rgb: &[u8]) -> Option<PdfImage> {
+fn png_has_alpha(bytes: &[u8]) -> bool {
+    if matches!(bytes.get(25), Some(4 | 6)) {
+        return true;
+    }
+    // PNG transparency keys must precede IDAT. Do not scan compressed pixels.
+    let mut chunks = bytes.get(8..).unwrap_or_default();
+    while chunks.len() >= 8 {
+        match &chunks[4..8] {
+            b"tRNS" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        chunks = chunks.get(n.saturating_add(12)..).unwrap_or_default();
+    }
+    false
+}
+
+/// PDF keeps the opacity plane separate. Flattening to white is only valid for
+/// consumers that explicitly request a standalone RGB bitmap.
+pub(crate) fn pdf_picture(
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+    crop: [f32; 4],
+) -> Option<(PdfImage, bool, Option<Vec<u8>>)> {
+    use image::ImageFormat as Format;
+    let format = image::guess_format(bytes).ok();
+    let needs_alpha = match format {
+        Some(Format::Png) => png_has_alpha(bytes),
+        Some(Format::Tiff | Format::WebP | Format::Gif) => true,
+        _ => false,
+    };
+    if !needs_alpha {
+        return make_with_crop(name, ext, bytes, crop).map(|(image, baked)| (image, baked, None));
+    }
+    let Some(dynamic) = decode_media(bytes, format?) else {
+        return make_with_crop(name, ext, bytes, crop).map(|(image, baked)| (image, baked, None));
+    };
+    let baked = crop.iter().any(|&v| v > 1e-4);
+    let (x0, y0, x1, y1) = if baked {
+        crop_bounds(dynamic.width(), dynamic.height(), crop)
+    } else {
+        (0, 0, dynamic.width(), dynamic.height())
+    };
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !dynamic.color().has_alpha() && !baked {
+        return Some((pack_rgb(name, w, h, &dynamic.into_rgb8().into_raw())?, false, None));
+    }
+    let stride = dynamic.width() as usize;
+    let mut rgb = dynamic.into_rgba8().into_raw();
+    let mut alpha = Vec::with_capacity(w as usize * h as usize);
+    // Compact in place. For a cropped image the write cursor is never ahead of the read cursor.
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let src = 4 * (y as usize * stride + x as usize);
+            rgb.copy_within(src..src + 3, alpha.len() * 3);
+            alpha.push(rgb[src + 3]);
+        }
+    }
+    rgb.truncate(alpha.len() * 3);
+    let mask = if alpha.iter().all(|&a| a == 255) {
+        None
+    } else {
+        Some(compress(&alpha)?)
+    };
+    Some((pack_rgb(name, w, h, &rgb)?, baked, mask))
+}
+
+fn extra_media_format(bytes: &[u8]) -> Option<image::ImageFormat> {
+    match image::guess_format(bytes).ok()? {
+        f @ (image::ImageFormat::Tiff | image::ImageFormat::WebP) => Some(f),
+        _ => None,
+    }
+}
+
+fn compress(rgb: &[u8]) -> Option<Vec<u8>> {
     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     std::io::Write::write_all(&mut enc, rgb).ok()?;
-    let data = enc.finish().ok()?;
+    enc.finish().ok()
+}
+
+fn pack_rgb(name: &str, w: u32, h: u32, rgb: &[u8]) -> Option<PdfImage> {
+    let data = compress(rgb)?;
     Some(PdfImage {
         name: name.to_string(),
         width: w,
@@ -101,6 +193,41 @@ fn pack_rgb(name: &str, w: u32, h: u32, rgb: &[u8]) -> Option<PdfImage> {
         dct: false,
         data,
     })
+}
+
+fn decode_media(bytes: &[u8], format: image::ImageFormat) -> Option<image::DynamicImage> {
+    use std::io::Cursor;
+    let make_reader = || image::ImageReader::with_format(Cursor::new(bytes), format);
+    let (w, h) = make_reader().into_dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+        return None;
+    }
+    let mut reader = make_reader();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(w);
+    limits.max_image_height = Some(h);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn decode_media_rgb(bytes: &[u8], format: image::ImageFormat) -> Option<(u32, u32, Vec<u8>)> {
+    let dynamic = decode_media(bytes, format)?;
+    let (w, h) = (dynamic.width(), dynamic.height());
+    let rgb = if dynamic.color().has_alpha() {
+        let mut rgba = dynamic.into_rgba8().into_raw();
+        for i in 0..w as usize * h as usize {
+            let a = rgba[4 * i + 3];
+            for k in 0..3 {
+                rgba[3 * i + k] = blend_white(rgba[4 * i + k], a);
+            }
+        }
+        rgba.truncate(w as usize * h as usize * 3);
+        rgba
+    } else {
+        dynamic.into_rgb8().into_raw()
+    };
+    Some((w, h, rgb))
 }
 
 fn jpeg(name: &str, b: &[u8]) -> Option<PdfImage> {
@@ -144,7 +271,15 @@ fn jpeg(name: &str, b: &[u8]) -> Option<PdfImage> {
             if w == 0 || h == 0 {
                 return None;
             }
-            let colors = if comps == 1 { 1 } else { 3 };
+            let colors = match comps {
+                1 => 1,
+                3 => 3,
+                4 => {
+                    let (w, h, rgb) = decode_media_rgb(b, image::ImageFormat::Jpeg)?;
+                    return pack_rgb(name, w, h, &rgb);
+                }
+                _ => return None,
+            };
             return Some(PdfImage {
                 name: name.to_string(),
                 width: w,
@@ -272,10 +407,9 @@ fn decode_png_rgb(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let mut z = flate2::read::ZlibDecoder::new(&idat[..]);
-    let mut raw = Vec::new();
-    z.read_to_end(&mut raw).ok()?;
-
+    // Decode the declared scanlines directly. A small IHDR cannot authorize
+    // an unbounded stream of trailing pixels, including on the legacy path.
+    let mut z = std::io::BufReader::new(flate2::read::ZlibDecoder::new(&idat[..]));
     let spp: usize = match ctype {
         0 | 3 => 1,
         4 => 2,
@@ -285,37 +419,36 @@ fn decode_png_rgb(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     };
     let bpp = ((spp * depth as usize) + 7) / 8;
 
-    let mut out = vec![255u8; w as usize * h as usize * 3];
+    let rgb_bytes = w as usize * h as usize * 3;
+    let max_stride = (w as usize * spp * depth as usize).div_ceil(8);
+    if rgb_bytes + 2 * max_stride > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut out = vec![255u8; rgb_bytes];
 
-    let decode_pass = |raw_slice: &[u8],
-                       pass_w: usize,
-                       pass_h: usize,
-                       x0: usize,
-                       y0: usize,
-                       dx: usize,
-                       dy: usize,
-                       out: &mut [u8]|
-     -> Option<usize> {
+    let mut decode_pass = |pass_w: usize,
+                           pass_h: usize,
+                           x0: usize,
+                           y0: usize,
+                           dx: usize,
+                           dy: usize|
+     -> Option<()> {
         if pass_w == 0 || pass_h == 0 {
-            return Some(0);
+            return Some(());
         }
-        let stride = (pass_w * spp * depth as usize + 7) / 8;
-        let needed = (stride + 1) * pass_h;
-        if raw_slice.len() < needed {
-            return None;
-        }
+        let stride = (pass_w * spp * depth as usize).div_ceil(8);
         let mut prev = vec![0u8; stride];
         let mut cur = vec![0u8; stride];
         for row in 0..pass_h {
-            let base = row * (stride + 1);
-            let filter = raw_slice[base];
-            let line = &raw_slice[base + 1..base + 1 + stride];
+            let mut filter = [0u8];
+            z.read_exact(&mut filter).ok()?;
+            z.read_exact(&mut cur).ok()?;
             for x in 0..stride {
                 let a = if x >= bpp { cur[x - bpp] } else { 0 };
                 let bb = prev[x];
                 let c = if x >= bpp { prev[x - bpp] } else { 0 };
-                let v = line[x];
-                cur[x] = match filter {
+                let v = cur[x];
+                cur[x] = match filter[0] {
                     0 => v,
                     1 => v.wrapping_add(a),
                     2 => v.wrapping_add(bb),
@@ -336,11 +469,11 @@ fn decode_png_rgb(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
             std::mem::swap(&mut prev, &mut cur);
         }
-        Some(needed)
+        Some(())
     };
 
     if interlace == 0 {
-        decode_pass(&raw, w as usize, h as usize, 0, 0, 1, 1, &mut out)?;
+        decode_pass(w as usize, h as usize, 0, 0, 1, 1)?;
     } else if interlace == 1 {
         const ADAM7: [(usize, usize, usize, usize); 7] = [
             (0, 0, 8, 8),
@@ -351,7 +484,6 @@ fn decode_png_rgb(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             (1, 0, 2, 2),
             (0, 1, 1, 2),
         ];
-        let mut pos = 0usize;
         for &(x0, y0, dx, dy) in &ADAM7 {
             let pw = if w as usize > x0 {
                 (w as usize - x0 + dx - 1) / dx
@@ -363,10 +495,12 @@ fn decode_png_rgb(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             } else {
                 0
             };
-            let consumed = decode_pass(&raw[pos..], pw, ph, x0, y0, dx, dy, &mut out)?;
-            pos += consumed;
+            decode_pass(pw, ph, x0, y0, dx, dy)?;
         }
     } else {
+        return None;
+    }
+    if z.read(&mut [0]).ok()? != 0 {
         return None;
     }
     Some((w, h, out))
@@ -394,16 +528,20 @@ fn extract_png_pixel(
         }
         0 => {
             // 灰度（1/2/4/8/16 位）
-            let v = if depth == 16 {
-                row.get(col * 2).copied().unwrap_or(0)
-            } else if depth == 8 {
-                row.get(col).copied().unwrap_or(0)
-            } else {
-                let raw = sample_subbyte(row, col, depth);
-                let max = (1u16 << depth) - 1;
-                ((raw as u16 * 255) / max) as u8
+            let raw = match depth {
+                16 => u16::from_be_bytes([
+                    row.get(col * 2).copied().unwrap_or(0),
+                    row.get(col * 2 + 1).copied().unwrap_or(0),
+                ]),
+                8 => row.get(col).copied().unwrap_or(0) as u16,
+                _ => sample_subbyte(row, col, depth) as u16,
             };
-            if trns.len() >= 2 && depth == 8 && v == trns[1] {
+            let v = match depth {
+                16 => (raw >> 8) as u8,
+                8 => raw as u8,
+                _ => ((raw * 255) / ((1u16 << depth) - 1)) as u8,
+            };
+            if trns == raw.to_be_bytes() {
                 (255, 255, 255)
             } else {
                 (v, v, v)
@@ -429,6 +567,9 @@ fn extract_png_pixel(
             // RGB（8/16 位）
             if depth == 16 {
                 let off = col * 6;
+                if trns.len() == 6 && row.get(off..off + 6) == Some(trns) {
+                    return (255, 255, 255);
+                }
                 (
                     row.get(off).copied().unwrap_or(0),
                     row.get(off + 2).copied().unwrap_or(0),
@@ -441,7 +582,7 @@ fn extract_png_pixel(
                     row.get(off + 1).copied().unwrap_or(0),
                     row.get(off + 2).copied().unwrap_or(0),
                 );
-                if trns.len() >= 6 && r == trns[1] && g == trns[3] && b == trns[5] {
+                if trns == [0, r, 0, g, 0, b] {
                     (255, 255, 255)
                 } else {
                     (r, g, b)
@@ -798,3 +939,6 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
         c
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

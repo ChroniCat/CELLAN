@@ -631,7 +631,7 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
     let mut r = Reader::from_str(xml);
     let mut hf_slot: u8 = 0; // 1=oddH, 2=oddF, 3=firstH, 4=firstF, 5=evenH, 6=evenF
     let mut buf = String::new();
-    let mut fit_flag = false;
+    let mut fit_flag = None;
     let mut saw_fit_width = false;
     let mut saw_fit_height = false;
     let mut use_first_page_num = false;
@@ -646,7 +646,11 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "fitToPage" {
                             let v = a.value.to_string();
-                            fit_flag = v == "1" || v == "true";
+                            fit_flag = match v.as_str() {
+                                "0" | "false" => Some(false),
+                                "1" | "true" => Some(true),
+                                _ => None,
+                            };
                         }
                     }
                 } else if name.ends_with("pageSetup") {
@@ -822,7 +826,7 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
     if use_first_page_num {
         ps.first_page_number = parsed_first_page_num;
     }
-    if fit_flag {
+    if fit_flag == Some(true) {
         if !saw_fit_width {
             ps.fit_width = 1;
         }
@@ -830,7 +834,7 @@ pub fn parse_page_setup(xml: &str) -> PageSetup {
             ps.fit_height = 1;
         }
     }
-    ps.fit_to_page = fit_flag || ps.fit_width > 0 || ps.fit_height > 0;
+    ps.fit_to_page = fit_flag.unwrap_or(ps.fit_width > 0 || ps.fit_height > 0);
     let [rows, cols] = crate::patch::read_manual_breaks(xml);
     ps.row_breaks = rows;
     ps.col_breaks = cols;
@@ -1326,3 +1330,6 @@ fn record_print_scan(xml: &str) {
 pub(crate) fn take_print_scan_count() -> (usize, usize) {
     PRINT_SCAN_COUNT.with(|v| v.replace((0, 0)))
 }
+
+#[cfg(test)]
+mod m5p2c_q;

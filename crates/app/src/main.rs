@@ -23966,3 +23966,6 @@ mod m5p2c_o_tabs;
 
 #[cfg(test)]
 mod m5p2c_o_unicode_io;
+
+#[cfg(test)]
+mod m5p2c_q;

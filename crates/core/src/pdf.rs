@@ -26,7 +26,66 @@ impl std::ops::Deref for FontBytes {
     }
 }
 
+/// One PDF character code per Unicode character. Keep physical glyph metrics intact.
+#[derive(Default)]
+struct PdfAliases {
+    codes: HashMap<char, u16>,
+    gids: HashMap<u16, u16>,
+}
+impl PdfAliases {
+    fn new(cmap: &HashMap<char, u16>) -> Self {
+        let mut used = vec![None; usize::from(u16::MAX) + 1];
+        let mut extra = Vec::new();
+        for (&ch, &gid) in cmap {
+            if gid == 0 {
+                continue;
+            }
+            let first = &mut used[gid as usize];
+            if let Some(old) = *first {
+                // Keep the lower scalar for the ordinary glyph code, independently of map order.
+                *first = Some(ch.min(old));
+                extra.push((ch.max(old), gid));
+            } else {
+                *first = Some(ch);
+            }
+        }
+        extra.sort_unstable();
+        let free = (1..=u16::MAX).filter(|&i| used[i as usize].is_none());
+        let mut aliases = Self::default();
+        for ((ch, gid), cid) in extra.into_iter().zip(free) {
+            aliases.codes.insert(ch, cid);
+            aliases.gids.insert(cid, gid);
+        }
+        aliases
+    }
+    fn code(&self, ch: char, gid: u16) -> u16 {
+        self.codes.get(&ch).copied().unwrap_or(gid)
+    }
+    fn glyph(&self, cid: u16) -> u16 {
+        self.gids.get(&cid).copied().unwrap_or(cid)
+    }
+    fn any(&self, used: &HashSet<u16>) -> bool {
+        self.gids.keys().any(|cid| used.contains(cid))
+    }
+    fn subset<'a>(&self, used: &'a HashSet<u16>) -> std::borrow::Cow<'a, HashSet<u16>> {
+        if self.any(used) {
+            std::borrow::Cow::Owned(used.iter().map(|&cid| self.glyph(cid)).collect())
+        } else {
+            std::borrow::Cow::Borrowed(used)
+        }
+    }
+    fn mapping(&self, used: &HashSet<u16>) -> Vec<u8> {
+        let mut out = vec![0; 2 * (usize::from(used.iter().copied().max().unwrap_or(0)) + 1)];
+        for &cid in used {
+            let off = 2 * usize::from(cid);
+            out[off..off + 2].copy_from_slice(&self.glyph(cid).to_be_bytes());
+        }
+        out
+    }
+}
+
 struct FontInner {
+    aliases: PdfAliases,
     data: FontBytes,
     cmap: HashMap<char, u16>,
     widths: Vec<u16>,
@@ -263,6 +322,7 @@ impl Font {
             symbol_fallback: None,
             inner: Arc::new(FontInner {
                 data,
+                aliases: PdfAliases::new(&cmap),
                 cmap,
                 widths,
                 ascender,
@@ -309,7 +369,7 @@ impl Font {
     fn gid_and_width(&self, ch: char, size: f32) -> (u16, f32) {
         let g = self.inner.cmap.get(&ch).copied().unwrap_or(0);
         let w = *self.inner.widths.get(g as usize).unwrap_or(&500) as f32;
-        (g, w / 1000.0 * size)
+        (self.inner.aliases.code(ch, g), w / 1000.0 * size)
     }
 
     pub fn text_width(&self, s: &str, size: f32) -> f32 {
@@ -548,25 +608,21 @@ impl<W: std::io::Write> CountingWriter<W> {
 
 fn tounicode_cmap(font: &Font, used: &HashSet<u16>) -> String {
     let mut gid_to_char: Vec<(u16, char)> = if used.is_empty() {
-        font.inner
-            .cmap
-            .iter()
-            .filter(|(ch, _)| !ch.is_control())
-            .take(1)
-            .map(|(ch, gid)| (*gid, *ch))
-            .collect()
+        Vec::new()
     } else {
         font.inner
             .cmap
             .iter()
-            .filter(|(ch, gid)| !ch.is_control() && used.contains(gid))
-            .map(|(ch, gid)| (*gid, *ch))
+            .filter_map(|(&ch, &gid)| {
+                let cid = font.inner.aliases.code(ch, gid);
+                (!ch.is_control() && used.contains(&cid)).then_some((cid, ch))
+            })
             .collect()
     };
     if gid_to_char.is_empty() {
         gid_to_char.push((0, ' '));
     }
-    gid_to_char.sort_unstable_by_key(|(gid, _)| *gid);
+    gid_to_char.sort_unstable();
     gid_to_char.dedup_by_key(|(gid, _)| *gid);
     let mut cmap = String::with_capacity(256 + gid_to_char.len() * 20);
     cmap.push_str(
@@ -589,7 +645,7 @@ fn tounicode_cmap(font: &Font, used: &HashSet<u16>) -> String {
     cmap
 }
 
-fn build_widths_array(widths: &[u16], used: &HashSet<u16>) -> String {
+fn build_widths_array(widths: &[u16], used: &HashSet<u16>, aliases: &PdfAliases) -> String {
     if used.is_empty() {
         let w0 = widths.first().copied().unwrap_or(1000);
         return format!("[ 0 [{w0}] ]");
@@ -607,7 +663,7 @@ fn build_widths_array(widths: &[u16], used: &HashSet<u16>) -> String {
         }
         let _ = write!(out, "{start} [");
         for &g in &gids[i..=end] {
-            let w = widths.get(g as usize).copied().unwrap_or(1000);
+            let w = widths.get(aliases.glyph(g) as usize).copied().unwrap_or(1000);
             let _ = write!(out, "{w} ");
         }
         out.push_str("] ");
@@ -1165,7 +1221,7 @@ impl Page {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut out = Vec::with_capacity(s.len() * 4);
         for ch in s.chars() {
-            let g = font.gid(ch);
+            let g = font.inner.aliases.code(ch, font.gid(ch));
             out.push(HEX[((g >> 12) & 0xF) as usize]);
             out.push(HEX[((g >> 8) & 0xF) as usize]);
             out.push(HEX[((g >> 4) & 0xF) as usize]);
@@ -1202,6 +1258,7 @@ pub struct Doc {
     image_baked_crop: HashMap<String, bool>,
     /// EXIF orientation of the photos that are stored turned.
     image_orientations: HashMap<String, u8>,
+    image_masks: HashMap<String, Vec<u8>>,
     pub meta: DocMeta,
     pub bookmarks: Vec<Bookmark>,
     /// Reusable scratch buffer for `draw_text_auto` glyph runs (avoids per-cell Vec allocations).
@@ -1239,6 +1296,7 @@ impl Doc {
             images: Vec::new(),
             image_baked_crop: HashMap::new(),
             image_orientations: HashMap::new(),
+            image_masks: HashMap::new(),
             meta: DocMeta {
                 creator: "CELLAN Spreadsheet Engine".into(),
                 ..Default::default()
@@ -1503,6 +1561,10 @@ impl Doc {
         }
     }
 
+    pub(crate) fn set_image_mask(&mut self, name: &str, data: Vec<u8>) {
+        self.image_masks.insert(name.to_owned(), data);
+    }
+
     pub fn add_image_with_baked_crop(&mut self, img: PdfImage, baked_crop: bool) -> String {
         if self.has_image(&img.name) {
             self.image_baked_crop
@@ -1584,7 +1646,7 @@ impl Doc {
 
         let reg_bytes: &[u8] = &self.font.inner.data;
         let regular_sub =
-            crate::font_subset::subset(reg_bytes, &used).filter(|v| v.len() < reg_bytes.len());
+            crate::font_subset::subset(reg_bytes, &self.font.inner.aliases.subset(&used)).filter(|v| v.len() < reg_bytes.len());
         let regular_slice: &[u8] = regular_sub.as_deref().unwrap_or(reg_bytes);
 
         // Only subset and embed F2 bold font when bold runs actually appear in the document.
@@ -1652,7 +1714,12 @@ impl Doc {
 
         let blank_page = usize::from(self.pages.is_empty());
         let image_base = 8 + self.pages.len() * 2 + blank_page;
-        let bold_base = image_base + self.images.len();
+        // Masks are indirect resources of their parent image only.
+        let masks: Vec<_> = self.images.iter()
+            .filter_map(|image| self.image_masks.get(&image.name).map(|data| (image, data)))
+            .collect();
+        let mask_base = image_base + self.images.len();
+        let bold_base = mask_base + masks.len();
         let fb_base = bold_base + if emit_bold { 5 } else { 0 };
         let fb_bold_base = fb_base + if emit_fb { 5 } else { 0 };
         let symbols_base = fb_bold_base + if emit_fb_bold { 5 } else { 0 };
@@ -1685,7 +1752,8 @@ impl Doc {
         )?;
 
         // 3..7: F1 Regular (and reusable helper for F2/F3/F4)
-        let emit_font_objs =
+        let mut code_maps=Vec::<Vec<u8>>::new();
+        let mut emit_font_objs =
             |w: &mut CountingWriter<std::io::BufWriter<std::fs::File>>,
              offsets: &mut Vec<usize>,
              id0: usize,
@@ -1706,12 +1774,16 @@ impl Doc {
                     )
                     .as_bytes(),
                 )?;
-                let widths_str = build_widths_array(&f.inner.widths, f_used);
+                let widths_str=build_widths_array(&f.inner.widths, f_used,&f.inner.aliases);
+                let cid_map = if f.inner.aliases.any(f_used) {
+                    code_maps.push(f.inner.aliases.mapping(f_used));
+                    format!("{} 0 R", info_id+code_maps.len())
+                } else {"/Identity".to_owned()};
                 write_obj(
                     w,
                     offsets,
                     format!(
-                        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {widths_str} /CIDToGIDMap /Identity >>",
+                        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base_name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /DW 1000 /W {widths_str} /CIDToGIDMap {cid_map} >>",
                         id0 + 2
                     )
                     .as_bytes(),
@@ -1898,7 +1970,15 @@ impl Doc {
         }
 
         // Images (streamed directly to BufWriter without intermediate copy)
+        let mut next_mask = mask_base;
         for im in &self.images {
+            let mask = if self.image_masks.contains_key(&im.name) {
+                let reference = format!(" /SMask {next_mask} 0 R");
+                next_mask += 1;
+                reference
+            } else {
+                String::new()
+            };
             let filter = if im.dct {
                 "/Filter /DCTDecode"
             } else {
@@ -1910,7 +1990,7 @@ impl Doc {
                 "/DeviceRGB"
             };
             let hdr = format!(
-                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 {filter} /Length {} >>",
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs} /BitsPerComponent 8 {filter}{mask} /Length {} >>",
                 im.width,
                 im.height,
                 im.data.len()
@@ -1918,10 +1998,18 @@ impl Doc {
             write_obj_stream(&mut w, &mut offsets, &hdr, &im.data, true)?;
         }
 
+        for (im, data) in masks {
+            let hdr = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                im.width, im.height, data.len()
+            );
+            write_obj_stream(&mut w, &mut offsets, &hdr, data, true)?;
+        }
+
         // F2 Bold (only when bold runs actually appeared)
         if emit_bold && let Some(bf) = &self.bold {
             let b_bytes: &[u8] = &bf.inner.data;
-            let b_sub = crate::font_subset::subset(b_bytes, &used_bold)
+            let b_sub = crate::font_subset::subset(b_bytes, &bf.inner.aliases.subset(&used_bold))
                 .filter(|v| v.len() < b_bytes.len());
             let b_slice: &[u8] = b_sub.as_deref().unwrap_or(b_bytes);
             emit_font_objs(
@@ -1939,7 +2027,7 @@ impl Doc {
         // F3 Fallback Regular
         if emit_fb && let Some(fb) = &self.fallback {
             let fb_bytes: &[u8] = &fb.inner.data;
-            let fb_sub = crate::font_subset::subset(fb_bytes, &used_fb)
+            let fb_sub = crate::font_subset::subset(fb_bytes, &fb.inner.aliases.subset(&used_fb))
                 .filter(|v| v.len() < fb_bytes.len());
             let fb_slice: &[u8] = fb_sub.as_deref().unwrap_or(fb_bytes);
             emit_font_objs(
@@ -1957,7 +2045,7 @@ impl Doc {
         // F4 Fallback Bold
         if emit_fb_bold && let Some(fbb) = &self.fallback_bold {
             let fbb_bytes: &[u8] = &fbb.inner.data;
-            let fbb_sub = crate::font_subset::subset(fbb_bytes, &used_fb_bold)
+            let fbb_sub = crate::font_subset::subset(fbb_bytes, &fbb.inner.aliases.subset(&used_fb_bold))
                 .filter(|v| v.len() < fbb_bytes.len());
             let fbb_slice: &[u8] = fbb_sub.as_deref().unwrap_or(fbb_bytes);
             emit_font_objs(
@@ -1975,7 +2063,7 @@ impl Doc {
         // F5 Symbols
         if emit_symbols && let Some(sym) = &self.symbols {
             let bytes: &[u8] = &sym.inner.data;
-            let sub = crate::font_subset::subset(bytes, &used_symbols)
+            let sub = crate::font_subset::subset(bytes, &sym.inner.aliases.subset(&used_symbols))
                 .filter(|v| v.len() < bytes.len());
             emit_font_objs(
                 &mut w,
@@ -2044,6 +2132,12 @@ impl Doc {
         }
         info.push_str(" >>");
         write_obj(&mut w, &mut offsets, info.as_bytes())?;
+        for map in &code_maps {
+            let (packed, compressed) = compress_stream(map);
+            let filter = if compressed { " /Filter /FlateDecode" } else { "" };
+            let header = format!("<< /Length {}{filter} >>", packed.len());
+            write_obj_stream(&mut w, &mut offsets, &header, &packed, compressed)?;
+        }
 
         let xref_at = w.pos;
         let count = offsets.len() + 1;
@@ -2397,3 +2491,6 @@ mod tests {
         assert!(Font::parse(trunc_dir).is_err());
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

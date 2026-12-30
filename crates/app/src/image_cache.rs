@@ -110,9 +110,11 @@ impl WorkerZipReader {
 
 type DecodeTicket = (String, u64);
 type DecodeResult = (DecodeTicket, Option<egui::ColorImage>);
+type SourceSize = std::sync::Arc<std::sync::OnceLock<(u32, u32)>>;
 
 enum ImgDecodeJob {
     ZipPart {
+        source_size: SourceSize,
         key: DecodeTicket,
         doc_uid: u64,
         wb_path: PathBuf,
@@ -146,6 +148,7 @@ pub(super) enum ImgTexState {
 pub(super) struct ImgCache {
     entries: HashMap<String, Option<egui::TextureHandle>>,
     entry_bytes: HashMap<String, usize>,
+    source_sizes: HashMap<String, SourceSize>,
     entry_docs: HashMap<String, Vec<u64>>,
     bytes_used: usize,
     lru: std::collections::VecDeque<String>,
@@ -188,6 +191,10 @@ impl ImgCache {
     }
 
     pub(crate) fn decode_color_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
+        Self::decode_with_size(bytes, max_dim, None)
+    }
+
+    fn decode_with_size(bytes: &[u8], max_dim: u32, size: Option<&SourceSize>) -> Option<egui::ColorImage> {
         use image::ImageDecoder as _;
         use image::metadata::Orientation;
 
@@ -201,6 +208,9 @@ impl ImgCache {
             img.apply_orientation(orientation);
         }
         let (w, h) = (img.width(), img.height());
+        if let Some(slot) = size {
+            let _ = slot.set((w, h));
+        }
         if max_dim > 0 && (w > max_dim || h > max_dim) {
             img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
         }
@@ -263,6 +273,7 @@ impl ImgCache {
                             };
                             let (key, img, wake) = match job {
                                 ImgDecodeJob::ZipPart {
+                                    source_size,
                                     key,
                                     doc_uid,
                                     wb_path,
@@ -276,7 +287,7 @@ impl ImgCache {
                                     }
                                     let decoded = zip_reader
                                         .read_part(&wb_path, &part)
-                                        .and_then(|bytes| Self::decode_color_image(&bytes, max_dim));
+                                        .and_then(|bytes| Self::decode_with_size(&bytes, max_dim, Some(&source_size)));
                                     (key, decoded, wake)
                                 }
                                 ImgDecodeJob::MemBytes {
@@ -340,6 +351,7 @@ impl ImgCache {
             {
                 if let Some(evict) = self.lru.pop_front() {
                     self.entries.remove(&evict);
+                    self.source_sizes.remove(&evict);
                     self.entry_docs.remove(&evict);
                     self.memory_assets.remove(&evict);
                     if let Some(b) = self.entry_bytes.remove(&evict) {
@@ -395,6 +407,7 @@ impl ImgCache {
         self.lru.retain(|k| !evict_set.contains(k.as_str()));
         for key in &evicted {
             self.entries.remove(key);
+            self.source_sizes.remove(key);
             self.memory_assets.remove(key);
             self.in_flight.remove(key);
             if let Some(b) = self.entry_bytes.remove(key) {
@@ -414,6 +427,7 @@ impl ImgCache {
     /// the old ticket now, while this key still has a document association.
     fn cancel_decode(&mut self, key: &str) {
         let Some(ticket) = self.in_flight.remove(key) else { return };
+        self.source_sizes.remove(key);
         if let Some(tx) = &self.job_tx
             && let Ok(mut q) = tx.shared.0.lock()
         {
@@ -454,6 +468,13 @@ impl ImgCache {
         }
     }
 
+    pub(crate) fn zip_source_size(&self, doc_uid: u64, key: &str) -> Option<(u32, u32)> {
+        self.source_sizes
+            .get(&format!("zip/{doc_uid}/{key}"))?
+            .get()
+            .copied()
+    }
+
     fn get_or_request_part(
         &mut self,
         doc_uid: u64,
@@ -479,9 +500,11 @@ impl ImgCache {
         };
         if sync_now {
             self.cancel_decode(key);
+            let source_size = SourceSize::default();
             let loaded = sheetcore::pic::read_part(path, part)
-                .and_then(|bytes| Self::decode_color_image(&bytes, max_dim))
+                .and_then(|bytes| Self::decode_with_size(&bytes, max_dim, Some(&source_size)))
                 .map(|color| ctx.load_texture(key.to_owned(), color, egui::TextureOptions::LINEAR));
+            self.source_sizes.insert(key.to_owned(), source_size);
             self.insert_lru(key.to_owned(), loaded.clone());
             return match loaded {
                 Some(t) => ImgTexState::Ready(t),
@@ -489,8 +512,11 @@ impl ImgCache {
             };
         }
         if let Some(ticket) = self.begin_decode(key) {
+            let source_size = SourceSize::default();
+            self.source_sizes.insert(key.to_owned(), source_size.clone());
             let tx = self.ensure_worker();
             tx.send(ImgDecodeJob::ZipPart {
+                source_size,
                 key: ticket,
                 doc_uid,
                 wb_path: path.to_path_buf(),

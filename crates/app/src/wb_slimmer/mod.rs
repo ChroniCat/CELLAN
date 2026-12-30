@@ -1537,7 +1537,7 @@ fn draw_media_card(
         ui.add_space(tokens::space::XS);
         ui.label(
             RichText::new(format!(
-                "浮动图片 {} · 内嵌图片 {} · 延迟加载 {} · 可压缩 {}（自动保留透明 PNG，仅在确实变小时替换）",
+                "浮动图片 {} · 内嵌图片 {} · 延迟加载 {} · 可压缩 {}（保留透明 PNG 和动态 PNG，仅在文件变小时替换）",
                 a.floating_image_count,
                 a.cell_image_count,
                 a.lazy_image_count,

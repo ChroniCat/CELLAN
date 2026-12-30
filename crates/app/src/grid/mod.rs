@@ -1431,14 +1431,26 @@ impl SheetApp {
                 self.interaction.paint_scale = scale;
             }
         }
-        let max_x = match &pg {
-            Some(g) => (g.total_w + PAGE_PAD - (avail.x - HEAD_W)).max(0.0),
-            None => (cols.pos(16_384) - avail.x).max(0.0),
-        };
-        let max_y = match &pg {
-            Some(g) => (g.total_h + PAGE_PAD - (avail.y - hh)).max(0.0),
-            None => (rows.pos(1_048_576) - avail.y).max(0.0),
-        };
+        let bottom_offset = self.doc.view.scroll.y.max(if is_split {
+            self.doc.view.split_scroll.y
+        } else {
+            0.0
+        });
+        let scroll_head_w = structural_ops::effective_header_width(
+            self.doc.view.show_headings,
+            outline_metrics.row_gutter_w,
+            rows.index_at(bottom_offset + (avail.y - hh).max(1.0)) + 1,
+        );
+        let max_x = (pg
+            .as_ref()
+            .map_or_else(|| cols.pos(16_384), |g| g.total_w + PAGE_PAD)
+            - (avail.x - scroll_head_w).max(1.0))
+        .max(0.0);
+        let max_y = (pg
+            .as_ref()
+            .map_or_else(|| rows.pos(1_048_576), |g| g.total_h + PAGE_PAD)
+            - (avail.y - hh).max(1.0))
+        .max(0.0);
         if advance_smooth_scroll(
             &mut self.doc.view.scroll,
             &mut self.interaction.scroll_target,

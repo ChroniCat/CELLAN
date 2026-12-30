@@ -2014,12 +2014,14 @@ impl SheetApp {
                     let mut span_extra_w = 0.0f32;
                     if st.halign == 4 {
                         depends_on_row_neighbors = true;
-                        let col_limit = (c + 32).min(16_383);
+                        let col_limit = 16_383;
                         for nc in (c + 1)..=col_limit {
                             let blank = !caches.grid.row_has_cell(sh, r, nc);
                             let nst = rc.wb.styles.get(sh.style_of(r, nc));
                             if blank && nst.halign == 4 {
-                                span_extra_w += sh.cols.size(nc) * zoom_scale;
+                                if !sh.hidden_cols.contains(&nc) {
+                                    span_extra_w += sh.cols.size(nc) * zoom_scale;
+                                }
                             } else {
                                 break;
                             }
@@ -4049,3 +4051,6 @@ fn table_theme_preview_and_commit_pick_the_same_table_for_both_directions() {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

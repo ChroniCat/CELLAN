@@ -704,7 +704,13 @@ impl<'a> ChartCanvas<'a> {
             LineDash::Dash => self.shapes.extend(egui::Shape::dashed_line(&[a, b], stroke, 6.0, 4.0)),
             LineDash::Dot => self.shapes.extend(egui::Shape::dashed_line(&[a, b], stroke, 2.0, 3.0)),
             LineDash::DashDot => {
-                self.shapes.extend(egui::Shape::dashed_line(&[a, b], stroke, 7.0, 3.5));
+                self.shapes.extend(egui::Shape::dashed_line_with_offset(
+                    &[a, b],
+                    stroke,
+                    &[6.0, 2.0],
+                    &[3.0, 3.0],
+                    0.0,
+                ));
             }
         }
     }
@@ -719,7 +725,13 @@ impl<'a> ChartCanvas<'a> {
             LineDash::Dash => self.shapes.extend(egui::Shape::dashed_line(pts, stroke, 6.0, 4.0)),
             LineDash::Dot => self.shapes.extend(egui::Shape::dashed_line(pts, stroke, 2.0, 3.0)),
             LineDash::DashDot => {
-                self.shapes.extend(egui::Shape::dashed_line(pts, stroke, 7.0, 3.5));
+                self.shapes.extend(egui::Shape::dashed_line_with_offset(
+                    pts,
+                    stroke,
+                    &[6.0, 2.0],
+                    &[3.0, 3.0],
+                    0.0,
+                ));
             }
         }
     }
@@ -916,7 +928,7 @@ struct ChartDerivedEntry {
     treemap_tiles: Option<((i32, i32), std::sync::Arc<Vec<sheetcore::chart_engine::TreemapTile>>)>,
     cartesian_scales: Option<std::sync::Arc<(AxisScale, AxisScale, Vec<f64>)>>,
     scatter_scales: Option<Option<ScatterScales>>,
-    radar_max_v: Option<f64>,
+    radar_bounds: Option<(f64, f64)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1237,21 +1249,16 @@ fn cached_scatter_scales(
     })
 }
 
-fn cached_radar_max_v(chart: &Chart, vis: &[(usize, &Series)], content_hash: u64) -> f64 {
+fn cached_radar_range(chart: &Chart, vis: &[(usize, &Series)], content_hash: u64) -> (f64, f64) {
     with_derived_entry(chart, content_hash, |e| {
-        if let Some(v) = e.radar_max_v {
+        if let Some(v) = e.radar_bounds {
             return v;
         }
         #[cfg(test)]
         bump_counter(|c| c.derived_builds += 1);
-        let max_v = vis
-            .iter()
-            .flat_map(|(_, s)| s.vals.iter().copied())
-            .filter(|v| v.is_finite())
-            .fold(0.0f64, f64::max)
-            .max(1e-9);
-        e.radar_max_v = Some(max_v);
-        max_v
+        let bounds = sheetcore::chart_engine::radar_bounds(vis);
+        e.radar_bounds = Some(bounds);
+        bounds
     })
 }
 
@@ -1381,7 +1388,7 @@ fn estimate_axis_label_widths(
                     }
                 }
                 let (dmin1, dmax1) = if chart.kind.is_percent_stacked() {
-                    (0.0, 1.0)
+                    sheetcore::chart_engine::percent_stack_bounds(&vis)
                 } else {
                     (lo1, hi1)
                 };
@@ -2624,7 +2631,7 @@ fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisSca
         Vec::new()
     };
     let (dmin1, dmax1) = if chart.kind.is_percent_stacked() {
-        (0.0, 1.0)
+        sheetcore::chart_engine::percent_stack_bounds(&vis)
     } else if chart.kind.is_stacked() {
         let mut lo = 0.0f64;
         let mut hi = 0.0f64;
@@ -4599,7 +4606,10 @@ fn paint_box_whisker(
     for (i, b) in boxes.iter().enumerate() {
         let cx = plot.min.x + (i as f32 + 0.5) * slot;
         let y_of = |v: f64| plot.max.y - plot.height() * sc.norm(v);
-        let col = rgb(th.palette[i % th.palette.len()]);
+        let col = b.series_index.map_or_else(
+            || rgb(th.palette[i % th.palette.len()]),
+            |idx| series_color_in(chart, th, idx),
+        );
         let st = Stroke::new(1.6_f32, col);
         let y_lo = y_of(b.whisker_lo);
         let y_hi = y_of(b.whisker_hi);
@@ -5262,7 +5272,7 @@ fn paint_radar(
     if n < 3 {
         return;
     }
-    let max_v = cached_radar_max_v(chart, &vis, content_hash);
+    let (min_v, max_v) = cached_radar_range(chart, &vis, content_hash);
     let center = plot.center();
     let radius = plot.width().min(plot.height()) * 0.37;
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
@@ -5275,6 +5285,16 @@ fn paint_radar(
             cv.circle_filled(center, radius + 4.5, rgb(th.bg));
         }
         let web = Stroke::new(0.8_f32, rgb(th.grid));
+        if min_v < 0. {
+            let zero = radius * (-min_v / (max_v - min_v)) as f32;
+            let points = (0..=draw_n)
+                .map(|k| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * k as f32 / draw_n as f32;
+                    center + egui::vec2(a.cos(), a.sin()) * zero
+                })
+                .collect();
+            cv.add(egui::Shape::line(points, Stroke::new(1.3_f32, rgb(th.axis_line))));
+        }
         for ring in 1..=4 {
             let r = radius * ring as f32 / 4.0;
             let mut pts = Vec::with_capacity(draw_n + 1);
@@ -5375,7 +5395,7 @@ fn paint_radar(
                 .iter()
                 .enumerate()
                 .map(|(k, v)| {
-                    let r = radius * (v.as_ref()? / max_v).clamp(0.0, 1.0) as f32;
+                    let r = radius * ((*v.as_ref()? - min_v)/(max_v-min_v)).clamp(0.0, 1.0) as f32;
                     let a = -std::f32::consts::FRAC_PI_2
                         + std::f32::consts::TAU * k as f32 / draw_n as f32;
                     Some(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()))
@@ -7000,7 +7020,7 @@ fn detect_plot_hover_focus(
             if n < 3 {
                 return None;
             }
-            let max_v = cached_radar_max_v(chart, &vis, content_hash);
+            let (min_v, max_v) = cached_radar_range(chart, &vis, content_hash);
             let center = plot.center();
             let radius = plot.width().min(plot.height()) * 0.37;
             let d = pp - center;
@@ -7017,7 +7037,7 @@ fn detect_plot_hover_focus(
             let mut best: Option<(f32, usize)> = None;
             for &(si, s) in &vis {
                 let Some((_, v)) = radar_peak(s, n, k) else { continue };
-                let frac = (v / max_v).clamp(0.0, 1.0) as f32;
+                let frac = ((v-min_v)/(max_v-min_v)).clamp(0.0, 1.0) as f32;
                 let pt = Pos2::new(
                     center.x + radius * frac * spoke_a.cos(),
                     center.y + radius * frac * spoke_a.sin(),
@@ -8165,7 +8185,7 @@ fn paint_hover_tooltip(
                 .max()
                 .unwrap_or(0);
             if n >= 3 {
-                let max_v = cached_radar_max_v(chart, &vis, content_hash);
+                let (min_v, max_v) = cached_radar_range(chart, &vis, content_hash);
                 let center = plot.center();
                 let radius = plot.width().min(plot.height()) * 0.37;
                 let d = pp - center;
@@ -8200,7 +8220,7 @@ fn paint_hover_tooltip(
                     }
                     for (si, s) in radar_ordered.into_iter().take(8) {
                         let Some((peak, v)) = radar_peak(s, n, k) else { continue };
-                        let frac = (v / max_v).clamp(0.0, 1.0) as f32;
+                        let frac = ((v-min_v)/(max_v-min_v)).clamp(0.0, 1.0) as f32;
                         let pt = Pos2::new(
                             center.x + radius * frac * spoke_a.cos(),
                             center.y + radius * frac * spoke_a.sin(),
@@ -8225,7 +8245,7 @@ fn paint_hover_tooltip(
                                 name,
                                 if is_cur { " (当前)" } else { "" },
                                 format_chart_number(v, &fmt, sys),
-                                format_percent(v / max_v)
+                                format_percent(v / max_v.max(min_v.abs()))
                             ),
                             is_cur,
                         ));
@@ -10498,3 +10518,6 @@ mod tests {
 
 #[cfg(test)]
 mod m4x18;
+
+#[cfg(test)]
+mod m5p2c_q;

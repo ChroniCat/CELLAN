@@ -641,6 +641,19 @@ pub fn is_compressible_image_ext(ext: &str, bytes_prefix: Option<&[u8]>) -> bool
             return false;
         }
         if b.len() >= 8 && &b[..8] == b"\x89PNG\r\n\x1a\n" {
+            let mut rest = &b[8..];
+            while rest.len() >= 8 {
+                match &rest[4..8] {
+                    b"acTL" => return false,
+                    b"IDAT" | b"IEND" => break,
+                    _ => {}
+                }
+                let n = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                let Some(next) = rest.get(n.saturating_add(12)..) else {
+                    break;
+                };
+                rest = next;
+            }
             return true;
         }
         if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 {
@@ -742,17 +755,17 @@ pub fn scan_media_metadata(wb: &Workbook) -> MediaScanInput {
             }
         }
     }
-    let mut lazy_meta: HashMap<String, (MediaDigest, Option<(u32, u32)>, [u8; 16], usize)> =
+    let mut lazy_meta: HashMap<String, (MediaDigest, Option<(u32, u32)>, bool)> =
         HashMap::new();
     if let Some(src) = zip_src.as_mut() {
         for part in &lazy_parts {
             if let Some(bytes) = src.read_part(part, crate::sync::MAX_MEDIA_ASSET_BYTES as usize) {
                 let digest = MediaDigest::of_bytes(&bytes);
                 let dims = crate::pic_write::image_size(&bytes);
-                let mut prefix = [0u8; 16];
-                let n = bytes.len().min(16);
-                prefix[..n].copy_from_slice(&bytes[..n]);
-                lazy_meta.insert(part.clone(), (digest, dims, prefix, n));
+                // Animation control chunks follow IHDR. The old 16-byte prefix never included them.
+                let ext = part.rsplit_once('.').map_or("", |(_, ext)| ext);
+                let compressible = is_compressible_image_ext(ext, Some(&bytes));
+                lazy_meta.insert(part.clone(), (digest, dims, compressible));
             }
         }
     }
@@ -796,8 +809,7 @@ pub fn scan_media_metadata(wb: &Workbook) -> MediaScanInput {
                     pixel_size: dims,
                     compressible_format: compressible,
                 });
-            } else if let Some(&(digest, dims, prefix, n)) = lazy_meta.get(&pic.part) {
-                let compressible = is_compressible_image_ext(&ext, Some(&prefix[..n]));
+            } else if let Some(&(digest, dims, compressible)) = lazy_meta.get(&pic.part) {
                 items.push(MediaScanItem {
                     kind: MediaRefKind::Floating {
                         sheet: si,

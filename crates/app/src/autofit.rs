@@ -4,13 +4,34 @@ use crate::grid::CellTextInsets;
 use crate::{SheetApp, bold_font, cell_family};
 use eframe::egui;
 use sheetcore::{Value, cell_name};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 const WRAP_ROW_PAD_Y: f32 = 6.0;
-const MAX_WRAP_SYNC_ROWS: usize = 16_384;
-const MAX_COL_RESIZE_WRAP_ROWS: usize = 4_096;
+
 /// More rows than this are measured in slices over several frames.
 const ROWS_IN_ONE_GO: u64 = 1_000;
+
+/// Sparse row bitmap. A dense column needs one entry per 64 rows, not one node per row.
+#[derive(Default)]
+struct WrapRows(BTreeMap<u32, u64>);
+
+impl WrapRows {
+    fn insert(&mut self, row: u32) {
+        *self.0.entry(row / 64).or_default() |= 1_u64 << (row % 64);
+    }
+
+    fn sorted(self) -> Vec<u32> {
+        let mut rows = Vec::new();
+        for (chunk, mut bits) in self.0 {
+            while bits != 0 {
+                rows.push(chunk * 64 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        rows
+    }
+}
+
 const ROW_SLICE: u32 = 128;
 /// How long one frame may spend measuring.
 const ROW_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
@@ -31,11 +52,26 @@ enum WrapUndoMode {
     NoUndoSyncOnly,
 }
 
+enum WrapScope {
+    /// Format changes may affect the whole row.
+    Row,
+    /// Growing a row only considers the edited cells, including columns past 128.
+    Cells(Vec<(u32, u32)>),
+    /// A paste need not retain the entire coordinate list.
+    Rect(u32, u32),
+}
+
 enum RowHeightWork {
     /// The command to fit the selected rows.
     Fit { updates: Vec<(u32, f32)> },
     /// Rows following a change of format, joined to that change's undo step.
-    Wrap { plan: Vec<(u32, f32, bool)>, allow_grow: bool, allow_shrink: bool, undo: WrapUndoMode },
+    Wrap {
+        scope: WrapScope,
+        plan: Vec<(u32, f32, bool)>,
+        allow_grow: bool,
+        allow_shrink: bool,
+        undo: WrapUndoMode,
+    },
 }
 
 /// Whatever the height of a row depends on, apart from the fonts.
@@ -94,6 +130,68 @@ impl RowHeightJob {
 
 fn rows_in(ranges: &[(u32, u32)]) -> u64 {
     ranges.iter().map(|&(a, b)| u64::from(b.saturating_sub(a)) + 1).sum()
+}
+
+fn autofit_rich_job(
+    st: &sheetcore::style::CellStyle,
+    runs: &[sheetcore::richtext::RichRun],
+    wrap_max_w: f32,
+) -> (egui::text::LayoutJob, f32) {
+    let font_size = if st.size > 0.0 { st.size } else { 11.0 };
+    let base_px = (font_size * 4.0 / 3.0).max(5.0);
+    let eff_px = if st.vert_align != 0 {
+        (base_px * 0.70).max(5.0)
+    } else {
+        base_px
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = if st.wrap { wrap_max_w } else { f32::INFINITY };
+    let mut max_run_px = eff_px;
+    let base_fname = if st.font.trim().is_empty() {
+        ""
+    } else {
+        st.font.as_str()
+    };
+    for run in runs {
+        let plain = run.is_plain();
+        let eff_va = if plain { st.vert_align } else { run.vert_align };
+        let base_rsz = (run.size.unwrap_or(font_size) * 4.0 / 3.0).max(5.0);
+        let rsz = if eff_va != 0 {
+            (base_rsz * 0.70).max(5.0)
+        } else {
+            base_rsz
+        };
+        max_run_px = max_run_px.max(rsz);
+        let run_name = run
+            .font
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .unwrap_or(base_fname);
+        let rb = if plain { st.bold } else { run.bold };
+        let ri = if plain { st.italic } else { run.italic };
+        let (rfam, rfsz, _) = if rb {
+            bold_font(run_name, rsz)
+        } else {
+            (cell_family(run_name), rsz, false)
+        };
+        job.append(
+            &run.text,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(rfsz, rfam),
+                color: egui::Color32::BLACK,
+                italics: ri,
+                valign: match eff_va {
+                    1 => egui::Align::TOP,
+                    2 => egui::Align::BOTTOM,
+                    _ => egui::Align::Center,
+                },
+                ..Default::default()
+            },
+        );
+    }
+    sheetcore::display::normalize_cell_line_breaks(&mut job.text, st.wrap);
+    (job, max_run_px)
 }
 
 #[inline]
@@ -796,6 +894,16 @@ impl SheetApp {
             // The change these heights belong to was undone.
             return;
         }
+        if matches!(job.work, RowHeightWork::Wrap { .. })
+            && self
+                .wb
+                .sheet(si)
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::FormatRows))
+        {
+            return;
+        }
         let inputs = self.row_inputs(si);
         if inputs != job.inputs || !job.styles.is_unchanged_in(&self.wb.styles) {
             job.inputs = inputs;
@@ -819,9 +927,9 @@ impl SheetApp {
                         }));
                     }
                 }
-                RowHeightWork::Wrap { plan, allow_grow, allow_shrink, .. } => {
+                RowHeightWork::Wrap { plan, scope, allow_grow, allow_shrink, .. } => {
                     plan.extend((r1..=r2).filter_map(|r| {
-                        self.plan_wrap_row(r, *allow_grow, *allow_shrink, fonts.as_ref())
+                        self.plan_scoped_wrap(scope, r, *allow_grow, *allow_shrink, fonts.as_ref())
                     }));
                 }
             }
@@ -905,7 +1013,7 @@ impl SheetApp {
         let rows: Vec<u32> = {
             let sh = self.wb.sheet(si);
             let used = sh.used_bounds();
-            let mut seen = BTreeSet::new();
+            let mut seen = WrapRows::default();
             for (r1, c1, r2, c2) in rects {
                 let (lo_r, hi_r) = (r1.min(r2), r1.max(r2));
                 let (lo_c, hi_c) = (c1.min(c2), c1.max(c2));
@@ -920,18 +1028,9 @@ impl SheetApp {
                         for r in a.max(lo_r)..=b.min(hi_r) {
                             if !sh.hidden_rows.contains(&r) && !sh.hidden_rows_user.contains(&r) {
                                 seen.insert(r);
-                                if seen.len() >= MAX_WRAP_SYNC_ROWS {
-                                    break;
-                                }
                             }
                         }
-                        if seen.len() >= MAX_WRAP_SYNC_ROWS {
-                            break;
-                        }
                     }
-                }
-                if seen.len() >= MAX_WRAP_SYNC_ROWS {
-                    break;
                 }
                 if any_wrap && let Some((ur1, uc1, ur2, uc2)) = used {
                     let cr1 = lo_r.max(ur1);
@@ -951,19 +1050,83 @@ impl SheetApp {
                                 || (allow_shrink && sh.auto_row_heights.contains(&cr.row))
                             {
                                 seen.insert(cr.row);
-                                if seen.len() >= MAX_WRAP_SYNC_ROWS {
-                                    break;
-                                }
                             }
                         }
                     }
                 }
-                if seen.len() >= MAX_WRAP_SYNC_ROWS {
-                    break;
+            }
+            seen.sorted()
+        };
+        self.measure_wrap_rows(
+            rows,
+            WrapScope::Row,
+            allow_grow,
+            allow_shrink,
+            explicit_ctx,
+            undo_mode,
+        )
+    }
+
+    fn plan_scoped_wrap(
+        &self,
+        scope: &WrapScope,
+        r: u32,
+        grow: bool,
+        shrink: bool,
+        ctx: Option<&egui::Context>,
+    ) -> Option<(u32, f32, bool)> {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        if sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r) || !sheet.is_row_auto_height(r)
+        {
+            return None;
+        }
+        let cur_h = sheet.rows.size(r);
+        let mut target = cur_h;
+        let mut visit = |col| {
+            if let Some(h) = self.wrap_needed_row_height_with_ctx(r, Some(col), ctx) {
+                target = target.max(h);
+            }
+        };
+        match scope {
+            WrapScope::Row => return self.plan_wrap_row(r, grow, shrink, ctx),
+            WrapScope::Cells(keys) => {
+                let first = keys.partition_point(|&(row, _)| row < r);
+                for &(_, col) in keys[first..].iter().take_while(|(row, _)| *row == r) {
+                    visit(col);
                 }
             }
-            seen.into_iter().collect()
-        };
+            WrapScope::Rect(left, right) => {
+                for (at, cell) in sheet.iter_rect_views((r, *left, r, *right)) {
+                    if !cell.is_blank() && self.wb.styles.get(sheet.style_of(r, at.col)).wrap {
+                        visit(at.col);
+                    }
+                }
+            }
+        }
+        if grow && target > cur_h + 1. {
+            return Some((r, target, true));
+        }
+        if shrink && sheet.auto_row_heights.contains(&r) {
+            let ideal = self.ideal_auto_row_height_with_ctx(r, ctx);
+            if ideal + 1. < cur_h {
+                return Some((r, ideal, true));
+            }
+        }
+        None
+    }
+
+    fn measure_wrap_rows(
+        &mut self,
+        rows: Vec<u32>,
+        scope: WrapScope,
+        allow_grow: bool,
+        allow_shrink: bool,
+        explicit_ctx: Option<&egui::Context>,
+        undo_mode: WrapUndoMode,
+    ) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
         // An earlier change of format is still being followed up. Its heights come first.
         self.finish_row_height_job();
         if rows.len() as u64 > ROWS_IN_ONE_GO && self.tasks.long_edit.is_none() {
@@ -974,11 +1137,21 @@ impl SheetApp {
                     _ => ranges.push((r, r)),
                 }
             }
-            let work = RowHeightWork::Wrap { plan: Vec::new(), allow_grow, allow_shrink, undo: undo_mode };
+            let work = RowHeightWork::Wrap {
+                scope,
+                plan: Vec::new(),
+                allow_grow,
+                allow_shrink,
+                undo: undo_mode,
+            };
             self.start_row_height_job(work, ranges, explicit_ctx);
             return true;
         }
-        self.sync_wrap_rows_inner(&rows, allow_grow, allow_shrink, explicit_ctx, undo_mode)
+        let plan: Vec<_> = rows
+            .into_iter()
+            .filter_map(|r| self.plan_scoped_wrap(&scope, r, allow_grow, allow_shrink, explicit_ctx))
+            .collect();
+        self.apply_wrap_row_height_plan(&plan, undo_mode)
     }
 
     /// 单元格编辑 / Ctrl+Enter 填充 / 粘贴后的自动换行行高同步：
@@ -1012,7 +1185,7 @@ impl SheetApp {
         if !any_wrap && !has_auto {
             return false;
         }
-        let mut by_row: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+        let mut coords = Vec::new();
         {
             let sh = self.wb.sheet(si);
             for &(r, c) in cells {
@@ -1024,58 +1197,30 @@ impl SheetApp {
                 if !wrap_styles.get(sid).copied().unwrap_or(false) && !row_auto {
                     continue;
                 }
-                if by_row.len() >= MAX_WRAP_SYNC_ROWS && !by_row.contains_key(&r) {
-                    continue;
-                }
-                let cols = by_row.entry(r).or_default();
-                if cols.len() < 128 && !cols.contains(&c) {
-                    cols.push(c);
-                }
+                coords.push((r,c));
             }
         }
-        if by_row.is_empty() {
-            return false;
-        }
-        let mut plan: Vec<(u32, f32, bool)> = Vec::new();
-        for (r, cols) in by_row {
-            let (cur_h, is_auto, has_auto_mark, hidden) = {
-                let sh = self.wb.sheet(si);
-                (
-                    sh.rows.size(r),
-                    sh.is_row_auto_height(r),
-                    sh.auto_row_heights.contains(&r),
-                    sh.hidden_rows.contains(&r) || sh.hidden_rows_user.contains(&r),
-                )
-            };
-            if hidden || !is_auto {
-                continue;
-            }
-            let mut grow_target = cur_h;
-            for &c in &cols {
-                if let Some(h) = self.wrap_needed_row_height_with_ctx(r, Some(c), explicit_ctx)
-                    && h > grow_target
-                {
-                    grow_target = h;
-                }
-            }
-            if grow_target > cur_h + 1.0 {
-                plan.push((r, grow_target, true));
-            } else if has_auto_mark {
-                let ideal = self.ideal_auto_row_height_with_ctx(r, explicit_ctx);
-                if ideal + 1.0 < cur_h {
-                    plan.push((r, ideal, true));
-                }
-            }
-        }
+        if coords.is_empty() { return false; }
+        coords.sort_unstable();
+        coords.dedup();
+        let mut rows: Vec<_> = coords.iter().map(|t| t.0).collect();
+        rows.dedup();
         let undo_mode = match attach_to_undo {
             Some(id) => WrapUndoMode::Attach(id),
             None => WrapUndoMode::NoUndoSyncOnly,
         };
-        self.apply_wrap_row_height_plan(&plan, undo_mode)
+        self.measure_wrap_rows(
+            rows,
+            WrapScope::Cells(coords),
+            true,
+            true,
+            explicit_ctx,
+            undo_mode,
+        )
     }
 
     /// 矩形区域（如粘贴目标区）写入后的自动换行行高同步：
-    /// - 超过 4096 行的大块粘贴跳过实时行高重排，防止 M7/M8 交互卡顿；
+    /// - 用受影响的行段分帧重排大块粘贴，保留全部符合条件的行。
     /// - 仅扫描目标矩形内已占且开启换行（或所在行属 `auto_row_heights`）的单元格，自动挂接本次撤销条目。
     pub(super) fn sync_rect_for_wrap(
         &mut self,
@@ -1088,9 +1233,7 @@ impl SheetApp {
             rect.0.max(rect.2),
             rect.1.max(rect.3),
         );
-        if r2.saturating_sub(r1) >= MAX_COL_RESIZE_WRAP_ROWS as u32 {
-            return false;
-        }
+
         let si = self.sheet_idx;
         if self
             .wb
@@ -1109,7 +1252,7 @@ impl SheetApp {
         if !any_wrap && !has_auto {
             return false;
         }
-        let mut cells: Vec<(u32, u32)> = Vec::new();
+        let mut rows = WrapRows::default();
         {
             let sh = self.wb.sheet(si);
             if has_auto {
@@ -1122,7 +1265,7 @@ impl SheetApp {
                     }
                     for r in a.max(r1)..=b.min(r2) {
                         if !sh.hidden_rows.contains(&r) && !sh.hidden_rows_user.contains(&r) {
-                            cells.push((r, c1));
+                            rows.insert(r);
                         }
                     }
                 }
@@ -1137,18 +1280,29 @@ impl SheetApp {
                     }
                     let sid = sh.style_of(cr.row, cr.col) as usize;
                     if wrap_styles.get(sid).copied().unwrap_or(false) {
-                        cells.push((cr.row, cr.col));
+                        rows.insert(cr.row);
                     }
                 }
             }
         }
-        self.sync_edited_cells_for_wrap(&cells, None, attach_to_undo)
+        let undo_mode = match attach_to_undo {
+            Some(id) => WrapUndoMode::Attach(id),
+            None => WrapUndoMode::NoUndoSyncOnly,
+        };
+        self.measure_wrap_rows(
+            rows.sorted(),
+            WrapScope::Rect(c1, c2),
+            true,
+            true,
+            None,
+            undo_mode,
+        )
     }
 
     /// 列宽变化（拖列宽、双击自适应列宽、列宽弹窗）后重排受影响列上处于自动行高状态的换行行：
     /// - 无任何换行样式且无自动行高记录时 O(styles) 快速退出；
     /// - 仅调整 `is_row_auto_height(r)` 的可见行，绝不改动用户手动设定的固定行高；
-    /// - 支持横向跨列合并格；最多重排 `MAX_COL_RESIZE_WRAP_ROWS` 行防止超大数据表卡顿。
+    /// - 支持横向跨列合并格，分帧测量受影响的自动行。
     pub(super) fn sync_wrap_rows_for_cols(
         &mut self,
         cols: &[u32],
@@ -1194,7 +1348,7 @@ impl SheetApp {
             let Some((ur1, uc1, ur2, uc2)) = sh.used_bounds() else {
                 return false;
             };
-            let mut seen = BTreeSet::new();
+            let mut seen = WrapRows::default();
             // 先覆盖跨列横向合并格（合并起始列未必在 cols 中，只要跨过被调宽列即受影响）
             if !sh.merges.is_empty() {
                 for &(mr1, mc1, mr2, mc2) in sh.merges.iter() {
@@ -1211,14 +1365,11 @@ impl SheetApp {
                             || sh.auto_row_heights.contains(&mr1)
                         {
                             seen.insert(mr1);
-                            if seen.len() >= MAX_COL_RESIZE_WRAP_ROWS {
-                                break;
-                            }
                         }
                     }
                 }
             }
-            if seen.len() < MAX_COL_RESIZE_WRAP_ROWS {
+            {
                 for &(c1, c2) in &col_ranges {
                     let cc1 = c1.max(uc1);
                     let cc2 = c2.min(uc2);
@@ -1238,23 +1389,17 @@ impl SheetApp {
                             || sh.auto_row_heights.contains(&cr.row)
                         {
                             seen.insert(cr.row);
-                            if seen.len() >= MAX_COL_RESIZE_WRAP_ROWS {
-                                break;
-                            }
                         }
-                    }
-                    if seen.len() >= MAX_COL_RESIZE_WRAP_ROWS {
-                        break;
                     }
                 }
             }
-            seen.into_iter().collect()
+            seen.sorted()
         };
         let undo_mode = match attach_to_undo {
             Some(id) => WrapUndoMode::Attach(id),
             None => WrapUndoMode::NoUndoSyncOnly,
         };
-        self.sync_wrap_rows_inner(&rows, true, true, explicit_ctx, undo_mode)
+        self.measure_wrap_rows(rows, WrapScope::Row, true, true, explicit_ctx, undo_mode)
     }
 
     /// 自动换行行高自适应：仅撑高不足的自动行高行，不修改用户手动设定的固定行高。
@@ -1499,12 +1644,17 @@ impl SheetApp {
         let multi_col_merges = &multi_col_merges;
         let has_hidden_rows = !sh.hidden_rows.is_empty() || !sh.hidden_rows_user.is_empty();
 
+        let fonts_ready = ctx.cumulative_pass_nr() > 0 || ctx.input(|i| i.raw.screen_rect.is_some());
+        let show_formulas = self.doc.view.show_formulas;
+        let has_runs = !sh.rich.is_empty();
+        type ExactWidths = Vec<(u32, u32, usize, f32)>;
         let scan_ranges = |band_r1: u32,
                            band_r2: u32,
                            col_ranges: &[(u32, u32, usize)],
                            n_cols: usize|
-         -> (Vec<f32>, Vec<bool>, Vec<NumericSamples>) {
+         -> (Vec<f32>, Vec<bool>, Vec<NumericSamples>, ExactWidths) {
             let mut widths = vec![17.0f32; n_cols];
+            let mut exact = ExactWidths::new();
             let mut saw_text = vec![false; n_cols];
             let mut num_cands: Vec<_> = (0..n_cols).map(|_| NumericSamples::default()).collect();
             let mut overflow_style_bounds: HashMap<u16, Box<AutofitStyleBound>> = HashMap::new();
@@ -1512,7 +1662,7 @@ impl SheetApp {
             let mut wrap_text_px_cache: HashMap<(usize, u16), f32> = HashMap::new();
             for &(band_c1, band_c2, base_idx) in col_ranges {
                 for (key, cell) in sh.iter_rect_views((band_r1, band_c1, band_r2, band_c2)) {
-                    if cell.is_blank() {
+                    if cell.is_blank() && !(show_formulas && cell.formula().is_some()) {
                         continue;
                     }
                     let (r, col) = (key.row, key.col);
@@ -1541,6 +1691,19 @@ impl SheetApp {
                     let has_filter = max_filter_header_row.is_some_and(|max_r| r <= max_r)
                         && crate::grid::has_filter_button_at(sh, merges, r, col);
                     let filter_extra = CellTextInsets::filter_extra(has_filter);
+                    if fonts_ready
+                        && ((show_formulas
+                            && cell.formula().is_some()
+                            && !(sh.protection.is_some() && styles.for_display(sid).hidden))
+                            || (has_runs && sh.rich.contains_key(&(r, col))))
+                    {
+                        let st = styles.for_display(sid);
+                        if st.rotation == 0 && !st.vertical_text {
+                            exact.push((r, col, idx, filter_extra));
+                            saw_text[idx] = true;
+                            continue;
+                        }
+                    }
                     let mut numeric_group = None;
                     if !sc_log {
                         let meta: &AutofitStyleBound =
@@ -1709,19 +1872,61 @@ impl SheetApp {
                     widths[idx] = widths[idx].max(excel_px + filter_extra);
                 }
             }
-            (widths, saw_text, num_cands)
+            (widths, saw_text, num_cands, exact)
         };
 
-        let fonts_ready =
-            ctx.cumulative_pass_nr() > 0 || ctx.input(|i| i.raw.screen_rect.is_some());
+
         let finish = |col_ranges: &[(u32, u32, usize)],
                       mut widths: Vec<f32>,
                       saw_text: Vec<bool>,
-                      num_cands: Vec<NumericSamples>|
+                      num_cands: Vec<NumericSamples>,
+                      exact: ExactWidths|
          -> Vec<(u32, f32)> {
             if fonts_ready {
                 let zoom = self.doc.view.zoom.clamp(0.1, 4.0);
                 let painter = ctx.layer_painter(egui::LayerId::background());
+                for (r, col, i, extra) in exact {
+                    if widths[i] >= 1500.0 {
+                        continue;
+                    }
+                    let st = styles.for_display(sh.style_of(r, col));
+                    let pt = if st.size > 0. { st.size } else { 11. };
+                    let px = (pt * 4. / 3.).max(5.);
+                    let job = if show_formulas
+                        && !(sh.protection.is_some() && st.hidden)
+                        && let Some(f) = sh.formula_of(r, col)
+                    {
+                        let text = if f.starts_with('=') {
+                            f.to_owned()
+                        } else {
+                            format!("={f}")
+                        };
+                        let (fam, size, _) = if st.bold {
+                            bold_font(&st.font, px)
+                        } else {
+                            (cell_family(&st.font), px, false)
+                        };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = f32::INFINITY;
+                        job.append(
+                            &text,
+                            0.,
+                            egui::TextFormat {
+                                font_id: egui::FontId::new(size, fam),
+                                color: egui::Color32::BLACK,
+                                italics: st.italic,
+                                ..Default::default()
+                            },
+                        );
+                        job
+                    } else if let Some(runs) = sh.rich.get(&(r, col)) {
+                        autofit_rich_job(st, runs, f32::INFINITY).0
+                    } else {
+                        continue;
+                    };
+                    let w = ctx.fonts(|font| font.layout_job(job).size().x);
+                    widths[i] = widths[i].max((w + 12. + extra + st.indent as f32 * px * 2.).ceil());
+                }
                 for (i, samples) in num_cands.into_iter().enumerate() {
                     for (group, sample) in samples.0 {
                         if let Some(required) = numeric_column_width(
@@ -1766,6 +1971,7 @@ impl SheetApp {
             let mut widths = vec![17.0f32; count];
             let mut saw_text = vec![false; count];
             let mut num_cands: Vec<_> = (0..count).map(|_| NumericSamples::default()).collect();
+            let mut exact = ExactWidths::new();
             let norm_ref = norm_ranges.as_slice();
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -1777,7 +1983,8 @@ impl SheetApp {
                     p += pages_per;
                 }
                 for h in handles {
-                    if let Ok((pw, psaw, pcands)) = h.join() {
+                    if let Ok((pw, psaw, pcands, found)) = h.join() {
+                        exact.extend(found);
                         for (i, samples) in pcands.into_iter().enumerate() {
                             widths[i] = widths[i].max(pw[i]);
                             saw_text[i] |= psaw[i];
@@ -1788,13 +1995,13 @@ impl SheetApp {
                     }
                 }
             });
-            finish(&norm_ranges, widths, saw_text, num_cands)
+            finish(&norm_ranges, widths, saw_text, num_cands, exact)
         } else if !sc_log && sh.len() >= 32_768 && count >= max_workers && norm_ranges.len() == 1 {
             // 单页宽表回退按列并行切分。
             let (c1, c2, _) = norm_ranges[0];
             let workers = max_workers.min(count);
             let chunk = count.div_ceil(workers) as u32;
-            let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<NumericSamples>)> =
+            let mut raw_parts: Vec<(u32, u32, Vec<f32>, Vec<bool>, Vec<NumericSamples>, ExactWidths)> =
                 Vec::with_capacity(workers);
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(workers);
@@ -1804,8 +2011,8 @@ impl SheetApp {
                     let part_n = (end - cur + 1) as usize;
                     handles.push(s.spawn(move || {
                         let part_ranges = [(cur, end, 0usize)];
-                        let (w, saw, cands) = scan_ranges(0, r2, &part_ranges, part_n);
-                        (cur, end, w, saw, cands)
+                        let (w, saw, cands, exact) = scan_ranges(0, r2, &part_ranges, part_n);
+                        (cur, end, w, saw, cands, exact)
                     }));
                     cur = end + 1;
                 }
@@ -1817,11 +2024,11 @@ impl SheetApp {
             });
             raw_parts
                 .into_iter()
-                .flat_map(|(cur, end, w, saw, cands)| finish(&[(cur, end, 0)], w, saw, cands))
+                .flat_map(|(cur, end, w, saw, cands, exact)| finish(&[(cur, end, 0)], w, saw, cands, exact))
                 .collect()
         } else {
-            let (w, saw, cands) = scan_ranges(0, r2, &norm_ranges, count);
-            finish(&norm_ranges, w, saw, cands)
+            let (w, saw, cands, exact) = scan_ranges(0, r2, &norm_ranges, count);
+            finish(&norm_ranges, w, saw, cands, exact)
         }
     }
 
@@ -1968,19 +2175,6 @@ impl SheetApp {
                         } else if matches!(val.as_ref(), Value::Number(n) if n.is_finite()) {
                             // 与 retained.rs 渲染一致：数值开启自动换行但格式不含换行符时不折行。
                             Some(!st.format.is_ascii())
-                        } else if st.format.is_empty() || st.format == "@" {
-                            // 自动换行但肯定单行放得下的短文本，直接复用单行字形高度免 galley 排版。
-                            match val.as_ref() {
-                                Value::Text(s) if !s.is_empty() && !s.as_bytes().contains(&b'\n') => {
-                                    let est_ub = if s.is_ascii() {
-                                        s.len() as f32 * eff_px * 0.72
-                                    } else {
-                                        s.chars().count() as f32 * eff_px * 1.15
-                                    };
-                                    (est_ub < wrap_max_w).then_some(!s.is_ascii())
-                                }
-                                _ => None,
-                            }
                         } else {
                             None
                         }
@@ -2024,54 +2218,7 @@ impl SheetApp {
                         && !showing_formula
                         && let Some(runs) = sh.rich.get(&(row, c))
                     {
-                        let mut job = egui::text::LayoutJob::default();
-                        job.wrap.max_width = if st.wrap { wrap_max_w } else { f32::INFINITY };
-                        let mut max_run_px = eff_px;
-                        let base_fname = if st.font.trim().is_empty() {
-                            ""
-                        } else {
-                            st.font.as_str()
-                        };
-                        for run in runs {
-                            let plain = run.is_plain();
-                            let eff_va = if plain { st.vert_align } else { run.vert_align };
-                            let base_rsz =
-                                (run.size.unwrap_or(font_size) * 4.0 / 3.0).max(5.0);
-                            let rsz = if eff_va != 0 {
-                                (base_rsz * 0.70).max(5.0)
-                            } else {
-                                base_rsz
-                            };
-                            max_run_px = max_run_px.max(rsz);
-                            let run_name = run
-                                .font
-                                .as_deref()
-                                .filter(|f| !f.is_empty())
-                                .unwrap_or(base_fname);
-                            let rb = if plain { st.bold } else { run.bold };
-                            let ri = if plain { st.italic } else { run.italic };
-                            let (rfam, rfsz, _) = if rb {
-                                bold_font(run_name, rsz)
-                            } else {
-                                (cell_family(run_name), rsz, false)
-                            };
-                            job.append(
-                                &run.text,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: egui::FontId::new(rfsz, rfam),
-                                    color: egui::Color32::BLACK,
-                                    italics: ri,
-                                    valign: match eff_va {
-                                        1 => egui::Align::TOP,
-                                        2 => egui::Align::BOTTOM,
-                                        _ => egui::Align::Center,
-                                    },
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        sheetcore::display::normalize_cell_line_breaks(&mut job.text, st.wrap);
+                        let (job, max_run_px) = autofit_rich_job(st, runs, wrap_max_w);
                         if !job.text.is_empty() {
                             let gh = ctx.fonts(|f| f.layout_job(job).size().y);
                             saw_content[idx] = true;
@@ -3219,3 +3366,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

@@ -1074,6 +1074,15 @@ fn inferred_editor_range(chart: &Chart, sheets: &[sheetcore::Sheet], active: usi
     })
 }
 
+fn set_chart_kind(chart: &mut sheetcore::charts::Chart, kind: ChartKind) {
+    chart.kind = kind;
+    if kind != ChartKind::Combo {
+        for series in &mut chart.series {
+            series.kind = None;
+        }
+    }
+}
+
 impl SheetApp {
     fn prune_chart_refresh_cache(&mut self) {
         if self.chart_studio.sheet_refresh_cache.is_empty() {
@@ -2493,6 +2502,12 @@ impl SheetApp {
         true
     }
 
+    fn scale_chart_export(w: f32, h: f32, lo: (f32, f32), hi: (f32, f32)) -> (f32, f32) {
+        let (w, h) = (w.max(1.), h.max(1.));
+        let scale = (lo.0 / w).max(lo.1 / h).max(1.).min((hi.0 / w).min(hi.1 / h));
+        ((w * scale).max(1.), (h * scale).max(1.))
+    }
+
     /// 纯内存渲染图表为指定 DPI 的 PNG 字节流（遵循当前自由尺寸 / 贴合单元格精确比例）。
     pub(crate) fn render_chart_png_bytes(
         sh: &sheetcore::Sheet,
@@ -2501,8 +2516,8 @@ impl SheetApp {
         date_system: sheetcore::DateSystem,
     ) -> Result<Vec<u8>, String> {
         let (w_px, h_px) = ch.size_px_on_sheet(sh);
-        let w = (w_px as f32 * 0.75).clamp(72.0, 1600.0);
-        let h = (h_px as f32 * 0.75).clamp(54.0, 1200.0);
+        let (w, h) =
+            Self::scale_chart_export(w_px as f32 * 0.75, h_px as f32 * 0.75, (72., 54.), (1600., 1200.));
         let mut ops = sheetcore::print::Out::default();
         sheetcore::print::draw_chart_in_bounds_in(ch, (0.0, 0.0, w, h), false, date_system, &mut ops);
         crate::native_print::render_out_to_png_bytes(w, h, dpi.clamp(72, 360), &ops)
@@ -2961,7 +2976,7 @@ impl SheetApp {
                     if ch.kind == k {
                         return false;
                     }
-                    ch.kind = k;
+                    set_chart_kind(ch, k);
                     if k == ChartKind::Doughnut {
                         ch.analytics.show_center_kpi = true;
                     }
@@ -3328,18 +3343,10 @@ impl SheetApp {
                 return;
             };
             let (w_px, h_px) = ch.size_px_on_sheet(sh);
-            let (svg_w, svg_h) = if ch.placement.is_free() {
-                (
-                    (w_px as f32).clamp(160.0, 4000.0),
-                    (h_px as f32).clamp(120.0, 3000.0),
-                )
-            } else if w_px >= 120.0 && h_px >= 90.0 {
-                (
-                    (w_px as f32).clamp(160.0, 4000.0),
-                    (h_px as f32).clamp(120.0, 3000.0),
-                )
+            let (svg_w, svg_h) = if w_px > 0. && h_px > 0. {
+                Self::scale_chart_export(w_px as f32, h_px as f32, (160., 120.), (4000., 3000.))
             } else {
-                (960.0_f32, 560.0_f32)
+                (960., 560.)
             };
             (ch.clone(), svg_w, svg_h)
         };
@@ -5054,7 +5061,7 @@ impl SheetApp {
                             && !active
                         {
                             self.mutate_chart_at(ci, "切换图表类型", |ch| {
-                                ch.kind = k;
+                                set_chart_kind(ch, k);
                                 if k == ChartKind::Doughnut {
                                     ch.analytics.show_center_kpi = true;
                                 }
@@ -5696,7 +5703,10 @@ impl SheetApp {
                 if r.changed() {
                     self.live_edit_chart(ci, "修改系列名称", |ch| {
                         if let Some(t) = ch.series.get_mut(si) {
-                            t.name = sname;
+                            if t.name != sname {
+                                t.name_ref.clear();
+                                t.name = sname;
+                            }
                         }
                     });
                 }
@@ -7821,7 +7831,7 @@ impl SheetApp {
             });
         if let Some((i, k)) = retype
             && self.mutate_chart_at(i, "切换图表类型", |ch| {
-                ch.kind = k;
+                set_chart_kind(ch, k);
                 if k == ChartKind::Doughnut {
                     ch.analytics.show_center_kpi = true;
                 }
@@ -8416,8 +8426,8 @@ fn draw_chart_elements_popover_body(
     }
 
     if supports_trend {
-        let mut has_tl = ch.series.iter().any(|s| !s.trendlines.is_empty());
-        if ui_kit::checkbox(ui, &mut has_tl, pick("回归趋势线", "Trendline")).changed() {
+        let mut has_tl = ch.series.first().is_some_and(|s| !s.trendlines.is_empty());
+        if ui_kit::checkbox(ui, &mut has_tl, pick("首系列趋势线", "First series trendline")).changed() {
             *elem_toggle = Some(6);
         }
     }
@@ -11845,3 +11855,6 @@ mod tests {
 
 #[cfg(test)]
 mod m4x18;
+
+#[cfg(test)]
+mod m5p2c_q;

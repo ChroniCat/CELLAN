@@ -348,15 +348,25 @@ impl FontImpl {
             0.0
         };
         let pad = spread.ceil() as usize;
-        let (pos, image) = atlas.allocate((width + pad, height));
+        let mask_pixels_per_point = self.pixels_per_point * shrink;
+        let offset = offset_px / mask_pixels_per_point + self.y_offset_in_points * Vec2::Y;
+        let size = vec2((width + pad) as f32, height as f32) / mask_pixels_per_point;
+        let Some((pos, image)) = atlas.try_allocate_glyph((width + pad, height)) else {
+            let (x, y) = atlas.replacement();
+            return UvRect {
+                offset,
+                size,
+                min: [x as u16, y as u16],
+                max: [(x + 8) as u16, (y + 8) as u16],
+            };
+        };
         write(image, pos);
         if pad > 0 {
             image.embolden_glyph(pos, width, height, spread);
         }
-        let mask_pixels_per_point = self.pixels_per_point * shrink;
         UvRect {
-            offset: offset_px / mask_pixels_per_point + self.y_offset_in_points * Vec2::Y,
-            size: vec2((width + pad) as f32, height as f32) / mask_pixels_per_point,
+            offset,
+            size,
             min: [pos.0 as u16, pos.1 as u16],
             max: [(pos.0 + width + pad) as u16, (pos.1 + height) as u16],
         }

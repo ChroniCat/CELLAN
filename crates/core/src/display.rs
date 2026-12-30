@@ -635,7 +635,8 @@ fn autofit_size_width(s: &str, size: f32) -> Option<f32> {
     }
     let last = AUTOFIT_SIZE_CURVES.len() - 1;
     if size >= AUTOFIT_SIZE_CURVES[last].0 {
-        return Some(curve_width(&AUTOFIT_SIZE_CURVES[last]));
+        let edge = &AUTOFIT_SIZE_CURVES[last];
+        return Some(curve_width(edge) * (size / edge.0));
     }
     for pair in AUTOFIT_SIZE_CURVES.windows(2) {
         let lo = &pair[0];
@@ -734,7 +735,8 @@ pub fn autofit_chars_upper_bound(max_utf8_bytes: usize, bold: bool, indent: u8, 
     let base = if sz <= 12.01 {
         2.2 + 1.15 * u
     } else {
-        3.8 + 2.45 * u
+        let edge = AUTOFIT_SIZE_CURVES.last().unwrap().0;
+        (3.8 + 2.45 * u) * (sz / edge).max(1.0)
     };
     let bold_ub = if bold {
         (0.38 * scale).max(2.05 + 0.88 * (u - 12.0).max(0.0))
@@ -793,3 +795,6 @@ mod tests {
         assert!(!merge_covered(&sh, 30, 1));
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;

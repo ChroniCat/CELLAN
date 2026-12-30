@@ -111,8 +111,6 @@ impl SheetApp {
         let avail = surface.view.rect.size();
         let head_w = surface.view.header.x;
         let hh = surface.view.header.y;
-        let cols = surface.view.x.axis;
-        let rows = surface.view.y.axis;
         let painter = surface.painter;
         let resp = surface.response;
         // 远端同事实时选区光标与单元格编辑锁定名牌（显示同事 ID + 禁用锁定标识；锁格斜纹覆盖层画在顶层以保护 viewport_hit）
@@ -130,19 +128,21 @@ impl SheetApp {
                 egui::pos2(max_vx, max_vy),
             )
             .intersect(painter.clip_rect());
-            let cell_visual_rect = |rr: u32, cc: u32| -> Rect {
-                if let Some((r1, c1, r2, c2)) = self.caches.cf_inputs.merges.at(rr, cc) {
-                    let x0 = view.x.position(c1);
-                    let y0 = view.y.position(r1);
-                    let x1 = view.x.position(c2) + cols.size(c2);
-                    let y1 = view.y.position(r2) + rows.size(r2);
-                    Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
-                } else {
-                    Rect::from_min_size(
-                        egui::pos2(view.x.position(cc), view.y.position(rr)),
-                        Vec2::new(cols.size(cc), rows.size(rr)),
-                    )
-                }
+            let cell_span = |rr: u32, cc: u32| {
+                self.caches
+                    .cf_inputs
+                    .merges
+                    .at(rr, cc)
+                    .unwrap_or((rr, cc, rr, cc))
+            };
+            let visible_span = |first: CellRect, last: CellRect| {
+                let area = (
+                    first.0.min(last.0),
+                    first.1.min(last.1),
+                    first.2.max(last.2),
+                    first.3.max(last.3),
+                );
+                trace_bounds(view, area).filter(|r| r.intersect(grid_overlay_clip).is_positive())
             };
 
             // 鼠标悬停到他人锁定的单元格时切换为「禁止操作」指针并弹出悬浮说明
@@ -173,18 +173,9 @@ impl SheetApp {
                 let c1 = (*cc).min(*ec);
                 let r2 = (*rr).max(*er);
                 let c2 = (*cc).max(*ec);
-                let crect = if (r1, c1) == (r2, c2) {
-                    cell_visual_rect(r1, c1)
-                } else {
-                    cell_visual_rect(r1, c1).union(cell_visual_rect(r2, c2))
-                };
-                if crect.right() < min_vx
-                    || crect.bottom() < min_vy
-                    || crect.left() > max_vx
-                    || crect.top() > max_vy
-                {
+                let Some(crect) = visible_span(cell_span(r1, c1), cell_span(r2, c2)) else {
                     continue;
-                }
+                };
                 let col = ui_kit::peer_color(*color);
                 let same_locked = (r1, c1) == (r2, c2)
                     && self
@@ -265,14 +256,10 @@ impl SheetApp {
                 other_locks.sort_by_key(|(lr, lc, _, _)| (*lr, *lc));
                 let lock_painter = painter.with_clip_rect(grid_overlay_clip);
                 for (lr, lc, _lsite, lname) in other_locks {
-                    let crect = cell_visual_rect(lr, lc);
-                    if crect.right() < min_vx
-                        || crect.bottom() < min_vy
-                        || crect.left() > max_vx
-                        || crect.top() > max_vy
-                    {
+                    let span = cell_span(lr, lc);
+                    let Some(crect) = visible_span(span, span) else {
                         continue;
-                    }
+                    };
                     // 顶层覆盖绘制他人锁格底色、斜纹与外边框
                     let wf = canvas_pal.warn_fg;
                     lock_painter.rect_filled(
@@ -570,18 +557,19 @@ impl SheetApp {
                 let vis_c2 = view.x.index_at(clip.right());
                 let frozen_y = view.y.frozen_index;
                 let frozen_x = view.x.frozen_index;
+                let mut cross_pane_seen = std::collections::HashSet::new();
                 let mut draw_rect_entry = |(pr1, pc1, pr2, pc2, idx): (u32, u32, u32, u32, usize)| {
                     if !(pc2 >= vis_c1 && pc1 <= vis_c2) && !(frozen_x > 0 && pc1 < frozen_x) {
                         return;
                     }
-                    let x0 = view.x.position(pc1);
-                    let y0 = view.y.position(pr1);
-                    let x1 = view.x.end_position(pc2);
-                    let y1 = view.y.end_position(pr2);
-                    let rr = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                    if !rr.intersects(clip) {
+                    if pr1 < frozen_y && pr2 >= frozen_y && !cross_pane_seen.insert(idx) {
                         return;
                     }
+                    let Some(rr) =
+                        trace_bounds(view, (pr1, pc1, pr2, pc2)).filter(|r| r.intersect(clip).is_positive())
+                    else {
+                        return;
+                    };
                     pp.rect_filled(rr, 0.0, fill);
                     pp.rect_stroke(rr, 0.0, Stroke::new(2.0_f32, border), egui::StrokeKind::Inside);
                     if idx == 0 {
@@ -1018,3 +1006,6 @@ mod ai_preview_spatial_tests {
         assert_eq!(idx.find_cell_index(50_000, 2), None);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_q;
