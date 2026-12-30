@@ -297,12 +297,19 @@ pub fn sort_key(s: &str) -> Vec<u8> {
     out
 }
 
+// Span indices are bounded by worksheet dimensions. Byte offsets instead
+// address a concatenation of variable-width keys, including parallel chunks.
+#[inline]
+pub(crate) fn rebase_sort_span(base: usize, (off, len): (usize, usize)) -> (usize, usize) {
+    (base + off, len)
+}
+
 /// Batch-compute `zh-CN` sort keys for all spans in `text_arena` into one contiguous flat byte arena.
 /// Uses the pure-ASCII fast path when possible and parallelizes large batches on `data_pool`.
 pub(crate) fn build_sort_key_arena_from_spans(
     text_arena: &[u8],
-    spans: &[(u32, u32)],
-) -> (Vec<u8>, Vec<(u32, u32)>) {
+    spans: &[(usize, usize)],
+) -> (Vec<u8>, Vec<(usize, usize)>) {
     let n = spans.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
@@ -314,7 +321,7 @@ pub(crate) fn build_sort_key_arena_from_spans(
         let n_chunks = (workers * 2).min(n.div_ceil(256));
         let chunk_len = n.div_ceil(n_chunks);
         let mut chunk_arenas: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
-        let mut chunk_spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chunks];
+        let mut chunk_spans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_chunks];
         let ca_ptr = chunk_arenas.as_mut_ptr() as usize;
         let cs_ptr = chunk_spans.as_mut_ptr() as usize;
         let next = AtomicUsize::new(0);
@@ -336,18 +343,18 @@ pub(crate) fn build_sort_key_arena_from_spans(
                 let mut local_spans = Vec::with_capacity(end - start);
                 for &(off, blen) in &spans[start..end] {
                     let s = std::str::from_utf8(
-                        &text_arena[off as usize..(off + blen) as usize],
+                        &text_arena[off..off + blen],
                     )
                     .unwrap_or("");
-                    let k_off = local_arena.len() as u32;
+                    let k_off = local_arena.len();
                     write_sort_key_into(s, &mut local_arena);
-                    let k_len = (local_arena.len() as u32) - k_off;
+                    let k_len = local_arena.len() - k_off;
                     local_spans.push((k_off, k_len));
                 }
                 // Safety: each chunk index `ci` is claimed by at most one worker.
                 unsafe {
                     *(ca_ptr as *mut Vec<u8>).add(ci) = local_arena;
-                    *(cs_ptr as *mut Vec<(u32, u32)>).add(ci) = local_spans;
+                    *(cs_ptr as *mut Vec<(usize, usize)>).add(ci) = local_spans;
                 }
             }
         });
@@ -355,10 +362,10 @@ pub(crate) fn build_sort_key_arena_from_spans(
         let mut arena = Vec::with_capacity(total_bytes);
         let mut out_spans = Vec::with_capacity(n);
         for (ca, cs) in chunk_arenas.into_iter().zip(chunk_spans) {
-            let base = arena.len() as u32;
+            let base = arena.len();
             arena.extend_from_slice(&ca);
             for (o, l) in cs {
-                out_spans.push((base + o, l));
+                out_spans.push(rebase_sort_span(base, (o, l)));
             }
         }
         (arena, out_spans)
@@ -366,11 +373,11 @@ pub(crate) fn build_sort_key_arena_from_spans(
         let mut arena = Vec::with_capacity(text_arena.len().saturating_mul(2) + n * 8);
         let mut out_spans = Vec::with_capacity(n);
         for &(off, blen) in spans {
-            let s = std::str::from_utf8(&text_arena[off as usize..(off + blen) as usize])
+            let s = std::str::from_utf8(&text_arena[off..off + blen])
                 .unwrap_or("");
-            let k_off = arena.len() as u32;
+            let k_off = arena.len();
             write_sort_key_into(s, &mut arena);
-            let k_len = (arena.len() as u32) - k_off;
+            let k_len = arena.len() - k_off;
             out_spans.push((k_off, k_len));
         }
         (arena, out_spans)
@@ -378,7 +385,7 @@ pub(crate) fn build_sort_key_arena_from_spans(
 }
 
 /// Batch-compute `zh-CN` sort keys for a slice of `&str` into one contiguous flat byte arena.
-pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(u32, u32)>) {
+pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(usize, usize)>) {
     let n = strs.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
@@ -390,7 +397,7 @@ pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(u3
         let n_chunks = (workers * 2).min(n.div_ceil(256));
         let chunk_len = n.div_ceil(n_chunks);
         let mut chunk_arenas: Vec<Vec<u8>> = vec![Vec::new(); n_chunks];
-        let mut chunk_spans: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chunks];
+        let mut chunk_spans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_chunks];
         let ca_ptr = chunk_arenas.as_mut_ptr() as usize;
         let cs_ptr = chunk_spans.as_mut_ptr() as usize;
         let next = AtomicUsize::new(0);
@@ -410,15 +417,15 @@ pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(u3
                 let mut local_arena = Vec::with_capacity((end - start).saturating_mul(28));
                 let mut local_spans = Vec::with_capacity(end - start);
                 for &s in &strs[start..end] {
-                    let k_off = local_arena.len() as u32;
+                    let k_off = local_arena.len();
                     write_sort_key_into(s, &mut local_arena);
-                    let k_len = (local_arena.len() as u32) - k_off;
+                    let k_len = local_arena.len() - k_off;
                     local_spans.push((k_off, k_len));
                 }
                 // Safety: each chunk index `ci` is claimed by at most one worker.
                 unsafe {
                     *(ca_ptr as *mut Vec<u8>).add(ci) = local_arena;
-                    *(cs_ptr as *mut Vec<(u32, u32)>).add(ci) = local_spans;
+                    *(cs_ptr as *mut Vec<(usize, usize)>).add(ci) = local_spans;
                 }
             }
         });
@@ -426,10 +433,10 @@ pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(u3
         let mut arena = Vec::with_capacity(total_bytes);
         let mut out_spans = Vec::with_capacity(n);
         for (ca, cs) in chunk_arenas.into_iter().zip(chunk_spans) {
-            let base = arena.len() as u32;
+            let base = arena.len();
             arena.extend_from_slice(&ca);
             for (o, l) in cs {
-                out_spans.push((base + o, l));
+                out_spans.push(rebase_sort_span(base, (o, l)));
             }
         }
         (arena, out_spans)
@@ -437,9 +444,9 @@ pub(crate) fn build_sort_key_arena_from_strs(strs: &[&str]) -> (Vec<u8>, Vec<(u3
         let mut arena = Vec::with_capacity(n.saturating_mul(28));
         let mut out_spans = Vec::with_capacity(n);
         for &s in strs {
-            let k_off = arena.len() as u32;
+            let k_off = arena.len();
             write_sort_key_into(s, &mut arena);
-            let k_len = (arena.len() as u32) - k_off;
+            let k_len = arena.len() - k_off;
             out_spans.push((k_off, k_len));
         }
         (arena, out_spans)

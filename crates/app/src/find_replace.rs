@@ -102,9 +102,25 @@ pub(crate) struct FindState {
     /// 查找全部结果窗口
     pub(crate) find_all_open: bool,
     pub(crate) find_all: Arc<Vec<Hit>>,
+    // Associate the notice with the accepted result list. A new query or an
+    // obsolete worker cannot change the count shown for another snapshot.
+    pub(crate) clipped_hits: std::sync::Weak<Vec<Hit>>,
+}
+
+pub(crate) fn blank_limit_notice(en: bool) -> String {
+    let limit = sheetcore::search::MAX_STYLED_BLANK_SEARCH_HITS;
+    if en {
+        format!("Only the first {limit} colored blank cells are listed. Total unknown.")
+    } else {
+        format!("着色空白格仅列出前 {limit} 处，总数未统计")
+    }
 }
 
 impl FindState {
+    pub(crate) fn clipped(&self, hits: &Arc<Vec<Hit>>) -> bool {
+        self.clipped_hits.as_ptr() == Arc::as_ptr(hits)
+    }
+
     pub(crate) fn has_format_filter(&self) -> bool {
         self.match_bold || self.match_fill.is_some() || self.match_font_color.is_some()
     }
@@ -1150,11 +1166,16 @@ fn show_compact_find_bar(
                                 has_query,
                             ) {
                                 let cnt_col = if is_zero { pal.err_fg } else { pal.text_weak };
-                                ui.label(
+                                let clipped = current_hits_for_bar.as_ref().is_some_and(|h| ui_ctx.find.clipped(h));
+                                let cnt_txt = if clipped { format!("{cnt_txt}+") } else { cnt_txt };
+                                let label = ui.label(
                                     egui::RichText::new(cnt_txt)
                                         .font(FontId::monospace(11.0))
                                         .color(cnt_col),
                                 );
+                                if clipped {
+                                    label.on_hover_text(blank_limit_notice(en));
+                                }
                             } else if indexing {
                                 ui.spinner();
                             }
@@ -2363,7 +2384,9 @@ pub(crate) fn show_find_dialog(
                                 row: ui_ctx.sel.0,
                                 col: ui_ctx.sel.1,
                             };
-                            let count_text = if hits.is_empty() {
+                            let count_text = if ui_ctx.find.clipped(hits) {
+                                if en { format!("{}+ matches", hits.len()) } else { format!("命中 {}+ 处", hits.len()) }
+                            } else if hits.is_empty() {
                                 if en { "0 matches" } else { "命中 0 处" }.to_owned()
                             } else if let Some(idx) = sheetcore::search::position(
                                 hits,
@@ -2641,7 +2664,9 @@ pub(crate) fn show_find_all_window(
                         step = Some(false);
                     }
                     ui.label(
-                        egui::RichText::new(if en {
+                        egui::RichText::new(if ui_ctx.find.clipped(&all) {
+                            if en { format!("{}+ matches", all.len()) } else { format!("命中 {}+ 处", all.len()) }
+                        } else if en {
                             if all.len() == 1 {
                                 "1 match found".to_owned()
                             } else {
@@ -2789,6 +2814,9 @@ fn render_find_results_list(
     let mut action = FindResultsAction::None;
     let row_h = 26.0;
     let total = all.len();
+    if find.clipped_hits.upgrade().is_some_and(|hits| std::ptr::eq(hits.as_slice(), all)) {
+        ui.label(egui::RichText::new(blank_limit_notice(en)).size(ui_kit::T_SMALL));
+    }
     let match_case = find.match_case;
     let use_wildcards = find.use_wildcards;
     let in_formula = find.in_formula;

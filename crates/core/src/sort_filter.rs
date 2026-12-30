@@ -668,7 +668,7 @@ pub(crate) fn sort_order(
     let len = (last - first + 1) as usize;
     let mut entries: Vec<SortEntry> = (first..=last).map(SortEntry::empty).collect();
     let mut arena: Vec<u8> = Vec::new();
-    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut ptr_cache: FxHashMap<usize, (u32, u64)> = FxHashMap::default();
     let mut text_count = 0usize;
     let mut num_count = 0usize;
@@ -694,10 +694,10 @@ pub(crate) fn sort_order(
                 {
                     return SortEntry::new(line, SortEntry::KIND_TEXT, span_id, pref);
                 }
-                let off = arena.len() as u32;
+                let off = arena.len();
                 append_lowercase_into(t, &mut arena);
-                let byte_len = (arena.len() as u32) - off;
-                let pref = prefix_u64(&arena[off as usize..(off + byte_len) as usize]);
+                let byte_len = arena.len() - off;
+                let pref = prefix_u64(&arena[off..off + byte_len]);
                 let span_id = spans.len() as u32;
                 spans.push((off, byte_len));
                 if shared {
@@ -708,9 +708,9 @@ pub(crate) fn sort_order(
             Value::Bool(b) => SortEntry::new(line, SortEntry::KIND_BOOL, 0, u64::from(*b)),
             Value::Error(e) => {
                 let s = e.text().as_bytes();
-                let off = arena.len() as u32;
+                let off = arena.len();
                 arena.extend_from_slice(s);
-                let byte_len = s.len() as u32;
+                let byte_len = s.len();
                 let pref = prefix_u64(s);
                 let span_id = spans.len() as u32;
                 spans.push((off, byte_len));
@@ -871,7 +871,7 @@ pub(crate) fn sort_order(
                 .iter()
                 .enumerate()
                 .map(|(id, &(off, blen))| {
-                    let bytes = &key_arena[off as usize..(off + blen) as usize];
+                    let bytes = &key_arena[off..off + blen];
                     (prefix_u64(bytes), id as u32)
                 })
                 .collect();
@@ -881,8 +881,8 @@ pub(crate) fn sort_order(
                 a.0.cmp(&b.0).then_with(|| {
                     let (oa, la) = ks_ref[a.1 as usize];
                     let (ob, lb) = ks_ref[b.1 as usize];
-                    ka_ref[oa as usize..(oa + la) as usize]
-                        .cmp(&ka_ref[ob as usize..(ob + lb) as usize])
+                    ka_ref[oa..oa + la]
+                        .cmp(&ka_ref[ob..ob + lb])
                 })
             });
             let mut ranks = vec![0u32; spans.len()];
@@ -891,8 +891,8 @@ pub(crate) fn sort_order(
                 if i > 0 {
                     let (op, lp) = ks_ref[unique[i - 1].1 as usize];
                     let (oc, lc) = ks_ref[unique[i].1 as usize];
-                    if ka_ref[op as usize..(op + lp) as usize]
-                        != ka_ref[oc as usize..(oc + lc) as usize]
+                    if ka_ref[op..op + lp]
+                        != ka_ref[oc..oc + lc]
                     {
                         cur_rank += 1;
                     }
@@ -910,7 +910,7 @@ pub(crate) fn sort_order(
                 .iter()
                 .enumerate()
                 .map(|(id, &(off, blen))| {
-                    let bytes = &arena[off as usize..(off + blen) as usize];
+                    let bytes = &arena[off..off + blen];
                     (prefix_u64(bytes), id as u32)
                 })
                 .collect();
@@ -920,8 +920,8 @@ pub(crate) fn sort_order(
                 a.0.cmp(&b.0).then_with(|| {
                     let (oa, la) = spans_ref[a.1 as usize];
                     let (ob, lb) = spans_ref[b.1 as usize];
-                    arena_ref[oa as usize..(oa + la) as usize]
-                        .cmp(&arena_ref[ob as usize..(ob + lb) as usize])
+                    arena_ref[oa..oa + la]
+                        .cmp(&arena_ref[ob..ob + lb])
                 })
             });
             let mut ranks = vec![0u32; spans.len()];
@@ -932,8 +932,8 @@ pub(crate) fn sort_order(
                     let cur_id = unique[i].1 as usize;
                     let (op, lp) = spans[prev_id];
                     let (oc, lc) = spans[cur_id];
-                    if arena[op as usize..(op + lp) as usize]
-                        != arena[oc as usize..(oc + lc) as usize]
+                    if arena[op..op + lp]
+                        != arena[oc..oc + lc]
                     {
                         cur_rank += 1;
                     }
@@ -984,8 +984,8 @@ pub(crate) fn sort_order(
                         arena_ref[(oa + 8) as usize..(oa + la) as usize]
                             .cmp(&arena_ref[(ob + 8) as usize..(ob + lb) as usize])
                     } else {
-                        arena_ref[oa as usize..(oa + la) as usize]
-                            .cmp(&arena_ref[ob as usize..(ob + lb) as usize])
+                        arena_ref[oa..oa + la]
+                            .cmp(&arena_ref[ob..ob + lb])
                     }
                 })
             };
@@ -1018,8 +1018,8 @@ pub(crate) fn sort_order(
                                 arena_ref[(oa + 8) as usize..(oa + la) as usize]
                                     .cmp(&arena_ref[(ob + 8) as usize..(ob + lb) as usize])
                             } else {
-                                arena_ref[oa as usize..(oa + la) as usize]
-                                    .cmp(&arena_ref[ob as usize..(ob + lb) as usize])
+                                arena_ref[oa..oa + la]
+                                    .cmp(&arena_ref[ob..ob + lb])
                             }
                         })
                     }
@@ -1546,15 +1546,6 @@ fn row_is_trailing_summary_in(sheet: &Sheet, r: u32, lo_c: u32, hi_c: u32) -> bo
     }
 }
 
-fn row_has_nonempty_or_merge_in(sheet: &Sheet, r: u32, c1: u32, c2: u32) -> bool {
-    if row_has_nonempty_in(sheet, r, c1, c2) {
-        return true;
-    }
-    sheet.merges.iter().any(|&(mr1, mc1, mr2, mc2)| {
-        mr1 <= r && r <= mr2 && mc1 <= c2 && mc2 >= c1 && cell_is_nonempty(sheet, mr1, mc1)
-    })
-}
-
 /// For an ordinary worksheet AutoFilter (`sheet.filter`, NOT a structured `Table` filter),
 /// expand `range.2` downward across contiguous non-empty rows directly below `range.2`.
 /// Stops before any blank row, overlapping `Table` or `PivotTable`, preserves full vertical
@@ -1572,58 +1563,59 @@ pub fn expanded_ordinary_autofilter_range(
         return range;
     }
     let mut max_row = sheet.used_bounds().map(|(_, _, ur2, _)| ur2).unwrap_or(0);
+    let mut spans = Vec::new();
     for &(mr1, mc1, mr2, mc2) in &sheet.merges {
-        if mr2 > max_row && mc1 <= c2 && mc2 >= c1 && cell_is_nonempty(sheet, mr1, mc1) {
-            max_row = mr2;
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("filter.merge", 1);
+        if mr2 > r2 && mc1 <= c2 && mc2 >= c1 {
+            let nonempty = cell_is_nonempty(sheet, mr1, mc1);
+            if nonempty {
+                max_row = max_row.max(mr2);
+            }
+            spans.push((mr1, mr2, nonempty));
         }
     }
     max_row = max_row.min(crate::sync::MAX_ROWS - 1);
     if r2 >= max_row {
         return range;
     }
+    let blocked_at = sheet.tables.iter().map(|t| t.range)
+        .chain(pivot_rects.iter().copied())
+        .filter(|&(_, left, bottom, right)| bottom >= r1 && left <= c2 && right >= c1)
+        .map(|rect| rect.0)
+        .min()
+        .unwrap_or(u32::MAX);
 
+    // A vertical span can extend the candidate into more merges, even
+    // across columns. A blank anchor cannot start an extension by itself.
+    spans.sort_unstable();
+    let mut next_span = spans.iter().copied().peekable();
     let mut cur = r2;
+    let mut last_merged = r2;
     while cur < max_row {
         let next = cur + 1;
-        if !row_has_nonempty_or_merge_in(sheet, next, c1, c2) {
-            break;
-        }
-        let mut candidate_end = next;
-        loop {
-            let mut extended = candidate_end;
-            for &(mr1, mc1, mr2, mc2) in &sheet.merges {
-                if mr1 <= candidate_end && mr2 > extended && mc1 <= c2 && mc2 >= c1 {
-                    extended = mr2;
-                }
-            }
-            extended = extended.min(crate::sync::MAX_ROWS - 1);
-            if extended == candidate_end {
+        let mut present = row_has_nonempty_in(sheet, next, c1, c2);
+        let mut end = next;
+        let mut vertical = false;
+        while let Some(&(a, b, nonempty)) = next_span.peek() {
+            if a > end {
                 break;
             }
-            candidate_end = extended;
+            next_span.next();
+            present |= a <= next && b >= next && nonempty;
+            vertical |= a < b;
+            end = end.max(b).min(crate::sync::MAX_ROWS - 1);
         }
-        let candidate_rect = (r1, c1, candidate_end, c2);
-        if sheet.overlaps_any_table(candidate_rect)
-            || pivot_rects.iter().any(|&(pr1, pc1, pr2, pc2)| {
-                pr1 <= candidate_rect.2
-                    && pr2 >= candidate_rect.0
-                    && pc1 <= candidate_rect.3
-                    && pc2 >= candidate_rect.1
-            })
-        {
+        if !present || end >= blocked_at {
             break;
         }
-        cur = candidate_end;
+        if vertical {
+            last_merged = end;
+        }
+        cur = end;
     }
 
-    while cur > r2 {
-        let inside_vertical_merge = sheet
-            .merges
-            .iter()
-            .any(|&(mr1, mc1, mr2, mc2)| mr1 < cur && mr2 >= cur && mc1 <= c2 && mc2 >= c1);
-        if inside_vertical_merge || !row_is_trailing_summary_in(sheet, cur, c1, c2) {
-            break;
-        }
+    while cur > last_merged && row_is_trailing_summary_in(sheet, cur, c1, c2) {
         cur -= 1;
     }
 
@@ -7203,6 +7195,15 @@ fn eval_advanced_filter_matches(
         .map(|found| found.expect("not cancelled"))
 }
 
+#[cfg(test)]
+fn observe_filter_work(key: &'static str, cancelled: &std::sync::atomic::AtomicBool) {
+    use crate::capacity::expansion_cost;
+    if expansion_cost::limit(key, 1) == 0 {
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        expansion_cost::add(key, 1);
+    }
+}
+
 /// Pure evaluation helper for Excel Advanced Filter: validates list/criteria ranges,
 /// clamps trailing empty rows to `sheet.used_bounds()`, and finds the matching rows
 /// without mutating `sheet`. `None` once `cancelled` is set.
@@ -7217,53 +7218,67 @@ pub fn find_advanced_filter_matches(
     if lr2 <= lr1 || lc2 < lc1 {
         return Err("列表区域至少包含表头和一行数据".into());
     }
-    let headers: Vec<String> = (lc1..=lc2)
-        .map(|c| sheet.value(lr1, c).display().trim().to_lowercase())
-        .collect();
-
-    // 解析条件区域：每行是一条 OR 分支，行内每个非空列是 AND 约束（预编译为 CompiledCriterion 避免逐行分配）
+    let stop = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    if stop() {
+        return Ok(None);
+    }
     let mut or_branches: Vec<Vec<(u32, CompiledCriterion)>> = Vec::new();
     if let Some((cr1, cc1, cr2, cc2)) = criteria_range {
         if cr2 <= cr1 {
             return Err("条件区域至少包含标题行和一行条件".into());
         }
-        let crit_cols: Vec<Result<u32, String>> = (cc1..=cc2)
-            .map(|c| {
-                let header = sheet.value(cr1, c).display();
-                let h = header.trim().to_lowercase();
-                headers
-                    .iter()
-                    .position(|lh| !h.is_empty() && lh == &h)
-                    .map(|off| lc1 + off as u32)
-                    .ok_or(header)
-            })
-            .collect();
-        for r in (cr1 + 1)..=cr2 {
-            let mut and_terms: Vec<(u32, CompiledCriterion)> = Vec::new();
-            for (idx, c) in (cc1..=cc2).enumerate() {
-                let criterion = CompiledCriterion::advanced(&sheet.value_ref(r, c));
-                let target_col = match &crit_cols[idx] {
-                    Ok(col) => *col,
-                    // 留空的列不限制匹配。忽略有输入的列会放宽整条分支，甚至把全部记录复制到目标区。
-                    Err(_) if criterion.is_none() && sheet.formula_of(r, c).is_none() => continue,
-                    Err(header) => {
-                        let addr = crate::model::cell_name(cr1, c);
-                        let header = header.trim();
-                        return Err(if header.is_empty() {
-                            format!("条件区域的表头 {addr} 为空，请填入列表中的列名")
-                        } else {
-                            format!("列表中找不到条件区域 {addr} 的列名「{header}」，请核对表头")
-                        });
-                    }
-                };
-                if let Some(criterion) = criterion {
-                    and_terms.push((target_col, criterion));
-                }
+        let mut headers = std::collections::HashMap::new();
+        for col in lc1..=lc2 {
+            if stop() {
+                return Ok(None);
             }
-            if !and_terms.is_empty() {
-                or_branches.push(and_terms);
+            let name = sheet.value(lr1, col).display().trim().to_lowercase();
+            if !name.is_empty() {
+                headers.entry(name).or_insert(col);
             }
         }
+        let mut crit_cols = Vec::new();
+        for col in cc1..=cc2 {
+            if stop() {
+                return Ok(None);
+            }
+            let header = sheet.value(cr1, col).display();
+            crit_cols.push(headers.get(&header.trim().to_lowercase()).copied().ok_or(header));
+        }
+        // Stored cells arrive in row order. Empty rows do not introduce
+        // an OR branch. A formula with an empty result still needs a header.
+        let mut last = cr1;
+        for (p, cell) in sheet.iter_rect_views((cr1 + 1, cc1, cr2, cc2)) {
+            if stop() {
+                return Ok(None);
+            }
+            let criterion = CompiledCriterion::advanced(&cell.value());
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("advanced.terms", 1);
+            let target_col = match &crit_cols[(p.col - cc1) as usize] {
+                Ok(col) => *col,
+                Err(_) if criterion.is_none() && cell.formula().is_none() => continue,
+                Err(header) => {
+                    let addr = crate::model::cell_name(cr1, p.col);
+                    let header = header.trim();
+                    return Err(if header.is_empty() {
+                        format!("条件区域的表头 {addr} 为空，请填入列表中的列名")
+                    } else {
+                        format!("列表中找不到条件区域 {addr} 的列名「{header}」，请核对表头")
+                    });
+                }
+            };
+            if let Some(criterion) = criterion {
+                if last != p.row {
+                    or_branches.push(Vec::new());
+                    last = p.row;
+                }
+                or_branches.last_mut().unwrap().push((target_col, criterion));
+            }
+        }
+    }
+    if stop() {
+        return Ok(None);
     }
 
     // Clamp `lr2` to `sheet.used_bounds()` (and any data-region vertical merges extending past it)
@@ -7274,35 +7289,56 @@ pub fn find_advanced_filter_matches(
     };
     if !sheet.merges.is_empty() {
         for &(mr1, mc1, mr2, mc2) in sheet.merges.iter() {
+            if stop() {
+                return Ok(None);
+            }
             if mr1 > lr1 && mr1 <= lr2 && mc1 <= lc2 && mc2 >= lc1 {
                 eff_lr2 = eff_lr2.max(mr2.min(lr2));
             }
         }
     }
+    if stop() {
+        return Ok(None);
+    }
     if eff_lr2 <= lr1 {
         return Ok(Some(AdvancedFilterMatches { rows: Vec::new(), total: 0, last_row: eff_lr2 }));
     }
 
-    let col_merges: Vec<ColMergeIndex> = (lc1..=lc2)
-        .map(|c| ColMergeIndex::for_col(sheet, lr1, eff_lr2, c))
-        .collect();
+    let mut col_merges = Vec::new();
+    for col in lc1..=lc2 {
+        if stop() {
+            return Ok(None);
+        }
+        col_merges.push(ColMergeIndex::for_col(sheet, lr1, eff_lr2, col));
+    }
 
-    let stop = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
     let total = (eff_lr2 - lr1) as usize;
     // Hash the same keys that will be checked for equality when removing duplicates.
     let test_rows = |from: u32, to: u32| -> Vec<(u32, u64)> {
         let mut out = Vec::new();
+        let mut compared = 0usize;
         for r in from..=to {
-            if r % 4_096 == 0 && stop() {
+            if stop() {
                 break;
             }
-            let passes = or_branches.is_empty()
-                || or_branches.iter().any(|branch| {
-                    branch.iter().all(|(col, crit)| {
-                        let (er, ec) = col_merges[(*col - lc1) as usize].resolve(r, *col);
-                        crit.matches_value(sheet.value_ref(er, ec).as_ref())
-                    })
-                });
+            // A single row can visit the whole criteria range before it fails.
+            let mut passes = or_branches.is_empty();
+            'branches: for branch in &or_branches {
+                for (col, crit) in branch {
+                    #[cfg(test)]
+                    observe_filter_work("advanced.compared", cancelled);
+                    compared += 1;
+                    if compared % 256 == 0 && stop() {
+                        return out;
+                    }
+                    let (er, ec) = col_merges[(*col - lc1) as usize].resolve(r, *col);
+                    if !crit.matches_value(sheet.value_ref(er, ec).as_ref()) {
+                        continue 'branches;
+                    }
+                }
+                passes = true;
+                break;
+            }
             if passes {
                 let hash = if unique_only { hash_row_display_values(sheet, r, lc1, lc2, &col_merges) } else { 0 };
                 out.push((r, hash));
@@ -7338,10 +7374,12 @@ pub fn find_advanced_filter_matches(
     let mut first_rows: FxHashMap<u64, u32> = FxHashMap::default();
     let mut colliding: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
     for (r, hash) in passed.into_iter().flatten() {
+        if stop() {
+            return Ok(None);
+        }
         if unique_only {
-            if r % 4_096 == 0 && stop() {
-                return Ok(None);
-            }
+            #[cfg(test)]
+            observe_filter_work("advanced.unique", cancelled);
             match first_rows.entry(hash) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(r);
@@ -7357,6 +7395,9 @@ pub fn find_advanced_filter_matches(
             }
         }
         matched_rows.push(r);
+    }
+    if stop() {
+        return Ok(None);
     }
     Ok(Some(AdvancedFilterMatches { rows: matched_rows, total, last_row: eff_lr2 }))
 }

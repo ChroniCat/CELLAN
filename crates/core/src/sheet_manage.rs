@@ -474,6 +474,11 @@ pub fn plan_rename(wb: &Workbook, selected_ids: &[u64], mode: &RenameMode) -> Re
     }
 
     // 第 4 步：将目标映射编译为严格无中间碰撞的 `Vec<SheetTabOp::Rename>` 序列。
+    ensure!(
+        targets.len() <= MAX_SHEET_TAB_OPS,
+        "一次最多执行 {MAX_SHEET_TAB_OPS} 步重命名，至少需要 {} 步，请减少勾选数量",
+        targets.len()
+    );
     let ops = compile_rename_ops(wb, &targets)?;
     ensure!(
         ops.len() <= MAX_SHEET_TAB_OPS,
@@ -497,7 +502,7 @@ fn compile_rename_ops(wb: &Workbook, targets: &[(usize, String)]) -> Result<Vec<
         return Ok(Vec::new());
     }
     let mut current: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
-    let mut pending: HashMap<usize, String> = targets.iter().cloned().collect();
+    let mut pending: std::collections::BTreeMap<usize, String> = targets.iter().cloned().collect();
     let mut ops = Vec::with_capacity(targets.len() + 2);
 
     // 用于生成绝不碰撞的临时破环表名。
@@ -516,45 +521,40 @@ fn compile_rename_ops(wb: &Workbook, targets: &[(usize, String)]) -> Result<Vec<
         }
     };
 
-    // 按升序索引遍历，保证输出确定性。
-    let mut ordered_keys: Vec<usize> = pending.keys().copied().collect();
-    ordered_keys.sort_unstable();
-
-    while !pending.is_empty() {
-        // 寻找任意一个目标名不与其他现有表冲突（大小写不敏感）的待重命名项。
-        let ready = ordered_keys.iter().copied().find(|&idx| {
-            let Some(dst) = pending.get(&idx) else {
-                return false;
-            };
-            !current
-                .iter()
-                .enumerate()
-                .any(|(j, name)| j != idx && name.eq_ignore_ascii_case(dst))
-        });
-
-        if let Some(idx) = ready {
-            let new_name = pending.remove(&idx).unwrap();
-            let old_name = std::mem::replace(&mut current[idx], new_name.clone());
-            if old_name != new_name {
-                ops.push(SheetTabOp::Rename {
-                    index: idx,
-                    old_name,
-                    new_name,
-                });
-            }
+    // Every destination is unique. Releasing an old name can unblock
+    // at most one other operation. Preserve the smallest-ready-index order.
+    let owners: HashMap<_, _> = current.iter().enumerate()
+        .map(|(i, name)| (name.to_ascii_lowercase(), i)).collect();
+    let mut waiting = HashMap::new();
+    let mut ready = std::collections::BTreeSet::new();
+    for (&idx, dst) in &pending {
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("rename.candidates", 1);
+        if let Some(&owner) = owners.get(&dst.to_ascii_lowercase())
+            && owner != idx
+        {
+            ensure!(pending.contains_key(&owner) && waiting.insert(owner, idx).is_none(),
+                "工作表名称冲突，请调整重命名规则");
         } else {
-            // 剩余项构成置换环：选最小下标的表先移至唯一临时名破环。
-            let idx = *ordered_keys
-                .iter()
-                .find(|k| pending.contains_key(k))
-                .ok_or_else(|| anyhow!("重命名计划内部错误"))?;
-            let tmp = next_temp();
-            let old_name = std::mem::replace(&mut current[idx], tmp.clone());
-            ops.push(SheetTabOp::Rename {
-                index: idx,
-                old_name,
-                new_name: tmp,
-            });
+            ready.insert(idx);
+        }
+    }
+    while let Some((&first, _)) = pending.first_key_value() {
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("rename.candidates", 1);
+        let (idx, new_name) = if let Some(idx) = ready.pop_first() {
+            (idx, pending.remove(&idx).unwrap())
+        } else {
+            // Only cycles remain. The temporary name cannot be anyone's destination.
+            ensure!(waiting.contains_key(&first), "工作表名称冲突，请调整重命名规则");
+            (first, next_temp())
+        };
+        let old_name = std::mem::replace(&mut current[idx], new_name.clone());
+        if let Some(waiter) = waiting.remove(&idx) {
+            ready.insert(waiter);
+        }
+        if old_name != new_name {
+            ops.push(SheetTabOp::Rename { index: idx, old_name, new_name });
         }
     }
 

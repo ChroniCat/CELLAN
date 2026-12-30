@@ -117,7 +117,7 @@ fn build_compact_keys_for_rows(
     // Flat arena for normalized strings (zero per-unique `String` heap allocation) +
     // hash-to-uid index with rare overflow list for 64-bit hash collisions.
     let mut norm_arena: Vec<u8> = Vec::new();
-    let mut norm_spans: Vec<(u32, u32)> = Vec::new();
+    let mut norm_spans: Vec<(usize, usize)> = Vec::new();
     let mut custom_per_uid: Vec<u32> = Vec::new();
     let mut hash_dedup: FxHashMap<u64, u32> = FxHashMap::default();
     let mut hash_overflow: Vec<(u64, u32)> = Vec::new();
@@ -147,7 +147,7 @@ fn build_compact_keys_for_rows(
         let h = hash_bytes_fx(nb);
         if let Some(&uid) = hash_dedup.get(&h) {
             let (off, blen) = norm_spans[uid as usize];
-            if &norm_arena[off as usize..(off + blen) as usize] == nb {
+            if &norm_arena[off..off + blen] == nb {
                 let custom = if is_custom { custom_per_uid[uid as usize] } else { u32::MAX };
                 if let Some(ptr) = shared_ptr {
                     ptr_cache.insert(ptr, (uid, custom));
@@ -157,7 +157,7 @@ fn build_compact_keys_for_rows(
             for &(oh, ouid) in &hash_overflow {
                 if oh == h {
                     let (ooff, olen) = norm_spans[ouid as usize];
-                    if &norm_arena[ooff as usize..(ooff + olen) as usize] == nb {
+                    if &norm_arena[ooff..ooff + olen] == nb {
                         let custom = if is_custom { custom_per_uid[ouid as usize] } else { u32::MAX };
                         if let Some(ptr) = shared_ptr {
                             ptr_cache.insert(ptr, (ouid, custom));
@@ -166,10 +166,10 @@ fn build_compact_keys_for_rows(
                     }
                 }
             }
-            let off = norm_arena.len() as u32;
+            let off = norm_arena.len();
             norm_arena.extend_from_slice(nb);
             let uid = norm_spans.len() as u32;
-            norm_spans.push((off, nb.len() as u32));
+            norm_spans.push((off, nb.len()));
             let custom = if is_custom {
                 let c = custom_ranks
                     .get(&norm.trim().to_ascii_lowercase())
@@ -185,10 +185,10 @@ fn build_compact_keys_for_rows(
             }
             return (uid, custom);
         }
-        let off = norm_arena.len() as u32;
+        let off = norm_arena.len();
         norm_arena.extend_from_slice(nb);
         let uid = norm_spans.len() as u32;
-        norm_spans.push((off, nb.len() as u32));
+        norm_spans.push((off, nb.len()));
         let custom = if is_custom {
             let c = custom_ranks
                 .get(&norm.trim().to_ascii_lowercase())
@@ -357,7 +357,7 @@ fn build_compact_keys_for_rows(
                     .iter()
                     .enumerate()
                     .map(|(id, &(off, blen))| {
-                        (prefix_u64(&norm_arena[off as usize..(off + blen) as usize]), id as u32)
+                        (prefix_u64(&norm_arena[off..off + blen]), id as u32)
                     })
                     .collect();
                 let na = norm_arena.as_slice();
@@ -366,8 +366,8 @@ fn build_compact_keys_for_rows(
                     a.0.cmp(&b.0).then_with(|| {
                         let (oa, la) = ns[a.1 as usize];
                         let (ob, lb) = ns[b.1 as usize];
-                        na[oa as usize..(oa + la) as usize]
-                            .cmp(&na[ob as usize..(ob + lb) as usize])
+                        na[oa..oa + la]
+                            .cmp(&na[ob..ob + lb])
                     })
                 });
                 let mut rank = 0u32;
@@ -375,8 +375,8 @@ fn build_compact_keys_for_rows(
                     if i > 0 {
                         let (op, lp) = ns[uids[i - 1].1 as usize];
                         let (oc, lc) = ns[uids[i].1 as usize];
-                        if na[op as usize..(op + lp) as usize]
-                            != na[oc as usize..(oc + lc) as usize]
+                        if na[op..op + lp]
+                            != na[oc..oc + lc]
                         {
                             rank += 1;
                         }
@@ -389,7 +389,7 @@ fn build_compact_keys_for_rows(
                     .iter()
                     .map(|&(off, blen)| {
                         let s = std::str::from_utf8(
-                            &norm_arena[off as usize..(off + blen) as usize],
+                            &norm_arena[off..off + blen],
                         )
                         .unwrap_or("");
                         s.chars().map(crate::collate::stroke_key).collect()
@@ -418,7 +418,7 @@ fn build_compact_keys_for_rows(
                     .iter()
                     .enumerate()
                     .map(|(id, &(off, blen))| {
-                        (prefix_u64(&key_arena[off as usize..(off + blen) as usize]), id as u32)
+                        (prefix_u64(&key_arena[off..off + blen]), id as u32)
                     })
                     .collect();
                 let ka = key_arena.as_slice();
@@ -427,8 +427,8 @@ fn build_compact_keys_for_rows(
                     a.0.cmp(&b.0).then_with(|| {
                         let (oa, la) = ks[a.1 as usize];
                         let (ob, lb) = ks[b.1 as usize];
-                        ka[oa as usize..(oa + la) as usize]
-                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                        ka[oa..oa + la]
+                            .cmp(&ka[ob..ob + lb])
                     })
                 });
                 let mut rank = 0u32;
@@ -436,8 +436,8 @@ fn build_compact_keys_for_rows(
                     if i > 0 {
                         let (op, lp) = ks[uids[i - 1].1 as usize];
                         let (oc, lc) = ks[uids[i].1 as usize];
-                        if ka[op as usize..(op + lp) as usize]
-                            != ka[oc as usize..(oc + lc) as usize]
+                        if ka[op..op + lp]
+                            != ka[oc..oc + lc]
                         {
                             rank += 1;
                         }
@@ -2295,73 +2295,96 @@ pub(crate) fn reorder_lines(
             }
         }
     } else {
-        let mut fill_cache = crate::refs::FillFormulas::default();
-        let mut collect = |dst: u32, offset: u32| {
-            let src = order.get((dst - first) as usize).copied();
-            if let Some(d) = reorder_delta_cached(
-                sheet,
-                sheet_idx,
-                dst,
-                src,
-                offset,
-                horizontal,
-                dedup,
-                &mut fill_cache,
-            ) {
-                changes.deltas.push(d);
-            }
-        };
-        let mut inverse = vec![None; lines];
-        for (i, &src) in order.iter().enumerate() {
-            inverse[(src - first) as usize] = Some(first + i as u32);
-        }
-        let mut candidates = Vec::new();
-        for k in sheet
-            .cells()
-            .stored_cells_in(rect)
-            .map(|(k, _)| k)
-            .chain(sheet.styles.iter_rect(rect).map(|(k, _)| k))
-        {
-            let (line, offset) = if horizontal { (k.col, k.row) } else { (k.row, k.col) };
-            if order.get((line - first) as usize) != Some(&line) {
-                candidates.push((line, offset));
-            }
-            if let Some(dst) = inverse[(line - first) as usize] {
-                if dst != line {
-                    candidates.push((dst, offset));
-                }
-            }
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-        let inherited = if horizontal {
-            &sheet.col_styles
-        } else {
-            &sheet.row_styles
-        };
-        let different_style = |dst: u32| {
-            order
-                .get((dst - first) as usize)
-                .is_some_and(|src| inherited.get(src) != inherited.get(&dst))
-        };
-        for (dst, offset) in candidates {
-            if !different_style(dst) {
-                collect(dst, offset);
-            }
-        }
-        if !inherited.is_empty() {
-            for dst in first..=last {
-                if different_style(dst) {
-                    for offset in start..=end {
-                        collect(dst, offset);
-                    }
-                }
-            }
-        }
+        reorder_sparse(
+            sheet, sheet_idx, rect, horizontal, dedup,
+            |dst| order.get((dst - first) as usize).copied(),
+            &mut changes,
+        );
     }
     changes.notes = plan_reorder_notes(sheet, sheet_idx, rect, &order, horizontal);
     if !dedup { changes.permutation = Some((rect, horizontal, order)); }
     changes
+}
+
+// Only occupied coordinates, explicit styles and inherited style crossings can
+// change. A filtered-out destination maps to itself, a removed tail maps to None.
+fn reorder_sparse(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    horizontal: bool,
+    dedup: bool,
+    source: impl Fn(u32) -> Option<u32>,
+    changes: &mut RowChanges,
+) {
+    let (r1, c1, r2, c2) = rect;
+    let (first, last, start, end) = if horizontal { (c1, c2, r1, r2) } else { (r1, r2, c1, c2) };
+    let lines = (last - first + 1) as usize;
+    let mut fill_cache = crate::refs::FillFormulas::default();
+    let mut collect = |dst: u32, offset: u32| {
+        let src = source(dst);
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("dedup.positions", 1);
+        if let Some(d) = reorder_delta_cached(
+            sheet,
+            sheet_idx,
+            dst,
+            src,
+            offset,
+            horizontal,
+            dedup,
+            &mut fill_cache,
+        ) {
+            changes.deltas.push(d);
+        }
+    };
+    let mut inverse = vec![None; lines];
+    for dst in first..=last {
+        if let Some(src) = source(dst) {
+            inverse[(src - first) as usize] = Some(dst);
+        }
+    }
+    let mut candidates = Vec::new();
+    for k in sheet
+        .cells()
+        .stored_cells_in(rect)
+        .map(|(k, _)| k)
+        .chain(sheet.styles.iter_rect(rect).map(|(k, _)| k))
+    {
+        let (line, offset) = if horizontal { (k.col, k.row) } else { (k.row, k.col) };
+        if source(line) != Some(line) {
+            candidates.push((line, offset));
+        }
+        if let Some(dst) = inverse[(line - first) as usize] {
+            if dst != line {
+                candidates.push((dst, offset));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let inherited = if horizontal {
+        &sheet.col_styles
+    } else {
+        &sheet.row_styles
+    };
+    let different_style = |dst: u32| {
+        source(dst).is_some_and(|src| inherited.get(&src) != inherited.get(&dst))
+    };
+    for (dst, offset) in candidates {
+        if !different_style(dst) {
+            collect(dst, offset);
+        }
+    }
+    if !inherited.is_empty() {
+        for dst in first..=last {
+            if different_style(dst) {
+                for offset in start..=end {
+                    collect(dst, offset);
+                }
+            }
+        }
+    }
 }
 
 pub enum MultiSortPlan {
@@ -2786,7 +2809,7 @@ fn build_compact_keys_for_cols(
 ) -> Vec<CompactKey> {
     let mut keys = Vec::with_capacity(cols.len());
     let mut norm_arena: Vec<u8> = Vec::new();
-    let mut norm_spans: Vec<(u32, u32)> = Vec::new();
+    let mut norm_spans: Vec<(usize, usize)> = Vec::new();
     let mut custom_per_uid: Vec<u32> = Vec::new();
     let mut hash_dedup: FxHashMap<u64, u32> = FxHashMap::default();
     let mut hash_overflow: Vec<(u64, u32)> = Vec::new();
@@ -2811,23 +2834,23 @@ fn build_compact_keys_for_cols(
         let h = hash_bytes_fx(nb);
         if let Some(&uid) = hash_dedup.get(&h) {
             let (off, blen) = norm_spans[uid as usize];
-            if &norm_arena[off as usize..(off + blen) as usize] == nb {
+            if &norm_arena[off..off + blen] == nb {
                 let custom = if is_custom { custom_per_uid[uid as usize] } else { u32::MAX };
                 return (uid, custom);
             }
             for &(oh, ouid) in &hash_overflow {
                 if oh == h {
                     let (ooff, olen) = norm_spans[ouid as usize];
-                    if &norm_arena[ooff as usize..(ooff + olen) as usize] == nb {
+                    if &norm_arena[ooff..ooff + olen] == nb {
                         let custom = if is_custom { custom_per_uid[ouid as usize] } else { u32::MAX };
                         return (ouid, custom);
                     }
                 }
             }
-            let off = norm_arena.len() as u32;
+            let off = norm_arena.len();
             norm_arena.extend_from_slice(nb);
             let uid = norm_spans.len() as u32;
-            norm_spans.push((off, nb.len() as u32));
+            norm_spans.push((off, nb.len()));
             let custom = if is_custom {
                 let c = custom_ranks
                     .get(&norm.trim().to_ascii_lowercase())
@@ -2840,10 +2863,10 @@ fn build_compact_keys_for_cols(
             hash_overflow.push((h, uid));
             return (uid, custom);
         }
-        let off = norm_arena.len() as u32;
+        let off = norm_arena.len();
         norm_arena.extend_from_slice(nb);
         let uid = norm_spans.len() as u32;
-        norm_spans.push((off, nb.len() as u32));
+        norm_spans.push((off, nb.len()));
         let custom = if is_custom {
             let c = custom_ranks
                 .get(&norm.trim().to_ascii_lowercase())
@@ -2907,7 +2930,7 @@ fn build_compact_keys_for_cols(
                     .iter()
                     .enumerate()
                     .map(|(id, &(off, blen))| {
-                        (prefix_u64(&norm_arena[off as usize..(off + blen) as usize]), id as u32)
+                        (prefix_u64(&norm_arena[off..off + blen]), id as u32)
                     })
                     .collect();
                 let na = norm_arena.as_slice();
@@ -2916,8 +2939,8 @@ fn build_compact_keys_for_cols(
                     a.0.cmp(&b.0).then_with(|| {
                         let (oa, la) = ns[a.1 as usize];
                         let (ob, lb) = ns[b.1 as usize];
-                        na[oa as usize..(oa + la) as usize]
-                            .cmp(&na[ob as usize..(ob + lb) as usize])
+                        na[oa..oa + la]
+                            .cmp(&na[ob..ob + lb])
                     })
                 });
                 let mut rank = 0u32;
@@ -2925,8 +2948,8 @@ fn build_compact_keys_for_cols(
                     if i > 0 {
                         let (op, lp) = ns[uids[i - 1].1 as usize];
                         let (oc, lc) = ns[uids[i].1 as usize];
-                        if na[op as usize..(op + lp) as usize]
-                            != na[oc as usize..(oc + lc) as usize]
+                        if na[op..op + lp]
+                            != na[oc..oc + lc]
                         {
                             rank += 1;
                         }
@@ -2939,7 +2962,7 @@ fn build_compact_keys_for_cols(
                     .iter()
                     .map(|&(off, blen)| {
                         let s = std::str::from_utf8(
-                            &norm_arena[off as usize..(off + blen) as usize],
+                            &norm_arena[off..off + blen],
                         )
                         .unwrap_or("");
                         s.chars().map(crate::collate::stroke_key).collect()
@@ -2966,7 +2989,7 @@ fn build_compact_keys_for_cols(
                     .iter()
                     .enumerate()
                     .map(|(id, &(off, blen))| {
-                        (prefix_u64(&key_arena[off as usize..(off + blen) as usize]), id as u32)
+                        (prefix_u64(&key_arena[off..off + blen]), id as u32)
                     })
                     .collect();
                 let ka = key_arena.as_slice();
@@ -2975,8 +2998,8 @@ fn build_compact_keys_for_cols(
                     a.0.cmp(&b.0).then_with(|| {
                         let (oa, la) = ks[a.1 as usize];
                         let (ob, lb) = ks[b.1 as usize];
-                        ka[oa as usize..(oa + la) as usize]
-                            .cmp(&ka[ob as usize..(ob + lb) as usize])
+                        ka[oa..oa + la]
+                            .cmp(&ka[ob..ob + lb])
                     })
                 });
                 let mut rank = 0u32;
@@ -2984,8 +3007,8 @@ fn build_compact_keys_for_cols(
                     if i > 0 {
                         let (op, lp) = ks[uids[i - 1].1 as usize];
                         let (oc, lc) = ks[uids[i].1 as usize];
-                        if ka[op as usize..(op + lp) as usize]
-                            != ka[oc as usize..(oc + lc) as usize]
+                        if ka[op..op + lp]
+                            != ka[oc..oc + lc]
                         {
                             rank += 1;
                         }
@@ -3781,17 +3804,32 @@ fn reorder_visible_dedup_lines(
     if removed == 0 {
         return changes;
     }
-    let mut fill_cache = crate::refs::FillFormulas::default();
-    for (k, &dst) in vis_rows.iter().enumerate() {
-        let src = keep.get(k).copied();
-        if src == Some(dst) {
-            continue;
+    let area = vis_rows.len() as u64 * (c2 - c1 + 1) as u64;
+    if area > 4096 && area > (sheet.len() + sheet.styles.len()) as u64 * 4 {
+        let mut sources: Vec<_> = (r1..=r2).map(Some).collect();
+        for (k, &dst) in vis_rows.iter().enumerate() {
+            sources[(dst - r1) as usize] = keep.get(k).copied();
         }
-        for col in c1..=c2 {
-            if let Some(d) =
-                reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
-            {
-                changes.deltas.push(d);
+        reorder_sparse(
+            sheet, sheet_idx, rect, false, true,
+            |dst| sources[(dst - r1) as usize],
+            &mut changes,
+        );
+    } else {
+        let mut fill_cache = crate::refs::FillFormulas::default();
+        for (k, &dst) in vis_rows.iter().enumerate() {
+            let src = keep.get(k).copied();
+            if src == Some(dst) {
+                continue;
+            }
+            for col in c1..=c2 {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("dedup.positions", 1);
+                if let Some(d) =
+                    reorder_delta_cached(sheet, sheet_idx, dst, src, col, false, true, &mut fill_cache)
+                {
+                    changes.deltas.push(d);
+                }
             }
         }
     }

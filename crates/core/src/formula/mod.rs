@@ -15279,6 +15279,9 @@ impl<'a> Calc<'a> {
         &mut self,
         ckey: &CompositeLookupKey,
     ) -> Option<lookup_cache::CompositeIndex> {
+        if self.check_abort() {
+            return None;
+        }
         if let Some(ix) = self.get_cached_composite_lookup(ckey) {
             return Some(ix);
         }
@@ -15296,6 +15299,9 @@ impl<'a> Calc<'a> {
             let pages = self.wb.sheets[si].cf_pages((r1_u, col_u, r2_u, col_u));
             let mut to_eval: Vec<u32> = Vec::new();
             for p in &pages {
+                if self.check_abort() {
+                    return None;
+                }
                 let crate::store::ColSlab::Mixed(cs) = p.cells.as_ref() else {
                     continue;
                 };
@@ -15330,6 +15336,15 @@ impl<'a> Calc<'a> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
         });
+        #[cfg(test)]
+        if crate::capacity::expansion_cost::limit("lookup.stop_at", usize::MAX) == 0
+            && let Some(cancel) = self.cancel
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.check_abort() {
+            return None;
+        }
         if let Some(shared) = self.shared
             && let Some(ix) = shared.get_composite_lookup(ckey)
         {
@@ -15357,7 +15372,8 @@ impl<'a> Calc<'a> {
         let mut slab_pages: Vec<u32> = vec![u32::MAX; arity];
 
         while off < eff_len {
-            if (off & 4095) == 0 && off > 0 && self.check_abort() {
+            // A range can start at any row. Check each page, including a partial one.
+            if self.check_abort() {
                 return None;
             }
             let page_rem =
@@ -15366,6 +15382,16 @@ impl<'a> Calc<'a> {
 
             for di in 0..n {
                 let cur_off = off + di;
+                #[cfg(test)]
+                {
+                    crate::capacity::expansion_cost::add("lookup.rows", 1);
+                    if cur_off != 0
+                        && crate::capacity::expansion_cost::limit("lookup.stop_at", usize::MAX) == cur_off
+                        && let Some(cancel) = self.cancel
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 for j in 0..arity {
                     let (si, r1, col, _, _) = ckey[j];
                     let abs_row = r1 as u32 + cur_off as u32;
@@ -15431,6 +15457,9 @@ impl<'a> Calc<'a> {
             off += n;
         }
 
+        if self.check_abort() {
+            return None;
+        }
         self.range_reads += eff_len.saturating_mul(arity);
         let ix = std::sync::Arc::new(cmap);
         if self.requested.is_none() && !self.aborted {
@@ -32846,3 +32875,6 @@ mod projection_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;

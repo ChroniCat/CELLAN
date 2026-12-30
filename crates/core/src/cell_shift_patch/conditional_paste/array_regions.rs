@@ -5,7 +5,7 @@ use crate::peer_meta::{
     canonical_legacy_arrays, install_legacy_arrays_on_sheet, valid_legacy_arrays_list,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 type Region = (CellRef, Rect);
 
@@ -31,8 +31,26 @@ impl ArrayRegions {
             canonical_legacy_arrays(&before.arrays),
             canonical_legacy_arrays(&after.arrays),
         );
+        // Both lists use canonical_legacy_arrays order. Leave an equal
+        // element in place so repeated input entries keep set semantics.
         let missing = |from: &[Region], other: &[Region]| {
-            from.iter().filter(|r| !other.contains(r)).copied().collect::<Vec<_>>()
+            let key = |&(anchor, rect): &Region| (anchor.row, anchor.col, rect);
+            let mut rest = other;
+            let mut result = Vec::new();
+            for region in from {
+                while let Some(first) = rest.first() {
+                    #[cfg(test)]
+                    crate::capacity::expansion_cost::add("array.difference", 1);
+                    if key(first) >= key(region) {
+                        break;
+                    }
+                    rest = &rest[1..];
+                }
+                if rest.first() != Some(region) {
+                    result.push(*region);
+                }
+            }
+            result
         };
         let out = Self { removed: missing(&old, &new), added: missing(&new, &old) };
         (!out.removed.is_empty() || !out.added.is_empty()).then_some(out)
@@ -58,20 +76,44 @@ impl ArrayRegions {
     /// Every region to take away is still there, and no other array occupies the new ones.
     pub(super) fn matches(&self, sheet: &Sheet, forward: bool) -> bool {
         let (gone, new) = self.sides(forward);
-        gone.iter().all(|r| sheet.arrays.contains(r))
-            && sheet
-                .arrays
-                .iter()
-                .filter(|r| !gone.contains(r))
-                .all(|&(_, rect)| new.iter().all(|&(_, added)| !overlaps(rect, added)))
+        if gone.len() + new.len() <= 4 {
+            return gone.iter().all(|r| sheet.arrays.contains(r))
+                && sheet.arrays.iter().filter(|r| !gone.contains(r))
+                    .all(|&(_, rect)| new.iter().all(|&(_, added)| !overlaps(rect, added)));
+        }
+        let present: HashSet<_> = sheet.arrays.iter().copied().collect();
+        let removed: HashSet<_> = gone.iter().copied().collect();
+        if !removed.is_subset(&present) {
+            return false;
+        }
+        // Exact membership is insufficient here: an unrelated array can
+        // partially cover a destination even if it has a different anchor.
+        let occupied: crate::merges::Merges = new.iter().map(|&(_, rect)| rect).collect();
+        present.difference(&removed)
+            .all(|&(_, (r1, c1, r2, c2))| !occupied.any_overlapping_rect(r1, c1, r2, c2))
     }
 
     /// Runs after the cells were written: tails that were not overwritten are cleared.
     pub(super) fn apply(&self, sheet: &mut Sheet, forward: bool) {
         let (gone, new) = self.sides(forward);
-        let mut next: Vec<_> =
-            sheet.arrays.iter().filter(|r| !gone.contains(r)).copied().collect();
-        next.extend(new.iter().filter(|r| !sheet.arrays.contains(r)));
+        let mut next = Vec::with_capacity(sheet.arrays.len().saturating_sub(gone.len()) + new.len());
+        if gone.len() + new.len() <= 4 {
+            next.extend(sheet.arrays.iter().filter(|r| !gone.contains(r)));
+            next.extend(new.iter().filter(|r| !sheet.arrays.contains(r)));
+        } else {
+            let removed: HashSet<_> = gone.iter().copied().collect();
+            let added: HashSet<_> = new.iter().copied().collect();
+            let mut existing = HashSet::new();
+            for r in sheet.arrays.iter() {
+                if !removed.contains(r) {
+                    next.push(*r);
+                }
+                if added.contains(r) {
+                    existing.insert(*r);
+                }
+            }
+            next.extend(new.iter().filter(|r| !existing.contains(*r)));
+        }
         install_legacy_arrays_on_sheet(sheet, &next);
     }
 

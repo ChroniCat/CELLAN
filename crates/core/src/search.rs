@@ -1050,8 +1050,19 @@ impl CompiledSearch {
         order: SearchOrder,
         cancelled: &AtomicBool,
     ) -> Vec<Hit> {
+        self.scoped_hits_with_status(wb, order, cancelled).0
+    }
+
+    /// The flag is true only when at least one matching styled blank was omitted.
+    /// Ordinary cell matches never consume the blank limit.
+    pub fn scoped_hits_with_status(
+        &self,
+        wb: &Workbook,
+        order: SearchOrder,
+        cancelled: &AtomicBool,
+    ) -> (Vec<Hit>, bool) {
         if self.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if self.prep.has_format_filter()
             && self
@@ -1059,7 +1070,7 @@ impl CompiledSearch {
                 .as_ref()
                 .is_some_and(|sc| !sc.any_matches_format)
         {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         if self.prep.opts.in_comments {
             let mut hits = Vec::new();
@@ -1076,12 +1087,12 @@ impl CompiledSearch {
                     self.style_cache.as_ref(),
                     Some(cancelled),
                 ) else {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 };
                 hits.extend(comment_hits);
             }
             hits.sort_unstable_by_key(|h| ordered_key(h, order));
-            return hits;
+            return (hits, false);
         }
         let owned_cache;
         let style_cache = match self.style_cache.as_ref() {
@@ -1487,136 +1498,163 @@ fn scan_slab_in_range(
 /// whole-column / whole-sheet `Uniform` fill styles cannot materialize millions of hits.
 pub const MAX_STYLED_BLANK_SEARCH_HITS: usize = 50_000;
 
-/// Scan explicit styled blank cells (cells with an explicit `sh.styles` entry but no stored
-/// entry in `sh.cells()`) when running a format-only search with a concrete non-empty fill color.
-/// Cells already present in `sh.cells()` are masked out via `occupied_mask` to prevent duplicates.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn scan_styled_blanks_in_range(
-    si: usize,
+// Columns in one page are already sorted. Keep the row bits for each matching
+// column until the page can be emitted in query order, with no per-cell staging.
+fn styled_blank_bits(
+    scol: &StyleColumn,
     style_cache: &StyleSearchCache,
     base: u32,
     col: u32,
-    scol: &StyleColumn,
-    occupied_mask: [u64; 4],
-    hidden_mask: Option<&[u64; 4]>,
-    r_lo: u32,
-    r_hi: u32,
-    prior_rects: &[(u32, u32, u32, u32)],
-    visited: &mut usize,
-    styled_blank_hits: &AtomicUsize,
+    occupied: [u64; 4],
+    hidden: [u64; 4],
+    rects: &[(u32, u32, u32, u32)],
+) -> [u64; 4] {
+    let mut allow = if rects.is_empty() { [u64::MAX; 4] } else { [0; 4] };
+    for &(r1, c1, r2, c2) in rects {
+        if col < c1 || col > c2 || r2 < base || r1 >= base + PAGE_ROWS {
+            continue;
+        }
+        let scope = crate::store::row_range_mask(r1.saturating_sub(base), (r2 - base).min(PAGE_ROWS - 1));
+        for (word, mask) in allow.iter_mut().zip(scope) {
+            *word |= mask;
+        }
+    }
+    for i in 0..4 {
+        allow[i] &= !(occupied[i] | hidden[i]);
+    }
+    match scol {
+        StyleColumn::Uniform(id) if style_cache.matches_format(*id) => allow,
+        StyleColumn::Uniform(_) => [0; 4],
+        StyleColumn::Sparse { rows, ids } => {
+            let mut out = [0; 4];
+            let mut rank = 0;
+            for i in 0..4 {
+                let mut bits = rows[i];
+                while bits != 0 {
+                    let bit = bits & bits.wrapping_neg();
+                    if allow[i] & bit != 0 && style_cache.matches_format(ids[rank]) {
+                        out[i] |= bit;
+                    }
+                    bits &= bits - 1;
+                    rank += 1;
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pop_blank_row(bits: &mut [u64; 4]) -> Option<u32> {
+    let word = bits.iter().position(|w| *w != 0)?;
+    let row = word as u32 * 64 + bits[word].trailing_zeros();
+    bits[word] &= bits[word] - 1;
+    Some(row)
+}
+
+/// Stop at the first omitted match. A heap merges columns within each page
+/// for row order, or pages within each sheet for column order.
+fn append_styled_blanks(
+    wb: &Workbook,
+    sheet: Option<usize>,
+    rects: &[(u32, u32, u32, u32)],
+    style_cache: &StyleSearchCache,
+    skip_hidden: bool,
+    order: SearchOrder,
     cancelled: Option<&AtomicBool>,
     out: &mut Vec<Hit>,
-) -> bool {
-    if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
-        return true;
-    }
-    let start = r_lo as usize;
-    let end = (r_hi as usize + 1).min(PAGE_ROWS as usize);
-    if start >= end {
-        return true;
-    }
-    let hi = end - 1;
-    let start_w = start / 64;
-    let end_w = hi / 64;
-    match scol {
-        StyleColumn::Uniform(sid) => {
-            if !style_cache.matches_format(*sid) {
-                return true;
+) -> Option<bool> {
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    let initial = out.len();
+    let mut full = |hit| {
+        if out.len() - initial == MAX_STYLED_BLANK_SEARCH_HITS {
+            return true;
+        }
+        out.push(hit);
+        false
+    };
+    let stop = || cancelled.is_some_and(|c| c.load(Ordering::Relaxed));
+    let min_col = rects.iter().map(|r| r.1).min().unwrap_or(0);
+    let max_col = rects.iter().map(|r| r.3).max().unwrap_or(u32::MAX);
+    for (si, sh) in wb.sheets.iter().enumerate() {
+        if sheet.is_some_and(|only| only != si) || sh.styles.is_empty() {
+            continue;
+        }
+        let mut columns = BinaryHeap::new();
+        let mut pages = Vec::new();
+        let bits_at = |base, sp: &crate::store::StylePage, hidden, col| {
+            if skip_hidden && sh.hidden_cols.contains(&col) {
+                return [0; 4];
             }
-            for w in start_w..=end_w {
-                if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
-                    return true;
+            let Some(scol) = sp.get_col(col) else { return [0; 4] };
+            let occupied = sh.cells().page(base / PAGE_ROWS)
+                .and_then(|p| p.cols.get(col))
+                .map_or([0; 4], |slab| slab.row_mask());
+            styled_blank_bits(scol, style_cache, base, col, occupied, hidden, rects)
+        };
+        for (pi, sp) in sh.styles.iter_pages() {
+            if stop() {
+                return None;
+            }
+            let base = pi * PAGE_ROWS;
+            if !rects.is_empty() && !rects.iter().any(|r| r.2 >= base && r.0 < base + PAGE_ROWS) {
+                continue;
+            }
+            let hidden = if skip_hidden {
+                match page_hidden_mask(sh, base) {
+                    PageHidden::None => [0; 4],
+                    PageHidden::All => continue,
+                    PageHidden::Partial(m) => m,
                 }
-                let mut bits = !occupied_mask[w];
-                if let Some(hm) = hidden_mask {
-                    bits &= !hm[w];
+            } else {
+                [0; 4]
+            };
+            let mut cols = sp.iter_nonempty_cols(min_col, max_col);
+            if order == SearchOrder::ColumnMajor {
+                if let Some(col) = cols.next() {
+                    columns.push(Reverse((col, pages.len())));
+                    pages.push((base, sp.as_ref(), hidden, cols));
                 }
-                if w == start_w {
-                    bits &= !0u64 << (start % 64);
+                continue;
+            }
+            let mut rows = BinaryHeap::new();
+            for col in cols {
+                if stop() {
+                    return None;
                 }
-                if w == end_w && (hi % 64) < 63 {
-                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
+                let mut bits = bits_at(base, sp, hidden, col);
+                if let Some(row) = pop_blank_row(&mut bits) {
+                    rows.push(Reverse((row, col, bits)));
                 }
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let row = base + (w * 64 + tz) as u32;
-                    if !prior_rects
-                        .iter()
-                        .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
-                    {
-                        *visited += 1;
-                        if (*visited & 511) == 0
-                            && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
-                        {
-                            return false;
-                        }
-                        if styled_blank_hits.fetch_add(1, Ordering::Relaxed)
-                            >= MAX_STYLED_BLANK_SEARCH_HITS
-                        {
-                            return true;
-                        }
-                        out.push(Hit { sheet: si, row, col });
-                    }
+            }
+            while let Some(Reverse((row, col, mut bits))) = rows.pop() {
+                if stop() {
+                    return None;
+                }
+                if full(Hit { sheet: si, row: base + row, col }) {
+                    return Some(true);
+                }
+                if let Some(next) = pop_blank_row(&mut bits) {
+                    rows.push(Reverse((next, col, bits)));
                 }
             }
         }
-        StyleColumn::Sparse { rows, ids } => {
-            let mut rank: usize = rows[..start_w].iter().map(|m| m.count_ones() as usize).sum();
-            for w in start_w..=end_w {
-                if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
-                    return true;
+        while let Some(Reverse((col, idx))) = columns.pop() {
+            if stop() {
+                return None;
+            }
+            let (base, sp, hidden, cols) = &mut pages[idx];
+            let mut bits = bits_at(*base, sp, *hidden, col);
+            while let Some(row) = pop_blank_row(&mut bits) {
+                if full(Hit { sheet: si, row: *base + row, col }) {
+                    return Some(true);
                 }
-                let word = rows[w];
-                if word == 0 {
-                    continue;
-                }
-                if w == start_w && (start % 64) != 0 {
-                    let below_mask = (1u64 << (start % 64)) - 1;
-                    rank += (word & below_mask).count_ones() as usize;
-                }
-                let mut bits = word;
-                if w == start_w {
-                    bits &= !0u64 << (start % 64);
-                }
-                if w == end_w && (hi % 64) < 63 {
-                    bits &= (1u64 << ((hi % 64) + 1)) - 1;
-                }
-                let occ = occupied_mask[w];
-                let hid = hidden_mask.map_or(0, |hm| hm[w]);
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let sid = ids[rank];
-                    rank += 1;
-                    let bit = 1u64 << tz;
-                    if (occ & bit) != 0 || (hid & bit) != 0 || !style_cache.matches_format(sid) {
-                        continue;
-                    }
-                    let row = base + (w * 64 + tz) as u32;
-                    if !prior_rects
-                        .iter()
-                        .any(|&(pr1, pc1, pr2, pc2)| pr1 <= row && row <= pr2 && pc1 <= col && col <= pc2)
-                    {
-                        *visited += 1;
-                        if (*visited & 511) == 0
-                            && cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
-                        {
-                            return false;
-                        }
-                        if styled_blank_hits.fetch_add(1, Ordering::Relaxed)
-                            >= MAX_STYLED_BLANK_SEARCH_HITS
-                        {
-                            return true;
-                        }
-                        out.push(Hit { sheet: si, row, col });
-                    }
-                }
+            }
+            if let Some(next) = cols.next() {
+                columns.push(Reverse((next, idx)));
             }
         }
     }
-    true
+    Some(false)
 }
 
 struct SheetStyleFlags {
@@ -1633,9 +1671,9 @@ fn search_workbook_pages(
     style_cache: &StyleSearchCache,
     order: SearchOrder,
     cancelled: Option<&AtomicBool>,
-) -> Option<Vec<Hit>> {
+) -> Option<(Vec<Hit>, bool)> {
     if prep.has_format_filter() && !style_cache.any_matches_format {
-        return Some(Vec::new());
+        return Some((Vec::new(), false));
     }
     let include_styled_blanks = prep.includes_styled_blanks();
     let min_p = norm_rects.iter().map(|r| r.0 / PAGE_ROWS).min().unwrap_or(0);
@@ -1654,72 +1692,42 @@ fn search_workbook_pages(
         })
         .collect();
 
-    // Collect all `(sheet_idx, page_idx, Option<&Page>, Option<&StylePage>)` work items
-    // in strictly ascending `(si, pi)` order.
-    let mut work: Vec<(
-        usize,
-        u32,
-        Option<&Arc<crate::store::Page>>,
-        Option<&Arc<crate::store::StylePage>>,
-    )> = Vec::new();
+    // Scan stored cells in parallel. Blank styles are capped globally, so
+    // their ordered pass is independent of the order workers finish in.
+    let mut work = Vec::new();
     let mut total_cells = 0usize;
     for (si, sh) in wb.sheets.iter().enumerate() {
         if sheet.is_some_and(|only| only != si) {
             continue;
         }
-        if sh.is_empty() && (!include_styled_blanks || sh.styles.is_empty()) {
+        if sh.is_empty() {
             continue;
         }
         total_cells += sh.len();
-        if include_styled_blanks && !sh.styles.is_empty() {
-            total_cells += sh.styles.len();
-            let mut pis: Vec<u32> = Vec::new();
-            if norm_rects.is_empty() {
-                for (pi, _) in sh.cells().iter_pages() {
-                    pis.push(pi);
-                }
-                for (pi, _) in sh.styles.iter_pages() {
-                    pis.push(pi);
-                }
-            } else {
-                for (pi, _) in sh.cells().iter_pages_in(min_p, max_p) {
-                    pis.push(pi);
-                }
-                for (pi, _) in sh.styles.iter_pages_in(min_p, max_p) {
-                    pis.push(pi);
-                }
-            }
-            pis.sort_unstable();
-            pis.dedup();
-            for pi in pis {
-                work.push((si, pi, sh.cells().page(pi), sh.styles.page(pi)));
-            }
-        } else if norm_rects.is_empty() {
+        if norm_rects.is_empty() {
             for (pi, page) in sh.cells().iter_pages() {
                 if prep.opts.in_formula && !page.may_have_formula {
                     continue;
                 }
-                work.push((si, pi, Some(page), None));
+                work.push((si, pi, page.as_ref()));
             }
         } else {
             for (pi, page) in sh.cells().iter_pages_in(min_p, max_p) {
                 if prep.opts.in_formula && !page.may_have_formula {
                     continue;
                 }
-                work.push((si, pi, Some(page), None));
+                work.push((si, pi, page.as_ref()));
             }
         }
     }
-    if work.is_empty() {
-        return Some(Vec::new());
+    if work.is_empty() && !include_styled_blanks {
+        return Some((Vec::new(), false));
     }
 
     let sort_page_row_major = order == SearchOrder::RowMajor;
-    let styled_blank_hits = AtomicUsize::new(0);
     let scan_one_page = |si: usize,
                          pi: u32,
-                         page_opt: Option<&crate::store::Page>,
-                         style_page_opt: Option<&crate::store::StylePage>,
+                         page: &crate::store::Page,
                          visited: &mut usize,
                          out: &mut Vec<Hit>|
      -> bool {
@@ -1743,8 +1751,40 @@ fn search_workbook_pages(
         let include_col = |col: &u32| !prep.opts.skip_hidden || !sh.hidden_cols.contains(col);
         let page_start = out.len();
         if norm_rects.is_empty() {
-            if let Some(page) = page_opt {
-                for (col, slab) in page.cols.iter_entries().filter(|(col, _)| include_col(col)) {
+            for (col, slab) in page.cols.iter_entries().filter(|(col, _)| include_col(col)) {
+                if !scan_slab_in_range(
+                    wb,
+                    si,
+                    sh,
+                    prep,
+                    style_cache,
+                    fl.has_any_styles,
+                    fl.has_row_styles,
+                    pi,
+                    base,
+                    col,
+                    slab,
+                    hidden_mask,
+                    0,
+                    PAGE_ROWS - 1,
+                    &[],
+                    visited,
+                    cancelled,
+                    out,
+                ) {
+                    return false;
+                }
+            }
+        } else {
+            let page_hi = base + PAGE_ROWS - 1;
+            for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
+                if r2 < base || r1 > page_hi {
+                    continue;
+                }
+                let r_lo = r1.saturating_sub(base);
+                let r_hi = (r2 - base).min(PAGE_ROWS - 1);
+                let prior = &norm_rects[..i];
+                for (col, slab) in page.cols.iter_entries_in(c1, c2).filter(|(col, _)| include_col(col)) {
                     if !scan_slab_in_range(
                         wb,
                         si,
@@ -1758,116 +1798,14 @@ fn search_workbook_pages(
                         col,
                         slab,
                         hidden_mask,
-                        0,
-                        PAGE_ROWS - 1,
-                        &[],
+                        r_lo,
+                        r_hi,
+                        prior,
                         visited,
                         cancelled,
                         out,
                     ) {
                         return false;
-                    }
-                }
-            }
-            if let Some(sp) = style_page_opt
-                && styled_blank_hits.load(Ordering::Relaxed) < MAX_STYLED_BLANK_SEARCH_HITS
-            {
-                for col in sp.iter_nonempty_cols(0, u32::MAX).filter(include_col) {
-                    if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
-                        break;
-                    }
-                    let Some(scol) = sp.get_col(col) else {
-                        continue;
-                    };
-                    let occ = page_opt
-                        .and_then(|p| p.cols.get(col))
-                        .map_or([0u64; 4], |slab| slab.row_mask());
-                    if !scan_styled_blanks_in_range(
-                        si,
-                        style_cache,
-                        base,
-                        col,
-                        scol,
-                        occ,
-                        hidden_mask,
-                        0,
-                        PAGE_ROWS - 1,
-                        &[],
-                        visited,
-                        &styled_blank_hits,
-                        cancelled,
-                        out,
-                    ) {
-                        return false;
-                    }
-                }
-            }
-        } else {
-            let page_hi = base + PAGE_ROWS - 1;
-            for (i, &(r1, c1, r2, c2)) in norm_rects.iter().enumerate() {
-                if r2 < base || r1 > page_hi {
-                    continue;
-                }
-                let r_lo = r1.saturating_sub(base);
-                let r_hi = (r2 - base).min(PAGE_ROWS - 1);
-                let prior = &norm_rects[..i];
-                if let Some(page) = page_opt {
-                    for (col, slab) in page.cols.iter_entries_in(c1, c2).filter(|(col, _)| include_col(col)) {
-                        if !scan_slab_in_range(
-                            wb,
-                            si,
-                            sh,
-                            prep,
-                            style_cache,
-                            fl.has_any_styles,
-                            fl.has_row_styles,
-                            pi,
-                            base,
-                            col,
-                            slab,
-                            hidden_mask,
-                            r_lo,
-                            r_hi,
-                            prior,
-                            visited,
-                            cancelled,
-                            out,
-                        ) {
-                            return false;
-                        }
-                    }
-                }
-                if let Some(sp) = style_page_opt
-                    && styled_blank_hits.load(Ordering::Relaxed) < MAX_STYLED_BLANK_SEARCH_HITS
-                {
-                    for col in sp.iter_nonempty_cols(c1, c2).filter(include_col) {
-                        if styled_blank_hits.load(Ordering::Relaxed) >= MAX_STYLED_BLANK_SEARCH_HITS {
-                            break;
-                        }
-                        let Some(scol) = sp.get_col(col) else {
-                            continue;
-                        };
-                        let occ = page_opt
-                            .and_then(|p| p.cols.get(col))
-                            .map_or([0u64; 4], |slab| slab.row_mask());
-                        if !scan_styled_blanks_in_range(
-                            si,
-                            style_cache,
-                            base,
-                            col,
-                            scol,
-                            occ,
-                            hidden_mask,
-                            r_lo,
-                            r_hi,
-                            prior,
-                            visited,
-                            &styled_blank_hits,
-                            cancelled,
-                            out,
-                        ) {
-                            return false;
-                        }
                     }
                 }
             }
@@ -1887,15 +1825,14 @@ fn search_workbook_pages(
         let mut out = Vec::new();
         let mut visited = 0usize;
         let ok = crate::formula::with_date_system(wb.date_system, || {
-            for &(si, pi, page_opt, sp_opt) in &work {
+            for &(si, pi, page) in &work {
                 if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return false;
                 }
                 if !scan_one_page(
                     si,
                     pi,
-                    page_opt.map(Arc::as_ref),
-                    sp_opt.map(Arc::as_ref),
+                    page,
                     &mut visited,
                     &mut out,
                 ) {
@@ -1935,7 +1872,7 @@ fn search_workbook_pages(
                     }
                     let end = (start + chunk_len).min(work.len());
                     let mut local = Vec::new();
-                    for &(si, pi, page_opt, sp_opt) in &work[start..end] {
+                    for &(si, pi, page) in &work[start..end] {
                         if aborted.load(Ordering::Relaxed)
                             || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
                         {
@@ -1945,8 +1882,7 @@ fn search_workbook_pages(
                         if !scan_one_page(
                             si,
                             pi,
-                            page_opt.map(Arc::as_ref),
-                            sp_opt.map(Arc::as_ref),
+                            page,
                             &mut visited,
                             &mut local,
                         ) {
@@ -1972,10 +1908,14 @@ fn search_workbook_pages(
         out
     };
 
-    if order == SearchOrder::ColumnMajor {
-        merged.sort_unstable_by_key(|h| (h.sheet, h.col, h.row));
+    let ordinary = merged.len();
+    let truncated = include_styled_blanks && append_styled_blanks(
+        wb, sheet, norm_rects, style_cache, prep.opts.skip_hidden, order, cancelled, &mut merged,
+    )?;
+    if ordinary != 0 && (order == SearchOrder::ColumnMajor || merged.len() > ordinary) {
+        merged.sort_unstable_by_key(|h| ordered_key(h, order));
     }
-    Some(merged)
+    Some((merged, truncated))
 }
 
 /// A snapshot search can stop when its query or document has been superseded.

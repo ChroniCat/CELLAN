@@ -310,6 +310,8 @@ fn ascii_wildcard_position(hay: &[u8], pat: &[u8]) -> Option<usize> {
             let (mut text, mut pattern) = (start, 0);
             let mut star = None;
             loop {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("wildcard.transitions", 1);
                 match tokens.get(pattern) {
                     None => return Some(start),
                     Some(AsciiToken::Star) => {
@@ -335,7 +337,8 @@ fn ascii_wildcard_position(hay: &[u8], pat: &[u8]) -> Option<usize> {
                     break;
                 };
                 if star_start == hay.len() {
-                    break;
+                    // The star already tried every possible suffix for any later start.
+                    return None;
                 }
                 let next = star_start + 1;
                 star = Some((next, after_star));
@@ -746,6 +749,8 @@ fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
         let (mut text, mut pattern) = (start, 0);
         let mut star = None;
         loop {
+            #[cfg(test)]
+            crate::capacity::expansion_cost::add("wildcard.transitions", 1);
             match tokens.get(pattern) {
                 None => return Some(start),
                 Some(Token::Star) => {
@@ -771,7 +776,8 @@ fn wildcard_position(hay: &[u32], pat: &[u32]) -> Option<usize> {
                 break;
             };
             if star_start == hay.len() {
-                break;
+                // The star already tried every possible suffix for any later start.
+                return None;
             }
             let next = star_start + 1;
             star = Some((next, after_star));

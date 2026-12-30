@@ -65,6 +65,15 @@ impl Query {
         self.compile(wb).scoped_hits(wb, self.order, cancel)
     }
 
+    fn collect(&self, wb: &Workbook, cancel: &AtomicBool, clipped: &AtomicBool) -> Vec<Hit> {
+        if !self.options.includes_styled_blanks(&self.needle) {
+            return self.all(wb, cancel);
+        }
+        let (hits, omitted) = self.compile(wb).scoped_hits_with_status(wb, self.order, cancel);
+        clipped.store(omitted, Ordering::Relaxed);
+        hits
+    }
+
     /// Test at most one short, contiguous stretch in search order. If it has
     /// no result, the sparse index handles distant cells, other sheets and wrapping.
     fn nearby(&self, wb: &Workbook, start: Hit, backwards: bool) -> Option<Hit> {
@@ -198,6 +207,8 @@ pub(super) struct Navigation {
     verified: std::cell::RefCell<Option<Query>>,
     summary: Option<bool>,
     receiver: Option<mpsc::Receiver<Vec<Hit>>>,
+    // Only read after receiving this index and accepting its snapshot.
+    clipped: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     pending: Option<Pending>,
 }
@@ -949,6 +960,7 @@ impl SheetApp {
             let where_ = &self.wb.sheet(target).name;
             let name = cell_name(hit.row, hit.col);
             self.status = format!("找到 {where_}!{name}（第 {}/{total} 处）", i + 1);
+            self.note_truncated_navigation();
         }
     }
 
@@ -1075,7 +1087,9 @@ impl SheetApp {
         self.find.observed_sel = Some(self.current_sel_signature());
         self.ensure_visible();
         let selected = coords.len();
-        self.status = if sheet_total > MAX_SELECT_ALL_HITS && other_sheets > 0 {
+        self.status = if self.find.clipped(&hits) {
+            format!("已从当前清单选中 {selected} 处，{}", crate::find_replace::blank_limit_notice(false))
+        } else if sheet_total > MAX_SELECT_ALL_HITS && other_sheets > 0 {
             format!(
                 "已全选当前工作表前 {selected} 个命中单元格（本表共 {sheet_total} 处，上限 {MAX_SELECT_ALL_HITS}；另有 {other_sheets} 处位于其他工作表）"
             )
@@ -1113,6 +1127,14 @@ impl SheetApp {
             Some((i, total)) => format!("找到 {where_}!{name}（第 {}/{total} 处{edge}）", i + 1),
             None => format!("找到 {where_}!{name}（正在统计总数）"),
         };
+        self.note_truncated_navigation();
+    }
+
+    fn note_truncated_navigation(&mut self) {
+        if self.find_jobs.find_navigation.as_ref().is_some_and(|nav| self.find.clipped(&nav.hits)) {
+            self.status.push_str("，");
+            self.status.push_str(&crate::find_replace::blank_limit_notice(false));
+        }
     }
 
     fn search_workbook(&self, query: &Query) -> Arc<Workbook> {
@@ -1191,16 +1213,21 @@ impl SheetApp {
                 verified: Default::default(),
                 summary: None,
                 receiver: None,
+                clipped: Arc::default(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 pending: None,
             };
             if count <= 4096 {
-                nav.hits = Arc::new(query.all(&self.wb, &nav.cancel));
+                nav.hits = Arc::new(query.collect(&self.wb, &nav.cancel, &nav.clipped));
+                if nav.clipped.load(Ordering::Relaxed) {
+                    self.find.clipped_hits = Arc::downgrade(&nav.hits);
+                }
             } else {
                 let (tx, rx) = mpsc::channel();
                 let cancel = nav.cancel.clone();
+                let clipped = nav.clipped.clone();
                 crate::bg_gate::spawn_named("cellan-find-navigation", move || {
-                    let _ = tx.send(query.all(&snapshot, &cancel));
+                    let _ = tx.send(query.collect(&snapshot, &cancel, &clipped));
                 });
                 nav.receiver = Some(rx);
             }
@@ -1267,6 +1294,9 @@ impl SheetApp {
                 "按行"
             };
             self.status = format!("{scope}（{mode}/{order}）命中 {} 处", self.find.hits);
+        }
+        if self.find.clipped(&nav.hits) {
+            self.status = format!("已列出 {} 处，{}", self.find.hits, crate::find_replace::blank_limit_notice(false));
         }
     }
 
@@ -1474,6 +1504,9 @@ impl SheetApp {
         let nav = self.find_jobs.find_navigation.as_mut().unwrap();
         nav.receiver = None;
         nav.hits = Arc::new(hits);
+        if nav.clipped.load(Ordering::Relaxed) {
+            self.find.clipped_hits = Arc::downgrade(&nav.hits);
+        }
         self.find.hits = nav.hits.len();
         if self.find.open || self.find.find_all_open {
             self.find.find_all = nav.hits.clone();
@@ -5019,3 +5052,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2b_calc;
