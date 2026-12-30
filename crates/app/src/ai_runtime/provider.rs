@@ -2162,8 +2162,8 @@ impl ResponsesStreamAssembler {
             return Ok(true);
         }
 
-        let value: JsonValue = serde_json::from_str(trimmed)
-            .map_err(|_| ProviderError::Protocol("模型流返回了无效 JSON".to_owned()))?;
+        let value: JsonValue = parse_tool_json(trimmed)
+            .map_err(|e| ProviderError::Protocol(format!("模型流返回了无效 JSON：{e}")))?;
         let event_type = value
             .get("type")
             .and_then(JsonValue::as_str)
@@ -2373,7 +2373,7 @@ impl ResponsesStreamAssembler {
             let args = if buf.arguments.trim().is_empty() {
                 json!({})
             } else {
-                match serde_json::from_str::<JsonValue>(&buf.arguments) {
+                match parse_tool_json(&buf.arguments) {
                     Ok(v) if v.is_object() => v,
                     Ok(_) => {
                         errors.push(format!(
@@ -2605,8 +2605,8 @@ impl ChatStreamAssembler {
             return Ok(true);
         }
 
-        let value: JsonValue = serde_json::from_str(trimmed)
-            .map_err(|_| ProviderError::Protocol("模型流返回了无效 JSON".to_owned()))?;
+        let value: JsonValue = parse_tool_json(trimmed)
+            .map_err(|e| ProviderError::Protocol(format!("模型流返回了无效 JSON：{e}")))?;
         if value["type"].as_str() == Some("error") {
             let (code, msg) = error_detail_from_json(&value, trimmed);
             return Err(classify_stream_error_payload(code.as_deref(), &msg));
@@ -2870,7 +2870,7 @@ impl ChatStreamAssembler {
             let args = if parts.arguments.trim().is_empty() {
                 json!({})
             } else {
-                match serde_json::from_str::<JsonValue>(&parts.arguments) {
+                match parse_tool_json(&parts.arguments) {
                     Ok(v) if v.is_object() => v,
                     Ok(_) => {
                         errors.push("工具调用需要对象类型 arguments".to_owned());
@@ -3011,10 +3011,52 @@ fn merge_identifier(current: &mut String, fragment: Option<&str>) {
     }
 }
 
+/// Reject unquoted integer tokens that serde_json would silently turn into
+/// floats before the cell converter can preserve the original identifier.
+/// Strings and explicit decimal/exponent values keep their normal semantics.
+fn parse_tool_json(raw: &str) -> Result<JsonValue, String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    i += 1;
+                    match b {
+                        b'"' => break,
+                        b'\\' => i += 1,
+                        _ => {}
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E') {
+                    i += 1;
+                }
+                if i - start >= 19 {
+                    let token = &raw[start..i];
+                    if !token.contains(['.', 'e', 'E'])
+                        && token.parse::<u64>().is_err()
+                        && token.parse::<i64>().is_err()
+                    {
+                        return Err("整数超出可无损读取的范围，请用引号将长编号作为文本传入".into());
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    serde_json::from_str(raw).map_err(|err| err.to_string())
+}
+
 fn parse_tagged_call(block: &str) -> Result<(String, JsonValue), String> {
     let body = block.trim();
     let v: JsonValue =
-        serde_json::from_str(body).map_err(|e| format!("工具标签 JSON 格式错误：{e}"))?;
+        parse_tool_json(body).map_err(|e| format!("工具标签 JSON 格式错误：{e}"))?;
     let name = v
         .get("name")
         .or_else(|| v.get("tool"))
@@ -7312,3 +7354,6 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2d_id;

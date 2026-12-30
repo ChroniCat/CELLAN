@@ -172,7 +172,11 @@ fn attach(book: &mut Workbook, other: &OtherSheet) -> Result<()> {
     if other.book.date_system != book.date_system {
         convert_dates(&mut sheet, &other.book, book.date_system);
     }
+    let failures = book.styles.allocation_failures();
     crate::wps_data::remap_sheet_styles_into(&mut sheet, &other.book.styles, &mut book.styles);
+    if book.styles.allocation_failures() != failures {
+        bail!("工作簿样式数量已达上限，无法带入另一个文件的格式");
+    }
     sheet.name = other.name.clone();
     book.sheets.push(sheet);
     Ok(())

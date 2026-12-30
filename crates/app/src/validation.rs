@@ -1803,6 +1803,12 @@ impl SheetApp {
             .map(|&(r, c)| (r, c, Value::Empty))
             .collect();
         let (stale, skipped_locked) = self.plan_cascade_clear(si, &proposed, "清除单元格");
+        if coords.iter().chain(stale.iter()).any(|&(r, c)| {
+            crate::table_growth::includes_header(self.wb.sheet(si), (r, c, r, c))
+        }) {
+            self.status = crate::table_growth::header_edit_notice();
+            return true;
+        }
         if stale.is_empty() && skipped_locked == 0 {
             return false;
         }

@@ -5,7 +5,8 @@ Reproducible Windows GUI Benchmark: CELLAN vs Microsoft Excel vs LibreOffice Cal
 Generates a deterministic 100,000-row x 10-column financial ledger .xlsx
 (1,000,000 data cells, including 200,000 formulas with cached values) and
 measures real desktop GUI open latency and settled memory (Private Working Set
-and Private Commit Bytes) on the same machine, using isolated user profiles.
+and Private Commit Bytes) on the same machine. CELLAN and Calc use fresh profiles. Excel runs in a
+private process with the current Windows user's Excel configuration.
 
 Usage:
     python scripts/bench-office-compare.py
@@ -21,6 +22,8 @@ import ctypes.wintypes as wt
 import json
 import os
 import platform
+import queue
+import threading
 import shutil
 import socket
 import statistics
@@ -373,6 +376,22 @@ def setup_cellan_profile(profile_root: Path) -> dict[str, str]:
     return env
 
 
+READY_TIMEOUT = 60.0
+
+
+def read_boot_events(stream, events):
+    # Keep draining even after readiness so a full pipe cannot affect sampling.
+    seen = set()
+    try:
+        for line in stream:
+            for prefix in ("[boot] first_frame ", "[open] editable "):
+                if prefix not in seen and line.startswith(prefix):
+                    events.put((time.perf_counter(), line))
+                    seen.add(prefix)
+    finally:
+        events.put((time.perf_counter(), None))
+
+
 def run_cellan_trial(
     exe: Path,
     xlsx_path: Path | None,
@@ -399,18 +418,22 @@ def run_cellan_trial(
     editable_ms = None
     wall_first_frame_ms = None
     wall_editable_ms = None
-    deadline = t_spawn + 60.0
-
+    deadline = t_spawn + READY_TIMEOUT
+    events = queue.Queue()
+    assert proc.stderr is not None
+    reader = threading.Thread(target=read_boot_events, args=(proc.stderr, events), daemon=True)
     try:
-        assert proc.stderr is not None
-        while time.perf_counter() < deadline:
-            line = proc.stderr.readline()
-            if not line:
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.005)
-                continue
-            now_ms = (time.perf_counter() - t_spawn) * 1000.0
+        reader.start()
+        while True:
+            try:
+                stamp, line = events.get(timeout=max(0.0, deadline - time.perf_counter()))
+            except queue.Empty:
+                raise TimeoutError("CELLAN readiness deadline exceeded") from None
+            if stamp > deadline:
+                raise TimeoutError("CELLAN sent a late readiness signal")
+            if line is None:
+                raise RuntimeError("CELLAN stream closed before all readiness signals")
+            now_ms = (stamp - t_spawn) * 1000.0
             s = line.strip()
             if s.startswith("[boot] first_frame "):
                 try:
@@ -438,6 +461,11 @@ def run_cellan_trial(
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=5)
+        if reader.ident is not None:
+            reader.join(timeout=1)
+        if not reader.is_alive():
+            proc.stderr.close()
 
     ready_wall_ms = None
     if xlsx_path is not None and wall_editable_ms is not None:
@@ -475,25 +503,39 @@ def find_libreoffice() -> Path | None:
     return None
 
 
-def run_excel_trial(xlsx_path: Path, settle_secs: float = 3.0) -> dict:
+def run_excel_trial(xlsx_path: Path | None, settle_secs: float = 3.0) -> dict:
     """Measure Microsoft Excel GUI launch+open, open-only, and settled memory via COM."""
     ps_script = r"""
 param([string]$FilePath, [double]$SettleSecs, [string]$SessionScript)
 $ErrorActionPreference = 'Stop'
+$setup = [Diagnostics.Stopwatch]::StartNew()
 . $SessionScript
-$swTotal = [System.Diagnostics.Stopwatch]::StartNew()
-$session = New-CellanOfficeSession 'Excel.Application'
+$swTotal = [Diagnostics.Stopwatch]::new()
+$session = New-CellanOfficeSession 'Excel.Application' -WithJob -LaunchTimer $swTotal
+$setup.Stop()
+$setupMs = $setup.Elapsed.TotalMilliseconds - $swTotal.Elapsed.TotalMilliseconds
 $wb = $null
 try {
     $excel = $session.App
     $excelPid = $session.Process.Id
+    $swTotal.Start()
     $excel.Visible = $true
     $excel.DisplayAlerts = $false
     $excel.ScreenUpdating = $true
     $launchMs = $swTotal.Elapsed.TotalMilliseconds
 
     $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
-    $wb = $excel.Workbooks.Open($FilePath, 0, $true)
+    if ([string]::IsNullOrEmpty($FilePath)) {
+        $wb = $excel.Workbooks.Add()
+    } else {
+        $wb = $excel.Workbooks.Open($FilePath, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
+    }
+    while (!($excel.Ready -and $excel.ActiveWindow -and $excel.CalculationState -eq 0)) {
+        if ($swTotal.Elapsed.TotalSeconds -ge 60) { throw 'Excel readiness deadline exceeded.' }
+        Start-Sleep -Milliseconds 15
+    }
+    if ($swTotal.Elapsed.TotalSeconds -ge 60) { throw 'Late Excel readiness signal.' }
+    $swTotal.Stop()
     $openMs = $swOpen.Elapsed.TotalMilliseconds
     $totalMs = $swTotal.Elapsed.TotalMilliseconds
 
@@ -522,6 +564,7 @@ try {
 
 [pscustomobject]@{
     version = $ver
+    preparation_ms = [math]::Round($setupMs, 1)
     launch_ms = [math]::Round($launchMs, 1)
     open_only_ms = [math]::Round($openMs, 1)
     launch_and_open_ms = [math]::Round($totalMs, 1)
@@ -547,8 +590,7 @@ try {
                 str(ps_file),
                 "-SessionScript",
                 str(Path(__file__).resolve().with_name("office-session.ps1")),
-                "-FilePath",
-                str(xlsx_path),
+                *(["-FilePath", str(xlsx_path)] if xlsx_path is not None else []),
                 "-SettleSecs",
                 str(settle_secs),
             ],
@@ -726,6 +768,13 @@ def main() -> int:
             "cellan_blank": None,
             "cellan_100k": None,
             "excel_100k": None,
+            "excel_blank": None,
+            "method": {
+                "cellan": "Fresh profile. Spawn to first frame and (for files) editable.",
+                "excel": "Private process, current profile. COM activation plus UI to Ready, active window and calculation done. Probe setup excluded.",
+                "calc": "Fresh profile. Window detected by matching title.",
+                "comparison": "Different readiness signals. Do not infer an interactive speed ratio.",
+            },
             "libreoffice_100k": None,
         }
 
@@ -770,6 +819,11 @@ def main() -> int:
         if excel_exe:
             print(f"[3/4] Measuring Microsoft Excel ({excel_exe})...")
             _ = run_excel_trial(xlsx_path, settle_secs=1.0)  # warmup
+            blanks = [run_excel_trial(None, settle_secs=2.0) for _ in range(args.runs)]
+            results["excel_blank"] = {
+                "ready_ms_median": median_or_none([r["launch_and_open_ms"] for r in blanks]),
+                "runs": blanks,
+            }
             excel_runs = []
             for i in range(args.runs):
                 r = run_excel_trial(xlsx_path, settle_secs=args.settle)

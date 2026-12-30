@@ -1807,7 +1807,7 @@ fn entries<K: Point, V: Clone>(map: &HashMap<K, V>) -> Vec<((u32, u32), V)> {
     out
 }
 
-fn merge_overlay_full_sources(
+pub(crate) fn merge_overlay_full_sources(
     local: &[crate::external::Source],
     remote: &[crate::external::Source],
     adopt_sheets: bool,
@@ -1816,8 +1816,9 @@ fn merge_overlay_full_sources(
         return remote.to_vec();
     }
     let mut out = Vec::with_capacity(remote.len());
+    let local_by_name = local.iter().map(|s| (s.name.as_str(), s)).collect::<HashMap<_, _>>();
     for r in remote {
-        if let Some(l) = local.iter().find(|s| s.name == r.name) {
+        if let Some(l) = local_by_name.get(r.name.as_str()) {
             let local_csv_path = match &l.kind {
                 Kind::Csv { path, .. } => Some(path.as_str()),
                 Kind::Unbound(inner) => match inner.as_ref() {
@@ -1886,8 +1887,7 @@ impl SheetOverlay {
         if (sheet.tab_color_dirty && self.tab_color != sheet.tab_color)
             || (sheet.hidden_dirty && self.sheet_visibility.unwrap_or(0) != visibility)
             || (sheet.view_dirty && (self.show_gridlines.unwrap_or(true) != sheet.show_gridlines
-                || self.show_headings.unwrap_or(true) != sheet.show_headings
-                || self.zoom_scale.unwrap_or(100) != sheet.zoom_scale))
+                || self.show_headings.unwrap_or(true) != sheet.show_headings))
             || (sheet.tables_dirty && self.tables != sheet.tables)
             || (sheet.filter_dirty && self.filter != sheet.filter.as_ref().map(OverlayFilter::capture))
             || ((sheet.tables_dirty || sheet.filter_dirty || sheet.layout_dirty)
@@ -5720,3 +5720,6 @@ mod takeover_tests {
         assert!(!covers(&local, &saved, &saved));
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

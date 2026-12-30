@@ -851,12 +851,32 @@ try {
             # 3b. Office-COM-assisted boundary test in isolated subprocess
             $env:CELLAN_M4_LEDGER_OUT = $comLedgerPath
             $comArgs = $testArgs + @(
+                '--features','office-provider-comparison',
                 '-p', 'sheetcore', '--test', 'core_biff8',
                 'biff8_m4_release_matrix::m4_live_office_com_assisted_boundary', '--', '--ignored', '--exact', '--nocapture'
             )
-            $comRes = Invoke-CargoStep -Label 'live::m4_live_office_com_assisted_boundary' -Group 'live-com' -CargoArgs $comArgs -RequirePositivePassed $true -StreamOutput $true
-            $suiteResults += $comRes
-            if ($comRes.status -ne 'PASS') { $overallPass = $false }
+            $priorBiffProvider = $env:CELLAN_BIFF8_PROVIDER
+            try {
+                $env:CELLAN_BIFF8_PROVIDER = 'office'
+                $comRes = Invoke-CargoStep -Label 'live::m4_live_office_com_assisted_boundary' -Group 'live-com' -CargoArgs $comArgs -RequirePositivePassed $true -StreamOutput $true
+                $suiteResults += $comRes
+                if ($comRes.status -ne 'PASS') { $overallPass = $false }
+
+                $formatArgs = $testArgs + @(
+                    '-p', 'sheetcore', '--features', 'office-provider-comparison', '--test', 'core_office_compat',
+                    'native_office_formats::genuine_excel_wps_roundtrip_general_edit_and_source_conflict',
+                    '--', '--ignored', '--exact', '--nocapture'
+                )
+                $formatRes = Invoke-CargoStep -Label 'live::general_edit_and_source_conflict' -Group 'live-com' -CargoArgs $formatArgs -RequirePositivePassed $true -StreamOutput $true
+                $suiteResults += $formatRes
+                if ($formatRes.status -ne 'PASS') { $overallPass = $false }
+            } finally {
+                if ($null -eq $priorBiffProvider) {
+                    Remove-Item -LiteralPath Env:CELLAN_BIFF8_PROVIDER -ErrorAction SilentlyContinue
+                } else {
+                    $env:CELLAN_BIFF8_PROVIDER = $priorBiffProvider
+                }
+            }
 
             $env:CELLAN_M4_LEDGER_OUT = $null
 

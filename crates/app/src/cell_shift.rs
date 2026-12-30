@@ -3533,6 +3533,9 @@ impl SheetApp {
                 {
                     return Err("工作表受保护，不能更改隐藏行".into());
                 }
+                if !s.hyperlinks.is_empty() && !protection.can(sheetcore::protection::ProtOp::InsertHyperlinks) {
+                    return Err("工作表受保护，不能修改超链接".into());
+                }
                 if s.hyperlinks.iter().any(|hp| {
                     hp.before.iter().chain(&hp.after).any(|link| {
                         crate::column_clip::rect_has_any_locked_with_ranges(
@@ -3809,6 +3812,9 @@ impl SheetApp {
                             && !protection.can(sheetcore::protection::ProtOp::FormatRows)
                         {
                             return Err("工作表受保护，不能更改隐藏行".into());
+                        }
+                        if !s.hyperlinks.is_empty() && !protection.can(sheetcore::protection::ProtOp::InsertHyperlinks) {
+                            return Err("工作表受保护，不能修改超链接".into());
                         }
                         if s.hyperlinks.iter().any(|p| p.before.iter().chain(&p.after).any(|link| {
                             crate::column_clip::rect_has_any_locked_with_ranges(

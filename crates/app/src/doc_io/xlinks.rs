@@ -752,33 +752,21 @@ fn sync_open_sources(
     changed_names
 }
 
-/// 仅从已打开标签页更新外部链接缓存（不触发异步后台重算，供 `fast_recalc_cells` 与公式首次写入前直接调用）。
+/// 切换标签和增量重算都属于被动刷新，即使这次重算是由编辑触发。
 pub(crate) fn sync_xlinks_from_open_tabs_inline(host: &mut impl DocIoHost) -> Vec<String> {
-    let filters = {
-        let (c, a) = host.io_ref();
-        if c.wb.links.is_empty() || is_offline_binary_xlinks(c.wb) {
-            return Vec::new();
-        }
-        // `build_book_filters` rescans every formula of a sheet whose formula text changed, so
-        // only pay for it when some external source workbook is actually open in another tab
-        // (pure in-memory tab matching, no filesystem access).
-        let any_open_source = c.workspace.tabs.iter().any(|t| matches!(t, TabSlot::Parked(_)))
-            && c.wb.links.iter().any(|link| {
-                find_open_tab_for_link_parts(
-                    c.doc_uid,
-                    c.wb.path.as_deref(),
-                    &c.workspace.tabs,
-                    a.xlink_tab_uids,
-                    a.xlink_resolved,
-                    link,
-                )
-                .is_some_and(|ti| matches!(c.workspace.tabs[ti], TabSlot::Parked(_)))
-            });
-        if !any_open_source {
-            return Vec::new();
-        }
-        sheetcore::xlinks::build_book_filters(c.wb)
-    };
+    if is_auto_xlinks_suppressed(host.io_ref().0.wb) {
+        return Vec::new();
+    }
+    sync_referenced_open_tabs(host)
+}
+
+/// 跨簿粘贴明确写入外部公式时也需要在首次求值前读取源标签。
+pub(crate) fn sync_referenced_open_tabs(host: &mut impl DocIoHost) -> Vec<String> {
+    // Only rescan formula ranges when a matching source is open in memory.
+    if !has_any_open_tab_source(host) {
+        return Vec::new();
+    }
+    let filters = sheetcore::xlinks::build_book_filters(host.io_ref().0.wb);
     sync_xlinks_from_open_tabs_inline_with_filters(host, &filters)
 }
 
@@ -787,6 +775,11 @@ pub(crate) fn sync_xlinks_from_open_tabs(
     host: &mut impl DocIoHost,
     ctx: Option<&egui::Context>,
 ) -> Vec<String> {
+    // A tab switch or a rename carries no explicit refresh authorization.
+    // Manual request_refresh performs its own validation and stays available.
+    if is_auto_xlinks_suppressed(host.io_ref().0.wb) {
+        return Vec::new();
+    }
     let was_shared = host.only_shared_cell_edits();
     let before = links_before_change(host);
     let changed_names = sync_xlinks_from_open_tabs_inline(host);
@@ -2458,3 +2451,6 @@ mod idle_watch_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2d_passive_links;

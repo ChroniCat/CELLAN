@@ -14,7 +14,7 @@ pub(crate) use conditional_paste::{
     runs_match_value, valid_cell_with_palette, valid_rules, valid_style, valid_validations,
 };
 pub(crate) use overlay::{
-    valid_excel_label, valid_page_setup, valid_protected_range, valid_row_intervals,
+    valid_excel_label, valid_page_setup, valid_protected_range, valid_row_intervals, merge_overlay_full_sources,
     valid_sheet_protection, valid_table, valid_workbook_protection,
 };
 

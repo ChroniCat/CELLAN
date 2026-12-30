@@ -4096,6 +4096,7 @@ impl Sheet {
         snapshot.hidden_rows = self.hidden_rows.clone();
         snapshot.hidden_rows_user = self.hidden_rows_user.clone();
         snapshot.hidden_cols = self.hidden_cols.clone();
+        snapshot.cols = self.cols.clone();
         snapshot.coordinate_revision = self.coordinate_revision;
         snapshot.display_style_revision = self.display_style_revision;
         snapshot.formula_revision = self.formula_revision;
@@ -4652,7 +4653,16 @@ impl Sheet {
 
     /// An existing OOXML value cell with no s uses cellXfs[0]. An absent cell
     /// at the same address would inherit the row or column style on entry.
-    pub(crate) fn apply_loaded_xf_zero(&mut self, xf_zero: u16) {
+    pub(crate) fn apply_loaded_xf_zero(&mut self, xf_zero: u16, all_values: bool) {
+        // 非常规首项也适用于没有轴样式的实际值格。不能填充根本不存在的空位置。
+        if all_values {
+            for (key, _) in self.cells.iter_views() {
+                if self.styles.get(&key).is_none() {
+                    self.styles.insert(key, xf_zero);
+                }
+            }
+            return;
+        }
         if self.row_styles.is_empty() && self.col_styles.is_empty() {
             return;
         }
@@ -8793,6 +8803,25 @@ impl Workbook {
         );
     }
 
+    /// Apply one preflighted merge to the selected rectangle. Only remove
+    /// authored cells listed by the confirmation. Notes and threads retain
+    /// their own coordinates, including when the merge is later undone.
+    pub fn apply_confirmed_merge(
+        &mut self,
+        sheet_idx: usize,
+        rect: (u32, u32, u32, u32),
+        removed: &[(u32, u32)],
+    ) {
+        let (r1, c1, r2, c2) = rect;
+        let sheet = &mut self.sheets[sheet_idx];
+        for &(r, c) in removed {
+            if (r, c) != (r1, c1) && (r1..=r2).contains(&r) && (c1..=c2).contains(&c) {
+                sheet.set(r, c, Cell::default());
+            }
+        }
+        sheet.merge_range(r1, c1, r2, c2);
+    }
+
     /// Bulk-unmerge the specified rects on `sheet_idx`.
     pub fn unmerge_sheet_rects(&mut self, sheet_idx: usize, rects: &[(u32, u32, u32, u32)]) {
         self.sheets[sheet_idx].unmerge_rects(rects);
@@ -9813,6 +9842,61 @@ impl Workbook {
         }
 
         res
+    }
+
+    /// 在原来依赖轴默认样式的交点上，只变更本次要求的属性。已有显式样式已由常规映射处理。
+    pub fn remap_axis_crossings(
+        &mut self,
+        sheet_idx: usize,
+        prior: &Sheet,
+        rows: &[(u32, u32)],
+        cols: &[(u32, u32)],
+        protected: bool,
+        collect_wire: bool,
+        mut f: impl FnMut(&mut crate::style::CellStyle, u32, u32),
+    ) -> Vec<(u32, u32, crate::style::CellStyle)> {
+        let sheet = &mut self.sheets[sheet_idx];
+        let mut changes = Vec::new();
+        let mut apply = |r: u32, c: u32| {
+            if prior.explicit_style_of(r, c).is_some() {
+                return;
+            }
+            let old = prior.style_of(r, c);
+            let mut next = self.styles.get(old).clone();
+            let bits = (next.locked, next.hidden);
+            f(&mut next, r, c);
+            if protected {
+                (next.locked, next.hidden) = bits;
+            }
+            let new = self.styles.intern_derived(old, next);
+            if sheet.style_of(r, c) != new {
+                sheet.set_style(r, c, new);
+                if collect_wire {
+                    changes.push((r, c, self.styles.get(new).clone()));
+                }
+            }
+        };
+        if !prior.col_styles.is_empty() {
+            for &(lo, hi) in rows {
+                for r in lo..=hi {
+                    for &c in prior.col_styles.keys() {
+                        apply(r, c);
+                    }
+                }
+            }
+        }
+        if !prior.row_styles.is_empty() {
+            for &(lo, hi) in cols {
+                for c in lo..=hi {
+                    for &r in prior.row_styles.keys() {
+                        if !intervals_contain(rows, r) || !prior.col_styles.contains_key(&c) {
+                            apply(r, c);
+                        }
+                    }
+                }
+            }
+        }
+        changes
     }
 
     /// Apply a coordinate-dependent style transform across axis rects (`full_sheet`,

@@ -2052,23 +2052,7 @@ fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
 }
 
 fn json_to_cell_value(v: &JsonValue) -> Value {
-    match v {
-        JsonValue::Null => Value::Empty,
-        JsonValue::Bool(b) => Value::Bool(*b),
-        JsonValue::Number(n) => n
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::Text(n.to_string().into())),
-        JsonValue::String(s) => {
-            if s.is_empty() {
-                Value::Empty
-            } else {
-                Value::Text(s.as_str().into())
-            }
-        }
-        other => Value::Text(other.to_string().into()),
-    }
+    crate::ai_sandbox::io_helpers::json_to_cell_value(v)
 }
 
 struct AiSelectionScope<'a> {
@@ -2564,7 +2548,7 @@ impl SheetApp {
                     .or_insert_with(|| self.wb.sheet(si).style_of(edit.row, edit.col));
                 let mut st = self.wb.styles.get(sid).clone();
                 edit.apply_style(&mut st);
-                let nsid = self.wb.styles.intern(st);
+                let nsid = self.wb.styles.intern_derived(sid, st);
                 pending_styles.insert((edit.row, edit.col), nsid);
                 Some(nsid)
             } else {
@@ -2578,6 +2562,11 @@ impl SheetApp {
                     style,
                 });
             }
+        }
+        if self.wb.styles.allocation_failures() != original_styles.allocation_failures() {
+            self.wb.styles = original_styles;
+            let reason = "工作簿格式数量已达上限，未写入本次修改";
+            return Err((reason.into(), json!({"ok": false, "error": reason})));
         }
         let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
         let outcome = match self.execute_ai_formula_batch(
@@ -2742,7 +2731,7 @@ impl SheetApp {
                 let sid = unique_sids[0];
                 let mut st = self.wb.styles.get(sid).clone();
                 st.format = fstr.clone();
-                let nsid = self.wb.styles.intern(st);
+                let nsid = self.wb.styles.intern_derived(sid, st);
                 for w in &mut prepared.writes {
                     w.style = Some(nsid);
                 }
@@ -2752,13 +2741,18 @@ impl SheetApp {
                 for sid in unique_sids {
                     let mut st = self.wb.styles.get(sid).clone();
                     st.format = fstr.clone();
-                    let nsid = self.wb.styles.intern(st);
+                    let nsid = self.wb.styles.intern_derived(sid, st);
                     style_map.insert(sid, nsid);
                 }
                 for (w, sid) in prepared.writes.iter_mut().zip(cell_sids) {
                     w.style = style_map.get(&sid).copied();
                 }
             }
+        }
+        if self.wb.styles.allocation_failures() != original_styles.allocation_failures() {
+            self.wb.styles = original_styles;
+            let reason = "工作簿格式数量已达上限，未写入本次修改";
+            return Err((reason.into(), json!({"ok": false, "error": reason})));
         }
         let intent = sheetcore::tx::CellBatchIntent {
             sheet: si,
@@ -2937,6 +2931,13 @@ impl SheetApp {
                 styles,
                 changed,
             } => {
+                if styles.allocation_failures() != self.wb.styles.allocation_failures() {
+                    crate::recalc_sched::dispose_large_value((sheet, styles));
+                    return (
+                        format!("设置样式 {span} 未执行"),
+                        json!({"ok": false, "error": "样式数量已达上限，区域未更改"}),
+                    );
+                }
                 if !changed {
                     let ok = {
                         let scoped = AiSelectionScope::enter(self, si, r1, c1, r2, c2);
@@ -3021,8 +3022,11 @@ impl SheetApp {
                 }
                 let mut style_map: std::collections::HashMap<(u16, u8), u16> =
                     std::collections::HashMap::with_capacity(unique_keys.len());
+                // Intern all variants privately so an exact hit followed by a
+                // failed allocation cannot produce a partial batch.
+                let mut candidate = self.wb.styles.clone();
                 for (old_sid, mask) in unique_keys {
-                    let mut st = self.wb.styles.get(old_sid).clone();
+                    let mut st = candidate.get(old_sid).clone();
                     if prepared.style.is_edge_dependent() {
                         let edges = [
                             (mask & 1) != 0,
@@ -3034,7 +3038,12 @@ impl SheetApp {
                     } else {
                         prepared.style.apply_uniform(&mut st);
                     }
-                    let new_sid = self.wb.styles.intern_derived(old_sid, st);
+                    let Some(new_sid) = candidate.try_intern_derived(old_sid, st) else {
+                        return (
+                            format!("设置样式 {span} 未执行"),
+                            json!({"ok": false, "error": "样式数量已达上限，区域未更改"}),
+                        );
+                    };
                     style_map.insert((old_sid, mask), new_sid);
                 }
                 let mut writes = Vec::new();
@@ -3052,13 +3061,18 @@ impl SheetApp {
                     );
                 }
                 let intent = sheetcore::tx::CellBatchIntent { sheet: si, writes };
-                match self.execute_cell_batch_tx_detailed(
+                let original = std::mem::replace(&mut self.wb.styles, candidate);
+                let result = self.execute_cell_batch_tx_detailed(
                     intent,
                     Some("AI 设置样式".into()),
                     (si, r1, c1),
                     false,
                     true,
-                ) {
+                );
+                if result.is_err() {
+                    self.wb.styles = original;
+                }
+                match result {
                     Ok(_) => (format!("设置样式 {span}"), json!({"ok": true, "range": span})),
                     Err(
                         sheetcore::tx::TxError::CollabRejected
@@ -3275,7 +3289,9 @@ impl SheetApp {
                 _ => false,
             }
         });
-        if !self.thread_change_allowed(touches_threads) || !self.write_preflight_on(si, &coords, "AI 批量管理批注") {
+        if !self.thread_change_allowed(touches_threads)
+            || !self.preflight_comment_write_on(si, &coords, "AI 批量管理批注")
+        {
             let msg = self.status.clone();
             return (
                 format!("管理批注被拒绝：{msg}"),
@@ -13324,3 +13340,6 @@ mod m5p2c_o_ai_mode;
 
 #[cfg(test)]
 mod m5p2c_n957_frame;
+
+#[cfg(test)]
+mod m5p2d_style_limit;

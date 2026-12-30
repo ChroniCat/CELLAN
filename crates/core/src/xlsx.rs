@@ -909,10 +909,13 @@ fn load_document_contents_inner(
             let mut office_error: Option<anyhow::Error> = None;
 
             // Pure Rust FIRST for BIFF8 `.xls` (format == 56): never spawn fragile Office COM
-            // on open for `.xls` by default. Only `.et`/`.ett` (or non-BIFF8 legacy containers)
-            // route through preflighted Office COM on open.
+            // on open for .xls by default. The independent provider comparison
+            // can explicitly request Office on a passive, inspected source.
             let is_biff8_xls = pf.format == 56 && pf.is_biff8;
-            if office_enabled && pf.can_use_office_directly() && !is_biff8_xls {
+            let compare_provider = cfg!(feature = "office-provider-comparison") && is_biff8_xls && office_enabled
+                && !pf.has_vba && pf.biff8_relocatable
+                && std::env::var("CELLAN_BIFF8_PROVIDER").as_deref() == Ok("office");
+            if office_enabled && pf.can_use_office_directly() && (!is_biff8_xls || compare_provider) {
                 crate::xls_read::validate_biff8_for_fallback(&pf.wb_stream)?;
                 office_attempted = true;
                 match office::load_preflighted(path, &pf, ctrl.clone()) {
@@ -1961,7 +1964,16 @@ fn load_rust_inner_opts<'a>(
                 }
             })
         };
+        let xf_zero = header
+            .as_ref()
+            .map(|h| h.parsed_styles.resolve_xf(0).0)
+            .or_else(|| fallback_parsed.as_ref().map(|p| p.resolve_xf(0).0))
+            .or_else(|| ooxml_styles.first().map(convert_style));
+        let custom_zero = is_ooxml && xf_zero.as_ref().is_some_and(custom_value_default);
         for sheet in wb_sheets.iter_mut() {
+            if custom_zero {
+                sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
+            }
             if let Some(lay) = layouts.get(&sheet.name) {
                 sheet.source_needs_dom_repair |= lay.invalid_column_bounds;
                 // .xls 没有 XML 版面，合并区来自 apply_xls_meta，别被空值覆盖
@@ -2025,9 +2037,20 @@ fn load_rust_inner_opts<'a>(
                         }
                     }
                 }
-                if is_ooxml && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()) {
-                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles));
+                if is_ooxml
+                    && !custom_zero
+                    && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty())
+                {
+                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), false);
                 }
+                sheets::finish_rich_sources(
+                    sheet,
+                    wb_styles,
+                    header
+                        .as_ref()
+                        .map(|h| &h.parsed_styles)
+                        .or(fallback_parsed.as_ref()),
+                );
                 sheet.tab_color = lay.tab_color;
                 sheet.protection = lay.protection.clone();
                 sheet.protected_ranges = lay.protected_ranges.clone();
@@ -3018,6 +3041,69 @@ struct SavedChart {
     saved_content: Option<crate::charts::Chart>,
 }
 
+/// Return the original saved index for each current chart. Resolve all
+/// established owners before any legacy zero-UID positional match. In
+/// particular a newly inserted copy at index 0 cannot claim the saved
+/// part of the chart now at index 1. Both receipts use the same mapping.
+fn chart_save_owners(saved: &[SavedChart], live: &[crate::charts::Chart]) -> Vec<Option<usize>> {
+    use std::collections::HashMap;
+    let mut by_part = HashMap::new();
+    let mut by_uid = HashMap::new();
+    let mut created_parts = HashMap::new();
+    for (i, old) in saved.iter().enumerate() {
+        if !old.part.is_empty() {
+            by_part.insert(old.part.as_str(), i);
+        } else if let Some((_, part, _)) = &old.created {
+            if old.uid != 0 {
+                by_uid.insert(old.uid, i);
+            }
+            if !part.is_empty() {
+                created_parts.insert(part.as_str(), i);
+            }
+        }
+    }
+    let mut reserved = vec![false; saved.len()];
+    let mut owners = vec![None; live.len()];
+    for (i, chart) in live.iter().enumerate() {
+        // This runs both before and after adopt_document. The latter sees
+        // the persisted part already bound to the matching UID.
+        let stable = by_uid.get(&chart.uid.raw()).copied().filter(|&j| {
+            !reserved[j]
+                && (chart.part.is_empty()
+                    || saved[j]
+                        .created
+                        .as_ref()
+                        .is_some_and(|(_, part, _)| *part == chart.part))
+        });
+        let matched = stable.or_else(|| by_part.remove(chart.part.as_str()));
+        if let Some(j) = matched {
+            reserved[j] = true;
+            owners[i] = Some(j);
+        }
+    }
+    for (i, chart) in live.iter().enumerate() {
+        if owners[i].is_none()
+            && let Some(&j) = created_parts.get(chart.part.as_str())
+            && !reserved[j]
+            && (saved[j].uid == 0 || chart.uid.raw() == 0)
+        {
+            owners[i] = Some(j);
+            reserved[j] = true;
+        }
+    }
+    for (i, (old, chart)) in saved.iter().zip(live).enumerate() {
+        if owners[i].is_none()
+            && !reserved[i]
+            && old.part.is_empty()
+            && chart.part.is_empty()
+            && (old.uid == 0 || chart.uid.raw() == 0)
+        {
+            owners[i] = Some(i);
+        }
+    }
+    owners
+}
+
 fn chart_content_matches(live: &crate::charts::Chart, saved: &crate::charts::Chart) -> bool {
     live.same_saved_content(saved)
 }
@@ -3400,6 +3486,7 @@ impl SaveReceipt {
             }
             if let Some((saved, saved_deleted)) = self.committed_charts.get(&sheet.identity) {
                 let mut dirty = saved.len() != sheet.charts.len();
+                let owners = chart_save_owners(saved, &sheet.charts);
                 let mut matched_saved = vec![false; saved.len()];
                 for (index, chart) in sheet.charts.iter_mut().enumerate() {
                     // A second undo may have restored the old owner before the
@@ -3411,30 +3498,11 @@ impl SaveReceipt {
                         dirty = true;
                         continue;
                     }
-                    let found = if !chart.part.is_empty() {
-                        saved.iter().enumerate().find(|(i, old)| {
-                            !matched_saved[*i] && old.part == chart.part
-                        })
-                    } else {
-                        saved
-                            .iter()
-                            .enumerate()
-                            .find(|(i, old)| {
-                                !matched_saved[*i]
-                                    && old.created.is_some()
-                                    && old.uid != 0
-                                    && old.uid == chart.uid.raw()
-                            })
-                            .or_else(|| {
-                                saved.iter().enumerate().find(|(i, old)| {
-                                    !matched_saved[*i] && old.part.is_empty() && *i == index
-                                })
-                            })
-                    };
-                    let Some((saved_index, baseline)) = found else {
+                    let Some(saved_index) = owners[index] else {
                         dirty = true;
                         continue;
                     };
+                    let baseline = &saved[saved_index];
                     matched_saved[saved_index] = true;
                     if let Some((original, part, drawing)) = &baseline.created {
                         // 新图表已落盘生成真实 OOXML 部件：即使后台保存期间又发生内容编辑，
@@ -3591,36 +3659,15 @@ impl SaveReceipt {
             let Some((saved, saved_deleted)) = self.committed_charts.get(&sheet.identity) else {
                 continue;
             };
-            let mut matched_live = vec![false; sheet.charts.len()];
-            for (saved_idx, baseline) in saved.iter().enumerate() {
-                let Some((_, part, drawing)) = &baseline.created else {
+            for (idx, saved_idx) in chart_save_owners(saved, &sheet.charts)
+                .into_iter()
+                .enumerate()
+            {
+                let Some((_, part, drawing)) = saved_idx.and_then(|i| saved[i].created.as_ref())
+                else {
                     continue;
                 };
-                if part.is_empty() || drawing.is_empty() {
-                    continue;
-                }
-                let live_idx = sheet
-                    .charts
-                    .iter()
-                    .enumerate()
-                    .position(|(i, ch)| {
-                        !matched_live[i] && baseline.uid != 0 && ch.uid.raw() == baseline.uid
-                    })
-                    .or_else(|| {
-                        sheet
-                            .charts
-                            .iter()
-                            .enumerate()
-                            .position(|(i, ch)| !matched_live[i] && ch.part == *part)
-                    })
-                    .or_else(|| {
-                        (saved_idx < sheet.charts.len()
-                            && !matched_live[saved_idx]
-                            && sheet.charts[saved_idx].part.is_empty())
-                        .then_some(saved_idx)
-                    });
-                if let Some(idx) = live_idx {
-                    matched_live[idx] = true;
+                if !part.is_empty() && !drawing.is_empty() {
                     assigned_parts.push((sheet.name.clone(), idx, part.clone(), drawing.clone()));
                 }
             }
@@ -6645,6 +6692,41 @@ fn same_vol_async_max_bytes() -> u64 {
     ASYNC_MAX_BYTES
 }
 
+type BlockedSpill = (usize, (crate::CellRef, u32, u32));
+
+fn blocked_spills_for_save(wb: &Workbook) -> Vec<BlockedSpill> {
+    wb.sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(si, sheet)| {
+            sheet
+                .blocked_spills_for_save()
+                .into_iter()
+                .map(move |spill| (si, spill))
+        })
+        .collect()
+}
+
+fn finish_spills_for_save(snapshot: &mut Workbook, blocked: Vec<BlockedSpill>) {
+    if snapshot.calc_manual {
+        for (si, (anchor, bottom, right)) in blocked {
+            snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
+        }
+    } else {
+        crate::formula::recalc_all_force(snapshot);
+    }
+}
+
+/// Retire obsolete spill tails in the private manual-mode snapshot before computing audit deltas.
+pub fn prepare_manual_spills_for_save(snapshot: &mut Workbook) {
+    if snapshot.calc_manual {
+        let blocked = blocked_spills_for_save(snapshot);
+        if !blocked.is_empty() {
+            finish_spills_for_save(snapshot, blocked);
+        }
+    }
+}
+
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
     save_atomic_model_inner(target, wb, true, true)
 }
@@ -6665,18 +6747,9 @@ fn save_atomic_model_inner(
     } else {
         target
     };
-    let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
-        sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
-    }).collect();
+    let blocked = blocked_spills_for_save(wb);
     if !blocked.is_empty() {
-        let snapshot = wb.to_mut();
-        if snapshot.calc_manual {
-            for (si, (anchor, bottom, right)) in blocked {
-                snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
-            }
-        } else {
-            crate::formula::recalc_all_force(snapshot);
-        }
+        finish_spills_for_save(wb.to_mut(), blocked);
     }
     let path = target.path();
     let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);
@@ -8632,7 +8705,11 @@ fn try_load_ooxml_from_memory(
                 header.parsed_styles.intern_xf(styles, idx)
             })
         };
+        let custom_zero = custom_value_default(&header.parsed_styles.resolve_xf(0).0);
         for sheet in wb_sheets.iter_mut() {
+            if custom_zero {
+                sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
+            }
             if let Some(lay) = layouts.get(&sheet.name) {
                 sheet.source_needs_dom_repair |= lay.invalid_column_bounds;
                 sheet.merges = lay.merges.clone();
@@ -8692,9 +8769,10 @@ fn try_load_ooxml_from_memory(
                         }
                     }
                 }
-                if !sheet.row_styles.is_empty() || !sheet.col_styles.is_empty() {
-                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles));
+                if !custom_zero && (!sheet.row_styles.is_empty() || !sheet.col_styles.is_empty()) {
+                    sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), false);
                 }
+                sheets::finish_rich_sources(sheet, wb_styles, Some(&header.parsed_styles));
                 sheet.tab_color = lay.tab_color;
                 sheet.protection = lay.protection.clone();
                 sheet.protected_ranges = lay.protected_ranges.clone();
@@ -18358,3 +18436,23 @@ fn print_names_do_at_most_one_scan_per_disk_or_buffer_open() {
 
 #[cfg(test)]
 mod m5p2c_o_save_cleanup;
+
+#[cfg(test)]
+mod m5p2d_chart_owner;
+
+#[cfg(test)]
+mod m5p2d_fresh;
+
+#[cfg(test)]
+mod m5p2d_height;
+
+#[cfg(test)]
+mod m5p2d_edits_218;
+
+/// The display font is handled separately by implicit_display. The model
+/// needs a real style for number formats or non-default protection bits.
+fn custom_value_default(style: &crate::style::CellStyle) -> bool {
+    !style.locked
+        || style.hidden
+        || (!style.format.is_empty() && !style.format.eq_ignore_ascii_case("General"))
+}

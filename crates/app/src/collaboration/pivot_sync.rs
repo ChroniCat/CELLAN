@@ -441,6 +441,7 @@ impl SheetApp {
     /// as Host & Guest `peer` clocks).
     fn sync_host_recomputed_pivot_cells(
         &mut self,
+        seq: u64,
         touched_cells: &[(usize, u32, u32)],
         stamped_ops: Vec<sheetcore::sync::Op>,
     ) {
@@ -459,7 +460,7 @@ impl SheetApp {
         }
         // Never capture `CellShiftOverlay` synchronously on UI thread (avoids ZIP/Base64 stall);
         // `sync_host_pivot_recompute_cells` bumps `overlay_rev` and invalidates the overlay cache.
-        net.sync_host_pivot_recompute_cells(stamped_ops, styles, None);
+        net.sync_host_pivot_recompute_cells(seq, stamped_ops, styles, None);
     }
 
     /// Run one local undo/redo step through the unified `structural_ops::apply_undo` host
@@ -694,7 +695,10 @@ impl SheetApp {
                     &self.wb.sheets[si], &self.wb.styles, self.wb.date_system,
                 );
                 p.last_meta.source_formats = Some(formats);
-                self.pivot_ui.last_auto_check_rev.insert(p.id, (rev, formats));
+                let stamp = crate::pivot_ui::AutoRefreshStamp::capture(
+                    rev, formats, self.wb.sheets.get(p.target_sheet),
+                );
+                self.pivot_ui.last_auto_check_rev.insert(p.id, stamp);
             }
         }
     }
@@ -836,7 +840,7 @@ impl SheetApp {
                             &patch_arc,
                             &touched,
                         );
-                        self.sync_host_recomputed_pivot_cells(&touched, stamped_ops);
+                        self.sync_host_recomputed_pivot_cells(seq, &touched, stamped_ops);
                     }
                     if changes_sheets {
                         self.doc.collab.shift_intro.applied_seq =
@@ -1135,7 +1139,15 @@ impl SheetApp {
             return Err("透视表工作表索引超出范围，已自动同步最新状态".into());
         }
 
+        if !patch.previous_formulas_match(&self.wb) {
+            return Err("引用透视表的公式已被其他成员修改，请刷新后重试".into());
+        }
         self.check_pivot_targets(&patch)?;
+        if !patch.declarations_match(&self.wb) {
+            return Err(
+                "动态数组公式已更改或成员版本过旧，已保留当前内容。请更新并同步后重试".into(),
+            );
+        }
         if !patch.moved_rules_match(&self.wb) {
             return Err("条件格式、数据验证或计算列已由其他成员更新，已自动同步最新状态".into());
         }
@@ -1458,12 +1470,12 @@ impl SheetApp {
             let stamped_ops =
                 self.stamp_pivot_recompute_peer_ops(site, first_ts, &patch, &touched);
             if self.net.as_ref().is_some_and(|n| n.hosting) {
-                self.sync_host_recomputed_pivot_cells(&touched, stamped_ops);
+                self.sync_host_recomputed_pivot_cells(seq, &touched, stamped_ops);
             }
         } else if self.net.as_ref().is_some_and(|n| n.hosting)
             && let Some(net) = &self.net
         {
-            net.sync_host_pivot_recompute_cells(Vec::new(), Vec::new(), None);
+            net.sync_host_pivot_recompute_cells(seq, Vec::new(), Vec::new(), None);
         }
 
         // Prevent auto-refresh ping-pong across peers!
@@ -1592,6 +1604,14 @@ impl SheetApp {
             self.doc.collab.shift_intro.replay_pivot_queue.clear();
             self.release_held_replay();
             self.status = "断线期间工作表列表已变化，部分离线透视表改动已跳过".into();
+            return;
+        }
+        if !restoring && entry.patch.needs_pivot_dynamic() && !net.supports_pivot_dynamic() {
+            self.doc.collab.shift_intro.replay_pivot_queue.clear();
+            self.release_held_replay();
+            let reason = net::PIVOT_DYNAMIC_NEEDS_UPGRADE;
+            self.set_notice(pivot_refused_notice(self.doc_uid, reason));
+            self.status = reason.into();
             return;
         }
         if restoring || !net.supports_pivot_sync() {

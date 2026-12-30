@@ -470,9 +470,13 @@ pub(crate) fn spawn_update_check(
     a.update_ui.next_check = Some(Instant::now() + Duration::from_secs(300));
     let (tx, rx) = std::sync::mpsc::channel();
     a.update_ui.rx = Some(rx);
+    let floor = a.update_ui.available.as_ref().map(|offer| offer.manifest.version.clone());
     crate::bg_gate::spawn_named("cellan-doc-io-tabs", move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            update::probe_all_sources,
+            || match floor.as_deref() {
+                Some(version) => update::probe_sources_at_least(Some(version)),
+                None => update::probe_all_sources(),
+            },
         ))
         .unwrap_or_else(|_| Err("检查更新后台线程异常退出".into()));
         let _ = tx.send(UpdateWorkerMsg::CheckDone { manual, result });

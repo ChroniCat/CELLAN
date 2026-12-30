@@ -84,6 +84,8 @@ pub(crate) const PASTE_ARRAYS_LINKS_NEEDS_UPGRADE: &str =
     "房间中有旧版本客户端，请所有成员升级后再覆盖数组公式、断开外部链接或新增带打印设置的工作表";
 pub(crate) const NATIVE_SHIFT_NEEDS_UPGRADE: &str =
     "本次操作涉及单元格图片、手动计算结果或动态数组声明，请所有成员升级客户端后再试";
+pub(crate) const PIVOT_DYNAMIC_NEEDS_UPGRADE: &str =
+    "透视表操作涉及动态数组公式，请所有协作成员更新客户端后重试";
 pub(crate) const MOVED_RULES_NEED_UPGRADE: &str =
     "有条件格式、数据验证或计算列引用了该透视表，请房间所有成员升级后再移动";
 const LEGACY_PIVOT_SYNC_NEEDS_UPGRADE: &str =
@@ -146,6 +148,7 @@ pub(super) struct ShiftJournal {
     used_subtotal_tx: bool,
     used_band_delete_tx: bool,
     used_paste_arrays_links: bool,
+    used_pivot_dynamic: bool,
     // Not a Hello flag. The maximum generation required by committed document state
     // survives eviction of individual receipts (including an undo of the last image).
     min_content_gen: u16,
@@ -424,6 +427,12 @@ impl PreparedOverlayIntro {
         &self,
         use_compact_v8: bool,
     ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
+        self.encoded_parts_waiting(use_compact_v8, Duration::from_secs(15))
+    }
+
+    pub(super) fn encoded_parts_waiting(
+        &self, use_compact_v8: bool, timeout: Duration,
+    ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
         if !self.portable_native_slots {
             return None;
         }
@@ -473,19 +482,22 @@ impl PreparedOverlayIntro {
                 // Release `self.body` WITHOUT mutating it so concurrent joiners also wait
                 // on `pending_idx` or reuse the encoded cache instead of seeing `Encoded(None)`.
                 drop(guard);
-                let digests = pending_idx
-                    .wait_timeout(Duration::from_secs(15))
-                    .unwrap_or_default();
+                let digests = pending_idx.wait_timeout(timeout);
                 guard = lock_unpoison(&self.body);
                 if matches!(&*guard, PreparedOverlayBody::Encoded(_)) {
                     drop(guard);
                     continue;
                 }
-                awaited_digests = Some(digests);
+                awaited_digests = digests;
             }
-            let prev = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
-            let PreparedOverlayBody::Pending(mut overlay) = prev else {
-                return None;
+            let timed_out = needs_media_wait && self.pending_media_index.is_some() && awaited_digests.is_none();
+            let mut overlay = if timed_out {
+                let PreparedOverlayBody::Pending(original) = &*guard else { return None; };
+                original.clone()
+            } else {
+                let previous = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
+                let PreparedOverlayBody::Pending(original) = previous else { return None; };
+                original
             };
             if overlay.has_unresolved_media_manifest() {
                 if let Some(digests) = awaited_digests {
@@ -550,7 +562,9 @@ impl PreparedOverlayIntro {
                     parts.legacy_hex.as_ref().map(Arc::clone)
                 }
             });
-            *guard = PreparedOverlayBody::Encoded(encoded);
+            if !timed_out {
+                *guard = PreparedOverlayBody::Encoded(encoded);
+            }
             return result;
         }
     }
@@ -4107,15 +4121,11 @@ impl CellShiftHost {
             }
         }
 
-        let seq = wm.bump();
         if patch.changes_sheet_topology() {
-            wm.log_floor_seq = seq;
-            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
-            wm.op_log.clear();
-            wm.style_log.clear();
-            Arc::make_mut(&mut wm.checkpoints).clear();
+            wm.finalize_structural_barrier()
+        } else {
+            wm.bump()
         }
-        seq
     }
 
     fn check_pivot_sync_locks(
@@ -4376,15 +4386,11 @@ impl CellShiftHost {
         }
 
         // 7. Advance watermark & invalidate incremental resume floors when sheets changed.
-        let seq = wm.bump();
         if patch.changes_sheets() {
-            wm.log_floor_seq = seq;
-            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
-            wm.op_log.clear();
-            wm.style_log.clear();
-            Arc::make_mut(&mut wm.checkpoints).clear();
+            wm.finalize_structural_barrier()
+        } else {
+            wm.bump()
         }
-        seq
     }
 
     fn has_pivot_sync_peers(&self) -> bool {
@@ -4607,6 +4613,7 @@ impl CellShiftHost {
             journal.seq = seq;
             journal.record_layout(patch.needs_extended_layout());
             journal.used_paste_arrays_links |= patch.needs_moved_rules_gen13();
+            journal.used_pivot_dynamic |= patch.needs_pivot_dynamic();
             journal.used_pivot_sheet_or_recompute |= patch.changes_sheets() || has_recompute;
             if patch.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -4675,6 +4682,11 @@ impl CellShiftHost {
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_extended_layout())
         {
             return Err(EXTENDED_LAYOUT_NEEDS_UPGRADE.into());
+        }
+        if patch.needs_pivot_dynamic()
+            && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_pivot_dynamic())
+        {
+            return Err(PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
         }
         if patch.needs_moved_rules_gen13()
             && !lock_unpoison(&self.roster).all_peers_have_cap(|c| c.supports_paste_arrays_links())
@@ -4844,6 +4856,7 @@ impl CellShiftHost {
             journal.remote_pivot_seq = seq;
             journal.record_layout(canonical.needs_extended_layout());
             journal.used_paste_arrays_links |= canonical.needs_moved_rules_gen13();
+            journal.used_pivot_dynamic |= canonical.needs_pivot_dynamic();
             journal.used_pivot_sheet_or_recompute |= canonical.changes_sheets() || has_recompute;
             if canonical.changes_sheets() {
                 journal.coord_ack_seq = seq;
@@ -4871,6 +4884,7 @@ impl CellShiftHost {
     /// Synchronize host shadow cell/style state after applying an oversize `recompute_targets` pivot patch.
     pub(super) fn sync_host_recomputed_cells(
         &self,
+        pivot_seq: u64,
         ops: Vec<Op>,
         styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
         fresh_overlay: Option<CellShiftOverlay>,
@@ -4894,6 +4908,10 @@ impl CellShiftHost {
             BTreeMap::new();
         let mut cleared = Vec::new();
         for (sh, r, c, st) in styles {
+            // The UI may consume the pivot notification after a newer style mutation.
+            if wm.style_seqs.get(&(sh, r, c)).is_some_and(|&seq| seq > pivot_seq) {
+                continue;
+            }
             if let Some(style) = st {
                 by_sheet.entry(sh).or_default().push((r, c, style));
             } else {
@@ -5004,6 +5022,9 @@ impl CellShiftHost {
                 }
                 if j.used_band_delete_tx && !caps.supports_band_delete_tx() {
                     return Err("该房间已使用多段单元格删除同步，请升级客户端后加入".into());
+                }
+                if j.used_pivot_dynamic && !caps.supports_pivot_dynamic() {
+                    return Err(PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
                 }
                 if j.used_paste_arrays_links && !caps.supports_paste_arrays_links() {
                     return Err("该房间已同步数组公式覆盖或断开外部链接，请升级客户端后加入".into());
@@ -5825,12 +5846,13 @@ impl Net {
 
     pub(crate) fn sync_host_pivot_recompute_cells(
         &self,
+        pivot_seq: u64,
         ops: Vec<Op>,
         styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
         fresh_overlay: Option<CellShiftOverlay>,
     ) {
         if let Some(host) = &self.shift_host {
-            host.sync_host_recomputed_cells(ops, styles, fresh_overlay);
+            host.sync_host_recomputed_cells(pivot_seq, ops, styles, fresh_overlay);
         }
     }
 
@@ -5880,6 +5902,9 @@ impl Net {
         }
         if !self.is_live() || !self.pivot_sync_cap.load(Ordering::Acquire) {
             return Err((false, "协作连接不可用或宿主不支持透视表同步".into()));
+        }
+        if patch.needs_pivot_dynamic() && !self.supports_pivot_dynamic() {
+            return Err((true, PIVOT_DYNAMIC_NEEDS_UPGRADE.into()));
         }
         if patch.needs_extended_layout() && !self.supports_extended_layout() {
             return Err((false, EXTENDED_LAYOUT_NEEDS_UPGRADE.into()));
@@ -7971,3 +7996,7 @@ mod shift_journal_tests {
         assert!(app.wb.sheet(0).hidden_rows.contains(&3));
     }
 }
+
+#[cfg(test)]
+#[path = "net/m5p2d_overlay.rs"]
+pub(super) mod m5p2d_overlay;

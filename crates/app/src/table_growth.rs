@@ -5,6 +5,19 @@ use sheetcore::{
     transfer::{CellTransferPlan, CellTransferPolicy, TransferOpKind},
 };
 
+pub(crate) fn includes_header(sheet: &Sheet, (top,left,bottom,right): (u32,u32,u32,u32)) -> bool {
+    sheet.tables.iter().any(|t| t.header_row
+        && (top..=bottom).contains(&t.range.0)
+        && t.range.1 <= right && left <= t.range.3)
+}
+
+pub(crate) fn header_edit_notice() -> String {
+    crate::i18n::pick(
+        "选区包含表头，未更改内容。请直接编辑表头以同步更新列名和公式",
+        "The selection includes a table header. Edit it directly to update the column name and formulas.",
+    ).into()
+}
+
 struct TableDvGrowth {
     row: u32,
     col: u32,
@@ -73,6 +86,16 @@ impl TableGrowth {
     ) -> Option<Self> {
         Self::adjacent_growth(sheet, row, col, entered, extend_dv)
             .or_else(|| Self::calculated_column(sheet, row, col, entered))
+    }
+
+    pub(super) fn permitted(&self, wb: &sheetcore::Workbook, si: usize) -> bool {
+        self.before.range == self.after.range
+            || sheetcore::table_sync::permits_automatic_growth(
+                wb,
+                si,
+                &self.before.name,
+                self.after.range,
+            )
     }
 
     pub fn plan_calculated_column(

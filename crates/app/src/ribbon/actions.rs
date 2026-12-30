@@ -1299,28 +1299,18 @@ impl SheetApp {
                 }
             }
             "MergeCenter" => {
-                let was_merged = self.ctl_state("MergeCenter").checked;
-                let on = !was_merged;
-                self.toggle_merge(on);
-                if on {
-                    if let Some(pending) = self.editor.merge_pending.as_mut() {
-                        pending.center_after_merge = true;
-                    } else if self.ctl_state("MergeCenter").checked {
-                        self.apply_style(|s| s.halign = 2);
-                    }
-                }
-                self.set_repeat_action(crate::RepeatAction::MergeToggle);
+                let on = !self.ctl_state("MergeCenter").checked;
+                let command = if on {
+                    crate::cell_edit_ops::MergeRequest::Center
+                } else {
+                    crate::cell_edit_ops::MergeRequest::Unmerge
+                };
+                crate::cell_edit_ops::toggle_merge(self, command);
             }
             "MergeAcross" => self.merge_across(),
-            "MergeCells" => {
-                self.toggle_merge(true);
-                self.set_repeat_action(crate::RepeatAction::MergeToggle);
-            }
+            "MergeCells" => self.toggle_merge(true),
             "MergeContents" => self.merge_contents(),
-            "UnmergeCells" => {
-                self.toggle_merge(false);
-                self.set_repeat_action(crate::RepeatAction::MergeToggle);
-            }
+            "UnmergeCells" => self.toggle_merge(false),
             "UnmergeFill" => self.unmerge_and_fill(),
             "CenterAcross" => {
                 self.apply_style(|s| s.halign = 4);
@@ -2515,7 +2505,12 @@ impl SheetApp {
             }
             "TextVertical" => {
                 let on = !self.current_style().vertical_text;
-                self.apply_style(move |s| s.vertical_text = on);
+                self.apply_style(move |s| {
+                    s.vertical_text = on;
+                    if on {
+                        s.rotation = 0;
+                    }
+                });
             }
             "HighlightDuplicates" => self.highlight_duplicates(),
             "RejectDuplicates" => self.reject_duplicates(),
@@ -2572,8 +2567,14 @@ impl SheetApp {
             ),
             "WorkbookNewWindow" => self.open_workbook_window(self.doc_uid),
             "SplitPanes" => self.toggle_split_panes(),
-            "TextRotateUp" => self.apply_style(|s| s.rotation = 45),
-            "TextRotateDown" => self.apply_style(|s| s.rotation = -45),
+            "TextRotateUp" => self.apply_style(|s| {
+                s.vertical_text = false;
+                s.rotation = 45;
+            }),
+            "TextRotateDown" => self.apply_style(|s| {
+                s.vertical_text = false;
+                s.rotation = -45;
+            }),
             "AccountingStyle" => {
                 let fmt = sheetcore::currency::quick_accounting_format_by_code("CNY");
                 self.apply_repeatable_number_format(fmt);

@@ -1277,6 +1277,29 @@ impl SheetApp {
                 .iter()
                 .map(|(si, row, col, f, opt)| (*si, *row, *col, f.as_deref(), *opt));
             let targets = std::iter::once(primary).chain(others);
+            let header = targets.clone().any(|(si, row, col, _, _)| {
+                crate::table_growth::includes_header(self.wb.sheet(si), (row, col, row, col))
+            });
+            if header
+                && (grouped
+                    || is_cse
+                    || normalized_formula.is_some()
+                    || ed
+                        .buf
+                        .strip_prefix('\'')
+                        .unwrap_or(&ed.buf)
+                        .trim()
+                        .is_empty())
+            {
+                self.status = crate::i18n::pick(
+                    "表头需要单独输入非空文字，公式请作为文字输入",
+                    "Enter a non-empty column name on one sheet. Enter formulas as literal text.",
+                )
+                .into();
+                self.editing = Some(ed);
+                self.restore_edit_origin_markers();
+                return false;
+            }
             for (_, _, _, formula, _) in targets.clone().skip(1) {
                 if !self.picked_sources_ready(formula, false) {
                     self.editing = Some(ed);
@@ -1558,13 +1581,25 @@ impl SheetApp {
                     || target_sheets
                         .clone()
                         .any(|(si, r, c)| self.wb.sheet(si).rich.contains_key(&(r, c))));
-            let (mut cell, style_update, mut pending_ext_formula) = self.parse_edit_target(
-                self.sheet_idx,
-                (r, c),
-                &ed,
-                normalized_formula,
-                cascade_option,
-            );
+            let (mut cell, style_update, mut pending_ext_formula) = if header {
+                let name = ed.buf.strip_prefix('\'').unwrap_or(&ed.buf).to_owned();
+                (
+                    Cell {
+                        value: Value::Text(name.into()),
+                        formula: None,
+                    },
+                    None,
+                    None,
+                )
+            } else {
+                self.parse_edit_target(
+                    self.sheet_idx,
+                    (r, c),
+                    &ed,
+                    normalized_formula,
+                    cascade_option,
+                )
+            };
             let mut extra_edits = Vec::with_capacity(extra_sheets.len());
             for (sheet, row, col, formula, option) in extra_sheets {
                 let (cell, style, external) =
@@ -1593,6 +1628,7 @@ impl SheetApp {
                         &cell_clone,
                         extend_dv,
                     )
+                    .filter(|g| g.permitted(&self.wb, self.sheet_idx))
                 } else {
                     table_growth::TableGrowth::plan_calculated_column(
                         self.wb.sheet(self.sheet_idx),
@@ -1862,6 +1898,7 @@ impl SheetApp {
                             &cell_clone,
                             extend_dv,
                         )
+                        .filter(|g| g.permitted(&self.wb, self.sheet_idx))
                     } else {
                         table_growth::TableGrowth::plan_calculated_column(
                             self.wb.sheet(self.sheet_idx),

@@ -1813,6 +1813,15 @@ fn is_unc_network_path(path: &Path) -> bool {
 
 /// 并行探测所有已配置 HTTP 更新源，回退检查共享目录（UNC 共享带 3 秒超时保护，防离线卡死）
 pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
+    probe_sources_at_least(None)
+}
+
+pub(crate) fn probe_sources_at_least(current: Option<&str>) -> Result<Option<AvailableUpdate>, String> {
+    let cached = required_manifest();
+    let acceptable = |offer: &AvailableUpdate| {
+        current.into_iter().chain(cached.as_ref().map(|m| m.version.as_str()))
+            .all(|floor| offer.manifest.version == floor || is_newer(&offer.manifest.version, floor))
+    };
     let urls = candidate_http_urls();
     let raw_shared = dir();
     if urls.is_empty() && raw_shared.is_none() {
@@ -1824,10 +1833,11 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
 
     if urls.len() == 1 {
         match check_http_with_pubkey(&urls[0], pk.as_deref()) {
-            Ok((Some(avail), clean_url)) => {
+            Ok((Some(avail), clean_url)) if acceptable(&avail) => {
                 remember_http_url(&clean_url);
                 return Ok(Some(avail));
             }
+            Ok((Some(_), _)) => any_reachable = true,
             Ok((None, clean_url)) => {
                 remember_http_url(&clean_url);
                 any_reachable = true;
@@ -1849,10 +1859,11 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
         for _ in 0..total {
             let Ok((_idx, res)) = rx.recv() else { break };
             match res {
-                Ok((Some(avail), clean_url)) => {
+                Ok((Some(avail), clean_url)) if acceptable(&avail) => {
                     remember_http_url(&clean_url);
                     return Ok(Some(avail));
                 }
+                Ok((Some(_), _)) => any_reachable = true,
                 Ok((None, clean_url)) => {
                     remember_http_url(&clean_url);
                     any_reachable = true;
@@ -1875,7 +1886,8 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
                 let _ = tx.send(res);
             });
             match rx.recv_timeout(Duration::from_secs(3)) {
-                Ok(Some(Ok(Some(avail)))) => return Ok(Some(avail)),
+                Ok(Some(Ok(Some(avail)))) if acceptable(&avail) => return Ok(Some(avail)),
+                Ok(Some(Ok(Some(_)))) => any_reachable = true,
                 Ok(Some(Ok(None))) => any_reachable = true,
                 Ok(Some(Err(e))) => last_err = Some(e),
                 Ok(None) => {}
@@ -1887,7 +1899,8 @@ pub fn probe_all_sources() -> Result<Option<AvailableUpdate>, String> {
             }
         } else if d.is_dir() {
             match check_shared_dir_with_pubkey(&d, pk.as_deref()) {
-                Ok(Some(avail)) => return Ok(Some(avail)),
+                Ok(Some(avail)) if acceptable(&avail) => return Ok(Some(avail)),
+                Ok(Some(_)) => any_reachable = true,
                 Ok(None) => any_reachable = true,
                 Err(e) => last_err = Some(e),
             }
@@ -3971,3 +3984,6 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2c_o_update_cleanup;
+
+#[cfg(test)]
+mod m5p2d_qa_requirement;

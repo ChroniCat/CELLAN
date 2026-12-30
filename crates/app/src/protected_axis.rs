@@ -6,6 +6,7 @@ fn protection_bits(style: &CellStyle) -> usize {
     usize::from(style.locked) | (usize::from(style.hidden) << 1)
 }
 
+pub(super) const STYLE_LIMIT_MESSAGE: &str = "样式数量已达上限，协作行列格式未应用";
 pub(super) const LIMIT_MESSAGE: &str =
     "受保护工作表的行列交点检查超过单次上限，未应用本次格式修改，请分批设置较少的行";
 pub(super) const UNDO_LABEL: &str = "设置受保护行的交点格式";

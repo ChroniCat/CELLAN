@@ -108,3 +108,6 @@ path = "tests/perf_data_ops_regressions.rs"
 [[test]]
 name = "perf_blindspot_regressions"
 path = "tests/perf_blindspot_regressions.rs"
+
+[features]
+office-provider-comparison = []

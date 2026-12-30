@@ -283,6 +283,11 @@ pub(crate) fn split_hf_zones(raw: &str) -> [String; 3] {
     while let Some(ch) = chars.next() {
         if ch == '&' {
             match chars.peek().copied() {
+                Some('&') => {
+                    chars.next();
+                    out[zone].push_str("&&");
+                    continue;
+                }
                 Some('L' | 'l') => {
                     chars.next();
                     zone = 0;
@@ -4590,12 +4595,24 @@ impl SheetApp {
                 let mut after = before.clone();
                 after.different_first_page = draft.different_first;
                 after.different_odd_even = draft.different_odd_even;
-                after.header = compose_hf_zones(&draft.header);
-                after.footer = compose_hf_zones(&draft.footer);
-                after.first_header = compose_hf_zones(&draft.first_header);
-                after.first_footer = compose_hf_zones(&draft.first_footer);
-                after.even_header = compose_hf_zones(&draft.even_header);
-                after.even_footer = compose_hf_zones(&draft.even_footer);
+                if split_hf_zones(&before.header) != draft.header {
+                    after.header = compose_hf_zones(&draft.header);
+                }
+                if split_hf_zones(&before.footer) != draft.footer {
+                    after.footer = compose_hf_zones(&draft.footer);
+                }
+                if split_hf_zones(&before.first_header) != draft.first_header {
+                    after.first_header = compose_hf_zones(&draft.first_header);
+                }
+                if split_hf_zones(&before.first_footer) != draft.first_footer {
+                    after.first_footer = compose_hf_zones(&draft.first_footer);
+                }
+                if split_hf_zones(&before.even_header) != draft.even_header {
+                    after.even_header = compose_hf_zones(&draft.even_header);
+                }
+                if split_hf_zones(&before.even_footer) != draft.even_footer {
+                    after.even_footer = compose_hf_zones(&draft.even_footer);
+                }
                 if self
                     .commit_peer_eq_meta(
                         si,
@@ -6280,3 +6297,6 @@ mod m5p2b_s_view;
 #[cfg(test)]
 #[path = "m5p2c_m_printer.rs"]
 mod m5p2c_m;
+
+#[cfg(test)]
+mod m5p2d_hf;

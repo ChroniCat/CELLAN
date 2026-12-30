@@ -210,6 +210,14 @@ impl SheetApp {
             .filter(|k| rect_contains(from, k.row, k.col))
             .map(|k| (k.row, k.col))
             .collect();
+        if (!dynamic.is_empty() || rewrites.iter().any(|d| d.dynamic.is_some()))
+            && crate::collab_session::drops_pivot_dynamic(
+                self.net.as_ref(),
+                self.doc.collab.room_lost,
+            )
+        {
+            return Err(crate::net::PIVOT_DYNAMIC_NEEDS_UPGRADE.into());
+        }
         // The host lets rules on protected sheets follow the report and nothing else.
         let mut workbook_refs = movement.workbook_references(&self.wb, true);
         if workbook_refs.changes_rules() && self.room_drops_moved_rules() {

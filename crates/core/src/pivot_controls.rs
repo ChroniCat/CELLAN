@@ -158,7 +158,8 @@ pub(super) fn load<R: Read + Seek>(
             let Ok(d) = roxmltree::Document::parse(&s) else {
                 continue;
             };
-            for anchor in d.root_element().children().filter(|n| n.is_element()) {
+            let grid = ControlGrid::new(host);
+            for anchor in d.root_element().descendants().filter(is_control_anchor) {
                 let Some(object) = anchor
                     .descendants()
                     .find(|n| n.has_tag_name("slicer") || n.has_tag_name("timeslicer"))
@@ -167,23 +168,15 @@ pub(super) fn load<R: Read + Seek>(
                 };
                 let xy = |end: &str| {
                     let n = anchor.children().find(|n| n.has_tag_name(end))?;
-                    let value = |s| {
-                        n.children()
-                            .find(|n| n.has_tag_name(s))
-                            .and_then(|n| n.text())?
-                            .parse::<f32>()
-                            .ok()
-                    };
-                    Some([
-                        value("col")? * 64. + value("colOff")? / 9525.,
-                        value("row")? * 20. + value("rowOff")? / 9525.,
-                    ])
+                    grid.point(n)
                 };
                 if let Some(from) = xy("from") {
                     let (w, h) = xy("to").map_or((224., 196.), |v| {
                         ((v[0] - from[0]).max(80.), (v[1] - from[1]).max(60.))
                     });
-                    positions.insert(attr(object, "name").to_owned(), (from, w, h));
+                    // Saving edits the first matching anchor. Keep that choice
+                    // when another compatibility branch repeats the name.
+                    positions.entry(attr(object, "name").to_owned()).or_insert((from, w, h));
                 }
             }
         }
@@ -508,7 +501,63 @@ fn style_name_for_preset(timeline: bool, preset: u8) -> &'static str {
     }
 }
 
-fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
+fn is_control_anchor(n: &roxmltree::Node<'_, '_>) -> bool {
+    n.has_tag_name("twoCellAnchor")
+        || n.has_tag_name("oneCellAnchor")
+        || n.has_tag_name("absoluteAnchor")
+}
+
+struct ControlGrid<'a> {
+    cols: std::borrow::Cow<'a, crate::layout::Axis>,
+    rows: std::borrow::Cow<'a, crate::layout::Axis>,
+}
+
+impl<'a> ControlGrid<'a> {
+    fn new(sheet: &'a crate::model::Sheet) -> Self {
+        Self {
+            cols: crate::pic::visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None),
+            rows: crate::pic::visible_axis_cow(
+                &sheet.rows,
+                &sheet.hidden_rows,
+                Some(&sheet.hidden_rows_user),
+            ),
+        }
+    }
+
+    fn point(&self, marker: roxmltree::Node<'_, '_>) -> Option<[f32; 2]> {
+        let part = |key: &str| {
+            marker
+                .children()
+                .find(|q| q.has_tag_name(key))?
+                .text()?
+                .trim()
+                .parse::<i64>()
+                .ok()
+        };
+        let x = u32::try_from(part("col")?).ok()?;
+        let y = u32::try_from(part("row")?).ok()?;
+        if x > crate::sync::MAX_COLS || y > crate::sync::MAX_ROWS {
+            return None;
+        }
+        Some([
+            self.cols.pos(x) + part("colOff").unwrap_or_default() as f32 / 9525.,
+            self.rows.pos(y) + part("rowOff").unwrap_or_default() as f32 / 9525.,
+        ])
+    }
+
+    fn marker(&self, x: f32, y: f32) -> [u32; 4] {
+        let axis = |a: &crate::layout::Axis, px: f32, max: u32| {
+            let px = px.max(0.);
+            let i = a.index_at(px).min(max - 1);
+            (i, ((px - a.pos(i)) * 9525.).round().max(0.) as u32)
+        };
+        let (col, dx) = axis(&self.cols, x, crate::sync::MAX_COLS);
+        let (row, dy) = axis(&self.rows, y, crate::sync::MAX_ROWS);
+        [col, dx, row, dy]
+    }
+}
+
+fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32, grid: &ControlGrid<'_>) -> String {
     let (tag, uri) = if s.timeline {
         (
             "timeslicer",
@@ -521,14 +570,10 @@ fn drawing_frame(s: &PivotSlicerSpec, name: &str, id: u32) -> String {
         )
     };
     let marker = |tag, x: f32, y: f32| {
-        let x = x.max(0.);
-        let y = y.max(0.);
+        let [col, dx, row, dy] = grid.marker(x, y);
         format!(
             "<xdr:{tag}><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:{tag}>",
-            (x / 64.) as u32,
-            ((x % 64.) * 9525.) as u32,
-            (y / 20.) as u32,
-            ((y % 20.) * 9525.) as u32
+            col, dx, row, dy
         )
     };
     let from = marker("from", s.pos[0], s.pos[1]);
@@ -714,6 +759,7 @@ pub(crate) fn save(
     let wd = roxmltree::Document::parse(&workbook)?;
     let mut wrote_any_control = false;
     let mut skipped_timelines: Vec<(String, String)> = Vec::new();
+    let mut grids = HashMap::new();
     for s in &model.options.slicers {
         let host = s
             .display_sheet
@@ -1051,7 +1097,8 @@ pub(crate) fn save(
             .read(&drawing)
             .unwrap_or_else(|| format!(r#"<xdr:wsDr xmlns:xdr="{XDR}" xmlns:a="{DRAW}"/>"#));
         let dd = roxmltree::Document::parse(&dx)?;
-        let matched = dd.root_element().children().find(|n| {
+        let grid = grids.entry(host.identity).or_insert_with(|| ControlGrid::new(host));
+        let matched = dd.root_element().descendants().filter(is_control_anchor).find(|n| {
             n.descendants().any(|q| {
                 (q.has_tag_name("slicer") || q.has_tag_name("timeslicer"))
                     && esc(attr(q, "name")) == name
@@ -1060,24 +1107,12 @@ pub(crate) fn save(
         if let Some(anchor) = matched {
             let from = anchor.children().find(|n| n.has_tag_name("from"));
             let to = anchor.children().find(|n| n.has_tag_name("to"));
-            if let (Some(from), Some(to)) = (from, to) {
-                let component = |n: roxmltree::Node, key: &str| {
-                    n.children()
-                        .find(|q| q.has_tag_name(key))
-                        .and_then(|q| q.text())?
-                        .parse::<f32>()
-                        .ok()
-                };
-                let x = component(from, "col").unwrap_or(0.) * 64.
-                    + component(from, "colOff").unwrap_or(0.) / 9525.;
-                let y = component(from, "row").unwrap_or(0.) * 20.
-                    + component(from, "rowOff").unwrap_or(0.) / 9525.;
-                let h = component(to, "row").unwrap_or(0.) * 20.
-                    + component(to, "rowOff").unwrap_or(0.) / 9525.
-                    - y;
-                let w = component(to, "col").unwrap_or(0.) * 64.
-                    + component(to, "colOff").unwrap_or(0.) / 9525.
-                    - x;
+            if let (Some(from), Some(to)) = (from, to)
+                && let Some([x, y]) = grid.point(from)
+                && let Some([right, bottom]) = grid.point(to)
+            {
+                let w = right - x;
+                let h = bottom - y;
                 let want_h = s.height.max(60.);
                 if (x - s.pos[0]).abs() + (y - s.pos[1]).abs() + (w - s.width).abs() + (h - want_h).abs() > 1. {
                     let markers = [
@@ -1086,18 +1121,16 @@ pub(crate) fn save(
                     ];
                     let mut changes = Vec::new();
                     for (node, x, y) in markers {
-                        for (tag, v) in [
-                            ("col", x / 64.),
-                            ("colOff", (x % 64.) * 9525.),
-                            ("row", y / 20.),
-                            ("rowOff", (y % 20.) * 9525.),
-                        ] {
+                        for (tag, v) in ["col", "colOff", "row", "rowOff"]
+                            .into_iter()
+                            .zip(grid.marker(x, y))
+                        {
                             if let Some(text) = node
                                 .children()
                                 .find(|q| q.has_tag_name(tag))
                                 .and_then(|q| q.first_child())
                             {
-                                changes.push((text.range(), (v.max(0.) as u32).to_string()));
+                                changes.push((text.range(), v.to_string()));
                             }
                         }
                     }
@@ -1116,7 +1149,7 @@ pub(crate) fn save(
                 .max()
                 .unwrap_or(0)
                 + 1;
-            insert(&mut dx, "wsDr", &drawing_frame(s, &name, id))?;
+            insert(&mut dx, "wsDr", &drawing_frame(s, &name, id, grid))?;
             pkg.put(&drawing, dx);
         }
         let dr = pkg.link(sheet, &drawing, &format!("{REL}/drawing"))?;

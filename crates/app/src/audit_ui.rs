@@ -814,15 +814,56 @@ fn audit_payload_digest(payload_b64: &str) -> [u8; 32] {
     sha2::Sha256::digest(payload_b64.as_bytes()).into()
 }
 
+/// Keep the room header and body together through coalescing and background verification.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditPayload {
+    encoded: String,
+    expected: Option<(String, u64)>,
+}
+
+impl AuditPayload {
+    pub(crate) fn from_room(doc_id: String, head_seq: u64, encoded: String) -> Self {
+        Self {
+            encoded,
+            expected: Some((doc_id, head_seq)),
+        }
+    }
+
+    fn can_apply(header: &(String, u64), current: Option<&AuditLog>) -> bool {
+        let (id, seq) = header;
+        !id.is_empty() && *seq > 0
+            && current.is_none_or(|log| log.doc_id == *id && log.head_seq() <= *seq)
+    }
+
+    fn matches(&self, wb: &Workbook, decoded: Option<&AuditLog>) -> bool {
+        let Some(header @ (doc_id, head_seq)) = &self.expected else { return true };
+        Self::can_apply(header, wb.audit.log.as_deref())
+            && decoded.is_none_or(|log| log.doc_id == *doc_id && log.head_seq() == *head_seq)
+    }
+}
+
+impl From<String> for AuditPayload {
+    fn from(encoded: String) -> Self {
+        Self { encoded, expected: None }
+    }
+}
+
+impl From<&String> for AuditPayload {
+    fn from(encoded: &String) -> Self {
+        Self::from(encoded.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingAuditSync {
-    payload_b64: String,
+    payload: AuditPayload,
     payload_digest: [u8; 32],
     my_pk: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct InFlightAuditSyncMeta {
+    expected: Option<(String, u64)>,
     doc_uid: u64,
     doc_gen: u64,
     cell_authors_id: u64,
@@ -834,7 +875,7 @@ struct AuditSyncVerifyJob {
     doc_gen: u64,
     event_seq: u64,
     dispatch_gen: u64,
-    payload_b64: String,
+    payload: AuditPayload,
     wb_snap: Workbook,
     path: Option<PathBuf>,
     my_pk: Option<String>,
@@ -997,7 +1038,7 @@ fn run_audit_sync_verify_slot(slot: &AuditSyncVerifySlot) {
         doc_gen,
         event_seq,
         dispatch_gen: _,
-        payload_b64,
+        payload,
         mut wb_snap,
         path,
         my_pk,
@@ -1007,7 +1048,9 @@ fn run_audit_sync_verify_slot(slot: &AuditSyncVerifySlot) {
 
     if cancelled_early || is_cancelled() {
         crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
-    } else if let Ok(log) = AuditLog::decode_base64(&payload_b64) {
+    } else if let Ok(log) = AuditLog::decode_base64(&payload.encoded)
+        && payload.matches(&wb_snap, Some(&log))
+    {
         let arc = log.into_shared();
         if is_cancelled() {
             crate::recalc_sched::drop_large_workbook_and_collect(wb_snap);
@@ -1196,7 +1239,7 @@ impl AuditSyncVerifier {
 
     #[inline]
     pub(crate) fn is_in_flight_same(&self, doc_uid: u64, doc_gen: u64, digest: [u8; 32]) -> bool {
-        self.in_flight.is_some_and(|m| {
+        self.in_flight.as_ref().is_some_and(|m| {
             m.doc_uid == doc_uid && m.doc_gen == doc_gen && m.payload_digest == digest
         })
     }
@@ -1208,16 +1251,26 @@ impl AuditSyncVerifier {
 
     pub(crate) fn queue_pending(
         &mut self,
-        payload_b64: String,
+        payload: AuditPayload,
         payload_digest: [u8; 32],
         my_pk: Option<String>,
     ) {
+        // A reconnect snapshot can race a newer broadcast. Keep the highest
+        // revision for the same document, even before its verification finishes.
+        if let Some((id, seq)) = &payload.expected
+            && [
+                self.in_flight.as_ref().and_then(|m| m.expected.as_ref()),
+                self.pending.as_ref().and_then(|p| p.payload.expected.as_ref()),
+            ].into_iter().flatten().any(|(other, version)| other == id && version > seq)
+        {
+            return;
+        }
         self.next_dispatch_gen = self.next_dispatch_gen.saturating_add(1);
         let latest = self.next_dispatch_gen;
         if self
             .pending
             .replace(PendingAuditSync {
-                payload_b64,
+                payload,
                 payload_digest,
                 my_pk,
             })
@@ -1233,10 +1286,10 @@ impl AuditSyncVerifier {
         g.latest_dispatch_gen = latest;
     }
 
-    pub(crate) fn take_pending(&mut self) -> Option<(String, [u8; 32], Option<String>)> {
+    pub(crate) fn take_pending(&mut self) -> Option<(AuditPayload, [u8; 32], Option<String>)> {
         self.pending
             .take()
-            .map(|p| (p.payload_b64, p.payload_digest, p.my_pk))
+            .map(|p| (p.payload, p.payload_digest, p.my_pk))
     }
 
     /// Validates a completed async result from `tasks.audit_sync_rx`.
@@ -1246,10 +1299,14 @@ impl AuditSyncVerifier {
         &mut self,
         res_doc_uid: u64,
         live_doc_uid: u64,
+        current: Option<&AuditLog>,
     ) -> Option<[u8; 32]> {
         let meta = self.in_flight.take();
         self.last_accepted_cell_authors_id = None;
-        if res_doc_uid != live_doc_uid || self.pending.is_some() {
+        if res_doc_uid != live_doc_uid || self.pending.is_some()
+            || meta.as_ref().and_then(|m| m.expected.as_ref())
+                .is_some_and(|header| !AuditPayload::can_apply(header, current))
+        {
             #[cfg(test)]
             {
                 self.stale_discards += 1;
@@ -1284,7 +1341,7 @@ impl AuditSyncVerifier {
         doc_gen: u64,
         event_seq: u64,
         cell_authors_id: u64,
-        payload_b64: String,
+        payload: impl Into<AuditPayload>,
         payload_digest: [u8; 32],
         my_pk: Option<String>,
         wake: Option<egui::Context>,
@@ -1298,12 +1355,14 @@ impl AuditSyncVerifier {
         let wb_snap = wb.clone();
         let path = wb.path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        let payload = payload.into();
+        let expected = payload.expected.clone();
         let job = AuditSyncVerifyJob {
             doc_uid,
             doc_gen,
             event_seq,
             dispatch_gen,
-            payload_b64,
+            payload,
             wb_snap,
             path,
             my_pk,
@@ -1333,6 +1392,7 @@ impl AuditSyncVerifier {
             !was_enqueued
         };
         self.in_flight = Some(InFlightAuditSyncMeta {
+            expected,
             doc_uid,
             doc_gen,
             cell_authors_id,
@@ -2385,12 +2445,13 @@ impl SheetApp {
             match rx.try_recv() {
                 Ok(res) => {
                     self.tasks.audit_sync_rx = None;
+                    let current = self.wb.audit.log.clone();
                     if let Some(accepted_digest) = self
                         .doc
                         .audit
                         .audit_state
                         .audit_sync_verifier
-                        .finish_in_flight(res.doc_uid, self.doc_uid)
+                        .finish_in_flight(res.doc_uid, self.doc_uid, current.as_deref())
                     {
                         match res.verified {
                             Some((arc, ver, verified_base)) => {
@@ -2516,7 +2577,7 @@ impl SheetApp {
                             .audit
                             .audit_state
                             .audit_sync_verifier
-                            .finish_in_flight(res.doc_uid, doc.core.doc_uid)
+                            .finish_in_flight(res.doc_uid, doc.core.doc_uid, doc.core.wb.audit.log.as_deref())
                         {
                             if let Some((arc, ver, verified_base)) = res.verified {
                                 let state_matched = verified_base.is_some();
@@ -4654,16 +4715,18 @@ impl SheetApp {
 
     /// 收到宿主广播的 `AuditSync`：访客通过单槽/单工作线程合并验签器异步更新本地可见审计链、
     /// 基线并刷新本机防回滚水印（绝不在 UI 线程解包/全簿哈希，突发连发只保留并执行最新一版）。
-    pub(crate) fn on_receive_audit_sync(&mut self, payload_b64: &str) {
-        if payload_b64.is_empty() {
+    pub(crate) fn on_receive_audit_sync(&mut self, incoming: impl Into<AuditPayload>) {
+        let payload = incoming.into();
+        if payload.encoded.is_empty() || !payload.matches(&self.wb, None) {
             return;
         }
-        let payload_digest = audit_payload_digest(payload_b64);
+        let payload_digest = audit_payload_digest(&payload.encoded);
         let verifier = &self.doc.audit.audit_state.audit_sync_verifier;
         if self.tasks.audit_sync_rx.is_none()
             && !verifier.has_pending()
             && !self.wb.dirty
             && self.wb.audit.log.is_some()
+            && payload.matches(&self.wb, self.wb.audit.log.as_deref())
             && verifier.is_already_verified(self.doc_gen, payload_digest)
         {
             return;
@@ -4682,7 +4745,7 @@ impl SheetApp {
                 .audit
                 .audit_state
                 .audit_sync_verifier
-                .queue_pending(payload_b64.to_owned(), payload_digest, my_pk);
+                .queue_pending(payload, payload_digest, my_pk);
             return;
         }
         let event_seq = self.doc.audit.audit_state.next_event_seq;
@@ -4693,7 +4756,7 @@ impl SheetApp {
             self.doc_gen,
             event_seq,
             cell_authors_id,
-            payload_b64.to_owned(),
+            payload,
             payload_digest,
             my_pk,
             None,
@@ -4727,13 +4790,14 @@ impl SheetApp {
         if tasks.audit_sync_rx.is_some() {
             return;
         }
-        let Some((payload_b64, payload_digest, pending_pk)) =
+        let Some((payload, payload_digest, pending_pk)) =
             audit_state.audit_sync_verifier.take_pending()
         else {
             return;
         };
         if !wb.dirty
             && wb.audit.log.is_some()
+            && payload.matches(wb, wb.audit.log.as_deref())
             && audit_state
                 .audit_sync_verifier
                 .is_already_verified(doc_gen, payload_digest)
@@ -4748,7 +4812,7 @@ impl SheetApp {
             doc_gen,
             event_seq,
             cell_authors_id,
-            payload_b64,
+            payload,
             payload_digest,
             pending_pk.or(fallback_pk),
             ctx.cloned(),

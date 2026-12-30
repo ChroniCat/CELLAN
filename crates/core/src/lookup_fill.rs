@@ -538,15 +538,19 @@ pub fn merged_style(
     source: &StyleTable,
     from: u16,
 ) -> Result<u16> {
+    ensure!(
+        usize::from(base) < styles.len() && usize::from(from) < source.len(),
+        "无法识别单元格格式，没有写入"
+    );
     let format = source.get(from).format.clone();
     if styles.get(base).format == format || (is_general(styles, base) && is_general(source, from)) {
         return Ok(base);
     }
     let mut style = styles.get(base).clone();
     style.format = format;
-    let id = styles.intern_derived(base, style.clone());
-    ensure!(styles.get(id) == &style, "工作簿样式数量已达上限，没有写入");
-    Ok(id)
+    styles
+        .try_intern_derived(base, style)
+        .ok_or_else(|| anyhow::anyhow!("工作簿样式数量已达上限，没有写入"))
 }
 
 #[cfg(test)]

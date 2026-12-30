@@ -4298,79 +4298,97 @@ pub(crate) fn show_data_dialog(
                             dlg.header = default_sort_header(sh, state.sel_rect, dlg.sort_by_row);
                         }
                     });
-                ui.label(
-                    egui::RichText::new(tr(
-                        "排序优先级（从上到下）：",
-                        "Sort priority from top to bottom (use arrows to reorder):",
-                    ))
-                    .size(ui_kit::T_SMALL)
-                    .color(pal.text_weak),
-                );
-                let mut up: Option<usize> = None;
-                let mut down: Option<usize> = None;
-                let ord_w = if en { 104.0_f32 } else { 76.0_f32 };
-                ui_kit::dialog_list_frame(pal)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui_kit::style_list_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("sort_keys_scroll")
-                            .max_height(210.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                for i in 0..dlg.keys.len() {
-                                    let (c, asc, on) = &mut dlg.keys[i];
-                                    let cid = *c;
-                                    let mut is_on = *on;
-                                    let mut is_asc = *asc;
-                                    let col_text = sort_column_label(
-                                        state.wb,
-                                        state.sheet_idx,
-                                        header_label_row,
-                                        cid,
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut is_on, col_text);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled_ui(
-                                                    is_on && i + 1 < dlg.keys.len(),
-                                                    |ui| {
-                                                        if ui_kit::compact_button(ui, "↓").clicked() {
-                                                            down = Some(i);
-                                                        }
-                                                    },
-                                                );
-                                                ui.add_enabled_ui(is_on && i > 0, |ui| {
-                                                    if ui_kit::compact_button(ui, "↑").clicked() {
-                                                        up = Some(i);
-                                                    }
-                                                });
-                                                ui_kit::combo_box(
-                                                    ui,
-                                                    ("ord", cid),
-                                                    &mut is_asc,
-                                                    &[
-                                                        (true, tr("升序", "Ascending")),
-                                                        (false, tr("降序", "Descending")),
-                                                    ],
-                                                    ord_w,
-                                                );
-                                            },
-                                        );
-                                    });
-                                    dlg.keys[i] = (cid, is_asc, is_on);
-                                }
-                            });
+                if dlg.sort_by_row {
+                    ui.horizontal(|ui| {
+                        let row = state.sel.0 + 1;
+                        ui.label(if en { format!("Row {row}") } else { format!("第 {row} 行") });
+                        if let Some((_, asc, _)) = dlg.keys.iter_mut().find(|(_, _, on)| *on) {
+                            ui_kit::combo_box(
+                                ui,
+                                "row_sort_order",
+                                asc,
+                                &[(true, tr("升序", "Ascending")), (false, tr("降序", "Descending"))],
+                                if en { 104.0 } else { 76.0 },
+                            );
+                        } else {
+                            ui.label(tr("请取消按行排序并选择关键字","Switch back and choose a key"));
+                        }
                     });
-                if let Some(i) = up {
-                    dlg.keys.swap(i, i - 1);
-                }
-                if let Some(i) = down {
-                    dlg.keys.swap(i, i + 1);
+                } else {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "排序优先级（从上到下）：",
+                            "Sort priority from top to bottom (use arrows to reorder):",
+                        ))
+                        .size(ui_kit::T_SMALL)
+                        .color(pal.text_weak),
+                    );
+                    let mut up: Option<usize> = None;
+                    let mut down: Option<usize> = None;
+                    let ord_w = if en { 104.0_f32 } else { 76.0_f32 };
+                    ui_kit::dialog_list_frame(pal)
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui_kit::style_list_scrollbar(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("sort_keys_scroll")
+                                .max_height(210.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for i in 0..dlg.keys.len() {
+                                        let (c, asc, on) = &mut dlg.keys[i];
+                                        let cid = *c;
+                                        let mut is_on = *on;
+                                        let mut is_asc = *asc;
+                                        let col_text = sort_column_label(
+                                            state.wb,
+                                            state.sheet_idx,
+                                            header_label_row,
+                                            cid,
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut is_on, col_text);
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add_enabled_ui(
+                                                        is_on && i + 1 < dlg.keys.len(),
+                                                        |ui| {
+                                                            if ui_kit::compact_button(ui, "↓").clicked() {
+                                                                down = Some(i);
+                                                            }
+                                                        },
+                                                    );
+                                                    ui.add_enabled_ui(is_on && i > 0, |ui| {
+                                                        if ui_kit::compact_button(ui, "↑").clicked() {
+                                                            up = Some(i);
+                                                        }
+                                                    });
+                                                    ui_kit::combo_box(
+                                                        ui,
+                                                        ("ord", cid),
+                                                        &mut is_asc,
+                                                        &[
+                                                            (true, tr("升序", "Ascending")),
+                                                            (false, tr("降序", "Descending")),
+                                                        ],
+                                                        ord_w,
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        dlg.keys[i] = (cid, is_asc, is_on);
+                                    }
+                                });
+                        });
+                    if let Some(i) = up {
+                        dlg.keys.swap(i, i - 1);
+                    }
+                    if let Some(i) = down {
+                        dlg.keys.swap(i, i + 1);
+                    }
                 }
                 ui_kit::dialog_card_frame(pal)
                     .inner_margin(egui::Margin::symmetric(12, 8))

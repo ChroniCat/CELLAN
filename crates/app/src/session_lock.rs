@@ -1201,10 +1201,9 @@ enum ParallelProbeOutcome {
 
 /// 并行探测多个候选地址：
 /// - 任一地址连通即立刻返回 `Reachable`（不等待其他死虚拟网卡超时）；
-/// - 全部地址均不可达且至少一个非 TUN 候选地址明确返回 `ConnectionRefused`（TCP RST）时判 `Refused`，
-///   避免宿主同时携带真实局域网 IP（立即 RST）与不可达虚拟网卡 IP（1.2s 超时）时被误判为防火墙而白等 20 秒；
-/// - 全部地址仅超时/无 RST 时判 `TimedOutOrOther`，保留对防火墙拦截的保护。
+/// - 只有卡片原主地址明确拒绝并且其余地址均不可达才立即判为 Refused。
 fn probe_socks_parallel(
+    primary: Option<std::net::SocketAddr>,
     socks: Vec<std::net::SocketAddr>,
     card: Option<room_identity::CardIdentity>,
 ) -> ParallelProbeOutcome {
@@ -1223,7 +1222,7 @@ fn probe_socks_parallel(
     if uniq.len() == 1 {
         return match probe_single_sock(&uniq[0], card.as_ref()) {
             Ok(()) => ParallelProbeOutcome::Reachable,
-            Err(std::io::ErrorKind::ConnectionRefused) => ParallelProbeOutcome::Refused,
+            Err(std::io::ErrorKind::ConnectionRefused) if primary == Some(uniq[0]) => ParallelProbeOutcome::Refused,
             Err(_) => ParallelProbeOutcome::TimedOutOrOther,
         };
     }
@@ -1234,21 +1233,25 @@ fn probe_socks_parallel(
         let card = card.clone();
         crate::bg_gate::spawn_named("cellan-session-lock", move || {
             let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-            let _ = tx.send(probe_single_sock(&sock, card.as_ref()));
+            let _ = tx.send((Some(sock) == primary, probe_single_sock(&sock, card.as_ref())));
         });
     }
     drop(tx);
-    let mut any_refused = false;
-    for _ in 0..total {
-        match rx.recv() {
-            Ok(Ok(())) => return ParallelProbeOutcome::Reachable,
-            Ok(Err(std::io::ErrorKind::ConnectionRefused)) => {
-                any_refused = true;
-            }
-            Ok(Err(_)) | Err(_) => {}
+    combine_host_outcomes(rx.into_iter().take(total))
+}
+
+fn combine_host_outcomes(
+    outcomes: impl IntoIterator<Item = (bool, Result<(), std::io::ErrorKind>)>,
+) -> ParallelProbeOutcome {
+    let mut primary_refused = false;
+    for (primary, outcome) in outcomes {
+        match outcome {
+            Ok(()) => return ParallelProbeOutcome::Reachable,
+            Err(std::io::ErrorKind::ConnectionRefused) if primary => primary_refused = true,
+            Err(_) => {}
         }
     }
-    if any_refused {
+    if primary_refused {
         ParallelProbeOutcome::Refused
     } else {
         ParallelProbeOutcome::TimedOutOrOther
@@ -1305,7 +1308,7 @@ fn collect_probe_socks_for_lock(info: &LockInfo) -> Vec<std::net::SocketAddr> {
 
 pub fn probe_addr(addr: &str) -> bool {
     let socks = collect_probe_socks(addr.split(','));
-    matches!(probe_socks_parallel(socks, None), ParallelProbeOutcome::Reachable)
+    matches!(probe_socks_parallel(socks.first().copied(), socks, None), ParallelProbeOutcome::Reachable)
 }
 
 /// 探测卡上的主持人。端口可能已被后来的房间重用，所以排除本进程自己的其他房间，
@@ -1324,12 +1327,12 @@ fn probe_card_host(info: &LockInfo) -> ParallelProbeOutcome {
         };
     }
     let card = Some(room_identity::CardIdentity::of(info));
-    probe_socks_parallel(socks, card)
+    probe_socks_parallel(parse_probe_sock(info.host.trim()), socks, card)
 }
 
 /// 综合多网卡并行 TCP 探活与心跳判断占用卡对应宿主是否仍在线：
 /// - 任一候选地址可达 → 立刻返回 `Reachable`（不受墙钟偏差影响，也不等待其他虚拟网卡超时）；
-/// - 全部地址不可达且至少一个非 TUN 地址明确拒绝连接（RST）→ 立即判 `Dead`；
+/// - 无候选地址可达且原主地址明确拒绝连接 → 立即判 Dead；
 /// - 全部端口超时无 RST（可能跨网段/防火墙）→ 心跳仍新鲜则判 `UnreachableButFresh`，否则 `Dead`。
 pub fn probe_host(info: &LockInfo) -> HostLiveness {
     match probe_card_host(info) {
@@ -2565,6 +2568,12 @@ pub fn is_dir_marked_shared(file: &Path) -> bool {
 /// 将当前文件所在目录显式标记/取消标记为局域网协同共享目录（支持本机共享盘符或自定义同步盘）
 pub fn set_dir_marked_shared(file: &Path, enabled: bool) -> std::io::Result<()> {
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
+    if !enabled && dir.parent().is_some_and(|parent| parent.join(SHARED_MARKER).exists()) {
+        return Err(std::io::Error::other(crate::i18n::pick(
+            "此文件夹继承了上级目录的共享标记，无法在此单独取消",
+            "This folder inherits the sharing setting of its parent",
+        )));
+    }
     let marker = dir.join(SHARED_MARKER);
     let res = if enabled {
         unhide_before_replace(&marker);
@@ -2969,7 +2978,7 @@ fn is_network_path_uncached(file: &Path) -> bool {
         "resilio",
         "syncthing",
     ];
-    for comp in file.components() {
+    for comp in file.parent().into_iter().flat_map(Path::components) {
         let seg = comp.as_os_str().to_string_lossy().to_lowercase();
         if CLOUD_TOKENS.iter().any(|tok| seg.contains(tok)) {
             return true;
@@ -6034,3 +6043,6 @@ beat={}
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

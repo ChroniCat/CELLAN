@@ -18,6 +18,13 @@ enum Repr {
     Unicode(Arc<str>),
     Unpaired(Arc<Unpaired>),
     Biff(Arc<AnnotatedText>),
+    Ooxml(Arc<OoxmlText>),
+}
+
+#[derive(Debug)]
+struct OoxmlText {
+    text: CellText,
+    runs: Vec<crate::richtext::RunSource>,
 }
 
 #[derive(Debug)]
@@ -57,6 +64,20 @@ struct Unpaired {
 }
 
 impl CellText {
+    pub(crate) fn with_run_sources(self, runs: Vec<crate::richtext::RunSource>) -> Self {
+        if runs.is_empty() {
+            return self;
+        }
+        Self(Repr::Ooxml(Arc::new(OoxmlText { text: self, runs })))
+    }
+
+    pub(crate) fn run_sources(&self) -> &[crate::richtext::RunSource] {
+        match &self.0 {
+            Repr::Ooxml(source) => &source.runs,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn with_biff_text(display: Arc<str>, source: Arc<BiffText>) -> Self {
         Self(Repr::Biff(Arc::new(AnnotatedText { display, source })))
     }
@@ -73,6 +94,7 @@ impl CellText {
             (Repr::Unicode(a), Repr::Unicode(b)) => Arc::ptr_eq(a, b),
             (Repr::Unpaired(a), Repr::Unpaired(b)) => Arc::ptr_eq(a, b),
             (Repr::Biff(a), Repr::Biff(b)) => Arc::ptr_eq(a, b),
+            (Repr::Ooxml(a), Repr::Ooxml(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -192,6 +214,7 @@ impl CellText {
         match &self.0 {
             Repr::Unicode(_) | Repr::Biff(_) => None,
             Repr::Unpaired(text) => Some(&text.units),
+            Repr::Ooxml(source) => source.text.unpaired_units(),
         }
     }
 
@@ -270,6 +293,7 @@ impl Deref for CellText {
             Repr::Unicode(s) => s,
             Repr::Unpaired(s) => &s.display,
             Repr::Biff(s) => &s.display,
+            Repr::Ooxml(source) => &source.text,
         }
     }
 }

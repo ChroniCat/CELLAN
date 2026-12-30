@@ -5123,3 +5123,6 @@ fn parked_room_transfer_commits_renamed_self_before_clearing_source() {
 #[cfg(test)]
 #[path = "m4x_11_external.rs"]
 mod m4x_11;
+
+#[cfg(test)]
+mod m5p2d_sync;

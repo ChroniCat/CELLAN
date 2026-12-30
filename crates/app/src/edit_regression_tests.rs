@@ -34164,3 +34164,60 @@ mod m5p2c_n1193;
 
 #[cfg(test)]
 mod m5p2c_o_views;
+
+#[cfg(test)]
+mod m5p2d_edits_16;
+
+#[cfg(test)]
+mod m5p2d_edits_64;
+
+#[cfg(test)]
+mod m5p2d_edits_370;
+
+#[cfg(test)]
+mod m5p2d_edits_476;
+
+#[cfg(test)]
+mod m5p2d_edits_485;
+
+#[cfg(test)]
+mod m5p2d_edits_530;
+
+#[cfg(test)]
+mod m5p2d_edits_536;
+
+#[cfg(test)]
+mod m5p2d_edits_544;
+
+#[cfg(test)]
+mod m5p2d_edits_570;
+
+#[cfg(test)]
+mod m5p2d_edits_591;
+
+#[cfg(test)]
+mod m5p2d_edits_607;
+
+#[cfg(test)]
+mod m5p2d_edits_618;
+
+#[cfg(test)]
+mod m5p2d_edits_982;
+
+#[cfg(test)]
+mod m5p2d_edits_1049;
+
+#[cfg(test)]
+mod m5p2d_edits_1062;
+
+#[cfg(test)]
+mod m5p2d_edits_1077;
+
+#[cfg(test)]
+mod m5p2d_edits_1096;
+
+#[cfg(test)]
+mod m5p2d_edits_1116;
+
+#[cfg(test)]
+mod m5p2d_edits_1205;

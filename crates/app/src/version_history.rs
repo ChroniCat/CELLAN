@@ -28,6 +28,8 @@ struct SheetPreview {
 #[derive(Default)]
 pub(super) struct HistoryPanel {
     source: PathBuf,
+    retention_note: &'static str,
+    open_backup_center: bool,
     versions: Vec<timeline::Version>,
     password: Option<(timeline::Version, String)>,
     preview: Vec<SheetPreview>,
@@ -46,6 +48,22 @@ fn format_snapshot_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn history_retention_note(local: bool, vault: bool) -> &'static str {
+    if !local {
+        crate::i18n::pick("本地版本历史已关闭。已留存版本仍可查看。", "Local version history is off. Existing versions remain available.")
+    } else if vault {
+        crate::i18n::pick(
+            "自动保存和大于 32 MiB 的文件由备份中心留存。较小的文件手动保存时也会在此留版。每份最多 10 版，本机共用 512 MB。",
+            "Backup Center handles autosaves and files over 32 MiB. Manual saves of smaller files also appear here. Up to 10 versions per file, sharing 512 MB.",
+        )
+    } else {
+        crate::i18n::pick(
+            "手动保存时留版，自动保存每 5 分钟至多留一版。每份最多 10 版，本机共用 512 MB。",
+            "Manual saves and at most one autosave per 5 minutes. Up to 10 versions per file, sharing 512 MB.",
+        )
     }
 }
 
@@ -352,14 +370,18 @@ impl HistoryPanel {
                                         });
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(
-                                                    crate::i18n::pick("每份工作簿最多留存 10 版（本机共用 512 MB），手动保存时留存，自动保存每 5 分钟留存一次。", "Up to 10 versions per workbook within a shared 512 MB limit. Snapshots are taken on manual saves and every 5 minutes during autosave."),
-                                                )
-                                                .size(11.0)
-                                                .color(pal.text_weak),
+                                                egui::RichText::new(self.retention_note)
+                                                    .size(11.0)
+                                                    .color(pal.text_weak),
                                             )
                                             .wrap(),
                                         );
+                                        if crate::ui_kit::compact_button(
+                                            ui,
+                                            crate::i18n::pick("备份中心", "Backup Center"),
+                                        ).clicked() {
+                                            self.open_backup_center = true;
+                                        }
                                         if self.task.is_some() {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -512,7 +534,7 @@ impl HistoryPanel {
                                                                 {
                                                                     crate::i18n::pick("当前工作簿尚未保存到本地，保存后即可在此查看历史快照。", "Save the workbook locally to see snapshots here.")
                                                                 } else {
-                                                                    crate::i18n::pick("下次保存或自动保存后将在此显示历史快照。", "Snapshots will appear after the next save or autosave.")
+                                                                    crate::i18n::pick("暂无本地历史。也可以到备份中心查看其他版本。", "No local versions. Check Backup Center for other copies.")
                                                                 },
                                                             )
                                                             .size(11.0)
@@ -791,7 +813,15 @@ impl SheetApp {
         if self.tasks.history_warning.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
-        if self.app.version_history.show(ctx) {
+        let prefs = &self.app.prefs;
+        self.app.version_history.retention_note = history_retention_note(
+            prefs.local_history, prefs.backup_enabled && prefs.backup_on_save,
+        );
+        let close = self.app.version_history.show(ctx);
+        if std::mem::take(&mut self.app.version_history.open_backup_center) {
+            self.open_backup_center(None);
+        }
+        if close {
             self.close_non_ai_sidebar(RightSidebarSlot::VersionHistory, CloseReason::UserDismiss);
         }
     }
@@ -936,3 +966,6 @@ fn same_second_history_cards_highlight_only_the_displayed_snapshot() {
         assert!((cards[i] - marks[0]).abs() < 16., "{cards:?} {marks:?}");
     }
 }
+
+#[cfg(test)]
+mod m5p2d_qa_history;

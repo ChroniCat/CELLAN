@@ -171,21 +171,8 @@ impl Calc<'_> {
         if let Some(ext_idx) = external_idx {
             let host = self.wb.sheet(sheet);
             let pivot = &self.wb.external_pivots[ext_idx];
-            let cell_pos = pivot.cached_data_cell(&name, &fields).or_else(|| {
-                let mut iso_fields = fields.clone();
-                let mut changed = false;
-                for (pair, item) in iso_fields.iter_mut().zip(&typed_items) {
-                    if let crate::Value::Number(serial) = item
-                        && let Some(iso) =
-                            crate::clipboard_xmlss::serial_to_iso(self.wb.date_system, *serial)
-                    {
-                        pair.1 = iso;
-                        changed = true;
-                    }
-                }
-                changed
-                    .then(|| pivot.cached_data_cell(&name, &iso_fields))
-                    .flatten()
+            let cell_pos = pivot.cached_data_cell(&name, &fields, None).or_else(|| {
+                pivot.cached_data_cell(&name, &fields, Some((self.wb.date_system, &typed_items)))
             });
             let Some((row, col, heading)) = cell_pos else {
                 return FValue::Error(ErrKind::Ref);

@@ -6813,3 +6813,6 @@ mod m3x_h_slicer {
 
 #[cfg(test)]
 mod m5p2c_n1021;
+
+#[cfg(test)]
+mod m5p2d_sync;

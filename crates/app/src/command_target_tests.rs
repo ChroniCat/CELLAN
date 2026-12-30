@@ -3758,3 +3758,9 @@ mod input_command_gestures {
 
 #[cfg(test)]
 mod m4x_commands;
+
+#[cfg(test)]
+mod m5p2d_shape_drag;
+
+#[cfg(test)]
+mod m5p2d_trace_popup;

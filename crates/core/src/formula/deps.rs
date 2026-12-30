@@ -1985,6 +1985,10 @@ impl Deps {
             let is_spill_err = super::is_cached_spill_error(&cell.value);
             self.index_cell_spill(wb, key, is_spill_err);
         }
+        // Local spill refresh bypasses the formula-edit overlay maintenance.
+        if self.tombstones >= 4_096 {
+            self.maybe_compact_tombstones();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3503,7 +3507,10 @@ impl Walker<'_> {
                 self.result.recheck_on_open |= match (id, args.first(), args.get(1)) {
                     (FuncId::Info, ..) => true,
                     (FuncId::Cell, Some(Node::Text(kind)), Some(reference))
-                        if !matches!(reference, Node::Empty) => kind.eq_ignore_ascii_case("filename"),
+                        if !matches!(reference, Node::Empty) =>
+                    {
+                        kind.eq_ignore_ascii_case("filename") || kind.eq_ignore_ascii_case("width")
+                    }
                     (FuncId::Cell, ..) => true,
                     _ => false,
                 };
@@ -9504,3 +9511,6 @@ mod batch_and_lookup_tests {
         assert_eq!(wb2.sheet(0).value(399, 1), Value::Number(25.0));
     }
 }
+
+#[cfg(test)]
+mod m5p2d_indices;

@@ -494,8 +494,6 @@ impl EncryptDialog {
     }
 }
 
-/// Excel 的打开密码最长 255 个字符。
-const MAX_OPEN_PASSWORD: usize = 255;
 /// WPS 打不开密码更长的 `.xls`。
 const MAX_WPS_XLS_PASSWORD: usize = 15;
 
@@ -506,7 +504,7 @@ fn check_open_password(password: &str, confirm: &str) -> Result<(), &'static str
         Err(tr("密码不能为空", "Password cannot be empty"))
     } else if password != confirm {
         Err(tr("两次输入的密码不一致", "Passwords do not match"))
-    } else if password.encode_utf16().count() > MAX_OPEN_PASSWORD {
+    } else if !sheetcore::sync::open_password_length_ok(password) {
         Err(tr(
             "密码最长 255 个字符，再长 Excel 就打不开了",
             "Passwords can have up to 255 characters",
@@ -2026,3 +2024,6 @@ mod password_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

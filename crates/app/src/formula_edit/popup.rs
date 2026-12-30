@@ -684,7 +684,21 @@ fn draw_signature_section(
                                             action.interacted = true;
                                         }
                                         if resp.clicked() && !suppress_arg_click {
-                                            action.clicked_arg = Some(idx);
+                                            // The signature shows a single repeated group.
+                                            // Project the displayed index into the active group,
+                                            // leaving fixed parameters and ellipses untouched.
+                                            if active_signature_part_index(sig, idx) == Some(idx) {
+                                                let actual = active_arg
+                                                    .zip(target_idx)
+                                                    .and_then(|(arg, slot)| arg.checked_sub(slot))
+                                                    .and_then(|offset| idx.checked_add(offset))
+                                                    .filter(|&arg| {
+                                                        active_signature_part_index(sig, arg)
+                                                            == Some(idx)
+                                                    })
+                                                    .unwrap_or(idx);
+                                                action.clicked_arg = Some(actual);
+                                            }
                                             action.interacted = true;
                                         }
                                         if is_active {

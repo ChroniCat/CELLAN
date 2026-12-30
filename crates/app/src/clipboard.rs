@@ -1252,7 +1252,7 @@ impl SheetApp {
         for (idx, p) in commit.new_resolved {
             self.app.xlink_resolved.insert((self.doc_uid, idx), Some(p));
         }
-        let _ = self.sync_xlinks_from_open_tabs_inline();
+        let _ = crate::doc_io::xlinks::sync_referenced_open_tabs(self);
         self.sync_external_links_meta(before_links, was_shared);
         true
     }

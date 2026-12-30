@@ -16,7 +16,7 @@
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ 下载最新 Windows 单文件版（GitHub Releases）</strong></a>
   </p>
   <p>
-    <sub><strong>313 ms</strong> 启动并打开 10 万行 <code>.xlsx</code>（较 Excel 快 8.4×）&nbsp;·&nbsp; 100 万数值格仅占 <strong>~9 MiB RSS</strong> &nbsp;·&nbsp; 10 万公式全量重算 <strong>29 ms</strong> &nbsp;·&nbsp; 局域网同步 P95 <strong>9.1 ms</strong></sub>
+    <sub>100 万数值格仅占 <strong>~9 MiB RSS</strong> &nbsp;·&nbsp; 10 万公式全量重算 <strong>29 ms</strong> &nbsp;·&nbsp; 局域网同步 P95 <strong>9.1 ms</strong></sub>
   </p>
 </div>
 
@@ -51,14 +51,7 @@
 
 ### 桌面端 GUI 对比：10 万行 × 10 列 `.xlsx`（CELLAN vs Microsoft Excel）
 
-使用 [`scripts/bench-office-compare.py`](scripts/bench-office-compare.py) 现场生成标准财务明细表（**100 万数据格**、含 **20 万条带缓存公式**、磁盘体积 **6.14 MiB**），隔离配置目录热缓存测 3 轮取中位数（如本机安装了 LibreOffice Calc 也会自动纳入同机对比）：
-
-| 实测指标 | CELLAN v2.13.2（原生 Rust GUI） | Microsoft Excel 16（桌面 GUI） |
-| --- | ---: | ---: |
-| 空白窗口启动 → 首帧可交互 | **330 ms** *（私有工作集 55 MiB）* | 1,203 ms |
-| 启动并打开 10 万行 `.xlsx` → 可编辑 | **313 ms** *（快 8.4×）* | 2,623 ms *（已启动时单打开 1,319 ms）* |
-| 稳定内存（任务管理器私有工作集） | **118 MiB** | 131 MiB |
-| 稳定总工作集（Working Set） | **174 MiB** | 274 MiB |
+[桌面测量脚本](scripts/bench-office-compare.py) 生成 10 万行、含 20 万条带缓存公式的工作簿，分别汇总空白启动和打开文件的热缓存中位数。CELLAN 使用独立配置，以首帧为准，打开文件还需等到可编辑信号。Excel 沿用当前用户配置，在独立进程内计入 COM 激活和显示窗口、打开工作簿直至就绪且计算完成的时间，探针准备耗时单列。两端的就绪信号不同，无法由此推算相对速度倍数。
 
 ### 核心引擎与多表局域网协同基准
 

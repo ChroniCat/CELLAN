@@ -188,6 +188,13 @@ pub(crate) fn apply_display_name(ctx: &mut DisplayNameCtx<'_>, raw: &str) -> boo
     }
     for tab in ctx.tabs.iter_mut() {
         if let TabSlot::Parked(doc) = tab {
+            if let Some(net) = &doc.core.net {
+                doc.state.collab.last_cursor = None;
+                if let Some(me) = doc.state.collab.peers_list.iter_mut().find(|p| p.0 == net.site) {
+                    me.1 = name.clone();
+                }
+                net.rename(&name);
+            }
             if let Some(hb) = doc.state.collab.host_heartbeat.as_ref() {
                 hb.update_user_name(ctx.my_name.clone());
             }
@@ -2264,3 +2271,6 @@ mod tests {
         assert!(!texts.iter().any(|t| t == "Ctrl+滚轮"), "mouse wheel action should not be wrapped inside one keycap");
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

@@ -16,7 +16,7 @@
     <a href="https://github.com/ChroniCat/CELLAN/releases/latest"><strong>⬇ Download Latest Windows Single-EXE (GitHub Releases)</strong></a>
   </p>
   <p>
-    <sub><strong>313 ms</strong> launch + open 100k-row <code>.xlsx</code> (8.4× faster than Excel) &nbsp;·&nbsp; <strong>~9 MiB RSS</strong> for 1M numeric cells &nbsp;·&nbsp; <strong>29 ms</strong> 100k-formula recalc &nbsp;·&nbsp; <strong>9.1 ms</strong> P95 LAN sync</sub>
+    <sub><strong>~9 MiB RSS</strong> for 1M numeric cells &nbsp;·&nbsp; <strong>29 ms</strong> 100k-formula recalc &nbsp;·&nbsp; <strong>9.1 ms</strong> P95 LAN sync</sub>
   </p>
 </div>
 
@@ -51,14 +51,7 @@ All numbers below are reproducible from this repository on the same Windows mach
 
 ### Desktop GUI: 100,000-Row × 10-Column `.xlsx` (CELLAN vs. Microsoft Excel)
 
-Measured on a generated financial ledger `.xlsx` (**1,000,000 data cells**, **200,000 formulas** with cached values, **6.14 MiB** on disk), median of 3 warm GUI runs with isolated user profiles via [`scripts/bench-office-compare.py`](scripts/bench-office-compare.py) (also auto-benchmarks LibreOffice Calc when installed):
-
-| Metric | CELLAN v2.13.2 (Native Rust GUI) | Microsoft Excel 16 (Desktop GUI) |
-| --- | ---: | ---: |
-| Blank GUI launch → first interactive frame | **330 ms** *(55 MiB Private WS)* | 1,203 ms |
-| Launch + open 100k-row `.xlsx` → editable | **313 ms** *(8.4× faster)* | 2,623 ms *(1,319 ms if already running)* |
-| Settled GUI memory (Task Manager Private WS) | **118 MiB** | 131 MiB |
-| Settled Total Working Set | **174 MiB** | 274 MiB |
+[The desktop benchmark](scripts/bench-office-compare.py) generates a 100,000-row workbook with 200,000 cached formulas. It reports warm medians separately for blank and file opens. CELLAN uses a fresh profile and waits for the first frame and, for files, the editable signal. Excel runs in a private process with the current profile. Its timer includes COM activation and opening through an active window with Ready and calculation complete. Probe preparation is reported separately. The signals differ, so these measurements cannot establish a relative speedup.
 
 ### Core Engine & Multi-Workbook LAN Sync
 

@@ -1055,7 +1055,7 @@ impl SheetMetaKind {
                     && password.as_ref().is_none_or(|p| p.len() <= MAX_SHORT_TEXT)
             }
             SheetMetaKind::ClearOpenPassword { password } => {
-                sheet == 0 && password.len() <= MAX_SHORT_TEXT
+                sheet == 0 && open_password_length_ok(password)
             }
             SheetMetaKind::CalcSettings { before, after } => {
                 sheet == 0 && before.valid() && after.valid()
@@ -2053,6 +2053,8 @@ pub const fn remap_sheet_index_reorder(sheet: usize, from: usize, to: usize) -> 
 ///   多区域打印和条件格式的开区间阈值、等于平均值及标准差条件也从本代开始保留。
 /// - Gen 15（N）：外链与引用改动同一条件事务。Gen 14 仍可参加普通编辑，
 ///   但会忽略该事务的来源字段，故须在发送和主持人仲裁前整笔拒绝。
+///   已验证身份的主持人可向 Gen 15 成员同步超过 1 MiB 的审计日志，仍受审计帧上限约束。
+///   对无法接收该大小的 Gen 14 成员只发送提示。
 pub const PROTOCOL_GEN_CURRENT: u16 = 15;
 
 /// 最低允许互操作的协作协议代际（严格维持 `N - 1` 互操作窗口）。
@@ -2060,6 +2062,8 @@ pub const PROTOCOL_GEN_MIN_SUPPORTED: u16 = 14;
 
 /// ConditionalPaste carrying the external book list and its formula consumers.
 pub const PROTOCOL_GEN_ATOMIC_XLINKS: u16 = 15;
+/// PivotSyncPatch preserves explicit dynamic declarations, including on undo.
+pub const PROTOCOL_GEN_PIVOT_DYNAMIC: u16 = 15;
 
 /// 保证支持 255 Unicode 字符表格/保护区名称快照校验（`overlay_unicode_labels`）的最低协议代际。
 pub const PROTOCOL_GEN_OVERLAY_UNICODE_LABELS: u16 = 3;
@@ -2105,6 +2109,9 @@ pub(crate) fn extended_cf(cf: &crate::cf::CfSheet) -> bool {
 
 /// 引入全员平权元数据实时同步（页面设置、分级显示、保护、迷你图、标签颜色、方案、忽略错误、视图、计算设置及审计模式请求）的协议代际。
 pub const PROTOCOL_GEN_PEER_EQ_META: u16 = 6;
+
+/// A Gen 15 guest accepts an authenticated host audit image up to the audit frame budget.
+pub const PROTOCOL_GEN_LARGE_AUDIT_SYNC: u16 = 15;
 
 /// 引入动态数组声明随协作事务同步和回放的协议代际。
 pub const PROTOCOL_GEN_DYNAMIC_ARRAY_TX: u16 = 7;
@@ -2156,6 +2163,48 @@ pub const CHART_FILTER_WIRE_VERSION: u16 = 1;
 /// Gen 12 peer, which would add the pictures but leave the cells filled.
 pub const PROTOCOL_GEN_CELL_FLOAT: u16 = 13;
 pub const CELL_FLOAT_WIRE_VERSION: u16 = 1;
+/// Earlier Gen 15 builds lack declarations in pivot deltas.
+/// Neither Hello nor Welcome may infer support from protocol_gen alone.
+pub const PIVOT_WIRE_VERSION: u16 = 1;
+
+/// Registry for numeric, backward-compatible Hello and Welcome extensions.
+/// These are top-level wire fields like cell_float_version. Keeping their
+/// definitions together lets the existing plain Msg API continue representing
+/// unextended peers. Boolean capabilities remain exclusively in Msg::Hello.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct HandshakeVersions {
+    #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+    pub pivot_wire_version: u16,
+}
+
+impl HandshakeVersions {
+    pub const CURRENT: Self = Self { pivot_wire_version: PIVOT_WIRE_VERSION };
+
+    pub fn encode(self, msg: &Msg) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Introduction<'a> {
+            #[serde(flatten)]
+            message: &'a Msg,
+            #[serde(flatten)]
+            versions: HandshakeVersions,
+        }
+        if matches!(msg, Msg::Hello { .. } | Msg::Welcome { .. }) {
+            serde_json::to_string(&Introduction { message: msg, versions: self })
+        } else {
+            serde_json::to_string(msg)
+        }
+    }
+
+    /// Apply the same frame and tag caps first. The extension is only
+    /// decoded on the two small introduction frames.
+    pub fn decode(&mut self, bytes: &[u8]) -> Option<Msg> {
+        let message = decode_msg_json_bounded(bytes)?;
+        if matches!(message, Msg::Hello { .. } | Msg::Welcome { .. }) {
+            *self = serde_json::from_slice(bytes).ok()?;
+        }
+        Some(message)
+    }
+}
 
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_AXIS_INVERSE && version >= AXIS_INVERSE_VERSION {
@@ -2549,6 +2598,7 @@ pub struct ProtocolCapabilities {
     pub row_height_wire_version: u16,
     pub chart_filter_version: u16,
     pub cell_float_version: u16,
+    pub pivot_wire_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2581,6 +2631,7 @@ impl ProtocolCapabilities {
             row_height_wire_version: ROW_HEIGHT_WIRE_VERSION,
             chart_filter_version: CHART_FILTER_WIRE_VERSION,
             cell_float_version: CELL_FLOAT_WIRE_VERSION,
+            pivot_wire_version: PIVOT_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2637,6 +2688,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2650,6 +2702,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2709,6 +2762,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2722,6 +2776,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2789,6 +2844,27 @@ impl ProtocolCapabilities {
             && self.protocol_gen >= PROTOCOL_GEN_EXTENDED_LAYOUT
     }
 
+    pub fn with_handshake_versions(mut self, offer: HandshakeVersions) -> Self {
+        self.pivot_wire_version = if self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC && self.pivot_sync {
+            offer.pivot_wire_version.min(PIVOT_WIRE_VERSION)
+        } else {
+            0
+        };
+        self
+    }
+
+    pub fn handshake_versions(&self) -> HandshakeVersions {
+        HandshakeVersions { pivot_wire_version: self.pivot_wire_version }
+    }
+
+    #[inline]
+    pub const fn supports_pivot_dynamic(&self) -> bool {
+        PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_PIVOT_DYNAMIC
+            && self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC
+            && self.pivot_sync
+            && self.pivot_wire_version >= 1
+    }
+
     #[inline]
     pub const fn supports_atomic_xlinks(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_ATOMIC_XLINKS && self.supports_conditional_paste_bundle()
@@ -2809,6 +2885,11 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_peer_eq_meta(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_PEER_EQ_META && self.room_tx
+    }
+
+    #[inline]
+    pub const fn supports_large_audit_sync(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_LARGE_AUDIT_SYNC
     }
 
     #[inline]
@@ -3107,6 +3188,7 @@ pub enum Msg {
         room_tag: String,
     },
     Denied { reason: String },
+    // Optional numeric extensions are registered in HandshakeVersions.
     Hello {
         site: u32,
         name: String,
@@ -3676,6 +3758,17 @@ pub const SNAPSHOT_CHUNK_OPS: usize = 2_000;
 pub const STYLE_PALETTE_CHUNK_ITEMS: usize = 4_096;
 /// 名字、文档名等短文本的长度上限（字节）
 pub const MAX_SHORT_TEXT: usize = 256;
+
+/// Match the Office open-password form. An empty value is also used in redacted replies.
+pub fn open_password_length_ok(password: &str) -> bool {
+    const LIMIT: usize = 255;
+    password.len() <= 3 * LIMIT && password.encode_utf16().count() <= LIMIT
+}
+
+/// Use the same character and byte limits for an editable range and its wire label.
+pub fn valid_range_title(title: &str) -> bool {
+    crate::cell_shift_patch::valid_excel_label(title)
+}
 /// 单格批注线程允许的最大条目数（主贴 + 回复）
 pub const MAX_THREAD_ENTRIES: usize = 256;
 /// 单条批注线程正文允许的最大字节数（64 KiB）
@@ -4162,6 +4255,20 @@ impl Msg {
 
     /// 报文里的坐标、数量、时间戳是否都在合理范围内。越界报文应整条丢弃。
     pub fn is_within_limits(&self) -> bool {
+        self.within_direction_limits(false)
+    }
+
+    /// Reserve JSON framing space, including a 64-byte escaped document id.
+    pub fn host_audit_payload_limit() -> usize {
+        max_json_frame_bytes_for_tag("AuditSync").saturating_sub(1024)
+    }
+
+    /// Only for a guest after Welcome, on authenticated frames from the host.
+    pub fn is_within_authenticated_host_limits(&self) -> bool {
+        self.within_direction_limits(true)
+    }
+
+    fn within_direction_limits(&self, from_host: bool) -> bool {
         match self {
             Msg::Hello { name, doc, resume_room, resume_watermark, .. } => {
                 name.len() <= MAX_SHORT_TEXT
@@ -4462,7 +4569,22 @@ impl Msg {
                 doc_id,
                 payload_b64,
                 ..
-            } => doc_id.len() <= 64 && payload_b64.len() <= 1024 * 1024,
+            } => {
+                if doc_id.len() > 64 {
+                    return false;
+                }
+                if payload_b64.len() <= 1024 * 1024 {
+                    return true;
+                }
+                if !from_host || doc_id.is_empty() || payload_b64.len() > Self::host_audit_payload_limit()
+                    || payload_b64.len() % 4 != 0
+                {
+                    return false;
+                }
+                let body = payload_b64.trim_end_matches('=');
+                payload_b64.len() - body.len() <= 2
+                    && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            }
             Msg::AuditModeReq { .. } => true,
             Msg::SaveRejected { reason } | Msg::AuditModeRejected { reason } => {
                 reason.len() <= MAX_SHORT_TEXT
@@ -4475,7 +4597,7 @@ impl Msg {
             } => {
                 *sheet < MAX_SHEET_INDEX
                     && !title.is_empty()
-                    && title.len() <= MAX_SHORT_TEXT
+                    && valid_range_title(title)
                     && password.len() <= MAX_SHORT_TEXT
             }
             Msg::RangeUnlockResult {
@@ -4485,7 +4607,7 @@ impl Msg {
                 ..
             } => {
                 *sheet < MAX_SHEET_INDEX
-                    && title.len() <= MAX_SHORT_TEXT
+                    && valid_range_title(title)
                     && reason.len() <= MAX_SHORT_TEXT
             }
             Msg::MediaGet {
@@ -14850,3 +14972,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;
+
+#[cfg(test)]
+mod m5p2d_pivot_wire;

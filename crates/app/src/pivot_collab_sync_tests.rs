@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod m4x17;
+mod m5p2d_pivot_conflict;
 
 fn cell_text(s: &str) -> Cell {
     Cell {
@@ -3062,3 +3063,12 @@ mod m3x_h_pivot {
 mod m4x_11;
 #[cfg(test)]
 mod m5p1_edit_pivot_rooms_tests;
+
+#[cfg(test)]
+mod m5p2d_qa_sheet;
+
+#[cfg(test)]
+mod m5p2d_sync;
+
+#[cfg(test)]
+mod m5p2d_edits_642;

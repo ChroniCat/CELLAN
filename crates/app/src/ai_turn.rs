@@ -7469,7 +7469,9 @@ impl SheetApp {
                         .or_insert_with(|| self.wb.sheet(si).style_of(row, col));
                     let mut st = staged_styles.get(sid).clone();
                     apply_style_patch_to_cell_style(&edit.style, &mut st);
-                    let nsid = staged_styles.intern(st);
+                    let nsid = staged_styles
+                        .try_intern_derived(sid, st)
+                        .ok_or_else(|| "工作簿格式数量已达上限，未写入本次修改".to_owned())?;
                     pending_styles.insert((si, row, col), nsid);
                     Some(nsid)
                 } else {
@@ -9019,7 +9021,7 @@ impl SheetApp {
                         }
                     }
                     if !self.thread_change_allowed(touches_threads)
-                        || !self.write_preflight_on(si, &coords, "AI 批量管理批注")
+                        || !self.preflight_comment_write_on(si, &coords, "AI 批量管理批注")
                     {
                         return Err(self.status.clone());
                     }
@@ -15024,3 +15026,15 @@ mod m5p2c_m;
 #[cfg(test)]
 #[path = "m5p2c_m_retry_ui.rs"]
 mod m5p2c_m_retry_ui;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_850.rs"]
+mod m5p2d_edits_850;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_945.rs"]
+mod m5p2d_edits_945;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_964.rs"]
+mod m5p2d_edits_964;

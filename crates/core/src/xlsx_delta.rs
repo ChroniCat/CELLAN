@@ -1993,7 +1993,7 @@ pub(super) fn cell_with_runs(
         return model_cell_xml(out, cell, original_formula, formula_names);
     };
     if !supports_runs(cell,runs) { return None; }
-    Some(format!("{out} t=\"inlineStr\">{}</c>", crate::richtext::runs_to_inline(runs)))
+    Some(format!("{out} t=\"inlineStr\">{}</c>", super::fresh::encode_rich_inline(runs, "", cell)))
 }
 
 pub(super) fn model_cell_xml(
@@ -3975,7 +3975,7 @@ where
         }
         if sheet.layout_dirty || sheet.filter_dirty {
             let diff = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &source.layout);
-            if !diff.rows.is_empty() || !diff.cols.is_empty() {
+            if !diff.rows.is_empty() || !diff.cols.is_empty() || diff.default_height.is_some() {
                 changes.layout = Some(diff);
             }
             if sheet.layout_dirty {

@@ -69,10 +69,12 @@ fn group_members(
     };
     let mut ranges = |start: f64, end: f64, step: f64, date: bool| {
         use std::mem::size_of;
-        if !(step.is_finite() && step > 0.0 && start < end) {
+        let (start, end) = if date { (start.floor(), end.floor()) } else { (start, end) };
+        if !(step.is_finite() && step > 0.0 && (start < end || date && start == end && start.is_finite())) {
             return Ok(Vec::new());
         }
-        let count = ((end - start) / step).ceil();
+        let width = (end - start) / step;
+        let count = if date { width.floor() + 1.0 } else { width.ceil() };
         // 浮点取整可能多算末端一档。临界点交给去重后的实际布局判断。
         if axis_limit.is_some_and(|limit| count > f64::from(limit) + 1.0) {
             return Err(PivotCapacityError::SheetBoundary);
@@ -229,3 +231,6 @@ mod tests {
         assert!(empty.is_empty());
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

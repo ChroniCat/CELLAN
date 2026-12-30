@@ -512,9 +512,11 @@ pub(crate) fn native_item_formula(ast: &CalcItemAst, outer: u8, item: &dyn Fn(us
         CalcItemAst::Neg(inner) => format!("(-{})", native_item_formula(inner, 3, item)),
         CalcItemAst::Bin(op, a, b) => {
             let (sign, level, right) = match op {
-                ItemOp::Add => ("+", 1, 1),
+                // Keep equal-precedence right operands grouped: even addition and
+                // multiplication are not associative in floating-point arithmetic.
+                ItemOp::Add => ("+", 1, 2),
                 ItemOp::Sub => ("-", 1, 2),
-                ItemOp::Mul => ("*", 2, 2),
+                ItemOp::Mul => ("*", 2, 3),
                 ItemOp::Div => ("/", 2, 3),
             };
             let text = format!("{}{sign}{}", native_item_formula(a, level, item), native_item_formula(b, right, item));

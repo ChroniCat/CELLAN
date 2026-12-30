@@ -240,7 +240,12 @@ impl ExternalCache {
 }
 
 impl ExternalPivot {
-    fn matching_members(&self, field: usize, requested: &str) -> std::collections::HashSet<usize> {
+    fn matching_members(
+        &self,
+        field: usize,
+        requested: &str,
+        date: Option<(crate::model::DateSystem, f64)>,
+    ) -> std::collections::HashSet<usize> {
         let f = &self.cache.dimensions[field];
         // Resolve slicer IDs once per query. Walking every slicer member for each display row
         // would make an ordinary single-member lookup quadratic on a large report.
@@ -267,8 +272,15 @@ impl ExternalPivot {
                     .caption
                     .as_ref()
                     .is_some_and(|v| v.eq_ignore_ascii_case(requested))
-                    || ((!item.date || f.hierarchy.is_empty())
-                        && item.value.eq_ignore_ascii_case(requested))
+                    || ((!item.date || f.hierarchy.is_empty()) && item.value.eq_ignore_ascii_case(requested))
+                {
+                    return Some(i);
+                }
+                if item.date
+                    && f.hierarchy.is_empty()
+                    && let Some((system, target)) = date
+                    && let Some((value, _)) = crate::clipboard_xmlss::iso_to_serial(system, &item.value)
+                    && (value - target).abs() * 86_400_000.0 < 0.5
                 {
                     return Some(i);
                 }
@@ -292,6 +304,7 @@ impl ExternalPivot {
         &self,
         measure: &str,
         filters: &[(String, String)],
+        dates: Option<(crate::model::DateSystem, &[crate::Value])>,
     ) -> Option<(u32, u32, bool)> {
         let layout = &self.lookup;
         let cache: &ExternalCache = &self.cache;
@@ -303,7 +316,15 @@ impl ExternalPivot {
                 })
         })?;
         let mut requested = std::collections::HashMap::new();
-        for (field, member) in filters {
+        for (idx, (field, member)) in filters.iter().enumerate() {
+            let date = dates.and_then(|(sys, items)| {
+                let stamp = match items.get(idx)? {
+                    crate::Value::Number(serial) => *serial,
+                    crate::Value::Text(iso) => crate::clipboard_xmlss::iso_to_serial(sys, iso)?.0,
+                    _ => return None,
+                };
+                Some((sys, stamp))
+            });
             let f = layout
                 .rows
                 .fields
@@ -318,7 +339,7 @@ impl ExternalPivot {
                     })
                 })?;
             if requested
-                .insert(*f, self.matching_members(*f, member))
+                .insert(*f, self.matching_members(*f, member, date))
                 .is_some()
             {
                 return None;

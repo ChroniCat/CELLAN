@@ -667,6 +667,9 @@ pub(crate) fn draw_shape_context_menu(
 #[derive(Default)]
 pub(crate) struct ShapeStudioOutput {
     pub changed: bool,
+    pub chose_fill: bool,
+    pub chose_line: bool,
+    pub chose_text_color: bool,
     pub commit_now: bool,
     pub action: Option<ShapeQuickAction>,
     pub close_requested: bool,
@@ -764,6 +767,7 @@ pub(crate) fn draw_shape_studio_panel(
                                             pick("无填充", "No Fill"),
                                         ) {
                                             tb.fill = next_fill;
+                                            out.chose_fill = true;
                                             out.changed = true;
                                             out.commit_now = true;
                                         }
@@ -811,6 +815,7 @@ pub(crate) fn draw_shape_studio_panel(
                                         pick("无轮廓", "No Outline"),
                                     ) {
                                         tb.line = next_line;
+                                        out.chose_line = true;
                                         out.changed = true;
                                         out.commit_now = true;
                                     }
@@ -1220,6 +1225,7 @@ pub(crate) fn draw_shape_studio_panel(
                                         draw_color_palette(ui, Some(tb.color), false, "")
                                     {
                                         tb.color = rgb;
+                                        out.chose_text_color = true;
                                         out.changed = true;
                                         out.commit_now = true;
                                     }

@@ -1,7 +1,7 @@
 //! 单元格富文本：一格里的多段文字，各自 bold/italic/color/size/font。
 //!
 //! 存储用 inlineStr（`<is><r>…</r></is>`）：不必动 sharedStrings 索引，
-//! Excel 能正常读；缺点是 Excel 自己写的 sharedStrings 富文本目前只按纯文本读入。
+//! 读取时兼容工作簿的 inlineStr 与 sharedStrings。
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RichRun {
@@ -15,6 +15,19 @@ pub struct RichRun {
     pub color: Option<[u8; 3]>,
     pub size: Option<f32>,
     pub font: Option<String>,
+}
+
+/// Original OOXML references travel with the literal on moves and undo.
+/// Shared strings may be read before the workbook palette is available.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunSource {
+    pub index: usize,
+    pub text: String,
+    pub theme: Option<u8>,
+    pub indexed: Option<u8>,
+    pub tint: f64,
+    pub bold_off: bool,
+    pub resolved: std::sync::OnceLock<Option<[u8; 3]>>,
 }
 
 impl PartialEq for RichRun {

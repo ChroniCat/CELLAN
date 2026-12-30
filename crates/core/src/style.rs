@@ -428,6 +428,9 @@ fn remove_bucket(map: &mut crate::sort_filter::FxHashMap<u64, StyleBucket>, key:
 #[derive(Debug)]
 struct StyleTableInner {
     styles: Vec<CellStyle>,
+    // Kept across COW forks so a composed operation can detect any failed
+    // allocation before publishing IDs, including from a remap cache.
+    allocation_failures: u64,
     // OOXML cellXfs[0] supplies the display font of implicit cells. Keep the
     // model's style 0 sentinel intact for edits, history and file round trips.
     implicit_display: Option<Box<CellStyle>>,
@@ -456,6 +459,7 @@ impl Default for StyleTableInner {
     fn default() -> Self {
         Self {
             styles: Vec::new(),
+            allocation_failures: 0,
             implicit_display: None,
             ext_index: crate::sort_filter::FxHashMap::default(),
             themes: Vec::new(),
@@ -481,6 +485,7 @@ impl Clone for StyleTableInner {
         }
         Self {
             styles: self.styles.clone(),
+            allocation_failures: self.allocation_failures,
             implicit_display: self.implicit_display.clone(),
             ext_index: self.ext_index.clone(),
             themes: self.themes.clone(),
@@ -857,25 +862,42 @@ impl StyleTable {
         )
     }
 
+    /// Compare before and after a group of style edits, before committing it.
+    pub fn allocation_failures(&self) -> u64 {
+        self.0.allocation_failures
+    }
+
     /// 完整保留扩展元数据（主题色、图案填充、quotePrefix）的样式驻留。
     pub fn intern_with_ext(
+        &mut self,
+        s: CellStyle,
+        theme: crate::style_theme::XfTheme,
+        pattern: Option<crate::style_ext::FillPattern>,
+        quote: bool,
+    ) -> u16 {
+        self.try_intern_with_ext(s, theme, pattern, quote)
+            .unwrap_or(0)
+    }
+
+    pub fn try_intern_with_ext(
         &mut self,
         mut s: CellStyle,
         theme: crate::style_theme::XfTheme,
         pattern: Option<crate::style_ext::FillPattern>,
         quote: bool,
-    ) -> u16 {
+    ) -> Option<u16> {
         if s.fill_pattern.is_some_and(|p| p.kind == 0) {
             s.fill_pattern = None;
         }
         let ek = ext_hash_of(&s, theme, pattern.as_ref(), quote);
         if let Some(id) = Self::lookup_by_hash(&self.0, ek, &s, theme, pattern.as_ref(), quote) {
-            return id;
+            return Some(id);
         }
         let inner = std::sync::Arc::make_mut(&mut self.0);
         // 保留 u16::MAX (65535) 作为流式加载器 AtomicU16 未初始化哨兵，避免 id 回绕污染索引
         if inner.styles.len() >= u16::MAX as usize {
-            return inner.styles.len().saturating_sub(1).min((u16::MAX - 1) as usize) as u16;
+            inner.allocation_failures = inner.allocation_failures.wrapping_add(1);
+            return None;
         }
         let id = inner.styles.len() as u16;
         inner.styles.push(s);
@@ -883,11 +905,16 @@ impl StyleTable {
         inner.patterns.push(pattern);
         inner.quotes.push(quote);
         insert_bucket(&mut inner.ext_index, ek, id);
-        id
+        Some(id)
     }
 
     /// 基于已有样式 ID 派生修改后的新样式：凡未改动的颜色/填充/前导撇号，自动继承原主题色、图案与 quotePrefix。
-    pub fn intern_derived(&mut self, base_id: u16, mut s: CellStyle) -> u16 {
+    pub fn intern_derived(&mut self, base_id: u16, s: CellStyle) -> u16 {
+        self.try_intern_derived(base_id, s).unwrap_or(base_id)
+    }
+
+    /// 完整样式命中仍可复用。表满且无法新建时明确返回 None。
+    pub fn try_intern_derived(&mut self, base_id: u16, mut s: CellStyle) -> Option<u16> {
         let clear_pattern = s.fill_pattern.is_some_and(|p| p.kind == 0);
         if clear_pattern {
             s.fill_pattern = None;
@@ -897,7 +924,7 @@ impl StyleTable {
             && (!clear_pattern
                 || (self.pattern_of(base_id).is_none() && self.theme_of(base_id).fill.is_none()))
         {
-            return base_id;
+            return Some(base_id);
         }
         let mut theme = self.theme_of(base_id);
         if s.color != base.color {
@@ -923,7 +950,7 @@ impl StyleTable {
             None
         };
         let quote = self.quote_of(base_id);
-        self.intern_with_ext(s, theme, pattern, quote)
+        self.try_intern_with_ext(s, theme, pattern, quote)
     }
 
     pub(crate) fn set_implicit_display_font(&mut self, xf: &CellStyle) {

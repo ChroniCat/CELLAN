@@ -5140,8 +5140,8 @@ fn preview_ooxml_zip<R: Read + Seek>(
                 RawVal::Err(e) => crate::model::Value::Error(parse_preview_err_kind(&e)),
             };
             mini_sheet.set(r, c, crate::model::Cell { value, formula: None });
-            if let Some(xf) = xf_opt
-                && let Some(fmt) = xf_formats.get(xf as usize)
+            let xf = xf_opt.unwrap_or(0);
+            if let Some(fmt) = xf_formats.get(xf as usize)
                 && !fmt.is_empty()
                 && !fmt.eq_ignore_ascii_case("General")
             {
@@ -6233,3 +6233,6 @@ mod perf_w3_tests {
         assert_eq!(after[0].snapshot_count, 3);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_799;

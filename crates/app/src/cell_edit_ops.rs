@@ -1307,6 +1307,34 @@ struct StylePlan {
     protect_rows: bool,
 }
 
+fn crossings_fit(
+    ctx: &CellStyleCtx<'_>,
+    si: usize,
+    whole: bool,
+    rows: &[(u32, u32)],
+    cols: &[(u32, u32)],
+    limit: u64,
+) -> bool {
+    if whole {
+        return true;
+    }
+    let sheet = ctx.wb.sheet(si);
+    let count = |ranges: &[(u32, u32)]| ranges.iter()
+        .map(|&(first, last)| u64::from(last - first) + 1).sum::<u64>();
+    count(rows) * sheet.col_styles.len() as u64 + count(cols) * sheet.row_styles.len() as u64 <= limit
+}
+
+fn crossing_limit_message(protected: bool) -> String {
+    if protected {
+        return protected_axis::LIMIT_MESSAGE.into();
+    }
+    crate::i18n::pick(
+        "整行和整列格式交点过多，请分批设置",
+        "Too many row and column style intersections. Apply in smaller groups.",
+    )
+    .into()
+}
+
 impl StylePlan {
     fn finite_cells(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.finite.iter().flat_map(|&(a, b, c, d)| {
@@ -1364,6 +1392,17 @@ impl StylePlan {
         }
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
+        if !crossings_fit(
+            &ctx,
+            si,
+            self.full_sheet,
+            &self.full_rows,
+            &self.full_cols,
+            sheetcore::undo::MAX_DENSE_RECT_KEYS as u64,
+        ) {
+            *ctx.status = crossing_limit_message(sh.protection.as_ref().is_some_and(|p| p.sheet));
+            return false;
+        }
         let Some(p) = sh.protection.as_ref().filter(|p| p.sheet) else {
             return true;
         };
@@ -1428,6 +1467,10 @@ impl StylePlan {
         let wb = host.ctx_mut().wb;
         let mut corrected = false;
         if self.full_sheet || !self.full_cols.is_empty() || !self.full_rows.is_empty() {
+            let before = (!self.full_sheet
+                && (!self.full_rows.is_empty() && !wb.sheet(si).col_styles.is_empty()
+                    || !self.full_cols.is_empty() && !wb.sheet(si).row_styles.is_empty()))
+            .then(|| wb.sheet(si).clone());
             let applied = if let Some(g) = uniform {
                 wb.apply_axis_style_uniform_to_sheet(
                     si,
@@ -1467,6 +1510,17 @@ impl StylePlan {
                 }
             }
             corrected = !intersections.is_empty();
+            if let Some(prior) = before {
+                wb.remap_axis_crossings(
+                    si,
+                    &prior,
+                    &self.full_rows,
+                    &self.full_cols,
+                    self.protected,
+                    false,
+                    f,
+                );
+            }
         }
         if self.finite.is_empty() {
             return corrected;
@@ -1480,6 +1534,50 @@ impl StylePlan {
             wb.apply_disjoint_style_rects_xy(si, &self.finite, f);
         }
         corrected
+    }
+}
+
+/// Save the affected pages only when the operation might exhaust the table.
+/// For a failed remap, restore all pages and the table before history or wire.
+struct StyleBudget {
+    saved: Option<(sheetcore::style::StyleTable, Vec<(usize, sheetcore::Sheet)>)>,
+}
+
+impl StyleBudget {
+    fn capture(
+        wb: &sheetcore::Workbook,
+        sheets: impl IntoIterator<Item = usize>,
+        bound: u64,
+    ) -> Self {
+        let remaining = (u16::MAX as usize).saturating_sub(wb.styles.len());
+        Self {
+            saved: (bound > remaining as u64).then(|| (
+                wb.styles.clone(),
+                sheets.into_iter().map(|si| (si, wb.sheet(si).clone())).collect(),
+            )),
+        }
+    }
+
+    fn verify(self, mut ctx: CellStyleCtx<'_>) -> bool {
+        self.accept(&mut ctx)
+    }
+
+    fn accept(self, ctx: &mut CellStyleCtx<'_>) -> bool {
+        if let Some((styles, sheets)) = self.saved
+            && ctx.wb.styles.allocation_failures() != styles.allocation_failures()
+        {
+            for (si, sheet) in sheets {
+                ctx.wb.sheets[si] = sheet;
+            }
+            ctx.wb.styles = styles;
+            *ctx.status = crate::i18n::pick(
+                "工作簿格式数量已达上限，未更改选区。请先减少不同的格式",
+                "Workbook style limit reached. Reduce the number of distinct styles and try again.",
+            )
+            .into();
+            return false;
+        }
+        true
     }
 }
 
@@ -1501,7 +1599,11 @@ fn apply_axis_style_offline(
     let (before, corrected, focus, recalc) = {
         let ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si).clone();
+        let budget = StyleBudget::capture(ctx.wb, [si], u64::MAX);
         let corrected = plan.apply(host, f, uniform);
+        if !budget.verify(host.ctx_mut()) {
+            return false;
+        }
         let ctx = host.ctx_mut();
         let recalc = if ctx.wb.precision_as_displayed {
             sheetcore::tx::RecalcScope::Full
@@ -1890,10 +1992,13 @@ fn apply_style_cached_dyn(
         let (before_sheet, focus, recalc) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
+            let budget = StyleBudget::capture(ctx.wb, [si], total.min(ctx.wb.styles.len() as u64));
             let mut cache = sheetcore::model::StyleRemapCache::new(&ctx.wb.styles);
             for &rect in &disjoint_rects {
                 ctx.wb.remap_sheet_style_rect_cached(si, rect, &mut cache, &mut f);
             }
+            if !budget.verify(ctx) { return false; }
+            let ctx = host.ctx_mut();
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
                 sheetcore::tx::RecalcScope::Full
@@ -2110,6 +2215,7 @@ fn apply_style_rect_edges_dyn(
                 let (before_sheet, focus, recalc) = {
                     let ctx = host.ctx_mut();
                     let before_sheet = ctx.wb.sheet(si).clone();
+                    let budget = StyleBudget::capture(ctx.wb, [si], total);
                     let mut caches: [Option<sheetcore::model::StyleRemapCache>; 16] =
                         std::array::from_fn(|_| None);
                     for (sub_rect, edges) in owned_bands {
@@ -2124,6 +2230,10 @@ fn apply_style_rect_edges_dyn(
                         ctx.wb
                             .remap_sheet_style_rect_cached(si, sub_rect, cache, &mut apply_band);
                     }
+                    if !budget.verify(ctx) {
+                        return false;
+                    }
+                    let ctx = host.ctx_mut();
                     let focus = (si, ctx.sel.0, ctx.sel.1);
                     let recalc = if ctx.wb.precision_as_displayed {
                         sheetcore::tx::RecalcScope::Full
@@ -2233,6 +2343,11 @@ fn apply_style_rect_edges_grouped(
         let ctx = host.ctx_mut();
         let mut all_deltas = Vec::new();
         let mut wires = Vec::new();
+        let budget = StyleBudget::capture(
+            ctx.wb,
+            sheet_plans.iter().map(|p| p.0),
+            sheet_plans.iter().map(|p| p.1.len() as u64).sum(),
+        );
         for (s, keys, outers, _) in &sheet_plans {
             let before = sheetcore::undo::capture(ctx.wb.sheet(*s), *s, keys);
             let wire = ctx.wb.apply_style_coords_xy(*s, keys, collect_wire, |st, r, c| {
@@ -2254,6 +2369,9 @@ fn apply_style_rect_edges_grouped(
         } else {
             sheetcore::tx::RecalcScope::None
         };
+        if !budget.verify(ctx) {
+            return false;
+        }
         (all_deltas, wires, focus, recalc)
     };
     for (s, wire) in wires {
@@ -2361,6 +2479,11 @@ pub(crate) fn apply_grouped_styles(
     if plans.is_empty() {
         return false;
     }
+    let style_budget = StyleBudget::capture(
+        host.ctx_mut().wb,
+        plans.iter().map(|p| p.sheet),
+        if has_axis { u64::MAX } else { cells as u64 },
+    );
     // One ordered request for all pages. The host verifies the before-state
     // of every changed cell and rejects the whole request upon a conflict.
     if shared {
@@ -2375,6 +2498,9 @@ pub(crate) fn apply_grouped_styles(
                 plan.finite_cells(),
             );
         }
+        if !style_budget.verify(host.ctx_mut()) {
+            return false;
+        }
         return host.submit_room_paste(original, false, false);
     }
     if !has_axis && cells <= sheetcore::undo::COW_BATCH_THRESHOLD as u64 {
@@ -2385,6 +2511,9 @@ pub(crate) fn apply_grouped_styles(
             let before = sheetcore::undo::capture(host.ctx_mut().wb.sheet(si), si, &keys);
             plan.apply(host, f, uniform);
             deltas.extend(sheetcore::undo::finish(before, host.ctx_mut().wb.sheet(si)));
+        }
+        if !style_budget.verify(host.ctx_mut()) {
+            return false;
         }
         if !deltas.is_empty() {
             let ctx = host.ctx_mut();
@@ -2414,6 +2543,9 @@ pub(crate) fn apply_grouped_styles(
     for plan in &plans {
         before.push((plan.sheet, host.ctx_mut().wb.sheet(plan.sheet).clone()));
         corrected |= plan.apply(host, f, uniform);
+    }
+    if !style_budget.verify(host.ctx_mut()) {
+        return false;
     }
     let label = if corrected {
         protected_axis::UNDO_LABEL
@@ -2502,6 +2634,10 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             let ctx = host.ctx_mut();
             let sh = ctx.wb.sheet(si);
             let protected = sh.protection.as_ref().filter(|p| p.sheet);
+            if !crossings_fit(&ctx, si, full_sheet, &full_rows, &full_cols, 200_000) {
+                *ctx.status = crossing_limit_message(protected.is_some());
+                return false;
+            }
             if protected.is_some_and(|p| {
                 ((full_sheet || !full_rows.is_empty())
                     && !p.can(sheetcore::protection::ProtOp::FormatRows))
@@ -2547,7 +2683,8 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                 }
                 let before_sheet = ctx.wb.sheet(si).clone();
                 let preserve_bits = protected.is_some();
-                let applied = ctx.wb.apply_axis_style_xy_to_sheet(
+                let budget = StyleBudget::capture(ctx.wb, [si], u64::MAX);
+                let mut applied = ctx.wb.apply_axis_style_xy_to_sheet(
                     si,
                     full_sheet,
                     &full_cols,
@@ -2573,17 +2710,40 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
                     }
                 }
                 let corrected = !intersections.is_empty();
-                let wire_intersections = if has_net {
-                    intersections.into_wire_styles(&ctx.wb.styles).collect()
-                } else {
-                    Vec::new()
-                };
+                let mut wire_intersections: Vec<_> =
+                    intersections.into_wire_styles(&ctx.wb.styles).collect();
+                if !full_sheet {
+                    let composed = ctx.wb.remap_axis_crossings(
+                        si,
+                        &before_sheet,
+                        &full_rows,
+                        &full_cols,
+                        preserve_bits,
+                        true,
+                        &f,
+                    );
+                    if !composed.is_empty() {
+                        if applied.axis_patch.is_empty() {
+                            applied.sparse_wire.extend(composed);
+                        } else {
+                            if !wire_intersections.is_empty() {
+                                let keys: HashSet<_> =
+                                    composed.iter().map(|p| (p.0, p.1)).collect();
+                                wire_intersections.retain(|p| !keys.contains(&(p.0, p.1)));
+                            }
+                            wire_intersections.extend(composed);
+                        }
+                    }
+                }
                 let focus = (si, ctx.sel.0, ctx.sel.1);
                 let recalc = if ctx.wb.precision_as_displayed {
                     sheetcore::tx::RecalcScope::Full
                 } else {
                     sheetcore::tx::RecalcScope::None
                 };
+                if !budget.verify(ctx) {
+                    return false;
+                }
                 Some((
                     before_sheet,
                     applied.axis_patch,
@@ -2653,7 +2813,12 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
         let (before_sheet, focus, recalc) = {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
+            let budget = StyleBudget::capture(ctx.wb, [si], total);
             ctx.wb.apply_disjoint_style_rects_xy(si, &disjoint, &f);
+            if !budget.verify(ctx) {
+                return false;
+            }
+            let ctx = host.ctx_mut();
             let focus = (si, ctx.sel.0, ctx.sel.1);
             let recalc = if ctx.wb.precision_as_displayed {
                 sheetcore::tx::RecalcScope::Full
@@ -2683,7 +2848,11 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
     let (before_main, wire) = {
         let ctx = host.ctx_mut();
         let before_main = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
+        let budget = StyleBudget::capture(ctx.wb, [si], keys.len() as u64);
         let wire = ctx.wb.apply_style_coords_xy(si, &keys, true, &f);
+        if !budget.verify(ctx) {
+            return false;
+        }
         (before_main, wire)
     };
     if !wire.is_empty() {
@@ -2816,7 +2985,23 @@ fn prepare_merge_preflight(
     true
 }
 
-pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
+pub(crate) enum MergeRequest {
+    Merge,
+    Center,
+    Unmerge,
+}
+
+impl From<bool> for MergeRequest {
+    fn from(on: bool) -> Self {
+        if on { Self::Merge } else { Self::Unmerge }
+    }
+}
+
+pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, request: impl Into<MergeRequest>) {
+    let request = request.into();
+    let on = !matches!(request, MergeRequest::Unmerge);
+    let center = matches!(request, MergeRequest::Center);
+    let generation = *host.ctx_mut().doc_gen;
     if host.edit_blocked() {
         return;
     }
@@ -2924,6 +3109,12 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
             }
             // 普通区域不重算。提交入口按溢出范围判断取消合并是否解除了阻挡。
             *host.ctx_mut().status = "已取消合并".into();
+            if generation != *host.ctx_mut().doc_gen {
+                host.set_repeat_action(RepeatAction::MergeCells {
+                    on: false,
+                    center: false,
+                });
+            }
         } else {
             *host.ctx_mut().status = "所选区域没有合并单元格".into();
         }
@@ -2950,8 +3141,10 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
     if !prepare_merge_preflight(host, si, &[(r1, c1, r2, c2)], "合并单元格") {
         return;
     }
+    let collect_wire = host.should_collect_style_wire();
+    let mut center_wire = Vec::new();
     let merge_res = {
-        let ctx = host.ctx_mut();
+        let mut ctx = host.ctx_mut();
         if ctx
             .wb
             .sheet(si)
@@ -3014,7 +3207,7 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                     anchor_display: shown.clone(),
                     removed: removed_cells,
                     kind: MergeKind::Standard,
-                    center_after_merge: false,
+                    center_after_merge: center,
                     confirmed: false,
                 });
                 *ctx.status = format!(
@@ -3026,25 +3219,20 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
                 let before_merges = ctx.wb.sheet(si).merges.clone();
                 let delta_keys: Vec<(u32, u32)> =
                     removed_cells.iter().map(|(r, c, _)| (*r, *c)).collect();
-                let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &delta_keys);
+                let centered_keys = center.then(|| sheetcore::undo::rect_keys(r1, c1, r2, c2));
+                let deltas = sheetcore::undo::capture(
+                    ctx.wb.sheet(si),
+                    si,
+                    centered_keys.as_deref().unwrap_or(&delta_keys),
+                );
+                if let Some(keys) = centered_keys {
+                    let budget = StyleBudget::capture(ctx.wb, [si], keys.len() as u64);
+                    center_wire = ctx.wb.apply_style_coords_xy(si, &keys, collect_wire, |st, _, _| st.halign = 2);
+                    if !budget.accept(&mut ctx) { return; }
+                }
                 let before_rich =
                     crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &delta_keys);
-                {
-                    let sheet = ctx.wb.sheet_mut(si);
-                    for (r, c, _) in removed_cells.iter() {
-                        sheet.set(
-                            *r,
-                            *c,
-                            sheetcore::model::Cell {
-                                value: sheetcore::model::Value::Empty,
-                                formula: None,
-                            },
-                        );
-                    }
-                    // Merge geometry never changes note or thread ownership. Keeping
-                    // original coordinates also makes unmerge, undo and peers agree.
-                    sheet.merge_range(r1, c1, r2, c2);
-                }
+                ctx.wb.apply_confirmed_merge(si, (r1, c1, r2, c2), &delta_keys);
                 let after_merges = ctx.wb.sheet(si).merges.clone();
                 let deltas = sheetcore::undo::finish(deltas, ctx.wb.sheet(si));
                 let rich_notes =
@@ -3089,12 +3277,14 @@ pub(crate) fn toggle_merge(host: &mut impl CellStyleHost, on: bool) {
         );
     }
     host.sync_local_cell_ops_live(si, &removed_coords);
-    host.queue_or_broadcast_merge(si, (r1, c1, r2, c2), true);
-    {
-        let ctx = host.ctx_mut();
-        ctx.wb.dirty = true;
-        *ctx.status = "已合并选区".into();
+    host.sync_merge_edit(si, (r1, c1, r2, c2), true);
+    if !center_wire.is_empty() {
+        host.sync_style_edits_with_before(si, center_wire);
     }
+    if changed && generation != *host.ctx_mut().doc_gen {
+        host.set_repeat_action(RepeatAction::MergeCells { on: true, center });
+    }
+    *host.ctx_mut().status = "已合并选区".into();
     host.mark_last_edit();
 }
 
@@ -3112,7 +3302,6 @@ pub(crate) fn merge_toggle(host: &mut impl CellStyleHost) {
         })
     };
     toggle_merge(host, !has_merge);
-    host.set_repeat_action(RepeatAction::MergeToggle);
 }
 
 /// 跨越合并（Excel Merge Across）：将选区内的每一可见行分别横向合并为单独的合并单元格（筛选隐藏行原样保留）。
@@ -3363,7 +3552,19 @@ pub(crate) fn resolve_merge_pending(
             if across {
                 merge_across(host);
             } else {
-                toggle_merge(host, true);
+                let center = host
+                    .ctx_mut()
+                    .merge_pending
+                    .as_ref()
+                    .is_some_and(|p| p.center_after_merge);
+                toggle_merge(
+                    host,
+                    if center {
+                        MergeRequest::Center
+                    } else {
+                        MergeRequest::Merge
+                    },
+                );
             }
             host.ctx_mut().merge_pending.is_none()
         }
@@ -3394,8 +3595,13 @@ pub(crate) fn resolve_merge_pending(
 pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
     // Consume the verified dialog choice once, including on preflight failure.
     // A direct ribbon command or F4 cannot reuse a previous confirmation.
-    let confirmed = host.ctx_mut().merge_pending.take()
-        .is_some_and(|p| p.kind == MergeKind::JoinText && p.confirmed);
+    let choice = host
+        .ctx_mut()
+        .merge_pending
+        .take()
+        .filter(|p| p.kind == MergeKind::JoinText && p.confirmed);
+    let confirmed = choice.is_some();
+    let center = choice.is_some_and(|p| p.center_after_merge);
     if host.edit_blocked() {
         return;
     }
@@ -3419,9 +3625,11 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
     if !prepare_merge_preflight(host, si, &[(r1, c1, r2, c2)], "合并内容") {
         return;
     }
+    let collect_wire = host.should_collect_style_wire();
+    let mut center_wire = Vec::new();
     let keys = sheetcore::undo::rect_keys(r1, c1, r2, c2);
     let (before_merges, after_merges, deltas, rich_notes, changed_cells, focus) = {
-        let ctx = host.ctx_mut();
+        let mut ctx = host.ctx_mut();
         let sh = ctx.wb.sheet(si);
         let mut joined = String::new();
         let mut units = 0usize;
@@ -3479,6 +3687,15 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
         let deltas = sheetcore::undo::capture(ctx.wb.sheet(si), si, &keys);
         let before_rich = crate::fill_ops::capture_rich_before_coords(ctx.wb.sheet(si), &keys);
         let mut changed_cells: Vec<(u32, u32)> = Vec::new();
+        if center {
+            let budget = StyleBudget::capture(ctx.wb, [si], keys.len() as u64);
+            center_wire = ctx
+                .wb
+                .apply_style_coords_xy(si, &keys, collect_wire, |st, _, _| st.halign = 2);
+            if !budget.accept(&mut ctx) {
+                return;
+            }
+        }
         {
             let sheet = ctx.wb.sheet_mut(si);
             sheet.unmerge_range(r1, c1, r2, c2);
@@ -3550,6 +3767,9 @@ pub(crate) fn merge_contents(host: &mut impl CellStyleHost) {
             let touched: Vec<(usize, u32, u32)> =
                 changed_cells.iter().map(|&(r, c)| (si, r, c)).collect();
             host.fast_recalc_cells(&touched);
+        }
+        if !center_wire.is_empty() {
+            host.sync_style_edits_with_before(si, center_wire);
         }
         host.set_repeat_action(RepeatAction::MergeContents);
         *host.ctx_mut().status = "已将显示文本拼接到左上角并合并单元格".into();

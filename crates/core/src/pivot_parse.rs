@@ -734,7 +734,30 @@ fn parse_pivot_table_xml(
     let aliases: HashMap<usize, usize> = document.descendants()
         .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "axis")))
         .filter_map(|n| Some((n.unqualified_attr("field")?.parse().ok()?, n.unqualified_attr("groupedField")?.parse().ok()?))).collect();
-    let item_captions = crate::pivot_groups::captioned_axes(&document, &cache.fields);
+    let mut cellan_item_captions: HashMap<usize, Vec<(String, String)>> = HashMap::new();
+    for ic in document
+        .descendants()
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "itemCaption")))
+    {
+        if let (Some(fld), Some(key), Some(cap)) = (
+            ic.unqualified_attr("fld").and_then(|s| s.parse::<usize>().ok()),
+            text_attr(ic, "key"),
+            text_attr(ic, "caption"),
+        ) && !cap.is_empty()
+        {
+            cellan_item_captions
+                .entry(fld)
+                .or_default()
+                .push((key, cap));
+        }
+    }
+    let mut item_captions = crate::pivot_groups::captioned_axes(&document, &cache.fields);
+    item_captions.retain(|field, level| {
+        let crate::pivot::GroupBy::Manual(group) = &level.mode else { return true; };
+        let Some(caps) = cellan_item_captions.get(field) else { return true; };
+        let explicit = caps.iter().map(|(k, v)| (k, v)).collect::<HashMap<_, _>>();
+        !group.iter().all(|(k, v)| explicit.get(k).copied() == Some(v))
+    });
     let axis_group = |fi: usize| cache.groups.get(aliases.get(&fi).unwrap_or(&fi)).or_else(|| item_captions.get(&fi));
     let parse_axis = |ids: &[i32]| {
         let mut axes = Vec::new();
@@ -780,23 +803,7 @@ fn parse_pivot_table_xml(
             }
         }
     }
-    let mut cellan_item_captions: HashMap<usize, Vec<(String, String)>> = HashMap::new();
-    for ic in document
-        .descendants()
-        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "itemCaption")))
-    {
-        if let (Some(fld), Some(key), Some(cap)) = (
-            ic.unqualified_attr("fld").and_then(|s| s.parse::<usize>().ok()),
-            text_attr(ic, "key"),
-            text_attr(ic, "caption"),
-        ) && !cap.is_empty()
-        {
-            cellan_item_captions
-                .entry(fld)
-                .or_default()
-                .push((key, cap));
-        }
-    }
+
     for (&idx, ext) in row_axis_ids.iter().zip(&mut row_ext).chain(col_axis_ids.iter().zip(&mut col_ext)) {
         let Some(pf) = native_fields.get(idx) else { continue };
         if let Some(cap) = text_attr(*pf, "name").filter(|s| !s.is_empty()) {
@@ -2428,3 +2435,6 @@ mod tests {
         crate::xlsx::save(&path_after_del, &reopened).expect("删除透视表源表后工作簿保存不得失败");
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;
