@@ -1,5 +1,5 @@
 #![cfg(test)]
-use crate::{SheetApp, i18n, test_env::TestEnv, theme};
+use crate::{SheetApp, test_env::TestEnv, theme};
 use eframe::egui::{self, Pos2, Rect, Vec2};
 struct Harness {
     ctx: egui::Context,
@@ -9,7 +9,6 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        i18n::set_current_lang(i18n::AppLang::ZhCn);
         theme::set_current_theme(theme::AppTheme::Light);
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
@@ -39,8 +38,17 @@ impl Harness {
 #[test]
 fn m5p2c_1214_status_and_ribbon_keep_viewport_on_current_cell() {
     let env = TestEnv::new("ocr-cyc08");
+    let _lang = env.chinese_controls();
     env.sc("SC_AUTO_SHARE", "0");
-    for mode in ["view", "view_ribbon", "view_mixed"] {
+    for (mode, manual) in [
+        ("view", false),
+        ("view_ribbon", false),
+        ("view_mixed", false),
+        ("view_status", false),
+        ("view_ribbon", true),
+        ("view_mixed", true),
+        ("view_status", true),
+    ] {
         use crate::test_env::FixtureSheets as _;
         let mut h = Harness::new();
         let ctx = h.ctx.clone();
@@ -59,6 +67,13 @@ fn m5p2c_1214_status_and_ribbon_keep_viewport_on_current_cell() {
                     formula: None,
                 },
             );
+        }
+        if manual {
+            if mode == "view_status" {
+                h.app.wb.fixture_sheet_mut(0).page.col_breaks = vec![3];
+            } else {
+                h.app.wb.fixture_sheet_mut(0).page.row_breaks = vec![35];
+            }
         }
         let mut t = 0.;
         let mut step = |h: &mut Harness, events| {
@@ -93,19 +108,21 @@ fn m5p2c_1214_status_and_ribbon_keep_viewport_on_current_cell() {
         } else {
             "分页预览"
         };
-        let pos = out
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.label() == Some(dst))
-            .filter_map(|(_, n)| n.bounds())
-            .filter(|b| b.y0 > 690.)
-            .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
-            .next()
-            .unwrap();
+        let position = |out: &egui::FullOutput, dst: &str| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some(dst))
+                .filter_map(|(_, n)| n.bounds())
+                .filter(|b| b.y0 > 690.)
+                .map(|b| egui::pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                .next()
+                .unwrap()
+        };
+        let pos = position(&out, dst);
         let prev = h.app.doc.view.scroll.y;
         if mode == "view_ribbon" {
             h.app.ribbon_action("PageBreakPreview", &ctx);
@@ -117,11 +134,23 @@ fn m5p2c_1214_status_and_ribbon_keep_viewport_on_current_cell() {
             let _ = step(&mut h, vec![]);
             assert_eq!(h.app.doc.view.view_mode, 2);
             assert!(h.app.doc.view.show_pages);
-            h.app.ribbon_action("NormalView", &ctx);
+            if mode == "view_status" {
+                let out = step(&mut h, vec![]);
+                click(&mut step, &mut h, position(&out, "普通"));
+            } else {
+                h.app.ribbon_action("NormalView", &ctx);
+            }
             let _ = step(&mut h, vec![]);
         }
         assert_eq!(h.app.doc.view.view_mode, 0);
-        assert!(!h.app.doc.view.show_pages);
+        if manual {
+            assert!(
+                h.app.doc.view.show_pages,
+                "{mode}: manual breaks are draggable"
+            );
+        } else {
+            assert!(!h.app.doc.view.show_pages);
+        }
         assert_eq!(h.app.sel, (499, 4));
         if mode == "view" {
             assert!(

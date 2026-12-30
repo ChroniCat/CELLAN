@@ -7305,6 +7305,10 @@ pub fn draw_floating_toast(
 
 const TOAST_ACTION_RECT: &str = "ui_kit_toast_action_rect";
 
+pub(crate) fn clear_toast_action_hit(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Option<Rect>>(egui::Id::new(TOAST_ACTION_RECT)));
+}
+
 /// 带可选操作按钮的悬浮通知，返回（是否仍可见，按钮是否被点击）。长文案最多折三行。
 pub(crate) fn draw_floating_toast_with_action(
     ctx: &egui::Context,

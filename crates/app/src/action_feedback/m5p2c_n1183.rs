@@ -1,5 +1,5 @@
 #![cfg(test)]
-use crate::{SheetApp, i18n, test_env::TestEnv, theme};
+use crate::{SheetApp, test_env::TestEnv, theme};
 use eframe::egui::{self, Pos2, Rect, Vec2};
 struct Harness {
     ctx: egui::Context,
@@ -9,7 +9,6 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        i18n::set_current_lang(i18n::AppLang::ZhCn);
         theme::set_current_theme(theme::AppTheme::Light);
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
@@ -39,6 +38,7 @@ impl Harness {
 #[test]
 fn m5p2c_1183_formula_bar_and_grid_replace_selected_text_on_alt_enter() {
     let env = TestEnv::new("alt-enter-selection");
+    let _lang = env.chinese_controls();
     let ctrl = egui::Modifiers {
         command: true,
         ctrl: true,
@@ -168,36 +168,45 @@ fn m5p2c_1183_formula_bar_and_grid_replace_selected_text_on_alt_enter() {
         assert_eq!(edit.caret, 2);
         assert_eq!(edit.text_selection, None);
         {
-        let runs = edit.rich.borrow();
-        let runs = runs.as_ref().unwrap();
-        assert_eq!(
-            runs.iter().map(|r| r.text.as_str()).collect::<String>(),
-            edit.buf
-        );
-        assert!(runs.first().unwrap().bold);
-        assert!(runs.last().unwrap().italic);
+            let runs = edit.rich.borrow();
+            let runs = runs.as_ref().unwrap();
+            assert_eq!(
+                runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+                edit.buf
+            );
+            assert!(runs.first().unwrap().bold);
+            assert!(runs.last().unwrap().italic);
         }
-        let _ = h.run(2.5, vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            modifiers: egui::Modifiers::NONE,
-            pressed: true,
-            repeat: false,
-        }]);
+        let _ = h.run(
+            2.5,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                modifiers: egui::Modifiers::NONE,
+                pressed: true,
+                repeat: false,
+            }],
+        );
         let _ = h.run(2.6, vec![]);
         assert!(h.app.editing.is_none());
-        let file=env.path(&format!("inline-{}.xlsx",selection.0));
-        sheetcore::xlsx::save_atomic(&file,&h.app.wb).unwrap();
-        let reopened=sheetcore::xlsx::load(&file).unwrap();
-        assert_eq!(reopened.sheet(0).value(0,0),sheetcore::Value::text("甲\n乙"));
-        let kept=&reopened.sheet(0).rich[&(0,0)];
+        let file = env.path(&format!("inline-{}.xlsx", selection.0));
+        sheetcore::xlsx::save_atomic(&file, &h.app.wb).unwrap();
+        let reopened = sheetcore::xlsx::load(&file).unwrap();
+        assert_eq!(
+            reopened.sheet(0).value(0, 0),
+            sheetcore::Value::text("甲\n乙")
+        );
+        let kept = &reopened.sheet(0).rich[&(0, 0)];
         assert!(kept.first().unwrap().bold && kept.last().unwrap().italic);
-        if selection.0==3 {
-            env.retain_xlsx("n1183-alt-enter",&file);
+        if selection.0 == 3 {
+            env.retain_xlsx("n1183-alt-enter", &file);
         }
         h.app.do_undo(false);
-        assert_eq!(h.app.wb.sheet(0).value(0,0),sheetcore::Value::Empty);
+        assert_eq!(h.app.wb.sheet(0).value(0, 0), sheetcore::Value::Empty);
         h.app.do_undo(true);
-        assert_eq!(h.app.wb.sheet(0).value(0,0),sheetcore::Value::text("甲\n乙"));
+        assert_eq!(
+            h.app.wb.sheet(0).value(0, 0),
+            sheetcore::Value::text("甲\n乙")
+        );
     }
 }
