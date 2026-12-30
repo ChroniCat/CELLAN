@@ -419,7 +419,9 @@ pub(crate) fn parse_item_formula(expr: &str, find: &FindItem<'_>) -> Option<Calc
                 if trimmed.is_empty() {
                     continue;
                 }
-                if chars.get(i) == Some(&'[') || find(None, trimmed).is_some() {
+                // Only quoted names or Field[Item] disambiguate a numeric member from a literal.
+                // Do not probe find() for literals: binding a reference has side effects.
+                if chars.get(i) == Some(&'[') {
                     toks.push(Tok::Ident(None, trimmed.to_owned()));
                 } else if let Ok(n) = trimmed.parse::<f64>()
                     && n.is_finite()

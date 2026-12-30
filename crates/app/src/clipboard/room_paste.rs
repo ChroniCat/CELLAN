@@ -25,6 +25,7 @@ pub(crate) struct QueuedPaste {
     doc: u64,
     clipboard_generation: u64,
     preserve_clipboard: bool,
+    trimmed_cells: Option<usize>,
     bindings: Option<Box<PasteBindings>>,
     patch: Arc<RoomTxPatch>,
     coord: crate::cell_shift::OutboxCoord,
@@ -237,6 +238,21 @@ impl SheetApp {
         true
     }
 
+    pub(crate) fn mark_last_queued_trim(&mut self, count: usize) {
+        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.back_mut()
+            && q.doc == self.doc_uid && q.phase == CellShiftPhase::Forward
+            && matches!(&*q.patch, RoomTxPatch::ConditionalPaste(p) if p.rich_edit)
+        {
+            q.trimmed_cells = Some(count);
+        }
+    }
+
+    pub(crate) fn queued_trim_count(&self, id: u64, phase: CellShiftPhase) -> Option<usize> {
+        self.doc.collab.shift_intro.conditional_queue.front()
+            .filter(|q| q.id == id && q.doc == self.doc_uid && q.phase == phase)
+            .and_then(|q| q.trimmed_cells)
+    }
+
     pub(crate) fn mark_last_queued_paste_preserve_clipboard(&mut self) {
         if let Some(job) = self.doc.collab.shift_intro.conditional_queue.back_mut() {
             job.preserve_clipboard = true;
@@ -255,6 +271,10 @@ impl SheetApp {
         };
         if !net.supports_conditional_paste() {
             self.status = "协作主持人版本较旧，请升级后重试".into();
+            return false;
+        }
+        if patch.needs_conditional_axis_styles() && !net.supports_conditional_axis_styles() {
+            self.status = "协作成员版本较旧，无法同时清除行列默认格式，已取消整笔编辑".into();
             return false;
         }
         if patch.needs_dynamic_array_sync() && !net.supports_dynamic_array_tx() {
@@ -305,6 +325,7 @@ impl SheetApp {
             doc: self.doc_uid,
             clipboard_generation: self.clipboard.clip_generation,
             preserve_clipboard: false,
+            trimmed_cells: None,
             bindings: None,
             patch,
             coord,

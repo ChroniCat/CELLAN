@@ -317,6 +317,20 @@ impl crate::Workbook {
         self.refresh_table_filter_rows_unchecked(sheet);
     }
 
+    /// Table growth can only add filtered rows. Retain the pre-growth mask
+    /// even for a row hidden simultaneously by a separate advanced list.
+    pub fn merge_table_filter_rows(&mut self, sheet: usize, prior: &HiddenIndices) -> bool {
+        let filtered = self.filtered_rows_for_sheet(sheet);
+        let combined = HiddenIndices::from_intervals(
+            prior.intervals().iter().chain(filtered.intervals()).copied(),
+        );
+        let Some(sh) = self.sheets.get_mut(sheet) else { return false };
+        if sh.hidden_rows == combined { return false; }
+        sh.hidden_rows = combined;
+        sh.filter_dirty = true;
+        true
+    }
+
     pub(crate) fn refresh_table_filter_rows_unchecked(&mut self, sheet: usize) {
         let needs_refresh = self.sheets.get(sheet).is_some_and(|sh| {
             sh.tables.iter().any(|t| {
@@ -516,6 +530,31 @@ impl crate::Workbook {
 
     /// Apply a remote or rollback `SheetMetaKind::TableFilter` payload and recompute
     /// `hidden_rows` across all active worksheet and table filters.
+    pub fn apply_table_filter_with_visibility(
+        &mut self,
+        sheet: usize,
+        name: &str,
+        range: Rect,
+        after: Option<&OverlayFilter>,
+        visibility: Option<Box<crate::sync::TableFilterVisibility>>,
+    ) -> Option<bool> {
+        // Once there is no explicit mask, derive rows from live data and all
+        // current table filters, including independent edits made on other tables.
+        let Some(v) = visibility.filter(|v| v.after_adv) else {
+            return self.apply_table_filter_wire(sheet, name, range, after);
+        };
+        let sh = self.sheets.get_mut(sheet)?;
+        if !sh.set_table_filter(name, range, after.map(OverlayFilter::to_filter)) {
+            return None;
+        }
+        sh.bump_display_style_revision();
+        let rows = HiddenIndices::from_intervals(v.after_rows);
+        let changed = sh.hidden_rows != rows;
+        sh.in_place_advanced_filter = v.after_adv;
+        sh.hidden_rows = rows;
+        Some(changed)
+    }
+
     pub fn apply_table_filter_wire(
         &mut self,
         sheet: usize,
@@ -624,6 +663,17 @@ impl crate::Workbook {
     /// Local rollback for a failed table filter send before recording history.
     /// Restores the prior `sh.filter_dirty` state so failed sends on a clean sheet never
     /// poison delegated save coverage. Returns `visibility_changed`.
+    pub fn restore_table_filter_with_visibility(
+        &mut self, sheet: usize, name: &str, range: Rect,
+        before: Option<Filter>, before_hidden: HiddenIndices,
+        before_filter_dirty: bool, was_adv: bool,
+    ) {
+        self.restore_table_filter(sheet, name, range, before, before_hidden, before_filter_dirty);
+        if let Some(sh) = self.sheets.get_mut(sheet) {
+            sh.in_place_advanced_filter = was_adv;
+        }
+    }
+
     pub fn restore_table_filter(
         &mut self,
         sheet: usize,
@@ -756,7 +806,7 @@ impl crate::Workbook {
                 let expanded = self.expanded_ordinary_autofilter_range(sheet, f.range);
                 (f.range, expanded)
             });
-        let mut filter_changed = false;
+        let mut filter_changed = self.sheets[sheet].in_place_advanced_filter;
         if let Some((old_range, expanded)) = expanded_ord
             && expanded != old_range
         {
@@ -774,7 +824,7 @@ impl crate::Workbook {
         let sh = self.sheets.get_mut(sheet)?;
         sh.in_place_advanced_filter = false;
         let vis_changed = sh.hidden_rows != new_hidden;
-        if vis_changed {
+        if vis_changed || filter_changed {
             sh.hidden_rows = new_hidden;
             sh.filter_dirty = true;
             sh.bump_display_style_revision();

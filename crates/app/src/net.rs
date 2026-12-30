@@ -112,6 +112,10 @@ pub(crate) const UNCONFIRMED_TAKEOVER: &str =
     "无法确认新主持人已同步本地修改，已保留当前工作簿。请先另存副本，再加入新主持人的会话。";
 pub(crate) const UNCONFIRMED_NATIVE_SOURCE: &str =
     "无法核对单元格图片与本地原件，已保留当前工作簿。请确认双方使用同一版工作簿后重试。";
+pub(crate) const UNCONFIRMED_PIVOT_ORDER: &str =
+    "旧版主持人不能同步离线透视表插页。已保留本地工作簿和原有修改，请另存副本或升级主持人后重新加入。";
+pub(crate) const UNCONFIRMED_EXTERNAL_PIVOT: &str =
+    "此共享工作簿包含外部数据透视表。请先打开同一版本的原文件，再加入共享。已保留本地内容。";
 pub(crate) const UNCONFIRMED_FILTER_TIME: &str =
     "主持人无法完整同步时分秒筛选，已保留当前工作簿，请对方升级后再加入。";
 pub(crate) const UNCONFIRMED_EXTENDED_LAYOUT: &str =
@@ -5449,6 +5453,7 @@ pub struct Net {
     conditional_paste_cap: Arc<AtomicBool>,
     table_image_sync_cap: Arc<AtomicBool>,
     pivot_sync_cap: Arc<AtomicBool>,
+    style_wire_cap: Arc<std::sync::atomic::AtomicU16>,
     axis_wire_cap: Arc<std::sync::atomic::AtomicU16>,
     row_height_auto_cap: Arc<AtomicBool>,
     chart_filter_sync_cap: Arc<AtomicBool>,
@@ -11079,6 +11084,22 @@ impl Net {
                 })
         }
     }
+    pub(crate) fn supports_conditional_axis_styles(&self) -> bool {
+        if self.hosting {
+            self.shift_host.as_ref().is_some_and(|host| {
+                lock_unpoison(&host.roster).all_peers_have_cap(|c| c.supports_conditional_axis_styles())
+            })
+        } else {
+            self.supports_conditional_paste()
+                && self.style_wire_cap.load(Ordering::Acquire) >= sheetcore::sync::CONDITIONAL_AXIS_STYLES_VERSION
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_style_wire_for_test(&self, version: u16) {
+        self.style_wire_cap.store(version, Ordering::Release);
+    }
+
     pub(crate) fn supports_axis_version(&self, required: u16) -> bool {
         if required == 0 { return true; }
         if required > sheetcore::sync::AXIS_STRUCTURAL_VERSION { return false; }
@@ -12911,7 +12932,19 @@ impl Net {
         let revision = lock_unpoison(&host.structs).len();
         let roster = lock_unpoison(&host.roster);
         let timed = kind.as_ref().is_some_and(|k| k.needs_filter_time());
-        let blocked = accepted && timed && !roster.supports_filter_time();
+        // Builds predating the optional visibility payload ignore it. Publish the
+        // existing Gen 6 sheet-mask frame under the same room order and watermark.
+        let companion = kind.as_ref().and_then(|k| match k {
+            sheetcore::sync::SheetMetaKind::TableFilter { visibility: Some(v), .. }
+                if v.after_adv => Some(sheetcore::sync::SheetMetaKind::SheetFilter {
+                    before: None, after: None, before_hidden: None,
+                    after_hidden: Some(v.after_rows.clone()), after_adv: Some(true),
+                }),
+            _ => None,
+        });
+        let blocked = (accepted && timed && !roster.supports_filter_time())
+            || (companion.is_some()
+                && !roster.all_peers_have_cap(|c| c.supports_sheet_filter_sync()));
         if let Some((site, conn, expected_rev)) = author {
             if !roster.peer_has_cap(site, conn, |c| c.supports_table_filter_bundle()) {
                 return false;
@@ -12930,6 +12963,10 @@ impl Net {
                 let Some(kind) = kind else { return false };
                 let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
                 let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(msg)));
+                if let Some(kind) = companion {
+                    let msg = Msg::SheetMetaOp { site: 0, sheet, ts: 0, kind };
+                    let _ = self.cmd.send(Cmd::Deliver(vec![peer.clone()], RoomChange::Message(msg)));
+                }
                 settle_refused_edit(&self.cmd, &host.roster, &host.wm, revision, site, &peer);
                 return false;
             }
@@ -12949,7 +12986,13 @@ impl Net {
         let seq = lock_unpoison(&host.wm).bump();
         if !peers.is_empty() {
             let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind };
-            let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+            if let Some(kind) = companion {
+                let _ = self.cmd.send(Cmd::Deliver(peers.clone(), RoomChange::Message(msg)));
+                let msg = Msg::SheetMetaOp { site, sheet, ts: 0, kind };
+                let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+            } else {
+                let _ = self.cmd.send(Cmd::Deliver(peers, RoomChange::Message(msg)));
+            }
         }
         emit_room_watermark(&self.cmd, &host.roster, seq, revision);
         true
@@ -18700,6 +18743,7 @@ fn host_initialized(
         conditional_paste_cap: Arc::new(AtomicBool::new(true)),
         table_image_sync_cap: Arc::new(AtomicBool::new(true)),
         pivot_sync_cap: Arc::new(AtomicBool::new(true)),
+        style_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::STYLE_WIRE_VERSION)),
         axis_wire_cap: Arc::new(std::sync::atomic::AtomicU16::new(sheetcore::sync::AXIS_STRUCTURAL_VERSION)),
         row_height_auto_cap: Arc::new(AtomicBool::new(true)),
         chart_filter_sync_cap: Arc::new(AtomicBool::new(true)),
@@ -19312,6 +19356,17 @@ fn join_session(
         expected_session,
         lock_path,
         PREAUTH_TIMEOUT,
+        #[cfg(test)]
+        sheetcore::sync::STYLE_WIRE_VERSION,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn join_style_v1_for_test(
+    site: u32, name: String, doc: String, addr: &str, password: String,
+) -> std::io::Result<Net> {
+    join_session_with_preauth_timeout(
+        site, name, doc, addr, password, false, String::new(), None, None, PREAUTH_TIMEOUT, 1,
     )
 }
 
@@ -19327,7 +19382,10 @@ fn join_session_with_preauth_timeout(
     expected_session: Option<String>,
     lock_path: Option<std::path::PathBuf>,
     preauth_timeout: Duration,
+    #[cfg(test)] style_wire_offer: u16,
 ) -> std::io::Result<Net> {
+    #[cfg(not(test))]
+    let style_wire_offer = sheetcore::sync::STYLE_WIRE_VERSION;
     crate::recalc_sched::ensure_worker_heap_collect_hook();
     if site == 0 {
         return Err(std::io::Error::new(
@@ -19368,6 +19426,8 @@ fn join_session_with_preauth_timeout(
     let pivot_sync_cap = Arc::new(AtomicBool::new(false));
     let pivot_sync_cap_reader = pivot_sync_cap.clone();
     let validation_sync_cap = Arc::new(AtomicBool::new(false));
+    let style_wire_cap = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let style_wire_cap_reader = style_wire_cap.clone();
     let axis_wire_cap = Arc::new(std::sync::atomic::AtomicU16::new(0));
     let axis_wire_cap_reader = axis_wire_cap.clone();
     let row_height_auto_cap = Arc::new(AtomicBool::new(false));
@@ -20166,7 +20226,7 @@ fn join_session_with_preauth_timeout(
                                 auth: client_auth.clone(),
                                 protocol_gen: sheetcore::sync::PROTOCOL_GEN_CURRENT,
                                 min_protocol_gen: sheetcore::sync::PROTOCOL_GEN_MIN_SUPPORTED,
-                                style_wire_version: sheetcore::sync::STYLE_WIRE_VERSION,
+                                style_wire_version: style_wire_offer,
                                 axis_structural_version: sheetcore::sync::AXIS_STRUCTURAL_VERSION,
                                 row_height_wire_version: sheetcore::sync::ROW_HEIGHT_WIRE_VERSION,
                                 chart_filter_version: sheetcore::sync::CHART_FILTER_WIRE_VERSION,
@@ -20397,6 +20457,7 @@ fn join_session_with_preauth_timeout(
                             conditional_paste_cap_reader.store(caps.conditional_paste, Ordering::Release);
                             table_image_sync_cap_reader.store(caps.table_image_sync, Ordering::Release);
                             pivot_sync_cap_reader.store(caps.pivot_sync, Ordering::Release);
+                            style_wire_cap_reader.store(caps.style_wire_version, Ordering::Release);
                             axis_wire_cap_reader.store(caps.axis_structural_version, Ordering::Release);
                             row_height_auto_cap_reader.store(caps.supports_auto_row_heights(), Ordering::Release);
                             chart_filter_sync_cap_reader.store(caps.supports_chart_filter_sync(), Ordering::Release);
@@ -20679,6 +20740,10 @@ fn join_session_with_preauth_timeout(
                                 }
                                 if !overlay.wire_valid() || (!filter_time && overlay.has_filter_time()) {
                                     eprintln!("[net] rejected invalid CellShiftOverlay from host (seq={seq})");
+                                    let _ = evt_tx.send(NetEvent::Denied(
+                                        "主持人的共享快照不完整或超过限制，已停止加入以保留本地内容。请检查批注、图形及共享设置。".into(),
+                                    ));
+                                    denied = true;
                                     break;
                                 }
                                 shift_overlay=Vec::new();
@@ -20705,6 +20770,9 @@ fn join_session_with_preauth_timeout(
                             reject_pending_room_tx(&evt_tx, &room_tx_pending_reader, id, phase, reason);
                         }
                         Msg::RoomTxCommitted { site, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_conditional_axis_styles()
+                                && style_wire_cap_reader.load(Ordering::Acquire) < sheetcore::sync::CONDITIONAL_AXIS_STYLES_VERSION
+                            { break; }
                             if patch.required_axis_version() > axis_wire_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
@@ -20733,6 +20801,9 @@ fn join_session_with_preauth_timeout(
                             }
                         }
                         Msg::RoomTxReceipt { site: author, id, phase, first_ts, seq, patch } => {
+                            if patch.needs_conditional_axis_styles()
+                                && style_wire_cap_reader.load(Ordering::Acquire) < sheetcore::sync::CONDITIONAL_AXIS_STYLES_VERSION
+                            { break; }
                             if patch.required_axis_version() > axis_wire_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_chart_filter_sync() && !chart_filter_sync_cap_reader.load(Ordering::Acquire) { break; }
                             if patch.needs_cell_float() && !cell_float_cap_reader.load(Ordering::Acquire) { break; }
@@ -21605,7 +21676,7 @@ fn join_session_with_preauth_timeout(
         structural_ack,
         palette_styles_cap,
         thread_changes_cap,
-        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, axis_wire_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
+        cell_shift_cap, room_tx_cap, full_tx_overlay_cap, conditional_paste_cap, table_image_sync_cap, pivot_sync_cap, validation_sync_cap, style_wire_cap, axis_wire_cap, row_height_auto_cap, chart_filter_sync_cap, cell_float_cap, table_filter_cap, media_channel_cap, protocol_negotiation, protocol_upgrade_notice, shift_host: None, shift_pending, room_tx_pending, force_full,
         connection_generation,
         handle_id: NEXT_NET_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
         write_deny_count,
@@ -31499,6 +31570,7 @@ mod ocr_net_transport_tests {
             None,
             None,
             Duration::from_millis(200),
+            sheetcore::sync::STYLE_WIRE_VERSION,
         )
         .unwrap();
         assert!(

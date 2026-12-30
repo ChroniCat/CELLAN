@@ -139,18 +139,10 @@ pub fn chart_from_selection(
     title: &str,
     kind: ChartKind,
 ) -> Chart {
-    let (r1, c1, mut r2, mut c2) = rect;
-    if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 100_000 {
-        if let Some((_, _, ur2, uc2)) = sheet.used_bounds() {
-            r2 = r2.min(ur2.max(r1));
-            c2 = c2.min(uc2.max(c1));
-        } else {
-            r2 = r1;
-            c2 = c1;
-        }
+    if !crate::chart_engine::chart_selection_supported(rect, false) {
+        return Chart { kind, ..Chart::default() };
     }
-    c2 = c2.min(c1.saturating_add(255));
-    r2 = r2.min(r1.saturating_add(50_000));
+    let (r1, c1, r2, c2) = rect;
     let escaped_sheet = sheet_name.replace('\'', "''");
     let mut series = Vec::new();
     for c in (c1 + 1)..=c2 {
@@ -803,6 +795,7 @@ fn cellan_ext_xml(ch: &Chart) -> String {
         || ch.analytics.show_pareto_line
         || ch.analytics.hist_bins.is_some()
         || !ch.analytics.waterfall_totals.is_empty()
+        || !ch.analytics.waterfall_deltas.is_empty()
         || ch.analytics.show_center_kpi
         || !ch.analytics.center_kpi_title.is_empty()
         || !ch.style.rounded_bars
@@ -868,6 +861,10 @@ fn cellan_ext_xml(ch: &Chart) -> String {
             " centerKpiTitle=\"{}\"",
             crate::xml_text::attr(&ch.analytics.center_kpi_title)
         ));
+    }
+    if !ch.analytics.waterfall_deltas.is_empty() {
+        let encoded = crate::charts::encode_hidden_categories_attr(&ch.analytics.waterfall_deltas);
+        meta.push_str(&format!(" wfDeltas=\"{encoded}\""));
     }
     if !ch.analytics.waterfall_totals.is_empty() {
         let joined: Vec<String> = ch
@@ -2108,7 +2105,7 @@ fn resolve_live_areas<'a>(
             .find(|s| s.name.eq_ignore_ascii_case(target_name))?;
         let count = (rect.2 - rect.0 + 1) as u64 * (rect.3 - rect.1 + 1) as u64;
         total_cells = total_cells.checked_add(count)?;
-        if total_cells > 200_000 {
+        if total_cells > crate::charts::MAX_SERIES_POINTS as u64 {
             return None;
         }
         out.push((sheet, rect));
@@ -2123,7 +2120,7 @@ pub fn refresh_series_from_refs(
     sheet_name: &str,
     ch: &mut Chart,
 ) -> Result<()> {
-    let vis_only = ch.style.plot_vis_only;
+    let vis_only = false; // Apply the common source mask to all dimensions below.
     // Refresh dynamic chart/axis titles first (even for PivotCharts).
     let read_title_ref = |r: &str| -> Option<String> {
         let areas = resolve_live_areas(wb, sheet_name, r)?;
@@ -2325,6 +2322,7 @@ pub fn refresh_series_from_refs(
                 ));
             }
         }
+        crate::charts::align_source_cache(se, &wb.sheets, sheet_name, ch.style.plot_vis_only);
     }
     if let Some(err) = first_err {
         return Err(err);
@@ -2691,6 +2689,14 @@ fn apply_byte_edits(xml: &str, mut edits: Vec<(std::ops::Range<usize>, String)>)
     }
     out.push_str(&xml[pos..]);
     out
+}
+
+fn aligned_cache<T>((total, points): (usize, Vec<(usize, T)>), omitted: &[usize]) -> (usize, Vec<(usize, T)>) {
+    if omitted.is_empty() { return (total, points); }
+    let kept = points.into_iter().filter_map(|(idx, v)| {
+        omitted.binary_search(&idx).err().map(|before| (idx - before, v))
+    }).collect();
+    (total - omitted.partition_point(|&i| i < total), kept)
 }
 
 fn live_str_cache_points(
@@ -3074,7 +3080,27 @@ fn series_refs_xml_inner<'a>(
         if let Some(new) = new_opt.as_deref() {
             collect_text_token_edits(xml, f_node, new, edits)?;
         }
-        let want_cache_sync = (formula_changed && strip_or_refresh_patched_caches)
+        let mut omitted = Vec::new();
+        let mut linked_dimension_changed = false;
+        if visible_only && matches!(field, "xVal" | "yVal" | "bubbleSize" | "cat" | "val")
+            && let Some((wb, own)) = live_wb
+            && let Some(ser) = ref_node.parent_element().and_then(|f| f.parent_element())
+        {
+            // Also refresh siblings when the *last* hidden row becomes visible.
+            // At that point the workbook has no hidden rows to signal a prior omission.
+            let mut refs = [String::new(), String::new(), String::new()];
+            for dim in ser.children().filter(|n| n.is_element()) {
+                let label = dim.tag_name().name();
+                let slot = match label { "yVal" | "val" => 0, "xVal" | "cat" => 1, "bubbleSize" => 2, _ => continue };
+                if let Some(f) = dim.descendants().find(|n| tag(*n, "f")).and_then(|n| n.text()) {
+                    refs[slot] = target(index, label, 0, f).map(|v| v.into_owned()).unwrap_or_else(|| f.to_owned());
+                    linked_dimension_changed |= (strip_or_refresh_patched_caches && refs[slot] != f)
+                        || (refresh_linked_caches && formula_hits_edited_sheet(&refs[slot], own, edited_sheets));
+                }
+            }
+            omitted = crate::charts::hidden_source_indices(&wb.sheets, own, [&refs[0], &refs[1], &refs[2]]).1;
+        }
+        let want_cache_sync = linked_dimension_changed || (formula_changed && strip_or_refresh_patched_caches)
             || (refresh_linked_caches
                 && live_wb.is_some_and(|(_, own)| {
                     formula_hits_edited_sheet(effective_formula, own, edited_sheets)
@@ -3109,7 +3135,7 @@ fn series_refs_xml_inner<'a>(
                 }
             }
             ("strRef", Some((wb, own))) => {
-                if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only) {
+                if let Some((total, pts)) = live_str_cache_points(wb, own, effective_formula, visible_only && omitted.is_empty()).map(|cache| aligned_cache(cache, &omitted)) {
                     if !existing_str_cache_matches(cache, ns, total, &pts) {
                         edits.push((cache.range(), build_str_cache_xml(pfx, total, &pts)));
                     }
@@ -3118,7 +3144,7 @@ fn series_refs_xml_inner<'a>(
                 }
             }
             ("numRef", Some((wb, own))) => {
-                if let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula, visible_only) {
+                if let Some((total, pts)) = live_num_cache_points(wb, own, effective_formula, visible_only && omitted.is_empty()).map(|cache| aligned_cache(cache, &omitted)) {
                     if !existing_num_cache_matches(cache, ns, total, &pts) {
                         let fmt_code = cache
                             .children()
@@ -3776,6 +3802,9 @@ fn differs_only_in_local_title(old: &mut Chart, chart: &Chart) -> bool {
     old.uid = chart.uid;
     old.title.clone_from(&chart.title);
     for (src, live) in old.series.iter_mut().zip(&chart.series) {
+        // Worksheet visibility is derived at load time. There is no matching
+        // field in the native XML and it cannot turn a title edit into a rebuild.
+        src.source_hidden.clone_from(&live.source_hidden);
         if !src.name_ref.is_empty() {
             src.name.clone_from(&live.name);
         }

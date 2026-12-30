@@ -299,7 +299,7 @@ impl SheetApp {
                 slicer.display_sheet.get_or_insert(old_sheet_id);
             }
         }
-        let linked_charts = self.update_pivot_charts(index, &name, src, true);
+        let (linked_charts, _) = self.update_pivot_charts(index, None, &name, src, true);
         workbook_refs.replay(&mut self.wb, true);
         workbook_refs.install_cut_rich(&mut self.wb, rich);
         sheetcore::undo::NoteUndoEdit::install_links(&mut self.wb, &annotations.links);

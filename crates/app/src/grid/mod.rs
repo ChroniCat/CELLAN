@@ -115,12 +115,12 @@ fn visible_paged_break_range(
 /// 普通视图 `show_pages` 下，`positions` 按内容距离升序且 `edge_of(distance)` 单调非减；
 /// 用 O(log N) `partition_point` 定位首个可能落在 `[clip_lo - hit_pad, clip_hi + hit_pad]` 内的索引。
 #[inline]
-fn visible_normal_break_start(
-    positions: &[f32],
+fn visible_normal_break_start<T: Copy>(
+    positions: &[T],
     clip_lo: f32,
     clip_hi: f32,
     hit_pad: f32,
-    mut edge_of: impl FnMut(f32) -> f32,
+    mut edge_of: impl FnMut(T) -> f32,
 ) -> usize {
     if positions.is_empty() || clip_hi < clip_lo {
         return positions.len();
@@ -377,7 +377,7 @@ pub(super) fn selection_quads(
         let (y0, y1) = if y_froz {
             (view.y.frozen(qr1), view.y.frozen(qr2) + rows.size(qr2))
         } else {
-            (view.y.body(qr1), view.y.body(qr2) + rows.size(qr2))
+            (view.y.body(qr1), view.y.body(qr2) + view.y.display_size(qr2))
         };
         for &(qc1, qc2, x_froz, cx0, cx1) in &x_bands[..nx] {
             if cx1 <= cx0 {
@@ -386,7 +386,7 @@ pub(super) fn selection_quads(
             let (x0, x1) = if x_froz {
                 (view.x.frozen(qc1), view.x.frozen(qc2) + cols.size(qc2))
             } else {
-                (view.x.body(qc1), view.x.body(qc2) + cols.size(qc2))
+                (view.x.body(qc1), view.x.body(qc2) + view.x.display_size(qc2))
             };
             let qclip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
                 .intersect(root_clip);
@@ -521,7 +521,7 @@ fn flash_column_cells(
                 };
                 let raw = Rect::from_min_size(
                     egui::pos2(x, y),
-                    Vec2::new(view.x.axis.size(col), view.y.axis.size(row)),
+                    Vec2::new(view.x.display_size(col), view.y.display_size(row)),
                 );
                 let clip = pane.intersect(raw.shrink(1.0));
                 if clip.is_positive() {
@@ -894,12 +894,18 @@ impl SheetApp {
         effective_grid_palette(theme::palette(), self.app.prefs.paper_canvas_in_dark)
     }
 
+    fn screen_row_density(&self) -> f32 {
+        if self.doc.view.view_mode == 0 { density_row_scale(self.app.prefs.grid_density) } else { 1.0 }
+    }
+
     /// 当前表的显示版式：隐藏的行/列按 0 尺寸（和 Excel 一样，不是删数据）
     pub(crate) fn view_axes(&self) -> (std::sync::Arc<sheetcore::layout::Axis>, std::sync::Arc<sheetcore::layout::Axis>) {
         let s = self.wb.sheet(self.sheet_idx);
         // UI-12：缩放与画布行高密度只作用于表格几何（行高/列宽/命中），不回写模型，也不缩放功能区。
         let z = self.doc.view.zoom.clamp(0.1, 4.0);
-        let row_density = density_row_scale(self.app.prefs.grid_density);
+        // Printed pages have physical row heights. Normal view projects the
+        // original break indices onto the user's density-adjusted axes.
+        let row_density = self.screen_row_density();
         let row_z = z * row_density;
         let scale_key = u64::from(z.to_bits()) | (u64::from(row_density.to_bits()) << 32);
         let revisions = [
@@ -1197,7 +1203,7 @@ impl SheetApp {
                     (self.app.wheel_scroll_lines.max(1) as f32
                         * ROW_H
                         * self.doc.view.zoom
-                        * density_row_scale(self.app.prefs.grid_density))
+                        * self.screen_row_density())
                         / 50.0
                 };
                 let delta = if shift && d.x.abs() < 0.5 {
@@ -1454,7 +1460,7 @@ impl SheetApp {
             pg.as_deref(),
             self.doc.view.zoom,
         )
-        .with_row_density(density_row_scale(self.app.prefs.grid_density))
+        .with_row_density(self.screen_row_density())
         .with_outline_gutter(egui::vec2(
             outline_metrics.row_gutter_w,
             outline_metrics.col_gutter_h,
@@ -1463,7 +1469,8 @@ impl SheetApp {
         self.publish_grid_a11y(ctx, &resp, &view);
         let surface = GridSurface { view: &view, response: &resp, painter: &painter, readonly };
         if self.workspace.detached_canvas && (resp.clicked() || resp.double_clicked())
-            && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh {
+            && let Some(p) = resp.interact_pointer_pos() && p.x >= origin.x+head_w && p.y >= origin.y+hh
+            && view.on_page_content(p) {
             let target=self.merge_anchor_at(view.y.index_at(p.y),view.x.index_at(p.x));
             self.workspace.detached_pick=Some((target,resp.double_clicked()));
         }
@@ -2099,8 +2106,8 @@ impl SheetApp {
                 {
                     let x = view.x.body(mc1);
                     let y = view.y.body(mr1);
-                    let w = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
-                    let h = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                    let w = view.x.span(mc1, mc2).max(view.x.display_size(mc1));
+                    let h = view.y.span(mr1, mr2).max(view.y.display_size(mr1));
                     if w >= 1.0 && h >= 1.0 && x + w > body_x && y + h > body_y {
                         let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
                         let cell_note = has_notes
@@ -2115,7 +2122,7 @@ impl SheetApp {
                             && (fc1..=fc2).contains(&mc1)
                         {
                             let arrow_rect = if mr1 < fr1 {
-                                Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, rows.size(fr1)))
+                                Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, view.y.display_size(fr1)))
                             } else {
                                 rect
                             };
@@ -2127,13 +2134,13 @@ impl SheetApp {
             }
             for &r in &body_rows {
                 let y = view.y.body(r);
-                let rh = rows.size(r);
+                let rh = view.y.display_size(r);
                 if rh < 1.0 || y + rh < origin.y + hh {
                     continue;
                 }
                 for &c in &body_cols {
                     let x = view.x.body(c);
-                    let cw = cols.size(c);
+                    let cw = view.x.display_size(c);
                     if x + cw < origin.x + head_w {
                         continue;
                     }
@@ -2152,7 +2159,7 @@ impl SheetApp {
                                 let arrow_rect = if split_horiz {
                                     cell_rect
                                 } else {
-                                    let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                    let mw = view.x.span(mc1, mc2).max(cw);
                                     Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                 };
                                 Self::draw_filter_funnel_pal(&body_painter, arrow_rect, filter_headers.is_active(r, c), grid_pal);
@@ -2160,8 +2167,8 @@ impl SheetApp {
                             }
                             continue;
                         }
-                        rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));
-                        rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rh));
+                        rect.set_width(view.x.span(mc1, mc2).max(cw));
+                        rect.set_height(view.y.span(mr1, mr2).max(rh));
                     }
                     let cell_note = has_notes
                         .then(|| self.wb.sheet(si).notes.get(&sheetcore::model::CellRef::new(r, c)))
@@ -2264,8 +2271,8 @@ impl SheetApp {
                     {
                         let x = view.x.body(mc1);
                         let y = view.y.body(mr1);
-                        let w = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cols.size(mc1));
-                        let h = (rows.pos(mr2 + 1) - rows.pos(mr1)).max(rows.size(mr1));
+                        let w = view.x.span(mc1, mc2).max(view.x.display_size(mc1));
+                        let h = view.y.span(mr1, mr2).max(view.y.display_size(mr1));
                         if w >= 1.0 && h >= 1.0 && x + w > body_x && y + h > body_y {
                             let rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(w, h));
                             Self::record_quadrant_cell(
@@ -2290,7 +2297,7 @@ impl SheetApp {
                                 && (fc1..=fc2).contains(&mc1)
                             {
                                 let arrow_rect = if mr1 < fr1 {
-                                    Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, rows.size(fr1)))
+                                    Rect::from_min_size(egui::pos2(x, view.y.body(fr1)), Vec2::new(w, view.y.display_size(fr1)))
                                 } else {
                                     rect
                                 };
@@ -2301,13 +2308,13 @@ impl SheetApp {
                 }
                 for &r in &body_rows {
                     let y = view.y.body(r);
-                    let rh = rows.size(r);
+                    let rh = view.y.display_size(r);
                     if rh < 1.0 || y + rh < origin.y + hh {
                         continue;
                     }
                     for &c in &body_cols {
                         let x = view.x.body(c);
-                        let cw = cols.size(c);
+                        let cw = view.x.display_size(c);
                         if x + cw < origin.x + head_w {
                             continue;
                         }
@@ -2327,7 +2334,7 @@ impl SheetApp {
                                     let arrow_rect = if split_horiz {
                                         cell_rect
                                     } else {
-                                        let mw = (cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw);
+                                        let mw = view.x.span(mc1, mc2).max(cw);
                                         Rect::from_min_size(egui::pos2(x, y), Vec2::new(mw, rh))
                                     };
                                     Self::record_filter_funnel_pal(
@@ -2340,8 +2347,8 @@ impl SheetApp {
                                 }
                                 continue;
                             }
-                            rect.set_width((cols.pos(mc2 + 1) - cols.pos(mc1)).max(cw));
-                            rect.set_height((rows.pos(mr2 + 1) - rows.pos(mr1)).max(rh));
+                            rect.set_width(view.x.span(mc1, mc2).max(cw));
+                            rect.set_height(view.y.span(mr1, mr2).max(rh));
                         }
                         Self::record_quadrant_cell(
                             &rc,
@@ -2779,7 +2786,6 @@ impl SheetApp {
             } else {
                 grid_pal.info_fg.lerp_to_gamma(grid_pal.text_muted, 0.45)
             };
-            let zoom = self.doc.view.zoom;
             let gap = if page_mode { PAGE_GAP } else { 0. };
             let mut dragging_page_break = false;
             for horizontal in [false, true] {
@@ -2795,7 +2801,7 @@ impl SheetApp {
                 if clip_hi < clip_lo {
                     continue;
                 }
-                let base_pos = if horizontal { rows.pos(r1) } else { cols.pos(c1) };
+                let axis = if horizontal { &view.y } else { &view.x };
                 let range = if let Some(g) = pg.as_ref() {
                     let (first_edge, stride) = if horizontal {
                         (body_y + PAGE_PAD + g.paper_h - off_y, g.paper_h + PAGE_GAP)
@@ -2817,34 +2823,22 @@ impl SheetApp {
                         clip_lo,
                         clip_hi,
                         PAGE_BREAK_HIT_PAD,
-                        |distance| {
-                            if horizontal {
-                                let index = rows.index_at(base_pos + distance * zoom + 0.25);
-                                view.y.body(index)
-                            } else {
-                                let index = cols.index_at(base_pos + distance * zoom + 0.25);
-                                view.x.body(index)
-                            }
-                        },
+                        |line| axis.body(line.index),
                     );
                     start..positions.len()
                 };
                 let max_edge = clip_hi + PAGE_BREAK_HIT_PAD;
                 for i in range {
-                    let distance = positions[i];
-                    let (cached_index, edge) = if let Some(g) = pg.as_ref() {
-                        let edge = if horizontal {
+                    let line = positions[i];
+                    let index = line.index;
+                    let edge = if let Some(g) = pg.as_ref() {
+                        if horizontal {
                             body_y + PAGE_PAD + (i + 1) as f32 * (g.paper_h + PAGE_GAP) - PAGE_GAP - off_y
                         } else {
                             body_x + PAGE_PAD + (i + 1) as f32 * (g.paper_w + PAGE_GAP) - PAGE_GAP - off_x
-                        };
-                        (None, edge)
-                    } else if horizontal {
-                        let index = rows.index_at(base_pos + distance * zoom + 0.25);
-                        (Some(index), view.y.body(index))
+                        }
                     } else {
-                        let index = cols.index_at(base_pos + distance * zoom + 0.25);
-                        (Some(index), view.x.body(index))
+                        axis.body(index)
                     };
                     if edge > max_edge {
                         break;
@@ -2859,13 +2853,15 @@ impl SheetApp {
                     let far = if horizontal { end + Vec2::new(0., gap) } else { end + Vec2::new(gap, 0.) };
                     let hit = Rect::from_two_pos(pos, far).expand(PAGE_BREAK_HIT_PAD).intersect(clip);
                     if hit.width() <= 0.0 || hit.height() <= 0.0 { continue; }
-                    let index = cached_index.unwrap_or_else(|| {
-                        if horizontal {
-                            rows.index_at(base_pos + distance * zoom + 0.25)
-                        } else {
-                            cols.index_at(base_pos + distance * zoom + 0.25)
-                        }
-                    });
+                    // Multiple manual lines may share a pixel while filtered. Moving
+                    // an arbitrary one would silently leave another line behind.
+                    if line.collapsed {
+                        ui.interact(hit, ui.id().with(("overlap", horizontal, index)), Sense::hover()).on_hover_text(crate::i18n::pick(
+                            "多个分页符重合，请先显示隐藏的行列再移动",
+                            "Show hidden rows or columns before moving overlapping page breaks.",
+                        ));
+                        continue;
+                    }
                     let id = ui.make_persistent_id(("page_break", sh_id_for_break, horizontal, index));
                     let drag = ui.interact(hit, id, Sense::drag());
                     if drag.hovered() || drag.dragged() {
@@ -3100,7 +3096,7 @@ impl SheetApp {
             for (r, c) in cells {
                 let rect = Rect::from_min_size(
                     egui::pos2(view.x.position(c) + 1.0, view.y.position(r) + 1.0),
-                    Vec2::new(cols.size(c) - 2.0, rows.size(r) - 2.0),
+                    Vec2::new(view.x.display_size(c) - 2.0, view.y.display_size(r) - 2.0),
                 );
                 let center = rect.center();
                 let radius = Vec2::new(rect.width() * 0.52, rect.height() * 0.46);
@@ -3283,9 +3279,15 @@ impl SheetApp {
                 ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                 let released = ui.input(primary_release);
                 let down = released.is_none() && ui.input(|i| i.pointer.primary_down());
-                if (down || released.is_some())
-                    && let Some(p) = released.map(|(p, _)| p).or_else(|| ui.ctx().pointer_interact_pos())
-                {
+                let pointer = released.map(|(p, _)| p).or_else(|| ui.ctx().pointer_interact_pos());
+                // A page margin cannot be a target. In particular, it must not
+                // map back to the preceding cell and clear a selection's tail.
+                if pointer.is_some_and(|p| grid_content_rect.contains(p) && !view.on_page_content(p)) {
+                    if !down {
+                        self.interaction.fill_drag = None;
+                        self.status = crate::i18n::pick("已取消填充", "Fill cancelled").into();
+                    }
+                } else if (down || released.is_some()) && let Some(p) = pointer {
                     if down {
                         let dt = ui.input(|i| i.stable_dt);
                         let delta = edge_autoscroll(p, grid_content_rect, dt);
@@ -3508,6 +3510,7 @@ impl SheetApp {
                 .filter(|&p| {
                     resp.contains_pointer()
                         && !self.chrome.dialog_modal
+                        && view.on_page_content(p)
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && !self.interaction.ctx_rects.iter().any(|r| r.contains(p))
@@ -3693,14 +3696,14 @@ impl SheetApp {
                         let y1 = if y_froz {
                             view.y.frozen(qr2) + rows.size(qr2)
                         } else {
-                            view.y.body(qr2) + rows.size(qr2)
+                            view.y.body(qr2) + view.y.display_size(qr2)
                         };
                         for &(qc1, qc2, x_froz, cx0, cx1) in &x_bands[..nx] {
                             let x0 = if x_froz { view.x.frozen(qc1) } else { view.x.body(qc1) };
                             let x1 = if x_froz {
                                 view.x.frozen(qc2) + cols.size(qc2)
                             } else {
-                                view.x.body(qc2) + cols.size(qc2)
+                                view.x.body(qc2) + view.x.display_size(qc2)
                             };
                             let qclip = Rect::from_min_max(egui::pos2(cx0, cy0), egui::pos2(cx1, cy1))
                                 .intersect(ref_clip);
@@ -4201,7 +4204,10 @@ impl SheetApp {
             snap.page.as_deref(),
             snap.zoom,
         )
-        .with_row_density(density_row_scale(self.app.prefs.grid_density));
+        .with_row_density(self.screen_row_density());
+        if !view.on_page_content(pos) {
+            return None;
+        }
         let r = view.y.index_at(pos.y).min(1_048_575);
         let c = view.x.index_at(pos.x).min(16_383);
         Some(self.merge_anchor_at(r, c))
@@ -4244,6 +4250,9 @@ impl SheetApp {
             return;
         }
 
+        if drop_pos.is_some_and(|p| grid_content_rect.contains(p) && !view.on_page_content(p)) {
+            return;
+        }
         let target = drop_pos
             .filter(|p| grid_content_rect.contains(*p))
             .map(|p| {
@@ -4441,6 +4450,7 @@ impl SheetApp {
         if self.clipboard.format_painter.is_none()
             && !surface.readonly
             && self.editing.is_none()
+            && surface.view.on_page_content(p)
             && !shift_held
         {
             let r = surface.view.y.index_at(p.y);

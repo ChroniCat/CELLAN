@@ -1192,3 +1192,64 @@ mod m3x_e_stair {
         }
     }
 }
+
+#[test]
+fn m4x_1555_tiled_watermark_changes_selection_png_pixels_around_first_row_threshold() {
+    let env = TestEnv::new("m4x-short-selection");
+    for (w, h) in [
+        (160., 45.),
+        (160., 69.),
+        (160., 70.),
+        (160., 71.),
+        (24., 45.),
+        (390., 290.),
+    ] {
+        let mut book = Workbook::new_blank();
+        let sh = book.sheet_mut(0);
+        sh.cols.set(0, w / 0.75);
+        sh.rows.set(0, h / 0.75);
+        sh.set(
+            0,
+            0,
+            Cell {
+                value: Value::Number(7.),
+                formula: None,
+            },
+        );
+        let mut config = ImageExportConfig::from_sheet(sh, ImageExportMode::SelectionImage);
+        config.padding = PaddingPreset::None;
+        config.clarity = ClarityTier::X1;
+        config.show_gridlines = false;
+        config.watermark.text = "M".into();
+        config.watermark.color = [200, 0, 0];
+        config.watermark.font_size = 18.;
+        config.watermark.opacity = 0.65;
+        config.watermark.angle_deg = 0.;
+        config.watermark.tiled = true;
+        let render = |enabled| {
+            let mut cfg = config.clone();
+            cfg.enable_watermark = enabled;
+            let path = env.path(&format!("mark-{w}-{h}-{enabled}.png"));
+            let dest = ExportDestination::SingleFile(SaveTarget::capture(&path).unwrap());
+            spawn_image_export(ImageExportRequest {
+                doc_uid: 1,
+                book: book.clone(),
+                sheet_idx: 0,
+                sel_rects: vec![(0, 0, 0, 0)],
+                needs_formula_refresh: false,
+                config: cfg,
+                dest,
+                test_on_step: None,
+            })
+            .wait()
+            .unwrap();
+            image::open(&path).unwrap().to_rgb8()
+        };
+        let (clean, marked) = (render(false), render(true));
+        assert_eq!(clean.dimensions(), marked.dimensions());
+        assert!(
+            clean.pixels().zip(marked.pixels()).filter(|(a, b)| a != b).count() > 5,
+            "{w} x {h}"
+        );
+    }
+}

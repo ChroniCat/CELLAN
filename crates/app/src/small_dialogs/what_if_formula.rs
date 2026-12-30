@@ -1758,6 +1758,11 @@ pub(crate) fn poll_bg_data_table<H: WhatIfFormulaHost>(host: &mut H) {
     };
     let label = data_table_mode_label(done.mode);
     let ctx = host.ctx_mut();
+    if changed && ctx.has_net {
+        ctx.what_if.dtable_msg = tr("已提交模拟运算表，等待主持人确认", "Data table submitted. Awaiting host confirmation.").into();
+        *ctx.status = ctx.what_if.dtable_msg.clone();
+        return;
+    }
     ctx.what_if.dtable_msg = if !changed {
         tr("模拟运算表结果未发生变化", "Data Table result is unchanged").into()
     } else if en {
@@ -1881,6 +1886,11 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
         match data_table_run_with_ctx(host, Some(egui_ctx), rin, cin) {
             Ok(DataTableOutcome::Completed(label, n)) => {
                 let ctx = host.ctx_mut();
+                if ctx.has_net {
+                    ctx.what_if.dtable_msg = tr("已提交模拟运算表，等待主持人确认", "Data table submitted. Awaiting host confirmation.").into();
+                    *ctx.status = ctx.what_if.dtable_msg.clone();
+                    return;
+                }
                 ctx.what_if.dtable_msg = if en {
                     format!("{label}: populated {n} cells")
                 } else {

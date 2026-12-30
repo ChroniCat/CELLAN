@@ -421,6 +421,16 @@ impl CalcSettings {
     }
 }
 
+/// Only table edits that interact with a sheet-wide advanced filter carry this snapshot.
+/// Ordinary table filters remain independent of concurrent edits in other tables.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TableFilterVisibility {
+    pub before_adv: bool,
+    pub before_rows: Vec<(u32, u32)>,
+    pub after_adv: bool,
+    pub after_rows: Vec<(u32, u32)>,
+}
+
 /// 高频非单元格元数据同步载荷（避免访客修改列宽/隐藏/批注/筛选/CF/DV/标签后被锁死保存）
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum SheetMetaKind {
@@ -475,6 +485,8 @@ pub enum SheetMetaKind {
         range: (u32, u32, u32, u32),
         before: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
         after: Option<Box<crate::cell_shift_patch::OverlayFilter>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visibility: Option<Box<TableFilterVisibility>>,
     },
     /// Compare-and-set the ordinary worksheet AutoFilter (`sh.filter`, excluding any
     /// ListObject filter) and/or explicit filter-hidden row intervals (for in-place
@@ -663,7 +675,26 @@ impl SheetMetaKind {
             range,
             before: before.map(OverlayFilter::capture).map(Box::new),
             after: after.map(OverlayFilter::capture).map(Box::new),
+            visibility: None,
         }
+    }
+
+    pub fn with_table_visibility(
+        mut self,
+        before_adv: bool,
+        before: &crate::layout::HiddenIndices,
+        after_adv: bool,
+        after: &crate::layout::HiddenIndices,
+    ) -> Self {
+        if (before_adv || after_adv) && let Self::TableFilter { visibility, .. } = &mut self {
+            *visibility = Some(Box::new(TableFilterVisibility {
+                before_adv,
+                before_rows: before.intervals().to_vec(),
+                after_adv,
+                after_rows: after.intervals().to_vec(),
+            }));
+        }
+        self
     }
 
     pub fn sheet_filter(
@@ -917,13 +948,22 @@ impl SheetMetaKind {
                     && r1 <= r2
                     && c1 <= c2
             }),
-            SheetMetaKind::TableFilter { name, range, before, after } => {
+            SheetMetaKind::TableFilter { name, range, before, after, visibility } => {
                 !name.is_empty() && name.chars().count() <= 255
                     && cell_in_bounds(sheet, range.0, range.1)
                     && cell_in_bounds(sheet, range.2, range.3)
                     && range.0 <= range.2 && range.1 <= range.3
                     && before.iter().chain(after).all(|f| f.valid_for_table(*range))
-                    && before.iter().chain(after).map(|f| f.item_count()).sum::<usize>() <= MAX_BATCH_ITEMS
+                    && visibility.as_deref().is_none_or(|v| {
+                        (v.before_adv || v.after_adv)
+                            && crate::cell_shift_patch::valid_row_intervals(&v.before_rows)
+                            && crate::cell_shift_patch::valid_row_intervals(&v.after_rows)
+                            && (!v.before_adv || !v.before_rows.is_empty())
+                            && (!v.after_adv || !v.after_rows.is_empty())
+                    })
+                    && before.iter().chain(after).map(|f| f.item_count()).sum::<usize>()
+                        .saturating_add(visibility.as_deref().map_or(0, |v| v.before_rows.len() + v.after_rows.len()))
+                        <= MAX_BATCH_ITEMS
             }
             SheetMetaKind::SheetFilter { before, after, before_hidden, after_hidden, after_adv } => {
                 before.iter().chain(after).all(|f| f.valid_for_sheet())
@@ -2087,7 +2127,10 @@ pub const PROTOCOL_GEN_NATIVE_SHIFT: u16 = 14;
 /// 首次支持可选样式编码协商的协议代际。早期 Gen 9 只支持逐项编码。
 pub const PROTOCOL_GEN_STYLE_WIRE: u16 = 9;
 /// 本端支持的最高样式编码版本。版本 0 为原有逐项编码，版本 1 增加区间和调色板。
-pub const STYLE_WIRE_VERSION: u16 = 1;
+pub const STYLE_WIRE_VERSION: u16 = 2;
+/// Version 2 can bind a default-style removal to the same conditional cell transaction.
+pub const PROTOCOL_GEN_CONDITIONAL_AXIS_STYLES: u16 = 15;
+pub const CONDITIONAL_AXIS_STYLES_VERSION: u16 = 2;
 
 /// Gen 9 peers explicitly negotiate inserted-border axis patches. Missing version means legacy shifts.
 pub const PROTOCOL_GEN_BORDER_INSERT: u16 = 9;
@@ -2151,6 +2194,8 @@ const fn negotiated_cell_float_version(generation: u16, version: u16) -> u16 {
 const fn negotiated_style_wire_version(protocol_gen: u16, peer_version: u16) -> u16 {
     if protocol_gen < PROTOCOL_GEN_STYLE_WIRE {
         0
+    } else if protocol_gen < PROTOCOL_GEN_CONDITIONAL_AXIS_STYLES && peer_version > 1 {
+        1
     } else if peer_version < STYLE_WIRE_VERSION {
         peer_version
     } else {
@@ -2832,6 +2877,12 @@ impl ProtocolCapabilities {
     #[inline]
     pub const fn supports_cell_float(&self) -> bool {
         self.protocol_gen >= PROTOCOL_GEN_CELL_FLOAT && self.cell_float_version >= 1
+    }
+
+    pub const fn supports_conditional_axis_styles(&self) -> bool {
+        self.protocol_gen >= PROTOCOL_GEN_CONDITIONAL_AXIS_STYLES
+            && self.style_wire_version >= CONDITIONAL_AXIS_STYLES_VERSION
+            && self.supports_conditional_paste_bundle()
     }
 
     pub const fn supports_axis_spans(&self) -> bool {

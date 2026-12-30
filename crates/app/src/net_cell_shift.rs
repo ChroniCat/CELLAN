@@ -1857,7 +1857,9 @@ fn conditional_paste_wire_identical(
                 && opt_style_bit_eq(ca.after_style.as_ref(), cb.after_style.as_ref())
         })
         && a.sheets.iter().zip(b.sheets.iter()).all(|(sa, sb)| {
-            sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
+            // Axis palettes can contain floating-point fields. Serialize the
+            // canonical replacement separately instead of equating signed zeros.
+            !sa.clears_axis_styles() && sa.widths.iter().zip(sb.widths.iter()).all(|(wa, wb)| {
                 wa.0 == wb.0 && wa.1.to_bits() == wb.1.to_bits() && wa.2.to_bits() == wb.2.to_bits()
             }) && sa.row_heights.iter().zip(sb.row_heights.iter()).all(|(ha, hb)| {
                 ha.1.0.to_bits() == hb.1.0.to_bits() && ha.2.0.to_bits() == hb.2.0.to_bits()
@@ -2312,6 +2314,11 @@ impl CellShiftHost {
         }
         if patch.needs_table_image_sync() && !roster.all_peers_have_cap(|c| c.supports_table_image_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步表格和单元格图片".into());
+        }
+        if patch.needs_conditional_axis_styles()
+            && !roster.all_peers_have_cap(|c| c.supports_conditional_axis_styles())
+        {
+            return Err("房间中有旧版客户端，无法在同一笔编辑中清除行列默认格式，请升级后重试".into());
         }
         if patch.needs_validation_sync() && !roster.all_peers_have_cap(|c| c.supports_validation_bundle()) {
             return Err("房间中有旧版本客户端，请所有成员升级后再同步数据验证".into());
@@ -3244,6 +3251,9 @@ impl CellShiftHost {
                         if evicted_merges {
                             lock_unpoison(&self.base_hash).clear();
                         }
+                    }
+                    if let Some(styles) = s.axis_style_update(forward) {
+                        wm.record_axis_spans(s.sheet, &styles);
                     }
                     if !s.widths.is_empty() {
                         wm.record_sheet_meta(
@@ -4888,6 +4898,13 @@ impl CellShiftHost {
                 if j.used_pivot_sheet_or_recompute && !caps.pivot_sync {
                     return Err("该房间已同步增删工作表或超大透视表，请升级客户端后加入".into());
                 }
+                // Full and delta snapshots use the negotiated, ordinary axis style encoding.
+                // Only an outstanding receipt for this site embeds the v2 transaction.
+                if !caps.supports_conditional_axis_styles() && j.latest.get(&site).is_some_and(|receipt|
+                    matches!(&receipt.payload, CommittedPayload::RoomTx(p) if p.needs_conditional_axis_styles()))
+                {
+                    return Err("该站点仍有整笔清除行列默认格式的回执，请升级客户端后重连".into());
+                }
                 if !caps.supports_atomic_xlinks() && j.latest.get(&site).is_some_and(|receipt|
                     matches!(&receipt.payload, CommittedPayload::RoomTx(p) if p.needs_atomic_xlinks()))
                 {
@@ -5436,6 +5453,9 @@ impl Net {
         }
         if patch.needs_table_image_sync() && !self.table_image_sync_cap.load(Ordering::Acquire) {
             return Err("协作宿主版本较旧，请升级后再同步表格和单元格图片".into());
+        }
+        if patch.needs_conditional_axis_styles() && !self.supports_conditional_axis_styles() {
+            return Err("协作成员版本较旧，无法同时清除行列默认格式，已取消整笔编辑".into());
         }
         if patch.needs_validation_sync() && !self.supports_validation_sync() {
             return Err("协作宿主版本较旧，请升级后再同步数据验证".into());

@@ -1898,3 +1898,7 @@ fn collab_media_dispimg_viewport_invalidation_notice_isolation_and_failed_save_g
     guest.leave_session();
     host.leave_session();
 }
+
+#[cfg(test)]
+#[path = "m4x_11_media.rs"]
+mod m4x_11;

@@ -389,7 +389,7 @@ impl crate::doc_session::DocCollabState {
         sheet: usize,
         kind: sheetcore::sync::SheetMetaKind,
     ) -> bool {
-        if self.room_lost || !net.is_live()
+        if self.room_lost || !net.is_live() || !kind.valid(sheet)
             || (!net.hosting && self.outbox.waiting_for_welcome(&net.outbox_session_id()))
         {
             return false;
@@ -2676,46 +2676,19 @@ impl SheetApp {
         } else {
             secret.clone()
         };
-        // Failover / re-host completeness guard: any promoted guest (invite OR shared-disk)
-        // cannot serve or save remote pictures whose bytes never finished downloading.
-        // Strip dangling unhydrated floating picture entries (excluding offline `*/NULL` lost
-        // picture placeholders) and flag unhydrated remote DISPIMG cells with an explicit warning
-        // before hosting (then `media.clear()` on host startup lets the promoted Host save!).
-        let stripped = if !doc_io::save::unhydrated_remote_picture_parts(&self.wb).is_empty() {
-            self.wb.strip_unhydrated_remote_pictures()
-        } else {
-            0
-        };
-        let missing_dispimg = self.doc.collab.media.unhydrated_remote_dispimg_ids(&self.wb);
-        if stripped > 0 || !missing_dispimg.is_empty() {
-            let (title, detail) = match (stripped, missing_dispimg.len()) {
-                (p, 0) => (
-                    "接任主持前已移除未下载完成的图片".to_string(),
-                    format!(
-                        "原主持人断开前有 {p} 张远端图片尚未传输完成，已从当前工作簿移除以避免后续共享或另存损坏。"
-                    ),
-                ),
-                (0, d) => (
-                    "接任主持前检测到未下载完成的单元格图片".to_string(),
-                    format!(
-                        "原主持人断开前有 {d} 张单元格嵌入图片（DISPIMG）尚未传输完成，本地缺少图片数据；请核对或重新插入后再保存。"
-                    ),
-                ),
-                (p, d) => (
-                    "接任主持前已处理未下载完成的图片".to_string(),
-                    format!(
-                        "原主持人断开前有 {p} 张远端浮动图片（已移除）及 {d} 张单元格嵌入图片（DISPIMG，本地缺少图片数据）尚未传输完成，请核对后再保存。"
-                    ),
-                ),
-            };
-            self.set_notice(NoticeBanner {
-                level: NoticeLevel::Warn,
-                title,
-                detail,
-                actions: Vec::new(),
-                tag: Some("collab_skipped_pictures"),
-                target_doc_uid: Some(self.doc_uid),
-            });
+        // A temporarily unavailable backing package is not proof of a lost
+        // remote image. Read once, and exclude Excel NULL placeholders up front.
+        let parts: std::collections::BTreeSet<_> = self.wb.unloaded_picture_parts()
+            .filter(|p| !doc_io::pictures::is_lost_picture(p)).map(str::to_owned).collect();
+        let mut missing = std::collections::HashSet::new();
+        if !parts.is_empty() {
+            let found = self.wb.media_packages().find_pictures(&parts);
+            if !found.package_opened() && self.wb.media_package_source().is_some() {
+                self.status = "暂时无法读取工作簿中的图片，请恢复源文件后再开启共享。已保留原有图片。".into();
+                self.delay_host_resume();
+                return;
+            }
+            missing.extend(parts.into_iter().filter(|p| found.holds(p) != Some(true)));
         }
         // Unconditionally rebase any pending shared disk revision BEFORE
         // `host_auto_avoiding_ports` (`seed_snapshot`, `sync_app_overlay_state`,
@@ -2743,6 +2716,40 @@ impl SheetApp {
             session_id.clone(),
             started_ms,
             |n| {
+                // This callback runs after a successful bind and all fallible
+                // host setup, immediately before the first snapshot is exposed.
+                let stripped = self.wb.strip_unloaded_picture_parts(&missing);
+                let missing_dispimg = self.doc.collab.media.unhydrated_remote_dispimg_ids(&self.wb);
+                if stripped > 0 || !missing_dispimg.is_empty() {
+                    let (title, detail) = match (stripped, missing_dispimg.len()) {
+                        (p, 0) => (
+                            "接任主持前已移除未下载完成的图片".to_string(),
+                            format!(
+                                "原主持人断开前有 {p} 张远端图片尚未传输完成，已从当前工作簿移除以避免后续共享或另存损坏。"
+                            ),
+                        ),
+                        (0, d) => (
+                            "接任主持前检测到未下载完成的单元格图片".to_string(),
+                            format!(
+                                "原主持人断开前有 {d} 张单元格嵌入图片（DISPIMG）尚未传输完成，本地缺少图片数据；请核对或重新插入后再保存。"
+                            ),
+                        ),
+                        (p, d) => (
+                            "接任主持前已处理未下载完成的图片".to_string(),
+                            format!(
+                                "原主持人断开前有 {p} 张远端浮动图片（已移除）及 {d} 张单元格嵌入图片（DISPIMG，本地缺少图片数据）尚未传输完成，请核对后再保存。"
+                            ),
+                        ),
+                    };
+                    self.set_notice(NoticeBanner {
+                        level: NoticeLevel::Warn,
+                        title,
+                        detail,
+                        actions: Vec::new(),
+                        tag: Some("collab_skipped_pictures"),
+                        target_doc_uid: Some(self.doc_uid),
+                    });
+                }
                 // O(页数) CoW 快照建立只读基准（零百万格逐格建树、零 UI 线程图片 ZIP/Base64 读取）
                 self.wb.calc_manual |= self.doc.calc.manual_calc;
                 peer.seed_workbook(&self.wb);

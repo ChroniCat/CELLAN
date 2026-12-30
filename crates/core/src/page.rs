@@ -450,7 +450,7 @@ fn compute_axis_breaks(
     lo: u32,
     hi: u32,
     usable: f32,
-) -> Vec<f32> {
+) -> Vec<PageBreak> {
     if lo > hi {
         return Vec::new();
     }
@@ -477,7 +477,7 @@ fn compute_axis_breaks(
         }
         if pos > lo && sorted_breaks.get(brk_i) == Some(&pos) {
             let (_, sz) = axis_segment_at(axis, h1, h2, pos, pos);
-            out.push(cum);
+            record_break(&mut out, pos, cum, true);
             acc = sz;
             cum += sz;
             brk_i += 1;
@@ -502,7 +502,7 @@ fn compute_axis_breaks(
         // Uniform visible segment [pos..=seg_end] with item size `sz > 0` and no manual breaks.
         while pos <= seg_end {
             if acc > 0.0 && acc + sz > usable {
-                out.push(cum);
+                record_break(&mut out, pos, cum, false);
                 acc = sz;
                 cum += sz;
                 match pos.checked_add(1) {
@@ -526,7 +526,7 @@ fn compute_axis_breaks(
             }
             while pos <= seg_end {
                 if acc + sz > usable && acc > 0.0 {
-                    out.push(cum);
+                    record_break(&mut out, pos, cum, false);
                     acc = sz;
                     cum += sz;
                     match pos.checked_add(1) {
@@ -544,13 +544,38 @@ fn compute_axis_breaks(
             }
         }
     }
-    out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    out.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     out
+}
+
+/// 坐标用于打印，原始行列号用于显示和拖动。隐藏行列会让多个分页符重合。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageBreak {
+    pub index: u32,
+    pub offset: f32,
+    pub manual: bool,
+    pub collapsed: bool,
+}
+
+fn record_break(out: &mut Vec<PageBreak>, index: u32, offset: f32, manual: bool) {
+    if let Some(last) = out.last_mut().filter(|b| (offset - b.offset).abs() < 0.5) {
+        last.collapsed = true;
+        if manual && !last.manual {
+            last.index = index;
+            last.manual = true;
+        }
+        return;
+    }
+    out.push(PageBreak { index, offset, manual, collapsed: false });
 }
 
 /// 分页线位置（内容坐标，未缩放）：返回竖线 x 列表与横线 y 列表
 pub fn page_breaks(sheet: &Sheet) -> (Vec<f32>, Vec<f32>) {
+    let (xs, ys) = page_break_records(sheet);
+    let offsets = |v: Vec<PageBreak>| v.into_iter().map(|b| b.offset).collect();
+    (offsets(xs), offsets(ys))
+}
+
+pub fn page_break_records(sheet: &Sheet) -> (Vec<PageBreak>, Vec<PageBreak>) {
     let ps = &sheet.page;
     let (pw, ph) = ps.printable_px();
     let scale = ps.scale_factor(sheet);

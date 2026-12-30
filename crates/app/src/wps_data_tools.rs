@@ -79,7 +79,7 @@ impl ToolsDialog {
 
 impl SheetApp {
     pub(super) fn open_data_tool(&mut self, action: &str) {
-        if !self.finish_pending_edit() {
+        if !self.finish_edit_for_selection_command() {
             return;
         }
         if matches!(action, "IdBirthday" | "IdSex" | "IdCheck") {
@@ -226,12 +226,8 @@ impl SheetApp {
         use sheetcore::tx::{CellBatchIntent, CellWrite};
         let sheet = self.wb.sheet(self.sheet_idx);
         let selection = self.selection_index();
-        let pending = if action == "RmbText" {
-            crate::recalc_sched::calculation_readiness(&self.wb, &self.doc.calc, &self.tasks)
-                .blocking_reason()
-        } else {
-            None
-        };
+        let pending = crate::recalc_sched::calculation_readiness(&self.wb, &self.doc.calc, &self.tasks)
+            .blocking_reason();
         if let Some(reason) = pending {
             // A fixed array can cache numbers without a per-cell formula. Displayed
             // precision can also change numeric inputs during calculation.
@@ -249,7 +245,7 @@ impl SheetApp {
                 continue;
             }
             if let Some(reason) = pending {
-                // Unrelated formula work need not block explicit amounts. One formula or
+                // Unrelated formula work need not block literal inputs. One formula or
                 // spill result in the request must stop the entire batch before commit.
                 ensure!(sheet.input_state(p.row, p.col).is_literal(), "{reason}");
             }

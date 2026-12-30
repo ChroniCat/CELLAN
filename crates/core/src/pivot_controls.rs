@@ -841,6 +841,12 @@ pub(crate) fn save(
                 };
                 format!(r#"<selection startDate="{lo_iso}" endDate="{hi_iso}"/>"#)
             } else if let (Some(&lo), Some(&hi)) = (selection.iter().min(), selection.iter().max())
+                // A timeline can only express one interval. Keep disjoint page selections in
+                // the report instead of widening them to include every intervening member.
+                && parsed_dates.iter().zip(&item_nodes).all(|(date, node)| {
+                    !date.as_deref().is_some_and(|date| (lo..=hi).contains(&date))
+                        || node.member_key.as_deref().is_some_and(|k| member_is_selected(k, &selected))
+                })
             {
                 format!(r#"<selection startDate="{lo}" endDate="{hi}"/>"#)
             } else {

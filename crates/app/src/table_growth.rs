@@ -402,6 +402,22 @@ impl SheetApp {
     ) {
         let si = self.sheet_idx;
         let mut refs = sheetcore::undo::MoveReferences::default();
+        let mut scope = sheetcore::tx::RecalcScope::None;
+        if before.range != after.range && (filter || after.filter.is_some()) {
+            let sh = self.wb.sheet(si);
+            let changed = if sh.has_active_in_place_advanced_filter() {
+                // Keep the previous mask, including rows hidden by both filters.
+                let prior = sh.hidden_rows.clone();
+                let changed = self.wb.merge_table_filter_rows(si, &prior);
+                refs.record_table_prior_visibility(Some(prior));
+                changed
+            } else {
+                self.wb.refresh_sheet_filter_rows(si)
+            };
+            if changed {
+                scope = self.visibility_scope_for_sheet(si);
+            }
+        }
         refs.record_table(self.wb.sheet(si).identity, before, after, filter);
         if let Some(old_dv) = before_dv {
             refs.record_pasted_dv(self.wb.sheet(si), old_dv);
@@ -409,8 +425,7 @@ impl SheetApp {
             self.editor.last_fill = None;
         }
         refs.install_cut_rich(&mut self.wb, rich);
-        self.record_revision(label, &deltas);
-        self.undo.push_with_move_references(
+        self.commit_move_references_tx(
             sheetcore::undo::Action {
                 label: label.into(),
                 deltas,
@@ -425,9 +440,10 @@ impl SheetApp {
             },
             None,
             refs,
+            true,
+            scope,
+            false,
         );
-        self.wb.dirty = true;
-        self.doc_gen = self.doc_gen.wrapping_add(1);
     }
 
     pub(super) fn record_table_growth(
@@ -436,9 +452,6 @@ impl SheetApp {
         deltas: Vec<sheetcore::undo::CellDelta>,
         rich: Vec<sheetcore::tx::CellRichDelta>,
     ) {
-        if growth.before.range != growth.after.range && (growth.filter || growth.after.filter.is_some()) {
-            self.recalc_filter_hidden();
-        }
         self.record_table_edit_with_dv(
             if growth.before.range == growth.after.range {
                 "设置表格计算列"

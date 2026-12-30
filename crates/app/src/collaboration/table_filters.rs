@@ -112,6 +112,7 @@ impl SheetApp {
                 name,
                 range,
                 before,
+                visibility,
                 ..
             } => {
                 let Some(sh) = self.wb.sheets.get(sheet).filter(|sh| {
@@ -123,14 +124,21 @@ impl SheetApp {
                     return;
                 };
                 let current = sh.filter_for_range(*range);
+                let stale_visibility = visibility.as_deref().map_or(sh.in_place_advanced_filter, |v| {
+                    v.before_adv != sh.in_place_advanced_filter
+                        || v.before_rows != sh.hidden_rows.intervals()
+                });
                 if unsupported_time
+                    || stale_visibility
                     || current.map(OverlayFilter::capture).as_ref() != before.as_deref()
                     || sh
                         .protection
                         .as_ref()
                         .is_some_and(|p| !p.can(sheetcore::protection::ProtOp::AutoFilter))
                 {
-                    let correction = SheetMetaKind::table_filter(name, *range, None, current);
+                    let correction = SheetMetaKind::table_filter(name, *range, None, current)
+                        .with_table_visibility(sh.in_place_advanced_filter, &sh.hidden_rows,
+                            sh.in_place_advanced_filter, &sh.hidden_rows);
                     net.publish_table_filter(sheet, author, Some(correction), false);
                     return;
                 }

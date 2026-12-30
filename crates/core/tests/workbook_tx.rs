@@ -1950,6 +1950,7 @@ fn converged_entry_tx_meta_chart_pivot_and_from_structure_roundtrip() {
     let inplace_edit = PivotUndoEdit {
         relocation: None,
         linked_charts: vec![sheetcore::undo::PivotChartData {
+            hidden_categories: None,
             sheet_id: wb.sheets[0].identity,
             chart_id,
             before: ("透视表1!B2".into(), vec![Series { vals: vec![42.], ..Default::default() }], "[0]原表!销售".into()),

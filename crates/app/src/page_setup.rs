@@ -485,7 +485,7 @@ impl SheetApp {
 
     /// UI-26：打开页面设置。先记快照，取消时完整恢复。
     pub(super) fn open_page_setup(&mut self) {
-        if self.dialogs.page_setup.page_setup_open {
+        if self.dialogs.page_setup.page_setup_open || !self.finish_edit_for_selection_command() {
             return;
         }
         let page = self.wb.sheet(self.sheet_idx).page.clone();

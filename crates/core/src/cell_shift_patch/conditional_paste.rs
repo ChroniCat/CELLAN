@@ -1,6 +1,7 @@
 //! Reversible clipboard changes for a room. Styles and differential formats travel
 //! by value because style indices belong to the workbook that interned them.
 mod array_regions;
+mod axis_clear;
 mod broken_link;
 mod moved_refs;
 mod reorder;
@@ -28,6 +29,8 @@ pub struct PasteSheet {
     vm: Vec<native::Binding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyperlinks: Vec<ShiftPoint<Option<Hyperlink>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    axis_clear: Option<Box<axis_clear::AxisClear>>,
     pub widths: Vec<(u32, f32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_rows_user: Vec<(u32, bool, bool)>,
@@ -681,6 +684,7 @@ impl PasteSheet {
                             .map_or(0, crate::undo::estimate_hyperlink_bytes)
                 })
                 .sum::<usize>()
+            + self.axis_clear.as_ref().map_or(0, |a| a.estimated_bytes())
             + self.widths.capacity() * size_of::<(u32, f32, f32)>()
             + self.hidden_rows_user.capacity() * size_of::<(u32, bool, bool)>()
             + self.row_heights.capacity() * size_of::<(u32, (f32, bool), (f32, bool))>()
@@ -888,10 +892,11 @@ impl ConditionalPastePatch {
         let mut declarations = None;
         let mut sheets = Vec::new();
         for (sheet, (a, b)) in before.sheets.iter().zip(&after.sheets).enumerate() {
-            if a.row_styles != b.row_styles || a.col_styles != b.col_styles {
-                // Clipboard edits set cell overrides. Axis formatting has its own protocol.
-                return None;
-            }
+            let axis_clear = if a.row_styles != b.row_styles || a.col_styles != b.col_styles {
+                Some(Box::new(axis_clear::AxisClear::between(before, a, b)?))
+            } else {
+                None
+            };
             let table_edit = if a.tables == b.tables {
                 None
             } else {
@@ -1026,6 +1031,7 @@ impl ConditionalPastePatch {
                 || !rich.is_empty()
                 || !hyperlinks.is_empty()
                 || !widths.is_empty()
+                || axis_clear.is_some()
             {
                 sheets.push(PasteSheet {
                     sheet,
@@ -1039,6 +1045,7 @@ impl ConditionalPastePatch {
                     rich,
                     vm,
                     hyperlinks,
+                    axis_clear,
                     widths,
                     hidden_rows_user: Vec::new(),
                     row_heights: Vec::new(),
@@ -1252,6 +1259,7 @@ impl ConditionalPastePatch {
             || s.notes.iter().any(|p| (p.row, p.col) == (r, c))
             || s.threads.iter().any(|p| (p.row, p.col) == (r, c))
             || s.vm.iter().any(|p| (p.row, p.col) == (r, c))
+            || s.clears_axis_at(r, c)
             || s.widths.iter().any(|(col, ..)| *col == c)
             || s.hidden_rows_user.iter().any(|&(row, ..)| row == r)
             || s.row_heights.iter().any(|&(row, ..)| row == r)
@@ -1375,6 +1383,7 @@ impl ConditionalPastePatch {
                     && s.threads
                         .windows(2)
                         .all(|v| (v[0].row, v[0].col) < (v[1].row, v[1].col))
+                    && s.axis_clear.as_ref().is_none_or(|a| a.valid())
                     && s.widths.iter().all(|&(c, a, b)| {
                         c < crate::sync::MAX_COLS
                             && [a, b].iter().all(|x| x.is_finite() && *x >= 0.)
@@ -1508,6 +1517,7 @@ impl ConditionalPastePatch {
                     && map_matches(&sh.threads, &s.threads, forward)
                     && map_matches(&sh.rich, &s.rich, forward)
                     && native::matches(sh, &s.vm, forward, self.native_guard(s.sheet))
+                    && s.axis_clear.as_ref().is_none_or(|a| a.matches(wb, sh, forward))
                     && s.widths
                         .iter()
                         .all(|(c, a, b)| sh.cols.size(*c) == *pick(a, b, !forward))
@@ -1643,6 +1653,9 @@ impl ConditionalPastePatch {
                     }
                 }
             }
+            if let Some(axis) = &s.axis_clear {
+                axis.apply(wb, s.sheet, forward);
+            }
             let sh = wb.sheet_mut(s.sheet);
             if let Some((a, b)) = &s.rules {
                 sh.cf.clone_from(pick(a, b, forward));
@@ -1734,6 +1747,7 @@ impl ConditionalPastePatch {
         self.images.is_empty()
             && !self.needs_arrays_links_gen13()
             && self.references.is_empty()
+            && !self.sheets.iter().any(PasteSheet::clears_axis_styles)
             && self.sheets.iter().all(|s| {
                 s.table_edit.is_none()
                     && s.rules.is_none()
@@ -1750,7 +1764,9 @@ impl ConditionalPastePatch {
             })
     }
     pub fn label(&self) -> &'static str {
-        if let Some(g) = &self.reorder {
+        if self.sheets.iter().any(PasteSheet::clears_axis_styles) {
+            "清除全部"
+        } else if let Some(g) = &self.reorder {
             if g.dedup { "删除重复" } else { "排序" }
         } else if self.breaks_link() {
             "断开外部链接"
@@ -2463,6 +2479,7 @@ fn changed_validation_ranges_handles_duplicates_swaps_and_large_rule_lists() {
         rich: Vec::new(),
         vm: Vec::new(),
         hyperlinks: Vec::new(),
+        axis_clear: None,
         widths: Vec::new(),
         hidden_rows_user: Vec::new(),
         row_heights: Vec::new(),

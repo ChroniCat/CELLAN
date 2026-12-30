@@ -692,6 +692,28 @@ pub(super) fn insert_value(model: &mut PivotTableModel, col: u32, index: usize, 
     model.options.remap_value_indices(|old| Some(old + usize::from(old >= pos)));
 }
 
+/// Project a visual insertion boundary onto both the real axis and the
+/// position of Σ. Crossing Σ alone is a layout change even on a one-field axis.
+pub(super) fn drop_around_values(
+    model: &mut PivotTableModel, payload: &PivotDragPayload, target: PivotZone,
+    boundary: usize, slot: usize, source: &Sheet, styles: &StyleTable,
+) -> bool {
+    let origin = match payload.source {
+        PivotDragSource::Zone(zone, i) if zone == target && zone.col_at(model, i) == Some(payload.col) => Some(i),
+        _ => None,
+    };
+    let before = boundary <= slot;
+    let logical = boundary - usize::from(!before);
+    let moved = apply_field_drop(model, payload, target, Some(logical), source, styles);
+    if !moved && origin.is_none() { return false; }
+    let new_slot = slot - usize::from(origin.is_some_and(|i| i < slot)) + usize::from(before);
+    if new_slot == slot && model.options.values_pos.is_some() { return moved; }
+    if new_slot == slot && !moved { return false; }
+    model.options.values_pos = Some(new_slot);
+    if new_slot != slot { target.invalidate_collapsed_paths(model, slot.min(new_slot)); }
+    true
+}
+
 pub(super) fn apply_field_drop(
     model: &mut PivotTableModel,
     payload: &PivotDragPayload,

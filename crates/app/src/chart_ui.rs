@@ -132,6 +132,28 @@ struct ChartSourceKey {
     range: String,
 }
 
+fn studio_hidden_categories(chart: &Chart) -> usize {
+    chart.active_hidden_category_count()
+}
+
+fn studio_custom_error_bars(chart: &Chart, series: usize) -> bool {
+    chart.series.get(series).is_some_and(|s| !s.raw_custom_err_bars.is_empty())
+}
+
+fn toggle_waterfall_total(chart: &mut Chart, index: usize, currently_total: bool) -> bool {
+    if chart.kind != ChartKind::Waterfall { return false; }
+    let opts = &mut chart.analytics;
+    opts.waterfall_totals.retain(|&i| i != index);
+    opts.waterfall_deltas.retain(|&i| i != index);
+    if currently_total {
+        opts.waterfall_deltas.push(index);
+    } else {
+        opts.waterfall_totals.push(index);
+    }
+    true
+}
+
+
 /// Rebind data while retaining series settings. Match surviving columns/rows
 /// first, then fall back to series order for a move to a different range.
 /// Never reuse one series twice.
@@ -170,6 +192,7 @@ pub(crate) fn rebind_chart_data(chart: &mut Chart, mut rebuilt: Chart) -> bool {
             vals: data.vals,
             xv: data.xv,
             sizes: data.sizes,
+            source_hidden: data.source_hidden,
             ..std::mem::take(&mut chart.series[old])
         };
     }
@@ -1429,6 +1452,12 @@ impl SheetApp {
     pub(crate) fn open_chart_create_wizard(&mut self, preset_kind: Option<ChartKind>) {
         // WPS 对齐：若当前光标落在已构建的数据透视表内，插入图表自动绑定为联动数据透视图
         let pivot_model = self.active_pivot().cloned();
+        if let Some(p) = &pivot_model
+            && let Err(reason) = crate::pivot_ui::pivot_chart_capacity(p)
+        {
+            self.set_status_warn(reason);
+            return;
+        }
         let pivot_binding = pivot_model
             .as_ref()
             .and_then(|p| self.pivot_chart_rect_and_source(p).map(|(pr, ps)| (p.id, pr, ps)));
@@ -1640,6 +1669,23 @@ impl SheetApp {
         true
     }
 
+    /// Pivot reports have their own offline outbox. Chart object edits do not:
+    /// a reconnecting client must decline them before changing the local canvas.
+    fn pivot_chart_transport_ready(&mut self, action: &str) -> bool {
+        let unavailable = self.net.as_ref().is_some_and(|n| !n.is_live())
+            || (self.doc.collab.room_lost
+                && (self.net.is_none() || self.is_shared_client_source()
+                    || self.doc.collab.guest_rejoin.is_some()));
+        if unavailable {
+            self.set_status_warn(if is_en() {
+                format!("Disconnected. Reconnect before {action}. No chart changes were made.")
+            } else {
+                format!("协作已断开，重连后才能{action}。已保留原图表。")
+            });
+        }
+        !unavailable
+    }
+
     pub(super) fn chart_edit_allowed(&mut self, idx: usize, action: &str) -> bool {
         let is_pivot_chart = self
             .wb
@@ -1647,6 +1693,9 @@ impl SheetApp {
             .get(self.sheet_idx)
             .and_then(|sh| sh.charts.get(idx))
             .is_some_and(|ch| !ch.pivot_source.is_empty());
+        if is_pivot_chart && !self.pivot_chart_transport_ready(action) {
+            return false;
+        }
         if is_pivot_chart && self.doc.collab.room_lost {
             !self.waiting_for_shared_snapshot()
                 && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, action)
@@ -1675,6 +1724,9 @@ impl SheetApp {
 
     /// 立即向当前表插入一张纯内存图表（支持未保存工作簿，进入撤销栈，自动选中并打开设计器）。
     pub(crate) fn insert_chart_in_memory(&mut self, mut ch: Chart) -> Option<usize> {
+        if !ch.pivot_source.is_empty() && !self.pivot_chart_transport_ready("插入图表") {
+            return None;
+        }
         let allowed = if !ch.pivot_source.is_empty() && self.doc.collab.room_lost {
             !self.waiting_for_shared_snapshot()
                 && !self.prot_denied(sheetcore::protection::ProtOp::EditObjects, "插入图表")
@@ -4193,8 +4245,30 @@ impl SheetApp {
                 .into();
             }
         }
+        if (commit || needs_rebuild) && let Some(pid) = w.pivot_id {
+            let Some(p) = self.wb.pivots.iter().find(|p| p.id == pid) else {
+                self.set_status_warn(pick(
+                    "源透视表已变更，请重新打开图表向导",
+                    "Source PivotTable changed. Reopen the chart wizard.",
+                ));
+                return;
+            };
+            if let Err(reason) = crate::pivot_ui::pivot_chart_capacity(p) {
+                self.set_status_warn(reason);
+                return;
+            }
+        }
         if needs_rebuild {
             self.rebuild_wizard_preview(&mut w);
+        }
+        if commit && w.pivot_id.is_none()
+            && !sheetcore::chart_engine::chart_selection_supported(w.source_rect, w.switch_row_col)
+        {
+            self.set_status_warn(pick(
+                "图表源区域过大，请选择不超过 2,097,152 个单元格且不超过 4,096 个系列的区域",
+                "Chart range too large. Select up to 2,097,152 cells and 4,096 series.",
+            ));
+            commit = false;
         }
         if commit {
             if w.source_sheet_idx == self.sheet_idx
@@ -5455,7 +5529,8 @@ impl SheetApp {
 
             if snap.has_any_filter() {
                 let hidden_s = snap.series.iter().filter(|s| s.hidden).count();
-                let hidden_c = snap.active_hidden_category_count();
+                let hidden_c = self.wb.sheet(self.sheet_idx).charts.get(ci)
+                    .map(studio_hidden_categories).unwrap_or_default();
                 let name_override = !snap.series_name_mode.is_auto() || !snap.cat_name_mode.is_auto();
                 ui_kit::dialog_card_frame(pal)
                     .inner_margin(egui::Margin::symmetric(8, 6))
@@ -6479,7 +6554,7 @@ impl SheetApp {
 
             // 瀑布图小计柱标记（仅取前 20 项分类标签，避免深拷贝整张图表数据数组）
             if snap.kind == ChartKind::Waterfall {
-                let waterfall_labels: Vec<String> = self
+                let waterfall_labels: Vec<_> = self
                     .wb
                     .sheet(self.sheet_idx)
                     .charts
@@ -6488,11 +6563,13 @@ impl SheetApp {
                     .map(|s0| {
                         (0..s0.vals.len().min(20))
                             .map(|i| {
-                                s0.cats
-                                    .get(i)
-                                    .filter(|c| !c.is_empty())
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("#{}", i + 1))
+                                let source = s0.source_index(i);
+                                let label = s0.cats.get(i).filter(|c| !c.is_empty()).cloned()
+                                    .unwrap_or_else(|| format!("#{}", source + 1));
+                                let total = !snap.analytics.waterfall_deltas.contains(&source)
+                                    && (snap.analytics.waterfall_totals.contains(&source)
+                                        || sheetcore::chart_engine::waterfall_auto_total(&label, i, s0.vals.len()));
+                                (source, label, total)
                             })
                             .collect()
                     })
@@ -6509,18 +6586,10 @@ impl SheetApp {
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                        for (i, lbl) in waterfall_labels.iter().enumerate() {
-                            let is_tot = snap.analytics.waterfall_totals.contains(&i);
+                        for &(i, ref lbl, is_tot) in &waterfall_labels {
                             if ui_kit::dialog_chip(ui, is_tot, lbl.as_str(), false, 22.0, "").clicked() {
                                 self.mutate_chart_at(ci, "切换瀑布图小计柱", |ch| {
-                                    if let Some(pos) =
-                                        ch.analytics.waterfall_totals.iter().position(|&x| x == i)
-                                    {
-                                        ch.analytics.waterfall_totals.remove(pos);
-                                    } else {
-                                        ch.analytics.waterfall_totals.push(i);
-                                    }
-                                    true
+                                    toggle_waterfall_total(ch, i, is_tot)
                                 });
                             }
                         }
@@ -6733,14 +6802,19 @@ impl SheetApp {
             if supports_error_bars {
             studio_section_card(ui, |ui| {
                 ui_kit::dialog_section_title(ui, pick("误差线（当前系列）", "Error Bars (Current Series)"));
-                let has_eb = snap.series[si].error_bars.is_some()
-                    || !snap.series[si].raw_custom_err_bars.is_empty();
-                let mut eb_on = has_eb;
+                // Lightweight snapshots deliberately omit raw OOXML. Keep
+                // imported custom ranges read-only until a range editor exists.
+                if self.wb.sheet(self.sheet_idx).charts.get(ci)
+                    .is_some_and(|ch| studio_custom_error_bars(ch, si)) {
+                    ui.label(pick("已启用自定义误差线（保留原始范围，只读）",
+                        "Custom error bars enabled (original ranges preserved, read-only)"));
+                    return;
+                }
+                let mut eb_on = snap.series[si].error_bars.is_some();
                 if ui_kit::checkbox(ui, &mut eb_on, pick("启用误差线", "Enable Error Bars")).changed() {
                     self.mutate_chart_at(ci, "切换误差线", |ch| {
+                        if studio_custom_error_bars(ch, si) { return false; }
                         if let Some(s) = ch.series.get_mut(si) {
-                            // Bars with custom ranges are kept as raw XML; switching off drops them too.
-                            s.raw_custom_err_bars.clear();
                             s.error_bars = if eb_on {
                                 Some(ErrorBar {
                                     kind: ErrorBarKind::Percent(10.0),
@@ -11769,3 +11843,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m4x18;

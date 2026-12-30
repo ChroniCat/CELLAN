@@ -8,6 +8,7 @@ struct PageAxis<'a> {
     scale: f32,
     paper: f32,
     margin: f32,
+    trailing: f32,
     origin: f32,
 }
 
@@ -913,9 +914,9 @@ impl PageGeo {
         };
         let paper_w = pw_print + ml + mr;
         let paper_h = ph_print + mt + mb;
-        let (bx, by) = sheetcore::page::page_breaks(sh);
-        let bx: Vec<f32> = bx.iter().map(|v| v * scale * zoom).collect();
-        let by: Vec<f32> = by.iter().map(|v| v * scale * zoom).collect();
+        let (bx, by) = sheetcore::page::page_break_records(sh);
+        let bx: Vec<f32> = bx.iter().map(|b| (cols.pos(b.index) - cols.pos(pc1)) * scale).collect();
+        let by: Vec<f32> = by.iter().map(|b| (rows.pos(b.index) - rows.pos(pr1)) * scale).collect();
         let pages_x = bx.len() + 1;
         let pages_y = by.len() + 1;
         let total_w = pages_x as f32 * paper_w + pages_x.saturating_sub(1) as f32 * PAGE_GAP;
@@ -1051,7 +1052,34 @@ impl PaneAxis<'_> {
     /// inside the frozen pane when `index == frozen_index - 1` instead of jumping
     /// into the scrolled body region like `position(index + 1)`.
     pub(super) fn end_position(&self, index: u32) -> f32 {
-        self.position(index) + self.axis.size(index)
+        self.position(index) + self.display_size(index)
+    }
+
+    #[inline]
+    pub(super) fn display_size(&self, index: u32) -> f32 {
+        self.axis.size(index) * self.page.as_ref().map_or(1.0, |p| p.scale)
+    }
+
+    #[inline]
+    pub(super) fn span(&self, first: u32, last: u32) -> f32 {
+        (self.axis.pos(last + 1) - self.axis.pos(first)) * self.page.as_ref().map_or(1.0, |p| p.scale)
+    }
+
+    fn on_page_content(&self, pixel: f32) -> bool {
+        let Some(page) = &self.page else { return true };
+        let u = pixel - self.body_start + self.scroll - PAGE_PAD;
+        if u < 0.0 {
+            return false;
+        }
+        let stride = page.paper + PAGE_GAP;
+        let n = (u / stride).floor() as usize;
+        if n > page.breaks.len() {
+            return false;
+        }
+        let offset = u - stride * n as f32 - page.margin;
+        let start = n.checked_sub(1).map_or(0., |i| page.breaks[i]);
+        offset >= 0.0 && offset < page.paper - page.margin - page.trailing
+            && page.breaks.get(n).is_none_or(|end| offset < end - start)
     }
 
     /// Screen pixel coordinate of an absolute sheet offset `sheet_px` (measured from
@@ -1145,6 +1173,15 @@ pub(super) struct GridViewport<'a> {
 }
 
 impl<'a> GridViewport<'a> {
+    pub(super) fn on_page_content(&self, p: Pos2) -> bool {
+        self.x.on_page_content(p.x) && self.y.on_page_content(p.y)
+    }
+
+    pub(super) fn object_zoom(&self) -> f32 {
+        self.zoom * self.page.map_or(1.0, |g| g.scale)
+    }
+
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         rect: Rect,
@@ -1174,6 +1211,7 @@ impl<'a> GridViewport<'a> {
                 scale: g.scale,
                 paper: g.paper_w,
                 margin: g.ml,
+                trailing: g.mr,
                 origin: g.origin_x,
             }),
         };
@@ -1193,6 +1231,7 @@ impl<'a> GridViewport<'a> {
                 scale: g.scale,
                 paper: g.paper_h,
                 margin: g.mt,
+                trailing: g.mb,
                 origin: g.origin_y,
             }),
         };
@@ -1483,11 +1522,11 @@ impl<'a> GridViewport<'a> {
                 width_emu,
                 height_emu,
             } => {
-                let scale = self.zoom / (sheetcore::charts::EMU_PER_PX as f32);
+                let scale = self.object_zoom() / (sheetcore::charts::EMU_PER_PX as f32);
                 let x0 = self.x.position(c1) + (col_off as f32) * scale;
                 let y0 = self.y.position(r1) + (row_off as f32) * scale;
-                let w = ((width_emu as f32) * scale).max(8.0 * self.zoom);
-                let h = ((height_emu as f32) * scale).max(8.0 * self.zoom);
+                let w = ((width_emu as f32) * scale).max(8.0 * self.object_zoom());
+                let h = ((height_emu as f32) * scale).max(8.0 * self.object_zoom());
                 Rect::from_min_size(egui::pos2(x0, y0), egui::Vec2::new(w, h))
             }
         }
@@ -1499,7 +1538,7 @@ impl<'a> GridViewport<'a> {
 
     /// 可编辑形状/文本框的精确屏幕矩形（完整适配缩放比例、滚动与冻结窗格）。
     pub(super) fn textbox_rect(&self, tb: &sheetcore::textbox::TextBox) -> Rect {
-        let offset = |emu: i64| emu as f32 / 9525.0 * self.zoom;
+        let offset = |emu: i64| emu as f32 / 9525.0 * self.object_zoom();
         let x1 = self.x.position(tb.from.0) + offset(tb.from.1);
         let y1 = self.y.position(tb.from.2) + offset(tb.from.3);
         let x2 = self.x.position(tb.to.0) + offset(tb.to.1);
@@ -1510,8 +1549,8 @@ impl<'a> GridViewport<'a> {
                 egui::pos2(x1.max(x2), y1.max(y2)),
             )
         } else {
-            let min_w = 8.0 * self.zoom;
-            let min_h = 8.0 * self.zoom;
+            let min_w = 8.0 * self.object_zoom();
+            let min_h = 8.0 * self.object_zoom();
             Rect::from_min_size(
                 egui::pos2(x1, y1),
                 egui::Vec2::new((x2 - x1).max(min_w), (y2 - y1).max(min_h)),
@@ -1521,7 +1560,7 @@ impl<'a> GridViewport<'a> {
 
     /// 只读连接线/组合子形状的精确屏幕矩形。
     pub(super) fn display_shape_rect(&self, ds: &sheetcore::textbox::DisplayShape) -> Rect {
-        let offset = |emu: i64| emu as f32 / 9525.0 * self.zoom;
+        let offset = |emu: i64| emu as f32 / 9525.0 * self.object_zoom();
         let x1 = self.x.position(ds.from.0) + offset(ds.from.1);
         let y1 = self.y.position(ds.from.2) + offset(ds.from.3);
         let x2 = self.x.position(ds.to.0) + offset(ds.to.1);
@@ -1549,7 +1588,7 @@ impl<'a> GridViewport<'a> {
 
     /// 屏幕像素坐标 → OOXML 锚点 `(col, colOff_emu, row, rowOff_emu)`。
     pub(super) fn anchor_of_screen_pos(&self, p: Pos2) -> (u32, i64, u32, i64) {
-        let z = self.zoom.max(0.05);
+        let z = self.object_zoom();
         let c = self.x.index_at(p.x).min(16_383);
         let r = self.y.index_at(p.y).min(1_048_575);
         let dx = ((p.x - self.x.position(c)).max(0.0) * 9525.0 / z).round() as i64;
@@ -1573,7 +1612,7 @@ impl<'a> GridViewport<'a> {
 
     /// 将屏幕矩形写回 `TextBox` 的 `from`/`to` 锚点。
     pub(super) fn set_textbox_screen_rect(&self, tb: &mut sheetcore::textbox::TextBox, rect: Rect) {
-        let z = self.zoom.max(0.05);
+        let z = self.object_zoom();
         let (x0, y0, x1, y1) = if tb.kind.is_line_like() {
             (
                 rect.left(),
@@ -1960,5 +1999,93 @@ mod preview_replacement_tests {
             }
             assert_eq!(a.undo.depth(), (0, 0));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m4x_1127_page_cell_and_fill_handle_share_edges_at_every_scale() {
+    use egui::{pos2, vec2};
+    let mut sh = sheetcore::Sheet::new("print");
+    sh.page.print_area = Some((0, 0, 20, 7));
+    sh.page.col_breaks = vec![4];
+    sh.page.row_breaks = vec![3];
+    for percent in [50, 100, 150] {
+        sh.page.scale = percent;
+        let scale = percent as f32 / 100.;
+        let g = PageGeo::compute(&sh, &sh.cols, &sh.rows, 1, 1.).unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(3000., 3000.));
+        let view = GridViewport::new(
+            screen,
+            vec2(0., 0.),
+            Pos2::ZERO,
+            (&sh.cols, &sh.rows),
+            (0, 0),
+            vec2(0., 0.),
+            vec2(0., 0.),
+            false,
+            Some(&g),
+            1.,
+        );
+        for (r, c) in [(2, 3), (3, 4)] {
+            let start = pos2(view.x.position(c), view.y.position(r));
+            let end = pos2(view.x.end_position(c), view.y.end_position(r));
+            let corner = start + vec2(sh.cols.size(c), sh.rows.size(r)) * scale;
+            assert!(end.distance(corner) < 0.01, "{percent} {end:?} {corner:?}");
+            assert!(SelectionHitZones::new(Rect::from_min_max(start, end), screen).hit_fill_handle(corner));
+            assert_eq!(view.x.index_at(end.x - 0.2), c);
+            assert_eq!(view.y.index_at(end.y - 0.2), r);
+        }
+        assert!(view.x.position(4) > view.x.end_position(3) + PAGE_GAP);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m4x_1130_free_chart_and_textbox_use_page_scale_for_offset_size_and_drag() {
+    use egui::{pos2, vec2};
+    use sheetcore::charts::{ChartPlacement, EMU_PER_PX as EMU};
+    let mut sh = sheetcore::Sheet::new("print");
+    sh.page.print_area = Some((0, 0, 20, 7));
+    sh.cols.set(1, 80.);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(2000., 1800.));
+    for percent in [50, 100, 150] {
+        sh.page.scale = percent;
+        let scale = percent as f32 / 100.;
+        let g = PageGeo::compute(&sh, &sh.cols, &sh.rows, 1, 1.).unwrap();
+        let viewport = |pg| {
+            GridViewport::new(
+                screen,
+                vec2(0., 0.),
+                Pos2::ZERO,
+                (&sh.cols, &sh.rows),
+                (0, 0),
+                vec2(0., 0.),
+                vec2(0., 0.),
+                false,
+                pg,
+                1.,
+            )
+        };
+        let v = viewport(Some(&g));
+        let p = pos2(v.x.position(1), v.y.position(2)) + vec2(20., 6.) * scale;
+        let rect = Rect::from_min_size(p, vec2(180., 96.) * scale);
+        let (c, x, r, y) = v.anchor_of_screen_pos(p);
+        assert_eq!((c, x, r, y), (1, 20 * EMU, 2, 6 * EMU));
+        let actual = v.chart_rect_for(
+            (r, c, 7, 4),
+            ChartPlacement::FreeSize {
+                col_off: x,
+                row_off: y,
+                width_emu: 180 * EMU,
+                height_emu: 96 * EMU,
+            },
+        );
+        assert!(actual.min.distance(p) < 0.01 && actual.max.distance(rect.max) < 0.01);
+        let mut tb = sheetcore::textbox::TextBox::default();
+        v.set_textbox_screen_rect(&mut tb, rect);
+        let normal = viewport(None).textbox_rect(&tb);
+        assert!(normal.min.distance(pos2(sh.cols.pos(1) + 20., sh.rows.pos(2) + 6.)) < 0.01);
+        assert!((normal.size() - vec2(180., 96.)).length() < 0.01);
     }
 }

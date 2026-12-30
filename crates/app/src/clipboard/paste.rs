@@ -343,6 +343,11 @@ impl SheetApp {
     }
 
     pub(crate) fn clip_paste(&mut self, values_only: bool, text: Option<String>) {
+        if !self.finish_edit_for_selection_command()
+            || (values_only && !self.clipboard_values_ready())
+        {
+            return;
+        }
         let (ready_tsv, landed) =
             super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste).unzip();
         let landed = landed.flatten();
@@ -2318,7 +2323,7 @@ impl SheetApp {
             paste_note_edit.vm.extend(before_runs.finish_native(&self.wb));
             paste_note_edit.vm.extend(native.new_bindings());
         }
-        let badge = if !(use_internal && self.clipboard.clip_outline.values_only)
+        let badge = if !(use_internal && (self.clipboard.clip_outline.values_only || self.clipboard.clip_outline.inputs_only))
             && cut_src.is_none() && merge_edit.is_none() && h > 0 && w > 0
         {
             if carry_cf && let Some(rules) = &mut last_rules {
@@ -2609,6 +2614,9 @@ impl SheetApp {
 
     #[cfg(test)]
     pub(crate) fn paste_external_html_bytes(&mut self, raw: Vec<u8>) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return true;
+        }
         if self.edit_blocked() {
             return false;
         }
@@ -2690,6 +2698,11 @@ impl SheetApp {
     /// 粘贴值到可见单元格：剥离公式与字符级富文本，严格跳过所有筛选隐藏行、手动隐藏行与隐藏列，
     /// 保留目标单元格样式与元数据，并统一经 `execute_cell_batch_values_edit` 提交。
     pub(crate) fn paste_values_visible(&mut self, _ctx: &eframe::egui::Context) {
+        if !self.finish_edit_for_selection_command()
+            || !self.clipboard_values_ready()
+        {
+            return;
+        }
         if self.paste_waits_for_clipboard(|| super::foreign::PasteCommand::ValuesVisible) {
             return;
         }
@@ -2712,6 +2725,11 @@ impl SheetApp {
         ext_rich: Option<office_clipboard::RichClipboard>,
         allow_os_rich: bool,
     ) {
+        if !self.finish_edit_for_selection_command()
+            || !self.clipboard_values_ready()
+        {
+            return;
+        }
         // Check document-wide gates early without rejecting locked hidden rows inside the
         // selection bounding box; visible target cell locks are verified atomically by
         // `execute_cell_batch_values_edit` -> `preflight_access`.
@@ -3879,7 +3897,7 @@ impl SheetApp {
             self.status = "大型工作簿正在后台构建依赖图，请稍候再操作".into();
             return;
         }
-        if !self.finish_pending_edit() {
+        if !self.finish_edit_for_selection_command() {
             return;
         }
 

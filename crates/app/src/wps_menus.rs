@@ -2022,6 +2022,9 @@ impl SheetApp {
     }
 
     pub(crate) fn copy_selection_as_picture(&mut self, _ctx: &egui::Context) {
+        if !self.copy_selection_ready() {
+            return;
+        }
         if let Some(i) = self.interaction.selected_chart() {
             self.copy_chart_as_picture(i);
             return;
@@ -2102,6 +2105,9 @@ impl SheetApp {
     }
 
     pub(crate) fn copy_values_text_only(&mut self, ctx: &egui::Context) {
+        if !self.copy_selection_ready() {
+            return;
+        }
         let (r1, c1, r2, c2) = self.sel_rect();
         if (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64 > 200_000 {
             self.status = crate::i18n::pick(
@@ -2180,6 +2186,9 @@ impl SheetApp {
     }
 
     pub(crate) fn paste_as_picture(&mut self, _ctx: &egui::Context) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let tr = crate::i18n::pick;
         if self.edit_blocked() || !self.object_edit_allowed(tr("粘贴为图片", "Paste as Picture")) {
             return;
@@ -2198,7 +2207,11 @@ impl SheetApp {
         let mut decoded: Option<(u32, u32, Vec<u8>)> = None;
         if let Some((w, h, png)) = self.clipboard.clip_pic.clone() {
             decoded = Some((w, h, png));
-        } else if let Some(clip) = self.internal_clip_for(self.system_paste_text().as_deref(), true) {
+        } else if self.internal_clip_for(self.system_paste_text().as_deref(), true).is_some() {
+            if !self.clipboard_values_ready() {
+                return;
+            }
+            let Some(clip) = self.clipboard.clip.as_ref() else { return };
             if crate::office_clipboard::delayed::is_full_columns(clip.rect) {
                 self.status = tr(
                     "请先选中要粘贴为图片的数据区域",
@@ -2295,6 +2308,9 @@ impl SheetApp {
     // ========================================================================
 
     pub(crate) fn paste_mode_exec(&mut self, mode: PasteMode, ctx: &egui::Context) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         match mode {
             PasteMode::All => self.clip_paste(false, None),
             PasteMode::Values => self.apply_wps_paste_variant(ctx, PasteMode::Values),
@@ -2322,6 +2338,12 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_wps_paste_variant(&mut self, _ctx: &egui::Context, mode: PasteMode) {
+        if !self.finish_edit_for_selection_command()
+            || (matches!(mode, PasteMode::Values | PasteMode::ValuesNumFmt | PasteMode::ValuesSourceFmt)
+                && !self.clipboard_values_ready())
+        {
+            return;
+        }
         if self.paste_waits_for_clipboard(|| crate::clipboard::foreign::PasteCommand::Variant(mode)) {
             return;
         }
@@ -2385,6 +2407,12 @@ impl SheetApp {
         ext_rich: Option<crate::office_clipboard::RichClipboard>,
         allow_os_rich: bool,
     ) {
+        if !self.finish_edit_for_selection_command()
+            || (matches!(mode, PasteMode::Values | PasteMode::ValuesNumFmt | PasteMode::ValuesSourceFmt)
+                && !self.clipboard_values_ready())
+        {
+            return;
+        }
         // The mapped format-only request below checks document gates, leases
         // and FormatCells. A content lock alone must not reject formatting.
         if mode != PasteMode::Formats && self.edit_blocked() {
@@ -2907,7 +2935,7 @@ impl SheetApp {
             declarations.apply_option_runs(&mut self.wb, si, &dst_rows, c0, cols, badge_mode);
         }
         before_runs.complete_deltas(&self.wb,txn.iter());
-        let badge = (!(use_internal && self.clipboard.clip_outline.values_only)).then(|| LastPasteState {
+        let badge = (!(use_internal && (self.clipboard.clip_outline.values_only || self.clipboard.clip_outline.inputs_only))).then(|| LastPasteState {
             before_runs: before_runs.clone(), declarations,
             before_declarations,
             cf: last_rules,
@@ -2980,6 +3008,9 @@ impl SheetApp {
     }
 
     pub(crate) fn paste_link(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
@@ -3973,7 +4004,9 @@ impl SheetApp {
                 return;
             }
         };
-        self.commit_edit(None);
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let is_date = cfg.kind == 2;
         let date_sys = self.wb.date_system;
         let parse_val = |raw: &str| -> Option<f64> {
@@ -4723,8 +4756,7 @@ impl SheetApp {
         target: SpecialTarget,
         opts: SpecialOptions,
     ) {
-        self.commit_edit(None);
-        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+        if !self.finish_edit_for_selection_command() {
             return;
         }
         // 反向拖选时 nav_rect 保存了跨合并块的完整范围。只有定位成功并
@@ -4949,8 +4981,7 @@ impl SheetApp {
             };
             return;
         }
-        self.commit_edit(None);
-        if self.editing.is_some() || self.editor.dv_alert.is_some() {
+        if !self.finish_edit_for_selection_command() {
             return;
         }
         let si = self.sheet_idx;
@@ -7220,6 +7251,9 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_cf_preset(&mut self, action: &str) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         match action {
             "CfDuplicate" => self.highlight_duplicates(),
             "CfUnique" => {
@@ -7390,6 +7424,9 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_wps_cell_style(&mut self, id: &str) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         match id {
             "StyleNormal" => self.apply_style_preset("normal"),
             "StyleTitle" => self.apply_style_preset("title"),
@@ -7597,10 +7634,16 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_comments_in_sel(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         self.delete_comments_in_selection("清除批注");
     }
 
     pub(crate) fn clear_hyperlinks_in_sel(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
@@ -7683,10 +7726,12 @@ impl SheetApp {
 
     /// 清除数据(保留公式)：仅清空选区可见的非公式常量单元格，保留所有公式与单元格格式。
     pub(crate) fn clear_data_keep_formulas(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
-        self.commit_edit(None);
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         if rects.is_empty() {
             self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
@@ -7731,10 +7776,12 @@ impl SheetApp {
 
     /// 清除公式(仅保留值)：将选区可见的公式单元格转为当前计算结果的静态值，保留格式。
     pub(crate) fn clear_formulas_keep_values(&mut self) {
+        if !self.finish_edit_for_selection_command() || !self.current_values_ready() {
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
-        self.commit_edit(None);
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         if rects.is_empty() {
             self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
@@ -7819,10 +7866,12 @@ impl SheetApp {
 
     /// 清除错误值：清空选区可见区域内计算结果为错误值（如 #DIV/0!、#N/A、#VALUE!）的单元格，保留格式。
     pub(crate) fn clear_errors_in_sel(&mut self) {
+        if !self.finish_edit_for_selection_command() || !self.current_values_ready() {
+            return;
+        }
         if self.edit_blocked() {
             return;
         }
-        self.commit_edit(None);
         let rects = self.visible_rects_for_filter(&self.sel_rects());
         if rects.is_empty() {
             self.status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
@@ -8311,6 +8360,9 @@ impl SheetApp {
     }
 
     pub(crate) fn clear_dv_in_sel(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let rects = self.sel_rects();
         if !self.can_paste_validations(true) {
             return;

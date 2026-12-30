@@ -423,7 +423,7 @@ impl SheetApp {
                     .line
                     .map(|l| Color32::from_rgb(l[0], l[1], l[2]))
                     .unwrap_or(canvas_pal.info_fg);
-                let st = Stroke::new(ds.line_width_px * view.zoom, lc);
+                let st = Stroke::new(ds.line_width_px * view.object_zoom(), lc);
                 pt_body.line_segment([p0, p1], st);
                 if ds.head_arrow {
                     paint_arrow_head(&pt_body, p0, p1, lc, st.width);
@@ -438,7 +438,7 @@ impl SheetApp {
                 let fill_c = ds.fill.map(|f| Color32::from_rgb(f[0], f[1], f[2]));
                 let line_s = ds
                     .line
-                    .map(|l| Stroke::new(ds.line_width_px * view.zoom, Color32::from_rgb(l[0], l[1], l[2])));
+                    .map(|l| Stroke::new(ds.line_width_px * view.object_zoom(), Color32::from_rgb(l[0], l[1], l[2])));
                 crate::shape_geometry::paint_display_shape_geometry(
                     &pt_body,
                     r,
@@ -452,7 +452,7 @@ impl SheetApp {
                 if !ds.text.is_empty() {
                     let text_clip = r.intersect(grid_body_clip);
                     let tpt = painter.with_clip_rect(text_clip);
-                    let fs = (ds.size * 4.0 / 3.0 * self.interaction.paint_scale * view.zoom).max(6.0);
+                    let fs = (ds.size * 4.0 / 3.0 * view.object_zoom()).max(6.0);
                     let (fam, fsz, _) = if ds.bold {
                         bold_font("", fs)
                     } else {
@@ -547,12 +547,12 @@ impl SheetApp {
             if !r.expand(expand_pad).intersects(grid_body_clip) {
                 continue;
             }
-            crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.zoom, canvas_pal.info_fg);
+            crate::shape_geometry::paint_textbox_shape(&pt_body, r, tb, view.object_zoom(), canvas_pal.info_fg);
 
             if !tb.text.is_empty() && !tb.kind.is_line_like() && editing_tb_idx != Some(i) {
                 let text_clip = r.expand(if tb.rot_deg.abs() > 0.5 { 24.0 } else { 0.0 }).intersect(grid_body_clip);
                 let tpt = painter.with_clip_rect(text_clip);
-                let fs = (tb.size * 4.0 / 3.0 * self.interaction.paint_scale * view.zoom).max(6.0);
+                let fs = (tb.size * 4.0 / 3.0 * view.object_zoom()).max(6.0);
                 let (fam, fsz, _) = if tb.bold { bold_font("", fs) } else { (cell_family(""), fs, false) };
                 let font = FontId::new(fsz, fam);
                 let raw_col = Color32::from_rgb(tb.color[0], tb.color[1], tb.color[2]);
@@ -564,8 +564,8 @@ impl SheetApp {
                 } else {
                     raw_col
                 };
-                let pad_x = (5.0 * view.zoom).max(3.0);
-                let pad_y = (3.0 * view.zoom).max(2.0);
+                let pad_x = (5.0 * view.object_zoom()).max(3.0);
+                let pad_y = (3.0 * view.object_zoom()).max(2.0);
                 let max_w = if tb.wrap {
                     (r.width() - pad_x * 2.0).max(8.0)
                 } else {
@@ -1449,7 +1449,7 @@ impl SheetApp {
                                         .show(ui, &mut draft_text, |edit| {
                                             edit.frame(false)
                                                 .font(FontId::proportional(
-                                                    (tb_snap.size * 4.0 / 3.0 * view.zoom).clamp(9.0, 48.0),
+                                                    (tb_snap.size * 4.0 / 3.0 * view.object_zoom()).clamp(9.0, 48.0),
                                                 ))
                                                 .text_color(eff_fg)
                                         });
@@ -1997,8 +1997,8 @@ impl SheetApp {
                                     let prefix = if d.ctrl_copy_idx.is_some() { "+ 复制 · " } else { "" };
                                     d.hud_text = format!(
                                         "{prefix}Δ({:+.0}, {:+.0})",
-                                        dx / view.zoom.max(0.05),
-                                        dy / view.zoom.max(0.05)
+                                        dx / view.object_zoom(),
+                                        dy / view.object_zoom()
                                     );
                                 }
                                 1..=8 => {
@@ -2025,8 +2025,8 @@ impl SheetApp {
                                         view.set_textbox_screen_rect(&mut tb, new_r);
                                         d.hud_text = format!(
                                             "{:.0} × {:.0} px",
-                                            new_r.width() / view.zoom.max(0.05),
-                                            new_r.height() / view.zoom.max(0.05)
+                                            new_r.width() / view.object_zoom(),
+                                            new_r.height() / view.object_zoom()
                                         );
                                         preview.overrides.insert(d.idx, tb);
                                     }
@@ -2091,7 +2091,7 @@ impl SheetApp {
                                         let deg = delta.y.atan2(delta.x).to_degrees().rem_euclid(360.0);
                                         d.hud_text = format!(
                                             "{:.0} px · {:.0}°",
-                                            delta.length() / view.zoom.max(0.05),
+                                            delta.length() / view.object_zoom(),
                                             deg
                                         );
                                         preview.overrides.insert(d.idx, tb);
@@ -2139,7 +2139,7 @@ impl SheetApp {
                                                 delta.y.atan2(delta.x).to_degrees().rem_euclid(360.0);
                                             d.hud_text = format!(
                                                 "{:.0} px · {:.0}°",
-                                                delta.length() / view.zoom.max(0.05),
+                                                delta.length() / view.object_zoom(),
                                                 deg
                                             );
                                         }
@@ -2171,8 +2171,8 @@ impl SheetApp {
                                             }
                                             d.hud_text = format!(
                                                 "{:.0} × {:.0} px",
-                                                new_r.width() / view.zoom.max(0.05),
-                                                new_r.height() / view.zoom.max(0.05)
+                                                new_r.width() / view.object_zoom(),
+                                                new_r.height() / view.object_zoom()
                                             );
                                         }
                                     }
@@ -2223,7 +2223,7 @@ impl SheetApp {
                         let (dw, dh) = kind.default_size_px();
                         let new_r = Rect::from_min_size(
                             d.start,
-                            Vec2::new(dw * view.zoom, dh * view.zoom),
+                            Vec2::new(dw * view.object_zoom(), dh * view.object_zoom()),
                         );
                         let mut next = d.before.clone();
                         let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&next);
@@ -2265,7 +2265,7 @@ impl SheetApp {
                             pos
                         };
                         let (dw, dh) = kind.default_size_px();
-                        let new_r = Rect::from_min_size(p0, Vec2::new(dw * view.zoom, dh * view.zoom));
+                        let new_r = Rect::from_min_size(p0, Vec2::new(dw * view.object_zoom(), dh * view.object_zoom()));
                         let before = self.wb.sheet(self.sheet_idx).textboxes.clone();
                         let next_id = sheetcore::canvas_sync::next_stable_textbox_id(&before);
                         let mut tb = Self::tb_build_default_shape(kind, next_id, before.len() + 1);
@@ -2377,7 +2377,7 @@ impl SheetApp {
             }
             if resp.dragged() || resp.drag_stopped() {
                 if let (Some(d), Some(pos)) = (self.interaction.chart_drag.clone(), drag_pos) {
-                    let z = view.zoom.max(0.05);
+                    let z = view.object_zoom();
                     let min_w = (sheetcore::charts::MIN_CHART_W_EMU as f32
                         / sheetcore::charts::EMU_PER_PX as f32)
                         * z;

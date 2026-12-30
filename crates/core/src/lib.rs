@@ -122,6 +122,8 @@ pub mod canvas_sync;
 pub mod table_sync;
 pub mod axis_structural_sync;
 pub mod room_tx;
+#[cfg(test)]
+mod m4x_11;
 pub mod transform;
 pub mod transfer;
 pub mod tx;

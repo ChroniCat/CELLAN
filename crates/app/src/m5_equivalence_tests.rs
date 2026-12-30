@@ -614,15 +614,14 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
     host.sel = (0, 0);
     host.sel_end = (3, 2);
     host.doc.view.extra_sel = vec![(0, 4, 0, 4)];
+    let depth_before_trim = host.undo.depth();
     host.ribbon_action("TrimSpaces", &ctx);
 
-    // 状态提示与精确改写格数（A1, A2, A4, E1 共 4 格；A3 Clean、B1 数字、B2 公式、C1:C3 动态数组均未动）
-    // 含富文本格 A1 时经由房间事务同步，先自动排空前置 64 条 CollabOutbox 积压分片保证 FIFO 顺序，再提交富文本去空格事务
-    assert!(
-        host.status.contains("已去除 4 个单元格的首尾空格"),
-        "意外状态提示: {}",
-        host.status
-    );
+    // 主持人在工作线程完成核对之前，同样只能报告待确认。旧输入与历史保持不变。
+    assert!(host.status.contains("等待主持人"), "{}", host.status);
+    assert!(!host.status.contains("已去除"), "{}", host.status);
+    assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("  Alpha  ".into()));
+    assert_eq!(host.undo.depth(), depth_before_trim);
     assert!(
         host.doc.collab.outbox.is_empty(),
         "富文本房间事务提交前必须先排空积压 outbox 保持定序"
@@ -635,6 +634,13 @@ fn m55_trim_selected_cells_ribbon_e2e_multi_sel_protection_locks_undo_xlsx_and_t
             && g.wb.sheet(0).value(0, 4) == Value::Text("MultiSel".into())
             && g.wb.sheet(0).value(0, 0) == Value::Text("Alpha".into())
     });
+    // 状态提示与精确改写格数（A1, A2, A4, E1 共 4 格；A3 Clean、B1 数字、B2 公式、C1:C3 动态数组均未动）
+    // 含富文本格 A1 时经由房间事务同步，先自动排空前置 64 条 CollabOutbox 积压分片保证 FIFO 顺序，再提交富文本去空格事务
+    assert!(
+        host.status.contains("已去除 4 个单元格的首尾空格"),
+        "意外状态提示: {}",
+        host.status
+    );
     assert_eq!(host.wb.sheet(0).value(0, 0), Value::Text("Alpha".into()));
     assert_eq!(host.wb.sheet(0).value(1, 0), Value::Text("Beta".into()));
     assert_eq!(host.wb.sheet(0).value(2, 0), Value::Text("Clean".into()));

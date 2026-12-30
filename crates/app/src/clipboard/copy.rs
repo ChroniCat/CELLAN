@@ -485,6 +485,20 @@ impl SheetApp {
                 return;
             }
         }
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
+        let inputs_only = !self.copy_results_ready();
+        if inputs_only {
+            // Cuts, hidden formulas, arrays and disjoint ranges may be flattened
+            // to displayed values. Do not make such a copy until results are ready.
+            let sh = self.wb.sheet(self.sheet_idx);
+            if cut || self.wb.precision_as_displayed || !self.doc.view.extra_sel.is_empty()
+                || sh.protection.is_some() || !sh.arrays.is_empty() || !sh.spilled.is_empty()
+            {
+                return;
+            }
+        }
         self.clipboard.pic_clip_obj = None;
         self.clipboard.tb_clip_objs.clear();
         self.clipboard.chart_clip_obj = None;
@@ -712,7 +726,7 @@ impl SheetApp {
             Some(vr) => (vr.len() as u64) * u64::from(c2 - c1 + 1),
             None => area,
         };
-        if full_columns || (effective_area > 1_024 && !eager_debug) {
+        if inputs_only || full_columns || (effective_area > 1_024 && !eager_debug) {
             let (link_tab_uids, link_resolved) = super::cross_book::capture_source_link_bindings(
                 self.doc_uid,
                 &self.wb.links,
@@ -759,6 +773,28 @@ impl SheetApp {
                 );
                 (range, None, merges, status)
             };
+            if inputs_only {
+                // Keep just the internal range. Publishing even delayed formats would
+                // let another application request cached values for these inputs.
+                self.retire_previous_clipboard();
+                self.clipboard.clip_stamp = None;
+                self.clipboard.clip_seq = current_os_clipboard_seq();
+                self.clipboard.clip_seq_pending_sync = false;
+                self.clipboard.clip_outline.inputs_only = true;
+                self.clipboard.clip_outline.source = Some((self.doc_uid, self.wb.sheet(si).identity));
+                self.clipboard.clip_copied_at = Some(std::time::Instant::now());
+                self.clipboard.clip_pic = None;
+                self.capture_clip_metadata(si, rect, source_rows.as_deref(), None);
+                self.clipboard.clip = Some(Clip {
+                    sheet: si, rect, deferred: Some(range), cells: Vec::new(),
+                    merges, source_rows, source_cols: None, cut: false,
+                });
+                self.status.push_str(crate::i18n::pick(
+                    " 仅可在 CELLAN 内复制原始输入。粘贴数值前请重新复制。",
+                    " Only inputs were copied inside CELLAN. Copy again before pasting values.",
+                ));
+                return;
+            }
             let owner = office_clipboard::delayed::Owner::publish(range.clone());
             if full_columns && owner.is_none() {
                 self.status = "系统剪贴板正忙，请重新复制整列".into();

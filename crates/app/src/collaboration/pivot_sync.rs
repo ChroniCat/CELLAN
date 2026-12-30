@@ -3,8 +3,8 @@
 //! All pivot mutations (create on existing or new sheet, layout/filter/slicer/style
 //! updates, manual & auto refresh, drill-down, filter pages, list formulas, move,
 //! clear, delete, undo/redo) funnel through [`SheetApp::broadcast_pivot_sync`] so:
-//! - Local, solo auto-host, multi-user host, multi-user guest, offline (`room_lost`),
-//!   and legacy (`!pivot_sync`) modes have ZERO collaboration restrictions.
+//! - Legacy hosts accept rendered cell changes. Reconnecting with incompatible
+//!   sheet indices preserves the guest copy before installing any host snapshot.
 //! - Connected `pivot_sync` peers converge on full pivot models, `pivots_removed_parts`,
 //!   `pivot_calc_fields`, rendered cells/styles/widths/merges, linked charts, and
 //!   newly inserted or removed worksheets.
@@ -74,6 +74,17 @@ impl SheetApp {
                     .insert(key, (sh.tables.clone(), sh.filter.clone(), sh.hidden_rows.clone()));
             }
         }
+    }
+
+    /// A legacy host cannot remap its sheet indices when an offline guest inserted
+    /// a sheet ahead of an existing ledger. Keep the entire offline copy intact.
+    pub(crate) fn offline_pivot_requires_sheet_sync(&self) -> bool {
+        self.doc.collab.rejoin_pivot_outbox.iter().any(|entry| {
+            entry.doc_uid == self.doc_uid && (
+                entry.patch.inserted_sheets.iter().any(|s| s.index < entry.base_sheet_names.len())
+                || entry.patch.removed_sheets.iter().any(|&i| i.saturating_add(1) < entry.base_sheet_names.len())
+            )
+        })
     }
 
     /// Returns `true` when the active document has queued offline pivot edits awaiting replay.
@@ -671,6 +682,12 @@ impl SheetApp {
                 .iter()
                 .position(|s| s.name.eq_ignore_ascii_case(&p.source_sheet))
             {
+                // A patch carries the entire pivot catalog, including reports
+                // whose cells still show results from an earlier source.
+                if p.last_meta.stale_grid {
+                    self.pivot_ui.last_auto_check_rev.remove(&p.id);
+                    continue;
+                }
                 let rev = self.wb.sheets[si].cell_revision();
                 p.last_source_rev = rev;
                 let formats = sheetcore::pivot_source::SourceFormats::capture(

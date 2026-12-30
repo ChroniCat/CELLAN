@@ -405,7 +405,7 @@ impl SheetApp {
         // Consume queued coordinate changes before validating the saved anchor.
         let paste = self.clipboard.bg_paste.take().unwrap();
         if self.net.is_some() { self.poll_net(); }
-        if self.editing.is_some() {
+        if self.editing.is_some() || !self.finish_edit_for_selection_command() {
             self.status = "正在编辑单元格，已取消后台粘贴".into();
             return;
         }
@@ -473,6 +473,9 @@ impl SheetApp {
         values_only: bool,
         special: Option<PasteSpecialBgConfig>,
     ) -> bool {
+        if values_only && !self.clipboard_values_ready() {
+            return false;
+        }
         let prior_clock = self.doc.collab.peer.as_ref().map(|p| p.clock);
         let applied = if let Some(cfg) = special {
             self.apply_paste_special_bg_payload(cfg, payload)

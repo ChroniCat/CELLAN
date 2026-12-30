@@ -509,6 +509,76 @@ pub fn apply(path: &Path, wb: &crate::model::Workbook) -> anyhow::Result<()> {
     })
 }
 
+/// Row-major source values for both grid and print. Large ranges are sampled
+/// over their full extent. Keep the extrema and both ends of every bucket,
+/// including gaps at bucket boundaries. Iterate populated cells only.
+pub fn values_from_sheet(sheet: &crate::Sheet, rect: (u32, u32, u32, u32)) -> Vec<Option<f64>> {
+    const BUDGET: usize = 4096;
+    let (r1, c1, r2, c2) = rect;
+    if r2 < r1 || c2 < c1 || r2 >= 1_048_576 || c2 >= 16_384 {
+        return Vec::new();
+    }
+    let num = |v: &crate::Value| match v {
+        crate::Value::Number(n) if n.is_finite() => Some(*n),
+        crate::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    };
+    let width = (c2 - c1 + 1) as usize;
+    let len = width * (r2 - r1 + 1) as usize;
+    if len <= BUDGET {
+        return (0..len).map(|i| {
+            let cell = sheet.get_view(r1 + (i / width) as u32, c1 + (i % width) as u32)?;
+            num(&cell.value())
+        }).collect();
+    }
+    // Reserve one slot for the trailing gap. Each bucket needs up to four
+    // samples, one preceding gap and three internal gaps.
+    let stride = len.div_ceil((BUDGET - 1) / 8);
+    let mut buckets = vec![[None::<(usize, f64)>; 4]; len.div_ceil(stride)];
+    for (key, cell) in sheet.iter_rect_views(rect) {
+        let Some(v) = num(&cell.value()) else { continue };
+        let i = (key.row - r1) as usize * width + (key.col - c1) as usize;
+        let b = &mut buckets[i / stride];
+        for (slot, replace) in [
+            b[0].is_none_or(|(idx, _)| i < idx),
+            b[1].is_none_or(|(idx, x)| v < x || (v == x && i < idx)),
+            b[2].is_none_or(|(idx, x)| v > x || (v == x && i > idx)),
+            b[3].is_none_or(|(idx, _)| i > idx),
+        ].into_iter().enumerate() {
+            if replace { b[slot] = Some((i, v)); }
+        }
+    }
+    let mut out = Vec::with_capacity(BUDGET);
+    let mut next = 0;
+    for mut b in buckets {
+        b.sort_unstable_by_key(|entry| entry.map(|(idx, _)| idx));
+        if b[3].is_none() {
+            out.push(None);
+            next += stride;
+            continue;
+        }
+        for (idx, v) in b.into_iter().flatten() {
+            if idx < next { continue; }
+            if (next..idx).any(|i| sheet.get_view(r1 + (i / width) as u32, c1 + (i % width) as u32)
+                .and_then(|cell| num(&cell.value())).is_none()) {
+                out.push(None);
+            }
+            out.push(Some(v));
+            next = idx + 1;
+        }
+    }
+    if next < len { out.push(None); }
+    out
+}
+
+pub fn values(wb: &crate::Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64>> {
+    let source = match &sp.source_sheet {
+        Some(name) => wb.sheets.iter().find(|s| !name.is_empty() && s.name.eq_ignore_ascii_case(name)),
+        None => wb.sheets.get(sheet_idx),
+    };
+    source.map(|sheet| values_from_sheet(sheet, sp.rect)).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

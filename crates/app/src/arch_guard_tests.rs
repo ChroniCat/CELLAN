@@ -2119,7 +2119,6 @@ const RAW_UNDO_PUSH_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/csv_import.rs", 2),
     ("crates/app/src/data_reorder.rs", 2),
     ("crates/app/src/headless_probes.rs", 2),
-    ("crates/app/src/table_growth.rs", 1),
 ];
 
 /// `crates/app/src` 中 `tx_exec.rs` 外裸 `wb.dirty = true` 存量基线（M5 收官压降至 122 处；
@@ -2140,7 +2139,6 @@ const RAW_WB_DIRTY_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/small_dialogs/cell_sheet.rs", 2),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 1),
     ("crates/app/src/structural_ops.rs", 2),
-    ("crates/app/src/table_growth.rs", 1),
     ("crates/app/src/wps_menus.rs", 1),
 ];
 
@@ -2175,7 +2173,6 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/headless_probes.rs", 16),
     ("crates/app/src/layout_drag.rs", 4),
     ("crates/app/src/main.rs", 3), // 仅在线 self.wb；preview/snapshot 已豁免
-    ("crates/app/src/note_editor_dialog.rs", 5),
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/recalc_sched.rs", 1),

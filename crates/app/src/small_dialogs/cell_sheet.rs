@@ -4560,7 +4560,8 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                     'outer: for &(r1, r2) in targets.intervals() {
                         for r in r1..=r2 {
                             let old = sh.rows.size(r);
-                            if (old - value).abs() > 0.01 {
+                            // Explicit sizing also clears automatic mode at the same height.
+                            if (old - value).abs() > 0.01 || sh.auto_row_heights.contains(&r) {
                                 if diffs.len() >= MAX_COLLAB_ROW_META {
                                     *ctx.status = tr(
                                         "协作模式下单次最多调整 100,000 行行高，请缩小选区后分批操作",
@@ -4621,6 +4622,19 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                             return;
                         }
                     }
+                    // Admit the complete set before changing a single row or recording
+                    // an undo entry. A row switching from automatic to manual counts once.
+                    let shared = ctx.net.is_some();
+                    if shared && !diffs.is_empty() {
+                        let items = diffs.iter().map(|&(r, _, _)| (r, value, false)).collect();
+                        if !host.send_ordered_sheet_meta(si, sheetcore::sync::SheetMetaKind::RowHeightsAuto(items)) {
+                            let ctx = host.ctx_mut();
+                            *ctx.status = tr("未能同步行高，已保留原设置", "Row heights could not be synced. Settings unchanged.").into();
+                            ctx.cell_sheet.size_dlg = None;
+                            return;
+                        }
+                    }
+                    let ctx = host.ctx_mut();
                     let before = (total_len > 200_000 && ctx.net.is_none())
                         .then(|| sheetcore::row_ranges::RowLayoutBefore::of(ctx.wb.sheet(si)));
                     let sh = ctx.wb.sheet_mut(si);
@@ -4694,16 +4708,6 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         let items = sizes.iter().map(|&(i, _, _)| (i, value)).collect();
                         updates.push(SheetMetaKind::ColWidths(items));
                     }
-                } else if !sizes.is_empty() || !edit.row_height_auto.is_empty() {
-                    let mut rows: Vec<u32> = sizes
-                        .iter()
-                        .map(|&(i, _, _)| i)
-                        .chain(edit.row_height_auto.iter().map(|&(i, _, _)| i))
-                        .collect();
-                    rows.sort_unstable();
-                    rows.dedup();
-                    let items = rows.into_iter().map(|r| (r, value, false)).collect();
-                    updates.push(SheetMetaKind::RowHeightsAuto(items));
                 }
             }
             let before_id = host.top_undo_id();
@@ -4727,7 +4731,7 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
             if after_id != before_id {
                 col_undo_id = after_id;
             }
-            if !updates.is_empty() {
+            if !updates.is_empty() || (!is_col && host.ctx_mut().net.is_some()) {
                 let mut synced = layout_ok_before;
                 for kind in updates {
                     synced &= host.send_ordered_sheet_meta(si, kind);
@@ -5556,3 +5560,7 @@ mod tests {
         assert_eq!(app.sel, (0, 0), "view_apply must not land selection on locked A2");
     }
 }
+
+#[cfg(test)]
+#[path = "m4x_11_heights.rs"]
+mod m4x_11;

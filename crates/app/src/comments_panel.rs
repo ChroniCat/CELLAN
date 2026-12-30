@@ -1767,6 +1767,12 @@ impl SheetApp {
                 } else {
                     None
                 };
+                if let Some(root) = seed_root.as_ref()
+                    && Self::validate_thread_limits(1, &[&root.text], &[&root.author]).is_err()
+                {
+                    failed += 1;
+                    continue;
+                }
                 let Some(new_tc) = self.stage_comment_resolution(
                     si,
                     r,

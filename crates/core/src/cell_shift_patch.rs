@@ -1073,6 +1073,8 @@ pub struct ChartRefsSnapshot {
     /// Marked totals of a waterfall chart. Clients before protocol generation 15 leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waterfall_totals: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waterfall_deltas: Option<Vec<usize>>,
 }
 
 impl ChartRefsSnapshot {
@@ -1103,6 +1105,8 @@ impl ChartRefsSnapshot {
             hidden_categories,
             waterfall_totals: (ch.kind == crate::charts::ChartKind::Waterfall)
                 .then(|| ch.analytics.waterfall_totals.clone()),
+            waterfall_deltas: (ch.kind == crate::charts::ChartKind::Waterfall)
+                .then(|| ch.analytics.waterfall_deltas.clone()),
         }
     }
 
@@ -1132,6 +1136,10 @@ impl ChartRefsSnapshot {
                 totals.len() <= crate::canvas_sync::MAX_CHART_POINTS_PER_SERIES
                     && totals.iter().all(|&i| i < crate::sync::MAX_ROWS as usize)
             })
+            && self.waterfall_deltas.as_ref().is_none_or(|totals| {
+                totals.len() <= crate::canvas_sync::MAX_CHART_POINTS_PER_SERIES
+                    && totals.iter().all(|&i| i < crate::sync::MAX_ROWS as usize)
+            })
     }
 
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
@@ -1144,6 +1152,7 @@ impl ChartRefsSnapshot {
             && self.extra_refs == ch.extra_refs
             && self.hidden_categories == ch.hidden_categories
             && self.waterfall_totals.as_ref().is_none_or(|t| *t == ch.analytics.waterfall_totals)
+            && self.waterfall_deltas.as_ref().is_none_or(|t| *t == ch.analytics.waterfall_deltas)
             && self.series.len() == ch.series.len()
             && self.series.iter().zip(&ch.series).all(|(a, b)| {
                 a.name_ref == b.name_ref
@@ -1196,6 +1205,13 @@ impl ChartRefsSnapshot {
             && ch.analytics.waterfall_totals != *totals
         {
             ch.analytics.waterfall_totals.clone_from(totals);
+            ch.content_dirty = true;
+            changed = true;
+        }
+        if let Some(totals) = &self.waterfall_deltas
+            && ch.analytics.waterfall_deltas != *totals
+        {
+            ch.analytics.waterfall_deltas.clone_from(totals);
             ch.content_dirty = true;
             changed = true;
         }
@@ -1262,6 +1278,7 @@ impl ChartRefsSnapshot {
             + self.extra_refs.iter().map(String::len).sum::<usize>()
             + self.hidden_categories.capacity() * std::mem::size_of::<usize>()
             + self.waterfall_totals.as_ref().map_or(0, Vec::capacity) * std::mem::size_of::<usize>()
+            + self.waterfall_deltas.as_ref().map_or(0, Vec::capacity) * std::mem::size_of::<usize>()
             + self.series.capacity() * std::mem::size_of::<ChartSeriesRefs>()
             + self
                 .series
@@ -1293,6 +1310,9 @@ impl ChartRefChange {
             let mut full = full.clone();
             if mine.waterfall_totals.is_none() {
                 full.waterfall_totals = None;
+            }
+            if mine.waterfall_deltas.is_none() {
+                full.waterfall_deltas = None;
             }
             for (series, sent) in full.series.iter_mut().zip(&mine.series) {
                 if sent.raw_custom_err_bars.is_empty() {

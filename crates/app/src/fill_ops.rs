@@ -3619,7 +3619,26 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         return;
     }
 
-    let room_original = host.room_paste_original(carry_dv || change_runs || !array_edits.is_empty());
+    // The conditional transaction carries defaults as compressed ranges. Unused
+    // cells must inherit the cleared default as well as cells in the sparse journal.
+    let clear_axes = policy.writes_styles() && (host.in_room() || host.has_net()) && {
+        let ctx = host.ctx_mut();
+        targets.iter().any(|(si, areas)| {
+            let sh = ctx.wb.sheet(*si);
+            areas.iter().any(|&rect| {
+                (is_full_col_rect(rect) && sh.col_styles.intersects_range(rect.1, rect.3))
+                    || (is_full_row_rect(rect) && sh.row_styles.intersects_range(rect.0, rect.2))
+            })
+        })
+    };
+    if clear_axes {
+        let ctx = host.ctx_mut();
+        if targets.iter().any(|(si, _)| ctx.wb.sheet(*si).protection.is_some()) {
+            *ctx.status = "工作表受保护，不能同时清除行列默认格式，未清除任何内容".into();
+            return;
+        }
+    }
+    let room_original = host.room_paste_original(carry_dv || change_runs || !array_edits.is_empty() || clear_axes);
     let skip_whole_axis_styles = room_original.is_some();
     let style_cap = (host.in_room() || host.has_net()).then_some(COLLAB_STYLE_CLEAR_CAP);
     let mut target_keys: Vec<(usize, Vec<(u32, u32)>, Vec<(u32, u32, u32, u32)>)> =
@@ -3661,6 +3680,16 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             let sh = ctx.wb.sheet_mut(target_si);
             let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
             let before = sheetcore::undo::capture(sh, target_si, &keys);
+            if clear_axes && room_original.is_some() && !protected {
+                let cols = sheetcore::layout::HiddenIndices::from_intervals(
+                    rects.iter().filter(|&&rect| is_full_col_rect(rect)).map(|rect| (rect.1, rect.3)),
+                );
+                let rows = sheetcore::layout::HiddenIndices::from_intervals(
+                    rects.iter().filter(|&&rect| is_full_row_rect(rect)).map(|rect| (rect.0, rect.2)),
+                );
+                sh.set_col_styles_ranges(cols.intervals().iter().map(|&(lo, hi)| (lo, hi, 0)));
+                sh.set_row_styles_ranges(rows.intervals().iter().map(|&(lo, hi)| (lo, hi, 0)));
+            }
             for &(r, c) in &keys {
                 if policy.writes_cells() && sh.authored_input(r, c).is_some() {
                     if let Some(runs) = sh.rich.get(&(r, c)) {
@@ -3751,7 +3780,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         (before_dvs, all_deltas, clear_note_edit)
     };
     if let Some(original) = room_original {
-        if all_deltas.is_empty() && clear_note_edit.is_empty() && !carry_dv && array_edits.is_empty() {
+        if all_deltas.is_empty() && clear_note_edit.is_empty() && !carry_dv && !clear_axes && array_edits.is_empty() {
             *host.ctx_mut().wb = original;
             return;
         }

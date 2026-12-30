@@ -3575,7 +3575,30 @@ impl SheetApp {
                 GroupBy::Manual(existing) => (**existing).clone(),
                 _ => BTreeMap::new(),
             };
-            let existing_groups: HashSet<String> = map.values().cloned().collect();
+            let Some(si) = self.source_sheet_index_of(model) else { return };
+            let src = &self.wb.sheets[si];
+            let mut existing_groups: HashSet<String> = map.values().cloned().collect();
+            let ext = if is_row { model.options.row_ext.get(fi) } else { model.options.col_ext.get(fi) };
+            if let Some(ext) = ext {
+                existing_groups.extend(ext.item_captions.values().cloned());
+            }
+            // Reserve hidden and unselected names too. Turning an interval axis
+            // into a manual axis requires raw keys for every interval, including
+            // the intervals the user did not select.
+            let (r1, _, r2, _) = model.spec.source;
+            sheetcore::formula::with_date_system(self.wb.date_system, || {
+                use sheetcore::pivot_engine::source_member_key;
+                for row in r1.saturating_add(1)..=r2 {
+                    let raw = source_member_key(src, &self.wb.styles, row, field.col, &GroupBy::None);
+                    existing_groups.insert(member_caption(&raw).into_owned());
+                    if !was_none && !was_manual && !map.contains_key(&raw) {
+                        let old = source_member_key(src, &self.wb.styles, row, field.col, &field.group);
+                        let label = member_caption(&old).into_owned();
+                        existing_groups.insert(label.clone());
+                        map.insert(raw, label);
+                    }
+                }
+            });
             let mut g_idx = 1usize;
             let group_name = loop {
                 let cand = format!("数据分组{g_idx}");
@@ -3585,18 +3608,16 @@ impl SheetApp {
                 g_idx += 1;
             };
             let picked_set: HashSet<String> = picked.iter().cloned().collect();
-            for k in &picked {
-                // 若 k 本身已是某个已有组名，将该组下全部成员合并进新组
-                let members: Vec<String> = map
-                    .iter()
-                    .filter_map(|(mk, gv)| (gv == k).then_some(mk.clone()))
-                    .collect();
-                if members.is_empty() {
-                    map.insert(k.clone(), group_name.clone());
-                } else {
-                    for mk in members {
-                        map.insert(mk, group_name.clone());
-                    }
+            let mut merged = HashSet::new();
+            for group in map.values_mut() {
+                if picked_set.contains(group) {
+                    merged.insert(group.clone());
+                    group.clone_from(&group_name);
+                }
+            }
+            for key in &picked {
+                if !merged.contains(key) {
+                    map.insert(key.clone(), group_name.clone());
                 }
             }
             self.capture_pivot_undo_before();
@@ -3615,7 +3636,7 @@ impl SheetApp {
                     &mut model.options.collapsed_cols,
                 )
             };
-            target_field.group = GroupBy::Manual(Arc::new(map.clone()));
+            target_field.group = GroupBy::Manual(Arc::new(map));
             if was_none {
                 // Under `GroupBy::Manual`, ungrouped items lose their `\u{e000}pt:` type tags.
                 // Migrate hidden_items / manual_order / collapsed state so previously hidden
@@ -3669,7 +3690,7 @@ impl SheetApp {
                     migrated_paths.push(p);
                 }
                 *collapsed_paths = dedup_preserve_order(migrated_paths);
-            } else if was_manual {
+            } else {
                 let migrated_order: Vec<String> = ext
                     .manual_order
                     .iter()
@@ -3688,12 +3709,8 @@ impl SheetApp {
                     p.get(fi)
                         .is_none_or(|seg| !picked_set.contains(seg.as_str()))
                 });
-            } else {
-                ext.hidden_items.clear();
-                ext.manual_order.clear();
-                ext.collapsed_items.clear();
-                ext.item_captions.clear();
-                collapsed_paths.retain(|p| p.len() <= fi);
+                ext.hidden_items.retain(|key| !picked_set.contains(key));
+                ext.item_captions.retain(|key, _| !picked_set.contains(key));
             }
             self.recompute_pivot_by_id(pid, &format!("创建手动分组「{group_name}」"), true);
             return;
@@ -4791,6 +4808,17 @@ impl SheetApp {
                     .get(depth)
                     .and_then(|e| e.item_captions.get(raw_key))
                     .map(String::as_str);
+                // A direct cell reference is the only unambiguous expression
+                // for equal date/number serials and multiple aggregations
+                // sharing one subtotal path. Never infer identity from amounts.
+                if (f.group == GroupBy::None && meta.ambiguous_serial(is_row, depth, raw_key))
+                    || (depth + 1 == path.len() && path.len() < fields.len()
+                        && exts.get(depth).is_some_and(|ext| matches!(
+                            ext.effective_subtotal_mode(), SubtotalMode::Custom(aggs) if aggs.len() > 1
+                        )))
+                {
+                    return None;
+                }
                 let expr = gpd_item_expr(raw_key, &f.group, custom, self.wb.date_system)?;
                 args.push(quote_gpd_str(&fname));
                 args.push(expr);
@@ -4981,6 +5009,18 @@ impl SheetApp {
                 {
                     return true;
                 }
+            }
+            let Some(si) = self.source_sheet_index_of(model) else { return false };
+            let items = sheetcore::formula::with_date_system(self.wb.date_system, || {
+                sheetcore::pivot_engine::distinct_field_items_with_styles_arc(self.wb.sheet(si), Some(&self.wb.styles),
+                    model.spec.source, field.col, &field.group)
+            });
+            let same = |s: &str| sheetcore::pivot::fold_case(s.trim()) == sheetcore::pivot::fold_case(trimmed);
+            if items.iter().any(|item| item.key != *item_key && (same(&item.label) || same(&member_caption(&item.key))))
+                || ext.is_some_and(|ext| ext.item_captions.iter().any(|(key, caption)| key != item_key && same(caption)))
+            {
+                self.status = crate::i18n::pick("此字段已有同名项目，请使用其他名称。", "This field already has an item with that name.").into();
+                return false;
             }
         }
         self.capture_pivot_undo_before();

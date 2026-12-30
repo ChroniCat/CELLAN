@@ -344,6 +344,11 @@ pub struct AxisScale {
 }
 
 impl AxisScale {
+    /// Clamped coordinates are for projecting lines, not deciding whether a point exists.
+    pub fn contains(&self, v: f64) -> bool {
+        v.is_finite() && v >= self.min && v <= self.max && (self.log_base.is_none() || v > 0.0)
+    }
+
     /// 将数值映射为归一化坐标 `[0.0, 1.0]`（0 = 起点/底部，1 = 终点/顶部；考虑对数轴与反转轴）
     pub fn norm(&self, v: f64) -> f32 {
         let raw = if let Some(base) = self.log_base {
@@ -1119,6 +1124,10 @@ pub struct WaterfallBar {
 
 /// 财务瀑布图计算：自动识别包含“总计/小计/合计/期初/期末/Total”的分类柱或显式 `total_indices`
 pub fn compute_waterfall(series: &Series, explicit_totals: &[usize]) -> Vec<WaterfallBar> {
+    waterfall_bars(series, explicit_totals, &[])
+}
+
+pub fn waterfall_bars(series: &Series, explicit_totals: &[usize], explicit_deltas: &[usize]) -> Vec<WaterfallBar> {
     let mut out = Vec::with_capacity(series.vals.len());
     let mut running = 0.0f64;
     for (i, &v) in series.vals.iter().enumerate() {
@@ -1130,22 +1139,9 @@ pub fn compute_waterfall(series: &Series, explicit_totals: &[usize]) -> Vec<Wate
             .get(i)
             .cloned()
             .unwrap_or_else(|| format!("项{}", i + 1));
-        let lower = label.to_ascii_lowercase();
-        let auto_total = explicit_totals.contains(&i)
-            || (i == 0
-                && (label.contains("期初")
-                    || label.contains("起始")
-                    || lower.contains("start")
-                    || lower.contains("open")))
-            || (i + 1 == series.vals.len()
-                && (label.contains("总计")
-                    || label.contains("合计")
-                    || label.contains("期末")
-                    || label.contains("净")
-                    || lower.contains("total")
-                    || lower.contains("net")))
-            || label.contains("小计")
-            || lower.contains("subtotal");
+        let key = series.category_keys().get(i).map_or(label.as_str(), String::as_str);
+        let auto_total = !explicit_deltas.contains(&i)
+            && (explicit_totals.contains(&i) || waterfall_auto_total(key, i, series.vals.len()));
         if auto_total {
             // 若用户给了显式总计值则用该值，否则按累计值
             let total_val = if i == 0 || v.abs() > 1e-12 { v } else { running };
@@ -1176,6 +1172,24 @@ pub fn compute_waterfall(series: &Series, explicit_totals: &[usize]) -> Vec<Wate
         }
     }
     out
+}
+
+pub fn waterfall_auto_total(label: &str, i: usize, count: usize) -> bool {
+        let lower = label.to_ascii_lowercase();
+        (i == 0
+                && (label.contains("期初")
+                    || label.contains("起始")
+                    || lower.contains("start")
+                    || lower.contains("open")))
+            || (i + 1 == count
+                && (label.contains("总计")
+                    || label.contains("合计")
+                    || label.contains("期末")
+                    || label.contains("净")
+                    || lower.contains("total")
+                    || lower.contains("net")))
+            || label.contains("小计")
+            || lower.contains("subtotal")
 }
 
 #[derive(Clone, Debug)]
@@ -1745,13 +1759,13 @@ pub fn compute_box_whisker(chart: &Chart) -> Vec<BoxStats> {
     };
 
     // 若只有 1 个系列且分类名存在重复分组，自动按分类分组生成多箱对比！
-    if vis.len() == 1 && !vis[0].cats.is_empty() {
+    if vis.len() == 1 && !vis[0].category_keys().is_empty() {
         let mut order: Vec<String> = Vec::new();
         let mut groups: std::collections::HashMap<String, Vec<f64>> =
             std::collections::HashMap::new();
         for (i, &v) in vis[0].vals.iter().enumerate() {
             let key = vis[0]
-                .cats
+                .category_keys()
                 .get(i)
                 .cloned()
                 .unwrap_or_else(|| "全部".into());
@@ -1763,9 +1777,11 @@ pub fn compute_box_whisker(chart: &Chart) -> Vec<BoxStats> {
         if order.len() < vis[0].vals.len() && order.len() >= 2 {
             return order
                 .into_iter()
-                .filter_map(|k| {
+                .enumerate()
+                .filter_map(|(i, k)| {
                     let vs = groups.remove(&k).unwrap_or_default();
-                    build(k, vs)
+                    let label = if vis[0].analysis_categories.is_some() { (i + 1).to_string() } else { k };
+                    build(label, vs)
                 })
                 .collect();
         }
@@ -2226,6 +2242,17 @@ pub fn analyze_selection(
     (profile, recs)
 }
 
+/// Bound the total work and the number of series before allocating, never
+/// silently shorten a user's selection. Two full spreadsheet columns fit.
+pub fn chart_selection_supported(rect: (u32, u32, u32, u32), transposed: bool) -> bool {
+    let (r1, c1, r2, c2) = rect;
+    if r2 < r1 || c2 < c1 || r2 >= 1_048_576 || c2 >= 16_384 { return false; }
+    let rows = r2 - r1 + 1;
+    let cols = c2 - c1 + 1;
+    let series = if transposed && cols > 1 { rows } else { cols };
+    series <= 4097 && u64::from(rows) * u64::from(cols) <= 2_097_152
+}
+
 /// 智能构建图表：在 `chart_from_selection` 基础上自动识别气泡图第三维、单列直方图、
 /// 双轴组合图小量级次轴、圆环中心 KPI 与默认智能副标题，同时保留 `source_range` 支持一键行列互换。
 pub fn build_smart_chart(
@@ -2238,19 +2265,10 @@ pub fn build_smart_chart(
     styles: Option<&StyleTable>,
     sys: DateSystem,
 ) -> Chart {
-    let (r1, c1, mut r2, mut c2) = rect;
-    if (r2.saturating_sub(r1) as u64 + 1) * (c2.saturating_sub(c1) as u64 + 1) > 100_000 {
-        if let Some((_, _, ur2, uc2)) = sheet.used_bounds() {
-            r2 = r2.min(ur2.max(r1));
-            c2 = c2.min(uc2.max(c1));
-        } else {
-            r2 = r1;
-            c2 = c1;
-        }
+    if !chart_selection_supported(rect, switch_row_col) {
+        return Chart { kind, ..Chart::default() };
     }
-    c2 = c2.min(c1.saturating_add(255));
-    r2 = r2.min(r1.saturating_add(50_000));
-
+    let (r1, c1, r2, c2) = rect;
     let src_ref = format!(
         "'{}'!${}${}:${}${}",
         sheet_name.replace('\'', "''"),
@@ -2311,13 +2329,10 @@ pub fn build_smart_chart(
         let mut sizes = Vec::new();
         let mut cats = Vec::new();
         for r in dr1..=r2 {
-            if let (Some(x), Some(y)) = (cell_is_num(sheet, r, c1), cell_is_num(sheet, r, c1 + 1)) {
-                let sz = cell_is_num(sheet, r, c1 + 2).unwrap_or(10.0).abs().max(0.1);
-                xv.push(x);
-                vals.push(y);
-                sizes.push(sz);
-                cats.push(fmt_text(r, c1));
-            }
+            xv.push(cell_is_num(sheet, r, c1).unwrap_or(f64::NAN));
+            vals.push(cell_is_num(sheet, r, c1 + 1).unwrap_or(f64::NAN));
+            sizes.push(cell_is_num(sheet, r, c1 + 2).unwrap_or(10.0).abs().max(0.1));
+            cats.push(fmt_text(r, c1));
         }
         let cx = col_label(c1);
         let cy = col_label(c1 + 1);
@@ -2362,10 +2377,8 @@ pub fn build_smart_chart(
             for c in (c1 + 1)..=c2 {
                 let y = cell_is_num(sheet, r, c);
                 if kind == ChartKind::Scatter {
-                    if let (Some(x), Some(yv)) = (cell_is_num(sheet, r1, c), y) {
-                        xv.push(x);
-                        vals.push(yv);
-                    }
+                    xv.push(cell_is_num(sheet, r1, c).unwrap_or(f64::NAN));
+                    vals.push(y.unwrap_or(f64::NAN));
                 } else {
                     vals.push(y.unwrap_or(f64::NAN));
                 }
@@ -2425,11 +2438,9 @@ pub fn build_smart_chart(
                     } else {
                         Some((r - dr1 + 1) as f64)
                     };
-                    if let (Some(xv_i), Some(yv_i)) = (x, y) {
-                        cats.push(cat_str);
-                        xv.push(xv_i);
-                        vals.push(yv_i);
-                    }
+                    cats.push(cat_str);
+                    xv.push(x.unwrap_or(f64::NAN));
+                    vals.push(y.unwrap_or(f64::NAN));
                 } else {
                     cats.push(cat_str);
                     vals.push(y.unwrap_or(f64::NAN));
@@ -2589,12 +2600,12 @@ const POS_TREEMAP: &[&str] = &["ctr", "inEnd", "inBase"];
 /// 判断箱线图是否处于「单系列按重复分类分组」模式（与 `compute_box_whisker` 完全一致）。
 pub fn box_whisker_is_category_grouped(chart: &Chart) -> bool {
     let vis: Vec<&Series> = chart.series.iter().filter(|s| !s.hidden).collect();
-    if vis.len() != 1 || vis[0].cats.is_empty() {
+    if vis.len() != 1 || vis[0].category_keys().is_empty() {
         return false;
     }
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for i in 0..vis[0].vals.len() {
-        let key = vis[0].cats.get(i).map(String::as_str).unwrap_or("全部");
+        let key = vis[0].category_keys().get(i).map(String::as_str).unwrap_or("全部");
         seen.insert(key);
     }
     seen.len() < vis[0].vals.len() && seen.len() >= 2
@@ -2999,7 +3010,26 @@ pub fn switch_row_column(
     let Some(sheet) = sh else {
         return false;
     };
+    // A stored source_range can be stale after series edits. Also reject a
+    // bounding box inferred across intervening columns or different sheets.
+    // Compare references, not cached values (which may still need a refresh).
     let next_sw = !chart.style.switch_row_col;
+    if !chart_selection_supported(rect, next_sw) {
+        return false;
+    }
+    let current = build_smart_chart(sheet, &sheet.name, rect, "", chart.kind, !next_sw, None, sys);
+    let same_ref = |old: &str, expected: &str| {
+        if old.is_empty() || expected.is_empty() { return old == expected; }
+        let Some((name, a)) = crate::charts::parse_ref_rect(old) else { return false; };
+        let Some((_, b)) = crate::charts::parse_ref_rect(expected) else { return false; };
+        let source = name.as_deref().or_else(|| sheets.get(default_sheet_idx).map(|s| s.name.as_str()));
+        a == b && source.is_some_and(|n| n.eq_ignore_ascii_case(&sheet.name))
+    };
+    if current.series.len() != chart.series.len() || !chart.series.iter().zip(&current.series).all(|(a,b)| {
+        same_ref(&a.val_ref, &b.val_ref) && same_ref(&a.cat_ref, &b.cat_ref)
+            && same_ref(&a.size_ref, &b.size_ref) && same_ref(&a.name_ref, &b.name_ref)
+    }) { return false; }
+    drop(current);
     let rebuilt = build_smart_chart(
         sheet,
         &sheet.name,
@@ -3033,7 +3063,10 @@ pub fn infer_source_rect(chart: &Chart) -> Option<(Option<String>, (u32, u32, u3
             if r.is_empty() {
                 continue;
             }
-            if let Some((sn, (a, b, c, d))) = crate::charts::parse_ref_rect(r) {
+            {
+                let (sn, (a, b, c, d)) = crate::charts::parse_ref_rect(r)?;
+                if let (Some(expected), Some(found)) = (&sheet_name, &sn)
+                    && !expected.eq_ignore_ascii_case(found) { return None; }
                 if sheet_name.is_none() {
                     sheet_name = sn;
                 }
@@ -3049,6 +3082,26 @@ pub fn infer_source_rect(chart: &Chart) -> Option<(Option<String>, (u32, u32, u3
     } else {
         None
     }
+}
+
+/// Input indices are the original category slots. Split *before* reducing the
+/// number of vertices so that a missing value cannot be bridged by a sampler.
+pub(crate) fn line_runs(
+    points: &[(usize, f32, f32, f64)],
+    policy: crate::charts::BlankPolicy,
+) -> impl Iterator<Item = &[(usize, f32, f32, f64)]> {
+    points.chunk_by(move |a, b| policy != crate::charts::BlankPolicy::Gap || a.0 + 1 == b.0)
+}
+
+pub(crate) fn step_vertices<T: Copy>(points: Vec<(T,T)>, stepped: bool) -> Vec<(T,T)> {
+    if !stepped || points.len() < 2 { return points; }
+    let mut path = Vec::with_capacity(points.len() * 2 - 1);
+    path.push(points[0]);
+    for pair in points.windows(2) {
+        path.push((pair[1].0, pair[0].1));
+        path.push(pair[1]);
+    }
+    path
 }
 
 #[cfg(test)]

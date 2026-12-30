@@ -545,6 +545,10 @@ pub(crate) fn timeline_members(
     members.into_iter().collect()
 }
 
+// Empty keep means "all". A reserved, non-numeric date key cannot be
+// produced by any source cell (literal prefixed text is escaped).
+pub(crate) const NO_MEMBER: &str = "\u{e000}pt:d!";
+
 /// A timeline keeps the dates in its range and a year filter the dates in its years, including
 /// dates entered after they were set.
 fn follow_selections(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut PivotTableModel) -> bool {
@@ -558,17 +562,22 @@ fn follow_selections(sheet: &Sheet, styles: Option<&StyleTable>, model: &mut Piv
         let formats = date_formats(styles, model.last_meta.date_styles.as_ref());
         let mut keep = std::collections::BTreeSet::new();
         let mut met: FxHashSet<String> = FxHashSet::default();
+        let predicates: Vec<_> = std::iter::once((group, labels))
+            .chain(model.options.additional_page_groups.get(&col).into_iter().flatten().map(|(mode, keys)| (mode, keys)))
+            .map(|(group, keys)| (group, keys.iter().map(String::as_str).collect::<FxHashSet<_>>())).collect();
         for (value, calendar) in column_values(sheet, formats, rows, col).iter() {
             let date = matches!(value, Value::Number(n)
                 if *calendar && crate::formula::serial_to_date_in(sys, *n).is_some());
             let key = crate::pivot::typed_member_key(value, &GroupBy::None, date);
             // Of the values that make up one item, the first decides its group.
-            if met.insert(key.clone()) && labels.contains(&member_key(value, group)) {
+            if met.insert(key.clone()) && predicates.iter().all(|(group, keys)|
+                keys.contains(member_key(value, group).as_str())) {
                 keep.insert(key);
             }
         }
         let saved: std::collections::BTreeSet<&String> = filter.keep.iter().collect();
-        if !keep.is_empty() && !keep.iter().eq(saved) {
+        if keep.is_empty() { keep.insert(NO_MEMBER.into()); }
+        if !keep.iter().eq(saved) {
             filter.keep = keep.into_iter().collect();
             changed = true;
         }
@@ -739,6 +748,7 @@ pub fn settle_selection(sheet: &Sheet, styles: &StyleTable, before: &PivotTableM
         }
         if after.options.page_groups.get(&col).is_some_and(|rule| before.options.page_groups.get(&col) == Some(rule)) {
             after.options.page_groups.remove(&col);
+            after.options.additional_page_groups.remove(&col);
             changed = true;
         }
     }
@@ -1158,6 +1168,11 @@ impl PivotTableModel {
         for (mut col, rule) in std::mem::take(&mut options.page_groups) {
             if follow(&mut col) {
                 options.page_groups.insert(col, rule);
+            }
+        }
+        for (mut col, rules) in std::mem::take(&mut options.additional_page_groups) {
+            if follow(&mut col) {
+                options.additional_page_groups.insert(col, rules);
             }
         }
         (changed, kept)

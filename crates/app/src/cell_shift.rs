@@ -1691,7 +1691,7 @@ impl SheetApp {
             target.protection.as_ref().is_some_and(|p| p.sheet)
                 && patch.cells.iter().filter(|c| c.sheet == sheet).any(|c| {
                     let style = c.resolve_style(false, &patch.style_palette).0;
-                    self.original_cell_locked(sheet, c.row, c.col, style)
+                    self.original_cell_locked(Some(site), sheet, c.row, c.col, style)
                 })
         } else {
             target.protection.as_ref().is_some_and(|p| p.sheet)
@@ -1740,6 +1740,7 @@ impl SheetApp {
     /// is locked under the current protection of `si`.
     fn original_cell_locked(
         &self,
+        site: Option<u32>,
         si: usize,
         r: u32,
         c: u32,
@@ -1757,7 +1758,10 @@ impl SheetApp {
             && !sh
                 .protected_ranges
                 .iter()
-                .any(|pr| pr.contains(r, c) && self.range_edit_allowed(sh.identity, pr))
+                .any(|pr| pr.contains(r, c) && site.map_or_else(
+                    || self.range_edit_allowed(sh.identity, pr),
+                    |site| self.range_edit_allowed_for_site(site, sh.identity, pr),
+                ))
     }
 
     pub(super) fn commit_room_cell_shift(
@@ -3251,7 +3255,7 @@ impl SheetApp {
         let locked = if matches!(phase, CellShiftPhase::Undo) {
             patch.cells.iter().filter(|c| c.sheet == sheet).any(|c| {
                 let style = c.resolve_style(false, &patch.style_palette).0;
-                self.original_cell_locked(sheet, c.row, c.col, style)
+                self.original_cell_locked(Some(site), sheet, c.row, c.col, style)
             })
         } else {
             crate::column_clip::rect_has_any_locked_with_ranges(&self.wb, target, rect, |pr| {
@@ -3366,6 +3370,9 @@ impl SheetApp {
                 continue;
             };
             if let Some(protection) = sheet_ref.protection.as_ref().filter(|pr| pr.sheet) {
+                if s.clears_axis_styles() {
+                    return Err("工作表受保护，不能清除行列默认格式".into());
+                }
                 let rest = p.beyond_move(s);
                 let s = &*rest;
                 if s.table_edit.is_some() {
@@ -3637,6 +3644,9 @@ impl SheetApp {
                 }
                 for s in &p.sheets {
                     if let Some(protection) = &self.wb.sheet(s.sheet).protection {
+                        if s.clears_axis_styles() {
+                            return Err("工作表受保护，不能清除行列默认格式".into());
+                        }
                         // Texts that only follow the moved cells need no permission here.
                         let rest = p.beyond_move(s);
                         let s = &*rest;
@@ -3691,10 +3701,10 @@ impl SheetApp {
                             }
                         }
                         if s.changed_format_ranges().into_iter().any(|area| {
-                            crate::column_clip::rect_has_any_locked(
-                                &self.wb,
-                                self.wb.sheet(s.sheet),
-                                area,
+                            let sheet = self.wb.sheet(s.sheet);
+                            crate::column_clip::rect_has_any_locked_with_ranges(
+                                &self.wb, sheet, area,
+                                |pr| self.range_edit_allowed_for_site(site, sheet.identity, pr),
                             )
                         }) {
                             return Err("受保护工作表的条件格式或合并区域包含锁定单元格".into());
@@ -3726,7 +3736,10 @@ impl SheetApp {
                             return Err("工作表受保护，不能更改隐藏行".into());
                         }
                         if s.hyperlinks.iter().any(|p| p.before.iter().chain(&p.after).any(|link| {
-                            crate::column_clip::rect_has_any_locked(&self.wb,self.wb.sheet(s.sheet),link.rect((p.row,p.col)))
+                            crate::column_clip::rect_has_any_locked_with_ranges(
+                                &self.wb, sheet, link.rect((p.row, p.col)),
+                                |pr| self.range_edit_allowed_for_site(site, sheet.identity, pr),
+                            )
                         })) {
                             return Err("受保护的超链接区域包含锁定单元格".into());
                         }
@@ -4136,7 +4149,7 @@ impl SheetApp {
                             .map(|(style, _)| style);
                         c.sheet == si
                             && (rect.1..=rect.3).contains(&c.col)
-                            && self.original_cell_locked(si, c.row, c.col, style)
+                            && self.original_cell_locked(None, si, c.row, c.col, style)
                     })
             };
             let formulas = op.affected_formula_positions(sh, &sh.name);
@@ -4255,6 +4268,7 @@ impl SheetApp {
         let label = patch.label();
         match &*patch {
             RoomTxPatch::ConditionalPaste(p) => {
+                let trimmed = local.then(|| self.queued_trim_count(id, phase)).flatten();
                 let record_move = patch.needs_record_move_sync();
                 let has_row_layout = p
                     .sheets
@@ -4265,16 +4279,32 @@ impl SheetApp {
                 // transaction. Advance coverage only from a fully shared version.
                 let plain_cells = !record_move && p.is_plain_cell_edit();
                 let carries_native = p.needs_native_shift();
+                let clears_axes = patch.needs_conditional_axis_styles();
                 let previously_shared = (plain_cells
                     || carries_native
                     || p.uses_table_or_image()
                     || p.uses_validations()
+                    || clears_axes
                     || p.uses_cf()
                     || record_move
                     || has_row_layout)
                     && crate::collab_session::doc_room_has_every_edit(
                         self.doc_uid, self.doc_gen, &self.wb, &self.doc.collab,
                     );
+                // A column clear must not acknowledge an unrelated dirty row (or vice versa).
+                // Capture each axis before applying the receipt, never from its post-edit state.
+                let mut covered_axes = Vec::new();
+                if clears_axes && previously_shared {
+                    for s in &p.sheets {
+                        if let Some(axes) = s.axis_styles_before_clear() {
+                            let sh = self.wb.sheet(s.sheet);
+                            let (rows, cols) = crate::collab_session::sheet_axis_styles_covered(
+                                self.doc_uid, sh, &self.doc.collab,
+                            );
+                            covered_axes.push((s.sheet, rows && !axes.rows.is_empty(), cols && !axes.cols.is_empty()));
+                        }
+                    }
+                }
                 // Names, rules, arrays and links of one edit stay covered by the host's receipt.
                 let coverage =
                     (p.needs_arrays_links_gen13() || p.needs_atomic_xlinks()).then(|| self.capture_pre_structural_coverage());
@@ -4389,7 +4419,12 @@ impl SheetApp {
                 }
                 // A newer local operation can win on one sheet. In that case
                 // this cell transaction alone cannot certify the new generation.
-                if previously_shared && (!(plain_cells || carries_native || p.needs_atomic_xlinks()) || newer.is_empty()) {
+                if previously_shared && (!(plain_cells || carries_native || p.needs_atomic_xlinks() || clears_axes) || newer.is_empty()) {
+                    for (sheet, rows, cols) in covered_axes {
+                        crate::collab_session::mark_sheet_axis_styles_synced(
+                            self.doc_uid, self.wb.sheet(sheet), &mut self.doc.collab, rows, cols,
+                        );
+                    }
                     for s in &p.sheets {
                         if record_move {
                             let sh = self.wb.sheet(s.sheet);
@@ -4424,15 +4459,15 @@ impl SheetApp {
                 if let Some(pre) = coverage.filter(|_| !(carries_native || p.needs_atomic_xlinks()) || newer.is_empty()) {
                     self.record_post_structural_coverage(pre);
                 }
-                self.status = format!(
-                    "已{}{}",
-                    match phase {
-                        CellShiftPhase::Undo => "撤销",
-                        CellShiftPhase::Redo => "重做",
-                        _ => "",
-                    },
-                    label
-                );
+                self.status = match (trimmed, phase) {
+                    (Some(count), CellShiftPhase::Forward) if newer.is_empty() => {
+                        format!("已去除 {count} 个单元格的首尾空格")
+                    }
+                    (Some(_), CellShiftPhase::Forward) => "去除首尾空格已确认，部分单元格已有后续更改".into(),
+                    (_, CellShiftPhase::Undo) => format!("已撤销{label}"),
+                    (_, CellShiftPhase::Redo) => format!("已重做{label}"),
+                    _ => format!("已{label}"),
+                };
                 true
             }
             RoomTxPatch::DefinedNames(dn) => {

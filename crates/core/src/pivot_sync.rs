@@ -424,11 +424,8 @@ impl PortablePivotModel {
                     // Rehydration restores optional controls for an already
                     // rendered report. Keep its stored range and labels even
                     // when the current source cannot be laid out again.
-                    if computed.check_capacity().is_ok() {
-                        computed.meta
-                    } else {
-                        PivotGridMeta::default()
-                    }
+                    let target = wb.sheets.get(model.target_sheet);
+                    computed.restored_meta(model, target)
                 });
                 // Always preserve the authoritative rendered footprint even when source data
                 // changed without an explicit pivot refresh (or on unmodified imported pivots).
@@ -871,6 +868,8 @@ impl PortableChartSeries {
             raw_dlbls: self.raw_dlbls.clone(),
             raw_dlbls_ext: self.raw_dlbls_ext.clone(),
             raw_ser_ext: self.raw_ser_ext.clone(),
+            source_hidden: Vec::new(),
+            analysis_categories: None,
         }
     }
 
@@ -920,6 +919,10 @@ impl PortableChartSeries {
 /// Wire-portable update for a PivotChart linked to a pivot table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PortableChartLinkPatch {
+    /// Older peers did not send category changes. An explicit empty list
+    /// clears a filter when no previously hidden member remains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_categories: Option<Vec<usize>>,
     pub sheet: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub chart_part: String,
@@ -990,6 +993,11 @@ impl PortableChartLinkPatch {
             && self.source_range.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.pivot_source.len() <= MAX_THREAD_ENTRY_TEXT_BYTES
             && self.series.len() <= 256
+            && self.hidden_categories.as_ref().is_none_or(|indices| {
+                indices.len() <= 100_000
+                    && indices.windows(2).all(|w| w[0] < w[1])
+                    && indices.last().is_none_or(|&last| self.series.iter().any(|s| last < s.cats.len().max(s.vals.len())))
+            })
             && self.series.iter().all(PortableChartSeries::valid)
     }
 }
@@ -1632,6 +1640,8 @@ impl PivotSyncPatch {
                     None
                 };
                 linked_charts.push(PortableChartLinkPatch {
+                    hidden_categories: ch.hidden_categories.as_ref().map(|(before, after)|
+                        if forward { after.clone() } else { before.clone() }),
                     sheet: si,
                     chart_part: chart.part.clone(),
                     chart_index: ci,
@@ -1771,6 +1781,17 @@ impl PivotSyncPatch {
                 &edit.pivots_after
             };
             let new_reports = &wb_after.pivots;
+            // Moving an existing report is a literal cut. Re-rendering from
+            // today's source can grow beyond the approved destination, and
+            // cannot reproduce rewritten formulas outside the report.
+            if edit.deltas.iter().any(|d| d.before != d.after || d.before_style != d.after_style)
+                && new_reports.iter().any(|next| old_reports.iter().any(|old| {
+                    old.id == next.id && (old.anchor != next.anchor
+                        || patch.map_pre_sheet_to_post(old.target_sheet) != Some(next.target_sheet))
+                }))
+            {
+                return patch;
+            }
             let mut targets = Vec::new();
             let mut covered_sheets: HashSet<usize> = HashSet::new();
             // New or modified pivots -> clear old rect (if any, mapped to post-change sheet index) and recompute.
@@ -2123,6 +2144,9 @@ impl PivotSyncPatch {
                 if let Some(target_idx) = patch.target_index(sh, &self.linked_charts)
                     && let Some(ch) = sh.charts.get_mut(target_idx)
                 {
+                    if let Some(hidden) = &patch.hidden_categories {
+                        ch.hidden_categories.clone_from(hidden);
+                    }
                     ch.pivot_source.clone_from(&patch.pivot_source);
                     ch.source_range.clone_from(&patch.source_range);
                     ch.series = patch
@@ -2256,6 +2280,12 @@ impl PivotSyncPatch {
                 p.to_model(wb)
             }
         }).collect();
+        // The removed package part owns the external GETPIVOTDATA model too.
+        // Drop it before the receiving side recalculates dependent formulas.
+        if !self.pivots_removed_parts.is_empty() && !wb.external_pivots.is_empty() {
+            let removed: HashSet<_> = self.pivots_removed_parts.iter().map(String::as_str).collect();
+            wb.external_pivots.retain(|p| !removed.contains(p.part.as_str()));
+        }
         wb.pivots_removed_parts.clone_from(&self.pivots_removed_parts);
         if let Some(calc_fields) = &self.pivot_calc_fields {
             wb.pivot_calc_fields.clone_from(calc_fields);
@@ -2817,6 +2847,7 @@ mod tests {
             deltas: Vec::new(),
             col_widths: Vec::new(),
             linked_charts: vec![PivotChartData {
+                hidden_categories: None,
                 sheet_id: host.sheets[1].identity,
                 chart_id: chart_uid.raw(),
                 before: ("Sales!$A$1:$C$5".into(), before_series, String::new()),
@@ -2878,6 +2909,7 @@ mod tests {
         let new_link = "[Book]Sales!NewReport";
         let mut patch = PivotSyncPatch {
             linked_charts: vec![PortableChartLinkPatch {
+                hidden_categories: None,
                 sheet: 0,
                 chart_part: "xl/charts/chart1.xml".into(),
                 chart_index: 0,
@@ -2929,6 +2961,7 @@ mod tests {
                 ..Chart::default()
             };
             changes.push(PivotChartData {
+                hidden_categories: None,
                 sheet_id: host.sheets[0].identity,
                 chart_id: chart.uid.raw(),
                 before: (chart.source_range.clone(), chart.series.clone(), link.into()),

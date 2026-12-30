@@ -738,6 +738,8 @@ pub struct AnalyticsOpts {
     pub show_pareto_line: bool,
     pub hist_bins: Option<u32>,
     pub waterfall_totals: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waterfall_deltas: Vec<usize>,
     pub center_kpi_title: String,
     pub show_center_kpi: bool,
 }
@@ -975,6 +977,12 @@ pub struct Series {
     pub raw_dlbls_ext: String,
     /// 系列级 `<c:ser>` 尾部原样保留的 `<c:extLst>...</c:extLst>`（如 `<c15:datalabelsRange>`）
     pub raw_ser_ext: String,
+    /// Physical point indices omitted from live caches by worksheet filters.
+    /// Recomputed from the source sheets on load and refresh.
+    pub source_hidden: Vec<usize>,
+    /// A display projection can replace category labels with source ordinals.
+    /// Keep its filtered semantic keys for grouping and waterfall total detection.
+    pub analysis_categories: Option<Vec<String>>,
 }
 
 /// 空/文本/错误单元格在 `vals`/`xv`/`sizes` 中故意以 `f64::NAN` 占位，
@@ -1008,6 +1016,8 @@ impl PartialEq for Series {
             raw_dlbls,
             raw_dlbls_ext,
             raw_ser_ext,
+            source_hidden,
+            analysis_categories,
         } = self;
         *name == other.name
             && *cats == other.cats
@@ -1035,10 +1045,40 @@ impl PartialEq for Series {
             && *raw_dlbls == other.raw_dlbls
             && *raw_dlbls_ext == other.raw_dlbls_ext
             && *raw_ser_ext == other.raw_ser_ext
+            && *source_hidden == other.source_hidden
+            && *analysis_categories == other.analysis_categories
     }
 }
 
 impl Series {
+    pub(crate) fn category_keys(&self) -> &[String] {
+        self.analysis_categories.as_deref().unwrap_or(&self.cats)
+    }
+
+    fn visible_index(&self, source: usize) -> Option<usize> {
+        self.source_hidden.binary_search(&source).err().map(|before| source - before)
+    }
+
+    pub fn source_index(&self, visible: usize) -> usize {
+        let mut lo = 0;
+        let mut hi = self.source_hidden.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.source_hidden[mid] - mid <= visible { lo = mid + 1; } else { hi = mid; }
+        }
+        visible + lo
+    }
+
+    /// A sparse OOXML numeric cache can omit trailing points. Only a
+    /// wholly absent numeric axis should select implicit ordinal coordinates.
+    pub fn scatter_x(&self, index: usize) -> f64 {
+        if self.xv.is_empty() {
+            (index + 1) as f64
+        } else {
+            self.xv.get(index).copied().unwrap_or(f64::NAN)
+        }
+    }
+
     /// The denominator for pie slices and the total of one doughnut ring.
     pub fn slice_total(&self) -> f64 {
         self.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum()
@@ -1084,6 +1124,8 @@ impl Series {
             raw_dlbls: Vec::new(),
             raw_dlbls_ext: String::new(),
             raw_ser_ext: String::new(),
+            source_hidden: Vec::new(),
+            analysis_categories: None,
         }
     }
 
@@ -1392,9 +1434,9 @@ pub(crate) fn encode_hidden_categories_attr(indices: &[usize]) -> String {
     parts.join(",")
 }
 
-/// 从 `<cellan:meta hiddenCats="..."/>` 解码隐藏类别下标（带 10 万项上限防恶意构造）。
+/// 从 `<cellan:meta hiddenCats="..."/>` 解码隐藏类别下标（最多一列的点数，防止过量分配）。
 pub(crate) fn decode_hidden_categories_attr(raw: &str) -> Vec<usize> {
-    const MAX_DECODED: usize = 100_000;
+    const MAX_DECODED: usize = MAX_SERIES_POINTS;
     const MAX_INDEX: usize = 1_048_576;
     let mut out = Vec::new();
     for seg in raw.split(',') {
@@ -2176,7 +2218,7 @@ impl Chart {
                     .len()
                     .max(s.vals.len())
                     .max(s.xv.len())
-                    .max(s.sizes.len())
+                    .max(s.sizes.len()) + s.source_hidden.len()
             })
             .max()
             .unwrap_or(0)
@@ -2189,7 +2231,7 @@ impl Chart {
             .iter()
             .filter(|s| !s.hidden)
             .chain(self.series.iter().filter(|s| s.hidden))
-            .find_map(|s| s.cats.get(idx).filter(|c| !c.is_empty()))
+            .find_map(|s| s.cats.get(s.visible_index(idx)?).filter(|c| !c.is_empty()))
         {
             return lbl.clone();
         }
@@ -2199,7 +2241,7 @@ impl Chart {
                 .iter()
                 .filter(|s| !s.hidden)
                 .chain(self.series.iter().filter(|s| s.hidden))
-                .find_map(|s| s.xv.get(idx).copied().filter(|v| v.is_finite()))
+                .find_map(|s| s.xv.get(s.visible_index(idx)?).copied().filter(|v| v.is_finite()))
         {
             let xfmt = self.effective_x_axis().num_fmt;
             return crate::chart_engine::format_chart_number(xv, &xfmt, sys);
@@ -2338,6 +2380,9 @@ impl Chart {
     /// 保持系列下标不变以兼容图例点击与 `series_rgb`。
     pub fn effective_for_display(&self) -> std::borrow::Cow<'_, Chart> {
         if self.hidden_categories.is_empty()
+            && self.series.iter().all(|s| s.source_hidden.is_empty()
+                || (s.point_colors.is_empty() && self.analytics.waterfall_totals.is_empty()
+                    && self.analytics.waterfall_deltas.is_empty()))
             && self.series_name_mode.is_auto()
             && self.cat_name_mode.is_auto()
         {
@@ -2354,20 +2399,28 @@ impl Chart {
                 std::borrow::Cow::Owned(v)
             };
         let hidden = normalized_hidden.as_ref();
-        let is_hidden = |idx: usize| !hidden.is_empty() && hidden.binary_search(&idx).is_ok();
-        let remap_index = |old_idx: usize| -> Option<usize> {
-            if is_hidden(old_idx) {
-                None
-            } else {
-                let removed_before = hidden.partition_point(|&h| h < old_idx);
-                Some(old_idx.saturating_sub(removed_before))
-            }
+        // Worksheet filtering compresses the live cache. Chart filters and
+        // per-point metadata remain indexed by their authored source positions.
+        let merged = |s: &Series| {
+            let mut indices = s.source_hidden.clone();
+            indices.extend_from_slice(hidden);
+            indices.sort_unstable();
+            indices.dedup();
+            indices
         };
-
+        let remap_index = |idx: usize, omitted: &[usize]| {
+            omitted.binary_search(&idx).err().map(|before| idx - before)
+        };
         let hide_ser_names = !self.series_name_mode.is_auto();
         let hide_cat_names = !self.cat_name_mode.is_auto();
 
         for s in &mut out.series {
+            let filtered: std::borrow::Cow<'_, [usize]> = if s.source_hidden.is_empty() {
+                std::borrow::Cow::Borrowed(hidden)
+            } else {
+                std::borrow::Cow::Owned(hidden.iter().filter_map(|&idx| s.visible_index(idx)).collect())
+            };
+            let is_hidden = |idx: usize| filtered.binary_search(&idx).is_ok();
             if hide_ser_names {
                 s.name.clear();
             }
@@ -2378,9 +2431,19 @@ impl Chart {
                 .max(s.xv.len())
                 .max(s.sizes.len());
             if hide_cat_names {
+                if matches!(self.kind, ChartKind::Waterfall | ChartKind::BoxWhisker) {
+                    let mut keys = std::mem::take(&mut s.cats);
+                    let mut index = 0;
+                    keys.retain(|_| {
+                        let keep = !is_hidden(index);
+                        index += 1;
+                        keep
+                    });
+                    s.analysis_categories = Some(keys);
+                }
                 s.cats = (0..orig_len)
                     .filter(|&k| !is_hidden(k))
-                    .map(|k| (k + 1).to_string())
+                    .map(|k| (s.source_index(k) + 1).to_string())
                     .collect();
             } else if !hidden.is_empty() && !s.cats.is_empty() {
                 s.cats = s
@@ -2419,24 +2482,25 @@ impl Chart {
                         .map(|(_, &v)| v)
                         .collect();
                 }
-                if !s.point_colors.is_empty() {
-                    s.point_colors = s
-                        .point_colors
-                        .iter()
-                        .filter_map(|&(old_idx, rgb)| remap_index(old_idx).map(|ni| (ni, rgb)))
-                        .collect();
-                }
             }
+            if !s.point_colors.is_empty() {
+                let omitted = merged(s);
+                s.point_colors = s.point_colors.iter().filter_map(|&(i, rgb)| {
+                    remap_index(i, &omitted).map(|idx| (idx, rgb))
+                }).collect();
+            }
+            s.source_hidden.clear();
         }
-        if !hidden.is_empty() && !out.analytics.waterfall_totals.is_empty() {
-            out.analytics.waterfall_totals = out
-                .analytics
-                .waterfall_totals
-                .iter()
-                .filter_map(|&old_idx| remap_index(old_idx))
-                .collect();
+        if (!out.analytics.waterfall_totals.is_empty() || !out.analytics.waterfall_deltas.is_empty())
+            && let Some(series) = self.series.first()
+        {
+            let omitted = merged(series);
+            out.analytics.waterfall_deltas = out.analytics.waterfall_deltas.iter()
+                .filter_map(|&idx| remap_index(idx, &omitted)).collect();
+            out.analytics.waterfall_totals = out.analytics.waterfall_totals.iter()
+                .filter_map(|&idx| remap_index(idx, &omitted)).collect();
         }
-        // 已在衍生视图中应用筛选，清空筛选标记以保证幂等。
+
         out.hidden_categories.clear();
         out.series_name_mode = ChartNameSource::Auto;
         out.cat_name_mode = ChartNameSource::Auto;
@@ -2576,6 +2640,7 @@ impl Chart {
         self.analytics.show_pareto_line.hash(&mut h);
         self.analytics.hist_bins.hash(&mut h);
         self.analytics.waterfall_totals.hash(&mut h);
+        self.analytics.waterfall_deltas.hash(&mut h);
         self.analytics.center_kpi_title.hash(&mut h);
         self.analytics.show_center_kpi.hash(&mut h);
         self.series_name_mode.hash(&mut h);
@@ -2612,6 +2677,8 @@ impl Chart {
             s.dash.hash(&mut h);
             s.hidden.hash(&mut h);
             s.point_colors.hash(&mut h);
+            s.source_hidden.hash(&mut h);
+            s.analysis_categories.hash(&mut h);
             s.trendlines.len().hash(&mut h);
             for tl in &s.trendlines {
                 tl.kind.hash(&mut h);
@@ -2685,7 +2752,7 @@ impl Chart {
     /// The reference that gives point numbers their meaning. `None`: this chart keeps no
     /// point numbers that would have to follow their records.
     pub(crate) fn point_index_ref(&self) -> Option<(usize, bool, String)> {
-        (!self.hidden_categories.is_empty() || !self.analytics.waterfall_totals.is_empty())
+        (!self.hidden_categories.is_empty() || !self.analytics.waterfall_totals.is_empty() || !self.analytics.waterfall_deltas.is_empty())
             .then(|| self.primary_category_ref())
             .flatten()
     }
@@ -2753,10 +2820,13 @@ impl Chart {
         };
         let hidden = remap(&self.hidden_categories);
         let totals = remap(&self.analytics.waterfall_totals);
-        let changed = hidden != self.hidden_categories || totals != self.analytics.waterfall_totals;
+        let deltas = remap(&self.analytics.waterfall_deltas);
+        let changed = hidden != self.hidden_categories || totals != self.analytics.waterfall_totals
+            || deltas != self.analytics.waterfall_deltas;
         if changed {
             self.hidden_categories = hidden;
             self.analytics.waterfall_totals = totals;
+            self.analytics.waterfall_deltas = deltas;
             self.content_dirty = true;
         }
         changed
@@ -4775,6 +4845,9 @@ fn parse_cellan_ext(ch: &mut Chart, xml: &str) {
     if let Some(v) = extract_attr(body, "centerKpiTitle") {
         ch.analytics.center_kpi_title = crate::model::xml_unescape(&v);
     }
+    if let Some(v) = extract_attr(body, "wfDeltas") {
+        ch.analytics.waterfall_deltas = decode_hidden_categories_attr(&v);
+    }
     if let Some(v) = extract_attr(body, "wfTotals") {
         ch.analytics.waterfall_totals = v
             .split(',')
@@ -5873,7 +5946,7 @@ pub fn refresh_chart_from_sheets(
         }
         return;
     }
-    let vis_only = chart.style.plot_vis_only;
+    let vis_only = false; // Read physical points, then apply a common visibility mask.
     let mut cat_str_cache: std::collections::HashMap<(String, bool), Option<Vec<String>>> =
         std::collections::HashMap::new();
     let mut cat_num_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
@@ -5934,6 +6007,8 @@ pub fn refresh_chart_from_sheets(
                 None => {}
             }
         }
+        let own = sheets.get(default_sheet_idx).map(|sh| sh.name.as_str()).unwrap_or_default();
+        align_source_cache(s, sheets, own, chart.style.plot_vis_only);
     }
     if !chart.hidden_categories.is_empty() {
         let cat_count = chart.category_count();
@@ -6091,6 +6166,67 @@ fn map_cell_by_mapped_shift(
     }
 }
 
+/// One full worksheet column, shared by the live reader and the cache writer.
+pub(crate) const MAX_SERIES_POINTS: usize = 1_048_576;
+
+/// Union the physical index mask of all dimensions before compressing them.
+/// A hidden Y row removes the same X, category and bubble size, even across sheets.
+pub(crate) fn hidden_source_indices(
+    sheets: &[Sheet], own: &str, refs: [&str; 3],
+) -> (usize, Vec<usize>) {
+    let mut omitted = Vec::new();
+    let mut len = 0;
+    for (dim, reference) in refs.into_iter().enumerate() {
+        if reference.is_empty() { continue; }
+        let Some(areas) = parse_chart_ref_areas(reference, own) else { continue; };
+        let mut offset = 0;
+        for (name, (r1,c1,r2,c2)) in areas {
+            if dim == 1 && r2 > r1 && c2 > c1 { continue; } // Multi-level category labels.
+            let count = (r2 - r1 + 1) as usize * (c2 - c1 + 1) as usize;
+            if offset + count > MAX_SERIES_POINTS { break; }
+            if let Some(sh) = sheets.iter().find(|sh| sh.name.eq_ignore_ascii_case(&name))
+                && !(sh.hidden_rows.is_empty() && sh.hidden_rows_user.is_empty() && sh.hidden_cols.is_empty())
+            {
+                for r in r1..=r2 {
+                    let hidden_row = row_is_hidden(sh, r);
+                    for c in c1..=c2 {
+                        if hidden_row || sh.hidden_cols.contains(&c) { omitted.push(offset); }
+                        offset += 1;
+                    }
+                }
+            } else {
+                offset += count;
+            }
+        }
+        len = len.max(offset);
+    }
+    omitted.sort_unstable();
+    omitted.dedup();
+    (len, omitted)
+}
+
+pub(crate) fn align_source_cache(s: &mut Series, sheets: &[Sheet], own: &str, visible_only: bool) {
+    s.source_hidden.clear();
+    if !visible_only { return; }
+    let (len, omitted) = hidden_source_indices(sheets, own, [&s.val_ref, &s.cat_ref, &s.size_ref]);
+    if omitted.is_empty() { return; }
+    fn compress<T>(values: &mut Vec<T>, len: usize, omitted: &[usize]) {
+        if values.len() != len { return; } // Already compressed cache from the workbook.
+        let mut i = 0;
+        let mut skip = omitted.iter().copied().peekable();
+        values.retain(|_| {
+            let keep = skip.next_if_eq(&i).is_none();
+            i += 1;
+            keep
+        });
+    }
+    compress(&mut s.vals, len, &omitted);
+    compress(&mut s.xv, len, &omitted);
+    compress(&mut s.cats, len, &omitted);
+    compress(&mut s.sizes, len, &omitted);
+    s.source_hidden = omitted;
+}
+
 /// Chart SERIES formulas can reference a parenthesized union after moving cells
 /// to filtered rows. A quoted sheet name can itself contain commas or apostrophes.
 /// When an explicit sheet qualifier (`!`) is present, NEVER fall back to `default`
@@ -6131,7 +6267,7 @@ fn read_chart_areas<T>(
                 sheets.get(default)?
             };
             let cells = read(sheet, area)?;
-            if out.len() + cells.len() > 200_000 {
+            if out.len() + cells.len() > MAX_SERIES_POINTS {
                 return None;
             }
             out.extend(cells);
@@ -6164,7 +6300,7 @@ pub fn resolve_series_in_sheets(
     sys: crate::model::DateSystem,
 ) {
     let is_pivot_chart = !chart.pivot_source.is_empty();
-    let vis_only = chart.style.plot_vis_only;
+    let vis_only = false; // Read physical points, then apply a common visibility mask.
     let strings = |r: &str, visible| {
         read_chart_areas(r, sheets, default_sheet_idx, |sh, area| {
             read_ref_in_vis(sh, area, styles, sys, visible)
@@ -6254,6 +6390,8 @@ pub fn resolve_series_in_sheets(
                 s.sizes = nums;
             }
         }
+        let own = sheets.get(default_sheet_idx).map(|sh| sh.name.as_str()).unwrap_or_default();
+        align_source_cache(s, sheets, own, chart.style.plot_vis_only);
     }
 }
 
@@ -6347,7 +6485,7 @@ pub fn parse_ref_rect(r: &str) -> Option<(Option<String>, (u32, u32, u32, u32))>
 fn ref_bounds(r: &str) -> Option<(u32, u32, u32, u32, usize)> {
     let (_, (r1, c1, r2, c2)) = parse_ref_rect(r)?;
     let count = (r2 - r1 + 1) as u64 * (c2 - c1 + 1) as u64;
-    if count > 200_000 {
+    if count > MAX_SERIES_POINTS as u64 {
         return None;
     }
     Some((r1, c1, r2, c2, count as usize))

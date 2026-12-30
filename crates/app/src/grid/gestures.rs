@@ -1459,6 +1459,7 @@ impl SheetApp {
                             .layer_id_at(p)
                             .is_some_and(|lid| lid.order > ui.layer_id().order);
                     let inside = !over_overlay
+                        && view.on_page_content(p)
                         && p.x > origin.x + head_w
                         && p.y > origin.y + hh
                         && resp.rect.contains(p);
@@ -1685,13 +1686,14 @@ impl SheetApp {
                     && !ui_kit::pointer_over_floating_window(ctx, op)
                     && !pointer_over_formula_help(ctx, op)
                     && resp.rect.contains(op)
+                    && view.on_page_content(op)
                     && op.x > origin.x + head_w
                     && op.y > origin.y + hh
             });
             let released = ui.input(primary_release).map(|(p, _)| p);
             if pressed_in_body || released.is_some() {
                 if let Some(p) = released.or_else(|| ui.ctx().pointer_interact_pos()) {
-                    if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) {
+                    if p.x > origin.x + head_w && p.y > origin.y + hh && resp.rect.contains(p) && view.on_page_content(p) {
                         let a = self.editor.pick_anchor.unwrap();
                         let c = view.x.index_at(p.x);
                         let r = view.y.index_at(p.y);
@@ -1920,7 +1922,7 @@ impl SheetApp {
             resp.interact_pointer_pos()
         } else {
             fill_handle_clicked_pos.or(hyperlink_release_fallback_pos)
-        };
+        }.filter(|&p| p.x <= origin.x + head_w || p.y <= origin.y + hh || view.on_page_content(p));
         if grid_input_enabled
             && self.editor.dv_alert.is_none()
             && cell_click_pos.is_some()

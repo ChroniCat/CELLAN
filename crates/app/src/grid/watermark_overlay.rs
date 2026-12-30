@@ -98,30 +98,23 @@ pub(crate) fn compute_watermark_centers(
     let step_x = (rot_w + 96.0_f32 * z).max(176.0_f32 * z);
     let step_y = (rot_h + 72.0_f32 * z).max(128.0_f32 * z);
 
-    let mut out = Vec::new();
-    let mut y = grid_rect.top() + step_y * 0.42_f32;
-    let max_y = grid_rect.bottom() + step_y * 0.35_f32;
-    let max_x = grid_rect.right() + step_x * 0.35_f32;
-    let mut row_i = 0usize;
-
-    while y <= max_y && out.len() < MAX_WATERMARK_TILES {
-        let mut x = grid_rect.left()
-            + if row_i % 2 == 1 {
-                step_x * 0.5_f32
-            } else {
-                step_x * 0.18_f32
-            };
-        while x <= max_x && out.len() < MAX_WATERMARK_TILES {
+    // Reserve a share of the budget for every row before drawing the first
+    // tile. Stopping midway through a scan leaves the lower viewport blank.
+    let nx = (grid_rect.width() / step_x).ceil().max(1.0);
+    let ny = (grid_rect.height() / step_y).ceil().max(1.0);
+    let count = (nx * ny).min(MAX_WATERMARK_TILES as f32) as usize;
+    let rows = ((count as f32 * ny / nx).sqrt().round() as usize).clamp(1, count);
+    let mut out = Vec::with_capacity(count);
+    for row in 0..rows {
+        let cols = (row + 1) * count / rows - row * count / rows;
+        let y = grid_rect.top() + grid_rect.height() * (row as f32 + 0.5) / rows as f32;
+        let shift = if cols == 1 { 0.5 } else if row % 2 == 0 { 0.3 } else { 0.7 };
+        for col in 0..cols {
+            let x = grid_rect.left() + grid_rect.width() * (col as f32 + shift) / cols as f32;
             out.push(Pos2::new(x, y));
-            x += step_x;
         }
-        y += step_y;
-        row_i += 1;
     }
 
-    if out.is_empty() {
-        out.push(grid_rect.center());
-    }
     out
 }
 
@@ -457,5 +450,25 @@ mod tests {
         assert!(app.status.contains("机密审阅"), "{}", app.status);
         app.toggle_grid_watermark();
         assert!(!app.app.prefs.grid_watermark);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m4x_1152_budget_reaches_all_four_corners_at_quarter_zoom() {
+    for size in [Vec2::new(1920., 900.), Vec2::new(3840., 2160.)] {
+        let rect = Rect::from_min_size(Pos2::new(40., 25.), size);
+        let tiles = compute_watermark_centers(rect, Vec2::new(40., 12.), 30., true, 0.25);
+        assert_eq!(tiles.len(), MAX_WATERMARK_TILES);
+        assert!(tiles.iter().all(|p| rect.contains(*p)));
+        for x in [rect.left(), rect.right()] {
+            for y in [rect.top(), rect.bottom()] {
+                assert!(
+                    tiles
+                        .iter()
+                        .any(|p| (p.x - x).abs() < size.x / 8. && (p.y - y).abs() < size.y / 12.)
+                );
+            }
+        }
     }
 }

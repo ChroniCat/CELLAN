@@ -3,6 +3,7 @@ use super::wps_interact::PivotCellContext;
 use crate::test_env::TestEnv;
 
 mod m417;
+mod m4x17;
 
 #[cfg(test)]
 #[test]
@@ -3930,9 +3931,8 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
         assert!(app.recompute_pivot_by_id_checked(pid0, "seed", false));
 
         let mut other = None;
-        let mut _keep_alive_peer: Option<crate::net::Net> = None;
         match mode {
-            Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest => {
+            Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest | Mode::OfflineRoomLost => {
                 let (host_net, port) = crate::net::host_for_test(1, "Host", "pivot.xlsx", "pw");
                 let mut peer = Peer::new(1);
                 peer.seed_workbook(&app.wb);
@@ -3959,22 +3959,24 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
                     poll_room_until(&mut guest, Some(&mut app), |guest, _| {
                         guest.doc.collab.joined_doc && !guest.doc.collab.in_snapshot
                     });
-                    if matches!(mode, Mode::CollabGuest) {
+                    if matches!(mode, Mode::CollabGuest | Mode::OfflineRoomLost) {
                         std::mem::swap(&mut app, &mut guest);
                     }
-                    other = Some(guest);
+                    if matches!(mode, Mode::OfflineRoomLost) {
+                        // #675: before Welcome, the guest has not negotiated pivot sync.
+                        // Disconnect only after a real handshake. Drop the host so a
+                        // background reconnect cannot race the offline assertions.
+                        assert!(app.net.as_ref().unwrap().supports_pivot_sync());
+                        app.net.as_ref().unwrap().disconnect_socket_for_test();
+                        drop(guest);
+                        poll_room_until(&mut app, None, |guest, _| {
+                            guest.doc.collab.room_lost
+                                && guest.net.as_ref().is_some_and(|net| !net.is_live())
+                        });
+                    } else {
+                        other = Some(guest);
+                    }
                 }
-            }
-            Mode::OfflineRoomLost => {
-                let (host_net, port) = crate::net::host_for_test(1, "HostPeer", "pivot.xlsx", "pw");
-                let addr = format!("127.0.0.1:{port}");
-                _keep_alive_peer = Some(host_net);
-                app.net = Some(
-                    crate::net::join(2, "LostGuest".into(), "pivot.xlsx".into(), &addr, "pw".into())
-                        .unwrap(),
-                );
-                app.doc.collab.joined_doc = true;
-                app.doc.collab.room_lost = true;
             }
             Mode::OfflineRoomLostNoNet => {
                 app.doc.collab.room_lost = true;
@@ -4063,7 +4065,8 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
         let idx_same = app.wb.pivots.iter().position(|p| p.id == pid_same).unwrap();
         assert_eq!(app.wb.pivots[idx_same].options.slicers.len(), 1);
 
-        // 6) PivotChart creation must succeed with zero collab blocking
+        // 6) Online PivotCharts must reach both peers. Offline report edits
+        // have a replay queue, but chart objects do not (#680).
         // Let both peers apply the preceding pivot edits before submitting the chart.
         if let Some(peer) = other.as_mut() {
             let expected = pivots_digest(&app.wb);
@@ -4073,14 +4076,26 @@ fn pivot_operations_have_zero_collab_restrictions_across_all_session_modes() {
             });
         }
         let charts_before = app.wb.sheet(p0_sheet).charts.len();
+        let state_before = (app.undo.depth(), app.doc_gen, app.wb.dirty);
+        let queued_reports = app.doc.collab.rejoin_pivot_outbox.len();
         assert!(app.run_pivot_command("PivotChart"));
         if matches!(mode, Mode::SoloHost | Mode::MultiHost | Mode::CollabGuest) {
             poll_room_until(&mut app, other.as_deref_mut(), |app, peer| {
                 app.wb.sheet(p0_sheet).charts.len() == charts_before + 1
                     && peer.is_none_or(|p| p.wb.sheet(p0_sheet).charts.len() == charts_before + 1)
             });
+            assert_eq!(app.wb.sheet(p0_sheet).charts.len(), charts_before + 1);
+        } else {
+            assert!(app.doc.collab.room_lost);
+            assert!(
+                app.status.contains("协作已断开") || app.status.contains("Disconnected"),
+                "{}",
+                app.status
+            );
+            assert_eq!(app.wb.sheet(p0_sheet).charts.len(), charts_before);
+            assert_eq!((app.undo.depth(), app.doc_gen, app.wb.dirty), state_before);
+            assert_eq!(app.doc.collab.rejoin_pivot_outbox.len(), queued_reports);
         }
-        assert_eq!(app.wb.sheet(p0_sheet).charts.len(), charts_before + 1);
 
         // 7) Filter pages & can_show_pivot_filter_pages
         app.sheet_idx = p0_sheet;

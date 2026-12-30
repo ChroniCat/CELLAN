@@ -2307,6 +2307,7 @@ impl FiveRoleRoom {
                     range,
                     before,
                     after,
+                    ..
                 },
             ..
         } = msg

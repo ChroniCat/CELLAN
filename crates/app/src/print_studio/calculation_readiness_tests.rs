@@ -308,3 +308,6 @@ fn published_formula_error_is_not_a_pending_or_numeric_amount() {
     app.export_pdf_to(&path);
     assert_pdf(&path, "#DIV/0!");
 }
+
+#[cfg(test)]
+mod m4x_readiness;

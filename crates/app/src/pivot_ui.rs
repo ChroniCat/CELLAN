@@ -9,6 +9,7 @@
 #[path = "pivot_desktop.rs"]
 mod desktop;
 mod calc_dialogs;
+mod chart_members;
 mod fields;
 mod filter_pages;
 mod grid_filter;
@@ -203,20 +204,19 @@ fn series_eq_nan_aware(a: &sheetcore::charts::Series, b: &sheetcore::charts::Ser
 fn merge_pivot_chart_series_styles(
     existing: &[sheetcore::charts::Series],
     refreshed: Vec<sheetcore::charts::Series>,
+    remap: Option<&chart_members::Remap>,
 ) -> Vec<sheetcore::charts::Series> {
-    let mut used = vec![false; existing.len()];
     let mut out = Vec::with_capacity(refreshed.len());
     for (idx, mut s) in refreshed.into_iter().enumerate() {
-        let matched = existing
-            .iter()
-            .enumerate()
-            .position(|(ei, prev)| {
-                !used[ei] && !s.name.is_empty() && prev.name.eq_ignore_ascii_case(&s.name)
-            })
-            .or_else(|| (idx < existing.len() && !used[idx]).then_some(idx));
-        if let Some(ei) = matched {
-            used[ei] = true;
-            let prev = &existing[ei];
+        let matched = match remap {
+            Some(map) => map.series.get(idx).copied().flatten(),
+            None => {
+                let mut hits = existing.iter().enumerate().filter(|(_, prev)|
+                    !s.name.is_empty() && prev.name.eq_ignore_ascii_case(&s.name));
+                hits.next().filter(|_| hits.next().is_none()).map(|(i, _)| i)
+            }
+        };
+        if let Some(prev) = matched.and_then(|i| existing.get(i)) {
             s.color = prev.color;
             s.kind = prev.kind;
             s.secondary = prev.secondary;
@@ -238,6 +238,12 @@ fn merge_pivot_chart_series_styles(
         out.push(s);
     }
     out
+}
+
+/// The chart wizard and the PivotChart command must both reject an
+/// unsupported binding rather than silently using the ordinary table range.
+pub(crate) fn pivot_chart_capacity(model: &PivotTableModel) -> Result<(), &'static str> {
+    chart_members::Axes::new(&model.last_meta, model).map(|_| ())
 }
 
 pub(crate) fn pivot_chart(
@@ -269,54 +275,9 @@ pub(crate) fn pivot_chart(
         })?;
     let header_row = model.rect.0 + header_rel as u32;
 
-    // 优先仅纳入明细与计算项行，自动剔除分类汇总、分组标题和总计行；
-    // 若所有外层分组均已折叠导致无明细行，则回退到可见汇总/分组行（仍排除总计）。
-    let mut data_rows: Vec<(usize, u32)> = meta
-        .row_kinds
-        .iter()
-        .enumerate()
-        .skip(header_rel + 1)
-        .filter(|&(_, k)| matches!(k, PivotRowKind::Detail | PivotRowKind::CalcItem))
-        .map(|(rel, _)| (rel, model.rect.0 + rel as u32))
-        .filter(|&(_, r)| r <= model.rect.2)
-        .take(50_000)
-        .collect();
-    if data_rows.is_empty() {
-        data_rows = meta
-            .row_kinds
-            .iter()
-            .enumerate()
-            .skip(header_rel + 1)
-            .filter(|&(_, k)| matches!(k, PivotRowKind::Subtotal(_) | PivotRowKind::GroupHeader(_)))
-            .map(|(rel, _)| (rel, model.rect.0 + rel as u32))
-            .filter(|&(_, r)| r <= model.rect.2)
-            .take(50_000)
-            .collect();
-    }
-    if data_rows.is_empty() {
-        return None;
-    }
-
-    let total_cols = (model.rect.3.saturating_sub(model.rect.1) + 1) as usize;
-    let label_cols = (meta.row_label_cols as usize).max(1).min(total_cols);
-    let mut data_cols: Vec<(usize, u32)> = (label_cols..total_cols)
-        .filter(|&rel_c| {
-            !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false)
-                && !meta.col_is_subtotal.get(rel_c).copied().unwrap_or(false)
-        })
-        .map(|rel_c| (rel_c, model.rect.1 + rel_c as u32))
-        .take(256)
-        .collect();
-    if data_cols.is_empty() {
-        data_cols = (label_cols..total_cols)
-            .filter(|&rel_c| !meta.col_is_grand_total.get(rel_c).copied().unwrap_or(false))
-            .map(|rel_c| (rel_c, model.rect.1 + rel_c as u32))
-            .take(256)
-            .collect();
-    }
-    if data_cols.is_empty() {
-        return None;
-    }
+    let chart_members::Axes {rows: data_rows, cols: data_cols} = chart_members::Axes::new(meta, model).ok()?;
+    if data_rows.is_empty() || data_cols.is_empty() { return None; }
+    let label_cols = (meta.row_label_cols as usize).max(1);
 
     let row_indices: Vec<u32> = data_rows.iter().map(|&(_, r)| r).collect();
     let fmt_cell = |r: u32, c: u32| -> String {
@@ -345,7 +306,11 @@ pub(crate) fn pivot_chart(
                 }
                 parts.join(" ")
             } else {
-                fmt_cell(r, model.rect.1)
+                let label = fmt_cell(r, model.rect.1);
+                let path = meta.row_paths_by_grid_row.get(rel_r).and_then(Option::as_deref).unwrap_or_default();
+                if path.len() <= 1 { return label; }
+                path[..path.len()-1].iter().map(|k| member_caption(k).into_owned())
+                    .chain(std::iter::once(label)).collect::<Vec<_>>().join(" ")
             }
         })
         .collect();
@@ -1327,22 +1292,7 @@ impl SheetApp {
 
     /// 返回指定工作表上所有（原生与外部）透视表占用的矩形区域，供源区自动扩展避让与保护校验使用。
     pub(crate) fn excluded_pivot_rects_on_sheet(&self, sheet_idx: usize) -> Vec<(u32, u32, u32, u32)> {
-        let mut rects: Vec<(u32, u32, u32, u32)> = self
-            .wb
-            .pivots
-            .iter()
-            .filter(|p| p.target_sheet == sheet_idx)
-            .map(|p| p.rect)
-            .collect();
-        if let Some(sh) = self.wb.sheets.get(sheet_idx) {
-            let sid = sh.identity;
-            for ep in &self.wb.external_pivots {
-                if ep.sheet_id == sid {
-                    rects.push(ep.rect);
-                }
-            }
-        }
-        rects
+        excluded_reports(&self.wb, sheet_idx)
     }
 
     /// 判断指定单元格是否落在本工作表任意透视表（原生或外部）区域内。
@@ -1449,7 +1399,7 @@ impl SheetApp {
     }
 
     fn pivot_source_changed(&self, model: &PivotTableModel, sheet: &Sheet) -> bool {
-        sheet.cell_revision() != model.last_source_rev || model.last_meta.source_formats
+        model.last_meta.stale_grid || sheet.cell_revision() != model.last_source_rev || model.last_meta.source_formats
             .is_some_and(|f| !f.matches(sheet, &self.wb.styles, self.wb.date_system))
     }
 
@@ -1768,6 +1718,9 @@ impl SheetApp {
         let (target_sheet_idx, anchor) = if wiz.dest_new_sheet {
             if let Some(reason) = self.pivot_new_sheet_unavailable_reason() {
                 return Err(reason.into());
+            }
+            if self.legacy_pivot_insert_would_shift_sheets(dest_base_idx + 1) {
+                return Err("当前主持人不支持同步透视表插页。请改用现有工作表，或在所有成员升级后重试。".into());
             }
             (dest_base_idx + 1, (2, 0))
         } else {
@@ -2319,52 +2272,16 @@ impl SheetApp {
         // Normalize the copy first. The live layout must not change before the write checks.
         let mut model_snap = self.wb.pivots[pidx].clone_for_compute();
         model_snap.ensure_ext_synced();
-        if let Some(name) = &model_snap.source_name {
-            let named = sheetcore::pivot_parse::named_pivot_source(&self.wb, Some(src_idx), name);
-            let Some((si, rect)) = named else {
-                self.status = format!("找不到透视表数据源「{name}」，请更改数据源");
-                if let Some(before) = pending_before {
-                    self.restore_pivot_refresh_models(before);
-                }
-                return false;
-            };
-            let same_place = si == src_idx && rect.2 > rect.0 && rect.1 == model_snap.spec.source.1;
-            let field_count = |m: &PivotTableModel| m.spec.rows.len() + m.spec.cols.len() + m.spec.values.len() + m.spec.filters.len();
-            let cols_fit = same_place && {
-                let mut moved = model_snap.clone_for_compute();
-                moved.spec.source = rect;
-                self.settle_pivot_source(src_idx, &mut moved);
-                field_count(&moved) == field_count(&model_snap)
-                    && moved.spec.rows.iter().chain(&moved.spec.cols).map(|f| f.col)
-                        .chain(moved.spec.values.iter().map(|f| f.col))
-                        .chain(moved.spec.filters.iter().map(|f| f.col))
-                        .all(|col| (rect.1..=rect.3).contains(&col))
-            };
-            if !cols_fit {
-                self.status = format!("数据源「{name}」的位置或字段已改变，请重新选择数据源");
+        model_snap.spec.source = match resolved_pivot_source(&self.wb, src_idx, &model_snap) {
+            Ok(rect) => rect,
+            Err(reason) => {
+                self.status = reason;
                 if let Some(before) = pending_before {
                     self.restore_pivot_refresh_models(before);
                 }
                 return false;
             }
-            model_snap.spec.source = rect;
-        } else if model_snap.options.source_whole_columns {
-            let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
-            model_snap.spec.source = sheetcore::pivot_source::whole_column_source(
-                &self.wb.sheets[src_idx],
-                model_snap.spec.source,
-                &excluded,
-            );
-        } else if model_snap.options.auto_expand_source {
-            let excluded = self.excluded_pivot_rects_on_sheet(src_idx);
-            if let Some(expanded) = detect_expanded_source_excluding(
-                &self.wb.sheets[src_idx],
-                model_snap.spec.source,
-                &excluded,
-            ) {
-                model_snap.spec.source = expanded;
-            }
-        }
+        };
         // Columns, date ranges and automatic groups follow the source before anything is computed.
         let mut settled = self.wb.pivots[pidx].clone();
         settled.spec.source = model_snap.spec.source;
@@ -3169,6 +3086,19 @@ impl SheetApp {
             self.restore_pivot_refresh_models(pivots_before);
             return false;
         }
+        // Linked charts commit with their report. Reject oversize projections
+        // before any grid, history, or peer state has been written.
+        let old_name = pivots_before.iter().find(|p| p.id == pivot_id).map_or(&model.name, |p| &p.name);
+        if self.wb.sheets.iter().flat_map(|s| &s.charts).any(|ch|
+            pivot_source_matches(&ch.pivot_source, self.wb.links.iter().map(|link|link.file_name()),
+                &self.wb.sheets[target_sheet].name, old_name))
+            && let Err(reason) = chart_members::Axes::new(&computed.meta, model)
+        {
+            if let Some(stale) = prepared { crate::recalc_sched::dispose_large_value(stale); }
+            self.status = format!("刷新已停止，{reason}");
+            self.restore_pivot_refresh_models(pivots_before);
+            return false;
+        }
         for added in sheetcore::cf::subtract_rect(&[est_new], old_rect) {
             if let Err(reason) = validate_output(&self.wb, target_sheet, added, same_sheet_source, Some(model)) {
                 if let Some(stale) = prepared {
@@ -3299,8 +3229,9 @@ impl SheetApp {
         );
         let previous = pivots_before.iter().find(|p| p.id == pivot_id);
         let old_name = previous.map_or(name.as_str(), |p| p.name.as_str());
-        let linked_charts = self.update_pivot_charts(
+        let (linked_charts, dropped_filter) = self.update_pivot_charts(
             pidx,
+            previous,
             old_name,
             target_sheet,
             need_full_deltas,
@@ -3442,10 +3373,13 @@ impl SheetApp {
                 new_rect.3 - new_rect.1 + 1
             )
         };
+        if dropped_filter {
+            self.status.push_str(crate::i18n::pick("。部分图表类别已变更，请重新检查筛选。", ". Some chart categories changed. Review the filters."));
+        }
         true
     }
 
-    fn update_pivot_charts(&mut self, pidx: usize, old_name: &str, old_sheet: usize, collect_links: bool) -> Vec<sheetcore::undo::PivotChartData> {
+    fn update_pivot_charts(&mut self, pidx: usize, previous: Option<&PivotTableModel>, old_name: &str, old_sheet: usize, collect_links: bool) -> (Vec<sheetcore::undo::PivotChartData>, bool) {
         let target_sheet = self.wb.pivots[pidx].target_sheet;
         let report_sheet = self.wb.sheets[target_sheet].name.clone();
         let name = self.wb.pivots[pidx].name.clone();
@@ -3467,6 +3401,10 @@ impl SheetApp {
             })
             .collect();
         let mut linked_charts = Vec::new();
+        if linked.is_empty() { return (linked_charts, false); }
+        let mut dropped_filter = false;
+        let report = &self.wb.pivots[pidx];
+        let remap = chart_members::Remap::new(previous.unwrap_or(report), report);
         for (si, i, kind) in linked {
             // An empty pivot has no data range. Its linked charts should clear
             // the previous report while retaining the pivot link for the next refresh.
@@ -3479,9 +3417,13 @@ impl SheetApp {
             )
             .map(|c| (c.source_range, c.series))
             .unwrap_or_default();
-            let target = &mut self.wb.sheets[si];
-            let ch = &mut target.charts[i];
-            let series = merge_pivot_chart_series_styles(&ch.series, raw_series);
+            // Plan against the read-only chart. Unchanged charts must not
+            // detach the sheet's shared chart collection from its snapshot.
+            let target = self.wb.sheet(si);
+            let ch = &target.charts[i];
+            let series = merge_pivot_chart_series_styles(&ch.series, raw_series, remap.as_ref());
+            let hidden = remap.as_ref().map(|map| map.hidden(&ch.hidden_categories)).unwrap_or_default();
+            dropped_filter |= hidden.len() < ch.hidden_categories.len();
             let new_link = if let Some((old_prefix, _)) = ch.pivot_source.rsplit_once('!') {
                 if old_sheet == target_sheet {
                     format!("{old_prefix}!{name}")
@@ -3508,9 +3450,16 @@ impl SheetApp {
                     .iter()
                     .zip(series.iter())
                     .all(|(a, b)| series_eq_nan_aware(a, b));
-            if ch.source_range == range && same_series && ch.pivot_source == new_link {
+            if ch.source_range == range && same_series && ch.pivot_source == new_link && hidden == ch.hidden_categories {
                 continue;
             }
+            let sheet_id = target.identity;
+            // The linked indices come from this same snapshot. No chart has
+            // been added or removed while preparing this pivot transaction.
+            let ch = self.wb.sheets[si].charts.get_mut(i).expect("linked pivot chart");
+            let hidden_categories = (hidden != ch.hidden_categories).then(|| {
+                (std::mem::replace(&mut ch.hidden_categories, hidden), ch.hidden_categories.clone())
+            });
             let before = (
                 std::mem::replace(&mut ch.source_range, range),
                 std::mem::replace(&mut ch.series, series),
@@ -3518,17 +3467,18 @@ impl SheetApp {
             );
             if collect_links {
                 linked_charts.push(sheetcore::undo::PivotChartData {
-                    sheet_id: target.identity,
+                    hidden_categories,
+                    sheet_id,
                     chart_id: ch.uid.raw(),
                     before,
                     after: (ch.source_range.clone(), ch.series.clone(), ch.pivot_source.clone()),
                 });
             }
             ch.content_dirty = true;
-            target.charts_dirty = true;
+            self.wb.sheets[si].charts_dirty = true;
         }
 
-        linked_charts
+        (linked_charts, dropped_filter)
     }
 
     /// 删除指定透视表（清除单元格 + 标记移除导入部件 + 支持 Ctrl+Z 撤销）。
@@ -3581,6 +3531,7 @@ impl SheetApp {
                         std::mem::take(&mut ch.pivot_source),
                     );
                     linked_charts.push(sheetcore::undo::PivotChartData {
+                        hidden_categories: None,
                         sheet_id: sh.identity,
                         chart_id: ch.uid.raw(),
                         before,
@@ -4024,10 +3975,19 @@ impl SheetApp {
         }
     }
 
+    fn legacy_pivot_insert_would_shift_sheets(&self, index: usize) -> bool {
+        index < self.wb.sheets.len()
+            && self.net.as_ref().is_some_and(|n| !n.hosting && !n.supports_pivot_sync())
+    }
+
     /// 双击透视表数据/小计/总计格 → 自动新建明细工作表展示构成该数字的全部源记录。
     pub(crate) fn try_drill_down_pivot_at(&mut self, r: u32, c: u32) -> bool {
         let (ins_idx, prev_focus, sh_name, detail_sh, data_rows) =
             if let Some(done) = self.pivot_ui.ready_bg_drill.take() {
+                if self.legacy_pivot_insert_would_shift_sheets(done.ins_idx) {
+                    self.status = "当前主持人不支持同步透视明细插页，已保留原工作表顺序。".into();
+                    return true;
+                }
                 self.wb.styles = done.styles;
                 (
                     done.ins_idx,
@@ -4049,6 +4009,10 @@ impl SheetApp {
                 else {
                     return false;
                 };
+                if self.wb.pivots[pidx].last_meta.stale_grid {
+                    self.status = crate::i18n::pick("数据透视表已过期，请先刷新再查看明细。", "Refresh this PivotTable before showing details.").into();
+                    return true;
+                }
                 let Some(drill) = self.wb.pivots[pidx].last_meta.drill_filter_at(r, c) else {
                     return false;
                 };
@@ -4110,6 +4074,10 @@ impl SheetApp {
                     seq += 1;
                 }
                 let ins_idx = self.sheet_idx + 1;
+                if self.legacy_pivot_insert_would_shift_sheets(ins_idx) {
+                    self.status = "当前主持人不支持同步透视明细插页，已保留原工作表顺序。".into();
+                    return true;
+                }
                 let prev_focus = (self.sheet_idx, self.sel.0, self.sel.1);
                 let source_rows = model.spec.source.2.saturating_sub(model.spec.source.0) as usize;
                 if source_rows > 8_000 {
@@ -4725,6 +4693,10 @@ impl SheetApp {
                 }
                 if let Some(pivot) = self.active_pivot().cloned() {
                     let sheet = self.wb.sheet(pivot.target_sheet);
+                    if let Err(reason) = pivot_chart_capacity(&pivot) {
+                        self.status = reason.into();
+                        return true;
+                    }
                     let Some(mut chart) = pivot_chart(
                         &pivot,
                         sheet,
@@ -6046,6 +6018,7 @@ impl SheetApp {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut changed_label: Option<String> = None;
                 let mut placement: Option<(PivotDragPayload, PivotZone, Option<usize>)> = None;
+                let mut dropped_across_values = None;
 
                 let layout_menu_id = egui::Id::new("pivot_sidebar_layout_menu");
                 let layout_menu_pass = layout_menu_id.with("pass");
@@ -6639,19 +6612,14 @@ impl SheetApp {
                                                 .is_some_and(|(_, _, _, vis)| vis.contains(p))
                                         });
                                     if let Some((zone, at)) = drop {
-                                        // 当目标区包含虚拟芯片 `Σ 值` 时，将真实字段落点由视觉槽位换算回真实字段槽位
-                                        let mapped_at = if payload.source != PivotDragSource::ValuesVirtual {
-                                            if zone == PivotZone::Col && show_val_in_col && at > val_col_slot {
-                                                at - 1
-                                            } else if zone == PivotZone::Row && show_val_in_row && at > val_row_slot {
-                                                at - 1
-                                            } else {
-                                                at
-                                            }
-                                        } else {
-                                            at
-                                        };
-                                        placement = Some((payload, zone, Some(mapped_at)));
+                                        if payload.source != PivotDragSource::ValuesVirtual {
+                                            dropped_across_values = match zone {
+                                                PivotZone::Col if show_val_in_col => Some(val_col_slot),
+                                                PivotZone::Row if show_val_in_row => Some(val_row_slot),
+                                                _ => None,
+                                            };
+                                        }
+                                        placement = Some((payload, zone, Some(at)));
                                         self.pivot_ui.drag = None;
                                     } else if handoff_to_classic_grid {
                                         // 留给紧随其后的 `draw_pivot_grid_overlays` 结算经典网格拖放区
@@ -6675,7 +6643,11 @@ impl SheetApp {
                             && let Some(si) = source_idx
                         {
                             let changed = sheetcore::formula::with_date_system(self.wb.date_system, || {
-                                apply_field_drop(&mut edit_model, &payload, target, at, self.wb.sheet(si), &self.wb.styles)
+                                if let (Some(slot), Some(boundary)) = (dropped_across_values, at) {
+                                    fields::drop_around_values(&mut edit_model, &payload, target, boundary, slot, self.wb.sheet(si), &self.wb.styles)
+                                } else {
+                                    apply_field_drop(&mut edit_model, &payload, target, at, self.wb.sheet(si), &self.wb.styles)
+                                }
                             });
                             if changed {
                                 changed_label = Some(format!("调整字段「{}」", payload.label));
@@ -8411,6 +8383,8 @@ impl SheetApp {
                                     );
                                     let default = if difference {
                                         axes.cols.last().or_else(|| axes.rows.last())
+                                    } else if vf.show_as == ShowAs::PercentOfParent {
+                                        axes.rows.first().or_else(|| axes.cols.first())
                                     } else {
                                         axes.rows.last().or_else(|| axes.cols.last())
                                     }
@@ -9404,7 +9378,14 @@ impl SheetApp {
                             }
                         });
 
-                        let has_selection = !sel_set.is_empty() || distinct_items.is_empty();
+                        let has_selection = distinct_items.is_empty() || scope.list(distinct_items)
+                            .is_some_and(|items| items.iter().any(|it| sel_set.contains(&it.key)));
+                        let step_valid = !matches!(field.group, GroupBy::Bucket(_))
+                            || bucket_step.trim().parse::<f64>().is_ok_and(|w| w.is_finite() && w > 0.0);
+                        if !step_valid {
+                            ui.colored_label(ui.visuals().error_fg_color,
+                                crate::i18n::pick("步长必须是大于零的数字", "Enter a positive numeric step"));
+                        }
                         let rank_valid = ext
                             .top_n
                             .is_none_or(|r| r.mode.parse_threshold(top_n_count).is_some());
@@ -9414,10 +9395,12 @@ impl SheetApp {
                             {
                                 keep_open = false;
                             }
-                            let apply = ui.add_enabled_ui(has_selection && rank_valid, |ui| {
+                            let apply = ui.add_enabled_ui(has_selection && rank_valid && step_valid, |ui| {
                                 ui_kit::primary_button(ui, crate::i18n::pick("应用", "Apply"))
                             });
-                            apply.response.on_disabled_hover_text(if rank_valid {
+                            apply.response.on_disabled_hover_text(if !step_valid {
+                                crate::i18n::pick("步长必须是大于零的数字", "Enter a positive numeric step")
+                            } else if rank_valid {
                                 crate::i18n::pick("请至少勾选一项", "Select at least one item")
                             } else {
                                 crate::i18n::pick(
@@ -10193,11 +10176,11 @@ impl SheetApp {
             // 1. 格内数据条（Sparkbar）与 Top10%/负值异常微底高亮
             if !meta.value_col_stats.is_empty() {
                 let sh = self.wb.sheet(sheet_idx);
-                for st in &meta.value_col_stats {
-                    if !st.data_bar && !st.highlight_outliers {
+                for stats in meta.value_col_stats.chunk_by(|a, b| a.col == b.col) {
+                    if stats.iter().all(|st| !st.data_bar && !st.highlight_outliers) {
                         continue;
                     }
-                    let c = st.col;
+                    let c = stats[0].col;
                     let w = cols.size(c) * scale;
                     if w < 1.0 {
                         continue;
@@ -10210,6 +10193,10 @@ impl SheetApp {
                         if meta.row_kind(r) != Some(PivotRowKind::Detail) {
                             continue;
                         }
+                        let Some(vi) = meta.value_idx_at((r - meta.anchor.0) as usize, (c - meta.anchor.1) as usize) else { continue };
+                        let Ok(i) = stats.binary_search_by_key(&vi, |s| s.value_idx) else { continue };
+                        let st = &stats[i];
+                        if !st.data_bar && !st.highlight_outliers { continue; }
                         let h = rows.size(r) * scale;
                         if h < 1.0 {
                             continue;
@@ -11490,6 +11477,64 @@ fn normalize_source_rect(sh: &Sheet, rect: Region) -> Region {
         std::mem::swap(&mut c1, &mut c2);
     }
     (r1, c1, r2, c2)
+}
+
+fn excluded_reports(wb: &sheetcore::Workbook, sheet_idx: usize) -> Vec<Region> {
+    let mut rects: Vec<(u32, u32, u32, u32)> = wb
+        .pivots
+        .iter()
+        .filter(|p| p.target_sheet == sheet_idx)
+        .map(|p| p.rect)
+        .collect();
+    if let Some(sh) = wb.sheets.get(sheet_idx) {
+        let sid = sh.identity;
+        for ep in &wb.external_pivots {
+            if ep.sheet_id == sid {
+                rects.push(ep.rect);
+            }
+        }
+    }
+    rects
+}
+
+/// UI and AI previews must resolve exactly the same source, without changing
+/// the live definition on a missing name or an invalid field remap.
+pub(crate) fn resolved_pivot_source(
+    wb: &sheetcore::Workbook, src_idx: usize, model: &PivotTableModel,
+) -> Result<Region, String> {
+    let source = model.spec.source;
+    if let Some(name) = &model.source_name {
+        let (si, rect) = sheetcore::pivot_parse::named_pivot_source(wb, Some(src_idx), name)
+            .ok_or_else(|| format!("找不到透视表数据源「{name}」，请更改数据源"))?;
+        let count = |m: &PivotTableModel| m.spec.rows.len() + m.spec.cols.len()
+            + m.spec.values.len() + m.spec.filters.len();
+        let valid = si == src_idx && rect.2 > rect.0 && rect.1 == source.1 && {
+            let mut moved = model.clone_for_compute();
+            moved.spec.source = rect;
+            sheetcore::formula::with_date_system(wb.date_system, || {
+                sheetcore::pivot_source::settle(&wb.sheets[src_idx], &wb.styles, &mut moved)
+            });
+            count(&moved) == count(model)
+                && moved.spec.rows.iter().chain(&moved.spec.cols).map(|f| f.col)
+                    .chain(moved.spec.values.iter().map(|f| f.col))
+                    .chain(moved.spec.filters.iter().map(|f| f.col))
+                    .all(|col| (rect.1..=rect.3).contains(&col))
+        };
+        if !valid {
+            return Err(format!("数据源「{name}」的位置或字段已改变，请重新选择数据源"));
+        }
+        return Ok(rect);
+    }
+    if model.options.source_whole_columns || model.options.auto_expand_source {
+        let excluded = excluded_reports(wb, src_idx);
+        let sheet = &wb.sheets[src_idx];
+        return Ok(if model.options.source_whole_columns {
+            sheetcore::pivot_source::whole_column_source(sheet, source, &excluded)
+        } else {
+            detect_expanded_source_excluding(sheet, source, &excluded).unwrap_or(source)
+        });
+    }
+    Ok(source)
 }
 
 fn pivot_source_label(sheet: &Sheet, rect: Region) -> String {

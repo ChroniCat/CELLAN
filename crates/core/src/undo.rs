@@ -1942,11 +1942,15 @@ impl MetaEdit {
             }
         }
         if let Some((name, range)) = &self.filter_table {
-            let Some((before, after, ..)) = &self.filter else { return false };
+            let Some((before, after, hb, ha)) = &self.filter else { return false };
             let expected = if redo { before } else { after };
             return sheets.get(self.sheet).is_some_and(|sh| {
                 sh.tables.iter().any(|t| t.name == *name && t.filter_range() == Some(*range))
                     && sh.filter_for_range(*range) == expected.as_ref()
+                    && self.filter_adv_flags.is_none_or(|(b, a)| {
+                        sh.in_place_advanced_filter == if redo { b } else { a }
+                            && (!(b || a) || &sh.hidden_rows == if redo { hb } else { ha })
+                    })
             });
         }
         if self.is_sheet_filter_edit() {
@@ -2259,9 +2263,15 @@ impl MetaEdit {
             let (old, new) = if redo { (fb, fa) } else { (fa, fb) };
             if let Some((name, range)) = &self.filter_table {
                 if sh.set_table_filter(name, *range, new.clone()) {
-                    syncs.push((self.sheet, SheetMetaKind::table_filter(
-                        name, *range, old.as_ref(), new.as_ref(),
-                    )));
+                    let mut change = SheetMetaKind::table_filter(name, *range, old.as_ref(), new.as_ref());
+                    if let Some((b, a)) = self.filter_adv_flags {
+                        change = if redo {
+                            change.with_table_visibility(b, hb, a, ha)
+                        } else {
+                            change.with_table_visibility(a, ha, b, hb)
+                        };
+                    }
+                    syncs.push((self.sheet, change));
                 }
                 sh.hidden_rows = if redo { ha.clone() } else { hb.clone() };
                 sh.filter_dirty = true;
@@ -2784,6 +2794,9 @@ impl ArrayEdit {
 
 #[derive(Clone, Debug)]
 pub struct PivotChartData {
+    /// Only a category remap owns this filter. A rename or report move must
+    /// not reset a category selection edited later.
+    pub hidden_categories: Option<(Vec<usize>, Vec<usize>)>,
     pub sheet_id: u64,
     pub chart_id: u64,
     pub before: (String, Vec<crate::charts::Series>, String),
@@ -2931,6 +2944,9 @@ impl PivotUndoEdit {
                 chart.pivot_source.clone_from(link);
                 chart.source_range.clone_from(range);
                 chart.series.clone_from(series);
+                if let Some((before, after)) = &change.hidden_categories {
+                    chart.hidden_categories.clone_from(if redo { after } else { before });
+                }
                 chart.content_dirty = true;
                 sheet.charts_dirty = true;
             }
@@ -3468,6 +3484,8 @@ impl CompactPivotAction {
                 .as_ref()
                 .map_or(0, |m| m.references.bytes() + m.annotations.payload_bytes())
             + col_widths.capacity() * std::mem::size_of::<(u32, Option<f32>, Option<f32>)>()
+            + linked_charts.iter().filter_map(|c| c.hidden_categories.as_ref())
+                .map(|(a,b)| (a.capacity() + b.capacity()) * std::mem::size_of::<usize>()).sum::<usize>()
             + linked_charts
                 .iter()
                 .flat_map(|c| c.before.1.iter().chain(&c.after.1))
@@ -11577,6 +11595,13 @@ fn restored_charts(
                 .clone_from(&desired.analytics.waterfall_totals);
             chart.content_dirty = true;
         }
+        if chart.analytics.waterfall_deltas != desired.analytics.waterfall_deltas {
+            chart
+                .analytics
+                .waterfall_deltas
+                .clone_from(&desired.analytics.waterfall_deltas);
+            chart.content_dirty = true;
+        }
         for (from, to) in [
             (&mut chart.title_ref, &desired.title_ref),
             (&mut chart.x_axis.title_ref, &desired.x_axis.title_ref),
@@ -13007,6 +13032,8 @@ impl UndoStack {
                         m.references.bytes() + m.annotations.payload_bytes()
                     })
                     + edit.col_widths.capacity() * std::mem::size_of::<(u32, Option<f32>, Option<f32>)>()
+                    + edit.linked_charts.iter().filter_map(|c| c.hidden_categories.as_ref())
+                        .map(|(a,b)| (a.capacity() + b.capacity()) * std::mem::size_of::<usize>()).sum::<usize>()
                     + edit
                         .linked_charts
                         .iter()
@@ -15103,7 +15130,8 @@ impl UndoStack {
         // `after_hidden: Some(_)` and retain their exact restored intervals.
         for (si, change) in &self.last_meta_sync {
             let needs_rebuild = wb.sheets.get(*si).is_some_and(|sh| {
-                matches!(change, crate::sync::SheetMetaKind::TableFilter { .. })
+                matches!(change, crate::sync::SheetMetaKind::TableFilter { visibility, .. }
+                        if !visibility.as_deref().is_some_and(|v| v.after_adv))
                     || matches!(
                         change,
                         crate::sync::SheetMetaKind::SheetFilter { after_hidden: None, .. }

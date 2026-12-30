@@ -144,61 +144,8 @@ pub fn build_series(raw: Arc<[Option<f64>]>, empty: EmptyAs) -> CachedSparkSerie
 }
 
 /// 从已解析的数据源工作表提取迷你图数据点（避免重复按表名线性查找）。
-pub fn values_from_sheet(sheet: &sheetcore::Sheet, rect: (u32, u32, u32, u32)) -> Vec<Option<f64>> {
-    const MAX_SPARK_POINTS: usize = 4096;
-    let (r1, c1, r2, c2) = rect;
-    // 单行 → 从左到右；单列 → 从上到下；多行多列按行优先（Excel 只允许单行/单列，总点数上限统一封顶 4096）
-    let rows = r2.saturating_sub(r1) + 1;
-    let cols = c2.saturating_sub(c1) + 1;
-    let cap = (rows as usize)
-        .saturating_mul(cols as usize)
-        .min(MAX_SPARK_POINTS);
-    let mut out = Vec::with_capacity(cap);
-    if rows > 1 && cols > 1 {
-        'outer: for r in r1..=r2.min(r1 + 4095) {
-            for c in c1..=c2.min(c1 + 255) {
-                if out.len() >= MAX_SPARK_POINTS {
-                    break 'outer;
-                }
-                out.push(num_at(sheet, r, c));
-            }
-        }
-        return out;
-    }
-    if rows == 1 {
-        for c in c1..=c2.min(c1 + (MAX_SPARK_POINTS as u32 - 1)) {
-            out.push(num_at(sheet, r1, c));
-        }
-    } else {
-        for r in r1..=r2.min(r1 + (MAX_SPARK_POINTS as u32 - 1)) {
-            out.push(num_at(sheet, r, c1));
-        }
-    }
-    out
-}
+pub use sheetcore::sparkline::{values, values_from_sheet};
 
-/// 取迷你图的数据点（行优先；空/非数字按 empty 规则处理）
-pub fn values(wb: &Workbook, sheet_idx: usize, sp: &Sparkline) -> Vec<Option<f64>> {
-    let sheet = match sp.source_sheet.as_deref() {
-        Some(name) => match wb.sheets.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
-            Some(s) => s,
-            None => return Vec::new(),
-        },
-        None => wb.sheet(sheet_idx),
-    };
-    values_from_sheet(sheet, sp.rect)
-}
-
-#[inline]
-fn num_at(sheet: &sheetcore::Sheet, r: u32, c: u32) -> Option<f64> {
-    match &sheet.get(r, c)?.value {
-        sheetcore::Value::Number(n) => Some(*n),
-        sheetcore::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
-    }
-}
-
-/// 把一条迷你图画进 rect（rect 是单元格矩形），使用当前全局主题。
 #[allow(dead_code)]
 pub fn draw(painter: &egui::Painter, rect: Rect, sp: &Sparkline, raw: &[Option<f64>]) {
     draw_with_palette(painter, rect, sp, raw, crate::theme::palette());

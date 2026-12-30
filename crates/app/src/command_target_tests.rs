@@ -3755,3 +3755,6 @@ mod input_command_gestures {
         }
     }
 }
+
+#[cfg(test)]
+mod m4x_commands;

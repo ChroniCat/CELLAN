@@ -7954,6 +7954,10 @@ pub struct PackagePictures {
 }
 
 impl PackagePictures {
+    pub fn package_opened(&self) -> bool {
+        self.opened
+    }
+
     /// Whether saving can take this picture from the package. `None` when the drawings, not read
     /// so far, have to tell.
     pub fn holds(&self, part: &str) -> Option<bool> {

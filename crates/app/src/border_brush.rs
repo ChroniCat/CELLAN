@@ -17,6 +17,9 @@ pub(crate) struct BorderHit {
 
 impl SheetApp {
     pub(crate) fn set_border_brush(&mut self, mode: BorderBrush) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         self.clipboard.border_brush = (self.clipboard.border_brush != Some(mode)).then_some(mode);
         self.clipboard.border_brush_start = None;
         self.clear_grid_press();
@@ -30,6 +33,9 @@ impl SheetApp {
         end: BorderHit,
         mode: BorderBrush,
     ) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let (r1, c1, r2, c2) = (
             start.row.min(end.row),
             start.col.min(end.col),

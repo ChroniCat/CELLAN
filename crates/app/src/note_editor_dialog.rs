@@ -1471,6 +1471,34 @@ pub(crate) struct NoteDialogMutationCtx<'a> {
     pub(crate) comment_card_offsets: &'a mut HashMap<(u64, CellRef), Vec2>,
 }
 
+/// A single note and, where present, its thread and generated legacy summary.
+/// Only this dialog constructs the delta. The host sends it before installing it.
+pub(crate) struct DialogComment {
+    cell: (u32, u32),
+    edit: sheetcore::undo::MetaEdit,
+}
+
+impl DialogComment {
+    fn deletion(
+        sheet: usize, cell: (u32, u32),
+        note: Option<sheetcore::notes::Note>,
+        thread: Option<sheetcore::notes::ThreadedComment>,
+    ) -> Self {
+        let mut edit = sheetcore::undo::MetaEdit { sheet, ..Default::default() };
+        if note.is_some() {
+            edit.notes.push((cell, note, None));
+        }
+        if thread.is_some() {
+            edit.threads.push((cell, thread, None));
+        }
+        Self { cell, edit }
+    }
+
+    pub(crate) fn into_parts(self) -> ((usize, u32, u32), sheetcore::undo::MetaEdit) {
+        ((self.edit.sheet, self.cell.0, self.cell.1), self.edit)
+    }
+}
+
 /// 批注弹窗提交/回复/删除所需的窄宿主回调门面。
 pub(crate) trait NoteDialogHost {
     fn ctx_mut(&mut self) -> NoteDialogMutationCtx<'_>;
@@ -1508,34 +1536,11 @@ pub(crate) trait NoteDialogHost {
         seed_root: Option<sheetcore::notes::ThreadEntry>,
         entry: sheetcore::notes::ThreadEntry,
     ) -> bool;
-    fn broadcast_comment_diffs(
+    fn submit_dialog_comment(
         &mut self,
-        sheet: usize,
-        notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
-        threads: &[(
-            (u32, u32),
-            Option<sheetcore::notes::ThreadedComment>,
-            Option<sheetcore::notes::ThreadedComment>,
-        )],
-    );
-    #[allow(clippy::too_many_arguments)]
-    fn broadcast_thread_change(
-        &mut self,
-        sheet: usize,
-        row: u32,
-        col: u32,
-        before: Option<&sheetcore::notes::ThreadedComment>,
-        after: Option<&sheetcore::notes::ThreadedComment>,
-        before_note: Option<&sheetcore::notes::Note>,
-        legacy_note: Option<&sheetcore::notes::Note>,
-    );
-    fn broadcast_note_meta(
-        &mut self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        note: Option<&sheetcore::notes::Note>,
-    );
+        label: &str,
+        change: DialogComment,
+    ) -> bool;
     fn commit_meta_tx(
         &mut self,
         label: &str,
@@ -1733,71 +1738,49 @@ pub(crate) fn apply_note_dialog_actions(
                 return;
             }
             NoteDialogAction::DeleteNote => {
-                let has_thread = {
+                let (old_note, old_thread) = {
+                    let ctx = host.ctx_mut();
+                    let sh = ctx.wb.sheet(target_sheet);
+                    (sh.notes.get(&key).cloned(), sh.threads.get(&key).cloned())
+                };
+                if !host.thread_change_allowed(old_thread.is_some())
+                    || !host.comment_write_preflight_on(
+                        target_sheet, &[(r, c)], tr("删除批注", "Delete Comment"),
+                    )
+                {
+                    return;
+                }
+                if old_note.is_some() || old_thread.is_some() {
+                    let change = DialogComment::deletion(
+                        target_sheet, (r, c), old_note.clone(), old_thread.clone(),
+                    );
+                    if !host.submit_dialog_comment(tr("删除批注", "Delete Comment"), change) {
+                        let ctx = host.ctx_mut();
+                        *ctx.status = tr("未能同步删除，已保留原批注", "Delete failed to sync. The comment was kept.").into();
+                        if ctx.note_edit.is_none() {
+                            let text = old_thread.as_ref().and_then(|t| t.entries.first()).map(|e| e.text.clone())
+                                .or_else(|| old_note.map(|n| n.text)).unwrap_or_default();
+                            *ctx.note_edit = Some((r, c, text));
+                        }
+                        return;
+                    }
+                    let ctx = host.ctx_mut();
+                    let sheet_id = ctx.wb.sheet(target_sheet).identity;
+                    ctx.pinned_comments.remove(&(sheet_id, key));
+                    ctx.comment_card_offsets.remove(&(sheet_id, key));
+                    *host.ctx_mut().status = if en {
+                        format!("Deleted comment in {}", cell_name(r, c))
+                    } else {
+                        format!("已删除 {} 的批注", cell_name(r, c))
+                    };
+                }
+                {
                     let ctx = host.ctx_mut();
                     *ctx.note_focus_requested = false;
+                    *ctx.note_edit = None;
                     ctx.note_reply_buf.clear();
                     *ctx.note_edit_anchor = None;
                     ctx.note_editor_ui.reset();
-                    ctx.wb.sheet(target_sheet).threads.contains_key(&key)
-                };
-                if host.thread_change_allowed(has_thread)
-                    && host.comment_write_preflight_on(
-                        target_sheet,
-                        &[(r, c)],
-                        tr("删除批注", "Delete Comment"),
-                    )
-                {
-                    let deleted = {
-                        let ctx = host.ctx_mut();
-                        let sheet_id = ctx.wb.sheet(target_sheet).identity;
-                        let old_note = ctx.wb.sheet_mut(target_sheet).notes.remove(&key);
-                        let old_thread = ctx.wb.sheet_mut(target_sheet).threads.remove(&key);
-                        ctx.pinned_comments.remove(&(sheet_id, key));
-                        ctx.comment_card_offsets.remove(&(sheet_id, key));
-                        if old_note.is_some() || old_thread.is_some() {
-                            let sh = ctx.wb.sheet_mut(target_sheet);
-                            if old_note.is_some() {
-                                sh.notes_dirty = true;
-                            }
-                            if old_thread.is_some() {
-                                sh.threads_dirty = true;
-                            }
-                            sh.bump_display_style_revision();
-                            Some((old_note, old_thread))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((old_note, old_thread)) = deleted {
-                        let note_diffs = old_note
-                            .map(|n| vec![((r, c), Some(n), None)])
-                            .unwrap_or_default();
-                        let thread_diffs = old_thread
-                            .map(|tc| vec![((r, c), Some(tc), None)])
-                            .unwrap_or_default();
-                        let _delegated_scope =
-                            crate::collab_session::scoped_delegated_pre_broadcast_meta();
-                        host.broadcast_comment_diffs(target_sheet, &note_diffs, &thread_diffs);
-                        host.commit_meta_tx(
-                            tr("删除批注", "Delete Comment"),
-                            (target_sheet, r, c),
-                            sheetcore::undo::MetaEdit {
-                                sheet: target_sheet,
-                                notes: note_diffs,
-                                threads: thread_diffs,
-                                ..Default::default()
-                            },
-                            sheetcore::tx::RecalcScope::None,
-                            false,
-                            Vec::new(),
-                        );
-                        *host.ctx_mut().status = if en {
-                            format!("Deleted comment in {}", cell_name(r, c))
-                        } else {
-                            format!("已删除 {} 的批注", cell_name(r, c))
-                        };
-                    }
                 }
                 if let Some(ctx) = egui_ctx {
                     clear_note_editor_widget_state(ctx, target_sheet, r, c);
@@ -1850,67 +1833,24 @@ pub(crate) fn apply_note_dialog_actions(
                     };
                     let cleaned = text.trim_end_matches(&['\r', '\n'][..]).to_string();
                     if cleaned.trim().is_empty() {
-                        let removed = {
+                        if old_note.is_none() && old_thread.is_none() {
+                            if apply {
+                                *host.ctx_mut().status = tr(
+                                    "批注内容为空，未新增批注", "Comment is empty; nothing added",
+                                ).into();
+                            }
+                        } else {
+                            let change = DialogComment::deletion(target_sheet, (r, c), old_note, old_thread);
+                            if !host.submit_dialog_comment(tr("删除批注", "Delete Comment"), change) {
+                                let ctx = host.ctx_mut();
+                                *ctx.status = tr("未能同步删除，已保留草稿和原批注", "Delete failed to sync. Draft and comment kept.").into();
+                                *ctx.note_edit = Some((r, c, text));
+                                return;
+                            }
                             let ctx = host.ctx_mut();
                             let sheet_id = ctx.wb.sheet(target_sheet).identity;
-                            let sh = ctx.wb.sheet_mut(target_sheet);
-                            let rm_note = sh.notes.remove(&key).is_some();
-                            let rm_thread = sh.threads.remove(&key).is_some();
-                            if rm_note || rm_thread {
-                                ctx.pinned_comments.remove(&(sheet_id, key));
-                                ctx.comment_card_offsets.remove(&(sheet_id, key));
-                                if rm_note {
-                                    sh.notes_dirty = true;
-                                }
-                                if rm_thread {
-                                    sh.threads_dirty = true;
-                                }
-                                sh.bump_display_style_revision();
-                                Some(rm_thread)
-                            } else {
-                                if apply {
-                                    *ctx.status = tr(
-                                        "批注内容为空，未新增批注",
-                                        "Comment is empty; nothing added",
-                                    )
-                                    .into();
-                                }
-                                None
-                            }
-                        };
-                        if let Some(rm_thread) = removed {
-                            let _delegated_scope =
-                                crate::collab_session::scoped_delegated_pre_broadcast_meta();
-                            if rm_thread {
-                                host.broadcast_thread_change(
-                                    target_sheet,
-                                    r,
-                                    c,
-                                    old_thread.as_ref(),
-                                    None,
-                                    None,
-                                    None,
-                                );
-                            } else {
-                                host.broadcast_note_meta(target_sheet, r, c, None);
-                            }
-                            host.commit_meta_tx(
-                                tr("删除批注", "Delete Comment"),
-                                (target_sheet, r, c),
-                                sheetcore::undo::MetaEdit {
-                                    sheet: target_sheet,
-                                    notes: old_note
-                                        .map(|n| vec![((r, c), Some(n), None)])
-                                        .unwrap_or_default(),
-                                    threads: old_thread
-                                        .map(|tc| vec![((r, c), Some(tc), None)])
-                                        .unwrap_or_default(),
-                                    ..Default::default()
-                                },
-                                sheetcore::tx::RecalcScope::None,
-                                false,
-                                Vec::new(),
-                            );
+                            ctx.pinned_comments.remove(&(sheet_id, key));
+                            ctx.comment_card_offsets.remove(&(sheet_id, key));
                             *host.ctx_mut().status = if en {
                                 format!("Deleted comment in {}", cell_name(r, c))
                             } else {
@@ -1948,42 +1888,23 @@ pub(crate) fn apply_note_dialog_actions(
                         let changed_note = old_note.as_ref() != Some(&new_note);
                         let changed_thread = old_thread != new_thread;
                         if changed_note || changed_thread {
-                            {
+                            if let Err(msg) = host.validate_thread_limits(
+                                new_thread.as_ref().map_or(1, |t| t.entries.len()),
+                                &[cleaned.as_str()], &[new_note.author.as_str()],
+                            ) {
                                 let ctx = host.ctx_mut();
-                                let sheet = ctx.wb.sheet_mut(target_sheet);
-                                sheet.notes.insert(key, new_note.clone());
-                                sheet.notes_dirty = true;
-                                if let Some(ref tc) = new_thread {
-                                    sheet.threads.insert(key, tc.clone());
-                                    sheet.threads_dirty = true;
-                                }
-                                // 须保持刷新 display_style_revision：批注查找导航（find_navigation::in_comments）
-                                // 与批注角标渲染缓存均依赖该版本号感知批注正文或存在性变更。
-                                sheet.bump_display_style_revision();
+                                *ctx.status = msg;
+                                *ctx.note_edit = Some((r, c, text));
+                                return;
                             }
-                            let _delegated_scope =
-                                crate::collab_session::scoped_delegated_pre_broadcast_meta();
-                            if changed_thread {
-                                host.broadcast_thread_change(
-                                    target_sheet,
-                                    r,
-                                    c,
-                                    old_thread.as_ref(),
-                                    new_thread.as_ref(),
-                                    old_note.as_ref(),
-                                    None,
-                                );
+                            let label = if old_note.is_some() || old_thread.is_some() {
+                                tr("编辑批注", "Edit Comment")
                             } else {
-                                host.broadcast_note_meta(target_sheet, r, c, Some(&new_note));
-                            }
-                            host.commit_meta_tx(
-                                if old_note.is_some() || old_thread.is_some() {
-                                    tr("编辑批注", "Edit Comment")
-                                } else {
-                                    tr("新建批注", "New Comment")
-                                },
-                                (target_sheet, r, c),
-                                sheetcore::undo::MetaEdit {
+                                tr("新建批注", "New Comment")
+                            };
+                            let change = DialogComment {
+                                cell: (r, c),
+                                edit: sheetcore::undo::MetaEdit {
                                     sheet: target_sheet,
                                     notes: vec![((r, c), old_note, Some(new_note))],
                                     threads: if changed_thread {
@@ -1993,10 +1914,13 @@ pub(crate) fn apply_note_dialog_actions(
                                     },
                                     ..Default::default()
                                 },
-                                sheetcore::tx::RecalcScope::None,
-                                false,
-                                Vec::new(),
-                            );
+                            };
+                            if !host.submit_dialog_comment(label, change) {
+                                let ctx = host.ctx_mut();
+                                *ctx.status = tr("未能同步，已保留草稿和原批注", "Sync failed. Draft and comment kept.").into();
+                                *ctx.note_edit = Some((r, c, text));
+                                return;
+                            }
                             *host.ctx_mut().status = if en {
                                 format!("Saved comment in {}", cell_name(r, c))
                             } else {
@@ -2153,37 +2077,11 @@ mod tests {
             self.reply_broadcast_ok
         }
 
-        fn broadcast_comment_diffs(
-            &mut self,
-            _sheet: usize,
-            _notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
-            _threads: &[(
-                (u32, u32),
-                Option<sheetcore::notes::ThreadedComment>,
-                Option<sheetcore::notes::ThreadedComment>,
-            )],
-        ) {
-        }
-
-        fn broadcast_thread_change(
-            &mut self,
-            _sheet: usize,
-            _row: u32,
-            _col: u32,
-            _before: Option<&sheetcore::notes::ThreadedComment>,
-            _after: Option<&sheetcore::notes::ThreadedComment>,
-            _before_note: Option<&sheetcore::notes::Note>,
-            _legacy_note: Option<&sheetcore::notes::Note>,
-        ) {
-        }
-
-        fn broadcast_note_meta(
-            &mut self,
-            _sheet: usize,
-            _r: u32,
-            _c: u32,
-            _note: Option<&sheetcore::notes::Note>,
-        ) {
+        fn submit_dialog_comment(&mut self, label: &str, change: DialogComment) -> bool {
+            let (_, edit) = change.into_parts();
+            self.wb.apply_accepted_comments(&edit);
+            self.committed_labels.push(label.to_string());
+            true
         }
 
         fn commit_meta_tx(

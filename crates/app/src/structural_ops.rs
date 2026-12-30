@@ -668,6 +668,10 @@ pub(crate) fn apply_col_widths_undoable(
     }
     let (idx, changed_updates, meta_diffs, layout_ok_before) = {
         let ctx = host.ctx_mut();
+        if ctx.collab.room_lost || ctx.net.as_ref().is_some_and(|n| !n.is_live()) {
+            *ctx.status = "协作连接已中断，请重连后再调整行高和列宽".into();
+            return;
+        }
         let idx = *ctx.sheet_idx;
         let has_net = ctx.net.is_some();
         let mut changed_updates: Vec<(u32, f32)> = Vec::new();
@@ -769,6 +773,10 @@ fn apply_row_heights_undoable_mode(
     }
     let (idx, filtered_updates, layout_clean) = {
         let ctx = host.ctx_mut();
+        if ctx.collab.room_lost || ctx.net.as_ref().is_some_and(|n| !n.is_live()) {
+            *ctx.status = "协作连接已中断，请重连后再调整行高和列宽".into();
+            return;
+        }
         let idx = *ctx.sheet_idx;
         let has_net = ctx.net.is_some();
         let mut filtered_updates: Vec<(u32, f32)> = Vec::new();
@@ -4694,8 +4702,18 @@ fn record_filter_undo_for_range_inner(
             before_adv,
         );
     };
+    let after_adv = host.ctx_mut().wb.sheet(si).in_place_advanced_filter;
+    let was_adv = before_adv.unwrap_or(explicit_hidden);
     if before == after {
-        return true;
+        if before_hidden == after_hidden && was_adv == after_adv {
+            return true;
+        }
+        // The table criteria are unchanged, but the advanced mask or its
+        // ownership changed. Use the sheet visibility transaction for this.
+        let ordinary = host.ctx_mut().wb.sheet(si).ordinary_filter().cloned();
+        return record_sheet_filter_undo_inner(
+            host, label, ordinary, before_hidden, before_filter_dirty, true, Some(was_adv),
+        );
     }
     let shared = host.only_shared_cell_edits();
     let delegated = host.is_delegated_collab_client();
@@ -4704,15 +4722,17 @@ fn record_filter_undo_for_range_inner(
     let broadcast_failed = {
         let ctx = host.ctx_mut();
         if let Some(net) = ctx.net {
-            let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref());
+            let change = SheetMetaKind::table_filter(&name, range, before.as_ref(), after.as_ref())
+                .with_table_visibility(was_adv, &before_hidden, after_adv, &after_hidden);
             if !ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net, si, change) {
-                ctx.wb.restore_table_filter(
+                ctx.wb.restore_table_filter_with_visibility(
                     si,
                     &name,
                     range,
                     before.clone(),
                     before_hidden.clone(),
                     before_filter_dirty,
+                    was_adv,
                 );
                 true
             } else {
@@ -4744,6 +4764,7 @@ fn record_filter_undo_for_range_inner(
         MetaEdit {
             sheet: si,
             filter_table: Some((name.clone(), range)),
+            filter_adv_flags: Some((was_adv, after_adv)),
             filter: Some((before, after, before_hidden, after_hidden)),
             ..Default::default()
         },
@@ -6016,8 +6037,14 @@ pub(crate) fn apply_undo_steps(
         if !apply_undo_atomic(host, redo) {
             break;
         }
-        // A room request is only confirmed later and leaves the depth unchanged for now.
-        done += before.saturating_sub(undo_entries_left(host, redo)).max(1);
+        // A request waiting for a room receipt has not consumed its entry.
+        let confirmed = before.saturating_sub(undo_entries_left(host, redo));
+        if confirmed == 0 {
+            let action = if redo { "重做" } else { "撤销" };
+            *host.ctx_mut().status = format!("已{action} {done} 步，另 1 步正在等待主持人确认");
+            return done;
+        }
+        done += confirmed;
     }
     if done > 1 {
         *host.ctx_mut().status = if redo {
@@ -6652,7 +6679,8 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
         let need = applied.touched_count() > 0
             && !had_adv_before
             && ctx.wb.sheets.get(sheet).is_some_and(|sh| {
-                (next_needs_filter_recalc || !sh.tables.is_empty())
+                !sh.has_active_in_place_advanced_filter()
+                    && (next_needs_filter_recalc || !sh.tables.is_empty())
                     && sh.filters().any(|f| f.has_any_active())
                     // 结构快照已恢复高级筛选与表格筛选的并集，单独重算表格会丢失前者。
                     && !(applied.structural && applied.coord_changed && ctx.wb.has_in_place_advanced_filter(sheet))

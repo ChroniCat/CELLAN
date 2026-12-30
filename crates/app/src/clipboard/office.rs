@@ -392,6 +392,9 @@ impl SheetApp {
 
     /// 把从 Excel 复制来的块贴进来：值 + 格式 + 合并
     pub(crate) fn paste_office_block(&mut self, block: &office_clipboard::OfficeBlock) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return true;
+        }
         if block.is_empty() {
             return false;
         }

@@ -7,7 +7,7 @@ use crate::chart_engine::{
     box_whisker_is_category_grouped, cap_funnel_stages_for_height, chart_has_visible_data_labels,
     chart_label_capabilities, compose_data_label, compute_axis_scale, compute_box_whisker,
     compute_error_bar_deltas, compute_funnel, compute_histogram, compute_insight_summary,
-    compute_treemap, compute_trendline, compute_waterfall, decimate_xy_for_pixels,
+    compute_treemap, compute_trendline, waterfall_bars, decimate_xy_for_pixels,
     effective_label_position, format_chart_number, format_percent, layout_pie_callouts,
     pie_labels_use_callout, resolve_reference_line, series_rgb, theme_spec, ResolvedRefLine,
     WaterfallBarKind,
@@ -484,7 +484,7 @@ pub fn render_chart_svg(chart: &Chart, width: f32, height: f32, sys: DateSystem)
         }
         ChartKind::Waterfall => {
             if let Some((_, s)) = vis_series.first() {
-                let bars = compute_waterfall(s, &chart.analytics.waterfall_totals);
+                let bars = waterfall_bars(s, &chart.analytics.waterfall_totals, &chart.analytics.waterfall_deltas);
                 let mut dmin = 0.0f64;
                 let mut dmax = 0.0f64;
                 for b in &bars {
@@ -901,6 +901,10 @@ fn render_cartesian_svg(
                 if v.is_finite() {
                     lo = lo.min(v);
                     hi = hi.max(v);
+                } else if chart.kind == ChartKind::Line && chart.style.blank_policy == crate::charts::BlankPolicy::Zero {
+                    // A plotted zero is part of the auto scale, even when all actual values are positive.
+                    lo = lo.min(0.0);
+                    hi = hi.max(0.0);
                 }
             }
         }
@@ -1179,12 +1183,12 @@ fn render_cartesian_svg(
         let y_of = |v: f64| py0 + ph * (1.0 - sc.norm(v));
         let zero_y = py0 + ph * (1.0 - sc.zero_norm());
         if matches!(skind, ChartKind::Line | ChartKind::LineStacked | ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100) {
-            let mut raw_xy: Vec<(f64, f64)> = Vec::with_capacity(n.min(4096));
+            let mut raw_xy = Vec::with_capacity(n.min(4096));
             let mut label_pts: Vec<(usize, f32, f32, f64)> = Vec::new();
             for (i, &raw) in s.vals.iter().enumerate().take(n) {
-                if !raw.is_finite() {
-                    continue;
-                }
+                let raw = if raw.is_finite() { raw }
+                    else if chart.style.blank_policy == crate::charts::BlankPolicy::Zero { 0.0 }
+                    else { continue; };
                 let v = if skind.is_percent_stacked() {
                     pos_acc[i] += raw / totals[i];
                     pos_acc[i]
@@ -1196,36 +1200,41 @@ fn render_cartesian_svg(
                 };
                 let x = px0 + (i as f32 + 0.5) * slot;
                 let y = y_of(v);
-                raw_xy.push((x as f64, y as f64));
+                raw_xy.push((i, x, y, raw));
                 if has_lbl && i % lbl_stride == 0 {
                     label_pts.push((i, x, y, raw));
                 }
             }
-            let decimated = decimate_xy_for_pixels(&raw_xy, px0 as f64, (px0 + pw) as f64, pw);
-            let mut poly = String::with_capacity(decimated.len().saturating_mul(12));
-            for &(x, y) in &decimated {
-                let _ = write!(poly, "{x:.1},{y:.1} ");
+            for run in crate::chart_engine::line_runs(&raw_xy, chart.style.blank_policy) {
+                if run.len() < 2 { continue; }
+                let points: Vec<_> = run.iter().map(|p| (p.1 as f64, p.2 as f64)).collect();
+                let sampled = decimate_xy_for_pixels(&points, px0 as f64, (px0 + pw) as f64, pw);
+                let decimated = crate::chart_engine::step_vertices(sampled, s.stepped);
+                let mut poly = String::with_capacity(decimated.len().saturating_mul(12));
+                for &(x, y) in &decimated {
+                    let _ = write!(poly, "{x:.1},{y:.1} ");
+                }
+                if matches!(skind, ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100)
+                    && decimated.len() >= 2
+                {
+                    let first_x = decimated[0].0;
+                    let last_x = decimated[decimated.len() - 1].0;
+                    let _ = writeln!(
+                        out,
+                        "<polygon points=\"{first_x:.1},{zero_y:.1} {poly}{last_x:.1},{zero_y:.1}\" fill=\"{col}\" fill-opacity=\"0.22\"/>"
+                    );
+                }
+                if decimated.len() >= 2 {
+                    let lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
+                    let _ = writeln!(
+                        out,
+                        "<polyline fill=\"none\" stroke=\"{col}\" stroke-width=\"{lw:.1}\"{} points=\"{poly}\"/>",
+                        dash_attr(s.dash)
+                    );
+                }
             }
-            if matches!(skind, ChartKind::Area | ChartKind::AreaStacked | ChartKind::AreaStacked100)
-                && decimated.len() >= 2
-            {
-                let first_x = decimated[0].0;
-                let last_x = decimated[decimated.len() - 1].0;
-                let _ = writeln!(
-                    out,
-                    "<polygon points=\"{first_x:.1},{zero_y:.1} {poly}{last_x:.1},{zero_y:.1}\" fill=\"{col}\" fill-opacity=\"0.22\"/>"
-                );
-            }
-            if decimated.len() >= 2 {
-                let lw = if s.line_width > 0.0 { s.line_width } else { 2.2 };
-                let _ = writeln!(
-                    out,
-                    "<polyline fill=\"none\" stroke=\"{col}\" stroke-width=\"{lw:.1}\"{} points=\"{poly}\"/>",
-                    dash_attr(s.dash)
-                );
-            }
-            if raw_xy.len() <= 40 {
-                for &(x, y) in &raw_xy {
+            if s.marker != crate::charts::MarkerStyle::None && raw_xy.len() <= 40 {
+                for &(_, x, y, _) in &raw_xy {
                     let _ = writeln!(
                         out,
                         "<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3\" fill=\"#FFFFFF\" stroke=\"{col}\" stroke-width=\"1.8\"/>"
@@ -1389,14 +1398,14 @@ fn render_cartesian_svg(
                 .vals
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| (i as f64, v))
+                .map(|(i, &v)| ((i + 1) as f64, v))
                 .collect();
             if let Some(comp) = compute_trendline(&raw, tl) {
                 let tcol = hex(tl.color.unwrap_or(series_rgb(chart, si)));
-                let dec_tl = decimate_xy_for_pixels(&comp.points, 0.0, n.saturating_sub(1) as f64, pw);
+                let dec_tl = decimate_xy_for_pixels(&comp.points, 1.0, n as f64, pw);
                 let mut tpts = String::with_capacity(dec_tl.len().saturating_mul(12));
                 for &(tx, ty) in &dec_tl {
-                    let sx = px0 + ((tx + 0.5) as f32 / n as f32) * pw;
+                    let sx = px0 + ((tx - 0.5) as f32 / n as f32) * pw;
                     let sy = y_of(ty);
                     let _ = write!(tpts, "{sx:.1},{sy:.1} ");
                 }
@@ -1419,7 +1428,7 @@ fn render_cartesian_svg(
                         let _ = write!(eq, "R² = {r2:.4}");
                     }
                     let last = comp.points[comp.points.len() - 1];
-                    let lx = (px0 + ((last.0 + 0.5) as f32 / n as f32) * pw).clamp(px0 + 40.0, px0 + pw - 6.0);
+                    let lx = (px0 + ((last.0 - 0.5) as f32 / n as f32) * pw).clamp(px0 + 40.0, px0 + pw - 6.0);
                     let ly = (y_of(last.1) - 6.0).clamp(py0 + 12.0, py0 + ph - 6.0);
                     let _ = writeln!(
                         out,
@@ -1462,16 +1471,21 @@ fn render_scatter_bubble_svg(
     let mut xmax = f64::NEG_INFINITY;
     let mut ymin = f64::INFINITY;
     let mut ymax = f64::NEG_INFINITY;
+    let (mut y2min, mut y2max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut smax = 1.0f64;
     for (_, s) in vis {
-        let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
         for (i, &y) in s.vals.iter().enumerate() {
-            let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
+            let x = s.scatter_x(i);
             if x.is_finite() && y.is_finite() {
                 xmin = xmin.min(x);
                 xmax = xmax.max(x);
-                ymin = ymin.min(y);
-                ymax = ymax.max(y);
+                if s.secondary {
+                    y2min = y2min.min(y);
+                    y2max = y2max.max(y);
+                } else {
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                }
             }
         }
         for &sz in &s.sizes {
@@ -1480,13 +1494,23 @@ fn render_scatter_bubble_svg(
             }
         }
     }
+    if !ymin.is_finite() { (ymin, ymax) = (y2min, y2max); }
     if !xmin.is_finite() || !ymin.is_finite() {
         return;
     }
     let th = theme_spec(chart.style.theme);
     let xsc = compute_axis_scale(xmin, xmax, &chart.effective_x_axis(), false, 6);
-    let ysc = compute_axis_scale(ymin, ymax, &chart.effective_y_axis(), false, 6);
-    draw_cartesian_grid_svg(out, chart, &ysc, px0, py0, pw, ph, sys);
+    let primary = compute_axis_scale(ymin, ymax, &chart.effective_y_axis(), false, 6);
+    let secondary = compute_axis_scale(y2min, y2max, &chart.y2_axis, false, 6);
+    draw_cartesian_grid_svg(out, chart, &primary, px0, py0, pw, ph, sys);
+    if y2min.is_finite() {
+        for &t in &secondary.ticks {
+            let y = py0 + ph * (1.0 - secondary.norm(t));
+            let _ = writeln!(out, "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"{}\">{}</text>",
+                px0 + pw + 4.0, y + 3.5, hex(th.muted_fg),
+                crate::xml_text::text(&format_chart_number(t, &chart.y2_axis.num_fmt, sys)));
+        }
+    }
     for &tx in &xsc.ticks {
         let x = px0 + pw * xsc.norm(tx);
         let _ = writeln!(
@@ -1504,11 +1528,12 @@ fn render_scatter_bubble_svg(
     let raw_y_fmt = chart.effective_y_axis().num_fmt;
     let x_fmt = chart.effective_x_axis().num_fmt;
     for &(si, s) in vis {
+        let ysc = if s.secondary { &secondary } else { &primary };
+        let mut raw = Vec::new();
         let col = hex(series_rgb(chart, si));
         let ser_name = svg_ser_name(s, si);
         let val_fmt = svg_val_fmt(chart, s, &raw_y_fmt);
         let lbl_stride = (s.vals.len() / 32).max(1);
-        let has_x = s.xv.len() == s.vals.len() && !s.xv.is_empty();
         let dedupe_px = s.vals.len() > 2_000;
         let mut seen_px: std::collections::HashSet<(i32, i32)> = if dedupe_px {
             std::collections::HashSet::with_capacity(2048)
@@ -1517,10 +1542,11 @@ fn render_scatter_bubble_svg(
         };
         let cell_px = if s.vals.len() > 10_000 { 4.0_f32 } else { 2.0_f32 };
         for (i, &y) in s.vals.iter().enumerate() {
-            let x = if has_x { s.xv[i] } else { (i + 1) as f64 };
-            if !x.is_finite() || !y.is_finite() {
+            let x = s.scatter_x(i);
+            if !xsc.contains(x) || !ysc.contains(y) {
                 continue;
             }
+            if !s.trendlines.is_empty() { raw.push((x,y)); }
             let cx = px0 + pw * xsc.norm(x);
             let cy = py0 + ph * (1.0 - ysc.norm(y));
             if dedupe_px {
@@ -1567,6 +1593,26 @@ fn render_scatter_bubble_svg(
                         crate::xml_text::text(&lbl)
                     );
                 }
+            }
+        }
+        for tl in &s.trendlines {
+            let Some(comp) = compute_trendline(&raw, tl) else { continue };
+            let tcol = hex(tl.color.unwrap_or(series_rgb(chart, si)));
+            let mut points = String::new();
+            for (tx,ty) in decimate_xy_for_pixels(&comp.points, xsc.min, xsc.max, pw) {
+                let sx = px0 + pw * xsc.norm(tx);
+                let sy = py0 + ph * (1.0 - ysc.norm(ty));
+                let _ = write!(points, "{sx:.1},{sy:.1} ");
+            }
+            let _ = writeln!(out, "<polyline fill=\"none\" stroke=\"{tcol}\" stroke-width=\"1.6\"{} points=\"{points}\"/>", dash_attr(tl.dash));
+            let mut label = if tl.show_equation { comp.equation } else { String::new() };
+            if tl.show_r2 && let Some(r2) = comp.r_squared {
+                let _ = write!(label, "  R² = {r2:.4}");
+            }
+            if !label.is_empty() && let Some(&(x,y)) = comp.points.last() {
+                let lx = (px0 + pw * xsc.norm(x)).max(px0 + pw * 0.5);
+                let ly = (py0 + ph * (1.0 - ysc.norm(y)) - 5.0).max(py0 + 11.0);
+                let _ = writeln!(out, "<text x=\"{lx:.1}\" y=\"{ly:.1}\" text-anchor=\"end\" font-size=\"9.5\" fill=\"{tcol}\">{}</text>",crate::xml_text::text(&label));
             }
         }
     }

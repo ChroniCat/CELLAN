@@ -1386,6 +1386,14 @@ impl SheetApp {
             // 首次加入时文件已打开，Welcome 清表后若断线会留下空表或部分远端数据。
             // 接任者还可能缺少旧主持人已收件但未落盘的修改。两者都只暂存这次握手，
             // 完整收齐后再执行 Welcome。暂存绑定原连接，跨帧继续使用同一收取预算。
+            // Refuse before the host snapshot or any outbox replay can reinterpret
+            // guest coordinates. The offline copy already holds every user edit.
+            if matches!(e, NetEvent::Welcome { .. })
+                && self.net.as_ref().is_some_and(|n| !n.hosting && !n.supports_pivot_sync())
+                && self.offline_pivot_requires_sheet_sync()
+            {
+                e = NetEvent::Denied(net::UNCONFIRMED_PIVOT_ORDER.into());
+            }
             let first_file_join = (self.doc.collab.shift_intro.room_id.is_empty() || member_intro)
                 && self.wb.path.is_some() && !self.wb.dirty;
             // A verified reconnect on the same socket endpoint can replace
@@ -1412,6 +1420,7 @@ impl SheetApp {
                         || (matches!(e, NetEvent::Welcome { delta_sync: false, .. })
                             && n.supports_native_shift())
                         // The same-room delta must not bypass the local-file guard.
+                        || !self.wb.external_pivots.is_empty()
                         || Overlay::needs_extended_layout(&self.wb)
                         || Overlay::needs_filter_time(&self.wb)));
             let current_epoch = (self.doc_uid, self.doc_gen);
@@ -1521,6 +1530,11 @@ impl SheetApp {
                     && Overlay::needs_filter_time(&self.wb)
                 {
                     e = NetEvent::Denied(net::UNCONFIRMED_FILTER_TIME.into());
+                } else if complete && pending.iter().any(|ev|
+                    matches!(ev, NetEvent::CellShiftOverlay { overlay, .. }
+                        if !overlay.allows_external_pivot_intro(&self.wb)))
+                {
+                    e = NetEvent::Denied(net::UNCONFIRMED_EXTERNAL_PIVOT.into());
                 } else if complete && !images_ok {
                     e = NetEvent::Denied(net::UNCONFIRMED_NATIVE_SOURCE.into());
                 } else if accepted {
@@ -4178,6 +4192,7 @@ impl SheetApp {
                         reason.as_str(),
                         net::UNCONFIRMED_TAKEOVER | net::UNCONFIRMED_NATIVE_SOURCE
                             | net::UNCONFIRMED_EXTENDED_LAYOUT | net::UNCONFIRMED_FILTER_TIME
+                            | net::UNCONFIRMED_PIVOT_ORDER | net::UNCONFIRMED_EXTERNAL_PIVOT
                     );
                     let is_protocol_rejection = self
                         .net

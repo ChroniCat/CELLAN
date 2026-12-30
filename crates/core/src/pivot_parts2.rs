@@ -1172,13 +1172,23 @@ pub(crate) fn build_table_xml_from_cache(
         format!("<pageFields count=\"{}\">{inner}</pageFields>", page_fields.len())
     };
 
+    // Native indices cannot name a member absent from the current cache. Preserve
+    // only the unresolved choices by key so they can match again on a later refresh.
+    let mut missing = String::new();
+    for ((fi, field), selected) in page_fields.iter().zip(&page_selections) {
+        if selected.len() < field.keep.len()
+            && let Ok(keys) = serde_json::to_string(&field.keep)
+        {
+            let _ = write!(missing, r#"<cellan:page fld="{fi}">{}</cellan:page>"#, esc(&keys));
+        }
+    }
     let mut data_fields_xml = String::new();
     let captions = model.value_captions(source_sheet);
     // A data field may not reuse the name of a cache field, so the calculated one gets the usual
     // trailing blank that keeps its caption looking the same.
     let mut used_names: HashSet<String> = cache.names.iter().chain(&captions)
         .chain(cache.valid_calc_fields.iter().map(|(name, _)| name)).map(|name| name.to_lowercase()).collect();
-    for &(idx, fi) in &valid_value_entries {
+    for (measure, &(idx, fi)) in valid_value_entries.iter().enumerate() {
         let v = &spec.values[idx];
         let caption = &captions[idx];
         let sub = match v.agg.ooxml_subtotal() {
@@ -1197,13 +1207,22 @@ pub(crate) fn build_table_xml_from_cache(
                     .or_else(|| axes.last().and_then(|f| groups.field_index(f, c1)))
                     .unwrap_or_else(|| col.saturating_sub(c1) as usize);
                 let pos = match item.as_str() {
-                    crate::pivot_multi::PREVIOUS_ITEM => 1_048_828,
-                    crate::pivot_multi::NEXT_ITEM => 1_048_829,
+                    crate::pivot_multi::PREVIOUS_ITEM => Some(1_048_828),
+                    crate::pivot_multi::NEXT_ITEM => Some(1_048_829),
                     _ => groups.at(idx).and_then(|g| g.item_index(item))
                         .or_else(|| shared.get(idx).and_then(|m| m.member_index(item)))
-                        .map_or(0, |index| position_of(idx, index)),
+                        .map(|index| position_of(idx, index))
+                        .or_else(|| {
+                            if matches!(v.show_as, ShowAs::DifferencePrev | ShowAs::PercentDifferencePrev | ShowAs::PercentOfItem) {
+                                let _ = write!(missing, r#"<cellan:base measure="{measure}" fld="{idx}" key="{}"/>"#, esc(item));
+                                // Never silently bind the first item of an unrelated group.
+                                None
+                            } else {
+                                Some(0)
+                            }
+                        }),
                 };
-                (idx.to_string(), pos.to_string())
+                (idx, pos)
             }
             None if matches!(
                 v.show_as,
@@ -1215,13 +1234,18 @@ pub(crate) fn build_table_xml_from_cache(
                     .last()
                     .or_else(|| spec.rows.last())
                     .and_then(|f| groups.field_index(f, c1)).unwrap_or(0);
-                (field.to_string(), "1048828".to_owned())
+                (field, Some(1_048_828))
+            }
+            // The default denominator in the engine is the first row (then column) level.
+            None if v.show_as == ShowAs::PercentOfParent => {
+                let field = spec.rows.first().or_else(|| spec.cols.first())
+                    .and_then(|f| groups.field_index(f, c1)).unwrap_or(0);
+                (field, Some(0))
             }
             None if matches!(
                 v.show_as,
                 ShowAs::RunningTotal
                     | ShowAs::PercentRunningTotal
-                    | ShowAs::PercentOfParent
                     | ShowAs::RankAsc
                     | ShowAs::RankDesc
             ) =>
@@ -1231,13 +1255,14 @@ pub(crate) fn build_table_xml_from_cache(
                     .last()
                     .or_else(|| spec.cols.last())
                     .and_then(|f| groups.field_index(f, c1)).unwrap_or(0);
-                (field.to_string(), "0".to_owned())
+                (field, Some(0))
             }
-            None => ("0".to_string(), "0".to_string()),
+            None => (0, Some(0)),
         };
+        let base_item = bi.map(|i| format!(r#" baseItem="{i}""#)).unwrap_or_default();
         let _ = write!(
             data_fields_xml,
-            "<dataField name=\"{}\" fld=\"{fi}\"{sub}{show}{number_format} baseField=\"{bf}\" baseItem=\"{bi}\"{end}",
+            "<dataField name=\"{}\" fld=\"{fi}\"{sub}{show}{number_format} baseField=\"{bf}\"{base_item}{end}",
             esc(&caption)
         );
     }
@@ -1386,6 +1411,9 @@ pub(crate) fn build_table_xml_from_cache(
         }
         extensions.push_str("</cellan:solveOrder></ext>");
     }
+    if !missing.is_empty() {
+        let _ = write!(extensions, r#"<ext uri="{{8359C6D2-D491-4534-854E-505F6A83C1EA}}"><cellan:missingMembers xmlns:cellan="{REFRESH_POLICY_NS}">{missing}</cellan:missingMembers></ext>"#);
+    }
     if !opts.page_groups.is_empty()
         && let Ok(json) = serde_json::to_string(
             &opts.page_groups.iter().filter_map(|(col, rule)| Some((col.checked_sub(c1)?, rule))).collect::<Vec<_>>())
@@ -1395,6 +1423,14 @@ pub(crate) fn build_table_xml_from_cache(
             r#"<ext uri="{{0B7D2C35-41C8-4E0B-9C0F-6D0E5A8F7721}}"><cellan:pageGroups xmlns:cellan="{REFRESH_POLICY_NS}">{}</cellan:pageGroups></ext>"#,
             esc(&json)
         );
+    }
+    if !opts.additional_page_groups.is_empty()
+        && let Ok(json) = serde_json::to_string(
+            &opts.additional_page_groups.iter().filter_map(|(col, rules)| Some((col.checked_sub(c1)?, rules))).collect::<Vec<_>>())
+    {
+        let _ = write!(extensions,
+            r#"<ext uri="{{949CC228-42F6-489A-99FE-1B058E43B44B}}"><cellan:pageIntersections xmlns:cellan="{REFRESH_POLICY_NS}">{}</cellan:pageIntersections></ext>"#,
+            esc(&json));
     }
     if !opts.slicer_filters.is_empty() {
         let _ = write!(
@@ -1472,6 +1508,7 @@ pub(crate) fn build_table_xml_from_cache(
         total_cache_fields,
         &emitted_pivot_field_items,
         &cache_field_items,
+        &position_of,
         emitted_data_fields_count,
         val_remap_fn,
         None,
@@ -1483,6 +1520,7 @@ pub(crate) fn build_table_xml_from_cache(
         total_cache_fields,
         &emitted_pivot_field_items,
         &cache_field_items,
+        &position_of,
         emitted_data_fields_count,
         val_remap_fn,
         Some(&target_pivot_cf_priorities),
@@ -1494,6 +1532,7 @@ pub(crate) fn build_table_xml_from_cache(
         total_cache_fields,
         &emitted_pivot_field_items,
         &cache_field_items,
+        &position_of,
         emitted_data_fields_count,
         val_remap_fn,
         None,
@@ -1802,6 +1841,7 @@ fn sanitize_preserved_pivot_xml(
     total_cache_fields: usize,
     pivot_field_items: &[usize],
     cache_field_items: &[usize],
+    position_of: &dyn Fn(usize, usize) -> usize,
     data_fields_count: usize,
     val_remap: Option<&dyn Fn(usize) -> Option<usize>>,
     required_cf_priorities: Option<&HashSet<u32>>,
@@ -1930,9 +1970,18 @@ fn sanitize_preserved_pivot_xml(
                                     },
                                     None => 0,
                                 };
-                                if v >= limit {
+                                let mapped = if use_cache_index { v } else { position_of(fi, v) };
+                                if mapped >= limit {
                                     valid = false;
                                     break;
+                                }
+                                if mapped != v {
+                                    if let Some(attr) = x.attribute_node("v") {
+                                        edits.push((attr.range_value(), mapped.to_string()));
+                                    } else {
+                                        let at = x.range().start + wrapped[x.range()].find([' ', '\t', '\r', '\n', '/', '>']).unwrap();
+                                        edits.push((at..at, format!(r#" v="{mapped}""#)));
+                                    }
                                 }
                             }
                         }

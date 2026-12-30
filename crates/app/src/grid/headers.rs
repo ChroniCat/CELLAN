@@ -2070,6 +2070,7 @@ impl SheetApp {
                 .layer_id_at(pos)
                 .is_some_and(|lid| lid.order > ui.layer_id().order);
         if over_overlay
+            || !view.on_page_content(pos)
             || editor_hit_rect.is_some_and(|r| r.contains(pos))
             || self.pointer_over_canvas_object(view, tb_rects, pos)
         {
@@ -2091,14 +2092,14 @@ impl SheetApp {
             }
         };
         let (arrow_y, arrow_h) = if r1 < header || split_horiz {
-            (start(&view.y, header, pos.y), view.y.axis.size(header))
+            (start(&view.y, header, pos.y), view.y.display_size(header))
         } else {
-            (start(&view.y, r1, pos.y), view.y.axis.pos(r2 + 1) - view.y.axis.pos(r1))
+            (start(&view.y, r1, pos.y), view.y.span(r1, r2))
         };
         let (arrow_x, arrow_w) = if split_horiz {
-            (start(&view.x, c, pos.x), view.x.axis.size(c))
+            (start(&view.x, c, pos.x), view.x.display_size(c))
         } else {
-            (start(&view.x, c1, pos.x), view.x.axis.pos(c2 + 1) - view.x.axis.pos(c1))
+            (start(&view.x, c1, pos.x), view.x.span(c1, c2))
         };
         let cell_rect = Rect::from_min_size(
             egui::pos2(arrow_x, arrow_y),
@@ -2175,6 +2176,9 @@ impl SheetApp {
     }
 
     pub(super) fn open_filter_arrow_from_click(&mut self, ctx: &egui::Context, hit: FilterArrowHit) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let dismissed_id = egui::Id::new(FILTER_POPUP_DISMISSED_CLICK_KEY);
         let pass = ctx.cumulative_pass_nr();
         let dismissed_same = ctx.data_mut(|d| {

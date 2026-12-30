@@ -365,8 +365,14 @@ impl SheetApp {
     pub(crate) fn report_selection_edit(&mut self, label: &str, report: SelectionReport, result: EditResult) -> bool {
         match result {
             Ok(Edited::Started) => true,
-            Ok(Edited::Sent(_)) if report == SelectionReport::Edit => true,
-            Ok(Edited::Cells(count) | Edited::Sent(count)) => {
+            Ok(Edited::Sent(count)) => {
+                if report == SelectionReport::Trim {
+                    self.mark_last_queued_trim(count);
+                    self.status = format!("已请求去除 {count} 个单元格的首尾空格，正在等待主持人确认");
+                }
+                true
+            }
+            Ok(Edited::Cells(count)) => {
                 self.status = match report {
                     SelectionReport::Edit if count == 0 => "所选区域没有需要更改的单元格".into(),
                     SelectionReport::Edit => format!("{label}完成，已更改 {count} 个单元格"),
@@ -1015,6 +1021,9 @@ impl SheetApp {
             || !existing.tables.is_empty()
             || !existing.sparklines.is_empty()
             || existing.filter.is_some()
+            || existing.in_place_advanced_filter != replacement.in_place_advanced_filter
+            || existing.hidden_rows != replacement.hidden_rows
+            || existing.freeze != replacement.freeze
             || !existing.row_styles.is_empty()
             || !existing.col_styles.is_empty()
             || !existing.row_levels.is_empty()
@@ -1972,13 +1981,31 @@ impl SheetApp {
         change: crate::find_replace::CommentReplacement,
     ) -> bool {
         let (focus, edit) = change.into_parts();
+        self.commit_single_comment_tx("替换批注", focus, edit)
+    }
+
+    pub(crate) fn commit_dialog_comment(
+        &mut self,
+        label: &str,
+        change: crate::note_editor_dialog::DialogComment,
+    ) -> bool {
+        let (focus, edit) = change.into_parts();
+        self.commit_single_comment_tx(label, focus, edit)
+    }
+
+    fn commit_single_comment_tx(
+        &mut self,
+        label: &str,
+        focus: (usize, u32, u32),
+        edit: MetaEdit,
+    ) -> bool {
         let _scope = self.net.as_ref()
             .map(|_| crate::collab_session::scoped_delegated_pre_broadcast_meta());
         if !self.send_comment_diffs_ordered(edit.sheet, &edit.notes, &edit.threads, true).is_empty() {
             return false;
         }
         self.wb.apply_accepted_comments(&edit);
-        self.commit_meta_tx("替换批注", focus, edit, RecalcScope::None, false, Vec::new());
+        self.commit_meta_tx(label, focus, edit, RecalcScope::None, false, Vec::new());
         true
     }
 
@@ -2397,7 +2424,9 @@ impl SheetApp {
         let name = sheetcore::xlinks::label(&self.wb.links[i]);
         let before_links = self.wb.capture_external_links();
         if (self.net.is_some() || self.doc.collab.room_lost)
-            && sheetcore::xlinks::break_link_changes_names_or_rules(&self.wb, i)
+            && (self.doc.collab.room_lost
+                || self.net.as_ref().is_some_and(|n| n.supports_paste_arrays_links())
+                || sheetcore::xlinks::break_link_changes_names_or_rules(&self.wb, i))
         {
             return self.submit_room_break_link(i).map(|converted| (name, converted));
         }
@@ -2449,7 +2478,7 @@ impl SheetApp {
     /// Names, rules and calculated columns change together with the link, so the whole edit is
     /// one room transaction. Nothing is written until the host confirms it.
     fn submit_room_break_link(&mut self, i: usize) -> Option<usize> {
-        if self.net.is_none() {
+        if self.doc.collab.room_lost || self.net.as_ref().is_none_or(|n| !n.is_live()) {
             self.status = crate::i18n::pick(
                 "协作会话已关闭，未断开链接",
                 "The shared session has ended. The link was not broken",
@@ -2711,20 +2740,29 @@ impl SheetApp {
                 self.status = format!("{why}，不能{label}");
                 self.status.clone()
             })?;
-        let before_arrays = self.preflight_array_registration(&registration, "模拟运算表")?;
-        let was_shared_only = self.only_shared_cell_edits();
+        self.preflight_array_registration(&registration, "模拟运算表")?;
         let intent = TxIntent::DataTable {
             sheet,
             out_rect,
             cells,
         };
-        match self.execute_local_tx(intent, Some(label.to_owned()), (sheet, or1, oc1)) {
-            Ok(_) => {
-                if self.net.is_some() || self.doc.collab.room_lost {
-                    let _ = self.sync_legacy_arrays_meta(sheet, before_arrays, was_shared_only);
-                }
-                Ok(true)
+        if self.net.is_some() || self.doc.collab.room_lost {
+            if self.doc.collab.room_lost || sheet != self.sheet_idx {
+                return Err("协作连接或目标工作表已改变，未写入模拟运算表".into());
             }
+            let mut draft = self.wb.clone();
+            let commit = WorkbookTx::execute_with_label(
+                &mut draft, intent, Some(label.to_owned()), (sheet, or1, oc1),
+            ).map_err(|e| e.message().to_owned())?;
+            if commit.is_noop() { return Ok(false); }
+            return if self.submit_room_paste_draft(draft, false, false) {
+                Ok(true)
+            } else {
+                Err(self.status.clone())
+            };
+        }
+        match self.execute_local_tx(intent, Some(label.to_owned()), (sheet, or1, oc1)) {
+            Ok(_) => Ok(true),
             Err(TxError::NoOp) => Ok(false),
             Err(err) => Err(format!("提交模拟运算表失败：{err:?}")),
         }
@@ -2848,6 +2886,20 @@ impl SheetApp {
             let base_sheets = Self::pre_pivot_sheet_names(&self.wb, &patch, &[]);
             (patch, base_sheets)
         });
+        // A literal move cannot fall back to an unrelated refresh. Refuse
+        // before history, sheet remapping, or any network effect on either role.
+        if let Some((patch, _)) = &sync_payload
+            && edit.pivots_after.iter().any(|after| edit.pivots_before.iter().any(|before| {
+                before.id == after.id && (before.anchor != after.anchor || before.target_sheet != after.target_sheet)
+            }))
+            && (!patch.wire_valid() || !patch.fits_wire_limit())
+        {
+            self.wb.revert_pivot_edit(edit);
+            self.resume_pivot_drafts(drafts);
+            self.doc.collab.shift_intro.pivot_refused = true;
+            self.status = "移动后的透视表及关联公式超过共享上限，已保留原位置".into();
+            return 0;
+        }
         let delivery = self.local_tx_delivery_state();
         let commit = TxCommit::from_pivot(label, focus, edit).with_delivery(delivery);
         let entry_id = self

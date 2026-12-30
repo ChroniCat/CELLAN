@@ -1437,6 +1437,13 @@ pub struct CellShiftOverlay {
     /// 旧版 Gen 5 宿主省略此字段时为 `false`，不得将缺失字段误判为清除本地状态。
     #[serde(default, skip_serializing_if = "is_false")]
     has_gen6_metadata: bool,
+    /// Some source objects could not be represented. This is not a deletion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    incomplete_collections: bool,
+    /// Only identities are sent. External cache members, credentials and
+    /// source connections must stay in the matching original OOXML package.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_pivot_parts: Vec<(usize, String, Rect)>,
     /// 工作簿级结构/窗口保护（`<workbookProtection>`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wb_protection: Option<crate::protection::WorkbookProtection>,
@@ -1983,6 +1990,9 @@ impl CellShiftOverlay {
     /// Called before Welcome consumes any local state. Match package identities,
     /// not paths or error placeholders. No synchronous hashing on the UI thread.
     pub fn allows_native_intro(&self, wb: &Workbook, incoming: Option<&[Sheet]>) -> bool {
+        if !self.allows_external_pivot_intro(wb) {
+            return false;
+        }
         if !self.has_native_state() && !Self::needs_native_state(wb) {
             return true;
         }
@@ -2329,7 +2339,44 @@ impl CellShiftOverlay {
         Ok(())
     }
 
+    pub fn allows_external_pivot_intro(&self, wb: &Workbook) -> bool {
+        if self.external_pivot_parts.is_empty() && wb.external_pivots.is_empty() {
+            return true;
+        }
+        if self.ooxml_source.is_none()
+            || self.ooxml_source != wb.try_shared_disk_digest_for_current_path()
+        {
+            return false;
+        }
+        // Match both ways. Unmatched local objects may disappear only through
+        // an explicit removal from this same package, never by mere omission.
+        let mut local = std::collections::BTreeMap::new();
+        for pivot in &wb.external_pivots {
+            let Some(sh) = wb.sheets.iter().find(|s| s.identity == pivot.sheet_id) else {
+                return false;
+            };
+            if local.insert(pivot.part.as_str(), (sh.name.as_str(), pivot.rect)).is_some() {
+                return false;
+            }
+        }
+        for (si, part, rect) in &self.external_pivot_parts {
+            let Some(sh) = self.sheets.get(*si) else { return false };
+            if local.remove(part.as_str()) != Some((sh.name.as_str(), *rect)) {
+                return false;
+            }
+        }
+        self.pivots_removed_parts.iter().for_each(|part| { local.remove(part.as_str()); });
+        local.is_empty()
+    }
+
     pub fn wire_valid(&self) -> bool {
+        if self.incomplete_collections
+            || self.external_pivot_parts.len() > crate::pivot_sync::MAX_PIVOT_MODELS_PER_BOOK
+            || self.external_pivot_parts.iter().any(|(si, part, rect)|
+                *si >= self.sheets.len() || part.is_empty() || part.len() > crate::sync::MAX_SHORT_TEXT || !valid_rect(rect))
+        {
+            return false;
+        }
         if self.cell_images.as_ref().is_some_and(|assets| assets.iter().any(|(id, a)| !crate::cell_images::valid_asset(id, a))) {
             return false;
         }
@@ -2793,7 +2840,7 @@ impl CellShiftOverlay {
                     } else if s.hidden {
                         Some(1)
                     } else {
-                        None
+                        Some(0)
                     };
                     let mut picture_assets = Vec::new();
                     let mut picture_metas = Vec::with_capacity(s.pictures.len().min(pic_meta_cap));
@@ -3044,7 +3091,7 @@ impl CellShiftOverlay {
                         tab_color: s.tab_color,
                         show_gridlines: (!s.show_gridlines).then_some(false),
                         show_headings: (!s.show_headings).then_some(false),
-                        zoom_scale: (s.zoom_scale != 100 && (10..=400).contains(&s.zoom_scale))
+                        zoom_scale: (10..=400).contains(&s.zoom_scale)
                             .then_some(s.zoom_scale),
                         sheet_visibility,
                     }
@@ -3059,7 +3106,7 @@ impl CellShiftOverlay {
             pivot_calc_fields: Vec::new(),
             pivot_shifts: Vec::new(),
             saved_shifts: None,
-            date_system_1904: (wb.date_system == crate::model::DateSystem::D1904).then_some(true),
+            date_system_1904: Some(wb.date_system == crate::model::DateSystem::D1904),
             compatibility_version: Some(wb.compatibility_version),
             // 始终显式携带布尔/数值（Some(false)/Some(true)），以便与省略这些字段的旧版 1.90 宿主（None）严格区分
             calc_manual: Some(wb.calc_manual),
@@ -3092,6 +3139,11 @@ impl CellShiftOverlay {
                 .as_ref()
                 .filter(|p| valid_workbook_protection(p))
                 .cloned(),
+            incomplete_collections: false,
+            external_pivot_parts: wb.external_pivots.iter().filter_map(|p| {
+                let si = wb.sheets.iter().position(|sh| sh.identity == p.sheet_id)?;
+                Some((si, p.part.clone(), p.rect))
+            }).collect(),
             file_sharing: wb
                 .file_sharing
                 .as_ref()
@@ -3113,6 +3165,15 @@ impl CellShiftOverlay {
         for participant in CoordParticipant::ALL {
             overlay.capture_participant(participant, wb, &mut ids);
         }
+        overlay.incomplete_collections = wb.file_sharing.is_some() != overlay.file_sharing.is_some()
+            || overlay.external_pivot_parts.len() != wb.external_pivots.len()
+            || overlay.sheets.iter().zip(&wb.sheets).any(|(wire, live)| {
+                wire.notes.len() != live.notes.len()
+                    || wire.threads.len() != live.threads.len()
+                    || wire.charts.as_ref().is_none_or(|v| v.len() != live.charts.len())
+                    || wire.textboxes.as_ref().is_none_or(|v| v.len() != live.textboxes.len())
+                    || wire.deleted_charts.len() != live.deleted_charts.len()
+            });
         overlay
     }
 
@@ -4437,6 +4498,11 @@ impl CellShiftOverlay {
                     };
                     if !models.is_empty() || !wb.pivots.is_empty() {
                         wb.pivots = models.iter().map(|m| m.to_model(wb)).collect();
+                    }
+                    if !self.pivots_removed_parts.is_empty() && !wb.external_pivots.is_empty() {
+                        let len = wb.external_pivots.len();
+                        wb.external_pivots.retain(|p| !self.pivots_removed_parts.contains(&p.part));
+                        changed |= wb.external_pivots.len() != len;
                     }
                     if wb.pivots_removed_parts != self.pivots_removed_parts {
                         wb.pivots_removed_parts

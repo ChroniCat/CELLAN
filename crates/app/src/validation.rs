@@ -1414,6 +1414,9 @@ impl SheetApp {
     /// Resolve the affected metadata before authorizing either change. Single-kind
     /// selections keep the existing room and compatibility paths.
     pub(crate) fn clear_selected_rules(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let rects = disjoint_rects(&self.sel_rects());
         let si = self.sheet_idx;
         let intersects = |&(r, c, s, t): &(u32, u32, u32, u32)| {

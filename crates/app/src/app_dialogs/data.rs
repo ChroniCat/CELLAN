@@ -1101,6 +1101,9 @@ impl SheetApp {
 
     /// 打开高级筛选对话框
     pub(crate) fn open_adv_filter_dialog(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let (r1, c1, r2, c2) = self.sel_rect();
         let list = if r1 == r2 && c1 == c2 {
             let sh = self.wb.sheet(self.sheet_idx);
@@ -1257,6 +1260,9 @@ impl SheetApp {
     /// Carry out the dialog at once, or let a worker look through a long list first. `None`
     /// means the outcome comes from [`Self::poll_adv_filter_job`].
     pub(crate) fn run_adv_filter_dlg(&mut self, d: &AdvFilterDlg) -> Option<Result<String, String>> {
+        if !self.finish_edit_for_selection_command() {
+            return Some(Err(crate::i18n::pick("请先完成单元格输入", "Finish the cell edit first.").into()));
+        }
         let sheet = self.sheet_idx;
         let rects = Self::parse_rect(&d.list_range).filter(|&(r1, _, r2, _)| {
             let last = self.wb.sheet(sheet).used_bounds().map_or(0, |b| b.2);
@@ -1321,6 +1327,9 @@ impl SheetApp {
         d: &AdvFilterDlg,
         found: Option<sheetcore::sort_filter::AdvancedFilterMatches>,
     ) -> Result<String, String> {
+        if (found.is_some() && self.editing.is_some()) || !self.finish_edit_for_selection_command() {
+            return Err(crate::i18n::pick("请先完成单元格输入", "Finish the cell edit first.").into());
+        }
         let en = crate::i18n::is_en();
         let tr = crate::i18n::pick;
         let list_rect = Self::parse_rect(&d.list_range).ok_or_else(|| {
@@ -1516,6 +1525,9 @@ impl SheetApp {
     }
 
     pub(crate) fn sort_filter_range(&mut self, range: (u32, u32, u32, u32), col: u32, asc: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let (r1, c1, r2, c2) = range;
         let sh = self.wb.sheet(self.sheet_idx);
         // 对表格排序时，紧邻的其他表格不属于排序区域。普通区域也不能扩展到表格中。
@@ -3292,7 +3304,7 @@ impl SheetApp {
         }
         if (clear_req || top_req.is_some() || dyn_req.is_some() || color_req.is_some()
             || crit_req.is_some() || apply)
-            && (self.prot_denied(
+            && (!self.finish_edit_for_selection_command() || self.prot_denied(
                 sheetcore::protection::ProtOp::AutoFilter,
                 tr("使用自动筛选", "Use AutoFilter"),
             ) || self.block_unsynced_filter_edit(range, tr("筛选", "Filter")))

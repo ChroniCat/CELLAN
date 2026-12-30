@@ -6,7 +6,7 @@ use sheetcore::chart_engine::{
     box_whisker_is_category_grouped, chart_has_visible_data_labels, chart_label_capabilities,
     compose_data_label, compute_axis_scale, compute_axis_scale_with_headroom, compute_box_whisker,
     compute_error_bar_deltas, compute_funnel, compute_histogram, compute_insight_summary,
-    compute_treemap, compute_trendline, compute_waterfall, effective_label_position,
+    compute_treemap, compute_trendline, waterfall_bars, effective_label_position,
     format_chart_number, format_percent, layout_pie_callouts, pie_labels_use_callout,
     resolve_reference_line, theme_spec, AxisScale, ChartThemeSpec, ResolvedRefLine,
     WaterfallBarKind,
@@ -84,7 +84,8 @@ impl SeriesFocus {
 
     #[inline]
     fn is_focused_slice(self, pi: usize) -> bool {
-        self.target == HoverFocusTarget::PieSlice(pi)
+        matches!(self.target, HoverFocusTarget::PieSlice(target)
+            if target == pi || (target <= u32::MAX as usize && target == (pi as u32) as usize))
     }
 
     #[inline]
@@ -662,6 +663,11 @@ fn truncate_to_width(
     (out, w)
 }
 
+fn scaled_chart_font(mut font: FontId, scale: f32) -> FontId {
+    font.size = (font.size * scale).clamp(7.0, 36.0);
+    font
+}
+
 struct ChartCanvas<'a> {
     painter: &'a egui::Painter,
     shapes: Vec<egui::Shape>,
@@ -774,8 +780,7 @@ impl<'a> ChartCanvas<'a> {
         font_id: FontId,
         color: Color32,
     ) -> Rect {
-        let mut scaled_font = font_id;
-        scaled_font.size = (scaled_font.size * self.font_scale).clamp(7.0, 36.0);
+        let scaled_font = scaled_chart_font(font_id, self.font_scale);
         let galley = self.painter.layout_no_wrap(text.to_string(), scaled_font, color);
         let rect = anchor.anchor_size(pos, galley.size());
         self.shapes
@@ -889,6 +894,16 @@ const SCATTER_GRID_CACHE_CAP: usize = 2;
 const SCATTER_GRID_MAX_CACHED_PTS: usize = 260_000;
 const SCATTER_GRID_THRESHOLD: usize = 512;
 const RADAR_MAX_SPOKES: usize = 360;
+
+fn radar_peak(s: &Series, n: usize, spoke: usize) -> Option<(usize, f64)> {
+    let count = n.min(RADAR_MAX_SPOKES);
+    let mut peak = None;
+    for i in spoke * n / count..((spoke + 1) * n / count).min(s.vals.len()) {
+        let v = s.vals[i];
+        if v.is_finite() && peak.is_none_or(|(_, best)| v > best) { peak = Some((i, v)); }
+    }
+    peak
+}
 
 #[derive(Default)]
 struct ChartDerivedEntry {
@@ -1071,7 +1086,7 @@ fn cached_waterfall(
         }
         #[cfg(test)]
         bump_counter(|c| c.derived_builds += 1);
-        let built = std::sync::Arc::new(compute_waterfall(s, &chart.analytics.waterfall_totals));
+        let built = std::sync::Arc::new(waterfall_bars(s, &chart.analytics.waterfall_totals, &chart.analytics.waterfall_deltas));
         e.waterfall = Some(built.clone());
         built
     })
@@ -1484,10 +1499,11 @@ fn compute_chart_layout_uncached(
     dark_canvas: bool,
 ) -> ChartLayout {
     let ctx_opt = painter.map(|p| p.ctx());
+    let scale = chart.style.effective_font_scale();
     let mut inner = rect.shrink(10.0);
     let mut title_rect = None;
     if !chart.title.is_empty() {
-        let title_font = chart_title_font(ctx_opt);
+        let title_font = scaled_chart_font(chart_title_font(ctx_opt), scale);
         let title_h = painter
             .map(|p| {
                 p.layout_no_wrap(chart.title.clone(), title_font.clone(), Color32::WHITE)
@@ -1504,7 +1520,7 @@ fn compute_chart_layout_uncached(
     if !chart.subtitle.is_empty() {
         let sub_h = painter
             .map(|p| {
-                p.layout_no_wrap(chart.subtitle.clone(), chart_subtitle_font(), Color32::WHITE)
+                p.layout_no_wrap(chart.subtitle.clone(), scaled_chart_font(chart_subtitle_font(), scale), Color32::WHITE)
                     .size()
                     .y
                     .ceil()
@@ -1521,7 +1537,7 @@ fn compute_chart_layout_uncached(
     let mut legend_items = Vec::new();
     let show_legend = chart.legend && !chart.series.is_empty() && !matches!(chart.kind, ChartKind::Unknown);
     if show_legend {
-        let leg_font = chart_legend_font(ctx_opt);
+        let leg_font = scaled_chart_font(chart_legend_font(ctx_opt), scale);
         let leg_row_h = painter
             .map(|p| {
                 p.layout_no_wrap("Ag".to_string(), leg_font.clone(), Color32::WHITE)
@@ -2009,7 +2025,7 @@ fn paint_chart_into(
         let arrow = if up { "▲" } else { "▼" };
         let txt = format!("{arrow} {:+.1}%", g * 100.0);
         let badge_font = chart_badge_font(Some(ctx));
-        let bw = (measure_text_w(Some(cv.painter), &txt, &badge_font) + 14.0).clamp(58.0, 118.0);
+        let bw = (measure_text_w(Some(cv.painter), &txt, &scaled_chart_font(badge_font.clone(), cv.font_scale)) + 14.0).clamp(58.0, 118.0);
         let badge_r = Rect::from_min_size(
             Pos2::new(rect.max.x - bw - 10.0, rect.min.y + 8.0),
             Vec2::new(bw, 19.0),
@@ -2032,7 +2048,7 @@ fn paint_chart_into(
                 .max(36.0)
         };
         let (title_txt, title_w) =
-            truncate_to_width(Some(cv.painter), &chart.title, &title_font, max_title_w);
+            truncate_to_width(Some(cv.painter), &chart.title, &scaled_chart_font(title_font.clone(), cv.font_scale), max_title_w);
         let title_x = if let Some((br, _, _, _)) = &growth_badge
             && tr.center().x + title_w * 0.5 > br.min.x - 6.0
         {
@@ -2057,7 +2073,7 @@ fn paint_chart_into(
         let (sub_txt, _) = truncate_to_width(
             Some(cv.painter),
             &chart.subtitle,
-            &sub_font,
+            &scaled_chart_font(sub_font.clone(), cv.font_scale),
             (rect.width() - 24.0).max(40.0),
         );
         cv.text(
@@ -2470,6 +2486,13 @@ fn smooth_catmull_rom(pts: &[Pos2], plot: Rect) -> Vec<Pos2> {
     out
 }
 
+fn step_distance(pointer: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let (left, right) = if a.x <= b.x { (a,b) } else { (b,a) };
+    let h = Pos2::new(pointer.x.clamp(left.x,right.x), left.y);
+    let v = Pos2::new(right.x, pointer.y.clamp(left.y.min(right.y), left.y.max(right.y)));
+    pointer.distance(h).min(pointer.distance(v))
+}
+
 fn stepped_points(pts: &[Pos2]) -> Vec<Pos2> {
     if pts.len() < 2 {
         return pts.to_vec();
@@ -2631,6 +2654,10 @@ fn compute_cartesian_scales(chart: &Chart, vis: &[(usize, &Series)]) -> (AxisSca
                 if v.is_finite() {
                     lo = lo.min(v);
                     hi = hi.max(v);
+                } else if chart.kind == ChartKind::Line && chart.style.blank_policy == BlankPolicy::Zero {
+                    // A plotted zero is part of the auto scale, even when all actual values are positive.
+                    lo = lo.min(0.0);
+                    hi = hi.max(0.0);
                 }
             }
         }
@@ -2795,6 +2822,8 @@ fn paint_cartesian(
     let has_data_labels = chart_has_visible_data_labels(chart);
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let mut deferred_labels: Vec<(usize, Pos2, Align2, String, Color32)> = Vec::new();
+    let mut high_bar: Option<(f64, Pos2)> = None;
+    let mut low_bar: Option<(f64, Pos2)> = None;
     let label_font = FontId::proportional(10.0);
     let bar_vis_indices: Vec<usize> = vis
         .iter()
@@ -2896,6 +2925,12 @@ fn paint_cartesian(
                 let zero_y = plot.max.y - plot.height() * sc.zero_norm();
                 let mut error_anchors = Vec::new();
                 let mut record_bar = |i: usize, r: Rect, end: f64| {
+                    if !plot_only && chart.analytics.highlight_extrema && si == vis[0].0
+                        && let Some(&raw) = s.vals.get(i).filter(|v| v.is_finite()) {
+                        let point = Pos2::new(r.center().x, y_of(end));
+                        if high_bar.is_none_or(|(v, _)| v < raw) { high_bar = Some((raw, point)); }
+                        if low_bar.is_none_or(|(v, _)| v > raw) { low_bar = Some((raw, point)); }
+                    }
                     if s.error_bars.is_some() {
                         error_anchors.push((i, r.center().x, end));
                     }
@@ -3415,7 +3450,7 @@ fn paint_cartesian(
                             .vals
                             .iter()
                             .enumerate()
-                            .map(|(i, &v)| (i as f64, v))
+                            .map(|(i, &v)| ((i + 1) as f64, v))
                             .collect();
                         if let Some(comp) = compute_trendline(&raw, tl) {
                             let base_tcol = tl.color.map(rgb).unwrap_or(base_col);
@@ -3423,15 +3458,15 @@ fn paint_cartesian(
                                 focus.map_or(base_tcol, |f| f.apply_series_color(si, base_tcol));
                             let dec_pts = sheetcore::chart_engine::decimate_xy_for_pixels(
                                 &comp.points,
-                                0.0,
-                                n.saturating_sub(1) as f64,
+                                1.0,
+                                n as f64,
                                 plot.width(),
                             );
                             let tpts: Vec<Pos2> = dec_pts
                                 .iter()
                                 .map(|&(tx, ty)| {
                                     let sx = (plot.min.x
-                                        + ((tx + 0.5) as f32 / n as f32) * plot.width())
+                                        + ((tx - 0.5) as f32 / n as f32) * plot.width())
                                     .clamp(plot.min.x, plot.max.x);
                                     let sy = y_of(ty).clamp(plot.min.y, plot.max.y);
                                     Pos2::new(sx, sy)
@@ -3511,7 +3546,7 @@ fn paint_cartesian(
     // 极值自动高亮（针对首个可见系列标出 Max / Min 气泡）
     if !plot_only
         && chart.analytics.highlight_extrema
-        && let Some(&(si, s)) = vis.first()
+        && let Some(&(_, s)) = vis.first()
     {
         let mut best_max: Option<(usize, f64)> = None;
         let mut best_min: Option<(usize, f64)> = None;
@@ -3527,23 +3562,26 @@ fn paint_cartesian(
             }
         }
         let sc = if s.secondary { sc2 } else { sc1 };
-        let _col = series_color_in(chart, th, si);
+        let value_fmt = chart_value_label_fmt(chart, s, &raw_y1_fmt);
         let extrema_font = chart_emphasis_small_font(Some(cv.painter.ctx()));
-        for (tag, item, badge_c) in [
-            ("高", best_max, th.pos_color),
-            ("低", best_min, th.neg_color),
+        for (tag, item, bar, badge_c) in [
+            ("高", best_max, high_bar, th.pos_color),
+            ("低", best_min, low_bar, th.neg_color),
         ] {
             if let Some((idx, v)) = item {
-                let p = Pos2::new(
+                let value = if chart.kind.is_percent_stacked() {
+                    v / totals.get(idx).copied().unwrap_or(1.0).max(1e-12)
+                } else { v };
+                let (v, p) = bar.unwrap_or_else(|| (v, Pos2::new(
                     plot.min.x + (idx as f32 + 0.5) * slot,
-                    plot.max.y - plot.height() * sc.norm(v),
-                );
+                    plot.max.y - plot.height() * sc.norm(value),
+                )));
                 cv.circle_filled(p, 4.5, rgb(badge_c));
                 cv.circle_stroke(p, 4.5, Stroke::new(1.5_f32, rgb(th.bg)));
                 cv.text(
                     Pos2::new(p.x, (p.y - 7.0).max(plot.min.y + 10.0)),
                     Align2::CENTER_BOTTOM,
-                    format!("{tag}: {}", format_chart_number(v, &y1_cfg.num_fmt, sys)),
+                    format!("{tag}: {}", format_chart_number(v, value_fmt, sys)),
                     extrema_font.clone(),
                     rgb(badge_c),
                 );
@@ -4622,9 +4660,8 @@ fn paint_box_whisker(
 }
 
 fn xy_points(series: &Series) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
-    let has_x = series.xv.len() == series.vals.len();
     series.vals.iter().enumerate().filter_map(move |(i, &y)| {
-        let x = if has_x { series.xv[i] } else { (i + 1) as f64 };
+        let x = series.scatter_x(i);
         (x.is_finite() && y.is_finite()).then_some((i, x, y))
     })
 }
@@ -4963,6 +5000,7 @@ fn paint_xy_series(
         let mut cell_best: Vec<(f32, f32, f32)> = vec![(0.0, 0.0, 0.0); bgw * bgh];
         let mut occupied: Vec<usize> = Vec::with_capacity(s.vals.len().min(bgw * bgh).min(4096));
         for (i, x, y) in xy_points(s) {
+            if !xsc.contains(x) || !ysc.contains(y) { continue; }
             if need_trend {
                 raw_xy.push((x, y));
             }
@@ -5061,6 +5099,7 @@ fn paint_xy_series(
             mesh
         });
         for (i, x, y) in xy_points(s) {
+            if !xsc.contains(x) || !ysc.contains(y) { continue; }
             if need_trend {
                 raw_xy.push((x, y));
             }
@@ -5324,20 +5363,9 @@ fn paint_radar(
             if decimated {
                 let lbl_step = (draw_n / 24).max(1);
                 for b in 0..draw_n {
-                    let start = b * n / draw_n;
-                    let end = ((b + 1) * n / draw_n).min(n);
-                    let mut best_v = 0.0f64;
-                    let mut best_k = start;
-                    let mut found = false;
-                    let slen = s.vals.len();
-                    for k in start..end.min(slen) {
-                        let v = s.vals[k];
-                        if v.is_finite() && (!found || v > best_v) {
-                            best_v = v;
-                            best_k = k;
-                            found = true;
-                        }
-                    }
+                    let peak = radar_peak(s, n, b);
+                    let found = peak.is_some();
+                    let (best_k, best_v) = peak.unwrap_or_default();
                     let frac = if found {
                         (best_v / max_v).clamp(0.0, 1.0) as f32
                     } else {
@@ -5351,7 +5379,7 @@ fn paint_radar(
                     );
                     pts.push(p);
                     if has_data_labels && found && !plot_only && b % lbl_step == 0 {
-                        let cat_s = cats
+                        let cat_s = s.cats
                             .get(best_k)
                             .filter(|c| !c.is_empty())
                             .cloned()
@@ -5527,6 +5555,67 @@ fn add_annular_slice(
     }
 }
 
+// The existing layer cache addresses slices by one usize. Reserve the
+// high word for the ring, leaving category-only legend targets unchanged.
+fn slice_layer(series: usize, index: usize, rings: usize) -> usize {
+    if rings > 1 { ((series + 1) << 32) | index } else { index }
+}
+
+struct PieGeometry {
+    radius: f32,
+    inner: f32,
+    exploded: f32,
+    start: f32,
+    center: Pos2,
+    count: usize,
+}
+impl PieGeometry {
+    fn new(chart: &Chart, plot: Rect, count: usize) -> Self {
+        let radius = plot.width().min(plot.height()) * if pie_labels_use_callout(chart) { 0.32 } else { 0.42 };
+        let inner = if chart.kind == ChartKind::Doughnut {
+            radius * (chart.style.hole_size.clamp(15, 86) as f32 / 100.)
+        } else { 0. };
+        let exploded = if count == 1 { radius * (chart.style.pie_explosion as f32 / 100.) * 0.32 } else { 0. };
+        let start = -std::f32::consts::FRAC_PI_2 + (chart.style.first_slice_ang as f32).to_radians();
+        Self { radius, inner, exploded, start, center: plot.center(), count }
+    }
+    fn radial(&self, ring: usize) -> (f32, f32) {
+        let step = (self.radius - self.inner) / self.count as f32;
+        let inner = self.inner + ring as f32 * step;
+        let gap = if ring + 1 == self.count { 0. } else { 1.5_f32.min(step * 0.5) };
+        (inner, inner + step - gap)
+    }
+    fn sector(&self, start: f32, value: f64, total: f64, len: usize) -> Option<(f32, Pos2)> {
+        let sweep = (value / total) as f32 * std::f32::consts::TAU;
+        if sweep < 0.004 && len > 360 { return None; }
+        let mid = start + sweep * 0.5;
+        Some((sweep, self.center + Vec2::angled(mid) * self.exploded))
+    }
+}
+
+fn pie_hit(chart: &Chart, plot: Rect, pointer: Pos2) -> Option<(usize, usize, f64, usize)> {
+    let rings: Vec<_> = chart.visible_plot_series().collect();
+    let geometry = PieGeometry::new(chart, plot, rings.len());
+    for (ri, &(si, series)) in rings.iter().enumerate() {
+        let (inner, outer) = geometry.radial(ri);
+        let total = series.slice_total();
+        if total <= 0. { continue; }
+        let mut start = geometry.start;
+        for (i, &v) in series.vals.iter().enumerate() {
+            if !v.is_finite() || v <= 0. { continue; }
+            // The aggregate at the end has no individual source point.
+            let Some((sweep, center)) = geometry.sector(start, v, total, series.vals.len()) else { continue; };
+            let d = pointer - center;
+            if (inner..=outer).contains(&d.length())
+                && (d.y.atan2(d.x) - start).rem_euclid(std::f32::consts::TAU) <= sweep {
+                return Some((si, i, total, slice_layer(si, i, rings.len())));
+            }
+            start += sweep;
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_pie(
     cv: &mut ChartCanvas<'_>,
@@ -5548,21 +5637,9 @@ fn paint_pie(
     let pos_code = effective_label_position(chart.kind, &chart.label_opts.position);
     let show_callout = pie_labels_use_callout(chart);
     let inside_slice = any_label && !show_callout;
-    let radius = plot.width().min(plot.height()) * if show_callout { 0.32_f32 } else { 0.42_f32 };
-    let center = plot.center();
-    let base_start = -std::f32::consts::FRAC_PI_2
-        + (chart.style.first_slice_ang as f32).to_radians();
-    let inner = if chart.kind == ChartKind::Doughnut {
-        radius * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0_f32)
-    } else {
-        0.0_f32
-    };
     let ring_count = rings.len();
-    let ring_step = if ring_count > 1 {
-        ((radius - inner) / ring_count as f32).max(2.0_f32)
-    } else {
-        radius - inner
-    };
+    let geometry = PieGeometry::new(chart, plot, ring_count);
+    let PieGeometry { radius, center, inner, start: base_start, exploded: exp_px, .. } = geometry;
     let collecting_layers = layers_out.is_some();
     let mut mesh = egui::Mesh::default();
     let mut per_slice_meshes: Vec<(usize, egui::Mesh)> = Vec::new();
@@ -5571,11 +5648,6 @@ fn paint_pie(
     let mut rem_mesh = egui::Mesh::default();
     let mut callout_inputs = Vec::new();
     let mut inside_labels: Vec<(usize, Pos2, String, Color32)> = Vec::new();
-    let exp_px = if ring_count == 1 {
-        radius * (chart.style.pie_explosion as f32 / 100.0_f32) * 0.32_f32
-    } else {
-        0.0_f32
-    };
     let trans_focus_only = plot_only && chart.style.transparent_bg && focus.is_some();
     if plot_only && !chart.style.transparent_bg {
         let bg_shape = egui::Shape::circle_filled(center, radius + exp_px + 1.5, rgb(th.bg));
@@ -5599,17 +5671,7 @@ fn paint_pie(
         if is_outer {
             outer_total = total;
         }
-        let r_in = if ring_count > 1 {
-            inner + ri as f32 * ring_step
-        } else {
-            inner
-        };
-        let r_out = if ring_count > 1 {
-            let gap = if is_outer { 0.0_f32 } else { 1.5_f32 };
-            (inner + (ri + 1) as f32 * ring_step - gap).max(r_in + 1.0_f32)
-        } else {
-            radius
-        };
+        let (r_in, r_out) = geometry.radial(ri);
         let ser_name = series_label_name(s, si);
         let val_fmt = chart_value_label_fmt(chart, s, &raw_y_fmt);
         let mut start = base_start;
@@ -5619,26 +5681,25 @@ fn paint_pie(
             if !v.is_finite() || v <= 0.0 {
                 continue;
             }
-            let sweep = (v / total) as f32 * std::f32::consts::TAU;
-            if sweep < 0.004_f32 && vals.len() > 360 {
-                rem_sweep += sweep;
+            let Some((sweep, scenter)) = geometry.sector(start, v, total, vals.len()) else {
+                rem_sweep += (v / total) as f32 * std::f32::consts::TAU;
                 continue;
-            }
-            let mid = start + sweep * 0.5_f32;
-            let scenter = Pos2::new(center.x + exp_px * mid.cos(), center.y + exp_px * mid.sin());
+            };
+            let layer = slice_layer(si, i, ring_count);
+            let mid = start + sweep * 0.5;
             let base_color = s
                 .point_colors
                 .iter()
                 .find(|&&(pi, _)| pi == i)
                 .map(|&(_, c)| rgb(effective_custom_rgb(c, th)))
                 .unwrap_or_else(|| rgb(th.palette[i % th.palette.len()]));
-            let is_dimmed = focus.is_some_and(|f| !f.is_focused_slice(i));
-            let color = focus.map_or(base_color, |f| f.apply_slice_color(i, base_color));
+            let is_dimmed = focus.is_some_and(|f| !f.is_focused_slice(layer));
+            let color = focus.map_or(base_color, |f| f.apply_slice_color(layer, base_color));
             if !(trans_focus_only && is_dimmed) {
                 if collecting_layers {
-                    let slot = *slice_mesh_idx.entry(i).or_insert_with(|| {
+                    let slot = *slice_mesh_idx.entry(layer).or_insert_with(|| {
                         let idx = per_slice_meshes.len();
-                        per_slice_meshes.push((i, egui::Mesh::default()));
+                        per_slice_meshes.push((layer, egui::Mesh::default()));
                         idx
                     });
                     add_annular_slice(
@@ -5690,8 +5751,8 @@ fn paint_pie(
                             scenter.y + r_lbl * mid.sin(),
                         );
                         let fg = contrast_text_color(base_color);
-                        let fg = focus.map_or(fg, |f| f.apply_slice_color(i, fg));
-                        inside_labels.push((i, lp, txt, fg));
+                        let fg = focus.map_or(fg, |f| f.apply_slice_color(layer, fg));
+                        inside_labels.push((layer, lp, txt, fg));
                     }
                 }
             }
@@ -6571,6 +6632,7 @@ impl ScatterHitGrid {
             let ysc = if s.secondary { secondary } else { primary };
             let mut prev_bits: Option<(u32, u32)> = None;
             for (_, x, y) in xy_points(s) {
+                if !xsc.contains(x) || !ysc.contains(y) { continue; }
                 let lx = raw_w * xsc.norm(x);
                 let dy = raw_h * ysc.norm(y);
                 let ly = raw_h - dy;
@@ -6617,6 +6679,7 @@ impl ScatterHitGrid {
             let ysc = if s.secondary { secondary } else { primary };
             let mut prev_bits: Option<(u32, u32)> = None;
             for (i, x, y) in xy_points(s) {
+                if !xsc.contains(x) || !ysc.contains(y) { continue; }
                 let lx = raw_w * xsc.norm(x);
                 let dy = raw_h * ysc.norm(y);
                 let ly = raw_h - dy;
@@ -6758,11 +6821,7 @@ impl ScatterHitGrid {
         let s = chart.series.get(si)?;
         let idx = pt.point_idx as usize;
         let y = *s.vals.get(idx)?;
-        let x = if s.xv.len() == s.vals.len() {
-            s.xv[idx]
-        } else {
-            (idx + 1) as f64
-        };
+        let x = s.scatter_x(idx);
         Some(ScatterHit {
             series: si,
             pos: Pos2::new(plot.min.x + pt.lx, plot.max.y - pt.dy),
@@ -6878,6 +6937,7 @@ fn scatter_hit_hashed(
         }
         let ysc = if s.secondary { secondary } else { primary };
         for (i, x, y) in xy_points(s) {
+            if !xsc.contains(x) || !ysc.contains(y) { continue; }
             let px = plot.min.x + plot.width() * xsc.norm(x);
             if (px - pp.x).abs() > 26.0 { continue; }
             let pos = Pos2::new(px, plot.max.y - plot.height() * ysc.norm(y));
@@ -6917,41 +6977,7 @@ fn detect_plot_hover_focus(
 
     match chart.kind {
         ChartKind::Pie | ChartKind::Doughnut => {
-            let s = vis[0].1;
-            let total: f64 = s.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
-            if total <= 0.0 {
-                return None;
-            }
-            let show_callout = pie_labels_use_callout(chart);
-            let rad = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
-            let inner = if chart.kind == ChartKind::Doughnut {
-                rad * (chart.style.hole_size.clamp(15, 86) as f32 / 100.0)
-            } else {
-                0.0
-            };
-            let d = pp - plot.center();
-            let dist = d.length();
-            if dist > rad + 8.0 || (inner > 0.0 && dist < (inner - 4.0).max(0.0)) {
-                return None;
-            }
-            let mut ang = d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2
-                - (chart.style.first_slice_ang as f32).to_radians();
-            while ang < 0.0 {
-                ang += std::f32::consts::TAU;
-            }
-            ang %= std::f32::consts::TAU;
-            let mut acc = 0.0f32;
-            for (i, &v) in s.vals.iter().enumerate() {
-                if !v.is_finite() || v <= 0.0 {
-                    continue;
-                }
-                let sw = (v / total) as f32 * std::f32::consts::TAU;
-                if ang >= acc && ang <= acc + sw {
-                    return Some(HoverFocusTarget::PieSlice(i));
-                }
-                acc += sw;
-            }
-            None
+            pie_hit(chart, plot, pp).map(|(_, _, _, layer)| HoverFocusTarget::PieSlice(layer))
         }
         ChartKind::Radar => {
             let n = vis
@@ -6973,15 +6999,12 @@ fn detect_plot_hover_focus(
             while ang < 0.0 {
                 ang += std::f32::consts::TAU;
             }
-            let sector = std::f32::consts::TAU / n as f32;
-            let k = ((ang / sector).round() as usize) % n;
+            let sector = std::f32::consts::TAU / n.min(RADAR_MAX_SPOKES) as f32;
+            let k = ((ang / sector).round() as usize) % n.min(RADAR_MAX_SPOKES);
             let spoke_a = -std::f32::consts::FRAC_PI_2 + sector * k as f32;
             let mut best: Option<(f32, usize)> = None;
             for &(si, s) in &vis {
-                let Some(&v) = s.vals.get(k) else { continue };
-                if !v.is_finite() {
-                    continue;
-                }
+                let Some((_, v)) = radar_peak(s, n, k) else { continue };
                 let frac = (v / max_v).clamp(0.0, 1.0) as f32;
                 let pt = Pos2::new(
                     center.x + radius * frac * spoke_a.cos(),
@@ -7215,7 +7238,26 @@ fn detect_plot_hover_focus(
                         } else if matches!(sk, ChartKind::Line | ChartKind::Area) {
                             // 在相邻两点间做线性插值，使指针沿折线任意位置悬停均可精确命中
                             let cx = plot.min.x + (idx as f32 + 0.5) * slot;
-                            let py_opt = s.vals.get(idx).copied().filter(|v| v.is_finite()).map(|v0| {
+                            if s.stepped {
+                            let point = |i: usize| {
+                                let raw = s.vals.get(i).copied()?;
+                                let value = if raw.is_finite() { raw }
+                                    else if chart.style.blank_policy == BlankPolicy::Zero { 0. }
+                                    else { return None; };
+                                Some(Pos2::new(plot.min.x + (i as f32 + 0.5) * slot, plot.max.y - plot.height() * sc.norm(value)))
+                            };
+                            if let Some(p) = point(idx) {
+                                let mut distance = p.distance(pp);
+                                for adjacent in [idx.checked_sub(1),idx.checked_add(1)].into_iter().flatten() {
+                                    if let Some(q) = point(adjacent) { distance = distance.min(step_distance(pp,p,q)); }
+                                }
+                                if distance <= 24.0 && best_line.is_none_or(|b| distance < b.0) {
+                                    best_line = Some((distance, si));
+                                }
+                            }
+                            continue;
+                        }
+                        let py_opt = s.vals.get(idx).copied().filter(|v| v.is_finite()).map(|v0| {
                                 let y0 = plot.max.y - plot.height() * sc.norm(v0);
                                 let neighbor = if pp.x >= cx {
                                     idx.checked_add(1).filter(|&ni| ni < n)
@@ -7475,7 +7517,7 @@ fn paint_focused_plot_overlay(
     for entry in &layout.legend_items {
         let is_focused = match focus.target {
             HoverFocusTarget::Series(si) => !entry.is_pie_slice && entry.index == si,
-            HoverFocusTarget::PieSlice(pi) => entry.is_pie_slice && entry.index == pi,
+            HoverFocusTarget::PieSlice(pi) => entry.is_pie_slice && entry.index == (pi as u32) as usize,
         };
         if is_focused {
             let c = entry.color;
@@ -7706,6 +7748,10 @@ fn cheap_chart_meta_fp(chart: &Chart) -> u64 {
     chart.legend_pos.hash(&mut h);
     chart.show_labels.hash(&mut h);
     chart.style.theme.hash(&mut h);
+    chart.style.effective_font_scale_pct().hash(&mut h);
+    chart.style.pie_explosion.hash(&mut h);
+    chart.style.hole_size.hash(&mut h);
+    chart.style.first_slice_ang.hash(&mut h);
     chart.series_name_mode.hash(&mut h);
     chart.cat_name_mode.hash(&mut h);
     chart.hidden_categories.len().hash(&mut h);
@@ -7978,50 +8024,16 @@ fn paint_hover_tooltip(
     match chart.kind {
         _ if !rows.is_empty() => {},
         ChartKind::Pie | ChartKind::Doughnut => {
-            let s = vis[0].1;
-            let total: f64 = s.vals.iter().copied().filter(|v| v.is_finite() && *v > 0.0).sum();
-            if total <= 0.0 {
-                return;
-            }
-            let c = plot.center();
-            let d = pp - c;
-            let dist = d.length();
-            let show_callout = pie_labels_use_callout(chart);
-            let rad = plot.width().min(plot.height()) * if show_callout { 0.32 } else { 0.42 };
-            if dist > rad + 8.0 {
-                return;
-            }
-            let mut ang = d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2
-                - (chart.style.first_slice_ang as f32).to_radians();
-            while ang < 0.0 {
-                ang += std::f32::consts::TAU;
-            }
-            ang %= std::f32::consts::TAU;
-            let mut acc = 0.0f32;
-            for (i, &v) in s.vals.iter().enumerate() {
-                if !v.is_finite() || v <= 0.0 {
-                    continue;
-                }
-                let sw = (v / total) as f32 * std::f32::consts::TAU;
-                if ang >= acc && ang <= acc + sw {
-                    header = s
-                        .cats
-                        .get(i)
-                        .cloned()
-                        .unwrap_or_else(|| format!("项 {}", i + 1));
-                    rows.push((
-                        Some(rgb(th.palette[i % th.palette.len()])),
-                        format!(
-                            "数值: {}  ({} 占比)",
-                            format_chart_number(v, &fmt, sys),
-                            format_percent(v / total)
-                        ),
-                        true,
-                    ));
-                    break;
-                }
-                acc += sw;
-            }
+            let Some((si, i, total, _)) = pie_hit(chart, plot, pp) else { return; };
+            let s = &chart.series[si];
+            let v = s.vals[i];
+            header = s.cats.get(i).filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| format!("项 {}", i + 1));
+            if vis.len() > 1 { header = format!("{} · {}", series_label_name(s, si), header); }
+            rows.push((
+                Some(rgb(th.palette[i % th.palette.len()])),
+                format!("数值: {}  ({} 占比)", format_chart_number(v, chart_value_label_fmt(chart, s, &fmt), sys), format_percent(v / total)),
+                true,
+            ));
         }
         ChartKind::Treemap => {
             let tiles = cached_treemap_tiles_local(chart, vis[0].1, plot.size(), content_hash);
@@ -8150,8 +8162,8 @@ fn paint_hover_tooltip(
                     while ang < 0.0 {
                         ang += std::f32::consts::TAU;
                     }
-                    let sector = std::f32::consts::TAU / n as f32;
-                    let k = ((ang / sector).round() as usize) % n;
+                    let sector = std::f32::consts::TAU / n.min(RADAR_MAX_SPOKES) as f32;
+                    let k = ((ang / sector).round() as usize) % n.min(RADAR_MAX_SPOKES);
                     let spoke_a = -std::f32::consts::FRAC_PI_2 + sector * k as f32;
                     let tip = Pos2::new(
                         center.x + radius * spoke_a.cos(),
@@ -8163,13 +8175,10 @@ fn paint_hover_tooltip(
                         4.0,
                         3.0,
                     ));
-                    header = vis[0]
-                        .1
-                        .cats
-                        .get(k)
-                        .filter(|c| !c.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| format!("维度 {}", k + 1));
+                    let reference = focused_series_hint.and_then(|i| chart.series.get(i)).unwrap_or(vis[0].1);
+                    let source = radar_peak(reference, n, k).map_or(k, |p| p.0);
+                    header = reference.cats.get(source).filter(|c| !c.is_empty()).cloned()
+                        .unwrap_or_else(|| format!("维度 {}", source + 1));
                     let mut radar_ordered = vis.clone();
                     if let Some(hsi) = focused_series_hint
                         && let Some(pos) = radar_ordered.iter().position(|(si, _)| *si == hsi)
@@ -8178,10 +8187,7 @@ fn paint_hover_tooltip(
                         radar_ordered.insert(0, item);
                     }
                     for (si, s) in radar_ordered.into_iter().take(8) {
-                        let Some(&v) = s.vals.get(k) else { continue };
-                        if !v.is_finite() {
-                            continue;
-                        }
+                        let Some((peak, v)) = radar_peak(s, n, k) else { continue };
                         let frac = (v / max_v).clamp(0.0, 1.0) as f32;
                         let pt = Pos2::new(
                             center.x + radius * frac * spoke_a.cos(),
@@ -8196,6 +8202,10 @@ fn paint_hover_tooltip(
                         } else {
                             s.name.clone()
                         };
+                        let name = if peak != source {
+                            let label = s.cats.get(peak).cloned().unwrap_or_else(|| format!("{}", peak + 1));
+                            format!("{name} · {label}")
+                        } else { name };
                         rows.push((
                             Some(c),
                             format!(
@@ -8471,7 +8481,7 @@ fn paint_hover_tooltip(
                 if !v.is_finite() {
                     continue;
                 }
-                let sfmt = if s.secondary && !chart.y2_axis.num_fmt.is_empty() {
+                let sfmt = if s.secondary {
                     chart.y2_axis.num_fmt.as_str()
                 } else {
                     fmt.as_str()
@@ -10469,3 +10479,6 @@ mod tests {
         assert_eq!(OVERLAY_HASH_STATS.with(|s| s.get()), (1, 2));
     }
 }
+
+#[cfg(test)]
+mod m4x18;

@@ -753,7 +753,7 @@ impl SheetApp {
         let (anchor_r, _) = cell_anchor_in_sheet(self.wb.sheet(si), r, c);
         let anchor = crate::structural_ops::capture_cell_filter_anchor(self, anchor_r, Some(range));
         let before_filter_dirty = self.wb.sheet(si).filter_dirty;
-        let was_adv = table_name.is_none() && self.wb.has_in_place_advanced_filter(si);
+        let was_adv = self.wb.has_in_place_advanced_filter(si);
         let Some((before_filter, before_hidden, _)) = self.wb.apply_cell_filter_for_range(
             si,
             range,
@@ -780,6 +780,9 @@ impl SheetApp {
 
     /// WPS：按所选单元格的值筛选
     pub(crate) fn filter_by_cell_value(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         if self.edit_blocked_non_lock() {
             return;
         }
@@ -849,6 +852,9 @@ impl SheetApp {
     }
 
     fn filter_by_cell_color(&mut self, by_font: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         if self.edit_blocked_non_lock() {
             return;
         }
@@ -3032,6 +3038,11 @@ impl SheetApp {
 
     /// 切换浮动「粘贴选项」：0=保留源格式 1=仅值 2=仅公式 3=仅格式 4=转置 5=值和数字格式 6=值和源格式 7=无边框粘贴 8=保留源列宽 9=仅数据验证
     pub(crate) fn reapply_last_paste(&mut self, mode: u8) {
+        if !self.finish_edit_for_selection_command()
+            || (matches!(mode, 1 | 5 | 6) && !self.clipboard_values_ready())
+        {
+            return;
+        }
         let Some(mut lp) = self.editor.last_paste.take() else {
             return;
         };

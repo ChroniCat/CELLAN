@@ -766,6 +766,8 @@ fn valid_label_opts(l: &LabelOpts) -> bool {
 
 fn valid_analytics_opts(a: &AnalyticsOpts) -> bool {
     a.waterfall_totals.len() <= MAX_CHART_POINTS_PER_SERIES
+        && a.waterfall_deltas.len() <= MAX_CHART_POINTS_PER_SERIES
+        && a.waterfall_deltas.iter().all(|&i| i < crate::sync::MAX_ROWS as usize)
         && a.center_kpi_title.len() <= MAX_SHORT_TEXT
 }
 

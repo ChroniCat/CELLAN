@@ -12,6 +12,8 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod m4x17;
+
 fn cell_text(s: &str) -> Cell {
     Cell {
         value: Value::Text(s.into()),
@@ -3054,3 +3056,7 @@ mod m3x_h_pivot {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "m4x_11_pivots.rs"]
+mod m4x_11;

@@ -1178,12 +1178,9 @@ impl SheetApp {
                     hyperlinks_synced = true;
                 }
             }
-            SheetMetaKind::TableFilter { name, range, after, .. } => {
-                if let Some(vis_changed) = self.wb.apply_table_filter_wire(
-                    sheet,
-                    &name,
-                    range,
-                    after.as_deref(),
+            SheetMetaKind::TableFilter { name, range, after, visibility, .. } => {
+                if let Some(vis_changed) = self.wb.apply_table_filter_with_visibility(
+                    sheet, &name, range, after.as_deref(), visibility,
                 ) {
                     self.mark_table_filter_synced(sheet, &name, range);
                     if let Some((anchor, range_hint)) = remote_filter_anchor.take() {

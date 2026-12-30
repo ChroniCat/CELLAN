@@ -108,6 +108,7 @@ pub(crate) fn chart_refs_match(
                 && a.extra_refs == b.extra_refs
                 && a.hidden_categories == b.hidden_categories
                 && a.analytics.waterfall_totals == b.analytics.waterfall_totals
+                && a.analytics.waterfall_deltas == b.analytics.waterfall_deltas
                 && a.series.len() == b.series.len()
                 && a.series.iter().zip(&b.series).all(|(s, t)| {
                     s.name_ref == t.name_ref

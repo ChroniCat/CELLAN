@@ -914,6 +914,18 @@ impl SheetApp {
         if self.command_exec(action, ctx) {
             return;
         }
+        // Stop before changing a tool, a dialog or the F4 action. Font commands
+        // can target an inline rich-text selection and keep their own routing.
+        if (action.starts_with("Border")
+            || matches!(action,
+                "MoreBorders" | "ClearFormat" | "PasteSpecial" | "FormatPainter"
+                | "CurrencyStyle" | "PercentStyle" | "CommaStyle" | "IncreaseDecimal"
+                | "DecreaseDecimal" | "FilterAdvanced" | "PrintAreaSet" | "PrintAreaClear"
+                | "PageBreakInsert" | "PageBreakRemove" | "PageBreakResetAll"))
+            && !self.finish_edit_for_selection_command()
+        {
+            return;
+        }
         // 下拉项按前缀带值
         if let Some(code) = action.strip_prefix("fmt:") {
             let code = code.to_string();

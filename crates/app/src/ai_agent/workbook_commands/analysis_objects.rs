@@ -7,7 +7,7 @@ use sheetcore::{
     charts::{Chart, ChartKind},
     pivot::Agg,
     pivot_engine::{
-        ComputedPivot, PivotPreset, PivotTableModel, compute_table, detect_expanded_source,
+        ComputedPivot, PivotPreset, PivotTableModel, compute_table_with_styles,
     },
     pivot_multi::{AxisField, PivotSpec2, ValueField},
     sync::{MAX_COLS, MAX_ROWS},
@@ -128,6 +128,24 @@ impl ObjectPlan {
                 .get(guard.sheet)
                 .filter(|s| s.identity == guard.identity && s.cell_revision() == guard.revision)
                 .ok_or("工作表数据已变化，请重新生成预览")?;
+            if matches!(guard.access, Access::Source) {
+                let computed = match &self.action {
+                    Action::RefreshPivot { id, source, computed, .. } => {
+                        let current = app.wb.pivots.iter().find(|p| p.id == *id).ok_or("透视表已变更")?;
+                        if crate::pivot_ui::resolved_pivot_source(&app.wb, guard.sheet, current)? != *source {
+                            return Err("透视表源区域已变化，请重新生成预览".into());
+                        }
+                        Some(computed)
+                    }
+                    Action::NewPivot(_, computed) => Some(computed),
+                    _ => None,
+                };
+                if computed.and_then(|p| p.meta.source_formats)
+                    .is_some_and(|f| !f.matches(sh, &app.wb.styles, app.wb.date_system))
+                {
+                    return Err("透视表源格式已变化，请重新生成预览".into());
+                }
+            }
             let permission = match guard.access {
                 Access::Source => None,
                 Access::Chart => Some(ProtOp::EditObjects),
@@ -469,7 +487,7 @@ fn pivot_plan(
             spec.clone(),
         );
         let computed =
-            sheetcore::formula::with_date_system(wb.date_system, || compute_table(sh, &model));
+            sheetcore::formula::with_date_system(wb.date_system, || compute_table_with_styles(sh, &wb.styles, &model));
         let area = crate::pivot_ui::pivot_output_rect(&model, &computed)?;
         validate_output(wb, si, area, Some(rect), None)?;
         let wizard = PivotCreateWizard {
@@ -589,16 +607,10 @@ fn pivot_plan(
         return Err("透视表的源区域或起点超出工作表边界".into());
     }
     model.ensure_ext_synced();
-    if model.options.source_whole_columns {
-        let reports: Vec<_> = wb.pivots.iter().filter(|p| p.target_sheet == source_idx).map(|p| p.rect).collect();
-        model.spec.source = sheetcore::pivot_source::whole_column_source(source, model.spec.source, &reports);
-    } else if model.options.auto_expand_source
-        && let Some(expanded) = detect_expanded_source(source, model.spec.source)
-    {
-        model.spec.source = expanded;
-    }
-    let computed =
-        sheetcore::formula::with_date_system(wb.date_system, || compute_table(source, &model));
+    model.spec.source = crate::pivot_ui::resolved_pivot_source(wb, source_idx, &model)?;
+    let computed = sheetcore::formula::with_date_system(wb.date_system, || {
+        compute_table_with_styles(source, &wb.styles, &model)
+    });
     let new_rect = crate::pivot_ui::pivot_output_rect(&model, &computed)?;
     let old = current.rect;
     let area = (
@@ -641,6 +653,9 @@ fn pivot_plan(
         },
     })
 }
+
+#[cfg(test)]
+mod m4x17;
 
 #[cfg(test)]
 mod tests {

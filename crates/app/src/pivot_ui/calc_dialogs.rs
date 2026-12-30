@@ -1045,11 +1045,7 @@ fn append_item_token(formula: &mut String, field: &str, item: &str, shared: &std
 }
 
 fn append_formula_token(formula: &mut String, name: &str) {
-    let token = if name.contains([' ', '+', '-', '*', '/', '(', ')']) {
-        format!("'{name}'")
-    } else {
-        name.to_string()
-    };
+    let token = sheetcore::pivot_engine::native_name(name);
     append_raw_token(formula, &token);
 }
 
@@ -1064,6 +1060,9 @@ fn append_raw_token(formula: &mut String, token: &str) {
         formula.push_str(token);
     }
 }
+
+#[cfg(test)]
+mod m4x17;
 
 /// 仅供单测/辅助复用检查计算字段在模型中是否为空
 #[allow(dead_code)]

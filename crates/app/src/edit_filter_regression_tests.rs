@@ -1711,3 +1711,7 @@ fn room_conditional_paste_protection_allows_locked_paste_formats_and_unlocked_ri
     assert!(!host2.wb.sheet(0).rich.contains_key(&(1, 1)));
     assert!(!guest2.wb.sheet(0).rich.contains_key(&(1, 1)));
 }
+
+#[cfg(test)]
+#[path = "m4x_11_filter.rs"]
+mod m4x_11;

@@ -1923,31 +1923,7 @@ fn draw_sparkline(
     bw: bool,
     out: &mut Out,
 ) {
-    let src_sheet = match &sp.source_sheet {
-        Some(name) => wb
-            .sheets
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-            .unwrap_or(&wb.sheets[sheet_idx]),
-        None => &wb.sheets[sheet_idx],
-    };
-    let (r1, c1, r2, c2) = sp.rect;
-    let mut vals: Vec<Option<f64>> = Vec::new();
-    if r2.saturating_sub(r1) >= c2.saturating_sub(c1) {
-        for r in r1..=r2.min(r1 + 512) {
-            vals.push(src_sheet.get(r, c1).and_then(|c| match c.value {
-                crate::model::Value::Number(v) => Some(v),
-                _ => None,
-            }));
-        }
-    } else {
-        for c in c1..=c2.min(c1 + 512) {
-            vals.push(src_sheet.get(r1, c).and_then(|c| match c.value {
-                crate::model::Value::Number(v) => Some(v),
-                _ => None,
-            }));
-        }
-    }
+    let vals = crate::sparkline::values(wb, sheet_idx, sp);
     let n = vals.len();
     if n == 0 || w < 8.0 || h < 6.0 {
         return;
@@ -1958,7 +1934,7 @@ fn draw_sparkline(
     }
     let mut vmin = nums.iter().copied().fold(f64::INFINITY, f64::min);
     let mut vmax = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if matches!(sp.kind, SparkKind::Column | SparkKind::WinLoss) {
+    if matches!(sp.kind, SparkKind::Column | SparkKind::WinLoss) || (sp.empty == EmptyAs::Zero && vals.iter().any(Option::is_none)) {
         vmin = vmin.min(0.0);
         vmax = vmax.max(0.0);
     }
@@ -3486,7 +3462,7 @@ fn draw_chart_content(
     let wf_bars = if ch.kind == ChartKind::Waterfall {
         vis_series
             .first()
-            .map(|(_, s)| crate::chart_engine::compute_waterfall(s, &ch.analytics.waterfall_totals))
+            .map(|(_, s)| crate::chart_engine::waterfall_bars(s, &ch.analytics.waterfall_totals, &ch.analytics.waterfall_deltas))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -3517,11 +3493,7 @@ fn draw_chart_content(
     } else {
         y_ax.num_fmt.clone()
     };
-    let y2_fmt = if ch.y2_axis.num_fmt.is_empty() {
-        y_fmt.clone()
-    } else {
-        ch.y2_axis.num_fmt.clone()
-    };
+    let y2_fmt = ch.y2_axis.num_fmt.clone();
     let want_main = if y_fmt.contains('%') { 10.0 } else { 5.0 };
     let want_sub = if y2_fmt.contains('%') { 10.0 } else { 5.0 };
 
@@ -3615,8 +3587,14 @@ fn draw_chart_content(
 
     let span_main = (max_main - min_main).max(1e-9);
     let span_sub = (max_sub - min_sub).max(1e-9);
-    let norm_main = |v: f64| -> f32 { ((v - min_main) / span_main).clamp(0.0, 1.0) as f32 };
-    let norm_sub = |v: f64| -> f32 { ((v - min_sub) / span_sub).clamp(0.0, 1.0) as f32 };
+    let norm_main = |v: f64| -> f32 {
+        let pos = ((v - min_main) / span_main).clamp(0.0, 1.0) as f32;
+        if y_ax.reverse { 1.0 - pos } else { pos }
+    };
+    let norm_sub = |v: f64| -> f32 {
+        let pos = ((v - min_sub) / span_sub).clamp(0.0, 1.0) as f32;
+        if ch.y2_axis.reverse { 1.0 - pos } else { pos }
+    };
     let zero_y_main = py0 + ph * norm_main(0.0);
     let zero_x_main = px0 + pw * norm_main(0.0);
 
@@ -3659,12 +3637,12 @@ fn draw_chart_content(
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for &(_, se) in &vis_series {
-            if matches!(se.effective_kind(ch.kind), ChartKind::Scatter | ChartKind::Bubble)
-                && se.xv.len() == se.vals.len()
-                && !se.xv.is_empty()
-            {
-                for &xv in &se.xv {
-                    if xv.is_finite() {
+            if matches!(se.effective_kind(ch.kind), ChartKind::Scatter | ChartKind::Bubble) {
+                // Implicit and explicit coordinates share this axis. Only
+                // points with both coordinates can contribute to the bounds.
+                for (i, &yv) in se.vals.iter().enumerate() {
+                    let xv = se.scatter_x(i);
+                    if xv.is_finite() && yv.is_finite() {
                         lo = lo.min(xv);
                         hi = hi.max(xv);
                     }
@@ -3743,7 +3721,7 @@ fn draw_chart_content(
                     let x_steps = 4usize;
                     for k in 0..=x_steps {
                         let frac = k as f64 / x_steps as f64;
-                        let xv = xmin + xspan * frac;
+                        let xv = xmin + xspan * if ch.x_axis.reverse { 1.0 - frac } else { frac };
                         let txt = crate::model::format_number(xv);
                         let tw = out.tw(&txt, 7.0);
                         chart_text(out, px0 + pw * frac as f32 - tw / 2.0, py0 - 9.0, 7.0, &txt, muted_fg);
@@ -4294,25 +4272,25 @@ fn draw_chart_content(
             let zero_y = py0 + ph * norm_v(0.0);
             let zero_x = px0 + pw * norm_v(0.0);
             let sk = se.effective_kind(ch.kind);
+            let xy = matches!(sk, ChartKind::Scatter | ChartKind::Bubble);
+            let (xmin, xspan) = scatter_x_bounds.unwrap_or((1.0, se.vals.len().saturating_sub(1).max(1) as f64));
+            let project_x = |tx: f64| {
+                let frac = if xy { (tx - xmin) / xspan } else { (tx - 0.5) / n.max(1) as f64 };
+                if xy && ch.x_axis.reverse { 1.0 - frac } else { frac }
+            };
+            let in_bounds = |xv: f64, yv: f64| {
+                let (lo, hi) = if se.secondary { (min_sub,max_sub) } else { (min_main,max_main) };
+                xv.is_finite() && xv >= xmin && xv <= xmin + xspan && yv >= lo && yv <= hi
+            };
             match sk {
                 ChartKind::Line | ChartKind::LineStacked | ChartKind::Scatter | ChartKind::Bubble => {
                     let is_scatter = matches!(sk, ChartKind::Scatter | ChartKind::Bubble);
                     let is_bubble = sk == ChartKind::Bubble;
-                    let use_x = is_scatter && se.xv.len() == se.vals.len() && !se.xv.is_empty();
-                    let (xmin, xspan) = if use_x {
-                        scatter_x_bounds.unwrap_or_else(|| {
-                            let lo = se.xv.iter().copied().filter(|v| v.is_finite()).fold(f64::MAX, f64::min);
-                            let hi = se.xv.iter().copied().filter(|v| v.is_finite()).fold(f64::MIN, f64::max);
-                            (lo, (hi - lo).max(1e-9))
-                        })
-                    } else {
-                        (0.0, (se.vals.len().saturating_sub(1)).max(1) as f64)
-                    };
                     let mut pts_meta: Vec<(usize, f32, f32, f64)> = Vec::new();
                     for (i, &v) in se.vals.iter().enumerate() {
-                        if !v.is_finite() {
-                            continue;
-                        }
+                        let v = if v.is_finite() { v }
+                            else if !is_scatter && ch.style.blank_policy == crate::charts::BlankPolicy::Zero { 0.0 }
+                            else { continue; };
                         let yv = if sk == ChartKind::LineStacked {
                             if let Some(acc) = line_stack_acc.get_mut(i) {
                                 *acc += v;
@@ -4323,15 +4301,9 @@ fn draw_chart_content(
                         } else {
                             v
                         };
-                        let fx = if use_x {
-                            let xv = se.xv[i];
-                            if !xv.is_finite() {
-                                continue;
-                            }
-                            (xv - xmin) / xspan
-                        } else {
-                            i as f64 / xspan
-                        };
+                        let xv = if xy { se.scatter_x(i) } else { (i + 1) as f64 };
+                        if is_scatter && !in_bounds(xv, yv) { continue; }
+                        let fx = project_x(xv);
                         let px = px0 + pw * fx as f32;
                         let py = py0 + ph * norm_v(yv);
                         if px.is_finite() && py.is_finite() {
@@ -4339,14 +4311,17 @@ fn draw_chart_content(
                         }
                     }
                     let pts: Vec<(f32, f32)> = pts_meta.iter().map(|&(_, px, py, _)| (px, py)).collect();
-                    if !is_scatter && pts.len() >= 2 {
-                        let draw_pts = decimate_pdf_polyline(pts.clone(), 1000);
-                        out.stroke_polys.push(StrokePoly {
-                            pts: draw_pts,
-                            width: 1.5,
-                            color,
-                            dash: Vec::new(),
-                        });
+                    if !is_scatter {
+                        for run in crate::chart_engine::line_runs(&pts_meta, ch.style.blank_policy) {
+                            if run.len() < 2 { continue; }
+                            let sampled = decimate_pdf_polyline(run.iter().map(|p| (p.1,p.2)).collect(), 1000);
+                            out.stroke_polys.push(StrokePoly {
+                                pts: crate::chart_engine::step_vertices(sampled, se.stepped),
+                                width: 1.5,
+                                color,
+                                dash: Vec::new(),
+                            });
+                        }
                     }
                     if is_bubble {
                         let max_r = (pw.min(ph) * 0.14).clamp(6.0, 18.0);
@@ -4360,7 +4335,11 @@ fn draw_chart_content(
                                 .unwrap_or(max_bubble_sz * 0.25);
                             let r = (2.5 + (max_r - 2.5) * (sz / max_bubble_sz).sqrt() as f32)
                                 .clamp(2.5, max_r);
-                            let poly = circle_polygon(px, py, r, 20);
+                            let mut poly = circle_polygon(px, py, r, 20);
+                            for (x, y) in &mut poly {
+                                *x = x.clamp(px0, px0 + pw);
+                                *y = y.clamp(py0, py0 + ph);
+                            }
                             let mut ring = poly.clone();
                             if let Some(&first) = poly.first() {
                                 ring.push(first);
@@ -4373,10 +4352,12 @@ fn draw_chart_content(
                                 dash: Vec::new(),
                             });
                         }
-                    } else if is_scatter || pts.len() <= 60 {
+                    } else if is_scatter || (se.marker != crate::charts::MarkerStyle::None && pts.len() <= 60) {
                         let r = if is_scatter { 2.0 } else { 1.5 };
                         let step = if pts.len() > 2000 { pts.len() / 2000 } else { 1 };
                         for p in pts.iter().step_by(step.max(1)) {
+                            // The centre was checked against the data domain above.
+                            // An endpoint on the axis still has a full, centred marker.
                             out.rects.push((p.0 - r, p.1 - r, r * 2.0, r * 2.0, color));
                         }
                     }
@@ -4389,7 +4370,7 @@ fn draw_chart_content(
                                     .filter(|c| !c.is_empty())
                                     .cloned()
                                     .unwrap_or_else(|| {
-                                        let xv = if use_x { se.xv[idx] } else { (idx + 1) as f64 };
+                                        let xv = se.scatter_x(idx);
                                         crate::model::format_number(xv)
                                     })
                             } else {
@@ -4418,7 +4399,10 @@ fn draw_chart_content(
                                     "ctr" => (px - tw * 0.5, py - 2.0),
                                     _ => (px - tw * 0.5, py + 3.5),
                                 };
-                                chart_text(out, lx, ly, 6.5, &txt, text_fg);
+                                if tw <= pw && ph >= 9.0 {
+                                    chart_text(out, lx.clamp(px0, (px0 + pw - tw).max(px0)),
+                                        ly.clamp(py0, py0 + ph - 8.0), 6.5, &txt, text_fg);
+                                }
                             }
                         }
                     }
@@ -4815,16 +4799,18 @@ fn draw_chart_content(
             }
             // 趋势线 PDF/打印矢量输出
             for tl in &se.trendlines {
-                let raw: Vec<(f64, f64)> = se.vals.iter().enumerate().map(|(i, &v)| (i as f64, v)).collect();
+                let raw: Vec<_> = se.vals.iter().enumerate().filter_map(|(i, &v)| {
+                    let xv = if xy { se.scatter_x(i) } else { (i + 1) as f64 };
+                    (!xy || in_bounds(xv, v)).then_some((xv, v))
+                }).collect();
                 if let Some(comp) = crate::chart_engine::compute_trendline(&raw, tl) {
                     let tcol = gray_shade(si, tl.color.unwrap_or(color));
-                    let denom = se.vals.len().max(1) as f64;
                     let tpts: Vec<(f32, f32)> = comp
                         .points
                         .iter()
                         .map(|&(tx, ty)| {
                             (
-                                px0 + pw * ((tx + 0.5) / denom) as f32,
+                                px0 + pw * project_x(tx).clamp(0.0, 1.0) as f32,
                                 py0 + ph * norm_v(ty),
                             )
                         })
@@ -5217,10 +5203,13 @@ fn emit_watermarks_with_tw(
     if wm.tiled {
         let step_x = (tw + 90.0).max(180.0);
         let step_y = (size * 3.2).max(140.0);
-        let mut y = step_y * 0.5;
+        // A selection image may be smaller than half a tile. Center a lone
+        // row or column rather than dropping every mark at the first boundary.
+        let mut y = step_y.min(ph) * 0.5;
         let mut row_i = 0usize;
         while y < ph {
-            let mut x = if row_i % 2 == 1 { step_x * 0.5 } else { 40.0 };
+            let mut x = if pw < step_x { pw * 0.5 }
+                else if row_i % 2 == 1 { step_x * 0.5 } else { 40.0 };
             while x < pw {
                 dst.push(WatermarkOp {
                     x: x - tw * 0.5 * cos,
@@ -7313,3 +7302,6 @@ mod wave5_print_tests {
         assert!(pdf_text.contains(&format!("/{n_seal}")));
     }
 }
+
+#[cfg(test)]
+mod m4x18;

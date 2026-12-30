@@ -60,6 +60,9 @@ pub(crate) struct CopyOutline {
     pub(super) picture: Option<PictureLayout>,
     // Captured literal inputs have neither workbook-local formats nor formulas.
     pub(super) values_only: bool,
+    // Pending formulas can travel as inputs inside CELLAN, but this snapshot
+    // must never be exported or converted into constants, even after adoption.
+    pub(super) inputs_only: bool,
     // Captured alongside notes/runs, reset with the rest of this clipboard.
     pub(super) spills: Option<Box<sheetcore::transfer::CopiedSpills>>,
     pub(super) native: Option<Box<sheetcore::transfer::CopiedNative>>,
@@ -98,6 +101,7 @@ impl CopyOutline {
             source: None,
             picture: None,
             values_only: false,
+            inputs_only: false,
             spills: None,
             native: None,
         };
@@ -641,6 +645,86 @@ pub(crate) fn current_os_clipboard_seq() -> Option<u32> {
 }
 
 impl SheetApp {
+    pub(crate) fn copy_selection_ready(&mut self) -> bool {
+        self.finish_edit_for_selection_command() && self.copy_results_ready()
+    }
+
+    /// Small literal selections remain available during unrelated calculations.
+    fn copy_results_ready(&mut self) -> bool {
+        let Some(reason) = crate::recalc_sched::calculation_readiness(
+            &self.wb, &self.doc.calc, &self.tasks,
+        ).blocking_reason() else { return true };
+        let sh = self.wb.sheet(self.sheet_idx);
+        if !self.wb.precision_as_displayed && !sh.has_formulas()
+            && sh.arrays.is_empty() && sh.spilled.is_empty()
+        {
+            return true;
+        }
+        // Bound UI work even for entire columns, disjoint selections and array sheets.
+        let mut budget = 4096u64;
+        let rects = if self.doc.view.extra_sel.is_empty() {
+            vec![self.expand_single_merge_rect(self.sel_rect())]
+        } else {
+            self.sel_rects()
+        };
+        let stable = !self.wb.precision_as_displayed && rects.into_iter().all(|rect| {
+            let (r, c, rr, cc) = rect;
+            let count = u64::from(rr - r + 1) * u64::from(cc - c + 1) + sh.arrays.len() as u64;
+            if count > budget {
+                return false;
+            }
+            budget -= count;
+            !sh.arrays.iter().any(|&(_, (a,b,x,y))| a <= rr && b <= cc && x >= r && y >= c)
+                && sh.iter_rect_views(rect).all(|(p, _)| {
+                    sh.hidden_rows.contains(&p.row) || sh.input_state(p.row, p.col).is_literal()
+                })
+        });
+        if !stable {
+            self.status = reason.into();
+        }
+        stable
+    }
+
+    pub(crate) fn current_values_ready(&mut self) -> bool {
+        if let Some(reason) = crate::recalc_sched::calculation_readiness(
+            &self.wb, &self.doc.calc, &self.tasks,
+        ).blocking_reason() {
+            self.status = reason.into();
+            return false;
+        }
+        true
+    }
+
+    /// Recheck at execution, including after a clipboard read or a tab switch.
+    /// Arithmetic can consume the destination's cached result even for external text.
+    pub(crate) fn clipboard_values_ready(&mut self) -> bool {
+        use crate::recalc_sched::calculation_readiness;
+        if !self.current_values_ready() {
+            return false;
+        }
+        if self.clipboard.clip_outline.inputs_only && self.deferred_clip_current() == Some(true) {
+            self.status = crate::i18n::pick(
+                "复制时尚未完成计算。请在计算完成后重新复制，再粘贴数值。",
+                "Calculation was incomplete at copy time. Copy again after calculation to paste values.",
+            ).into();
+            return false;
+        }
+        let Some((source, _)) = self.clipboard.clip_outline.source else { return true };
+        if source == self.doc_uid {
+            return true;
+        }
+        let reason = self.workspace.tabs.iter().find_map(|slot| match slot {
+            crate::doc_session::TabSlot::Parked(d) if d.core.doc_uid == source =>
+                calculation_readiness(&d.core.wb, &d.state.calc, &d.core.tasks).blocking_reason(),
+            _ => None,
+        });
+        if let Some(reason) = reason {
+            self.status = reason.into();
+            return false;
+        }
+        true
+    }
+
     /// FormatCells lets users format a locked cell. It does not grant the
     /// right to unlock it or expose a hidden formula by copying another XF.
     pub(crate) fn paste_only_format_id(&mut self, current: u16, source: u16) -> u16 {
@@ -992,6 +1076,10 @@ impl SheetApp {
     // copies identical plain text or publishes an Office-only clipboard.
     pub(super) fn deferred_clip_current(&self) -> Option<bool> {
         self.clipboard.clip.as_ref()?.deferred.as_ref()?;
+        if self.clipboard.clip_outline.inputs_only {
+            // No delayed Win32 owner was published. An external copy supersedes this one.
+            return Some(self.clipboard.clip_seq == current_os_clipboard_seq());
+        }
         self.clipboard.clipboard_owner.as_ref().map(|owner| owner.is_current())
     }
 

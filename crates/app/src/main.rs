@@ -6927,6 +6927,9 @@ impl SheetApp {
     }
 
     fn run_sort(&mut self, dlg: &DataDlg) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let Some((r1, c1, r2, c2)) = sheetcore::data_tools::record_move_bounds(self.wb.sheet(self.sheet_idx), self.sel_rect()) else {
             self.status = "选区内没有可排序的数据".into();
             return;
@@ -8302,6 +8305,9 @@ impl SheetApp {
     /// Record F4 only after a real number-format transaction. A filtered
     /// selection or an unchanged style leaves the previous repeat operation alone.
     fn apply_repeatable_number_format(&mut self, format: String) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         let before = self.undo.top_undo_id();
         if !cell_edit_ops::apply_style_uniform(self, |style| style.format.clone_from(&format))
             || self.undo.top_undo_id() == before
@@ -8452,16 +8458,25 @@ impl SheetApp {
 
     /// 打开单元格格式对话框，先读选区左上角的样式
     fn open_format_dialog(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::open_format_dialog(self);
     }
 
     /// 打开单元格格式对话框并切到指定页签（0=数字，1=对齐，2=字体，3=边框，4=填充，5=保护）
     pub(crate) fn open_format_dialog_on_tab(&mut self, tab: u8) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::open_format_dialog_on_tab(self, tab);
     }
 
     /// 打开单元格格式对话框并直接切到指定的数字分类（如 `2`=货币、`3`=会计专用）。
     pub(crate) fn open_format_dialog_on_cat(&mut self, cat: u8) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::open_format_dialog_on_cat(self, cat);
     }
 
@@ -8483,6 +8498,9 @@ impl SheetApp {
 
     /// 提交格式对话框：只覆盖用户改过的字段；未改直接确定不产生事务。
     fn apply_format_dialog(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::apply_format_dialog(self);
     }
 
@@ -10538,6 +10556,9 @@ impl SheetApp {
                 return;
             }
             PostKeyTipsIntent::Paste { values_only } => {
+                if !self.finish_edit_for_selection_command() {
+                    return;
+                }
                 if !values_only && self.clipboard.clip.is_none() {
                     if self.clipboard.chart_clip_obj.is_some() && self.paste_chart_clipboard() {
                         return;
@@ -11250,6 +11271,9 @@ impl SheetApp {
     /// 选区左上角的样式（工具栏按钮显示当前状态）
     /// 小数位 +1/−1：把当前区域的小数格式改成 n±1 位（按字节索引操作，支持中文前缀、百分比与多段格式）
     fn decimals(&mut self, delta: i32) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let cur = self.current_style();
         let src = if cur.format.is_empty() || cur.format.eq_ignore_ascii_case("general") {
             "0".to_string()
@@ -11284,6 +11308,9 @@ impl SheetApp {
 
     /// 只清内容，保留格式/批注（Excel「清除内容」）
     fn clear_values(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let before_id = self.undo.top_undo_id();
         let rects = self.sel_rects();
         let total_cells: u64 = rects
@@ -11319,6 +11346,9 @@ impl SheetApp {
 
     /// 清除格式（保留内容）
     fn clear_formats(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let before_id = self.undo.top_undo_id();
         fill_ops::clear_formats(self);
         self.after_clear_wrap_shrink(before_id);
@@ -11326,6 +11356,9 @@ impl SheetApp {
 
     /// 清除全部（内容 + 格式），一次事务、一步撤销
     fn clear_all(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let before_id = self.undo.top_undo_id();
         fill_ops::clear_all(self);
         self.after_clear_wrap_shrink(before_id);
@@ -11333,6 +11366,9 @@ impl SheetApp {
 
     /// 统一的 ClearContents/ClearFormats/ClearAll 命令：整列/整行/全表走 O(sparse) 路径避免爆内存
     fn clear_rects(&mut self, part: ClearPart) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let before_id = self.undo.top_undo_id();
         fill_ops::clear_rects(self, part);
         self.after_clear_wrap_shrink(before_id);
@@ -11403,11 +11439,17 @@ impl SheetApp {
 
     /// 单元格样式库的 5 个预设（真写入 CellStyle）
     fn apply_style_preset(&mut self, kind: &str) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         fill_ops::apply_style_preset(self, kind);
     }
 
     /// 填充：把选区第一可见行复制到其余可见行（值、公式、样式、数据验证，自动跳过筛选隐藏行）
     fn fill_down(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         fill_ops::fill_down(self);
     }
     /// 表格汇总行：加一行 SUBTOTAL(109,…)，再点一次去掉
@@ -11505,6 +11547,9 @@ impl SheetApp {
 
     /// 清除内容（保留格式，和 Excel「清除内容」一致）
     fn clear_selection(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::clear_selection(self);
     }
 
@@ -11523,11 +11568,17 @@ impl SheetApp {
 
     /// 对选区每个格子套用坐标无关的样式改动
     fn apply_style<F: Fn(&mut sheetcore::style::CellStyle)>(&mut self, f: F) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::apply_style(self, f);
     }
 
     /// 同上，但闭包能拿到格子坐标（画边框要用）
     fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(&mut self, f: F) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         cell_edit_ops::apply_style_xy(self, f)
     }
 
@@ -11536,11 +11587,17 @@ impl SheetApp {
         &mut self,
         f: F,
     ) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         cell_edit_ops::apply_style_rect_edges(self, f)
     }
 
     /// 只给选区外沿加边框（内部各格不重复画）
     fn outer_border(&mut self, style: u8, color: [u8; 3]) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::outer_border(self, style, color);
     }
 
@@ -11585,6 +11642,9 @@ impl SheetApp {
 
     /// 格式刷：把源区域样式（含同簿跨表、合并格与条件格式）按行列重复铺到当前选区，支持撤销。
     fn apply_format_painter(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         cell_edit_ops::apply_format_painter(self);
     }
 }
@@ -14679,6 +14739,9 @@ impl SheetApp {
     /// 表设计页的“填充计算列”：把当前选区所在列已有的计算列公式
     /// 填到该表其余数据行。是明确的生产入口，不是只有测试调用。
     fn fill_table_calculated_column(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::fill_table_calculated_column(self);
     }
 
@@ -15046,6 +15109,9 @@ impl SheetApp {
     /// 精确清除所选矩形（含多选区）内的条件格式：对部分相交的规则自动按上下左右拆保留未选区域！
     /// Returns `true` on success or harmless no-op (no CF rules in selection), `false` on rejection/submit failure.
     pub(crate) fn clear_cf(&mut self) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         let cuts = self.sel_rects();
         let mut ran = false;
         let mut any = false;
@@ -15334,49 +15400,12 @@ impl note_editor_dialog::NoteDialogHost for SheetApp {
         SheetApp::broadcast_thread_reply_meta(self, sheet, r, c, seed_root, entry)
     }
 
-    fn broadcast_comment_diffs(
+    fn submit_dialog_comment(
         &mut self,
-        sheet: usize,
-        notes: &[((u32, u32), Option<sheetcore::notes::Note>, Option<sheetcore::notes::Note>)],
-        threads: &[(
-            (u32, u32),
-            Option<sheetcore::notes::ThreadedComment>,
-            Option<sheetcore::notes::ThreadedComment>,
-        )],
-    ) {
-        SheetApp::broadcast_comment_diffs(self, sheet, notes, threads);
-    }
-
-    fn broadcast_thread_change(
-        &mut self,
-        sheet: usize,
-        row: u32,
-        col: u32,
-        before: Option<&sheetcore::notes::ThreadedComment>,
-        after: Option<&sheetcore::notes::ThreadedComment>,
-        before_note: Option<&sheetcore::notes::Note>,
-        legacy_note: Option<&sheetcore::notes::Note>,
-    ) {
-        let _ = SheetApp::broadcast_thread_change(
-            self,
-            sheet,
-            row,
-            col,
-            before,
-            after,
-            before_note,
-            legacy_note,
-        );
-    }
-
-    fn broadcast_note_meta(
-        &mut self,
-        sheet: usize,
-        r: u32,
-        c: u32,
-        note: Option<&sheetcore::notes::Note>,
-    ) {
-        SheetApp::broadcast_note_meta(self, sheet, r, c, note);
+        label: &str,
+        change: note_editor_dialog::DialogComment,
+    ) -> bool {
+        self.commit_dialog_comment(label, change)
     }
 
     fn commit_meta_tx(
@@ -15622,6 +15651,9 @@ impl SheetApp {
     }
 
     pub(crate) fn apply_sort_warn(&mut self, dlg: SortWarnDlg) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::apply_sort_warn(self, dlg);
     }
 
@@ -15631,23 +15663,38 @@ impl SheetApp {
 
     /// UI 入口（功能区/右键菜单）：局部列周围有相邻数据时按 WPS 弹出「排序提醒」，否则直接排序。
     pub(crate) fn request_sort(&mut self, col: u32, asc: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::request_sort(self, col, asc);
     }
 
     /// UI 入口（功能区/右键菜单「自定义排序…」）：局部列周围有相邻数据时先弹 WPS「排序提醒」。
     pub(crate) fn request_multi_sort(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::request_multi_sort(self);
     }
 
     fn do_sort(&mut self, col: u32, asc: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::do_sort(self, col, asc);
     }
 
     fn sort_region(&mut self, region: (u32, u32, u32, u32), col: u32, asc: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::sort_region(self, region, col, asc);
     }
 
     pub(crate) fn sort_region_data_only(&mut self, data_region: (u32, u32, u32, u32), col: u32, asc: bool) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::sort_region_data_only(self, data_region, col, asc);
     }
 
@@ -15668,6 +15715,9 @@ impl SheetApp {
     }
 
     fn clear_filter_criteria(&mut self) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         structural_ops::clear_filter_criteria(self)
     }
 
@@ -15717,15 +15767,24 @@ impl SheetApp {
 
     /// 关闭筛选：移除筛选器和箭头，只恢复筛选隐藏行，不动手动隐藏行。
     fn disable_filter(&mut self) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         structural_ops::disable_filter(self)
     }
 
     /// 按当前条件重新计算筛选隐藏行，不动手动隐藏行。
     fn reapply_filter(&mut self) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
         structural_ops::reapply_filter(self)
     }
 
     fn start_filter(&mut self) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         structural_ops::start_filter(self);
     }
 
@@ -15897,6 +15956,9 @@ impl SheetApp {
     }
 
     fn set_page<F: Fn(&mut sheetcore::page::PageSetup)>(&mut self, f: F) {
+        if !self.finish_edit_for_selection_command() {
+            return;
+        }
         let si = self.sheet_idx;
         let Some(before) = self.wb.capture_page_setup(si) else {
             return;

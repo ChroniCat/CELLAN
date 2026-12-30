@@ -796,6 +796,9 @@ pub struct PivotTableOptions {
     pub source_fields: Vec<String>,
     /// Page filters imported on a date group such as the year: the grouping and its kept labels.
     pub page_groups: BTreeMap<u32, (GroupBy, Vec<String>)>,
+    /// Additional levels on the same physical date column are conjunctive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional_page_groups: BTreeMap<u32, Vec<(GroupBy, Vec<String>)>>,
     /// 非侵入式切片器/日程表筛选（按源列索引存储允许键；不强行插入可见页筛选行）
     pub slicer_filters: BTreeMap<u32, Vec<String>>,
     #[serde(default, with = "style_overrides_serde")]
@@ -867,6 +870,7 @@ impl Default for PivotTableOptions {
             slicers: Vec::new(),
             source_fields: Vec::new(),
             page_groups: BTreeMap::new(),
+            additional_page_groups: BTreeMap::new(),
             slicer_filters: BTreeMap::new(),
             cell_style_overrides: BTreeMap::new(),
         }
@@ -1177,6 +1181,16 @@ impl PivotLookupIndex {
 }
 
 impl PivotGridMetaInner {
+    /// GETPIVOTDATA receives a serial for both DATE(...) and its numeric twin.
+    /// Check the indexed members without scanning the source on each click.
+    pub fn ambiguous_serial(&self, is_row: bool, level: usize, key: &str) -> bool {
+        let Some(serial) = member_number(key) else { return false };
+        let index = self.lookup_index();
+        index.axis_has_date(is_row, level)
+            && index.axis_has_member(is_row, level, &member_key(&Value::Number(serial), &GroupBy::None))
+            && index.axis_has_member(is_row, level, &crate::pivot::typed_member_key(&Value::Number(serial), &GroupBy::None, true))
+    }
+
     #[inline]
     pub(crate) fn lookup_index(&self) -> &PivotLookupIndex {
         self.lookup_index
@@ -1192,6 +1206,8 @@ pub struct PivotGridMeta {
     // Process-local freshness, excluded from report equality and sync. Updating
     // a sibling after a write outside its source must not clone the whole grid.
     pub source_formats: Option<crate::pivot_source::SourceFormats>,
+    /// Current-source paths cannot be used for a different saved grid.
+    pub stale_grid: bool,
 }
 
 impl Default for PivotGridMeta {
@@ -1201,6 +1217,7 @@ impl Default for PivotGridMeta {
         Self {
             inner: EMPTY.get_or_init(|| std::sync::Arc::new(PivotGridMetaInner::default())).clone(),
             source_formats: None,
+            stale_grid: false,
         }
     }
 }
@@ -1238,7 +1255,7 @@ impl PivotGridMeta {
 
     #[inline]
     pub fn from_inner(inner: PivotGridMetaInner) -> Self {
-        Self { inner: std::sync::Arc::new(inner), source_formats: None }
+        Self { inner: std::sync::Arc::new(inner), source_formats: None, stale_grid: false }
     }
 
     pub fn label_merge_ranges(&self) -> impl Iterator<Item = crate::merges::MergeRect> + '_ {
@@ -1439,7 +1456,7 @@ impl PivotGridMeta {
 
     /// 针对任意透视表数据格构建下钻明细条件；点击表头或页筛选返回 None。
     pub fn drill_filter_at(&self, r: u32, c: u32) -> Option<DrillFilter> {
-        if !self.contains(r, c) {
+        if self.stale_grid || !self.contains(r, c) {
             return None;
         }
         let rel_r = (r - self.anchor.0) as usize;
@@ -1793,6 +1810,8 @@ impl PivotTableModel {
 
     pub fn ensure_ext_synced(&mut self) {
         self.options.page_multiple.retain(|col| self.spec.filters.iter().any(|field| field.col == *col));
+        self.options.page_groups.retain(|col, _| self.spec.filters.iter().any(|field| field.col == *col));
+        self.options.additional_page_groups.retain(|col, _| self.options.page_groups.contains_key(col));
         self.options
             .row_ext
             .resize_with(self.spec.rows.len(), AxisFieldExt::default);
@@ -2413,6 +2432,35 @@ pub struct ComputedPivot {
 }
 
 impl ComputedPivot {
+    /// Rehydration already computed this grid. Compare it once with the persisted
+    /// output before using its identities for drilldown or marking a peer current.
+    pub(crate) fn restored_meta(mut self, model: &mut PivotTableModel, sheet: Option<&Sheet>) -> PivotGridMeta {
+        let (r0, c0, r1, c1) = model.rect;
+        let first = r0 + self.meta.page_filter_rows + self.grid.headers.len() as u32;
+        let matches = |r, c, expected: &Value| {
+            let Some(sheet) = sheet else { return false };
+            match (sheet.value(r, c), expected) {
+                (Value::Number(a), Value::Number(b)) =>
+                    a == *b || (a - *b).abs() <= 1.0e-14 * a.abs().max(b.abs()),
+                (actual, expected) => &actual == expected,
+            }
+        };
+        let aligned = self.check_capacity().is_ok()
+            && first as u64 + self.grid.rows.len() as u64 == r1 as u64 + 1
+            && self.header_values.iter().all(|(&(r, c), value)|
+                matches(r0 + self.meta.page_filter_rows + r as u32, c0 + c as u32, value))
+            && self.grid.rows.iter().enumerate().all(|(r, row)|
+                row.iter().enumerate().all(|(c, value)| {
+                    let col = c0 + c as u32;
+                    col <= c1 && matches(first + r as u32, col, value)
+                }));
+        if !aligned {
+            model.last_source_rev = model.last_source_rev.wrapping_sub(1);
+            self.meta.stale_grid = true;
+        }
+        self.meta
+    }
+
     /// 拒绝时保留目标身份，空网格不表示“清空旧报表”。批量报表需在写入前检查全部页。
     pub fn check_capacity(&self) -> Result<(), PivotCapacityError> {
         self.capacity_error.map_or(Ok(()), Err)
@@ -2492,7 +2540,10 @@ pub(super) fn expanded_axis_size(
         };
         let (headings, number) = if interleaved {
             if d >= pos {
-                break;
+                if opts.report_layout == ReportLayout::Compact {
+                    size = checked_total(size, count, values_per_row, usize::MAX).ok_or(SheetBoundary)?;
+                }
+                continue;
             }
             let at_value = d + 1 == pos;
             (usize::from(labels), if at_value { sub + usize::from(labels) } else { 0 })
@@ -3081,7 +3132,8 @@ fn scan_formula_field_refs(
         if at_start_boundary {
             let mut matched = false;
             for &(fname, is_prev, idx) in &ordered {
-                if rest.len() >= fname.len()
+                if !fname.trim_end_matches('%').parse::<f64>().is_ok_and(f64::is_finite)
+                    && rest.len() >= fname.len()
                     && rest.is_char_boundary(fname.len())
                     && rest[..fname.len()].eq_ignore_ascii_case(fname)
                 {
@@ -3158,7 +3210,7 @@ pub(crate) fn native_calc_formula(raw: &str, fields: &[String], calc_fields: &[S
 }
 
 /// Quotes a pivot field or item name unless Excel reads it as one bare word.
-pub(crate) fn native_name(name: &str) -> String {
+pub fn native_name(name: &str) -> String {
     let word = name.chars().all(|c| c.is_alphanumeric() || c == '_')
         && !name.is_empty()
         && !name.starts_with(|c: char| c.is_numeric())
@@ -3222,7 +3274,8 @@ fn replace_calc_field_tokens<'a>(
         if at_start_boundary {
             let mut matched = false;
             for (fname, text) in &ordered {
-                if rest.len() >= fname.len()
+                if !fname.trim_end_matches('%').parse::<f64>().is_ok_and(f64::is_finite)
+                    && rest.len() >= fname.len()
                     && rest.is_char_boundary(fname.len())
                     && rest[..fname.len()].eq_ignore_ascii_case(fname)
                 {
@@ -11810,8 +11863,9 @@ fn try_compute_table_with_preagg(
         let mut counts = vec![0usize; spec.rows.len()];
         let mut previous: &[String] = &[];
         for row in &row_paths {
-            let common = previous.iter().zip(row).take(val_row_pos).take_while(|(a, b)| a == b).count();
-            for count in &mut counts[common..val_row_pos] {
+            let levels = if opts.report_layout == ReportLayout::Compact { spec.rows.len() - 1 } else { val_row_pos };
+            let common = previous.iter().zip(row).take(levels).take_while(|(a, b)| a == b).count();
+            for count in &mut counts[common..levels] {
                 *count += 1;
             }
             previous = row;
@@ -13166,6 +13220,21 @@ fn try_compute_table_with_preagg(
                         let mut line = vec![Value::Empty; total_cols];
                         if compact {
                             let leaf_d = rp.len() - 1;
+                            // With Σ before a parent, that parent starts afresh for
+                            // each measure. Count the same prefixes in preflight.
+                            for depth in val_row_pos..leaf_d {
+                                if prev_inner.starts_with(&rp[..=depth]) { continue; }
+                                let mut heading = vec![Value::Empty; total_cols];
+                                heading[0] = cached_row_label(depth, &rp[depth]);
+                                rows.push(heading);
+                                row_kinds_data.push(PivotRowKind::GroupHeader(depth));
+                                row_indents_data.push(compact_indent(depth + 1));
+                                row_paths_data.push(Some(rp[..=depth].to_vec()));
+                                row_value_idx_data.push(None);
+                                row_subtotal_agg_data.push(None);
+                                if need_true_row_totals { true_row_totals.push(Vec::new()); }
+                                if need_true_parent_col { true_parent_col_totals.push(None); }
+                            }
                             line[0] = cached_row_label(leaf_d, &rp[leaf_d]);
                         } else {
                             for d in 0..val_row_pos {
@@ -13863,55 +13932,44 @@ fn try_compute_table_with_preagg(
     // 12. 计算每列数值统计（供 Sparkbar 与异常高亮使用；O(N) 一次求 min/max + select_nth 求 p90）
     let palette = pivot_style_palette(opts.style_name.as_deref(), opts.style_theme);
     let mut value_col_stats = Vec::new();
+    // Each detail contributes exactly once per column, even when measures
+    // alternate on rows. Release samples before advancing to the next column.
+    let mut samples = vec![Vec::<f64>::new(); if values_on_rows { total_val_count } else { 1 }];
     for gc in row_label_cols..total_cols {
-        let Some(vi) = col_value_idx.get(gc).copied().flatten() else {
-            continue;
-        };
-        let mut nums: Vec<f64> = Vec::with_capacity(grid.rows.len());
-        let mut min = f64::INFINITY;
-        let mut max = f64::NEG_INFINITY;
+        let col_vi = col_value_idx.get(gc).copied().flatten();
+        if !values_on_rows && col_vi.is_none() { continue; }
         for (ri, line) in grid.rows.iter().enumerate() {
-            if row_kinds_data.get(ri) != Some(&PivotRowKind::Detail) {
-                continue;
-            }
-            if let Some(Value::Number(n)) = line.get(gc)
+            if row_kinds_data.get(ri) == Some(&PivotRowKind::Detail)
+                && let Some(Value::Number(n)) = line.get(gc)
                 && n.is_finite()
             {
-                if nums.is_empty() {
-                    min = *n;
-                    max = *n;
-                } else {
-                    if n.total_cmp(&min).is_lt() {
-                        min = *n;
-                    }
-                    if n.total_cmp(&max).is_gt() {
-                        max = *n;
-                    }
+                let bucket = if values_on_rows { row_value_idx_data.get(ri).copied().flatten() } else { Some(0) };
+                if let Some(nums) = bucket.and_then(|i| samples.get_mut(i)) {
+                    nums.push(*n);
                 }
-                nums.push(*n);
             }
         }
-        if nums.is_empty() {
-            continue;
+        for (slot, nums) in samples.iter_mut().enumerate() {
+            if nums.is_empty() { continue; }
+            let vi = col_vi.unwrap_or(slot);
+            let (min, max) = nums.iter().fold((f64::INFINITY, f64::NEG_INFINITY),
+                |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let p90_idx = ((nums.len() as f64 * 0.90) as usize).min(nums.len() - 1);
+            let p90 = *nums.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b)).1;
+            let vext = opts.val_ext.get(vi);
+            value_col_stats.push(ValueColStats {
+                col: c0 + gc as u32,
+                value_idx: vi,
+                min,
+                max,
+                max_abs: min.abs().max(max.abs()),
+                p90,
+                data_bar: opts.show_data_bars || vext.is_some_and(|e| e.data_bar),
+                bar_color: vext.and_then(|e| e.bar_color).unwrap_or(palette.bar_color),
+                highlight_outliers: opts.highlight_outliers,
+            });
+            nums.clear();
         }
-        let max_abs = min.abs().max(max.abs());
-        let p90_idx = ((nums.len() as f64 * 0.90) as usize).min(nums.len() - 1);
-        let (_, p90_ref, _) = nums.select_nth_unstable_by(p90_idx, |a, b| a.total_cmp(b));
-        let p90 = *p90_ref;
-        let vext = opts.val_ext.get(vi);
-        let data_bar = opts.show_data_bars || vext.is_some_and(|e| e.data_bar);
-        let bar_color = vext.and_then(|e| e.bar_color).unwrap_or(palette.bar_color);
-        value_col_stats.push(ValueColStats {
-            col: c0 + gc as u32,
-            value_idx: vi,
-            min,
-            max,
-            max_abs,
-            p90,
-            data_bar,
-            bar_color,
-            highlight_outliers: opts.highlight_outliers,
-        });
     }
 
     meta.row_kinds.extend(row_kinds_data.iter().copied());

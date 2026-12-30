@@ -671,6 +671,12 @@ fn parse_pivot_table_xml(
         let item = p.unqualified_attr("item").and_then(|v| v.parse::<usize>().ok());
         Some((fld, item))
     }).collect::<Vec<_>>();
+    let missing = document.descendants().find(|n|
+        n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "missingMembers")));
+    let missing_bases: HashMap<usize, (usize, String)> = missing.into_iter().flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "base")))
+        .filter_map(|n| Some((n.attribute("measure")?.parse().ok()?,
+            (n.attribute("fld")?.parse().ok()?, text_attr(n, "key")?)))).collect();
     let mut data_fields = Vec::new();
     let table_x14 = x14_option(root, X14_TABLE, "pivotTableDefinition");
     let hide_values_row = on(table_x14.and_then(|n| n.unqualified_attr("hideValuesRow")));
@@ -717,7 +723,9 @@ fn parse_pivot_table_xml(
         })
         .flatten();
         let number_format = n.unqualified_attr("numFmtId").and_then(|v| v.parse().ok()).and_then(|id| styles.code(id));
-        data_fields.push((fld, agg, label, show_as, base, number_format));
+        let missing_base = n.unqualified_attr("baseItem").is_none()
+            .then(|| missing_bases.get(&data_fields.len())).flatten();
+        data_fields.push((fld, agg, label, show_as, base, number_format, missing_base));
     }
     let cache = load_cache(cache_id)?;
     let (_, c1, _, c2) = cache.source_rect;
@@ -931,87 +939,87 @@ fn parse_pivot_table_xml(
         .find(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "pageGroups")))
         .and_then(|n| serde_json::from_str::<Vec<(u32, (crate::pivot::GroupBy, Vec<String>))>>(n.text()?).ok())
         .into_iter().flatten()
+        .filter(|(field, _)| (*field as usize) < n_src_cols)
         .map(|(field, rule)| (c1 + field, rule))
         .collect();
+    type PageRules = Vec<(crate::pivot::GroupBy, Vec<String>)>;
+    let mut additional_page_groups: std::collections::BTreeMap<u32, PageRules> = document.descendants()
+        .find(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "pageIntersections")))
+        .and_then(|n| serde_json::from_str::<Vec<(u32, PageRules)>>(n.text()?).ok())
+        .into_iter().flatten().filter(|(field, _)| (*field as usize) < n_src_cols)
+        .map(|(field, rules)| (c1 + field, rules))
+        .collect();
+    let mut constrained = std::collections::HashSet::new();
     for (fi, item_opt) in page_fields {
-        // A filter on the year, quarter or month of a date selects the dates in those periods.
-        if fi >= n_src_cols
-            && let Some(group) = axis_group(fi)
-            && group.base < n_src_cols
-        {
-            let pf = pivot_fields.get(fi);
-            let labels: Vec<String> = match item_opt {
-                Some(item) => {
-                    let index = pf.and_then(|pf| pf.item_indices.get(item)).copied().flatten().unwrap_or(item);
-                    group.keys.get(index).cloned().unwrap_or_default()
-                }
-                None => match pf.filter(|pf| !pf.hidden_indices.is_empty()) {
-                    Some(pf) => group.keys.iter().enumerate().filter(|(i, _)| !pf.hidden_indices.contains(i))
-                        .flat_map(|(_, keys)| keys.iter().cloned()).collect(),
-                    None => Vec::new(),
-                },
-            };
-            let col = c1 + group.base as u32;
-            let mut keep: Vec<String> = Vec::new();
-            if !labels.is_empty()
-                && let Some((_, members, _)) = cache.fields.get(group.base)
-            {
-                keep = crate::formula::with_date_system(wb.date_system, || members.iter().filter(|key| {
-                    let value = crate::pivot::member_number(key).map_or_else(
-                        || crate::Value::text(crate::pivot::member_caption(key).as_ref()), crate::Value::Number);
-                    labels.contains(&crate::pivot::member_key(&value, &group.mode))
-                }).cloned().collect());
+        // Physical fields can carry an in-place fieldGroup. A physical date
+        // field without one still addresses individual days, even with a
+        // derived year or quarter field on the same column.
+        let group = cache.groups.get(&fi);
+        let base = group.map_or(fi, |g| g.base);
+        if base >= n_src_cols { continue; }
+        let col = c1 + base as u32;
+        let Some((_, members, _)) = cache.fields.get(base) else { continue };
+        let pf = pivot_fields.get(fi);
+        if pf.is_some_and(|pf| pf.page_multiple) { page_multiple.insert(col); }
+        let active = item_opt.is_some() || pf.is_some_and(|pf| !pf.hidden_indices.is_empty());
+        let filter = match filters.iter().position(|f| f.col == col) {
+            Some(i) => &mut filters[i],
+            None => {
+                filters.push(FilterField { col, keep: Vec::new() });
+                filters.last_mut()?
             }
-            if !keep.is_empty() {
+        };
+        if !active { continue; }
+        let sizes = group.map_or(members.len(), |g| g.keys.len());
+        let selected: Vec<usize> = match item_opt {
+            Some(item) => vec![pf.and_then(|pf| pf.item_indices.get(item)).copied().flatten().unwrap_or(item)],
+            None => {
+                let hidden: std::collections::HashSet<_> = pf?.hidden_indices.iter().copied().collect();
+                (0..sizes).filter(|i| !hidden.contains(i)).collect()
+            }
+        };
+        let first = constrained.insert(col);
+        let mut keep: Vec<String> = if let Some(group) = group {
+            let labels: Vec<String> = selected.iter().filter_map(|&i| group.keys.get(i))
+                .flatten().cloned().collect();
+            let selected_keys: std::collections::HashSet<_> = labels.iter().collect();
+            let matching = crate::formula::with_date_system(wb.date_system, || members.iter().filter(|key| {
+                let value = crate::pivot::member_number(key).map_or_else(
+                    || crate::Value::text(crate::pivot::member_caption(key).as_ref()), crate::Value::Number);
+                selected_keys.contains(&crate::pivot::member_key(&value, &group.mode))
+            }).cloned().collect());
+            if first {
                 page_groups.insert(col, (group.mode.clone(), labels));
                 page_multiple.insert(col);
+            } else if page_groups.contains_key(&col) {
+                additional_page_groups.entry(col).or_default().push((group.mode.clone(), labels));
             }
-            match filters.iter_mut().find(|f| f.col == col) {
-                // Two levels of one date: both have to match.
-                Some(filter) if !keep.is_empty() => {
-                    if filter.keep.is_empty() {
-                        filter.keep = keep;
-                    } else {
-                        filter.keep.retain(|key| keep.contains(key));
-                        page_groups.remove(&col);
-                    }
-                }
-                Some(_) => {}
-                None => filters.push(FilterField { col, keep }),
+            matching
+        } else {
+            selected.iter().filter_map(|&i| members.get(i).cloned()).collect()
+        };
+        if !first {
+            // A raw day selection has priority over period expansion. Two
+            // calendar levels remain independent to admit future matching dates.
+            if group.is_none() {
+                page_groups.remove(&col);
+                additional_page_groups.remove(&col);
             }
-            continue;
+            let previous: std::collections::HashSet<_> = filter.keep.iter().collect();
+            keep.retain(|key| previous.contains(key));
         }
-        if fi < n_src_cols {
-            if pivot_fields.get(fi).is_some_and(|pf| pf.page_multiple) { page_multiple.insert(c1 + fi as u32); }
-            let mut keep = Vec::new();
-            if let Some(item_idx) = item_opt
-                && let Some((_, shared, _)) = cache.fields.get(fi)
-            {
-                let shared_idx = pivot_fields
-                    .get(fi)
-                    .and_then(|pf| pf.item_indices.get(item_idx))
-                    .copied()
-                    .flatten()
-                    .unwrap_or(item_idx);
-                if let Some(val) = shared.get(shared_idx) {
-                    keep.push(val.clone());
-                }
-            } else if let Some(pf) = pivot_fields.get(fi)
-                && !pf.hidden_indices.is_empty()
-                && let Some((_, shared, _)) = cache.fields.get(fi)
-            {
-                let hid: std::collections::HashSet<usize> =
-                    pf.hidden_indices.iter().copied().collect();
-                for (idx, val) in shared.iter().enumerate() {
-                    if !hid.contains(&idx) {
-                        keep.push(val.clone());
-                    }
-                }
-            }
-            filters.push(FilterField {
-                col: c1 + fi as u32,
-                keep,
-            });
+        if keep.is_empty() { keep.push(crate::pivot_source::NO_MEMBER.into()); }
+        filter.keep = keep;
+    }
+    for node in missing.into_iter().flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((crate::pivot_parts2::REFRESH_POLICY_NS, "page")))
+    {
+        if let Some(fi) = node.attribute("fld").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < n_src_cols)
+            && let Some(f) = filters.iter_mut().find(|f| f.col == c1 + fi as u32)
+            && let Some(keep) = node.text().and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            && !keep.is_empty()
+        {
+            f.keep = keep;
         }
     }
 
@@ -1020,10 +1028,11 @@ fn parse_pivot_table_xml(
     let mut calc_fields = Vec::new();
     let mut used_captions = cache.fields.iter().filter(|(_, _, formula)| formula.is_some())
         .map(|(name, _, _)| name.to_lowercase()).collect();
-    for (fi, agg, label, show_as, base_opt, num_format) in data_fields {
+    for (fi, agg, label, show_as, base_opt, num_format, missing_base) in data_fields {
         if fi < n_src_cols {
             let base = base_opt.and_then(|(bf, bi)| {
                 let item = match bi {
+                    _ if missing_base.is_some_and(|(field, _)| *field == bf) => missing_base?.1.clone(),
                     1_048_828 => crate::pivot_multi::PREVIOUS_ITEM.to_owned(),
                     1_048_829 => crate::pivot_multi::NEXT_ITEM.to_owned(),
                     _ => {
@@ -1273,6 +1282,36 @@ fn parse_pivot_table_xml(
         if captured.tag_name().namespace() != Some(SML_NS_URI) {
             return None;
         }
+        // Normalize positional references to cache order. The writer maps these
+        // back to the newly emitted item order; explicit cacheIndex references
+        // and measure indices are already in their own coordinate systems.
+        let mut edits = Vec::new();
+        for area in captured.descendants().filter(|n| n.has_tag_name("pivotArea")
+            && !matches!(n.attribute("cacheIndex"), Some("1" | "true")))
+        {
+            for reference in area.descendants().filter(|n| n.has_tag_name("reference")) {
+                let Some(pf) = reference.attribute("field").and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|fi| pivot_fields.get(fi)) else { continue };
+                for x in reference.children().filter(|n| n.has_tag_name("x")) {
+                    let Some(index) = x.attribute("v").unwrap_or("0").parse::<usize>().ok() else { continue };
+                    if let Some(Some(cache_index)) = pf.item_indices.get(index)
+                        && *cache_index != index
+                    {
+                        if let Some(attr) = x.attribute_node("v") {
+                            edits.push((attr.range_value(), cache_index.to_string()));
+                        } else {
+                            let at = x.range().start + probe[x.range()].find([' ', '\t', '\r', '\n', '/', '>'])?;
+                            edits.push((at..at, format!(r#" v="{cache_index}""#)));
+                        }
+                    }
+                }
+            }
+        }
+        let offset = captured.range().start;
+        let mut candidate = candidate;
+        for (range, value) in edits.into_iter().rev() {
+            candidate.replace_range(range.start - offset..range.end - offset, &value);
+        }
         Some(candidate)
     };
     model.preserved_formats_xml = raw_direct_child("formats");
@@ -1383,6 +1422,7 @@ fn parse_pivot_table_xml(
         alt_desc,
         solve_order,
         page_groups,
+        additional_page_groups,
         source_fields: cache.fields.iter().take(n_src_cols).map(|(name, _, _)| name.clone()).collect(),
         slicer_filters,
         cell_style_overrides,
@@ -1432,9 +1472,7 @@ fn parse_pivot_table_xml(
         });
         // The stored grid is authoritative on open. If a new layout cannot
         // fit, use only the metadata in the original part below.
-        if computed.check_capacity().is_ok() {
-            model.last_meta = computed.meta;
-        }
+        model.last_meta = computed.restored_meta(&mut model, target_sh);
     }
 
     // 无论源表是否命中、缓存行数是否与现算一致，都以 OOXML `<location>` / `<rowItems>` / `<colItems>`
@@ -1778,6 +1816,9 @@ fn parse_pivot_table_xml(
     }
     Some(model)
 }
+
+#[cfg(test)]
+mod m4x17;
 
 #[cfg(test)]
 mod tests {

@@ -534,7 +534,7 @@ impl SheetApp {
     }
 
     pub(super) fn move_page_break(&mut self, horizontal: bool, old: u32, new: u32) {
-        if new == old || self.edit_blocked() {
+        if new == old || !self.finish_edit_for_selection_command() || self.edit_blocked() {
             return;
         }
         let si = self.sheet_idx;
@@ -1112,6 +1112,242 @@ mod window_and_object_review {
             }
             app.do_undo(false);
             assert_eq!(edges(&app), original);
+        }
+    }
+
+
+    fn draw_pages(app: &mut SheetApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::CursorIcon {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1900., 1800.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.draw_grid_pane(ui, ctx, false));
+        })
+        .platform_output
+        .cursor_icon
+    }
+
+    #[test]
+    fn m4x_1127_fill_handle_cursor_follows_the_painted_corner() {
+        let _env = crate::test_env::TestEnv::new("m4x-handle");
+        for percent in [50, 100, 150] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.doc.view.view_mode = 1;
+            let sh = app.wb.sheet_mut(0);
+            sh.page.print_area = Some((0, 0, 10, 4));
+            sh.page.scale = percent;
+            sh.cols.set(0, 80.);
+            sh.rows.set(0, 20.);
+            draw_pages(&mut app, &ctx, vec![]);
+            let g = &app.caches.page_geometry.as_ref().unwrap().2;
+            let p = egui::pos2(
+                app.interaction.last_pane.x + crate::HEAD_W + g.to_page_x(0.),
+                app.interaction.last_pane.y + crate::HEAD_H + g.to_page_y(0.),
+            ) + Vec2::new(80., 20.) * (percent as f32 / 100.);
+            draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+            let cursor = draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+            assert_eq!(cursor, egui::CursorIcon::Crosshair, "{percent} at {p:?}");
+        }
+    }
+
+    #[test]
+    fn m4x_1129_layout_gaps_neither_change_selection_nor_pick_formula_references() {
+        let _env = crate::test_env::TestEnv::new("m4x-gaps");
+        let ctx = egui::Context::default();
+        let mut app = SheetApp::new_with_context(&ctx, None);
+        app.doc.view.view_mode = 1;
+        let sh = app.wb.sheet_mut(0);
+        sh.page.print_area = Some((0, 0, 15, 7));
+        sh.page.row_breaks = vec![3];
+        sh.page.col_breaks = vec![4];
+        for c in 0..6 {
+            sh.cols.set(c, 80.);
+        }
+        sh.rows.set(0, 20.);
+        sh.set(0, 5, sheetcore::Cell { value: sheetcore::Value::Number(6.), formula: None });
+        app.sel_end = (0, 5);
+        draw_pages(&mut app, &ctx, vec![]);
+        let g = &app.caches.page_geometry.as_ref().unwrap().2;
+        let x = app.interaction.last_pane.x + crate::HEAD_W + crate::grid::PAGE_PAD;
+        let y = app.interaction.last_pane.y + crate::HEAD_H + crate::grid::PAGE_PAD;
+        let gaps = [
+            egui::pos2(x + g.paper_w + 12., y + g.mt + 30.),
+            egui::pos2(x + g.ml + 110., y + g.paper_h + 12.),
+        ];
+        let handle = egui::pos2(
+            app.interaction.last_pane.x + crate::HEAD_W + g.to_page_x(400.) + 80.,
+            app.interaction.last_pane.y + crate::HEAD_H + g.to_page_y(0.) + 20.,
+        );
+        let before = app.undo.depth();
+        draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(handle)]);
+        draw_pages(&mut app, &ctx, pointer(handle, true));
+        // egui recognizes click-and-drag only once the pointer crosses its drag threshold.
+        draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(handle - Vec2::new(15., 5.))]);
+        assert!(app.interaction.fill_drag.is_some(), "handle={handle:?}");
+        draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(gaps[0])]);
+        draw_pages(&mut app, &ctx, pointer(gaps[0], false));
+        assert!(app.interaction.fill_drag.is_none());
+        assert_eq!(app.sel_end, (0, 5));
+        assert_eq!(app.undo.depth(), before);
+        assert_eq!(app.wb.sheet(0).value(0, 5), sheetcore::Value::Number(6.));
+        let active = app.sel;
+        app.workspace.detached_canvas = true;
+        for p in gaps {
+            assert!(app.grid_cell_at_pos(p).is_none());
+            draw_pages(&mut app, &ctx, pointer(p, true));
+            draw_pages(&mut app, &ctx, pointer(p, false));
+            assert!(app.workspace.detached_pick.is_none());
+        }
+        app.workspace.detached_canvas = false;
+        for formula in [false, true] {
+            if formula {
+                app.begin_edit(Some("=".into()));
+                draw_pages(&mut app, &ctx, vec![]);
+            }
+            for p in gaps {
+                draw_pages(&mut app, &ctx, pointer(p, true));
+                draw_pages(&mut app, &ctx, pointer(p, false));
+                assert_eq!(app.sel, active);
+                if formula {
+                    assert_eq!(app.editing.as_ref().unwrap().buf, "=");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m4x_1128_normal_break_drag_replaces_the_original_across_density_and_zoom() {
+        let env = crate::test_env::TestEnv::new("m4x-density");
+        for density in 0..=2 {
+            for zoom in [0.75, 1., 1.25] {
+                let ctx = egui::Context::default();
+                let mut app = SheetApp::new_with_context(&ctx, None);
+                app.app.prefs.grid_density = density;
+                app.doc.view.zoom = zoom;
+                app.doc.view.show_pages = true;
+                let sh = app.wb.sheet_mut(0);
+                sh.page.print_area = Some((0, 0, 39, 5));
+                sh.page.row_breaks = vec![30];
+                draw_pages(&mut app, &ctx, vec![]);
+                let (_, rows) = app.view_axes();
+                let start = app.interaction.last_pane;
+                let pt = |r| egui::pos2(start.x + 155., start.y + crate::HEAD_H + rows.pos(r));
+                let new = pt(34) + Vec2::new(0., 3.);
+                draw_pages(&mut app, &ctx, pointer(pt(30), true));
+                draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(new)]);
+                draw_pages(&mut app, &ctx, pointer(new, false));
+                assert_eq!(app.wb.sheet(0).page.row_breaks, [34], "density={density}, zoom={zoom}");
+                let path = env.path(&format!("density-{density}-{zoom}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+                assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).page.row_breaks, [34]);
+                app.do_undo(false);
+                assert_eq!(app.wb.sheet(0).page.row_breaks, [30]);
+                for mode in [1, 2] {
+                    app.doc.view.view_mode = mode;
+                    draw_pages(&mut app, &ctx, vec![]);
+                    let geo = &app.caches.page_geometry.as_ref().unwrap().2;
+                    let (_, rows) = app.view_axes();
+                    assert!((geo.by[0] - rows.pos(30) * geo.scale).abs() < 0.01);
+                    assert!(geo.to_page_y(rows.pos(30)) > geo.to_page_y(rows.pos(29)) + rows.size(29) * geo.scale);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m4x_1640_filtered_break_drag_preserves_original_index_and_blocks_coincident_lines() {
+        let env = crate::test_env::TestEnv::new("m4x-hidden");
+        for collapsed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.doc.view.show_pages = true;
+            let sh = app.wb.sheet_mut(0);
+            sh.page.print_area = Some((0, 0, 110, 5));
+            let original = if collapsed { vec![20, 50] } else { vec![20] };
+            sh.page.row_breaks = original.clone();
+            sh.hidden_rows.insert_range(1, 96);
+            draw_pages(&mut app, &ctx, vec![]);
+            let (_, rows) = app.view_axes();
+            let start = app.interaction.last_pane;
+            let pt = |r| egui::pos2(start.x + 150., start.y + crate::HEAD_H + rows.pos(r));
+            let new = pt(101) + Vec2::new(0., 3.);
+            draw_pages(&mut app, &ctx, pointer(pt(20), true));
+            draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(new)]);
+            draw_pages(&mut app, &ctx, pointer(new, false));
+            app.wb.sheet_mut(0).hidden_rows.clear();
+            if collapsed {
+                assert_eq!(app.wb.sheet(0).page.row_breaks, original);
+            } else {
+                assert_eq!(app.wb.sheet(0).page.row_breaks, [101]);
+                let path = env.path("break.xlsx");
+                sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+                assert_eq!(sheetcore::xlsx::load(&path).unwrap().sheet(0).page.row_breaks, [101]);
+                app.do_undo(false);
+                assert_eq!(app.wb.sheet(0).page.row_breaks, original);
+            }
+        }
+    }
+
+    #[test]
+    fn m4x_1130_drag_across_one_and_a_quarter_columns_reopens_at_same_offset() {
+        use sheetcore::charts::{ChartPlacement, EMU_PER_PX as EMU};
+        let env = crate::test_env::TestEnv::new("m4x-chart-drag");
+        for percent in [50, 100, 150] {
+            let ctx = egui::Context::default();
+            let mut app = SheetApp::new_with_context(&ctx, None);
+            app.doc.view.view_mode = 1;
+            let sh = app.wb.sheet_mut(0);
+            for c in 0..=8 {
+                sh.cols.set(c, 80.);
+            }
+            sh.page.print_area = Some((0, 0, 12, 8));
+            sh.page.scale = percent;
+            let id = app
+                .insert_chart_in_memory(Chart {
+                    title: "Sales".into(),
+                    series: vec![Series {
+                        vals: vec![3., 8.],
+                        ..Default::default()
+                    }],
+                    anchor: (1, 1, 6, 3),
+                    placement: ChartPlacement::FreeSize {
+                        col_off: 0,
+                        row_off: 0,
+                        width_emu: 120 * EMU,
+                        height_emu: 96 * EMU,
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            app.set_canvas_focus(crate::app_state::CanvasFocus::Chart(id));
+            draw_pages(&mut app, &ctx, vec![]);
+            let chart = app.chart_studio.last_selected_chart_rect.unwrap();
+            let scale = percent as f32 / 100.;
+            assert!((chart.width() - 120. * scale).abs() < 0.1, "{percent} {chart:?}");
+            let p = chart.center();
+            let q = p + Vec2::new(100. * scale, 0.);
+            draw_pages(&mut app, &ctx, pointer(p, true));
+            draw_pages(&mut app, &ctx, vec![egui::Event::PointerMoved(q)]);
+            draw_pages(&mut app, &ctx, pointer(q, false));
+            app.doc.view.view_mode = 0;
+            draw_pages(&mut app, &ctx, vec![]);
+            let path = env.path(&format!("chart-{percent}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &app.wb).unwrap();
+            let disk = sheetcore::xlsx::load(&path).unwrap();
+            for sh in [app.wb.sheet(0), disk.sheet(0)] {
+                let ch = &sh.charts[0];
+                assert_eq!(ch.anchor.1, 2, "{percent} {:?}", ch.anchor);
+                let ChartPlacement::FreeSize { col_off, width_emu, .. } = ch.placement else {
+                    panic!()
+                };
+                assert!(
+                    (col_off - 20 * EMU).abs() < 10 && width_emu == 120 * EMU,
+                    "{percent} {col_off} {width_emu}"
+                );
+            }
         }
     }
 

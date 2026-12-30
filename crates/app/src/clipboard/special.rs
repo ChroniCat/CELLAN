@@ -45,7 +45,23 @@ impl SheetApp {
     }
 
     /// 执行选择性粘贴：内部剪贴板优先，其次系统剪贴板（富格式 XMLSS/HTML 优先于纯文本）
+    fn paste_special_ready(&mut self) -> bool {
+        if !self.finish_edit_for_selection_command() {
+            return false;
+        }
+        let reads_values = TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind)
+            .is_some_and(|op| {
+                let policy = CellTransferPolicy::for_op(op);
+                policy.evaluates_formulas_to_values()
+                    || (self.dialogs.cell_sheet.ps_op != 0 && policy.writes_cells())
+            });
+        !reads_values || self.clipboard_values_ready()
+    }
+
     pub(crate) fn paste_special_apply(&mut self, ctx: &egui::Context) {
+        if !self.paste_special_ready() {
+            return;
+        }
         let seq_now = super::current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
             || (!self.eager_paste_needs_external_data()
@@ -205,6 +221,9 @@ impl SheetApp {
         ext_rich: Option<office_clipboard::RichClipboard>,
         allow_os_rich: bool,
     ) {
+        if !self.paste_special_ready() {
+            return;
+        }
         let pre_parsed_tsv = super::BackgroundPaste::take_ready_tsv(&mut self.clipboard.bg_paste)
             .map(|(table, _)| table);
         let force_external = super::BackgroundPaste::take_force_external(&mut self.clipboard.bg_paste);

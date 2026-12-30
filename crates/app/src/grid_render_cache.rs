@@ -169,7 +169,7 @@ const FONT_SCAN_LRU_CAP: usize = 32;
 
 pub(super) struct PageBreaks {
     source: Option<(u64, Option<(u32, u32, u32, u32)>, [u64; 5], PageSetup)>,
-    lines: Arc<(Vec<f32>, Vec<f32>)>,
+    lines: Arc<BreakLines>,
     /// Bounded cross-tab LRU of scanned `(doc_uid, styles_len)` pairs so switching back to an
     /// already-scanned tab skips re-iterating `wb.styles.font_names()` while still rescanning
     /// immediately whenever `styles.len()` grows or caches are explicitly invalidated.
@@ -193,6 +193,8 @@ pub(super) struct PageBreaks {
     pub(crate) compare_cf_gen: u64,
     pub(crate) compare_cf_cache: Option<CfViewportCache>,
 }
+
+type BreakLines = (Vec<sheetcore::page::PageBreak>, Vec<sheetcore::page::PageBreak>);
 
 impl Default for PageBreaks {
     fn default() -> Self {
@@ -320,7 +322,7 @@ impl PageBreaks {
             crate::recalc_sched::dispose_large_value(old_cache);
         }
     }
-    pub fn get(&mut self, sheet: &Sheet) -> Arc<(Vec<f32>, Vec<f32>)> {
+    pub fn get(&mut self, sheet: &Sheet) -> Arc<BreakLines> {
         // Large explicit print areas are clamped to used bounds by page_breaks.
         let area = sheet.used_bounds();
         let axes = [
@@ -333,7 +335,7 @@ impl PageBreaks {
         if self.source.as_ref().is_none_or(|(id, old_area, old_axes, setup)| {
             *id != sheet.identity || *old_area != area || *old_axes != axes || setup != &sheet.page
         }) {
-            self.lines = Arc::new(sheetcore::page::page_breaks(sheet));
+            self.lines = Arc::new(sheetcore::page::page_break_records(sheet));
             self.source = Some((sheet.identity, area, axes, sheet.page.clone()));
         }
         self.lines.clone()
@@ -4519,7 +4521,8 @@ mod tests {
         sheet.set(999, 1, number(2.0));
         let extended = pages.get(&sheet);
         assert!(!Arc::ptr_eq(&first, &extended));
-        assert_eq!(*extended, sheetcore::page::page_breaks(&sheet));
+        assert_eq!(*extended, sheetcore::page::page_break_records(&sheet));
+        assert_eq!(extended.1.iter().map(|b| b.offset).collect::<Vec<_>>(), sheetcore::page::page_breaks(&sheet).1);
         sheet.rows.set(8, 56.0);
         assert!(!Arc::ptr_eq(&extended, &pages.get(&sheet)));
     }

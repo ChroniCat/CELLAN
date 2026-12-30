@@ -534,3 +534,7 @@ fn v217_links_broken_before_sharing_keep_room_limits() {
     assert_eq!(link_texts(&host.wb), broken);
     host.leave_session();
 }
+
+#[cfg(test)]
+#[path = "m4x_11_atomic.rs"]
+mod m4x_11;

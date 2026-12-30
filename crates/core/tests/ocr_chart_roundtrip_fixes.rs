@@ -971,6 +971,7 @@ fn h11_pivot_chart_native_metadata_sync_order_multilvl_and_collab_fidelity() {
     assert_eq!(round.cats, vec!["East Apple", "East Pear"]);
     assert!(round.vals[0].is_nan() && round.vals[1] == 42.0);
     let patch = PortableChartLinkPatch {
+        hidden_categories: None,
         sheet: 0,
         chart_part: String::new(),
         chart_index: 0,

@@ -633,6 +633,21 @@ impl PortableNewSheet {
         if !sh.foreign_anchors.is_empty() {
             out.push("外部绘图对象");
         }
+        if !sh.hidden_rows_user.is_empty() || !sh.hidden_cols.is_empty() {
+            out.push("手动隐藏的行列");
+        }
+        if !sh.row_styles.is_empty() || !sh.col_styles.is_empty() {
+            out.push("行列默认格式");
+        }
+        if sh.has_active_in_place_advanced_filter() {
+            out.push("原地高级筛选");
+        }
+        if !sh.arrays.is_empty() {
+            out.push("传统数组公式");
+        }
+        if sh.rows.len() > 100_000 {
+            out.push("超过十万行的自定义行高");
+        }
         out
     }
 
@@ -1009,6 +1024,7 @@ impl PortableNewSheet {
         }
         if let Some(flt) = &self.filter {
             sh.filter = Some(flt.to_filter());
+            sh.hidden_rows = sh.filtered_rows(&wb.styles, wb.date_system);
             sh.filter_dirty = true;
         }
         if let Some(tc) = self.tab_color {
@@ -1413,6 +1429,9 @@ impl SheetTabPatch {
         sheet: &Sheet,
         index: usize,
     ) -> Option<Self> {
+        if !PortableNewSheet::unmodeled_collab_objects(sheet).is_empty() {
+            return None;
+        }
         let portable = PortableNewSheet::from_sheet(src_wb, sheet);
         Self::prepare_insert_portable(dst_wb,portable,index)
     }
@@ -1424,6 +1443,9 @@ impl SheetTabPatch {
         index: usize,
         ids: HashSet<String>,
     ) -> Option<Self> {
+        if !PortableNewSheet::unmodeled_collab_objects(sheet).is_empty() {
+            return None;
+        }
         let portable = PortableNewSheet::capture_with_images(&src_wb.styles,&src_wb.cell_images,sheet,ids);
         Self::prepare_insert_portable(dst_wb,portable,index)
     }
@@ -2783,6 +2805,10 @@ impl RoomTxPatch {
                 .any(|op| matches!(op, SheetTabOp::Insert { sheet, .. } if sheet.page.is_some())),
             _ => false,
         }
+    }
+
+    pub fn needs_conditional_axis_styles(&self) -> bool {
+        matches!(self, Self::ConditionalPaste(p) if p.sheets.iter().any(|s| s.clears_axis_styles()))
     }
 
     pub fn needs_atomic_xlinks(&self) -> bool {

@@ -504,6 +504,8 @@ pub struct MoveReferences {
     cut_vm: Vec<(u64, (u32, u32), Option<u32>, Option<u32>)>,
     cut_assets: crate::transfer::NativeAssets,
     table: Option<(u64, crate::table::Table, crate::table::Table, bool)>,
+    /// Visibility already present when the table grew (including overlapping advanced rows).
+    table_prior_visibility: Option<crate::layout::HiddenIndices>,
     table_calc_cols: Vec<(u64, String, String, String, String)>,
     pasted_cf: Vec<(u64, crate::cf::CfSheet, crate::cf::CfSheet)>,
     pasted_dv: Vec<PastedValidation>,
@@ -1018,6 +1020,10 @@ impl MoveReferences {
         sh.bump_display_style_revision();
     }
 
+    pub fn record_table_prior_visibility(&mut self, prior: Option<crate::layout::HiddenIndices>) {
+        self.table_prior_visibility = prior;
+    }
+
     pub fn record_table(&mut self, sheet: u64, before: crate::table::Table, after: crate::table::Table, resize_filter: bool) {
         self.table = Some((sheet, before, after, resize_filter));
     }
@@ -1327,8 +1333,12 @@ impl MoveReferences {
                     }
                 };
                 if needs_filter_rebuild {
-                    let hidden = wb.filtered_rows_for_sheet(si);
-                    wb.sheets[si].hidden_rows = hidden;
+                    if wb.sheets[si].has_active_in_place_advanced_filter() {
+                        let prior = self.table_prior_visibility.clone().unwrap_or_else(|| wb.sheets[si].hidden_rows.clone());
+                        wb.merge_table_filter_rows(si, &prior);
+                    } else {
+                        wb.sheets[si].hidden_rows = wb.filtered_rows_for_sheet(si);
+                    }
                 }
             }
         }
