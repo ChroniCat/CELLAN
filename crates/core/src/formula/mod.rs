@@ -12814,6 +12814,9 @@ impl<'a> Calc<'a> {
             }
             return None;
         }
+        if id == FuncId::Average && !sum.finish().is_finite() {
+            return None;
+        }
         self.range_reads += reads;
         Some(Self::finish_streamed_agg(
             id,
@@ -12973,6 +12976,9 @@ impl<'a> Calc<'a> {
             }
         }
         if !saw_large_range {
+            return None;
+        }
+        if id == FuncId::Average && !sum.finish().is_finite() {
             return None;
         }
         self.range_reads += reads;

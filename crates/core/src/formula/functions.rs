@@ -3279,61 +3279,71 @@ pub(super) fn call_by_id_in(
 
         // ---------------- 统计
         FuncId::Average => r(|| {
-            let mut sum = super::ExcelSum::default();
-            let mut n = 0usize;
-            for a in args {
-                match a {
-                    Arg::Range { values, .. } => {
-                        for v in values.iter() {
-                            match v {
-                                FValue::Number(x) => {
-                                    sum.push(*x);
-                                    n += 1;
+            let visit = |add: &mut dyn FnMut(f64)| -> Result<(), ErrKind> {
+                for a in args {
+                    match a {
+                        Arg::Range { values, .. } => {
+                            for v in values.iter() {
+                                match v {
+                                    FValue::Number(x) => {
+                                        add(*x);
+                                    }
+                                    FValue::Error(e) => return Err(*e),
+                                    _ => {}
                                 }
-                                FValue::Error(e) => return Err(*e),
-                                _ => {}
                             }
                         }
-                    }
-                    Arg::Val(FValue::Array(arr)) => {
-                        for v in arr.data.iter() {
-                            match v {
-                                FValue::Number(x) => {
-                                    sum.push(*x);
-                                    n += 1;
+                        Arg::Val(FValue::Array(arr)) => {
+                            for v in arr.data.iter() {
+                                match v {
+                                    FValue::Number(x) => {
+                                        add(*x);
+                                    }
+                                    FValue::Error(e) => return Err(*e),
+                                    _ => {}
                                 }
-                                FValue::Error(e) => return Err(*e),
-                                _ => {}
                             }
                         }
+                        Arg::Val(v) => match v {
+                            FValue::Number(x) => {
+                                add(*x);
+                            }
+                            FValue::Bool(b) => {
+                                add(f64::from(*b));
+                            }
+                            FValue::Text(_) => {
+                                add(v.to_number()?);
+                            }
+                            FValue::Empty => {
+                                add(0.0);
+                            }
+                            FValue::Error(e) => return Err(*e),
+                            FValue::Lambda(_) => return Err(ErrKind::Value),
+                            FValue::Array(_) => unreachable!(),
+                        },
                     }
-                    Arg::Val(v) => match v {
-                        FValue::Number(x) => {
-                            sum.push(*x);
-                            n += 1;
-                        }
-                        FValue::Bool(b) => {
-                            sum.push(f64::from(*b));
-                            n += 1;
-                        }
-                        FValue::Text(_) => {
-                            sum.push(v.to_number()?);
-                            n += 1;
-                        }
-                        FValue::Empty => {
-                            sum.push(0.0);
-                            n += 1;
-                        }
-                        FValue::Error(e) => return Err(*e),
-                        FValue::Lambda(_) => return Err(ErrKind::Value),
-                        FValue::Array(_) => unreachable!(),
-                    },
                 }
-            }
+                Ok(())
+            };
+            let mut sum = super::ExcelSum::default();
+            let mut n = 0u64;
+            visit(&mut |v| {
+                sum.push(v);
+                n += 1;
+            })?;
             if n == 0 {
                 return Err(ErrKind::Div0);
             }
-            Ok(FValue::number(sum.finish() / n as f64))
+            let total = sum.finish();
+            let mean = if total.is_finite() {
+                total / n as f64
+            } else {
+                // Revisit the already evaluated arguments only on overflow.
+                let mut wide = crate::numeric_total::NumericTotal::new();
+                visit(&mut |v| wide.push(v))?;
+                wide.mean(n)
+            };
+            Ok(FValue::number(mean))
         }),
         FuncId::AverageA => r(|| {
             let mut sum = super::ExcelSum::default();
