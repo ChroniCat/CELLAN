@@ -777,6 +777,8 @@ pub struct Overlay {
     pub italic: bool,
     /// 条件格式里指定的字体名（dxf 的 <font>）
     pub font: Option<std::sync::Arc<str>>,
+    /// Index the existing differential format; do not copy a format string per cell.
+    pub number_dxf: Option<usize>,
     /// 数据条：比例 0..1 与颜色（保持向后兼容）
     pub bar: Option<(f32, [u8; 3])>,
     /// 增强数据条：支持正负双向、零轴与隐藏数值
@@ -788,12 +790,17 @@ pub struct Overlay {
 }
 
 impl Overlay {
+    pub fn number_format<'a>(&self, cf: &'a CfSheet) -> Option<&'a str> {
+        cf.dxfs.get(self.number_dxf?)?.num_fmt.as_deref()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.fill.is_none()
             && self.color.is_none()
             && !self.bold
             && !self.italic
             && self.font.is_none()
+            && self.number_dxf.is_none()
             && self.bar.is_none()
             && self.bar_ext.is_none()
             && self.icon.is_none()
@@ -877,8 +884,15 @@ fn canonical_num_bits(n: f64) -> Option<u64> {
         None
     } else if n == 0.0 {
         Some(0u64)
-    } else {
+    } else if n.fract() == 0.0 && n.abs() < 1e15 {
         Some(n.to_bits())
+    } else {
+        // The uncached matcher uses the 15-digit display key. Preserve a
+        // compact numeric key for dense pages with exactly the same rounding.
+        let canonical = crate::model::with_formatted_number(n, |s| {
+            s.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(n)
+        });
+        Some(canonical.to_bits())
     }
 }
 
@@ -2605,6 +2619,15 @@ fn text_matches_op(op: TextOp, hay: &str, needle: &str) -> bool {
     if op == TextOp::NotContains { !matched } else { matched }
 }
 
+fn between_cmp(
+    op: CfOp,
+    a: Option<std::cmp::Ordering>,
+    b: Option<std::cmp::Ordering>,
+) -> bool {
+    let inside = matches!((a, b), (Some(x), Some(y)) if x.is_eq() || y.is_eq() || x != y);
+    inside == (op == CfOp::Between)
+}
+
 fn test_op_val(op: CfOp, v: &Value, a: &Value, b: Option<&Value>) -> bool {
     let cmp = |lhs: &Value, rhs: &Value| -> Option<std::cmp::Ordering> {
         match (lhs, rhs) {
@@ -2621,15 +2644,9 @@ fn test_op_val(op: CfOp, v: &Value, a: &Value, b: Option<&Value>) -> bool {
         CfOp::NotEqual => matches!(cmp(v, a), Some(o) if o != std::cmp::Ordering::Equal),
         CfOp::GreaterEq => matches!(cmp(v, a), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
         CfOp::Greater => matches!(cmp(v, a), Some(std::cmp::Ordering::Greater)),
-        CfOp::Between => {
+        CfOp::Between | CfOp::NotBetween => {
             let Some(b) = b else { return false };
-            matches!(cmp(v, a), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
-                && matches!(cmp(v, b), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal))
-        }
-        CfOp::NotBetween => {
-            let Some(b) = b else { return false };
-            !(matches!(cmp(v, a), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal))
-                && matches!(cmp(v, b), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)))
+            between_cmp(op, cmp(v, a), cmp(v, b))
         }
     }
 }
@@ -2693,25 +2710,9 @@ fn test_op_lit(op: CfOp, v: &Value, a: LitVal<'_>, b: Option<LitVal<'_>>) -> boo
             Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
         ),
         CfOp::Greater => matches!(cmp_value_lit(v, a), Some(std::cmp::Ordering::Greater)),
-        CfOp::Between => {
+        CfOp::Between | CfOp::NotBetween => {
             let Some(b) = b else { return false };
-            matches!(
-                cmp_value_lit(v, a),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ) && matches!(
-                cmp_value_lit(v, b),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            )
-        }
-        CfOp::NotBetween => {
-            let Some(b) = b else { return false };
-            !(matches!(
-                cmp_value_lit(v, a),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ) && matches!(
-                cmp_value_lit(v, b),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ))
+            between_cmp(op, cmp_value_lit(v, a), cmp_value_lit(v, b))
         }
     }
 }
@@ -3221,11 +3222,11 @@ impl<'a> RowRules<'a> {
                     }
                 }
                 CfKind::Text { contains, dxf } => {
-                    if let Value::Text(t) = raw {
-                        if text_matches_op(TextOp::Contains, t, contains) {
-                            apply_dxf(cf, *dxf, &mut out);
-                            hit = true;
-                        }
+                    if !matches!(raw, Value::Empty)
+                        && raw.with_display_str(|s| text_matches_op(TextOp::Contains, s, contains))
+                    {
+                        apply_dxf(cf, *dxf, &mut out);
+                        hit = true;
                     }
                 }
                 CfKind::TextMatch { op, text, dxf } => {
@@ -3273,7 +3274,7 @@ impl<'a> RowRules<'a> {
                     let matched = if has_stats {
                         match raw {
                             Value::Empty => false,
-                            Value::Number(v) if canonical_num_bits(*v).is_some() => {
+                            Value::Number(v) if v.is_finite() => {
                                 let bits = canonical_num_bits(*v).unwrap();
                                 let mut n = stats
                                     .dup_num_counts
@@ -3461,6 +3462,7 @@ impl<'a> RowRules<'a> {
                     }
                 }
                 CfKind::IconSet { set, reverse, thresholds, show_value } => {
+                    if out.icon.is_some() { continue; }
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
                         let (min, max) = (*min, *max);
                         if let Some((style, levels)) = IconMark::from_set(set) {
@@ -3497,6 +3499,7 @@ impl<'a> RowRules<'a> {
                     }
                 }
                 CfKind::Bar { color, neg_color, min: lo, max: hi, show_value } => {
+                    if out.bar.is_some() { continue; }
                     if let (Value::Number(v), Some((min, max))) = (&raw, stats.ranges.get(&bi)) {
                         let sorted = stats.sorted.get(&bi).map_or(&[][..], |v| v.as_slice());
                         let a = resolve_cfvo_with_eval(
@@ -3523,7 +3526,7 @@ impl<'a> RowRules<'a> {
                             sheet,
                             &mut eval_val,
                         );
-                        let neg_col = neg_color.unwrap_or([220, 53, 69]);
+                        let neg_col = neg_color.unwrap_or(*color);
                         if a < 0.0 && b > 0.0 {
                             // 跨零双向数据条：零轴位于 |a| / (b - a)，正值向右、负值向左
                             let span = (b - a).max(f64::MIN_POSITIVE);
@@ -3603,6 +3606,9 @@ fn apply_dxf(cf: &CfSheet, idx: usize, out: &mut Overlay) {
             if out.border.is_none() {
                 out.border = Some(b.clone());
             }
+        }
+        if out.number_dxf.is_none() && d.num_fmt.is_some() {
+            out.number_dxf = Some(idx);
         }
         out.bold |= d.bold;
         out.italic |= d.italic;
@@ -4055,6 +4061,9 @@ pub(crate) fn parse_cf_blocks_with_palettes(
     theme_palette: &[[u8; 3]],
     indexed: &[[u8; 3]; 64],
 ) -> Vec<CfBlock> {
+    let colors = crate::patch::cf_bars::read_colors(xml, theme_palette, indexed);
+    let mut reading_id = false;
+    let mut bar_negative = None;
     let mut out: Vec<CfBlock> = Vec::new();
     let mut r = Reader::from_str(xml);
     // 当前块、当前规则的临时状态
@@ -4081,6 +4090,7 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                 let name = name.as_ref();
                 let local = xml_local_name(name);
                 if ext_depth > 0 {
+                    if local == "id" && depth_rule > 0 { reading_id = true; }
                     ext_depth += 1;
                     continue;
                 }
@@ -4110,6 +4120,7 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                     scale_colors.clear();
                     cfvo.clear();
                     bar_color = None;
+                    bar_negative = None;
                     bar_show_value = true;
                     last_color = None;
                     icon_set_name.clear();
@@ -4255,13 +4266,17 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                 }
             }
             Ok(Event::Text(t)) => {
-                if ext_depth == 0 && depth_rule > 0 {
+                if reading_id {
+                    let guid: &str = &t;
+                    bar_negative = colors.get(&guid.trim().to_ascii_uppercase()).copied();
+                } else if ext_depth == 0 && depth_rule > 0 {
                     let raw: &str = &t;
                     text_buf.push_str(&quick_xml::escape::unescape(raw).unwrap_or_else(|_| raw.into()));
                 }
             }
             Ok(Event::End(e)) => {
                 if ext_depth > 0 {
+                    reading_id = false;
                     ext_depth -= 1;
                     continue;
                 }
@@ -4281,6 +4296,11 @@ pub(crate) fn parse_cf_blocks_with_palettes(
                 } else if is_sml_tag(name, "cfRule") {
                     if let (Some((_, attrs)), Some(block)) = (cur_rule.take(), cur_block.as_mut()) {
                         if let Some(mut kind) = build_rule(&attrs, &formulas, &cfvo, &last_color, bar_color, bar_show_value, &icon_set_name, icon_reverse, icon_show) {
+                            if let CfKind::Bar { neg_color, .. } = &mut kind
+                                && let Some(color) = bar_negative
+                            {
+                                *neg_color = color;
+                            }
                             if let CfKind::Scale { points } = &mut kind {
                                 if points.is_empty() {
                                     *points = cfvo

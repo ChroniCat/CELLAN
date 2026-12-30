@@ -23,5 +23,6 @@ fn sample(name: &str, path: &std::path::Path) {
     }
 }
 
+mod conditions;
 mod semantics;
 mod styles;

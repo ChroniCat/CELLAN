@@ -200,6 +200,7 @@ pub(crate) fn view_with_merge(
             .filter(|runs| !runs.is_empty())
             .cloned()
     };
+    let format = overlay.and_then(|o| o.number_format(&sheet.cf)).unwrap_or(&st.format);
     let hide_val = overlay.is_some_and(|ov| {
         ov.icon.as_ref().is_some_and(|m| !m.show_value)
             || ov.bar_ext.is_some_and(|b| !b.show_value)
@@ -213,16 +214,16 @@ pub(crate) fn view_with_merge(
         } else {
             runs.iter().map(|x| x.text.as_str()).collect::<String>()
         };
-        let fc = crate::style::format_color(value, &st.format);
+        let fc = crate::style::format_color(value, format);
         (t, fc, None)
     } else if matches!(value, Value::Empty) {
-        let fc = crate::style::format_color(value, &st.format);
+        let fc = crate::style::format_color(value, format);
         (String::new(), fc, None)
     } else {
         let (mut t, fc, acc) = crate::style::format_display_parts(
             wb.date_system,
             value,
-            &st.format,
+            format,
             cap,
             !hide_val,
         );

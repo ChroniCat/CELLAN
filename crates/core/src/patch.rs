@@ -542,6 +542,8 @@ fn range_sqref(r: &(u32, u32, u32, u32)) -> String {
     )
 }
 
+pub(crate) mod cf_bars;
+
 fn cfvo_xml(c: &crate::cf::Cfvo, formula_names: &crate::FormulaNames) -> String {
     use crate::cf::CfvoKind;
     let mut xml = match c.kind {
@@ -757,9 +759,10 @@ pub(crate) fn cf_blocks_xml_with_tables(blocks: &[crate::cf::CfBlock], formula_n
                     }
                     out.push_str("</iconSet></cfRule>");
                 }
-                CfKind::Bar { color, neg_color: _, min, max, show_value } => {
+                CfKind::Bar { color, neg_color, min, max, show_value } => {
+                    let negative = cf_bars::color_tag(*neg_color);
                     let sv = if *show_value { "" } else { " showValue=\"0\"" };
-                    out.push_str(&format!("<cfRule type=\"dataBar\" priority=\"{prio}\"{stop}><dataBar{sv}>"));
+                    out.push_str(&format!("<cfRule type=\"dataBar\" priority=\"{prio}\"{stop}><dataBar{sv}{negative}>"));
                     out.push_str(&cfvo_xml(min, formula_names));
                     out.push_str(&cfvo_xml(max, formula_names));
                     out.push_str(&format!("<color rgb=\"FF{:02X}{:02X}{:02X}\"/>", color[0], color[1], color[2]));
@@ -781,27 +784,33 @@ pub fn strip_cf(xml: &str) -> String {
 /// 把条件格式块插到 worksheet 里正确的位置（mergeCells 之后、dataValidations 之前），支持 `<x:worksheet>` 等命名空间前缀；
 /// 同时保留原有 `<cfRule><extLst><ext><x14:id>` GUID 关联并同步根 `<extLst>` 内配对的 `<x14:conditionalFormatting>` `<xm:sqref>`。
 pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
+    try_insert_cf(xml, blocks_xml).unwrap_or_else(|_| xml.to_owned())
+}
+
+pub(crate) fn try_insert_cf(xml: &str, blocks_xml: &str) -> Result<String> {
     let pfx = worksheet_root_prefix(xml);
     let old_links = extract_main_cf_id_links(xml, pfx);
     let stripped = strip_cf(xml);
     if blocks_xml.is_empty() {
         if old_links.is_empty() {
-            return stripped;
+            return Ok(stripped);
         }
         let removed: std::collections::HashSet<String> = old_links
             .into_iter()
             .map(|l| l.guid.to_ascii_uppercase())
             .collect();
-        return sync_paired_x14_cf_guids(&stripped, &HashMap::new(), &removed);
+        return Ok(sync_paired_x14_cf_guids(&stripped, &HashMap::new(), &removed));
     }
-    let mut blocks_out = apply_xml_prefix(blocks_xml, pfx);
+    let (fragment, mut bars) = cf_bars::collect(blocks_xml)?;
+    let mut blocks_out = apply_xml_prefix(&fragment, pfx);
     let mut matched_sqrefs: HashMap<String, String> = HashMap::new();
     let mut removed_guids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if !old_links.is_empty() {
+    if !old_links.is_empty() || !bars.is_empty() {
         blocks_out = reattach_cf_id_links(
             &blocks_out,
             pfx,
             &old_links,
+            &mut bars,
             &mut matched_sqrefs,
             &mut removed_guids,
         );
@@ -837,7 +846,10 @@ pub fn insert_cf(xml: &str, blocks_xml: &str) -> String {
     if !matched_sqrefs.is_empty() || !removed_guids.is_empty() {
         out = sync_paired_x14_cf_guids(&out, &matched_sqrefs, &removed_guids);
     }
-    out
+    if !bars.is_empty() {
+        return cf_bars::merge(&out, bars);
+    }
+    Ok(out)
 }
 
 /// Keep the old XML verbatim, including any formatting we do not model.
@@ -3063,6 +3075,7 @@ pub(crate) fn try_upsert_root_ext(
 #[derive(Clone, Debug)]
 struct MainCfIdLink {
     rule_type: String,
+    bar_rgb: Option<String>,
     priority: Option<u32>,
     dxf_id: Option<u32>,
     ordinal: usize,
@@ -3088,6 +3101,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
     let mut in_id = false;
     let mut id_buf = String::new();
     let mut cur_guid: Option<String> = None;
+    let mut bar_rgb = None;
 
     loop {
         let at = offset + reader.buffer_position() as usize;
@@ -3096,6 +3110,12 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
             Ok(ev) => ev,
         };
         let after = offset + reader.buffer_position() as usize;
+        if let Event::Start(e) | Event::Empty(e) = &ev
+            && depth == 4 && cur_rule.is_some() && e.local_name().as_ref() == "color"
+        {
+            bar_rgb = e.attributes().flatten().find(|a| a.key.as_ref() == "rgb")
+                .map(|a| a.value.to_ascii_uppercase());
+        }
         match ev {
             Event::Start(e) => {
                 let local = e.local_name();
@@ -3119,6 +3139,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
                             _ => {}
                         }
                     }
+                    bar_rgb = None;
                     cur_rule = Some((rtype, prio, dxf, ordinal));
                     ordinal += 1;
                     extlst_start = None;
@@ -3162,6 +3183,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
                     {
                         out.push(MainCfIdLink {
                             rule_type: rtype.clone(),
+                            bar_rgb: bar_rgb.take(),
                             priority: *prio,
                             dxf_id: *dxf,
                             ordinal: *ord,
@@ -3192,6 +3214,7 @@ fn reattach_cf_id_links(
     blocks_out: &str,
     pfx: &str,
     old_links: &[MainCfIdLink],
+    bars: &mut std::collections::BTreeMap<usize, cf_bars::Bar>,
     matched_sqrefs: &mut HashMap<String, String>,
     removed_guids: &mut std::collections::HashSet<String>,
 ) -> String {
@@ -3291,47 +3314,50 @@ fn reattach_cf_id_links(
 
     let mut used_slots = vec![false; slots.len()];
     let mut insertions: Vec<(usize, bool, String)> = Vec::new();
-    for link in old_links {
-        let pick = slots
-            .iter()
-            .enumerate()
-            .find(|(i, s)| {
-                !used_slots[*i]
-                    && s.rule_type == link.rule_type
-                    && s.priority == link.priority
-                    && s.dxf_id == link.dxf_id
-            })
-            .or_else(|| {
-                slots.iter().enumerate().find(|(i, s)| {
-                    !used_slots[*i]
-                        && s.rule_type == link.rule_type
-                        && s.priority == link.priority
-                })
-            })
-            .or_else(|| {
-                slots.iter().enumerate().find(|(i, s)| {
-                    !used_slots[*i]
-                        && s.rule_type == link.rule_type
-                        && s.ordinal == link.ordinal
-                })
-            })
-            .or_else(|| {
-                slots.iter().enumerate().find(|(i, s)| {
-                    !used_slots[*i]
-                        && s.rule_type == link.rule_type
-                        && s.dxf_id == link.dxf_id
-                })
-            })
-            .map(|(i, _)| i);
-
+    // Reserve exact ranges before considering moves. A deleted rule must not
+    // claim the first surviving slot merely because its ordinal was reused.
+    let mut matched = vec![None; old_links.len()];
+    for pass in 0..6 {
+        for (li, link) in old_links.iter().enumerate() {
+            if matched[li].is_some() { continue; }
+            let pick = slots.iter().enumerate().position(|(i, slot)| {
+                if used_slots[i] || slot.rule_type != link.rule_type { return false; }
+                let range = slot.sqref == link.sqref;
+                let priority = slot.priority == link.priority;
+                let style = slot.dxf_id == link.dxf_id && link.bar_rgb.as_ref()
+                    .is_none_or(|old| bars.get(&slot.ordinal).is_none_or(|new| new.positive == *old));
+                match pass {
+                    0 => range && style && priority,
+                    1 => range && style,
+                    2 => range && priority,
+                    3 => style && priority,
+                    4 => priority && slot.ordinal == link.ordinal,
+                    _ => link.rule_type != "dataBar" && (slot.ordinal == link.ordinal || style),
+                }
+            });
+            if let Some(i) = pick {
+                used_slots[i] = true;
+                matched[li] = Some(i);
+            }
+        }
+    }
+    for (link, pick) in old_links.iter().zip(matched) {
         let key = link.guid.to_ascii_uppercase();
         if let Some(si) = pick {
-            used_slots[si] = true;
             let slot = &slots[si];
+            if let Some(bar) = bars.get_mut(&slot.ordinal) {
+                bar.id.clone_from(&link.guid);
+            }
             matched_sqrefs.insert(key, slot.sqref.clone());
             insertions.push((slot.insert_pos, slot.self_closing, link.extlst_xml.clone()));
         } else {
             removed_guids.insert(key);
+        }
+    }
+    for slot in &slots {
+        if let Some(bar) = bars.get_mut(&slot.ordinal) && bar.id.is_empty() {
+            bar.id = crate::notes::new_ooxml_guid();
+            insertions.push((slot.insert_pos, slot.self_closing, bar.link(pfx)));
         }
     }
     if insertions.is_empty() {

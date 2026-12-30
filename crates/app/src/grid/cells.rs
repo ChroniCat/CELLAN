@@ -214,6 +214,8 @@ impl SheetApp {
             // UI-14.3：常规格式按当前列宽、缩放与字号估算字符上限（放不下时在排版后自动收起小数或切科学计数）
             let zoom_scale = self.doc.view.zoom * self.interaction.paint_scale;
             let cap = Self::estimate_general_fit_cap(rect.width(), zoom_scale, st.size);
+            let format = ov.and_then(|o| o.number_format(&self.wb.sheet(self.sheet_idx).cf))
+                .unwrap_or(&st.format);
             let hide_for_icon = ov
                 .and_then(|o| o.icon.as_ref())
                 .is_some_and(|m| !m.show_value)
@@ -236,7 +238,7 @@ impl SheetApp {
                     None => sheetcore::style::format_value_in_fit(
                         self.wb.date_system,
                         &cell.value,
-                        &st.format,
+                        format,
                         cap,
                     ),
                 }
@@ -244,7 +246,7 @@ impl SheetApp {
                 sheetcore::style::format_value_in_fit(
                     self.wb.date_system,
                     &cell.value,
-                    &st.format,
+                    format,
                     cap,
                 )
             };
@@ -252,7 +254,7 @@ impl SheetApp {
             if !txt.is_empty() {
                 let cf_bold = ov.map(|o| o.bold).unwrap_or(false);
                 let cf_italic = ov.is_some_and(|o| o.italic);
-                let fmt_color = sheetcore::style::format_color(&cell.value, &st.format);
+                let fmt_color = sheetcore::style::format_color(&cell.value, format);
                 let mut base_color = ov.and_then(|o| o.color).or(fmt_color).unwrap_or(st.color);
                 let mut explicit_color = ov.and_then(|o| o.color).is_some()
                     || fmt_color.is_some()
@@ -645,7 +647,7 @@ impl SheetApp {
                                 painter,
                                 self.wb.date_system,
                                 &cell.value,
-                                &st.format,
+                                format,
                                 cap,
                                 available,
                                 &eff_font,
