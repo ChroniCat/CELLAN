@@ -145,6 +145,14 @@ namespace Cellan.ExcelTools
             }
             return options;
         }
+        private const int CellLimit=32767;
+        private static bool FitsLiteral(string text) {
+            // Value2 counts the apostrophe in its limit. A full cell can be
+            // sent verbatim only if it cannot be read as a number or formula.
+            if(text.Length!=CellLimit)return text.Length<CellLimit;
+            return char.IsLetter(text[0]) || (char.IsDigit(text[0]) && text.Contains("; "));
+        }
+
         private void Changed(object sh,Excel.Range target) {
             if(writing)return;
             try {
@@ -162,7 +170,17 @@ namespace Cellan.ExcelTools
                 }
                 if(!items.Remove(chosen))items.Add(chosen);
                 if(items.Count==0 && !target.Validation.IgnoreBlank){ SetValue(target,previousValue);Capture(target);return; }
-                Write(target,previousValue,Encode(items));
+                string encoded=Encode(items);
+                if(!FitsLiteral(encoded)) {
+                    // Excel has already replaced the old value with the new
+                    // choice before raising SheetChange. Do not create an
+                    // undo record for a rejected append.
+                    SetValue(target,previousValue);
+                    Capture(target);
+                    application.StatusBar="CELLAN 多选：所选文字过长，已保留原选择，请减少所选项";
+                    return;
+                }
+                Write(target,previousValue,encoded);
             } catch(Exception ex) { Capture(target); Notice(ex); }
         }
         private void SetValue(Excel.Range target,object value) {
@@ -171,11 +189,18 @@ namespace Cellan.ExcelTools
                 if(value==null || (value is string && ((string)value).Length==0)) {target.ClearContents();return;}
                 // Excel's text prefix preserves an ID or formula-looking label without
                 // changing the number format (including unlocked cells on a protected sheet).
-                target.Value2=value is string ? "'" + (string)value : value;
+                string literal=value as string;
+                if(literal!=null && !FitsLiteral(literal))
+                    throw new InvalidOperationException("无法完整写入，请缩短多选文字");
+                target.Value2=literal!=null && literal.Length<CellLimit ? "'" + literal : value;
+                if(literal!=null && !object.Equals(target.Value2,literal))
+                    throw new InvalidOperationException("Excel 未保留完整多选文字");
             } finally {writing=prior;}
         }
         private void Write(Excel.Range target,object before,string text) {
-            if(text.Length>32767)throw new InvalidOperationException("所选文字超出 Excel 单元格容量");
+            if(Convert.ToBoolean(target.HasFormula))
+                throw new InvalidOperationException("公式单元格不能使用多选窗口");
+            if(!FitsLiteral(text))throw new InvalidOperationException("所选文字过长，请减少所选项");
             if(Text(target.Value2)!=text || !(target.Value2 is string))SetValue(target,text);
             if(Text(before)!=text) {
                 history.AddLast(new Edit{Cell=target,Before=before,After=text});
@@ -191,6 +216,10 @@ namespace Cellan.ExcelTools
         private void Picker(Excel.Range cell) {
             try {
                 if(!IsMarked(cell)){application.StatusBar="请先选中 CELLAN 多选验证单元格";return;}
+                if(Convert.ToBoolean(cell.HasFormula)){
+                    application.StatusBar="公式单元格不能使用多选窗口，请先确认是否需要转换为普通文本";
+                    return;
+                }
                 var old=cell.Value2;var items=Read(Text(old));
                 var selected=new HashSet<string>(items,StringComparer.Ordinal);
                 var choices=Options(cell);
@@ -203,7 +232,7 @@ namespace Cellan.ExcelTools
                     if(f.ShowDialog()!=DialogResult.OK)return;
                     var chosen=list.CheckedItems.Cast<string>().ToArray();
                     if(chosen.Length==0 && !cell.Validation.IgnoreBlank) {application.StatusBar="此列表至少需要选中一项";return;}
-                    if(!object.Equals(cell.Value2,old) || !IsMarked(cell) || chosen.Except(Options(cell),StringComparer.Ordinal).Any()){
+                    if(Convert.ToBoolean(cell.HasFormula) || !object.Equals(cell.Value2,old) || !IsMarked(cell) || chosen.Except(Options(cell),StringComparer.Ordinal).Any()){
                         application.StatusBar="单元格或列表来源已更改，请重新选择";return;
                     }
                     Write(cell,old,Encode(chosen));
