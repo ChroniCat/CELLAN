@@ -3061,6 +3061,7 @@ impl SheetApp {
                 update_ui: UpdateUiState::default(),
                 update_ready_restart: false,
                 firewall_job: None,
+                firewall_session_epoch: None,
                 session_monitor: None,
                 audit_keypair: None,
                 revision_writer: RevisionLogWriter::default(),
@@ -5334,7 +5335,11 @@ impl SheetApp {
             .wb
             .verify_protected_range_unlock(sheet, title, password)
             .map_err(|e| e.to_owned())?;
+        let label = pr.title.clone();
         if self.is_collab_guest() {
+            if title.len() > sheetcore::sync::MAX_SHORT_TEXT {
+                return Err("区域标识过长，请先为该区域设置唯一短名称".into());
+            }
             let Some(net) = self.net.as_ref() else {
                 return Err("协作连接尚未就绪".into());
             };
@@ -5353,7 +5358,7 @@ impl SheetApp {
                 self.set_status_warn(msg.clone());
                 return Err(msg);
             }
-            self.status = format!("已向主持人申请解锁区域「{title}」…");
+            self.status = format!("已向主持人申请解锁区域「{label}」…");
             return Ok(false);
         }
         if let Some(identity) = self.wb.sheets.get(sheet).map(|sh| sh.identity) {
@@ -5370,7 +5375,7 @@ impl SheetApp {
                     .push((self.doc_uid, identity, pr));
             }
         }
-        self.status = format!("已允许编辑区域「{title}」");
+        self.status = format!("已允许编辑区域「{label}」");
         Ok(true)
     }
 
@@ -15424,6 +15429,16 @@ impl SheetApp {
         }
     }
 
+    fn saved_macro_receipt(exit_ok: bool, text: &str) -> bool {
+        exit_ok && text.trim() == "CELLAN_MACRO_COPY_SAVED"
+    }
+
+    fn macro_timeout_message(macro_trimmed: &str, copy: &std::path::Path) -> String {
+        format!(
+            "{}宏 {macro_trimmed} 已等待 60 秒，Excel 是否已退出尚未确认。仍在等待，请勿重复运行。隔离副本位于 {}",
+            doc_io::export_import::MACRO_STILL_PENDING, copy.display()
+        )
+    }
 
     /// 用本机 Excel 跑宏。
     ///
@@ -15461,13 +15476,13 @@ impl SheetApp {
                 .unwrap_or_else(|| ".xlsm".into())
         ));
         let ps = format!(
-            "$ErrorActionPreference='Stop'; $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; try {{ $wb=$xl.Workbooks.Open('{p}'); $xl.Run('{m}'); $wb.Save(); $wb.Close($false); Write-Output 'OK' }} finally {{ $xl.Quit() }}",
+            "$ErrorActionPreference='Stop'; $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; try {{ $wb=$xl.Workbooks.Open('{p}'); $null=$xl.Run('{m}'); $null=$wb.Save(); if (-not $wb.Saved) {{ throw 'Excel did not confirm the save' }}; $null=$wb.Close($false) }} finally {{ $null=$xl.Quit() }}; Write-Output 'CELLAN_MACRO_COPY_SAVED'",
             p = copy.to_string_lossy().replace('\'', "''"),
             m = macro_trimmed.replace('\'', "''")
         );
         let (tx, rx) = std::sync::mpsc::channel();
         self.app.macro_run_rx = Some(rx);
-        self.status = format!("正在后台隔离副本中执行宏 {macro_trimmed}（最长等待 60 秒）…");
+        self.status = format!("正在后台隔离副本中执行宏 {macro_trimmed}（等待超过 60 秒将提示）…");
         bg_gate::spawn_named("cellan-excel-macro", move || {
             if let Err(e) = std::fs::copy(&path, &copy) {
                 // 没复制完的副本不能留给用户当结果打开
@@ -15484,28 +15499,18 @@ impl SheetApp {
             {
                 Ok(mut child) => {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                    let timed_out = loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break false,
-                            Ok(None) => {
-                                if std::time::Instant::now() >= deadline {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    break true;
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(100));
-                            }
-                            Err(_) => break false,
+                    // The script owns a separate Excel instance. Keep waiting for
+                    // its cleanup and the final receipt, even after the UI timeout.
+                    while let Ok(None) = child.try_wait() {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = tx.send(Err(Self::macro_timeout_message(&macro_trimmed, &copy)));
+                            break;
                         }
-                    };
-                    if timed_out {
-                        Err(format!(
-                            "宏 {macro_trimmed} 执行超过 60 秒已强制中止（原文件未改动，隔离副本位于 {}）",
-                            copy.display()
-                        ))
-                    } else if let Ok(out) = child.wait_with_output() {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if let Ok(out) = child.wait_with_output() {
                         let text = String::from_utf8_lossy(&out.stdout).to_string();
-                        if text.contains("OK") {
+                        if Self::saved_macro_receipt(out.status.success(), &text) {
                             Ok((
                                 format!(
                                     "宏 {macro_trimmed} 已在隔离副本上执行完毕，原文件未改动：{}",
@@ -15523,11 +15528,15 @@ impl SheetApp {
                             if no_excel {
                                 Err("本机未安装 Microsoft Excel，无法直接运行宏（可导出宏代码至安装 Excel 的设备上执行）".into())
                             } else {
-                                Err(format!("宏执行失败：{}", err.lines().next().unwrap_or("未知错误")))
+                                Err(format!(
+                                    "宏执行失败（{}），副本未确认保存 {}，{}",
+                                    out.status, copy.display(),
+                                    err.lines().next().unwrap_or("未收到保存回执")
+                                ))
                             }
                         }
                     } else {
-                        Err("读取宏执行输出失败".into())
+                        Err(format!("未能读取宏执行回执，Excel 退出状态未知，请检查隔离副本 {}", copy.display()))
                     }
                 }
                 Err(e) => Err(format!("无法启动 PowerShell：{e}")),
@@ -17063,6 +17072,15 @@ struct HostHeartbeatShared {
 }
 
 impl HostHeartbeatShared {
+    fn finish_renewal(&mut self, now: std::time::Instant, awake: std::time::Duration) -> bool {
+        if self.on_network_share && host_lease::may_have_successor(now.saturating_duration_since(self.renewed_at)) {
+            return false;
+        }
+        self.renewed_at = now;
+        self.lease.renewed(awake);
+        true
+    }
+
     fn stop_if_stuck(&mut self, now: std::time::Duration) {
         if !self.stopped && self.lease_lost.is_none() && self.conflict_winner.is_none()
             && self.lease.stuck(now)
@@ -17322,10 +17340,12 @@ impl HostHeartbeat {
 
                 // Peers count real time, sleep included. After that long they may have elected a
                 // successor, so this host yields to any live one instead of using the tiebreak.
-                let (superseded, on_network_share) = {
+                let (last_renewal, on_network_share) = {
                     let g = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    (host_lease::may_have_successor(g.renewed_at.elapsed()), g.on_network_share)
+                    (g.renewed_at, g.on_network_share)
                 };
+                // Reading and probing the other card can span a sleep, too.
+                let superseded = || host_lease::may_have_successor(last_renewal.elapsed());
 
                 // 1) 双宿主脑裂检测：绝不因跨机时钟偏差（!is_fresh）忽视存活的 TCP 可达宿主，
                 //    也绝不覆写外部 `UnreachableButFresh` 占用卡；按房间人数优先 + 确定性时间/会话号裁决。
@@ -17338,7 +17358,7 @@ impl HostHeartbeat {
                 }) {
                     match probe_cache.probe_host_for_file(&worker_path, existing) {
                         session_lock::HostLiveness::Reachable => {
-                            if superseded || !session_lock::wins_tiebreak_with_peers(
+                            if superseded() || !session_lock::wins_tiebreak_with_peers(
                                 started_ms,
                                 &worker_session,
                                 Some(peer_count),
@@ -17385,7 +17405,7 @@ impl HostHeartbeat {
                         session_lock::HostLiveness::UnreachableButFresh => {
                             let foreign_owns_elect =
                                 session_lock::election_owned_by_card(&worker_path, existing);
-                            let foreign_wins_tiebreak = superseded || !session_lock::wins_tiebreak_with_peers(
+                            let foreign_wins_tiebreak = superseded() || !session_lock::wins_tiebreak_with_peers(
                                 started_ms,
                                 &worker_session,
                                 Some(peer_count),
@@ -17425,7 +17445,7 @@ impl HostHeartbeat {
                 // 或被外部程序（如 Excel/WPS）改写原文件；即使此刻未发现存活的外部卡，也必须
                 // 立即自围栏并交由 HostResume 在 `.elect` 保护下重验磁盘摘要，绝不静默续卡或重持 WriteGuard。
                 // 本机磁盘上的 WriteGuard 在休眠期间一直有效，没有人能改写文件，继续主持即可。
-                if superseded && on_network_share {
+                if on_network_share && superseded() {
                     self_fence_and_wait(
                         write_guard,
                         "协作主持租约在休眠或长时间中断期间已超过有效期，已自动退出主持以便重新核验原文件后再恢复共享"
@@ -17470,7 +17490,7 @@ impl HostHeartbeat {
                     session_lock::release_election_for(&worker_path, &worker_session);
                     return;
                 }
-                let elect_ok = if skip_publish {
+                let elect_ok = if skip_publish || (on_network_share && superseded()) {
                     false
                 } else {
                     session_lock::refresh_election_checked(&worker_path, &worker_session)
@@ -17484,8 +17504,17 @@ impl HostHeartbeat {
                 if publish_ok && elect_ok {
                     {
                         let mut g = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                        g.renewed_at = std::time::Instant::now();
-                        g.lease.renewed(host_lease::awake_now());
+                        let awake = host_lease::awake_now();
+                        if !g.finish_renewal(std::time::Instant::now(), awake) {
+                            drop(g);
+                            self_fence_and_wait(
+                                write_guard,
+                                "共享盘在续期期间长时间中断，已停止主持，请重新核验原文件后恢复共享".into(),
+                                last_blocked.is_some(),
+                                reported_publish_err.is_some(),
+                            );
+                            return;
+                        }
                     }
                     first_publish_err = None;
                     retry_soon = false;
@@ -17501,7 +17530,7 @@ impl HostHeartbeat {
                         .unwrap_or_else(|e| e.into_inner())
                         .lease
                         .expired(host_lease::awake_now());
-                    if expired {
+                    if expired || (on_network_share && superseded()) {
                         let reason = if skip_publish {
                             err_msg
                         } else {
@@ -22199,12 +22228,13 @@ fn main() -> eframe::Result<()> {
             wake_ctx: None,
         },
     ));
-    let forward_paths = if allow_handoff && !is_headless_probe_env() {
-        initial_paths.clone()
+    let role = if allow_handoff && !is_headless_probe_env() {
+        single_instance::claim_pending_with_port(
+            single_instance::port(), &mut initial_paths, instance_state.clone(),
+        )
     } else {
-        Vec::new()
+        single_instance::claim_paths(Vec::new(), instance_state.clone())
     };
-    let role = single_instance::claim_paths(forward_paths, instance_state.clone());
     let open_requests = match role {
         single_instance::Role::FocusedExisting => {
             println!("已在此窗口中打开");
@@ -23901,6 +23931,10 @@ mod home_options_wiring_tests {
 mod m5p2a_l;
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+#[path = "m5p2c_m_main.rs"]
+mod m5p2c_m;
 
 #[cfg(test)]
 mod m5p2b_history;

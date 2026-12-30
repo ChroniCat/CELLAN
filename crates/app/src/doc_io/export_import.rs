@@ -485,6 +485,10 @@ pub(crate) fn poll_bg_import_and_macro(host: &mut impl DocIoHost, ctx: &egui::Co
                     *a.macro_result_dlg = Some((status, copy_path));
                     ctx.request_repaint();
                 }
+                Ok(Err(err)) if err.starts_with(MACRO_STILL_PENDING) => {
+                    *c.status = err[MACRO_STILL_PENDING.len()..].to_string();
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
                 Ok(Err(err)) => {
                     *a.macro_run_rx = None;
                     *c.status = err;
@@ -967,3 +971,7 @@ mod tests {
 pub(crate) fn import_csv_from(host: &mut impl DocIoHost, path: &Path) {
     host.import_csv_choice(path, ',', false, None, '"', &[]);
 }
+
+// Keep the existing channel ABI. Only the producer can emit this private
+// control prefix; all terminal errors are prefixed with ordinary text.
+pub(crate) const MACRO_STILL_PENDING: &str = "\u{1e}macro-pending:";

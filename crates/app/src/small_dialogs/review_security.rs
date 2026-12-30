@@ -2061,6 +2061,26 @@ pub(crate) fn ec_options_window<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &
 // 4. 工作表 / 工作簿保护对话框
 // ============================================================================
 
+fn editable_range_name(
+    ranges: &[sheetcore::protection::ProtectedRange],
+    entry: &str,
+    en: bool,
+) -> Result<String, String> {
+    let taken = |name: &str| ranges.iter().any(|r| r.title.trim().eq_ignore_ascii_case(name));
+    let proposed = entry.trim();
+    let title = if proposed.is_empty() {
+        let stem = if en { "Range" } else { "区域" };
+        let mut n = ranges.len() + 1;
+        while taken(&format!("{stem}{n}")) { n += 1; }
+        format!("{stem}{n}")
+    } else if taken(proposed) || proposed.starts_with('\u{1e}') {
+        return Err(if en { "Please choose a different range name." } else { "请使用其他区域名称" }.into());
+    } else {
+        proposed.to_owned()
+    };
+    Ok(title)
+}
+
 /// 工作表保护：设置/撤销密码。
 pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egui::Context) {
     let en = crate::i18n::is_en();
@@ -2262,14 +2282,12 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                             });
                         }
                         if add_pr {
-                            let title = if d.new_range_title.trim().is_empty() {
-                                if en {
-                                    format!("Range{}", d.ranges.len() + 1)
-                                } else {
-                                    format!("区域{}", d.ranges.len() + 1)
+                            let title = match editable_range_name(&d.ranges, &d.new_range_title, en) {
+                                Ok(value) => value,
+                                Err(message) => {
+                                    d.err = message;
+                                    return;
                                 }
-                            } else {
-                                d.new_range_title.trim().to_string()
                             };
                             d.ranges.push(sheetcore::protection::ProtectedRange::new(
                                 title,
@@ -2309,7 +2327,18 @@ pub(crate) fn protect_dialog<H: ReviewSecurityHost>(host: &mut H, egui_ctx: &egu
                                 } else if ui_kit::compact_button(ui, tr("解锁此区域", "Unlock Range"))
                                     .clicked()
                                 {
-                                    unlock_req = Some((pr.title.clone(), d.range_password.clone()));
+                                    let sheet = ctx.wb.sheet(si_for_unlock);
+                                    if sheet.protected_ranges != d.ranges {
+                                        d.err = tr(
+                                            "可编辑区域已变更，请重新打开对话框",
+                                            "The editable ranges changed. Reopen the dialog."
+                                        ).into();
+                                        return;
+                                    }
+                                    unlock_req = Some((
+                                        pr.unlock_key(&d.ranges, &sheet.name),
+                                        d.range_password.clone(),
+                                    ));
                                 }
                             });
                         }
@@ -3790,3 +3819,7 @@ mod tests {
         assert_eq!(app.sel, (1, 0), "selection must remain on unlocked A2");
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_security.rs"]
+mod m5p2c_m;

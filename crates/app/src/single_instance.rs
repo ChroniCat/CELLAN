@@ -308,6 +308,15 @@ pub fn claim_paths_with_port(
     forward: Vec<PathBuf>,
     state: Arc<Mutex<InstanceState>>,
 ) -> Role {
+    let mut pending = forward;
+    claim_pending_with_port(bind_port, &mut pending, state)
+}
+
+pub(crate) fn claim_pending_with_port(
+    bind_port: u16,
+    forward: &mut Vec<PathBuf>,
+    state: Arc<Mutex<InstanceState>>,
+) -> Role {
     match TcpListener::bind(("127.0.0.1", bind_port)) {
         Ok(listener) => spawn_listener(listener, state),
         Err(_) => {
@@ -325,7 +334,8 @@ pub fn claim_paths_with_port(
                 const ASFW_ANY: u32 = 0xFFFF_FFFF;
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
             }
-            for (idx, path) in forward.into_iter().enumerate() {
+            for idx in 0..forward.len() {
+                let path = forward[idx].clone();
                 let mut s = match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
                     Ok(s) => s,
                     Err(err) => {
@@ -335,20 +345,24 @@ pub fn claim_paths_with_port(
                                 return spawn_listener(listener, state);
                             }
                         }
+                        forward.drain(..idx);
                         return Role::Standalone;
                     }
                 };
                 let _ = s.set_read_timeout(Some(Duration::from_millis(3000)));
                 let norm = normalize_forward_path(path);
                 if writeln!(s, "{}", norm.display()).is_err() || s.flush().is_err() {
+                    forward.drain(..idx);
                     return Role::Standalone;
                 }
                 let mut answer = String::new();
                 let mut reader = BufReader::new(s);
                 if reader.read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                    forward.drain(..idx);
                     return Role::Standalone;
                 }
             }
+            forward.clear();
             Role::FocusedExisting
         }
     }
@@ -407,6 +421,10 @@ pub fn set_default(exe: &std::path::Path) -> std::io::Result<()> {
     let _ = std::process::Command::new("ie4uinit.exe").arg("-show").spawn();
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_handoff.rs"]
+mod m5p2c_m;
 
 #[cfg(test)]
 mod tests {
