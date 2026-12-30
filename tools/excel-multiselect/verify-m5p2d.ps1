@@ -28,7 +28,7 @@ try {
  $wb=$x.Workbooks.Add()
  $sh=$wb.Worksheets.Item(1)
  $sh.Name='Options'
- Write-Output "Excel $($x.Version) $($x.Build) fresh process, synthetic sheet, candidate addin in memory"
+ Write-Output "Excel $($x.Version) $($x.Build) fresh process $officePid, synthetic sheet, candidate addin in memory"
  $cell=$sh.Range('A2')
  $sh.Names.Add('_CELLAN_MultiSelect_1','=Options!$A$2',$false)|Out-Null
  $cell.Validation.Add(3,1,1,'=$D$1:$D$163')
@@ -81,6 +81,91 @@ try {
      if($cell.Value2 -cne $seed){throw 'Failed to restore the original labels'}
      $add.Disconnect()
    }
+   # A user may open a sheet containing full-length text that could be
+   # auto-converted if its original NumberFormat is General.
+   foreach ($label in @('leading space','supplementary','digits','protected supplementary','protected leading space')) {
+     $literal=switch ($label) {
+       'leading space' {' '+('x'*32766)}
+       'supplementary' {[char]::ConvertFromUtf32(0x1F600)+('y'*32765)}
+       'protected supplementary' {[char]::ConvertFromUtf32(0x1F600)+('y'*32765)}
+       'protected leading space' {' '+('x'*32766)}
+       'digits' {'1'*32767}
+     }
+     $fmt=$cell.NumberFormat
+     $cell.NumberFormat='@'
+     $sh.Range('D1').NumberFormat='@'
+     $cell.Value2=$literal
+     $sh.Range('D1').Value2=$literal
+     $cell.NumberFormat=$fmt
+     $protected=$label.StartsWith('protected')
+     if ($protected) {
+        $cell.Locked=$false
+        $sh.Protect()
+     }
+     if ($cell.Value2 -cne $literal -or $cell.HasFormula -or $literal.Length -ne 32767) {throw 'Invalid pre-existing literal'}
+     $add.Connect($x)
+     $x.StatusBar=$false
+     $cell.Value2=$opts[162]
+     Write-Output "Restore $label old=$($literal.Length) actual=$($cell.Value2.Length) formula=$($cell.HasFormula) format=$($cell.NumberFormat) status=$($x.StatusBar)"
+     if ($cell.Value2 -cne $literal -or $cell.HasFormula -or $cell.NumberFormat -ne $fmt -or [string]$x.StatusBar -notlike '*CELLAN*') {throw "Full literal was lost: $label"}
+     # Simulate confirmation of a shorter choice and use the real ribbon undo.
+     $write=$add.GetType().GetMethod('Write',([Reflection.BindingFlags]'Instance,NonPublic'))
+     $null=$write.Invoke($add,[Object[]]@($cell,$literal,$opts[162]))
+     if ($cell.Value2 -cne $opts[162]) {throw 'Shorter choice failed'}
+     $add.UndoChoice($null)
+     if ($cell.Value2 -cne $literal -or $cell.HasFormula -or $cell.NumberFormat -ne $fmt -or $cell.Validation.Formula1 -ne '=$D$1:$D$163') {throw "Full literal undo failed: $label"}
+     $add.Disconnect()
+     if ($protected) {
+       $sh.Unprotect()
+       $cell.Locked=$true
+     }
+   }
+   $otherSheet=$wb.Worksheets.Add()
+   $sh.Activate()
+   # XMLSS here ONLY seeds a fixture, never used by the plugin. COM Value2
+   # cannot initialize a full text value beginning '=' even in text format.
+   foreach ($label in @('formula text','protected digits')) {
+     $lit=if ($label -eq 'formula text') {'=01'+('x'*32763)+'Z'} else {'3'*32767}
+     foreach ($dest in @($cell,$sh.Range('D1'))) {
+        $dest.Value2='SYNTHETICSEED'
+        $xml=$dest.Value(11)
+        $dest.Value(11)=$xml.Replace('SYNTHETICSEED',$lit)
+     }
+     $cell.NumberFormat='General'
+     $cell.Validation.Delete()
+     $cell.Validation.Add(3,1,1,'=$D$1:$D$163')
+     if ($cell.HasFormula -or $cell.Value2 -cne $lit -or $sh.Range('D1').Value2 -cne $lit) {throw 'Invalid recovery fixture'}
+     if ($label -eq 'protected digits') {
+        $cell.Locked=$false
+        $sh.Protect()
+     }
+     $cell.Select() | Out-Null
+     $add.Connect($x)
+     $x.StatusBar=$false
+     $cell.Value2=$opts[162]
+     $method=$add.GetType().GetMethod('RecoveryFor',([Reflection.BindingFlags]'Instance,NonPublic'))
+     $rec=$method.Invoke($add,[Object[]]@($cell))
+     Write-Output "Recovery $label old=$($lit.Length) recovered=$($rec.Original.Length) formula=$($cell.HasFormula) status=$($x.StatusBar)"
+     if (!$rec -or $rec.Original -cne $lit -or $cell.HasFormula -or [string]$x.StatusBar -notlike '*CELLAN*') {throw 'Full original missing from recovery'}
+     $view=$add.GetType().GetMethod('RecoveryText',([Reflection.BindingFlags]'Static,NonPublic')).Invoke($null,[Object[]]@($rec.Original))
+     try { if (!$view.ReadOnly -or $view.Text -cne $lit) {throw 'Recovery view truncated original'} } finally { $view.Dispose() }
+     if ($method.Invoke($add,[Object[]]@($sh.Range('B2')))) {throw 'Recovery leaked to neighbor'}
+     if ($method.Invoke($add,[Object[]]@($otherSheet.Range('A2')))) {throw 'Recovery leaked to another sheet'}
+     $other=$x.Workbooks.Add()
+     try {
+       $other.Worksheets.Item(1).Name='Options'
+       if ($method.Invoke($add,[Object[]]@($other.Worksheets.Item(1).Range('A2')))) {throw 'Recovery leaked to another workbook'}
+     } finally { $other.Close($false) }
+     if (!$method.Invoke($add,[Object[]]@($cell))) {throw 'Closing another workbook cleared recovery'}
+     if ($label -eq 'formula text') {
+       $closing=$add.GetType().GetMethod('BookClosing',([Reflection.BindingFlags]'Instance,NonPublic'))
+       $null=$closing.Invoke($add,[Object[]]@($wb,$false))
+       if ($method.Invoke($add,[Object[]]@($cell))) {throw 'Workbook close retained recovery'}
+     }
+     $add.Disconnect()
+     if ($method.Invoke($add,[Object[]]@($cell))) {throw 'Disconnected add-in retained recovery'}
+   }
+   $sh.Unprotect()
    Write-Output '180 ok. Lengths 32520 -> 32722 -> 32722 -> 32722 -> 32520 and 32520 -> 32767 -> 32767 -> 32520.'
  }
  if (!$Case -or $Case -eq 181) {
@@ -123,5 +208,6 @@ try {
 } finally {
  if ($add){$add.Disconnect()}
  if ($wb){$wb.Close($false)}
+ Write-Output "PID $officePid closed synthetic workbook. Remaining workbooks=$($x.Workbooks.Count)"
  if(!$x.Workbooks.Count){$x.Quit()}
 }

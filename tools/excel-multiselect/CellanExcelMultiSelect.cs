@@ -21,6 +21,10 @@ namespace Cellan.ExcelTools
         private object previousValue;
         private bool previousFormula, writing;
         private readonly LinkedList<Edit> history = new LinkedList<Edit>();
+        // The native list may have replaced a full-length value that Excel
+        // refuses to set back. Never push that rejected choice onto history.
+        private readonly List<Recovery> recoveries = new List<Recovery>();
+        private sealed class Recovery { public Excel.Workbook Book; public Excel.Range Cell; public string Original; }
         private sealed class Edit { public Excel.Range Cell; public object Before; public string After; }
 
         public void OnConnection(object host, ext_ConnectMode mode, object addin, ref Array custom) {
@@ -53,7 +57,7 @@ namespace Cellan.ExcelTools
             application.WorkbookBeforeClose -= BookClosing;
             application.SheetChange -= Changed;
             application.SheetBeforeDoubleClick -= DoubleClick;
-            previous = null; history.Clear(); application = null;
+            previous = null; history.Clear(); recoveries.Clear(); application = null;
         }
         public string GetCustomUI(string ribbon) {
             return "<customUI xmlns=\"http://schemas.microsoft.com/office/2009/07/customui\"><ribbon><tabs><tab idMso=\"TabData\"><group id=\"CELLANMultiPick\" label=\"CELLAN 多选\"><button id=\"CELLANPick\" label=\"选择多项\" onAction=\"ShowChoices\"/><button id=\"CELLANUndo\" label=\"撤销多选\" onAction=\"UndoChoice\"/></group></tab></tabs></ribbon></customUI>";
@@ -66,6 +70,7 @@ namespace Cellan.ExcelTools
         private void BookClosing(Excel.Workbook book, ref bool cancel) {
             // Release every RCW to a closing workbook, so a closed file can be reopened or moved.
             previous = null; history.Clear();
+            recoveries.RemoveAll(r=>SameWorkbook(r.Book,book));
         }
         private void SheetActivated(object sh) { CaptureActive(); }
         private void SelectionChanged(object sh, Excel.Range target) { Capture(target); }
@@ -150,7 +155,9 @@ namespace Cellan.ExcelTools
             // Value2 counts the apostrophe in its limit. A full cell can be
             // sent verbatim only if it cannot be read as a number or formula.
             if(text.Length!=CellLimit)return text.Length<CellLimit;
-            return char.IsLetter(text[0]) || (char.IsDigit(text[0]) && text.Contains("; "));
+            string label=text.TrimStart();
+            return label.Length>0 && (char.IsLetter(label[0]) || char.IsSurrogatePair(label,0) ||
+                (char.IsDigit(label[0]) && label.Contains("; ")));
         }
 
         private void Changed(object sh,Excel.Range target) {
@@ -190,11 +197,32 @@ namespace Cellan.ExcelTools
                 // Excel's text prefix preserves an ID or formula-looking label without
                 // changing the number format (including unlocked cells on a protected sheet).
                 string literal=value as string;
-                if(literal!=null && !FitsLiteral(literal))
+                if(literal!=null && literal.Length>CellLimit)
                     throw new InvalidOperationException("无法完整写入，请缩短多选文字");
-                target.Value2=literal!=null && literal.Length<CellLimit ? "'" + literal : value;
+                if(literal!=null && !FitsLiteral(literal)) {
+                    // An existing value can already fill all 32767 UTF-16 units.
+                    // An apostrophe prefix would truncate it. Restore as literal
+                    // text without ever asking Excel to evaluate the contents.
+                    // Excel parses long '=' labels even when NumberFormat is
+                    // Text. Never turn such an existing literal into a formula.
+                    if(literal[0]=='=' || literal[0]=='\'')
+                        throw new InvalidOperationException();
+                    object format=target.NumberFormat;
+                    if(object.Equals(format,"@"))target.Value2=literal;
+                    else {
+                        target.NumberFormat="@";
+                        try { target.Value2=literal; }
+                        finally { target.NumberFormat=format; }
+                    }
+                } else target.Value2=literal!=null && literal.Length<CellLimit ? "'" + literal : value;
                 if(literal!=null && !object.Equals(target.Value2,literal))
                     throw new InvalidOperationException("Excel 未保留完整多选文字");
+            } catch(Exception) {
+                string original=value as string;
+                if(original==null || original.Length!=CellLimit || FitsLiteral(original))throw;
+                if(RecoveryFor(target)==null)
+                    recoveries.Add(new Recovery{Book=(Excel.Workbook)target.Worksheet.Parent,Cell=target,Original=original});
+                throw new InvalidOperationException("Excel 未能还原满长原文。关闭工作簿前，请选中原单元格，点击“选择多项”复制原文。");
             } finally {writing=prior;}
         }
         private void Write(Excel.Range target,object before,string text) {
@@ -213,8 +241,42 @@ namespace Cellan.ExcelTools
             cancel=true; Picker(cell);
         }
         public void ShowChoices(Office.IRibbonControl control) { Picker(application.ActiveCell); }
+        private static bool SameWorkbook(Excel.Workbook a,Excel.Workbook b) {
+            // The same open workbook can have more than one managed wrapper.
+            IntPtr pa=Marshal.GetIUnknownForObject(a);
+            try {
+                IntPtr pb=Marshal.GetIUnknownForObject(b);
+                try { return pa==pb; }
+                finally { Marshal.Release(pb); }
+            } finally { Marshal.Release(pa); }
+        }
+        private Recovery RecoveryFor(Excel.Range cell) {
+            if(cell==null || recoveries.Count==0)return null;
+            var book=(Excel.Workbook)cell.Worksheet.Parent;
+            foreach(var item in recoveries) {
+                if(!SameWorkbook(item.Book,book))continue;
+                try { if(Same(item.Cell,cell))return item; }
+                catch(COMException) { /* A different source sheet may have been deleted. */ }
+            }
+            return null;
+        }
+        private static TextBox RecoveryText(string original) {
+            return new TextBox{ReadOnly=true,Multiline=true,WordWrap=false,ScrollBars=ScrollBars.Both,
+                Dock=DockStyle.Fill,MaxLength=0,Text=original};
+        }
         private void Picker(Excel.Range cell) {
             try {
+                var pending=RecoveryFor(cell);
+                if(pending!=null) {
+                    using(var f=new Form{Text="请按 Ctrl+C 复制原文，关闭工作簿后失效", Width=510, Height=260, StartPosition=FormStartPosition.CenterScreen})
+                    using(var text=RecoveryText(pending.Original))
+                    using(var clear=new Button{Text="已复制，清除这份原文",Dock=DockStyle.Bottom,DialogResult=DialogResult.OK}) {
+                        f.Controls.Add(text);f.Controls.Add(clear);
+                        f.Shown+=(s,e)=>{text.Focus();text.SelectAll();};
+                        if(f.ShowDialog()==DialogResult.OK)recoveries.Remove(pending);
+                    }
+                    return;
+                }
                 if(!IsMarked(cell)){application.StatusBar="请先选中 CELLAN 多选验证单元格";return;}
                 if(Convert.ToBoolean(cell.HasFormula)){
                     application.StatusBar="公式单元格不能使用多选窗口，请先确认是否需要转换为普通文本";
