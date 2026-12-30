@@ -543,44 +543,16 @@ fn apply_axis_span_diffs(axis: &mut LayoutAxis, diffs: &[(u32, u32, Option<f32>)
     if diffs.is_empty() {
         return false;
     }
+    // Validated axis deltas are already sorted and disjoint. Restore the
+    // default by removing overrides, and recompute visibility/revisions once.
     let def = axis.default_size();
-    let small = diffs.iter().all(|&(lo, hi, _)| hi - lo <= 64);
-    if small {
-        for &(lo, hi, val) in diffs {
-            let sz = val.unwrap_or(def);
-            for idx in lo..=hi {
-                axis.set(idx, sz);
-            }
-        }
-        return true;
-    }
-    // Large custom span rebuild via interval splitting in O(spans + diffs).
-    let mut cur: Vec<(u32, u32, f32)> = axis
-        .spans()
+    let runs: Vec<_> = diffs
         .iter()
-        .map(|s| (s.start, s.end, s.size))
+        .map(|&(lo, hi, size)| (lo, hi, size.filter(|v| (*v - def).abs() >= 0.01)))
         .collect();
-    for &(dlo, dhi, val) in diffs {
-        let mut next: Vec<(u32, u32, f32)> = Vec::with_capacity(cur.len() + 2);
-        for (slo, shi, ssz) in cur {
-            if shi < dlo || slo > dhi {
-                next.push((slo, shi, ssz));
-            } else {
-                if slo < dlo {
-                    next.push((slo, dlo - 1, ssz));
-                }
-                if shi > dhi {
-                    next.push((dhi + 1, shi, ssz));
-                }
-            }
-        }
-        if let Some(sz) = val {
-            next.push((dlo, dhi, sz));
-        }
-        next.sort_unstable_by_key(|&(a, _, _)| a);
-        cur = next;
-    }
-    *axis = LayoutAxis::from_default_and_spans(def, cur);
+    #[cfg(test)]
+    m5p2b_history::SPANS.with(|v| v.set(v.get() + axis.spans().len() + runs.len()));
+    axis.set_runs(&runs);
     true
 }
 
@@ -4386,7 +4358,7 @@ impl AxisStructuralPatch {
                     sh,
                     self.sheet,
                     rect,
-                    &self.undo.restored_cells,
+                    self.undo.restored_cells.iter(),
                     &self.style_palette,
                 ) {
                     return false;
@@ -4435,7 +4407,7 @@ impl AxisStructuralPatch {
                     sh,
                     self.sheet,
                     rect,
-                    &self.forward_cells,
+                    self.forward_cells.iter(),
                     &self.style_palette,
                 ) {
                     return false;
@@ -4804,16 +4776,17 @@ fn deletion_attributes_match(
         && sh.hyperlinks.keys().filter(|&&(r, c)| inside(r, c)).count() == links
 }
 
-fn slice_cells_match_expected(
+fn slice_cells_match_expected<'a>(
     wb: &Workbook,
     sh: &Sheet,
     sheet_idx: usize,
     rect: Rect,
-    expected_cells: &[PortableAxisCell],
+    expected_cells: impl ExactSizeIterator<Item = &'a PortableAxisCell>,
     palette: &[(CellStyle, StyleExtras)],
 ) -> bool {
+    #[cfg(test)]
+    m5p2b_history::EXPECTED.with(|v| v.set(v.get() + expected_cells.len()));
     let expected_map: HashMap<(u32, u32), &PortableAxisCell> = expected_cells
-        .iter()
         .filter(|c| {
             c.sheet == sheet_idx
                 && c.row >= rect.0
@@ -5213,6 +5186,8 @@ impl SubtotalPatch {
     }
 
     fn undo_delete_intervals_for(insert_positions: &[u32]) -> Vec<(u32, u32)> {
+        #[cfg(test)]
+        m5p2b_history::BUILDS.with(|v| v.set(v.get() + 1));
         if insert_positions.is_empty() {
             return Vec::new();
         }
@@ -5338,8 +5313,18 @@ impl SubtotalPatch {
         if sheet != self.sheet || self.insert_positions.is_empty() {
             return false;
         }
-        let undo_dels = Self::undo_delete_intervals_for(&self.insert_positions);
-        undo_dels.iter().any(|&(lo, hi)| row >= lo && row <= hi)
+        // At index i the final row is position[i] + i. Sorted insertion
+        // positions give strictly increasing final rows, including ties.
+        let (mut lo, mut hi) = (0, self.insert_positions.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match (u64::from(self.insert_positions[mid]) + mid as u64).cmp(&u64::from(row)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
     }
 
     pub fn formula_guard_coords(&self, forward: bool) -> Vec<(usize, u32, u32)> {
@@ -5635,28 +5620,36 @@ impl SubtotalPatch {
             // Undo CAS: verify every inserted subtotal row still contains ONLY our `written_cells`
             // (so deleting those rows never wipes a collaborator's edits inside a subtotal row!).
             let undo_dels = Self::undo_delete_intervals_for(&self.insert_positions);
+            if undo_dels.is_empty() {
+                return true;
+            }
+            // Wire order is independent of row order. Index references, never
+            // clone the authored inputs or re-scan foreign groups for each band.
+            let mut cells: Vec<_> = self.written_cells.iter().collect();
+            #[cfg(test)]
+            m5p2b_history::EXPECTED.with(|v| v.set(v.get() + cells.len()));
+            cells.sort_by_key(|c| c.row);
+            let mut rest = cells.as_slice();
             for &(lo, hi) in &undo_dels {
-                let rect = (lo, 0, hi, MAX_COLS - 1);
+                let start = rest.partition_point(|c| c.row < lo);
+                let end = rest.partition_point(|c| c.row <= hi);
                 if !slice_cells_match_expected(
                     wb,
                     sh,
                     self.sheet,
-                    rect,
-                    &self.written_cells,
+                    (lo, 0, hi, MAX_COLS - 1),
+                    rest[start..end].iter().copied(),
                     &self.style_palette,
                 ) {
                     return false;
                 }
-                let in_rect = |r: u32, _c: u32| r >= lo && r <= hi;
-                if sh.notes.keys().any(|k| in_rect(k.row, k.col))
-                    || sh.threads.keys().any(|k| in_rect(k.row, k.col))
-                    || sh.rich.keys().any(|&(r, c)| in_rect(r, c))
-                    || sh.hyperlinks.keys().any(|&(r, c)| in_rect(r, c))
-                {
-                    return false;
-                }
+                rest = &rest[end..];
             }
-            true
+            let inserted = |r| self.in_inserted_rows(self.sheet, r);
+            !sh.notes.keys().any(|k| inserted(k.row))
+                && !sh.threads.keys().any(|k| inserted(k.row))
+                && !sh.rich.keys().any(|&(r, _)| inserted(r))
+                && !sh.hyperlinks.keys().any(|&(r, _)| inserted(r))
         }
     }
 
@@ -7660,3 +7653,6 @@ mod fill_budget_tests {
         assert_eq!(rejected, [(0, 0); 3]);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

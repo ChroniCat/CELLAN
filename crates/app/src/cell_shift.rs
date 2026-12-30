@@ -5784,11 +5784,16 @@ impl SheetApp {
             );
         }
 
+        #[cfg(test)]
+        m5p2b_history::BUILDS.with(|v| v.set(v.get() + 1));
+        let Some(row_map) = patch.row_mapping() else {
+            return false;
+        };
         let mut cancelled_edit = false;
         if let Some((ls, lr, lc)) = self.doc.collab.my_lock
             && ls == sheet
         {
-            match patch.map_row(lr) {
+            match row_map.map(lr) {
                 Some(nr) => self.doc.collab.my_lock = Some((ls, nr, lc)),
                 None => {
                     self.doc.collab.my_lock = None;
@@ -5810,14 +5815,14 @@ impl SheetApp {
         if let Some((ls, lr, lc)) = self.doc.collab.requested_lock
             && ls == sheet
         {
-            self.doc.collab.requested_lock = patch.map_row(lr).map(|nr| (ls, nr, lc));
+            self.doc.collab.requested_lock = row_map.map(lr).map(|nr| (ls, nr, lc));
             if self.doc.collab.requested_lock.is_none() {
                 self.doc.collab.pending_edit = None;
             }
         }
         if self.is_on_edit_origin_doc() && self.editor.edit_sheet == Some(sheet) {
             if let Some((er, ec)) = self.editor.edit_sel {
-                match patch.map_row(er) {
+                match row_map.map(er) {
                     Some(nr) => self.editor.edit_sel = Some((nr, ec)),
                     None => {
                         if self.editing.take().is_some() {
@@ -5835,8 +5840,8 @@ impl SheetApp {
         let old_remote = std::mem::take(&mut self.doc.collab.remote);
         for (rsite, (rsh, rname, rcol, rr, rc, er, ec)) in old_remote {
             if rsh == sheet {
-                if let Some(nr) = patch.map_row(rr) {
-                    let ner = patch.map_row(er).unwrap_or(nr);
+                if let Some(nr) = row_map.map(rr) {
+                    let ner = row_map.map(er).unwrap_or(nr);
                     self.doc
                         .collab
                         .remote
@@ -5851,11 +5856,11 @@ impl SheetApp {
         }
 
         if self.sheet_idx == sheet {
-            self.sel.0 = patch.map_freeze_or_clamp(self.sel.0);
-            self.sel_end.0 = patch.map_freeze_or_clamp(self.sel_end.0);
+            self.sel.0 = row_map.map_freeze_or_clamp(self.sel.0);
+            self.sel_end.0 = row_map.map_freeze_or_clamp(self.sel_end.0);
             for (r1, _, r2, _) in &mut self.doc.view.extra_sel {
-                *r1 = patch.map_freeze_or_clamp(*r1);
-                *r2 = patch.map_freeze_or_clamp(*r2);
+                *r1 = row_map.map_freeze_or_clamp(*r1);
+                *r2 = row_map.map_freeze_or_clamp(*r2);
             }
         }
 
@@ -7345,3 +7350,6 @@ mod track_d_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

@@ -7380,6 +7380,34 @@ impl CowBatchAction {
         Some((primary, total))
     }
 
+    /// The rectangular builder has one temporary slot per (page, column)
+    /// per snapshot. Strict ordering guarantees at most PAGE_ROWS changes in
+    /// each hit slot. Use the sparse writer for widely separated matches.
+    fn compact_page_span(deltas: &[CellDelta], lo: u32, hi: u32, columns: Option<usize>) -> bool {
+        if lo > hi || hi - lo > 8_192 {
+            return false;
+        }
+        let pages = (hi - lo + 1) as usize;
+        if pages <= 2 {
+            return true;
+        }
+        let min_hits = deltas.len().div_ceil(crate::store::PAGE_ROWS as usize);
+        let max_columns = min_hits.saturating_mul(2) / pages;
+        if let Some(count) = columns {
+            return count <= max_columns;
+        }
+        let mut low = u32::MAX;
+        let mut high = 0;
+        for delta in deltas {
+            low = low.min(delta.col);
+            high = high.max(delta.col);
+            if (high - low) as usize >= max_columns {
+                return false;
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn from_sheet_deltas(
         sheet: usize,
@@ -7419,7 +7447,7 @@ impl CowBatchAction {
         if row_major {
             let p_lo = deltas.first().unwrap().row / crate::store::PAGE_ROWS;
             let p_hi = deltas.last().unwrap().row / crate::store::PAGE_ROWS;
-            if p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+            if Self::compact_page_span(deltas, p_lo, p_hi, None) {
                 // Contiguous per-page parallel slab builder: zero BTreeMap lookups and zero
                 // 500k intermediate `(ro, &Cell)` Vec allocations.
                 let mut page_slices: Vec<(u32, usize, usize)> = Vec::new();
@@ -7668,6 +7696,8 @@ impl CowBatchAction {
                         }
                         if let Some(slab) = cb.before_slab {
                             let gc = before_cols_map.entry(cb.col).or_insert_with(|| {
+                                #[cfg(test)]
+                                let n_pages = m5p2b_history::count_slots(n_pages);
                                 crate::store::GatheredColumn {
                                     col: cb.col,
                                     slabs: (0..n_pages).map(|_| None).collect(),
@@ -7688,6 +7718,8 @@ impl CowBatchAction {
                         }
                         if let Some(slab) = cb.after_slab {
                             let gc = after_cols_map.entry(cb.col).or_insert_with(|| {
+                                #[cfg(test)]
+                                let n_pages = m5p2b_history::count_slots(n_pages);
                                 crate::store::GatheredColumn {
                                     col: cb.col,
                                     slabs: (0..n_pages).map(|_| None).collect(),
@@ -7727,8 +7759,6 @@ impl CowBatchAction {
                     );
                 }
             } else {
-                // Unreachable for valid Excel rows (`MAX_ROWS = 1_048_576` -> 4,096 pages),
-                // kept as safe fallback for synthetic tests with > 2M-row spans.
                 Self::ingest_general_deltas(
                     deltas,
                     &overwritten_spills,
@@ -7764,7 +7794,7 @@ impl CowBatchAction {
                 p_lo = p_lo.min(deltas[lo].row / crate::store::PAGE_ROWS);
                 p_hi = p_hi.max(deltas[hi - 1].row / crate::store::PAGE_ROWS);
             }
-            if p_lo <= p_hi && p_hi.saturating_sub(p_lo) <= 8_192 {
+            if Self::compact_page_span(deltas, p_lo, p_hi, Some(col_slices.len())) {
                 let target_chunk_len = (deltas.len() / 32).clamp(2_048, 16_384);
                 let mut chunks: Vec<(usize, u32, usize, usize)> =
                     Vec::with_capacity(col_slices.len());
@@ -8005,6 +8035,8 @@ impl CowBatchAction {
                         }
                         if let Some(slab) = cp.before_slab {
                             let gc = before_cols[chunk.col_idx].get_or_insert_with(|| {
+                                #[cfg(test)]
+                                let n_pages = m5p2b_history::count_slots(n_pages);
                                 crate::store::GatheredColumn {
                                     col: chunk.col,
                                     slabs: (0..n_pages).map(|_| None).collect(),
@@ -8025,6 +8057,8 @@ impl CowBatchAction {
                         }
                         if let Some(slab) = cp.after_slab {
                             let gc = after_cols[chunk.col_idx].get_or_insert_with(|| {
+                                #[cfg(test)]
+                                let n_pages = m5p2b_history::count_slots(n_pages);
                                 crate::store::GatheredColumn {
                                     col: chunk.col,
                                     slabs: (0..n_pages).map(|_| None).collect(),
@@ -8616,6 +8650,9 @@ impl CowBatchAction {
                 .as_ref()
                 .map_or(0, |a| (a.before.len() + a.after.len()) * 32)
             + dv.as_ref().map_or(0, move_refs::PastedValidation::bytes)
+            + cf.as_ref().map_or(0, |(old, new)| {
+                estimate_cf_sheet_bytes(old).saturating_add(estimate_cf_sheet_bytes(new))
+            })
             + tables_bytes
             + notes_bytes
             + rich_cell_bytes
@@ -9874,11 +9911,15 @@ impl CowBatchAction {
                     }
                     by_col.entry(col).or_default().push((pi, acc_bits));
                 }
-                if !has_biff {
-                    let n_pages = (p_hi - p_lo + 1) as usize;
+                let n_pages = (p_hi - p_lo + 1) as usize;
+                if !has_biff
+                    && n_pages.saturating_mul(by_col.len()) <= accepted_cell_slabs.len().saturating_mul(2)
+                {
                     let mut gathered_cols: Vec<crate::store::GatheredColumn> =
                         Vec::with_capacity(by_col.len());
                     for (col, page_ops) in by_col {
+                        #[cfg(test)]
+                        let n_pages = m5p2b_history::count_slots(n_pages);
                         let mut slabs: Vec<Option<crate::store::GatheredSlab>> =
                             Vec::with_capacity(n_pages);
                         let mut has_formula = false;
@@ -23825,3 +23866,6 @@ mod array_edit_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

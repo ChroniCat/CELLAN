@@ -4020,6 +4020,8 @@ impl CellStyles {
             return 0;
         }
         let mut seen_cols = std::collections::HashSet::new();
+        let mut seen_pages = std::collections::HashSet::new();
+        let mut directory_bytes = 0usize;
         let mut bytes = 0usize;
         let mut account_col = |sc: &Arc<StyleColumn>| {
             if seen_cols.insert(Arc::as_ptr(sc) as usize) {
@@ -4034,6 +4036,13 @@ impl CellStyles {
                 (None, None) => return,
                 (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return,
                 _ => {}
+            }
+            // A changed column also forks the page's directory. Repeated uniform
+            // pages may still share the same allocation across many coordinates.
+            for page in pa.into_iter().chain(pb) {
+                if seen_pages.insert(Arc::as_ptr(page)) {
+                    directory_bytes += std::mem::size_of::<StylePage>() + page.cols.payload_bytes();
+                }
             }
             PageCols::for_each_union_col_in(
                 pa.map(|p| &p.cols),
@@ -4076,7 +4085,7 @@ impl CellStyles {
                 check_pair(self.page(pi), other.page(pi));
             }
         }
-        bytes
+        bytes + directory_bytes
     }
 
     /// Word-level symmetric diff of explicit styles between `self` and `other`,
@@ -21233,3 +21242,6 @@ mod page_dir_tests {
         assert_eq!(hash_after, crate::audit::workbook_state_hash(&fresh));
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

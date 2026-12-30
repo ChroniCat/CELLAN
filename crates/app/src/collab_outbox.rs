@@ -370,6 +370,9 @@ pub(crate) struct CollabOutbox {
     deny_baseline: Option<u64>,
     /// O(1) mirror of `chunks.iter().map(op_count).sum()` (F32).
     pending_ops: usize,
+    /// Last soft limit and queue size for the next opportunistic compaction.
+    /// The hard limit always forces a fresh compaction before refusing more work.
+    compact_at: Option<(usize, usize)>,
     /// Active UI frame's pre-phase2 drain allowance `(ops_used, time_used)` (F06).
     /// Set by `begin_frame_window()` at the start of `run_frame` and consumed by
     /// `drain_collab_outbox_frame()`, so commits in phase 1 or pre-drain phase 2
@@ -568,6 +571,8 @@ impl CollabOutbox {
     /// - Strictly consecutive `Merge` chunks for the identical `(sheet, rect)` keep the
     ///   latest `on` state.
     pub(crate) fn compact_in_order(&mut self) -> usize {
+        #[cfg(test)]
+        m5p2b_history::SCANS.with(|v| v.set(v.get() + 1));
         use std::collections::HashMap;
         if self.chunks.len() <= 1 && self.pending_ops <= 1 {
             return 0;
@@ -706,10 +711,24 @@ impl CollabOutbox {
         compact_threshold: usize,
         max_ops: usize,
     ) -> OutboxCapacityOutcome {
-        if self.pending_ops <= compact_threshold {
-            return OutboxCapacityOutcome::Ok;
+        if self.pending_ops <= max_ops {
+            if self.pending_ops <= compact_threshold {
+                self.compact_at = None;
+                return OutboxCapacityOutcome::Ok;
+            }
+            if self.compact_at.is_some_and(|(threshold, next)| {
+                compact_threshold == threshold && self.pending_ops < next
+            }) {
+                return OutboxCapacityOutcome::Ok;
+            }
         }
         let removed_ops = self.compact_in_order();
+        // Distinct edits are common. Require proportional growth before
+        // re-indexing the queue again after a low-yield scan.
+        self.compact_at = (self.pending_ops > compact_threshold).then(|| {
+            let step = (self.pending_ops / 8).max(1);
+            (compact_threshold, self.pending_ops.saturating_add(step))
+        });
         if self.pending_ops > max_ops {
             OutboxCapacityOutcome::Overflowed {
                 pending_ops: self.pending_ops,
@@ -721,6 +740,13 @@ impl CollabOutbox {
     }
 
     fn push_back_chunk(&mut self, chunk: OutboxChunk) {
+        if self.compact_at.is_some_and(|(threshold, _)| {
+            self.pending_ops <= threshold || self.chunks.back().is_none_or(|last| {
+                last.doc_uid != chunk.doc_uid || last.session_id != chunk.session_id
+            })
+        }) {
+            self.compact_at = None;
+        }
         self.pending_ops += chunk.payload.op_count();
         self.chunks.push_back(chunk);
     }
@@ -1651,6 +1677,7 @@ impl CollabOutbox {
         let dropped = self.pending_ops();
         self.chunks.clear();
         self.pending_ops = 0;
+        self.compact_at = None;
         self.frame_window_budget = None;
         self.guest_session = None;
         self.required_batch_ack = 0;
@@ -2032,3 +2059,6 @@ mod tests {
         assert_eq!(outbox.pending_ops(), 12);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

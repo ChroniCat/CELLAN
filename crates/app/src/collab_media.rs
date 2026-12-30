@@ -217,6 +217,30 @@ impl BoundedMediaLru {
 // 2. Content-Addressed TestEnv-Isolated Disk Hash Cache + Two-Level Guest Cache
 // ============================================================================
 
+#[derive(Default)]
+struct DiskSweep {
+    writes: AtomicU64,
+    lock: Mutex<()>,
+}
+
+// A media directory outlives individual room connections. Keep a bounded
+// number of counters even when the last connection closes. Re-entering an
+// evicted root triggers a fresh check instead of postponing it for 16 writes.
+fn disk_sweep(root: &Path) -> Arc<DiskSweep> {
+    static ROOTS: Mutex<std::collections::VecDeque<(PathBuf, Arc<DiskSweep>)>> =
+        Mutex::new(std::collections::VecDeque::new());
+    let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, state)) = roots.iter().find(|(dir, _)| dir == root) {
+        return Arc::clone(state);
+    }
+    if roots.len() >= 32 {
+        roots.pop_front();
+    }
+    let state = Arc::new(DiskSweep::default());
+    roots.push_back((root.to_path_buf(), Arc::clone(&state)));
+    state
+}
+
 /// Content-addressed disk cache under `%LOCALAPPDATA%\CELLAN\media-cache`
 /// (resolved dynamically via `crate::debug_flags::app_dir()` so `TestEnv` isolates tests).
 #[derive(Clone)]
@@ -224,8 +248,6 @@ pub(crate) struct MediaDiskCache {
     explicit_root: Option<PathBuf>,
     max_bytes: u64,
     max_files: usize,
-    writes_since_sweep: Arc<AtomicU64>,
-    sweep_lock: Arc<Mutex<()>>,
 }
 
 impl Default for MediaDiskCache {
@@ -234,8 +256,6 @@ impl Default for MediaDiskCache {
             explicit_root: None,
             max_bytes: DISK_CACHE_MAX_BYTES,
             max_files: DISK_CACHE_MAX_FILES,
-            writes_since_sweep: Arc::new(AtomicU64::new(0)),
-            sweep_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -247,8 +267,6 @@ impl MediaDiskCache {
             explicit_root: Some(root),
             max_bytes,
             max_files: max_files.max(1),
-            writes_since_sweep: Arc::new(AtomicU64::new(0)),
-            sweep_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -334,20 +352,25 @@ impl MediaDiskCache {
                 }
             }
         }
-        let count = self.writes_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_multiple_of(16) || self.max_files <= 16 {
-            self.evict_if_needed();
+        let sweep = disk_sweep(&root);
+        let count = sweep.writes.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count == 1 || count.is_multiple_of(16) || self.max_files <= 16 {
+            self.sweep_root(&root, &sweep, Some(&target));
         }
         Ok(())
     }
 
     /// Enforce `max_bytes` and `max_files` by removing oldest `.bin` entries by mtime.
     pub(crate) fn evict_if_needed(&self) {
-        let Ok(_guard) = self.sweep_lock.try_lock() else {
-            return;
-        };
         let root = self.root_dir();
-        let Ok(read_dir) = std::fs::read_dir(&root) else {
+        self.sweep_root(&root, &disk_sweep(&root), None);
+    }
+
+    fn sweep_root(&self, root: &Path, sweep: &DiskSweep, recent: Option<&Path>) {
+        // A writer hitting the next threshold must not miss its sweep while
+        // another connection is enumerating an earlier set of files.
+        let _guard = sweep.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(read_dir) = std::fs::read_dir(root) else {
             return;
         };
         let now = SystemTime::now();
@@ -388,7 +411,7 @@ impl MediaDiskCache {
         if total_bytes <= self.max_bytes && entries.len() <= self.max_files {
             return;
         }
-        entries.sort_unstable_by_key(|(mtime, _, _)| *mtime);
+        entries.sort_unstable_by_key(|(mtime, _, path)| (Some(path.as_path()) == recent, *mtime));
         let mut remaining = entries.len();
         for (_, size, path) in entries {
             if total_bytes <= self.max_bytes && remaining <= self.max_files {
@@ -3048,3 +3071,6 @@ mod tests {
         assert_eq!(sched.pending_count(), 1);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

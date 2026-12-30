@@ -1111,7 +1111,6 @@ impl TrustStore {
     }
 
     fn load_cached() -> std::sync::Arc<Self> {
-        const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
         let path = audit_path(TRUST_FILE);
         let cache = TRUST_STORE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         {
@@ -1195,11 +1194,67 @@ impl TrustStore {
     }
 }
 
+const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Frame-time lookup. Even creating the application directory and checking
+/// mtimes can block. A single reader serves every visible author in the panel.
+pub(crate) fn poll_author_badge(
+    author: &AuditAuthor, my_pubkey: Option<&str>,
+) -> Option<AuthorTrustBadge> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READING: AtomicBool = AtomicBool::new(false);
+    struct Reading;
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            READING.store(false, Ordering::Release);
+        }
+    }
+
+    if my_pubkey.is_some_and(|pk| !pk.is_empty() && pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
+        return Some(AuthorTrustBadge::SelfDevice);
+    }
+    let base = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into()));
+    let path = base.join(crate::update::APP_NAME).join(TRUST_FILE);
+    if let Some(cache) = TRUST_STORE_CACHE.get() {
+        let guard = match cache.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if let Some(entry) = guard.as_ref()
+            && entry.path == path
+            && entry.checked_at.elapsed() < RECHECK_INTERVAL
+        {
+            let store = entry.store.clone();
+            drop(guard);
+            return Some(author_badge(author, &store));
+        }
+    }
+    if !READING.swap(true, Ordering::AcqRel) {
+        // Move the guard into the closure so a failed spawn also resets it.
+        let reading = Reading;
+        let _ = std::thread::Builder::new().name("audit-trust".into()).spawn(move || {
+            let _reading = reading;
+            let dir = crate::update::app_dir_in(&base);
+            let _guard = AuditStoreLockGuard::lock_dir(&dir);
+            #[cfg(windows)]
+            if _guard._file.is_none() {
+                return;
+            }
+            TrustStore::load_under_io_lock(&path);
+        });
+    }
+    None
+}
+
 pub fn trust_badge_for_author(author: &AuditAuthor, my_pubkey: Option<&str>) -> AuthorTrustBadge {
     if my_pubkey.is_some_and(|pk| !pk.is_empty() && pk.eq_ignore_ascii_case(&author.pubkey_hex)) {
         return AuthorTrustBadge::SelfDevice;
     }
-    let store = TrustStore::load_cached();
+    author_badge(author, &TrustStore::load_cached())
+}
+
+fn author_badge(author: &AuditAuthor, store: &TrustStore) -> AuthorTrustBadge {
     let keys = TrustStore::identity_keys(author);
     let mut saw_known = false;
     for k in &keys {
@@ -2292,3 +2347,6 @@ mod tests {
         drop(env);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

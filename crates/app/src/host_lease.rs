@@ -39,11 +39,27 @@ pub(crate) struct LeaseClock {
     last_ok: Duration,
     /// Start of the renewal now in progress.
     beat_since: Option<Duration>,
+    initial_access: bool,
 }
 
 impl LeaseClock {
     pub(crate) fn new(timeout: Duration, now: Duration) -> Self {
-        Self { timeout, last_ok: now, beat_since: None }
+        Self { timeout, last_ok: now, beat_since: None, initial_access: false }
+    }
+
+    /// The initial file guard runs before the first scheduled renewal and
+    /// can itself block on a share. Its completion must not clear a later beat.
+    pub(crate) fn start_with_file_access(timeout: Duration, now: Duration) -> Self {
+        let mut clock = Self::new(timeout, now);
+        clock.beat_since = Some(now);
+        clock.initial_access = true;
+        clock
+    }
+
+    pub(crate) fn finish_file_access(&mut self) {
+        if self.initial_access {
+            self.end_beat();
+        }
     }
 
     /// Begin a renewal after waiting `waited` for a planned `planned`.
@@ -52,6 +68,7 @@ impl LeaseClock {
         if late > WAIT_SLACK {
             self.last_ok = (self.last_ok + late).min(now);
         }
+        self.initial_access = false;
         self.beat_since = Some(now);
     }
 
@@ -60,6 +77,7 @@ impl LeaseClock {
     }
 
     pub(crate) fn end_beat(&mut self) {
+        self.initial_access = false;
         self.beat_since = None;
     }
 

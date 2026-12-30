@@ -6626,15 +6626,19 @@ impl SheetApp {
                                                         let mut name_color: Option<Color32> = None;
                                                         let mut author_tip = String::new();
                                                         if let Some(ref au) = row.author {
-                                                            let badge = audit_store::trust_badge_for_author(
+                                                            let badge = audit_store::poll_author_badge(
                                                                 au,
                                                                 my_pk.as_deref(),
                                                             );
                                                             let bt = match badge {
-                                                                AuthorTrustBadge::SelfDevice => crate::i18n::pick("本机签名", "Local signature"),
-                                                                AuthorTrustBadge::KnownTrusted => crate::i18n::pick("已信任设备", "Trusted device"),
-                                                                AuthorTrustBadge::FirstSeen => crate::i18n::pick("首次见设备", "New device"),
-                                                                AuthorTrustBadge::KeyChanged => {
+                                                                None => {
+                                                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                                                                    crate::i18n::pick("正在读取设备记录", "Checking device record")
+                                                                }
+                                                                Some(AuthorTrustBadge::SelfDevice) => crate::i18n::pick("本机签名", "Local signature"),
+                                                                Some(AuthorTrustBadge::KnownTrusted) => crate::i18n::pick("已信任设备", "Trusted device"),
+                                                                Some(AuthorTrustBadge::FirstSeen) => crate::i18n::pick("首次见设备", "New device"),
+                                                                Some(AuthorTrustBadge::KeyChanged) => {
                                                                     key_changed = true;
                                                                     name_color = Some(pal.err_fg);
                                                                     crate::i18n::pick("警告：身份密钥发生变化", "Warning · Identity key changed")
@@ -7047,24 +7051,28 @@ impl SheetApp {
                         };
                         let unconfirmed = matches!(last, LastChange::Unconfirmed { .. });
                         if let LastChange::Known(blame) = last {
-                            let badge = audit_store::trust_badge_for_author(&blame.author, my_pk.as_deref());
+                            let badge = audit_store::poll_author_badge(&blame.author, my_pk.as_deref());
                             let (bt, bc, key_changed) = match badge {
-                                AuthorTrustBadge::SelfDevice => (
+                                None => {
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                                    (crate::i18n::pick("正在读取设备记录", "Checking device record"), pal.text_weak, false)
+                                }
+                                Some(AuthorTrustBadge::SelfDevice) => (
                                     if en { "Signed on this device" } else { "本机签名" },
                                     pal.accent,
                                     false,
                                 ),
-                                AuthorTrustBadge::KnownTrusted => (
+                                Some(AuthorTrustBadge::KnownTrusted) => (
                                     if en { "Trusted device" } else { "已信任设备" },
                                     pal.accent,
                                     false,
                                 ),
-                                AuthorTrustBadge::FirstSeen => (
+                                Some(AuthorTrustBadge::FirstSeen) => (
                                     if en { "First-seen device" } else { "首次见设备" },
                                     pal.text_weak,
                                     false,
                                 ),
-                                AuthorTrustBadge::KeyChanged => (
+                                Some(AuthorTrustBadge::KeyChanged) => (
                                     if en { "Identity key changed" } else { "身份指纹变化" },
                                     pal.err_fg,
                                     true,

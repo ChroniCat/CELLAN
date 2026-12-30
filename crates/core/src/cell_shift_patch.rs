@@ -3013,25 +3013,26 @@ impl CellShiftPatch {
         eff_transform: &crate::transform::CoordTransform,
     ) -> bool {
         let target_name = wb.sheets[self.sheet].name.as_str();
+        // Keep listed entries after a match so a second live sparkline at the
+        // same coordinate is a conflict, even if its value happens to match.
+        let mut listed = HashMap::with_capacity(self.sparklines.len());
         for p in &self.sparklines {
-            let expected = pick(&p.before, &p.after, !forward);
-            let mut matches = wb.sheets[p.sheet]
-                .sparklines
-                .iter()
-                .filter(|sp| (sp.r, sp.c) == (p.row, p.col));
-            let first = matches.next();
-            if matches.next().is_some() || first != expected.as_ref() {
+            #[cfg(test)]
+            m5p2b_history::visit();
+            let expected = pick(&p.before, &p.after, !forward).as_ref();
+            if listed.insert((p.sheet, p.row, p.col), (expected, false)).is_some() {
                 return false;
             }
         }
-        let listed: BTreeSet<_> = self
-            .sparklines
-            .iter()
-            .map(|p| (p.sheet, p.row, p.col))
-            .collect();
         for (si, sh) in wb.sheets.iter().enumerate() {
             for sp in &sh.sparklines {
-                if listed.contains(&(si, sp.r, sp.c)) {
+                #[cfg(test)]
+                m5p2b_history::visit();
+                if let Some((expected, seen)) = listed.get_mut(&(si, sp.r, sp.c)) {
+                    if *seen || *expected != Some(sp) {
+                        return false;
+                    }
+                    *seen = true;
                     continue;
                 }
                 if si == self.sheet && eff_transform.map_cell(sp.r, sp.c) != Some((sp.r, sp.c)) {
@@ -3049,7 +3050,7 @@ impl CellShiftPatch {
                 }
             }
         }
-        true
+        listed.values().all(|(expected, seen)| expected.is_none() || *seen)
     }
 
     fn names_match(&self, wb: &Workbook, forward: bool, allow_missing: bool) -> bool {
@@ -3321,32 +3322,46 @@ impl CellShiftPatch {
             }
             P::Sparklines => {
                 if !self.sparklines.is_empty() {
+                    let mut desired = HashMap::with_capacity(self.sparklines.len());
+                    let mut sheets = std::collections::HashSet::new();
                     for p in &self.sparklines {
-                        if pick(&p.before, &p.after, forward).is_none() {
-                            let sh = &mut wb.sheets[p.sheet];
-                            let before_len = sh.sparklines.len();
-                            sh.sparklines.retain(|sp| (sp.r, sp.c) != (p.row, p.col));
-                            if sh.sparklines.len() != before_len {
-                                sh.sparklines_dirty = true;
+                        #[cfg(test)]
+                        m5p2b_history::visit();
+                        sheets.insert(p.sheet);
+                        desired.insert((p.sheet, p.row, p.col), pick(&p.before, &p.after, forward));
+                    }
+                    for si in sheets {
+                        let sh = &mut wb.sheets[si];
+                        // Retain survivors in place. New positions are appended in patch
+                        // order below, independent of the hash table's iteration order.
+                        let mut changed = false;
+                        sh.sparklines.retain_mut(|sp| {
+                            #[cfg(test)]
+                            m5p2b_history::visit();
+                            match desired.remove(&(si, sp.r, sp.c)) {
+                                None => true,
+                                Some(Some(next)) => {
+                                    if sp != next {
+                                        sp.clone_from(next);
+                                        changed = true;
+                                    }
+                                    true
+                                }
+                                Some(None) => {
+                                    changed = true;
+                                    false
+                                }
                             }
-                        }
+                        });
+                        sh.sparklines_dirty |= changed;
                     }
                     for p in &self.sparklines {
-                        if let Some(desired) = pick(&p.before, &p.after, forward) {
+                        #[cfg(test)]
+                        m5p2b_history::visit();
+                        if let Some(Some(next)) = desired.remove(&(p.sheet, p.row, p.col)) {
                             let sh = &mut wb.sheets[p.sheet];
-                            if let Some(existing) = sh
-                                .sparklines
-                                .iter_mut()
-                                .find(|sp| (sp.r, sp.c) == (p.row, p.col))
-                            {
-                                if existing != desired {
-                                    existing.clone_from(desired);
-                                    sh.sparklines_dirty = true;
-                                }
-                            } else {
-                                sh.sparklines.push(desired.clone());
-                                sh.sparklines_dirty = true;
-                            }
+                            sh.sparklines.push(next.clone());
+                            sh.sparklines_dirty = true;
                         }
                     }
                 }
@@ -4030,3 +4045,6 @@ mod palette_perf_tests {
         assert_eq!(via_patch.sheets[1].hyperlinks[&(1, 0)].location, "#Data!D3");
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;
