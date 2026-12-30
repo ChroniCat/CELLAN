@@ -248,21 +248,9 @@ fn parse_formatted_amount_tagged(t: &str) -> Option<(ParsedInput, bool)> {
 }
 
 fn current_local_year() -> i32 {
-    // 复用标准时间（本地近似 UTC+8 或系统 UTC 纪元换算）获取当前公历年
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    // civil_from_days (Howard Hinnant algorithm)
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (y + if m <= 2 { 1 } else { 0 }) as i32
+    use crate::formula::functions::{now_serial_uncached_in, serial_to_date_in};
+    let sys = DateSystem::D1900;
+    serial_to_date_in(sys, now_serial_uncached_in(sys)).map_or(1970, |(year, _, _)| year)
 }
 
 /// 解析会计括号负数：`(1,000.50)`、`(¥500)`、`¥(500)`、`($1,200.00)`、`(HK$500)`、`USD (500)`、`(15%)`。

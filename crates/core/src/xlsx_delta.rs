@@ -2740,7 +2740,7 @@ fn patch_footer_cf_dv<'a>(
     let mut cur = footer.to_owned();
     if let Some(cf) = cf_xml {
         let Some(next) = super::fresh::patch_footer_with(root_open, &cur, prefix, |xml| {
-            Ok(crate::patch::insert_cf(xml, cf))
+            crate::patch::try_insert_cf(xml, cf)
         })? else { return Ok(None) };
         cur = next;
     }
@@ -4327,7 +4327,7 @@ where
                 let patched_opt = crate::patch::transform_worksheet(part, &raw, true, |xml| {
                     let mut x = xml.to_owned();
                     if let Some(ref cf) = cf_xml {
-                        x = crate::patch::insert_cf(&x, cf);
+                        x = crate::patch::try_insert_cf(&x, cf)?;
                     }
                     if let Some(ref dv) = dv_xml {
                         x = crate::patch::try_insert_dv(&x, dv)?;

@@ -1014,13 +1014,13 @@ impl SheetApp {
             )
         };
         let top_left = cell_name(r1, c1);
-        let formula = format!("=COUNTIF({abs_range},{top_left})<=1");
+        let (formula, guarded) = sheetcore::dv::duplicate_check_formulas(&abs_range, &top_left);
         let rule = sheetcore::dv::DataValidation {
             ranges: vec![(r1, c1, r2, c2)],
             kind: sheetcore::dv::DvKind::Custom,
             op: sheetcore::dv::DvOp::Equal,
             f1: formula,
-            f2: String::new(),
+            f2: guarded,
             allow_blank: true,
             show_dropdown: false,
             multi_select: false,

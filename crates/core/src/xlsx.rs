@@ -11697,7 +11697,7 @@ fn apply_cf_patch(
                 return crate::patch::transform_worksheet(name,buf,!touches_rows,|xml| {
                     let mut x = xml.to_owned();
                     if let Some(cf_xml) = blocks {
-                        x = crate::patch::insert_cf(&x, cf_xml);
+                        x = crate::patch::try_insert_cf(&x, cf_xml)?;
                     }
                     if let Some(dv_xml) = dv {
                         x = crate::patch::try_insert_dv(&x, dv_xml)?;

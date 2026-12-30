@@ -128,6 +128,8 @@ pub mod room_tx;
 #[cfg(test)]
 mod m4x_11;
 #[cfg(test)]
+mod m5p2a_l;
+#[cfg(test)]
 mod m5p1_filter_move;
 #[cfg(test)]
 mod m5p1_table_fills;

@@ -343,7 +343,41 @@ pub fn encode_selected_for_grid<'a>(items: impl IntoIterator<Item = &'a str>, xl
     Some(out)
 }
 
+/// Short form used in the validation editor and the corresponding Excel formula.
+/// A tilde is an escape only for COUNTIF criteria that actually contain * or ?.
+/// Excel's custom rule takes one formula. Keep both forms together internally so
+/// translation and clipping can move all relative references consistently.
+pub fn duplicate_check_formulas(range: &str, cell: &str) -> (String, String) {
+    let compact = format!("=COUNTIF({range},{cell})<=1");
+    let guarded = format!(
+        r#"=COUNTIF({range},IF(ISTEXT({cell}),"="&IF(OR(ISNUMBER(FIND("*",{cell})),ISNUMBER(FIND("?",{cell}))),SUBSTITUTE(SUBSTITUTE(SUBSTITUTE({cell},"~","~~"),"*","~*"),"?","~?"),{cell}),{cell}))<=1"#
+    );
+    (compact, guarded)
+}
+
+fn duplicate_check_pair(short: &str, guarded: &str) -> bool {
+    if short.len() > 64 || guarded.is_empty() {
+        return false;
+    }
+    let Some((range, cell)) = short.strip_prefix('=').unwrap_or(short)
+        .strip_prefix("COUNTIF(").and_then(|s| s.strip_suffix(")<=1"))
+        .and_then(|s| s.split_once(',')) else { return false };
+    if !range.contains(':') || !range.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'$' | b':'))
+        || cell.is_empty() || !cell.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let expected = duplicate_check_formulas(range, cell).1;
+    guarded == expected || Some(guarded) == expected.strip_prefix('=')
+}
+
 impl DataValidation {
+    /// The shortcut carries a compact formula for compatibility and the
+    /// expanded, literal COUNTIF predicate edited and evaluated by Excel.
+    pub fn has_literal_duplicate_check(&self) -> bool {
+        self.kind == DvKind::Custom && duplicate_check_pair(&self.f1, &self.f2)
+    }
+
     /// 判断两条数据验证规则除应用区域 `ranges` 外是否完全一致（粘贴验证合并规则时避免削弱停止/提示配置）。
     pub fn same_rule(&self, other: &Self) -> bool {
         let Self {
@@ -416,6 +450,11 @@ impl DataValidation {
             (false, true) => t.to_string(),
             _ => m.to_string(),
         })
+    }
+
+    /// 允许任何值时，输入提示仍是独立的验证设置，隐藏提示不等于删除内容。
+    pub fn is_empty_rule(&self) -> bool {
+        self.kind == DvKind::Any && self.prompt_title.is_empty() && self.prompt_msg.is_empty()
     }
 
     /// 校验该规则时是否需要调用公式求值器（自定义公式或非常量阈值公式）。
@@ -556,7 +595,13 @@ pub fn reanchored_validations(
             crate::refs::translate(now, i64::from(part.0) - i64::from(r), i64::from(part.1) - i64::from(c), "")
         };
         let f1 = shift(&template.f1, &original.f1);
-        let f2 = shift(&template.f2, &original.f2);
+        let f2 = if original.has_literal_duplicate_check() && template.f2 == original.f2
+            && (template.kind != original.kind || template.f1 != original.f1)
+        {
+            String::new()
+        } else {
+            shift(&template.f2, &original.f2)
+        };
         if let Some(last) = out.last_mut().filter(|q| q.f1 == f1 && q.f2 == f2) {
             last.ranges.push(part);
         } else {
@@ -1539,6 +1584,7 @@ fn target_dependent(wb: &crate::Workbook, origin: ListOrigin, expr: &str) -> boo
 /// Membership for a single rule during a read-only validation pass. Compare the
 /// actual shifted expression so mixed, named and dynamic sources retain their anchors.
 pub struct ListMembership<'a> {
+    target_sheet: usize,
     pass: ListPass<'a>,
     fills: crate::refs::FillFormulas,
     origin: ListOrigin,
@@ -1570,6 +1616,7 @@ impl<'a> ListMembership<'a> {
                 s.filters.is_empty() && shift_list_formula(s.expr, 1, 1, None) == s.expr
             }));
         Self {
+            target_sheet: si,
             pass: ListPass::new(wb),
             fills: Default::default(),
             origin,
@@ -1593,7 +1640,9 @@ impl<'a> ListMembership<'a> {
                     Value::Text(s) if self.rule.multi_select => {
                         valid_selection(s, |item| choices.iter().any(|c| c == item))
                     }
-                    _ => choices.contains(&value.display()),
+                    _ => matches_list_value(self.pass.wb, self.target_sheet, value, r, c, |s| {
+                        choices.iter().any(|choice| choice == s)
+                    }),
                 });
         }
         if let Some(literal) = &self.inline_literal {
@@ -1636,7 +1685,7 @@ impl<'a> ListMembership<'a> {
                 valid_selection(s, |item| items.contains(item))
             }
             Value::Text(s) => items.contains(s.as_ref()),
-            _ => value.with_display_str(|s| items.contains(s)),
+            _ => matches_list_value(self.pass.wb, self.target_sheet, value, r, c, |s| items.contains(s)),
         })
     }
 }
@@ -1950,6 +1999,17 @@ pub fn cached_list_set_wb(
     cached_list_set_for_shifted(&mut pass, origin, &shifted, (r, c), (r - ar, c - ac), allow_unquoted)
 }
 
+/// 日期和百分比按数字保存，验证时也要尝试当前目标格的显示形式。
+fn matches_list_value(
+    wb: &crate::Workbook, si: usize, value: &Value, r: u32, c: u32,
+    contains: impl Fn(&str) -> bool,
+) -> bool {
+    value.with_display_str(&contains) || {
+        let format = &wb.styles.get(wb.sheet(si).style_of(r, c)).format;
+        contains(&crate::style::format_value_in(wb.date_system, value, format))
+    }
+}
+
 /// 带工作簿上下文的校验入口：列表来源可解析为命名区域或跨表区域，并复用版本安全的候选集合缓存。
 pub fn validate_wb<F>(
     wb: &crate::model::Workbook,
@@ -1976,13 +2036,7 @@ where
         return match value {
             Value::Text(s) if dv.multi_select => valid_selection(s, |item| set.contains(item)),
             Value::Text(s) => set.contains(s.as_ref()),
-            _ => {
-                // `13%` or a date is stored as a number, so also compare what the cell shows.
-                value.with_display_str(|s| set.contains(s)) || {
-                    let format = &wb.styles.get(wb.sheet(si).style_of(r, c)).format;
-                    set.contains(&crate::style::format_value_in(wb.date_system, value, format))
-                }
-            }
+            _ => matches_list_value(wb, si, value, r, c, |s| set.contains(s)),
         };
     }
     validate_impl(dv, value, wb.sheet(si), r, c, wb.date_system, None, formula_eval)
@@ -2022,7 +2076,7 @@ where
             else { items.iter().any(|i| i == &text) }
         }
         DvKind::Custom => {
-            let f = dv.f1.trim();
+            let f = if dv.has_literal_duplicate_check() { &dv.f2 } else { &dv.f1 }.trim();
             if f.is_empty() {
                 return true;
             }
@@ -2131,6 +2185,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
     let mut out: Vec<DataValidation> = Vec::new();
     let mut r = NsReader::from_str(&trimmed_xml);
     let mut cur: Option<DataValidation> = None;
+    let mut duplicate_check = None;
     let mut has_range = false;
     let mut field: Option<DvSubField> = None;
     let mut buf = String::new();
@@ -2138,6 +2193,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
         match r.read_event() {
             Ok(Event::Start(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 let mut dv = DataValidation::default();
+                duplicate_check = None;
                 has_range = false;
                 let mut show_dropdown_attr: Option<bool> = None;
                 for a in e.attributes().flatten() {
@@ -2150,6 +2206,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         _ if matches!(r.resolver().resolve_attribute(a.key).0,
                             quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => {
                             match a.key.local_name().as_ref() {
+                                "duplicateCheck" => duplicate_check = Some(v),
                                 "multiSelect" => dv.multi_select = v == "1" || v == "true",
                                 "pillStyle" => dv.pill_style = v == "1" || v == "true",
                                 "optionColors" => dv.option_colors = decode_option_colors_attr(&v),
@@ -2251,8 +2308,16 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
             Ok(Event::End(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 field = None;
                 buf.clear();
-                if let Some(dv) = cur.take() {
+                if let Some(mut dv) = cur.take() {
                     if has_range {
+                        // Only restore the editor's shorthand if it exactly reproduces
+                        // the standard Excel rule. Never execute metadata as a formula.
+                        if dv.kind == DvKind::Custom && dv.f2.is_empty()
+                            && let Some(short) = duplicate_check.take()
+                            && duplicate_check_pair(&short, &dv.f1)
+                        {
+                            dv.f2 = std::mem::replace(&mut dv.f1, short);
+                        }
                         out.push(dv);
                     }
                 }

@@ -970,7 +970,8 @@ fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles
     let mut result = Circles::default();
     let mut calc = formula::Calc::new(wb);
     let mut formulas = formula::RuleFormulas::default();
-    for rule in &sheet.dv {
+    let index = dv::DvIndex::new(&sheet.dv);
+    for (rule_idx, rule) in sheet.dv.iter().enumerate() {
         let mut membership = (rule.kind == dv::DvKind::List)
             .then(|| dv::ListMembership::new(wb, si, rule));
         if let Some(list) = &mut membership {
@@ -984,6 +985,7 @@ fn find_invalid(wb: &Workbook, si: usize, cancel: &AtomicBool) -> Option<Circles
                 if cancel.load(Ordering::Relaxed) { return None; }
                 if matches!(cell.value, Value::Empty) { continue; }
                 let (r, c) = (key.row, key.col);
+                if index.find_idx(r, c) != Some(rule_idx) { continue; }
                 let valid = if let Some(list) = &mut membership {
                     list.contains(&cell.value, r, c).unwrap_or_else(|| {
                         result.config_error.get_or_insert_with(|| format!("列表来源无法解析：{}", rule.f1));

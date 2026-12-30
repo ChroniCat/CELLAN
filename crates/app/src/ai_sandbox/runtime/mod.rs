@@ -36,11 +36,22 @@ pub(super) fn new_repl() -> MontyRepl {
         ResourceTracker::default(),
         CompileOptions::default(),
     )
-    .with_os_policy(OsPolicy {
-        sleep: SleepMode::CallHost,
-        ..OsPolicy::default()
-    })
+    .with_os_policy(script_policy())
 }
+
+fn script_policy() -> OsPolicy {
+    OsPolicy {
+        sleep: SleepMode::CallHost,
+        timezone: monty_types::SandboxTimeZone::Fixed {
+            offset_seconds: sheetcore::formula::functions::local_clock_offset_seconds(),
+            name: None,
+        },
+        ..OsPolicy::default()
+    }
+}
+
+#[cfg(test)]
+mod m5p2a_l;
 
 /// Worker-side parse and compile only. Unresolved names (including previous
 /// snippets' globals and host functions) are looked up by the VM at run time.

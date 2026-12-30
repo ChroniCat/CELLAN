@@ -7771,7 +7771,7 @@ impl SheetApp {
         let before = self.wb.sheet(si).cf.clone();
         let changed = {
             let sh = self.wb.sheet_mut(si);
-            let ok = f(&mut sh.cf);
+            let ok = f(&mut sh.cf) && sh.cf != before;
             if ok {
                 sh.cf_dirty = true;
                 sh.bump_display_style_revision();
@@ -13250,6 +13250,17 @@ impl SheetApp {
             1.0
         };
         let last_x = xs.last().copied().unwrap_or(0.0);
+        let calendar = date_fmt.as_ref().and_then(|_| fill_seq::monthly_axis(&xs, self.wb.date_system));
+        if calendar.as_ref().is_some_and(|f| !f(periods as i64).is_finite()) {
+            return Err("预测日期超出工作簿支持的年份，请减少预测期数".into());
+        }
+
+        xs.extend((1..=ets.future.len()).map(|period| {
+            calendar.as_ref().map_or_else(
+                || last_x + x_step * period as f64,
+                |f| f(period as i64),
+            )
+        }));
 
         // 新建工作表
         let mut name = "预测".to_string();
@@ -13271,11 +13282,15 @@ impl SheetApp {
         sh.set(0, 3, Cell { value: Value::Text("预测值".into()), formula: None });
         sh.set(0, 4, Cell { value: Value::Text(format!("{pct_lbl}%置信下界").into()), formula: None });
         sh.set(0, 5, Cell { value: Value::Text(format!("{pct_lbl}%置信上界").into()), formula: None });
-        for i in 0..ys.len() {
+        // Historical and projected points use the same axis and date format.
+        for i in 0..xs.len() {
             let r = i as u32 + 1;
             sh.set(r, 0, Cell { value: Value::Number(xs[i]), formula: None });
             if let Some(sid) = date_sid {
                 sh.set_style(r, 0, sid);
+            }
+            if i >= ys.len() {
+                continue;
             }
             sh.set(r, 1, Cell { value: Value::Number(ys[i]), formula: None });
             sh.set(r, 2, Cell { value: Value::Number(ets.fitted[i]), formula: None });
@@ -13283,10 +13298,6 @@ impl SheetApp {
         let n = ys.len() as u32;
         for k in 0..ets.future.len() {
             let r = n + 1 + k as u32;
-            sh.set(r, 0, Cell { value: Value::Number(last_x + x_step * (k as f64 + 1.0)), formula: None });
-            if let Some(sid) = date_sid {
-                sh.set_style(r, 0, sid);
-            }
             sh.set(r, 3, Cell { value: Value::Number(ets.future[k]), formula: None });
             sh.set(r, 4, Cell { value: Value::Number(ets.lower[k]), formula: None });
             sh.set(r, 5, Cell { value: Value::Number(ets.upper[k]), formula: None });
@@ -23845,5 +23856,7 @@ mod home_options_wiring_tests {
     }
 }
 
+#[cfg(test)]
+mod m5p2a_l;
 #[cfg(test)]
 mod m5p2a_r;

@@ -8369,10 +8369,14 @@ impl<'a> Calc<'a> {
                     "prefix" => FValue::Text(crate::model::CellText::default()),
                     "format" => {
                         let fmt = &self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).format;
-                        let code = if fmt.is_empty() || fmt.eq_ignore_ascii_case("General") {
-                            "G"
-                        } else {
-                            fmt.as_str()
+                        let code = match fmt.as_str() {
+                            "" => "G",
+                            f if f.eq_ignore_ascii_case("General") => "G",
+                            "¥#,##0" => "C0",
+                            "¥#,##0;[Red]-¥#,##0" => "C0-",
+                            "¥#,##0.00" => "C2",
+                            "¥#,##0.00;[Red]-¥#,##0.00" => "C2-",
+                            f => f,
                         };
                         FValue::Text(crate::model::CellText::from_interned(code))
                     }

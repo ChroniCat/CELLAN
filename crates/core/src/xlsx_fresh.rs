@@ -513,10 +513,10 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
         shell = crate::patch::insert_auto_filter(&shell, &crate::patch::auto_filter_xml(f));
     }
     if !sheet.cf.blocks.is_empty() && sheet.cf.dxfs.is_empty() {
-        shell = crate::patch::insert_cf(
+        shell = crate::patch::try_insert_cf(
             &shell,
             &crate::patch::cf_blocks_xml_with_tables(&sheet.cf.blocks, formula_names),
-        );
+        )?;
     }
     if !sheet.dv.is_empty() {
         shell = crate::patch::try_insert_dv(
@@ -8343,7 +8343,7 @@ fn try_parallel_rebuild_from_clean_shell(
     let mut handled_cf = false;
     if let Some(cf_xml) = precomputed_cf_xml
         && let Some(next_footer) = patch_footer_with(root_open_tag, &footer, prefix, |xml| {
-            Ok(crate::patch::insert_cf(xml, cf_xml))
+            crate::patch::try_insert_cf(xml, cf_xml)
         })?
     {
         footer = next_footer;
@@ -8587,7 +8587,7 @@ fn write_rebuilt_sheet(
     let mut handled_cf = false;
     if let Some(cf_xml) = precomputed_cf_xml
         && let Some(next_footer) = patch_footer_with(&scanned.root_open_tag, &footer, prefix, |xml| {
-            Ok(crate::patch::insert_cf(xml, cf_xml))
+            crate::patch::try_insert_cf(xml, cf_xml)
         })?
     {
         footer = next_footer;

@@ -151,6 +151,12 @@ impl<'a> Table<'a> {
             }
         }
 
+        // Identity phrases are not present in a table of changed strings, but
+        // still need to win longest-prefix matching over the single characters.
+        for word in ["皇后", "王后"] {
+            s.insert(word, word);
+        }
+        t.insert("乾隆", "乾隆");
         Self { s, t, w, v, k }
     }
 

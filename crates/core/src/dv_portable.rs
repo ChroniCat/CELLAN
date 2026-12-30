@@ -520,9 +520,25 @@ impl Helpers {
         if matches!(src, Source::Reference(_))
             && self.checked_sources.insert((si, original.clone()))
         {
-            let items = source_options(pass, si, &original, row, col);
+            // The helper spills FILTER(raw,raw<>"") before forming the selection.
+            // Count occupied rows, including repeated values, without expanding a
+            // sparse whole-column reference into a dense formula array.
+            let mut origin = super::ListOrigin::cell(si);
+            let expr = origin.expand(book, &original);
+            let count = match super::list_reference(pass, origin, expr, (row, col), (0, 0)) {
+                super::ListSrc::Reference(sheet, rect) => sheet.iter_rect(rect)
+                    .filter(|(_, cell)| !matches!(&cell.value, Value::Empty)
+                        && !matches!(&cell.value, Value::Text(s) if s.is_empty()))
+                    .take(MAX_DROPDOWN)
+                    .count(),
+                _ => match pass.portable_values(si, (row, col), &original) {
+                    crate::formula::FValue::Array(values) => values.data.iter()
+                        .filter(|v| !v.is_error() && !v.display().is_empty()).take(MAX_DROPDOWN).count(),
+                    _ => source_options(pass, si, &original, row, col).map_or(0, |items| items.len()),
+                },
+            };
             ensure!(
-                items.is_none_or(|items| items.len() < MAX_DROPDOWN),
+                count < MAX_DROPDOWN,
                 "来源超过 32766 个选项，Excel 下拉还需为当前选择保留一项"
             );
         }

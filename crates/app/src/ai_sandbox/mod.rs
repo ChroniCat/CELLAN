@@ -1643,7 +1643,9 @@ fn handle_parent_os_call(
                 .map_or(0.0, |d| d.as_secs_f64());
             ExtFunctionResult::Return(MontyObject::float(secs))
         }
-        OsFunctionCall::DateToday => match DateTimeSource::System.read() {
+        OsFunctionCall::DateToday => match DateTimeSource::System.read().and_then(|dt| {
+            local_wall_clock(dt, sheetcore::formula::functions::local_clock_offset_seconds())
+        }) {
             Some(dt) => ExtFunctionResult::Return(MontyObject::date(MontyDate {
                 year: i32::from(dt.year()),
                 month: dt.month().max(1) as u8,
@@ -1665,7 +1667,9 @@ fn handle_parent_os_call(
                 Some(z) => (Some(z.offset_seconds), z.name),
                 None => (None, None),
             };
-            let Some(local) = local_wall_clock(utc, offset_seconds.unwrap_or(0)) else {
+            let Some(local) = local_wall_clock(utc, offset_seconds.unwrap_or_else(
+                sheetcore::formula::functions::local_clock_offset_seconds,
+            )) else {
                 return ExtFunctionResult::Error(MontyException::new(
                     ExcType::OverflowError,
                     Some("datetime out of range".into()),

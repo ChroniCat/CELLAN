@@ -488,9 +488,14 @@ fn encode_rule(
         | u32::from(rule.show_prompt) << 18
         | u32::from(rule.show_error) << 19;
     let list = rule.kind == DvKind::List;
+    let (f1, f2) = if rule.has_literal_duplicate_check() {
+        (rule.f2.as_str(), "")
+    } else {
+        (rule.f1.as_str(), rule.f2.as_str())
+    };
     ensure!(
-        (rule.kind == DvKind::Any) == rule.f1.is_empty()
-            && needs_two(rule.kind, rule.op) != rule.f2.is_empty(),
+        (rule.kind == DvKind::Any) == f1.is_empty()
+            && needs_two(rule.kind, rule.op) != f2.is_empty(),
         "数据验证公式数量有误"
     );
     let choices = list
@@ -509,9 +514,9 @@ fn encode_rule(
         flags |= 0x80;
         token
     } else {
-        compile(&rule.f1, list, compiler)?
+        compile(f1, list, compiler)?
     };
-    let second = compile(&rule.f2, false, compiler)?;
+    let second = compile(f2, false, compiler)?;
     let mut prefix = flags.to_le_bytes().to_vec();
     for (text, limit) in [
         (&rule.prompt_title, 32),

@@ -265,6 +265,7 @@ fn builtin_format_code_by_id(id: u32) -> Option<&'static str> {
         2 => Some("0.00"),
         3 => Some("#,##0"),
         4 => Some("#,##0.00"),
+        5..=8 => crate::xls_style::builtin_format(id as u16),
         9 => Some("0%"),
         10 => Some("0.00%"),
         11 => Some("0.00E+00"),
@@ -510,6 +511,7 @@ fn parse_border_style_code(val: &str) -> u8 {
 struct ParsedBorder {
     sides: [(u8, RawColor, bool); 4],
     diagonal: Option<crate::style_ext::DiagBorder>,
+    diagonal_color: RawColor,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -714,9 +716,9 @@ impl ParsedStylesBook {
             for i in 0..4 {
                 let (style_code, raw_col, has_col) = b.sides[i];
                 let color = if has_col {
-                    raw_col
-                        .resolve_calamine(&self.calamine_theme)
-                        .map_or([0, 0, 0], |(_, c)| c)
+                    raw_col.resolve_theme(&self.theme_palette, &self.indexed_palette).1
+                        .or_else(|| raw_col.resolve_calamine(&self.calamine_theme).map(|(_, c)| c))
+                        .unwrap_or([0, 0, 0])
                 } else {
                     [0, 0, 0]
                 };
@@ -726,6 +728,13 @@ impl ParsedStylesBook {
                 };
             }
             cs.diagonal.clone_from(&b.diagonal);
+            if let Some(diag) = &mut cs.diagonal {
+                let raw = b.diagonal_color;
+                let (theme, resolved) = raw.resolve_theme(&self.theme_palette, &self.indexed_palette);
+                diag.color_theme = theme.map(|t| (t.idx, t.tint));
+                diag.color = resolved.or_else(|| raw.resolve_calamine(&self.calamine_theme)
+                    .map(|(_, c)| c)).unwrap_or([0, 0, 0]);
+            }
         }
 
         if xf.has_protection {
@@ -1296,6 +1305,7 @@ impl ParsedStylesBook {
                     } else if depth == 3 && section == Section::Borders && in_border {
                         if cur_side == Some(4) && lname == "diagonal" {
                             if !cur_diag_style.is_empty() && cur_diag_style != "none" {
+                                cur_border.diagonal_color = cur_diag_color;
                                 cur_border.diagonal = Some(crate::style_ext::DiagBorder {
                                     style: std::mem::take(&mut cur_diag_style),
                                     color: cur_diag_color.rgb.map_or([0, 0, 0], |(_, c)| c),
