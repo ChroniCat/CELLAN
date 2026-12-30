@@ -5037,15 +5037,30 @@ mod page_tests {
 // 暂存模式：把一批部件改动攒在内存里，最后一次重写打包。
 // 100 MB 的包每重写一次要解压+压缩几十万行 XML，八次就是上百秒。
 // ---------------------------------------------------------------------------
+#[derive(Clone)]
+pub(crate) enum StagedBody {
+    Bytes(std::rc::Rc<Vec<u8>>),
+    Records(std::rc::Rc<crate::pivot_parts2::RecordStream>),
+}
+
+impl StagedBody {
+    fn bytes(self) -> std::rc::Rc<Vec<u8>> {
+        match self {
+            Self::Bytes(body) => body,
+            Self::Records(records) => std::rc::Rc::new(records.xml().into_bytes()),
+        }
+    }
+}
+
 struct StageState {
     target: Option<std::path::PathBuf>,
     read_base: Option<std::path::PathBuf>,
-    parts: std::collections::HashMap<String, Option<std::rc::Rc<Vec<u8>>>>,
+    parts: std::collections::HashMap<String, Option<StagedBody>>,
 }
 
 pub(crate) struct TakenStage {
     pub(crate) read_base: Option<std::path::PathBuf>,
-    pub(crate) writes: std::collections::HashMap<String, std::rc::Rc<Vec<u8>>>,
+    pub(crate) writes: std::collections::HashMap<String, StagedBody>,
     pub(crate) deletes: std::collections::HashSet<String>,
     pub(crate) raw_copies: Vec<(String, String)>,
 }
@@ -5121,8 +5136,11 @@ pub(crate) fn stage_read_part(path: &Path, name: &str) -> Option<Vec<u8>> {
 
 /// The first `limit` bytes of a part, without unpacking the rest.
 pub(crate) fn stage_read_head(path: &Path, name: &str, limit: usize) -> Option<Vec<u8>> {
-    if let Some(v) = staged_shared_at(path, name) {
-        return v.map(|body| body[..body.len().min(limit)].to_vec());
+    if let Some(v) = staged_body_at(path, name) {
+        return v.map(|body| match body {
+            StagedBody::Bytes(b) => b[..b.len().min(limit)].to_vec(),
+            StagedBody::Records(records) => records.head(limit),
+        });
     }
     if stage_active_for(path) {
         return with_stage_zip(path, |zip| crate::fixups::read_zip_head(zip, name, limit)).flatten();
@@ -5134,7 +5152,7 @@ pub(crate) fn stage_read_head(path: &Path, name: &str, limit: usize) -> Option<V
 
 pub(crate) fn stage_has_part(path: &Path, name: &str) -> bool {
     if stage_active_for(path) {
-        if let Some(entry) = staged_shared_at(path, name) {
+        if let Some(entry) = staged_body_at(path, name) {
             return entry.is_some();
         }
         return with_stage_zip(path, |zip| zip.index_for_name(name).is_some()).unwrap_or(false);
@@ -5266,7 +5284,7 @@ fn stage_put(name: &str, body: Vec<u8>) {
     invalidate_target_cache(name);
     STAGE.with(|s| {
         if let Some(st) = s.borrow_mut().as_mut() {
-            st.parts.insert(name.to_string(), Some(std::rc::Rc::new(body)));
+            st.parts.insert(name.to_string(), Some(StagedBody::Bytes(std::rc::Rc::new(body))));
         }
     });
 }
@@ -5291,17 +5309,21 @@ pub fn staged(name: &str) -> Option<Option<Vec<u8>>> {
     STAGE.with(|s| {
         s.borrow()
             .as_ref()
-            .and_then(|st| st.parts.get(name).map(|b| b.as_deref().cloned()))
+            .and_then(|st| st.parts.get(name).cloned().map(|b| b.map(|part| std::rc::Rc::unwrap_or_clone(part.bytes()))))
     })
 }
 
 pub fn staged_at(path: &Path, name: &str) -> Option<Option<Vec<u8>>> {
-    staged_shared_at(path, name).map(|entry| entry.as_deref().cloned())
+    staged_shared_at(path, name).map(|entry| entry.map(std::rc::Rc::unwrap_or_clone))
 }
 
 // Release the RefCell borrow before invoking a patch: callbacks may themselves
 // consult the package. Cloning the handle keeps the staged XML bytes shared.
 fn staged_shared_at(path: &Path, name: &str) -> Option<Option<std::rc::Rc<Vec<u8>>>> {
+    staged_body_at(path, name).map(|entry| entry.map(StagedBody::bytes))
+}
+
+fn staged_body_at(path: &Path, name: &str) -> Option<Option<StagedBody>> {
     STAGE.with(|s| {
         s.borrow().as_ref().and_then(|st| match &st.target {
             Some(target) if target != path => None,
@@ -5499,7 +5521,7 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     drop_stage_io();
 
     enum Part {
-        Write(std::rc::Rc<Vec<u8>>),
+        Write(StagedBody),
         Remove,
         Copy(usize),
     }
@@ -5548,7 +5570,11 @@ fn commit_package(path: &Path, raw_source: Option<&Path>, take_stage: bool) -> R
     let mut out = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, file));
     let mut write = |out: &mut zip::ZipWriter<BufWriter<std::fs::File>>, name: String, part: Part| -> Result<()> {
         match part {
-            Part::Write(body) => {
+            Part::Write(StagedBody::Records(records)) => {
+                out.start_file(name.as_str(), zip_options_for_part(&name, Some(4)))?;
+                records.write(out)?;
+            }
+            Part::Write(StagedBody::Bytes(body)) => {
                 let opts = zip_options_for_part(&name, Some(4));
                 let body = crate::xml_legal::clean_part(&name, &body);
                 out.start_file(name.as_str(), opts)?;
@@ -5662,12 +5688,27 @@ pub fn append_entry(path: &Path, name: &str, body: &[u8]) -> Result<()> {
 
 /// 一次重写搞定「写入/替换多个部件」——逐条 append_entry 会把整个包重写 N 遍
 pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
-    if items.is_empty() {
+    append_entries_with_records(path, items, None)
+}
+
+pub(crate) fn append_entries_with_records(
+    path: &Path,
+    items: &[(String, Vec<u8>)],
+    records: Option<(String, crate::pivot_parts2::RecordStream)>,
+) -> Result<()> {
+    if items.is_empty() && records.is_none() {
         return Ok(());
     }
     if stage_active_for(path) {
         for (n, b) in items {
             stage_put(n, b.clone());
+        }
+        if let Some((name, records)) = records {
+            STAGE.with(|s| {
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.parts.insert(name, Some(StagedBody::Records(std::rc::Rc::new(records))));
+                }
+            });
         }
         return Ok(());
     }
@@ -5685,6 +5726,9 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
         let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(256 * 1024, out));
         for i in 0..zip.len() {
             let name = zip.name_for_index(i).context("缺少 ZIP 条目名")??.into_owned();
+            if records.as_ref().is_some_and(|(part, _)| *part == name) {
+                continue;
+            }
             if let Some(body) = left.remove(name.as_str()) {
                 let opts = zip_options_for_part(&name, Some(4));
                 let body = crate::xml_legal::clean_part(&name, body);
@@ -5701,6 +5745,10 @@ pub fn append_entries(path: &Path, items: &[(String, Vec<u8>)]) -> Result<()> {
                 zw.start_file(name.clone(), opts)?;
                 zw.write_all(&crate::xml_legal::clean_part(name, body))?;
             }
+        }
+        if let Some((name, records)) = records {
+            zw.start_file(name.as_str(), zip_options_for_part(&name, Some(4)))?;
+            records.write(&mut zw)?;
         }
         zw.finish()?.flush()?;
     }

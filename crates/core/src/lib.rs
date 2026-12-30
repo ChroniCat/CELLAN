@@ -2935,3 +2935,8 @@ mod m5p2a_binary;
 mod m5p2a_legacy;
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2b_s_view;
+#[cfg(test)]
+mod m5p2b_s_work;

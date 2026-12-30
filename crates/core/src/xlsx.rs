@@ -11267,7 +11267,7 @@ fn commit_stage_fast_inner(
     use std::io::{BufReader, BufWriter, Write};
 
     enum Part {
-        Write(std::rc::Rc<Vec<u8>>),
+        Write(crate::patch::StagedBody),
         Remove,
         Copy(usize),
     }
@@ -11337,7 +11337,12 @@ fn commit_stage_fast_inner(
                 }
                 out.raw_copy_file_rename(raw, name)?;
             }
-            Part::Write(body) => {
+            Part::Write(crate::patch::StagedBody::Records(records)) => {
+                out.start_file(&name, crate::patch::zip_options_for_part(&name, Some(2)))?;
+                records.write(out)?;
+                trusted_parts.remove(&name);
+            }
+            Part::Write(crate::patch::StagedBody::Bytes(body)) => {
                 if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
                     let sig_opt = fresh::write_parallel_deflate_slice(
                         out,
