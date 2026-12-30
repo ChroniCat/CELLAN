@@ -9171,9 +9171,24 @@ pub fn has_biff8_only_vba(wb: &Workbook) -> bool {
         return wb.decrypted.as_deref().is_some_and(crate::vba::binary_project);
     }
     if let Some(base) = wb.base_package.as_ref().and_then(|b| b.ready_path())
-        && base.is_file() && crate::vba::ooxml_vba(&base).is_some()
+        && base.is_file()
     {
-        return false;
+        if crate::vba::ooxml_vba(&base).is_some() {
+            return false;
+        }
+        if wb.path.is_none() {
+            return crate::vba::binary_project(&base);
+        }
+    }
+    // Recovery can keep the macro flag without a patchable BIFF8 source.
+    // Prefer the format captured at open over another editor's replacement.
+    if wb.office_source.as_ref().is_some_and(|s| s.is_fast_native()) {
+        return true;
+    }
+    if let Some(source) = wb.package_revision.snapshot(None)
+        && wb.path.as_ref() == Some(&source.path)
+    {
+        return !source.ooxml_template;
     }
     wb.path.as_deref().is_some_and(crate::vba::binary_project)
 }

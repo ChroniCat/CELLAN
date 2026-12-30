@@ -368,3 +368,34 @@ fn mark_original(p: &Path) {
         cf.flush().unwrap();
     }
 }
+
+#[test]
+fn m5p2a_214_recovery_classifies_the_loaded_package_after_source_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.xls");
+    crate::xls_write::write(&path, &start()).unwrap();
+    let mut legacy = xlsx::load(&path).unwrap();
+    legacy.has_vba = true;
+    // A document can still be open when another editor replaces the file.
+    let xml = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/real_macro.xlsm");
+    std::fs::rename(&path, dir.path().join("original.xls")).unwrap();
+    std::fs::copy(&xml, &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(xlsx::has_biff8_only_vba(&legacy));
+    let (backup, ext, _) = crate::backup::vault::prepare_biff8_emergency_ooxml_fallback(legacy);
+    assert_eq!(ext, "xlsx");
+    assert!(!backup.has_vba);
+    assert_eq!(backup.sheet(0).value(0, 0), Value::Number(10.));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    let modern = dir.path().join("draft.xlsm");
+    std::fs::copy(&xml, &modern).unwrap();
+    let current = xlsx::load(&modern).unwrap();
+    assert!(current.has_vba);
+    std::fs::rename(&modern, dir.path().join("original.xlsm")).unwrap();
+    build_isolated_vba_xls(&modern);
+    assert!(!xlsx::has_biff8_only_vba(&current));
+    let (backup, ext, _) = crate::backup::vault::prepare_biff8_emergency_ooxml_fallback(current);
+    assert_eq!(ext, "xlsm");
+    assert!(backup.has_vba);
+}
