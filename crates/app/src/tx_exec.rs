@@ -2960,12 +2960,33 @@ impl SheetApp {
         before: &[(usize, sheetcore::Sheet)],
         focus: (usize, u32, u32),
     ) -> Option<(u64, Vec<usize>)> {
+        self.commit_grouped_snapshots_tx(label, before, focus, false)
+    }
+
+    pub(crate) fn commit_grouped_snapshots_tx(
+        &mut self,
+        label: &str,
+        before: &[(usize, sheetcore::Sheet)],
+        focus: (usize, u32, u32),
+        clear_inputs: bool,
+    ) -> Option<(u64, Vec<usize>)> {
         for (si, sheet) in before {
             self.wb.normalize_displayed_sheet_formats(*si, sheet);
         }
         let (id, mut effects) = self
             .undo
             .commit_grouped_styles(label, before, &self.wb, focus)?;
+        if clear_inputs {
+            effects.recalc = RecalcScope::Full;
+            effects.invalidate_deps = true;
+            effects.invalidate_render_caches = true;
+            if self.doc.audit.audit_state.tracking_active(&self.wb) {
+                let cells = before.iter()
+                    .map(|(si, sh)| self.audit_note_local_cow_cells_only(*si, sh))
+                    .sum();
+                self.tasks.last_cow_audit_undo = Some((id, cells));
+            }
+        }
         effects.recalc = with_style_readers(&self.wb, &self.doc.calc, effects.recalc);
         self.apply_tx_effects(label, &effects);
         Some((id, effects.touched_sheets))

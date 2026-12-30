@@ -2487,6 +2487,10 @@ impl fill_ops::FillOpHost for SheetApp {
         )
     }
 
+    fn grouped_clear_commit(&self) -> Option<fill_ops::GroupedClearCommit<Self>> {
+        Some(SheetApp::commit_grouped_snapshots_tx)
+    }
+
     fn commit_fill_cow_batch_tx(
         &mut self,
         label: &str,
@@ -11132,7 +11136,8 @@ impl SheetApp {
         anchor: u32,
         columns: bool,
     ) -> Option<std::sync::Arc<[(u32, f32)]>> {
-        structural_ops::axis_drag_targets(self, anchor, columns)
+        let ranges = structural_ops::axis_drag_targets(self, anchor, columns)?;
+        Some(self.prepare_axis_resize(anchor, columns, ranges))
     }
 
     pub(crate) fn selection_index(&self) -> std::sync::Arc<selection_index::SelectionIndex> {

@@ -1,6 +1,6 @@
 use super::{AxisDrag, ChartDrag, PicDrag, SheetApp, sheet_edit_target::SheetEditTarget};
 use eframe::egui::Pos2;
-use sheetcore::layout::Axis;
+use sheetcore::layout::{Axis, HiddenIndices};
 use sheetcore::protection::ProtOp;
 use sheetcore::sync::SheetMetaKind;
 use sheetcore::undo::{ChartUndoEdit, MetaEdit};
@@ -147,7 +147,40 @@ pub(crate) fn format_axis_resize_hud(
     )
 }
 
+/// A large selection keeps its original CoW axis for the release-time
+/// conflict check. The same anchor allocation identifies the owning gesture.
+pub(crate) struct ResizeRanges {
+    anchor: Arc<[(u32, f32)]>,
+    ranges: HiddenIndices,
+    original: Axis,
+}
+
 impl SheetApp {
+    pub(super) fn prepare_axis_resize(
+        &mut self,
+        anchor: u32,
+        columns: bool,
+        ranges: HiddenIndices,
+    ) -> Arc<[(u32, f32)]> {
+        let sheet = self.wb.sheet(self.sheet_idx);
+        let axis = if columns { &sheet.cols } else { &sheet.rows };
+        self.interaction.resize_ranges = None;
+        if ranges.len() <= 2 {
+            #[cfg(test)]
+            m5p2b_history::visit(ranges.len());
+            return ranges.iter().map(|&i| (i, axis.size(i))).collect();
+        }
+        let point: Arc<[(u32, f32)]> = Arc::from([(anchor, axis.size(anchor))]);
+        #[cfg(test)]
+        m5p2b_history::visit(ranges.intervals().len() + point.len());
+        self.interaction.resize_ranges = Some(ResizeRanges {
+            anchor: point.clone(),
+            ranges,
+            original: axis.clone(),
+        });
+        point
+    }
+
     pub(super) fn bind_layout_drag(&mut self) {
         self.interaction.layout_drag_target = Some(SheetEditTarget::current(self, self.sel));
     }
@@ -172,6 +205,7 @@ impl SheetApp {
         }
         self.interaction.col_drag = None;
         self.interaction.row_drag = None;
+        self.interaction.resize_ranges = None;
         self.interaction.cell_move = None;
         self.interaction.cell_move_armed = None;
         self.interaction.fill_drag = None;
@@ -344,14 +378,25 @@ impl SheetApp {
         }
         let mut preview = base.as_ref().clone();
         let unhiding = d.unhiding;
-        preview.set_many(
-            d.targets
-                .iter()
-                .filter(|(i, _)| unhiding || base.size(*i) > 0.)
-                .map(|&(i, _)| (i, size * axis_scale)),
-        );
+        let count = if let Some(group) = self.interaction.resize_ranges.as_ref()
+            && Arc::ptr_eq(&group.anchor, &d.targets)
+        {
+            let _runs = preview.resize_visible_ranges(&group.ranges, size * axis_scale);
+            #[cfg(test)]
+            m5p2b_history::visit(_runs + group.ranges.intervals().len() + base.spans().len());
+            group.ranges.len()
+        } else {
+            #[cfg(test)]
+            m5p2b_history::visit(d.targets.len());
+            preview.set_many(
+                d.targets.iter()
+                    .filter(|(i, _)| unhiding || base.size(*i) > 0.)
+                    .map(|&(i, _)| (i, size * axis_scale)),
+            );
+            d.targets.len()
+        };
         d.preview = Some((size, Arc::new(preview)));
-        self.status = format_axis_resize_hud(columns, size, d.anchor, d.targets.len(), unhiding);
+        self.status = format_axis_resize_hud(columns, size, d.anchor, count, unhiding);
     }
 
     pub(super) fn finish_axis_drag(&mut self, columns: bool) {
@@ -360,6 +405,7 @@ impl SheetApp {
         } else {
             self.interaction.row_drag.take()
         };
+        let group = self.interaction.resize_ranges.take();
         if !self.finish_on_drag_sheet() {
             return;
         }
@@ -372,6 +418,16 @@ impl SheetApp {
         }) = drag
         else {
             return;
+        };
+        let group = group.as_ref().filter(|g| Arc::ptr_eq(&g.anchor, &targets));
+        // Release needs exact differences for the existing metadata and
+        // collaboration transaction. Expand lazily only at that boundary.
+        let points = || {
+            group.into_iter()
+                .flat_map(|g| g.ranges.intervals().iter().flat_map(move |&(lo, hi)| {
+                    (lo..=hi).map(move |i| (i, g.original.size(i)))
+                }))
+                .chain(targets.iter().copied().take(if group.is_some() { 0 } else { targets.len() }))
         };
         let (label, op) = if columns {
             ("调整列宽", ProtOp::FormatColumns)
@@ -403,7 +459,7 @@ impl SheetApp {
             let to_hide: Vec<u32> = {
                 let sh = self.wb.sheet(si);
                 let axis = if columns { &sh.cols } else { &sh.rows };
-                if targets.iter().any(|&(index, old)| axis.size(index) != old) {
+                if points().any(|(index, old)| axis.size(index) != old) {
                     self.status = "行高或列宽已发生变化，请重新拖动".into();
                     return;
                 }
@@ -412,9 +468,8 @@ impl SheetApp {
                 } else {
                     &sh.hidden_rows_user
                 };
-                targets
-                    .iter()
-                    .map(|&(i, _)| i)
+                points()
+                    .map(|(i, _)| i)
                     .filter(|i| {
                         !hidden.contains(i)
                             && (columns || !sh.hidden_rows.contains(i))
@@ -526,14 +581,13 @@ impl SheetApp {
         let (diffs, unhide_diffs) = {
             let sh = self.wb.sheet_mut(si);
             let axis = if columns { &mut sh.cols } else { &mut sh.rows };
-            if targets.iter().any(|&(index, old)| axis.size(index) != old) {
+            if points().any(|(index, old)| axis.size(index) != old) {
                 self.status = "行高或列宽已发生变化，请重新拖动".into();
                 return;
             }
-            let diffs: Vec<_> = targets
-                .iter()
+            let diffs: Vec<_> = points()
                 .filter(|(_, old)| (*old - size).abs() > 0.3)
-                .map(|&(i, old)| (i, Some(old), Some(size)))
+                .map(|(i, old)| (i, Some(old), Some(size)))
                 .collect();
             let mut unhide_diffs = Vec::new();
             if unhiding {
@@ -542,7 +596,7 @@ impl SheetApp {
                 } else {
                     &mut sh.hidden_rows_user
                 };
-                for &(i, _) in targets.iter() {
+                for (i, _) in points() {
                     if hidden.remove(&i) {
                         unhide_diffs.push((i, true, false));
                     }
@@ -701,3 +755,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

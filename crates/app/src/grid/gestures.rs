@@ -651,6 +651,7 @@ impl SheetApp {
         is_col: bool,
         idx: u32,
     ) {
+        self.interaction.resize_ranges = None;
         if is_col {
             self.interaction.col_drag = None;
         } else {
@@ -1215,6 +1216,7 @@ impl SheetApp {
                     match headers::hit_header_divider(pos.x, gaps, &view.x, origin.x + head_w, 5.5) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                             if resp.double_clicked() {
+                                self.interaction.resize_ranges = None;
                                 self.interaction.col_drag = None;
                                 self.unhide_header_gap(true, gap.start, gap.end);
                             }
@@ -1266,6 +1268,7 @@ impl SheetApp {
                     match headers::hit_header_divider(pos.y, gaps, &view.y, origin.y + hh, 5.5) {
                         Some(headers::HeaderDividerHit::HiddenGap(gap)) => {
                             if resp.double_clicked() {
+                                self.interaction.resize_ranges = None;
                                 self.interaction.row_drag = None;
                                 self.unhide_header_gap(false, gap.start, gap.end);
                             }

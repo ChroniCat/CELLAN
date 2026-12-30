@@ -995,7 +995,7 @@ impl FindJobsState {
     }
 }
 
-/// 6. 网格交互态：多表成组、导航框、拖拽、浮层对象选区、右键/序列下拉与视口度量（36 字段）。
+/// 6. 网格交互态：多表成组、导航框、拖拽、浮层对象选区、右键/序列下拉与视口度量。
 pub(crate) struct GridInteractionState {
     /// Tab/Enter 在矩形选区内循环时保留的原始区域
     pub(crate) nav_rect: Option<(u32, u32, u32, u32)>,
@@ -1013,6 +1013,7 @@ pub(crate) struct GridInteractionState {
     pub(crate) fill_drag: Option<(usize, u32, u32)>,
     pub(crate) col_drag: Option<AxisDrag>,
     pub(crate) row_drag: Option<AxisDrag>,
+    pub(crate) resize_ranges: Option<crate::layout_drag::ResizeRanges>,
     pub(crate) layout_drag_target: Option<sheet_edit_target::SheetEditTarget>,
     pub(crate) split_drag: Option<u8>,
     /// 画布浮层对象唯一焦点真源（互斥承载网格 / 图表 / 图片 / 矢量形状多选）。
@@ -1077,6 +1078,7 @@ impl Default for GridInteractionState {
             fill_drag: None,
             col_drag: None,
             row_drag: None,
+            resize_ranges: None,
             layout_drag_target: None,
             split_drag: None,
             canvas_focus: CanvasFocusSlot::default(),

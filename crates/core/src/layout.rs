@@ -2629,6 +2629,22 @@ impl Axis {
         out
     }
 
+    /// Preview one size for selected visible runs. Filtered and manually
+    /// hidden positions are zero-size overrides in the view axis.
+    pub fn resize_visible_ranges(&mut self, ranges: &HiddenIndices, size: f32) -> usize {
+        let mut edits = Vec::new();
+        let replacement = ((size - self.default).abs() >= 0.01).then_some(size);
+        for &(start, end) in ranges.intervals() {
+            for (lo, hi, old) in self.runs_in(start, end) {
+                if old.unwrap_or(self.default) > 0.0 {
+                    edits.push((lo, hi, replacement));
+                }
+            }
+        }
+        self.set_runs(&edits);
+        edits.len()
+    }
+
     /// Set sorted, separate ranges at once.
     pub(crate) fn set_runs(&mut self, runs: &[(u32, u32, Option<f32>)]) {
         self.apply_patch_runs(runs);

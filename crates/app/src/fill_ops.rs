@@ -49,6 +49,14 @@ pub(crate) struct FillOpCtx<'a> {
     pub(crate) has_deps: bool,
 }
 
+pub(crate) type GroupedClearCommit<H> = fn(
+    &mut H,
+    &str,
+    &[(usize, sheetcore::Sheet)],
+    (usize, u32, u32),
+    bool,
+) -> Option<(u64, Vec<usize>)>;
+
 /// 填充/清除/拖拽移动对应用宿主的窄回调门面。
 pub(crate) trait FillOpHost {
     fn ctx_mut(&mut self) -> FillOpCtx<'_>;
@@ -149,6 +157,13 @@ pub(crate) trait FillOpHost {
         broadcast_cells: &[(usize, u32, u32)],
         broadcast_notes: bool,
     ) -> Option<u64>;
+    /// Offline groups use a single history entry after all sheet checks pass.
+    fn grouped_clear_commit(&self) -> Option<GroupedClearCommit<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn commit_fill_cow_batch_tx(
         &mut self,
         label: &str,
@@ -3344,22 +3359,48 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         }
     }
 
-    // Fast O(pages) CoW batch clear for large/full-sheet non-collab selections (no BTreeSet / CellDelta explosion).
-    if targets.len() == 1
-        && targets[0].0 == si_cur
-        && !host.in_room()
-        && (is_giant_axis || total_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64)
-    {
-        let si = si_cur;
-        let cur_idx = cur_rect_idx.as_ref().expect("non-empty rects for si_cur");
-        let carry_dv = policy.writes_data_validation() && {
-            let ctx = host.ctx_mut();
-            dv_intersects_rects(ctx.wb.sheet(si), &rects)
-        };
-        if !host.can_paste_validations(carry_dv) {
+    let dv_sheets: Vec<usize> = if policy.writes_data_validation() {
+        let ctx = host.ctx_mut();
+        targets.iter()
+            .filter(|(si, ranges)| dv_intersects_rects(ctx.wb.sheet(*si), ranges))
+            .map(|(si, _)| *si)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let carry_dv = !dv_sheets.is_empty();
+    if carry_dv {
+        if dv_sheets.contains(&si_cur) {
+            if !host.can_paste_validations(true) {
+                return;
+            }
+        } else if host.collab_blocks_validation_sync() {
+            *host.ctx_mut().status = "此协作会话尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
             return;
         }
-        let (before_sheet, cells_removed, dv_changed, rich_cleared, focus) = {
+        let protected_other = {
+            let ctx = host.ctx_mut();
+            dv_sheets.iter().any(|&osi| {
+                osi != ctx.sheet_idx
+                    && ctx.wb.sheet(osi).protection.as_ref().is_some_and(|p| p.sheet)
+            })
+        };
+        if protected_other {
+            *host.ctx_mut().status = "工作表受保护，无法更改数据验证".into();
+            return;
+        }
+    }
+    // Full-axis defaults are intervals. In an offline group, take the same
+    // sparse snapshots as a single sheet and commit all affected sheets at once.
+    let single = targets.len() == 1 && targets[0].0 == si_cur;
+    let grouped = (!single && !host.in_room() && !host.has_net()
+        && policy.writes_styles()
+        && raw_sel_rects.iter().any(|&r| is_full_row_rect(r) || is_full_col_rect(r)))
+        .then(|| host.grouped_clear_commit()).flatten();
+    if grouped.is_some() || (single && !host.in_room()
+        && (is_giant_axis || total_area > sheetcore::undo::COW_BATCH_THRESHOLD as u64))
+    {
+        let mut apply = |si: usize, rects: &[(u32, u32, u32, u32)], cur_idx: &ClearRectIndex| {
             let ctx = host.ctx_mut();
             let before_sheet = ctx.wb.sheet(si).clone();
             let protected = before_sheet.protection.as_ref().is_some_and(|p| p.sheet);
@@ -3370,12 +3411,12 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
             {
                 let sh = ctx.wb.sheet_mut(si);
                 if policy.writes_cells() {
-                    cells_removed = sh.clear_inputs_in_rects(&rects);
-                    if let Some(edit) = array_edits.first() {
+                    cells_removed = sh.clear_inputs_in_rects(rects);
+                    if let Some(edit) = array_edits.iter().find(|edit| edit.sheet == si) {
                         edit.install(sh);
                     }
                 } else if policy.writes_styles() {
-                    for &(r1, c1, r2, c2) in &rects {
+                    for &(r1, c1, r2, c2) in rects {
                         rich_cleared |= sh.strip_character_formatting_rect(r1, c1, r2, c2);
                     }
                 }
@@ -3384,7 +3425,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     let mut full_width_rows: Vec<(u32, u32)> = Vec::new();
                     let mut full_height_cols: Vec<(u32, u32)> = Vec::new();
                     let mut other_style_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
-                    for &rect in &rects {
+                    for &rect in rects {
                         let (r1, c1, r2, c2) = rect;
                         if is_full_sheet_rect(rect) {
                             full_sheet = true;
@@ -3461,10 +3502,10 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                             sh.clear_full_width_row_styles(&full_width_rows);
                         }
                         for (c1, c2) in full_height_cols {
-                            if sh.col_styles.clear_range(c1, c2) {
-                                sh.col_styles_dirty = true;
+                            sh.set_col_style_range(c1, c2, 0);
+                            if !sh.styles.is_empty() || !sh.row_styles.is_empty() {
+                                sh.set_style_rect(0, c1, sheetcore::sync::MAX_ROWS - 1, c2, 0);
                             }
-                            sh.set_style_rect(0, c1, sheetcore::sync::MAX_ROWS - 1, c2, 0);
                         }
                         for (r1, c1, r2, c2) in other_style_rects {
                             // Clamp unbounded empty row tails (e.g. filtered whole-column tails)
@@ -3524,7 +3565,7 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                     }
                 }
                 if carry_dv {
-                    for &rect in &rects {
+                    for &rect in rects {
                         clipboard::CopiedValidations::remove_from_source(sh, rect, None, None);
                     }
                 }
@@ -3542,6 +3583,33 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
                 (si, ctx.sel.0, ctx.sel.1),
             )
         };
+        if let Some(commit) = grouped {
+            let mut before = Vec::with_capacity(targets.len());
+            for (si, ranges) in &targets {
+                let index = ClearRectIndex::new(ranges).expect("non-empty selected ranges");
+                let (sheet, ..) = apply(*si, ranges, &index);
+                before.push((*si, sheet));
+            }
+            let focus = {
+                let ctx = host.ctx_mut();
+                (si_cur, ctx.sel.0, ctx.sel.1)
+            };
+            if let Some((id, changed)) = commit(host, what, &before, focus, policy.writes_cells()) {
+                let mut changed = changed.into_iter().peekable();
+                for (si, ranges) in &targets {
+                    if changed.next_if_eq(si).is_some() {
+                        host.audit_note_style_rects(what, *si, ranges, Some(id));
+                    }
+                }
+                host.set_repeat_action(RepeatAction::Clear(part));
+                *host.ctx_mut().status = format!("已{what}{skipped_note}");
+            }
+            crate::recalc_sched::dispose_large_value(before);
+            return;
+        }
+        let (before_sheet, cells_removed, dv_changed, rich_cleared, focus) =
+            apply(si_cur, &rects, cur_rect_idx.as_ref().expect("non-empty primary"));
+        let si = si_cur;
         let recalc = if policy.writes_cells() && (cells_removed > 0 || !array_edits.is_empty()) {
             sheetcore::tx::RecalcScope::Full
         } else {
@@ -3566,37 +3634,6 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         return;
     }
 
-    let dv_sheets: Vec<usize> = if policy.writes_data_validation() {
-        let ctx = host.ctx_mut();
-        targets.iter()
-            .filter(|(si, ranges)| dv_intersects_rects(ctx.wb.sheet(*si), ranges))
-            .map(|(si, _)| *si)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let carry_dv = !dv_sheets.is_empty();
-    if carry_dv {
-        if dv_sheets.contains(&si_cur) {
-            if !host.can_paste_validations(true) {
-                return;
-            }
-        } else if host.collab_blocks_validation_sync() {
-            *host.ctx_mut().status = "此协作会话尚未协商数据验证同步，请升级后重试或仅粘贴值".into();
-            return;
-        }
-        let protected_other = {
-            let ctx = host.ctx_mut();
-            dv_sheets.iter().any(|&osi| {
-                osi != ctx.sheet_idx
-                    && ctx.wb.sheet(osi).protection.as_ref().is_some_and(|p| p.sheet)
-            })
-        };
-        if protected_other {
-            *host.ctx_mut().status = "工作表受保护，无法更改数据验证".into();
-            return;
-        }
-    }
     // Single-sheet collab whole-axis style clear (`ClearFormats`, or `ClearAll` on a purely
     // style-formatted empty axis with no cells/notes/threads/DV): route through `apply_style_with`
     // so `col_styles`/`row_styles` sync atomically via `AxisStylePatch` without expanding 1M cell
@@ -3668,6 +3705,8 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         let ctx = host.ctx_mut();
         for (target_si, rects) in targets {
             let sh = ctx.wb.sheet(target_si);
+            #[cfg(test)]
+            m5p2b_history::reject_dense_axis(sh, &rects, skip_whole_axis_styles);
             let keys = match collect_clear_keys_for_sheet(
                 sh,
                 &rects,
@@ -7594,3 +7633,6 @@ mod tests {
         assert!(large <= 4 * 30_000, "each visible row is looked at once per column: {large}");
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;

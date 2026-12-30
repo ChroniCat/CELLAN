@@ -8315,7 +8315,7 @@ pub(crate) fn axis_drag_targets(
     host: &mut impl StructuralOpsHost,
     anchor: u32,
     columns: bool,
-) -> Option<Arc<[(u32, f32)]>> {
+) -> Option<HiddenIndices> {
     let (op, label) = if columns {
         (ProtOp::FormatColumns, "调整列宽")
     } else {
@@ -8349,16 +8349,7 @@ pub(crate) fn axis_drag_targets(
         *ctx.status = "协作模式下单次最多调整 100,000 行，请缩小选区后分批操作".into();
         return None;
     }
-    let sheet = ctx.wb.sheet(*ctx.sheet_idx);
-    let axis = if columns { &sheet.cols } else { &sheet.rows };
-    Some(
-        intervals
-            .intervals()
-            .iter()
-            .flat_map(|&(lo, hi)| lo..=hi)
-            .map(|i| (i, axis.size(i)))
-            .collect(),
-    )
+    Some(intervals)
 }
 
 // ============================================================================
