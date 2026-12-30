@@ -17064,6 +17064,17 @@ struct HostHeartbeatShared {
     on_network_share: bool,
 }
 
+impl HostHeartbeatShared {
+    fn stop_if_stuck(&mut self, now: std::time::Duration) {
+        if !self.stopped && self.lease_lost.is_none() && self.conflict_winner.is_none()
+            && self.lease.stuck(now)
+        {
+            self.stopped = true;
+            self.lease_lost = Some("共享盘长时间没有响应，已自动退出主持以防止双主冲突".into());
+        }
+    }
+}
+
 /// 把写入占用的检查结果转成「谁正在用 WPS/Excel 编辑」，有变化时通知界面。
 /// 替换原文件期间的暂停不算变化；占用者没写名字（WPS）时为空串。
 fn report_office_editor(
@@ -17172,7 +17183,7 @@ impl HostHeartbeat {
                 office_editor_update: None,
                 lock_publish_error_update: None,
                 lease_lost: None,
-                lease: host_lease::LeaseClock::new(lease_timeout, host_lease::awake_now()),
+                lease: host_lease::LeaseClock::start_with_file_access(lease_timeout, host_lease::awake_now()),
                 renewed_at: std::time::Instant::now(),
                 on_network_share: session_lock::is_remote_network_share(&path),
             }),
@@ -17202,9 +17213,34 @@ impl HostHeartbeat {
             let mut retry_soon = false;
             // 主持期间占住原文件的写入权：WPS/Excel 只能只读打开，CELLAN 访客照常读取入房。
             // 每次心跳确认仍占着当前文件；先被 WPS/Excel 占用时提示主持人，对方关闭后自动接管。
+            let stop_after_access = |finished: bool| {
+                let mut g = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                g.stop_if_stuck(host_lease::awake_now());
+                if finished {
+                    g.lease.finish_file_access();
+                }
+                let stopped = g.stopped;
+                let wake = g.wake_ctx.clone();
+                drop(g);
+                if stopped && let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+                stopped
+            };
+            #[cfg(test)]
+            m5p2b_history::pause_guard(&worker_path, false);
             let write_guard = sheetcore::write_guard::WriteGuard::hold(&worker_path);
+            if stop_after_access(false) {
+                return;
+            }
             let mut last_office: Option<String> = None;
-            report_office_editor(&worker_shared, &mut last_office, write_guard.refresh());
+            #[cfg(test)]
+            m5p2b_history::pause_guard(&worker_path, true);
+            let initial_editor = write_guard.refresh();
+            if stop_after_access(true) {
+                return;
+            }
+            report_office_editor(&worker_shared, &mut last_office, initial_editor);
             let self_fence_and_wait = |write_guard: sheetcore::write_guard::WriteGuard,
                                        reason: String,
                                        had_blocked: bool,
@@ -17576,11 +17612,8 @@ impl HostHeartbeat {
     fn take_status_at(&self, now: std::time::Duration) -> HostHeartbeatStatus {
         let (lock, _) = &*self.shared;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.stopped && g.lease_lost.is_none() && g.conflict_winner.is_none() && g.lease.stuck(now) {
-            // The stuck call may still succeed later. A stopped thread withdraws what it wrote.
-            g.stopped = true;
-            g.lease_lost = Some("共享盘长时间没有响应，已自动退出主持以防止双主冲突".into());
-        }
+        // A late reply must not let a stopped heartbeat publish another card.
+        g.stop_if_stuck(now);
         HostHeartbeatStatus {
             conflict_winner: g.conflict_winner.take(),
             fw_blocked_update: g.fw_blocked_update.take(),
@@ -23860,3 +23893,6 @@ mod home_options_wiring_tests {
 mod m5p2a_l;
 #[cfg(test)]
 mod m5p2a_r;
+
+#[cfg(test)]
+mod m5p2b_history;

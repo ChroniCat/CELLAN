@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(windows)]
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1191,7 +1191,7 @@ unsafe extern "system" fn messages(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 struct Worker {
     window: usize,
     request: Arc<AtomicU8>,
-    exit_budget_ms: Arc<AtomicU32>,
+    deadline: Arc<std::sync::OnceLock<Instant>>,
     thread: JoinHandle<()>,
 }
 
@@ -1220,12 +1220,26 @@ pub fn finish_after_gui_exit() {
 #[cfg(windows)]
 pub(crate) fn finish_after_gui_exit_with_budget(budget: Duration) {
     let retiring = std::mem::take(&mut *RETIRING.lock().unwrap_or_else(|e| e.into_inner()));
-    let budget_ms = budget.as_millis().min(u32::MAX as u128) as u32;
+    finish_retiring_workers(retiring, budget);
+}
+
+#[cfg(windows)]
+fn finish_retiring_workers(retiring: Vec<Worker>, budget: Duration) {
+    let deadline = Instant::now() + budget.min(Duration::from_millis(u32::MAX.into()));
     for worker in &retiring {
-        worker.exit_budget_ms.store(budget_ms, Ordering::Release);
+        let _ = worker.deadline.set(deadline);
         worker.request(FINISH);
     }
+    // The worker may still be cropping, rendering or dispatching a window
+    // message and cannot process FINISH yet. Its resources remain thread-owned.
     for worker in retiring {
+        while !worker.thread.is_finished() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(2)));
+        }
         let _ = worker.thread.join();
     }
 }
@@ -1270,8 +1284,8 @@ impl Owner {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let request = Arc::new(AtomicU8::new(PUBLISHED));
         let mode = request.clone();
-        let exit_budget_ms = Arc::new(AtomicU32::new(EXIT_PERSIST_BUDGET.as_millis() as u32));
-        let budget_ref = exit_budget_ms.clone();
+        let deadline = Arc::new(std::sync::OnceLock::<Instant>::new());
+        let worker_deadline = deadline.clone();
         let thread = crate::bg_gate::spawn_named("cellan-office-clipboard-delayed", move || unsafe {
             let allow_html = range.allows_html();
             // Skip scanning formulas entirely in O(1) when HTML will not be offered (full columns
@@ -1362,11 +1376,14 @@ impl Owner {
             let mut loop_state = DelayedLoopState::default();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 DispatchMessageW(&msg);
-                let budget =
-                    Duration::from_millis(u64::from(budget_ref.load(Ordering::Acquire)));
+                let mode_now = mode.load(Ordering::Acquire);
+                let now = Instant::now();
+                let budget = worker_deadline.get().map_or(EXIT_PERSIST_BUDGET, |end| {
+                    end.saturating_duration_since(loop_state.finish_started.unwrap_or(now))
+                });
                 if let LoopExitAction::Destroy { kill_timer } = loop_state.step(
-                    mode.load(Ordering::Acquire),
-                    Instant::now(),
+                    mode_now,
+                    now,
                     budget,
                     EXIT_OPEN_RETRY_BUDGET,
                     || GetClipboardOwner() == hwnd,
@@ -1390,7 +1407,7 @@ impl Owner {
                 window,
                 thread,
                 request,
-                exit_budget_ms,
+                deadline,
             }),
         })
     }
@@ -2621,3 +2638,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2b_history;
