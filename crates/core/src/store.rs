@@ -5740,8 +5740,29 @@ impl ValueSlab {
                 match v {
                     Value::Empty => codes.push(0),
                     Value::Text(s) => {
+                        let before = dict.len();
                         if let Some(code) = dict_lookup_or_insert(&mut dict, s) {
                             codes.push(code);
+                            // High-cardinality labels can exhaust a page dictionary. Once
+                            // it has grown past the sparse threshold, check at most one
+                            // page before doing any more quadratic dictionary searches.
+                            // Distinct display strings are only a lower bound: equal
+                            // strings with different formatting must still be compared.
+                            if occupied > DICT_TEXT_MAX_UNIQUE
+                                && before == SPARSE_SLAB_CAP
+                                && dict.len() > before
+                            {
+                                let mut unique = std::collections::HashSet::<&str>::with_capacity(
+                                    DICT_TEXT_MAX_UNIQUE + 1,
+                                );
+                                if vals.iter().any(|value| {
+                                    matches!(value, Value::Text(text)
+                                        if unique.insert(text.as_ref()) && unique.len() > DICT_TEXT_MAX_UNIQUE)
+                                }) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                         } else {
                             ok = false;
                             break;

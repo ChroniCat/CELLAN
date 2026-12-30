@@ -21,9 +21,10 @@ enum Repr {
     Ooxml(Arc<OoxmlText>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct OoxmlText {
-    text: CellText,
+    display: Arc<str>,
+    units: Option<Box<[u16]>>,
     runs: Vec<crate::richtext::RunSource>,
 }
 
@@ -68,7 +69,13 @@ impl CellText {
         if runs.is_empty() {
             return self;
         }
-        Self(Repr::Ooxml(Arc::new(OoxmlText { text: self, runs })))
+        // Keep the same non-recursive access to display text and UTF-16 units as
+        // ordinary literals. Only rich literals carry the additional source data.
+        Self(Repr::Ooxml(Arc::new(OoxmlText {
+            display: Arc::clone(&self),
+            units: self.unpaired_units().map(Into::into),
+            runs,
+        })))
     }
 
     pub(crate) fn run_sources(&self) -> &[crate::richtext::RunSource] {
@@ -89,6 +96,7 @@ impl CellText {
         }
     }
 
+    #[inline]
     pub(crate) fn shares_storage(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Repr::Unicode(a), Repr::Unicode(b)) => Arc::ptr_eq(a, b),
@@ -99,8 +107,19 @@ impl CellText {
         }
     }
 
+    /// Dictionary entries can be shared only when replacement preserves every
+    /// literal attribute. Formula equality above intentionally compares text alone.
+    #[inline]
     pub(crate) fn same_stored_value(&self, other: &Self) -> bool {
-        self.shares_storage(other) || (self == other && self.biff_text() == other.biff_text())
+        match (&self.0, &other.0) {
+            (Repr::Unicode(a), Repr::Unicode(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            (Repr::Unpaired(a), Repr::Unpaired(b)) => a == b,
+            (Repr::Ooxml(a), Repr::Ooxml(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Repr::Biff(a), Repr::Biff(b)) => {
+                Arc::ptr_eq(a, b) || (a.display == b.display && a.source == b.source)
+            }
+            _ => false,
+        }
     }
 
     /// Create a plain Unicode `CellText`, interning short strings (`<= 128 B`)
@@ -214,7 +233,7 @@ impl CellText {
         match &self.0 {
             Repr::Unicode(_) | Repr::Biff(_) => None,
             Repr::Unpaired(text) => Some(&text.units),
-            Repr::Ooxml(source) => source.text.unpaired_units(),
+            Repr::Ooxml(source) => source.units.as_deref(),
         }
     }
 
@@ -293,7 +312,7 @@ impl Deref for CellText {
             Repr::Unicode(s) => s,
             Repr::Unpaired(s) => &s.display,
             Repr::Biff(s) => &s.display,
-            Repr::Ooxml(source) => &source.text,
+            Repr::Ooxml(source) => &source.display,
         }
     }
 }

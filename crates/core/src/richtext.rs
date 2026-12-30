@@ -19,7 +19,7 @@ pub struct RichRun {
 
 /// Original OOXML references travel with the literal on moves and undo.
 /// Shared strings may be read before the workbook palette is available.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RunSource {
     pub index: usize,
     pub text: String,
