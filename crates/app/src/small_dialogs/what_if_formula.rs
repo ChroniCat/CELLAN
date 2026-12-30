@@ -113,12 +113,42 @@ pub(crate) fn parse_rect(s: &str) -> Option<(u32, u32, u32, u32)> {
 // 1. 单变量求解（Goal Seek）
 // ============================================================================
 
+/// 模拟运算表的输入格。留空表示不用这个方向，写错的地址不能当成留空。
+fn input_cell(text: &str, label: &str) -> Result<Option<(u32, u32)>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    parse_addr(text).map(Some).ok_or_else(|| {
+        if crate::i18n::is_en() {
+            format!("{label} \"{text}\" is not a valid address. Correct it or leave it empty.")
+        } else {
+            format!("{label}“{text}”不是有效地址，请改正或留空")
+        }
+    })
+}
+
 /// 单元格当前数值（数字才算，其它返回 `None`）。
 pub(crate) fn cell_num(wb: &Workbook, sheet_idx: usize, r: u32, c: u32) -> Option<f64> {
     match wb.sheet(sheet_idx).get(r, c).map(|x| x.value.clone()) {
         Some(Value::Number(n)) => Some(n),
         _ => None,
     }
+}
+
+/// 可变单元格的原值。求解会写入数字，因此只接受常量，公式格要由用户另选。
+fn changing_constant(wb: &Workbook, si: usize, r: u32, c: u32) -> Result<f64, String> {
+    if wb.sheet(si).formula_of(r, c).is_some() {
+        let at = cell_name(r, c);
+        return Err(if crate::i18n::is_en() {
+            format!("Changing cell {at} contains a formula. Pick a cell that holds a typed number.")
+        } else {
+            format!("可变单元格 {at} 含有公式，原公式未改动。请改选直接输入数字的单元格")
+        });
+    }
+    cell_num(wb, si, r, c).ok_or_else(|| {
+        crate::i18n::pick("可变单元格必须包含数值", "Changing cell must contain a number").into()
+    })
 }
 
 /// 把一个数字写进格子并按依赖图重算受影响的公式（不记撤销，求解器内部用）。
@@ -156,13 +186,7 @@ pub(crate) fn goal_seek_solve_isolated(
     if si >= wb.sheets.len() {
         return Err(t("目标工作表无效", "Invalid worksheet").into());
     }
-    let Some(orig) = cell_num(wb, si, vr, vc) else {
-        return Err(t(
-            "可变单元格必须包含数值",
-            "Changing cell must contain a number",
-        )
-        .into());
-    };
+    let orig = changing_constant(wb, si, vr, vc)?;
     let mut trial_wb = wb.clone_for_calc();
     let trial_deps = match deps {
         Some(d) => Arc::new(d.fork_isolated()),
@@ -307,6 +331,56 @@ fn goal_basis(ctx: &WhatIfFormulaCtx<'_>, vr: u32, vc: u32) -> crate::doc_sessio
         vc,
         parameters: ctx.what_if.goal_parameters().map(str::to_owned),
     }
+}
+
+/// 对话框的前台和后台求解都先预览。关闭窗口会同时取消它的接收通道。
+pub(crate) fn finish_goal_result<H: WhatIfFormulaHost>(
+    host: &mut H,
+    basis: crate::doc_session::GoalSeekBasis,
+    x: f64,
+    achieved: Option<f64>,
+) {
+    let en = crate::i18n::is_en();
+    let ctx = host.ctx_mut();
+    let at = cell_name(basis.vr, basis.vc);
+    let original = match changing_constant(ctx.wb, basis.si, basis.vr, basis.vc) {
+        Ok(value) => value,
+        Err(message) => {
+            *ctx.status = message.clone();
+            ctx.what_if.goal_msg = message;
+            return;
+        }
+    };
+    if original == x {
+        ctx.what_if.goal_msg = if en {
+            format!("{at} already gives the target value. Nothing to change.")
+        } else {
+            format!("{at} 当前的值已是目标值所需的结果，无需改动")
+        };
+        *ctx.status = ctx.what_if.goal_msg.clone();
+        return;
+    }
+    if !ctx.what_if.goal_dlg {
+        // A command outside the dialog already requested a commit.
+        let result = host.commit_goal_seek_value(basis.si, basis.vr, basis.vc, x, "单变量求解");
+        let ctx = host.ctx_mut();
+        ctx.what_if.goal_msg = result.map(|_| format!("求解成功：{at} = {x:.6}")).unwrap_or_else(|e| e);
+        *ctx.status = ctx.what_if.goal_msg.clone();
+        return;
+    }
+    let goal = ctx.what_if.goal_goal.trim();
+    ctx.what_if.goal_msg = match (en, achieved) {
+        (true, Some(y)) => format!("Preview: {at} = {x:.6} (target {goal}, current {y:.6}). Click Accept or Revert."),
+        (true, None) => format!("Preview: {at} = {x:.6} (target {goal}). Click Accept or Revert."),
+        (false, Some(y)) => format!("求解预览：{at} = {x:.6}（目标值 {goal}，当前值 {y:.6}）。请点击「接受结果」或「还原原值」。"),
+        (false, None) => format!("求解预览：{at} = {x:.6}（目标值 {goal}）。请点击「接受结果」或「还原原值」。"),
+    };
+    *ctx.status = if en {
+        format!("Goal Seek preview: {at} = {x:.6}")
+    } else {
+        format!("单变量求解预览：{at} = {x:.6}")
+    };
+    ctx.what_if.goal_preview = Some((basis, x));
 }
 
 pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::Context) {
@@ -514,16 +588,12 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     let shared_deps = host.fresh_deps_for_worker();
                     let ctx = host.ctx_mut();
                     let si = *ctx.sheet_idx;
-                    let Some(orig) = cell_num(ctx.wb, si, vr, vc) else {
-                        ctx.what_if.goal_msg = tr(
-                            "可变单元格必须包含数值",
-                            "Changing cell must contain a number",
-                        )
-                        .into();
+                    if let Err(message) = changing_constant(ctx.wb, si, vr, vc) {
+                        ctx.what_if.goal_msg = message;
                         return;
-                    };
+                    }
                     let basis = goal_basis(&ctx, vr, vc);
-                    let mut wb_bg = ctx.wb.clone_for_calc();
+                    let wb_bg = ctx.wb.clone_for_calc();
                     let (tx, rx) = std::sync::mpsc::channel();
                     ctx.calc.bg_goal_seek_rx = Some(rx);
                     ctx.what_if.goal_msg =
@@ -536,102 +606,10 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                     let wake = egui_ctx.clone();
                     crate::bg_gate::spawn_named("cellan-small-dialogs-what-if-formula", move || {
                         let _heap_guard = crate::recalc_sched::CollectThreadHeapGuard;
-                        let deps_bg = match shared_deps {
-                            Some(d) => Arc::new(d.fork_isolated()),
-                            None => Arc::new(sheetcore::formula::deps::Deps::build(&wb_bg)),
-                        };
-                        let eval = |wb: &mut Workbook, x: f64| -> Option<f64> {
-                            wb.sheet_mut(si).set(
-                                vr,
-                                vc,
-                                Cell {
-                                    value: Value::Number(x),
-                                    formula: None,
-                                },
-                            );
-                            sheetcore::formula::recalc_dirty(wb, &deps_bg, &[(si, vr, vc)]);
-                            match wb.sheet(si).value(tr_row, tc) {
-                                Value::Number(v) => Some(v - g),
-                                _ => None,
-                            }
-                        };
-                        let res = (|| -> Result<f64, String> {
-                            let mut x0 = orig;
-                            let mut f0 = eval(&mut wb_bg, x0).ok_or_else(|| {
-                                if en {
-                                    "Set cell is not a number (formula may contain an error)"
-                                } else {
-                                    "目标单元格不是数字（公式可能出错）"
-                                }
-                                .to_string()
-                            })?;
-                            if f0.abs() < 1e-9 {
-                                return Ok(x0);
-                            }
-                            let step = if x0.abs() > 1e-9 { x0.abs() * 0.1 } else { 1.0 };
-                            let mut x1 = x0 + step;
-                            let mut f1 = eval(&mut wb_bg, x1).ok_or_else(|| {
-                                if en {
-                                    "Set cell is not a number"
-                                } else {
-                                    "目标单元格不是数字"
-                                }
-                                .to_string()
-                            })?;
-                            let mut lo = f64::NAN;
-                            let mut hi = f64::NAN;
-                            for _ in 0..60 {
-                                if f1.abs() < 1e-9 {
-                                    return Ok(x1);
-                                }
-                                if f0.abs() < 1e-9 {
-                                    return Ok(x0);
-                                }
-                                if f0 * f1 < 0.0 {
-                                    lo = x0;
-                                    hi = x1;
-                                }
-                                let denom = f1 - f0;
-                                let mut next = if denom.abs() > 1e-15 {
-                                    x1 - f1 * (x1 - x0) / denom
-                                } else {
-                                    f64::NAN
-                                };
-                                if !next.is_finite()
-                                    || (lo.is_finite()
-                                        && hi.is_finite()
-                                        && (next < lo.min(hi) || next > lo.max(hi)))
-                                {
-                                    next = if lo.is_finite() && hi.is_finite() {
-                                        (lo + hi) * 0.5
-                                    } else {
-                                        x1 + step
-                                    };
-                                }
-                                x0 = x1;
-                                f0 = f1;
-                                x1 = next;
-                                f1 = eval(&mut wb_bg, x1).ok_or_else(|| {
-                                    if en {
-                                        "Set cell is not a number"
-                                    } else {
-                                        "目标单元格不是数字"
-                                    }
-                                    .to_string()
-                                })?;
-                                if (x1 - x0).abs() < 1e-12 * (1.0 + x1.abs()) {
-                                    break;
-                                }
-                            }
-                            if f1.abs() < 1e-6 {
-                                Ok(x1)
-                            } else if en {
-                                Err(format!("No solution found (last residual {f1:.6})"))
-                            } else {
-                                Err(format!("未找到可行解（末次偏差 {f1:.6}）"))
-                            }
-                        })();
-                        let _ = tx.send(crate::doc_session::BgGoalSeekDone { basis, res });
+                        let res = goal_seek_solve_isolated(
+                            &wb_bg, shared_deps.as_deref(), si, tr_row, tc, g, vr, vc,
+                        );
+                        let _ = tx.send(crate::doc_session::BgGoalSeekDone { basis, res: res.map(|(x, _)| x) });
                         wake.request_repaint();
                     });
                 } else {
@@ -642,31 +620,9 @@ pub(crate) fn goal_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui::C
                         goal_seek_solve_isolated(ctx.wb, deps_opt, si, tr_row, tc, g, vr, vc)
                     };
                     match solve_res {
-                        Ok((x, achieved)) => {
-                            let ctx = host.ctx_mut();
-                            ctx.what_if.goal_preview = Some((goal_basis(&ctx, vr, vc), x));
-                            ctx.what_if.goal_msg = if en {
-                                format!(
-                                    "Preview: {} = {:.6} (target {:.6}, current {:.6}). Click Accept or Revert.",
-                                    cell_name(vr, vc),
-                                    x,
-                                    g,
-                                    achieved
-                                )
-                            } else {
-                                format!(
-                                    "求解预览：{} = {:.6}（目标值 {:.6}，当前值 {:.6}）。请点击「接受结果」或「还原原值」。",
-                                    cell_name(vr, vc),
-                                    x,
-                                    g,
-                                    achieved
-                                )
-                            };
-                            *ctx.status = if en {
-                                format!("Goal Seek preview: {} = {:.6}", cell_name(vr, vc), x)
-                            } else {
-                                format!("单变量求解预览：{} = {:.6}", cell_name(vr, vc), x)
-                            };
+                        Ok(found) => {
+                            let basis = goal_basis(&host.ctx_mut(), vr, vc);
+                            finish_goal_result(host, basis, found.0, Some(found.1));
                         }
                         Err(e) => host.ctx_mut().what_if.goal_msg = e,
                     }
@@ -1869,19 +1825,15 @@ pub(crate) fn dtable_window<H: WhatIfFormulaHost>(host: &mut H, egui_ctx: &egui:
         (open, run)
     };
     if run {
-        let (rin, cin) = {
-            let ctx = host.ctx_mut();
-            let rin = if ctx.what_if.dtable_row.trim().is_empty() {
-                None
-            } else {
-                parse_addr(&ctx.what_if.dtable_row)
-            };
-            let cin = if ctx.what_if.dtable_col.trim().is_empty() {
-                None
-            } else {
-                parse_addr(&ctx.what_if.dtable_col)
-            };
-            (rin, cin)
+        let ctx = host.ctx_mut();
+        let row = input_cell(&ctx.what_if.dtable_row, tr("行输入单元格", "Row input cell"));
+        let col = input_cell(&ctx.what_if.dtable_col, tr("列输入单元格", "Column input cell"));
+        let (rin, cin) = match (row, col) {
+            (Ok(row), Ok(col)) => (row, col),
+            (Err(message), _) | (_, Err(message)) => {
+                ctx.what_if.dtable_msg = message;
+                return;
+            }
         };
         match data_table_run_with_ctx(host, Some(egui_ctx), rin, cin) {
             Ok(DataTableOutcome::Completed(label, n)) => {

@@ -2870,6 +2870,8 @@ struct WakeSlot {
 struct EvtTx {
     tx: Sender<NetEvent>,
     pending_host_writes: Option<Arc<AtomicU64>>,
+    closing: Arc<AtomicBool>,
+    close_requested: Arc<AtomicBool>,
     wake: Arc<Mutex<WakeSlot>>,
     t0: std::time::Instant,
     last_cursor_wake_ms: Arc<AtomicU64>,
@@ -2883,6 +2885,8 @@ impl EvtTx {
             Self {
                 tx,
                 pending_host_writes: hosting.then(Default::default),
+                closing: Default::default(),
+                close_requested: Default::default(),
                 wake: wake.clone(),
                 t0: std::time::Instant::now(),
                 last_cursor_wake_ms: Arc::new(AtomicU64::new(0)),
@@ -2925,6 +2929,27 @@ impl EvtTx {
             self.notify_wake();
         }
         res
+    }
+
+    /// Accepted writes the host's workbook has not taken in yet.
+    fn has_pending_writes(&self) -> bool {
+        self.pending_host_writes.as_ref().is_some_and(|n| n.load(Ordering::Acquire) != 0)
+    }
+
+    /// Only reader threads wait. A window close can still be cancelled, so leave the message
+    /// with its reader until either the UI resumes or shutdown makes the decision final.
+    fn host_commit_order<'a>(&self, order: &'a Mutex<()>) -> Option<std::sync::MutexGuard<'a, ()>> {
+        loop {
+            let guard = lock_unpoison(order);
+            if self.closing.load(Ordering::Acquire) {
+                return None;
+            }
+            if !self.close_requested.load(Ordering::Acquire) {
+                return Some(guard);
+            }
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// 立即入队光标事件（保证单测零延迟可见），但将 UI 帧重绘唤醒限频在 60Hz（16ms）以内。
@@ -10684,7 +10709,7 @@ impl Net {
         keys: &[(u32, u32)],
     ) -> Option<(u32, String, u32, u32)> {
         if keys.is_empty() {return None;}
-        if self.host_shift_pending_ack() {
+        if self.shift_host.as_ref().is_some_and(|h| !h.position_current(self.site, 0, sheet)) {
             return Some((0,"工作表位置正在更新".into(),keys[0].0,keys[0].1));
         }
         let locks = self.host_locks.as_ref()?;
@@ -10715,7 +10740,9 @@ impl Net {
         sheet: usize,
         rect: (u32, u32, u32, u32),
     ) -> Option<(u32, String, u32, u32)> {
-        if self.host_shift_pending_ack() {return Some((0,"工作表位置正在更新".into(),rect.0,rect.1));}
+        if self.shift_host.as_ref().is_some_and(|h| !h.position_current(self.site, 0, sheet)) {
+            return Some((0,"工作表位置正在更新".into(),rect.0,rect.1));
+        }
         let locks = self.host_locks.as_ref()?;
         self.expire_host_locks();
         let now = self.host_now_ms();
@@ -11250,6 +11277,14 @@ impl Net {
     }
 
     pub fn pending_structure(&self) -> bool { self.pending_structure.load(Ordering::Acquire) }
+
+    /// Ordinary cell edits may continue on an unchanged sheet while our own copy request
+    /// is in flight. Other structural commands must still wait for the full acknowledgement.
+    pub(crate) fn sheet_position_pending(&self, sheet: usize) -> bool {
+        self.pending_structure() && !matches!(lock_unpoison(&self.room_tx_pending).as_ref(),
+            Some((_, CellShiftPhase::Forward, patch)) if matches!(&**patch,
+                RoomTxPatch::SheetTab(st) if st.unchanged_copy_prefix().is_some_and(|first| sheet < first)))
+    }
     pub fn finish_structure(&self) {
         *lock_unpoison(&self.shift_pending) = None;
         *lock_unpoison(&self.room_tx_pending) = None;
@@ -11846,7 +11881,30 @@ impl Net {
     }
 
     pub(crate) fn has_pending_host_writes(&self) -> bool {
-        self.evt_tx.pending_host_writes.as_ref().is_some_and(|n| n.load(Ordering::Acquire) != 0)
+        self.evt_tx.has_pending_writes()
+    }
+
+    /// The final close check and a member's commit must have an unambiguous order. If there
+    /// is already work for the UI, keep the room open while that work is applied.
+    pub(crate) fn try_pause_host_writes(&self) -> bool {
+        let Some(order) = self.room_order.as_ref() else { return true };
+        let _order = lock_unpoison(order);
+        if self.has_pending_host_writes() {
+            return false;
+        }
+        self.evt_tx.close_requested.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn resume_host_writes(&self) {
+        self.evt_tx.close_requested.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn stop_host_writes(&self) {
+        if let Some(order) = self.room_order.as_ref() {
+            let _order = lock_unpoison(order);
+            self.host_closing_fence.store(true, Ordering::Release);
+        }
     }
 
     /// Only a caught-up workbook can be paired with the current room cursor.
@@ -14658,7 +14716,7 @@ fn host_initialized(
     let (evt_raw_tx, evt_rx) = channel::<NetEvent>();
     let (evt_tx, wake_ctx) = EvtTx::new(evt_raw_tx, true);
     let alive = Arc::new(AtomicBool::new(true));
-    let host_closing_fence = Arc::new(AtomicBool::new(false));
+    let host_closing_fence = evt_tx.closing.clone();
     let host_closing_fence_for_self = host_closing_fence.clone();
     let connected = Arc::new(AtomicBool::new(true));
     let stop_signal = new_stop_signal();
@@ -16796,7 +16854,7 @@ fn host_initialized(
                                     } else {
                                         true
                                     };
-                                    let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                    let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                     let history = structs.lock().unwrap_or_else(|e| e.into_inner());
                                     let leases = locks.lock().unwrap_or_else(|e| e.into_inner());
                                     let sheet = batch.plan.sheet;
@@ -16934,6 +16992,9 @@ fn host_initialized(
                                     }
                                     break (order, history, leases);
                                 };
+                                if evt_tx.closing.load(Ordering::Acquire) || evt_tx.close_requested.load(Ordering::Acquire) {
+                                    prot_ok = false;
+                                }
                                 let needs_ack = shift_host.needs_ack(site, hello_conn_id);
                                 let hist_truncated = plan.structural_revision < history.base_rev();
                                 let allowed = prot_ok
@@ -16980,7 +17041,7 @@ fn host_initialized(
                                     _ => unreachable!(),
                                 };
                                 if ops.iter().any(|op| op.site != conn_site) { continue; }
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let lt = locks.lock().unwrap_or_else(|e| e.into_inner());
                                 let stale=shift_host.needs_ack(conn_site,hello_conn_id);
@@ -17226,7 +17287,7 @@ fn host_initialized(
                                 let mut attempts = 0usize;
                                 loop {
                                     attempts += 1;
-                                    let mut order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                    let Some(mut order) = evt_tx.host_commit_order(&room_order) else { break };
                                     if revision.is_some_and(|rev| {
                                         structs.lock().unwrap_or_else(|e| e.into_inner()).since_iter(rev)
                                             .is_none_or(|mut later| later.any(|(s,_)| *s==sheet))
@@ -17299,7 +17360,8 @@ fn host_initialized(
                                             ));
                                             break;
                                         }
-                                        order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                        let Some(next) = evt_tx.host_commit_order(&room_order) else { break };
+                                        order = next;
                                         let rev_changed = structs.lock().unwrap_or_else(|e| e.into_inner()).len() != observed_rev;
                                         let wm_changed = host_watermark.lock().unwrap_or_else(|e| e.into_inner()).seq != observed_wm;
                                         if rev_changed || wm_changed {
@@ -17387,7 +17449,7 @@ fn host_initialized(
                                 });
                                 let mut large_event = (items.len() > STYLE_PALETTE_EVENT_THRESHOLD)
                                     .then(|| (palette.clone(), items.clone()));
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let conflict = {
                                     let now = now_ms();
@@ -17507,7 +17569,7 @@ fn host_initialized(
                                     (enc.len() > 64)
                                         .then(|| sorted_last_wins_palette_entries(sheet, enc, pal.len()))
                                 });
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let conflict = {
                                     let now = now_ms();
@@ -17615,7 +17677,7 @@ fn host_initialized(
                                     continue;
                                 }
                                 let span_chunks = AxisStyleSpanPatch::from_legacy_chunks(&patch);
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let conflict = {
                                     let now = now_ms();
@@ -17718,7 +17780,7 @@ fn host_initialized(
                                 if site != conn_site || patch.is_empty() || !patch.is_within_limits() {
                                     continue;
                                 }
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let conflict = {
                                     let now = now_ms();
@@ -17814,7 +17876,7 @@ fn host_initialized(
                                 if site != conn_site {
                                     continue;
                                 }
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 expire_and_broadcast();
                                 let conflict = locks
                                     .lock()
@@ -17823,7 +17885,7 @@ fn host_initialized(
                                     .map(|((r, c), h)| (h.site, h.name.clone(), r, c));
                                 // Toggling this rectangle cannot undo an optimistic change after its
                                 // original merge moved. Restore the guest from the current room state.
-                                if shift_host.needs_ack(conn_site, hello_conn_id) {
+                                if !shift_host.position_current(conn_site, hello_conn_id, sheet) {
                                     // C1: `CellShiftResync` MUST use strict FIFO bulk lane.
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));
                                     continue;
@@ -17886,7 +17948,7 @@ fn host_initialized(
                                 if site != conn_site || !kind.valid(sheet) {
                                     continue;
                                 }
-                                let _order = room_order.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(_order) = evt_tx.host_commit_order(&room_order) else { continue };
                                 if shift_host.needs_ack(conn_site, hello_conn_id) {
                                     // C1: `CellShiftResync` MUST use strict FIFO bulk lane.
                                     let _ = cmd.send(Cmd::Deliver(vec![tx.clone()], RoomChange::Message(Msg::CellShiftResync)));

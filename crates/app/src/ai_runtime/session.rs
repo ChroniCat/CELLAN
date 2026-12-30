@@ -77,8 +77,12 @@ impl AgentSessionHandle {
     pub fn submit(&self, op: Op) -> Result<(), String> {
         let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         match &op {
-            Op::SubmitTurn { config, .. } | Op::RetryTurn { config, .. } => {
+            Op::SubmitTurn { config, .. } => {
                 *latest = CancelToken::new();
+                latest.update_policy(config.approval_policy);
+            }
+            Op::RetryTurn { config, .. } => {
+                *latest = latest.next_attempt();
                 latest.update_policy(config.approval_policy);
             }
             Op::Interrupt | Op::Shutdown => latest.request_stop(),

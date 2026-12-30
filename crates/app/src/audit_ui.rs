@@ -7037,14 +7037,16 @@ impl SheetApp {
                             }
                             cur
                         });
-                        let blame_opt = match (live_sheet, committed_coord) {
+                        use sheetcore::audit::LastChange;
+                        let last = match (live_sheet, committed_coord) {
                             (Some(sh), Some((cr, cc))) => {
-                                log.lookup_blame_for_sheet(&self.wb, sh, cr, cc)
+                                log.last_change_for_sheet(&self.wb, sh, cr, cc)
                             }
-                            (None, _) => log.lookup_blame(&sheet_name, row, col),
-                            _ => None,
+                            (None, _) => log.last_change(&sheet_name, row, col),
+                            _ => LastChange::NotFound,
                         };
-                        if let Some(blame) = blame_opt {
+                        let unconfirmed = matches!(last, LastChange::Unconfirmed { .. });
+                        if let LastChange::Known(blame) = last {
                             let badge = audit_store::trust_badge_for_author(&blame.author, my_pk.as_deref());
                             let (bt, bc, key_changed) = match badge {
                                 AuthorTrustBadge::SelfDevice => (
@@ -7131,6 +7133,30 @@ impl SheetApp {
                                         ui.label(RichText::new(format!("[{bt}]")).size(11.0).color(bc));
                                     });
                                 });
+                        } else if let LastChange::Unconfirmed { seq, ts_ms, changes } = last {
+                            ui_kit::dialog_card_frame(pal).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let ts = sheetcore::audit::format_local_ms(ts_ms);
+                                ui.label(
+                                    RichText::new(if en {
+                                        "The last editor cannot be confirmed"
+                                    } else {
+                                        "无法确认最后修改人"
+                                    })
+                                    .strong()
+                                    .size(12.0),
+                                );
+                                ui.label(if en {
+                                    format!(
+                                        "Revision #{seq} ({ts}) changed {changes} cells, more than the log keeps one by one. \
+                                         This cell may be among them. Open the author and sheet list of that revision to check."
+                                    )
+                                } else {
+                                    format!(
+                                        "第 #{seq} 版（{ts}）一次改了 {changes} 格，超过逐格记录的上限，此格可能就在其中。请在修改记录中查看该版的作者和工作表"
+                                    )
+                                });
+                            });
                         } else {
                             ui.label(
                                 RichText::new(if en {
@@ -7164,7 +7190,13 @@ impl SheetApp {
                             ui_kit::dialog_card_frame(pal).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(if en {
+                                    RichText::new(if unconfirmed {
+                                        if en {
+                                            "No cell-level change details in the recent window."
+                                        } else {
+                                            "当前详细窗口内无逐格变动明细。"
+                                        }
+                                    } else if en {
                                         "No cell-level change details in the recent window (older changes are archived, while Blame above preserves the last editor)."
                                     } else {
                                         "当前详细窗口内无逐格变动明细（早期修改已归档折叠，但上方 Blame 仍保留最后修改人）。"

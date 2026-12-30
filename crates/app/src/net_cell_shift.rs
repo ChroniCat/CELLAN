@@ -115,6 +115,8 @@ pub(super) struct ShiftJournal {
     entries_floor_seq: u64,
     seq: u64,
     coord_ack_seq: u64,
+    /// The unchanged sheet prefix of the most recent duplicate, and its two coordinate epochs.
+    copy_prefix: Option<(u64, u64, usize)>,
     /// Latest committed guest-originated `PivotSyncPatch` seq sent to Host UI.
     remote_pivot_seq: u64,
     /// Latest `remote_pivot_seq` confirmed applied to Host UI `self.wb`.
@@ -2239,6 +2241,16 @@ impl CellShiftHost {
         journal.coord_ack_seq != 0 && journal.acks.get(&site) != Some(&(conn, journal.coord_ack_seq))
     }
 
+    pub(super) fn position_current(&self, site: u32, conn: u64, sheet: usize) -> bool {
+        let journal = lock_unpoison(&self.transactions);
+        let current = journal.coord_ack_seq;
+        let ack = journal.acks.get(&site);
+        current == 0 || ack == Some(&(conn, current)) ||
+            journal.copy_prefix.is_some_and(|(previous, next, first)| {
+                current == next && sheet < first && (previous == 0 || ack == Some(&(conn, previous)))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_room_tx(
         &self,
@@ -2768,7 +2780,8 @@ impl CellShiftHost {
         {
             return Err("宿主历史与操作不匹配".into());
         }
-        let _order = lock_unpoison(&self.order);
+        let _order = self.events.host_commit_order(&self.order)
+            .ok_or_else(|| "主持人正在结束共享".to_string())?;
         self.check_room(site, conn, revision)?;
         self.check_cells(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -3074,6 +3087,31 @@ impl CellShiftHost {
         conn: Option<u64>,
         precomputed: Option<([u8; 32], Option<String>)>,
     ) -> Result<(), String> {
+        // A duplicate reads the source at commit. If a write came in during UI validation,
+        // repeat the full check on the updated source, including names, locks and permissions.
+        let copy = phase == CellShiftPhase::Forward && matches!(&*patch,
+            RoomTxPatch::SheetTab(st) if st.unchanged_copy_prefix().is_some());
+        let mut result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, precomputed);
+        for _ in 0..3 {
+            if !copy || result.as_ref().err().map(String::as_str) != Some(ROOM_EDIT_RACED) {
+                break;
+            }
+            result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, None);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_commit_room_tx(
+        &self,
+        site: u32,
+        id: u64,
+        phase: CellShiftPhase,
+        revision: usize,
+        patch: Arc<RoomTxPatch>,
+        conn: Option<u64>,
+        precomputed: Option<([u8; 32], Option<String>)>,
+    ) -> Result<(), String> {
         if id == 0 || (precomputed.is_none() && !patch.wire_valid()) {
             return Err("无效的协作事务操作".into());
         }
@@ -3189,7 +3227,8 @@ impl CellShiftHost {
                 | RoomTxPatch::Subtotal(_)
                 | RoomTxPatch::DeleteBandRows(_)
         );
-        let _order = lock_unpoison(&self.order);
+        let _order = self.events.host_commit_order(&self.order)
+            .ok_or_else(|| "主持人正在结束共享".to_string())?;
         self.check_room_tx(site, conn, revision, canonical_requires_full_overlay, &canonical)?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -3509,6 +3548,11 @@ impl CellShiftHost {
             journal.used_full_overlay_tx = true;
         }
         if advances_coord_ack {
+            journal.copy_prefix = match &*canonical {
+                RoomTxPatch::SheetTab(st) if forward => st.unchanged_copy_prefix()
+                    .map(|first| (journal.coord_ack_seq, seq, first)),
+                _ => None,
+            };
             journal.coord_ack_seq = seq;
         }
         journal.record_latest(
@@ -4421,6 +4465,43 @@ impl CellShiftHost {
     /// Synchronous commit path for host-originated pivot operations (already applied to host `Workbook`).
     /// Offloads `serialize_pivot_sync_bounded` onto the `HostDispatchQueue` worker thread when peers
     /// are connected so the Host UI thread never blocks on multi-MB JSON serialization.
+    /// A cell which this patch covers and which holds input the room has accepted but the host's
+    /// own workbook has not shown yet. The caller holds the room order.
+    fn input_not_shown_yet(
+        &self,
+        site: u32,
+        patch: &sheetcore::pivot_sync::PivotSyncPatch,
+        seen: &sheetcore::sync::Peer,
+    ) -> Option<(u32, u32)> {
+        if !self.events.has_pending_writes() {
+            return None;
+        }
+        let state = lock_unpoison(&self.state).clone();
+        let new = |key: &(usize, u32, u32), op: &Op| {
+            op.site != site
+                && (op.formula.is_some() || op.value != sheetcore::sync::ValueWire::Empty)
+                && seen.cells.get(key).is_none_or(|old| old.ts < op.ts)
+        };
+        let written = patch.cells.iter().find_map(|c| {
+            let key = (patch.map_post_sheet_to_pre(c.sheet)?, c.row, c.col);
+            state.get(&key).filter(|op| new(&key, op)).map(|_| (c.row, c.col))
+        });
+        written.or_else(|| {
+            let areas: Vec<_> = patch
+                .pivots
+                .iter()
+                .filter_map(|p| Some((patch.map_post_sheet_to_pre(p.target_sheet)?, p.rect)))
+                .collect();
+            state.into_iter().find_map(|(key, op)| {
+                let &(sheet, row, col) = key;
+                let covered = areas.iter().any(|&(s, r)| {
+                    s == sheet && (r.0..=r.2).contains(&row) && (r.1..=r.3).contains(&col)
+                });
+                (covered && new(key, op)).then_some((row, col))
+            })
+        })
+    }
+
     pub(super) fn commit_host_pivot_sync(
         &self,
         site: u32,
@@ -4428,6 +4509,7 @@ impl CellShiftHost {
         expected_applied_seq: Option<u64>,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         fresh_overlay: Option<CellShiftOverlay>,
+        seen: Option<&sheetcore::sync::Peer>,
     ) -> Result<(u64, u64), String> {
         if id == 0 {
             return Err("无效的透视表同步操作".into());
@@ -4464,6 +4546,12 @@ impl CellShiftHost {
         }
         self.check_pivot_sync_locks(site, &patch)?;
         self.check_moved_rules_support(&patch)?;
+        if let Some((row, col)) = seen.and_then(|peer| self.input_not_shown_yet(site, &patch, peer)) {
+            return Err(format!(
+                "其他成员刚在 {} 输入了内容，已撤回本次透视表改动，请核对后重试",
+                sheetcore::cell_name(row, col)
+            ));
+        }
         let (pivot_peers, legacy_peers) = lock_unpoison(&self.roster).split_pivot_sync_senders(None);
         let has_recompute = !patch.recompute_targets.is_empty();
         if !legacy_peers.is_empty() && (patch.changes_sheets() || has_recompute) {
@@ -4685,7 +4773,8 @@ impl CellShiftHost {
                 None
             }
         };
-        let _order = lock_unpoison(&self.order);
+        let _order = self.events.host_commit_order(&self.order)
+            .ok_or_else(|| "主持人正在结束共享".to_string())?;
         {
             let roster = lock_unpoison(&self.roster);
             if conn.is_some_and(|cid| roster.peers.get(&site).is_none_or(|peer| peer.0 != cid)) {
@@ -5629,7 +5718,7 @@ impl Net {
         let Some(host) = &self.shift_host else {
             return Err("仅宿主可直接提交透视表同步".into());
         };
-        host.commit_host_pivot_sync(self.site, id, None, patch, fresh_overlay)
+        host.commit_host_pivot_sync(self.site, id, None, patch, fresh_overlay, None)
     }
 
     /// Answer the host's own pivot edits as if another member's were still on the way.
@@ -5645,6 +5734,7 @@ impl Net {
         expected_applied_seq: u64,
         patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
         fresh_overlay: Option<CellShiftOverlay>,
+        seen: Option<&sheetcore::sync::Peer>,
     ) -> Result<(u64, u64), String> {
         let Some(host) = &self.shift_host else {
             return Err("仅宿主可直接提交透视表同步".into());
@@ -5655,6 +5745,7 @@ impl Net {
             Some(expected_applied_seq),
             patch,
             fresh_overlay,
+            seen,
         )
     }
 

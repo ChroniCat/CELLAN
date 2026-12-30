@@ -44,7 +44,8 @@ struct CancelInner {
     external_stop: Option<Arc<AtomicBool>>,
     interrupts: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Cumulative unconfirmed non-blank cell overwrites committed during this turn.
-    turn_unconfirmed_overwrites: AtomicUsize,
+    /// A retried round belongs to the same turn and shares its count.
+    turn_unconfirmed_overwrites: Arc<AtomicUsize>,
 }
 
 /// Cooperative and preemptive cancellation token shared across model streams,
@@ -81,7 +82,14 @@ impl std::fmt::Debug for CancelToken {
 impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
-        Self::new_inner(None)
+        Self::new_inner(None, Arc::default())
+    }
+
+    /// A fresh attempt at the same turn. What the turn has already overwritten without asking
+    /// still counts.
+    #[must_use]
+    pub(crate) fn next_attempt(&self) -> Self {
+        Self::new_inner(None, self.inner.turn_unconfirmed_overwrites.clone())
     }
 
     /// Creates a [`CancelToken`] linked to an external session teardown flag
@@ -89,10 +97,10 @@ impl CancelToken {
     /// like `ai-mcp-connect` cancel immediately when the session stops (F55).
     #[must_use]
     pub fn with_stop_flag(stop: Arc<AtomicBool>) -> Self {
-        Self::new_inner(Some(stop))
+        Self::new_inner(Some(stop), Arc::default())
     }
 
-    fn new_inner(external_stop: Option<Arc<AtomicBool>>) -> Self {
+    fn new_inner(external_stop: Option<Arc<AtomicBool>>, overwrites: Arc<AtomicUsize>) -> Self {
         Self {
             tool_grant: None,
             session_unconfirmed_overwrites: None,
@@ -108,7 +116,7 @@ impl CancelToken {
                 stopped: AtomicBool::new(false),
                 external_stop,
                 interrupts: Mutex::new(Vec::new()),
-                turn_unconfirmed_overwrites: AtomicUsize::new(0),
+                turn_unconfirmed_overwrites: overwrites,
             }),
         }
     }

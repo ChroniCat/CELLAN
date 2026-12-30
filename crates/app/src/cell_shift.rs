@@ -80,6 +80,17 @@ pub(super) struct RejoinPivotEntry {
     pub(super) patch: Arc<sheetcore::pivot_sync::PivotSyncPatch>,
 }
 
+/// Offline cell edits that wait until the report sheets created before them are in the room.
+pub(super) struct HeldReplay {
+    /// The sheets that their indexes refer to.
+    pub(super) layout: Vec<String>,
+    /// New sheets among those that the room has not taken in.
+    pub(super) missing: Vec<String>,
+    pub(super) coord: OutboxCoord,
+    pub(super) acked_ts: u64,
+    pub(super) reports: usize,
+}
+
 pub(crate) const MAX_CANCELLED_OFFLINE_DRAFTS: usize = 10_000;
 
 /// Value-level intent recorded in a cancelled offline edit draft.
@@ -189,6 +200,14 @@ impl PivotSaveBases {
 
 #[derive(Default)]
 pub(super) struct ShiftIntro {
+    /// The host checks a copy on the UI thread. Until its ordered commit reaches us the
+    /// source can already contain newer edits queued behind the structure acknowledgement.
+    pub(crate) checked_copies: Vec<(std::sync::Weak<RoomTxPatch>, Vec<sheetcore::Sheet>, u64)>,
+    /// Previous winners of provisional edits. New cells do not need another copy.
+    pub(crate) before_local_cells: std::collections::BTreeMap<u64, Arc<sheetcore::sync::Op>>,
+    /// The server echoes a merge to its author. A copy arriving before that echo reads
+    /// the shape of the source before the author's optimistic changes.
+    pub(crate) unconfirmed_merges: Vec<(u64, (u32, u32, u32, u32), bool)>,
     pub(super) overlay: Option<(u64, Arc<sheetcore::cell_shift_patch::CellShiftOverlay>)>,
     pub(super) receipt: Option<(u64, CellShiftPhase, Arc<CellShiftPatch>)>,
     pub(super) room_tx_receipt: Option<(u64, CellShiftPhase, Arc<RoomTxPatch>)>,
@@ -241,6 +260,7 @@ pub(super) struct ShiftIntro {
     pub(super) next_pivot_sync_id: u64,
     /// Sequential replay queue populated from `rejoin_pivot_outbox` after `SnapshotDone`.
     pub(super) replay_pivot_queue: std::collections::VecDeque<RejoinPivotEntry>,
+    pub(super) held_replay: Option<HeldReplay>,
     /// True only while applying a host-confirmed `RoomTxPatch::SheetTab` through `execute_local_tx`.
     pub(crate) applying_room_sheet_tab: bool,
     /// True only while applying a host-confirmed `RoomTxPatch::CanvasObjects` through `execute_local_tx`.
@@ -314,6 +334,7 @@ impl ShiftIntro {
         self.pivot_save_bases = PivotSaveBases::default();
         self.pending_pivot_sync.clear();
         self.replay_pivot_queue.clear();
+        self.held_replay = None;
         self.applying_room_sheet_tab = false;
         self.applying_room_canvas_objects = false;
         self.applying_room_table = false;
@@ -329,6 +350,9 @@ impl ShiftIntro {
     }
 
     pub(super) fn clear_peer_shift_tracking(&mut self) {
+        self.checked_copies.clear();
+        self.before_local_cells.clear();
+        self.unconfirmed_merges.clear();
         self.pre_shift_stale_ts = 0;
         self.pre_shift_seq = 0;
         self.committed_shift_ts_ranges.clear();
@@ -565,6 +589,17 @@ impl SheetApp {
         reason: String,
     ) -> DraftArchiveOutcome {
         let sheet_name = self.draft_sheet_name(op.sheet);
+        self.archive_offline_op_on(sheet_name, room_id, coord_epoch, op, reason)
+    }
+
+    pub(super) fn archive_offline_op_on(
+        &mut self,
+        sheet_name: String,
+        room_id: String,
+        coord_epoch: CoordEpoch,
+        op: &sheetcore::sync::Op,
+        reason: String,
+    ) -> DraftArchiveOutcome {
         let formula = op.formula.as_deref().map(str::to_string);
         let value = if matches!(op.value, sheetcore::sync::ValueWire::Empty) && formula.is_none() {
             CancelledDraftValue::Cleared
@@ -742,6 +777,40 @@ impl SheetApp {
         let acked = net.acked_op_ts();
         let mut discarded = 0usize;
 
+        // Reports come first, because queued cells are numbered by the sheets these add.
+        if !self.doc.collab.rejoin_pivot_outbox.is_empty() {
+            let mut keep = Vec::with_capacity(self.doc.collab.rejoin_pivot_outbox.len());
+            let mut expected_sheets: Vec<String> =
+                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let mut layout = Vec::new();
+            let mut missing = Vec::new();
+            for entry in std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox) {
+                if entry.doc_uid != uid {
+                    keep.push(entry);
+                    continue;
+                }
+                layout.clone_from(&entry.after_sheet_names);
+                if !missing.is_empty()
+                    || entry.coord.is_stale(&cur_room, cur_epoch)
+                    || entry.base_sheet_names != expected_sheets
+                {
+                    missing.push(entry.patch);
+                    discarded += 1;
+                } else {
+                    expected_sheets = entry.after_sheet_names.clone();
+                    keep.push(entry);
+                }
+            }
+            self.doc.collab.rejoin_pivot_outbox = keep;
+            if !missing.is_empty() {
+                let missing: Vec<String> = missing
+                    .iter()
+                    .flat_map(|p| p.inserted_sheets.iter().map(|s| s.name.clone()))
+                    .collect();
+                discarded += self.renumber_queued_edits(&layout, &expected_sheets, &missing, true);
+            }
+        }
+
         // 1. Check ordinary cell outbox against its bound room & unified CoordEpoch.
         let (ops_stale, ops_room, ops_epoch, ops_reason) =
             match (&self.doc.collab.rejoin_outbox, &self.doc.collab.rejoin_outbox_meta) {
@@ -913,31 +982,6 @@ impl SheetApp {
                     reason,
                 });
             }
-        }
-
-        // 5. Check offline pivot outbox chain against room, CoordEpoch, and host sheet names.
-        if !self.doc.collab.rejoin_pivot_outbox.is_empty() {
-            let mut keep = Vec::with_capacity(self.doc.collab.rejoin_pivot_outbox.len());
-            let mut expected_sheets: Vec<String> =
-                self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-            let mut chain_broken = false;
-            for entry in std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox) {
-                if entry.doc_uid != uid {
-                    keep.push(entry);
-                    continue;
-                }
-                if chain_broken
-                    || entry.coord.is_stale(&cur_room, cur_epoch)
-                    || entry.base_sheet_names != expected_sheets
-                {
-                    chain_broken = true;
-                    discarded += 1;
-                } else {
-                    expected_sheets = entry.after_sheet_names.clone();
-                    keep.push(entry);
-                }
-            }
-            self.doc.collab.rejoin_pivot_outbox = keep;
         }
 
         discarded
@@ -2709,6 +2753,7 @@ impl SheetApp {
         patch: &sheetcore::tx::SheetTabPatch,
         forward: bool,
         label: &str,
+        copy_sources: Vec<sheetcore::Sheet>,
     ) -> bool {
         let focus = (self.sheet_idx, self.sel.0, self.sel.1);
         self.doc.collab.shift_intro.applying_room_sheet_tab = true;
@@ -2716,6 +2761,7 @@ impl SheetApp {
             TxIntent::from_sheet_tab(sheetcore::tx::SheetTabIntent::ApplyRoomPatch {
                 patch: Arc::new(patch.clone()),
                 forward,
+                copy_sources,
             }),
             Some(label.to_string()),
             focus,
@@ -2813,7 +2859,11 @@ impl SheetApp {
             .undo
             .room_shift_history_matches(&self.wb, redo, self.net.is_none())
         {
-            self.status = "关联工作表或内容已更改，已保留历史记录".into();
+            self.status = patch
+                .as_axis_structural()
+                .filter(|p| redo && p.matches(&self.wb, true))
+                .and_then(|p| p.check_redo(&self.wb).err())
+                .unwrap_or_else(|| "关联工作表或内容已更改，已保留历史记录".into());
             return false;
         }
         let phase = if redo {
@@ -2830,7 +2880,7 @@ impl SheetApp {
             if let RoomTxPatch::SheetTab(st) = &*patch {
                 if !st.matches_replica(&self.wb, redo)
                     || !self.with_active_room_tx_xlink(id, phase, |app| {
-                        app.apply_room_sheet_tab_locally(st, redo, &label)
+                        app.apply_room_sheet_tab_locally(st, redo, &label, Vec::new())
                     })
                 {
                     self.status = "关联工作表已更改，已保留历史记录".into();
@@ -3222,6 +3272,31 @@ impl SheetApp {
         };
         // `canonical_forward` leaves the formula results a sort relied on unchecked.
         self.check_room_tx_parts(site, phase, &canonical, skip_wb_matches || fresh_paste, skip_wb_matches)?;
+        if let RoomTxPatch::SheetTab(st) = &*canonical
+            && phase == CellShiftPhase::Forward
+        {
+            let copies = &mut self.doc.collab.shift_intro.checked_copies;
+            copies.retain(|(key, ..)| key.strong_count() != 0);
+            let mut sources = Vec::new();
+            for op in &st.ops {
+                if let sheetcore::tx::SheetTabOp::Duplicate { from_name, .. } = op
+                    && let Some(sh) = self.wb.sheets.iter().find(|s| &s.name == from_name)
+                    && !sources.iter().any(|other: &sheetcore::Sheet| other.identity == sh.identity)
+                {
+                    sources.push(sh.clone());
+                }
+            }
+            if !sources.is_empty() {
+                let clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+                copies.push((Arc::downgrade(&canonical), sources, clock));
+                // If anything is still queued, publish it first. The watermark change makes
+                // the orderer repeat the check against that newly accepted version.
+                self.drain_collab_outbox_all();
+                if !self.doc.collab.outbox.is_empty() {
+                    return Err("正在同步工作表，请稍后重试复制".into());
+                }
+            }
+        }
         Ok(canonical)
     }
 
@@ -3965,6 +4040,9 @@ impl SheetApp {
                             "关联行列或插入区域已由其他成员修改，无法撤销，已保留历史记录".into()
                         });
                     }
+                    if phase == CellShiftPhase::Redo {
+                        ap.check_redo(&self.wb)?;
+                    }
                 } else {
                     #[cfg(test)]
                     self.doc
@@ -4551,8 +4629,49 @@ impl SheetApp {
                 let pre_sheets: Vec<String> =
                     self.wb.sheets.iter().map(|s| s.name.clone()).collect();
                 let pre_edit_sheet = self.editor.edit_sheet.unwrap_or(self.sheet_idx);
+                let copies = &mut self.doc.collab.shift_intro.checked_copies;
+                let (mut copy_sources, cutoff) = copies.iter().position(|(key, ..)| key.ptr_eq(&Arc::downgrade(&patch)))
+                    .map(|i| {
+                        let (_, views, clock) = copies.swap_remove(i);
+                        (views, clock)
+                    }).unwrap_or((Vec::new(), u64::MAX));
+                let mut previous = Vec::new();
+                if let Some(peer) = self.doc.collab.peer.as_ref()
+                    && peer.clock > cutoff
+                {
+                    for op in self.unconfirmed_own_ops(cutoff) {
+                        let Some(source) = pre_sheets.get(op.sheet) else { continue };
+                        if !st.ops.iter().any(|step| matches!(step, sheetcore::tx::SheetTabOp::Duplicate { from_name, .. } if from_name == source)) {
+                            continue;
+                        }
+                        let mut version = op;
+                        let old = loop {
+                            let Some(prev) = self.doc.collab.shift_intro.before_local_cells.get(&version.ts) else {
+                                break None;
+                            };
+                            if prev.site != peer.site || prev.ts <= cutoff || prev.ts >= version.ts {
+                                break Some(prev.as_ref().clone());
+                            }
+                            version = prev;
+                        };
+                        previous.push((source.clone(), op.row, op.col, old));
+                    }
+                }
+                let pending = &self.doc.collab.shift_intro.unconfirmed_merges;
+                if !pending.is_empty() || !previous.is_empty() {
+                    for op in &st.ops {
+                        if let sheetcore::tx::SheetTabOp::Duplicate { from_name, .. } = op
+                            && let Some(sh) = self.wb.sheets.iter().find(|s| &s.name == from_name)
+                            && !copy_sources.iter().any(|s| s.identity == sh.identity)
+                        {
+                            copy_sources.push(sheetcore::tx::SheetTabPatch::copy_source_before_local_edits(
+                                sh, &previous, pending,
+                            ));
+                        }
+                    }
+                }
                 if !self.with_active_room_tx_xlink(id, phase, |app| {
-                    app.apply_room_sheet_tab_locally(st, forward, label)
+                    app.apply_room_sheet_tab_locally(st, forward, label, copy_sources)
                 }) {
                     self.resync_room_cell_shift();
                     return false;
@@ -4562,6 +4681,7 @@ impl SheetApp {
                     phase,
                     st,
                     &pre_sheets,
+                    &previous,
                     pre_edit_sheet,
                     first_ts,
                     seq,
@@ -4955,6 +5075,7 @@ impl SheetApp {
         phase: CellShiftPhase,
         patch: &sheetcore::tx::SheetTabPatch,
         pre_sheets: &[String],
+        previous: &[(String, u32, u32, Option<sheetcore::sync::Op>)],
         pre_edit_sheet: usize,
         first_ts: u64,
         seq: u64,
@@ -5203,10 +5324,22 @@ impl SheetApp {
                 }
                 LiveStep::Duplicate { from, to, new_name } => {
                     let pos = to.min(names.len());
-                    names.insert(pos, new_name.to_string());
                     if let Some(peer) = self.doc.collab.peer.as_mut() {
                         peer.duplicate_sheet(from, to, new_name);
+                        // Resending an overtaken write must target the source only.
+                        for (source, r, c, old) in previous {
+                            if names.get(from) != Some(source) { continue; }
+                            let key = (to, *r, *c);
+                            if let Some(old) = old {
+                                let mut op = old.clone();
+                                op.sheet = to;
+                                peer.cells.insert(key, Arc::new(op));
+                            } else {
+                                peer.cells.remove(&key);
+                            }
+                        }
                     }
+                    names.insert(pos, new_name.to_string());
                     self.doc.collab.locks.shift_sheets_insert(to, 1);
                     map_insert(&mut self.doc.collab.my_lock, to);
                     map_insert(&mut self.doc.collab.requested_lock, to);

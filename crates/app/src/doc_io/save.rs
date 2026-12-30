@@ -3806,6 +3806,21 @@ pub(crate) fn tick_autosave<H: DocIoHost>(host: &mut H, ctx: Option<&egui::Conte
     }
 }
 
+fn window_rooms(host: &impl DocIoHost, mut visit: impl FnMut(&crate::net::Net) -> bool) -> bool {
+    let (c, _) = host.io_ref();
+    c.net.as_ref().is_none_or(&mut visit) && c.workspace.tabs.iter().all(|tab| match tab {
+        TabSlot::Active => true,
+        TabSlot::Parked(doc) => doc.core.net.as_ref().is_none_or(&mut visit),
+    })
+}
+
+pub(crate) fn resume_window_rooms(host: &impl DocIoHost) {
+    window_rooms(host, |net| {
+        net.resume_host_writes();
+        true
+    });
+}
+
 pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Context) {
     if !ctx.input(|i| i.viewport().close_requested()) {
         return;
@@ -3865,7 +3880,10 @@ pub(crate) fn commit_edit_before_close(host: &mut impl DocIoHost, ctx: &egui::Co
                     TabSlot::Parked(doc) if doc.core.wb.dirty || doc.core.tasks.has_unfinished_edit() || doc.state.calc.parked_pivot.is_some() || !doc.state.calc.waiting_undo.is_empty()
                 )
             }));
-    if !headless_exit && (dirty || pending_save || c.workspace.tab_close_confirm.is_some()) {
+    let ask_first = !headless_exit && (dirty || pending_save || c.workspace.tab_close_confirm.is_some());
+    if ask_first || !window_rooms(host, crate::net::Net::try_pause_host_writes) {
+        resume_window_rooms(host);
+        let (c, _) = host.io_mut();
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         if c.workspace.tab_close_confirm.is_some() {
             c.workspace.resume_exit_after_close_choice = true;
@@ -4124,7 +4142,16 @@ pub(crate) fn advance_save_and_exit<H: DocIoHost>(host: &mut H, ctx: &egui::Cont
                 return;
             }
             Ok(Some(owner)) => save_closing_document(host, owner, false),
-            Ok(None) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(None) if window_rooms(host, crate::net::Net::try_pause_host_writes) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            }
+            Ok(None) => {
+                resume_window_rooms(host);
+                let (c, _) = host.io_mut();
+                c.workspace.prompt_next_dirty_on_exit = true;
+                c.workspace.save_all_before_exit = true;
+                ctx.request_repaint();
+            }
         }
     } else if let Some(uid) = host.io_mut().0.workspace.pending_tab_closes.first().copied() {
         if let Some(idx) = tabs::find_tab_by_uid(host, uid) {

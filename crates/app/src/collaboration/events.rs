@@ -1288,6 +1288,9 @@ impl SheetApp {
                 net.compact_host_shadow_grids_after_save(&self.wb, clock);
             }
         }
+        // Sample the guest acknowledgement *before* checking for queued commits. A copy
+        // already in transit may still need the winners preceding a locally queued edit.
+        let settled_guest = self.net.as_ref().filter(|n| !n.hosting).map(|n| n.acked_op_ts());
         let mut raw_events = std::mem::take(&mut self.doc.collab.pending_bg_net_events);
         // UI and parked-tab callers pass a complete, pre-fetched batch. Direct
         // callers (notably the background paste coordinate guard) need a full
@@ -1297,6 +1300,18 @@ impl SheetApp {
             n.receive_net_batch(&mut raw_events, None);
         }
         if raw_events.is_empty() {
+            let tracking = &mut self.doc.collab.shift_intro;
+            tracking.checked_copies.retain(|(key, ..)| key.strong_count() != 0);
+            let settled = settled_guest
+                .or_else(|| tracking.checked_copies.iter().map(|(_, _, clock)| *clock).min())
+                .unwrap_or(u64::MAX);
+            // Bound the UI cost of releasing a large provisional paste.
+            for _ in 0..4096 {
+                if !tracking.before_local_cells.first_key_value().is_some_and(|(ts, _)| *ts <= settled) {
+                    break;
+                }
+                tracking.before_local_cells.pop_first();
+            }
             self.answer_deferred_save_requests();
             self.poll_guest_media(budget.map(|(ctx, _)| ctx));
             if !self.workspace.polling_parked_collab {
@@ -1827,6 +1842,11 @@ impl SheetApp {
                         } else {
                             Vec::new()
                         };
+                        if self.net.as_ref().is_some_and(|n| !n.hosting)
+                            && matches!(&*patch, sheetcore::tx::RoomTxPatch::SheetTab(st) if st.unchanged_copy_prefix().is_some())
+                        {
+                            self.doc.collab.shift_intro.checked_copies.push((std::sync::Arc::downgrade(&patch), Vec::new(), acked_op_ts));
+                        }
                         if self.commit_room_tx(site, id, phase, patch, seq, old_seq, pre_clock, first_ts) {
                             let is_hosting = self.net.as_ref().is_some_and(|n| n.hosting);
                             if !undo_canvas_digests.is_empty() {
@@ -2676,6 +2696,12 @@ impl SheetApp {
                         } else {
                             let own = self.net.as_ref().is_some_and(|n| n.site == site);
                             let sh = self.wb.sheet_mut(sheet);
+                            if own {
+                                let pending = &mut self.doc.collab.shift_intro.unconfirmed_merges;
+                                if let Some(i) = pending.iter().position(|&item| item == (sh.identity, rect, on)) {
+                                    pending.remove(i);
+                                }
+                            }
                             if own && on && sh.merges.at(rect.0, rect.1) == Some(rect) {
                                 continue;
                             }
@@ -2846,6 +2872,10 @@ impl SheetApp {
                         }
                         if let Some((r1, c1, r2, c2, on)) = revert_merge {
                             let sh = self.wb.sheet_mut(sheet);
+                            let pending = &mut self.doc.collab.shift_intro.unconfirmed_merges;
+                            if let Some(i) = pending.iter().position(|&item| item == (sh.identity, (r1,c1,r2,c2), !on)) {
+                                pending.remove(i);
+                            }
                             let rev = sh.merges_revision();
                             if on {
                                 sh.merge_range(r1, c1, r2, c2);
@@ -2980,6 +3010,7 @@ impl SheetApp {
                     // 重连：必须在重置 shift_intro.applied_seq 和 structure_seen 之前按旧坐标纪元暂存未确认编辑，
                     // 快照落定后再按统一坐标纪元校验并决定补发或取消。
                     if !was_in_snapshot {
+                        self.release_held_replay();
                         self.stash_own_ops_for_rejoin_at(prev_coord.clone());
                     }
                     if let Some(net) = self.net.as_ref().filter(|net| !net.hosting) {
@@ -4626,7 +4657,7 @@ impl SheetApp {
                             &self.wb,
                             cutoff,
                         );
-                        let evicted = peer.cells.compact_overlay_into_baseline(base, cutoff);
+                        let evicted = peer.cells.compact_guest_overlay(base, cutoff);
                         peer.clock = peer.clock.max(cutoff);
                         if evicted > 0 {
                             crate::recalc_sched::collect_current_thread_heap();

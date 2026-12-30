@@ -2736,7 +2736,7 @@ impl SheetApp {
         if self.waiting_for_shared_snapshot() {
             return;
         }
-        if self.net.as_ref().is_some_and(crate::net::Net::pending_structure) {
+        if self.net.as_ref().is_some_and(|n| n.sheet_position_pending(self.sheet_idx)) {
             self.status = "正在等待宿主确认插删操作".into();
             return;
         }

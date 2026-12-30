@@ -58,6 +58,8 @@ pub enum SheetTabIntent {
     ApplyRoomPatch {
         patch: Arc<SheetTabPatch>,
         forward: bool,
+        /// Source versions at the room's ordering point, before later optimistic writes.
+        copy_sources: Vec<Sheet>,
     },
 }
 
@@ -4017,7 +4019,7 @@ impl WorkbookTx {
                     }
                     Ok(())
                 }
-                SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+                SheetTabIntent::ApplyRoomPatch { patch, forward, .. } => {
                     if !patch.matches(wb, *forward) {
                         return Err(TxError::CollabRejected);
                     }
@@ -7415,9 +7417,9 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
-            SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+            SheetTabIntent::ApplyRoomPatch { patch, forward, copy_sources } => {
                 let active_id = wb.sheets.get(focus.0).map(|s| s.identity);
-                if !patch.apply_committed(wb, forward) {
+                if !patch.apply_committed_with_sources(wb, forward, &copy_sources) {
                     return Err(TxError::CollabRejected);
                 }
                 let new_focus = if let Some(id) = active_id

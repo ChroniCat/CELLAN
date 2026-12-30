@@ -375,6 +375,10 @@ impl SheetApp {
                     page.imported_cache = Some(cache.clone());
                     page.spec.filters[page_idx].keep = vec![key];
                     page.options.page_multiple.remove(&col);
+                    // Grouping the page field would fold this page's own item into a month,
+                    // and the next refresh would then find none of it.
+                    page.options.page_groups.remove(&col);
+                    page.options.additional_page_groups.remove(&col);
                     page.anchor = (0, 0);
                     page.options.slicers.clear();
                     page.preserved_formats_xml = None;
