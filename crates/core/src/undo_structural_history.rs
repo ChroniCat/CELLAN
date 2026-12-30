@@ -11,7 +11,69 @@ pub(crate) struct Snapshots {
 }
 
 impl Snapshots {
+    // Compaction releases the target's cell stores, but retains both copies of
+    // the sheet rules and any affected references on other sheets.
+    fn metadata_bytes(&self) -> usize {
+        use super::{
+            estimate_cf_sheet_bytes, estimate_dv_slice_bytes, estimate_filter_bytes,
+            estimate_hyperlink_bytes, estimate_note_bytes, estimate_page_setup_bytes,
+            estimate_sparkline_bytes, estimate_table_bytes, estimate_thread_bytes,
+        };
+
+        let mut layout = crate::layout::LayoutBytes::default();
+        let mut total = 0usize;
+        for side in [&self.before, &self.after] {
+            for sheet in std::iter::once(&side.target).chain(side.extra_sheets.iter().map(|(_, sh)| sh)) {
+                total += estimate_dv_slice_bytes(&sheet.dv)
+                    + estimate_cf_sheet_bytes(&sheet.cf).saturating_sub(std::mem::size_of_val(&sheet.cf))
+                    + estimate_page_setup_bytes(&sheet.page).saturating_sub(std::mem::size_of_val(&sheet.page))
+                    + sheet.tables.iter().map(estimate_table_bytes).sum::<usize>()
+                    + sheet.sparklines.iter().map(estimate_sparkline_bytes).sum::<usize>()
+                    + sheet.filter.as_ref().map_or(0, estimate_filter_bytes)
+                    + layout.axis(&sheet.rows)
+                    + layout.axis(&sheet.cols)
+                    + layout.indices(&sheet.auto_row_heights)
+                    + layout.indices(&sheet.hidden_rows)
+                    + layout.indices(&sheet.hidden_rows_user)
+                    + layout.indices(&sheet.hidden_cols);
+            }
+            for refs in &side.foreign {
+                if let Some(dv) = &refs.dv {
+                    total += estimate_dv_slice_bytes(dv);
+                }
+                if let Some(cf) = &refs.cf {
+                    total += estimate_cf_sheet_bytes(cf);
+                }
+                if let Some(tables) = &refs.tables {
+                    total += tables.iter().map(estimate_table_bytes).sum::<usize>();
+                }
+                if let Some(sparks) = &refs.sparklines {
+                    total += sparks.iter().map(estimate_sparkline_bytes).sum::<usize>();
+                }
+            }
+        }
+        let (before, after) = (&self.before.target, &self.after.target);
+        total += before.styles.forked_payload_bytes(&after.styles);
+        for (b, a) in [(&before.row_styles, &after.row_styles), (&before.col_styles, &after.col_styles)] {
+            if !b.ptr_eq(a) {
+                total += b.heap_bytes() + a.heap_bytes();
+            }
+        }
+        // Untouched CoW maps are also held by the live workbook.
+        if !before.notes.ptr_eq(&after.notes) {
+            total += before.notes.values().chain(after.notes.values()).map(estimate_note_bytes).sum::<usize>();
+        }
+        if !before.threads.ptr_eq(&after.threads) {
+            total += before.threads.values().chain(after.threads.values()).map(estimate_thread_bytes).sum::<usize>();
+        }
+        if !before.hyperlinks.ptr_eq(&after.hyperlinks) {
+            total += before.hyperlinks.values().chain(after.hyperlinks.values()).map(estimate_hyperlink_bytes).sum::<usize>();
+        }
+        total
+    }
+
     fn compact(&mut self) -> usize {
+        let metadata = self.metadata_bytes();
         let (before, after) = (&mut self.before, &mut self.after);
         // Structure edits update source definitions in place. Keep only the bindings
         // this edit changed so history can coexist with independently added sources.
@@ -47,7 +109,8 @@ impl Snapshots {
             .saturating_add(after.reference_uses.bytes())
             .saturating_add(std::mem::size_of_val(before.sources.as_slice()))
             .saturating_add(std::mem::size_of_val(after.sources.as_slice()))
-            .saturating_add(foreign_slice_bytes);
+            .saturating_add(foreign_slice_bytes)
+            .saturating_add(metadata);
         before.compact = Some(undo);
         after.compact = Some(redo);
         for side in [before, after] {
@@ -100,6 +163,7 @@ impl Snapshots {
             .saturating_add(after.reference_uses.bytes())
             .saturating_add(changed_sources.saturating_mul(2 * std::mem::size_of::<crate::external::Source>()))
             .saturating_add(foreign_slice_bytes)
+            .saturating_add(self.metadata_bytes())
     }
 }
 
@@ -382,3 +446,7 @@ mod tests {
         assert_eq!(stack.depth(), (0, 0));
     }
 }
+
+#[cfg(test)]
+#[path = "undo_structural_history/m5p2b_history.rs"]
+mod m5p2b_history;

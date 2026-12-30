@@ -189,6 +189,29 @@ impl PartialEq<HashSet<u32>> for HiddenIndices {
     }
 }
 
+/// Counts each interval allocation just once across undo snapshots, even when
+/// several sheets or axes still refer to a single copy-on-write vector.
+#[derive(Default)]
+pub(crate) struct LayoutBytes(std::collections::HashSet<usize>);
+
+impl LayoutBytes {
+    fn allocation<T>(&mut self, values: &Arc<Vec<T>>) -> usize {
+        if values.capacity() > 0 && self.0.insert(Arc::as_ptr(values) as usize) {
+            values.capacity() * std::mem::size_of::<T>()
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn axis(&mut self, axis: &Axis) -> usize {
+        self.allocation(&axis.spans) + self.allocation(&axis.overflow_ids)
+    }
+
+    pub(crate) fn indices(&mut self, rows: &HiddenIndices) -> usize {
+        self.allocation(&rows.intervals) + self.allocation(&rows.overflow)
+    }
+}
+
 impl HiddenIndices {
     pub fn new() -> Self {
         Self::default()
