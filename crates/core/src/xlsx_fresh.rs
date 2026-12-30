@@ -467,7 +467,7 @@ fn direct_sheet_shell_xml(sheet: &Sheet, tab_selected: bool, formula_names: &cra
         );
     }
     if sheet.freeze.is_some() {
-        shell = crate::patch::set_freeze_xml(&shell, sheet.freeze);
+        shell = crate::patch::fresh_freeze_xml(&shell, sheet);
     }
     if !sheet.cols.spans().is_empty()
         || !sheet.hidden_cols.is_empty()

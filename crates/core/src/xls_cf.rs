@@ -1581,6 +1581,14 @@ pub(crate) fn encode_sheet_cf_supported(
 
 /// 返回工作簿中存在无法完整写入旧版 `.xls` 条件格式的工作表名称列表。
 pub(crate) fn degraded_sheets(wb: &Workbook) -> Vec<String> {
+    inspect_rules(wb, &mut |_| 8, false)
+}
+
+pub(crate) fn visit_palette(wb: &Workbook, palette: &mut dyn FnMut([u8; 3]) -> u8) {
+    inspect_rules(wb, palette, true);
+}
+
+fn inspect_rules(wb: &Workbook, palette: &mut dyn FnMut([u8; 3]) -> u8, supported_only: bool) -> Vec<String> {
     if wb
         .sheets
         .iter()
@@ -1594,7 +1602,6 @@ pub(crate) fn degraded_sheets(wb: &Workbook) -> Vec<String> {
         names.push_user(name.clone(), *scope);
     }
     let mut externs = Externs::default();
-    let mut dummy_palette = |_rgb: [u8; 3]| -> u8 { 8 };
     let mut dummy_emit = |_tag: u16, _body: &[u8]| {};
 
     let mut degraded = Vec::new();
@@ -1607,7 +1614,7 @@ pub(crate) fn degraded_sheets(wb: &Workbook) -> Vec<String> {
             books: &[],
             extra: Vec::new(),
         };
-        if encode_sheet_cf(sheet, &mut compiler, &mut dummy_palette, &mut dummy_emit).is_err() {
+        if encode_sheet_cf_inner(sheet, &mut compiler, palette, &mut dummy_emit, supported_only).is_err() {
             degraded.push(sheet.name.clone());
         }
     }

@@ -1505,6 +1505,7 @@ fn parse_biff_worksheet_slot(
     let mut saw_dval = false;
     let mut expected_drawing_follow: Option<u16> = None;
     let mut col_widths: Vec<(u32, f32)> = Vec::new();
+    let mut table_arrows = std::collections::HashSet::new();
     let mut row_heights: Vec<(u32, f32)> = Vec::new();
     let mut default_row_px: Option<f32> = None;
     let mut auto_row_heights: Vec<u32> = Vec::new();
@@ -1613,6 +1614,10 @@ fn parse_biff_worksheet_slot(
             ) {
                 if stream_depth != 1 {
                     missing.insert("表格对象");
+                } else if matches!(typ, crate::xls_table::FEATURE11 | crate::xls_table::FEATURE12)
+                    && let Some(range) = crate::xls_table::arrow_range(body)
+                {
+                    table_arrows.insert(range);
                 }
             } else if typ == RSTRING {
                 if stream_depth != 1 || body.len() < 8 {
@@ -2483,6 +2488,17 @@ fn parse_biff_worksheet_slot(
         crate::xls_table::decode_sheet_tables(&stream[start..limit], sh);
     if !decoded_tables.is_empty() {
         sh.tables = decoded_tables;
+        // 与工作表级筛选一起绑定，匹配原有筛选时沿用其条件。
+        for table in &mut sh.tables {
+            if let Some(range) = table.filter_range()
+                && table_arrows.contains(&table.range)
+                && sh.filter.as_ref().is_none_or(|f| f.range != range)
+            {
+                table.filter = Some(Box::new(crate::sort_filter::Filter::new(
+                    range.0, range.1, range.2, range.3,
+                )));
+            }
+        }
     }
     if !tables_all_modeled {
         missing.insert("表格对象");

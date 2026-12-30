@@ -2003,7 +2003,7 @@ fn split_worksheet_header(xml: &str) -> Option<(&str, &str, String)> {
     }
 }
 
-fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
+fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>, origin: Option<(u32,u32)>) -> Option<String> {
     let (header, tail, root_qname) = split_worksheet_header(xml)?;
     let closed_buf;
     let doc_src = if tail.is_empty() {
@@ -2026,8 +2026,8 @@ fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
         }
         Some(format!(
             "<{pfx}pane xSplit=\"{cols}\" ySplit=\"{rows}\" topLeftCell=\"{}{}\" activePane=\"bottomRight\" state=\"frozen\"/>",
-            crate::model::col_label(cols),
-            rows + 1
+            crate::model::col_label(origin.map_or(cols, |(_, c)| c.max(cols))),
+            origin.map_or(rows, |(r, _)| r.max(rows)) + 1
         ))
     };
 
@@ -2117,11 +2117,18 @@ fn set_freeze_xml_dom(xml: &str, freeze: Option<(u32, u32)>) -> Option<String> {
 /// Modify only the primary pane; callers writing a workbook must propagate
 /// failures rather than deleting panes without a verified view boundary.
 pub(crate) fn try_set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> Result<String> {
-    set_freeze_xml_dom(xml, freeze).context("无法安全修改工作表冻结窗格，请保留原文件")
+    set_freeze_xml_dom(xml, freeze, None).context("无法安全修改工作表冻结窗格，请保留原文件")
+}
+
+pub(crate) fn fresh_freeze_xml(xml: &str, sheet: &crate::Sheet) -> String {
+    let origin = sheet.open_top_left.filter(|&(r, c)| {
+        !sheet.freeze_dirty && r < crate::sync::MAX_ROWS && c < crate::sync::MAX_COLS
+    });
+    set_freeze_xml_dom(xml, sheet.freeze, origin).unwrap_or_else(|| xml.to_owned())
 }
 
 pub fn set_freeze_xml(xml: &str, freeze: Option<(u32, u32)>) -> String {
-    set_freeze_xml_dom(xml, freeze).unwrap_or_else(|| xml.to_owned())
+    set_freeze_xml_dom(xml, freeze, None).unwrap_or_else(|| xml.to_owned())
 }
 
 #[cfg(test)]

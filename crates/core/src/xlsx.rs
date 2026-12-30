@@ -10496,7 +10496,10 @@ fn save_plain_at(
             if !(fresh_base || sh.source_part.is_none() || sh.tables_dirty || sh.filter_dirty) {
                 continue;
             }
-            let default_arrows = sh.source_part.is_none()
+            // BIFF8 没有 OOXML 部件路径，已读到的表格级开关不能按新表默认开启。
+            let imported_binary = sh.biff8_origin.is_some()
+                || wb.path.as_deref().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("xls"));
+            let default_arrows = sh.source_part.is_none() && !imported_binary
                 && !flags.get(si).map_or(sh.filter_dirty, |original| original.filter_dirty);
             for table in &sh.tables {
                 let mut xml = String::new();

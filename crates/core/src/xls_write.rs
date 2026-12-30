@@ -145,6 +145,7 @@ fn tpl_counts() -> (u16, u16) {
     (fonts, xfs)
 }
 
+#[derive(Clone)]
 struct Palette {
     colors: [[u8; 3]; 64],
     used: [bool; 64],
@@ -2697,7 +2698,10 @@ fn feed_style_palette(pal: &mut Palette, styles: &crate::style::StyleTable, sid:
 fn check_style_and_palette_limits(wb: &Workbook) -> (bool, bool) {
     let (_, base_xfs) = tpl_counts();
     let maybe_over_xfs = usize::from(base_xfs) + wb.styles.len() > MAX_BIFF8_XFS;
-    let mut quick_pal = Palette::new();
+    // 条件格式在单元格样式之前占用同一调色板，按写出规则跳过不可编码的块。
+    let mut cf_palette = Palette::new();
+    crate::xls_cf::visit_palette(wb, &mut |rgb| cf_palette.index(rgb));
+    let mut quick_pal = cf_palette.clone();
     for sid in 0..wb.styles.len() {
         feed_style_palette(&mut quick_pal, &wb.styles, sid as u16);
     }
@@ -2728,6 +2732,7 @@ fn check_style_and_palette_limits(wb: &Workbook) -> (bool, bool) {
         });
     }
     let mut tables = Tables::new();
+    tables.palette = cf_palette;
     for sid in used_sids {
         tables.xf_for_id(&wb.styles, sid);
     }

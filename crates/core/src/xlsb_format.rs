@@ -688,6 +688,7 @@ pub(super) fn load_sheet_from_stream(
     let mut ws_views_seen = 0usize;
     let mut active_pane: Option<u32> = None;
     let mut matched_sel = false;
+    let mut unresolved_string = None;
     records(data, |id, b| match id {
         0x0089 if b.len() >= 14 => {
             // BrtBeginWsView2: flags(2), xlView(4), rwTop(4), colLeft(4), ...
@@ -706,6 +707,14 @@ pub(super) fn load_sheet_from_stream(
             active_pane = Some(pnn);
             let frozen = (b[28] & 1) != 0;
             if frozen {
+                let x = f64::from_le_bytes(b[..8].try_into().unwrap());
+                let y = f64::from_le_bytes(b[8..16].try_into().unwrap());
+                if (0.0..crate::sync::MAX_COLS as f64).contains(&x)
+                    && (0.0..crate::sync::MAX_ROWS as f64).contains(&y)
+                    && x.fract() == 0. && y.fract() == 0. && (x > 0. || y > 0.)
+                {
+                    sh.freeze = Some((y as u32, x as u32));
+                }
                 let rw_top = dword(b, 16);
                 let col_left = dword(b, 20);
                 if rw_top < crate::sync::MAX_ROWS && col_left < crate::sync::MAX_COLS {
@@ -791,7 +800,9 @@ pub(super) fn load_sheet_from_stream(
                 if matches!(id, 0x0008..=0x000b) {
                     has_formulas = true;
                 }
-                if id == 0x003e {
+                if id == 0x0007 && (b.len() < 12 || dword(b, 8) as usize >= sst.strings.len()) {
+                    unresolved_string.get_or_insert((row, col, (b.len() >= 12).then(|| dword(b, 8))));
+                } else if id == 0x003e {
                     if b.len() >= 13
                         && let Some((text, after_str)) = wide_cow(b, 9)
                         && !text.is_empty()
@@ -858,6 +869,11 @@ pub(super) fn load_sheet_from_stream(
         }
         _ => {}
     })?;
+    if let Some((row, col, index)) = unresolved_string {
+        let cell = crate::model::cell_name(row, col);
+        let index = index.map_or_else(|| "缺失".to_owned(), |n| n.to_string());
+        anyhow::bail!("XLSB 工作表 {}!{cell} 的共享字符串索引 {index} 无效，字符串表共 {} 项", sh.name, sst.strings.len());
+    }
     if !auto_row_heights.is_empty() {
         sh.auto_row_heights = crate::layout::HiddenIndices::from_intervals(
             auto_row_heights.into_iter().map(|r| (r, r)),

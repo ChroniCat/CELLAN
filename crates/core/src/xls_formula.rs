@@ -2131,7 +2131,7 @@ impl DecodeContext {
         let sup = self
             .supbooks
             .get(usize::from(xti.supbook))
-            .unwrap_or(&DecodedSupBook::SelfBook);
+            .unwrap_or(&DecodedSupBook::Unknown);
         match sup {
             DecodedSupBook::SameSheet => Ok(xti.first_sheet == -2 && xti.last_sheet == -2),
             DecodedSupBook::SelfBook => {
