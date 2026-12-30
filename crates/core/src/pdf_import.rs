@@ -19,6 +19,8 @@
 
 use crate::formula::functions::date_to_serial_in;
 use crate::merges::MergeRect;
+mod fax_decode;
+
 use crate::model::{Cell, DateSystem, Sheet, Value, Workbook};
 use crate::sheet_split::SplitControl;
 use crate::style::{Border, CellStyle, StyleTable};
@@ -43,6 +45,7 @@ const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OBJECT_PARSE_DEPTH: usize = 64;
 const MAX_FORM_DEPTH: usize = 16;
 const MAX_PAGE_TREE_DEPTH: usize = 64;
+const MAX_INDEXED_PAGES: usize = 10_000;
 const MAX_XREF_CHAIN: usize = 64;
 const MAX_PDF_OBJECTS: usize = 500_000;
 const MAX_GRID_BOUNDARIES: usize = 4_096;
@@ -242,6 +245,13 @@ pub fn parse_pdf_page_range(
     spec: &str,
     total_pages: usize,
 ) -> std::result::Result<Vec<usize>, PdfImportError> {
+    Ok(selected_page_batch(spec, total_pages)?.0)
+}
+
+fn selected_page_batch(
+    spec: &str,
+    total_pages: usize,
+) -> std::result::Result<(Vec<usize>, bool), PdfImportError> {
     if total_pages == 0 {
         return Err(PdfImportError::EmptyResult("PDF 文档不包含任何页面".into()));
     }
@@ -251,7 +261,7 @@ pub fn parse_pdf_page_range(
         || trimmed.eq_ignore_ascii_case("all")
         || trimmed == "*"
     {
-        return Ok((0..total_pages.min(MAX_PDF_PAGES)).collect());
+        return Ok(((0..total_pages.min(MAX_PDF_PAGES)).collect(), total_pages > MAX_PDF_PAGES));
     }
     let pages = crate::print::parse_page_ranges(trimmed, total_pages);
     if pages.is_empty() {
@@ -259,7 +269,8 @@ pub fn parse_pdf_page_range(
             "页码范围「{trimmed}」超出文档总页数（共 {total_pages} 页）或格式无效"
         )));
     }
-    Ok(pages.into_iter().take(MAX_PDF_PAGES).collect())
+    let overflow = pages.len() > MAX_PDF_PAGES;
+    Ok((pages.into_iter().take(MAX_PDF_PAGES).collect(), overflow))
 }
 
 // ============================================================================
@@ -1951,7 +1962,8 @@ impl<'a> PdfDoc<'a> {
                         decoded
                     }
                 }
-                "DCTDecode" | "DCT" | "JPXDecode" | "CCITTFaxDecode" => {
+                "CCITTFaxDecode" | "CCF" => fax_decode::group4(&buf, dict, parms)?,
+                "DCTDecode" | "DCT" | "JPXDecode" => {
                     // Image compressed payloads stay untouched here.
                     self.total_decompressed = self.total_decompressed.saturating_add(buf.len());
                     if self.total_decompressed > MAX_TOTAL_DECOMPRESSED_BYTES {
@@ -2008,8 +2020,10 @@ impl<'a> PdfDoc<'a> {
         visited: &mut HashSet<u32>,
         out: &mut Vec<PageRef>,
     ) -> std::result::Result<(), PdfImportError> {
-        if depth > MAX_PAGE_TREE_DEPTH || out.len() >= MAX_PDF_PAGES * 2 {
-            return Ok(());
+        if depth > MAX_PAGE_TREE_DEPTH || out.len() >= MAX_INDEXED_PAGES {
+            return Err(PdfImportError::CorruptStructure(format!(
+                "页面层级过深或页数超过 {MAX_INDEXED_PAGES}，请拆分文档后再导入"
+            )));
         }
         if let PdfObj::Ref(n, _) = node_ref
             && !visited.insert(*n)
@@ -2314,15 +2328,9 @@ impl ToUnicodeCMap {
 
         while i < raw.len() {
             let mut matched = None;
-            // Try codespace-declared lengths (preferring exact matches in map)
-            let try_lens: &[usize] = if has_2byte && !has_1byte {
-                &[2, 1]
-            } else if has_1byte && !has_2byte {
-                &[1, 2]
-            } else {
-                &[2, 1, 4, 3]
-            };
-            for &len in try_lens {
+            // UTF-16 的代理对以四字节作为一个源代码，不能提前按两个 CID 回退。
+            let mut unmapped = None;
+            for len in 1..=4 {
                 if i + len > raw.len() {
                     continue;
                 }
@@ -2332,18 +2340,26 @@ impl ToUnicodeCMap {
                         .codespaces
                         .iter()
                         .any(|&(cl, lo, hi)| cl == len && code >= lo && code <= hi);
+                if !in_cs {
+                    continue;
+                }
                 if let Some(s) = self.map.get(&(len, code)) {
                     matched = Some((len, code, s.clone()));
                     break;
                 }
-                if in_cs && len == 2 && has_2byte && !has_1byte {
-                    // Unmapped 2-byte CID in Identity-H
-                    let ch = char::from_u32(code).unwrap_or(' ');
-                    matched = Some((2, code, ch.to_string()));
-                    break;
+                if !self.codespaces.is_empty() || (len == 2 && has_2byte && !has_1byte) {
+                    unmapped.get_or_insert((len, code));
                 }
             }
             if let Some((len, code, s)) = matched {
+                out.push((code, s));
+                i += len;
+            } else if let Some((len, code)) = unmapped.filter(|(len, _)| *len > 1) {
+                let s = if len == 2 && has_2byte && !has_1byte {
+                    char::from_u32(code).unwrap_or(' ').to_string()
+                } else {
+                    String::new()
+                };
                 out.push((code, s));
                 i += len;
             } else {
@@ -3309,6 +3325,7 @@ impl Matrix {
 #[derive(Clone)]
 struct GraphicsState {
     ctm: Matrix,
+    clip: [f64; 4],
     font_name: String,
     font_size: f64,
     char_space: f64,
@@ -3318,10 +3335,18 @@ struct GraphicsState {
     text_rise: f64,
 }
 
+impl GraphicsState {
+    fn visible(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        let [left, top, right, bottom] = self.clip;
+        x0.max(left) < x1.min(right) && y0.max(top) < y1.min(bottom)
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: Matrix::IDENTITY,
+            clip: [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY],
             font_name: String::new(),
             font_size: 10.0,
             char_space: 0.0,
@@ -3541,6 +3566,7 @@ impl PageExtractor {
         stream_bytes: &[u8],
         resources: &HashMap<String, PdfObj>,
         init_ctm: Matrix,
+        parent_clip: Option<[f64; 4]>,
         depth: usize,
         visited_forms: &mut HashSet<u32>,
         font_cache: &mut HashMap<String, ResolvedFont>,
@@ -3563,6 +3589,7 @@ impl PageExtractor {
 
         let mut gs = GraphicsState {
             ctm: init_ctm,
+            clip: parent_clip.unwrap_or([0., 0., self.page_w, self.page_h]),
             ..Default::default()
         };
         let mut gs_stack: Vec<GraphicsState> = Vec::new();
@@ -3767,7 +3794,17 @@ impl PageExtractor {
                     start_pt = None;
                 }
                 "W" | "W*" => {
-                    // Clipping path modifier: path stays pending until n/S/f clears it.
+                    // 保守处理单矩形裁剪。路径仍留给后续绘制或 n，q/Q 复原父级裁剪区。
+                    if let [PathSeg::Rect(x, y, w, h)] = path[..] {
+                        let corners = [(x,y), (x+w,y), (x,y+h), (x+w,y+h)]
+                            .map(|(x,y)| self.to_page(gs.ctm, x, y));
+                        let xs = corners.map(|p| p.0);
+                        let ys = corners.map(|p| p.1);
+                        gs.clip[0] = gs.clip[0].max(xs.into_iter().fold(f64::INFINITY, f64::min));
+                        gs.clip[1] = gs.clip[1].max(ys.into_iter().fold(f64::INFINITY, f64::min));
+                        gs.clip[2] = gs.clip[2].min(xs.into_iter().fold(f64::NEG_INFINITY, f64::max));
+                        gs.clip[3] = gs.clip[3].min(ys.into_iter().fold(f64::NEG_INFINITY, f64::max));
+                    }
                 }
                 "n" => {
                     // End path without painting (used by `re W n` clipping rects — must NOT emit borders!).
@@ -3971,6 +4008,7 @@ impl PageExtractor {
                                         &decoded,
                                         &form_res,
                                         form_ctm,
+                                        Some(gs.clip),
                                         depth + 1,
                                         visited_forms,
                                         &mut sub_fonts,
@@ -4061,7 +4099,8 @@ impl PageExtractor {
             && y_top.is_finite()
             && y_bottom.is_finite()
             && baseline_y.is_finite()
-            && eff_size.is_finite())
+            && eff_size.is_finite()
+            && gs.visible(x0, y_top, x1, y_bottom))
         {
             return;
         }
@@ -4112,6 +4151,7 @@ impl PageExtractor {
                     && y_bottom.is_finite()
                     && run_baseline_y.is_finite()
                     && run_size.is_finite()
+                    && gs.visible(x0, y_top, x1, y_bottom)
                 {
                     spans.push(TextSpan {
                         text: std::mem::take(buf_text),
@@ -5117,6 +5157,7 @@ pub fn extract_page_raster_image(
         &content_bytes,
         &page.props.resources,
         Matrix::IDENTITY,
+        None,
         0,
         &mut visited_forms,
         &mut font_cache,
@@ -5196,13 +5237,22 @@ pub fn extract_page_raster_image(
         }
         ("DeviceGray", 1) => {
             let packed_row = (width as usize).div_ceil(8);
+            if raw_pixels.len() < packed_row * height as usize {
+                return Err(PdfImportError::CorruptStructure("黑白图像像素长度不足".into()));
+            }
+            let inverse = match dict.get("Decode").and_then(PdfObj::as_array) {
+                None => false,
+                Some([a, b]) if a.as_f64() == Some(0.) && b.as_f64() == Some(1.) => false,
+                Some([a, b]) if a.as_f64() == Some(1.) && b.as_f64() == Some(0.) => true,
+                _ => return Err(PdfImportError::CorruptStructure("不支持此黑白图像的色阶映射".into())),
+            };
             let mut gray = Vec::with_capacity((width as usize) * (height as usize));
             for y in 0..height as usize {
                 let row_off = y * packed_row;
                 for x in 0..width as usize {
-                    let byte = raw_pixels.get(row_off + (x >> 3)).copied().unwrap_or(0);
+                    let byte = raw_pixels[row_off + (x >> 3)];
                     let bit = (byte >> (7 - (x & 7))) & 1;
-                    gray.push(if bit != 0 { 255 } else { 0 });
+                    gray.push(if (bit != 0) ^ inverse { 255 } else { 0 });
                 }
             }
             (0u8, build_png_scanlines(&gray, width as usize))
@@ -5381,7 +5431,7 @@ fn is_preserved_code_or_long_id(trimmed: &str) -> bool {
     let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
     // 18-digit resident ID ending with X/x
     if body.len() == 18
-        && body[..17].bytes().all(|b| b.is_ascii_digit())
+        && body.as_bytes()[..17].iter().all(u8::is_ascii_digit)
         && matches!(body.as_bytes()[17], b'X' | b'x')
     {
         return true;
@@ -5600,6 +5650,7 @@ fn parse_selected_pages(
             &content,
             &page_ref.props.resources,
             Matrix::IDENTITY,
+            None,
             0,
             &mut visited_forms,
             &mut font_cache,
@@ -5787,9 +5838,9 @@ pub fn inspect_pdf(
         .map(|p| p.page_index)
         .collect();
     let mut warnings = Vec::new();
-    if total_pages > MAX_PDF_PAGES && options.page_range.trim().is_empty() {
+    if total_pages > MAX_PDF_PAGES && selected_page_batch(&options.page_range, total_pages)?.1 {
         warnings.push(format!(
-            "文档共 {total_pages} 页，超出单次上限 {MAX_PDF_PAGES} 页，已自动截取前 {MAX_PDF_PAGES} 页"
+            "文档共 {total_pages} 页，所选范围超过单次上限，仅导入所选的前 {MAX_PDF_PAGES} 页。请分批导入其余页面"
         ));
     }
 
@@ -6126,6 +6177,9 @@ pub fn build_detached_workbook(result: PdfImportResult, date_system: DateSystem)
 // ============================================================================
 // 12. 单元测试
 // ============================================================================
+
+#[cfg(test)]
+mod m5p2a_pdf;
 
 #[cfg(test)]
 mod tests {

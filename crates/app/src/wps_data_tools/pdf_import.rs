@@ -1170,6 +1170,8 @@ fn done_message(target: PdfImportTarget, res: &PdfImportResult) -> String {
 
 #[cfg(test)]
 mod scan_handoff {
+    #[cfg(test)]
+    mod m5p2a_k;
     use super::*;
     use std::time::{Duration, Instant};
 
