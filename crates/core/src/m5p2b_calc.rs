@@ -656,3 +656,71 @@ fn m5p2b_396_bulk_replay_rejects_a_partial_overlap_and_keeps_other_anchors() {
     assert!(patch.apply(&mut peer, true));
     assert_eq!(peer.sheet(0).arrays.as_slice(), &[extra]);
 }
+
+#[test]
+fn m5p2b_393_cancel_inside_a_long_or_branch_and_during_sparse_deduplication() {
+    use crate::sort_filter::find_advanced_filter_matches;
+    let mut s = Sheet::new("S");
+    s.set(0, 0, label("ID"));
+    s.set(0, 3, label("ID"));
+    for row in 1..=8192 {
+        s.set(row, 0, number((row % 4096) as f64));
+        s.set(row, 3, number(-1.));
+    }
+    let mut counts = Vec::new();
+    for (key, rows, criteria_rows) in [
+        ("advanced.compared", 2, 8192),
+        ("advanced.unique", 8192, 1),
+        ("advanced.unique", 1, 1),
+    ] {
+        if key == "advanced.unique" {
+            s.set(1, 3, label(">0"));
+        }
+        let stop = AtomicBool::new(false);
+        let (out, work) = observe(Some((key, 0)), || {
+            find_advanced_filter_matches(
+                &s,
+                (0, 0, rows, 0),
+                Some((0, 3, criteria_rows, 3)),
+                true,
+                &stop,
+            )
+            .unwrap()
+        });
+        counts.push((work.get(key), out.is_none()));
+    }
+    eprintln!("#393 cancellation after first unit {counts:?}");
+    assert!(
+        counts
+            .iter()
+            .all(|&(n, cancelled)| (1..=256).contains(&n) && cancelled),
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn m5p2b_48_mixed_page_points_preserve_the_append_path_and_unique_coverage() {
+    let mut w = Workbook::new_blank();
+    let mut fill = w.styles.get(0).clone();
+    fill.fill = Some([24, 58, 92]);
+    let id = w.styles.intern(fill);
+    let s = w.sheet_mut(0);
+    for (r, c) in [(0, 90), (100, 20), (101, 20)] {
+        s.set_style_rect(r, c, r, c, id);
+    }
+    let (_, work) = observe(None, || {
+        for r in (0..512).step_by(2) {
+            s.set_style_rect(r, 0, r, 64, id);
+        }
+    });
+    let j = &s.style_edits;
+    assert_eq!(j.len(), 65 * 256 + 2);
+    assert_eq!(j.rects().len(), 256);
+    for (r, c) in [(0, 90), (100, 20), (101, 20), (510, 64)] {
+        assert!(j.contains(&CellRef::new(r, c)));
+        assert_eq!(s.style_of(r, c), id);
+    }
+    assert!(!j.contains(&CellRef::new(101, 19)));
+    eprintln!("#48 mixed page checks={}", work.get("style.neighbors"));
+    assert_eq!(work.get("style.neighbors"), 0);
+}

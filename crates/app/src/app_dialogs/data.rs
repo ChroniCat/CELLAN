@@ -1283,12 +1283,16 @@ impl SheetApp {
             return Some(Err(crate::i18n::pick("请先完成单元格输入", "Finish the cell edit first.").into()));
         }
         let sheet = self.sheet_idx;
-        let rects = Self::parse_rect(&d.list_range).filter(|&(r1, _, r2, _)| {
-            let last = self.wb.sheet(sheet).used_bounds().map_or(0, |b| b.2);
-            r2.min(last).saturating_sub(r1) > ADV_FILTER_ASYNC_ROWS
-        });
         let blank = d.criteria_range.trim().is_empty();
         let crit = Self::parse_rect(&d.criteria_range);
+        let heavy_criteria = crit.is_some_and(|(top, left, bottom, right)| {
+            bottom.saturating_sub(top).saturating_mul(right.saturating_sub(left) + 1)
+                > ADV_FILTER_ASYNC_ROWS
+        });
+        let rects = Self::parse_rect(&d.list_range).filter(|&(r1, _, r2, _)| {
+            let last = self.wb.sheet(sheet).used_bounds().map_or(0, |b| b.2);
+            heavy_criteria || r2.min(last).saturating_sub(r1) > ADV_FILTER_ASYNC_ROWS
+        });
         let Some(list) = rects.filter(|_| blank || crit.is_some()) else {
             return Some(self.apply_adv_filter_dlg(d));
         };

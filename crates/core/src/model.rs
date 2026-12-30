@@ -1116,7 +1116,7 @@ impl CellJournal {
                 std::sync::Arc::make_mut(&mut self.rects).push(piece);
                 return;
             }
-            let pieces = if self.rects.is_empty() {
+            let pieces = if separated || self.rects.is_empty() {
                 vec![(r1, c1, r2, c2)]
             } else {
                 journal_subtract_rects((r1, c1, r2, c2), &self.rects)
@@ -1145,7 +1145,11 @@ impl CellJournal {
             let rects = std::sync::Arc::make_mut(&mut self.rects);
             for piece in pieces {
                 self.len += journal_rect_area(piece);
-                push_journal_rect(rects, piece);
+                if separated {
+                    rects.push(piece);
+                } else {
+                    push_journal_rect(rects, piece);
+                }
             }
             return;
         }
