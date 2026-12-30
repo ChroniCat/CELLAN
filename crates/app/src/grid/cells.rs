@@ -160,7 +160,7 @@ impl SheetApp {
         }
         if let Some(pat) = non_solid_pat {
             let mut pat_mesh = egui::Mesh::default();
-            Self::append_pattern_to_mesh(&mut pat_mesh, rect, pat);
+            Self::append_pattern_to_mesh(&mut pat_mesh, rect, pat, painter.clip_rect());
             if !pat_mesh.is_empty() {
                 painter.add(egui::Shape::mesh(pat_mesh));
             }

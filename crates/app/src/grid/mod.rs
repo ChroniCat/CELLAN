@@ -2125,10 +2125,15 @@ impl SheetApp {
 
         let view_r1 = body_rows.first().copied().unwrap_or(first_row);
         let view_r2 = body_rows.last().copied().unwrap_or(first_row);
+        let view_cols = (
+            body_cols.first().copied().unwrap_or(first_col),
+            body_cols.last().copied().unwrap_or(first_col),
+            fx,
+        );
         self.caches
             .cf_inputs
             .grid
-            .record_split_visible_band(view_r1, view_r2, fy);
+            .record_split_window((view_r1, view_r2, fy), view_cols);
 
         let viewport_hit = !dumping
             && !has_live_preview
@@ -2263,7 +2268,7 @@ impl SheetApp {
             self.caches
                 .cf_inputs
                 .grid
-                .prune_distant_rows_or_defer(view_r1, view_r2, fy);
+                .prune_window((view_r1, view_r2, fy), view_cols);
             let mut extra_sparks = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_sparks);
             extra_sparks.clear();
             let mut extra_icons = std::mem::take(&mut self.caches.cf_inputs.grid.viewport.extra_icons);

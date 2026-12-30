@@ -1441,6 +1441,9 @@ pub(crate) struct RenderScratch {
     pub last_fills_indices: usize,
 }
 
+type AxisBand = (u32, u32, u32);
+type VisibleBand = (AxisBand, AxisBand);
+
 #[derive(Default)]
 pub(crate) struct RetainedGridCache {
     pub epoch: Option<CellCacheEpoch>,
@@ -1471,9 +1474,9 @@ pub(crate) struct RetainedGridCache {
     pub(crate) scratch: RenderScratch,
     /// 拆分窗格 4 个象限各自的 Tier-2 整视口缓存槽位，避免同帧 4 象限互相覆盖导致 0% 命中率。
     split_viewports: [Option<RetainedViewport>; 4],
-    /// 拆分窗格单帧绘制期间暂缓 `prune_distant_rows`，待全部可见象限绘制完成后按行带并集统一淘汰。
+    /// 拆分窗格在所有可见象限绘制完成后，按各自的二维窗口统一淘汰。
     defer_prune: bool,
-    deferred_prune_bands: Vec<(u32, u32, u32)>,
+    deferred_prune_bands: Vec<VisibleBand>,
     /// 选项胶囊标签数据验证规则指纹（无 `pill_style` 规则时恒为 0，零额外开销）。
     pub(crate) dv_pill_fp: u64,
 }
@@ -1517,32 +1520,35 @@ impl RetainedGridCache {
         self.deferred_prune_bands.clear();
     }
 
-    #[inline]
-    pub fn record_split_visible_band(&mut self, view_r1: u32, view_r2: u32, frozen_fy: u32) {
+    pub fn record_split_window(&mut self, rows: AxisBand, cols: AxisBand) {
         if self.defer_prune {
-            self.deferred_prune_bands.push((view_r1, view_r2, frozen_fy));
+            self.deferred_prune_bands.push((rows, cols));
         }
     }
 
-    #[inline]
-    pub fn prune_distant_rows_or_defer(&mut self, view_r1: u32, view_r2: u32, frozen_fy: u32) {
+    pub fn prune_window(&mut self, rows: AxisBand, cols: AxisBand) {
         if self.defer_prune {
-            if !self
-                .deferred_prune_bands
-                .contains(&(view_r1, view_r2, frozen_fy))
-            {
-                self.deferred_prune_bands.push((view_r1, view_r2, frozen_fy));
+            if !self.deferred_prune_bands.contains(&(rows, cols)) {
+                self.deferred_prune_bands.push((rows, cols));
             }
         } else {
-            self.prune_distant_rows(view_r1, view_r2, frozen_fy);
+            self.prune_windows(&[(rows, cols)]);
         }
+    }
+
+    pub fn record_split_visible_band(&mut self, r1: u32, r2: u32, fy: u32) {
+        self.record_split_window((r1, r2, fy), (0, u32::MAX, 0));
+    }
+
+    pub fn prune_distant_rows_or_defer(&mut self, r1: u32, r2: u32, fy: u32) {
+        self.prune_window((r1, r2, fy), (0, u32::MAX, 0));
     }
 
     pub fn finish_split_frame(&mut self) {
         self.defer_prune = false;
         let bands = std::mem::take(&mut self.deferred_prune_bands);
         if !bands.is_empty() {
-            self.prune_distant_rows_union(&bands);
+            self.prune_windows(&bands);
         }
     }
 
@@ -1818,61 +1824,38 @@ impl RetainedGridCache {
         }
     }
 
-    /// 按视口行带就近保留淘汰：当长距离滚动使保留单元超过阈值时，保留当前视口上下 ±128 行及冻结行，
-    /// 彻底消除 `cells.clear()` 全清造成的周期性整屏重排帧尖峰。
-    pub fn prune_distant_rows(&mut self, view_r1: u32, view_r2: u32, frozen_fy: u32) {
-        const MAX_RETAINED_CELLS: usize = 24_576;
-        if self.cells.len() <= MAX_RETAINED_CELLS {
-            return;
-        }
-        let keep_r1 = view_r1.saturating_sub(128);
-        let keep_r2 = view_r2.saturating_add(128);
-        self.cells
-            .retain(|&(r, _), _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
-        self.rich_fps
-            .retain(|&(r, _), _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
-        self.row_occupied_cols
-            .retain(|&r, _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
-        self.row_dirty_rev
-            .retain(|&r, _| r < frozen_fy || (r >= keep_r1 && r <= keep_r2));
-        if self.cells.len() > MAX_RETAINED_CELLS {
-            self.cells
-                .retain(|&(r, _), _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
-            self.rich_fps
-                .retain(|&(r, _), _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
-            self.row_occupied_cols
-                .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
-            self.row_dirty_rev
-                .retain(|&r, _| r < frozen_fy || (r >= view_r1 && r <= view_r2));
-        }
-        self.shrink_row_occupied_cols();
+    pub fn prune_distant_rows(&mut self, r1: u32, r2: u32, fy: u32) {
+        self.prune_windows(&[((r1, r2, fy), (0, u32::MAX, 0))]);
     }
 
-    /// 拆分窗格多象限联合行带淘汰：保留所有可见象限（±128 行及冻结行）的并集，防止相差 >128 行的象限每帧互相驱逐。
-    pub fn prune_distant_rows_union(&mut self, bands: &[(u32, u32, u32)]) {
+    // Keep each pane's two-dimensional window, including its frozen axes.
+    // Combining independent row and column unions would retain invisible intersections.
+    fn prune_windows(&mut self, bands: &[VisibleBand]) {
         const MAX_RETAINED_CELLS: usize = 24_576;
         if self.cells.len() <= MAX_RETAINED_CELLS || bands.is_empty() {
             return;
         }
-        let in_expanded = |r: u32| {
-            bands.iter().any(|&(vr1, vr2, fy)| {
-                r < fy || (r >= vr1.saturating_sub(128) && r <= vr2.saturating_add(128))
-            })
+        let inside = |n: u32, (lo, hi, frozen): AxisBand, pad: u32| {
+            n < frozen || (n >= lo.saturating_sub(pad) && n <= hi.saturating_add(pad))
         };
-        self.cells.retain(|&(r, _), _| in_expanded(r));
-        self.rich_fps.retain(|&(r, _), _| in_expanded(r));
-        self.row_occupied_cols.retain(|&r, _| in_expanded(r));
-        self.row_dirty_rev.retain(|&r, _| in_expanded(r));
-        if self.cells.len() > MAX_RETAINED_CELLS {
-            let in_exact = |r: u32| {
-                bands
-                    .iter()
-                    .any(|&(vr1, vr2, fy)| r < fy || (r >= vr1 && r <= vr2))
-            };
-            self.cells.retain(|&(r, _), _| in_exact(r));
-            self.rich_fps.retain(|&(r, _), _| in_exact(r));
-            self.row_occupied_cols.retain(|&r, _| in_exact(r));
-            self.row_dirty_rev.retain(|&r, _| in_exact(r));
+        for (row_pad, col_pad) in [(128, 24), (0, 0)] {
+            let keep = |r, c| bands.iter().any(|&(rows, cols)| {
+                inside(r, rows, row_pad) && inside(c, cols, col_pad)
+            });
+            let keep_row = |r| bands.iter().any(|&(rows, _)| inside(r, rows, row_pad));
+            self.cells.retain(|&(r, c), _| keep(r, c));
+            self.rich_fps.retain(|&(r, c), _| keep(r, c));
+            self.row_occupied_cols.retain(|&r, _| keep_row(r));
+            self.row_dirty_rev.retain(|&r, _| keep_row(r));
+            if self.cells.len() <= MAX_RETAINED_CELLS {
+                break;
+            }
+        }
+        if self.cells.capacity() > MAX_RETAINED_CELLS * 2 {
+            self.cells.shrink_to(MAX_RETAINED_CELLS);
+        }
+        if self.rich_fps.capacity() > MAX_RETAINED_CELLS * 2 {
+            self.rich_fps.shrink_to(MAX_RETAINED_CELLS);
         }
         self.shrink_row_occupied_cols();
     }
