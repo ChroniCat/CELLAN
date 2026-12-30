@@ -107,10 +107,10 @@ struct TranslationSession {
     present: Vec<bool>,
     /// 源工作表快照已用最右列（结合 `stamp` 保证未变更时 O(1) 复用）。
     used_right: u32,
-    /// 收集计划涉及的不同源列总数与最大列号（用于 O(1) 校验右侧对照列边界）。
-    plan_col_count: u32,
-    plan_max_col: u32,
-    /// 增量维护计数，保证每帧 `check_can_apply` 为 O(1) 且不扫描/克隆工作表。
+    /// 每条译文对应的不同源列，以及各列当前有效译文数。
+    source_columns: Vec<Vec<u32>>,
+    active_columns: std::collections::BTreeMap<u32, usize>,
+    /// 增量维护计数。每帧只查当前列索引，不扫描目标清单或克隆工作表。
     translated_count: usize,
     changed_count: usize,
     oversized_count: usize,
@@ -136,11 +136,19 @@ impl TranslationSession {
         used_right: u32,
     ) -> Self {
         let n = plan.unique_texts.len();
-        let mut cols = std::collections::HashSet::new();
-        let mut max_col = 0u32;
+        let mut source_columns = vec![Vec::new(); n];
         for t in &plan.targets {
-            cols.insert(t.col);
-            max_col = max_col.max(t.col);
+            #[cfg(test)]
+            m5p2b_calc::scanned_target();
+            let cols = &mut source_columns[t.unique_idx];
+            if cols.last() != Some(&t.col) {
+                cols.push(t.col);
+            }
+        }
+        for cols in &mut source_columns {
+            cols.sort_unstable();
+            cols.dedup();
+            cols.shrink_to_fit();
         }
         Self {
             stamp,
@@ -151,8 +159,8 @@ impl TranslationSession {
             edits: vec![String::new(); n],
             present: vec![false; n],
             used_right,
-            plan_col_count: cols.len() as u32,
-            plan_max_col: max_col,
+            source_columns,
+            active_columns: Default::default(),
             translated_count: 0,
             changed_count: 0,
             oversized_count: 0,
@@ -174,8 +182,18 @@ impl TranslationSession {
         (true, changed, oversized)
     }
 
-    fn apply_flag_delta(&mut self, old: (bool, bool, bool), new: (bool, bool, bool)) {
+    fn apply_flag_delta(&mut self, idx: usize, old: (bool, bool, bool), new: (bool, bool, bool)) {
         if old.0 != new.0 {
+            for &col in &self.source_columns[idx] {
+                if new.0 {
+                    *self.active_columns.entry(col).or_default() += 1;
+                } else if let Some(count) = self.active_columns.get_mut(&col) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.active_columns.remove(&col);
+                    }
+                }
+            }
             if new.0 {
                 self.translated_count = self.translated_count.saturating_add(1);
             } else {
@@ -206,7 +224,7 @@ impl TranslationSession {
         self.present[idx] = present;
         self.edits[idx] = text;
         let new = self.entry_flags(idx);
-        self.apply_flag_delta(old, new);
+        self.apply_flag_delta(idx, old, new);
     }
 
     fn translated_unique_count(&self) -> usize {
@@ -644,27 +662,11 @@ impl TranslatePanel {
                         pick("没有可写入的译文", "No translations to write").to_owned(),
                     );
                 }
-                let upper_start = session
-                    .used_right
-                    .max(session.plan_max_col)
-                    .saturating_add(1);
-                if upper_start.saturating_add(session.plan_col_count) > sheetcore::sync::MAX_COLS {
-                    // Only compute exact active column count in the rare edge case near MAX_COLS.
-                    let mut active_cols = std::collections::HashSet::new();
-                    let mut max_src_col = 0u32;
-                    for t in &session.plan.targets {
-                        #[cfg(test)]
-                        m5p2b_calc::scanned_target();
-                        if session.present[t.unique_idx] {
-                            active_cols.insert(t.col);
-                            max_src_col = max_src_col.max(t.col);
-                        }
-                    }
-                    let needed = active_cols.len() as u32;
-                    let start_col = session.used_right.max(max_src_col).saturating_add(1);
-                    if start_col.saturating_add(needed) > sheetcore::sync::MAX_COLS {
-                        return Err(format!("工作表右侧没有足够的空列（需要 {needed} 列）"));
-                    }
+                let needed = session.active_columns.len() as u32;
+                let max_src_col = session.active_columns.last_key_value().map_or(0, |(&col, _)| col);
+                let start_col = session.used_right.max(max_src_col).saturating_add(1);
+                if start_col.saturating_add(needed) > sheetcore::sync::MAX_COLS {
+                    return Err(format!("工作表右侧没有足够的空列（需要 {needed} 列）"));
                 }
             }
             TranslateOutputMode::NewBilingualSheet => {
@@ -1434,7 +1436,7 @@ impl TranslatePanel {
                                 session.present[i] =
                                     !translate_cells::is_blank_translation(&session.edits[i]);
                                 let new_flags = session.entry_flags(i);
-                                session.apply_flag_delta(old_flags, new_flags);
+                                session.apply_flag_delta(i, old_flags, new_flags);
                             }
                         });
                     }
