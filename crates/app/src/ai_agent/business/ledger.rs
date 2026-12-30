@@ -122,6 +122,7 @@ impl Ledger {
         right: bool,
         party_col: Option<Value>,
     ) -> Result<(), String> {
+        table.check_totals()?;
         let s = usize::from(right);
         let src = &table.source;
         if table.layout.uncertain

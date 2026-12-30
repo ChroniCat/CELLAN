@@ -10,12 +10,14 @@ pub(super) struct Layout {
     pub(super) fields: Vec<String>,
     pub(super) totals: Vec<usize>,
     pub(super) repeated: Vec<usize>,
+    /// 写着合计字样，却无法确认是合计还是业务记录的行。这些行仍留在明细里。
+    pub(super) unclear: Vec<usize>,
     pub(super) uncertain: bool,
 }
 
 // Preserve units, punctuation and qualifiers. In particular, never drop a group
 // prefix just to make leaf names match across workbooks.
-fn normalize(s: &str) -> String {
+pub(super) fn normalize(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_whitespace())
         .map(|c| {
@@ -243,55 +245,215 @@ fn field_names(rows: &[Value], width: usize) -> Result<Vec<String>, String> {
     Ok(fields)
 }
 
-fn total(row: &Value) -> bool {
-    let mut values = cells(row).iter().filter(|v| !blank(v));
-    let Some(text) = values.next().and_then(Value::as_str) else {
-        return false;
+/// 写着合计字样、其余各格只有数字和币种的一行。
+struct Claim {
+    row: usize,
+    /// 原有的纯数字中文汇总行。出现币种时需要额外核实金额。
+    sure: bool,
+    invalid: bool,
+    /// 单独的 `total`。真实业务编号也会这样写。
+    plain: bool,
+}
+
+/// 与正式核销用同一套分组符、精度和金额范围规则。
+fn amount(cell: &Value) -> Option<i64> {
+    let Some(raw) = cell.as_str() else {
+        return super::reconcile::cents(cell);
     };
-    if text.len() > 64
-        || !matches!(
-            normalize(text).trim_end_matches(':'),
-            "合计"
-                | "总计"
-                | "小计"
-                | "本页小计"
-                | "本月合计"
-                | "本期合计"
-                | "累计"
-                | "subtotal"
-                | "total"
-                | "grandtotal"
-        )
-    {
-        return false;
+    let s = raw.trim();
+    let inner = s.strip_prefix('(').and_then(|x| x.strip_suffix(')'));
+    let money = inner.unwrap_or(s);
+    let number = money.strip_prefix(['￥', '¥', '$']).unwrap_or(money);
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if digits.starts_with('0') && digits.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    if number == money {
+        return super::reconcile::cents(cell);
+    }
+    if number.len() > 48 || inner.is_some() && number.starts_with(['+', '-']) {
+        return None;
+    }
+    let cents = super::reconcile::cents(&Value::String(number.to_owned()))?;
+    Some(if inner.is_some() { -cents } else { cents })
+}
+
+fn resembles_amount(v: &Value) -> bool {
+    v.is_number() || v.as_str().is_some_and(|s| {
+        let s = s.trim();
+        s.bytes().any(|b| b.is_ascii_digit())
+            && s.chars().all(|c| c.is_ascii_digit() || ",.+-()￥¥$".contains(c))
+    })
+}
+
+fn claim(row: usize, value: &Value) -> Option<Claim> {
+    let mut values = cells(value).iter().filter(|v| !blank(v));
+    let text = values.next()?.as_str().filter(|s| s.len() <= 64)?;
+    let label = normalize(text);
+    let label = label.trim_end_matches(':');
+    let chinese = matches!(
+        label,
+        "合计" | "总计" | "小计" | "本页小计" | "本月合计" | "本期合计" | "累计"
+    );
+    if !chinese && !matches!(label, "subtotal" | "total" | "grandtotal") {
+        return None;
     }
     // A name like "合计公司" or a code followed by a free-text description
     // is not enough evidence to exclude a record.
     let mut found = false;
+    let mut sure = chinese;
+    let mut invalid = false;
     for cell in values {
-        if !cell.is_number()
-            && !cell.as_str().is_some_and(|s| {
-                let s = s.trim();
-                if s.len() > 64 {
-                    return false;
-                }
-                let s = s
-                    .strip_prefix('(')
-                    .and_then(|x| x.strip_suffix(')'))
-                    .unwrap_or(s);
-                let s = s.strip_prefix(['￥', '¥', '$']).unwrap_or(s);
-                let n = s.strip_prefix(['+', '-']).unwrap_or(s);
-                if n.starts_with('0') && n.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
-                    return false;
-                }
-                s.replace(',', "").parse::<f64>().is_ok_and(f64::is_finite)
-            })
-        {
-            return false;
+        if amount(cell).is_some() {
+            found = true;
+        } else if super::reconcile::currency(cell).is_some() {
+            sure = false;
+        } else if resembles_amount(cell) {
+            found = true;
+            invalid = true;
+            sure = false;
+        } else {
+            return None;
         }
-        found = true;
     }
-    found
+    found.then_some(Claim { row, sure, invalid, plain: label == "total" })
+}
+
+/// 一段明细逐列累加的结果。
+#[derive(Clone, Default)]
+struct Sum {
+    rows: usize,
+    values: Vec<i128>,
+}
+
+impl Sum {
+    fn add(&mut self, row: &[Option<i64>]) {
+        self.rows += 1;
+        self.values.resize(row.len(), 0);
+        for (sum, v) in self.values.iter_mut().zip(row) {
+            *sum += i128::from(v.unwrap_or_default());
+        }
+    }
+}
+
+/// 英文合计标签和带币种的合计要与上方明细核对。相等才排除，
+/// 不能证明的留给用户确认。
+fn settle_totals(
+    rows: &[Value],
+    first: usize,
+    fields: &[String],
+    currency: &[usize],
+    claims: &[Claim],
+    repeated: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut totals = Vec::new();
+    let mut unclear = Vec::new();
+    if claims.iter().all(|c| c.sure) {
+        totals.extend(claims.iter().map(|c| c.row));
+        return (totals, unclear);
+    }
+    let money: Vec<bool> = fields
+        .iter()
+        .map(|f| {
+            let name = canonical(f);
+            !name.contains("余额")
+                && !name.ends_with('率')
+                && ["额", "款", "应收", "应付", "实收", "实付", "借方", "贷方", "合计", "amount", "amt", "total"]
+                    .iter()
+                    .any(|word| name.contains(word))
+        })
+        .collect();
+    let checked = |r: usize| -> Vec<usize> {
+        let all: Vec<usize> = cells(&rows[r])
+            .iter()
+            .enumerate()
+            .filter_map(|(c, v)| amount(v).map(|_| c))
+            .collect();
+        let main: Vec<usize> =
+            all.iter().copied().filter(|&c| money.get(c).copied().unwrap_or(false)).collect();
+        if main.is_empty() { all } else { main }
+    };
+    let mut used: Vec<usize> =
+        claims.iter().filter(|c| !c.sure).flat_map(|c| checked(c.row)).collect();
+    used.sort_unstable();
+    used.dedup();
+    let read = |r: usize| -> Vec<Option<i64>> {
+        used.iter().map(|&c| cells(&rows[r]).get(c).and_then(amount)).collect()
+    };
+    let is_claim = |r: usize| claims.binary_search_by_key(&r, |c| c.row).is_ok();
+    let is_header = |r: usize| repeated.binary_search(&r).is_ok();
+    let last = (first..rows.len())
+        .rev()
+        .find(|&r| !is_claim(r) && !is_header(r) && read(r).iter().any(Option::is_some));
+    let code = |r: usize| {
+        currency
+            .iter()
+            .find_map(|&c| cells(&rows[r]).get(c).and_then(super::reconcile::currency))
+    };
+
+    // 每种币种各记两份：从表头起的累计，和上一行合计之后的一段。
+    let mut sums: HashMap<Option<&str>, [Sum; 2]> = HashMap::new();
+    let mut closed = false;
+    for r in first..rows.len() {
+        if is_header(r) {
+            continue;
+        }
+        if let Ok(i) = claims.binary_search_by_key(&r, |c| c.row) {
+            let c = &claims[i];
+            if c.sure {
+                totals.push(r);
+                closed = true;
+                continue;
+            }
+            if c.invalid {
+                unclear.push(r);
+                continue;
+            }
+            let columns = checked(r);
+            let own = read(r);
+            let matches = |s: &Sum| {
+                columns.iter().all(|c| {
+                    let i = used.binary_search(c).expect("checked column");
+                    let want = own[i].unwrap_or_default();
+                    let sum = s.values.get(i).copied().unwrap_or_default();
+                    sum == i128::from(want)
+                })
+            };
+            let tail = last.is_none_or(|l| r > l);
+            // 中间只有一条明细时，金额相同也可能是另一条记录。
+            let enough = if tail || !c.plain { 1 } else { 2 };
+            let mut near = false;
+            let mut proven = false;
+            // 标有币种的合计只能和该币种的明细比较。跨币种相加碰巧相等也不能排除该行。
+            for s in sums.get(&code(r)).into_iter().flatten().filter(|s| s.rows > 0) {
+                if matches(s) {
+                    near = true;
+                    proven |= s.rows >= enough;
+                }
+            }
+            if proven {
+                totals.push(r);
+                closed = true;
+                continue;
+            }
+            if near || tail || !c.plain {
+                unclear.push(r);
+                continue;
+            }
+        }
+        let row = read(r);
+        if row.iter().all(Option::is_none) {
+            continue;
+        }
+        if std::mem::take(&mut closed) {
+            sums.values_mut().for_each(|s| s[1] = Sum::default());
+        }
+        let own = code(r);
+        for key in std::iter::once(None).chain(own.map(Some)) {
+            sums.entry(key).or_default().iter_mut().for_each(|s| s.add(&row));
+        }
+    }
+    (totals, unclear)
 }
 
 fn same_row(a: &Value, b: &Value) -> bool {
@@ -344,8 +506,17 @@ pub(super) fn detect(
         .iter()
         .any(|s| s.is_empty() || !names.insert(canonical(s)));
     let many_labels = headers.iter().any(|row| labels(row).0 >= 2);
+    let currency: Vec<usize> = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            let name = normalize(f);
+            ["币种", "币别", "货币", "currency", "ccy"].iter().any(|word| name.contains(word))
+        })
+        .map(|(i, _)| i)
+        .collect();
     let mut repeated = Vec::new();
-    let mut totals = Vec::new();
+    let mut claims = Vec::new();
     let mut i = header + depth;
     while i < rows.len() {
         if many_labels
@@ -358,18 +529,19 @@ pub(super) fn detect(
             repeated.extend(i..i + depth);
             i += depth;
         } else {
-            if total(&rows[i]) {
-                totals.push(i);
-            }
+            claims.extend(claim(i, &rows[i]));
             i += 1;
         }
     }
+    let (totals, unclear) =
+        settle_totals(rows, header + depth, &fields, &currency, &claims, &repeated);
     Ok(Layout {
         header,
         depth,
         fields,
         totals,
         repeated,
+        unclear,
         uncertain,
     })
 }

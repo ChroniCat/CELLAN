@@ -25,8 +25,8 @@ struct Part {
     body: Vec<u8>,
 }
 
-/// The pages of `bytes`, if this is a web archive.
-pub(super) fn read(bytes: &[u8]) -> Option<Archive> {
+/// Decoded pages and the listed worksheets that cannot be matched to a page.
+pub(super) fn read(bytes: &[u8]) -> Option<(Archive, Vec<String>)> {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let head = head.trim_start_matches(['\u{feff}', '\u{fffd}']).trim_start();
     let mime = ["mime-version:", "content-type: multipart/", "from:", "subject:", "date:"];
@@ -59,22 +59,75 @@ pub(super) fn read(bytes: &[u8]) -> Option<Archive> {
     };
     let html = |(kind, ..): &&(String, String, String)| kind == "text/html";
     // The frame page of a workbook names its worksheets in order.
-    let mut pages = Vec::new();
-    for (_, _, frame) in texts.iter().filter(html) {
-        for (name, target) in listed_sheets(frame) {
-            let file = target.rsplit(['/', '\\']).next().unwrap_or(&target);
-            let sheet = texts.iter().filter(html).find(|(_, location, _)| {
-                location.rsplit(['/', '\\']).next().is_some_and(|l| l.eq_ignore_ascii_case(file))
-            });
-            if let Some((.., text)) = sheet {
-                pages.push(page(text, Some(name)));
-            }
+    let locations: Vec<Vec<String>> =
+        texts.iter().filter(html).map(|(_, location, _)| address(&[], location)).collect();
+    let mut listed = Vec::new();
+    for ((_, _, frame), location) in texts.iter().filter(html).zip(&locations) {
+        let folder = &location[..location.len().saturating_sub(1)];
+        listed.extend(listed_sheets(frame).into_iter().map(|(name, target)| (name, address(folder, &target))));
+    }
+    let found = pages_of(&listed.iter().map(|(_, target)| target.as_slice()).collect::<Vec<_>>(), &locations);
+    let bodies: Vec<&str> = texts.iter().filter(html).map(|(.., text)| text.as_str()).collect();
+    let missing: Vec<String> =
+        listed.iter().zip(&found).filter(|(_, at)| at.is_none()).map(|((name, _), _)| name.clone()).collect();
+    let pages = if missing.len() == listed.len() {
+        bodies.iter().map(|text| page(text, None)).collect()
+    } else {
+        listed.into_iter().zip(found).map(|((name, _), at)| page(at.map_or("", |i| bodies[i]), Some(name))).collect()
+    };
+    Some((Archive { pages, encoding_name: encoding_name?, damaged }, missing))
+}
+
+/// The folders and the file name of `link`, seen from `folder`, in lower case as Windows compares
+/// them. The scheme of a local file is left out, because programs write it in several ways.
+fn address(folder: &[String], link: &str) -> Vec<String> {
+    let link = link.trim().replace('\\', "/");
+    let link = crate::fixups::percent_decode_uri(link.split(['#', '?']).next().unwrap_or(""));
+    let (rooted, path) = match link.split_once("://") {
+        Some((_, rest)) => (true, rest),
+        None => (link.starts_with('/') || link.get(1..3) == Some(":/"), link.as_str()),
+    };
+    let mut out = if rooted { Vec::new() } else { folder.to_vec() };
+    for step in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if step == ".." {
+            out.pop();
+        } else {
+            out.push(step.to_lowercase());
         }
     }
-    if pages.is_empty() {
-        pages.extend(texts.iter().filter(html).map(|(.., text)| page(text, None)));
+    out
+}
+
+/// The page each worksheet points to. Files that were moved or copied keep old addresses, so the
+/// end of the address decides when the whole does not fit, unless two pages fit equally well.
+fn pages_of(wanted: &[&[String]], locations: &[Vec<String>]) -> Vec<Option<usize>> {
+    let mut found: Vec<Option<usize>> = wanted
+        .iter()
+        .map(|&target| {
+            let mut same = (0..locations.len()).filter(|&i| !target.is_empty() && locations[i] == target);
+            same.next().filter(|_| same.next().is_none())
+        })
+        .collect();
+    let exact = found.clone();
+    for (target, slot) in wanted.iter().zip(&mut found).filter(|(_, slot)| slot.is_none()) {
+        let fits = |i: usize| {
+            let common = locations[i].iter().rev().zip(target.iter().rev()).take_while(|(a, b)| a == b).count();
+            (common, common == locations[i].len())
+        };
+        let free = || (0..locations.len()).filter(|&i| !exact.contains(&Some(i)) && fits(i).0 > 0);
+        if let Some(best) = free().map(fits).max() {
+            let mut ends = free().filter(|&i| fits(i) == best);
+            *slot = ends.next().filter(|_| ends.next().is_none());
+        }
     }
-    Some(Archive { pages, encoding_name: encoding_name?, damaged })
+    // A page can only be guessed for one worksheet.
+    let guesses = found.clone();
+    for (i, slot) in found.iter_mut().enumerate() {
+        if exact[i].is_none() && slot.is_some() && guesses.iter().enumerate().any(|(j, g)| j != i && g == slot) {
+            *slot = None;
+        }
+    }
+    found
 }
 
 /// `<x:Name>` and `<x:WorksheetSource HRef="...">` of every `<x:ExcelWorksheet>`.

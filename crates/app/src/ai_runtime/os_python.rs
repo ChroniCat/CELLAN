@@ -148,29 +148,41 @@ class _BoundedOut(io.StringIO):
         self._truncated = True
         return len(s)
 
-def _json_safe(obj, depth=0):
+def _finite(value, strict):
+    if value == value and value not in (float("inf"), float("-inf")):
+        return value
+    if strict:
+        raise ValueError(
+            "non-finite number (NaN/Infinity) cannot be written to the workbook; "
+            "pass None to clear a cell, or text such as '#N/A'"
+        )
+    return None
+
+def _json_safe(obj, depth=0, strict=False):
     if depth > _MAX_JSON_DEPTH:
         return "<max depth>"
     if obj is None or isinstance(obj, (bool, int)):
         return obj
     if isinstance(obj, float):
-        if obj != obj or obj == float("inf") or obj == float("-inf"):
-            return None
-        return obj
+        return _finite(obj, strict)
     if isinstance(obj, str):
         return obj
     if isinstance(obj, decimal.Decimal):
-        if obj.is_nan() or obj.is_infinite():
-            return None
-        return float(obj)
+        return _finite(float("nan") if obj.is_nan() else float(obj), strict)
     if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
         return obj.isoformat()
     if isinstance(obj, bytes):
         return f"<bytes len={len(obj)}>"
     if isinstance(obj, (list, tuple, set, frozenset)):
-        return [_json_safe(x, depth + 1) for x in obj]
+        return [_json_safe(x, depth + 1, strict) for x in obj]
     if isinstance(obj, dict):
-        return {str(k): _json_safe(v, depth + 1) for k, v in obj.items()}
+        return {str(k): _json_safe(v, depth + 1, strict) for k, v in obj.items()}
+    if strict and hasattr(obj, "__float__"):
+        try:
+            value = float(obj)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        _finite(value, strict)
     return str(obj)
 
 def _send(msg):
@@ -280,14 +292,18 @@ class _RangeDict(dict):
 
 def _ipc_host_call(name, args, kwargs):
     global _next_call_id
+    # None means "clear" to the workbook functions, so NaN must not turn into it.
+    strict = name.startswith("wb_")
+    args = _json_safe(list(args), 0, strict)
+    kwargs = _json_safe(dict(kwargs), 0, strict)
     _next_call_id += 1
     cid = _next_call_id
     _send({
         "type": "host_call",
         "id": cid,
         "name": name,
-        "args": _json_safe(list(args)),
-        "kwargs": _json_safe(dict(kwargs)),
+        "args": args,
+        "kwargs": kwargs,
     })
     reply = _recv()
     if reply is None:
@@ -3365,6 +3381,9 @@ impl CodeExecutionBackend for OsPythonBackend {
 // ============================================================================
 
 #[cfg(test)]
+mod m5p1;
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3383,7 +3402,7 @@ mod tests {
     use crate::ai_sandbox::host_ops::StagedWorkbookPatch;
     use crate::test_env::TestEnv;
 
-    struct SimpleHost {
+    pub(super) struct SimpleHost {
         wb: Workbook,
         revision: AtomicU64,
     }
@@ -3399,6 +3418,10 @@ mod tests {
             sh.set(2, 0, Cell { value: Value::Text("Receivable".into()), formula: None });
             sh.set(2, 1, Cell { value: Value::Number(749.5_f64), formula: None });
             wb.sheets = vec![sh];
+            Self { wb, revision: AtomicU64::new(1) }
+        }
+
+        pub(super) fn with(wb: Workbook) -> Self {
             Self { wb, revision: AtomicU64::new(1) }
         }
     }

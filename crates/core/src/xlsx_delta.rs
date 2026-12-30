@@ -45,6 +45,8 @@ pub(crate) struct SourceCells {
     clean_shell: Option<Arc<str>>,
     sst_arcs: Option<Arc<[Arc<str>]>>,
     non_canonical_xfs: Option<Arc<CellStyles>>,
+    /// 原文里有双精度放不下的数字。整张重写数据区会改掉没编辑过的单元格。
+    long_numbers: bool,
     sheet_name: String,
     manual_hidden_rows: crate::layout::HiddenIndices,
     filter_hidden_rows: crate::layout::HiddenIndices,
@@ -559,6 +561,10 @@ impl SourceCells {
         self.non_canonical_xfs = non_canonical_xfs;
     }
 
+    pub(super) fn set_long_numbers(&mut self, long: bool) {
+        self.long_numbers = long;
+    }
+
     pub(super) fn clean_shell(&self) -> Option<&str> {
         self.clean_shell.as_deref()
     }
@@ -708,6 +714,7 @@ impl SourceCells {
             clean_shell: keep_shell,
             sst_arcs: keep_sst_arcs,
             non_canonical_xfs: keep_non_canonical_xfs,
+            long_numbers: prior.is_some_and(|old| old.long_numbers),
             sheet_name: sheet.name.clone(),
             manual_hidden_rows: sheet.hidden_rows_user.clone(),
             filter_hidden_rows: sheet.hidden_rows.clone(),
@@ -3346,6 +3353,7 @@ fn try_parallel_high_dirty_sheet<R: std::io::Read + std::io::Seek>(
     max_bands: usize,
 ) -> Result<Option<(super::fresh::PrecompressedEntry, Option<(u32, u64)>, bool, Option<Arc<str>>)>> {
     if wb.load_incomplete
+        || sheet.source_cells.as_ref().is_some_and(|s| s.long_numbers)
         || sheet.source_needs_dom_repair
         || sheet.merges_dirty
         || sheet.rich_dirty
@@ -5234,6 +5242,10 @@ where
         updated_clean_shells,
     })
 }
+#[cfg(test)]
+#[path = "xlsx_delta/m5p1.rs"]
+mod m5p1;
+
 #[cfg(test)]
 mod tests {
     use super::*;

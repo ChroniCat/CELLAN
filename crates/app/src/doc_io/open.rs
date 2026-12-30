@@ -694,15 +694,10 @@ pub(crate) fn open_path_plain(host: &mut impl DocIoHost, path: PathBuf) {
         let uid = {
             let (c, a) = host.io_mut();
             *c.tasks = Box::default();
-            let old_wb = std::mem::replace(c.wb, Workbook::new_blank());
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let blank = sheetcore::sheet_manage::blank_workbook(stem);
+            let old_wb = std::mem::replace(c.wb, blank);
             drop_large_workbook_and_collect(old_wb);
-            if let Some(stem) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.trim().is_empty())
-            {
-                c.wb.sheet_mut(0).name = stem.chars().take(31).collect();
-            }
             c.doc.audit.audit_state = audit_ui::DocAuditState::new_for_blank(c.wb);
             c.doc.calc.manual_calc = false;
             c.workspace.wb_epoch = c.workspace.wb_epoch.wrapping_add(1);

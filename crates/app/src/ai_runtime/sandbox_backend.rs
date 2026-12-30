@@ -20,6 +20,7 @@ use ruff_python_ast::Stmt;
 use serde_json::{Value as JsonValue, json};
 use sheetcore::model::Workbook;
 
+use super::sheet_ref;
 use crate::ai_sandbox::fs_guard::{
     CreatedOutputFile, OutputDirSpec, ReadOnlyMounts, mount_specs_from_paths, path_is_within,
 };
@@ -344,12 +345,9 @@ impl<'a> GuardedSandboxHost<'a> {
     }
 
     fn resolve_sheet_idx_local(&self, sheet: Option<&str>) -> Option<usize> {
-        match sheet.map(str::trim).filter(|s| !s.is_empty()) {
+        match sheet_ref::given(sheet) {
             None => (self.active_sheet_idx < self.sheet_names.len()).then_some(self.active_sheet_idx),
-            Some(name) => self
-                .sheet_names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name)),
+            Some(name) => sheet_ref::find(self.sheet_names.iter().map(String::as_str), name),
         }
     }
 
@@ -391,12 +389,12 @@ impl<'a> GuardedSandboxHost<'a> {
                 let Some(op) = req.arg_str(0, "op").map(str::trim) else {
                     return;
                 };
-                let Some(name) = req.arg_str(1, "name").map(str::trim) else {
+                let Some(name) = req.arg_str(1, "name") else {
                     return;
                 };
                 match op.to_ascii_lowercase().as_str() {
                     "create" => {
-                        self.sheet_names.push(name.to_owned());
+                        self.sheet_names.push(name.trim().to_owned());
                         // The bridge activates the new sheet, so later calls without a
                         // `sheet` argument target it.
                         self.active_sheet_idx = self.sheet_names.len() - 1;

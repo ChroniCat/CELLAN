@@ -181,6 +181,9 @@ pub(super) fn load_preflighted(
     // re-run `mark_uncalculated_import` under the restored calc mode so empty cached
     // formula cells are never missed.
     wb.calc_manual = pf.calc_manual;
+    if pf.is_biff8 {
+        crate::xls_read::apply_iteration_settings(&pf.wb_stream, &mut wb);
+    }
     if !pf.biff_cache_current {
         diag.open_formula_cache.declared_current = false;
     }
@@ -292,6 +295,8 @@ pub(super) fn load(
         diag.summary()
     );
     wb.calc_manual = raw.calc_manual;
+    (wb.calc_iterate, wb.calc_max_iterations, wb.calc_max_change) =
+        (raw.calc_iterate, raw.calc_max_iterations, raw.calc_max_change);
     mark_uncalculated_import(&mut wb, false);
     verify_open_report(&wb, &normalized, raw.has_vba, &report)?;
     biff_text_io::attach(raw, &mut wb)?;

@@ -13,7 +13,7 @@ use sheetcore::image_batch::{
     AnchorPolicy, BatchInsertMode, ConflictPolicy, ConvertDirection, ConvertItemStatus,
     ConvertOptions, ConvertPlan, EmbeddedConvertScope, ExportFormat, ExportImageSource,
     ExportOptions, ExportPlan, ExportScope, ExportSourceFilter, FloatingConvertScope,
-    MAX_ROW_HEIGHT_PX, MIN_ROW_HEIGHT_PX, MatchInsertOptions, MatchMode, MatchPlan,
+    MAX_ROW_HEIGHT_PX, MAX_SCAN_FILES, MIN_ROW_HEIGHT_PX, MatchInsertOptions, MatchMode, MatchPlan,
     MatchRowStatus, detect_sheet_columns, plan_embedded_to_floating, plan_floating_to_embedded,
 };
 use sheetcore::model::{Workbook, cell_name, col_label};
@@ -1002,6 +1002,36 @@ impl BatchImageToolsDialog {
                 );
                 ui.label(egui::RichText::new(summary).size(ui_kit::T_SMALL).color(pal.text));
             });
+            if plan.folder_truncated {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick("图片没有扫描完，暂不能插入", "Folder Not Fully Scanned"),
+                    &if crate::i18n::is_en() {
+                        format!(
+                            "The folder has more than {MAX_SCAN_FILES} images, so {} matches may not be unique. Choose a smaller folder or turn off subfolders.",
+                            plan.unconfirmed_count
+                        )
+                    } else {
+                        format!(
+                            "文件夹里的图片超过 {MAX_SCAN_FILES} 张，后面的没有读取，{} 行匹配无法确认是否唯一。请选择更小的文件夹，或取消「包含子文件夹」。",
+                            plan.unconfirmed_count
+                        )
+                    },
+                );
+            }
+            if let Some((row, left)) = plan.rows_left {
+                ui_kit::state_banner(
+                    ui,
+                    ui_kit::StateKind::Warn,
+                    pick("一次最多插入 10000 张", "Batch Limit Reached"),
+                    &if crate::i18n::is_en() {
+                        format!("This batch stops before row {}. {left} rows are left. Insert this batch, then run it again.", row + 1)
+                    } else {
+                        format!("本批处理到第 {row} 行，从第 {} 行起还有 {left} 行没有处理。插入本批后请再执行一次。", row + 1)
+                    },
+                );
+            }
             if plan.ambiguous_count > 0 {
                 ui.label(
                     egui::RichText::new(pick(
@@ -1042,7 +1072,10 @@ impl BatchImageToolsDialog {
                             }
                             MatchPreviewFilter::Missing => matches!(row.status, MatchRowStatus::Missing),
                             MatchPreviewFilter::Ambiguous => {
-                                matches!(row.status, MatchRowStatus::Ambiguous { .. })
+                                matches!(
+                                    row.status,
+                                    MatchRowStatus::Ambiguous { .. } | MatchRowStatus::Unconfirmed { .. }
+                                )
                             }
                             MatchPreviewFilter::Skipped => matches!(
                                 row.status,
@@ -1057,8 +1090,8 @@ impl BatchImageToolsDialog {
                         if shown >= 200 {
                             ui.label(
                                 egui::RichText::new(pick(
-                                    "仅展示前 200 条预览记录，提交将处理全部匹配项。",
-                                    "Showing first 200 preview rows; commit processes all matches.",
+                                    "仅展示前 200 条预览记录，提交按上方的匹配成功数处理。",
+                                    "Showing first 200 preview rows; commit processes the matched count above.",
                                 ))
                                 .size(ui_kit::T_SMALL)
                                 .color(pal.text_weak),
@@ -1082,16 +1115,15 @@ impl BatchImageToolsDialog {
                                     .color(pal.text),
                             );
                             match &row.status {
-                                MatchRowStatus::Matched { file_idx } => {
-                                    ui_kit::StatusBadge::new(
-                                        ui,
-                                        pick("匹配", "OK"),
-                                        pal.accent_tint,
-                                        pal.accent,
-                                        pal.accent,
-                                        true,
-                                    )
-                                    .show(ui);
+                                MatchRowStatus::Matched { file_idx }
+                                | MatchRowStatus::Unconfirmed { file_idx } => {
+                                    let (label, fill, ink) =
+                                        if matches!(row.status, MatchRowStatus::Matched { .. }) {
+                                            (pick("匹配", "OK"), pal.accent_tint, pal.accent)
+                                        } else {
+                                            (pick("待确认", "Unconfirmed"), pal.warn_bg, pal.warn_fg)
+                                        };
+                                    ui_kit::StatusBadge::new(ui, label, fill, ink, ink, true).show(ui);
                                     if let Some(f) = plan.files.get(*file_idx) {
                                         ui.add(
                                             egui::Label::new(
@@ -2132,6 +2164,8 @@ mod preview_version_tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+
+    mod m5p1;
 
     fn png(red: u8) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());

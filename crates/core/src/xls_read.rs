@@ -553,6 +553,38 @@ pub(crate) fn precision_as_displayed(stream: &[u8]) -> bool {
     zero_setting(stream, PRECISION)
 }
 
+/// 迭代开关、最多次数和最大误差。每张工作表开头都写一份，取最先出现的；没有记录的项保持不变。
+pub(crate) fn apply_iteration_settings(stream: &[u8], wb: &mut Workbook) {
+    const CALCCOUNT: u16 = 0x000C;
+    const CALCDELTA: u16 = 0x0010;
+    const CALCITER: u16 = 0x0011;
+    const DIMENSIONS: u16 = 0x0200;
+    let (mut count, mut delta, mut iterate) = (None, None, None);
+    let mut at = 0usize;
+    while let (Some(tag), Some(len)) = (u16le(stream, at), u16le(stream, at + 2)) {
+        let Some(body) = stream.get(at + 4..at + 4 + usize::from(len)) else { break };
+        match tag {
+            CALCCOUNT if count.is_none() => count = u16le(body, 0),
+            CALCITER if iterate.is_none() => iterate = u16le(body, 0),
+            CALCDELTA if delta.is_none() => {
+                delta = body.first_chunk::<8>().map(|b| f64::from_le_bytes(*b));
+            }
+            DIMENSIONS | EOF if count.is_some() || delta.is_some() || iterate.is_some() => break,
+            _ => {}
+        }
+        at += 4 + usize::from(len);
+    }
+    if let Some(on) = iterate {
+        wb.calc_iterate = on != 0;
+    }
+    if let Some(n) = count.filter(|n| (1..=32_767).contains(n)) {
+        wb.calc_max_iterations = u32::from(n);
+    }
+    if let Some(d) = delta.filter(|d| d.is_finite() && *d >= 0.0) {
+        wb.calc_max_change = d;
+    }
+}
+
 fn zero_setting(stream: &[u8], record: u16) -> bool {
     let mut i = 0usize;
     while i + 4 <= stream.len() {
@@ -3323,6 +3355,7 @@ fn read_biff8_masked(
         }
     }
 
+    apply_iteration_settings(stream, &mut wb);
     wb.active_sheet = window1_itab_cur
         .and_then(|bi| bof_order_ws_idx.get(bi).copied().flatten())
         .filter(|&wi| wb.sheets.get(wi).is_some_and(|s| !s.hidden))
@@ -3666,6 +3699,7 @@ fn load_stream_with_vba(path: &Path, stream: &[u8], has_vba: bool) -> Result<Wor
     wb.has_vba = has_vba;
     wb.calc_manual = calc_manual;
     wb.precision_as_displayed = precision_as_displayed(stream);
+    apply_iteration_settings(stream, &mut wb);
     if date1904 {
         wb.date_system = crate::model::DateSystem::D1904;
     }

@@ -1992,6 +1992,8 @@ pub(super) struct Loaded {
     pub sheet: Sheet,
     pub dirty_formulas: Vec<(u32, u32)>,
     pub full_calc_on_load: bool,
+    /// 有数字的位数超过双精度，按内存里的值重写会改掉原文。
+    pub long_numbers: bool,
     pub xfs: Vec<(u32, u32, u16)>,
     pub row_layout: RowLayout,
     pub layout: Option<crate::merges::SheetLayout>,
@@ -2190,6 +2192,9 @@ fn cell(
                                 }),
                             _ => anyhow::bail!("无法识别的单元格类型 {typ}"),
                         };
+                        if let ("n" | "", Value::Number(n)) = (typ, &value) {
+                            if !dst.long_numbers { dst.long_numbers = stream::loses_digits(v.as_bytes(), *n); }
+                        }
                     }
                     "is" => {
                         let (text, runs) = if empty {
@@ -2782,6 +2787,7 @@ impl Loaded {
             sheet,
             dirty_formulas: Vec::new(),
             full_calc_on_load: false,
+            long_numbers: false,
             xfs: Vec::new(),
             row_layout: RowLayout::default(),
             layout: None,

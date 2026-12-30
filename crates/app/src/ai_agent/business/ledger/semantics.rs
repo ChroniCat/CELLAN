@@ -72,6 +72,63 @@ fn adjustment(s: &str) -> bool {
     .any(|v| s.contains(v))
 }
 
+/// 说明、原因、日期一类的列只描述退款，列里的数字不是金额。
+fn adjustment_amount(name: &str) -> bool {
+    if !adjustment(name) {
+        return false;
+    }
+    let bare = without_yuan(name);
+    let written_in_yuan = bare != name;
+    let bare = match bare.rsplit_once(['(', '[', '/', '-', '_']) {
+        Some((head, code))
+            if reconcile::currency(&json!(code.trim_end_matches([')', ']']))).is_some() =>
+        {
+            head.to_owned()
+        }
+        _ => bare,
+    };
+    if written_in_yuan
+        || bare.ends_with('额')
+        || bare.contains("金额")
+        || ["合计", "总计"].iter().any(|end| bare.ends_with(end))
+        || matches!(bare.as_str(), "退款" | "冲销" | "红冲" | "冲正" | "退费")
+    {
+        return true;
+    }
+    let words: String = bare.chars().filter(char::is_ascii_alphanumeric).collect();
+    let currency = words.get(words.len().saturating_sub(3)..).unwrap_or_default();
+    let words = if reconcile::currency(&json!(currency)).is_some() {
+        &words[..words.len() - currency.len()]
+    } else {
+        words.as_str()
+    };
+    matches!(
+        words,
+        "refund" | "refunds" | "refunded" | "reversal" | "reversals"
+    ) || ["amount", "amt", "total", "value", "sum"]
+        .iter()
+        .any(|word| words.contains(word))
+        && !["note", "reason", "date", "remark", "memo", "comment", "status", "type"]
+            .iter()
+            .any(|word| words.contains(word))
+}
+
+/// 去掉表头里写明的「元」。元就是默认单位，写与不写含义相同。
+fn without_yuan(name: &str) -> String {
+    let mut name = name.to_owned();
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("【", "】")] {
+        for unit in ["元", "单位:元", "单位元"] {
+            name = name.replace(&format!("{open}{unit}{close}"), "");
+        }
+    }
+    for end in ["/元", "-元", ":元", "_元"] {
+        if let Some(rest) = name.strip_suffix(end) {
+            return rest.to_owned();
+        }
+    }
+    name
+}
+
 // A refund can have a positive amount in the statement. Do not infer its
 // direction from the sign, or certify the gross column while ignoring it.
 fn check_adjustments(table: &Table, mut flow: Option<Flow>) -> Result<Option<Flow>, String> {
@@ -104,14 +161,7 @@ fn check_adjustments(table: &Table, mut flow: Option<Flow>) -> Result<Option<Flo
                 | "冲销标志"
                 | "红字标志"
         );
-        let separate = adjustment(&name)
-            && (name.ends_with('额')
-                || name.contains("金额")
-                || name.ends_with("(元)")
-                || matches!(
-                    name.as_str(),
-                    "退款" | "冲销" | "红冲" | "冲正" | "退费" | "refund" | "reversal"
-                ));
+        let separate = adjustment_amount(&name);
         if !kind && !separate && !flag {
             continue;
         }
@@ -128,12 +178,13 @@ fn check_adjustments(table: &Table, mut flow: Option<Flow>) -> Result<Option<Flo
         }
         for &r in &table.details {
             let v = &table.rows[r][c];
-            let raw = v.as_str().unwrap_or_default().trim();
+            // 「付 款」「退　款」里的空白和全角字母不改变含义。
+            let raw = layout::normalize(v.as_str().unwrap_or_default());
             if v.is_null() || (v.is_string() && raw.is_empty()) {
                 continue;
             }
             let problem = if kind {
-                let direction = match raw {
+                let direction = match raw.as_str() {
                     "收款" | "回款" | "收入" | "到账" | "入账收款" | "收" => {
                         Some(Flow::In)
                     }
@@ -148,13 +199,10 @@ fn check_adjustments(table: &Table, mut flow: Option<Flow>) -> Result<Option<Flo
                     ));
                 }
                 flow = flow.or(direction);
-                adjustment(&raw.to_ascii_lowercase())
+                adjustment(&raw)
             } else if flag {
                 v != false
-                    && !matches!(
-                        raw.to_ascii_lowercase().as_str(),
-                        "否" | "无" | "false" | "no" | "n"
-                    )
+                    && !matches!(raw.as_str(), "否" | "无" | "false" | "no" | "n")
                     && reconcile::cents(v) != Some(0)
             } else {
                 reconcile::cents(v) != Some(0)
@@ -181,7 +229,7 @@ fn classify(field: &str) -> Result<Meaning, String> {
     if adjustment(&normalized) {
         return Err("退款或冲销列不能用作普通核销金额，请核实原单、方向并单独处理".into());
     }
-    let mut name = normalized.replace("(元)", "").replace('/', "");
+    let mut name = without_yuan(&normalized).replace('/', "");
     let mut tax = Tax::Unmarked;
     // Longer labels must be consumed first, in particular 不含税/含税.
     for (tag, basis) in [

@@ -4,6 +4,7 @@ use super::{
     HostRequest, HostResponse, SandboxCancel, SandboxConfig, SandboxHost, SandboxSession, host_ops,
     io_helpers, runtime,
 };
+use crate::ai_runtime::sheet_ref;
 use ruff_python_ast::{Expr, ExprCall, Number, Stmt, UnaryOp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -220,9 +221,9 @@ impl Report {
             }
             if !dynamic
                 && let Some(s) = field("sheet").and_then(text)
-                && !s.trim().is_empty()
+                && !s.is_empty()
             {
-                self.sheets.insert(s.trim().to_owned());
+                self.sheets.insert(s);
             }
             if name == "wb_insert_images" {
                 let path = field("virtual_path")
@@ -372,7 +373,7 @@ impl Report {
                 if let Some(path) = source.path {
                     self.files.insert(path);
                 } else if !*dynamic_sheets && let Some(sheet) = source.sheet {
-                    self.sheets.insert(sheet.trim().to_owned());
+                    self.sheets.insert(sheet);
                 }
             }
         }
@@ -408,9 +409,9 @@ impl Report {
         if !*dynamic_sheets
             && name != "read_table"
             && let Some(s) = sheet
-            && !s.trim().is_empty()
+            && !s.is_empty()
         {
-            self.sheets.insert(s.trim().to_owned());
+            self.sheets.insert(s);
         }
         if let Some(path) = arg("virtual_path").and_then(text) {
             self.files.insert(path);
@@ -600,7 +601,7 @@ pub(crate) fn check_with_session(
         ));
     }
     for s in report.sheets {
-        if !sheets.iter().any(|v| v.eq_ignore_ascii_case(&s)) {
+        if sheet_ref::find(sheets.iter().map(|v| v.as_ref()), &s).is_none() {
             return Err(format!("工作表「{s}」不存在，请用 wb_sheets() 核对名称"));
         }
     }

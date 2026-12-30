@@ -2320,7 +2320,7 @@ fn style_patch_into_json_map(
 fn patch_op_to_legacy_tool_spec(op: &PatchOp, default_sheet: Option<&str>) -> Option<ToolCallSpec> {
     let sheet_val = |s: &Option<String>| -> Option<String> {
         s.as_deref()
-            .filter(|v| !v.trim().is_empty())
+            .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .or_else(|| default_sheet.map(str::to_owned))
     };
@@ -3927,7 +3927,7 @@ impl SheetApp {
     }
 
     fn runtime_resolve_sheet_index(&self, name: Option<&str>) -> Option<usize> {
-        match name.map(str::trim).filter(|s| !s.is_empty()) {
+        match crate::ai_runtime::sheet_ref::given(name) {
             Some(explicit) => self.resolve_sheet_index(Some(explicit)),
             None => self.python_target_sheet(),
         }
@@ -6492,7 +6492,7 @@ impl SheetApp {
                 let mut obj = serde_json::Map::new();
                 let sh = sheet
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or(default_sheet);
                 obj.insert("sheet".into(), json!(sh));
@@ -6515,7 +6515,7 @@ impl SheetApp {
             } => {
                 let sh = sheet
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or(default_sheet);
                 let args = json!({
@@ -6530,7 +6530,7 @@ impl SheetApp {
                 let mut obj = serde_json::Map::new();
                 obj.insert("query".into(), json!(query));
                 if let Some(s) = sheet {
-                    let target = if s.trim().is_empty() {
+                    let target = if s.is_empty() {
                         default_sheet
                     } else {
                         s
@@ -6542,7 +6542,7 @@ impl SheetApp {
             ReadQuery::EvalPreview { formula, sheet } => {
                 let sh = sheet
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or(default_sheet);
                 let args = json!({ "formula": formula, "sheet": sh });
@@ -6558,7 +6558,7 @@ impl SheetApp {
                 let mut obj = serde_json::Map::new();
                 let mut target_sheet_id = None;
                 if let Some(s) = sheet {
-                    let target = if s.trim().is_empty() {
+                    let target = if s.is_empty() {
                         default_sheet
                     } else {
                         s
@@ -6594,7 +6594,7 @@ impl SheetApp {
                     && obj
                         .get("sheet")
                         .and_then(JsonValue::as_str)
-                        .is_none_or(|s| s.trim().is_empty())
+                        .is_none_or(str::is_empty)
                 {
                     obj.insert("sheet".into(), json!(default_sheet));
                 }
@@ -10231,6 +10231,10 @@ impl SheetApp {
         self.ai.detected_os_python.clone().flatten()
     }
 }
+
+#[cfg(test)]
+#[path = "ai_turn/m5p1.rs"]
+mod m5p1;
 
 #[cfg(test)]
 #[path = "ai_agent/execution_contract_tests.rs"]

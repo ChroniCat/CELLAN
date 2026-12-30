@@ -828,7 +828,7 @@ pub(crate) fn contains_declared_part(names: &HashSet<String>, part: &str) -> boo
         || (part.contains('%') && names.contains(&percent_decode_uri(part).to_ascii_lowercase()))
 }
 
-fn percent_decode_uri(input: &str) -> String {
+pub(crate) fn percent_decode_uri(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut raw: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

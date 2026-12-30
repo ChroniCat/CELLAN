@@ -33,6 +33,7 @@ use super::protocol::{
     ApprovalDecision, ApprovalPolicy, ApprovalRequest, ApprovalRule, ExportedFileRecord, RiskLevel,
     ToolSource, WorkbookRevision,
 };
+use super::sheet_ref;
 use super::skills::SkillRegistry;
 use super::traits::{
     ApprovalPrompter, ApprovalRequirement, CancelToken, CodeExecRequest, McpToolBridge, PreparationError,
@@ -207,12 +208,12 @@ impl ReadOnlyWorkbookTool {
         match self.kind {
             ReadOnlyToolKind::InspectWorkbook => Ok(ReadQuery::InspectWorkbook),
             ReadOnlyToolKind::InspectSheet => Ok(ReadQuery::InspectSheet {
-                sheet: opt_non_empty_str(obj, "sheet")?,
+                sheet: opt_sheet_name(obj)?,
                 range: opt_non_empty_str(obj, "range")?,
             }),
             ReadOnlyToolKind::SearchCells => Ok(ReadQuery::SearchCells {
                 query: req_non_empty_str(obj, "query")?,
-                sheet: opt_non_empty_str(obj, "sheet")?,
+                sheet: opt_sheet_name(obj)?,
             }),
             ReadOnlyToolKind::ProfileColumns => {
                 let range = req_non_empty_str(obj, "range")?;
@@ -226,7 +227,7 @@ impl ReadOnlyWorkbookTool {
                 };
                 let header = opt_bool(obj, "header")?.unwrap_or(true);
                 Ok(ReadQuery::ProfileColumns {
-                    sheet: opt_non_empty_str(obj, "sheet")?,
+                    sheet: opt_sheet_name(obj)?,
                     range,
                     exact,
                     header,
@@ -234,7 +235,7 @@ impl ReadOnlyWorkbookTool {
             }
             ReadOnlyToolKind::EvalPreview => Ok(ReadQuery::EvalPreview {
                 formula: req_non_empty_str(obj, "formula")?,
-                sheet: opt_non_empty_str(obj, "sheet")?,
+                sheet: opt_sheet_name(obj)?,
             }),
             ReadOnlyToolKind::InspectComments => {
                 let status = opt_non_empty_str(obj, "status")?;
@@ -251,7 +252,7 @@ impl ReadOnlyWorkbookTool {
                     return Err("limit 必须大于 0".to_owned());
                 }
                 Ok(ReadQuery::InspectComments {
-                    sheet: opt_non_empty_str(obj, "sheet")?,
+                    sheet: opt_sheet_name(obj)?,
                     status,
                     author: opt_non_empty_str(obj, "author")?,
                     query: opt_non_empty_str(obj, "query")?,
@@ -1335,10 +1336,11 @@ fn resolve_patch_defaults(
     let op_count = patch.ops.len();
     patch.bound_sheets.clear();
     for (index, op) in patch.ops.iter_mut().enumerate() {
+        let switches = matches!(op, PatchOp::ManageSheet { action: SheetOpKind::Switch, .. });
         let sheet = match op {
             PatchOp::ManageSheet { action, name, .. } => {
                 match action {
-                    SheetOpKind::Switch => active.clone_from(name),
+                    SheetOpKind::Switch => {}
                     SheetOpKind::Create | SheetOpKind::Rename if index + 1 < op_count => {
                         return Err("新增或重命名工作表后请另行提交后续操作，以便重新预览".to_owned());
                     }
@@ -1361,18 +1363,26 @@ fn resolve_patch_defaults(
             | PatchOp::Chart { sheet, .. }
             | PatchOp::Pivot { sheet, .. } => sheet,
         };
-        if sheet.trim().is_empty() {
-            if active.trim().is_empty() {
+        if sheet.is_empty() {
+            if active.is_empty() {
                 return Err("无法确定当前活动工作表，请显式指定 sheet".to_owned());
             }
             sheet.clone_from(&active);
         }
-        let on_initial_sheet = sheet.eq_ignore_ascii_case(&env.active_sheet_name);
-        let resolved = env.sheet_metas.iter()
-            .find(|meta| meta.name.eq_ignore_ascii_case(sheet))
-            .map(|meta| (&meta.name, meta.identity))
-            .or_else(|| on_initial_sheet.then_some((&env.active_sheet_name, env.active_sheet_identity)));
+        let resolved = sheet_ref::find(env.sheet_metas.iter().map(|meta| meta.name.as_str()), sheet)
+            .map(|i| (&env.sheet_metas[i].name, env.sheet_metas[i].identity))
+            .or_else(|| {
+                sheet
+                    .eq_ignore_ascii_case(&env.active_sheet_name)
+                    .then_some((&env.active_sheet_name, env.active_sheet_identity))
+            });
+        let on_initial_sheet = resolved.is_some_and(|(name, _)| *name == env.active_sheet_name);
         if let Some((canonical, identity)) = resolved {
+            // 后面的预览和提交都按实际名称找表。
+            sheet.clone_from(canonical);
+            if switches {
+                active.clone_from(canonical);
+            }
             if !patch.bound_sheets.iter().any(|(_, id)| *id == identity) {
                 patch.bound_sheets.push((canonical.clone(), identity));
             }
@@ -2269,7 +2279,7 @@ fn parse_patch_op(val: &JsonValue) -> Result<PatchOp, String> {
 }
 
 fn parse_set_cells_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let raw_edits = obj
         .get("edits")
         .and_then(JsonValue::as_array)
@@ -2427,7 +2437,7 @@ fn parse_style_patch(obj: &serde_json::Map<String, JsonValue>) -> Result<StylePa
 }
 
 fn parse_fill_formula_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let range = req_non_empty_str(obj, "range")?;
     let top_left_formula = req_non_empty_str(obj, "top_left_formula")?;
     let format = opt_non_empty_str(obj, "format")?;
@@ -2440,7 +2450,7 @@ fn parse_fill_formula_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
 }
 
 fn parse_style_range_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let range = req_non_empty_str(obj, "range")?;
     let style = if let Some(style_val) = obj.get("style") {
         parse_style_patch(expect_object(style_val)?)?
@@ -2468,7 +2478,13 @@ fn parse_manage_sheet_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
         "rename" => SheetOpKind::Rename,
         other => return Err(format!("无效工作表操作：{other}")),
     };
-    let name = req_non_empty_str(obj, "name")?;
+    let name = match (action, obj.get("name")) {
+        // 指向已有工作表时按原文传，新名称才去掉首尾空格。
+        (SheetOpKind::Switch | SheetOpKind::Rename, Some(JsonValue::String(s))) if !s.is_empty() => {
+            s.clone()
+        }
+        _ => req_non_empty_str(obj, "name")?,
+    };
     let new_name = opt_non_empty_str(obj, "new_name")?;
     if action == SheetOpKind::Rename && new_name.is_none() {
         return Err("重命名工作表时必须提供 new_name".to_owned());
@@ -2481,7 +2497,7 @@ fn parse_manage_sheet_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Pat
 }
 
 fn parse_data_operation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let range = opt_non_empty_str(obj, "range")?.unwrap_or_default();
     let key_column = opt_non_empty_str(obj, "key_column")?;
     let action_str = opt_non_empty_str(obj, "action")?
@@ -2506,7 +2522,7 @@ fn parse_data_operation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<P
 }
 
 fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let arr = obj
         .get("ops")
         .and_then(JsonValue::as_array)
@@ -2545,7 +2561,7 @@ fn parse_comments_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp
 }
 
 fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let action_str = opt_non_empty_str(obj, "action")?
         .or(opt_non_empty_str(obj, "operation")?)
@@ -2565,7 +2581,7 @@ fn parse_structure_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchO
 }
 
 fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2615,7 +2631,7 @@ fn parse_filter_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, 
 }
 
 fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2638,7 +2654,7 @@ fn parse_cf_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, Stri
 }
 
 fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2668,7 +2684,7 @@ fn parse_validation_op(obj: &serde_json::Map<String, JsonValue>) -> Result<Patch
 }
 
 fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2715,7 +2731,7 @@ fn parse_chart_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
 }
 
 fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?.unwrap_or_default();
+    let sheet = opt_sheet_name(obj)?.unwrap_or_default();
     let range = req_non_empty_str(obj, "range")?;
     let spec_obj = match obj.get("spec") {
         Some(v) => expect_object(v)?,
@@ -2765,7 +2781,7 @@ fn parse_pivot_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, S
 }
 
 fn parse_layout_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let row_heights = parse_axis_sizes(obj.get("row_heights"), "row", "row_heights")?;
     let col_widths = parse_axis_sizes(obj.get("col_widths"), "col", "col_widths")?;
     if row_heights.is_empty() && col_widths.is_empty() {
@@ -2817,7 +2833,7 @@ fn parse_axis_sizes(
 }
 
 fn parse_insert_images_op(obj: &serde_json::Map<String, JsonValue>) -> Result<PatchOp, String> {
-    let sheet = opt_non_empty_str(obj, "sheet")?;
+    let sheet = opt_sheet_name(obj)?;
     let arr = obj
         .get("items")
         .and_then(JsonValue::as_array)
@@ -2915,6 +2931,15 @@ fn req_str_allow_empty(
         .and_then(JsonValue::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("缺少必填字符串参数 {key}"))
+}
+
+/// 工作表名保留首尾空格，那是名称的一部分。
+fn opt_sheet_name(obj: &serde_json::Map<String, JsonValue>) -> Result<Option<String>, String> {
+    match obj.get("sheet") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(s)) => Ok(sheet_ref::given(Some(s)).map(str::to_owned)),
+        Some(_) => Err("参数 sheet 必须是字符串".to_owned()),
+    }
 }
 
 fn opt_non_empty_str(

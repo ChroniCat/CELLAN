@@ -1180,6 +1180,53 @@ fn parse_a1_bytes(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[inline]
+/// 有效数字的前 17 位，以及去掉末尾零后的位数。
+fn significant_digits(text: &[u8]) -> ([u8; 17], usize) {
+    let (mut kept, mut seen, mut len) = ([0; 17], 0, 0);
+    for &b in text {
+        match b {
+            b'0' if seen == 0 => {}
+            b'0'..=b'9' => {
+                if let Some(slot) = kept.get_mut(seen) {
+                    *slot = b;
+                }
+                seen += 1;
+                if b != b'0' {
+                    len = seen;
+                }
+            }
+            b'e' | b'E' => break,
+            _ => {}
+        }
+    }
+    (kept, len)
+}
+
+/// 按双精度写回时，原文里的数字会不会变少。Excel 用 17 位写普通小数，读回是同一个数，不算。
+pub(super) fn loses_digits(text: &[u8], value: f64) -> bool {
+    const EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0;
+    if text.len() <= 15 {
+        return false;
+    }
+    let (digits, len) = significant_digits(text);
+    if len <= 15 {
+        return false;
+    }
+    if len > 17 {
+        return true;
+    }
+    // 2^53 以下只有整数保证精确，金额的小数部分仍可能在解析时丢失。
+    if value.abs() < EXACT_INTEGERS && !text.iter().any(|c| matches!(c, b'.' | b'e' | b'E')) {
+        return false;
+    }
+    let same = |written: &str| {
+        let (other, count) = significant_digits(written.as_bytes());
+        count == len && digits[..len] == other[..len]
+    };
+    !same(&value.to_string()) && !(len == 17 && same(&format!("{value:.16e}")))
+}
+
+#[inline]
 pub(crate) fn fast_parse_f64_bytes(b: &[u8]) -> Option<f64> {
     let b = trim_ascii_ws(b);
     if !b.is_empty() && b.len() <= 24 {
@@ -1400,6 +1447,7 @@ fn try_fast_decode_row(
     shared: &mut Formulas,
     shared_masters: &RwLock<SharedMasters>,
     row_full_calc: &mut bool,
+    long_numbers: &mut bool,
     _render_buf: &mut String,
     unesc_f_buf: &mut String,
     unesc_v_buf: &mut String,
@@ -2045,12 +2093,18 @@ fn try_fast_decode_row(
             },
             _ if v_bytes.is_empty() => crate::model::Value::Empty,
             b"" => match fast_parse_f64_bytes(v_bytes) {
-                Some(n) => crate::model::Value::Number(n),
+                Some(n) => {
+                    if !*long_numbers { *long_numbers = loses_digits(v_bytes, n); }
+                    crate::model::Value::Number(n)
+                }
                 None if saw_formula => return FastRow::FallbackRow,
                 None => crate::model::Value::Text(text_interner.intern_raw(v_str)),
             },
             b"n" => match fast_parse_f64_bytes(v_bytes) {
-                Some(n) => crate::model::Value::Number(n),
+                Some(n) => {
+                    if !*long_numbers { *long_numbers = loses_digits(v_bytes, n); }
+                    crate::model::Value::Number(n)
+                }
                 None => return FastRow::FallbackRow,
             },
             b"b" => {
@@ -2187,6 +2241,7 @@ impl Rows {
                     &mut shared,
                     shared_masters,
                     &mut local.full_calc_on_load,
+                    &mut local.long_numbers,
                     &mut scratch.render_buf,
                     &mut scratch.unesc_f_buf,
                     &mut scratch.unesc_v_buf,
@@ -2367,6 +2422,7 @@ impl Rows {
     fn append(self, out: &mut Loaded, formulas: &mut Formulas, shell: &mut String) -> Result<()> {
         out.all_rows_clean &= self.all_rows_clean;
         out.full_calc_on_load |= self.local.full_calc_on_load;
+        out.long_numbers |= self.local.long_numbers;
         out.dirty_formulas.extend(self.local.dirty_formulas);
         out.sheet.source_needs_dom_repair |= self.local.sheet.source_needs_dom_repair;
         if out.sheet.cells.install_loaded_pages(self.cell_pages) {

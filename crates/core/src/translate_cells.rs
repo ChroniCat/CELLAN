@@ -809,10 +809,22 @@ fn validate_cell_utf16(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// 只有空白或看不见的零宽字符的译文，写进单元格等于清空原文，一律按未译处理。
+pub fn is_blank_translation(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+}
+
+/// 第 `idx` 条原文的可用译文，空白译文视为没有。
+fn usable(translations: &[Option<String>], idx: usize) -> Option<&str> {
+    translations[idx].as_deref().filter(|t| !is_blank_translation(t))
+}
+
 /// 弹性解析模型返回的单批次译文 JSON：
 /// - 自动剥离 `<think>...</think>` 与 Markdown 代码围栏；
 /// - 容忍模型附带的少量说明文字，精确定位平衡 JSON 对象；
-/// - 精确映射 `"0".."N"` 键，明确汇报缺失/多出条目，绝不静默错位或覆盖。
+/// - 精确映射 `"0".."N"` 键，明确汇报缺失/多出条目，绝不静默错位或覆盖；
+/// - 空白译文计为缺失；整批从 1 开始编号时每条都会错一位，整批拒绝。
 pub fn parse_batch_response(raw: &str, expected_count: usize) -> Result<BatchParseResult> {
     if expected_count == 0 {
         return Ok(BatchParseResult {
@@ -856,18 +868,30 @@ pub fn parse_batch_response(raw: &str, expected_count: usize) -> Result<BatchPar
 
     let mut translations: Vec<Option<String>> = vec![None; expected_count];
     let mut extra_keys = 0usize;
+    let mut blanks = 0usize;
+    let mut take = |slot: &mut Option<String>, val: &JsonValue| -> Result<()> {
+        if let Some(s) = val.as_str() {
+            validate_cell_utf16(s)?;
+            if is_blank_translation(s) {
+                blanks += 1;
+            } else {
+                *slot = Some(s.to_owned());
+            }
+        }
+        Ok(())
+    };
 
     match effective {
         JsonValue::Object(map) => {
+            let has = |n: usize| map.keys().any(|k| k.trim().parse() == Ok(n));
+            ensure!(
+                expected_count < 2 || has(0) || !(has(1) || has(expected_count)),
+                "模型返回的编号没有从 0 开始，译文会错位到别的单元格，本批没有采用，请重试"
+            );
             for (key, val) in map {
                 let parsed_idx = key.trim().parse::<usize>().ok();
                 match parsed_idx {
-                    Some(idx) if idx < expected_count => {
-                        if let Some(s) = val.as_str() {
-                            validate_cell_utf16(s)?;
-                            translations[idx] = Some(s.to_owned());
-                        }
-                    }
+                    Some(idx) if idx < expected_count => take(&mut translations[idx], val)?,
                     _ => {
                         extra_keys += 1;
                     }
@@ -881,11 +905,8 @@ pub fn parse_batch_response(raw: &str, expected_count: usize) -> Result<BatchPar
                 arr.len(),
                 expected_count
             );
-            for (idx, val) in arr.iter().enumerate() {
-                if let Some(s) = val.as_str() {
-                    validate_cell_utf16(s)?;
-                    translations[idx] = Some(s.to_owned());
-                }
+            for (slot, val) in translations.iter_mut().zip(arr) {
+                take(slot, val)?;
             }
         }
         _ => bail!("模型返回的 JSON 根节点不是对象或数组"),
@@ -897,6 +918,10 @@ pub fn parse_batch_response(raw: &str, expected_count: usize) -> Result<BatchPar
         .filter_map(|(i, v)| v.is_none().then_some(i))
         .collect();
 
+    ensure!(
+        missing_indices.len() < expected_count || blanks == 0,
+        "模型返回的译文全是空白，原文没有改动，请重试或更换模型"
+    );
     ensure!(
         missing_indices.len() < expected_count,
         "模型响应中未找到有效编号键（期望 \"0\"..\"{}\"）",
@@ -931,7 +956,7 @@ pub fn build_in_place_writes(
     );
     let mut out = InPlacePlan::default();
     for target in &plan.targets {
-        let Some(translated) = translations[target.unique_idx].as_deref() else {
+        let Some(translated) = usable(translations, target.unique_idx) else {
             out.untranslated_cells += 1;
             continue;
         };
@@ -1040,7 +1065,7 @@ pub fn build_adjacent_column_plan(
     let mut by_col: BTreeMap<u32, Vec<&TranslateTarget>> = BTreeMap::new();
     let mut untranslated = 0usize;
     for target in &plan.targets {
-        if translations[target.unique_idx].is_some() {
+        if usable(translations, target.unique_idx).is_some() {
             by_col.entry(target.col).or_default().push(target);
         } else {
             untranslated += 1;
@@ -1120,7 +1145,7 @@ pub fn build_adjacent_column_plan(
             if header_consumed_row == Some(target.row) {
                 continue;
             }
-            let Some(translated) = translations[target.unique_idx].as_deref() else {
+            let Some(translated) = usable(translations, target.unique_idx) else {
                 continue;
             };
             validate_cell_utf16(translated)?;
@@ -1195,7 +1220,7 @@ pub fn build_translated_sheet(
             crate::sheet_ops::prepare_cloned_sheet_objects(wb, &mut copy, &orig_name);
 
             for target in &plan.targets {
-                let Some(translated) = translations[target.unique_idx].as_deref() else {
+                let Some(translated) = usable(translations, target.unique_idx) else {
                     untranslated_cells += 1;
                     continue;
                 };
@@ -1251,7 +1276,7 @@ pub fn build_translated_sheet(
                 out.set(dst_row, 0, text_cell(cell_name(target.row, target.col)));
                 out.set(dst_row, 1, text_cell(&plan.unique_texts[target.unique_idx]));
                 out.set_style(dst_row, 1, wrap_sid);
-                if let Some(translated) = translations[target.unique_idx].as_deref() {
+                if let Some(translated) = usable(translations, target.unique_idx) {
                     validate_cell_utf16(translated)?;
                     out.set(dst_row, 2, text_cell(translated));
                     out.set_style(dst_row, 2, wrap_sid);
@@ -1272,6 +1297,9 @@ pub fn build_translated_sheet(
         untranslated_cells,
     })
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

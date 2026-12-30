@@ -370,13 +370,23 @@ pub struct NameSpace {
     defined: HashMap<(Option<usize>, String), u16>,
 }
 
+/// NAME 记录的编号从 1 起，只有 16 位。
+pub(crate) const MAX_NAME_RECORDS: usize = u16::MAX as usize;
+
+pub(crate) fn name_records_full() -> anyhow::Error {
+    anyhow::anyhow!(
+        "定义名称、打印区域、筛选区域和新版函数合计超过 .xls 的 {MAX_NAME_RECORDS} 个上限，请删除不用的名称，或另存为 .xlsx"
+    )
+}
+
 impl NameSpace {
-    pub fn push_user(&mut self, name: String, scope: Option<usize>) -> u16 {
-        let idx = self.user.len() as u16 + 1;
+    /// 登记一个名称并返回编号，编号用完时不登记。
+    pub fn push_user(&mut self, name: String, scope: Option<usize>) -> Option<u16> {
+        let idx = u16::try_from(self.user.len() + 1).ok()?;
         self.defined.insert((scope, name.to_lowercase()), idx);
         self.user.push((name, scope, Vec::new()));
         self.user_rgcb.push(Vec::new());
-        idx
+        Some(idx)
     }
 
     pub fn set_rgce(&mut self, idx: u16, rgce: Vec<u8>) {
@@ -421,7 +431,7 @@ impl NameSpace {
     }
 
     /// 未来函数：没有就登记一个 `_xlfn.名字`（FILTER/SORT 登记为 `_xlfn._xlws.名字`）
-    pub fn future_index(&mut self, name: &str) -> u16 {
+    pub fn future_index(&mut self, name: &str) -> Result<u16> {
         let upper = name.to_ascii_uppercase();
         let tag = if upper.starts_with("_XLFN.") {
             upper
@@ -430,18 +440,13 @@ impl NameSpace {
         } else {
             format!("_xlfn.{upper}")
         };
-        let idx = match self
-            .future
-            .iter()
-            .position(|n| n.eq_ignore_ascii_case(&tag))
-        {
-            Some(i) => i,
-            None => {
-                self.future.push(tag);
-                self.future.len() - 1
-            }
-        };
-        self.user.len() as u16 + idx as u16 + 1
+        let known = self.future.iter().position(|n| n.eq_ignore_ascii_case(&tag));
+        let pos = known.unwrap_or(self.future.len());
+        let idx = u16::try_from(self.user.len() + pos + 1).map_err(|_| name_records_full())?;
+        if known.is_none() {
+            self.future.push(tag);
+        }
+        Ok(idx)
     }
 }
 
@@ -745,7 +750,7 @@ impl Compiler<'_> {
                     if args.len() > 250 {
                         bail!("函数 {name} 参数太多（{} 个），.xls 放不下", args.len());
                     }
-                    let idx = self.names.future_index(&upper);
+                    let idx = self.names.future_index(&upper)?;
                     let addin = self.externs.addin_index();
                     self.externs.add(addin, 0xFFFE, 0xFFFE);
                     out.push(0x23);

@@ -245,72 +245,87 @@ fn edit_as_attr(edit_as: crate::textbox::AnchorEditAs) -> &'static str {
 /// in logical pixels.
 type TurnedPhoto = (u8, (f32, f32, f32, f32));
 
+/// What the transform of an anchor says about its picture.
+struct StoredShape {
+    look: PicLook,
+    /// `None` leaves the attribute out.
+    rot: Option<i64>,
+    /// The frame of the stored pixels before the rotation: x, y, width, height.
+    frame: (i64, i64, i64, i64),
+}
+
+impl StoredShape {
+    /// `pic` is already in the box that files keep.
+    fn of(pic: &crate::pic::Picture, photo: Option<TurnedPhoto>) -> Self {
+        use crate::pic::{px_to_emu, MIN_PICTURE_EMU, PicturePlacement};
+        let look = PicLook::of(pic);
+        // Other programs show the stored pixels, so the turn that stands the photo up goes into the
+        // rotation. Even one of zero is written: without it the photo counts as never turned.
+        let look = photo.map_or(look, |(orientation, _)| look.of_stored(orientation));
+        let rot = (photo.is_some() || look.rot_deg.abs() > 0.01)
+            .then(|| (f64::from(look.rot_deg.rem_euclid(360.0)) * 60_000.0).round() as i64);
+        let (cx, cy) = match pic.placement {
+            PicturePlacement::TwoCell { .. } => (0, 0),
+            PicturePlacement::OneCell { width_emu, height_emu }
+            | PicturePlacement::Absolute { width_emu, height_emu, .. } => {
+                (width_emu.max(MIN_PICTURE_EMU), height_emu.max(MIN_PICTURE_EMU))
+            }
+        };
+        // Before the rotation the frame lies in the middle of the anchor box.
+        let frame = match photo {
+            Some((_, (x0, y0, x1, y1))) => {
+                let (x, y) = (px_to_emu(x0), px_to_emu(y0));
+                let (w, h) = if cx > 0 {
+                    (cx, cy)
+                } else {
+                    (px_to_emu(x1 - x0).max(1), px_to_emu(y1 - y0).max(1))
+                };
+                if crate::pic_look::lies_across(look.rot_deg) {
+                    (x + (w - h) / 2, y + (h - w) / 2, h, w)
+                } else {
+                    (x, y, w, h)
+                }
+            }
+            None => (0, 0, cx, cy),
+        };
+        Self { look, rot, frame }
+    }
+
+    /// Left, top, right and bottom in thousandths of a percent.
+    fn crop(&self) -> [(&'static str, i64); 4] {
+        let [l, t, r, b] = self.look.crop.map(|v| (v.clamp(0.0, 0.9) * 100_000.0).round() as i64);
+        [("l", l), ("t", t), ("r", r), ("b", b)]
+    }
+
+    fn transform_xml(&self, namespace: &str) -> String {
+        let rot_attr = self.rot.map_or_else(String::new, |rot| format!(" rot=\"{rot}\""));
+        let flip_h_attr = if self.look.flip_h { " flipH=\"1\"" } else { "" };
+        let flip_v_attr = if self.look.flip_v { " flipV=\"1\"" } else { "" };
+        let (xfrm_x, xfrm_y, xfrm_cx, xfrm_cy) = self.frame;
+        format!("<a:xfrm{namespace}{rot_attr}{flip_h_attr}{flip_v_attr}><a:off x=\"{xfrm_x}\" y=\"{xfrm_y}\"/><a:ext cx=\"{xfrm_cx}\" cy=\"{xfrm_cy}\"/></a:xfrm>")
+    }
+
+    fn source_rect(&self, namespace: &str) -> String {
+        let sides: String = self.crop().iter().map(|(side, v)| format!(" {side}=\"{v}\"")).collect();
+        format!("<a:srcRect{namespace}{sides}/>")
+    }
+}
+
 /// The anchor of `pic`, which is already in the box that files keep.
 fn pic_anchor_xml(pic: &crate::pic::Picture, rid: &str, id: u32, photo: Option<TurnedPhoto>) -> String {
     let (r1, c1, r2, c2) = pic.rect;
     let [dx1, dy1, dx2, dy2] = pic.off;
     let name = if pic.name.is_empty() { "图片" } else { pic.name.as_str() };
     let name_esc = crate::xml_text::attr(name);
-    let look = PicLook::of(pic);
-    // Other programs show the stored pixels, so the turn that stands the photo up goes into the
-    // rotation. Even one of zero is written: without it the photo counts as never turned.
-    let look = photo.map_or(look, |(orientation, _)| look.of_stored(orientation));
-    let rot_attr = if photo.is_some() || look.rot_deg.abs() > 0.01 {
-        let r60 = ((look.rot_deg.rem_euclid(360.0)) as f64 * 60_000.0).round() as i64;
-        format!(" rot=\"{r60}\"")
-    } else {
-        String::new()
-    };
-    let flip_h_attr = if look.flip_h { " flipH=\"1\"" } else { "" };
-    let flip_v_attr = if look.flip_v { " flipV=\"1\"" } else { "" };
-    let src_rect = if look.crop.iter().any(|&v| v > 1e-4) {
-        let [l, t, r, b] = look.crop;
-        format!(
-            "<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
-            (l.clamp(0.0, 0.9) * 100_000.0).round() as i64,
-            (t.clamp(0.0, 0.9) * 100_000.0).round() as i64,
-            (r.clamp(0.0, 0.9) * 100_000.0).round() as i64,
-            (b.clamp(0.0, 0.9) * 100_000.0).round() as i64,
-        )
-    } else {
-        String::new()
-    };
-    let (xfrm_cx, xfrm_cy) = match pic.placement {
-        crate::pic::PicturePlacement::TwoCell { .. } => (0, 0),
-        crate::pic::PicturePlacement::OneCell {
-            width_emu,
-            height_emu,
-        }
-        | crate::pic::PicturePlacement::Absolute {
-            width_emu,
-            height_emu,
-            ..
-        } => (
-            width_emu.max(crate::pic::MIN_PICTURE_EMU),
-            height_emu.max(crate::pic::MIN_PICTURE_EMU),
-        ),
-    };
-    // The frame of the stored pixels, before the rotation, in the middle of the anchor box.
-    let (xfrm_x, xfrm_y, xfrm_cx, xfrm_cy) = match photo {
-        Some((_, (x0, y0, x1, y1))) => {
-            let (x, y) = (crate::pic::px_to_emu(x0), crate::pic::px_to_emu(y0));
-            let (w, h) = if xfrm_cx > 0 {
-                (xfrm_cx, xfrm_cy)
-            } else {
-                (crate::pic::px_to_emu(x1 - x0).max(1), crate::pic::px_to_emu(y1 - y0).max(1))
-            };
-            if crate::pic_look::lies_across(look.rot_deg) {
-                (x + (w - h) / 2, y + (h - w) / 2, h, w)
-            } else {
-                (x, y, w, h)
-            }
-        }
-        None => (0, 0, xfrm_cx, xfrm_cy),
-    };
+    let shape = StoredShape::of(pic, photo);
+    let look = shape.look;
+    let src_rect =
+        if look.crop.iter().any(|&v| v > 1e-4) { shape.source_rect("") } else { String::new() };
+    let transform = shape.transform_xml("");
     let pic_body = format!(
         "<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"{name_esc}\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>\
 <xdr:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>\
-<xdr:spPr><a:xfrm{rot_attr}{flip_h_attr}{flip_v_attr}><a:off x=\"{xfrm_x}\" y=\"{xfrm_y}\"/><a:ext cx=\"{xfrm_cx}\" cy=\"{xfrm_cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
+<xdr:spPr>{transform}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>\
 </xdr:pic><xdr:clientData/>"
     );
     const XMLNS: &str = "xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -559,12 +574,13 @@ fn extract_existing_pic_anchors<'a, 'input>(
 }
 
 /// 只改锚点直接子元素的位置/尺寸，保留局部声明、边框、矢量原图与超链接。
-fn moved_pic_anchor(
+/// 锚点类型变了时返回 `None`。
+fn place_edits(
     xml: &str,
     anchor: roxmltree::Node<'_, '_>,
     old: Place,
     new: Place,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Vec<crate::xml_scope::Edit>>> {
     use crate::pic::{edit_pair, edit_point, MIN_PICTURE_EMU};
     let mut edits = Vec::new();
     match (old.file, new.file) {
@@ -597,7 +613,92 @@ fn moved_pic_anchor(
         }
         _ => return Ok(None),
     }
-    crate::xml_scope::edited_fragment(xml, anchor.range(), edits).map(Some)
+    Ok(Some(edits))
+}
+
+fn moved_pic_anchor(
+    xml: &str,
+    anchor: roxmltree::Node<'_, '_>,
+    old: Place,
+    new: Place,
+) -> anyhow::Result<Option<String>> {
+    place_edits(xml, anchor, old, new)?
+        .map(|edits| crate::xml_scope::edited_fragment(xml, anchor.range(), edits))
+        .transpose()
+}
+
+/// 裁剪、旋转、镜像和移动都改在原锚点上，说明文字、链接和边框不动。
+/// 锚点结构不认识，或改完读回的样子不对时返回 `None`，由调用方重建。
+fn restyled_pic_anchor(
+    xml: &str,
+    known: &ExistingAnchor<'_, '_>,
+    pic: &crate::pic::Picture,
+    place: Place,
+    photo: TurnedPhoto,
+) -> Option<String> {
+    use crate::xml_scope::{child, set_number};
+    let mut edits = place_edits(xml, known.node, known.place, place).ok()??;
+    let main = crate::xml_scope::drawing_main(known.node.tag_name().namespace()?)?;
+    let inner = |parent: roxmltree::Node<'_, '_>, name: &str| {
+        parent.children().find(|n| n.has_tag_name((main, name))).map(|n| n.id())
+    };
+    let doc = known.node.document();
+    let node = child(known.node, "pic")?;
+    let shape = StoredShape::of(pic, Some(photo));
+
+    let sp = child(node, "spPr")?;
+    let transform = inner(sp, "xfrm").and_then(|id| doc.get_node(id));
+    if let Some(xfrm) = transform
+        && inner(xfrm, "off").is_some() && inner(xfrm, "ext").is_some()
+    {
+        set_number(xml, xfrm, "rot", shape.rot?, &mut edits).ok()?;
+        for (name, on) in [("flipH", shape.look.flip_h), ("flipV", shape.look.flip_v)] {
+            if on || xfrm.unqualified_attr_node(name).is_some() {
+                set_number(xml, xfrm, name, i64::from(on), &mut edits).ok()?;
+            }
+        }
+        let (x, y, cx, cy) = shape.frame;
+        for (part, first, second) in [("off", ("x", x), ("y", y)), ("ext", ("cx", cx), ("cy", cy))] {
+            let pair = doc.get_node(inner(xfrm, part)?)?;
+            for (name, value) in [first, second] {
+                set_number(xml, pair, name, value, &mut edits).ok()?;
+            }
+        }
+    } else {
+        // 仅用锚点定位的图片允许省略变换。补全几何信息，保留同级的说明、链接和边框。
+        let transform_xml = shape.transform_xml(&format!(r#" xmlns:a="{main}""#));
+        if let Some(xfrm) = transform {
+            edits.push((xfrm.range(), transform_xml));
+        } else {
+            let gt = crate::xml_scope::open_tag_end(xml, sp.range().start).ok()?;
+            if xml.as_bytes()[gt - 1] == b'/' {
+                let name = crate::xml_scope::tag_qname(&xml[sp.range()]);
+                edits.push((gt - 1..gt + 1, format!(">{transform_xml}</{name}>")));
+            } else {
+                edits.push((gt + 1..gt + 1, transform_xml));
+            }
+        }
+    }
+
+    if shape.look.crop.iter().zip(&known.entry.crop).any(|(a, b)| (a - b).abs() >= 1e-3) {
+        let fill = child(node, "blipFill")?;
+        if let Some(rect) = inner(fill, "srcRect") {
+            let rect = doc.get_node(rect)?;
+            for (side, value) in shape.crop() {
+                if value != 0 || rect.unqualified_attr_node(side).is_some() {
+                    set_number(xml, rect, side, value, &mut edits).ok()?;
+                }
+            }
+        } else {
+            let blip = doc.get_node(inner(fill, "blip")?)?.range();
+            // blip 的前缀可能仅在其自身有效。
+            let rect = shape.source_rect(&format!(r#" xmlns:a="{main}""#));
+            edits.push((blip.end..blip.end, rect));
+        }
+    }
+    let block = crate::xml_scope::edited_fragment(xml, known.node.range(), edits).ok()?;
+    let entry = crate::pic::parse_pic_anchor_entry(&block)?;
+    shows(&entry, PicLook::of(pic), || photo.0).then_some(block)
 }
 
 /// 替换原图片锚点块里的 `*:embed="..."`（或 `embed="..."`），其余属性/样式原样保留。
@@ -846,6 +947,20 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         let boxes: Vec<_> = sheet.pictures.iter().map(|pic| boxed(pic, sheet)).collect();
         let places: Vec<_> =
             sheet.pictures.iter().zip(&boxes).map(|(pic, boxed)| Place::of(pic, boxed)).collect();
+        // 两张图片可以共用同一份媒体，交换位置时链接和说明仍属于各自的对象。
+        // 先在新旧两边各数一次，避免先处理的副本占用原图的锚点。
+        let mut named = std::collections::HashMap::new();
+        for pic in &sheet.pictures {
+            if !pic.name.is_empty() {
+                named.entry(pic.name.as_str()).or_insert((0usize, 0usize)).0 += 1;
+            }
+        }
+        for known in &existing_pics {
+            if let Some(counts) = named.get_mut(known.entry.name.as_str()) {
+                counts.1 += 1;
+            }
+        }
+        let unique = |name: &str| named.get(name) == Some(&(1, 1));
         let slots: Vec<_> = existing_pics.iter().map(|p| p.node.range()).collect();
         let mut matched = Vec::with_capacity(slots.len());
         // 每个可重绑的独立图片只消费一次关系引用。保留 MC、填充和矢量原图等额外引用，
@@ -929,8 +1044,13 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                     }
                 })
             };
+            let identified = unique(&pic.name);
+            let candidate = |known: &ExistingAnchor<'_, '_>| {
+                known.part == media
+                    && (known.entry.name == pic.name || (!identified && !unique(&known.entry.name)))
+            };
             let same_look =
-                |known: &ExistingAnchor<'_, '_>| known.part == media && shows(&known.entry, PicLook::of(pic), orientation);
+                |known: &ExistingAnchor<'_, '_>| candidate(known) && shows(&known.entry, PicLook::of(pic), orientation);
             let mut source = existing_pics
                 .iter()
                 .position(|known| known.place.same(place) && same_look(known))
@@ -938,12 +1058,48 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
             // Leave the anchors of pictures that did not move to those pictures.
             if source.is_none()
                 && let Some(pos) = existing_pics.iter().position(|known| {
-                    same_look(known) && !places.iter().any(|other| other.same(known.place))
+                    same_look(known) && (identified || !places.iter().any(|other| other.same(known.place)))
                 })
             {
                 let known = &existing_pics[pos];
                 source = moved_pic_anchor(&existing, known.node, known.place, place)?
                     .map(|block| (pos, block));
+            }
+            let photo = || {
+                let cols = crate::pic::visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None);
+                let rows = crate::pic::visible_axis_cow(
+                    &sheet.rows,
+                    &sheet.hidden_rows,
+                    Some(&sheet.hidden_rows_user),
+                );
+                (orientation(), boxed.bounds_px(&cols, &rows))
+            };
+            // The picture itself changed. Fall back to position only for ambiguous names.
+            if source.is_none() {
+                let others = || {
+                    sheet.pictures.iter().zip(&places).filter(|(other, _)| !std::ptr::eq(*other, pic))
+                };
+                let shown_by = |known: &ExistingAnchor<'_, '_>, other: &crate::pic::Picture| {
+                    other.part == known.part && shows(&known.entry, PicLook::of(other), orientation)
+                };
+                let stayed = |known: &ExistingAnchor<'_, '_>| {
+                    known.place.same(place)
+                        && !others().any(|(other, at)| at.same(known.place) && shown_by(known, other))
+                };
+                let named = |known: &ExistingAnchor<'_, '_>| {
+                    known.entry.name == pic.name
+                        && !others().any(|(other, at)| {
+                            (other.part == known.part && at.same(known.place))
+                                || (other.name == known.entry.name && shown_by(known, other))
+                        })
+                };
+                let find = |fits: &dyn Fn(&ExistingAnchor<'_, '_>) -> bool| {
+                    existing_pics.iter().position(|known| candidate(known) && (identified || fits(known)))
+                };
+                source = find(&stayed).or_else(|| find(&named)).and_then(|pos| {
+                    restyled_pic_anchor(&existing, &existing_pics[pos], boxed, place, photo())
+                        .map(|block| (pos, block))
+                });
             }
             if let Some((pos, block)) = source {
                 let slot = existing_pics.remove(pos).node.range();
@@ -960,18 +1116,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
                     })
                     .filter(|block| dropped_anchor_fits(&existing, block, &hyperlinks, &rid_i));
                 anchors.push_str(&restored.unwrap_or_else(|| {
-                    let orientation = orientation();
-                    let turned = orientation != 1 || pic.lies_across();
-                    let photo = turned.then(|| {
-                        let cols = crate::pic::visible_axis_cow(&sheet.cols, &sheet.hidden_cols, None);
-                        let rows = crate::pic::visible_axis_cow(
-                            &sheet.rows,
-                            &sheet.hidden_rows,
-                            Some(&sheet.hidden_rows_user),
-                        );
-                        (orientation, boxed.bounds_px(&cols, &rows))
-                    });
-                    pic_anchor_xml(boxed, &rid_i, id, photo)
+                    let turned = orientation() != 1 || pic.lies_across();
+                    pic_anchor_xml(boxed, &rid_i, id, turned.then(photo))
                 }));
             }
         }
@@ -1033,6 +1179,9 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

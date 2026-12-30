@@ -247,11 +247,27 @@ pub fn format_external_ref(path: &Path, sheet: &str, range: &str) -> String {
     format!("'{inner}'!{range}")
 }
 
-/// 对任意来源工作表集合规划合并计算输出（不直接修改目标工作簿，支持跨工作簿来源）。
+/// 兼容固定表头模板：无论是否提供标签，数值区均从左上角的下一行、下一列开始。
+/// 以选中单元格作为实际输出起点的命令请使用 [`plan_consolidate_at`]。
+pub fn plan_consolidate_sheets(
+    at: (u32, u32),
+    sources: &[SheetSource<'_>],
+    f: ConsFn,
+    row_labels: bool,
+    col_labels: bool,
+) -> Result<ConsPlan, String> {
+    let origin = (
+        at.0.saturating_add(u32::from(!row_labels)),
+        at.1.saturating_add(u32::from(!col_labels)),
+    );
+    plan_consolidate_at(origin, sources, f, row_labels, col_labels)
+}
+
+/// 从指定起点规划合并计算。只有选中的标签才占行列，支持本簿和只读外部来源。
 ///
 /// 采用单层跨源稀疏在线统计表（`HashMap<u64, ConsAcc>`）配合稀疏矩形迭代器 `iter_rect_views`，
 /// 彻底消除三维 `Vec<Vec<Vec<f64>>>` 槽位与逐格堆分配。
-pub fn plan_consolidate_sheets(
+pub fn plan_consolidate_at(
     at: (u32, u32),
     sources: &[SheetSource<'_>],
     f: ConsFn,
@@ -365,8 +381,10 @@ pub fn plan_consolidate_sheets(
         return Err("合并计算结果矩阵超过 50 万单元格上限".into());
     }
     let (ar, ac) = at;
-    if u64::from(ar) + total_rows as u64 >= u64::from(crate::sync::MAX_ROWS)
-        || u64::from(ac) + total_cols as u64 >= u64::from(crate::sync::MAX_COLS)
+    // 只有勾选的标签才占一行或一列。
+    let (label_rows, label_cols) = (u32::from(row_labels), u32::from(col_labels));
+    if u64::from(ar) + u64::from(label_rows) + total_rows as u64 > u64::from(crate::sync::MAX_ROWS)
+        || u64::from(ac) + u64::from(label_cols) + total_cols as u64 > u64::from(crate::sync::MAX_COLS)
     {
         return Err("合并计算结果超出工作表边界".into());
     }
@@ -376,20 +394,23 @@ pub fn plan_consolidate_sheets(
     // - `row_labels`: 首行作为列标签
     // - `col_labels`: 最左列作为行标签
     let est_writes = total_rows * total_cols
-        + if row_labels { 1 + total_cols } else { 0 }
+        + if row_labels { total_cols } else { 0 }
+        + if row_labels && col_labels { 1 } else { 0 }
         + if col_labels { total_rows } else { 0 };
     let mut writes: Vec<((u32, u32), Cell)> = Vec::with_capacity(est_writes);
-    if row_labels {
+    if row_labels && col_labels {
         writes.push((
             (ar, ac),
             Cell {
-                value: Value::Text(if col_labels { "汇总" } else { "" }.into()),
+                value: Value::Text("汇总".into()),
                 formula: None,
             },
         ));
+    }
+    if row_labels {
         for (j, c) in cols.iter().enumerate() {
             writes.push((
-                (ar, ac + 1 + j as u32),
+                (ar, ac + label_cols + j as u32),
                 Cell {
                     value: Value::Text(c.clone().into()),
                     formula: None,
@@ -398,7 +419,7 @@ pub fn plan_consolidate_sheets(
         }
     }
     for i in 0..total_rows {
-        let rr = ar + 1 + i as u32;
+        let rr = ar + label_rows + i as u32;
         if col_labels {
             writes.push((
                 (rr, ac),
@@ -414,7 +435,7 @@ pub fn plan_consolidate_sheets(
                 .get(&(row_prefix | (j as u64)))
                 .map_or(0.0, |acc| acc.finish(f));
             writes.push((
-                (rr, ac + 1 + j as u32),
+                (rr, ac + label_cols + j as u32),
                 Cell {
                     value: Value::Number(v),
                     formula: None,
@@ -474,7 +495,7 @@ pub fn apply_plan(wb: &mut Workbook, target_sheet: usize, plan: ConsPlan) -> Con
     plan.report
 }
 
-/// 把任意来源工作表（支持外部工作簿只读来源）汇总到 `target_sheet` 的 `at` 位置。
+/// 把任意来源工作表（支持外部工作簿只读来源）汇总到 `target_sheet` 以 `at` 为左上角的固定表头模板。
 pub fn consolidate_sheets(
     wb: &mut Workbook,
     target_sheet: usize,
@@ -492,7 +513,7 @@ pub fn consolidate_sheets(
     Ok(apply_plan(wb, target_sheet, plan))
 }
 
-/// 把当前工作簿内的 `sources` 汇总到 `target_sheet` 的 `at` 位置。
+/// 把当前工作簿内的 `sources` 汇总到 `target_sheet` 以 `at` 为左上角的固定表头模板。
 pub fn consolidate(
     wb: &mut Workbook,
     target_sheet: usize,
@@ -520,6 +541,9 @@ pub fn consolidate(
     validate_target_sheet(target, &plan)?;
     Ok(apply_plan(wb, target_sheet, plan))
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

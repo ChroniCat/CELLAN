@@ -477,7 +477,7 @@ impl SheetApp {
         }
         if call.name == "manage_sheet" {
             let args = &call.arguments;
-            let name = args["name"].as_str().unwrap_or("").trim();
+            let name = args["name"].as_str().unwrap_or("");
             if !self.ai_call_requires_confirmation_in_mode(call, mode) {
                 return Ok(None);
             }

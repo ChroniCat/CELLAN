@@ -409,15 +409,9 @@ impl WorkbookBridge {
                 let table = self
                     .business_source(item.source, true, snapshot, report.is_some())
                     .map_err(|e| source_error(n, e))?;
-                if file.is_none()
-                    && let Some(path) = self.working_wb.path.as_deref()
-                {
+                if file.is_none() {
                     // The active document can itself be mounted under a virtual alias.
-                    file = Some(Handle::from_path(path).map_err(|_| {
-                        HostResponse::value_error(
-                            "当前工作簿文件身份无法核实，请确认来源文件仍可读取",
-                        )
-                    })?);
+                    file = self.workbook_handle()?;
                 }
                 let (sheet, row, col, height, width) = table.bounds();
                 let region = Region {

@@ -862,8 +862,8 @@ impl ImageTablePanel {
         }
         match outcome {
             Ok(table) => {
-                if !table.title.trim().is_empty() {
-                    self.sheet_name = table.title.trim().chars().take(31).collect();
+                if let Some((name, _)) = sheetcore::sheet_manage::sanitize_sheet_name(&table.title) {
+                    self.sheet_name = name;
                 }
                 self.table = Some(table);
                 self.error.clear();

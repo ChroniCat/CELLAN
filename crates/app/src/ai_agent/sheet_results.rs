@@ -1,4 +1,5 @@
 use super::{cell_name, formula, json, range_label, FValue, JsonValue, SheetApp, Value};
+use crate::ai_runtime::sheet_ref;
 use eframe::egui;
 use sheetcore::Workbook;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1410,13 +1411,9 @@ impl PreparedSearchQuery {
 
 impl WorkbookToolView<'_> {
     pub(super) fn resolve_sheet_index(&self, name: Option<&str>) -> Option<usize> {
-        match name.map(str::trim).filter(|s| !s.is_empty()) {
+        match sheet_ref::given(name) {
             None => Some(self.sheet_idx),
-            Some(n) => self
-                .wb
-                .sheets
-                .iter()
-                .position(|s| s.name.eq_ignore_ascii_case(n)),
+            Some(n) => sheet_ref::find(self.wb.sheets.iter().map(|s| s.name.as_str()), n),
         }
     }
 
