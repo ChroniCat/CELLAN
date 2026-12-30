@@ -8103,6 +8103,15 @@ fn rewrite_formula_through_pending(
 /// compacted baseline cells to preserve zero-overlay joins.
 pub const COMPACTED_BASELINE_SITE: u32 = u32::MAX;
 
+/// A member folds its own log independently of the host. Only the host may raise the room's
+/// timestamp floor. Retain the actual winner for each folded edit on a member, using the last
+/// snapshot stamp for cells which have not been edited since joining.
+#[derive(Clone, Debug)]
+struct GuestStamps {
+    seed: (u64, u32),
+    edits: BTreeMap<(usize, u32, u32), (u64, u32)>,
+}
+
 /// 宿主开房时的零拷贝 CoW 基准工作簿快照（基于 `Sheet::search_snapshot` 列块共享）
 #[derive(Clone, Debug)]
 pub struct BaselineBook {
@@ -8122,6 +8131,7 @@ pub struct BaselineBook {
     pub biff8: bool,
     /// Last authors of cells whose edits a save folded into this baseline.
     writers: Arc<CellWriters>,
+    guest_stamps: Option<Arc<GuestStamps>>,
     /// Deferred structural ops (inverse-mapped on reads; materialized in one fused pass on demand).
     pending_structural: Vec<PendingBaselineOp>,
 }
@@ -8145,6 +8155,7 @@ impl BaselineBook {
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
             writers: Default::default(),
+            guest_stamps: None,
             pending_structural: Vec::new(),
         }
     }
@@ -8161,6 +8172,7 @@ impl BaselineBook {
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
             writers: Default::default(),
+            guest_stamps: None,
             pending_structural: Vec::new(),
         }
     }
@@ -8182,15 +8194,36 @@ impl BaselineBook {
     }
 
     fn move_writers(&mut self, sheet: usize, map: impl Fn(u32, u32) -> Option<(u32, u32)>) {
+        if let Some(stamps) = &mut self.guest_stamps {
+            let edits = &mut Arc::make_mut(stamps).edits;
+            let moved: Vec<_> = edits
+                .extract_if((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX), |_, _| true)
+                .filter_map(|((s, r, c), stamp)| map(r, c).map(|(r, c)| ((s, r, c), stamp)))
+                .collect();
+            edits.extend(moved);
+        }
         if !self.writers.is_empty() {
             Arc::make_mut(&mut self.writers).map(sheet, map);
         }
     }
 
     fn move_writer_sheets(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        if let Some(stamps) = &mut self.guest_stamps {
+            let edits = &mut Arc::make_mut(stamps).edits;
+            *edits = std::mem::take(edits)
+                .into_iter()
+                .filter_map(|((s, r, c), stamp)| Some(((map(s)?, r, c), stamp)))
+                .collect();
+        }
         if !self.writers.is_empty() {
             Arc::make_mut(&mut self.writers).map_sheets(map);
         }
+    }
+
+    fn stamp(&self, key: (usize, u32, u32)) -> (u64, u32) {
+        self.guest_stamps.as_ref().map_or((self.base_ts, self.site), |stamps| {
+            stamps.edits.get(&key).copied().unwrap_or(stamps.seed)
+        })
     }
 
     /// Returns `true` if `op` beats this baseline under LWW semantics (single source of truth
@@ -8208,7 +8241,7 @@ impl BaselineBook {
     #[inline]
     pub fn op_beats_baseline_with_removed(&self, op: &Op, removed_from_baseline: bool) -> bool {
         if !removed_from_baseline
-            && (op.ts, op.site) <= (self.base_ts, self.site)
+            && (op.ts, op.site) <= self.stamp((op.sheet, op.row, op.col))
             && self.has_cell(op.sheet, op.row, op.col)
         {
             return false;
@@ -8458,14 +8491,15 @@ impl BaselineBook {
 
     pub fn cell_op(&self, sheet: usize, row: u32, col: u32) -> Option<Op> {
         let (value, formula) = self.cell_value_wire(sheet, row, col)?;
+        let (ts, site) = self.stamp((sheet, row, col));
         Some(Op {
             sheet,
             row,
             col,
             value,
             formula,
-            ts: self.base_ts,
-            site: self.site,
+            ts,
+            site,
         })
     }
 
@@ -9113,8 +9147,16 @@ impl BaselineBook {
         copy.renew_identity();
         self.sheets.insert(to, copy);
         self.move_writer_sheets(|s| Some(if s >= to { s + 1 } else { s }));
+        let source = if from >= to { from + 1 } else { from };
+        if let Some(stamps) = &mut self.guest_stamps {
+            let edits = &mut Arc::make_mut(stamps).edits;
+            let copied: Vec<_> = edits
+                .range((source, 0, 0)..=(source, u32::MAX, u32::MAX))
+                .map(|(&(_, r, c), &stamp)| ((to, r, c), stamp))
+                .collect();
+            edits.extend(copied);
+        }
         if !self.writers.is_empty() {
-            let source = if from >= to { from + 1 } else { from };
             Arc::make_mut(&mut self.writers).copy_sheet(source, to);
         }
     }
@@ -9652,6 +9694,29 @@ impl CellOps {
     #[inline]
     pub fn overlay_len(&self) -> usize {
         self.overlay.len()
+    }
+
+    /// Collapse a member's saved edits without advancing the time on unrelated cells.
+    pub fn compact_guest_overlay(&mut self, mut baseline: BaselineBook, cutoff_clock: u64) -> usize {
+        let seed = self.baseline.as_ref().map_or((1, COMPACTED_BASELINE_SITE), |b| (b.base_ts, b.site));
+        let mut stamps = self.baseline.as_mut().and_then(|b| b.guest_stamps.take())
+            .unwrap_or_else(|| Arc::new(GuestStamps { seed, edits: BTreeMap::new() }));
+        let edits = &mut Arc::make_mut(&mut stamps).edits;
+        for key in &self.removed_baseline {
+            edits.remove(key);
+        }
+        for (&key, op) in &self.overlay {
+            if op.ts <= cutoff_clock {
+                if op.value == ValueWire::Empty && op.formula.is_none() {
+                    // The overlay retains the deletion itself.
+                    edits.remove(&key);
+                } else {
+                    edits.insert(key, (op.ts, op.site));
+                }
+            }
+        }
+        baseline.guest_stamps = Some(stamps);
+        self.compact_overlay_into_baseline(baseline, cutoff_clock)
     }
 
     /// Rebase saved overlay entries into a fresh CoW `BaselineBook` when the in-memory overlay
@@ -10741,6 +10806,7 @@ impl Peer {
             base.for_each_sheet_cell_try(si, |row, col, cell| {
                 let key = (si, row, col);
                 if !self.cells.removed_baseline.contains(&key) {
+                    let (ts, site) = base.stamp(key);
                     merged.insert(
                         key,
                         Op {
@@ -10749,8 +10815,8 @@ impl Peer {
                             col,
                             value: ValueWire::from(&cell.value),
                             formula: cell.formula.clone(),
-                            ts: base.base_ts,
-                            site: base.site,
+                            ts,
+                            site,
                         },
                     );
                 }

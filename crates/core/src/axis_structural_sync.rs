@@ -4449,6 +4449,28 @@ impl AxisStructuralPatch {
         self.matches(wb, forward)
     }
 
+    /// A redone insertion fills the new rows from the table as it is now, while later joiners and
+    /// the next undo go by this record. Both have to describe the same cells.
+    pub fn check_redo(&self, wb: &Workbook) -> Result<(), String> {
+        if !matches!(self.op, Structural::InsertRows { .. }) {
+            return Ok(());
+        }
+        // With explicit borders the record itself carries every style of the new rows.
+        let styles = self.inserted_borders.is_none();
+        fn fills(p: &AxisStructuralPatch, styles: bool) -> impl Iterator<Item = (u32, u32, &ShiftValue, Option<&(CellStyle, StyleExtras)>)> {
+            p.forward_cells.iter().filter(move |c| styles || c.changes_input).map(move |c| {
+                let style = c.style_idx.filter(|_| styles);
+                (c.row, c.col, &c.value, style.and_then(|i| p.style_palette.get(i as usize)))
+            })
+        }
+        let now = Self::prepare(wb, self.sheet, self.op.clone())?;
+        if fills(self, styles).eq(fills(&now, styles)) {
+            Ok(())
+        } else {
+            Err("表格中供新行填充的公式或格式已更改，未重做插入行。可以重新插入，或改回后再重做".into())
+        }
+    }
+
     pub fn canonical_forward(&self, wb: &Workbook) -> Option<Self> {
         if !self.matches(wb, true) {
             return None;
@@ -4469,7 +4491,20 @@ impl AxisStructuralPatch {
             return false;
         }
         let eff = self.effective_structural(forward);
+        // Rows that come back pick up today's table formulas on the way in. The record lists every
+        // deleted cell that had content, so none of those may remain.
+        let refilled = match eff {
+            Structural::InsertRows { at, n } if !forward => {
+                wb.sheets[self.sheet].capture_table_row_fills_direct(at, n)
+            }
+            _ => Vec::new(),
+        };
         crate::structural::apply_structural_wb(wb, self.sheet, &eff);
+        for fill in refilled {
+            let sh = &mut wb.sheets[self.sheet];
+            sh.remove(fill.row, fill.col);
+            sh.set_explicit_style(fill.row, fill.col, None);
+        }
         if forward && let Some(borders) = &self.inserted_borders {
             let ids: Vec<_> = self
                 .style_palette

@@ -245,6 +245,26 @@ pub fn plan_internal_refresh(
         old: (link.rows, link.cols),
         widths: RowWidths(vec![(rows, cols)]),
     };
+    // On one sheet the result must stay clear of what it reads, or each refresh reads its own
+    // earlier output.
+    if src.name == before.name
+        && let Some((_, hit)) = plan.writes().find(|&(_, (r1, c1, r2, c2))| {
+            r1 <= rect.2 && c1 <= rect.3 && rect.0 <= r2 && rect.1 <= c2
+        })
+    {
+        let area = |(r1, c1, r2, c2): Rect| {
+            if (r1, c1) == (r2, c2) {
+                cell_name(r1, c1)
+            } else {
+                format!("{}:{}", cell_name(r1, c1), cell_name(r2, c2))
+            }
+        };
+        return Err(format!(
+            "取数结果会写到 {}，与读取区域 {} 重叠，原数据未改动。请把起始位置改到读取区域之外",
+            area(hit),
+            area(*rect)
+        ));
+    }
     // A new, explicitly placed link and the old/new intersection retain existing semantics.
     if link.rows == 0 || link.cols == 0 || (rows, cols) == plan.old {
         return Ok(plan);

@@ -553,6 +553,13 @@ impl MoveReferences {
         self.cached_paste.is_some()
     }
 
+    /// Image redo can transport pasted rules, but not references rewritten by a cut.
+    pub(super) fn can_replay_in_image_paste(&self) -> bool {
+        self.names.is_empty() && self.cut_rich.is_empty() && self.cut_vm.is_empty()
+            && self.table.is_none() && self.table_calc_cols.is_empty()
+            && self.charts.is_empty() && self.textboxes.is_empty()
+    }
+
     pub(super) fn pasted_result_rects(
         &self,
     ) -> impl Iterator<Item = (usize, crate::transfer::Rect)> + '_ {
