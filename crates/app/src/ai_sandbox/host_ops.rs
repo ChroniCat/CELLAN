@@ -5489,3 +5489,6 @@ mod m5p2a_r;
 
 #[cfg(test)]
 mod m5p2d_edits_912;
+
+#[cfg(test)]
+mod m5p2d_bigint;
