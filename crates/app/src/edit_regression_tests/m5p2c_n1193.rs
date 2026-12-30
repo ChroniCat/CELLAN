@@ -127,4 +127,18 @@ fn m5p2c_1193_data_tips_render_and_route_distinct_prefixes() {
     }
     run_keys(&mut a, &ctx, vec![key_event(egui::Key::F, false)]);
     assert!(a.wb.sheet(0).filter.is_some());
+    // Every enabled keyboard shortcut on a standard ribbon tab needs a unique prefix.
+    for i in 1..=8 {
+        a.chrome.ribbon_tab = i;
+        a.chrome.keytip_tab = Some(i);
+        let choices = a.keytip_actions();
+        for (tip, _) in &choices {
+            assert!(
+                !choices
+                    .iter()
+                    .any(|(other, _)| other != tip && tip.starts_with(other)),
+                "ambiguous keytip {tip} on tab {i}"
+            );
+        }
+    }
 }

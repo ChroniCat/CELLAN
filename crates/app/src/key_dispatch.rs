@@ -617,7 +617,7 @@ pub(crate) fn collect_ribbon_keytip_candidates(tab: &ribbon::Tab) -> Vec<(String
                     }
                 }
                 ribbon::Node::Menu(m) => {
-                    if let Some(k) = &m.ctl.keytip {
+                    if m.ctl.enabled && let Some(k) = &m.ctl.keytip {
                         if !m.ctl.action().is_empty() {
                             out.push((k.clone(), m.ctl.action().to_string(), m.ctl.id.clone()));
                         }
@@ -651,7 +651,7 @@ where
             continue;
         }
         // 边框拆分按钮的 keytip B 对应菜单里的“所有框线”，而不是主按钮的下框线
-        let action = if k == "B" && action == "BorderBottom" {
+        let action = if k == "B" && matches!(action.as_str(), "BorderBottom" | "BordersDefault") {
             "BordersAll".to_string()
         } else {
             action
@@ -778,7 +778,7 @@ pub(crate) fn filter_keytip_repeats(
     });
 }
 
-/// 读取 KeyTips 第一阶段的页签字母映射（F=0 文件后台，H=1..W=7 功能区页签）。
+/// 读取 KeyTips 第一阶段的页签字母映射（F=0 文件后台，H=1..Y=8 功能区页签）。
 pub(crate) fn keytip_tab_choice(snap: &KeyFrameSnapshot) -> Option<usize> {
     let m = snap.modifiers;
     if m.alt || KeyFrameSnapshot::has_ctrl(m) || m.shift {
@@ -793,6 +793,7 @@ pub(crate) fn keytip_tab_choice(snap: &KeyFrameSnapshot) -> Option<usize> {
         (Key::A, 5),
         (Key::R, 6),
         (Key::W, 7),
+        (Key::Y, 8),
     ] {
         if snap.key_pressed(k) {
             return Some(idx);
@@ -819,7 +820,7 @@ pub(crate) enum KeyTipsOutcome {
     Consumed,
     /// 第一阶段按 F 进入「文件」后台视图。
     OpenBackstage,
-    /// 第一阶段选中功能区页签（1..=7）并进入命令级 KeyTips。
+    /// 第一阶段选中功能区页签（1..=8）并进入命令级 KeyTips。
     SelectTab(usize),
     /// 第二阶段命中完整序列，执行对应 Ribbon onAction 并立即返回。
     TriggerRibbonAction(String),

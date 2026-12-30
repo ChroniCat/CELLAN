@@ -1505,7 +1505,7 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
         let compact_w = g.compact_w;
         let compact_fits = known.is_some() && !favor_analysis
             && compact_w + 18.0 + reserve <= avail - used
-            && g.id != "GroupStyles" // 样式组默认已是一列菜单，不能再压成图标。
+            && g.id != "GroupStyles" && g.id != "GroupPivotStyles" // 样式组默认已是一列菜单，不能再压成图标。
             && compact_w + 12.0 < w
             && !g.compact_needs_text;
         if panel_log {
@@ -1554,6 +1554,11 @@ fn command_groups(app: &mut SheetApp, ui: &mut egui::Ui) {
             let mut draw_folded = |ui: &mut egui::Ui, group: &Group| {
                 if group.id == "GroupStyles" {
                     group_compact(app, ui, rc, group);
+                } else if group.id == "GroupPivotStyles" {
+                    if let Some(command) = draw_folded_pivot_styles(ui, &active_style_name(app)) {
+                        ui.memory_mut(|m| m.close_popup());
+                        app.ribbon_action(&command, ui.ctx());
+                    }
                 } else {
                     nodes(app, ui, rc, &group.children);
                 }
@@ -1647,7 +1652,14 @@ fn group(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, g: &Grou
     let before = if dbg { ui.min_rect() } else { Rect::NOTHING };
     let g_label = crate::i18n::tr_ribbon_label(&g.id, &g.label, false);
     if g.id == "GroupPivotStyles" {
-        ui_kit::group(ui, g_label, |ui| draw_pivot_style_gallery_group(app, ui));
+        let current = active_style_name(app);
+        let mut command = None;
+        ui_kit::group(ui, g_label, |ui| {
+            command = draw_pivot_style_gallery_group(ui, &current);
+        });
+        if let Some(command) = command {
+            app.ribbon_action(&command, ui.ctx());
+        }
     } else if g.id == "GroupStyles" {
         group_compact(app, ui, rc, g);
     } else {
@@ -1735,21 +1747,74 @@ fn draw_pivot_style_swatch(
     } else {
         format!("{label} ({ooxml_name})")
     };
+    ui_kit::a11y_name(&resp, &hover_txt, true, Some(active));
     resp.on_hover_text(hover_txt)
 }
 
-fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
+fn active_style_name(app: &SheetApp) -> String {
+    app.active_pivot()
+        .map(|p| {
+            p.options.style_name.clone()
+                .unwrap_or_else(|| p.options.style_theme.ooxml_name().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn pivot_picker_rows(ui: &mut egui::Ui, cur_name: &str) -> Option<String> {
     use sheetcore::pivot_engine::PIVOT_STYLE_GALLERY;
-    let cur_name = app
-        .active_pivot()
-        .and_then(|p| p.options.style_name.clone())
-        .unwrap_or_else(|| {
-            app.active_pivot()
-                .map(|p| p.options.style_theme.ooxml_name().to_string())
-                .unwrap_or_default()
+    let mut command = None;
+    let pal = crate::theme::palette();
+    let cats = [
+        (0u8, crate::i18n::pick("浅色（Light）", "Light")),
+        (1u8, crate::i18n::pick("中等深浅（Medium）", "Medium")),
+        (2u8, crate::i18n::pick("深色（Dark）", "Dark")),
+    ];
+    for (cat_id, cat_title) in cats {
+        ui.label(
+            egui::RichText::new(cat_title)
+                .font(ui_kit::medium_in(ui.ctx(), 12.0))
+                .color(pal.text_weak),
+        );
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for preset in PIVOT_STYLE_GALLERY.iter().filter(|p| p.group == cat_id) {
+                let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
+                if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, Vec2::new(44.0, 34.0)).clicked() {
+                    command = Some(format!("PivotApplyStyle:{}", preset.ooxml_name));
+                }
+            }
         });
-    let mut picked: Option<String> = None;
-    let mut clear_style = false;
+        ui.add_space(6.0);
+    }
+    ui.separator();
+    if ui_kit::secondary_button(
+        ui,
+        crate::i18n::pick("清除样式（无底纹极简线）", "Clear Style (Minimal)"),
+    )
+    .clicked()
+    {
+        command = Some("PivotClearStyle".to_owned());
+    }
+    command
+}
+
+fn draw_folded_pivot_styles(ui: &mut egui::Ui, current: &str) -> Option<String> {
+    let mut command = None;
+    ui.vertical(|ui| {
+        ui.set_width((ui.ctx().screen_rect().width() - 28.0).clamp(90.0, 360.0));
+        egui::ScrollArea::vertical()
+            .id_salt("folded_pivot_styles")
+            .max_height((ui.ctx().screen_rect().height() - 180.0).max(100.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| command = pivot_picker_rows(ui, current));
+    });
+    command
+}
+
+fn draw_pivot_style_gallery_group(ui: &mut egui::Ui, cur_name: &str) -> Option<String> {
+    use sheetcore::pivot_engine::PIVOT_STYLE_GALLERY;
+    let mut command = None;
     let pal = crate::theme::palette();
 
     // 精选 7 套代表性样式内联展示（覆盖浅色 / 中等深浅 / 深色），右侧 `▾` 展开全部 21 套
@@ -1777,7 +1842,7 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                         if let Some(preset) = PIVOT_STYLE_GALLERY.iter().find(|p| p.ooxml_name == name) {
                             let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
                             if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, swatch_sz).clicked() {
-                                picked = Some(preset.ooxml_name.to_string());
+                                command = Some(format!("PivotApplyStyle:{}", preset.ooxml_name));
                             }
                         }
                     }
@@ -1826,40 +1891,8 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
                 .show(ui.ctx(), |ui| {
                     ui_kit::popup_frame(ui.style()).show(ui, |ui| {
                         ui.set_width(pop_w - 12.0);
-                        let cats = [
-                            (0u8, crate::i18n::pick("浅色（Light）", "Light")),
-                            (1u8, crate::i18n::pick("中等深浅（Medium）", "Medium")),
-                            (2u8, crate::i18n::pick("深色（Dark）", "Dark")),
-                        ];
-                        for (cat_id, cat_title) in cats {
-                            ui.label(
-                                egui::RichText::new(cat_title)
-                                    .font(ui_kit::medium_in(ui.ctx(), 12.0))
-                                    .color(pal.text_weak),
-                            );
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for preset in PIVOT_STYLE_GALLERY.iter().filter(|p| p.group == cat_id) {
-                                    let active = cur_name.eq_ignore_ascii_case(preset.ooxml_name);
-                                    if draw_pivot_style_swatch(ui, preset.ooxml_name, preset.label, active, Vec2::new(44.0, 34.0)).clicked() {
-                                        picked = Some(preset.ooxml_name.to_string());
-                                        close_now = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                        }
-                        ui.separator();
-                        if ui_kit::secondary_button(
-                            ui,
-                            crate::i18n::pick("清除样式（无底纹极简线）", "Clear Style (Minimal)"),
-                        )
-                        .clicked()
-                        {
-                            clear_style = true;
-                            close_now = true;
-                        }
+                        command = pivot_picker_rows(ui, cur_name);
+                        close_now = command.is_some();
                     });
                 });
             if close_now || ui_kit::should_dismiss_popup(ui.ctx(), pass_id, &[btn_r, area.response.rect]) {
@@ -1871,11 +1904,7 @@ fn draw_pivot_style_gallery_group(app: &mut SheetApp, ui: &mut egui::Ui) {
         }
     });
 
-    if let Some(name) = picked {
-        app.ribbon_action(&format!("PivotApplyStyle:{name}"), ui.ctx());
-    } else if clear_style {
-        app.ribbon_action("PivotClearStyle", ui.ctx());
-    }
+    command
 }
 
 fn nodes(app: &mut SheetApp, ui: &mut egui::Ui, rc: RibbonFrameCtx<'_>, list: &[Node]) {
@@ -2051,9 +2080,21 @@ fn style_menu_popup(ctx: &egui::Context, node: &Node, pos: egui::Pos2) -> Option
 }
 
 // “表格样式”的菜单和“插入表格”子命令共用操作名，按键只展开顶层菜单。
-pub(crate) fn style_keytip_popup(ctx: &egui::Context, tab: &super::Tab, action: &str) -> Option<Popup> {
-    let group = tab.groups.iter().find(|g| g.id == "GroupStyles")?;
-    let node = group.children.iter().find(|n| style_menu_ctl(n).is_some_and(|c| c.action() == action))?;
+pub(crate) fn keytip_popup(ctx: &egui::Context, tab: &super::Tab, action: &str) -> Option<Popup> {
+    fn find<'a>(nodes: &'a [Node], action: &str) -> Option<&'a Node> {
+        nodes.iter().find_map(|node| match node {
+            Node::Box { children, .. } => find(children, action),
+            Node::Menu(menu) if menu.ctl.enabled && menu.ctl.keytip.is_some() && menu.ctl.action() == action => Some(node),
+            _ => None,
+        })
+    }
+    let node = tab.groups.iter().find_map(|group| {
+        if group.id == "GroupStyles" {
+            group.children.iter().find(|n| style_menu_ctl(n).is_some_and(|c| c.action() == action))
+        } else {
+            find(&group.children, action)
+        }
+    })?;
     let anchor = egui::Id::new(("style_keytip", action));
     let pos = ctx.data(|d| d.get_temp::<egui::Pos2>(anchor))
         .unwrap_or_else(|| ctx.available_rect().left_top());
@@ -2858,6 +2899,7 @@ fn menu_a11y(
         if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
             if let Some(k) = &ctl.keytip {
                 if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("style_keytip", ctl.action())), r.rect.left_bottom()));
                     draw_keytip(ui, k, r.rect);
                 }
             }
@@ -2928,6 +2970,7 @@ fn menu_a11y(
     if app.chrome.keytips && app.chrome.keytip_tab.is_some() && enabled {
         if let Some(k) = &ctl.keytip {
             if app.chrome.keytip_prefix.is_empty() || k.starts_with(&app.chrome.keytip_prefix) {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("style_keytip", ctl.action())), clicked.inner.rect.left_bottom()));
                 draw_keytip(ui, k, clicked.inner.rect);
             }
         }
