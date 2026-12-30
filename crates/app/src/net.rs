@@ -2023,7 +2023,7 @@ fn is_priority_host_cmd(cmd: &Cmd) -> bool {
                     | Msg::PivotSyncRejected { .. }
                     | Msg::SaveRejected { .. }
                     | Msg::AuditModeRejected { .. }
-                    | Msg::RangeUnlockResult { .. }
+                    | Msg::RangeUnlockResult { granted: false, .. }
             )
         )
     )
@@ -2040,7 +2040,7 @@ fn is_peer_priority_control_msg(msg: &Msg) -> bool {
         Msg::LockOk { .. }
             | Msg::LockDeny { .. }
             | Msg::LockRelease { .. }
-            | Msg::RangeUnlockResult { .. }
+            | Msg::RangeUnlockResult { granted: false, .. }
             | Msg::StructuralRejected { .. }
             | Msg::CellShiftRejected { .. }
             | Msg::RoomTxRejected { .. }
@@ -4746,10 +4746,20 @@ impl HostWatermark {
         }
     }
 
+    fn discard_old_metadata(&mut self, through: u64) {
+        self.meta_floor_seq = self.meta_floor_seq.max(through);
+        if !self.merges.is_empty() {
+            self.merges = Default::default();
+        }
+        if !self.sheet_meta.is_empty() {
+            self.sheet_meta = Default::default();
+        }
+    }
+
     fn finalize_structural_barrier(&mut self) -> u64 {
         let seq = self.bump();
         self.log_floor_seq = seq;
-        self.meta_floor_seq = self.meta_floor_seq.max(seq);
+        self.discard_old_metadata(seq);
         self.op_log.clear();
         self.style_log.clear();
         Arc::make_mut(&mut self.checkpoints).clear();
@@ -4805,7 +4815,7 @@ impl HostWatermark {
         }
         let seq = self.bump();
         self.log_floor_seq = seq;
-        self.meta_floor_seq = self.meta_floor_seq.max(seq);
+        self.discard_old_metadata(seq);
         self.op_log.clear();
         self.style_log.clear();
         seq
@@ -4936,20 +4946,6 @@ impl HostWatermark {
         self.cached_axis = None;
         let cloned_rows = self.axis_rows.get(&from).cloned();
         let cloned_cols = self.axis_cols.get(&from).cloned();
-        let cloned_merges: Vec<_> = self
-            .merges
-            .iter()
-            .filter(|(_, msh, ..)| *msh == from)
-            .map(|&(seq, _, r1, c1, r2, c2, on)| (seq, to, r1, c1, r2, c2, on))
-            .collect();
-        let cloned_meta: Vec<_> = self
-            .sheet_meta
-            .iter()
-            .filter(|(_, msh, kind)| {
-                *msh == from && !matches!(kind, sheetcore::sync::SheetMetaKind::SheetTab(_))
-            })
-            .map(|(seq, _, kind)| (*seq, to, kind.clone()))
-            .collect();
         remap_seq_map_sheets_duplicate(&mut self.op_seqs, from, to);
         remap_seq_map_sheets_duplicate(&mut self.style_seqs, from, to);
         for (axis_table, cloned) in [
@@ -4968,24 +4964,9 @@ impl HostWatermark {
                 *Arc::make_mut(axis_table) = next;
             }
         }
-        if !self.merges.is_empty() || !cloned_merges.is_empty() {
-            let merges = Arc::make_mut(&mut self.merges);
-            for (_, msh, ..) in merges.iter_mut() {
-                if *msh >= to {
-                    *msh += 1;
-                }
-            }
-            merges.extend(cloned_merges);
-        }
-        if !self.sheet_meta.is_empty() || !cloned_meta.is_empty() {
-            let meta = Arc::make_mut(&mut self.sheet_meta);
-            for (_, msh, _) in meta.iter_mut() {
-                if *msh >= to {
-                    *msh += 1;
-                }
-            }
-            meta.extend(cloned_meta);
-        }
+        // Sheet duplication invalidates the earlier replay range. Keep the
+        // independent full snapshot and discard its obsolete incremental log.
+        self.discard_old_metadata(self.seq);
         Arc::make_mut(&mut self.checkpoints).clear();
         self.op_log.clear();
         self.style_log.clear();
@@ -5467,6 +5448,7 @@ impl GuestTakeover {
 pub struct Net {
     pub site: u32,
     structure_seen: Mutex<StructureProgress>,
+    guest_display_name: Option<Arc<Mutex<String>>>,
     shift_seq: AtomicU64,
     sheet_names: Arc<Mutex<Vec<String>>>,
     structural_ack: Arc<AtomicBool>,
@@ -5897,6 +5879,68 @@ fn enqueue_shared_audit_sync_tx(slot: AuditSyncTxSlot) -> bool {
     true
 }
 
+fn audit_upgrade_notice(head_seq: u64) -> Msg {
+    Msg::AuditModeRejected {
+        reason: format!("第 {head_seq} 版审计记录超出当前版本的接收上限，请升级 CELLAN 后重新加入。"),
+    }
+}
+
+fn room_audit_message(doc_id: String, head_seq: u64, payload_b64: String, supports_large: bool) -> Msg {
+    let reason = if payload_b64.is_empty() || payload_b64.len() > Msg::host_audit_payload_limit() {
+        format!("第 {head_seq} 版审计记录无法通过协作传输，请在主持人保存后重新打开文件核对。")
+    } else if !supports_large && payload_b64.len() > 1024 * 1024 {
+        return audit_upgrade_notice(head_seq);
+    } else {
+        return Msg::AuditSync {
+            doc_id,
+            head_seq,
+            payload_b64,
+        };
+    };
+    Msg::AuditModeRejected { reason }
+}
+
+// Only large histories need targeted delivery. Keep the existing broadcast queue for
+// ordinary frames, and never send a frame that a previous-generation peer would discard.
+fn deliver_room_audit(
+    cmd: &Sender<Cmd>,
+    roster: Option<&Mutex<RoomRoster>>,
+    doc_id: String,
+    head_seq: u64,
+    payload_b64: String,
+) -> bool {
+    let msg = room_audit_message(doc_id, head_seq, payload_b64, true);
+    if let Msg::AuditSync { payload_b64, .. } = &msg
+        && payload_b64.len() > 1024 * 1024
+        && let Some(roster) = roster
+    {
+        let (current, legacy) = {
+            let guard = lock_unpoison(roster);
+            let mut current = Vec::new();
+            let mut legacy = Vec::new();
+            for (&site, &(conn, ref tx, _)) in &guard.peers {
+                if guard.peer_has_cap(site, conn, |caps| caps.supports_large_audit_sync()) {
+                    current.push(tx.clone());
+                } else {
+                    legacy.push(tx.clone());
+                }
+            }
+            (current, legacy)
+        };
+        if !legacy.is_empty() {
+            let notice = audit_upgrade_notice(head_seq);
+            if cmd
+                .send(Cmd::Deliver(legacy, RoomChange::Message(notice)))
+                .is_err()
+            {
+                return false;
+            }
+        }
+        return current.is_empty() || cmd.send(Cmd::Deliver(current, RoomChange::Message(msg))).is_ok();
+    }
+    serde_json::to_string(&msg).is_ok_and(|line| cmd.send(Cmd::Broadcast(line)).is_ok())
+}
+
 fn run_audit_sync_tx_slot(tx_slot: &AuditSyncTxSlot) {
     let (lock, _) = &*tx_slot.inner;
     let (pending, hook) = {
@@ -5971,12 +6015,6 @@ fn run_audit_sync_tx_slot(tx_slot: &AuditSyncTxSlot) {
             }
         };
         if let Some((doc_id, head_seq, payload_b64)) = encoded {
-            let wire_msg = Msg::AuditSync {
-                doc_id: doc_id.clone(),
-                head_seq,
-                payload_b64: payload_b64.clone(),
-            };
-            let wire_line = serde_json::to_string(&wire_msg).ok();
             {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if g.stopped || !alive.load(Ordering::Acquire) {
@@ -5995,15 +6033,13 @@ fn run_audit_sync_tx_slot(tx_slot: &AuditSyncTxSlot) {
                 if cur.as_ref().is_some_and(|e| e.key() == &key) {
                     *cur = Some(HostAuditSyncEntry::Encoded {
                         key,
-                        doc_id,
+                        doc_id: doc_id.clone(),
                         head_seq,
-                        payload_b64,
+                        payload_b64: payload_b64.clone(),
                     });
                 }
             }
-            if let Some(line) = wire_line
-                && cmd.send(Cmd::Broadcast(line)).is_err()
-            {
+            if !deliver_room_audit(&cmd, roster.as_deref(), doc_id, head_seq, payload_b64) {
                 let mut g_err = lock.lock().unwrap_or_else(|e| e.into_inner());
                 g_err.pending = None;
             }
@@ -10288,6 +10324,7 @@ impl Net {
             let has_app = host.has_app.load(Ordering::Acquire);
             let refs = collect_workbook_media_refs_cached(workbook);
             if let Some(catalog) = &self.host_media_catalog {
+                catalog.release_unused_in_memory(&refs.in_memory);
                 for (&sha, bytes) in &refs.in_memory {
                     catalog.upsert_in_memory(sha, Arc::clone(bytes));
                 }
@@ -10299,6 +10336,7 @@ impl Net {
                     let pending_idx = cell_shift::PendingMediaIndex::new();
                     let pending_bg = Arc::clone(&pending_idx);
                     let catalog_bg = self.host_media_catalog.clone();
+                    let generation = catalog_bg.as_ref().map(|c| c.begin_media_index(refs.disk_picture_parts.clone()));
                     let alive_bg = Arc::clone(&self.alive);
                     let refs_bg = refs;
                     let spawned = std::thread::Builder::new()
@@ -10343,16 +10381,12 @@ impl Net {
                                         sheetcore::sync::MAX_MEDIA_ASSET_BYTES,
                                     ));
                                 }
-                                if let Some(cat) = &catalog_bg {
+                                if alive_bg.load(Ordering::Acquire)
+                                    && let (Some(cat), Some(epoch)) = (&catalog_bg, generation)
+                                {
                                     let entries = build_host_media_entries(&refs_bg, &full_digests);
-                                    cat.replace_whitelist(entries);
-                                    if let Some(k) = source_key {
-                                        let raw = full_digests
-                                            .iter()
-                                            .map(|(p, d)| (p.clone(), (d.byte_len, d.sha256)))
-                                            .collect();
-                                        cat.store_part_digests(k, raw);
-                                    }
+                                    let cache = source_key.map(|k| (k, full_digests.iter().map(|(p,d)| (p.clone(),(d.byte_len,d.sha256))).collect()));
+                                    cat.finish_media_index(epoch, entries, cache);
                                 }
                             }
                             pending_bg.resolve(full_digests);
@@ -10533,6 +10567,7 @@ impl Net {
         };
         let refs = collect_workbook_media_refs_cached(workbook);
         catalog.release_unused_in_memory(&refs.in_memory);
+        catalog.retain_disk_parts(&refs.disk_picture_parts);
         for (sha, bytes) in refs.in_memory {
             catalog.upsert_in_memory(sha, bytes);
         }
@@ -10577,7 +10612,7 @@ impl Net {
     /// Host background helper: single-open index (reusing cached digests when file unchanged),
     /// refresh `HostMediaCatalog` whitelist, and return lightweight Gen 9 `CellShiftOverlay`.
     pub(crate) fn capture_host_media_overlay_with_catalog(
-        catalog: Option<&crate::collab_media::HostMediaCatalog>,
+        catalog: Option<(&crate::collab_media::HostMediaCatalog, (u64, u64))>,
         workbook: &sheetcore::Workbook,
     ) -> CellShiftOverlay {
         let refs = collect_workbook_media_refs_cached(workbook);
@@ -10589,7 +10624,7 @@ impl Net {
         });
         let mut digests: BTreeMap<String, sheetcore::pic::MediaDigest> = source_key
             .as_ref()
-            .and_then(|k| catalog.and_then(|c| c.cached_part_digests_if_fresh(k)))
+            .and_then(|k| catalog.and_then(|(c, _)| c.cached_part_digests_if_fresh(k)))
             .map(|raw| {
                 raw.into_iter()
                     .map(|(p, (byte_len, sha256))| {
@@ -10608,17 +10643,14 @@ impl Net {
             && let Some(mut src) = workbook.open_media_zip_source()
         {
             digests.extend(src.index_parts(&unindexed, sheetcore::sync::MAX_MEDIA_ASSET_BYTES));
-            if let (Some(cat), Some(k)) = (catalog, source_key) {
-                let raw = digests
-                    .iter()
-                    .map(|(p, d)| (p.clone(), (d.byte_len, d.sha256)))
-                    .collect();
-                cat.store_part_digests(k, raw);
-            }
         }
-        if let Some(cat) = catalog {
+        if let Some((cat, revision)) = catalog {
             let entries = build_host_media_entries(&refs, &digests);
-            cat.replace_whitelist(entries);
+            let cache = source_key.map(|key| {
+                let raw = digests.iter().map(|(p, d)| (p.clone(), (d.byte_len, d.sha256))).collect();
+                (key, raw)
+            });
+            cat.publish_snapshot(revision, entries, cache);
         }
         let mut overlay = CellShiftOverlay::capture_deferred_media(workbook, &digests);
         overlay.hydrate_media_manifest(&digests, true);
@@ -11821,9 +11853,12 @@ impl Net {
         let Some(host) = self.shift_host.as_ref() else {
             return;
         };
+        if granted && !sheetcore::sync::valid_range_title(&title) {
+            return;
+        }
         let msg = Msg::RangeUnlockResult {
             sheet,
-            title: Self::truncate_short_text(title),
+            title: if sheetcore::sync::valid_range_title(&title) { title } else { Self::truncate_short_text(title) },
             granted,
             reason: Self::truncate_short_text(reason),
         };
@@ -13443,6 +13478,9 @@ impl Net {
         } else {
             clean_member_name(name, self.site)
         };
+        if let Some(display) = &self.guest_display_name {
+            *lock_unpoison(display) = canonical.clone();
+        }
         if let Some(locks) = &self.host_locks {
             locks.lock().unwrap_or_else(|e| e.into_inner()).rename_site(self.site, &canonical);
         }
@@ -16033,6 +16071,7 @@ fn host_initialized(
                                         .map(|(&s, a)| (s, a.clone()))
                                         .collect();
                                 let audit_sync_snap = lock_unpoison(&audit_sync).clone();
+                                let supports_large_audit = caps.supports_large_audit_sync();
                                 expire_and_broadcast();
                                 let active_locks: Vec<(usize, u32, u32, u32, String)> =
                                     lock_unpoison(&locks)
@@ -16693,11 +16732,9 @@ fn host_initialized(
                                             }
                                         };
                                         if let Some((doc_id, head_seq, payload_b64)) = resolved {
-                                            let sync_msg = Msg::AuditSync {
-                                                doc_id,
-                                                head_seq,
-                                                payload_b64,
-                                            };
+                                            let sync_msg = room_audit_message(
+                                                doc_id, head_seq, payload_b64, supports_large_audit,
+                                            );
                                             if let Ok(line) = serde_json::to_string(&sync_msg) {
                                                 let _ = tx.send(IntroFrame::Line(line));
                                             }
@@ -18735,6 +18772,7 @@ fn host_initialized(
     let net = Net {
         site,
         cmd: cmd_tx,
+        guest_display_name: None,
         host_dispatch: Some(host_dispatch_for_self),
         events: evt_rx,
         frame_tail: Default::default(),
@@ -19596,8 +19634,8 @@ fn join_session_with_preauth_timeout(
                 let mut cur = Some(first);
                 let mut stop_now = false;
                 while let Some(cmd) = cur.take() {
-                    let peek = cmd_rx.try_recv().ok();
-                    let flush_now = peek.is_none()
+                    cur = cmd_rx.try_recv().ok();
+                    let flush_now = cur.is_none()
                         && guest_low_prio_for_writer.0.lock().unwrap_or_else(|e| e.into_inner()).0.is_empty();
                     match cmd {
                         Cmd::Cells(ops) => {
@@ -19967,7 +20005,6 @@ fn join_session_with_preauth_timeout(
                             break;
                         }
                     }
-                    cur = peek;
                 }
                 if stop_now {
                     break;
@@ -20031,12 +20068,13 @@ fn join_session_with_preauth_timeout(
     }
 
     // 监督线程：后台并行连接 → 握手 → 读循环 → 断开 → 退避重连
+    let guest_display_name = Arc::new(Mutex::new(name));
     let guest_conn_nonce = Arc::new(AtomicU64::new(0));
     let guest_conn_nonce_for_net = guest_conn_nonce.clone();
     {
         let sockets = sockets.clone();
         let targets = targets.clone();
-        let name = name.clone();
+        let display_name = guest_display_name.clone();
         let doc = doc.clone();
         let password = password.clone();
         let evt_tx = evt_tx.clone();
@@ -20205,7 +20243,14 @@ fn join_session_with_preauth_timeout(
                         }
                         _ => {}
                     }
-                    if !msg.is_within_limits() {
+                    let valid = if got_welcome && recv_sess.is_some()
+                        && peer_layout_gen >= sheetcore::sync::PROTOCOL_GEN_LARGE_AUDIT_SYNC
+                    {
+                        msg.is_within_authenticated_host_limits()
+                    } else {
+                        msg.is_within_limits()
+                    };
+                    if !valid {
                         continue;
                     }
                     if !got_welcome && !matches!(msg, Msg::ChallengeSalt { .. } | Msg::Challenge { .. }
@@ -20282,7 +20327,7 @@ fn join_session_with_preauth_timeout(
                             attempted_wm_resume = !resume_room.is_empty() && resume_watermark >= 1;
                             let hello = Msg::Hello {
                                 site,
-                                name: name.clone(),
+                                name: lock_unpoison(&display_name).clone(),
                                 doc: doc.clone(),
                                 proof: room_key.proof(nonce),
                                 auth: client_auth.clone(),
@@ -21670,6 +21715,7 @@ fn join_session_with_preauth_timeout(
     Ok(Net {
         site,
         cmd: cmd_tx,
+        guest_display_name: Some(guest_display_name),
         host_dispatch: None,
         events: evt_rx,
         frame_tail: Default::default(),
@@ -32002,3 +32048,6 @@ mod m3x_h_floor {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

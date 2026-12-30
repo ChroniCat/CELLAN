@@ -3062,3 +3062,6 @@ mod m3x_h_pivot {
 mod m4x_11;
 #[cfg(test)]
 mod m5p1_edit_pivot_rooms_tests;
+
+#[cfg(test)]
+mod m5p2d_sync;

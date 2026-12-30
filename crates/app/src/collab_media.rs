@@ -566,8 +566,34 @@ pub(crate) const HOST_UNDO_RETAINED_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum entry count retained by the host-side deleted-picture undo backup cache.
 pub(crate) const HOST_UNDO_RETAINED_MAX_ENTRIES: usize = 64;
 
+/// Different package parts and a new in-memory picture can all refer to the
+/// same bytes. Dropping one must not revoke other live references.
+#[derive(Default)]
+struct HostMediaSources {
+    memory: Option<HostMediaEntry>,
+    parts: HashMap<String, HostMediaEntry>,
+}
+
+impl HostMediaSources {
+    fn insert(&mut self, entry: HostMediaEntry) {
+        match &entry.source {
+            HostMediaSource::InMemory(_) => self.memory = Some(entry),
+            HostMediaSource::PackagePart { part, .. } => {
+                self.parts.insert(part.clone(), entry);
+            }
+        }
+    }
+
+    fn preferred(&self) -> Option<&HostMediaEntry> {
+        self.memory.as_ref().or_else(|| self.parts.values().next())
+    }
+}
+
 struct HostMediaCatalogInner {
-    allowed: HashMap<[u8; 32], HostMediaEntry>,
+    index_generation: u64,
+    live_revision: u64,
+    indexed_parts: std::collections::BTreeSet<String>,
+    allowed: HashMap<[u8; 32], HostMediaSources>,
     lru: BoundedMediaLru,
     /// Retained bytes for recently deleted in-memory pictures (>8 MiB / batch >24 MiB)
     /// so Undo on Host restores bytes locally (even on unsaved books) and re-authorizes
@@ -594,6 +620,9 @@ impl HostMediaCatalog {
         Self {
             inner: Arc::new(Mutex::new(HostMediaCatalogInner {
                 allowed: HashMap::new(),
+                index_generation: 0,
+                live_revision: 0,
+                indexed_parts: Default::default(),
                 lru: BoundedMediaLru::new(max_bytes, max_entries),
                 undo_retained: BoundedMediaLru::new(
                     HOST_UNDO_RETAINED_MAX_BYTES,
@@ -609,23 +638,86 @@ impl HostMediaCatalog {
     /// Any digest no longer referenced by the room is immediately removed from `allowed`.
     pub(crate) fn replace_whitelist(&self, entries: Vec<HostMediaEntry>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.index_generation = g.index_generation.wrapping_add(1);
+        g.indexed_parts.clear();
         g.allowed.clear();
+        Self::install_entries(&mut g, entries);
+    }
+
+    /// Capture before dispatching a full overlay to a worker. A late result may
+    /// still be used for this join, but must not overwrite the room's newer catalog.
+    pub(crate) fn snapshot_revision(&self) -> (u64, u64) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.index_generation, g.live_revision)
+    }
+
+    pub(crate) fn publish_snapshot(
+        &self,
+        revision: (u64, u64),
+        entries: Vec<HostMediaEntry>,
+        cache: Option<(PackageSourceKey, BTreeMap<String, (u64, [u8; 32])>)>,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if (g.index_generation, g.live_revision) != revision {
+            return;
+        }
+        g.index_generation = g.index_generation.wrapping_add(1);
+        g.indexed_parts.clear();
+        g.allowed.clear();
+        Self::install_entries(&mut g, entries);
+        if cache.is_some() {
+            g.part_digest_cache = cache;
+        }
+    }
+
+    pub(crate) fn begin_media_index(&self, parts: std::collections::BTreeSet<String>) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.index_generation = g.index_generation.wrapping_add(1);
+        g.indexed_parts = parts;
+        g.allowed.retain(|_, entry| {
+            entry.parts.clear();
+            entry.memory.is_some()
+        });
+        g.index_generation
+    }
+
+    pub(crate) fn retain_disk_parts(&self, parts: &std::collections::BTreeSet<String>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.live_revision = g.live_revision.wrapping_add(1);
+        g.indexed_parts.retain(|p| parts.contains(p));
+        g.allowed.retain(|_, entry| {
+            entry.parts.retain(|part, _| parts.contains(part));
+            entry.preferred().is_some()
+        });
+    }
+
+    pub(crate) fn finish_media_index(
+        &self,
+        generation: u64,
+        mut entries: Vec<HostMediaEntry>,
+        cache: Option<(PackageSourceKey, BTreeMap<String, (u64, [u8; 32])>)>,
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != g.index_generation {
+            return;
+        }
+        entries.retain(
+            |e| matches!(&e.source, HostMediaSource::PackagePart {part,..} if g.indexed_parts.contains(part)),
+        );
+        Self::install_entries(&mut g, entries);
+        if cache.is_some() {
+            g.part_digest_cache = cache;
+        }
+        g.indexed_parts.clear();
+        g.index_generation = g.index_generation.wrapping_add(1);
+    }
+
+    fn install_entries(g: &mut HostMediaCatalogInner, entries: Vec<HostMediaEntry>) {
         for entry in entries {
             if entry.byte_len == 0 || entry.byte_len > MAX_MEDIA_ASSET_BYTES {
                 continue;
             }
-            // Prefer InMemory > PackagePart when duplicate digests appear.
-            let rank = |s: &HostMediaSource| match s {
-                HostMediaSource::InMemory(_) => 1u8,
-                HostMediaSource::PackagePart { .. } => 0u8,
-            };
-            let replace = g
-                .allowed
-                .get(&entry.sha256)
-                .is_none_or(|existing| rank(&entry.source) > rank(&existing.source));
-            if replace {
-                g.allowed.insert(entry.sha256, entry);
-            }
+            g.allowed.entry(entry.sha256).or_default().insert(entry);
         }
     }
 
@@ -636,22 +728,25 @@ impl HostMediaCatalog {
             return;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.allowed.insert(
+        g.live_revision = g.live_revision.wrapping_add(1);
+        g.allowed.entry(sha256).or_default().insert(HostMediaEntry {
             sha256,
-            HostMediaEntry {
-                sha256,
-                byte_len,
-                source: HostMediaSource::InMemory(Arc::clone(&bytes)),
-            },
-        );
+            byte_len,
+            source: HostMediaSource::InMemory(Arc::clone(&bytes)),
+        });
         g.lru.insert(sha256, bytes);
     }
 
     /// Stop serving, and holding, in-memory assets the workbook no longer shows. Undoing a
     /// deletion registers them again.
     pub(crate) fn release_unused_in_memory(&self, live: &BTreeMap<[u8; 32], Arc<Vec<u8>>>) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).allowed.retain(|sha, entry| {
-            !matches!(entry.source, HostMediaSource::InMemory(_)) || live.contains_key(sha)
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.live_revision = g.live_revision.wrapping_add(1);
+        g.allowed.retain(|sha, entry| {
+            if !live.contains_key(sha) {
+                entry.memory = None;
+            }
+            entry.preferred().is_some()
         });
     }
 
@@ -679,14 +774,12 @@ impl HostMediaCatalog {
             .or_else(|| g.lru.get(sha256))?;
         let byte_len = bytes.len() as u64;
         if byte_len > 0 && byte_len <= MAX_MEDIA_ASSET_BYTES {
-            g.allowed.insert(
-                *sha256,
-                HostMediaEntry {
-                    sha256: *sha256,
-                    byte_len,
-                    source: HostMediaSource::InMemory(Arc::clone(&bytes)),
-                },
-            );
+            g.live_revision = g.live_revision.wrapping_add(1);
+            g.allowed.entry(*sha256).or_default().insert(HostMediaEntry {
+                sha256: *sha256,
+                byte_len,
+                source: HostMediaSource::InMemory(Arc::clone(&bytes)),
+            });
             g.lru.insert(*sha256, Arc::clone(&bytes));
         }
         Some(bytes)
@@ -706,24 +799,12 @@ impl HostMediaCatalog {
             return;
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            g.allowed.get(&sha256).map(|e| &e.source),
-            Some(HostMediaSource::InMemory(_))
-        ) {
-            return;
-        }
-        g.allowed.insert(
+        g.live_revision = g.live_revision.wrapping_add(1);
+        g.allowed.entry(sha256).or_default().insert(HostMediaEntry {
             sha256,
-            HostMediaEntry {
-                sha256,
-                byte_len,
-                source: HostMediaSource::PackagePart {
-                    path,
-                    part,
-                    enc_password,
-                },
-            },
-        );
+            byte_len,
+            source: HostMediaSource::PackagePart { path, part, enc_password },
+        });
     }
 
     /// Strict whitelist lookup for an authenticated peer's `MediaGet` request.
@@ -734,7 +815,7 @@ impl HostMediaCatalog {
         now: Instant,
     ) -> Result<HostMediaEntry, HostMediaLookupError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = g.allowed.get(sha256) {
+        if let Some(entry) = g.allowed.get(sha256).and_then(HostMediaSources::preferred) {
             return Ok(entry.clone());
         }
         let slot = g.invalid_probes.entry(site).or_insert((now, 0));
@@ -789,6 +870,8 @@ impl HostMediaCatalog {
     pub(crate) fn invalidate_part_digests(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.part_digest_cache = None;
+        g.index_generation = g.index_generation.wrapping_add(1);
+        g.indexed_parts.clear();
     }
 
     pub(crate) fn forget_peer(&self, site: u32) {
@@ -799,6 +882,8 @@ impl HostMediaCatalog {
     pub(crate) fn clear(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.allowed.clear();
+        g.index_generation = g.index_generation.wrapping_add(1);
+        g.indexed_parts.clear();
         g.lru.clear();
         g.undo_retained.clear();
         g.part_digest_cache = None;

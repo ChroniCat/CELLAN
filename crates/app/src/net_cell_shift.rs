@@ -424,6 +424,12 @@ impl PreparedOverlayIntro {
         &self,
         use_compact_v8: bool,
     ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
+        self.encoded_parts_waiting(use_compact_v8, Duration::from_secs(15))
+    }
+
+    pub(super) fn encoded_parts_waiting(
+        &self, use_compact_v8: bool, timeout: Duration,
+    ) -> Option<Arc<[Arc<sheetcore::wire::PreparedPayload>]>> {
         if !self.portable_native_slots {
             return None;
         }
@@ -473,19 +479,22 @@ impl PreparedOverlayIntro {
                 // Release `self.body` WITHOUT mutating it so concurrent joiners also wait
                 // on `pending_idx` or reuse the encoded cache instead of seeing `Encoded(None)`.
                 drop(guard);
-                let digests = pending_idx
-                    .wait_timeout(Duration::from_secs(15))
-                    .unwrap_or_default();
+                let digests = pending_idx.wait_timeout(timeout);
                 guard = lock_unpoison(&self.body);
                 if matches!(&*guard, PreparedOverlayBody::Encoded(_)) {
                     drop(guard);
                     continue;
                 }
-                awaited_digests = Some(digests);
+                awaited_digests = digests;
             }
-            let prev = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
-            let PreparedOverlayBody::Pending(mut overlay) = prev else {
-                return None;
+            let timed_out = needs_media_wait && self.pending_media_index.is_some() && awaited_digests.is_none();
+            let mut overlay = if timed_out {
+                let PreparedOverlayBody::Pending(original) = &*guard else { return None; };
+                original.clone()
+            } else {
+                let previous = std::mem::replace(&mut *guard, PreparedOverlayBody::Encoded(None));
+                let PreparedOverlayBody::Pending(original) = previous else { return None; };
+                original
             };
             if overlay.has_unresolved_media_manifest() {
                 if let Some(digests) = awaited_digests {
@@ -550,7 +559,9 @@ impl PreparedOverlayIntro {
                     parts.legacy_hex.as_ref().map(Arc::clone)
                 }
             });
-            *guard = PreparedOverlayBody::Encoded(encoded);
+            if !timed_out {
+                *guard = PreparedOverlayBody::Encoded(encoded);
+            }
             return result;
         }
     }
@@ -4107,15 +4118,11 @@ impl CellShiftHost {
             }
         }
 
-        let seq = wm.bump();
         if patch.changes_sheet_topology() {
-            wm.log_floor_seq = seq;
-            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
-            wm.op_log.clear();
-            wm.style_log.clear();
-            Arc::make_mut(&mut wm.checkpoints).clear();
+            wm.finalize_structural_barrier()
+        } else {
+            wm.bump()
         }
-        seq
     }
 
     fn check_pivot_sync_locks(
@@ -4376,15 +4383,11 @@ impl CellShiftHost {
         }
 
         // 7. Advance watermark & invalidate incremental resume floors when sheets changed.
-        let seq = wm.bump();
         if patch.changes_sheets() {
-            wm.log_floor_seq = seq;
-            wm.meta_floor_seq = wm.meta_floor_seq.max(seq);
-            wm.op_log.clear();
-            wm.style_log.clear();
-            Arc::make_mut(&mut wm.checkpoints).clear();
+            wm.finalize_structural_barrier()
+        } else {
+            wm.bump()
         }
-        seq
     }
 
     fn has_pivot_sync_peers(&self) -> bool {
@@ -4871,6 +4874,7 @@ impl CellShiftHost {
     /// Synchronize host shadow cell/style state after applying an oversize `recompute_targets` pivot patch.
     pub(super) fn sync_host_recomputed_cells(
         &self,
+        pivot_seq: u64,
         ops: Vec<Op>,
         styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
         fresh_overlay: Option<CellShiftOverlay>,
@@ -4894,6 +4898,10 @@ impl CellShiftHost {
             BTreeMap::new();
         let mut cleared = Vec::new();
         for (sh, r, c, st) in styles {
+            // The UI may consume the pivot notification after a newer style mutation.
+            if wm.style_seqs.get(&(sh, r, c)).is_some_and(|&seq| seq > pivot_seq) {
+                continue;
+            }
             if let Some(style) = st {
                 by_sheet.entry(sh).or_default().push((r, c, style));
             } else {
@@ -5825,12 +5833,13 @@ impl Net {
 
     pub(crate) fn sync_host_pivot_recompute_cells(
         &self,
+        pivot_seq: u64,
         ops: Vec<Op>,
         styles: Vec<(usize, u32, u32, Option<sheetcore::style::CellStyle>)>,
         fresh_overlay: Option<CellShiftOverlay>,
     ) {
         if let Some(host) = &self.shift_host {
-            host.sync_host_recomputed_cells(ops, styles, fresh_overlay);
+            host.sync_host_recomputed_cells(pivot_seq, ops, styles, fresh_overlay);
         }
     }
 
@@ -7971,3 +7980,7 @@ mod shift_journal_tests {
         assert!(app.wb.sheet(0).hidden_rows.contains(&3));
     }
 }
+
+#[cfg(test)]
+#[path = "net/m5p2d_overlay.rs"]
+pub(super) mod m5p2d_overlay;
