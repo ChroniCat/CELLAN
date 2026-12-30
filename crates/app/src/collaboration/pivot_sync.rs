@@ -1135,6 +1135,9 @@ impl SheetApp {
             return Err("透视表工作表索引超出范围，已自动同步最新状态".into());
         }
 
+        if !patch.previous_formulas_match(&self.wb) {
+            return Err("引用透视表的公式已被其他成员修改，请刷新后重试".into());
+        }
         self.check_pivot_targets(&patch)?;
         if !patch.moved_rules_match(&self.wb) {
             return Err("条件格式、数据验证或计算列已由其他成员更新，已自动同步最新状态".into());

@@ -1371,6 +1371,10 @@ pub struct PivotSyncPatch {
     /// Rendered cell updates on existing sheets (omitted when handled by `recompute_targets`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<PivotCellPatch>,
+    /// The formula at each rewritten reference before the operation, keyed by
+    /// the index in cells. Computed values can change independently.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_formulas: Vec<(usize, String)>,
     /// Column width updates `(sheet, col, width_opt)` (`None` restores sheet default).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub col_widths: Vec<(usize, u32, Option<f32>)>,
@@ -1470,7 +1474,47 @@ pub fn pivot_sheet_removal_digest(wb: &Workbook, index: usize, sh: &Sheet) -> Op
     Some(Sha256::digest(bytes).into())
 }
 
+impl PivotUndoEdit {
+    // A report move can rewrite references outside the report's own ranges.
+    // Multiple deltas at a coordinate form a chain. Check the initial input
+    // in replay order, not intermediate states, and ignore cached values.
+    fn rewritten_inputs(&self, forward: bool) -> BTreeMap<(usize, u32, u32), (&str, bool)> {
+        let mut inputs = BTreeMap::new();
+        for i in 0..self.deltas.len() {
+            let d = &self.deltas[if forward { i } else { self.deltas.len() - 1 - i }];
+            let (Some(before), Some(after)) = (d.before.formula.as_deref(), d.after.formula.as_deref()) else {
+                continue;
+            };
+            let (was, now) = d.dynamic.unwrap_or_default();
+            let initial = if forward { (before, was) } else { (after, now) };
+            inputs.entry((d.sheet, d.row, d.col)).or_insert(initial);
+        }
+        inputs
+    }
+
+    /// Check both the authored formula and its explicit array declaration
+    /// before removing an entry from a collaborative undo or redo stack.
+    pub fn rewritten_formulas_match(&self, wb: &Workbook, forward: bool) -> bool {
+        self.rewritten_inputs(forward).into_iter().all(|((sheet, row, col), (text, dynamic))| {
+            wb.sheets.get(sheet).is_some_and(|sh| {
+                sh.formula_of(row, col) == Some(text)
+                    && sh.is_declared_dynamic_formula(row, col) == dynamic
+            })
+        })
+    }
+}
+
 impl PivotSyncPatch {
+    /// The pivot model digest does not cover formulas in other cells.
+    pub fn previous_formulas_match(&self, wb: &Workbook) -> bool {
+        self.previous_formulas.iter().all(|(i, expected)| {
+            let Some(c) = self.cells.get(*i) else { return false };
+            self.map_post_sheet_to_pre(c.sheet)
+                .and_then(|si| wb.sheets.get(si))
+                .is_some_and(|sh| sh.formula_of(c.row, c.col) == Some(expected.as_str()))
+        })
+    }
+
     /// Number of cell payloads directly embedded in this patch (for `first_ts` range bounds).
     pub fn cell_op_count(&self) -> usize {
         self.cells.len().saturating_add(
@@ -1540,6 +1584,7 @@ impl PivotSyncPatch {
             refresh_after_replay: false,
             inserted_sheets: vec![portable],
             style_palette: pb.palette,
+            previous_formulas: Vec::new(),
             cells: Vec::new(),
             col_widths: Vec::new(),
             linked_charts: Vec::new(),
@@ -1750,6 +1795,15 @@ impl PivotSyncPatch {
                 .and_then(|(_, sh)| pivot_sheet_removal_digest(wb_after, index, sh))
                 .unwrap_or_default()
         }).collect();
+        let inputs = edit.rewritten_inputs(forward);
+        let previous_formulas = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            cells.iter().enumerate().filter_map(|(i, c)| {
+                let (text, _) = inputs.get(&(c.sheet, c.row, c.col))?;
+                c.value.formula.as_ref().map(|_| (i, (*text).to_owned()))
+            }).collect()
+        };
         let mut patch = Self {
             label: short_label(label.into()),
             removed_sheets,
@@ -1757,6 +1811,7 @@ impl PivotSyncPatch {
             refresh_after_replay: false,
             inserted_sheets,
             style_palette: pb.palette,
+            previous_formulas,
             cells,
             col_widths,
             linked_charts,
@@ -1775,6 +1830,10 @@ impl PivotSyncPatch {
         let too_large = total_cells > MAX_PIVOT_SYNC_CELLS
             || json_exceeds_limit(&patch, MAX_PIVOT_SYNC_PAYLOAD_BYTES);
         if too_large {
+            // Re-rendering a report cannot reproduce reference edits.
+            if !patch.previous_formulas.is_empty() {
+                return patch;
+            }
             let old_reports = if forward {
                 &edit.pivots_before
             } else {
@@ -1869,6 +1928,15 @@ impl PivotSyncPatch {
             || self.pivots_removed_parts.len() > MAX_PIVOT_MODELS_PER_BOOK
             || self.recompute_targets.len() > MAX_PIVOT_MODELS_PER_BOOK
             || self.linked_charts.len() > 256
+        {
+            return false;
+        }
+        if self.previous_formulas.len() > self.cells.len()
+            || self.previous_formulas.windows(2).any(|w| w[0].0 >= w[1].0)
+            || self.previous_formulas.iter().any(|(index, text)| {
+                text.is_empty() || text.len() > MAX_THREAD_ENTRY_TEXT_BYTES
+                    || self.cells.get(*index).is_none_or(|c| c.value.formula.is_none())
+            })
         {
             return false;
         }
@@ -1970,6 +2038,9 @@ impl PivotSyncPatch {
     pub fn apply_to_workbook(&self, wb: &mut Workbook) -> Result<PivotSyncApplyResult, &'static str> {
         if !self.wire_valid() {
             return Err("invalid pivot sync patch");
+        }
+        if !self.previous_formulas_match(wb) {
+            return Err("pivot reference formula has changed");
         }
         // 1. Validate all structural preconditions before mutating `wb`.
         if self.removed_sheets.len() >= wb.sheets.len()

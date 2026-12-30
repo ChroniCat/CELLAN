@@ -6308,6 +6308,10 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                 &edit.pivots_after
             };
             // A save in between only re-homes package parts; that is not a peer's change.
+            if !edit.rewritten_formulas_match(ctx.wb, redo) {
+                *ctx.status = "引用透视表的公式已被其他成员修改，已保留当前内容和历史记录".into();
+                return false;
+            }
             let pivots_ok = sheetcore::pivot_sync::pivot_definitions_match(
                 expected_models,
                 ctx.wb,
