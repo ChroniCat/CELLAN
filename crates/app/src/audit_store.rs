@@ -675,6 +675,9 @@ impl WatermarkStore {
         let written = serde_json::to_vec_pretty(&val)
             .ok()
             .is_some_and(|bytes| write_atomic(path, &bytes).is_ok());
+        if !written {
+            note_store_problem(path, "未能更新本机审计见证记录，请检查文件是否只读或被占用。");
+        }
         let stamp = trust_file_stamp(path);
         let mut guard = WATERMARK_STORE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Only cache what is actually on disk; a failed write must not hide the file's state.
@@ -1168,6 +1171,9 @@ impl TrustStore {
         let written = serde_json::to_vec_pretty(&val)
             .ok()
             .is_some_and(|bytes| write_atomic(&path, &bytes).is_ok());
+        if !written {
+            note_store_problem(&path, "未能更新本机作者签名指纹，请检查文件是否只读或被占用。");
+        }
         let stamp = trust_file_stamp(&path);
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         // Only cache what actually landed on disk; a failed write must invalidate stale memory.
@@ -2350,3 +2356,7 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2b_history;
+
+#[cfg(test)]
+#[path = "m5p2c_m_audit.rs"]
+mod m5p2c_m;

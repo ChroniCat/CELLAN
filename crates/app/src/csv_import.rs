@@ -369,6 +369,7 @@ enum Request {
 }
 
 pub(super) struct PendingImport {
+    can_format: bool,
     target: Target,
     gate: crate::bg_gate::CoordGate,
     path: Option<PathBuf>,
@@ -1024,6 +1025,11 @@ fn prepare(
 }
 
 impl SheetApp {
+    // 房间里导入只同步单元格内容，不改格式。
+    fn import_can_format(&self, target: &Target) -> bool {
+        target.room.is_none() && !self.needs_format_cells_permission(target.sheet, |_, _| true)
+    }
+
     fn start_import(&mut self, input: Input, target: Target) {
         self.start_import_from(input, target, None);
     }
@@ -1068,13 +1074,12 @@ impl SheetApp {
             grid: grid_limits(&self.wb),
             styles: self.wb.styles.clone(),
             date_system: self.wb.date_system,
-            // 房间里导入只同步单元格内容，不改格式。
-            can_format: target.room.is_none()
-                && !self.needs_format_cells_permission(target.sheet, |_, _| true),
+            can_format: self.import_can_format(&target),
             ..input
         };
         self.status = "正在准备外部数据…".into();
         self.app.csv_job = Some(PendingImport {
+            can_format: input.can_format,
             target,
             gate,
             path,
@@ -1214,6 +1219,12 @@ impl SheetApp {
             return;
         };
         let idx = job.target.sheet;
+        if outcome.is_ok() && job.can_format != self.import_can_format(&job.target) {
+            self.app.csv_job = None;
+            self.status = "目标表的格式权限已改变，本次未写入。请重新导入或刷新".into();
+            crate::recalc_sched::dispose_large_value(outcome);
+            return;
+        }
         let linking = job.linking;
         self.app.csv_job = None;
         let mut update = match outcome {
@@ -2179,3 +2190,7 @@ mod tests {
 
 #[cfg(test)]
 mod m5p2a_k;
+
+#[cfg(test)]
+#[path = "m5p2c_m_csv.rs"]
+mod m5p2c_m;

@@ -4546,13 +4546,9 @@ impl SheetApp {
                     reason,
                 } => {
                     if granted {
-                        if let Some((identity, pr)) = self.wb.sheets.get(sheet).and_then(|sh| {
-                            sh.protected_ranges
-                                .iter()
-                                .find(|r| r.title == title)
-                                .cloned()
-                                .map(|pr| (sh.identity, pr))
-                        }) {
+                        if let Ok(pr) = self.wb.protected_range_for_unlock(sheet, &title).cloned() {
+                            let identity = self.wb.sheet(sheet).identity;
+                            self.status = format!("已允许编辑区域「{}」", pr.title);
                             let exists = self.doc.analysis.range_grants.iter().any(|(d, sid, g)| {
                                 *d == self.doc_uid && *sid == identity && g == &pr
                             });
@@ -4562,11 +4558,12 @@ impl SheetApp {
                                     .range_grants
                                     .push((self.doc_uid, identity, pr));
                             }
+                        } else {
+                            self.set_status_warn("可编辑区域已变更，请重新申请解锁".to_string());
                         }
-                        self.status = format!("已允许编辑区域「{title}」");
                     } else {
                         let msg = if reason.is_empty() {
-                            format!("解锁受保护区域「{title}」未获主持人通过")
+                            "解锁受保护区域未获主持人通过".to_owned()
                         } else {
                             reason
                         };

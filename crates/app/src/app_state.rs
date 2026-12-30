@@ -580,7 +580,7 @@ pub(crate) struct FirewallJob {
     pub(crate) doc_uid: u64,
     pub(crate) path: Option<PathBuf>,
     pub(crate) port: u16,
-    /// `Ok(true)` 已添加规则，`Ok(false)` 用户取消或命令失败
+    /// 规则添加成功返回 true，取消授权返回 false，执行失败保留具体错误。
     pub(crate) result: Receiver<std::io::Result<bool>>,
 }
 
@@ -644,6 +644,7 @@ pub(crate) struct AppRuntimeState {
     pub(crate) update_ready_restart: bool,
     /// 等待管理员授权的防火墙放行任务
     pub(crate) firewall_job: Option<FirewallJob>,
+    pub(crate) firewall_session_epoch: Option<u64>,
     /// 常驻后台会话监控线程
     pub(crate) session_monitor: Option<SessionMonitor>,
     /// 本机 ECDSA P-256 审计签名密钥（懒加载）

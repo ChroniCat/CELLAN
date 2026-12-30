@@ -335,20 +335,40 @@ impl Workbook {
         self.dirty = prev_dirty;
     }
 
+    /// Use the same selection for host verification and the guest receipt.
+    pub fn protected_range_for_unlock(
+        &self,
+        sheet: usize,
+        key: &str,
+    ) -> Result<&crate::protection::ProtectedRange, &'static str> {
+        let sh = self.sheets.get(sheet).ok_or("目标工作表不存在")?;
+        let tagged = key.starts_with('\u{1e}');
+        if tagged && sh.protected_ranges.iter().any(|r| r.title == key) {
+            return Err("区域标识冲突，请重新命名");
+        }
+        let mut found = sh.protected_ranges.iter().filter(|r| {
+            if tagged {
+                r.coordinate_unlock_key(&sh.name) == key
+            } else {
+                r.title == key
+            }
+        });
+        let pr = found.next().ok_or("未找到对应的可编辑区域")?;
+        if found.next().is_some() || (tagged && pr.unlock_key(&sh.protected_ranges, &sh.name) != key) {
+            return Err("区域名称或范围不唯一，请重新选择");
+        }
+        Ok(pr)
+    }
+
     /// Host-side verification for `Msg::RangeUnlockReq`: finds the matching protected range
-    /// by title on `sheet` and verifies `password`, returning a cloned `ProtectedRange` on success.
+    /// by its unique title or a sheet-qualified key and verifies `password`, returning a cloned `ProtectedRange` on success.
     pub fn verify_protected_range_unlock(
         &self,
         sheet: usize,
         title: &str,
         password: &str,
     ) -> Result<crate::protection::ProtectedRange, &'static str> {
-        let sh = self.sheets.get(sheet).ok_or("目标工作表不存在")?;
-        let pr = sh
-            .protected_ranges
-            .iter()
-            .find(|r| r.title == title)
-            .ok_or("未找到对应的可编辑区域")?;
+        let pr = self.protected_range_for_unlock(sheet, title)?;
         if !pr.verify(password) {
             return Err("区域密码不正确");
         }
@@ -2667,3 +2687,7 @@ mod tests {
         assert_eq!(wb.sheet(0).value(2, 1), Value::Number(60.0));
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_peer.rs"]
+mod m5p2c_m;

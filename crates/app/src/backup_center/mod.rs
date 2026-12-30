@@ -282,6 +282,8 @@ pub(crate) struct BackupCenterState {
     docs: Vec<BackupDocItem>,
     current_doc_id_cached: Option<String>,
     catalog_generation: u64,
+    selection_generation: u64,
+    catalog_started_at_selection: u64,
     displayed_version: Option<RestoreVersion>,
     restoring: bool,
     current_doc_snapshots: Vec<BackupSnapshotItem>,
@@ -330,6 +332,8 @@ impl Default for BackupCenterState {
             docs: Vec::new(),
             current_doc_id_cached: None,
             catalog_generation: 0,
+            selection_generation: 0,
+            catalog_started_at_selection: 0,
             displayed_version: None,
             restoring: false,
             current_doc_snapshots: Vec::new(),
@@ -433,6 +437,7 @@ impl BackupCenterState {
     pub(crate) fn search_recent_file(&mut self, path: &Path) {
         self.ui_state.doc_filter = types::BackupDocFilter::All;
         self.ui_state.search_query = crate::recent::display_path(path);
+        self.selection_generation = self.selection_generation.wrapping_add(1);
         self.ui_state.selected_doc_id = Some(doc_id_for_path(path));
         self.ui_state.recent_search_doc = self.ui_state.selected_doc_id.clone();
         self.ui_state.selected_snap_key = None;
@@ -625,6 +630,7 @@ impl BackupCenterState {
             self.current_doc_id_cached = active_doc_id.clone();
         }
         self.catalog_generation = self.catalog_generation.wrapping_add(1);
+        self.catalog_started_at_selection = self.selection_generation;
         let selected_doc_id = self.ui_state.selected_doc_id.clone();
         let policy = retention_policy_from_prefs(prefs);
         self.dispatch(
@@ -1416,12 +1422,15 @@ impl BackupCenterState {
                         .into_iter()
                         .map(|(id, p, v)| (id, (p, v)))
                         .collect();
-                    self.ui_state.selected_doc_id = selected_doc_id;
-                    self.selected_doc_snapshots = selected_snaps;
-                    self.selected_legacy_map = selected_legacy
-                        .into_iter()
-                        .map(|(id, p, v)| (id, (p, v)))
-                        .collect();
+                    // SelectDoc has already queued a read for the newer document.
+                    if self.selection_generation == self.catalog_started_at_selection {
+                        self.ui_state.selected_doc_id = selected_doc_id;
+                        self.selected_doc_snapshots = selected_snaps;
+                        self.selected_legacy_map = selected_legacy
+                            .into_iter()
+                            .map(|(id, p, v)| (id, (p, v)))
+                            .collect();
+                    }
                     self.usage = usage;
                     if let Some(err) = error {
                         self.set_feedback(err, true);
@@ -1433,13 +1442,14 @@ impl BackupCenterState {
                     legacy,
                     error,
                 } => {
-                    if self.ui_state.selected_doc_id.as_deref() == Some(doc_id.as_str()) {
-                        self.selected_doc_snapshots = snaps;
-                        self.selected_legacy_map = legacy
-                            .into_iter()
-                            .map(|(id, p, v)| (id, (p, v)))
-                            .collect();
+                    if self.ui_state.selected_doc_id.as_deref() != Some(doc_id.as_str()) {
+                        continue;
                     }
+                    self.selected_doc_snapshots = snaps;
+                    self.selected_legacy_map = legacy
+                        .into_iter()
+                        .map(|(id, p, v)| (id, (p, v)))
+                        .collect();
                     if let Some(err) = error {
                         self.set_feedback(err, true);
                     }
@@ -1837,6 +1847,7 @@ impl BackupCenterState {
                     self.ui_state.clear_confirmations();
                 }
                 BackupCenterAction::SelectDoc(doc_id) => {
+                    self.selection_generation = self.selection_generation.wrapping_add(1);
                     self.ui_state.selected_doc_id = Some(doc_id.clone());
                     self.selected_doc_snapshots.clear();
                     self.selected_legacy_map.clear();
@@ -2812,3 +2823,7 @@ mod stagger_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_backup.rs"]
+mod m5p2c_m;

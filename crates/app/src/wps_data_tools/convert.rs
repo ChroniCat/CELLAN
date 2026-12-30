@@ -44,9 +44,7 @@ pub(super) enum ConvertEvent {
     Start,
     /// 后台批量转换完成（弹窗保持打开便于查看结果、打开目录或生成报告表）
     Finished {
-        succeeded: usize,
-        skipped: usize,
-        failed: usize,
+        counts: String,
         cancelled: bool,
         output_dir: PathBuf,
     },
@@ -471,17 +469,11 @@ impl ConvertPanel {
             return Err(pick("暂无可导出的转换结果", "No conversion result to report").into());
         };
         let (sheet, styles) = batch_convert::build_report_sheet(res);
-        let s = &res.summary;
+        let counts = res.summary.outcome_counts(is_en());
         let summary = if is_en() {
-            format!(
-                "Inserted batch conversion report ({} succeeded / {} skipped / {} failed)",
-                s.succeeded, s.skipped, s.failed
-            )
+            format!("Inserted batch conversion report ({counts})")
         } else {
-            format!(
-                "已生成批量转换报告表（成功 {} / 跳过 {} / 失败 {}）",
-                s.succeeded, s.skipped, s.failed
-            )
+            format!("已生成批量转换报告表（{counts}）")
         };
         Ok(ConvertOutput {
             sheets: vec![sheet],
@@ -544,9 +536,7 @@ impl ConvertPanel {
                     }
                 }
                 let ev = ConvertEvent::Finished {
-                    succeeded: res.summary.succeeded,
-                    skipped: res.summary.skipped,
-                    failed: res.summary.failed,
+                    counts: res.summary.outcome_counts(false),
                     cancelled: res.summary.cancelled,
                     output_dir: res.output_dir.clone(),
                 };
@@ -645,34 +635,17 @@ impl ConvertPanel {
         // 完成后摘要横幅与快捷动作（打开目录 / 生成转换报告表）
         if let Some(res) = self.result.as_ref() {
             let s = &res.summary;
-            let kind = if s.failed > 0 || s.cancelled {
+            let kind = if s.failed > 0 || s.cancelled || s.partial() > 0 {
                 ui_kit::StateKind::Warn
             } else {
                 ui_kit::StateKind::Info
             };
-            let title = if s.cancelled {
-                if is_en() {
-                    format!(
-                        "Stopped: {} succeeded / {} skipped / {} failed",
-                        s.succeeded, s.skipped, s.failed
-                    )
-                } else {
-                    format!(
-                        "已停止转换：成功 {} / 跳过 {} / 失败 {}",
-                        s.succeeded, s.skipped, s.failed
-                    )
-                }
-            } else if is_en() {
-                format!(
-                    "Done: {} succeeded / {} skipped / {} failed",
-                    s.succeeded, s.skipped, s.failed
-                )
+            let heading = if s.cancelled {
+                pick("已停止转换", "Stopped")
             } else {
-                format!(
-                    "批量转换完成：成功 {} / 跳过 {} / 失败 {}",
-                    s.succeeded, s.skipped, s.failed
-                )
+                pick("批量转换完成", "Done")
             };
+            let title = format!("{heading} {}", s.outcome_counts(is_en()));
             let short_dir =
                 crate::small_dialogs::elide_middle(&res.output_dir.display().to_string(), 40);
             let detail = if is_en() {
@@ -1222,6 +1195,14 @@ fn status_badge_spec(
                 format!("已完成（耗时 {elapsed_ms} ms）\n{paths}")
             };
             (pick("完成", "Done"), pal.accent_tint, pal.accent, tip)
+        }
+        FileStatus::Partial { outputs, elapsed_ms, note } => {
+            let paths = outputs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (pick("部分完成", "Partial"), pal.warn_bg, pal.warn_fg, format!("{elapsed_ms} ms\n{paths}\n{note}"))
         }
         FileStatus::Skipped(reason) => (
             pick("跳过", "Skipped"),

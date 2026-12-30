@@ -140,6 +140,20 @@ impl DiagonalHeaderPanel {
         sheet_idx: usize,
     ) -> Result<DiagonalHeaderPlan, String> {
         let sh = self.checked_sheet(view, sheet_idx)?;
+        let edited = self.titles_edited();
+        if edited
+            && (!diagonal_header::title_fits(&self.spec.top_right)
+                || !diagonal_header::title_fits(&self.spec.bottom_left)
+                || (self.spec.kind == DiagonalKind::Double
+                    && !diagonal_header::title_fits(&self.spec.middle)))
+        {
+            return Err(format!(
+                "{} {} {}",
+                pick("每个标题最多", "Each title allows up to"),
+                diagonal_header::MAX_TITLE_CHARS,
+                pick("个字符，请缩短后重试", "characters. Shorten the title and try again.")
+            ));
+        }
         let mut plan = diagonal_header::plan_diagonal_header(
             sh,
             &view.book.styles,
@@ -147,7 +161,7 @@ impl DiagonalHeaderPanel {
             self.anchor.1,
             &self.spec,
         );
-        if !self.titles_edited() {
+        if !edited {
             plan.cell_text = None;
         }
         Ok(plan)
@@ -716,3 +730,7 @@ pub(super) fn done_message(plan: &DiagonalHeaderPlan) -> String {
         format!("已在 {addr} 设置双斜线表头")
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_diag.rs"]
+mod m5p2c_m;

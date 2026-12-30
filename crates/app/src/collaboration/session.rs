@@ -580,7 +580,21 @@ fn flush_and_shutdown_session_net(
     )
 }
 
-/// 弹出管理员授权并添加入站规则，阻塞到用户处理完为止；只能在后台线程调用。
+#[cfg(windows)]
+fn firewall_status_script(rule: &str) -> String {
+    format!(
+        "try {{
+            $child = Start-Process netsh -ArgumentList '{rule}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+            if ($null -eq $child.ExitCode) {{ exit 1 }}
+            exit $child.ExitCode
+        }} catch {{
+            if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }}
+            exit 1
+        }}"
+    )
+}
+
+/// 授权和配置都结束后才有结果，只能在后台线程调用。
 fn add_firewall_rule() -> std::io::Result<bool> {
     #[cfg(windows)]
     {
@@ -590,18 +604,43 @@ fn add_firewall_rule() -> std::io::Result<bool> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                &format!(
-                    "Start-Process netsh -ArgumentList '{rule}' -Verb RunAs -WindowStyle Hidden -Wait"
-                ),
+                &firewall_status_script(rule),
             ])
             .status()
-            .map(|s| s.success())
+            .and_then(|s| match s.code() {
+                Some(0) => Ok(true),
+                Some(1223) => Ok(false),
+                Some(code) => Err(std::io::Error::other(format!("配置程序未成功完成，退出码 {code}"))),
+                None => Err(std::io::Error::other("配置程序未返回退出状态")),
+            })
     }
     #[cfg(not(windows))]
     Err(std::io::Error::other("仅 Windows"))
 }
 
 impl SheetApp {
+    fn show_leave_delivery(&mut self, outcome: &DeliveryFlushOutcome) {
+        let message: String = match outcome {
+            DeliveryFlushOutcome::Delivered | DeliveryFlushOutcome::NoSession => {
+                "已退出局域网协作会话".into()
+            }
+            DeliveryFlushOutcome::TimedOut { remaining_ops } => format!(
+                "已退出局域网协作会话（仍有 {remaining_ops} 项改动同步超时未确认）"
+            ),
+            DeliveryFlushOutcome::Disconnected => {
+                "已退出局域网协作会话（退出前连接已断开，部分改动未确认同步）".into()
+            }
+            DeliveryFlushOutcome::Rejected => {
+                "已退出局域网协作会话（部分冲突改动已被主持人拒绝）".into()
+            }
+        };
+        if matches!(outcome, DeliveryFlushOutcome::Delivered | DeliveryFlushOutcome::NoSession) {
+            self.set_status_info(message);
+        } else {
+            self.set_status_warn(message);
+        }
+    }
+
     pub(crate) fn active_net_port(&self) -> u16 {
         self.net
             .as_ref()
@@ -1554,20 +1593,7 @@ impl SheetApp {
         self.doc.calc.deps_pending = false;
 
         if reason == SessionExitReason::LeaveRoom {
-            self.status = match report.outcome {
-                DeliveryFlushOutcome::Delivered | DeliveryFlushOutcome::NoSession => {
-                    "已退出局域网协作会话".into()
-                }
-                DeliveryFlushOutcome::TimedOut { remaining_ops } => format!(
-                    "已退出局域网协作会话（仍有 {remaining_ops} 项改动同步超时未确认）"
-                ),
-                DeliveryFlushOutcome::Disconnected => {
-                    "已退出局域网协作会话（退出前连接已断开，部分改动未确认同步）".into()
-                }
-                DeliveryFlushOutcome::Rejected => {
-                    "已退出局域网协作会话（部分冲突改动已被主持人拒绝）".into()
-                }
-            };
+            self.show_leave_delivery(&report.outcome);
         }
 
         self.doc.collab.last_exit_report = Some(report.clone());
@@ -2492,6 +2518,11 @@ impl SheetApp {
             self.status = "正在等待管理员授权，请在弹出的 Windows 窗口中确认".into();
             return;
         }
+        let port = self.active_net_port();
+        if !(7878..=7898).contains(&port) {
+            self.set_status_warn(format!("规则只适用于 7878-7898，未覆盖此次协作端口 {port}，未申请更改"));
+            return;
+        }
         let (tx, result) = std::sync::mpsc::channel();
         let wake = self.caches.ui_ctx.clone();
         crate::bg_gate::spawn_named("cellan-firewall", move || {
@@ -2500,13 +2531,18 @@ impl SheetApp {
                 ctx.request_repaint();
             }
         });
-        self.app.firewall_job = Some(crate::app_state::FirewallJob {
+        self.remember_firewall_job(crate::app_state::FirewallJob {
             doc_uid: self.doc_uid,
             path: self.wb.path.clone(),
-            port: self.active_net_port(),
+            port,
             result,
         });
         self.status = "正在请求管理员授权放行协作端口，请在弹出的 Windows 窗口中确认".into();
+    }
+
+    fn remember_firewall_job(&mut self, job: crate::app_state::FirewallJob) {
+        self.app.firewall_session_epoch = Some(self.doc.collab.collab_session_epoch);
+        self.app.firewall_job = Some(job);
     }
 
     pub(crate) fn poll_firewall_job(&mut self) {
@@ -2519,24 +2555,37 @@ impl SheetApp {
             }
         };
         let Some(job) = self.app.firewall_job.take() else { return };
-        if matches!(res, Ok(true)) {
-            // 等待授权期间可能已切换标签，提示只从发起放行的文档上撤下。
-            if self.doc_uid == job.doc_uid {
+        let session = self.app.firewall_session_epoch.take();
+        let covered = (7878..=7898).contains(&job.port);
+        let same_session = |net: Option<&net::Net>, epoch: u64| {
+            net.map(|n| n.port).filter(|p| *p != 0).unwrap_or_else(net::port) == job.port
+                && session.map_or(net.is_none(), |expected| expected == epoch)
+        };
+        let active = self.doc_uid == job.doc_uid && self.wb.path == job.path
+            && same_session(self.net.as_ref(), self.doc.collab.collab_session_epoch);
+        let mut cleared = false;
+        if matches!(res, Ok(true)) && covered {
+            if active {
                 self.doc.collab.fw_blocked_peer = None;
+                cleared = true;
             }
             for tab in &mut self.workspace.tabs {
                 if let TabSlot::Parked(doc) = tab
-                    && doc.core.doc_uid == job.doc_uid
+                    && doc.core.doc_uid == job.doc_uid && doc.core.wb.path == job.path
+                    && same_session(doc.core.net.as_ref(), doc.state.collab.collab_session_epoch)
                 {
                     doc.state.collab.fw_blocked_peer = None;
+                    cleared = true;
                 }
             }
-            if let Some(p) = job.path {
+            if cleared && let Some(p) = job.path {
                 session_lock::enqueue_clear_join_blocked_hint(p);
             }
         }
         self.status = match res {
-            Ok(true) => format!("已为协作端口段 7878-7898（当前 {}）添加防火墙入站规则", job.port),
+            Ok(true) if !covered => format!("规则只适用于 7878-7898，未覆盖此次协作端口 {}", job.port),
+            Ok(true) if !cleared => "原协作会话或端口已变更，请重新检查连接".into(),
+            Ok(true) => format!("已为协作端口段 7878-7898（本次 {}）添加防火墙入站规则", job.port),
             Ok(false) => "未添加防火墙规则（可能已取消管理员授权）".into(),
             Err(e) => format!("打开防火墙设置失败：{e}"),
         };
@@ -6766,3 +6815,7 @@ fn returning_to_an_idle_tab_forgets_its_departed_editor_without_a_new_name() {
         mon.stop();
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_collab.rs"]
+mod m5p2c_m;

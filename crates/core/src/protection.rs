@@ -586,6 +586,24 @@ pub struct ProtectedRange {
 }
 
 impl ProtectedRange {
+    /// Ordinary Gen6 requests use the title. Legacy duplicates also need the
+    /// sheet and coordinates. Include neither the authorization nor its verifier.
+    pub fn unlock_key(&self, ranges: &[Self], sheet_name: &str) -> String {
+        if !self.title.starts_with('\u{1e}')
+            && ranges.iter().filter(|r| r.title == self.title).take(2).count() == 1
+        {
+            return self.title.clone();
+        }
+        self.coordinate_unlock_key(sheet_name)
+    }
+
+    pub(crate) fn coordinate_unlock_key(&self, sheet: &str) -> String {
+        format!(
+            "\u{1e}{}:{}{}:{}{}",
+            sheet.len(), sheet, self.title.len(), self.title, self.sqref_string()
+        )
+    }
+
     pub fn new(title: impl Into<String>, sqref: Vec<(u32, u32, u32, u32)>, password: &str) -> Self {
         let title = title.into();
         if password.is_empty() {
