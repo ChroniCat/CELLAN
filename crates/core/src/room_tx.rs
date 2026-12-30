@@ -453,7 +453,7 @@ impl AxisPermutePatch {
         let Some(tx) = self.effective_transform(true) else { return false; };
         if !loss.wire_valid(self.sheet_names.len(), 0)
             || !loss.only_axis_repairs()
-            || loss.merges.is_none() && loss.pivots.is_none() && loss.formula_guards.is_empty()
+            || !loss.restores_axis_meta() && loss.formula_guards.is_empty()
         {
             return false;
         }
@@ -481,9 +481,7 @@ impl AxisPermutePatch {
             return false;
         }
         let (axis, from, n, at) = self.effective_move(forward);
-        let mv = AxisMove { axis, from, n, at };
-        wb.sheets[self.sheet].move_axis_inner(mv, false);
-        CoordTransform::from_raw_axis_move(self.sheet, mv).apply_workbook_references(wb);
+        crate::structural::move_axis_wb(wb, self.sheet, AxisMove { axis, from, n, at });
         if !forward && let Some(loss) = &self.inverse_loss {
             loss.axis_restore(wb, self.sheet);
         }
@@ -1319,6 +1317,46 @@ pub struct SheetTabPatch {
 }
 
 impl SheetTabPatch {
+    /// Build a detached read view for a guest. The live source keeps the guest's
+    /// optimistic edits, which will be confirmed or replayed after the copy.
+    pub fn copy_source_before_local_edits(
+        source: &Sheet,
+        previous: &[(String, u32, u32, Option<crate::sync::Op>)],
+        merges: &[(u64, (u32, u32, u32, u32), bool)],
+    ) -> Sheet {
+        let mut view = source.clone();
+        for (name, r, c, old) in previous {
+            if name != &source.name { continue; }
+            let cell = old.as_ref().map(|op| Cell {
+                value: (&op.value).into(), formula: op.formula.clone(),
+            }).unwrap_or_default();
+            view.set(*r, *c, cell);
+        }
+        for &(id, (r1, c1, r2, c2), on) in merges.iter().rev() {
+            if id != source.identity { continue; }
+            if on {
+                view.unmerge_range(r1, c1, r2, c2);
+            } else {
+                view.merge_range(r1, c1, r2, c2);
+            }
+        }
+        view
+    }
+
+    /// A copy-only operation leaves the positions before its first insertion unchanged.
+    pub fn unchanged_copy_prefix(&self) -> Option<usize> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        self.ops.iter().try_fold(usize::MAX, |first, op| {
+            if let SheetTabOp::Duplicate { to, .. } = op {
+                Some(first.min(*to))
+            } else {
+                None
+            }
+        })
+    }
+
     /// 从单条 [`SheetTabIntent`] 构造协同补丁。
     pub fn prepare_intent(wb: &Workbook, intent: &SheetTabIntent) -> Option<Self> {
         let op = match intent {
@@ -1414,7 +1452,7 @@ impl SheetTabPatch {
                     after_very_hidden,
                 }
             }
-            SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+            SheetTabIntent::ApplyRoomPatch { patch, forward, .. } => {
                 return (*forward).then(|| (**patch).clone());
             }
         };
@@ -1993,6 +2031,12 @@ impl SheetTabPatch {
     }
 
     pub fn apply_committed(&self, wb: &mut Workbook, forward: bool) -> bool {
+        self.apply_committed_with_sources(wb, forward, &[])
+    }
+
+    pub(crate) fn apply_committed_with_sources(
+        &self, wb: &mut Workbook, forward: bool, copy_sources: &[Sheet],
+    ) -> bool {
         if !self.matches(wb, forward) {
             return false;
         }
@@ -2015,7 +2059,7 @@ impl SheetTabPatch {
                         to,
                         new_name,
                         ..
-                    } => crate::sheet_ops::duplicate_sheet_in_workbook(wb, *from, *to, new_name),
+                    } => crate::sheet_ops::duplicate_sheet_from_view(wb, *from, *to, new_name, copy_sources),
                     SheetTabOp::Visibility {
                         index,
                         after_hidden,

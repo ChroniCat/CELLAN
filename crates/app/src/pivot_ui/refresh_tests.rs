@@ -4,6 +4,7 @@ use crate::test_env::TestEnv;
 
 mod m417;
 mod m4x17;
+mod m5p1_edit_pivot;
 
 #[cfg(test)]
 #[test]

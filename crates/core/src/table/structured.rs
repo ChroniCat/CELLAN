@@ -255,6 +255,46 @@ fn parse(body: &str) -> Vec<Reference> {
     refs
 }
 
+/// Excel displays [@Amount] but reads [[#This Row],[Amount]] in both the worksheet
+/// and the table definition. Use the same parsed spans as rename, so text, quoted
+/// names, external books and escaped column headers stay untouched.
+pub(crate) fn row_selectors(body: &str, storing: bool) -> Option<String> {
+    if !body.contains(if storing { '@' } else { '#' }) || !body.contains('[') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    for reference in template(body).iter() {
+        let Some(spec) = &reference.spec else { continue };
+        let inner = body[reference.open + 1..reference.end - 1].trim();
+        if !spec.this_row || inner.starts_with('@') != storing {
+            continue;
+        }
+        out.push_str(&body[copied..reference.open]);
+        if storing && spec.columns.is_empty() {
+            out.push_str("[#This Row]");
+        } else {
+            out.push_str(if storing { "[[#This Row]," } else { "[@" });
+            for (i, col) in spec.columns.iter().enumerate() {
+                if i > 0 {
+                    out.push(':');
+                }
+                let bracket = storing || spec.columns.len() > 1 || needs_structured_brackets(&col.key);
+                if bracket { out.push('['); }
+                out.push_str(&body[col.span.clone()]);
+                if bracket { out.push(']'); }
+            }
+            out.push(']');
+        }
+        copied = reference.end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&body[copied..]);
+    Some(out)
+}
+
 pub(super) fn template(body: &str) -> Arc<Vec<Reference>> {
     // 计算列常有成千上万份相同公式。长公式不驻留，命中时无需重新分词或解码。
     thread_local! {

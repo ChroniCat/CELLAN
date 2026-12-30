@@ -735,7 +735,7 @@ pub(crate) struct DocCollabState {
     pub(crate) room_lost: bool,
     pub(crate) joined_doc: bool,
     pub(crate) in_snapshot: bool,
-    pub(crate) shift_intro: cell_shift::ShiftIntro,
+    pub(crate) shift_intro: Box<cell_shift::ShiftIntro>,
     pub(crate) snapshot_is_delta: bool,
     /// 远端做过的结构改动（本地换文件后要重新套用）
     pub(crate) struct_history: Vec<(usize, sheetcore::structural::Structural)>,

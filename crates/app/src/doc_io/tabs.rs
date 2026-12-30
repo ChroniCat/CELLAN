@@ -3101,6 +3101,15 @@ fn close_ready_tab<H: DocIoHost>(host:&mut H, mut idx:usize, discard:bool) {
         *host.io_mut().0.status = "请先在独立窗口确认或取消正在编辑的单元格".into();
         return;
     }
+    let (c, _) = host.io_ref();
+    let net = match &c.workspace.tabs[idx] {
+        TabSlot::Active => c.net.as_ref(),
+        TabSlot::Parked(doc) => doc.core.net.as_ref(),
+    };
+    if net.is_some_and(|n| !n.try_pause_host_writes()) {
+        save::pause_close(host, closing_uid, Some("有成员刚提交了修改，请核对后再关闭".into()));
+        return;
+    }
     {
         let closed_path = tab_file_path(host, closing_uid);
         let (c, _) = host.io_mut();

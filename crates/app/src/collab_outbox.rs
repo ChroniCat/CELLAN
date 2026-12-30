@@ -1620,6 +1620,12 @@ impl CollabOutbox {
         std::mem::take(&mut self.rejoin_meta)
     }
 
+    pub(crate) fn queue_rejoin_meta(
+        &mut self, doc_uid: u64, coord: crate::cell_shift::OutboxCoord, sheet: usize, kind: SheetMetaKind,
+    ) {
+        self.rejoin_meta.push((doc_uid, coord, sheet, kind));
+    }
+
     /// 丢弃所有不属于 `(doc_uid, session_id)` 的残留分片，返回丢弃的逻辑操作条数。
     pub(crate) fn discard_mismatched(&mut self, doc_uid: u64, session_id: &str) -> usize {
         let mut dropped = 0usize;

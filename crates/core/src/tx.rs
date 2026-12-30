@@ -58,6 +58,8 @@ pub enum SheetTabIntent {
     ApplyRoomPatch {
         patch: Arc<SheetTabPatch>,
         forward: bool,
+        /// Source versions at the room's ordering point, before later optimistic writes.
+        copy_sources: Vec<Sheet>,
     },
 }
 
@@ -4017,7 +4019,7 @@ impl WorkbookTx {
                     }
                     Ok(())
                 }
-                SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+                SheetTabIntent::ApplyRoomPatch { patch, forward, .. } => {
                     if !patch.matches(wb, *forward) {
                         return Err(TxError::CollabRejected);
                     }
@@ -6376,8 +6378,7 @@ impl WorkbookTx {
                 let target_sheet = wb.sheets[sheet_idx].name.clone();
                 let mv = AxisMove { axis, from, n, at };
                 let before = crate::undo::snapshot_axis_permute(wb, sheet_idx, mv);
-                wb.sheets[sheet_idx].move_axis_inner(mv, false);
-                CoordTransform::from_raw_axis_move(sheet_idx, mv).apply_workbook_references(wb);
+                crate::structural::move_axis_wb(wb, sheet_idx, mv);
                 wb.dirty = true;
                 let detached_sources = before.detached_source(wb);
                 let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);
@@ -7416,9 +7417,9 @@ impl WorkbookTx {
                     by_site: 0,
                 })
             }
-            SheetTabIntent::ApplyRoomPatch { patch, forward } => {
+            SheetTabIntent::ApplyRoomPatch { patch, forward, copy_sources } => {
                 let active_id = wb.sheets.get(focus.0).map(|s| s.identity);
-                if !patch.apply_committed(wb, forward) {
+                if !patch.apply_committed_with_sources(wb, forward, &copy_sources) {
                     return Err(TxError::CollabRejected);
                 }
                 let new_focus = if let Some(id) = active_id

@@ -44,6 +44,8 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 const PAYLOAD_MAGIC: &[u8; 8] = b"CLNAUD01";
 /// 默认内嵌压缩后体积硬上限（512 KB）
 pub const DEFAULT_MAX_EMBEDDED_BYTES: u32 = 512 * 1024;
+/// 内嵌载荷解压后的字节上限（防 zip bomb）。写入端按同一上限提前折叠，保证写下的记录读得回来
+const MAX_PLAIN_BYTES: usize = 16 * 1024 * 1024;
 /// 默认内嵌保留的详细提交条数上限
 pub const DEFAULT_MAX_DETAILED_COMMITS: u32 = 500;
 /// 单次提交明细最多精确记录多少个变更单元格（超出部分以摘要 + SHA-256 覆盖）
@@ -56,6 +58,18 @@ pub const MAX_BLAME_ENTRIES: usize = 100_000;
 /// 本机归档持续写入失败时，内存中最多保留的待归档批次
 const MAX_UNARCHIVED: usize = 64;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
+
+/// 载荷超过 [`MAX_PLAIN_BYTES`]，写下后将无法读回
+#[derive(Debug)]
+struct PlainTooLarge;
+
+impl std::fmt::Display for PlainTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("审计记录超过可读回的上限，未写入文件，请先导出并清理审计历史")
+    }
+}
+
+impl std::error::Error for PlainTooLarge {}
 
 // ---------------------------------------------------------------------------
 // 密码学原语：纯 Rust ECDSA P-256（sheetcore::p256_ecdsa）签名/验签 + DPAPI 保护
@@ -607,6 +621,21 @@ pub struct BlameView {
     pub ts_ms: u64,
     /// `true` 表示该记录仅来自开启审计时的创世基线（#1），开启审计后尚未发生实际修改
     pub is_baseline: bool,
+}
+
+impl LastChange {
+    fn unconfirmed(c: &AuditCommit) -> Self {
+        Self::Unconfirmed { seq: c.seq, ts_ms: c.ts_ms, changes: c.total_cell_changes }
+    }
+}
+
+/// 查询某格最后修改人的结论
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LastChange {
+    Known(BlameView),
+    /// 第 `seq` 版改动的格子多于明细和索引能保留的数量，该格可能就在其中，更早的作者不能当作最后修改人
+    Unconfirmed { seq: u64, ts_ms: u64, changes: u32 },
+    NotFound,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3878,16 +3907,21 @@ impl AuditLog {
             let over_count = self.commits.len() > max_commits;
             // F50: Fold over-count commits BEFORE measuring compressed size so we never run a
             // throwaway JSON + Varint + Level-6 DEFLATE pass on commits we are about to drain.
-            let over_bytes = if over_count {
-                false
+            let (over_bytes, unreadable) = if over_count {
+                (false, false)
             } else {
-                self.encode_compact_shared_mut()?.len() > max_bytes
+                match self.encode_compact_shared_mut() {
+                    Ok(bytes) => (bytes.len() > max_bytes, false),
+                    Err(e) if e.is::<PlainTooLarge>() => (true, true),
+                    Err(e) => return Err(e),
+                }
             };
             if !over_count && !over_bytes {
                 break;
             }
-            // 始终至少保留最新的 2 条详细提交（确保最近状态与增量审计可见）
-            if self.commits.len() <= 2 {
+            // 始终至少保留最新的 2 条详细提交（确保最近状态与增量审计可见）；若因此读不回来，则只留最新 1 条
+            let keep = if unreadable { 1 } else { 2 };
+            if self.commits.len() <= keep {
                 // 若 Blame 自身导致超限，按最老 ts_ms 裁剪一部分 Blame
                 if over_bytes && self.blame.len() > 256 {
                     let len = self.blame.len();
@@ -3917,9 +3951,9 @@ impl AuditLog {
             // 每次折叠最老的一半提交（或至少超出部分 + 20%）
             let fold_count = if over_count {
                 (self.commits.len() - max_commits + (max_commits / 5).max(1))
-                    .min(self.commits.len() - 2)
+                    .min(self.commits.len() - keep)
             } else {
-                (self.commits.len() / 2).max(1).min(self.commits.len() - 2)
+                (self.commits.len() / 2).max(1).min(self.commits.len() - keep)
             };
 
             let folded: Vec<Arc<AuditCommit>> = self.commits.drain(0..fold_count).collect();
@@ -3978,15 +4012,35 @@ impl AuditLog {
         Ok(compacted_any)
     }
 
-    /// 按持久槽位 O(log N) 查询某格最后修改人；若超出 Blame 索引上限被裁剪，则自动回退检索近期详细提交窗口
+    /// 按持久槽位 O(log N) 查询某格最后修改人；若超出 Blame 索引上限被裁剪，则自动回退检索近期详细提交窗口。
+    /// 只返回能确认的作者，是否存在无法确认的较新改动见 [`Self::last_change_by_slot`]
     pub fn lookup_blame_by_slot(&self, si: u16, row: u32, col: u32) -> Option<BlameView> {
+        match self.last_change_by_slot(si, row, col) {
+            LastChange::Known(view) => Some(view),
+            LastChange::Unconfirmed { .. } | LastChange::NotFound => None,
+        }
+    }
+
+    /// Whether `c` may have changed a cell of this sheet that neither its own details nor the
+    /// index names. The index drops its oldest entries first, so it is complete for every commit
+    /// newer than its oldest entry.
+    fn hides_changes_of(&self, c: &AuditCommit, si: u16, oldest_indexed: Option<u64>) -> bool {
+        if c.total_cell_changes as usize <= c.cells.len() || oldest_indexed.is_some_and(|seq| c.seq > seq) {
+            return false;
+        }
+        let mut omitted = c.bulk_ops.iter().filter(|b| b.kind == KIND_OVERFLOW).peekable();
+        omitted.peek().is_none() || omitted.any(|b| b.sheet_idx == si)
+    }
+
+    /// 查询某格最后一次修改；较新的大批量修改没有留下该格的记录时如实返回无法确认
+    pub fn last_change_by_slot(&self, si: u16, row: u32, col: u32) -> LastChange {
         if let Ok(idx) = self
             .blame
             .binary_search_by_key(&(si, row, col), |b| (b.sheet_idx, b.row, b.col))
         {
             let rec = self.blame[idx];
             if let Some(author) = self.author_of(rec.author_idx) {
-                return Some(BlameView {
+                return LastChange::Known(BlameView {
                     author: author.clone(),
                     seq: rec.seq,
                     ts_ms: rec.ts_ms,
@@ -3995,21 +4049,44 @@ impl AuditLog {
             }
         }
         // 回退补查近期详细提交窗口（防止超过 10 万格 Blame 上限时近期修改查不到作者）
+        let oldest_indexed = self.blame.iter().map(|b| b.seq).min();
+        let mut hidden: Option<&AuditCommit> = None;
         let mut lineage = CellLineage::new(si, row, col);
         for c in self.commits.iter().rev() {
             if let Some(author) = lineage.step_back(c).and_then(|ch| self.author_of(ch.author_idx)) {
-                return Some(BlameView {
-                    author: author.clone(),
-                    seq: c.seq,
-                    ts_ms: c.ts_ms,
-                    is_baseline: c.seq == 1,
-                });
+                return hidden.map_or_else(
+                    || LastChange::Known(BlameView {
+                        author: author.clone(),
+                        seq: c.seq,
+                        ts_ms: c.ts_ms,
+                        is_baseline: c.seq == 1,
+                    }),
+                    LastChange::unconfirmed,
+                );
+            }
+            if hidden.is_none() && self.hides_changes_of(c, si, oldest_indexed) {
+                hidden = Some(c);
             }
             if lineage.is_finished() {
                 break;
             }
         }
-        None
+        // 索引从未装满时，它没有记录的格子就是没有改过
+        hidden
+            .filter(|c| self.blame.len() >= MAX_BLAME_ENTRIES || c.total_cell_changes as usize > MAX_BLAME_ENTRIES)
+            .map_or(LastChange::NotFound, LastChange::unconfirmed)
+    }
+
+    /// 同 [`Self::last_change_by_slot`]，按工作表名解析槽位
+    pub fn last_change(&self, sheet_name: &str, row: u32, col: u32) -> LastChange {
+        self.resolve_sheet_slot_by_name(sheet_name)
+            .map_or(LastChange::NotFound, |si| self.last_change_by_slot(si, row, col))
+    }
+
+    /// 同 [`Self::last_change_by_slot`]，在活动工作簿中解析槽位（刚改名尚未保存的工作表也能命中）
+    pub fn last_change_for_sheet(&self, wb: &Workbook, sheet: &Sheet, row: u32, col: u32) -> LastChange {
+        self.resolve_sheet_slot_in_wb(wb, sheet)
+            .map_or(LastChange::NotFound, |si| self.last_change_by_slot(si, row, col))
     }
 
     /// O(log N) 查询某格最后修改人（优先按 `live_sheet_slots` 解析当前工作表槽位，不与已改名/已删除旧表串号）
@@ -4677,6 +4754,9 @@ impl AuditLog {
         };
         let json = serde_json::to_vec(&header).context("序列化审计日志头失败")?;
         let blame_raw = encode_blame_varint(&self.blame);
+        if json.len() + blame_raw.len() + 8 > MAX_PLAIN_BYTES {
+            return Err(PlainTooLarge.into());
+        }
 
         let mut enc = DeflateEncoder::new(writer, Compression::default());
         enc.write_all(&(json.len() as u32).to_le_bytes())
@@ -4884,11 +4964,10 @@ impl AuditLog {
         }
         let dec = DeflateDecoder::new(&bytes[PAYLOAD_MAGIC.len()..]);
         let mut plain = Vec::new();
-        // 解压安全上限（16 MB 防 zip bomb）
-        dec.take(16 * 1024 * 1024 + 1)
+        dec.take(MAX_PLAIN_BYTES as u64 + 1)
             .read_to_end(&mut plain)
             .context("解压审计载荷失败")?;
-        anyhow::ensure!(plain.len() <= 16 * 1024 * 1024, "审计载荷解压超限");
+        anyhow::ensure!(plain.len() <= MAX_PLAIN_BYTES, "审计载荷解压超限");
         anyhow::ensure!(plain.len() >= 8, "审计载荷被截断");
 
         let json_len = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
@@ -6424,6 +6503,9 @@ fn format_time_with_offset(ts_ms: u64, offset_secs: i64) -> String {
 // ---------------------------------------------------------------------------
 // 单元测试（覆盖 CNG 签名、DPAPI、净差抵消、哈希链篡改、Excel 改数、滚动归档、冷归档验真、干净导出）
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

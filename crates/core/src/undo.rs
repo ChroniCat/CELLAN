@@ -4135,6 +4135,47 @@ impl Entry {
         }
     }
 
+    /// A copy of a step made of cells and what was pasted with them. `None` for the kinds which a
+    /// room cannot receive as one paste.
+    fn clone_cell_step(&self) -> Option<Entry> {
+        use crate::tx::TxDelta;
+        let stamp = self.stamp();
+        if stamp.link_source.is_some() || stamp.move_refs.as_ref().is_some_and(|r| !r.can_replay_in_image_paste()) {
+            return None;
+        }
+        Some(match self {
+            Self::Cells(_, c) => {
+                let a = &c.action;
+                if a.snap_after.is_some() || a.shapes.is_some() || a.pictures.is_some() || a.refresh_sizes.is_some() {
+                    return None;
+                }
+                Self::Cells(stamp.clone(), c.clone())
+            }
+            Self::CowBatch(_, batch) => Self::CowBatch(stamp.clone(), batch.clone()),
+            Self::Tx(_, tx) => {
+                let TxDelta::CellBatch {
+                    deltas, sheet_ids, rich, overwritten_spills, inherited_before, vm, arrays,
+                } = &tx.delta else { return None };
+                Self::Tx(stamp.clone(), Box::new(TxAction {
+                    label: tx.label.clone(),
+                    focus: tx.focus,
+                    by_site: tx.by_site,
+                    retired_spills: tx.retired_spills.clone(),
+                    delta: TxDelta::CellBatch {
+                        deltas: deltas.clone(),
+                        sheet_ids: sheet_ids.clone(),
+                        rich: rich.clone(),
+                        overwritten_spills: overwritten_spills.clone(),
+                        inherited_before: inherited_before.clone(),
+                        vm: vm.clone(),
+                        arrays: arrays.clone(),
+                    },
+                }))
+            }
+            _ => return None,
+        })
+    }
+
     /// A DISPIMG batch owns its formulas and bytes together. Refuse stale input,
     /// style or image identities before ordinary per-cell replay can skip a subset.
     fn image_replay_matches(
@@ -10437,93 +10478,29 @@ impl CowBatchAction {
         }
         true
     }
+}
 
-    /// Replay a CoW batch forward onto a draft workbook for `pending_local_image_redo`
-    /// and resolve the unique destination sheet carrying `DISPIMG(` formulas.
-    fn replay_onto_draft_for_image_redo(&self, draft: &mut Workbook) -> Result<usize, &'static str> {
-        let mut destination: Option<usize> = None;
-        for batch in self.iter_sheets() {
-            let Some(sh) = draft.sheets.get_mut(batch.sheet) else {
-                return Err("图片历史记录不完整");
-            };
-            let mut has_dispimg = false;
-            for (&(pi, col), &all_bits) in batch.all_mask.page_masks() {
-                let excl_bits = batch
-                    .excluded
-                    .page_masks()
-                    .get(&(pi, col))
-                    .copied()
-                    .unwrap_or([0; 4]);
-                let active = [
-                    all_bits[0] & !excl_bits[0],
-                    all_bits[1] & !excl_bits[1],
-                    all_bits[2] & !excl_bits[2],
-                    all_bits[3] & !excl_bits[3],
-                ];
-                if active == [0; 4] {
-                    continue;
-                }
-                let cell_bits = batch.cell_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
-                let style_bits = batch.style_mask.page_masks().get(&(pi, col)).copied().unwrap_or([0; 4]);
-                let base = pi * crate::store::PAGE_ROWS;
-                for w in 0..4usize {
-                    let mut bits = active[w];
-                    while bits != 0 {
-                        let tz = bits.trailing_zeros();
-                        bits &= bits - 1;
-                        let bit = 1u64 << tz;
-                        let ro = (w as u32) * 64 + tz;
-                        let row = base + ro;
-                        let k = CellRef::new(row, col);
-                        if (cell_bits[w] & bit) != 0 {
-                            let cell = batch
-                                .after_cells
-                                .get(row, col)
-                                .map(|c| c.into_owned())
-                                .unwrap_or_default();
-                            if cell.formula.as_deref().is_some_and(|f| f.contains("DISPIMG(")) {
-                                has_dispimg = true;
-                            }
-                            let restore_spilled = batch.before_spilled.contains(&k).then_some(false);
-                            sh.restore_cell_from_history(row, col, Some(cell), restore_spilled);
-                            if batch.before_dynamic.contains(&k) || batch.after_dynamic.contains(&k) {
-                                sh.set_dynamic_formula_declaration(row, col, batch.after_dynamic.contains(&k));
-                            }
-                        }
-                        if (style_bits[w] & bit) != 0 {
-                            let st = effective_snapshot_style(
-                                &batch.after_styles,
-                                &batch.after_row_styles,
-                                &batch.after_col_styles,
-                                row,
-                                col,
-                            );
-                            sh.set_style(row, col, st);
-                        }
-                    }
-                }
-            }
-            for rd in &batch.cell_rich {
-                match &rd.after_runs {
-                    Some(runs) if !runs.is_empty() => {
-                        sh.rich.insert((rd.row, rd.col), runs.clone());
-                    }
-                    _ => {
-                        sh.rich.remove(&(rd.row, rd.col));
-                    }
-                }
-            }
-            if has_dispimg {
-                if let Some(prev) = destination
-                    && prev != batch.sheet
-                {
-                    return Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留");
-                }
-                destination = Some(batch.sheet);
-            }
-        }
-        destination.ok_or("图片历史记录不完整")
-    }
+/// Everything a pasted step may change on a sheet besides cell inputs and styles.
+fn same_beside_cells(a: &Sheet, b: &Sheet) -> bool {
+    a.cf == b.cf
+        && a.dv == b.dv
+        && a.merges == b.merges
+        && a.notes == b.notes
+        && a.threads == b.threads
+        && a.rich == b.rich
+        && a.rich_vm == b.rich_vm
+        && a.hyperlinks == b.hyperlinks
+        && crate::peer_meta::canonical_legacy_arrays(&a.arrays)
+            == crate::peer_meta::canonical_legacy_arrays(&b.arrays)
+        && a.tables == b.tables
+        && a.filter == b.filter
+        && a.rows == b.rows
+        && a.cols == b.cols
+        && a.hidden_rows == b.hidden_rows
+        && a.hidden_rows_user == b.hidden_rows_user
+        && a.hidden_cols == b.hidden_cols
+        && a.row_styles == b.row_styles
+        && a.col_styles == b.col_styles
 }
 
 struct NumericSortAction {
@@ -13208,54 +13185,56 @@ impl UndoStack {
         self.undone = images;
     }
 
+    /// The undone step that brought pictures in, as one request the room accepts or refuses whole.
+    /// It runs on a copy first, so notes, rules, validation and layout come back with the cells.
     pub fn pending_local_image_redo(
         &self, wb: &Workbook,
     ) -> Option<Result<(u64, crate::cell_shift_patch::ConditionalPastePatch), &'static str>> {
+        use crate::cell_shift_patch::ConditionalPastePatch;
+        const CHANGED: &str = "原单元格已发生变化，未重做图片";
+        const INCOMPLETE: &str = "无法完整同步图片重做，原修改已保留";
         let entry = self.undone.last()?;
         let images = entry.stamp().added_images.as_deref()?;
-        if !matches!(
-            entry,
-            Entry::Tx(_, tx) if matches!(tx.delta, crate::tx::TxDelta::CellBatch { .. })
-        ) && !matches!(entry, Entry::CowBatch(_, _)) {
-            return Some(Err("图片历史记录不完整"));
-        }
+        let Some(step) = entry.clone_cell_step() else { return Some(Err(INCOMPLETE)) };
         if !entry.image_replay_matches(wb, true, &mut |_, _, _, _| true) {
-            return Some(Err("原单元格已发生变化，未重做图片"));
+            return Some(Err(CHANGED));
         }
+        let mut scratch = UndoStack { site: self.site, undone: vec![step], ..UndoStack::new() };
         let mut draft = wb.clone();
-        entry.stamp().replay_image(&mut draft, true);
-        let destination = match entry {
-            Entry::Tx(_, tx) => {
-                let crate::tx::TxDelta::CellBatch {
-                    deltas, overwritten_spills, ..
-                } = &tx.delta else { unreachable!() };
-                let mut style_changes = Vec::new();
-                for d in deltas.iter() {
-                    let spill = overwritten_spills.binary_search(&(d.sheet, d.row, d.col)).is_ok();
-                    d.replay_with_spill(draft.sheet_mut(d.sheet), true, spill.then_some(false), false, &mut style_changes);
-                }
-                let mut sheets = deltas.iter().filter(|d| d.after.formula.as_deref()
-                    .is_some_and(|f| f.contains("DISPIMG("))).map(|d| d.sheet);
-                let Some(dest) = sheets.next() else { return Some(Err("图片历史记录不完整")) };
-                if sheets.any(|si| si != dest) {
-                    return Some(Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留"));
-                }
-                dest
-            }
-            Entry::CowBatch(_, batch) => match batch.replay_onto_draft_for_image_redo(&mut draft) {
-                Ok(dest) => dest,
-                Err(msg) => return Some(Err(msg)),
-            },
-            _ => unreachable!(),
-        };
-        let patch = crate::cell_shift_patch::ConditionalPastePatch::between(wb, &draft, destination, false, false);
-        Some(match patch {
-            Some(p) if {
-                let keys: std::collections::BTreeSet<_> = p.image_assets().map(|(id, _)| id).collect();
-                images.keys().all(|id| keys.contains(id))
-            } => Ok((entry.id(), p)),
-            _ => Err("无法完整同步图片重做，原修改已保留"),
-        })
+        let whole = scratch
+            .redo_workbook_with_access(&mut draft, |_, _| true, |_, _, _, _| true)
+            .is_some_and(|done| done.skipped == 0 && !done.merge_conflict);
+        if !whole || !scratch.undone.is_empty() {
+            return Some(Err(CHANGED));
+        }
+        // Rules, validation and layout are replaced without a comparison, so taking the step back
+        // has to give today's workbook again. Otherwise it would drop someone's later change.
+        let mut back = draft.clone();
+        if scratch.undo_workbook_unchecked(&mut back).is_none()
+            || back.sheets.iter().zip(&wb.sheets).any(|(a, b)| !same_beside_cells(a, b))
+        {
+            return Some(Err(CHANGED));
+        }
+        let mut destinations = wb.sheets.iter().zip(&draft.sheets).enumerate().filter(|(_, (a, b))| {
+            let mut touched = crate::model::CellJournal::default();
+            a.cells().diff_into_journal(b.cells(), &mut touched);
+            touched.iter().any(|k| b.formula_of(k.row, k.col).is_some_and(|f| f.contains("DISPIMG(")))
+        });
+        let Some((destination, _)) = destinations.next() else { return Some(Err(INCOMPLETE)) };
+        if destinations.next().is_some() {
+            return Some(Err("协作模式无法一次重做多个工作表中的嵌入图片，原修改已保留"));
+        }
+        let rows: Vec<u32> = entry.stamp().row_heights.as_deref()
+            .map(|h| h.changes.iter().map(|c| c.row).collect()).unwrap_or_default();
+        let patch = ConditionalPastePatch::between(wb, &draft, destination, false, false)
+            .and_then(|p| p.with_row_heights(wb, &draft, &rows));
+        let complete = patch.filter(|p| {
+            let mut applied = wb.clone();
+            images.keys().all(|id| p.image_assets().any(|(key, _)| key == id))
+                && p.apply(&mut applied, true)
+                && applied.sheets.iter().zip(&draft.sheets).all(|(a, b)| same_beside_cells(a, b))
+        });
+        Some(complete.map(|p| (entry.id(), p)).ok_or(INCOMPLETE))
     }
 
     /// Convert a locally undone insertion to its first authenticated room receipt.
@@ -14411,6 +14390,7 @@ impl UndoStack {
                     .iter()
                     .all(|&(i, id)| wb.sheets.get(i).is_some_and(|s| s.identity == id))
                     && patch.matches(wb, redo)
+                    && (!redo || patch.as_axis_structural().is_none_or(|p| p.check_redo(wb).is_ok()))
             } else {
                 sheet_ids
                     .iter()

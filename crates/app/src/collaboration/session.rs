@@ -1384,6 +1384,17 @@ impl SheetApp {
         source: Option<&std::path::Path>,
         timeout: Duration,
     ) -> SessionExitReport {
+        if let Some(host) = self.net.as_ref().filter(|n| n.hosting) {
+            host.stop_host_writes();
+            // One batch can have been prefetched for the current frame. The second poll
+            // drains the ordered tail still on the channel, without waiting for new input.
+            for _ in 0..2 {
+                if !self.net.as_ref().is_some_and(|n| n.has_pending_host_writes()) {
+                    break;
+                }
+                self.poll_net();
+            }
+        }
         discard_pending_join_probe(self.doc_uid);
         self.tasks.member_join.take_if(|j| !matches!(j.step, JoinStep::Saving | JoinStep::Loading));
         self.doc.collab.pending_exit_reason = None;

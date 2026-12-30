@@ -53,24 +53,34 @@ pub(crate) fn validate_output(
         return Err("透视表输出与另一表格、合并区域或数组重叠".into());
     }
 
-    let is_new = |r, c| !current.is_some_and(|old| contains(old.rect, r, c));
-    if sh
+    let is_new = |r, c| contains(dest, r, c) && !current.is_some_and(|old| contains(old.rect, r, c));
+    let occupied = sh
         .iter_rect_views(dest)
-        .any(|(pos, _)| is_new(pos.row, pos.col))
-        || sh
-            .notes
-            .keys()
-            .chain(sh.threads.keys())
-            .any(|p| contains(dest, p.row, p.col) && is_new(p.row, p.col))
-        || sh.rich.keys().any(|&(r, c)| contains(dest, r, c) && is_new(r, c))
-        || (!sh.hyperlinks.is_empty() && {
-            let added = current.map_or_else(|| vec![dest], |p| sheetcore::cf::subtract_rect(&[dest], p.rect));
-            sh.hyperlinks.iter().any(|(&pos, link)| added.iter().any(|&r| overlaps(r, link.rect(pos))))
+        .map(|(pos, _)| (pos.row, pos.col))
+        .find(|&(r, c)| is_new(r, c))
+        .or_else(|| {
+            sh.notes
+                .keys()
+                .chain(sh.threads.keys())
+                .map(|p| (p.row, p.col))
+                .chain(sh.rich.keys().copied())
+                .find(|&(r, c)| is_new(r, c))
         })
-    {
+        .or_else(|| {
+            if sh.hyperlinks.is_empty() {
+                return None;
+            }
+            let added = current.map_or_else(|| vec![dest], |p| sheetcore::cf::subtract_rect(&[dest], p.rect));
+            sh.hyperlinks
+                .iter()
+                .find(|&(&pos, link)| added.iter().any(|&r| overlaps(r, link.rect(pos))))
+                .map(|(&pos, _)| pos)
+        });
+    if let Some((r, c)) = occupied {
         return Err(format!(
-            "输出 {} 将覆盖已有单元格内容",
-            crate::range_label((dest.0, dest.1), (dest.2, dest.3))
+            "输出 {} 将覆盖 {} 的已有内容",
+            crate::range_label((dest.0, dest.1), (dest.2, dest.3)),
+            crate::cell_name(r, c)
         ));
     }
     Ok(())

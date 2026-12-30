@@ -3060,3 +3060,5 @@ mod m3x_h_pivot {
 #[cfg(test)]
 #[path = "m4x_11_pivots.rs"]
 mod m4x_11;
+#[cfg(test)]
+mod m5p1_edit_pivot_rooms_tests;

@@ -276,3 +276,5 @@ fn random_edits_saves_and_handovers_keep_every_copy_and_the_file_equal() {
 
 #[path = "room_order_tests.rs"]
 mod room_order_tests;
+#[cfg(test)]
+mod m5p1_edit_rooms_tests;

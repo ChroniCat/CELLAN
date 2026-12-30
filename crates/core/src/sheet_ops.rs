@@ -1061,11 +1061,18 @@ pub fn prepare_bound_sheet_objects(wb: &Workbook, sheet: &mut Sheet) {
 
 /// 确定性克隆同工作簿中的工作表 `from` 并以 `name` 插入到 `to`（单机与协作共用的单一真源）。
 pub fn duplicate_sheet_in_workbook(wb: &mut Workbook, from: usize, to: usize, name: &str) -> bool {
+    duplicate_sheet_from_view(wb, from, to, name, &[])
+}
+
+pub(crate) fn duplicate_sheet_from_view(
+    wb: &mut Workbook, from: usize, to: usize, name: &str, sources: &[Sheet],
+) -> bool {
     let trimmed = name.trim();
     if from >= wb.sheets.len() || to > wb.sheets.len() || !valid_name(wb, None, trimmed) {
         return false;
     }
-    let mut copy = wb.sheets[from].clone();
+    let live = &wb.sheets[from];
+    let mut copy = sources.iter().find(|sheet| sheet.identity == live.identity).unwrap_or(live).clone();
     let orig_name = copy.name.clone();
     copy.name = trimmed.to_owned();
     copy.hidden = false;

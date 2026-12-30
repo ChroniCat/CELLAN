@@ -1381,11 +1381,7 @@ impl SheetApp {
         }
         // reply_comment_cell resolves a merged address to the top-left cell.
         // A draft belongs to its original thread even if the area merged later.
-        if self.wb.sheet(si).merge_at(r, c).is_some_and(|(top, left, _, _)| (top, left) != (r, c)) {
-            self.set_status_warn(crate::i18n::pick(
-                "原批注所在单元格已合并，请先取消合并再回复",
-                "The original cell has been merged. Unmerge it before replying.",
-            ));
+        if self.covered_by_merge(si, r, c, "回复", "replying") {
             return;
         }
         match self.reply_comment_cell(si, r, c, draft, None) {
@@ -1395,6 +1391,23 @@ impl SheetApp {
             }
             Err(err) => self.set_status_warn(err),
         }
+    }
+
+    /// A record kept under a merged area cannot be reached through the grid, which resolves the
+    /// address to the top-left cell and so to another record.
+    fn covered_by_merge(&mut self, si: usize, r: u32, c: u32, action: &str, action_en: &str) -> bool {
+        let covered = self
+            .wb
+            .sheet(si)
+            .merge_at(r, c)
+            .is_some_and(|(top, left, _, _)| (top, left) != (r, c));
+        if covered {
+            self.set_status_warn(crate::i18n::pick(
+                &format!("原批注所在单元格已合并，请先取消合并再{action}"),
+                &format!("The original cell has been merged. Unmerge it before {action_en}."),
+            ));
+        }
+        covered
     }
 
     /// 向指定单元格追加线程回复（若原先为传统批注则平滑升级为线程会话）
@@ -3348,6 +3361,9 @@ impl SheetApp {
                     if !self.preflight_comment_write_on(si, &[(r, c)], "编辑批注") {
                         continue;
                     }
+                    if self.covered_by_merge(si, r, c, "编辑", "editing") {
+                        continue;
+                    }
                     if self.sel_blocked_on(si, r, c) {
                         self.block_selection();
                         continue;
@@ -3365,6 +3381,9 @@ impl SheetApp {
                     }
                 }
                 PanelAction::TogglePin(si, r, c) => {
+                    if self.covered_by_merge(si, r, c, "固定显示", "pinning") {
+                        continue;
+                    }
                     if si != self.sheet_idx {
                         let _ = self.switch_sheet_view(si);
                     }

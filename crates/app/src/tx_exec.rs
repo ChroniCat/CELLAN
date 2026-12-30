@@ -5126,11 +5126,21 @@ impl SheetApp {
         };
         let blank = sheetcore::Cell::default();
         let mut ops = Vec::with_capacity(keys.len());
+        let tracking = &mut self.doc.collab.shift_intro;
+        let remember = !net.hosting || tracking.checked_copies.iter().any(|(key, ..)| key.strong_count() != 0);
+        let previous = &mut tracking.before_local_cells;
         for &(si, r, c) in keys {
             let Some(sh) = self.wb.sheets.get(si) else {
                 continue;
             };
             let cell = sh.authored_input(r, c);
+            if remember && let Some(old) = peer.cells.get(&(si, r, c)) {
+                let shared = match old {
+                    sheetcore::sync::OpView::Shared(op) => op.clone(),
+                    sheetcore::sync::OpView::Owned(op) => std::sync::Arc::new(op),
+                };
+                previous.insert(peer.clock.saturating_add(1), shared);
+            }
             ops.push(peer.local_set_shared(si, r, c, cell.as_deref().unwrap_or(&blank)));
         }
         if ops.is_empty() {
@@ -5300,6 +5310,9 @@ impl SheetApp {
         };
         let session_id = net.outbox_session_id();
         let live = net.is_live() && !self.doc.collab.room_lost;
+        if live && !net.hosting && let Some(sh) = self.wb.sheets.get(sheet) {
+            self.doc.collab.shift_intro.unconfirmed_merges.push((sh.identity, rect, on));
+        }
         let deny_count = net.write_deny_count();
         let was_empty = self.doc.collab.outbox.is_empty();
         self.doc

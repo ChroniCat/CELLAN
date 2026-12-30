@@ -10249,6 +10249,10 @@ mod reorder_receipt_tests;
 mod m204_preview;
 
 #[cfg(test)]
+#[path = "ai_turn/m5p1_edit_retry_tests.rs"]
+mod m5p1_edit_retry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ai_runtime::{

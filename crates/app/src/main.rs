@@ -3884,6 +3884,8 @@ impl SheetApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        // A later pass may cancel a close requested earlier in this frame.
+        doc_io::save::resume_window_rooms(self);
         // 帧首和帧末都检查关窗。网格可能已经取走首字符，同帧重排时也不能再提交这次草稿。
         let key = egui::Id::new(("window_close_waiting_for_text", ctx.viewport_id()));
         let first_pass = ctx.cumulative_pass_nr()
@@ -4723,7 +4725,7 @@ impl SheetApp {
             match rx.try_recv() {
                 Ok(done) => {
                     let crate::doc_session::BgGoalSeekDone { basis, res } = done;
-                    let (uid, si, vr, vc) = (basis.doc_uid, basis.si, basis.vr, basis.vc);
+                    let (uid, si) = (basis.doc_uid, basis.si);
                     self.doc.calc.bg_goal_seek_rx = None;
                     let fresh = basis.matches(
                         self.doc_uid,
@@ -4743,31 +4745,8 @@ impl SheetApp {
                         self.status = self.dialogs.what_if.goal_msg.clone();
                     } else if uid == self.doc_uid && si < self.wb.sheets.len() && self.editing.is_none() {
                         match res {
-                            Ok(x) => {
-                                let intent = sheetcore::tx::CellBatchIntent::new(
-                                    si,
-                                    vec![sheetcore::tx::CellWrite::cell(
-                                        vr,
-                                        vc,
-                                        Cell {
-                                            value: Value::Number(x),
-                                            formula: None,
-                                        },
-                                    )],
-                                );
-                                match self.execute_cell_batch_edit(intent, "单变量求解", (si, vr, vc)) {
-                                    Ok(_) => {
-                                        self.dialogs.what_if.goal_msg = format!(
-                                            "求解成功：{} = {:.6}",
-                                            sheetcore::model::cell_name(vr, vc),
-                                            x
-                                        );
-                                        self.status = self.dialogs.what_if.goal_msg.clone();
-                                    }
-                                    Err(_) => {
-                                        self.dialogs.what_if.goal_msg = self.status.clone();
-                                    }
-                                }
+                            Ok(found) => {
+                                small_dialogs::what_if_formula::finish_goal_result(self, basis, found, None);
                             }
                             Err(e) => {
                                 self.dialogs.what_if.goal_msg = e.clone();
@@ -5260,7 +5239,7 @@ impl SheetApp {
         if self.waiting_for_shared_snapshot() {
             return true;
         }
-        if self.net.as_ref().is_some_and(net::Net::pending_structure) {
+        if self.net.as_ref().is_some_and(|n| n.sheet_position_pending(self.sheet_idx)) {
             self.status = "正在等待宿主确认插删操作".into();
             return true;
         }
@@ -5743,7 +5722,7 @@ impl SheetApp {
         if self.waiting_for_shared_snapshot() {
             return false;
         }
-        if self.net.as_ref().is_some_and(net::Net::pending_structure) {
+        if self.net.as_ref().is_some_and(|n| n.sheet_position_pending(sheet)) {
             self.status = "正在等待宿主确认插删操作".into();
             return false;
         }
@@ -22826,6 +22805,9 @@ mod edit_contract_tests;
 
 #[cfg(test)]
 mod m5p1_canvas;
+
+#[cfg(test)]
+mod m5p1_edit_tests;
 
 #[cfg(test)]
 mod aesthetics_settings_tests;

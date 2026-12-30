@@ -124,6 +124,14 @@ pub mod axis_structural_sync;
 pub mod room_tx;
 #[cfg(test)]
 mod m4x_11;
+#[cfg(test)]
+mod m5p1_filter_move;
+#[cfg(test)]
+mod m5p1_table_fills;
+#[cfg(test)]
+mod m5p1_guest_saves;
+#[cfg(test)]
+mod m5p1_edit_pivot;
 pub mod transform;
 pub mod transfer;
 pub mod tx;
@@ -1163,6 +1171,9 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
     if let std::borrow::Cow::Owned(stored) = crate::implicit_cells::ooxml_text(text) {
         return std::borrow::Cow::Owned(add_fn_prefixes_with_names(&stored, formula_names));
     }
+    if let Some(stored) = crate::table::row_selectors(text, true) {
+        return std::borrow::Cow::Owned(add_fn_prefixes_with_names(&stored, formula_names));
+    }
 
     #[inline]
     fn is_id_start_byte(b: u8) -> bool {
@@ -1354,6 +1365,8 @@ pub(crate) fn add_fn_prefixes_with_names_cow<'a>(
 }
 
 fn qualify_formula(text: &str, formula_names: &crate::FormulaNames, qualify_reducers: bool) -> String {
+    let stored = crate::table::row_selectors(text, true);
+    let text = stored.as_deref().unwrap_or(text);
     let text = lambda_optional::encode(text);
     let chars: Vec<char> = text.chars().collect();
     let mask = formula_code_mask(&chars);
@@ -1791,6 +1804,9 @@ pub fn formula_from_ooxml(text: &str) -> String {
 }
 
 pub(crate) fn normalize_formula_cow(text: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(display) = crate::table::row_selectors(text, false) {
+        return std::borrow::Cow::Owned(normalize_formula_impl(&display, true).into_owned());
+    }
     normalize_formula_impl(text, true)
 }
 

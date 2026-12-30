@@ -30,16 +30,35 @@ impl SheetApp {
         None
     }
 
+    /// Queued offline edits count the report sheets made while disconnected, which the room does
+    /// not have before their replay. Gives the sheets they count and where `sheet` is among them.
+    fn queued_position(&self, sheet: usize, from_history: bool) -> (Vec<String>, Option<usize>) {
+        let current = || self.wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let (room, layout) = if from_history {
+            let mut chain =
+                self.doc.collab.rejoin_pivot_outbox.iter().filter(|e| e.doc_uid == self.doc_uid);
+            let Some(first) = chain.next() else { return (current(), Some(sheet)) };
+            (first.base_sheet_names.clone(), chain.last().unwrap_or(first).after_sheet_names.clone())
+        } else {
+            let Some(held) = &self.doc.collab.shift_intro.held_replay else {
+                return (current(), Some(sheet));
+            };
+            (current(), held.layout.clone())
+        };
+        let at = room.get(sheet).and_then(|name| layout.iter().position(|n| n == name));
+        (layout, at)
+    }
+
     pub(crate) fn shift_rejoin_cell_ops(
         &mut self,
+        names: &[String],
         sheet: usize,
         op: &sheetcore::structural::Structural,
     ) {
         let uid = self.doc_uid;
         if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.as_mut() {
             if *owner == uid && !ops.is_empty() {
-                let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
-                let shifts = sheetcore::sync::structural_reference_shifts(&names, sheet, op);
+                let shifts = sheetcore::sync::structural_reference_shifts(names, sheet, op);
                 let mut shifted = Vec::with_capacity(ops.len());
                 for mut item in std::mem::take(ops) {
                     if item.sheet == sheet {
@@ -73,12 +92,14 @@ impl SheetApp {
         op: &sheetcore::structural::Structural,
     ) {
         let uid = self.doc_uid;
+        let (names, sheet) = self.queued_position(sheet, false);
+        let sheet = sheet.unwrap_or(usize::MAX);
         let cur_room = self.current_outbox_coord().room_id;
         let ops_match = self.doc.collab.rejoin_outbox_meta.as_ref().is_none_or(|meta| {
             meta.doc_uid == uid && meta.coord.matches_room(&cur_room)
         });
         if ops_match {
-            self.shift_rejoin_cell_ops(sheet, op);
+            self.shift_rejoin_cell_ops(&names, sheet, op);
             if let Some(meta) = self.doc.collab.rejoin_outbox_meta.as_mut() {
                 if meta.doc_uid == uid && meta.coord.matches_room(&cur_room) {
                     meta.coord.epoch.struct_rev = meta.coord.epoch.struct_rev.saturating_add(1);
@@ -148,13 +169,23 @@ impl SheetApp {
         if cur_room.is_empty() {
             return;
         }
+        let mut names = Vec::new();
+        let queued: Vec<_> = items
+            .iter()
+            .map(|(sheet, op)| {
+                let (layout, at) = self.queued_position(*sheet, true);
+                names = layout;
+                (at.unwrap_or(usize::MAX), op.clone())
+            })
+            .collect();
+        let items = &queued[..];
         if let Some(meta) = self.doc.collab.rejoin_outbox_meta.clone() {
             if meta.doc_uid == uid
                 && meta.coord.room_id == cur_room
                 && meta.coord.epoch.struct_rev < items.len()
             {
                 for (sh, op) in &items[meta.coord.epoch.struct_rev..] {
-                    self.shift_rejoin_cell_ops(*sh, op);
+                    self.shift_rejoin_cell_ops(&names, *sh, op);
                 }
                 if let Some(meta_mut) = self.doc.collab.rejoin_outbox_meta.as_mut() {
                     meta_mut.coord.epoch.struct_rev = items.len();
@@ -343,7 +374,7 @@ impl SheetApp {
 
     /// Cells of this member that the host confirmed neither before `acked` nor in a room change,
     /// whether they are still queued here or already sent. A sort is confirmed on its own.
-    fn unconfirmed_own_ops(&self, acked: u64) -> Vec<&std::sync::Arc<sheetcore::sync::Op>> {
+    pub(crate) fn unconfirmed_own_ops(&self, acked: u64) -> Vec<&std::sync::Arc<sheetcore::sync::Op>> {
         let Some(peer) = self.doc.collab.peer.as_ref() else { return Vec::new() };
         let sorts = normalize_sort_clock_ranges(
             self.net.as_ref().map(|n| n.rejoin_sort_clock_ranges()).unwrap_or_default(),
@@ -1420,6 +1451,133 @@ impl SheetApp {
         }
     }
 
+    /// Renumber the queued offline edits from the sheets in `from` to those in `to`. An edit whose
+    /// sheet is `missing` or gone never moves to another sheet. With `keep` it becomes a draft.
+    /// Returns how many edits lost their sheet.
+    pub(crate) fn renumber_queued_edits(
+        &mut self,
+        from: &[String],
+        to: &[String],
+        missing: &[String],
+        keep: bool,
+    ) -> usize {
+        let uid = self.doc_uid;
+        let map: Vec<Option<usize>> = from
+            .iter()
+            .map(|name| {
+                (!missing.contains(name)).then(|| to.iter().position(|n| n == name)).flatten()
+            })
+            .collect();
+        if map.iter().enumerate().all(|(i, at)| *at == Some(i)) {
+            return 0;
+        }
+        let place = |sheet: usize| map.get(sheet).copied().flatten();
+        // Another member may have created an unrelated sheet with exactly the same name.
+        // Match formula references, not text literals or external workbook qualifiers.
+        let lost_reference = |op: &sheetcore::sync::Op| {
+            keep && op.formula.as_deref().is_some_and(|formula| {
+                formula.contains('!') && from.iter().zip(&map).any(|(name, at)| {
+                    at.is_none() && sheetcore::refs::rewrite_sheet(formula, name, None) != formula
+                })
+            })
+        };
+        let name = |sheet: usize| {
+            from.get(sheet).cloned().unwrap_or_else(|| format!("Sheet{}", sheet + 1))
+        };
+        const REASON: &str = "所在工作表没有加入共享工作簿";
+        let mut lost = 0;
+        let ops_coord =
+            self.doc.collab.rejoin_outbox_meta.as_ref().map(|m| m.coord.clone()).unwrap_or_default();
+        if let Some((owner, ops)) = self.doc.collab.rejoin_outbox.take() {
+            if owner != uid {
+                self.doc.collab.rejoin_outbox = Some((owner, ops));
+            } else {
+                let mut kept = Vec::with_capacity(ops.len());
+                for mut op in ops {
+                    let lost_source = lost_reference(&op);
+                    if let Some(at) = place(op.sheet).filter(|_| !lost_source) {
+                        op.sheet = at;
+                        kept.push(op);
+                    } else if keep {
+                        lost += 1;
+                        let reason = if lost_source { "公式引用的工作表没有加入共享工作簿" } else { REASON };
+                        self.archive_offline_op_on(
+                            name(op.sheet), ops_coord.room_id.clone(), ops_coord.epoch, &op, reason.into(),
+                        );
+                    }
+                }
+                if kept.is_empty() {
+                    self.doc.collab.rejoin_outbox_meta = None;
+                } else {
+                    self.doc.collab.rejoin_outbox = Some((uid, kept));
+                }
+            }
+        }
+        let draft = |coord: &cell_shift::OutboxCoord, sheet: usize, (row, col): (u32, u32)| {
+            cell_shift::CancelledOfflineDraft {
+                room_id: coord.room_id.clone(),
+                coord_epoch: coord.epoch,
+                sheet,
+                sheet_name: name(sheet),
+                row,
+                col,
+                value: cell_shift::CancelledDraftValue::Unchanged,
+                style_changed: false,
+                merge_rect: None,
+                merge_on: None,
+                reason: REASON.into(),
+            }
+        };
+        for mut entry in std::mem::take(&mut self.doc.collab.rejoin_style_outbox) {
+            if entry.doc_uid == uid {
+                let Some(at) = place(entry.sheet) else {
+                    for &(r, c, ..) in entry.items.iter().filter(|_| keep) {
+                        lost += 1;
+                        self.push_cancelled_offline_draft(cell_shift::CancelledOfflineDraft {
+                            style_changed: true,
+                            ..draft(&entry.coord, entry.sheet, (r, c))
+                        });
+                    }
+                    continue;
+                };
+                entry.sheet = at;
+            }
+            self.doc.collab.rejoin_style_outbox.push(entry);
+        }
+        for mut entry in std::mem::take(&mut self.doc.collab.rejoin_merge_outbox) {
+            if entry.doc_uid == uid {
+                let Some(at) = place(entry.sheet) else {
+                    if keep {
+                        lost += 1;
+                        self.push_cancelled_offline_draft(cell_shift::CancelledOfflineDraft {
+                            merge_rect: Some(entry.rect),
+                            merge_on: Some(entry.on),
+                            ..draft(&entry.coord, entry.sheet, (entry.rect.0, entry.rect.1))
+                        });
+                    }
+                    continue;
+                };
+                entry.sheet = at;
+            }
+            self.doc.collab.rejoin_merge_outbox.push(entry);
+        }
+        for (owner, coord, sheet, kind) in self.doc.collab.outbox.take_rejoin_meta() {
+            let at = if owner == uid { place(sheet) } else { Some(sheet) };
+            match at {
+                Some(at) => self.doc.collab.outbox.queue_rejoin_meta(owner, coord, at, kind),
+                None => lost += usize::from(keep),
+            }
+        }
+        lost
+    }
+
+    /// Re-enter the normal replay only after every earlier report change has a result.
+    pub(crate) fn release_held_replay(&mut self) {
+        if self.doc.collab.shift_intro.held_replay.is_some() {
+            self.replay_rejoin_outbox();
+        }
+    }
+
     /// 重连快照落定后补发暂存的操作（单元格 + 样式 + 合并）：
     /// - 单元格按「后写者胜」与宿主快照比较，输掉 LWW 的离线编辑归档到冲突草稿并显式告警；
     /// - 样式与合并按重连前基线做 CAS 校验，若断线期间已被他人改写则跳过并归档，不再盲目覆盖。
@@ -1429,7 +1587,46 @@ impl SheetApp {
             self.clear_doc_rejoin_outboxes();
             return;
         }
-        let coord = self.current_outbox_coord();
+        // Only the first pass starts the report chain. When the last reply arrives, resume the
+        // same replay with the original acknowledgement and the final sheet layout.
+        let (coord, acked_ts, count, reports, restamp) = if let Some(held) =
+            self.doc.collab.shift_intro.held_replay.take()
+        {
+            let names: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let lost = self.renumber_queued_edits(&held.layout, &names, &held.missing, true);
+            self.doc.collab.shift_intro.pending_cancelled_edits += lost;
+            (held.coord, held.acked_ts, held.reports, Vec::new(), true)
+        } else {
+            let coord = self.current_outbox_coord();
+            let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
+            let reports: Vec<_>;
+            (reports, self.doc.collab.rejoin_pivot_outbox) =
+                std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox)
+                    .into_iter()
+                    .partition(|entry| entry.doc_uid == uid);
+            let count = reports.len();
+            if let Some(last) = reports.last()
+                && reports.iter().any(|entry| entry.patch.changes_sheets())
+            {
+                // The queued edits are numbered by the sheets these reports bring along.
+                self.doc.collab.shift_intro.held_replay = Some(cell_shift::HeldReplay {
+                    layout: last.after_sheet_names.clone(),
+                    missing: reports
+                        .iter()
+                        .flat_map(|entry| entry.patch.inserted_sheets.iter().map(|s| s.name.clone()))
+                        .collect(),
+                    coord,
+                    acked_ts,
+                    reports: count,
+                });
+                self.set_status_info("已重新连上，正在补发断线期间的透视表");
+                self.doc.collab.shift_intro.replay_pivot_queue.extend(reports);
+                self.pump_next_replay_pivot();
+                return;
+            }
+            (coord, acked_ts, count, reports, false)
+        };
+        let live = self.net.as_ref().is_some_and(|n| n.is_live()) && !self.doc.collab.room_lost;
         let saved_meta_coord = self
             .doc
             .collab
@@ -1438,8 +1635,8 @@ impl SheetApp {
             .filter(|m| m.doc_uid == uid)
             .map(|m| m.coord)
             .unwrap_or_else(|| coord.clone());
-        let acked_ts = self.net.as_ref().map(|n| n.acked_op_ts()).unwrap_or(0);
-        let mut replayed_count = 0usize;
+        let mut replayed_count = count;
+        let mut homeless_ops: Vec<sheetcore::sync::Op> = Vec::new();
         let mut lww_lost_ops: Vec<sheetcore::sync::Op> = Vec::new();
         let mut style_conflict_count = 0usize;
         let mut merge_conflict_count = 0usize;
@@ -1450,11 +1647,20 @@ impl SheetApp {
                     let mut to_send = Vec::new();
                     if let Some(peer) = self.doc.collab.peer.as_mut() {
                         for mut op in ops {
-                            if op.sheet >= self.wb.sheets.len() || op.ts <= acked_ts {
+                            if op.ts <= acked_ts {
+                                continue;
+                            }
+                            if op.sheet >= self.wb.sheets.len() {
+                                homeless_ops.push(op);
                                 continue;
                             }
                             op.site = my_site;
                             if peer.apply(op.clone()) {
+                                if restamp {
+                                    peer.clock = peer.clock.saturating_add(1);
+                                    op.ts = peer.clock;
+                                    peer.apply(op.clone());
+                                }
                                 keys.push((op.sheet, op.row, op.col));
                                 to_send.push(op);
                             } else {
@@ -1479,7 +1685,7 @@ impl SheetApp {
                         if let Some(peer) = self.doc.collab.peer.as_ref() {
                             peer.apply_list_to_workbook(&mut self.wb, &keys);
                         }
-                        if let Some(net) = self.net.as_ref() {
+                        if let Some(net) = self.net.as_ref().filter(|_| live) {
                             for chunk in to_send.chunks(sheetcore::sync::LIVE_OP_BATCH) {
                                 self.doc.collab.outbox.note_cells_sent(chunk.last().map_or(0, |op| op.ts));
                                 net.broadcast_ops(chunk.to_vec());
@@ -1491,6 +1697,15 @@ impl SheetApp {
                 }
             }
         }
+        for op in &homeless_ops {
+            self.archive_cancelled_offline_op(
+                saved_meta_coord.room_id.clone(),
+                saved_meta_coord.epoch,
+                op,
+                "所在工作表已不存在".into(),
+            );
+        }
+        self.doc.collab.shift_intro.pending_cancelled_edits += homeless_ops.len();
         let lww_lost_count = lww_lost_ops.len();
         for op in &lww_lost_ops {
             self.archive_cancelled_offline_op(
@@ -1535,7 +1750,7 @@ impl SheetApp {
         }
         let mut style_broadcast_by_sheet: std::collections::BTreeMap<
             usize,
-            Vec<(u32, u32, sheetcore::style::CellStyle)>,
+            Vec<(u32, u32, sheetcore::style::CellStyle, sheetcore::style::CellStyle)>,
         > = std::collections::BTreeMap::new();
         let mut style_conflicts_to_archive: Vec<(
             String,
@@ -1557,7 +1772,7 @@ impl SheetApp {
                 style_broadcast_by_sheet
                     .entry(sh)
                     .or_default()
-                    .push((r, c, after_st));
+                    .push((r, c, before_st, after_st));
             } else {
                 style_conflict_count += 1;
                 let room = if entry_coord.room_id.is_empty() {
@@ -1571,14 +1786,12 @@ impl SheetApp {
         let style_items: Vec<_> = style_broadcast_by_sheet.into_iter().collect();
         for (sh, items) in style_items {
             if sh < self.wb.sheets.len() && !items.is_empty() {
-                for (r, c, st) in &items {
+                for (r, c, _, st) in &items {
                     let sid = self.wb.styles.intern(st.clone());
                     self.wb.sheet_mut(sh).set_style(*r, *c, sid);
                 }
-                if let Some(net) = self.net.as_ref() {
-                    net.broadcast_style(sh, items.clone());
-                }
                 replayed_count += items.len();
+                self.sync_style_edits_with_before(sh, items);
             }
         }
         for (room, epoch, sh, row, col) in style_conflicts_to_archive {
@@ -1688,9 +1901,7 @@ impl SheetApp {
                     s.merges.retain(|m| *m != rect);
                 }
                 s.merges_dirty = true;
-                if let Some(net) = self.net.as_ref() {
-                    net.broadcast_merge(sh, rect, on);
-                }
+                self.sync_merge_edit(sh, rect, on);
                 replayed_count += 1;
             }
         }
@@ -1718,6 +1929,12 @@ impl SheetApp {
                 self.doc.collab.shift_intro.pending_cancelled_edits += 1;
                 continue;
             }
+            if !live {
+                self.apply_remote_sheet_meta(sheet, kind.clone(), false, false, self.only_shared_cell_edits());
+                let coord = self.current_outbox_coord();
+                self.doc.collab.outbox.queue_rejoin_meta(uid, coord, sheet, kind);
+                continue;
+            }
             if self.send_ordered_sheet_meta(sheet, kind.clone()) {
                 self.apply_remote_sheet_meta(sheet, kind, false, false, self.only_shared_cell_edits());
                 replayed_count += 1;
@@ -1725,22 +1942,8 @@ impl SheetApp {
                 self.doc.collab.shift_intro.pending_cancelled_edits += 1;
             }
         }
-        let pivot_items: Vec<_> = {
-            let mut keep = Vec::new();
-            let mut take = Vec::new();
-            for entry in std::mem::take(&mut self.doc.collab.rejoin_pivot_outbox) {
-                if entry.doc_uid == uid {
-                    take.push(entry);
-                } else {
-                    keep.push(entry);
-                }
-            }
-            self.doc.collab.rejoin_pivot_outbox = keep;
-            take
-        };
-        if !pivot_items.is_empty() {
-            replayed_count += pivot_items.len();
-            self.doc.collab.shift_intro.replay_pivot_queue.extend(pivot_items);
+        if !reports.is_empty() {
+            self.doc.collab.shift_intro.replay_pivot_queue.extend(reports);
             self.pump_next_replay_pivot();
         }
         let conflict_count = lww_lost_count + style_conflict_count + merge_conflict_count;
@@ -1748,7 +1951,13 @@ impl SheetApp {
             self.wb.dirty = true;
             self.doc_gen = self.doc_gen.wrapping_add(1);
         }
-        if conflict_count > 0 {
+        if !live {
+            return;
+        }
+        if restamp && self.doc.collab.shift_intro.pending_cancelled_edits > 0 {
+            let count = std::mem::take(&mut self.doc.collab.shift_intro.pending_cancelled_edits);
+            self.set_status_warn(self.format_cancelled_edits_status(count));
+        } else if conflict_count > 0 {
             let msg = if replayed_count > 0 {
                 format!(
                     "已重新连上：补发了 {replayed_count} 处断线修改，另有 {conflict_count} 处因他人更新而跳过（已存入本地冲突草稿）"

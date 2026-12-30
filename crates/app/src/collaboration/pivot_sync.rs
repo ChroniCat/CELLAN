@@ -733,23 +733,31 @@ impl SheetApp {
         let pending = self.doc.collab.shift_intro.pending_pivot_sync.clone();
         let queued = std::mem::take(&mut self.doc.collab.shift_intro.replay_pivot_queue);
         crate::collab_session::drop_pending_pivots(&mut self.doc.collab, false);
-        let mut rescued = false;
         let coord = self.current_outbox_coord();
-        for p in pending {
-            self.doc.collab.rejoin_pivot_outbox.push(cell_shift::RejoinPivotEntry {
+        let mut rescued: Vec<_> = pending
+            .into_iter()
+            .map(|p| cell_shift::RejoinPivotEntry {
                 doc_uid: self.doc_uid,
                 coord: coord.clone(),
                 base_sheet_names: p.base_sheet_names,
                 after_sheet_names: p.after_sheet_names,
                 patch: p.patch,
-            });
-            rescued = true;
+            })
+            .chain(queued)
+            .collect();
+        if self.doc.collab.shift_intro.held_replay.is_some() && self.doc.collab.room_lost {
+            // The snapshot removed the new sheets. Restore them in order before the held edits.
+            self.doc.collab.shift_intro.replay_pivot_queue.extend(rescued.drain(..));
+            while self.net.as_ref().is_some_and(|n| !n.hosting)
+                && self.doc.collab.shift_intro.held_replay.is_some()
+                && !self.doc.collab.shift_intro.replay_pivot_queue.is_empty()
+            {
+                self.pump_next_replay_pivot();
+            }
+            self.release_held_replay();
         }
-        for q in queued {
-            self.doc.collab.rejoin_pivot_outbox.push(q);
-            rescued = true;
-        }
-        if rescued {
+        self.doc.collab.rejoin_pivot_outbox.append(&mut rescued);
+        if !self.doc.collab.rejoin_pivot_outbox.is_empty() {
             if let Some(net) = &self.net {
                 net.force_full_snapshot_on_reconnect();
             }
@@ -804,6 +812,7 @@ impl SheetApp {
                 expected_applied_seq,
                 patch_arc.clone(),
                 None,
+                self.doc.collab.peer.as_ref(),
             );
             match res {
                 Ok((first_ts, seq)) => {
@@ -886,6 +895,7 @@ impl SheetApp {
                     &inserted_indices,
                     Some(&base_sheet_names),
                 );
+                self.renumber_queued_edits(&base_sheet_names, &after_sheet_names, &[], false);
             }
             self.doc.collab.shift_intro.synced_pivots_digest = None;
             if wire_ok {
@@ -997,6 +1007,41 @@ impl SheetApp {
         self.doc.collab.shift_intro.pivot_refused
     }
 
+    /// The author checked the target against its own copy, which may not have shown the latest
+    /// input yet. Everything a report newly takes up has to be free in the room's workbook as well.
+    fn check_pivot_targets(&self, patch: &sheetcore::pivot_sync::PivotSyncPatch) -> Result<(), String> {
+        let mut reports: Vec<_> =
+            self.wb.pivots.iter().map(|p| (p.target_sheet, p.rect)).collect();
+        for p in &patch.pivots {
+            let Some(si) = patch.map_post_sheet_to_pre(p.target_sheet).filter(|&si| si < self.wb.sheets.len())
+            else {
+                continue;
+            };
+            reports.push((si, p.rect));
+            let old = self.wb.pivots.iter().find(|old| old.id == p.id && old.target_sheet == si);
+            let source = p
+                .source_sheet
+                .eq_ignore_ascii_case(&self.wb.sheets[si].name)
+                .then_some(p.spec.source);
+            let added = old.map_or_else(|| vec![p.rect], |old| sheetcore::cf::subtract_rect(&[p.rect], old.rect));
+            for area in added {
+                crate::pivot_ui::validate_output(&self.wb, si, area, source, old)
+                    .map_err(|reason| format!("{reason}，请改选空白区域"))?;
+            }
+        }
+        // Beside the reports a patch only updates formulas that refer to a moved one.
+        for c in patch.cells.iter().filter(|c| c.value.formula.is_some()) {
+            let Some(si) = patch.map_post_sheet_to_pre(c.sheet) else { continue };
+            let beside = !reports.iter().any(|&(s, r)| {
+                s == si && (r.0..=r.2).contains(&c.row) && (r.1..=r.3).contains(&c.col)
+            });
+            if beside && self.wb.sheets.get(si).is_some_and(|sh| sh.formula_of(c.row, c.col).is_none()) {
+                return Err(format!("{} 原来引用透视表的公式已被改写", sheetcore::model::cell_name(c.row, c.col)));
+            }
+        }
+        Ok(())
+    }
+
     /// Host-side validation of an incoming guest `PivotSyncRequest` (`NetEvent::CheckPivotSync`).
     pub(crate) fn validate_pivot_sync_request(
         &self,
@@ -1090,6 +1135,7 @@ impl SheetApp {
             return Err("透视表工作表索引超出范围，已自动同步最新状态".into());
         }
 
+        self.check_pivot_targets(&patch)?;
         if !patch.moved_rules_match(&self.wb) {
             return Err("条件格式、数据验证或计算列已由其他成员更新，已自动同步最新状态".into());
         }
@@ -1384,6 +1430,11 @@ impl SheetApp {
                 &apply_res.inserted_sheets,
                 Some(&pre_sheets),
             );
+            if is_local_guest_author
+                && let Some(held) = &mut self.doc.collab.shift_intro.held_replay
+            {
+                held.missing.retain(|name| patch.inserted_sheets.iter().all(|s| s.name != *name));
+            }
             if let Some(prev_id) = prev_sheet_id
                 && let Some(new_idx) = self.wb.sheets.iter().position(|s| s.identity == prev_id)
             {
@@ -1510,10 +1561,9 @@ impl SheetApp {
             }
         }
         crate::collab_session::drop_pending_pivots(&mut self.doc.collab, matched_local);
-        if matched_local {
-            // The resync below replaces the status line at once.
-            self.set_notice(pivot_refused_notice(self.doc_uid, &reason));
-        }
+        self.release_held_replay();
+        // Shown for replayed offline edits as well, and the resync below replaces the status line.
+        self.set_notice(pivot_refused_notice(self.doc_uid, &reason));
         self.status = reason;
         if self.net.as_ref().is_some_and(|n| !n.hosting) && matched_local {
             // Guest mutated optimistically locally; resync to authoritative host state cleanly.
@@ -1529,20 +1579,23 @@ impl SheetApp {
         let Some(net) = self.net.as_ref() else {
             return;
         };
-        if net.hosting || !net.is_live() || self.doc.collab.room_lost {
+        let restoring = self.doc.collab.room_lost && self.doc.collab.shift_intro.held_replay.is_some();
+        if net.hosting || (!restoring && (!net.is_live() || self.doc.collab.room_lost)) {
             return;
         }
         let Some(entry) = self.doc.collab.shift_intro.replay_pivot_queue.pop_front() else {
+            self.release_held_replay();
             return;
         };
         let cur_sheets: Vec<String> = self.wb.sheets.iter().map(|s| s.name.clone()).collect();
         if entry.base_sheet_names != cur_sheets {
             self.doc.collab.shift_intro.replay_pivot_queue.clear();
+            self.release_held_replay();
             self.status = "断线期间工作表列表已变化，部分离线透视表改动已跳过".into();
             return;
         }
-        if !net.supports_pivot_sync() {
-            // Legacy host after reconnect: apply locally and degrade gracefully for same-sheet cells.
+        if restoring || !net.supports_pivot_sync() {
+            // Restore locally after a second disconnect. On a legacy host only send same-sheet cells.
             let prev_sheet_id = self.wb.sheets.get(self.sheet_idx).map(|s| s.identity);
             if entry.patch.apply_to_workbook(&mut self.wb).is_ok() {
                 self.discard_superseded_pivot_refreshes();
@@ -1606,6 +1659,13 @@ impl SheetApp {
                 self.pivot_ui.profiles_cache = None;
                 self.pivot_ui.clear_distinct_items_cache();
                 self.clear_transient_pivot_popups();
+                if restoring {
+                    if let Some(held) = &mut self.doc.collab.shift_intro.held_replay {
+                        held.missing.retain(|name| entry.patch.inserted_sheets.iter().all(|s| s.name != *name));
+                    }
+                    self.doc.collab.rejoin_pivot_outbox.push(entry);
+                    return;
+                }
                 if !entry.patch.changes_sheets() {
                     let mut keys: Vec<(usize, u32, u32)> = entry
                         .patch
@@ -1638,6 +1698,10 @@ impl SheetApp {
                     }
                 }
             }
+            if restoring {
+                self.doc.collab.shift_intro.replay_pivot_queue.clear();
+                return;
+            }
             self.pump_next_replay_pivot();
             return;
         }
@@ -1652,6 +1716,7 @@ impl SheetApp {
         }
         if entry.patch.needs_moved_rules_gen13() && !net.supports_paste_arrays_links() {
             self.doc.collab.shift_intro.replay_pivot_queue.clear();
+            self.release_held_replay();
             let reason = net::MOVED_RULES_NEED_UPGRADE;
             self.set_notice(pivot_refused_notice(self.doc_uid, reason));
             self.status = reason.into();

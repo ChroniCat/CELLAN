@@ -10,6 +10,7 @@ use std::path::Path;
 
 mod carry;
 mod structured;
+pub(crate) use structured::row_selectors;
 #[cfg(test)]
 mod structured_tests;
 
