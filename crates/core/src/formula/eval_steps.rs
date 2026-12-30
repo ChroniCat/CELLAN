@@ -123,7 +123,22 @@ impl FormulaEvaluator {
         };
         let (sheet, row, col) = (frame.sheet, frame.row, frame.col);
         let mut env = Vec::new();
-        replace_at_path(&mut frame.node, &path, wb, sheet, row, col, &mut env);
+        if let Some(result) = replace_at_path(&mut frame.node, &path, wb, sheet, row, col, &mut env)
+        {
+            // Keep an oversized array out of the persistent syntax tree. Consume it in
+            // the same step via one shared binding, without recomputing volatile inputs.
+            let value = if path.is_empty() {
+                result
+            } else {
+                let mut calc = super::Calc::new(wb);
+                let mut bindings = super::value::EnvFrame::new_small();
+                bindings.insert(STEP_ARRAY, result);
+                calc.env_stack.push(std::sync::Arc::new(bindings));
+                calc.env_extra.push(None);
+                calc.eval_node_at(&frame.node, sheet, (row, col))
+            };
+            frame.node = fvalue_to_node(&value);
+        }
         if is_terminal(&frame.node) {
             frame.done = true;
         }
@@ -499,7 +514,8 @@ fn can_return_reference(node: &Node) -> bool {
         Node::Ref(_) | Node::Range(..) | Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..)
         | Node::Name(_) | Node::ScopedName { .. } | Node::Implicit(_) => true,
         Node::Func(f, _) => matches!(f.as_str(), "IF" | "IFS" | "SWITCH" | "CHOOSE" | "LET"
-            | "INDEX" | "INDIRECT" | "OFFSET" | "XLOOKUP"),
+            | "INDEX" | "INDIRECT" | "OFFSET" | "XLOOKUP" | "__CALL__")
+            || (f.id() == super::FuncId::Other && !super::functions::listed_builtin(f.as_str())),
         _ => false,
     }
 }
@@ -612,8 +628,10 @@ fn find_redex_inner(
                 return true;
             }
             if upper == "__CALL__" && !args.is_empty() {
-                let start_i = if is_lambda_node(&args[0]) { 1 } else { 0 };
-                for (i, a) in args.iter().enumerate().skip(start_i) {
+                for (i, a) in args.iter().enumerate().skip(1) {
+                    if can_return_reference(a) {
+                        continue;
+                    }
                     path.push(i);
                     if find_redex_inner(a, wb, sheet, row, col, env, path) {
                         return true;
@@ -780,7 +798,11 @@ fn find_redex_inner(
                             | "AREAS"
                     ))
                     || (i == 1 && matches!(upper.as_str(), "CELL" | "GETPIVOTDATA"));
-                if keep_ref_arg && matches!(a, Node::Ref(_) | Node::Range(..) | Node::Spill(_)) {
+                if (keep_ref_arg
+                    || (name.id() == super::FuncId::Other
+                        && !super::functions::listed_builtin(&upper)))
+                    && can_return_reference(a)
+                {
                     continue;
                 }
                 path.push(i);
@@ -794,6 +816,9 @@ fn find_redex_inner(
     }
 }
 
+// An internal binding that the formula lexer cannot produce.
+const STEP_ARRAY: &str = "\0step_array";
+
 fn replace_at_path(
     node: &mut Node,
     path: &[usize],
@@ -802,7 +827,7 @@ fn replace_at_path(
     row: u32,
     col: u32,
     env: &mut Vec<(String, Node)>,
-) {
+) -> Option<FValue> {
     if path.is_empty() {
         // 整列/整行或超大区域独立求值时，裁切到工作表实际已用区间（避免 1,048,576 格全量展开卡死界面）。
         if let Node::Range(a, b) = node
@@ -824,29 +849,38 @@ fn replace_at_path(
                     cb.col = c2;
                     let cropped = Node::Range(ca, cb);
                     let val = eval_ast_at(wb, sheet, row, col, &cropped, env);
+                    if matches!(&val, FValue::Array(a) if a.data.len() > MAX_EVAL_STORED_ARRAY_CELLS)
+                    {
+                        *node = Node::Name(STEP_ARRAY.to_owned());
+                        return Some(val);
+                    }
                     *node = fvalue_to_node(&val);
-                    return;
+                    return None;
                 } else {
                     *node = Node::Empty;
-                    return;
+                    return None;
                 }
             }
         }
         let val = eval_ast_at(wb, sheet, row, col, node, env);
+        if matches!(&val, FValue::Array(a) if a.data.len() > MAX_EVAL_STORED_ARRAY_CELLS) {
+            *node = Node::Name(STEP_ARRAY.to_owned());
+            return Some(val);
+        }
         *node = fvalue_to_node(&val);
-        return;
+        return None;
     }
     let idx = path[0];
     let rest = &path[1..];
     match node {
         Node::Implicit(x) | Node::Unary(_, x) | Node::Percent(x) => {
-            replace_at_path(x, rest, wb, sheet, row, col, env);
+            replace_at_path(x, rest, wb, sheet, row, col, env)
         }
         Node::Binary(_, l, r) => {
             if idx == 0 {
-                replace_at_path(l, rest, wb, sheet, row, col, env);
+                replace_at_path(l, rest, wb, sheet, row, col, env)
             } else {
-                replace_at_path(r, rest, wb, sheet, row, col, env);
+                replace_at_path(r, rest, wb, sheet, row, col, env)
             }
         }
         Node::Func(name, args) => {
@@ -860,12 +894,13 @@ fn replace_at_path(
                     i += 2;
                 }
             }
-            if let Some(a) = args.get_mut(idx) {
-                replace_at_path(a, rest, wb, sheet, row, col, env);
-            }
+            let installed = args
+                .get_mut(idx)
+                .and_then(|a| replace_at_path(a, rest, wb, sheet, row, col, env));
             env.truncate(env_base);
+            installed
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1249,3 +1284,6 @@ mod tests {
         assert_eq!(ev2.current(&wb).expr, "=A1*2");
     }
 }
+
+#[cfg(test)]
+mod m5p2d_steps;

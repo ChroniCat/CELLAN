@@ -4096,6 +4096,7 @@ impl Sheet {
         snapshot.hidden_rows = self.hidden_rows.clone();
         snapshot.hidden_rows_user = self.hidden_rows_user.clone();
         snapshot.hidden_cols = self.hidden_cols.clone();
+        snapshot.cols = self.cols.clone();
         snapshot.coordinate_revision = self.coordinate_revision;
         snapshot.display_style_revision = self.display_style_revision;
         snapshot.formula_revision = self.formula_revision;

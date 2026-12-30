@@ -52,6 +52,18 @@ fn m5p2d_155_local_spill_refresh_reclaims_slots_without_losing_watches() {
         d.slots.len(),
         d.tombstones
     );
+    w.sheet_mut(0).set(2, 1, n(99.));
+    w.sheet_mut(0).set(0, 0, n(3.));
+    formula::recalc_dirty(&mut w, &d, &[(0, 0, 0), (0, 2, 1)]);
+    d.refresh_spill_watch(&w, (0, 0, 1));
+    assert!(formula::is_cached_spill_error(&w.sheet(0).value(0, 1)));
+    assert_eq!(w.sheet(0).value(2, 1), Value::Number(99.));
+    assert!(d.edit_closure(&[(0, 2, 1)]).contains(&(0, 0, 1)));
+    w.sheet_mut(0).clear_cells_rect(2, 1, 2, 1);
+    formula::recalc_dirty(&mut w, &d, &[(0, 2, 1)]);
+    d.refresh_spill_watch(&w, (0, 0, 1));
+    assert_eq!(w.sheet(0).value(2, 1), Value::Number(3.));
+    assert_eq!(d.spill_watches.len(), 1);
 }
 
 #[test]
