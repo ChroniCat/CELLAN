@@ -801,6 +801,7 @@ fn load_biff_native_stream(
     wb.date_system = date_system;
     wb.calc_manual = pf.calc_manual;
     wb.precision_as_displayed = crate::xls_read::precision_as_displayed(stream);
+    crate::xls_read::apply_iteration_settings(stream, &mut wb);
     wb.sheets.clear();
     for name in &names {
         if ctrl.as_ref().is_some_and(|c| c.is_cancelled()) {
@@ -1662,6 +1663,7 @@ fn load_rust_inner_opts<'a>(
             Option<std::sync::Arc<str>>,
             Option<std::sync::Arc<[std::sync::Arc<str>]>>,
             Option<std::sync::Arc<crate::store::CellStyles>>,
+            bool,
         ),
     > = std::collections::HashMap::new();
     let mut canonical_style_xfs: Option<std::collections::HashMap<u16, u16>> = None;
@@ -1743,6 +1745,7 @@ fn load_rust_inner_opts<'a>(
                             Some(std::sync::Arc::new(std::mem::take(
                                 &mut part.non_canonical_xfs,
                             ))),
+                            part.long_numbers,
                         ),
                     );
                     if let Some(layout) = part.layout {
@@ -1916,6 +1919,7 @@ fn load_rust_inner_opts<'a>(
             apply_xls_meta_stream(&xls_stream, &mut wb);
             wb.calc_manual = crate::xls_read::read_calc_manual_stream(&xls_stream);
             wb.precision_as_displayed = crate::xls_read::precision_as_displayed(&xls_stream);
+            crate::xls_read::apply_iteration_settings(&xls_stream, &mut wb);
             if crate::xls_read::read_date1904(&xls_stream) {
                 wb.date_system = crate::model::DateSystem::D1904;
             }
@@ -2155,8 +2159,12 @@ fn load_rust_inner_opts<'a>(
                 sheet.source_cells = SourceCells::capture_for_save(zip, part, sheet, &sst_part, false, None);
                 if let Some(source) = &mut sheet.source_cells {
                     source.set_style_map(delta_styles.clone());
-                    if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
+                    if let Some((cs, sa, ncx, long)) = clean_fast_meta_outer.remove(&sheet.name) {
                         source.set_clean_fast_meta(cs, sa, ncx);
+                        source.set_long_numbers(long);
+                    } else {
+                        // 兼容读取不看原文的位数，按有长数字处理。
+                        source.set_long_numbers(true);
                     }
                 }
             }
@@ -8604,6 +8612,7 @@ fn try_load_ooxml_from_memory(
             Option<std::sync::Arc<str>>,
             Option<std::sync::Arc<[std::sync::Arc<str>]>>,
             Option<std::sync::Arc<crate::store::CellStyles>>,
+            bool,
         ),
     > = std::collections::HashMap::new();
     let mut layouts = std::collections::HashMap::new();
@@ -8618,6 +8627,7 @@ fn try_load_ooxml_from_memory(
                 Some(std::sync::Arc::new(std::mem::take(
                     &mut part.non_canonical_xfs,
                 ))),
+                part.long_numbers,
             ),
         );
         if let Some(layout) = part.layout {
@@ -8802,8 +8812,9 @@ fn try_load_ooxml_from_memory(
             sheet.source_cells = SourceCells::capture_for_save(&mut shared_zip, part, sheet, &header.sst_part, false, None);
             if let Some(source) = &mut sheet.source_cells {
                 source.set_style_map(delta_styles.clone());
-                if let Some((cs, sa, ncx)) = clean_fast_meta_outer.remove(&sheet.name) {
+                if let Some((cs, sa, ncx, long)) = clean_fast_meta_outer.remove(&sheet.name) {
                     source.set_clean_fast_meta(cs, sa, ncx);
+                    source.set_long_numbers(long);
                 }
             }
         }

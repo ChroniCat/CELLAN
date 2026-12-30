@@ -250,6 +250,7 @@ impl Combine {
             return Err(fail("请为全部来源指定 columns，或全部使用自动对应".into()));
         }
         self.explicit = columns.is_some();
+        table.check_totals().map_err(fail)?;
         let (fields, order) = resolve(&table, columns, &self.fields).map_err(fail)?;
         if id == 1 {
             self.fields = fields;

@@ -3102,8 +3102,7 @@ impl SheetApp {
         let req_sheet = args
             .get("sheet")
             .and_then(JsonValue::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "*");
+            .filter(|s| !s.is_empty() && s.trim() != "*");
         let target_sheet = if let Some(name) = req_sheet {
             let Some(si) = self.resolve_sheet_index(Some(name)) else {
                 return (
@@ -3477,12 +3476,13 @@ impl SheetApp {
             return (reason.into(), json!({"ok":false,"error":reason}));
         }
         let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
-        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if name.is_empty() {
             return ("工作表操作失败".into(), json!({"ok": false, "error": "缺少 name"}));
         }
         match op {
             "create" => {
+                let name = name.trim();
                 if !self.can_change_sheets() {
                     return ("工作簿结构受保护".into(), json!({"ok": false, "error": self.status}));
                 }
@@ -3496,6 +3496,7 @@ impl SheetApp {
                     if !self.switch_sheet_view(i) {
                         return ("切换工作表失败".into(), json!({"ok":false,"error":"目标工作表已隐藏或当前编辑未完成"}));
                     }
+                    let name = self.wb.sheet(i).name.as_str();
                     (format!("切换至「{name}」"), json!({"ok": true, "sheet": name}))
                 } else {
                     ("切换工作表失败".into(), json!({"ok": false, "error": "未找到工作表"}))
@@ -3509,6 +3510,7 @@ impl SheetApp {
                 let Some(i) = self.resolve_sheet_index(Some(name)) else {
                     return ("重命名失败".into(), json!({"ok": false, "error": "未找到工作表"}));
                 };
+                let name = self.wb.sheet(i).name.clone();
                 self.ai_submit_sheet_tab(
                     sheetcore::tx::SheetTabIntent::Rename { index: i, name: new_name.to_string() },
                     new_name, format!("重命名「{name}」→「{new_name}」"), "目标名称无效或重名",

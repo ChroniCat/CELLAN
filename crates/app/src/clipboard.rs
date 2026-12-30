@@ -17,10 +17,13 @@ pub(crate) mod cut;
 mod notes;
 pub(crate) mod multi_paste;
 mod office;
+pub(crate) use office::office_block_shape;
 mod paste;
 mod sparse;
 mod special;
 pub(crate) mod text;
+#[cfg(test)]
+mod m5p1;
 #[cfg(test)]
 mod regression_tests;
 #[cfg(test)]

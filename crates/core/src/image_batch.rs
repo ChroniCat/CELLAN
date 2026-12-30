@@ -551,6 +551,8 @@ pub fn scan_image_folder(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MatchRowStatus {
     Matched { file_idx: usize },
+    /// One candidate so far, but the folder was not read to the end, so another file may share the name.
+    Unconfirmed { file_idx: usize },
     Missing,
     Ambiguous { candidate_names: Vec<String> },
     SkippedNonEmpty,
@@ -574,6 +576,7 @@ pub struct MatchPlan {
     pub files: Vec<IndexedImageFile>,
     pub rows: Vec<MatchPreviewRow>,
     pub matched_count: usize,
+    pub unconfirmed_count: usize,
     pub missing_count: usize,
     pub ambiguous_count: usize,
     pub skipped_non_empty: usize,
@@ -582,7 +585,8 @@ pub struct MatchPlan {
     pub skipped_hidden: usize,
     pub skipped_totals: usize,
     pub folder_truncated: bool,
-    pub rows_truncated: bool,
+    /// Where planning stopped at [`MAX_MATCH_ROWS`]: the first row left out, and how many are left.
+    pub rows_left: Option<(u32, usize)>,
 }
 
 impl MatchPlan {
@@ -610,7 +614,8 @@ fn normalize_key(s: &str, case_insensitive: bool) -> String {
 /// Guarantees:
 /// - Reads key cells strictly via `Workbook::display_cell` (never bare `Value::display()`),
 ///   preserving leading zeros such as `"001"` != `"1"`.
-/// - Never silently guesses ambiguous matches (any key matching >= 2 files is flagged `Ambiguous`).
+/// - Never silently guesses ambiguous matches (any key matching >= 2 files is flagged `Ambiguous`,
+///   and nothing is `Matched` when `folder_truncated` leaves files unseen).
 /// - Respects header skipping, filtered/manual hidden rows, trailing total rows, merge anchors,
 ///   blank-only vs overwrite policy, and sheet/cell write guards.
 pub fn plan_match_insert(
@@ -637,6 +642,7 @@ pub fn plan_match_insert(
         files,
         rows: Vec::new(),
         matched_count: 0,
+        unconfirmed_count: 0,
         missing_count: 0,
         ambiguous_count: 0,
         skipped_non_empty: 0,
@@ -645,7 +651,7 @@ pub fn plan_match_insert(
         skipped_hidden: 0,
         skipped_totals: 0,
         folder_truncated,
-        rows_truncated: false,
+        rows_left: None,
     };
 
     let Some((_, _, max_r, _)) = sh.used_bounds() else {
@@ -703,6 +709,7 @@ pub fn plan_match_insert(
             || is_total_row_label(&wb.display_cell(sheet, row, opts.key_col))
             || (opts.key_col != 0 && is_total_row_label(&wb.display_cell(sheet, row, 0)))
     };
+    let candidate_count = candidate_rows.len();
     for (idx, row) in candidate_rows.into_iter().enumerate() {
         if idx % 256 == 0 {
             ensure!(!cancelled(), "已取消匹配预览");
@@ -840,9 +847,15 @@ pub fn plan_match_insert(
                 plan.missing_count += 1;
                 MatchRowStatus::Missing
             }
+            1 if folder_truncated => {
+                plan.unconfirmed_count += 1;
+                MatchRowStatus::Unconfirmed {
+                    file_idx: match_buf[0],
+                }
+            }
             1 => {
                 if plan.matched_count >= MAX_MATCH_ROWS {
-                    plan.rows_truncated = true;
+                    plan.rows_left = Some((row, candidate_count - idx));
                     break;
                 }
                 claimed_targets.insert(target_coord, row);
@@ -2183,6 +2196,9 @@ impl ImageBatchUndoDelta {
         Some(out)
     }
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

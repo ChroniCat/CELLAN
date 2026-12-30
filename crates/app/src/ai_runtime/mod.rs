@@ -32,6 +32,7 @@ pub mod provider;
 pub mod rollout;
 pub mod sandbox_backend;
 pub mod session;
+pub(crate) mod sheet_ref;
 pub mod skills;
 pub mod tools;
 pub mod traits;

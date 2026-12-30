@@ -48,6 +48,37 @@ impl WorkbookBridge {
         Table::new(source, data).map_err(HostResponse::value_error)
     }
 
+    /// 当前工作簿在磁盘上的身份。没有保存过时为 `None`。
+    pub(super) fn workbook_handle(&self) -> Result<Option<same_file::Handle>, HostResponse> {
+        self.working_wb
+            .path
+            .as_deref()
+            .map(|path| {
+                same_file::Handle::from_path(path).map_err(|_| {
+                    HostResponse::value_error(
+                        "当前工作簿文件身份无法核实，请确认来源文件仍可读取",
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    fn source_handle(
+        &mut self,
+        source: &Source,
+    ) -> Result<Option<same_file::Handle>, HostResponse> {
+        let Some(path) = &source.path else {
+            return self.workbook_handle();
+        };
+        let (file, _) = self
+            .mounts
+            .open_confined_file(path, io_helpers::MAX_TABLE_FILE_BYTES)
+            .map_err(HostResponse::from)?;
+        same_file::Handle::from_file(file)
+            .map(Some)
+            .map_err(|_| HostResponse::value_error("无法核实附件来源"))
+    }
+
     fn analyze(&mut self, req: &HostRequest) -> Result<JsonValue, HostResponse> {
         let names = ["left", "right", "reconcile", "limit"];
         if req.args.len() > names.len()
@@ -85,18 +116,14 @@ impl WorkbookBridge {
         }
         // Compare confined file handles. The same file can have more than
         // one virtual path (for example a folder and a separate attachment).
+        // The active document can itself be attached, so a range and a path
+        // may also name one file. An unsaved workbook has no file to compare.
         let same_file = if reconcile
-            && let (Some(a), Some(b)) = (&left.path, right.as_ref().and_then(|s| s.path.as_ref()))
+            && let Some(right) = &right
+            && (left.path.is_some() || right.path.is_some())
         {
-            let mut handle = |path: &str| {
-                let (file, _) = self
-                    .mounts
-                    .open_confined_file(path, io_helpers::MAX_TABLE_FILE_BYTES)
-                    .map_err(HostResponse::from)?;
-                same_file::Handle::from_file(file)
-                    .map_err(|_| HostResponse::value_error("无法核实附件来源"))
-            };
-            handle(a)? == handle(b)?
+            let a = self.source_handle(&left)?;
+            a.is_some() && a == self.source_handle(right)?
         } else {
             false
         };

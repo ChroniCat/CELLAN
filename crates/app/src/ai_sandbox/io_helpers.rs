@@ -18,6 +18,7 @@ use image::ImageFormat;
 use serde_json::{Value as JsonValue, json};
 use sheetcore::capacity::checked_total;
 use sheetcore::model::{Cell, Sheet, Value, Workbook};
+use crate::ai_runtime::sheet_ref;
 use crate::clipboard::cross_book::{CrossBookPasteSession, CrossBookTargetView};
 
 use super::SandboxCancel;
@@ -1060,17 +1061,9 @@ pub(super) fn read_table_impl_cached(
                     format!("workbook '{virtual_path}' contains no sheets"),
                 ));
             }
-            let target_idx = match sheet.map(str::trim).filter(|s| !s.is_empty()) {
+            let target_idx = match sheet_ref::given(sheet) {
                 None => 0,
-                Some(wanted) => wb
-                    .sheets
-                    .iter()
-                    .position(|s| s.name == wanted)
-                    .or_else(|| {
-                        wb.sheets
-                            .iter()
-                            .position(|s| s.name.eq_ignore_ascii_case(wanted))
-                    })
+                Some(wanted) => sheet_ref::find(sheet_names.iter().copied(), wanted)
                     .ok_or_else(|| {
                         guard_err(
                             HostExcType::ValueError,

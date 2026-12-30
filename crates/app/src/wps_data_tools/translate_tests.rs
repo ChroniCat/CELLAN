@@ -30,6 +30,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod m5p1;
+
 const SSE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
 
 fn write_chunk(stream: &mut TcpStream, data: &[u8]) {

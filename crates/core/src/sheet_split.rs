@@ -603,65 +603,163 @@ fn is_subtotal_label(text: &str) -> bool {
         || compact.to_ascii_lowercase().starts_with("sub")
 }
 
+/// 数据区末尾一行的类别。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailKind {
+    Data,
+    Total,
+    Subtotal,
+    /// 「制表人：张三」「备注：」，只会是落款。
+    Note,
+    /// 「会计」「审核」开头但没有冒号，或带冒号的普通文字，也可能是部门、岗位或摘要。
+    NoteOrData,
+}
+
+/// 签字栏的用词。后四个同时是岗位名，「会计 | 丙 | 99」可以是一条明细。
+const SIGN_WORDS: [&str; 13] = [
+    "制表", "审核", "复核", "审批", "经办", "记账", "签字", "签名", "盖章", "负责人", "主管", "会计",
+    "出纳",
+];
+const POST_WORDS: usize = 9;
+
+fn starts_with_sign_word(text: &str) -> bool {
+    SIGN_WORDS.iter().any(|w| text.starts_with(w))
+}
+
+/// 「会计部」「审核组」「出纳员」：以签字用词开头的部门或岗位。
+fn names_a_unit_or_post(text: &str) -> bool {
+    text.ends_with(['部', '科', '室', '组', '处', '股', '岗', '课', '司', '员', '师'])
+        || text.ends_with("中心")
+        || SIGN_WORDS[POST_WORDS..].contains(&text)
+}
+
 /// 合计行下方的落款：「制表人：张三」「审核」「备注：」之类。
-fn is_note_label(text: &str) -> bool {
-    const WORDS: [&str; 13] = [
-        "制表", "审核", "复核", "审批", "经办", "负责人", "主管", "会计", "出纳", "记账", "签字",
-        "签名", "盖章",
-    ];
+fn note_kind(text: &str) -> Option<TailKind> {
     let text = text.trim();
-    text.len() <= 300 && (text.contains(['：', ':']) || WORDS.iter().any(|w| text.starts_with(w)))
+    if text.len() > 300 {
+        return None;
+    }
+    let Some((before, after)) = text.split_once(['：', ':']) else {
+        return starts_with_sign_word(text).then_some(TailKind::NoteOrData);
+    };
+    let label = before.trim();
+    let certain = after.trim().is_empty()
+        || ["备注", "说明", "附注", "注意"].iter().any(|w| label.starts_with(w))
+        || label == "注"
+        || (starts_with_sign_word(label) && !names_a_unit_or_post(label))
+        || SIGN_WORDS[POST_WORDS..].contains(&label);
+    Some(if certain { TailKind::Note } else { TailKind::NoteOrData })
+}
+
+struct TailRow {
+    row: u32,
+    kind: TailKind,
+    /// 列号和文字，数字没有文字。
+    cells: Vec<(u32, Option<String>)>,
+}
+
+/// 像落款的行里，填法和上方明细一样的仍是明细：金额列有数，或者文字表每列都填了。
+fn settle_notes(rows: &mut [TailRow]) {
+    // 每列在明细行里填了几次、其中几次是数字。
+    let mut columns: FxHashMap<u32, (usize, usize)> = FxHashMap::default();
+    let mut count = 0;
+    for row in rows.iter().filter(|r| r.kind == TailKind::Data) {
+        count += 1;
+        for (col, text) in &row.cells {
+            let seen = columns.entry(*col).or_default();
+            seen.0 += 1;
+            seen.1 += usize::from(text.is_none());
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    let amounts = |col: &u32| columns.get(col).is_some_and(|(_, numbers)| numbers * 2 > count);
+    let usual: Vec<u32> = columns.iter().filter(|(_, (n, _))| n * 2 > count).map(|(c, _)| *c).collect();
+    let has_amounts = usual.iter().any(&amounts);
+    for row in rows.iter_mut().filter(|r| r.kind == TailKind::NoteOrData) {
+        let label = row.cells[0].1.as_deref().unwrap_or("");
+        let has_amount = row.cells.windows(2).any(|pair| {
+            // 「日期 | 46022」是落款日期，不是金额。
+            let tag = pair[0].1.as_deref().unwrap_or("");
+            pair[1].1.is_none()
+                && amounts(&pair[1].0)
+                && !tag.ends_with(['：', ':'])
+                && !["日期", "时间", "电话", "手机", "账号", "编号"].iter().any(|w| tag.ends_with(w))
+        });
+        let complete = usual.len() > 1 && usual.iter().all(|c| row.cells.iter().any(|(at, _)| at == c));
+        let plain = row.cells[1..].iter().all(|(_, text)| {
+            text.as_deref().is_none_or(|t| !t.contains(['：', ':']) && !starts_with_sign_word(t))
+        });
+        let unit = names_a_unit_or_post(label);
+        let fits = !has_amounts && plain && (unit || !starts_with_sign_word(label));
+        if has_amount || (complete && (fits || (unit && !SIGN_WORDS.contains(&label)))) {
+            row.kind = TailKind::Data;
+        }
+    }
 }
 
 /// 只看数据区最后几十行：从最后一个合计行起，连同下方的落款行算作表尾。
 /// 小计行和普通记录会让识别停下，碰巧叫「合计」的普通记录也不会被当成表尾。
+/// 合计下方又补了明细时，表尾只剩最末的落款行。
 fn find_footer(sh: &Sheet, layout: &SplitLayout) -> Option<Footer> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Kind {
-        Data,
-        Total,
-        Subtotal,
-        Note,
-    }
     let (first, last) = (layout.first_data_row(), layout.rows.1);
     if first >= last {
         return None;
     }
     let (c1, c2) = layout.cols;
-    let lo = last.saturating_sub(FOOTER_SCAN - 1).max(first + 1);
-    let mut rows: Vec<(u32, Kind)> = Vec::new();
-    for (p, view) in sh.iter_rect_views((lo, c1, last, c2)) {
+    let lo = last.saturating_sub(FOOTER_SCAN - 1).max(first);
+    let mut rows: Vec<TailRow> = Vec::new();
+    // 尾部可能全是「审核组」一类的部门。保留首行作明细样本，扫描仍有上限。
+    let sample = (first < lo).then_some((first, c1, first, c2));
+    let ranges = sample.into_iter().chain([(lo, c1, last, c2)]);
+    for (p, view) in ranges.flat_map(|rect| sh.iter_rect_views(rect)) {
         if view_is_blank(&view) {
             continue;
         }
+        let text = view.as_str().map(str::trim).filter(|t| t.parse::<f64>().is_err()).map(str::to_owned);
         match rows.last_mut() {
-            Some((row, kind)) if *row == p.row => {
-                if matches!(kind, Kind::Total | Kind::Subtotal) && !fits_total_row(&view) {
-                    *kind = Kind::Data;
+            Some(row) if row.row == p.row => {
+                if matches!(row.kind, TailKind::Total | TailKind::Subtotal) && !fits_total_row(&view) {
+                    row.kind = TailKind::Data;
                 }
+                row.cells.push((p.col, text));
             }
             _ => {
                 let kind = match view.as_str() {
-                    Some(t) if is_total_label(t) && is_subtotal_label(t) => Kind::Subtotal,
-                    Some(t) if is_total_label(t) => Kind::Total,
-                    Some(t) if is_note_label(t) => Kind::Note,
-                    None if is_column_total(&view, p.row) => Kind::Total,
-                    _ => Kind::Data,
+                    // 第一行必是明细。
+                    _ if p.row == first => TailKind::Data,
+                    Some(t) if is_total_label(t) && is_subtotal_label(t) => TailKind::Subtotal,
+                    Some(t) if is_total_label(t) => TailKind::Total,
+                    Some(t) => note_kind(t).unwrap_or(TailKind::Data),
+                    None if is_column_total(&view, p.row) => TailKind::Total,
+                    None => TailKind::Data,
                 };
-                rows.push((p.row, kind));
+                rows.push(TailRow { row: p.row, kind, cells: vec![(p.col, text)] });
             }
         }
     }
+    settle_notes(&mut rows);
     let mut totals = Vec::new();
-    for &(row, kind) in rows.iter().rev() {
-        match kind {
-            Kind::Note => {}
-            Kind::Total => totals.push(row),
-            Kind::Data | Kind::Subtotal => break,
+    let mut signed_from = None;
+    let mut below_data = false;
+    for row in rows.iter().rev() {
+        match row.kind {
+            TailKind::Note | TailKind::NoteOrData if totals.is_empty() => signed_from = Some(row.row),
+            TailKind::Note | TailKind::NoteOrData => {}
+            TailKind::Total => totals.push(row.row),
+            TailKind::Data | TailKind::Subtotal => {
+                below_data = row.kind == TailKind::Data;
+                break;
+            }
         }
     }
     totals.reverse();
-    Some(Footer { rows: (*totals.first()?, last), totals })
+    let from = match totals.first() {
+        Some(&row) => row,
+        None => signed_from.filter(|_| below_data && rows.iter().any(|r| r.kind == TailKind::Total))?,
+    };
+    Some(Footer { rows: (from, last), totals })
 }
 
 /// 表尾所在的源行（闭区间），供界面提示。
@@ -2180,6 +2278,9 @@ pub fn left_behind(sh: &Sheet) -> Vec<&'static str> {
 #[cfg(test)]
 #[path = "sheet_split_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod ocr_filter_tests {

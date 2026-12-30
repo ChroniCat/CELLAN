@@ -195,9 +195,20 @@ fn try_parse_pseudo_xls_bytes_with_control(
         );
     }
 
-    if let Some(archive) = mhtml::read(bytes) {
+    if let Some((archive, missing)) = mhtml::read(bytes) {
         return Ok(parse_web_archive(&archive, file_stem, ctrl)?.map(|wb| {
-            finalize_pseudo_wb(wb, PseudoXlsKind::WebArchive, &archive.encoding_name, archive.damaged)
+            let (wb, mut diag) =
+                finalize_pseudo_wb(wb, PseudoXlsKind::WebArchive, &archive.encoding_name, archive.damaged);
+            if !missing.is_empty() {
+                let names = missing.join("」「");
+                let (what, detail) = if archive.pages.iter().all(|page| page.name.is_none()) {
+                    ("工作表名称无法对应", format!("文件里找不到「{names}」各自对应的页面，已按页面顺序全部导入，请核对每张表是哪一份数据。"))
+                } else {
+                    ("部分工作表没有内容", format!("文件里找不到「{names}」对应的唯一页面，这些工作表的数据没有导入。请在原程序里重新导出，或另存为 .xlsx 后再打开。"))
+                };
+                diag.push(None, "Workbook", what, detail, false);
+            }
+            (wb, diag)
         }));
     }
 
@@ -577,22 +588,12 @@ fn has_disallowed_binary_signature(
 // ============================================================================
 
 fn sanitize_sheet_name(raw: &str, existing: &[Sheet], fallback_idx: usize) -> String {
-    let mut cleaned: String = raw
-        .trim()
+    let cleaned: String = raw
         .chars()
         .filter(|&c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') && !c.is_control())
         .collect();
-    cleaned = cleaned.trim_matches('\'').trim().to_string();
-    if cleaned.is_empty() {
-        cleaned = format!("Sheet{}", fallback_idx + 1);
-    }
-    // Excel sheet name limit: 31 UTF-16 code units (conservative char limit <= 31).
-    let truncated: String = cleaned.chars().take(31).collect();
-    let base = if truncated.is_empty() {
-        format!("Sheet{}", fallback_idx + 1)
-    } else {
-        truncated
-    };
+    let base = crate::sheet_manage::sanitize_sheet_name(&cleaned)
+        .map_or_else(|| format!("Sheet{}", fallback_idx + 1), |(name, _)| name);
     if !existing
         .iter()
         .any(|s| s.name.eq_ignore_ascii_case(&base))
@@ -601,9 +602,7 @@ fn sanitize_sheet_name(raw: &str, existing: &[Sheet], fallback_idx: usize) -> St
     }
     for n in 2u32..1000 {
         let suffix = format!(" ({n})");
-        let max_prefix = 31usize.saturating_sub(suffix.len());
-        let prefix: String = base.chars().take(max_prefix).collect();
-        let cand = format!("{prefix}{suffix}");
+        let cand = format!("{}{suffix}", crate::sheet_manage::cut_sheet_name(&base, 31 - suffix.len()));
         if !existing
             .iter()
             .any(|s| s.name.eq_ignore_ascii_case(&cand))
@@ -5557,6 +5556,9 @@ mod tests {
         assert!(try_parse_delimited_workbook(&big_csv, None, Some(&ok_ctrl)).unwrap().is_some());
     }
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod workbook_html_limits {

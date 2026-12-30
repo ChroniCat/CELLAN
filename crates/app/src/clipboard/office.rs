@@ -341,6 +341,13 @@ fn plan_office_block(
     Ok(layout)
 }
 
+/// 选择性粘贴展开网页表格后的行列数，合并格盖住的位置也计算在内。
+pub(crate) fn office_block_shape(
+    block: &office_clipboard::OfficeBlock,
+) -> Result<(u32, u32), &'static str> {
+    plan_office_block(block, (0, 0), true, false).map(|layout| (layout.rows, layout.cols))
+}
+
 impl SheetApp {
     /// 日志中对照富格式块和 TSV，不为超大跨度生成逐格占位。
     pub(super) fn office_block_tsv(block: &office_clipboard::OfficeBlock) -> String {
@@ -820,67 +827,80 @@ impl SheetApp {
                 Some(super::text::ClipTable { rows: grid, ..Default::default() })
             }
             office_clipboard::RichClipboard::Block(blk) => {
-                let mut grid = Vec::with_capacity(blk.rows.len());
+                // 与普通粘贴用同一套定位，合并格后面的数字留在自己的列里。
+                let layout = match plan_office_block(&blk, (0, 0), true, false) {
+                    Ok(layout) => layout,
+                    Err(message) => {
+                        self.status = message.into();
+                        return None;
+                    }
+                };
+                let mut grid: super::text::ClipRows = Vec::new();
+                grid.resize_with(layout.rows as usize, Vec::new);
                 let mut clip_text = super::text::ClipText::default();
                 let mut style_cache: std::collections::HashMap<OfficeStyleKey<'_>, u16> =
                     std::collections::HashMap::new();
-                for row in &blk.rows {
-                    let mut out_row = Vec::with_capacity(row.len());
-                    for cell in row {
-                        let cache_key = OfficeStyleKey::from_cell(0, cell);
-                        let mut sid = match style_cache.get(&cache_key).copied() {
-                            Some(id) => id,
-                            None => {
-                                let mut st = sheetcore::style::CellStyle::default();
-                                st.bold = cell.bold;
-                                st.italic = cell.italic;
-                                st.underline = cell.underline;
-                                st.double_underline = cell.double_underline;
-                                st.accounting_underline = cell.accounting_underline;
-                                st.strikethrough = cell.strike;
-                                st.fill = cell.fill;
-                                if let Some(c) = cell.color { st.color = c; }
-                                st.halign = cell.halign;
-                                st.valign = match cell.valign { 2 => 1, 1 => 2, _ => 0 };
-                                st.wrap = cell.wrap;
-                                if !cell.font.is_empty() { st.font = sheetcore::style::normalize_font(&cell.font); }
-                                if cell.size > 0.0 { st.size = cell.size; }
-                                if !cell.num_format.is_empty() { st.format = cell.num_format.clone(); }
-                                if cell.borders.iter().any(|b| b.is_some()) {
-                                    for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
-                                        if let Some(bc) = cell.borders[si_b] {
-                                            st.border[di_b].style = 1;
-                                            st.border[di_b].color = bc;
-                                        }
-                                    }
-                                } else if let Some(bc) = cell.border {
-                                    for side in &mut st.border { side.style = 1; side.color = bc; }
-                                }
-                                let id = styles.intern(st);
-                                style_cache.insert(cache_key, id);
-                                id
-                            }
-                        };
-                        let (val, suggested) = cell.clip_value("", date_sys);
-                        if let Some(format) = &suggested {
-                            sid = styles.derive_format(sid, format).unwrap_or(sid);
+                for &(ri, ci, at_row, at_col) in &layout.placements {
+                    let cell = &blk.rows[ri][ci];
+                    let covered = (at_row + cell.rowspan.max(1)) as usize;
+                    let right = (at_col + cell.colspan.max(1)) as usize;
+                    for row in &mut grid[at_row as usize..covered] {
+                        if row.len() < right {
+                            row.resize_with(right, Default::default);
                         }
-                        if cell.formula.as_deref().is_some_and(sheetcore::xlinks::is_external_formula) {
-                            clip_text.external_candidates.push((grid.len() as u32, out_row.len() as u32));
-                        }
-                        if cell.kind == 5 {
-                            // 只粘贴数值时不带来源样式，要按目标格重新落格。
-                            clip_text.push(grid.len() as u32, out_row.len() as u32, cell.source_text(), &val, suggested);
-                        }
-                        out_row.push((
-                            sheetcore::model::Cell {
-                                value: val,
-                                formula: cell.formula.as_deref().map(Into::into),
-                            },
-                            sid,
-                        ));
                     }
-                    grid.push(out_row);
+                    let cache_key = OfficeStyleKey::from_cell(0, cell);
+                    let mut sid = match style_cache.get(&cache_key).copied() {
+                        Some(id) => id,
+                        None => {
+                            let mut st = sheetcore::style::CellStyle::default();
+                            st.bold = cell.bold;
+                            st.italic = cell.italic;
+                            st.underline = cell.underline;
+                            st.double_underline = cell.double_underline;
+                            st.accounting_underline = cell.accounting_underline;
+                            st.strikethrough = cell.strike;
+                            st.fill = cell.fill;
+                            if let Some(c) = cell.color { st.color = c; }
+                            st.halign = cell.halign;
+                            st.valign = match cell.valign { 2 => 1, 1 => 2, _ => 0 };
+                            st.wrap = cell.wrap;
+                            if !cell.font.is_empty() { st.font = sheetcore::style::normalize_font(&cell.font); }
+                            if cell.size > 0.0 { st.size = cell.size; }
+                            if !cell.num_format.is_empty() { st.format = cell.num_format.clone(); }
+                            if cell.borders.iter().any(|b| b.is_some()) {
+                                for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
+                                    if let Some(bc) = cell.borders[si_b] {
+                                        st.border[di_b].style = 1;
+                                        st.border[di_b].color = bc;
+                                    }
+                                }
+                            } else if let Some(bc) = cell.border {
+                                for side in &mut st.border { side.style = 1; side.color = bc; }
+                            }
+                            let id = styles.intern(st);
+                            style_cache.insert(cache_key, id);
+                            id
+                        }
+                    };
+                    let (val, suggested) = cell.clip_value("", date_sys);
+                    if let Some(format) = &suggested {
+                        sid = styles.derive_format(sid, format).unwrap_or(sid);
+                    }
+                    if cell.formula.as_deref().is_some_and(sheetcore::xlinks::is_external_formula) {
+                        clip_text.external_candidates.push((at_row, at_col));
+                    }
+                    if cell.kind == 5 {
+                        // 只粘贴数值时不带来源样式，要按目标格重新落格。
+                        clip_text.push(at_row, at_col, cell.source_text(), &val, suggested);
+                    }
+                    grid[at_row as usize][at_col as usize] = (
+                        sheetcore::model::Cell {
+                            value: val,
+                            formula: cell.formula.as_deref().map(Into::into),
+                        },
+                        sid,
+                    );
                 }
                 let text = clip_text.finish(&grid);
                 Some(super::text::ClipTable { rows: grid, text })

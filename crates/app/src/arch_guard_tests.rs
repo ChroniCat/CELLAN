@@ -2166,7 +2166,6 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/comments_panel.rs", 2),
     ("crates/app/src/csv_import.rs", 1),
     ("crates/app/src/data_reorder.rs", 2), // 仅计在线 self.wb；draft 协作草稿已豁免
-    ("crates/app/src/doc_io/open.rs", 1),
     ("crates/app/src/fill_ops.rs", 11),
     ("crates/app/src/frame_pipeline.rs", 2),
     ("crates/app/src/grid/headers.rs", 1),

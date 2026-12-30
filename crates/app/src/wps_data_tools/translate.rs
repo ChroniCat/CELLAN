@@ -368,7 +368,7 @@ impl TranslatePanel {
                                 if let Some(val) = tr
                                     && u_idx < session.edits.len() && !session.reviewed[u_idx]
                                 {
-                                    session.set_entry(u_idx, true, val);
+                                    session.set_entry(u_idx, !translate_cells::is_blank_translation(&val), val);
                                 }
                             }
                             session.missing_items =
@@ -1429,7 +1429,8 @@ impl TranslatePanel {
                             );
                             if resp.changed() {
                                 session.reviewed[i] = true;
-                                session.present[i] = !session.edits[i].is_empty();
+                                session.present[i] =
+                                    !translate_cells::is_blank_translation(&session.edits[i]);
                                 let new_flags = session.entry_flags(i);
                                 session.apply_flag_delta(old_flags, new_flags);
                             }
@@ -1525,7 +1526,7 @@ impl TranslatePanel {
         let s = self.session.as_mut().expect("session must exist");
         let val = text.into();
         s.reviewed[unique_idx] = true;
-        s.set_entry(unique_idx, !val.is_empty(), val);
+        s.set_entry(unique_idx, !translate_cells::is_blank_translation(&val), val);
     }
 
     pub(super) fn build_commit_calls(&self) -> usize {

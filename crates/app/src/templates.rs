@@ -529,15 +529,23 @@ fn attendance_sheet() -> Workbook {
     for (i, &(id, name, dept, sched, leave, ot)) in rows.iter().enumerate() {
         let r = 2 + i as u32;
         let rn = r + 1;
+        // 没填员工或没有应出勤天数的行不算出勤，也不能算全勤。
+        let unused = format!("OR($A{rn}&$B{rn}=\"\",D{rn}=\"\",D{rn}<=0)");
         set_txt(&mut book, r, 0, id, st.text_center);
         set_txt(&mut book, r, 1, name, st.text_center);
         set_txt(&mut book, r, 2, dept, st.text_center);
         set_num(&mut book, r, 3, sched, st.int_num);
-        set_fx(&mut book, r, 4, &format!("=MAX(0,D{rn}-F{rn})"), st.int_num);
+        set_fx(&mut book, r, 4, &format!("=IF({unused},\"\",MAX(0,D{rn}-F{rn}))"), st.int_num);
         set_num(&mut book, r, 5, leave, st.int_num);
         set_num(&mut book, r, 6, ot, st.int_num);
-        set_fx(&mut book, r, 7, &format!("=IF(D{rn}=0,0,E{rn}/D{rn})"), st.pct);
-        set_fx(&mut book, r, 8, &format!("=IF(F{rn}=0,\"全勤\",\"有请假\")"), st.text_center);
+        set_fx(&mut book, r, 7, &format!("=IF({unused},\"\",E{rn}/D{rn})"), st.pct);
+        set_fx(
+            &mut book,
+            r,
+            8,
+            &format!("=IF({unused},\"\",IF(F{rn}=0,\"全勤\",\"有请假\"))"),
+            st.text_center,
+        );
     }
     let tot = 6u32;
     set_txt(&mut book, tot, 0, "汇总", st.total_label);
@@ -546,7 +554,7 @@ fn attendance_sheet() -> Workbook {
     for (c, col) in [(3, "D"), (4, "E"), (5, "F"), (6, "G")] {
         set_fx(&mut book, tot, c, &format!("=SUM({col}3:{col}6)"), st.total_int);
     }
-    set_fx(&mut book, tot, 7, "=AVERAGE(H3:H6)", st.total_pct);
+    set_fx(&mut book, tot, 7, "=IF(COUNT(H3:H6)=0,\"\",AVERAGE(H3:H6))", st.total_pct);
     set_fx(&mut book, tot, 8, "=\"全勤 \"&COUNTIF(I3:I6,\"全勤\")&\" 人\"", st.total_label);
     finish_template(&mut book, &[68.0, 74.0, 82.0, 88.0, 88.0, 78.0, 88.0, 82.0, 88.0]);
     book
@@ -649,6 +657,9 @@ pub fn previews() -> &'static [Preview] {
             .collect()
     })
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

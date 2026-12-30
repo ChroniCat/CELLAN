@@ -97,6 +97,11 @@ fn object_ref_to_json(
                 Ok(JsonValue::String(f.to_string()))
             }
         }
+        MontyNode::Decimal(s)
+            if strict_args && s.parse::<f64>().map_or(true, |n| !n.is_finite()) =>
+        {
+            Err("non-finite Decimal (NaN/Infinity) cannot be passed to host function".into())
+        }
         MontyNode::String(s) | MontyNode::Path(s) | MontyNode::Decimal(s) => {
             Ok(JsonValue::String(s.clone()))
         }

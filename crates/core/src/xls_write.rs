@@ -17,6 +17,7 @@ use text_resources::{FontRecords, StringFormat};
 
 use crate::model::{Sheet, Value, Workbook};
 use crate::style::CellStyle;
+use crate::sync::CalcSettings;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -56,6 +57,9 @@ const PROTECT: u16 = 0x0012;
 const PASSWORD: u16 = 0x0013;
 const EOF: u16 = 0x000A;
 const CALCMODE: u16 = 0x000D;
+const CALCCOUNT: u16 = 0x000C;
+const CALCITER: u16 = 0x0011;
+const CALCDELTA: u16 = 0x0010;
 const FONT: u16 = 0x0031;
 const FORMAT: u16 = 0x041E;
 const XF: u16 = 0x00E0;
@@ -1418,6 +1422,33 @@ struct ColFormulaTemplate {
     rel_rows: Vec<crate::xls_formula::RelRowSlot>,
 }
 
+/// BIFF8 uses a signed 16-bit iteration limit and a finite, nonnegative delta.
+#[derive(Clone, Copy)]
+struct BiffCalculation {
+    manual: bool,
+    iterate: bool,
+    count: u16,
+    delta: f64,
+}
+
+impl From<&CalcSettings> for BiffCalculation {
+    fn from(calc: &CalcSettings) -> Self {
+        Self {
+            manual: calc.calc_manual,
+            iterate: calc.calc_iterate,
+            count: calc.calc_max_iterations.clamp(1, 32_767) as u16,
+            delta: if calc.calc_max_change.is_finite() { calc.calc_max_change.max(0.0) } else { 0.001 },
+        }
+    }
+}
+
+// A mode alone describes the default, non-iterating sheet.
+impl From<bool> for BiffCalculation {
+    fn from(manual: bool) -> Self {
+        Self { manual, iterate: false, count: 100, delta: 0.001 }
+    }
+}
+
 fn sheet_stream(
     sheet: &Sheet,
     sheet_index: usize,
@@ -1431,7 +1462,7 @@ fn sheet_stream(
     styles_cache: &mut Vec<u16>,
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
-    calc_manual: bool,
+    calc: impl Into<BiffCalculation>,
     next_table_id: &mut u32,
     seen_table_names: &mut std::collections::HashSet<String>,
     array_cells: &HashMap<(u32, u32), crate::xls_array::ArrayCell>,
@@ -1501,7 +1532,7 @@ fn sheet_stream(
             Some(ro_cache),
             sst,
             note_drawings,
-            calc_manual,
+            calc,
             &cf_tail,
             &table_tail,
             array_cells,
@@ -1529,7 +1560,7 @@ fn sheet_stream(
         None,
         sst,
         note_drawings,
-        calc_manual,
+        calc,
         &cf_tail,
         &table_tail,
         array_cells,
@@ -1555,8 +1586,8 @@ fn style_column_get(sc: &crate::store::StyleColumn, ro: u32) -> Option<u16> {
 
 /// Give the incremental BIFF8 writer the same BOF, calculation and page records
 /// as a fresh workbook. The row-block writer fills INDEX and DIMENSIONS.
-pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc_manual: bool) -> Result<Vec<u8>> {
-    let mut out = sheet_header(sheet, calc_manual, 512, true)?;
+pub(crate) fn added_worksheet_shell(sheet: &Sheet, calc: &CalcSettings) -> Result<Vec<u8>> {
+    let mut out = sheet_header(sheet, calc.into(), 512, true)?;
     rec(&mut out, DIMENSIONS, &[0; 14]);
     write_window2(&mut out, false, false, sheet);
     for (&(r, c), link) in sheet.hyperlinks.iter() {
@@ -1599,7 +1630,7 @@ fn write_window2(
     rec(out, crate::xls_layout::WINDOW2, &window);
 }
 
-fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool) -> Result<Vec<u8>> {
+fn sheet_header(sheet: &Sheet, calc: BiffCalculation, capacity: usize, indexed: bool) -> Result<Vec<u8>> {
     crate::xls_layout::check_print_text("页眉", &sheet.page.header)?;
     crate::xls_layout::check_print_text("页脚", &sheet.page.footer)?;
     crate::xls_layout::check_first_page_number(sheet.page.first_page_number)?;
@@ -1621,7 +1652,11 @@ fn sheet_header(sheet: &Sheet, calc_manual: bool, capacity: usize, indexed: bool
     }
     // Excel 16 的实际行为：CALCMODE 放在工作表 BOF 之后才生效；放在全局流里
     // Excel/WPS 都按自动计算打开（缓存值虽在，模式提示错误）。0=手动，1=自动。
-    rec(&mut out, CALCMODE, &w16(if calc_manual { 0 } else { 1 }));
+    // 迭代次数、开关和最大误差同样只认这里的记录。
+    rec(&mut out, CALCMODE, &w16(u16::from(!calc.manual)));
+    rec(&mut out, CALCCOUNT, &w16(calc.count));
+    rec(&mut out, CALCITER, &w16(u16::from(calc.iterate)));
+    rec(&mut out, CALCDELTA, &calc.delta.to_le_bytes());
 
     // 页面设置与打印选项（MS-XLS 标准工作表记录顺序，位于 CALCMODE 之后、DIMENSIONS 之前）
     {
@@ -1752,7 +1787,7 @@ fn sheet_stream_with_xf(
     ro_xf_table: Option<&[u16]>,
     sst: &XlsSst<'_>,
     note_drawings: &notes::NoteDrawings,
-    calc_manual: bool,
+    calc: impl Into<BiffCalculation>,
     cf_tail: &[u8],
     table_tail: &[u8],
     array_cells: &HashMap<(u32, u32), crate::xls_array::ArrayCell>,
@@ -1766,7 +1801,7 @@ fn sheet_stream_with_xf(
     } else {
         256 + sheet.len().saturating_mul(14)
     };
-    let mut out = sheet_header(sheet, calc_manual, capacity, false)?;
+    let mut out = sheet_header(sheet, calc.into(), capacity, false)?;
     // AutoFilter (FILTERMODE / AUTOFILTERINFO / AUTOFILTER) placed before DIMENSIONS.
     crate::xls_autofilter::encode_sheet_autofilter(sheet, &mut |id, body| rec(&mut out, id, body));
 
@@ -3143,12 +3178,15 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
     // 外部簿的表清单：跨簿引用要靠它写 SUPBOOK 和表号
     let (books,book_owners) = biff_link_names(wb,folder);
 
+    let calc = BiffCalculation::from(&CalcSettings::capture(wb));
     // 定义名称：先把索引排好（1 起），再按各自作用域编译定义
     // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用经同表 SUPBOOK 解析）
     let mut names = crate::xls_formula::NameSpace::default();
     let mut order: Vec<(u16, String, Option<usize>, String)> = Vec::new();
     for (name, scope, text) in &wb.names {
-        let idx = names.push_user(name.clone(), *scope);
+        let idx = names
+            .push_user(name.clone(), *scope)
+            .ok_or_else(crate::xls_formula::name_records_full)?;
         order.push((idx, name.clone(), *scope, text.clone()));
     }
     for (idx, name, scope, text) in order {
@@ -3258,7 +3296,7 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
                 Some(cache_ro.as_slice()),
                 sst_ref,
                 note_drawings_ref,
-                wb.calc_manual,
+                calc,
                 &[],
                 &[],
                 &HashMap::new(),
@@ -3299,7 +3337,7 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
                 &mut cache,
                 &sst,
                 &note_drawings,
-                wb.calc_manual,
+                calc,
                 &mut next_table_id,
                 &mut seen_table_names,
                 &crate::xls_array::plan(wb, &range_names, i),
@@ -3329,7 +3367,7 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
                 &mut cache,
                 &sst,
                 &note_drawings,
-                wb.calc_manual,
+                calc,
                 &mut next_table_id,
                 &mut seen_table_names,
                 &crate::xls_array::plan(wb, &range_names, i),
@@ -3479,6 +3517,9 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
     // and emit them AFTER user-defined and _xlfn.* NAMEs so 1-based PtgName indices stay intact.
     let mut builtin_names = crate::xls_print_names::encode_builtin_print_names(wb, &mut externs);
     builtin_names.extend(crate::xls_autofilter::encode_filter_database_names(wb, &mut externs));
+    if names.user.len() + names.future.len() + builtin_names.len() > crate::xls_formula::MAX_NAME_RECORDS {
+        return Err(crate::xls_formula::name_records_full());
+    }
 
     // 跨表引用要先有 SUPBOOK（本簿自引用）和 EXTERNSHEET 条目表
     if !externs.is_empty() {
@@ -3576,6 +3617,9 @@ fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
     if let Some(cipher)=cipher {cipher.encrypt(&mut stream)?;}
     Ok(stream)
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

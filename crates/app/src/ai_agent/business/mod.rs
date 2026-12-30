@@ -165,9 +165,25 @@ impl Table {
             "fields_truncated":l.fields.len()>64 || l.fields.iter().take(64).any(|f|f.chars().count()>80),
             "detail_rows":self.details.len(),"total_rows":sample(&l.totals),"total_count":l.totals.len(),
             "repeated_headers":sample(&l.repeated),"repeat_count":l.repeated.len(),
+            "unclear_rows":sample(&l.unclear),"unclear_count":l.unclear.len(),
             "excluded_examples_truncated":l.totals.len()>limit || l.repeated.len()>limit,
             "cached_formula_count":self.cached.len(),
         })
+    }
+
+    /// 有合计字样却无法核实的行。排除会漏掉记录，保留会重复计入，都要先由用户确认。
+    fn check_totals(&self) -> Result<(), String> {
+        let Some(&first) = self.layout.unclear.first() else {
+            return Ok(());
+        };
+        let more = match self.layout.unclear.len() {
+            1 => String::new(),
+            n => format!("等 {n} 行"),
+        };
+        Err(format!(
+            "原表第 {} 行{more}写着合计字样，但与上方明细对不上，无法确认是合计还是业务记录。若是合计，请核对金额和币种列。若是业务记录，请改用能区分的编号",
+            self.start + first
+        ))
     }
 
     fn column(&self, raw: &Value) -> Result<usize, String> {
@@ -240,7 +256,7 @@ fn pair(
     if role == "currency" {
         if [&left, &right].iter().any(|t| {
             t.layout.fields.iter().any(|f| {
-                let lower = f.to_ascii_lowercase();
+                let lower = layout::normalize(f);
                 layout::role(f) != Some("currency")
                     && ["币种", "币别", "货币", "currency", "ccy"]
                         .iter()
@@ -267,17 +283,36 @@ fn pair(
     ))
 }
 
+/// 单独写出的计量单位。「元」就是默认单位，不在此列。
+fn other_unit(part: &str) -> bool {
+    let part = part.strip_prefix("单位").unwrap_or(part).trim_start_matches(':');
+    let part = part.strip_prefix('以').unwrap_or(part);
+    let part = part.strip_suffix("为单位").or_else(|| part.strip_suffix('计')).unwrap_or(part);
+    matches!(
+        part,
+        "分" | "角" | "厘" | "毫" | "百" | "千" | "万" | "十万" | "百万" | "千万" | "亿" | "十亿"
+            | "cent" | "cents" | "fen" | "jiao" | "k" | "w" | "m" | "mn" | "bn"
+            | "thousand" | "thousands" | "million" | "millions" | "billion" | "billions"
+    ) || reconcile::currency(&json!(part)).is_some()
+}
+
 fn check_amount_unit(field: &str) -> Result<(), String> {
-    let field = field.replace(char::is_whitespace, "");
-    if [
+    let field = layout::normalize(field);
+    // 「金额/分」「金额[分]」「金额（单位：分）」和「金额分」都是同一个意思。
+    let written_apart = field
+        .split(|c: char| "/\\-_|,、()[]{}【】〔〕—–".contains(c))
+        .flat_map(|part| part.split(':'))
+        .any(other_unit);
+    let attached = ["分", "角", "厘"].iter().any(|unit| {
+        field.strip_suffix(unit).is_some_and(|rest| {
+            ["额", "款", "应收", "应付", "实收", "实付"].iter().any(|end| rest.ends_with(end))
+        })
+    }) || field.ends_with("cents") || field.ends_with("fen");
+    if written_apart || attached || [
         "万元",
         "千元",
         "亿元",
         "百元",
-        "(分)",
-        "（分）",
-        "(角)",
-        "（角）",
         "美元",
         "欧元",
         "港元",
@@ -307,6 +342,8 @@ fn compare(
     limit: usize,
     same_file: bool,
 ) -> Result<Value, String> {
+    left.check_totals()?;
+    right.check_totals()?;
     let l = &left.source;
     let r = &right.source;
     let key = pair(
@@ -338,9 +375,10 @@ fn compare(
         l.currency_col.as_ref(),
         r.currency_col.as_ref(),
     )?;
+    // 两边都是附件又都没有写工作表时，读的是同一张默认表。文本附件没有表名，也走这里。
+    let same_default = l.path.is_some() && r.path.is_some() && l.sheet.is_none() && r.sheet.is_none();
     if (same_file || (l.path.is_none() && r.path.is_none()))
-        && (left.sheet.eq_ignore_ascii_case(&right.sheet)
-            || (same_file && l.sheet.is_none() && r.sheet.is_none()))
+        && (left.sheet.eq_ignore_ascii_case(&right.sheet) || same_default)
         && left.first + key.0 == right.first + key.1
         && left.first + amount.0 == right.first + amount.1
         && left.start < right.start + right.rows.len()
@@ -394,8 +432,10 @@ pub(crate) fn analyze(
 ) -> Result<Value, String> {
     let mut result = json!({"left":left.describe(limit),"compared":false,"status":"analyzed"});
     let mut review = left.layout.uncertain;
+    let mut totals = left.check_totals();
     if let Some(right) = right {
         let mapping = alignment(&left, &right);
+        totals = totals.and_then(|()| right.check_totals());
         review |= right.layout.uncertain
             || mapping["ambiguous_count"] != 0
             || mapping["unmatched_left_count"] != 0
@@ -443,6 +483,10 @@ pub(crate) fn analyze(
     if !reconcile && review {
         result["status"] = json!("needs_review");
         result["reason"] = json!("表头或字段对应不唯一或不完整，请核对原始列，禁止猜配");
+    }
+    if !reconcile && let Err(reason) = totals {
+        result["status"] = json!("needs_review");
+        result["reason"] = json!(reason);
     }
     Ok(result)
 }

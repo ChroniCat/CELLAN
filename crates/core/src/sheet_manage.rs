@@ -153,7 +153,25 @@ pub fn parse_cell_ref(raw: &str) -> Option<(u32, u32)> {
     crate::a1::parse_cell_anchored(raw.trim())
 }
 
-/// 清洗为合法 Excel 工作表名称（去除首尾空白与撇号、将 `[]:*?/\\` 及控制字符替换为 `_`、截断至 31 字符）。
+/// 工作表名的首尾不能是撇号。两者可能交错，空白也一并去掉。
+fn trim_name_edges(name: &str) -> &str {
+    name.trim_matches(|c: char| c == '\'' || c.is_whitespace())
+}
+
+/// 截到 `units` 个 UTF-16 单元（Excel 的长度口径），截断处不留撇号和空白。
+pub(crate) fn cut_sheet_name(name: &str, units: usize) -> &str {
+    let mut used = 0;
+    let end = name
+        .char_indices()
+        .find(|(_, c)| {
+            used += c.len_utf16();
+            used > units
+        })
+        .map_or(name.len(), |(i, _)| i);
+    if end == name.len() { name } else { trim_name_edges(&name[..end]) }
+}
+
+/// 清洗为合法 Excel 工作表名称（去除首尾空白与撇号、将 `[]:*?/\\` 及控制字符替换为 `_`、截断至 31 个 UTF-16 单元）。
 /// 返回 `(清洗后名称, 是否发生非法字符替换或超长截断)`；清洗后为空则返回 `None`。
 pub fn sanitize_sheet_name(raw: &str) -> Option<(String, bool)> {
     let trimmed = raw.trim();
@@ -170,30 +188,21 @@ pub fn sanitize_sheet_name(raw: &str) -> Option<(String, bool)> {
             cleaned.push(c);
         }
     }
-    let stripped = cleaned.trim_matches('\'');
-    if stripped.len() != cleaned.len() {
-        modified = true;
-    }
-    let stripped = stripped.trim();
-    if stripped.is_empty() {
+    let name = cut_sheet_name(trim_name_edges(&cleaned), 31);
+    if name.is_empty() {
         return None;
     }
-    let char_count = stripped.chars().count();
-    let mut truncated: String = if char_count > 31 {
-        modified = true;
-        stripped.chars().take(31).collect()
-    } else {
-        stripped.to_owned()
-    };
-    let end_trimmed = truncated.trim_end_matches('\'').trim_end();
-    if end_trimmed.len() != truncated.len() {
-        modified = true;
-        truncated.truncate(end_trimmed.len());
+    modified |= name.len() != cleaned.len();
+    Some((name.to_owned(), modified))
+}
+
+/// 新建空白工作簿，首张表按外来标题命名。标题清理后为空时沿用默认表名。
+pub fn blank_workbook(title: &str) -> Workbook {
+    let mut wb = Workbook::new_blank();
+    if let Some((name, _)) = sanitize_sheet_name(title) {
+        wb.sheets[0].name = name;
     }
-    if truncated.is_empty() {
-        return None;
-    }
-    Some((truncated, modified))
+    wb
 }
 
 /// 大小写不敏感子串替换（Unicode 字符边界安全）。
@@ -234,9 +243,7 @@ fn allocate_unique_name(base: &str, taken: &mut HashSet<String>) -> (String, boo
     }
     for n in 2u32.. {
         let suffix = format!(" ({n})");
-        let max_base = 31usize.saturating_sub(suffix.chars().count());
-        let prefix: String = base.chars().take(max_base).collect();
-        let candidate = format!("{}{suffix}", prefix.trim_end_matches('\'').trim_end());
+        let candidate = format!("{}{suffix}", cut_sheet_name(base, 31 - suffix.len()));
         if !candidate.is_empty() && taken.insert(candidate.to_lowercase()) {
             return (candidate, true);
         }
@@ -2602,6 +2609,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod projection_dependencies {

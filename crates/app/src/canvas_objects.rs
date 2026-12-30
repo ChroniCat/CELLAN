@@ -2083,6 +2083,8 @@ impl SheetApp {
                 }
             };
         }
+        // 拖动和侧栏预览已经把终态放进模型。先回到改动前再写入，保存时才认得出这次变化。
+        self.wb.preview_sheet_textboxes_transient(self.sheet_idx, before.clone());
         self.wb.preview_sheet_textboxes(self.sheet_idx, after.clone());
         self.commit_cell_action_tx(
             sheetcore::undo::Action {

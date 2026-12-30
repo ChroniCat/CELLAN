@@ -2559,9 +2559,15 @@ impl SheetApp {
                     xmlss_formulas = true;
                     Some((sparse.rows, sparse.cols))
                 }
-                // 选择性粘贴只取实际 TD，不引入普通粘贴的合并。
+                // 选择性粘贴不建立合并，但合并格盖住的位置照样占行列。
                 crate::office_clipboard::RichClipboard::Block(block) => {
-                    Some((block.rows.len() as u32, block.cols() as u32))
+                    match crate::clipboard::office_block_shape(block) {
+                        Ok(shape) => Some(shape),
+                        Err(message) => {
+                            self.status = message.into();
+                            return;
+                        }
+                    }
                 }
                 // 保留 materialize_rich_clipboard_matrix 的超限通知。
                 crate::office_clipboard::RichClipboard::HtmlTruncated(_) => None,

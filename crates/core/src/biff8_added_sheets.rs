@@ -296,7 +296,7 @@ fn install_shells(
         }
         sheets.extend_from_slice(&crate::xls_write::added_worksheet_shell(
             sheet,
-            wb.calc_manual,
+            &crate::sync::CalcSettings::capture(wb),
         )?);
     }
     let first_bof = layout.trailing_start + added_ids_len + bounds.len();

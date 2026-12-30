@@ -1119,21 +1119,7 @@ fn build_cell_style(is_header: bool, num_format: Option<&str>, has_multiline: bo
 }
 
 fn sanitize_sheet_name(raw: &str, fallback: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .trim_matches('\'')
-        .chars()
-        .map(|c| {
-            if c.is_control() || "[]:*?/\\".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let base = cleaned.trim_end_matches('\'');
-    let picked = if base.is_empty() { fallback } else { base };
-    picked.chars().take(31).collect()
+    crate::sheet_manage::sanitize_sheet_name(raw).map_or_else(|| fallback.to_owned(), |(name, _)| name)
 }
 
 /// Builds a styled standalone [`Sheet`] from a [`VisionTable`], interning styles into `styles`.

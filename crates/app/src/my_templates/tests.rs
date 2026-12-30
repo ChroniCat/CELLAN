@@ -11,6 +11,8 @@ use super::store;
 use crate::SheetApp;
 use crate::test_env::TestEnv;
 
+mod m5p1;
+
 const SCREEN: egui::Vec2 = egui::vec2(1360.0, 820.0);
 
 fn book(amount: f64) -> Workbook {

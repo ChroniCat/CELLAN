@@ -219,15 +219,9 @@ pub fn ets(ys: &[f64], periods: usize, season_len: Option<usize>, confidence: f6
     let ss_tot: f64 = ys.iter().map(|y| (y - mean) * (y - mean)).sum();
     let ss_all: f64 = ys.iter().zip(&fitted).map(|(y, f)| (y - f) * (y - f)).sum();
     let r2 = if ss_tot.abs() < f64::EPSILON { 1.0 } else { (1.0 - ss_all / ss_tot).clamp(-1.0, 1.0) };
-    let z = if confidence >= 0.99 {
-        2.576
-    } else if confidence >= 0.95 {
-        1.96
-    } else if confidence >= 0.90 {
-        1.645
-    } else {
-        1.282
-    };
+    // 0 和 1 没有有限的分位数，非数字按常用的 95% 处理。
+    let confidence = if confidence.is_nan() { 0.95 } else { confidence.clamp(1e-6, 1.0 - 1e-9) };
+    let z = crate::formula::dist::norm_inv(0.5 + confidence / 2.0);
     let mut lower = Vec::with_capacity(periods);
     let mut upper = Vec::with_capacity(periods);
     for (i, &val) in future.iter().enumerate() {
@@ -252,6 +246,9 @@ pub fn ets(ys: &[f64], periods: usize, season_len: Option<usize>, confidence: f6
         r2,
     })
 }
+
+#[cfg(test)]
+mod m5p1;
 
 #[cfg(test)]
 mod tests {

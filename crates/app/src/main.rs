@@ -245,6 +245,8 @@ mod net_sort;
 mod office_clipboard;
 mod recent;
 mod templates;
+#[cfg(test)]
+mod m5p1_report;
 mod cmdusage;
 mod fnrecent;
 mod update;
@@ -13983,7 +13985,7 @@ impl SheetApp {
     }
 
     /// 合并计算：当 `ctx.is_some()` 且包含外部工作簿或源面积较大（> 20,000 格）时，
-    /// 将外部 `xlsx::load` 与 `plan_consolidate_sheets` 卸载至后台线程，就绪后回 UI 线程
+    /// 将外部 `xlsx::load` 与 `plan_consolidate_at` 卸载至后台线程，就绪后回 UI 线程
     /// 校验文档/工作表版本与写权限再通过 `execute_local_tx` 提交。
     pub(crate) fn consolidate_run_with_ctx(
         &mut self,
@@ -14151,7 +14153,7 @@ impl SheetApp {
                     }
                 }
             }
-            sheetcore::consolidate::plan_consolidate_sheets(
+            sheetcore::consolidate::plan_consolidate_at(
                 at,
                 &sheet_sources,
                 f,

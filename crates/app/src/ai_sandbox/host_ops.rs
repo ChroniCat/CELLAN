@@ -30,6 +30,7 @@ use sheetcore::tx::{CellBatchIntent, CellWrite, RecalcScope, SheetTabIntent, TxI
 use sheetcore::undo::{Action, MetaEdit, PictureEdit};
 
 use crate::SheetApp;
+use crate::ai_runtime::sheet_ref;
 use crate::tx_exec::PreparedCellBatch;
 
 use super::fs_guard::{
@@ -1219,6 +1220,8 @@ mod file_workflow;
 
 #[cfg(test)]
 mod image_batch_tests;
+#[cfg(test)]
+mod m5p1;
 
 /// Thread-safe (`Send`) host bridge that handles Python sandbox host calls
 /// against a private CoW workbook snapshot and stages every mutation cleanly.
@@ -1495,6 +1498,21 @@ impl WorkbookBridge {
         for si in pic_sheets {
             self.refresh_contain_pictures(si, None, None);
         }
+        // 改名时工作副本里的公式已经跟着更新，暂存的仍是写入时的旧名。
+        if self.sheet_ops.iter().any(|op| matches!(op, StagedSheetOp::Rename { .. })) {
+            for (&si, edits) in &mut self.cell_edits {
+                let Some(sheet) = self.working_wb.sheets.get(si) else {
+                    continue;
+                };
+                for (&(r, c), edit) in edits {
+                    if let Some(cell) = edit.cell.as_mut().filter(|cell| cell.formula.is_some())
+                        && let Some(current) = sheet.formula_of(r, c)
+                    {
+                        cell.formula = Some(current.into());
+                    }
+                }
+            }
+        }
         let exported_files = self
             .output_dir
             .as_ref()
@@ -1520,7 +1538,7 @@ impl WorkbookBridge {
     }
 
     fn resolve_sheet_idx(&self, name: Option<&str>) -> Result<usize, HostResponse> {
-        match name.map(str::trim).filter(|s| !s.is_empty()) {
+        match sheet_ref::given(name) {
             None => {
                 if self.active_sheet_idx < self.working_wb.sheets.len() {
                     Ok(self.active_sheet_idx)
@@ -1528,25 +1546,17 @@ impl WorkbookBridge {
                     Err(HostResponse::runtime_error("workbook has no active sheet"))
                 }
             }
-            Some(wanted) => self
-                .working_wb
-                .sheets
-                .iter()
-                .position(|s| s.name == wanted)
-                .or_else(|| {
-                    self.working_wb
-                        .sheets
-                        .iter()
-                        .position(|s| s.name.eq_ignore_ascii_case(wanted))
-                })
-                .ok_or_else(|| {
-                    let avail: Vec<&str> =
-                        self.working_wb.sheets.iter().map(|s| s.name.as_str()).collect();
-                    HostResponse::value_error(format!(
-                        "sheet '{wanted}' not found; available: {}",
-                        avail.join(", ")
-                    ))
-                }),
+            Some(wanted) => {
+                sheet_ref::find(self.working_wb.sheets.iter().map(|s| s.name.as_str()), wanted)
+                    .ok_or_else(|| {
+                        let avail: Vec<&str> =
+                            self.working_wb.sheets.iter().map(|s| s.name.as_str()).collect();
+                        HostResponse::value_error(format!(
+                            "sheet '{wanted}' not found; available: {}",
+                            avail.join(", ")
+                        ))
+                    })
+            }
         }
     }
 
@@ -2303,11 +2313,13 @@ impl WorkbookBridge {
         let Some(name_raw) = req.arg_str(1, "name") else {
             return HostResponse::type_error("wb_manage_sheet requires 'name' string");
         };
-        let name = name_raw.trim();
+        let op = op.trim().to_ascii_lowercase();
+        // 新表名去掉首尾空格，已有工作表按原文查找。
+        let name = if op == "create" { name_raw.trim() } else { name_raw };
         if name.is_empty() {
             return HostResponse::value_error("sheet name cannot be empty");
         }
-        match op.trim().to_ascii_lowercase().as_str() {
+        match op.as_str() {
             "create" => {
                 if self.stats.sheets_created >= MAX_SHEETS_CREATED_PER_SCRIPT {
                     return HostResponse::value_error(format!(
