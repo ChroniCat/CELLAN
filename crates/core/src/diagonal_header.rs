@@ -33,7 +33,7 @@ pub const DOUBLE_BOTTOM_EDGE_X_FRAC: f32 = 0.52;
 /// 自动调整列宽的合理上限（像素），避免超长标题把首列撑得过宽。
 const MAX_AUTO_WIDTH_PX: f32 = 280.0;
 /// 标题单个字段的最大字符数保护上限。
-const MAX_TITLE_CHARS: usize = 64;
+pub const MAX_TITLE_CHARS: usize = 64;
 
 /// 斜线表头类型。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -186,14 +186,18 @@ pub fn rect_size_px(sheet: &Sheet, rect: (u32, u32, u32, u32)) -> (f32, f32) {
     (w.max(1.0), h.max(1.0))
 }
 
-fn sanitize_title(raw: &str) -> String {
+pub fn title_fits(raw: &str) -> bool {
+    cleaned_title(raw).trim().chars().take(MAX_TITLE_CHARS + 1).count() <= MAX_TITLE_CHARS
+}
+
+fn cleaned_title(raw: &str) -> String {
     raw.chars()
         .filter(|&c| !c.is_control())
         .collect::<String>()
-        .trim()
-        .chars()
-        .take(MAX_TITLE_CHARS)
-        .collect()
+}
+
+fn sanitize_title(raw: &str) -> String {
+    cleaned_title(raw).trim().chars().take(MAX_TITLE_CHARS).collect()
 }
 
 /// 估算一段标题文本在指定像素字号下的显示宽度（中英文混合准确估算）。
