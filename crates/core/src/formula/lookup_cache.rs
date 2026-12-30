@@ -432,9 +432,7 @@ impl LookupBase {
                 if wide_ascii {
                     self.has_ascii_foldable_wide = true;
                 }
-                if spec || self.has_ascii_foldable_wide {
-                    self.modern_text.take();
-                }
+                self.modern_text.take();
                 self.sorted_texts.take();
                 match self.texts.get_mut(&text) {
                     Some(p) => p.push_sorted(pos),
@@ -471,9 +469,7 @@ impl LookupBase {
                 }
             }
             LookupKey::Text(text) => {
-                if !text.is_ascii() || self.has_ascii_foldable_wide {
-                    self.modern_text.take();
-                }
+                self.modern_text.take();
                 self.sorted_texts.take();
                 if self.texts.get_mut(text).is_some_and(|p| p.remove_pos(pos)) {
                     self.texts.remove(text);
@@ -490,12 +486,10 @@ impl LookupBase {
     fn build_modern_text(&self) -> Arc<FxHashMap<Vec<u8>, (usize, usize)>> {
         self.modern_text
             .get_or_init(|| {
-                let include_ascii = self.has_ascii_foldable_wide;
+                // A query containing a ligature can collate as pure ASCII
+                // even when no row contains a fullwidth character.
                 let mut map = FxHashMap::default();
                 for (value, rows) in &self.texts {
-                    if !include_ascii && value.is_ascii() {
-                        continue;
-                    }
                     let bounds = map
                         .entry(crate::collate::formula_text_key(value, true))
                         .or_insert((rows.first(), rows.last()));
@@ -565,7 +559,6 @@ struct LookupOverlay {
     has_fractional_num: bool,
     has_modern_special: bool,
     has_ascii_foldable_wide: bool,
-    touched_non_ascii_text: bool,
 }
 
 impl LookupOverlay {
@@ -812,19 +805,14 @@ impl LookupMap {
             return None;
         }
 
-        let need_overlay = !self.overlay.texts.is_empty()
-            && (wide_ascii || self.overlay.touched_non_ascii_text);
+        let need_overlay = !self.overlay.texts.is_empty();
         let normalized = if !need_overlay {
             self.base.build_modern_text()
         } else {
             self.overlay_modern_text
                 .get_or_init(|| {
-                    let include_ascii = wide_ascii;
                     let mut map: FxHashMap<Vec<u8>, (usize, usize)> = FxHashMap::default();
                     for (value, rows) in &self.base.texts {
-                        if !include_ascii && value.is_ascii() {
-                            continue;
-                        }
                         if self.overlay.texts.contains_key(value) {
                             continue;
                         }
@@ -838,9 +826,6 @@ impl LookupMap {
                         let Some(rows) = opt_rows else {
                             continue;
                         };
-                        if !include_ascii && value.is_ascii() {
-                            continue;
-                        }
                         let bounds = map
                             .entry(crate::collate::formula_text_key(value, true))
                             .or_insert((rows.first(), rows.last()));
@@ -1441,9 +1426,6 @@ impl LookupMap {
                 let (spec, wide_ascii) = classify_text_for_modern(&text);
                 self.overlay.has_modern_special |= spec;
                 self.overlay.has_ascii_foldable_wide |= wide_ascii;
-                if !text.is_ascii() {
-                    self.overlay.touched_non_ascii_text = true;
-                }
                 let entry = self
                     .overlay
                     .texts
@@ -1510,9 +1492,6 @@ impl LookupMap {
                 }
             }
             LookupKey::Text(text) => {
-                if !text.is_ascii() {
-                    self.overlay.touched_non_ascii_text = true;
-                }
                 let entry = self
                     .overlay
                     .texts

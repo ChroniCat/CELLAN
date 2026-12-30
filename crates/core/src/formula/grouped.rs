@@ -719,7 +719,13 @@ impl<'a> Axis<'a> {
                 let id = self.paths.len() as u32;
                 self.path_to_id.insert(gp.clone(), id);
                 self.paths.push(gp);
-                self.labels.push(vals[..n].to_vec());
+                // Reuse the representative parent label when subtotals are
+                // enabled, even if a later row spells the same group differently.
+                let mut label = vals[..n].to_vec();
+                if parent_pid != 0 {
+                    label[..n-1].clone_from_slice(&self.labels[parent_pid as usize]);
+                }
+                self.labels.push(label);
                 self.parent.push(parent_pid);
                 if n == self.levels {
                     self.leaf_ids.push(id);
@@ -744,8 +750,20 @@ impl<'a> Axis<'a> {
         metric: &FxHashMap<(u32, usize), FValue>,
     ) -> Vec<u32> {
         let mut leaves: Vec<u32> = self.leaf_ids.clone();
-        let cmp = |a: u32, b: u32, index: usize| {
-            sort_cmp_fvalue(&self.labels[a as usize][index], &self.labels[b as usize][index])
+        // A label can compare equal under collation yet belong to a distinct
+        // interned group. Break that tie before comparing children, otherwise
+        // the same parent may appear in multiple disjoint subtotal runs.
+        let cmp = |a: u32, b: u32, index: usize, desc: bool| {
+            let left = self.paths[a as usize].as_slice()[index];
+            let right = self.paths[b as usize].as_slice()[index];
+            if left == right {
+                return std::cmp::Ordering::Equal;
+            }
+            sort_cmp_fvalue_dir(
+                &self.labels[a as usize][index],
+                &self.labels[b as usize][index],
+                desc,
+            ).then_with(|| if desc { right.cmp(&left) } else { left.cmp(&right) })
         };
         let fields: Vec<_> = if table || self.levels <= 1 {
             sort.to_vec()
@@ -805,7 +823,7 @@ impl<'a> Axis<'a> {
                     return std::cmp::Ordering::Equal;
                 };
                 sort_cmp_fvalue_dir(av[level], bv[level], sort[0] < 0)
-                    .then_with(|| cmp(a, b, level))
+                    .then_with(|| cmp(a, b, level, false))
             });
             leaves = indexed.into_iter().map(|(pid, _)| pid).collect();
         } else if value_field_slots.is_empty() {
@@ -815,17 +833,13 @@ impl<'a> Axis<'a> {
                         continue;
                     };
                     let desc = field < 0;
-                    let order = sort_cmp_fvalue_dir(
-                        &self.labels[a as usize][idx],
-                        &self.labels[b as usize][idx],
-                        desc,
-                    );
+                    let order = cmp(a, b, idx, desc);
                     if !order.is_eq() {
                         return order;
                     }
                 }
                 (0..self.levels)
-                    .map(|i| cmp(a, b, i))
+                    .map(|i| cmp(a, b, i, false))
                     .find(|o| !o.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
@@ -848,11 +862,7 @@ impl<'a> Axis<'a> {
                     };
                     let desc = field < 0;
                     let order = if idx < self.levels {
-                        sort_cmp_fvalue_dir(
-                            &self.labels[a as usize][idx],
-                            &self.labels[b as usize][idx],
-                            desc,
-                        )
+                        cmp(a, b, idx, desc)
                     } else {
                         let p = vpos;
                         vpos += 1;
@@ -868,7 +878,7 @@ impl<'a> Axis<'a> {
                     }
                 }
                 (0..self.levels)
-                    .map(|i| cmp(a, b, i))
+                    .map(|i| cmp(a, b, i, false))
                     .find(|o| !o.is_eq())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
@@ -941,15 +951,15 @@ impl GroupedTotalCache {
             .percentof_totals
             .entry((total_key, col))
             .or_insert_with(|| {
-                let mut total = 0.0f64;
+                let mut total = ExcelSum::default();
                 for &r in total_rows {
                     match &values[r * width + col] {
                         FValue::Error(_) => return Err(ErrKind::Num),
-                        FValue::Number(n) => total += *n,
+                        FValue::Number(n) => total.push(*n),
                         _ => {}
                     }
                 }
-                Ok(total)
+                Ok(total.finish())
             })
     }
 
@@ -1109,11 +1119,11 @@ impl Calc<'_> {
             Callback::Label(_) => return Err(ErrKind::Value),
             Callback::Builtin(f) => {
                 if f.as_str() == "PERCENTOF" {
-                    let mut sub = 0.0f64;
+                    let mut sub = ExcelSum::default();
                     for &r in rows {
                         match &values[r * width + col] {
                             FValue::Error(_) => return Ok(FValue::Error(ErrKind::Num)),
-                            FValue::Number(n) => sub += *n,
+                            FValue::Number(n) => sub.push(*n),
                             _ => {}
                         }
                     }
@@ -1124,7 +1134,7 @@ impl Calc<'_> {
                     if all == 0.0 {
                         return Ok(FValue::Error(ErrKind::Div0));
                     }
-                    return Ok(FValue::number(sub / all));
+                    return Ok(FValue::number(sub.finish() / all));
                 }
                 match f.id() {
                     FuncId::Sum => {

@@ -1,4 +1,6 @@
+use super::m5p1::{check_everywhere, formula, num, text};
 use super::*;
+use crate::model::Value;
 
 fn eval(src: &str) -> FValue {
     eval_formula(&Workbook::new_blank(), 0, src)
@@ -222,3 +224,5 @@ fn m5p2a_103_numberstring_never_saturates_at_the_integer_limit() {
         FValue::Text("壹亿贰仟叁佰肆拾伍万陆仟柒佰捌拾玖".into())
     );
 }
+
+mod paths;

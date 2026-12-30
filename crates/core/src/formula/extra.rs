@@ -3831,13 +3831,13 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
         }),
         "PERCENTOF" => r(|| {
             let sum_percentof = |a: &Arg| -> Result<f64, ErrKind> {
-                let mut total = 0.0;
+                let mut total = super::ExcelSum::default();
                 match a {
                     Arg::Range { values, .. } => {
                         for v in values.iter() {
                             match v {
                                 FValue::Error(_) => return Err(ErrKind::Num),
-                                FValue::Number(n) => total += *n,
+                                FValue::Number(n) => total.push(*n),
                                 _ => {}
                             }
                         }
@@ -3846,21 +3846,21 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
                         for v in arr.data.iter() {
                             match v {
                                 FValue::Error(_) => return Err(ErrKind::Num),
-                                FValue::Number(n) => total += *n,
+                                FValue::Number(n) => total.push(*n),
                                 _ => {}
                             }
                         }
                     }
                     Arg::Val(FValue::Error(_)) => return Err(ErrKind::Num),
                     Arg::Val(v) => match v {
-                        FValue::Number(n) => total += *n,
-                        FValue::Bool(b) => total += if *b { 1.0 } else { 0.0 },
-                        FValue::Text(_) => total += v.to_number()?,
+                        FValue::Number(n) => total.push(*n),
+                        FValue::Bool(b) => total.push(if *b { 1.0 } else { 0.0 }),
+                        FValue::Text(_) => total.push(v.to_number()?),
                         FValue::Empty => {}
                         _ => return Err(ErrKind::Value),
                     },
                 }
-                Ok(total)
+                Ok(total.finish())
             };
             let sub = sum_percentof(args.first().ok_or(ErrKind::Value)?)?;
             let all = sum_percentof(args.get(1).ok_or(ErrKind::Value)?)?;

@@ -2222,88 +2222,16 @@ impl PagedOrdered {
     }
 
     fn query(&self, function: u8, op: &str, target: f64) -> FValue {
-        let n = self.key_nums.len();
-        let mut acc = (0.0f64, 0.0f64);
-        let mut hits = 0usize;
-        for (bi, b) in self.blocks.iter().enumerate() {
-            let (none_match, all_match) = match op {
-                ">" => (
-                    !b.any_num_key || b.max_key <= target,
-                    !b.has_non_num_key && b.any_num_key && b.min_key > target,
-                ),
-                ">=" => (
-                    !b.any_num_key || b.max_key < target,
-                    !b.has_non_num_key && b.any_num_key && b.min_key >= target,
-                ),
-                "<" => (
-                    !b.any_num_key || b.min_key >= target,
-                    !b.has_non_num_key && b.any_num_key && b.max_key < target,
-                ),
-                "<=" => (
-                    !b.any_num_key || b.min_key > target,
-                    !b.has_non_num_key && b.any_num_key && b.max_key <= target,
-                ),
-                "<>" => (
-                    !b.has_non_num_key && b.any_num_key && b.min_key == target && b.max_key == target,
-                    !b.any_num_key || b.max_key < target || b.min_key > target,
-                ),
-                _ => (false, false),
-            };
-            if none_match {
-                continue;
-            }
-            if all_match && !b.has_extreme_cancellation() {
-                // O(1) compensated block summary (up to 256x faster on currency/decimal ranges).
-                acc = dd_add(acc, (b.block_sum, b.block_comp));
-                hits += usize::from(b.block_cnt);
-                continue;
-            }
-            let start = bi * BLOCK_ROWS;
-            let end = (start + BLOCK_ROWS).min(n);
-            if all_match {
-                let mut total = acc.0 + acc.1;
-                for &v in &self.val_nums[start..end] {
-                    if !v.is_nan() {
-                        total += v;
-                        hits += 1;
-                    }
-                }
-                acc = (total, 0.0);
-            } else {
-                for i in start..end {
-                    let k = self.key_nums[i];
-                    let matched = if k.is_nan() {
-                        op == "<>"
-                    } else {
-                        match op {
-                            ">" => k > target,
-                            ">=" => k >= target,
-                            "<" => k < target,
-                            "<=" => k <= target,
-                            _ => k != target,
-                        }
-                    };
-                    if matched {
-                        let v = self.val_nums[i];
-                        if !v.is_nan() {
-                            acc = dd_add_f64(acc.0, acc.1, v);
-                            hits += 1;
-                        }
-                    }
-                }
-            }
-        }
-        let total = acc.0 + acc.1;
-        match function {
-            2 | 3 => {
-                if hits == 0 {
-                    FValue::Error(ErrKind::Div0)
-                } else {
-                    FValue::number(total / hits as f64)
-                }
-            }
-            _ => FValue::number(total),
-        }
+        // Both single and bounded conditions must use source order when
+        // large values cancel in a partially selected block.
+        let interval = NumericInterval {
+            lo: matches!(op, ">" | ">=").then_some((target, op == ">=")),
+            hi: matches!(op, "<" | "<=").then_some((target, op == "<=")),
+            neq: [target; 4],
+            neq_len: u8::from(!matches!(op, ">" | ">=" | "<" | "<=")),
+            empty: false,
+        };
+        self.query_interval(function, interval)
     }
 
     fn query_interval(&self, function: u8, interval: NumericInterval) -> FValue {
