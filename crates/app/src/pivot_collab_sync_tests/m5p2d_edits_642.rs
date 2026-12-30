@@ -61,6 +61,25 @@ fn m5p2d_642_moving_pivot_keeps_dynamic_declarations_in_external_formula_rewrite
                 .as_ref()
                 .unwrap()
                 .set_protocol_negotiation_for_test(prior);
+            let net = g.net.as_ref().unwrap();
+            assert!(net.supports_pivot_dynamic());
+            net.set_pivot_wire_version_for_test(0);
+            assert!(net.supports_pivot_sync());
+            assert!(!net.supports_pivot_dynamic());
+            assert!(
+                move_report(&mut g, pid, Some("K1"))
+                    .unwrap_err()
+                    .contains("更新")
+            );
+            assert_eq!(
+                (g.undo.depth(), g.wb.dirty, g.doc_gen, g.wb.pivots[0].anchor),
+                before
+            );
+            check(&g.wb, "F2");
+            g.net
+                .as_ref()
+                .unwrap()
+                .set_pivot_wire_version_for_test(sheetcore::sync::PIVOT_WIRE_VERSION);
         }
         let actor = if guest_move { &mut g } else { &mut h };
         move_report(actor, pid, Some("K1")).unwrap();

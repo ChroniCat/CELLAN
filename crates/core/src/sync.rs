@@ -2158,6 +2158,48 @@ pub const CHART_FILTER_WIRE_VERSION: u16 = 1;
 /// Gen 12 peer, which would add the pictures but leave the cells filled.
 pub const PROTOCOL_GEN_CELL_FLOAT: u16 = 13;
 pub const CELL_FLOAT_WIRE_VERSION: u16 = 1;
+/// Earlier Gen 15 builds lack declarations in pivot deltas.
+/// Neither Hello nor Welcome may infer support from protocol_gen alone.
+pub const PIVOT_WIRE_VERSION: u16 = 1;
+
+/// Registry for numeric, backward-compatible Hello and Welcome extensions.
+/// These are top-level wire fields like cell_float_version. Keeping their
+/// definitions together lets the existing plain Msg API continue representing
+/// unextended peers. Boolean capabilities remain exclusively in Msg::Hello.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct HandshakeVersions {
+    #[serde(default, skip_serializing_if = "is_legacy_wire_version")]
+    pub pivot_wire_version: u16,
+}
+
+impl HandshakeVersions {
+    pub const CURRENT: Self = Self { pivot_wire_version: PIVOT_WIRE_VERSION };
+
+    pub fn encode(self, msg: &Msg) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Introduction<'a> {
+            #[serde(flatten)]
+            message: &'a Msg,
+            #[serde(flatten)]
+            versions: HandshakeVersions,
+        }
+        if matches!(msg, Msg::Hello { .. } | Msg::Welcome { .. }) {
+            serde_json::to_string(&Introduction { message: msg, versions: self })
+        } else {
+            serde_json::to_string(msg)
+        }
+    }
+
+    /// Apply the same frame and tag caps first. The extension is only
+    /// decoded on the two small introduction frames.
+    pub fn decode(&mut self, bytes: &[u8]) -> Option<Msg> {
+        let message = decode_msg_json_bounded(bytes)?;
+        if matches!(message, Msg::Hello { .. } | Msg::Welcome { .. }) {
+            *self = serde_json::from_slice(bytes).ok()?;
+        }
+        Some(message)
+    }
+}
 
 const fn negotiated_axis_version(generation: u16, version: u16) -> u16 {
     if generation >= PROTOCOL_GEN_AXIS_INVERSE && version >= AXIS_INVERSE_VERSION {
@@ -2551,6 +2593,7 @@ pub struct ProtocolCapabilities {
     pub row_height_wire_version: u16,
     pub chart_filter_version: u16,
     pub cell_float_version: u16,
+    pub pivot_wire_version: u16,
     // --- Baseline capabilities (guaranteed true in Gen 3+) ---
     pub reorder_tx: bool,
     pub cell_shifts: bool,
@@ -2583,6 +2626,7 @@ impl ProtocolCapabilities {
             row_height_wire_version: ROW_HEIGHT_WIRE_VERSION,
             chart_filter_version: CHART_FILTER_WIRE_VERSION,
             cell_float_version: CELL_FLOAT_WIRE_VERSION,
+            pivot_wire_version: PIVOT_WIRE_VERSION,
             reorder_tx: true,
             cell_shifts: true,
             sort_permutation: true,
@@ -2639,6 +2683,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2652,6 +2697,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2711,6 +2757,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 ..Self::current_with_transport(binary_v3, compact)
             }
         } else {
@@ -2724,6 +2771,7 @@ impl ProtocolCapabilities {
                 ),
                 chart_filter_version: negotiated_chart_filter_version(eff_gen, chart_filter_version),
                 cell_float_version: negotiated_cell_float_version(eff_gen, cell_float_version),
+                pivot_wire_version: 0,
                 reorder_tx: reorder_tx || eff_gen >= PROTOCOL_GEN_MIN_SUPPORTED,
                 cell_shifts,
                 sort_permutation,
@@ -2791,11 +2839,25 @@ impl ProtocolCapabilities {
             && self.protocol_gen >= PROTOCOL_GEN_EXTENDED_LAYOUT
     }
 
+    pub fn with_handshake_versions(mut self, offer: HandshakeVersions) -> Self {
+        self.pivot_wire_version = if self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC && self.pivot_sync {
+            offer.pivot_wire_version.min(PIVOT_WIRE_VERSION)
+        } else {
+            0
+        };
+        self
+    }
+
+    pub fn handshake_versions(&self) -> HandshakeVersions {
+        HandshakeVersions { pivot_wire_version: self.pivot_wire_version }
+    }
+
     #[inline]
     pub const fn supports_pivot_dynamic(&self) -> bool {
         PROTOCOL_GEN_CURRENT >= PROTOCOL_GEN_PIVOT_DYNAMIC
             && self.protocol_gen >= PROTOCOL_GEN_PIVOT_DYNAMIC
             && self.pivot_sync
+            && self.pivot_wire_version >= 1
     }
 
     #[inline]
@@ -3116,6 +3178,7 @@ pub enum Msg {
         room_tag: String,
     },
     Denied { reason: String },
+    // Optional numeric extensions are registered in HandshakeVersions.
     Hello {
         site: u32,
         name: String,
@@ -14859,3 +14922,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_pivot_wire;
