@@ -792,8 +792,12 @@ pub(super) fn load_sheet_from_stream(
             let col = dword(b, 0);
             if col < 16_384 {
                 let index = dword(b, 4) & 0xffffff;
-                if index != 0
-                    && let Some(&sid) = ids.get(index as usize)
+                // BIFF12 单元格记录的 XF 0 是表内索引，不代表省略属性。
+                if let Some(&sid) = ids.get(index as usize)
+                    && (index != 0
+                        || sid != 0
+                        || sh.row_styles.contains_key(&row)
+                        || sh.col_styles.contains_key(&col))
                 {
                     sh.set_style_loaded(row, col, sid);
                 }

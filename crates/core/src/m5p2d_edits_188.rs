@@ -81,3 +81,42 @@ fn m5p2d_188_rich_runs_keep_own_color_and_explicit_normal_weight() {
         assert!(xml.matches(attr).count() >= 2, "{attr}");
     }
 }
+
+#[test]
+fn m5p2d_188_custom_rich_palette_survives_copy_and_edited_color_takes_priority() {
+    let xml = r#"<is><r><rPr><color theme="4" tint="0.25"/></rPr><t>甲</t></r><r><rPr><color indexed="10"/></rPr><t>乙</t></r></is>"#;
+    let mut reader = Reader::from_str(xml);
+    reader.read_event().unwrap();
+    let (text, runs) = string_item_with(&mut reader, None, None, false).unwrap();
+    let mut palette = ParsedStylesBook::default();
+    palette.theme_palette[crate::style_theme::scheme_index(4)] = [23, 45, 67];
+    palette.indexed_palette[10] = [89, 101, 112];
+    let mut book = crate::Workbook::new_blank();
+    let sh = &mut book.sheets[0];
+    sh.set(
+        0,
+        0,
+        Cell {
+            value: Value::Text(text),
+            formula: None,
+        },
+    );
+    sh.rich.insert((0, 0), runs);
+    finish_rich_sources(sh, &book.styles, Some(&palette));
+    let mut copied = sh.rich[&(0, 0)].clone();
+    assert_eq!(
+        copied[0].color,
+        Some(crate::style_theme::tint_rgb([23, 45, 67], 0.25))
+    );
+    assert_eq!(copied[1].color, Some([89, 101, 112]));
+    let cell = sh.get(0, 0).unwrap().into_owned();
+    sh.set(2, 1, cell.clone());
+    let saved = super::super::fresh::encode_rich_inline(&copied, "x:", &cell);
+    assert!(saved.contains(r#"x:color theme="4" tint="0.25""#));
+    assert!(saved.contains(r#"x:color indexed="10""#));
+    copied[0].color = Some([17, 34, 51]);
+    let saved =
+        super::super::fresh::encode_rich_inline(&copied, "", sh.get(2, 1).unwrap().as_ref());
+    assert!(!saved.contains(r#"theme="4""#));
+    assert!(saved.contains(r#"rgb="FF112233""#));
+}

@@ -1601,7 +1601,7 @@ impl TextPool {
 
     fn push_text(&mut self, text: crate::model::CellText) {
         self.items.push(Arc::clone(&text));
-        if text.unpaired_units().is_some() {
+        if text.unpaired_units().is_some() || !text.run_sources().is_empty() {
             self.unpaired.insert(self.items.len() - 1, text);
         }
     }
@@ -1747,6 +1747,45 @@ impl WorksheetGrid {
     }
 }
 
+/// Apply the actual workbook palette once per shared-string declaration.
+/// A plain run would inherit the cell's bold flag. For an explicit off,
+/// materialize the effective size so this run owns its font flags.
+pub(super) fn finish_rich_sources(
+    sheet: &mut Sheet,
+    styles: &crate::style::StyleTable,
+    parsed: Option<&ParsedStylesBook>,
+) {
+    if sheet.rich.is_empty() {
+        return;
+    }
+    let mut rich = std::mem::take(&mut sheet.rich);
+    let theme = parsed.map_or(crate::style_theme::DEFAULT_THEME_PALETTE.as_slice(), |p| p.theme_palette.as_slice());
+    let indexed = parsed.map_or(&crate::style_theme::DEFAULT_INDEXED_PALETTE, |p| &p.indexed_palette);
+    for (&(row, col), runs) in rich.iter_mut() {
+        let Some(text) = sheet.get_view(row, col).and_then(|v| v.literal_text()) else { continue };
+        for source in text.run_sources() {
+            let Some(run) = runs.get_mut(source.index) else { continue };
+            if source.theme.is_some() || source.indexed.is_some() {
+                run.color = *source.resolved.get_or_init(|| {
+                    let color = RawColor {
+                        theme: source.theme,
+                        indexed: source.indexed,
+                        tint: source.tint,
+                        has_tint: true,
+                        ..Default::default()
+                    };
+                    color.resolve_theme(theme, indexed).1
+                });
+            }
+            if source.bold_off && run.is_plain() {
+                let style = styles.get(sheet.style_of(row, col));
+                run.size = Some(crate::richtext::effective_style_size(style));
+            }
+        }
+    }
+    sheet.rich = rich;
+}
+
 fn string_item(
     r: &mut Reader<&[u8]>,
     item: &BytesStart<'_>,
@@ -1771,6 +1810,8 @@ fn string_item_with(
     let mut runs = Vec::new();
     let mut run: Option<RichRun> = None;
     let mut in_props = false;
+    let mut source = crate::richtext::RunSource::default();
+    let mut sources = Vec::new();
     loop {
         let event = r.read_event()?;
         if matches!(event, Event::End(_)) && let Some(ns) = scope.as_deref_mut() {
@@ -1835,7 +1876,10 @@ fn string_item_with(
                             let val = attr(e, "val");
                             let on = !matches!(val.as_deref(), Some("0" | "false"));
                             match prop {
-                                "b" => run.bold = on,
+                                "b" => {
+                                    run.bold = on;
+                                    source.bold_off = !on;
+                                }
                                 "i" => run.italic = on,
                                 "u" => {
                                     run.underline =
@@ -1852,11 +1896,20 @@ fn string_item_with(
                                 "rFont" => run.font = val.map(|v| crate::model::xml_unescape(&v)),
                                 "sz" => run.size = val.and_then(|v| v.parse().ok()),
                                 "color" => {
-                                    run.color = attr(e, "rgb").and_then(|v| {
-                                        let rgb = v.get(v.len().checked_sub(6)?..)?;
-                                        let v = u32::from_str_radix(rgb, 16).ok()?;
-                                        Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
-                                    })
+                                    let mut c = RawColor::from_elem(e);
+                                    if !c.tint.is_finite() {
+                                        c.tint = 0.0;
+                                    }
+                                    c.tint = c.tint.clamp(-1.0, 1.0);
+                                    source.theme = c.theme;
+                                    source.indexed = c.indexed.filter(|_| c.rgb.is_none());
+                                    source.tint = c.tint;
+                                    run.color = c
+                                        .resolve_theme(
+                                            &crate::style_theme::DEFAULT_THEME_PALETTE,
+                                            &crate::style_theme::DEFAULT_INDEXED_PALETTE,
+                                        )
+                                        .1;
                                 }
                                 _ => {}
                             }
@@ -1867,7 +1920,7 @@ fn string_item_with(
             }
             Event::End(e) => match e.local_name().as_ref() {
                 "si" | "is" => {
-                    if runs.iter().all(RichRun::is_plain) {
+                    if sources.is_empty() && runs.iter().all(RichRun::is_plain) {
                         runs.clear();
                     }
                     let out = if let Some(buf) = text {
@@ -1881,11 +1934,17 @@ fn string_item_with(
                     } else {
                         crate::model::CellText::default()
                     };
-                    return Ok((out, runs));
+                    return Ok((out.with_run_sources(sources), runs));
                 }
                 "r" => {
                     run_space = item_space;
                     if let Some(run) = run.take() {
+                        let mut record = std::mem::take(&mut source);
+                        if record.theme.is_some() || record.indexed.is_some() || record.bold_off {
+                            record.index = runs.len();
+                            record.text = run.text.clone();
+                            sources.push(record);
+                        }
                         runs.push(run);
                     }
                 }

@@ -29,9 +29,16 @@ fn specimen(path: &std::path::Path, axis: bool, first: u16) {
 #[test]
 fn m5p2d_218_implicit_value_uses_custom_xf_zero() {
     let tmp = tempfile::tempdir().unwrap();
-    for first in [10, 14, 0] {
-        let p = tmp.path().join(format!("xf{first}.xlsx"));
-        specimen(&p, false, first);
+    for (first, axis) in [
+        (10, false),
+        (14, false),
+        (0, false),
+        (10, true),
+        (14, true),
+        (0, true),
+    ] {
+        let p = tmp.path().join(format!("xf{first}-{axis}.xlsx"));
+        specimen(&p, axis, first);
         let mut wb = crate::xlsx::load(&p).unwrap();
         for round in 0..2 {
             assert_eq!(
