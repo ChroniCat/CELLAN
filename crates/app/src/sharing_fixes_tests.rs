@@ -4881,3 +4881,43 @@ fn hosted_save_as_through_an_alias_is_refused_by_the_worker() {
     assert!(host.net.as_ref().is_some_and(|n| n.hosting));
     host.leave_session();
 }
+
+#[test]
+fn m5p2d_441_plain_link_clear_undo_saves_in_order_without_waiting_for_an_echo() {
+    use crate::test_env::FixtureSheets;
+    let env = crate::test_env::TestEnv::new("clear-plain-link-and-save");
+    let mut seed = book(91.);
+    let link = sheetcore::hyperlinks::Hyperlink {
+        target: "https://example.invalid/ledger".into(),
+        external: true,
+        tooltip: "回执".into(),
+        ..Default::default()
+    };
+    let sh = seed.fixture_sheet_mut(0);
+    sh.hyperlinks.insert((0, 0), link.clone());
+    sh.hyperlinks_dirty = true;
+    let (path, mut h, mut g) = connect_shared_drive_delegated_pair(&env, "receipt.xlsx", seed);
+    g.sel = (0, 0);
+    g.sel_end = g.sel;
+    let depth = g.undo.depth();
+    assert_eq!(g.wb.sheet(0).hyperlinks.get(&(0, 0)), Some(&link));
+    g.clear_hyperlinks_in_sel();
+    assert!(g.wb.sheet(0).hyperlinks.is_empty());
+    assert_eq!(g.undo.depth(), (depth.0 + 1, 0));
+    assert!(g.host_receipt_covers_workbook());
+    g.do_undo(false);
+    assert_eq!(g.wb.sheet(0).hyperlinks.get(&(0, 0)), Some(&link));
+    assert!(g.host_receipt_covers_workbook());
+    drive_guest_delegated_save(&mut h, &mut g, "immediate-undo");
+    let saved = sheetcore::xlsx::load(&path).unwrap();
+    for wb in [&saved, &h.wb, &g.wb] {
+        assert_eq!(wb.sheet(0).hyperlinks.get(&(0, 0)), Some(&link));
+        assert_eq!(wb.sheet(0).value(0, 0), Value::Number(91.));
+    }
+    g.do_undo(true);
+    drive_guest_delegated_save(&mut h, &mut g, "redo-removal");
+    assert!(sheetcore::xlsx::load(&path).unwrap().sheet(0).hyperlinks.is_empty());
+    assert!(h.wb.sheet(0).hyperlinks.is_empty());
+    g.leave_session();
+    h.leave_session();
+}

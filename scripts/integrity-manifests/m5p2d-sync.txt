@@ -28,3 +28,5 @@ core-lib pivot_parse::m5p2d_sync::m5p2d_sync_1470_alias_is_not_a_manual_group
 core-lib pivot_row_layout::m5p2d_sync::m5p2d_sync_1247_subtotal_merges_respect_measures
 core-lib pivot_sync::m5p2d_sync::m5p2d_sync_1416_sum_mode_keeps_negative_threshold
 core-lib sync::m5p2d_sync::m5p2d_sync_645_shared_range_title_round_trips_in_request_and_result
+app-bin document_tests::sharing_fixes_tests::m5p2d_441_plain_link_clear_undo_saves_in_order_without_waiting_for_an_echo
+core-lib peer_meta::m5p2d_sync::m5p2d_441_ordered_removal_requires_lossless_link_reconstruction

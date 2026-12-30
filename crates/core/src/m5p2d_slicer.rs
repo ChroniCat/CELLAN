@@ -186,3 +186,50 @@ fn m5p2d_1418_slicer_markers_use_actual_visible_axis_sizes_and_offsets() {
         assert_eq!((slicer.width, slicer.height), (128., 80.));
     }
 }
+
+#[test]
+fn m5p2d_1418_slicer_height_tracks_saved_default_and_preserves_explicit_rows() {
+    use crate::layout::{Axis, DEFAULT_ROW_H};
+
+    for (default, mixed) in [(DEFAULT_ROW_H, false), (DEFAULT_ROW_H, true), (27., true), (0., true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fresh.xlsx");
+        let mut book = make_slicer(false, false);
+        let sheet = book.sheet_mut(1);
+        sheet.rows = Axis::new(default);
+        if mixed {
+            sheet.rows.set(0, 60.);
+            sheet.hidden_rows_user.insert(1);
+            if default == 0. {
+                for row in 2..24 {
+                    sheet.rows.set(row, 20.);
+                }
+            }
+        }
+        let slicer = &mut book.pivots[0].options.slicers[0];
+        slicer.pos = [64., 100.];
+        slicer.height = 180.;
+        xlsx::save_atomic(&file, &book).unwrap();
+        assert_eq!(book.sheet(1).rows.default_size(), default);
+        let mut back = xlsx::load(&file).unwrap();
+        let saved = &back.pivots[0].options.slicers[0];
+        assert_eq!(saved.pos, [64., 100.]);
+        assert_eq!(saved.height, 180.);
+        if mixed {
+            assert_eq!(back.sheet(1).rows.size(0), 60.);
+            assert!(back.sheet(1).hidden_rows_user.contains(&1));
+        }
+        if default != DEFAULT_ROW_H {
+            assert_eq!(back.sheet(1).rows.default_size(), default);
+        }
+        back.pivots[0].options.slicers[0].pos[1] += 5.;
+        back.pivots[0].modified = true;
+        back.dirty = true;
+        let moved = dir.path().join("moved.xlsx");
+        xlsx::save_atomic(&moved, &back).unwrap();
+        let reopened = xlsx::load(&moved).unwrap();
+        let saved = &reopened.pivots[0].options.slicers[0];
+        assert_eq!(saved.pos, [64., 105.]);
+        assert_eq!(saved.height, 180.);
+    }
+}

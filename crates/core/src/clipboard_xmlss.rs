@@ -2143,10 +2143,11 @@ pub fn parse_sparse(xml: &str) -> Option<SparseBlock> {
     {
         return None;
     }
-    // If every row uses one style, retain the sparse full-column representation.
-    // Explicit cell styles keep their precedence over these column defaults.
+    // Uniform runs covering the entire block can use column defaults even
+    // for a partial selection. Keep full_columns unchanged so an offset paste
+    // stops at the last selected row. Small blocks retain per-cell styles.
     if let Some(&(_, _, sid)) = row_styles.first()
-        && full_columns
+        && (full_columns || max_rows.saturating_mul(max_cols) > crate::undo::MAX_DENSE_RECT_KEYS)
         && row_styles.iter().try_fold(0, |next, &(start, span, id)| {
             (next == start && id == sid).then_some(start + span)
         }) == Some(max_rows)
@@ -3874,6 +3875,9 @@ fn parse_offset_bytes(bytes: &[u8], i: usize) -> (usize, Part) {
     }
     (i, Part { abs: false, n: 0 })
 }
+
+#[cfg(test)]
+mod m5p2d_row_spans;
 
 #[cfg(test)]
 mod tests {

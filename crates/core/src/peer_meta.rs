@@ -813,6 +813,7 @@ impl Workbook {
     /// Apply a local `SheetMetaKind` edit onto `self`, setting the exact dirty flags and `self.dirty`.
     ///
     /// - Returns `None` on invalid target or exact no-op (zero dirtying!).
+    /// - A reversible single-cell link removal returns its complete link in MetaEdit.hyperlinks.
     /// - Returns `Some(MetaEdit)` with `MetaEdit.kinds` populated for undoable variants
     ///   (`PageSetup`, `Outline`, `Sparklines`, `TabColor`, `Scenarios`, `IgnoredErrors`, `CalcSettings`),
     ///   or an empty `MetaEdit` (`edit.is_empty() == true`) for non-undoable variants
@@ -823,6 +824,34 @@ impl Workbook {
             return None;
         }
         match kind {
+            // This ordered operation is reversible only if the peer can reconstruct
+            // every field from an address and tooltip. Leave spans, extra OOXML
+            // attributes and compound destinations for a conditional transaction.
+            SheetMetaKind::Hyperlink { row, col, target: None, tooltip } if tooltip.is_empty() => {
+                use crate::hyperlinks::{Hyperlink, sync_kind};
+                let pos = (*row, *col);
+                let sh = self.sheets.get_mut(sheet)?;
+                let link = sh.hyperlinks.get(&pos)?;
+                let restore = sync_kind(pos, Some(link));
+                if !restore.valid(sheet) {
+                    return None;
+                }
+                let SheetMetaKind::Hyperlink { target: Some(target), tooltip, .. } = restore else {
+                    return None;
+                };
+                if target.is_empty() || Hyperlink::retarget(None, &target, tooltip) != *link {
+                    return None;
+                }
+                let old = sh.hyperlinks.remove(&pos)?;
+                sh.hyperlinks_dirty = true;
+                sh.bump_display_style_revision();
+                self.dirty = true;
+                Some(MetaEdit {
+                    sheet,
+                    hyperlinks: vec![(pos, Some(old), None)],
+                    ..Default::default()
+                })
+            }
             SheetMetaKind::PageSetup { after, .. } => {
                 let sh = self.sheets.get_mut(sheet)?;
                 if sh.page == **after {
