@@ -120,7 +120,12 @@ pub fn doc_key_for_workbook(workbook_path: Option<&Path>, doc_uid: Option<u64>) 
         return format!("wb-{}", &digest[..32]);
     }
     if let Some(uid) = doc_uid {
-        return format!("unsaved-{uid:016x}");
+        // Document UIDs start over on process startup. Never auto-bind an unrelated draft.
+        static PROCESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let nonce = PROCESS.get_or_init(|| {
+            sheetcore::notes::new_ooxml_guid().trim_matches(['{', '}']).to_owned()
+        });
+        return format!("unsaved-{nonce}-{uid:016x}");
     }
     "scratch".to_owned()
 }
@@ -1035,12 +1040,24 @@ impl RolloutWriterLoop {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("创建会话日志目录失败 {}: {e}", parent.display()))?;
         }
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(|e| format!("打开会话日志文件失败 {}: {e}", path.display()))?;
-        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut file_bytes = file.metadata().map_err(|e| format!("读取会话文件长度失败: {e}"))?.len();
+        if file_bytes > 0 {
+            // Preserve the final record, even a torn one, without swallowing the next entry.
+            use std::io::{Read, Seek, SeekFrom};
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last))
+                .map_err(|e| format!("读取会话日志尾部失败: {e}"))?;
+            if last != [b'\n'] {
+                file.write_all(b"\n").map_err(|e| format!("补全会话日志换行失败: {e}"))?;
+                file_bytes += 1;
+            }
+        }
         Ok(Self {
             path,
             policy,

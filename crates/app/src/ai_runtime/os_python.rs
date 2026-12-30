@@ -2901,6 +2901,7 @@ impl OsPythonBackend {
         let sbx_cancel = link_sandbox_cancel(cancel);
         let progress = Arc::new(SandboxProgress::new());
         let bridge = bridge_from_snapshot(snapshot, &mount_specs, output_spec)?
+            .with_report_history(cancel.report_history())
             .with_progress(Arc::clone(&progress))
             .with_cancel(sbx_cancel);
 

@@ -273,6 +273,16 @@ impl Report {
                     stack.push(&e.left);
                     stack.push(&e.right);
                 }
+                // Either branch may change the sheet set. Keep checking the
+                // eager condition and leave the selected branch to the worker.
+                Expr::If(e) => {
+                    stack.push(&e.test);
+                    *dynamic = true;
+                }
+                Expr::BoolOp(e) => {
+                    stack.extend(e.values.first());
+                    *dynamic = true;
+                }
                 Expr::Tuple(e) => stack.extend(e.elts.iter()),
                 Expr::List(e) => stack.extend(e.elts.iter()),
                 Expr::Dict(e) => {
@@ -825,3 +835,6 @@ fn dynamic_cell_calls_use_the_same_sheet_argument_names_as_direct_calls() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

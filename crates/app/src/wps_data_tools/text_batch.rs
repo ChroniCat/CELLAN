@@ -121,7 +121,7 @@ impl TextBatchPanel {
             ),
             rects: rects.to_vec(),
             op: self.op(),
-            numbers: self.numbers,
+            numbers: self.mode != Mode::Clean && self.numbers,
         })
     }
 
@@ -635,3 +635,6 @@ fn preview_aba_retries_cancelled_text_and_commits_once() {
         assert!(panel.ready(&view, 0, &selection).is_ok());
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

@@ -167,7 +167,7 @@ fn preview_value(out: &str) -> String {
     value
 }
 
-fn amount(value: &str) -> Option<f64> {
+pub(super) fn amount(value: &str) -> Option<f64> {
     let s = value
         .trim()
         .trim_start_matches(['￥', '¥', '$', '€', '£'])

@@ -1232,12 +1232,22 @@ impl ContextManager {
             .map(|m| (m.identity, m.name.as_str(), m.hidden, m.protected))
             .collect();
         if prev_sheets_semantic != curr_sheets_semantic {
-            let names: Vec<&str> = current
-                .sheet_metas
-                .iter()
-                .take(24)
-                .map(|m| m.name.as_str())
-                .collect();
+            let old: std::collections::HashMap<_, _> = prev.sheet_metas.iter()
+                .map(|m| (m.identity, m)).collect();
+            let mut names = Vec::new();
+            for m in &current.sheet_metas {
+                if old.get(&m.identity).is_none_or(|p| {
+                    (p.hidden, p.protected, &p.name) != (m.hidden, m.protected, &m.name)
+                }) {
+                    names.push(format!("{}({},{})", m.name,
+                        if m.hidden { "隐藏" } else { "可见" },
+                        if m.protected { "受保护" } else { "未保护" }));
+                    if names.len() == 24 { break; }
+                }
+            }
+            if names.is_empty() {
+                names.extend(current.sheet_metas.iter().take(24).map(|m| m.name.clone()));
+            }
             delta_lines.push(format!(
                 "工作表结构变更({}张): {}",
                 current.sheet_metas.len(),
@@ -1623,6 +1633,13 @@ fn choose_safe_compaction_split(items: &[AgentItem], keep_recent_items: usize, f
         }
     }
 
+    if let Some(start) = live_images_start(items)
+        && items[start..].iter().any(|it| matches!(it, AgentItem::UserMessage { images, .. } if !images.is_empty()))
+    {
+        while first_kept_group > 0 && groups[first_kept_group].start > start {
+            first_kept_group -= 1;
+        }
+    }
     let mut split_idx = groups[first_kept_group].start;
 
     // Paranoid check: ensure `items[split_idx..]` has no orphan ToolOutput referencing
@@ -1853,7 +1870,12 @@ fn strip_all_turn_images(items: &mut [AgentItem]) -> usize {
 }
 
 fn render_items_for_summarization(items: &[AgentItem], max_chars: usize) -> String {
+    // Keep the initial goal and recent corrections/receipts in chronological order.
     let mut out = String::new();
+    let mut tail = std::collections::VecDeque::<String>::new();
+    let mut tail_len = 0;
+    let mut clipped = false;
+    let gap = "…(中间明细已截断)\n";
     for item in items {
         let line = match item {
             AgentItem::UserMessage {
@@ -1922,10 +1944,22 @@ fn render_items_for_summarization(items: &[AgentItem], max_chars: usize) -> Stri
             }
             AgentItem::Reasoning { .. } => continue,
         };
-        if out.len().saturating_add(line.len()) > max_chars {
-            out.push_str("…(更早明细已截断)\n");
-            break;
+        if tail.is_empty() && !clipped && out.len() + line.len() <= max_chars / 3 {
+            out.push_str(&line);
+            continue;
         }
+        tail_len += line.len();
+        tail.push_back(line);
+        while out.len() + tail_len + if clipped { gap.len() } else { 0 } > max_chars {
+            let Some(removed) = tail.pop_front() else { break };
+            tail_len -= removed.len();
+            clipped = true;
+        }
+    }
+    if clipped && gap.len() + out.len() <= max_chars {
+        out.push_str(gap);
+    }
+    for line in tail {
         out.push_str(&line);
     }
     out
@@ -2955,3 +2989,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

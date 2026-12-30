@@ -440,9 +440,11 @@ pub(crate) struct DedupDlg {
     /// 与区域列一一对应
     cols: Vec<bool>,
     /// 缓存去重预览计数 ((header, cols, doc_gen), dup_count)，避免对话框打开期间每帧重复全表扫描
-    cached_dup: Option<((bool, Vec<bool>, u64, u64), usize)>,
-    preview: Option<std::sync::mpsc::Receiver<((bool, Vec<bool>, u64, u64), usize)>>,
+    cached_dup: Option<(DedupPreviewKey, usize)>,
+    preview: Option<std::sync::mpsc::Receiver<(DedupPreviewKey, usize)>>,
 }
+
+type DedupPreviewKey = (bool, Vec<bool>, u64, u64, u64, u64);
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct DataDlg {
@@ -13236,7 +13238,7 @@ impl SheetApp {
             return Err("工作表无法容纳表头、全部历史值和预测期数，请缩小范围或减少期数".into());
         }
         let conf = (confidence_pct.clamp(50, 99) as f64) / 100.0;
-        let forced_season = (season_len >= 2).then_some(season_len);
+        let forced_season = (season_len > 0).then_some(season_len);
         let Some(ets) = sheetcore::forecast::ets(&ys, periods as usize, forced_season, conf) else {
             return Err("数据太少，至少需要 2 个数值点才能预测".into());
         };
@@ -23842,3 +23844,6 @@ mod home_options_wiring_tests {
         theme::set_current_theme(theme::AppTheme::Light);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

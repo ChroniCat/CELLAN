@@ -933,8 +933,9 @@ fn plan_rows(
     if options.progress.is_some_and(|f| !f(count, 2 * count)) {
         return Err("已取消智能填充".into());
     }
-    let infer = |examples: &[(u32, String, String)], samples: &[u32]| {
-        infer_ranked_candidates(ctx, examples, ordered, cols, primary, dst_col, samples)
+    let mut amounts = Vec::new();
+    let mut infer = |examples: &[(u32, String, String)], samples: &[u32]| {
+        infer_ranked_candidates(ctx, examples, ordered, cols, primary, dst_col, samples, &mut amounts)
     };
     // 光标恰在分隔空行时只回到最近示例的一侧，不能把上下两段拼起来。
     let bounds = |anchor: u32, example: u32, sources: &[u32]| -> Result<(u32, u32), String> {
@@ -986,6 +987,58 @@ fn plan_rows(
     }
     if ranked.is_empty() {
         return Err("从已有示例推不出一致的规则，请检查示例或再补一行后按 Ctrl+E".into());
+    }
+    // Distinct price fields can agree on the sample even across source columns.
+    // Keep the sparse row iterator and cancel at the same boundaries as planning.
+    if let Some(&(col, Rule::Field(Field::Number { .. }))) = ranked.first() {
+        if amounts.len() > 1 {
+            let range = if let Some(anchor) = auto_anchor {
+                let nearest = examples.iter().min_by_key(|e| e.0.abs_diff(anchor)).unwrap();
+                bounds(anchor, nearest.0, &[col])?
+            } else {
+                (r1, r2)
+            };
+            let target = TargetGuard::new(ctx.sheet, dst_col, &[col], options.include_source_totals);
+            for (i, r) in rows(range.0, range.1).enumerate() {
+                if i % 256 == 0 && options.progress.is_some_and(|f| !f(count, 2 * count)) {
+                    return Err("已取消智能填充".into());
+                }
+                if hidden(ctx.sheet, r) || target.table_boundaries.contains(&r)
+                    || (sparse.is_none() && allowed.is_some_and(|a| !a.contains(&r)))
+                {
+                    continue;
+                }
+                let (empty, protected) = target.state(ctx, r);
+                if protected || (!empty && !can_overwrite(r)) {
+                    continue;
+                }
+                let (src, formula) = ctx.source(r, col);
+                if src.is_empty() || is_summary_label(&src) || target.skip_total(r, formula) {
+                    continue;
+                }
+                let mut values = amounts.iter().filter_map(|(other, rule)| {
+                    if *other == col {
+                        return super::evidence::amount(&rule.apply_ctx(&src, ctx, r));
+                    }
+                    let (text, formula) = ctx.source(r, *other);
+                    if text.is_empty() || is_summary_label(&text) || target.skip_total(r, formula) {
+                        return None;
+                    }
+                    super::evidence::amount(&rule.apply_ctx(&text, ctx, r))
+                });
+                if let Some(first) = values.next()
+                    && values.any(|value| value != first)
+                {
+                    if !sample_rows.contains(&r) {
+                        sample_rows.push(r);
+                        ranked = infer_ranked_candidates(
+                            ctx, &examples, ordered, cols, primary, dst_col, &sample_rows, &mut Vec::new(),
+                        );
+                    }
+                    break;
+                }
+            }
+        }
     }
     let candidates = ranked
         .iter()

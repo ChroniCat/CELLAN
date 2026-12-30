@@ -313,7 +313,7 @@ fn guess_header(sh: &Sheet, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> u32 {
 }
 
 /// 多级表头的最上一行。没有上层表头时就是 `header` 自己。
-fn header_top(sh: &Sheet, layout: &SplitLayout, header: u32) -> u32 {
+pub(crate) fn header_top(sh: &Sheet, layout: &SplitLayout, header: u32) -> u32 {
     let (c1, c2) = layout.cols;
     let mut top = header;
     while top > layout.rows.0 {
@@ -350,6 +350,33 @@ fn first_content_row(sh: &Sheet, layout: &SplitLayout, before: u32) -> Option<u3
         .map(|(p, _)| p.row)
 }
 
+pub(crate) fn column_title(
+    sh: &Sheet,
+    styles: &StyleTable,
+    sys: DateSystem,
+    levels: &[u32],
+    col: u32,
+) -> String {
+    let mut title = String::new();
+    let mut last = None;
+    for &row in levels {
+        let (r, c) = sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1));
+        if last == Some((r, c)) {
+            continue;
+        }
+        last = Some((r, c));
+        let text = crate::style::format_cell_display(sh, styles, sys, r, c);
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            if !title.is_empty() {
+                title.push_str(" / ");
+            }
+            title.push_str(&text);
+        }
+    }
+    title
+}
+
 /// 列名与类型。多级表头写成「考勤 / 出勤」；完全空白的列不列出。
 pub fn columns(
     sh: &Sheet,
@@ -367,23 +394,7 @@ pub fn columns(
         .collect::<Vec<_>>();
     let mut out = Vec::new();
     for col in c1..=c2 {
-        let mut title = String::new();
-        let mut last = None;
-        for &row in &levels {
-            let (r, c) = sh.merges.at(row, col).map_or((row, col), |m| (m.0, m.1));
-            if last == Some((r, c)) {
-                continue;
-            }
-            last = Some((r, c));
-            let text = crate::style::format_cell_display(sh, styles, sys, r, c);
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !text.is_empty() {
-                if !title.is_empty() {
-                    title.push_str(" / ");
-                }
-                title.push_str(&text);
-            }
-        }
+        let title = column_title(sh, styles, sys, &levels, col);
         let dates = KeyDict::new(DatePart::Day, styles, sys);
         let (mut seen, mut dated) = (0usize, 0usize);
         for (p, view) in sh.iter_rect_views((first, col, layout.rows.1, col)) {

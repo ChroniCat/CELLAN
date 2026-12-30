@@ -602,7 +602,7 @@ fn fits_total_row(view: &CellView<'_>) -> bool {
     })
 }
 
-fn is_column_total_formula(view: &CellView<'_>, row: u32) -> bool {
+fn is_column_total_formula(view: &CellView<'_>, row: u32, col: u32) -> bool {
     let Some(f) = view.formula_cow() else {
         return false;
     };
@@ -615,6 +615,7 @@ fn is_column_total_formula(view: &CellView<'_>, row: u32) -> bool {
     ) && args.iter().any(|a| {
         matches!(a, Node::Range(top, end)
             if top.book.is_none() && top.sheet.is_none() && top.col == end.col
+                && top.col == i64::from(col)
                 && end.row > top.row && end.row < i64::from(row))
     })
 }
@@ -623,18 +624,26 @@ fn is_column_total_formula(view: &CellView<'_>, row: u32) -> bool {
 fn is_total_row_in_range(sh: &Sheet, row: u32, cols: (u32, u32)) -> bool {
     let mut first = true;
     let mut looks_total = false;
-    for (_, view) in sh.iter_rect_views((row, cols.0, row, cols.1)) {
+    let mut formula_only = false;
+    for (pos, view) in sh.iter_rect_views((row, cols.0, row, cols.1)) {
         if view_is_blank(&view) {
             continue;
         }
         if first {
             first = false;
-            looks_total = view.as_str().is_some_and(is_total_label)
-                || is_column_total_formula(&view, row);
+            let label = view.as_str().is_some_and(is_total_label);
+            formula_only = !label && is_column_total_formula(&view, row, pos.col);
+            looks_total = label || formula_only;
             if !looks_total {
                 return false;
             }
         } else if !fits_total_row(&view) {
+            return false;
+        } else if formula_only && view.formula_cow().is_none()
+            && view.as_str().is_none_or(|s| s.trim().parse::<f64>().is_ok())
+        {
+            // A rolling calculation can precede authored identifiers and amounts.
+            // Without a total label, require a row of aggregates or placeholders.
             return false;
         }
     }

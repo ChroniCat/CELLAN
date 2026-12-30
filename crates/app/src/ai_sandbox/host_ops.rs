@@ -3095,7 +3095,7 @@ impl SandboxHost for WorkbookBridge {
             self.business.invalidate();
             self.jobs.invalidate();
         }
-        if matches!(req.name.as_str(), "read_text" | "read_table")
+        if req.name == "read_text"
             && matches!(&response, HostResponse::Ok { .. })
             && let Some(path) = req.arg_str(0, "virtual_path")
         {
@@ -5478,3 +5478,6 @@ assert bad_type
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

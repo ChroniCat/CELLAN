@@ -804,27 +804,6 @@ pub fn truncate_tool_output(value: JsonValue, max_bytes: usize) -> (JsonValue, b
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
 
-    // Reserve space for the JSON envelope and escaped quote overhead.
-    let envelope_overhead = 280usize;
-    let content_budget = max_bytes.saturating_sub(envelope_overhead);
-    let head_budget = (content_budget.saturating_mul(60)) / 100;
-    let tail_budget = content_budget.saturating_sub(head_budget);
-
-    let head_end = floor_char_boundary(&serialized, head_budget.min(serialized.len()));
-    let tail_start = ceil_char_boundary(
-        &serialized,
-        serialized
-            .len()
-            .saturating_sub(tail_budget)
-            .max(head_end),
-    );
-
-    let head = &serialized[..head_end];
-    let tail = &serialized[tail_start..];
-    let omitted_bytes = serialized
-        .len()
-        .saturating_sub(head.len().saturating_add(tail.len()));
-
     let mut obj = serde_json::Map::new();
     if let Some(ok) = preserved_ok {
         obj.insert("ok".to_owned(), JsonValue::Bool(ok));
@@ -835,9 +814,9 @@ pub fn truncate_tool_output(value: JsonValue, max_bytes: usize) -> (JsonValue, b
     obj.insert("truncated".to_owned(), JsonValue::Bool(true));
     obj.insert("original_bytes".to_owned(), json!(serialized.len()));
     obj.insert("max_bytes".to_owned(), json!(max_bytes));
-    obj.insert("omitted_bytes".to_owned(), json!(omitted_bytes));
-    obj.insert("head".to_owned(), JsonValue::String(head.to_owned()));
-    obj.insert("tail".to_owned(), JsonValue::String(tail.to_owned()));
+    obj.insert("omitted_bytes".to_owned(), json!(serialized.len()));
+    obj.insert("head".to_owned(), json!(""));
+    obj.insert("tail".to_owned(), json!(""));
     obj.insert(
         "notice".to_owned(),
         JsonValue::String(
@@ -846,6 +825,37 @@ pub fn truncate_tool_output(value: JsonValue, max_bytes: usize) -> (JsonValue, b
         ),
     );
 
+    // The fragments are already JSON. Encoding them as strings escapes every
+    // quote and backslash again. Budget those bytes, including the envelope.
+    let mut overhead = serde_json::to_vec(&obj).unwrap_or_default().len();
+    for key in ["error_code", "notice"] {
+        if overhead <= max_bytes { break; }
+        obj.remove(key);
+        overhead = serde_json::to_vec(&obj).unwrap_or_default().len();
+    }
+    if overhead > max_bytes {
+        let minimal = json!({"truncated":true, "ok":preserved_ok});
+        if minimal.to_string().len() <= max_bytes { return (minimal, true); }
+        return (if max_bytes >= 2 { json!({}) } else { json!(0) }, true);
+    }
+    let budget = max_bytes - overhead;
+    let fit = |mut bytes: Box<dyn Iterator<Item = u8> + '_>, limit: usize| {
+        let mut used = 0;
+        let count = bytes.by_ref().take_while(|b| {
+            let n = if matches!(*b, b'"' | b'\\') { 2 } else { 1 };
+            if used + n > limit { return false; }
+            used += n;
+            true
+        }).count();
+        (count, used)
+    };
+    let (head, used) = fit(Box::new(serialized.bytes()), budget * 3 / 5);
+    let (tail, _) = fit(Box::new(serialized.bytes().rev()), budget - used);
+    let head_end = floor_char_boundary(&serialized, head);
+    let tail_start = ceil_char_boundary(&serialized, serialized.len() - tail);
+    obj.insert("omitted_bytes".to_owned(), json!(tail_start - head_end));
+    obj.insert("head".to_owned(), json!(&serialized[..head_end]));
+    obj.insert("tail".to_owned(), json!(&serialized[tail_start..]));
     (JsonValue::Object(obj), true)
 }
 

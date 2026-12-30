@@ -2356,7 +2356,21 @@ fn prepare_table_cell(
     halign: egui::Align,
 ) -> PreparedTableCell {
     // 单遍 parse_inlines：同时生成单元格 LayoutJob + 链接范围，并直接从 job.text 计算显示列宽
-    let inline = build_prepared_inline(ctx, cell_txt, 12.0, pal.text, pal, 40.0, is_header, halign);
+    let inline = if cell_txt.trim_start().starts_with('=') {
+        // In a spreadsheet formula, paired asterisks denote multiplication.
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = 40.0;
+        job.halign = halign;
+        job.append(cell_txt, 0.0, TextFormat {
+            font_id: FontId::proportional(12.0),
+            color: pal.text,
+            line_height: Some(line_height_for(12.0)),
+            ..Default::default()
+        });
+        PreparedInline { job, links: Vec::new(), galley: None }
+    } else {
+        build_prepared_inline(ctx, cell_txt, 12.0, pal.text, pal, 40.0, is_header, halign)
+    };
     let display_len = display_len_from_plain(&inline.job.text);
     PreparedTableCell {
         inline,
@@ -4930,3 +4944,6 @@ let x = 1;\n\
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

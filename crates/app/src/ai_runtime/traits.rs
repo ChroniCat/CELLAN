@@ -33,6 +33,10 @@ use super::protocol::{
 // Cancellation Token
 // ============================================================================
 
+// A retry can rebuild the sandbox even after a script has delivered a report.
+// Retain only report fingerprints for this turn, never file handles or grants.
+pub(crate) type ReportHistory = Arc<Mutex<std::collections::BTreeSet<u64>>>;
+
 struct CancelInner {
     // The attempt is distinct even on RetryTurn, which keeps the model's turn id.
     attempt: u64,
@@ -46,6 +50,7 @@ struct CancelInner {
     /// Cumulative unconfirmed non-blank cell overwrites committed during this turn.
     /// A retried round belongs to the same turn and shares its count.
     turn_unconfirmed_overwrites: Arc<AtomicUsize>,
+    report_history: ReportHistory,
 }
 
 /// Cooperative and preemptive cancellation token shared across model streams,
@@ -82,14 +87,18 @@ impl std::fmt::Debug for CancelToken {
 impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
-        Self::new_inner(None, Arc::default())
+        Self::new_inner(None, Arc::default(), ReportHistory::default())
     }
 
     /// A fresh attempt at the same turn. What the turn has already overwritten without asking
     /// still counts.
     #[must_use]
     pub(crate) fn next_attempt(&self) -> Self {
-        Self::new_inner(None, self.inner.turn_unconfirmed_overwrites.clone())
+        Self::new_inner(
+            None,
+            self.inner.turn_unconfirmed_overwrites.clone(),
+            self.report_history(),
+        )
     }
 
     /// Creates a [`CancelToken`] linked to an external session teardown flag
@@ -97,10 +106,18 @@ impl CancelToken {
     /// like `ai-mcp-connect` cancel immediately when the session stops (F55).
     #[must_use]
     pub fn with_stop_flag(stop: Arc<AtomicBool>) -> Self {
-        Self::new_inner(Some(stop), Arc::default())
+        Self::new_inner(Some(stop), Arc::default(), ReportHistory::default())
     }
 
-    fn new_inner(external_stop: Option<Arc<AtomicBool>>, overwrites: Arc<AtomicUsize>) -> Self {
+    pub(crate) fn report_history(&self) -> ReportHistory {
+        self.inner.report_history.clone()
+    }
+
+    fn new_inner(
+        external_stop: Option<Arc<AtomicBool>>,
+        overwrites: Arc<AtomicUsize>,
+        report_history: ReportHistory,
+    ) -> Self {
         Self {
             tool_grant: None,
             session_unconfirmed_overwrites: None,
@@ -117,6 +134,7 @@ impl CancelToken {
                 external_stop,
                 interrupts: Mutex::new(Vec::new()),
                 turn_unconfirmed_overwrites: overwrites,
+                report_history,
             }),
         }
     }

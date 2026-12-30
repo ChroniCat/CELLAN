@@ -988,7 +988,7 @@ fn build_responses_request_body_with_options(
         JsonValue::Array(serialize_responses_input(&req.items)),
     );
     let ordered_tools = sorted_tools(&req.tools);
-    if !ordered_tools.is_empty() {
+    if req.config.native_tools && !ordered_tools.is_empty() {
         let tool_defs: Vec<JsonValue> = ordered_tools
             .into_iter()
             .map(|t| {
@@ -1076,6 +1076,58 @@ pub fn build_responses_compact_body(req: &CompactionRequest) -> JsonValue {
     JsonValue::Object(body)
 }
 
+// Chat cannot replay Responses objects. Carry only readable summary/user
+// text, never raw calls, binary data or encrypted reasoning. Preserve order
+// and give the latest corrections priority when the window is very large.
+fn chat_compaction_text(summary: &str, window: Option<&[JsonValue]>) -> String {
+    let Some(window) = window else { return summary.to_owned() };
+    let mut remaining = 24_000usize;
+    let mut parts = Vec::new();
+    let mut clipped = false;
+    let mut retain = |label: &str, text: &str| {
+        let text = text.trim();
+        if text.is_empty() { return; }
+        if remaining <= label.len() + 1 {
+            clipped = true;
+            return;
+        }
+        remaining -= label.len() + 1;
+        let start = text.ceil_char_boundary(text.len().saturating_sub(remaining));
+        clipped |= start > 0;
+        parts.push(format!("{label}{}", &text[start..]));
+        remaining -= text.len() - start;
+    };
+    let mut structured_summary = false;
+    for message in window.iter().rev() {
+        if message["type"] == "compaction" {
+            if let Some(text) = message["summary"].as_str().or_else(|| message["text"].as_str())
+                && !text.trim().is_empty()
+            {
+                structured_summary = true;
+                retain("摘要: ", text);
+            }
+        } else if message["role"] == "user" {
+            let content = &message["content"];
+            if let Some(text) = content.as_str() {
+                retain("用户原文: ", text);
+            }
+            for part in content.as_array().into_iter().flatten().rev() {
+                if part["type"] == "input_text" && let Some(text) = part["text"].as_str() {
+                    retain("用户原文: ", text);
+                }
+            }
+        }
+    }
+    if !structured_summary {
+        retain("", summary);
+    }
+    if clipped {
+        parts.push("…(早期上下文已截断)".to_string());
+    }
+    parts.reverse();
+    parts.join("\n")
+}
+
 fn serialize_chat_messages(
     system_prompt: &str,
     items: &[AgentItem],
@@ -1143,11 +1195,12 @@ fn serialize_chat_messages(
                 }));
                 idx += 1;
             }
-            AgentItem::CompactionSummary { summary_text, .. } => {
-                if !summary_text.trim().is_empty() {
+            AgentItem::CompactionSummary { summary_text, response_window, .. } => {
+                let summary = chat_compaction_text(summary_text, response_window.as_deref());
+                if !summary.trim().is_empty() {
                     messages.push(json!({
                         "role": "user",
-                        "content": format_compaction_summary_text(summary_text),
+                        "content": format_compaction_summary_text(&summary),
                     }));
                 }
                 idx += 1;
@@ -2401,7 +2454,6 @@ impl SseStreamSink for ResponsesStreamAssembler {
         if tool_calls.is_empty()
             && parse_errors.is_empty()
             && visible_trimmed.is_empty()
-            && reasoning.is_none()
         {
             return Err(ProviderError::Protocol(
                 "模型没有返回正文或工具调用".to_owned(),
@@ -2911,7 +2963,6 @@ impl SseStreamSink for ChatStreamAssembler {
         if tool_calls.is_empty()
             && parse_errors.is_empty()
             && visible_trimmed.is_empty()
-            && reasoning.is_none()
         {
             return Err(ProviderError::Protocol(
                 "模型没有返回正文或工具调用".to_owned(),
@@ -7258,3 +7309,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

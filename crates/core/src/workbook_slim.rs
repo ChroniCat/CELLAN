@@ -176,6 +176,12 @@ pub struct MediaScanItem {
     pub compressible_format: bool,
 }
 
+impl MediaScanItem {
+    pub fn compression_candidate(&self) -> bool {
+        self.compressible_format && self.byte_len >= 8 * 1024
+    }
+}
+
 /// 磁盘与媒体头扫描输入（由 `scan_media_metadata` 在后台线程一次打开包收集）。
 #[derive(Clone, Debug, Default)]
 pub struct MediaScanInput {
@@ -431,7 +437,7 @@ fn estimate_image_compression_savings(items: &[MediaScanItem], opts: &SlimOption
     let mut total = 0u64;
     let q_factor = ((opts.jpeg_quality.clamp(50, 95) as f64) / 85.0).clamp(0.55, 1.15);
     for item in items {
-        if item.protected || !item.compressible_format || item.byte_len < 8 * 1024 {
+        if item.protected || !item.compression_candidate() {
             continue;
         }
         if let Some(d) = item.digest {
@@ -1009,7 +1015,7 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
             protected_image_count += 1;
         }
         let is_orphan_ci = matches!(&item.kind, MediaRefKind::CellImage { id } if orphan_set.contains(id.as_str()));
-        if !item.protected && !is_orphan_ci && item.compressible_format && item.byte_len >= 8 * 1024 {
+        if !item.protected && !is_orphan_ci && item.compression_candidate() {
             compressible_image_count += 1;
         }
         if let Some(part) = item.part.as_deref() {
@@ -1030,32 +1036,32 @@ pub fn analyze_workbook(wb: &Workbook, media_input: Option<&MediaScanInput>) -> 
     let mut duplicate_media_items = 0usize;
     let mut duplicate_media_bytes = 0u64;
     for (digest, group) in &digest_groups {
-        // 同一份媒体只有在不同部件/不同 cell_image ID 且至少有可修改副本时才计入去重收益
-        let mut distinct_storage: HashSet<String> = HashSet::new();
-        let mut editable_count = 0usize;
-        for item in group {
-            if !item.protected {
-                editable_count += 1;
-            }
+        // The writer can share floating parts with floating parts and cell assets with
+        // cell assets. A protected reference cannot be selected as the writable original.
+        let mut floating_parts = HashSet::new();
+        let mut cell_assets = HashSet::new();
+        for item in group.iter().filter(|item| !item.protected) {
             match &item.kind {
-                MediaRefKind::Floating { sheet, pic_idx } => {
+                MediaRefKind::Floating { .. } => {
                     if let Some(p) = item.part.as_deref() {
-                        distinct_storage.insert(format!("part:{p}"));
-                    } else {
-                        distinct_storage.insert(format!("flt:{sheet}:{pic_idx}"));
+                        floating_parts.insert(p);
                     }
                 }
                 MediaRefKind::CellImage { id } => {
-                    distinct_storage.insert(format!("ci:{id}"));
+                    if let Some(asset) = wb.cell_images.get(id) {
+                        cell_assets.insert(std::sync::Arc::as_ptr(&asset.data));
+                    }
                 }
             }
         }
-        if distinct_storage.len() > 1 && editable_count > 0 {
-            let removable_copies = distinct_storage.len().saturating_sub(1).min(editable_count);
-            duplicate_media_groups += 1;
-            duplicate_media_items += removable_copies;
-            duplicate_media_bytes = duplicate_media_bytes
-                .saturating_add(digest.byte_len.saturating_mul(removable_copies as u64));
+        for count in [floating_parts.len(), cell_assets.len()] {
+            if count > 1 {
+                let removable = count - 1;
+                duplicate_media_groups += 1;
+                duplicate_media_items += removable;
+                duplicate_media_bytes = duplicate_media_bytes
+                    .saturating_add(digest.byte_len.saturating_mul(removable as u64));
+            }
         }
     }
 
@@ -1370,25 +1376,32 @@ fn compute_template_protected_bounds(
     let Some((base_r, base_c)) = content_bounds else {
         // 完全空白表：检查左上角 (0..TEMPLATE_ROW_GRACE, 0..TEMPLATE_COL_GRACE) 是否是小型纯模板表
         let mut vis_max: Option<(u32, u32)> = None;
-        let mut runaway = false;
-        for (pos, &sid) in sh.styles.iter() {
+        let mut rows = [false; TEMPLATE_ROW_GRACE as usize + 1];
+        let mut cols = [false; TEMPLATE_COL_GRACE as usize + 1];
+        for (pos, sid) in sh.styles.iter_rect((0, 0, TEMPLATE_ROW_GRACE, TEMPLATE_COL_GRACE)) {
             if !style_has_visible_empty_appearance(wb, sid) {
                 continue;
             }
-            if pos.row >= TEMPLATE_ROW_GRACE || pos.col >= TEMPLATE_COL_GRACE {
-                runaway = true;
-                break;
+            rows[pos.row as usize] = true;
+            cols[pos.col as usize] = true;
+            if pos.row < TEMPLATE_ROW_GRACE && pos.col < TEMPLATE_COL_GRACE {
+                extend_bound(&mut vis_max, pos.row, pos.col);
             }
-            extend_bound(&mut vis_max, pos.row, pos.col);
         }
-        if !runaway
-            && let Some((vr, vc)) = vis_max
-            && !sh.row_styles.spans().iter().any(|sp| {
-                sp.end >= TEMPLATE_ROW_GRACE && style_has_visible_empty_appearance(wb, sp.style_id)
-            })
-            && !sh.col_styles.spans().iter().any(|sp| {
-                sp.end >= TEMPLATE_COL_GRACE && style_has_visible_empty_appearance(wb, sp.style_id)
-            })
+        // An isolated cell (even on the probe boundary) or a distant row/column
+        // style is not a continuous fill through the template.
+        for (axis, seen) in [(&sh.row_styles, rows.as_mut_slice()), (&sh.col_styles, cols.as_mut_slice())] {
+            for span in axis.spans() {
+                let start = span.start as usize;
+                let end = (span.end as usize + 1).min(seen.len());
+                if start < end && style_has_visible_empty_appearance(wb, span.style_id) {
+                    seen[start..end].fill(true);
+                }
+            }
+        }
+        if let Some((vr, vc)) = vis_max
+            && !rows.iter().all(|&v| v)
+            && !cols.iter().all(|&v| v)
         {
             return (Some((vr, vc)), vr + 1, vc + 1);
         }
@@ -1401,7 +1414,9 @@ fn compute_template_protected_bounds(
     let mut row_has_visible = vec![false; (row_probe_hi.saturating_sub(base_r)) as usize];
     if base_r < MAX_ROWS - 1 {
         let r_start = base_r + 1;
-        for (pos, sid) in sh.styles.iter_rect((r_start, 0, row_probe_hi, base_c)) {
+        // A signature box may start just to the right of the last column of the title.
+        let probe_c = base_c.saturating_add(TEMPLATE_MAX_GAP_COLS + 1).min(MAX_COLS - 1);
+        for (pos, sid) in sh.styles.iter_rect((r_start, 0, row_probe_hi, probe_c)) {
             if style_has_visible_empty_appearance(wb, sid) {
                 row_has_visible[(pos.row - r_start) as usize] = true;
             }

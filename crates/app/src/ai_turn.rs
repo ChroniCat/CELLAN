@@ -1115,8 +1115,15 @@ impl SheetApp {
             .as_deref()
             .is_some_and(|w| !w.trim().is_empty());
         let wire_prompt = if wire_override.is_none() {
-            pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire)
-                .wire_prompt
+            let ingested = pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire);
+            if let Some(message) = ingested.error {
+                self.ai.status_hint = message.into();
+                if self.ai.draft.trim().is_empty() {
+                    self.ai.draft = display_prompt;
+                }
+                return;
+            }
+            ingested.wire_prompt
         } else {
             raw_wire
         };
@@ -1172,6 +1179,9 @@ impl SheetApp {
             && self.ai.runtime_can_retry
             && self.ai.runtime_session.is_some()
             && self.ai.runtime_last_prompt.is_some()
+            && self.ai.runtime_session_cfg_sig.as_ref().is_none_or(|sig| {
+                sig.7 == self.runtime_session_cfg_sig().7
+            })
     }
 
     pub(super) fn can_retry_ai_round_ui(&self) -> bool {
@@ -1474,6 +1484,7 @@ pub(super) type RuntimeSessionCfgSig = (
     bool,
     bool,
     Vec<McpServerConfig>,
+    Option<String>,
 );
 
 struct ConfiguredCodeBackend {
@@ -2988,6 +2999,9 @@ impl SheetApp {
             self.ai.cfg.fallback_to_monty,
             self.ai.cfg.enable_rollout,
             self.ai.cfg.mcp_servers.clone(),
+            self.ai.cfg.enable_rollout.then(|| {
+                doc_key_for_workbook(self.wb.path.as_deref(), Some(self.doc_uid))
+            }),
         )
     }
 
@@ -3289,6 +3303,13 @@ impl SheetApp {
         }
         let ingested =
             pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &trimmed);
+        if let Some(message) = ingested.error {
+            self.ai.status_hint = message.into();
+            if self.ai.draft.trim().is_empty() {
+                self.ai.draft = text;
+            }
+            return;
+        }
         let attachments = self.current_attachment_refs();
         let Some(handle) = self.ai.runtime_session.as_ref() else {
             return;
@@ -14864,3 +14885,7 @@ fn m309_compound_first_undo_conflict_preserves_the_entire_group() {
 #[cfg(test)]
 #[path = "external_input_tests.rs"]
 mod external_input_tests;
+
+#[cfg(test)]
+#[path = "ai_turn/m5p2a_r.rs"]
+mod m5p2a_r;

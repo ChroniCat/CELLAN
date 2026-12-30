@@ -2931,3 +2931,5 @@ mod xlfn_table_tests {
 mod m5p2a_binary;
 #[cfg(test)]
 mod m5p2a_legacy;
+#[cfg(test)]
+mod m5p2a_r;

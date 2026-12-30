@@ -360,6 +360,7 @@ pub struct SheetTranslateStamp {
     pub cell_rev: u64,
     pub style_rev: u64,
     pub hidden_rev: u64,
+    pub hidden_user_rev: u64,
     pub rich_rev: u64,
 }
 
@@ -371,6 +372,7 @@ impl SheetTranslateStamp {
             cell_rev: sheet.cell_revision(),
             style_rev: sheet.display_style_revision(),
             hidden_rev: sheet.hidden_rows.revision(),
+            hidden_user_rev: sheet.hidden_rows_user.revision(),
             rich_rev: sheet.rich.revision(),
         }
     }
@@ -386,6 +388,7 @@ pub fn check_not_stale(expected: SheetTranslateStamp, current: &Sheet) -> Result
         current.cell_revision() == expected.cell_rev
             && current.display_style_revision() == expected.style_rev
             && current.hidden_rows.revision() == expected.hidden_rev
+            && current.hidden_rows_user.revision() == expected.hidden_user_rev
             && current.rich.revision() == expected.rich_rev,
         "工作表内容或筛选状态已发生变化，为避免覆盖最新数据已取消写入，请重新翻译或刷新"
     );
@@ -559,7 +562,7 @@ pub fn collect_translation_plan(
         if input.formula.is_none() && matches!(input.value, Value::Empty) {
             continue;
         }
-        if sheet.hidden_rows.contains(&row) {
+        if sheet.hidden_rows.contains(&row) || sheet.hidden_rows_user.contains(&row) {
             plan.skipped.hidden_rows += 1;
             continue;
         }
@@ -1103,6 +1106,7 @@ pub fn build_adjacent_column_plan(
         if min_row > 0 {
             let above_row = min_row - 1;
             if !sheet.hidden_rows.contains(&above_row)
+                && !sheet.hidden_rows_user.contains(&above_row)
                 && let Value::Text(hdr) = sheet.value(above_row, src_col)
             {
                 let hdr_trimmed = hdr.trim();

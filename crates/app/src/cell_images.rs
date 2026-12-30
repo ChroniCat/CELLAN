@@ -110,7 +110,12 @@ pub(crate) fn save_single_image_to_path(
         let (encoded, _) = worker::encode_dynamic_image(&img, true, 92)?;
         std::borrow::Cow::Owned(encoded)
     } else {
-        std::borrow::Cow::Borrowed(bytes)
+        let format = image::ImageFormat::from_extension(&dst_ext)
+            .ok_or_else(|| anyhow::anyhow!("无法保存为该格式，请选择原格式、PNG 或 JPEG"))?;
+        let img = decode_image_for_transcode(bytes, None)?;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut encoded, format)?;
+        std::borrow::Cow::Owned(encoded.into_inner())
     };
 
     let ctl = worker::WorkerControl::default();
@@ -2945,3 +2950,6 @@ mod offscreen_image_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

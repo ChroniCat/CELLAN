@@ -861,7 +861,11 @@ impl ReadOnlyMounts {
                                 if keep {
                                     results.push(entry);
                                 }
+                            } else {
+                                results.incomplete = true;
                             }
+                        } else {
+                            results.incomplete = true;
                         }
                     } else if info.is_dir {
                         let mtime_ms = self

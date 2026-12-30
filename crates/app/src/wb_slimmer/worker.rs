@@ -424,7 +424,7 @@ pub(crate) fn build_apply_plan_sync(
             let mut new_height = orig_dims.map(|(_, h)| h);
             let mut was_compressed = false;
 
-            if want_compress && item.compressible_format {
+            if want_compress && item.compression_candidate() {
                 let cached = compress_cache.entry(orig_digest).or_insert_with(|| {
                     let compressed = match &item.kind {
                         MediaRefKind::CellImage { .. } => compress_cell_image_bytes(

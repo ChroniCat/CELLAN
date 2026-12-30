@@ -708,3 +708,6 @@ fn resolved_highlights_require_ownership_after_manual_restyle_or_reopen() {
         assert_eq!(fill_of(&a.wb, 0, 1, 2), Some(custom));
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

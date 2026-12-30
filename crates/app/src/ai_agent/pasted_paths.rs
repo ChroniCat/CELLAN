@@ -18,6 +18,7 @@ use super::AiState;
 ///   `%APPDATA%`, `.ssh`, `.aws`, `.gnupg`, `.kube`) are strictly denied for both auto-mount and `/output`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PastedPathIngest {
+    pub error: Option<&'static str>,
     pub wire_prompt: String,
     #[allow(dead_code)]
     pub attached_inputs: Vec<(PathBuf, String)>,
@@ -395,6 +396,20 @@ fn resolve_unquoted_span(
 
     // 1) Full trimmed span.
     if let Some(res) = classify_candidate(&full[..end0], export_cue) {
+        // A prospective new folder must not swallow text following a complete filename.
+        if let ResolvedCandidate::OutputDir(path) = &res
+            && !path.exists()
+        {
+            for (cut, _) in full[..end0].rmatch_indices(char::is_whitespace) {
+                if cut >= prefix_len && !full[cut..end0].contains(['\\', '/'])
+                    && has_allowed_output_ext(std::path::Path::new(&full[..cut]))
+                    && let Some(file @ ResolvedCandidate::OutputFile { .. }) =
+                        classify_candidate(&full[..cut], export_cue)
+                {
+                    return Some((cut, file));
+                }
+            }
+        }
         return Some((end0, res));
     }
 
@@ -472,7 +487,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     let mut out = String::with_capacity(prompt.len());
     let mut attached_inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut custom_output_dir: Option<PathBuf> = None;
-    let mut added_mounts = false;
+    let mut spans = Vec::new();
     let mut saw_unc = false;
 
     let mut pos = 0usize;
@@ -498,6 +513,10 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
                 let export_cue = is_preceded_by_export_cue(&prompt[..pos]);
                 if let Some(resolved) = classify_candidate(inner, export_cue) {
                     matched = Some((open_len + rel_close + close_ch.len_utf8(), resolved));
+                } else if looks_like_drive_prefix(inner.trim()) {
+                    // A quoted path is indivisible. Never attach a shorter prefix.
+                    pos += open_len + rel_close + close_ch.len_utf8();
+                    continue;
                 }
             }
         }
@@ -512,38 +531,52 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
         }
 
         if let Some((span_len, resolved)) = matched {
-            let replacement = match resolved {
-                ResolvedCandidate::ReadOnlyInput(path) => {
-                    let idx = ai.add_sandbox_mount_no_scan(doc_uid, path.clone());
-                    added_mounts = true;
-                    let vpath = virtual_path_for_mount(&ai.sandbox_mounts, idx)
-                        .unwrap_or_else(|| "/input".to_owned());
-                    if !attached_inputs.iter().any(|(_, vp)| vp == &vpath) {
-                        attached_inputs.push((path, vpath.clone()));
-                    }
-                    vpath
+            if let ResolvedCandidate::OutputDir(dir) | ResolvedCandidate::OutputFile { dir, .. } = &resolved {
+                if custom_output_dir.as_ref().is_some_and(|prior| prior != dir) {
+                    return PastedPathIngest {
+                        error: Some("一次只能导出到同一目录，请分两次发送或修改输出路径。"),
+                        wire_prompt: String::new(),
+                        attached_inputs: Vec::new(),
+                        custom_output_dir: None,
+                    };
                 }
-                ResolvedCandidate::OutputDir(dir) => {
-                    ai.set_sandbox_output_dir(doc_uid, Some(dir.clone()));
-                    custom_output_dir = Some(dir);
-                    "/output".to_owned()
-                }
-                ResolvedCandidate::OutputFile { dir, file_name } => {
-                    ai.set_sandbox_output_dir(doc_uid, Some(dir.clone()));
-                    custom_output_dir = Some(dir);
-                    format!("/output/{file_name}")
-                }
-            };
-            out.push_str(&replacement);
+                custom_output_dir = Some(dir.clone());
+            }
+            spans.push((pos, pos + span_len, resolved));
             pos += span_len;
         } else {
             saw_unc |= can_start_unquoted_path(prompt, pos) && looks_like_unc_share(rest);
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            pos += ch.len_utf8();
+            pos += rest.chars().next().unwrap().len_utf8();
         }
     }
-    if added_mounts {
+
+    // Activate paths only once the complete prompt has been validated.
+    let mut cursor = 0;
+    for (start, end, resolved) in spans {
+        out.push_str(&prompt[cursor..start]);
+        cursor = end;
+        match resolved {
+            ResolvedCandidate::ReadOnlyInput(path) => {
+                let idx = ai.add_sandbox_mount_no_scan(doc_uid, path.clone());
+                let vpath = virtual_path_for_mount(&ai.sandbox_mounts, idx)
+                    .unwrap_or_else(|| "/input".to_owned());
+                out.push_str(&vpath);
+                if !attached_inputs.iter().any(|(_, vp)| vp == &vpath) {
+                    attached_inputs.push((path, vpath));
+                }
+            }
+            ResolvedCandidate::OutputDir(_) => out.push_str("/output"),
+            ResolvedCandidate::OutputFile { file_name, .. } => {
+                out.push_str("/output/");
+                out.push_str(&file_name);
+            }
+        }
+    }
+    out.push_str(&prompt[cursor..]);
+    if let Some(dir) = &custom_output_dir {
+        ai.set_sandbox_output_dir(doc_uid, Some(dir.clone()));
+    }
+    if !attached_inputs.is_empty() {
         ai.refresh_mount_hint_stats();
     }
     if saw_unc {
@@ -552,6 +585,7 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     }
 
     PastedPathIngest {
+        error: None,
         wire_prompt: out,
         attached_inputs,
         custom_output_dir,
@@ -638,3 +672,6 @@ mod tests {
         assert!(!res_ok.wire_prompt.contains(UNC_NOT_ATTACHED_NOTE));
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

@@ -2,6 +2,7 @@
 //! No file names, user-defined headers, scripts or workbook data are retained.
 use super::*;
 use crate::ai_agent::business::plan::Requirements;
+use crate::ai_runtime::traits::ReportHistory;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Default)]
@@ -10,10 +11,32 @@ pub(crate) struct JobPolicy {
     pub(super) reuse: reuse::TurnCache,
     #[cfg(test)]
     pub(crate) evaluation_only: bool,
-    blocked: std::collections::BTreeSet<u64>,
-    // Keep only hashes of the actual report specifications. A wrapper list,
-    // folder expansion, equivalent column number or new filename cannot
-    // disguise a retry of the same delivered report.
+    blocked: ReportHistory,
+    // Unverified subsets can be independent selections in later scripts.
+    // Only a verified whole-task delivery has identity across bridges.
+    local: ReportHistory,
+}
+
+impl WorkbookBridge {
+    pub(crate) fn with_report_history(mut self, history: ReportHistory) -> Self {
+        self.job_policy.blocked = history;
+        self
+    }
+}
+
+// Reserve before opening the output. Any error leaves a retry possible,
+// without holding a lock across I/O or sharing the bridge's permissions.
+pub(super) struct PendingReport {
+    id: u64,
+    release_on_failure: Option<ReportHistory>,
+}
+
+impl Drop for PendingReport {
+    fn drop(&mut self) {
+        if let Some(history) = &self.release_on_failure {
+            history.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
 }
 
 impl JobPolicy {
@@ -24,6 +47,7 @@ impl JobPolicy {
             reuse: self.reuse.clone(),
             evaluation_only: self.evaluation_only,
             blocked: self.blocked.clone(),
+            local: ReportHistory::default(),
         }
     }
 
@@ -50,7 +74,7 @@ impl JobPolicy {
         req: &HostRequest,
         summary: &JsonValue,
         specs: &[JsonValue],
-    ) -> Result<u64, HostResponse> {
+    ) -> Result<PendingReport, HostResponse> {
         self.requirements
             .validate(&req.name, summary)
             .map_err(HostResponse::value_error)?;
@@ -58,16 +82,31 @@ impl JobPolicy {
         req.name.hash(&mut hash);
         specs.hash(&mut hash);
         let id = hash.finish();
-        if self.blocked.contains(&id) {
+        let whole = summary["coverage_verified"] == true;
+        let (history, other) = if whole {
+            (&self.blocked, &self.local)
+        } else {
+            (&self.local, &self.blocked)
+        };
+        let already_sent = other.lock().unwrap_or_else(|e| e.into_inner()).contains(&id);
+        if already_sent || !history.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
             return Err(HostResponse::value_error(
                 "相同业务任务已交付报告，后续脚本失败不能改名重放，请先核查已有交付",
             ));
         }
-        Ok(id)
+        Ok(PendingReport {
+            id,
+            release_on_failure: Some(history.clone()),
+        })
     }
 
-    pub(super) fn delivered(&mut self, _id: u64) {}
+    pub(super) fn delivered(&mut self, mut report: PendingReport) {
+        report.release_on_failure = None;
+    }
 }
+
+#[cfg(test)]
+mod m5p2a_r;
 
 pub(crate) fn reusable_field_name(name: &str) -> bool {
     matches!(

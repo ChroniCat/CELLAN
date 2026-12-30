@@ -11,8 +11,13 @@ const SAMPLE_LIMIT: usize = 10;
 pub(super) struct FileUsage {
     floating: Vec<String>,
     embedded: BTreeMap<(usize, u32, u32), String>,
+    // A first page is a successful preview, but only a complete read may
+    // satisfy verify_files. Track distinct paths separately for the receipt.
+    previewed: BTreeSet<String>,
     reads: BTreeSet<String>,
     reads_overflow: bool,
+    // Each continuation is bound to the exact file snapshot, sheet, and page size.
+    table_pages: BTreeMap<reuse::Key, (usize, usize)>,
     image_check: Option<JsonValue>,
     read_check: Option<JsonValue>,
 }
@@ -30,7 +35,42 @@ impl FileUsage {
         }
     }
 
+    pub(super) fn record_table_page(
+        &mut self,
+        path: &str,
+        key: reuse::Key,
+        page: io_helpers::TablePage,
+        value: &JsonValue,
+    ) {
+        self.record_preview(path);
+        let pos = (page.offset, page.col_offset);
+        if pos != (0, 0) && self.table_pages.get(&key) != Some(&pos) {
+            return;
+        }
+        let next = if let Some(row) = value["next_offset"].as_u64() {
+            (row as usize, page.col_offset)
+        } else if let Some(col) = value["next_col_offset"].as_u64() {
+            (0, col as usize)
+        } else {
+            self.table_pages.remove(&key);
+            if pos != (0, 0) || value["truncated"] != true {
+                self.record_read(path);
+            }
+            return;
+        };
+        if self.table_pages.len() < MAX_LIST_FILES_ENTRIES || self.table_pages.contains_key(&key) {
+            self.table_pages.insert(key, next);
+        }
+    }
+
+    fn record_preview(&mut self, path: &str) {
+        if self.previewed.len() < MAX_LIST_FILES_ENTRIES {
+            self.previewed.insert(monty_types::normalize_virtual_path(path).into_owned());
+        }
+    }
+
     pub(super) fn record_read(&mut self, path: &str) {
+        self.record_preview(path);
         let path = monty_types::normalize_virtual_path(path);
         if self.reads.len() < MAX_LIST_FILES_ENTRIES {
             if self.reads.insert(path.into_owned()) {
@@ -103,7 +143,7 @@ impl WorkbookBridge {
     /// Publish only with an authoritative successful workbook receipt.
     /// Distinct table/text sources successfully read in this script. Capped by the manifest.
     pub(crate) fn successful_file_reads(&self) -> usize {
-        self.file_usage.reads.len()
+        self.file_usage.previewed.len()
     }
 
     pub(crate) fn file_verification(&self) -> Option<JsonValue> {

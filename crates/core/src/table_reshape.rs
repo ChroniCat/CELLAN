@@ -769,7 +769,12 @@ impl AggAcc {
         join_dedup: bool,
         non_numeric: &mut usize,
     ) {
-        self.count_rows += 1;
+        // COUNT with no field counts records. With a field it counts numeric cells, including zero.
+        if agg != AggFunc::Count
+            || cell.is_none_or(|c| matches!(c.value, Value::Number(v) if v.is_finite()))
+        {
+            self.count_rows += 1;
+        }
         let Some(cell) = cell else {
             return;
         };
@@ -854,16 +859,10 @@ impl AggAcc {
                     Ok(zero_cell())
                 }
             }
-            AggFunc::Count => {
-                if self.count_rows > 0 {
-                    Ok(Some((
-                        Cell { value: Value::Number(self.count_rows as f64), formula: None },
-                        0,
-                    )))
-                } else {
-                    Ok(zero_cell())
-                }
-            }
+            AggFunc::Count => Ok(Some((
+                Cell { value: Value::Number(self.count_rows as f64), formula: None },
+                0,
+            ))),
             AggFunc::CountA => {
                 if self.count_non_blank > 0 {
                     Ok(Some((

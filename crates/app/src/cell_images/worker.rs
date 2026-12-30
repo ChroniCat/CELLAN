@@ -1146,6 +1146,9 @@ pub(crate) fn spawn_export_run_job(
 
             let raw = picture_origin::strip(&raw).into_owned();
             let encoded_res: Result<Vec<u8>> = match opts.format {
+                ExportFormat::Original if item.final_ext == "bin" => {
+                    Err(anyhow::anyhow!("无法确认原图格式，请选择 PNG 或 JPEG 转换导出"))
+                }
                 ExportFormat::Original => Ok(raw),
                 ExportFormat::Png => {
                     let orig_is_png = item.orig_ext.eq_ignore_ascii_case("png")

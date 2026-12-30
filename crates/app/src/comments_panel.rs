@@ -1024,7 +1024,7 @@ impl SheetApp {
                         resolved: tc.resolved,
                         author: tc.root_author().to_string(),
                         text,
-                        reply_count: tc.entries.len(),
+                        reply_count: tc.entries.len().saturating_sub(1),
                         entries: tc.entries.clone(),
                         line_count,
                         needs_collapse,
@@ -2186,11 +2186,7 @@ impl SheetApp {
             } else {
                 "未解决"
             };
-            let reply_num = if item.is_thread {
-                item.reply_count as f64
-            } else {
-                1.0
-            };
+            let reply_num = item.reply_count as f64;
             let cells: [(Value, u16); 9] = [
                 (Value::Number((i + 1) as f64), body_c[z]),
                 (Value::Text(item.sheet_name.clone().into()), body_l[z]),

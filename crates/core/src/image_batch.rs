@@ -1380,8 +1380,8 @@ pub fn normalize_export_ext(orig_ext: &str, format: ExportFormat) -> String {
             let low = orig_ext.trim().trim_start_matches('.').to_ascii_lowercase();
             match low.as_str() {
                 "jpeg" | "jpg" => "jpg".into(),
-                "png" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" => low,
-                _ => "png".into(),
+                "png" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "svg" | "emf" | "wmf" => low,
+                _ => "bin".into(),
             }
         }
     }
@@ -1591,7 +1591,7 @@ pub fn plan_image_export(
                     pic.part
                         .rsplit_once('.')
                         .map(|(_, e)| e.to_ascii_lowercase())
-                        .unwrap_or_else(|| "png".into())
+                        .unwrap_or_default()
                 } else {
                     pic.ext.clone()
                 };
