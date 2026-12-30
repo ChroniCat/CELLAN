@@ -3661,7 +3661,7 @@ pub fn collect_region(sheet: &Sheet, r1: u32, c1: u32, r2: u32, c2: u32) -> Hash
 /// with prefix deleted row counts for `O(log K)` coordinate/range remapping and `O(|formula| log K)`
 /// single-pass formula rewriting.
 #[derive(Clone, Debug)]
-pub(crate) struct RowDeleteMap {
+pub struct RowDeleteMap {
     pub(crate) intervals: Vec<(u32, u32)>,
     /// `prefix_deleted[i]` = total deleted rows across `intervals[..i]` (`len == intervals.len() + 1`).
     pub(crate) prefix_deleted: Vec<u32>,
@@ -3713,7 +3713,7 @@ impl RowDeleteMap {
 
     /// Map a single row index in `O(log K)`; returns `None` if `r` falls inside a deleted interval.
     #[inline]
-    pub(crate) fn map(&self, r: u32) -> Option<u32> {
+    pub fn map(&self, r: u32) -> Option<u32> {
         let k = self.intervals.partition_point(|&(lo, _)| lo <= r);
         if k > 0 && r <= self.intervals[k - 1].1 {
             return None;
@@ -3748,7 +3748,7 @@ impl RowDeleteMap {
 
     /// Map a freeze boundary `fr` (matching sequential `DeleteRows`: `if fr >= at + n { fr - n } else { at.min(fr) }`).
     #[inline]
-    pub(crate) fn map_freeze_or_clamp(&self, fr: u32) -> u32 {
+    pub fn map_freeze_or_clamp(&self, fr: u32) -> u32 {
         let k = self.intervals.partition_point(|&(lo, _)| lo <= fr);
         if k > 0 && fr <= self.intervals[k - 1].1 {
             self.intervals[k - 1].0 - self.prefix_deleted[k - 1]

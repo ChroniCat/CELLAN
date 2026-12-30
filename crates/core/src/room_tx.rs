@@ -2386,13 +2386,17 @@ impl DeleteRowIntervalsPatch {
         false
     }
 
+    /// One index for a batch of post-commit cursor and selection remappings.
+    pub fn row_mapping(&self) -> Option<crate::structural::RowDeleteMap> {
+        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)
+    }
+
     pub fn map_row(&self, row: u32) -> Option<u32> {
-        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)?.map(row)
+        self.row_mapping()?.map(row)
     }
 
     pub fn map_range(&self, r1: u32, r2: u32) -> Option<(u32, u32)> {
-        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)?
-            .map_range(r1, r2)
+        self.row_mapping()?.map_range(r1, r2)
     }
 
     pub fn map_merge_rect(
@@ -2404,8 +2408,7 @@ impl DeleteRowIntervalsPatch {
     }
 
     pub fn map_freeze_or_clamp(&self, row: u32) -> u32 {
-        crate::structural::RowDeleteMap::from_intervals(&self.delete_row_intervals)
-            .map_or(row, |del| del.map_freeze_or_clamp(row))
+        self.row_mapping().map_or(row, |del| del.map_freeze_or_clamp(row))
     }
 
     pub fn rewrite_formula_for_source(

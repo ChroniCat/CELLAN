@@ -3291,8 +3291,15 @@ pub fn slim_undo_payload_bytes(undo: &WorkbookSlimUndo) -> usize {
         }
     };
 
+    let mut layout = crate::layout::LayoutBytes::default();
     for su in &undo.sheets {
         bytes += std::mem::size_of::<SheetSlimUndo>();
+        for (b, a) in su.rows.iter().chain(&su.cols) {
+            bytes += layout.axis(b) + layout.axis(a);
+        }
+        if let Some((b, a)) = &su.auto_row_heights {
+            bytes += layout.indices(b) + layout.indices(a);
+        }
         if let Some((b, a)) = &su.styles {
             bytes += b.payload_bytes() + a.payload_bytes();
         }
