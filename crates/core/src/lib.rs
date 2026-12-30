@@ -35,6 +35,8 @@ pub mod table;
 pub mod data_tools;
 pub mod external;
 pub mod csv;
+#[cfg(test)]
+mod m5p2a_text;
 pub mod fixups;
 pub mod dv;
 mod excel_multiselect;

@@ -1313,6 +1313,29 @@ pub(crate) fn csv_dlg_ui(host: &mut impl DocIoHost, ctx: &egui::Context) {
                                     changed = true;
                                 }
                             }
+                            ui.label(
+                                egui::RichText::new(tr("分隔符", "Delimiter"))
+                                    .size(ui_kit::T_SMALL)
+                                    .color(pal.text_weak),
+                            );
+                            let options = [
+                                (None, tr("自动", "Auto")),
+                                (Some(','), tr("逗号", "Comma")),
+                                (Some(';'), tr("分号", "Semicolon")),
+                                (Some('\t'), tr("制表符", "Tab")),
+                                (Some('|'), tr("竖线", "Pipe")),
+                            ];
+                            let label = options.iter().find(|o| o.0 == dlg.selected_delim)
+                                .map(|o| o.1).unwrap_or(options[0].1);
+                            ui_kit::combo_box_custom(ui, "csv_delim", label, 90.0, |ui, close| {
+                                for (value, label) in options {
+                                    if ui_kit::combo_option_row(ui, label, dlg.selected_delim == value, 108.0).clicked() {
+                                        dlg.selected_delim = value;
+                                        changed = true;
+                                        *close = true;
+                                    }
+                                }
+                            });
                             ui.add_space(6.0);
                             ui.checkbox(&mut dlg.header, tr("首行是表头", "First row is header"));
                         });

@@ -4,11 +4,15 @@
 
 /// 按引号外的分隔符统计逻辑记录。限制样本大小，避免预览时扫描整份文件。
 pub fn sniff(text: &str) -> char {
-    const DELIMS: [u8; 3] = [b',', b'\t', b';'];
+    sniff_with_quote(text, '"')
+}
+
+pub fn sniff_with_quote(text: &str, quote: char) -> char {
+    const DELIMS: [char; 3] = [',', '\t', ';'];
     const SAMPLE_BYTES: usize = 256 * 1024;
     const SAMPLE_ROWS: usize = 32;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut bytes = text.bytes().take(SAMPLE_BYTES).peekable();
+    let mut bytes = text[..text.floor_char_boundary(SAMPLE_BYTES.min(text.len()))].chars().peekable();
     let mut records = Vec::with_capacity(SAMPLE_ROWS);
     let mut row = [0usize; 3];
     let mut quote_edges = [0usize; 3];
@@ -17,18 +21,18 @@ pub fn sniff(text: &str) -> char {
     let (mut at_start, mut in_quotes, mut closed) = (true, false, false);
     while let Some(b) = bytes.next() {
         if in_quotes {
-            if b == b'"' && bytes.next_if_eq(&b'"').is_none() {
+            if b == quote && bytes.next_if_eq(&quote).is_none() {
                 in_quotes = false;
                 closed = true;
             }
             continue;
         }
-        if b == b'"' && at_start {
+        if b == quote && at_start {
             in_quotes = true;
             at_start = false;
             continue;
         }
-        if b == b'\n' {
+        if matches!(b, '\n' | '\r') {
             if row != [0; 3] {
                 records.push(row);
                 if records.len() == SAMPLE_ROWS {
@@ -49,7 +53,7 @@ pub fn sniff(text: &str) -> char {
                     }
                 }
             }
-            if closed || bytes.peek() == Some(&b'"') {
+            if closed || bytes.peek() == Some(&quote) {
                 quote_edges[i] += 1;
             }
             preceding_delim = Some(i);
@@ -86,7 +90,7 @@ pub fn sniff(text: &str) -> char {
         );
         if score > best {
             best = score;
-            delimiter = candidate as char;
+            delimiter = candidate;
         }
     }
     delimiter
@@ -704,8 +708,10 @@ fn visit_fields_with_quotes<E>(
                 quoted_field = false;
                 closed = false;
             }
-            '\r' => {}
-            '\n' => {
+            '\r' | '\n' => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
                 visit(std::mem::take(&mut field), true, quoted_field).map_err(FieldScanError::Stopped)?;
                 has_delimiter = false;
                 quoted_field = false;
@@ -950,8 +956,18 @@ fn decode_cow_chunked<'a>(
 pub fn read_preview_head(
     path: &std::path::Path,
     wanted: Option<Encoding>,
-    _quote: char,
+    quote: char,
     max_rows: usize,
+) -> Option<(Vec<Vec<String>>, usize, char, Encoding)> {
+    read_preview_head_with_delim(path, wanted, quote, max_rows, None)
+}
+
+pub fn read_preview_head_with_delim(
+    path: &std::path::Path,
+    wanted: Option<Encoding>,
+    quote: char,
+    max_rows: usize,
+    selected: Option<char>,
 ) -> Option<(Vec<Vec<String>>, usize, char, Encoding)> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
@@ -990,13 +1006,13 @@ pub fn read_preview_head(
     }
     let sample = if eof {
         cow.as_ref()
-    } else if let Some(nl) = cow.rfind('\n') {
+    } else if let Some(nl) = cow.rfind(['\n', '\r']) {
         &cow[..=nl]
     } else {
         return None;
     };
-    let delim = sniff(sample);
-    let mut rows = parse(sample, delim);
+    let delim = selected.unwrap_or_else(|| sniff_with_quote(sample, quote));
+    let mut rows = parse_rows_while(sample, delim, quote, false, false, || true).ok()?;
     rows.truncate(max_rows);
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     Some((rows, cols, delim, enc))
@@ -1093,7 +1109,7 @@ pub fn scan_summary_bounded(
             {
                 let rem = &bytes[i..];
                 let window = &rem[..rem.len().min(8192)];
-                match crate::xlsx::sheets::stream::simd_memchr2(db, b'\n', window) {
+                match crate::xlsx::sheets::stream::simd_memchr3(db, b'\n', b'\r', window) {
                     Some(rel) => {
                         i += rel;
                     }
@@ -1168,15 +1184,7 @@ pub fn scan_summary_bounded(
                 seg_start = i;
                 continue;
             }
-            if b == b'\r' {
-                if collecting && !quoted_field {
-                    preview_field.push_str(&text[seg_start..i]);
-                }
-                i += 1;
-                seg_start = i;
-                continue;
-            }
-            if b == b'\n' {
+            if matches!(b, b'\n' | b'\r') {
                 if collecting {
                     if !quoted_field {
                         preview_field.push_str(&text[seg_start..i]);
@@ -1203,7 +1211,7 @@ pub fn scan_summary_bounded(
                 quoted_field = false;
                 closed = false;
                 line += 1;
-                i += 1;
+                i += 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
                 seg_start = i;
                 continue;
             }
@@ -1296,7 +1304,7 @@ pub fn scan_summary_bounded(
 }
 
 /// Partition validated ASCII-delimited/quoted CSV `text` into up to `target_chunks` slices
-/// `(byte_start, byte_end, starting_logical_row_index)` split strictly at unquoted `\n`.
+/// `(byte_start, byte_end, starting_logical_row_index)` split strictly at an unquoted CR, LF or CRLF.
 pub fn partition_csv_chunks(
     text: &str,
     delim: char,
@@ -1347,7 +1355,7 @@ pub fn partition_csv_chunks(
                 break;
             }
         } else if field_non_empty && (cur_cols > 0 || field_non_ws) {
-            match crate::xlsx::sheets::stream::simd_memchr2(db, b'\n', &bytes[i..]) {
+            match crate::xlsx::sheets::stream::simd_memchr3(db, b'\n', b'\r', &bytes[i..]) {
                 Some(rel) => {
                     i += rel;
                 }
@@ -1382,11 +1390,7 @@ pub fn partition_csv_chunks(
             i += 1;
             continue;
         }
-        if b == b'\r' {
-            i += 1;
-            continue;
-        }
-        if b == b'\n' {
+        if matches!(b, b'\n' | b'\r') {
             cur_cols += 1;
             let skip_row = skip_blank_record(cur_cols, quoted_field, !field_non_ws);
             if !skip_row {
@@ -1396,7 +1400,7 @@ pub fn partition_csv_chunks(
             field_non_empty = false;
             field_non_ws = false;
             quoted_field = false;
-            let line_end = i + 1;
+            let line_end = i + 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
             if line_end >= next_split_at && out.len() + 1 < chunks && line_end < bytes.len() {
                 out.push((chunk_start, line_end, chunk_row_start));
                 chunk_start = line_end;
@@ -1531,6 +1535,7 @@ fn write_encoded_csv(
         Ok(())
     };
     let mut buf = Vec::new();
+    let mut escaped = Vec::new();
     let mut it = sheet.cells().iter_rect_views((0, 0, max_r, max_c)).peekable();
 
     for r in 0..=max_r {
@@ -1568,14 +1573,17 @@ fn write_encoded_csv(
                 crate::model::Value::Error(e) => {
                     buf.extend_from_slice(e.text().as_bytes());
                 }
-                crate::model::Value::Text(s) if plain_num => {
-                    write_csv_escaped_bytes(&mut buf, s.as_ref(), delim);
-                }
-                owned => {
-                    let rendered = crate::style::format_value_in(date_system, owned, fmt);
-                    write_csv_escaped_bytes(&mut buf, &rendered, delim);
-                }
+                crate::model::Value::Text(s) if plain_num => buf.extend_from_slice(s.as_bytes()),
+                owned => buf.extend_from_slice(crate::style::format_value_in(date_system, owned, fmt).as_bytes()),
             }
+            let raw = std::str::from_utf8(&buf).map_err(std::io::Error::other)?;
+            let buf = if raw.contains([delim, '"', '\r', '\n']) {
+                escaped.clear();
+                write_csv_escaped_bytes(&mut escaped, raw, delim);
+                &escaped
+            } else {
+                &buf
+            };
             if encoding == Encoding::Utf8 {
                 writer.write_all(&buf)?;
             } else {

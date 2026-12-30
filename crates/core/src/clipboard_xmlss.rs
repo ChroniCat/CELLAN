@@ -3510,6 +3510,12 @@ fn push_row_a1(out: &mut String, row1: u32, abs: bool) {
 }
 
 pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
+    convert_r1c1(f, row0, col0, true)
+}
+
+// ERP HTML and SpreadsheetML can mix R1C1 and A1. Interpret a bare C1 or
+// R1 as an A1 cell there, but an explicit bracketed offset identifies an axis.
+pub(crate) fn convert_r1c1(f: &str, row0: u32, col0: u32, bare_axes: bool) -> String {
     let bytes = f.as_bytes();
     let [r_is_param, c_is_param] = rc_parameter_names(f);
     let mut out = String::with_capacity(f.len() + 8);
@@ -3590,6 +3596,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             {
                 let (rend2, rpart2) = parse_offset_bytes(bytes, rend1 + 2);
                 if !matches!(bytes.get(rend2), Some(b'C' | b'c'))
+                    && (bare_axes || bytes[i..rend2].contains(&b'['))
                     && ref_end_boundary_ok(f, bytes, rend2)
                 {
                     match (
@@ -3610,6 +3617,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             }
             // Standalone whole-row reference `R1`, `R[-1]`, `R`.
             if !matches!(bytes.get(rend1), Some(b'C' | b'c' | b':'))
+                && (bare_axes || bytes.get(i + 1) == Some(&b'['))
                 && !(r_is_param && rend1 == i + 1)
                 && ref_end_boundary_ok(f, bytes, rend1)
             {
@@ -3633,7 +3641,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
                 && matches!(bytes.get(cend1 + 1), Some(b'C' | b'c'))
             {
                 let (cend2, cpart2) = parse_offset_bytes(bytes, cend1 + 2);
-                if ref_end_boundary_ok(f, bytes, cend2) {
+                if (bare_axes || bytes[i..cend2].contains(&b'[')) && ref_end_boundary_ok(f, bytes, cend2) {
                     match (
                         resolve_r1c1_col(&cpart1, col0),
                         resolve_r1c1_col(&cpart2, col0),
@@ -3652,6 +3660,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             }
             // Standalone whole-column reference `C1`, `C[-1]`, `C`.
             if bytes.get(cend1) != Some(&b':')
+                && (bare_axes || bytes.get(i + 1) == Some(&b'['))
                 && !(c_is_param && cend1 == i + 1)
                 && ref_end_boundary_ok(f, bytes, cend1)
             {
