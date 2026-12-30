@@ -10959,3 +10959,6 @@ fn split_checked_delimiters_and_execution_use_the_same_set() {
         assert_eq!(read(&a.wb), ["", "", ""]);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_l;

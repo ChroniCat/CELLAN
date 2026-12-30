@@ -7768,7 +7768,7 @@ impl SheetApp {
         let before = self.wb.sheet(si).cf.clone();
         let changed = {
             let sh = self.wb.sheet_mut(si);
-            let ok = f(&mut sh.cf);
+            let ok = f(&mut sh.cf) && sh.cf != before;
             if ok {
                 sh.cf_dirty = true;
                 sh.bump_display_style_revision();
@@ -13247,6 +13247,10 @@ impl SheetApp {
             1.0
         };
         let last_x = xs.last().copied().unwrap_or(0.0);
+        let calendar = date_fmt.as_ref().and_then(|_| fill_seq::monthly_axis(&xs, self.wb.date_system));
+        if calendar.as_ref().is_some_and(|f| !f(periods as i64).is_finite()) {
+            return Err("预测日期超出工作簿支持的年份，请减少预测期数".into());
+        }
 
         // 新建工作表
         let mut name = "预测".to_string();
@@ -13280,7 +13284,11 @@ impl SheetApp {
         let n = ys.len() as u32;
         for k in 0..ets.future.len() {
             let r = n + 1 + k as u32;
-            sh.set(r, 0, Cell { value: Value::Number(last_x + x_step * (k as f64 + 1.0)), formula: None });
+            let x = calendar.as_ref().map_or_else(
+                || last_x + x_step * (k as f64 + 1.0),
+                |f| f(k as i64 + 1),
+            );
+            sh.set(r, 0, Cell { value: Value::Number(x), formula: None });
             if let Some(sid) = date_sid {
                 sh.set_style(r, 0, sid);
             }
@@ -23841,3 +23849,6 @@ mod home_options_wiring_tests {
         theme::set_current_theme(theme::AppTheme::Light);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_l;

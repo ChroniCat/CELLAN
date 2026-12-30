@@ -1446,7 +1446,11 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                 &meta,
                 &draft.ranges,
             );
-            let clearing = draft.kind == sheetcore::dv::DvKind::Any;
+            let clearing = draft.is_empty_rule();
+            if draft.kind == sheetcore::dv::DvKind::Any {
+                draft.f1.clear();
+                draft.f2.clear();
+            }
             let rule = (!clearing).then_some(draft);
             let source = if meta.apply_to_same { None } else { meta.source_rule };
             (target_rects, clearing, rule, source)

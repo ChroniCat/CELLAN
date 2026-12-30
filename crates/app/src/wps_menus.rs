@@ -608,7 +608,7 @@ fn cf_default_icon_thresholds(set: &str) -> Vec<sheetcore::cf::Cfvo> {
 fn cf_scale_preset_points(preset: u8) -> Vec<(sheetcore::cf::Cfvo, [u8; 3])> {
     use sheetcore::cf::{Cfvo, CfvoKind};
     match preset {
-        1 => vec![
+        0 => vec![
             (Cfvo::min(), [248, 105, 107]),
             (Cfvo::new(CfvoKind::Percentile, 50.0), [255, 235, 132]),
             (Cfvo::max(), [99, 190, 123]),
@@ -7353,8 +7353,10 @@ impl SheetApp {
             "CfBarOrange" => self.add_cf_bar([255, 166, 76]),
             "CfBarPurple" => self.add_cf_bar([147, 112, 219]),
             "CfBarTeal" => self.add_cf_bar([45, 178, 160]),
-            "CfScaleGYR" => self.add_cf_scale3([99, 190, 123], [255, 235, 132], [248, 105, 107]),
-            "CfScaleRYG" => self.add_cf_scale3([248, 105, 107], [255, 235, 132], [99, 190, 123]),
+            "CfScaleGYR" | "CfScaleRYG" => {
+                let points = cf_scale_preset_points(u8::from(action == "CfScaleRYG"));
+                self.add_cf_scale3(points[0].1, points[1].1, points[2].1);
+            }
             "CfScaleBWR" => self.add_cf_scale3([93, 135, 202], [255, 255, 255], [248, 105, 107]),
             "CfScaleRWB" => self.add_cf_scale3([248, 105, 107], [255, 255, 255], [93, 135, 202]),
             "CfScaleGW" => self.add_cf_scale2([99, 190, 123], [255, 255, 255]),

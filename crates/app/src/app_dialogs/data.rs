@@ -3640,6 +3640,19 @@ impl SheetApp {
             return;
         }
         if apply {
+            // A checklist does not encode numeric predicates or sub-day timestamps.
+            // Preserve the original filter unless the user actually edited a choice.
+            let has_value_edit_draft = only_item_idx.is_some()
+                || !st.search.trim().is_empty()
+                || !st.changed_choices.is_empty()
+                || st.list.has_bulk_draft()
+                || st.selection_touched;
+            if !has_value_edit_draft && date_only_req.is_none()
+                && !(st.date_mode && has_dates && st.date_selection_changed())
+            {
+                self.dialogs.data.filter_popup = None;
+                return;
+            }
             if st.date_mode && has_dates {
                 let total_days: usize = st
                     .meta
@@ -3704,23 +3717,18 @@ impl SheetApp {
                     }
                 };
                 let all_dates_on = final_dates.len() == total_days;
-                let all_on = all_dates_on && (!date_has_blanks || final_include_blanks);
+                // Even selecting every day explicitly can exclude non-date values.
+                let has_other_values = st.meta.as_ref().is_some_and(|m| {
+                    let total: u64 = m.fill_color_counts.iter().copied().map(u64::from).sum();
+                    let dates: u64 = m.date_counts.values().copied().map(u64::from).sum();
+                    total > dates + u64::from(m.blank_count)
+                });
+                let all_on = all_dates_on && (!date_has_blanks || final_include_blanks)
+                    && !(has_other_values && (date_only_active || !query.is_empty()));
                 let replace_color =
                     date_only_active || !all_on || !query.is_empty() || st.selection_touched;
                 let mut applied_range = range;
                 if let Some(mut next) = self.wb.sheet(si).filter_for_range(range).cloned() {
-                    // A day-only picker cannot regenerate a sub-day constraint.
-                    // Merely opening it and confirming must preserve that original.
-                    if !date_only_active
-                        && query.is_empty()
-                        && !st.selection_touched
-                        && next
-                            .date_groups
-                            .get(&col)
-                            .is_some_and(|g| g.iter().any(|v| !v.clock.is_unspecified()))
-                    {
-                        return;
-                    }
                     let before = next.clone();
                     next.criteria.remove(&col);
                     next.top_filters.remove(&col);
@@ -3842,11 +3850,6 @@ impl SheetApp {
                     });
                 return;
             }
-            let has_value_edit_draft = only_item_idx.is_some()
-                || !st.search.trim().is_empty()
-                || !st.changed_choices.is_empty()
-                || st.list.has_bulk_draft()
-                || st.selection_touched;
             let (allowed, all_on, count) = if let Some(idx) = only_item_idx {
                 std::mem::take(&mut st.list).into_only_item_for_apply(idx)
             } else {

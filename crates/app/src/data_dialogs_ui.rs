@@ -1304,10 +1304,13 @@ pub(crate) fn reorder_cf_rule_group_in_sheet(
         .into_iter()
         .filter(|x| !from_set.contains(x))
         .collect();
+    // The manager lists each group at its first member. Later fragments may
+    // follow unrelated, overlapping rules which this move must not cross.
+    let first = remaining.iter().position(|x| target_set.contains(x))?;
     let insert_at = if move_up {
-        remaining.iter().position(|x| target_set.contains(x))?
+        first
     } else {
-        remaining.iter().rposition(|x| target_set.contains(x))? + 1
+        first + remaining[first..].iter().take_while(|x| target_set.contains(x)).count()
     };
     let tracked = moved_items[0];
     remaining.splice(insert_at..insert_at, moved_items);
@@ -1651,6 +1654,23 @@ pub(crate) fn update_cf_rule_group_in_sheet(
     let &(pbi, pri) = members.first()?;
     if cf.blocks.get(pbi).and_then(|b| b.rules.get(pri)).is_none() {
         return None;
+    }
+    // Equal-looking duplicate rules can have different counting domains.
+    // Preserve them when confirming or restyling the existing grouped scope.
+    if matches!(new_kind, sheetcore::cf::CfKind::Dup { .. })
+        && members.iter().all(|&(bi, ri)| cf.blocks.get(bi).and_then(|b| b.rules.get(ri))
+            .is_some_and(|r| matches!(r.kind, sheetcore::cf::CfKind::Dup { .. })))
+    {
+        let ranges = members.iter().flat_map(|&(bi, _)| cf.blocks[bi].ranges.iter().copied())
+            .collect::<Vec<_>>();
+        if coalesce_cf_ranges(&ranges) == parsed {
+            for &(bi, ri) in members {
+                let rule = &mut cf.blocks[bi].rules[ri];
+                rule.kind = new_kind.clone();
+                rule.stop = new_stop;
+            }
+            return Some((pbi, pri));
+        }
     }
     // 常见单块快捷路径
     if members.len() == 1 {
@@ -5843,3 +5863,6 @@ mod m3x_e_coalesce {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_l;

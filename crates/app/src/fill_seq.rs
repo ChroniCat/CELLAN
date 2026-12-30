@@ -101,6 +101,44 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     }
 }
 
+/// Infer regular calendar periods only when the entire date axis agrees.
+/// A month-end sequence follows the last day even across a short February.
+pub(crate) fn monthly_axis(xs: &[f64], sys: DateSystem) -> Option<impl Fn(i64) -> f64> {
+    use sheetcore::formula::{date_to_serial_in, serial_to_date_in};
+    let (year, month, day) = serial_to_date_in(sys, *xs.first()?)?;
+    let first = i64::from(year) * 12 + i64::from(month - 1);
+    let (y, m, _) = serial_to_date_in(sys, *xs.get(1)?)?;
+    let stride = i64::from(y) * 12 + i64::from(m - 1) - first;
+    if stride <= 0 {
+        return None;
+    }
+    let time = xs[0].fract();
+    let mut same_day = true;
+    let mut at_end = true;
+    for (i, &x) in xs.iter().enumerate() {
+        let (y, m, d) = serial_to_date_in(sys, x)?;
+        if i64::from(y) * 12 + i64::from(m - 1) != first + stride * i as i64
+            || (x.fract() - time).abs() > 1e-9
+        {
+            return None;
+        }
+        same_day &= day == d;
+        at_end &= d == days_in_month(y, m);
+        if !same_day && !at_end {
+            return None;
+        }
+    }
+    let last = first + stride * (xs.len() as i64 - 1);
+    Some(move |step: i64| {
+        let index = last + stride * step;
+        let year = index.div_euclid(12) as i32;
+        let month = index.rem_euclid(12) as u32 + 1;
+        let end = days_in_month(year, month);
+        date_to_serial_in(sys, year, month, if at_end { end } else { day.min(end) })
+            .map_or(f64::NAN, |serial| serial + time)
+    })
+}
+
 /// 按日期模式（工作日/月/年/天）推进序列号，支持 1900 与 1904 日期体系，保留小数时间部分。
 pub fn next_date_serial(
     serial: f64,
@@ -123,6 +161,14 @@ pub fn next_date_serial(
                 let wd = adj.rem_euclid(7);
                 wd == 0 || wd == 1
             };
+            if rem > 0 {
+                while is_weekend(cur) {
+                    cur += step;
+                    if !is_weekend(cur) {
+                        rem -= 1;
+                    }
+                }
+            }
             let full_weeks = rem / 5;
             cur += step * full_weeks * 7;
             rem -= full_weeks * 5;

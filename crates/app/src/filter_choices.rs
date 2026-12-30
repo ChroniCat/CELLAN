@@ -690,7 +690,13 @@ impl Choices {
 
     pub(super) fn clear_drafts_for_color_switch(&mut self) {
         self.bulk_draft = None;
-        self.default_override = None;
+        // Color replaces all value conditions. Large unchanged columns reuse the
+        // same snapshot, so do not depend on rebuilding to reset these counts.
+        self.default_override = Some(true);
+        self.checked_total = self.items.len();
+        self.checked_rows_total = self.total_rows;
+        self.checked = self.shown_len();
+        self.checked_rows_in_shown = self.shown_rows;
         self.toggled.clear();
         self.search_unchecked.clear();
         self.search_unchecked_rows = 0;
@@ -1710,6 +1716,14 @@ pub(super) struct DateDraft {
 }
 
 impl FilterPopup {
+    pub(super) fn date_selection_changed(&self) -> bool {
+        self.meta.as_ref().is_some_and(|meta| {
+            (meta.has_blanks && self.list.date_include_blanks != self.date_draft.initial_blank)
+                || meta.date_counts.keys().zip(&self.date_draft.initial)
+                    .any(|(date, &initial)| self.date_selected.contains(date) != initial)
+        })
+    }
+
     fn remember_date_draft(&mut self) {
         let Some(meta) = self.meta.as_ref().filter(|meta| !meta.dates.is_empty()) else { return };
         let draft = &mut self.date_draft;
@@ -5635,3 +5649,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_l;

@@ -343,7 +343,39 @@ pub fn encode_selected_for_grid<'a>(items: impl IntoIterator<Item = &'a str>, xl
     Some(out)
 }
 
+/// Short form used in the validation editor and the corresponding Excel formula.
+/// A tilde is an escape only for COUNTIF criteria that actually contain * or ?.
+/// Excel's custom rule takes one formula. Keep both forms together internally so
+/// translation and clipping can move all relative references consistently.
+pub fn duplicate_check_formulas(range: &str, cell: &str) -> (String, String) {
+    let compact = format!("=COUNTIF({range},{cell})<=1");
+    let guarded = format!(
+        r#"=COUNTIF({range},IF(ISTEXT({cell}),"="&IF(OR(ISNUMBER(FIND("*",{cell})),ISNUMBER(FIND("?",{cell}))),SUBSTITUTE(SUBSTITUTE(SUBSTITUTE({cell},"~","~~"),"*","~*"),"?","~?"),{cell}),{cell}))<=1"#
+    );
+    (compact, guarded)
+}
+
+fn duplicate_check_pair(short: &str, guarded: &str) -> bool {
+    if short.len() > 64 || guarded.is_empty() {
+        return false;
+    }
+    let Some((range, cell)) = short.strip_prefix('=').unwrap_or(short)
+        .strip_prefix("COUNTIF(").and_then(|s| s.strip_suffix(")<=1"))
+        .and_then(|s| s.split_once(',')) else { return false };
+    if !range.contains(':') || !range.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'$' | b':'))
+        || cell.is_empty() || !cell.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let expected = duplicate_check_formulas(range, cell).1;
+    guarded == expected || Some(guarded) == expected.strip_prefix('=')
+}
+
 impl DataValidation {
+    pub(crate) fn has_literal_duplicate_check(&self) -> bool {
+        self.kind == DvKind::Custom && duplicate_check_pair(&self.f1, &self.f2)
+    }
+
     /// 判断两条数据验证规则除应用区域 `ranges` 外是否完全一致（粘贴验证合并规则时避免削弱停止/提示配置）。
     pub fn same_rule(&self, other: &Self) -> bool {
         let Self {
@@ -2036,7 +2068,7 @@ where
             else { items.iter().any(|i| i == &text) }
         }
         DvKind::Custom => {
-            let f = dv.f1.trim();
+            let f = if dv.has_literal_duplicate_check() { &dv.f2 } else { &dv.f1 }.trim();
             if f.is_empty() {
                 return true;
             }
@@ -2145,6 +2177,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
     let mut out: Vec<DataValidation> = Vec::new();
     let mut r = NsReader::from_str(&trimmed_xml);
     let mut cur: Option<DataValidation> = None;
+    let mut duplicate_check = None;
     let mut has_range = false;
     let mut field: Option<DvSubField> = None;
     let mut buf = String::new();
@@ -2152,6 +2185,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
         match r.read_event() {
             Ok(Event::Start(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 let mut dv = DataValidation::default();
+                duplicate_check = None;
                 has_range = false;
                 let mut show_dropdown_attr: Option<bool> = None;
                 for a in e.attributes().flatten() {
@@ -2164,6 +2198,7 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
                         _ if matches!(r.resolver().resolve_attribute(a.key).0,
                             quick_xml::name::ResolveResult::Bound(ns) if ns.as_ref() == "urn:cellan:validation") => {
                             match a.key.local_name().as_ref() {
+                                "duplicateCheck" => duplicate_check = Some(v),
                                 "multiSelect" => dv.multi_select = v == "1" || v == "true",
                                 "pillStyle" => dv.pill_style = v == "1" || v == "true",
                                 "optionColors" => dv.option_colors = decode_option_colors_attr(&v),
@@ -2265,8 +2300,16 @@ pub fn parse_validations(xml: &str) -> Vec<DataValidation> {
             Ok(Event::End(e)) if xml_local_name(e.name().as_ref()) == "dataValidation" => {
                 field = None;
                 buf.clear();
-                if let Some(dv) = cur.take() {
+                if let Some(mut dv) = cur.take() {
                     if has_range {
+                        // Only restore the editor's shorthand if it exactly reproduces
+                        // the standard Excel rule. Never execute metadata as a formula.
+                        if dv.kind == DvKind::Custom && dv.f2.is_empty()
+                            && let Some(short) = duplicate_check.take()
+                            && duplicate_check_pair(&short, &dv.f1)
+                        {
+                            dv.f2 = std::mem::replace(&mut dv.f1, short);
+                        }
                         out.push(dv);
                     }
                 }

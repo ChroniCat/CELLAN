@@ -1094,6 +1094,12 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
         if !matches!(d.kind, DvKind::List | DvKind::Custom | DvKind::Any) {
             out.push_str(&format!(" operator=\"{}\"", d.op.to_xml()));
         }
+        let literal_check = d.has_literal_duplicate_check();
+        if literal_check {
+            out.push_str(r#" xmlns:cln="urn:cellan:validation" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="cln""#);
+            let compact = crate::xml_text::attr(d.f1.trim_start_matches('='));
+            out.push_str(&format!(r#" cln:duplicateCheck="{compact}""#));
+        }
         if d.kind == DvKind::List
             && (d.multi_select
                 || d.pill_style
@@ -1139,6 +1145,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             }
         }
         let f1 = match d.kind {
+            DvKind::Custom if literal_check => d.f2.clone(),
             DvKind::List => {
                 let t = d.f1.trim();
                 if !t.starts_with(['"', '=']) && crate::dv::inline_list_literal(t).is_some() {
@@ -1150,7 +1157,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             _ => d.f1.clone(),
         };
         // formula1/formula2 必须是子元素，写成属性 Excel 判损坏
-        let f2 = if (d.op.needs_pair() || (d.kind == DvKind::Custom && !d.f2.is_empty()))
+        let f2 = if !literal_check && (d.op.needs_pair() || (d.kind == DvKind::Custom && !d.f2.is_empty()))
             && !d.f2.is_empty()
         {
             Some(d.f2.clone())
