@@ -447,7 +447,11 @@ impl ReconcilePanel {
         }
         if plan.issues() == 0 {
             let first = lines.remove(0);
-            let title = pick("两张表一致", "The sheets match");
+            let title = if plan.keys_only {
+                pick("仅核对匹配列，未核对内容", "Keys match. Values were not compared")
+            } else {
+                pick("两张表一致", "The sheets match")
+            };
             ui_kit::state_banner(ui, ui_kit::StateKind::Info, title, &first);
         }
         let color = crate::theme::palette().text_weak;
@@ -502,6 +506,13 @@ fn summary_lines(plan: &ReconcilePlan) -> Vec<String> {
         (_, false) => format!("左表 {left} 行、右表 {right} 行，一致的有 {equal} 条"),
         (_, true) => format!("{left} left rows and {right} right rows, {equal} records equal"),
     }];
+    if plan.keys_only {
+        lines[0] = if en {
+            format!("{equal} matching keys. Values were not compared.")
+        } else {
+            format!("匹配列对上 {equal} 条，未核对其他列的内容")
+        };
+    }
     if plan.differing > 0 {
         let who = listed(&plan.differing_samples, plan.differing);
         lines.push(if en {
@@ -548,6 +559,9 @@ fn summary_lines(plan: &ReconcilePlan) -> Vec<String> {
 /// 状态栏上的完成提示。
 pub(super) fn done_message(work: &ReconcileWork) -> String {
     let n = work.plan.issues();
+    if n == 0 && work.plan.keys_only {
+        return pick_owned("匹配列相符，未核对其他列的内容。已清掉上次的标色", "Keys match. Values were not compared. Earlier highlights cleared.");
+    }
     match (n, work.mark, is_en()) {
         (0, _, false) => "两表核对：全部一致，已清掉上次的标色".into(),
         (0, _, true) => "Sheets match. Earlier highlights were cleared".into(),

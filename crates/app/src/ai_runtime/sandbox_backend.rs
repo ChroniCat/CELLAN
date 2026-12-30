@@ -706,7 +706,7 @@ impl ValidatedSliceSpec {
         if code.trim().is_empty() || code.len() > MAX_SLICE_CODE_BYTES {
             return Err("分批脚本须非空且不超过 255 KiB".to_owned());
         }
-        if !code_references_ident(code, "batch_start") || !code_references_ident(code, "batch_end")
+        if !references_slice_bounds(code)
         {
             return Err("分批脚本须使用内置变量 batch_start 和 batch_end 指定当前切片区间".to_owned());
         }
@@ -738,14 +738,26 @@ impl ValidatedSliceSpec {
     }
 }
 
-fn code_references_ident(code: &str, ident: &str) -> bool {
-    code.lines().any(|line| {
-        line.split('#')
-            .next()
-            .unwrap_or("")
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|tok| tok == ident)
-    })
+fn references_slice_bounds(code: &str) -> bool {
+    use ruff_python_ast::{Expr, ExprContext, visitor::{Visitor, walk_expr}};
+    #[derive(Default)]
+    struct Reads { start: bool, end: bool }
+    impl<'a> Visitor<'a> for Reads {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if let Expr::Name(name) = expr {
+                if name.ctx == ExprContext::Load {
+                    self.start |= name.id.as_str() == "batch_start";
+                    self.end |= name.id.as_str() == "batch_end";
+                }
+            } else {
+                walk_expr(self, expr);
+            }
+        }
+    }
+    let Ok(parsed) = ruff_python_parser::parse_module(code) else { return false };
+    let mut reads = Reads::default();
+    reads.visit_body(&parsed.syntax().body);
+    reads.start && reads.end
 }
 
 /// Adaptive batch sizing rule mirroring CELLAN's proven memory/latency/image budget guards.
@@ -1559,6 +1571,7 @@ impl MontyBackend {
 
         let progress = Arc::new(SandboxProgress::new());
         let bridge = bridge_from_snapshot(snapshot, &mount_specs, output_spec.clone())?
+            .with_report_history(cancel.report_history())
             .with_progress(Arc::clone(&progress))
             .with_cancel(sbx_cancel.clone());
 
@@ -3290,3 +3303,6 @@ pub(crate) fn m2x04_two_slices(
         },
     )
 }
+
+#[cfg(test)]
+mod m5p2a_r;

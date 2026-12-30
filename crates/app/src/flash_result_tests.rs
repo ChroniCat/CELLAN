@@ -1090,3 +1090,6 @@ fn m204_percent_list_uses_the_proposed_format_without_leaking_rejected_styles() 
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

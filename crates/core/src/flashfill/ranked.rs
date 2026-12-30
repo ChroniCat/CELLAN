@@ -246,7 +246,9 @@ pub(super) fn infer_ranked_candidates(
     primary_src: u32,
     dst_col: u32,
     sample_rows: &[u32],
+    amounts: &mut Vec<(u32, Rule)>,
 ) -> Vec<(u32, Rule)> {
+    amounts.clear();
     if examples.is_empty() {
         return Vec::new();
     }
@@ -332,6 +334,11 @@ pub(super) fn infer_ranked_candidates(
         }
     }
 
+    // A matching sample is sufficient for ranking, but not proof that two
+    // different price fields agree throughout the write range.
+    amounts.extend(candidates.iter().filter(|(_, rule)| {
+        matches!(rule, Rule::Field(Field::Number { .. }))
+    }).cloned());
     let sample = sample_rows;
     // 即使选择了数千列，也只保留前五个不同结果的样本，避免拷贝整块选区。
     let mut scored: Vec<(i32, u32, Rule, Vec<String>)> = Vec::new();

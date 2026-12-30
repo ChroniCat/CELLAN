@@ -1037,7 +1037,7 @@ impl ReshapePanel {
         ui_kit::field(ui, pick("汇总方式", "Aggregate"), |ui| {
             let options = [
                 (AggFunc::Sum, pick("求和 (Sum)", "Sum")),
-                (AggFunc::Count, pick("计数 (Count)", "Count")),
+                (AggFunc::Count, pick("数值计数（未选列时计行数）", "Count numbers or rows")),
                 (AggFunc::CountA, pick("非空计数 (CountA)", "Count Non-Empty")),
                 (AggFunc::Average, pick("平均值 (Average)", "Average")),
                 (AggFunc::Max, pick("最大值 (Max)", "Max")),

@@ -1458,7 +1458,7 @@ fn format_skip_summary(s: SkipStats, en: bool) -> String {
         (s.numbers_and_dates(), "数值/日期", "numbers/dates"),
         (s.bools_and_errors, "布尔/错误", "bools/errors"),
         (s.codes, "编号/代码", "codes"),
-        (s.hidden_rows, "筛选隐藏行", "hidden rows"),
+        (s.hidden_rows, "隐藏行", "hidden rows"),
         (s.rich_text, "富文本", "rich text"),
     ]
     .into_iter()

@@ -211,6 +211,8 @@ impl WorkbookBridge {
         if self.is_cancelled() {
             return Err(HostResponse::runtime_error("operation cancelled"));
         }
+        // A bounded preview that stops at the frame limit is not a complete read.
+        self.file_usage.record_table_page(path, key(&(file.key, sheet, rows, cols)), page, &v);
         Ok(v)
     }
 

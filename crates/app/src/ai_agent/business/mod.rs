@@ -647,3 +647,6 @@ mod tests {
         assert_eq!(report["left"]["header_row"], 50);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

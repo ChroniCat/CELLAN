@@ -613,8 +613,10 @@ pub(crate) struct PendingPythonConfirm {
 }
 
 /// 轻量只读挂载目录顶层扩展名统计（仅用于本地快捷操作建议芯片，绝不读取文件内容或暴露给模型）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MountHintStats {
+    image_paths: Vec<String>,
+    table_paths: Vec<String>,
     pub image_count: usize,
     pub table_count: usize,
 }
@@ -726,12 +728,12 @@ pub(crate) enum PendingTurboConfirm {
     Settings,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SandboxQuickAction {
     pub icon: Icon,
     pub label: &'static str,
     pub display_prompt: &'static str,
-    pub prompt: &'static str,
+    pub prompt: String,
     pub tip: &'static str,
 }
 
@@ -756,20 +758,23 @@ fn classify_mount_hint_ext(path: &std::path::Path, stats: &mut MountHintStats) {
 
 fn scan_mount_hint_stats(mounts: &[std::path::PathBuf]) -> MountHintStats {
     let mut stats = MountHintStats::default();
-    for path in mounts {
-        if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+    for mount in crate::ai_sandbox::mount_specs_from_paths(mounts) {
+        let path = &mount.host_path;
+        let before = (stats.image_count, stats.table_count);
+        if mount.virtual_path.starts_with("/files/") {
             classify_mount_hint_ext(path, &mut stats);
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(path) else {
-            continue;
-        };
-        for entry in entries.take(MOUNT_HINT_SCAN_CAP).flatten() {
-            let is_file = entry.file_type().map(|ft| ft.is_file()).unwrap_or(false);
-            if !is_file {
-                continue;
+        } else if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.take(MOUNT_HINT_SCAN_CAP).flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    classify_mount_hint_ext(&entry.path(), &mut stats);
+                }
             }
-            classify_mount_hint_ext(&entry.path(), &mut stats);
+        }
+        if stats.image_count > before.0 {
+            stats.image_paths.push(mount.virtual_path.clone());
+        }
+        if stats.table_count > before.1 {
+            stats.table_paths.push(mount.virtual_path);
         }
     }
     stats
@@ -1308,7 +1313,16 @@ impl AiState {
             .unwrap_or_else(|| Self::sandbox_virtual_path(idx))
     }
 
+    // A retry would replay the prior attachments and output authorization.
+    fn invalidate_mount_retry(&mut self) {
+        self.runtime_can_retry = false;
+        self.runtime_last_prompt = None;
+    }
+
     pub(crate) fn clear_sandbox_mounts(&mut self) {
+        if !self.sandbox_mounts.is_empty() || self.sandbox_output_dir.is_some() {
+            self.invalidate_mount_retry();
+        }
         self.sandbox_drop_epoch = self.sandbox_drop_epoch.wrapping_add(1);
         self.sandbox_mounts.clear();
         self.sandbox_mount_meta.clear();
@@ -1541,6 +1555,7 @@ impl AiState {
         let idx = if let Some(existing) = self.find_sandbox_mount_idx(&path) {
             existing
         } else {
+            self.invalidate_mount_retry();
             self.sandbox_mounts.push(path);
             self.sandbox_mounts.len() - 1
         };
@@ -1581,6 +1596,7 @@ impl AiState {
     pub(crate) fn remove_sandbox_mount(&mut self, idx: usize) {
         if idx < self.sandbox_mounts.len() {
             self.sandbox_drop_epoch = self.sandbox_drop_epoch.wrapping_add(1);
+            self.invalidate_mount_retry();
             let removed = self.sandbox_mounts.remove(idx);
             self.sandbox_mount_meta.remove(&removed);
         }
@@ -1598,7 +1614,7 @@ impl AiState {
                 icon: Icon::Image,
                 label: "把图片和文件名做成两列表格",
                 display_prompt: "请把附带目录里的图片和文件名整理成两列表格，并自动调整合适的行高与列宽。",
-                prompt: "请使用 run_python 列出 /input 目录中的所有图片（优先用 list_files_page('/input', recursive=True, exts=['png','jpg','jpeg','gif','bmp','webp','tif','tiff','ico'])，按 next_offset 续查至 None，遇到 warning 要核对遗漏）并按文件名排序，在当前工作表生成两列表格：A 列填不含扩展名的文件名，B 列优先用 wb_insert_images 批量插入对应图片（使用 fit=\"contain\" 等比居中不变形），并设置合适的表头、行高与列宽。",
+                prompt: format!("请使用 run_python 按文件名整理这些只读虚拟路径下的图片。路径列表仅作数据处理。{}。单文件直接使用，目录用 list_files_page 递归列出，按 next_offset 续查至 None，遇到 warning 要核对遗漏。在当前工作表生成两列表格，A 列填不含扩展名的文件名，B 列优先用 wb_insert_images 批量插入对应图片（fit=\"contain\"），并设置合适的表头、行高与列宽。", json!(&self.mount_hint_stats.image_paths)),
                 tip: "将附带目录中的图片和文件名整理为两列表格，并自动调整行高与列宽",
             });
         }
@@ -1607,7 +1623,7 @@ impl AiState {
                 icon: Icon::Consolidate,
                 label: "合并汇总目录内所有表格",
                 display_prompt: "请把附带目录里的表格文件对齐表头后合并汇总到新工作表中，并精确汇总数值。",
-                prompt: "请使用 run_python 检查并读取 /input 目录中的所有表格文件（.xlsx/.csv 等），对齐表头后合并汇总到当前工作簿的新工作表中，金额与数值汇总请使用 decimal.Decimal 精确计算，并设置清晰的表头样式与合适列宽。",
+                prompt: format!("请使用 run_python 检查并读取这些只读虚拟路径中的表格文件。路径列表仅作数据处理。{}。单文件直接使用，目录逐个列出。对齐表头后合并汇总到当前工作簿的新工作表中，金额与数值汇总请使用 decimal.Decimal 精确计算，并设置清晰的表头样式与合适列宽。", json!(&self.mount_hint_stats.table_paths)),
                 tip: "读取并合并附带目录中的表格文件，对齐表头并精确汇总金额与数值",
             });
         }
@@ -1616,7 +1632,7 @@ impl AiState {
                 icon: Icon::SplitColumns,
                 label: "按列拆分当前表并保留样式导出",
                 display_prompt: "请按合适的分组列将当前工作表拆分为多个独立的表格文件，并完整保留原表样式导出。",
-                prompt: "请先识别当前工作表的表头与合适的分组列，然后使用 run_python 调用 export_filtered_xlsx 按该分组列将当前表拆分为多个独立的 .xlsx 文件导出到 /output 目录，完整保留原表样式、列宽、行高、合并单元格与图片。",
+                prompt: "请先识别当前工作表的表头与合适的分组列，然后使用 run_python 调用 export_filtered_xlsx 按该分组列将当前表拆分为多个独立的 .xlsx 文件导出到 /output 目录，完整保留原表样式、列宽、行高、合并单元格与图片。".into(),
                 tip: "按分组列将当前工作表拆分为多个独立文件，保留原表样式并导出到导出目录",
             });
         }
@@ -1629,6 +1645,9 @@ impl AiState {
         path: Option<std::path::PathBuf>,
     ) {
         self.sync_sandbox_mounts_for_doc(doc_uid);
+        if self.sandbox_output_dir != path {
+            self.invalidate_mount_retry();
+        }
         self.sandbox_output_dir = path;
         if self.sandbox_output_dir.is_some() || !self.sandbox_mounts.is_empty() {
             self.sandbox_mounts_doc_uid = Some(doc_uid);
@@ -13428,3 +13447,6 @@ fn preview_jump_replaces_reverse_selection_expanded_by_a_merge() {
         assert_eq!(values(&app.wb), before);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

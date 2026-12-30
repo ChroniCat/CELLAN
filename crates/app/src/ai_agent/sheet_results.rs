@@ -1405,7 +1405,7 @@ impl PreparedSearchQuery {
         }
         let shown =
             sheetcore::style::format_cell_value_display(&cell.value, style, styles, date_system);
-        (matched || self.matches_str(&shown)).then(|| (shown, formula.map(|f| format!("={f}"))))
+        (matched || self.matches_str(&shown)).then(|| (shown, formula.map(|f| format!("={}", f.trim_start_matches('=')))))
     }
 }
 
@@ -1439,10 +1439,15 @@ impl WorkbookToolView<'_> {
             bounds.3.min(bounds.1 + 15),
         );
         let mut cells = Vec::new();
-        for rr in r1..=r2 {
+        let mut next_cell = None;
+        'scan: for rr in r1..=r2 {
             for cc in c1..=c2 {
                 if let Some(cell) = sh.get(rr, cc) {
                     if !cell.is_blank() {
+                        if cells.len() == 160 {
+                            next_cell = Some(cell_name(rr, cc));
+                            break 'scan;
+                        }
                         let st = self.wb.styles.get(sh.style_of(rr, cc));
                         let disp = sheetcore::style::format_value_in(
                             self.wb.date_system,
@@ -1456,20 +1461,14 @@ impl WorkbookToolView<'_> {
                         if let Some(f) = &cell.formula
                             && !self.wb.is_formula_hidden(si, rr, cc)
                         {
-                            item["formula"] = json!(format!("={f}"));
+                            item["formula"] = json!(format!("={}", f.trim_start_matches('=')));
                         }
                         if !st.format.is_empty() {
                             item["format"] = json!(st.format);
                         }
                         cells.push(item);
-                        if cells.len() >= 160 {
-                            break;
-                        }
                     }
                 }
-            }
-            if cells.len() >= 160 {
-                break;
             }
         }
         let span = range_label((r1, c1), (r2, c2));
@@ -1477,6 +1476,12 @@ impl WorkbookToolView<'_> {
             "ok": true,
             "sheet": sh.name,
             "range": span,
+            "truncated": next_cell.is_some() || r2 < bounds.2 || c2 < bounds.3,
+            "next_cell": next_cell.or_else(|| {
+                if c2 < bounds.3 { Some(cell_name(r1, c2 + 1)) }
+                else if r2 < bounds.2 { Some(cell_name(r2 + 1, c1)) }
+                else { None }
+            }),
             "cells": cells
         });
         add_inspect_sizes(sh, (r1, c1, r2, c2), &mut payload);

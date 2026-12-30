@@ -154,38 +154,36 @@ pub(crate) fn zh_preview_scan<H: ReviewSecurityHost>(host: &mut H) {
                       c2: u32,
                       out: &mut Vec<(usize, u32, u32, String, String)>| {
         let sh = wb.sheet(si);
-        for r in r1..=r2 {
-            for c in c1..=c2 {
-                let Some(cell) = sh.get(r, c) else { continue };
-                if cell.formula.is_some() {
-                    continue;
+        for (pos, cell) in sh.iter_rect((r1, c1, r2, c2)) {
+            if cell.formula.is_some() {
+                continue;
+            }
+            let Value::Text(t) = &cell.value else { continue };
+            let new = sheetcore::zhconv::to_traditional_with(t, v);
+            if new.as_str() != t.as_ref() {
+                if out.len() >= 200_000 {
+                    return false;
                 }
-                let Value::Text(t) = &cell.value else {
-                    continue;
-                };
-                let new = sheetcore::zhconv::to_traditional_with(t, v);
-                if new.as_str() != t.as_ref() {
-                    out.push((si, r, c, t.to_string(), new));
-                }
+                out.push((si, pos.row, pos.col, t.to_string(), new));
             }
         }
+        true
     };
     if ctx.review.zh_preview_all_sheets {
         let only = ctx.review.zh_preview_sheet;
         for si in 0..ctx.wb.sheets.len() {
-            if let Some(only) = only {
-                if si != only {
-                    continue;
-                }
+            if only.is_some_and(|index| index != si) {
+                continue;
             }
-            let bounds = ctx.wb.sheet(si).used_bounds();
-            if let Some((r1, c1, r2, c2)) = bounds {
-                if (r2 - r1) as u64 * (c2 - c1) as u64 <= 400_000 {
-                    scan_sheet(ctx.wb, si, r1, c1, r2, c2, &mut rows);
-                }
-            }
-            if rows.len() > 5000 {
-                break;
+            if let Some((r1, c1, r2, c2)) = ctx.wb.sheet(si).used_bounds()
+                && !scan_sheet(ctx.wb, si, r1, c1, r2, c2, &mut rows)
+            {
+                ctx.review.zh_preview.clear();
+                *ctx.status = crate::i18n::pick(
+                    "需转换的文本超过 20 万格，请缩小范围后再试",
+                    "More than 200,000 cells would change. Select a smaller range.",
+                ).into();
+                return;
             }
         }
     } else {

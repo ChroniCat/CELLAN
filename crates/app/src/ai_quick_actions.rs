@@ -522,9 +522,13 @@ fn build_clean_selection(
 
     for &(r1, c1, r2, c2) in &clamped {
         for c in c1..=c2.min(c1.saturating_add(16)) {
-            if seen_header_cols.insert(c) {
+            if !sheet.hidden_cols.contains(&c) && seen_header_cols.insert(c) {
                 let top_row = sheet.used_bounds().map_or(r1, |b| b.0);
-                let h = wb.display_cell(sheet_idx, top_row, c);
+                let h = if sheet.hidden_rows.contains(&top_row) || sheet.hidden_rows_user.contains(&top_row) {
+                    String::new()
+                } else {
+                    wb.display_cell(sheet_idx, top_row, c)
+                };
                 let label = if h.trim().is_empty() {
                     format!("{}列", col_label(c))
                 } else {
@@ -537,11 +541,14 @@ fn build_clean_selection(
         let scan_r2 = r2.min(r1.saturating_add(MAX_STATS_ROWS as u32));
         let scan_c2 = c2.min(c1.saturating_add(MAX_SUMMARY_COLS as u32));
         for r in r1..=scan_r2 {
-            if sheet.hidden_rows.contains(&r) {
+            if sheet.hidden_rows.contains(&r) || sheet.hidden_rows_user.contains(&r) {
                 hidden_skipped += 1;
                 continue;
             }
             for c in c1..=scan_c2 {
+                if sheet.hidden_cols.contains(&c) {
+                    continue;
+                }
                 if clamped.len() > 1 && !visited_cells.insert((r, c)) {
                     continue;
                 }
@@ -739,14 +746,16 @@ fn build_summarize_selection(
                 break;
             }
             let next = columns.last().map_or(left, |&col: &u32| left.max(col + 1));
-            columns.extend((next..=right).take(MAX_SUMMARY_COLS - columns.len()));
+            columns.extend((next..=right)
+                .filter(|c| !sheet.hidden_cols.contains(c))
+                .take(MAX_SUMMARY_COLS - columns.len()));
         }
         rects.sort_unstable();
         let mut rows = Vec::new();
         let mut next = 0;
         let mut scanned = 0;
         'rows: for &(r1, c1, r2, _) in &rects {
-            if c1 > *columns.last().unwrap() {
+            if columns.last().is_none_or(|&last| c1 > last) {
                 continue;
             }
             for r in r1.max(next)..=r2 {
@@ -755,7 +764,7 @@ fn build_summarize_selection(
                 }
                 scanned += 1;
                 next = r + 1;
-                if !sheet.hidden_rows.contains(&r) {
+                if !sheet.hidden_rows.contains(&r) && !sheet.hidden_rows_user.contains(&r) {
                     rows.push(r);
                 }
             }
@@ -1136,3 +1145,6 @@ mod tests {
         assert!(!prompt_err.wire_text.contains("引用前置区域"), "{}", prompt_err.wire_text);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

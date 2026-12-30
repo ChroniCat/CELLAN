@@ -947,7 +947,7 @@ fn verify(
     let user_checks = report.user_checks.clone();
     for (lhs, op, rhs) in user_checks {
         let (a, b) = (lhs.value(&wb, si)?, rhs.value(&wb, si)?);
-        let tol = 1e-6 * (1.0 + a.abs().max(b.abs()));
+        let tol = 1e-6_f64.max(16.0 * f64::EPSILON * a.abs().max(b.abs()));
         let slack = match op {
             ComparisonOp::Le => (b - a).max(0.0),
             ComparisonOp::Ge => (a - b).max(0.0),
@@ -961,7 +961,7 @@ fn verify(
             formula_text: format!("{lhs_label} {} {rhs_label}", cmp_op_str(op)),
             final_lhs: a,
             binding,
-            slack: if binding { 0.0 } else { slack },
+            slack,
         });
     }
     Ok(Answer {
@@ -1848,3 +1848,6 @@ fn solver_hidden_refs_roundtrip_comma_apostrophe_and_bang_sheet_names() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

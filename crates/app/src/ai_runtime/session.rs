@@ -225,6 +225,7 @@ impl AgentSession {
 // ============================================================================
 
 struct PendingSteer {
+    attempt: u64,
     text: String,
     attachments: Vec<AttachmentRef>,
 }
@@ -292,20 +293,26 @@ impl SessionControlState {
         guard.push_back(steer);
     }
 
-    fn has_pending_steers(&self) -> bool {
+    fn has_pending_steers(&self, attempt: u64) -> bool {
         let guard = self
             .pending_steers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        !guard.is_empty()
+        guard.iter().any(|s| s.attempt == attempt)
     }
 
-    fn drain_steers(&self) -> Vec<PendingSteer> {
+    fn drain_steers(&self, attempt: u64) -> Vec<PendingSteer> {
         let mut guard = self
             .pending_steers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.drain(..).collect()
+        let mut current = Vec::new();
+        while guard.front().is_some_and(|s| s.attempt <= attempt) {
+            if let Some(steer) = guard.pop_front().filter(|s| s.attempt == attempt) {
+                current.push(steer);
+            }
+        }
+        current
     }
 
     fn resolve_approval(&self, approval_id: ApprovalId, decision: ApprovalDecision) -> bool {
@@ -385,7 +392,9 @@ fn run_control_dispatcher(
             }
             Op::Steer { text, attachments } => {
                 if !text.trim().is_empty() || !attachments.is_empty() {
-                    control.enqueue_steer(PendingSteer { text, attachments });
+                    if !attempt.is_cancelled() {
+                        control.enqueue_steer(PendingSteer { attempt: attempt.attempt(), text, attachments });
+                    }
                 }
             }
             Op::ResolveApproval {
@@ -778,7 +787,7 @@ impl SessionWorker {
         active_mounts: &mut Vec<AttachmentRef>,
         context_mgr: &ContextManager,
     ) -> usize {
-        let steers = self.control.drain_steers();
+        let steers = self.control.drain_steers(self.emitter.attempt.load(Ordering::Acquire));
         if steers.is_empty() {
             return 0;
         }
@@ -1469,7 +1478,7 @@ impl SessionWorker {
                 break TurnEndStatus::Failed { message: err_msg };
             }
 
-            let Some(completed) = completed_payload else {
+            let Some(mut completed) = completed_payload else {
                 let msg = "模型响应流提前结束且未返回 Completed 事件".to_owned();
                 self.emitter.emit(
                     Some(turn_id),
@@ -1492,10 +1501,10 @@ impl SessionWorker {
                 },
             );
 
-            if completed.reasoning.is_some()
+            let has_reasoning = completed.reasoning.is_some()
                 || completed.encrypted_reasoning.is_some()
-                || reasoning_item_id.is_some()
-            {
+                || reasoning_item_id.is_some();
+            if has_reasoning {
                 let id = match reasoning_item_id {
                     Some(existing) => existing,
                     None => {
@@ -1537,6 +1546,13 @@ impl SessionWorker {
                 self.record_rollout_item(Some(turn_id), &reasoning_item);
             }
 
+            if completed.tool_calls.is_empty() && completed.parse_errors.is_empty()
+                && completed.visible_text.trim().is_empty()
+                && response_messages.iter().all(|(text, _)| text.trim().is_empty())
+                && has_reasoning
+            {
+                break TurnEndStatus::Failed { message: "模型没有返回正文或工具调用，请重试。".into() };
+            }
             if response_messages.is_empty()
                 && (!completed.visible_text.is_empty() || assistant_item_id.is_some())
             {
@@ -1614,7 +1630,7 @@ impl SessionWorker {
             // 8. If the model issued no tool calls, check whether mid-turn steers arrived
             //    while streaming; otherwise complete the turn cleanly!
             if completed.tool_calls.is_empty() {
-                if self.control.has_pending_steers() {
+                if self.control.has_pending_steers(cancel.attempt()) {
                     continue;
                 }
                 break TurnEndStatus::Completed;
@@ -1622,13 +1638,17 @@ impl SessionWorker {
 
             // 9. Record ToolCall items & execute the tool batch via ToolOrchestrator.
             let mut invocations = Vec::with_capacity(completed.tool_calls.len());
-            for tc in &completed.tool_calls {
+            for tc in &mut completed.tool_calls {
                 let source = self
                     .deps
                     .router
                     .get(&tc.name)
                     .map_or(ToolSource::Native, |t| t.source());
                 let call_item_id = self.transcript.allocate_item_id();
+                // Text fallback IDs are local to one response. Native IDs are protocol-owned.
+                if !config.provider.native_tools && tc.call_id.starts_with("call_text_") {
+                    tc.call_id = format!("call_text_{call_item_id}");
+                }
                 self.emit_and_record_item(
                     turn_id,
                     AgentItem::ToolCall {

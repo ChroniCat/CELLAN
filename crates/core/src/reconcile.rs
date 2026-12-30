@@ -149,6 +149,8 @@ impl OwnedFills {
 /// 下标 0 是左表，1 是右表。
 #[derive(Clone, Debug, Default)]
 pub struct ReconcilePlan {
+    /// Only keys were matched. No value columns were compared.
+    pub keys_only: bool,
     /// 有内容的数据行数
     pub rows: [usize; 2],
     /// 其中被筛选隐藏的行数；隐藏行照常核对
@@ -335,7 +337,7 @@ fn plan_with_marks(
         bail!("所选工作表已被删除");
     };
     let sides = [left, right];
-    let mut plan = ReconcilePlan::default();
+    let mut plan = ReconcilePlan { keys_only: req.columns.is_empty(), ..Default::default() };
     let check = |i: usize| -> Result<()> {
         ensure!(i % CHECK_ROWS != 0 || !cancelled(), "已取消核对");
         Ok(())
@@ -628,6 +630,7 @@ struct ReportWriter<'a> {
     /// 原样式编号 → 只保留数字格式的编号
     formats: HashMap<u16, u16>,
     header: u16,
+    levels: [Vec<u32>; 2],
     issues: [u16; 4],
 }
 
@@ -645,16 +648,20 @@ impl<'a> ReportWriter<'a> {
         });
         let issues = Issue::ALL
             .map(|i| styles.intern(CellStyle { fill: Some(i.fill()), ..Default::default() }));
-        Self { book, sides, req, styles, formats: HashMap::new(), header, issues }
+        let levels = [0, 1].map(|side| {
+            let layout = &req.layouts[side];
+            layout.header.map(|h| {
+                (crate::sheet_split::header_top(sides[side], layout, h)..=h).collect()
+            }).unwrap_or_default()
+        });
+        Self { book, sides, req, styles, formats: HashMap::new(), header, levels, issues }
     }
 
     fn title(&self, side: usize, col: u32) -> String {
         let sh = self.sides[side];
-        let text = self.req.layouts[side].header.map_or_else(String::new, |h| {
-            let (r, c) = anchor(sh, h, col);
-            format_cell_display(sh, &self.book.styles, self.book.date_system, r, c)
-        });
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = crate::sheet_split::column_title(
+            sh, &self.book.styles, self.book.date_system, &self.levels[side], col,
+        );
         if text.is_empty() { format!("{} 列", crate::model::col_label(col)) } else { text }
     }
 

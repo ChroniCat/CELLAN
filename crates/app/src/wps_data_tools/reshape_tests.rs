@@ -559,3 +559,6 @@ fn reshape_small_screen_pivot_three_row_keys_join_text_keeps_footer_visible() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2a_r;

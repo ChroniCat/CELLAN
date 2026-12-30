@@ -405,7 +405,10 @@ impl SheetApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let config = (dlg.header, dlg.cols.clone(), self.doc_gen, sheet.cell_revision());
+        let config = (
+            dlg.header, dlg.cols.clone(), self.doc_gen, sheet.cell_revision(),
+            sheet.hidden_rows.revision(), sheet.hidden_rows_user.revision(),
+        );
         let mut dup = dlg.cached_dup.as_ref().filter(|(key, _)| key == &config).map(|(_, count)| *count);
         if dup.is_none() && !chosen.is_empty() && dlg.preview.is_none() {
             let rect = dlg.rect;
