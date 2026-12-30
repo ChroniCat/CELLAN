@@ -418,6 +418,11 @@ impl DataValidation {
         })
     }
 
+    /// 允许任何值时，输入提示仍是独立的验证设置，隐藏提示不等于删除内容。
+    pub fn is_empty_rule(&self) -> bool {
+        self.kind == DvKind::Any && self.prompt_title.is_empty() && self.prompt_msg.is_empty()
+    }
+
     /// 校验该规则时是否需要调用公式求值器（自定义公式或非常量阈值公式）。
     pub fn needs_formula_eval(&self, sys: crate::model::DateSystem) -> bool {
         match self.kind {
@@ -1539,6 +1544,7 @@ fn target_dependent(wb: &crate::Workbook, origin: ListOrigin, expr: &str) -> boo
 /// Membership for a single rule during a read-only validation pass. Compare the
 /// actual shifted expression so mixed, named and dynamic sources retain their anchors.
 pub struct ListMembership<'a> {
+    target_sheet: usize,
     pass: ListPass<'a>,
     fills: crate::refs::FillFormulas,
     origin: ListOrigin,
@@ -1570,6 +1576,7 @@ impl<'a> ListMembership<'a> {
                 s.filters.is_empty() && shift_list_formula(s.expr, 1, 1, None) == s.expr
             }));
         Self {
+            target_sheet: si,
             pass: ListPass::new(wb),
             fills: Default::default(),
             origin,
@@ -1593,7 +1600,9 @@ impl<'a> ListMembership<'a> {
                     Value::Text(s) if self.rule.multi_select => {
                         valid_selection(s, |item| choices.iter().any(|c| c == item))
                     }
-                    _ => choices.contains(&value.display()),
+                    _ => matches_list_value(self.pass.wb, self.target_sheet, value, r, c, |s| {
+                        choices.iter().any(|choice| choice == s)
+                    }),
                 });
         }
         if let Some(literal) = &self.inline_literal {
@@ -1636,7 +1645,7 @@ impl<'a> ListMembership<'a> {
                 valid_selection(s, |item| items.contains(item))
             }
             Value::Text(s) => items.contains(s.as_ref()),
-            _ => value.with_display_str(|s| items.contains(s)),
+            _ => matches_list_value(self.pass.wb, self.target_sheet, value, r, c, |s| items.contains(s)),
         })
     }
 }
@@ -1950,6 +1959,17 @@ pub fn cached_list_set_wb(
     cached_list_set_for_shifted(&mut pass, origin, &shifted, (r, c), (r - ar, c - ac), allow_unquoted)
 }
 
+/// 日期和百分比按数字保存，验证时也要尝试当前目标格的显示形式。
+fn matches_list_value(
+    wb: &crate::Workbook, si: usize, value: &Value, r: u32, c: u32,
+    contains: impl Fn(&str) -> bool,
+) -> bool {
+    value.with_display_str(&contains) || {
+        let format = &wb.styles.get(wb.sheet(si).style_of(r, c)).format;
+        contains(&crate::style::format_value_in(wb.date_system, value, format))
+    }
+}
+
 /// 带工作簿上下文的校验入口：列表来源可解析为命名区域或跨表区域，并复用版本安全的候选集合缓存。
 pub fn validate_wb<F>(
     wb: &crate::model::Workbook,
@@ -1976,13 +1996,7 @@ where
         return match value {
             Value::Text(s) if dv.multi_select => valid_selection(s, |item| set.contains(item)),
             Value::Text(s) => set.contains(s.as_ref()),
-            _ => {
-                // `13%` or a date is stored as a number, so also compare what the cell shows.
-                value.with_display_str(|s| set.contains(s)) || {
-                    let format = &wb.styles.get(wb.sheet(si).style_of(r, c)).format;
-                    set.contains(&crate::style::format_value_in(wb.date_system, value, format))
-                }
-            }
+            _ => matches_list_value(wb, si, value, r, c, |s| set.contains(s)),
         };
     }
     validate_impl(dv, value, wb.sheet(si), r, c, wb.date_system, None, formula_eval)

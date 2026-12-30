@@ -943,9 +943,9 @@ fn plan_level3_names(
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     for n1 in &tree.nodes {
         for n2 in &n1.children {
-            if !n2.children.is_empty() {
-                pairs.push((n1.label.as_str(), n2.label.as_str()));
-            }
+            // Empty branches participate in collision detection too. They must never
+            // resolve to a nonempty sibling's name through a shared separator.
+            pairs.push((n1.label.as_str(), n2.label.as_str()));
         }
     }
 
@@ -1016,6 +1016,21 @@ fn plan_level3_names(
     }
 }
 
+/// MATCH treats wildcard escapes as part of its 255 UTF-16 unit lookup limit.
+fn validate_lookup_keys<'a>(keys: impl Iterator<Item = &'a str>, mapped: bool) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for key in keys {
+        if !seen.insert(key.to_uppercase()) {
+            return Err(format!("联动标签「{key}」与其他项仅大小写不同，请改为可区分的名称"));
+        }
+        if mapped && key.encode_utf16().count() + key.matches(['*', '?', '~']).count() > 255 {
+            let label = key.chars().take(40).collect::<String>();
+            return Err(format!("联动标签「{label}…」转义或组合后的查找值超过 255 个字符，请缩短标签"));
+        }
+    }
+    Ok(())
+}
+
 /// Plan helper sheet/area cells, workbook defined names, and Level 1/2(/3) data validations.
 pub fn plan_cascade_validation(
     wb: &Workbook,
@@ -1066,6 +1081,17 @@ pub fn plan_cascade_validation(
     let l3_plan = r_l3
         .is_some()
         .then(|| plan_level3_names(&prefix, tree, &anchor_l1, &anchor_l2));
+
+    validate_lookup_keys(tree.nodes.iter().map(|node| node.label.as_str()), l2_plan.uses_index_match)?;
+    if let Some(plan) = &l3_plan {
+        for node in &tree.nodes {
+            validate_lookup_keys(node.children.iter().map(|child| child.label.as_str()), false)?;
+        }
+        if let Some((_, _, sep)) = plan.map_names.as_ref() {
+            let keys = plan.group_names.iter().map(|(a, b, _)| format!("{a}{sep}{b}")).collect::<Vec<_>>();
+            validate_lookup_keys(keys.iter().map(String::as_str), true)?;
+        }
+    }
 
     // Build lookup columns: Vec<(header, Vec<values>, Option<defined_name>)>
     struct HelperColumn {
@@ -1139,12 +1165,11 @@ pub fn plan_cascade_validation(
         let mut group_iter = l3.group_names.iter();
         for n1 in &tree.nodes {
             for n2 in &n1.children {
-                if !n2.children.is_empty()
-                    && let Some((_, _, nm)) = group_iter.next()
+                if let Some((_, _, nm)) = group_iter.next()
                 {
                     columns.push(HelperColumn {
                         header: format!("三级: {} / {}", n1.label, n2.label),
-                        values: n2.children.clone(),
+                        values: if n2.children.is_empty() { vec![String::new()] } else { n2.children.clone() },
                         defined_name: Some(nm.clone()),
                     });
                 }

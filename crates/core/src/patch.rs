@@ -1077,7 +1077,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
     use crate::dv::DvKind;
     let list: Vec<&crate::dv::DataValidation> = list
         .iter()
-        .filter(|d| d.kind != DvKind::Any && !d.ranges.is_empty())
+        .filter(|d| !d.is_empty_rule() && !d.ranges.is_empty())
         .collect();
     if list.is_empty() {
         return String::new();
@@ -1091,7 +1091,7 @@ pub(crate) fn dv_xml_with_tables(list: &[crate::dv::DataValidation], formula_nam
             if d.allow_blank { 1 } else { 0 },
             sqref.join(" ")
         ));
-        if d.kind != DvKind::List && d.kind != DvKind::Custom {
+        if !matches!(d.kind, DvKind::List | DvKind::Custom | DvKind::Any) {
             out.push_str(&format!(" operator=\"{}\"", d.op.to_xml()));
         }
         if d.kind == DvKind::List
@@ -1406,7 +1406,26 @@ fn insert_dv_block(xml: &str, dv: &str, had_x14_dv: bool) -> Result<String> {
     if dv.is_empty() {
         return Ok(base);
     }
-    let items = parse_dv_block_items(dv, had_x14_dv);
+    let mut items = parse_dv_block_items(dv, had_x14_dv);
+    // 普通区先于 x14 读取。后面的普通规则若跨过有重叠的扩展规则，会抢走首条
+    // 验证的优先权。从第一个冲突保留整个后缀的原序，也避免连续重叠的二次倒序。
+    if let Some(start) = items.iter().position(|it| it.is_x14)
+        && items[start..].iter().any(|it| !it.is_x14)
+    {
+        let extensions = items[start..].iter().filter(|it| it.is_x14)
+            .map(|it| crate::dv::DataValidation {
+                ranges: crate::cf::parse_sqref(&it.sqref), ..Default::default()
+            }).collect::<Vec<_>>();
+        let index = crate::dv::DvIndex::new(&extensions);
+        let mut suffix = false;
+        for item in &mut items[start..] {
+            if !item.is_x14 {
+                suffix = suffix || crate::cf::parse_sqref(&item.sqref).iter()
+                    .any(|&(r, c, rr, cc)| index.any_overlapping_rect(r, c, rr, cc));
+                item.is_x14 = suffix;
+            }
+        }
+    }
     let (main_items, x14_items): (Vec<&ParsedDvItem>, Vec<&ParsedDvItem>) =
         items.iter().partition(|it| !it.is_x14);
 
