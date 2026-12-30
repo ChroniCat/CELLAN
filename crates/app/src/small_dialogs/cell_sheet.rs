@@ -55,14 +55,14 @@ pub(crate) trait CellSheetHost {
     fn edit_blocked(&mut self) -> bool;
     fn prot_denied(&mut self, op: sheetcore::protection::ProtOp, label: &str) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
-    /// Write the label and set the link anchored at `anchor` as one history step.
-    fn commit_labelled_link(
+    /// Commit exact hyperlink metadata, optionally together with its visible label.
+    fn commit_hyperlinks(
         &mut self,
         at: (usize, u32, u32),
-        text: String,
-        anchor: (u32, u32),
-        link: &sheetcore::hyperlinks::Hyperlink,
-    ) -> bool;
+        text: Option<String>,
+        links: Vec<((u32, u32), Option<sheetcore::hyperlinks::Hyperlink>)>,
+        label: &str,
+    ) -> Option<crate::tx_exec::ValuesBatchOutcome>;
     fn commit_meta_tx(
         &mut self,
         label: &str,
@@ -3229,40 +3229,17 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         if !host.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, rm_lbl)
             && host.write_preflight(&[(r, c)], rm_lbl)
         {
-            let old_link = {
-                let ctx = host.ctx_mut();
-                let removed = ctx.wb.sheet_mut(si).hyperlinks.remove(&(r, c));
-                if removed.is_some() {
-                    ctx.wb.sheet_mut(si).hyperlinks_dirty = true;
+            if draft.link.is_some() {
+                let Some(outcome) = host.commit_hyperlinks(
+                    (si, r, c), None, vec![((r, c), None)], rm_lbl,
+                ) else { return };
+                if matches!(outcome, crate::tx_exec::ValuesBatchOutcome::Committed(_)) {
+                    *host.ctx_mut().status = if en {
+                        format!("Removed hyperlink from {}", cell_name(r, c))
+                    } else {
+                        format!("已移除 {} 的超链接", cell_name(r, c))
+                    };
                 }
-                removed
-            };
-            if let Some(old_link) = old_link {
-                host.commit_meta_tx(
-                    tr("移除超链接", "Remove hyperlink"),
-                    (si, r, c),
-                    sheetcore::undo::MetaEdit {
-                        sheet: si,
-                        hyperlinks: vec![((r, c), Some(old_link), None)],
-                        ..Default::default()
-                    },
-                    sheetcore::tx::RecalcScope::None,
-                    false,
-                    vec![(
-                        si,
-                        sheetcore::sync::SheetMetaKind::Hyperlink {
-                            row: r,
-                            col: c,
-                            target: None,
-                            tooltip: String::new(),
-                        },
-                    )],
-                );
-                *host.ctx_mut().status = if en {
-                    format!("Removed hyperlink from {}", cell_name(r, c))
-                } else {
-                    format!("已移除 {} 的超链接", cell_name(r, c))
-                };
             }
         }
         let ctx = host.ctx_mut();
@@ -3316,40 +3293,16 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
                 host.ctx_mut().formula_dlg.link_err.clear();
                 return;
             }
-            if write_label {
-                let show = if text.trim().is_empty() { url_trimmed.clone() } else { text };
-                if !host.commit_labelled_link((si, r, c), show, anchor, &new_link) {
-                    return;
-                }
-                link_inserted(host, &normalized_url);
+            let show = write_label.then(|| if text.trim().is_empty() { url_trimmed.clone() } else { text });
+            let Some(outcome) = host.commit_hyperlinks(
+                (si, r, c), show, vec![(anchor, Some(new_link))], ins_lbl,
+            ) else { return };
+            if !matches!(outcome, crate::tx_exec::ValuesBatchOutcome::Committed(_)) {
+                let ctx = host.ctx_mut();
+                ctx.cell_sheet.hyper_dlg = None;
+                ctx.formula_dlg.link_err.clear();
                 return;
             }
-            {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet_mut(si);
-                sh.hyperlinks.insert(anchor, new_link.clone());
-                sh.hyperlinks_dirty = true;
-            }
-            host.commit_meta_tx(
-                tr("插入超链接", "Insert hyperlink"),
-                (si, r, c),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    hyperlinks: vec![(anchor, before_link, Some(new_link))],
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                vec![(
-                    si,
-                    sheetcore::sync::SheetMetaKind::Hyperlink {
-                        row: anchor.0,
-                        col: anchor.1,
-                        target: Some(normalized_url.clone()),
-                        tooltip: tip,
-                    },
-                )],
-            );
             link_inserted(host, &normalized_url);
             return;
         }

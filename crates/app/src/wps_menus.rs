@@ -7756,43 +7756,12 @@ impl SheetApp {
         if !self.write_preflight(&gate, "清除超链接") {
             return;
         }
-        let mut meta_changes = Vec::with_capacity(matched.len());
-        let mut sync_kinds = Vec::with_capacity(matched.len());
+        let removed = matched.len();
+        let links = matched.into_iter().map(|(pos, _)| (pos, None)).collect();
+        if let Some(crate::tx_exec::ValuesBatchOutcome::Committed(_)) =
+            self.commit_hyperlinks((si, self.sel.0, self.sel.1), None, links, "清除超链接")
         {
-            let sh = self.wb.sheet_mut(si);
-            for (pos, old_link) in matched {
-                if sh.hyperlinks.remove(&pos).is_some() {
-                    sh.hyperlinks_dirty = true;
-                    meta_changes.push((pos, Some(old_link), None));
-                    sync_kinds.push((
-                        si,
-                        sheetcore::sync::SheetMetaKind::Hyperlink {
-                            row: pos.0,
-                            col: pos.1,
-                            target: None,
-                            tooltip: String::new(),
-                        },
-                    ));
-                }
-            }
-        }
-        let removed = meta_changes.len();
-        if removed > 0 {
-            self.commit_meta_tx(
-                "清除超链接",
-                (si, self.sel.0, self.sel.1),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    hyperlinks: meta_changes,
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                sync_kinds,
-            );
             self.status = format!("已清除 {removed} 个超链接");
-        } else {
-            self.status = "所选区域没有超链接".into();
         }
     }
 

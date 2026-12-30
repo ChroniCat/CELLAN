@@ -19661,14 +19661,14 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
-    fn commit_labelled_link(
+    fn commit_hyperlinks(
         &mut self,
         at: (usize, u32, u32),
-        text: String,
-        anchor: (u32, u32),
-        link: &sheetcore::hyperlinks::Hyperlink,
-    ) -> bool {
-        SheetApp::commit_labelled_link(self, at, text, anchor, link)
+        text: Option<String>,
+        links: Vec<((u32, u32), Option<sheetcore::hyperlinks::Hyperlink>)>,
+        label: &str,
+    ) -> Option<crate::tx_exec::ValuesBatchOutcome> {
+        SheetApp::commit_hyperlinks(self, at, text, links, label)
     }
     fn commit_meta_tx(
         &mut self,
