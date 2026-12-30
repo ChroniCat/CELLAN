@@ -5281,3 +5281,6 @@ mod collab_canvas_ui_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_1462;

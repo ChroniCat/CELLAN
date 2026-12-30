@@ -15004,3 +15004,15 @@ mod external_input_tests;
 #[cfg(test)]
 #[path = "ai_turn/m5p2a_r.rs"]
 mod m5p2a_r;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_850.rs"]
+mod m5p2d_edits_850;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_945.rs"]
+mod m5p2d_edits_945;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_964.rs"]
+mod m5p2d_edits_964;

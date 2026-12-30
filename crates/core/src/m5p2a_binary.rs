@@ -696,3 +696,6 @@ fn m5p2a_235_single_table_filter_stays_bound_across_row_edits_and_excludes_total
         assert_eq!(closed.sheet(0).ordinary_filter().is_some(), separate);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_242;

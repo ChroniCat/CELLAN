@@ -3704,3 +3704,7 @@ mod tests {
 #[cfg(test)]
 #[path = "m5p2b_jobs_reader.rs"]
 mod m5p2b_jobs_reader;
+
+#[cfg(test)]
+#[path = "m5p2d_edits_188.rs"]
+mod m5p2d_edits_188;

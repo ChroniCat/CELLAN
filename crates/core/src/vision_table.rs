@@ -1555,3 +1555,6 @@ Here is the extracted table:
         assert!(plan.intent.clear_added_merge_interiors);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_edits_873;
