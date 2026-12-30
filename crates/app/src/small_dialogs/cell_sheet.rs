@@ -859,6 +859,11 @@ pub(crate) fn open_dv_dialog<H: CellSheetHost>(host: &mut H) {
             draft.f1 = inner;
         }
     }
+    if draft.has_literal_duplicate_check() {
+        // Show the same single predicate as Excel. An edited custom formula
+        // must not keep an invisible second bound left over from the shortcut.
+        draft.f1 = std::mem::take(&mut draft.f2);
+    }
     draft.ranges = rects;
     ctx.data_dlg.dv_edit_meta = meta;
     ctx.data_dlg.dv_edit = Some(draft);
@@ -1446,6 +1451,12 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
                 &meta,
                 &draft.ranges,
             );
+            if let Some(original) = &meta.source_rule
+                && original.has_literal_duplicate_check()
+                && draft.kind == original.kind && draft.f1 == original.f2 && draft.f2.is_empty()
+            {
+                draft.f2 = std::mem::replace(&mut draft.f1, original.f1.clone());
+            }
             let clearing = draft.is_empty_rule();
             if draft.kind == sheetcore::dv::DvKind::Any {
                 draft.f1.clear();

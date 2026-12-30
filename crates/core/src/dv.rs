@@ -372,7 +372,9 @@ fn duplicate_check_pair(short: &str, guarded: &str) -> bool {
 }
 
 impl DataValidation {
-    pub(crate) fn has_literal_duplicate_check(&self) -> bool {
+    /// The shortcut carries a compact formula for compatibility and the
+    /// expanded, literal COUNTIF predicate edited and evaluated by Excel.
+    pub fn has_literal_duplicate_check(&self) -> bool {
         self.kind == DvKind::Custom && duplicate_check_pair(&self.f1, &self.f2)
     }
 
@@ -593,7 +595,13 @@ pub fn reanchored_validations(
             crate::refs::translate(now, i64::from(part.0) - i64::from(r), i64::from(part.1) - i64::from(c), "")
         };
         let f1 = shift(&template.f1, &original.f1);
-        let f2 = shift(&template.f2, &original.f2);
+        let f2 = if original.has_literal_duplicate_check() && template.f2 == original.f2
+            && (template.kind != original.kind || template.f1 != original.f1)
+        {
+            String::new()
+        } else {
+            shift(&template.f2, &original.f2)
+        };
         if let Some(last) = out.last_mut().filter(|q| q.f1 == f1 && q.f2 == f2) {
             last.ranges.push(part);
         } else {

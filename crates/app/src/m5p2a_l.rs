@@ -307,6 +307,32 @@ fn m5p2a_l_978_reject_duplicates_compares_the_literal_value() {
             }
         }
     }
+    let mut a = app(&ctx);
+    a.sel = (0, 0);
+    a.sel_end = (4, 0);
+    a.ribbon_action("RejectDuplicates", &ctx);
+    let original = a.wb.sheet(0).dv[0].clone();
+    a.open_dv_dialog();
+    let draft = a.dialogs.data.dv_edit.as_ref().unwrap();
+    assert!(draft.f1.contains("SUBSTITUTE") && draft.f2.is_empty());
+    choose(&mut a, &ctx, false, "确定");
+    assert_eq!(a.wb.sheet(0).dv[0], original);
+    a.open_dv_dialog();
+    a.dialogs.data.dv_edit.as_mut().unwrap().f1 = "=A1>0".into();
+    choose(&mut a, &ctx, false, "确定");
+    let edited = &a.wb.sheet(0).dv[0];
+    assert!(edited.f2.is_empty() && edited.f1 == "=A1>0");
+    for ext in ["xls", "xlsx"] {
+        let path = _env.path(&format!("edited.{ext}"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let disk = sheetcore::xlsx::load(&path).unwrap();
+        let d = &disk.sheet(0).dv[0];
+        assert!(
+            d.f2.is_empty() && !d.f1.contains("SUBSTITUTE"),
+            "{ext} {d:?}"
+        );
+        assert!(d.f1.contains("A1") && d.f1.contains(">0"), "{ext} {d:?}");
+    }
 }
 #[test]
 fn m5p2a_l_1352_forecast_preserves_month_boundaries_and_weekly_steps() {
