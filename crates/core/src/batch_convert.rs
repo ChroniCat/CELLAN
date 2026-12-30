@@ -278,6 +278,11 @@ pub enum FileStatus {
         outputs: Vec<PathBuf>,
         elapsed_ms: u64,
     },
+    Partial {
+        outputs: Vec<PathBuf>,
+        elapsed_ms: u64,
+        note: String,
+    },
     Skipped(String),
     Failed(String),
 }
@@ -300,6 +305,27 @@ pub struct BatchSummary {
     pub output_files: usize,
     pub total_elapsed_ms: u64,
     pub cancelled: bool,
+}
+
+impl BatchSummary {
+    /// Pending includes work that was cancelled before it could start.
+    pub fn partial(&self) -> usize {
+        self.total.saturating_sub(self.succeeded + self.failed + self.skipped + self.pending)
+    }
+
+    pub fn outcome_counts(&self, english: bool) -> String {
+        let Self { succeeded, skipped, failed, .. } = self;
+        let partial = match (self.partial(), english) {
+            (0, _) => String::new(),
+            (n, true) => format!(" / {n} partial"),
+            (n, false) => format!(" / 部分完成 {n}"),
+        };
+        if english {
+            format!("{succeeded} succeeded{partial} / {skipped} skipped / {failed} failed")
+        } else {
+            format!("成功 {succeeded}{partial} / 跳过 {skipped} / 失败 {failed}")
+        }
+    }
 }
 
 /// 整批执行结果。
@@ -737,6 +763,7 @@ pub fn run_batch(
                         elapsed_ms,
                     }
                 }
+                SingleOutcome::Completed(st @ FileStatus::Partial { .. }) => st,
                 // 停止时有文件没有撤回，要告诉用户。
                 SingleOutcome::Completed(FileStatus::Skipped(reason)) => FileStatus::Skipped(reason),
                 _ => FileStatus::Skipped("已取消".into()),
@@ -801,8 +828,10 @@ fn summarize_records(
     };
     for rec in records {
         match &rec.status {
-            FileStatus::Done { outputs, .. } => {
-                summary.succeeded += 1;
+            FileStatus::Done { outputs, .. } | FileStatus::Partial { outputs, .. } => {
+                if matches!(rec.status, FileStatus::Done { .. }) {
+                    summary.succeeded += 1;
+                }
                 summary.output_files += outputs.len();
             }
             FileStatus::Skipped(_) => summary.skipped += 1,
@@ -890,15 +919,27 @@ fn convert_single_file(
         return SingleOutcome::Cancelled;
     }
 
+    let mut skipped_existing = Vec::new();
     let res = match options.format {
         ConvertFormat::Xlsx => export_single_xlsx(&book, &target_dir, &base_stem, options, ctl),
         ConvertFormat::Pdf => {
             export_single_pdf(&book, &input.path, &target_dir, &base_stem, options, ctl, pdf_renderer)
         }
-        ConvertFormat::Csv => export_single_csv(&book, &target_dir, &base_stem, options, ctl),
+        ConvertFormat::Csv => export_single_csv(
+            &book, &target_dir, &base_stem, options, ctl, &mut skipped_existing,
+        ),
     };
 
     match res {
+        Ok(ExportOutcome::Written(outputs)) if !skipped_existing.is_empty() => {
+            let note = format!(
+                "同名文件已存在，跳过 {} 个，未更新的文件为 {}",
+                skipped_existing.len(), skipped_existing.join("、")
+            );
+            SingleOutcome::Completed(FileStatus::Partial {
+                outputs, elapsed_ms: started.elapsed().as_millis() as u64, note,
+            })
+        }
         Ok(ExportOutcome::Written(outputs)) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             SingleOutcome::Completed(FileStatus::Done {
@@ -1252,6 +1293,7 @@ fn export_single_csv(
     base_stem: &str,
     options: &ConvertOptions,
     ctl: &ConvertControl,
+    skipped_existing: &mut Vec<String>,
 ) -> Result<ExportOutcome> {
     let visible: Vec<usize> = book
         .sheets
@@ -1281,7 +1323,6 @@ fn export_single_csv(
 
     let mut local_taken = HashSet::new();
     let mut staged_items: Vec<(PathBuf, String)> = Vec::with_capacity(targets.len());
-    let mut skipped_existing = 0usize;
 
     for si in targets {
         if ctl.is_cancelled() {
@@ -1298,7 +1339,7 @@ fn export_single_csv(
         if options.collision == CollisionPolicy::SkipExisting
             && target_dir.join(format!("{stem}.{ext}")).try_exists()?
         {
-            skipped_existing += 1;
+            skipped_existing.push(target_dir.join(format!("{stem}.{ext}")).display().to_string());
             continue;
         }
 
@@ -1320,11 +1361,6 @@ fn export_single_csv(
     if ctl.is_cancelled() {
         return Ok(ExportOutcome::Cancelled);
     }
-    if staged_items.is_empty() {
-        return Ok(ExportOutcome::Skipped(format!(
-            "目标文件已存在（已跳过 {skipped_existing} 个）"
-        )));
-    }
 
     let mut published = Vec::with_capacity(staged_items.len());
     for (staged_path, stem) in staged_items {
@@ -1344,7 +1380,7 @@ fn export_single_csv(
                 });
                 published.push(dest);
             }
-            Ok(PublishOutcome::Skipped(_)) => skipped_existing += 1,
+            Ok(PublishOutcome::Skipped(path)) => skipped_existing.push(path.display().to_string()),
             Err(e) => {
                 return Err(match rollback_published_files(&published) {
                     Some(left) => e.context(left),
@@ -1356,7 +1392,7 @@ fn export_single_csv(
 
     if published.is_empty() {
         Ok(ExportOutcome::Skipped(format!(
-            "目标文件已存在（已跳过 {skipped_existing} 个）"
+            "目标文件已存在（已跳过 {} 个），未更新的文件为 {}", skipped_existing.len(), skipped_existing.join("、")
         )))
     } else {
         Ok(ExportOutcome::Written(published.into_iter().map(PublishedFile::into_path).collect()))
@@ -1477,12 +1513,11 @@ pub fn build_report_sheet(result: &BatchResult) -> (Sheet, StyleTable) {
         sheet.set(row, 2, text_cell(rec.input.ext.to_ascii_uppercase()));
 
         match &rec.status {
-            FileStatus::Done {
-                outputs,
-                elapsed_ms,
-            } => {
-                sheet.set(row, 3, text_cell("完成"));
-                sheet.set_style(row, 3, done_sid);
+            FileStatus::Done { outputs, elapsed_ms }
+            | FileStatus::Partial { outputs, elapsed_ms, .. } => {
+                let partial = matches!(&rec.status, FileStatus::Partial { .. });
+                sheet.set(row, 3, text_cell(if partial { "部分完成" } else { "完成" }));
+                sheet.set_style(row, 3, if partial { skip_sid } else { done_sid });
                 let joined = outputs
                     .iter()
                     .map(|p| p.display().to_string())
@@ -1498,7 +1533,9 @@ pub fn build_report_sheet(result: &BatchResult) -> (Sheet, StyleTable) {
                     },
                 );
                 sheet.set_style(row, 5, num_sid);
-                let note = if outputs.len() > 1 {
+                let note = if let FileStatus::Partial { note, .. } = &rec.status {
+                    note.clone()
+                } else if outputs.len() > 1 {
                     format!("共输出 {} 个文件", outputs.len())
                 } else {
                     String::new()
@@ -1548,10 +1585,7 @@ pub fn build_report_sheet(result: &BatchResult) -> (Sheet, StyleTable) {
     sheet.set(
         summary_row,
         3,
-        text_cell(format!(
-            "成功 {} / 跳过 {} / 失败 {}",
-            s.succeeded, s.skipped, s.failed
-        )),
+        text_cell(s.outcome_counts(false)),
     );
     sheet.set(
         summary_row,
@@ -2675,3 +2709,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2c_m_batch.rs"]
+mod m5p2c_m;

@@ -1595,22 +1595,11 @@ impl SheetApp {
                 panel.error = panel.start(Some(asker)).err().unwrap_or_default();
                 ctx.request_repaint();
             }
-            ConvertEvent::Finished {
-                succeeded,
-                skipped,
-                failed,
-                cancelled,
-                output_dir,
-            } => {
+            ConvertEvent::Finished { counts, cancelled, output_dir } => {
                 self.status = if cancelled {
-                    format!(
-                        "已停止批量转换（成功 {succeeded} / 跳过 {skipped} / 失败 {failed}）"
-                    )
+                    format!("已停止批量转换（{counts}）")
                 } else {
-                    format!(
-                        "批量转换完成：成功 {succeeded} / 跳过 {skipped} / 失败 {failed}（{}）",
-                        output_dir.display()
-                    )
+                    format!("批量转换完成 {counts}（{}）", output_dir.display())
                 };
             }
             ConvertEvent::CommitReport(output) => {
