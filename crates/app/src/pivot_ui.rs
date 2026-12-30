@@ -61,6 +61,25 @@ use sheetcore::pivot_parse::parse_a1_range;
 use sheetcore::pivot_source::SourceFormats;
 use sheetcore::undo::{CellDelta, PivotUndoEdit};
 
+/// A blocked expansion must become eligible when its destination changes, even if the
+/// source lives on a different sheet and did not change during that interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoRefreshStamp {
+    source_rev: u64,
+    formats: SourceFormats,
+    destination: Option<(u64, u64, u64)>,
+}
+
+impl AutoRefreshStamp {
+    pub(crate) fn capture(source_rev: u64, formats: SourceFormats, destination: Option<&Sheet>) -> Self {
+        Self {
+            source_rev,
+            formats,
+            destination: destination.map(|s| (s.identity, s.cell_revision(), s.merges_revision())),
+        }
+    }
+}
+
 fn format_union_cols_ref(sheet_name: &str, col_start: u32, col_end: u32, rows: &[u32]) -> String {
     if rows.is_empty() {
         return String::new();
@@ -1071,7 +1090,7 @@ pub(crate) struct PivotUiState {
     running_before: Option<(u64, PivotRefreshBefore)>,
     slicer_batches: Vec<SlicerRefreshBatch>,
     pub(super) save_after_refresh: Option<(u64, bool, Option<crate::document_sign_ui::SignatureChoice>)>,
-    pub last_auto_check_rev: std::collections::HashMap<u64, (u64, SourceFormats)>,
+    pub last_auto_check_rev: std::collections::HashMap<u64, AutoRefreshStamp>,
     /// 源表扩展行探测缓存：pivot_id -> (src_sheet_identity, src_cell_rev, source_rect, excluded_fp, extra_rows)
     source_expand_cache: std::collections::HashMap<u64, (u64, u64, (u32, u32, u32, u32), u64, u32)>,
     /// 修改透视表规格前捕获的 `wb.pivots` 快照，保证 `Ctrl+Z` 精确还原所有选项/字段改动
@@ -3928,7 +3947,11 @@ impl SheetApp {
             }
             if let Some(si) = self.source_sheet_index_of(p) {
                 let sheet = &self.wb.sheets[si];
-                let rev = (sheet.cell_revision(), SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system));
+                let rev = AutoRefreshStamp::capture(
+                    sheet.cell_revision(),
+                    SourceFormats::capture(sheet, &self.wb.styles, self.wb.date_system),
+                    self.wb.sheets.get(p.target_sheet),
+                );
                 if self.pivot_source_changed(p, sheet)
                     && self.pivot_ui.last_auto_check_rev.get(&p.id) != Some(&rev)
                     && self.check_pivot_write(p.target_sheet, p.rect).is_ok()
@@ -7108,11 +7131,19 @@ impl SheetApp {
                                         .strong()
                                         .color(badge_col),
                                     );
+                                    let scanned = prof.total_rows.min(sheetcore::pivot_engine::FIELD_PROFILE_ROWS as usize);
+                                    if scanned < prof.total_rows {
+                                        ui.label(if crate::i18n::is_en() {
+                                            format!("Sample: first {scanned} of {} rows", prof.total_rows)
+                                        } else {
+                                            format!("抽样统计：前 {scanned} 行，共 {} 行", prof.total_rows)
+                                        });
+                                    }
                                     ui.label(if crate::i18n::is_en() {
                                         format!(
                                             "Non-empty: {}/{} · Unique: {}{}",
                                             prof.non_empty,
-                                            prof.total_rows,
+                                            scanned,
                                             prof.unique_count,
                                             if prof.unique_count >= 1000 { "+" } else { "" }
                                         )
@@ -7120,7 +7151,7 @@ impl SheetApp {
                                         format!(
                                             "非空：{}/{} · 唯一值：{}{}",
                                             prof.non_empty,
-                                            prof.total_rows,
+                                            scanned,
                                             prof.unique_count,
                                             if prof.unique_count >= 1000 { "+" } else { "" }
                                         )
@@ -10641,7 +10672,9 @@ impl SheetApp {
                     && self.wb.document_signature_source.is_none()
                     && !self.is_pivot_sync_deferred_guest()
                     && self.wb.sheet(sheet_idx).protection.is_none()
-                    && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&(rev, formats));
+                    && self.pivot_ui.last_auto_check_rev.get(&model.id) != Some(&AutoRefreshStamp::capture(
+                        rev, formats, self.wb.sheets.get(model.target_sheet),
+                    ));
                 if can_auto_now {
                     // F48: Converge visible auto-refresh onto `tick_pivot_auto_refresh_with_ctx`'s
                     // 200 ms debounce queue instead of bypassing debounce on the first render frame.

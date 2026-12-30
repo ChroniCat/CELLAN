@@ -10,7 +10,7 @@ use crate::{SheetApp, theme, ui_kit};
 use eframe::egui::{self, Color32, Stroke};
 use sheetcore::model::{Cell, Sheet, Value};
 use sheetcore::pivot_engine::{
-    is_valid_calc_formula_with_calcs, source_field_names,
+    valid_calc_field_edit, source_field_names,
 };
 use sheetcore::undo::PivotUndoEdit;
 
@@ -50,19 +50,28 @@ pub(crate) struct PivotSolveOrderDialog {
     pub selected: usize,
 }
 
+fn next_calc_name(entries: &[(String, String)], prefix: &str) -> String {
+    let used = entries
+        .iter()
+        .map(|(n, _)| n.trim().to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    let key = prefix.to_ascii_lowercase();
+    let mut n = entries.len() + 1;
+    while used.contains(&format!("{key}{n}")) {
+        n += 1;
+    }
+    format!("{prefix}{n}")
+}
+
 impl SheetApp {
     pub(crate) fn open_pivot_calc_field_dialog(&mut self, pid: u64) {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
             return;
         };
-        let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
+        let next_name = next_calc_name(&self.wb.pivots[pidx].options.calc_fields, pick("字段", "Field"));
         self.pivot_ui.calc_field_dialog = Some(PivotCalcFieldDialog {
             pivot_id: pid,
-            name: if is_en() {
-                format!("Field{next_n}")
-            } else {
-                format!("字段{next_n}")
-            },
+            name: next_name,
             formula: "= 0".into(),
             selected_field_idx: 0,
             error_msg: None,
@@ -74,15 +83,11 @@ impl SheetApp {
         let Some(pidx) = self.wb.pivots.iter().position(|p| p.id == pid) else {
             return;
         };
-        let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
+        let next_name = next_calc_name(&self.wb.pivots[pidx].options.calc_items, pick("公式", "Formula"));
         self.pivot_ui.calc_item_dialog = Some(PivotCalcItemDialog {
             pivot_id: pid,
             axis_field_idx: 0,
-            name: if is_en() {
-                format!("Formula{next_n}")
-            } else {
-                format!("公式{next_n}")
-            },
+            name: next_name,
             formula: "= 0".into(),
             selected_item_idx: 0,
             displayed: None,
@@ -482,12 +487,7 @@ impl SheetApp {
             let value_fields = self.wb.pivots[pidx].spec.values.len();
             let removed = self.wb.pivots[pidx].options.remove_calc_field(pos, value_fields).0;
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算字段「{removed}」"), true);
-            let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
-            dlg.name = if en {
-                format!("Field{next_n}")
-            } else {
-                format!("字段{next_n}")
-            };
+            dlg.name = next_calc_name(&self.wb.pivots[pidx].options.calc_fields, pick("字段", "Field"));
             dlg.formula = "= 0".into();
             dlg.edited = false;
             dlg.error_msg = None;
@@ -512,14 +512,15 @@ impl SheetApp {
                 });
                 close_now = false;
             } else {
-                let prev_names: Vec<String> = self.wb.pivots[pidx]
-                    .options
-                    .calc_fields
-                    .iter()
-                    .take_while(|(n, _)| !n.eq_ignore_ascii_case(&cname))
-                    .map(|(n, _)| n.clone())
-                    .collect();
-                if !is_valid_calc_formula_with_calcs(&raw_f, &src_names, &prev_names) {
+                let mut proposed = self.wb.pivots[pidx].options.calc_fields.clone();
+                let pos = existing_pos.unwrap_or(proposed.len());
+                let candidate = (cname.clone(), raw_f.clone());
+                if pos == proposed.len() {
+                    proposed.push(candidate);
+                } else {
+                    proposed[pos] = candidate;
+                }
+                if !valid_calc_field_edit(&proposed, &src_names, pos) {
                     dlg.error_msg = Some(
                         pick(
                             "公式语法无效或引用了不存在的字段",
@@ -542,12 +543,7 @@ impl SheetApp {
                         close_now = false;
                     } else if !close_now {
                         dlg.error_msg = None;
-                        let next_n = self.wb.pivots[pidx].options.calc_fields.len() + 1;
-                        dlg.name = if en {
-                            format!("Field{next_n}")
-                        } else {
-                            format!("字段{next_n}")
-                        };
+                        dlg.name = next_calc_name(&self.wb.pivots[pidx].options.calc_fields, pick("字段", "Field"));
                         dlg.formula = "= 0".into();
                         dlg.edited = false;
                     }
@@ -843,12 +839,7 @@ impl SheetApp {
                 .solve_order
                 .retain(|(n, _)| !n.eq_ignore_ascii_case(&removed));
             self.recompute_pivot_by_id(dlg.pivot_id, &format!("删除计算项「{removed}」"), true);
-            let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
-            dlg.name = if en {
-                format!("Formula{next_n}")
-            } else {
-                format!("公式{next_n}")
-            };
+            dlg.name = next_calc_name(&self.wb.pivots[pidx].options.calc_items, pick("公式", "Formula"));
             dlg.formula = "= 0".into();
             dlg.edited = false;
             dlg.error_msg = None;
@@ -882,12 +873,7 @@ impl SheetApp {
                     close_now = false;
                 } else if !close_now {
                     dlg.error_msg = None;
-                    let next_n = self.wb.pivots[pidx].options.calc_items.len() + 1;
-                    dlg.name = if en {
-                        format!("Formula{next_n}")
-                    } else {
-                        format!("公式{next_n}")
-                    };
+                    dlg.name = next_calc_name(&self.wb.pivots[pidx].options.calc_items, pick("公式", "Formula"));
                     dlg.formula = "= 0".into();
                     dlg.edited = false;
                 }

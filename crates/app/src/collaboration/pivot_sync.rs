@@ -694,7 +694,10 @@ impl SheetApp {
                     &self.wb.sheets[si], &self.wb.styles, self.wb.date_system,
                 );
                 p.last_meta.source_formats = Some(formats);
-                self.pivot_ui.last_auto_check_rev.insert(p.id, (rev, formats));
+                let stamp = crate::pivot_ui::AutoRefreshStamp::capture(
+                    rev, formats, self.wb.sheets.get(p.target_sheet),
+                );
+                self.pivot_ui.last_auto_check_rev.insert(p.id, stamp);
             }
         }
     }
