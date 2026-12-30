@@ -5053,8 +5053,7 @@ pub fn detect_expanded_source_excluding(
         .iter_pages()
         .map(|(pi, _)| (pi + 1) * crate::store::PAGE_ROWS)
         .max()
-        .unwrap_or(r2)
-        .min(r2.saturating_add(50_000));
+        .unwrap_or(r2);
     while nr2 < max_row {
         let next = nr2 + 1;
         if excluded_rects
@@ -13690,6 +13689,9 @@ fn try_compute_table_with_preagg(
             if existing_names.contains(&folded) {
                 continue;
             }
+            // Totals of outer items that no row of the report shows, numbered after its rows.
+            let shown_rows = grid.rows.len();
+            let unshown_totals = std::cell::RefCell::new(Vec::<Vec<Value>>::new());
             let find_row_for_vi = |owner: Option<&str>, item: &str, target_vi: Option<usize>| -> Option<usize> {
                 if let Some(ow) = owner
                     && crate::pivot::fold_case(ow.trim()) != crate::pivot::fold_case(row0_field_name.trim())
@@ -13697,39 +13699,48 @@ fn try_compute_table_with_preagg(
                     return None;
                 }
                 let item_folded = crate::pivot::fold_case(item.trim());
-                let matches_item = |ri: usize| -> bool {
-                    if let Some(p) = row_paths_data.get(ri).and_then(|o| o.as_ref())
-                        && let Some(first) = p.first()
-                    {
-                        if crate::pivot::fold_case(first) == item_folded
-                            || crate::pivot::fold_case(&member_caption(first)) == item_folded
-                            || crate::pivot::fold_case(&fmt_row_key(0, first)) == item_folded
-                        {
-                            return true;
-                        }
-                    }
-                    false
+                let is_item = |first: &str| {
+                    crate::pivot::fold_case(first) == item_folded
+                        || crate::pivot::fold_case(&member_caption(first)) == item_folded
+                        || crate::pivot::fold_case(&fmt_row_key(0, first)) == item_folded
                 };
-                // Prefer Subtotal(0) with default agg (multi-level row axis), then Detail/CalcItem.
-                if let Some(r) = (0..grid.rows.len()).find(|&ri| {
-                    row_kinds_data[ri] == PivotRowKind::Subtotal(0)
+                // A row standing for the whole item: its default subtotal, a calculated item, or
+                // the only row it has when this is the innermost field.
+                let shown = |kind: fn(PivotRowKind) -> bool| (0..shown_rows).find(|&ri| {
+                    kind(row_kinds_data[ri])
                         && row_subtotal_agg_data[ri].is_none()
                         && (!values_on_rows || row_value_idx_data[ri] == target_vi)
-                        && matches_item(ri)
-                }) {
+                        && row_paths_data.get(ri).and_then(|o| o.as_ref()).is_some_and(|p| {
+                            (p.len() == 1 || matches!(row_kinds_data[ri], PivotRowKind::Subtotal(0)))
+                                && p.first().is_some_and(|first| is_item(first))
+                        })
+                });
+                if let Some(r) = shown(|k| k == PivotRowKind::Subtotal(0))
+                    .or_else(|| shown(|k| matches!(k, PivotRowKind::Detail | PivotRowKind::CalcItem)))
+                {
                     return Some(r);
                 }
-                (0..grid.rows.len()).find(|&ri| {
-                    matches!(row_kinds_data[ri], PivotRowKind::Detail | PivotRowKind::CalcItem)
-                        && (!values_on_rows || row_value_idx_data[ri] == target_vi)
-                        && matches_item(ri)
-                })
+                // Subtotals can be off, moved or replaced by another function. The item is still
+                // the total of its visible leaves, never the first one of them.
+                let outer = row_paths.iter().find_map(|p| p.first().filter(|first| is_item(first)))?;
+                let leaves: Vec<usize> = row_paths.iter().zip(&row_ids)
+                    .filter(|(p, _)| p.first() == Some(outer))
+                    .map(|(_, &rid)| rid)
+                    .collect();
+                let merged = merge_prefix_for_subtotal(std::slice::from_ref(outer), &leaves);
+                let mut line = vec![Value::Empty; total_cols];
+                fill_row_values_for_agg(&merged, target_vi, None, &mut line[row_label_cols..]);
+                let mut unshown = unshown_totals.borrow_mut();
+                unshown.push(line);
+                Some(shown_rows + unshown.len() - 1)
             };
 
             let eval_line = |ast: &crate::pivot_multi::CalcItemAst, has_ref: bool, line: &mut [Value]| {
                 for c in row_label_cols..total_cols {
                     let seen = std::cell::Cell::new(!has_ref);
-                    let res = crate::pivot_multi::eval_item_formula(ast, &|r| match grid.rows[r].get(c) {
+                    let unshown = unshown_totals.borrow();
+                    let line_of = |r: usize| r.checked_sub(shown_rows).map_or_else(|| &grid.rows[r], |i| &unshown[i]);
+                    let res = crate::pivot_multi::eval_item_formula(ast, &|r| match line_of(r).get(c) {
                         Some(Value::Number(n)) if n.is_finite() => {
                             seen.set(true);
                             Ok(*n)

@@ -453,7 +453,7 @@ impl AxisPermutePatch {
         let Some(tx) = self.effective_transform(true) else { return false; };
         if !loss.wire_valid(self.sheet_names.len(), 0)
             || !loss.only_axis_repairs()
-            || loss.merges.is_none() && loss.pivots.is_none() && loss.formula_guards.is_empty()
+            || !loss.restores_axis_meta() && loss.formula_guards.is_empty()
         {
             return false;
         }
@@ -481,9 +481,7 @@ impl AxisPermutePatch {
             return false;
         }
         let (axis, from, n, at) = self.effective_move(forward);
-        let mv = AxisMove { axis, from, n, at };
-        wb.sheets[self.sheet].move_axis_inner(mv, false);
-        CoordTransform::from_raw_axis_move(self.sheet, mv).apply_workbook_references(wb);
+        crate::structural::move_axis_wb(wb, self.sheet, AxisMove { axis, from, n, at });
         if !forward && let Some(loss) = &self.inverse_loss {
             loss.axis_restore(wb, self.sheet);
         }

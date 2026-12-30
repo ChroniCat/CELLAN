@@ -716,6 +716,9 @@ pub struct PostOpMetaDigests {
     pub foreign_textboxes: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<u64>,
+    /// Tables a whole row or column move writes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<u64>,
     /// Text of the defined names the undo writes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<u64>,
@@ -877,6 +880,7 @@ impl PostOpMetaDigests {
             && self.textboxes.is_none()
             && self.foreign_textboxes.is_empty()
             && self.pictures.is_none()
+            && self.tables.is_none()
             && self.names.is_none()
     }
 
@@ -943,6 +947,7 @@ impl PostOpMetaDigests {
             )?,
             pictures: (!undo.pictures.is_empty() || !undo.picture_placements.is_empty())
                 .then(|| digest_sheet_pictures(sh)),
+            tables: None,
             names: undo.names.as_ref().map(|names| {
                 let live: Vec<Option<&str>> = names
                     .iter()
@@ -975,7 +980,11 @@ impl PostOpMetaDigests {
         sheet: usize,
         undo: &PortableStructuralUndoDelta,
     ) -> bool {
-        Self::capture(wb, sheet, undo).as_ref() == Some(self)
+        let live = Self::capture(wb, sheet, undo).map(|mut live| {
+            live.tables = self.tables.map(|_| digest_json(&wb.sheets[sheet].tables));
+            live
+        });
+        live.as_ref() == Some(self)
     }
 }
 
@@ -2610,25 +2619,52 @@ impl PortableStructuralUndoDelta {
         // spans many rows, so refusing whatever splits one would refuse ordinary moves.
         Self::capture_merge_diff(target, &back.sheets[si], &mut out);
         Self::capture_pivot_diff(wb, &back, &mut out);
+        // A criterion whose column leaves its filter is gone, and so are the rows it hid.
+        if target.filter != back.sheets[si].filter {
+            out.filter = Some(target.filter.as_ref().map(OverlayFilter::capture));
+        }
+        if target.tables != back.sheets[si].tables {
+            out.tables = Some(target.tables.clone());
+        }
         drop(back);
         if out.merge_deltas.is_empty() {
             out.merges = None;
+        }
+        if out.filter.is_some() || out.tables.is_some() {
+            let mut moved = wb.clone();
+            crate::structural::move_axis_wb(&mut moved, si, mv);
+            let mut returned = moved.sheets[si].clone();
+            returned.move_axis_inner(mv.inverse(), false);
+            if returned.hidden_rows != target.hidden_rows {
+                out.hidden_rows = Some(target.hidden_rows.intervals().to_vec());
+            }
+            after.sheets[si].hidden_rows = moved.sheets[si].hidden_rows.clone();
         }
         if out == Self::default() {
             return Ok(None);
         }
         out.capture_post_op_meta_digests(si, &after);
+        if out.tables.is_some() {
+            out.post_op_meta_digests.get_or_insert_default().tables = Some(digest_json(&after.sheets[si].tables));
+        }
         if !out.wire_valid(wb.sheets.len(), 0) || !json_fits_limit(&out, MAX_ROOM_TX_WIRE_JSON_BYTES) {
             return Err(CAP.into());
         }
         Ok(Some(Arc::new(out)))
     }
 
+    /// Sheet or workbook state a row or column move writes back when it is undone.
+    pub(crate) fn restores_axis_meta(&self) -> bool {
+        self.merges.is_some() || self.pivots.is_some() || self.filter.is_some() || self.tables.is_some()
+    }
+
     /// A permutation cannot introduce restored grid cells, styles, or out-of-band metadata.
     pub(crate) fn only_axis_repairs(&self) -> bool {
         self.merges.is_some() == !self.merge_deltas.is_empty()
             && self.pivots.as_ref().is_none_or(|p| p.removed_after.is_some())
-            && self.post_op_meta_digests.is_some() == (self.merges.is_some() || self.pivots.is_some())
+            && self.post_op_meta_digests.is_some() == self.restores_axis_meta()
+            && self.post_op_meta_digests.as_ref().is_some_and(|d| d.tables.is_some()) == self.tables.is_some()
+            && (self.hidden_rows.is_none() || self.filter.is_some() || self.tables.is_some())
             && self.restored_cells.is_empty()
             && self.notes.is_empty()
             && self.threads.is_empty()
@@ -2642,7 +2678,6 @@ impl PortableStructuralUndoDelta {
             && self.col_styles.is_empty()
             && self.row_style_spans.is_empty()
             && self.col_style_spans.is_empty()
-            && self.hidden_rows.is_none()
             && self.auto_row_heights.is_none()
             && self.hidden_rows_user.is_none()
             && self.hidden_cols.is_none()
@@ -2651,8 +2686,6 @@ impl PortableStructuralUndoDelta {
             && self.outline_summary_below.is_none()
             && self.cf.is_empty()
             && self.dv.is_empty()
-            && self.tables.is_none()
-            && self.filter.is_none()
             && self.freeze.is_none()
             && self.page.is_none()
             && self.arrays.is_none()
@@ -2677,6 +2710,9 @@ impl PortableStructuralUndoDelta {
         if self.formula_guards != live.formula_guards
             || self.merge_deltas != live.merge_deltas
             || self.merges != live.merges
+            || self.filter != live.filter
+            || self.tables != live.tables
+            || self.hidden_rows != live.hidden_rows
             || self.post_op_meta_digests != live.post_op_meta_digests
         {
             return false;
@@ -2706,6 +2742,20 @@ impl PortableStructuralUndoDelta {
         }
         if let Some(pivots) = &self.pivots {
             pivots.restore(wb);
+        }
+        let sh = &mut wb.sheets[sheet];
+        if let Some(tables) = &self.tables {
+            sh.tables.clone_from(tables);
+            sh.tables_dirty = true;
+        }
+        if let Some(filter) = &self.filter {
+            sh.filter = filter.as_ref().map(OverlayFilter::to_filter);
+            sh.filter_dirty = true;
+        }
+        if let Some(hidden) = &self.hidden_rows {
+            sh.hidden_rows = HiddenIndices::from_intervals(hidden.iter().copied());
+            sh.filter_dirty = true;
+            sh.layout_dirty = true;
         }
         for g in &self.formula_guards {
             let text = g.before.formula.as_deref().expect("validated axis guard");

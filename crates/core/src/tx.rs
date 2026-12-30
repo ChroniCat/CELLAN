@@ -6376,8 +6376,7 @@ impl WorkbookTx {
                 let target_sheet = wb.sheets[sheet_idx].name.clone();
                 let mv = AxisMove { axis, from, n, at };
                 let before = crate::undo::snapshot_axis_permute(wb, sheet_idx, mv);
-                wb.sheets[sheet_idx].move_axis_inner(mv, false);
-                CoordTransform::from_raw_axis_move(sheet_idx, mv).apply_workbook_references(wb);
+                crate::structural::move_axis_wb(wb, sheet_idx, mv);
                 wb.dirty = true;
                 let detached_sources = before.detached_source(wb);
                 let touched_sheets = structure_touched_sheets(&before, wb, sheet_idx);

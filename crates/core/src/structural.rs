@@ -3220,6 +3220,95 @@ pub(crate) fn apply_structural_wb_metadata_only(
     apply_structural_wb_inner(wb, sheet_idx, op, false, false);
 }
 
+/// What the filters of a sheet hid before its rows or columns moved. An edit that takes a
+/// criterion or a whole filter away also shows the rows only that criterion had hidden.
+struct FilteredRows {
+    filters: usize,
+    criteria: usize,
+    advanced: bool,
+    /// Rows hidden by everything and by the visible criteria alone. Kept for column edits, which
+    /// leave rows in place: an in-place Advanced Filter shares its row mask with table filters,
+    /// including any overlapping rows.
+    advanced_columns: Option<(crate::layout::HiddenIndices, crate::layout::HiddenIndices)>,
+}
+
+impl FilteredRows {
+    fn criteria(sheet: &crate::model::Sheet) -> usize {
+        sheet
+            .filters()
+            .filter(|f| f.has_any_active())
+            .map(|f| (f.range.1..=f.range.3).filter(|&col| f.has_col(col)).count())
+            .sum()
+    }
+
+    fn before(
+        sheet: &crate::model::Sheet,
+        styles: &crate::style::StyleTable,
+        dates: crate::DateSystem,
+        columns: bool,
+    ) -> Self {
+        let advanced = sheet.has_in_place_advanced_filter(styles, dates);
+        Self {
+            filters: sheet.filters().count(),
+            criteria: Self::criteria(sheet),
+            advanced,
+            advanced_columns: (advanced && columns)
+                .then(|| (sheet.hidden_rows.clone(), sheet.filtered_rows(styles, dates))),
+        }
+    }
+
+    fn settle(self, wb: &mut crate::model::Workbook, sheet_idx: usize) {
+        let sheet = &wb.sheets[sheet_idx];
+        let dropped_filter = sheet.filters().count() < self.filters;
+        let lost = dropped_filter || Self::criteria(sheet) < self.criteria;
+        if !self.advanced && lost {
+            let hidden = wb.filtered_rows_for_sheet(sheet_idx);
+            let sheet = &mut wb.sheets[sheet_idx];
+            if sheet.hidden_rows != hidden {
+                sheet.hidden_rows = hidden;
+                sheet.filter_dirty = true;
+                sheet.layout_dirty = true;
+            }
+        } else if let Some((before_hidden, before_filtered)) = self.advanced_columns {
+            let preserved = if lost {
+                let mut adv_only_ivs = Vec::with_capacity(before_hidden.intervals().len());
+                for &(lo, hi) in before_hidden.intervals() {
+                    adv_only_ivs.extend(before_filtered.complement_in(lo, hi));
+                }
+                let surviving = wb.filtered_rows_for_sheet(sheet_idx);
+                if adv_only_ivs.is_empty() && !dropped_filter {
+                    crate::layout::HiddenIndices::from_intervals(
+                        before_hidden
+                            .intervals()
+                            .iter()
+                            .chain(surviving.intervals())
+                            .copied(),
+                    )
+                } else {
+                    adv_only_ivs.extend_from_slice(surviving.intervals());
+                    crate::layout::HiddenIndices::from_intervals(adv_only_ivs)
+                }
+            } else {
+                crate::layout::HiddenIndices::from_intervals(
+                    before_hidden
+                        .intervals()
+                        .iter()
+                        .chain(wb.sheets[sheet_idx].hidden_rows.intervals())
+                        .copied(),
+                )
+            };
+            let sheet = &mut wb.sheets[sheet_idx];
+            if sheet.hidden_rows != preserved {
+                sheet.hidden_rows = preserved;
+                sheet.filter_dirty = true;
+            }
+        }
+        if wb.sheets[sheet_idx].hidden_rows.is_empty() {
+            wb.sheets[sheet_idx].in_place_advanced_filter = false;
+        }
+    }
+}
+
 fn apply_structural_wb_inner(
     wb: &mut crate::model::Workbook,
     sheet_idx: usize,
@@ -3232,24 +3321,8 @@ fn apply_structural_wb_inner(
         return;
     }
     let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return; };
-    // Remember whether any worksheet or table filter existed or lost a column criterion
-    // before remapping, and whether an in-place Advanced Filter was active.
-    let filters_before = sheet.filters().count();
-    let removed_criterion = matches!(*op, Structural::DeleteCols { at, n }
-        if sheet.filters().any(|f| {
-            (at..at.saturating_add(n).min(crate::sync::MAX_COLS)).any(|col| f.has_col(col))
-        }));
-    let had_adv = sheet.has_in_place_advanced_filter(&wb.styles, wb.date_system);
-    // Column shifts leave row coordinates intact. An in-place Advanced Filter
-    // shares its row mask with table filters, including any overlapping rows.
-    // Detect it before remapping, while the old table criteria still apply.
-    let explicit_col_adv = (had_adv
-        && matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. }))
-    .then(|| {
-        let before_hidden = sheet.hidden_rows.clone();
-        let before_filtered = sheet.filtered_rows(&wb.styles, wb.date_system);
-        (before_hidden, before_filtered)
-    });
+    let columns = matches!(*op, Structural::InsertCols { .. } | Structural::DeleteCols { .. });
+    let filtered = FilteredRows::before(sheet, &wb.styles, wb.date_system, columns);
     let borders = inherit_borders.then(|| InsertedBorders::plan(sheet, &wb.styles, op)).flatten();
     let footers = match *op {
         Structural::InsertRows { at, .. } => Some(table_footers::Footers::plan(sheet, &[at])),
@@ -3273,52 +3346,7 @@ fn apply_structural_wb_inner(
         borders.apply(sheet, &mut wb.styles);
     }
     tx.apply_workbook_references(wb);
-    let dropped_filter = wb.sheets[sheet_idx].filters().count() < filters_before;
-    if !had_adv && (removed_criterion || dropped_filter) {
-        let hidden = wb.filtered_rows_for_sheet(sheet_idx);
-        let sheet = &mut wb.sheets[sheet_idx];
-        if sheet.hidden_rows != hidden {
-            sheet.hidden_rows = hidden;
-            sheet.filter_dirty = true;
-            sheet.layout_dirty = true;
-        }
-    } else if let Some((before_hidden, before_filtered)) = explicit_col_adv {
-        let preserved = if removed_criterion || dropped_filter {
-            let mut adv_only_ivs = Vec::with_capacity(before_hidden.intervals().len());
-            for &(lo, hi) in before_hidden.intervals() {
-                adv_only_ivs.extend(before_filtered.complement_in(lo, hi));
-            }
-            let surviving = wb.filtered_rows_for_sheet(sheet_idx);
-            if adv_only_ivs.is_empty() && !dropped_filter {
-                crate::layout::HiddenIndices::from_intervals(
-                    before_hidden
-                        .intervals()
-                        .iter()
-                        .chain(surviving.intervals())
-                        .copied(),
-                )
-            } else {
-                adv_only_ivs.extend_from_slice(surviving.intervals());
-                crate::layout::HiddenIndices::from_intervals(adv_only_ivs)
-            }
-        } else {
-            crate::layout::HiddenIndices::from_intervals(
-                before_hidden
-                    .intervals()
-                    .iter()
-                    .chain(wb.sheets[sheet_idx].hidden_rows.intervals())
-                    .copied(),
-            )
-        };
-        let sheet = &mut wb.sheets[sheet_idx];
-        if sheet.hidden_rows != preserved {
-            sheet.hidden_rows = preserved;
-            sheet.filter_dirty = true;
-        }
-    }
-    if wb.sheets[sheet_idx].hidden_rows.is_empty() {
-        wb.sheets[sheet_idx].in_place_advanced_filter = false;
-    }
+    filtered.settle(wb, sheet_idx);
     if !deferred_fills.is_empty() {
         if inherit_borders {
             wb.sheets[sheet_idx].fit_table_fill_borders(&mut wb.styles, &mut deferred_fills);
@@ -3337,20 +3365,25 @@ fn apply_structural_wb_inner(
 /// 全工作簿公式、条件格式（含 CFVO）、数据验证、图表、迷你图、透视表、自定义名称与数据源。
 pub fn move_rows_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, from: u32, n: u32, to: u32) {
     let Some(mv) = crate::refs::AxisMove::from_drop(crate::refs::Axis::Row, from, n, to) else { return };
-    if sheet_idx >= wb.sheets.len() { return; }
-    wb.sheets[sheet_idx].move_axis_inner(mv, false);
-    crate::transform::CoordTransform::from_raw_axis_move(sheet_idx, mv)
-        .apply_workbook_references(wb);
+    move_axis_wb(wb, sheet_idx, mv);
 }
 
 /// 整工作簿级列移动：先在目标表执行无损列置换，再通过统一 `CoordTransform` 调度器同步
 /// 全工作簿公式、条件格式（含 CFVO）、数据验证、图表、迷你图、透视表、自定义名称与数据源。
 pub fn move_cols_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, from: u32, n: u32, to: u32) {
     let Some(mv) = crate::refs::AxisMove::from_drop(crate::refs::Axis::Col, from, n, to) else { return };
-    if sheet_idx >= wb.sheets.len() { return; }
-    wb.sheets[sheet_idx].move_axis_inner(mv, false);
+    move_axis_wb(wb, sheet_idx, mv);
+}
+
+/// Moves whole rows or columns, everything that refers to them, and the rows their filters hide.
+pub(crate) fn move_axis_wb(wb: &mut crate::model::Workbook, sheet_idx: usize, mv: crate::refs::AxisMove) {
+    let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return };
+    let columns = mv.axis == crate::refs::Axis::Col;
+    let filtered = FilteredRows::before(sheet, &wb.styles, wb.date_system, columns);
+    sheet.move_axis_inner(mv, false);
     crate::transform::CoordTransform::from_raw_axis_move(sheet_idx, mv)
         .apply_workbook_references(wb);
+    filtered.settle(wb, sheet_idx);
 }
 
 /// Where a merged area ends up when whole rows or columns move. A piece dragged out of it

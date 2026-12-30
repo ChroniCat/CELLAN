@@ -231,14 +231,25 @@ pub fn parse_date_ymd(v: &Value) -> Option<(i32, u32, u32)> {
                 .filter(|s| !s.is_empty());
             let y = it.next().and_then(|s| s.parse::<i32>().ok())?;
             let m = it.next().and_then(|s| s.parse::<u32>().ok())?;
-            let d = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
-            if (1900..=2999).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            // "2025-03" is the first of that month. "2025-03-待定" names no day at all.
+            let d = it.next().map_or(Some(1), |s| s.parse::<u32>().ok())?;
+            if (1900..=2999).contains(&y) && (1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&d) {
                 Some((y, m, d))
             } else {
                 None
             }
         }
         _ => None,
+    }
+}
+
+/// February 1900 keeps the 29th that Excel gives it.
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        2 if y == 1900 || (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 
@@ -293,11 +304,10 @@ pub fn parse_datetime_hms(v: &Value) -> Option<(u32, u32, u32)> {
             let mut it = time_part.split(':');
             let h = it.next()?.trim().parse::<u32>().ok()?;
             let m = it.next()?.trim().parse::<u32>().ok()?;
-            let s = it
-                .next()
-                .and_then(|s| s.split('.').next())
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .unwrap_or(0);
+            let s = match it.next() {
+                Some(s) => s.split('.').next().unwrap_or(s).trim().parse::<u32>().ok()?,
+                None => 0,
+            };
             if h < 24 && m < 60 && s < 60 {
                 Some((h, m, s))
             } else {
@@ -510,24 +520,28 @@ fn bucket_origin(group: &GroupBy) -> f64 {
     if let GroupBy::BoundedBucket { start, .. } = group { *start } else { 0.0 }
 }
 
-/// Zero-based interval holding `n`. A quotient within rounding error of an integer sits exactly
-/// on that edge, so 0.3 with a 0.1 step starts the fourth interval. Excel closes the last
+/// Zero-based interval holding `n`. A value within rounding error of an edge sits exactly
+/// on it, so 0.3 with a 0.1 step starts the fourth interval. Excel closes the last
 /// interval at the end of the range instead of opening a new one for the end value itself.
 pub(crate) fn bucket_index(n: f64, group: &GroupBy) -> f64 {
     let (GroupBy::Bucket(width) | GroupBy::BoundedBucket { step: width, .. }) = group else {
         return 0.0;
     };
     let origin = bucket_origin(group);
-    let index = snap((n - origin) / width);
+    let index = intervals(origin, n, *width);
     match group {
         GroupBy::BoundedBucket { start, end, .. } if n == *end && n > *start && index.fract() == 0.0 => index - 1.0,
         _ => index.floor(),
     }
 }
 
-fn snap(quotient: f64) -> f64 {
+/// Widths between `from` and `to`, whole when they are apart by nothing but binary rounding.
+/// That rounding follows the size of the two numbers, not how many intervals lie between them.
+fn intervals(from: f64, to: f64, width: f64) -> f64 {
+    let quotient = (to - from) / width;
+    let rounding = 4.0 * f64::EPSILON * from.abs().max(to.abs()) / width;
     let nearest = quotient.round();
-    if (quotient - nearest).abs() <= 1e-9 * nearest.abs().max(1.0) { nearest } else { quotient }
+    if (quotient - nearest).abs() <= rounding.clamp(1e-9, 0.01) { nearest } else { quotient }
 }
 
 /// Interval edge without the binary noise of `0.1 * 3`.
@@ -538,7 +552,7 @@ pub(crate) fn bucket_edge(origin: f64, width: f64, index: f64) -> f64 {
 
 /// Number of intervals Excel lists between `start` and `end`.
 pub(crate) fn bucket_count(start: f64, end: f64, width: f64) -> f64 {
-    snap((end - start) / width).ceil().max(1.0)
+    intervals(start, end, width).ceil().max(1.0)
 }
 
 /// Excel 值字段标题的前缀

@@ -124,6 +124,10 @@ pub mod axis_structural_sync;
 pub mod room_tx;
 #[cfg(test)]
 mod m4x_11;
+#[cfg(test)]
+mod m5p1_filter_move;
+#[cfg(test)]
+mod m5p1_edit_pivot;
 pub mod transform;
 pub mod transfer;
 pub mod tx;
