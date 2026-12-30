@@ -63,7 +63,7 @@ impl ErrorCheckRules {
         text_format: impl FnOnce() -> bool,
     ) -> Option<IssueKind> {
         match value {
-            Value::Error(error) if self.formula_errors => error_kind(error.text()),
+            Value::Error(error) if self.formula_errors => Some(IssueKind::from_error(*error)),
             Value::Text(text) => self.text_issue(text, is_formula),
             Value::Number(_) if self.number_as_text && !is_formula && text_format() => {
                 Some(IssueKind::NumberAsText)
@@ -84,6 +84,8 @@ pub enum IssueKind {
     Na,
     Null,
     Spill,
+    Calc,
+    Field,
     NumberAsText,
     WhitespaceOnly,
     SurroundingWhitespace,
@@ -91,6 +93,22 @@ pub enum IssueKind {
 }
 
 impl IssueKind {
+    fn from_error(error: crate::formula::ErrKind) -> Self {
+        use crate::formula::ErrKind as E;
+        match error {
+            E::Div0 => Self::Div0,
+            E::Value => Self::Value,
+            E::Ref | E::Circular => Self::Ref,
+            E::Name => Self::Name,
+            E::Num => Self::Num,
+            E::Na => Self::Na,
+            E::Null => Self::Null,
+            E::Spill => Self::Spill,
+            E::Calc => Self::Calc,
+            E::Field => Self::Field,
+        }
+    }
+
     fn requires_authored_input(self) -> bool {
         self.is_whitespace() || self == IssueKind::NumberAsText
     }
@@ -110,6 +128,8 @@ impl IssueKind {
             IssueKind::Na => "#N/A",
             IssueKind::Null => "#NULL!",
             IssueKind::Spill => "#SPILL!",
+            IssueKind::Calc => "#CALC!",
+            IssueKind::Field => "#FIELD!",
             IssueKind::NumberAsText | IssueKind::WhitespaceOnly | IssueKind::SurroundingWhitespace
                 | IssueKind::InconsistentFormula => "",
         }
@@ -126,6 +146,8 @@ impl IssueKind {
             IssueKind::Na => "找不到匹配值：查找函数没有命中",
             IssueKind::Null => "空交集：两个区域没有公共单元格",
             IssueKind::Spill => "溢出区域被占用",
+            IssueKind::Calc => "公式无法返回有效结果，请检查空数组或嵌套数组",
+            IssueKind::Field => "引用的字段不存在或不可用",
             IssueKind::InconsistentFormula => "同列公式不一致：上下相邻公式使用相同的相对引用模式，此格公式不同",
             IssueKind::WhitespaceOnly => "单元格只包含空白字符，清除后将成为空单元格",
             IssueKind::SurroundingWhitespace => "前后空字符串：这个单元格的文本开头或结尾含有空白字符",
@@ -156,6 +178,8 @@ pub fn error_kind(s: &str) -> Option<IssueKind> {
         "#N/A" | "#NA" | "#Na" => Some(IssueKind::Na),
         "#NULL!" | "#Null" => Some(IssueKind::Null),
         "#SPILL!" | "#Spill" => Some(IssueKind::Spill),
+        "#CALC!" | "#Calc" => Some(IssueKind::Calc),
+        "#FIELD!" | "#Field" => Some(IssueKind::Field),
         _ => None,
     }
 }
@@ -1613,3 +1637,6 @@ mod tests {
         assert_eq!(find_cycles(&wb2, 0), vec![(4, 0)]);
     }
 }
+
+#[cfg(test)]
+mod m5p2d_errors;

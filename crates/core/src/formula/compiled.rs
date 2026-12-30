@@ -431,6 +431,16 @@ fn eval_static_lookup_index(
     node: &Node,
     cell_shift: Option<(u32, u32, i64, i64)>,
 ) -> Option<(i64, bool)> {
+    // Runtime arithmetic is binary64. Once a single operand or intermediate can
+    // lose units, narrowing dependencies by the integer result is unsound.
+    let (value, position) = fold_exact_lookup_index(node, cell_shift)?;
+    (value.unsigned_abs() < (1u64 << 53)).then_some((value, position))
+}
+
+fn fold_exact_lookup_index(
+    node: &Node,
+    cell_shift: Option<(u32, u32, i64, i64)>,
+) -> Option<(i64, bool)> {
     match node {
         Node::Number(n) => (n.is_finite()
             && n.fract() == 0.0
@@ -466,6 +476,9 @@ fn eval_static_lookup_index(
                     Some(super::BinOp::Sub | super::BinOp::FinalSub) => acc.checked_sub(rv)?,
                     _ => return None,
                 };
+                if acc.unsigned_abs() >= (1u64 << 53) {
+                    return None;
+                }
                 uses_pos |= rp;
                 i += 2;
             }

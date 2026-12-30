@@ -24,3 +24,6 @@ mod collab_media_room_tests;
 mod arrays_links_room_tests;
 #[cfg(test)]
 mod band_delete_room_tests;
+
+#[cfg(test)]
+mod m5p2d_chart_room;

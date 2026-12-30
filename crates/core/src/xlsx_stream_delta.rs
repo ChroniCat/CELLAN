@@ -1164,12 +1164,14 @@ fn worksheet_inner(
     } = changes;
     let mut shared_state = SharedFormulaState::default();
     let mut axis_rows = std::mem::take(&mut styles.rows);
+    let default_height = layout.as_ref().and_then(|changes| changes.default_height);
     let (mut layout_rows, mut layout_cols) = match layout {
         Some(l) => (l.rows, l.cols),
         None => (BTreeMap::new(), BTreeMap::new()),
     };
     crate::patch::layout_xml::merge_column_styles(&mut layout_cols, &styles.cols);
-    let need_header_patch = !layout_cols.is_empty() || freeze_edit || page_edit;
+    let need_header_patch =
+        default_height.is_some() || !layout_cols.is_empty() || freeze_edit || page_edit;
     let need_suffix_patch = sheet.merges_dirty || filter_xml.is_some() || page_edit;
     let mut additions: Option<(u32, u32, u32, u32)> = None;
     let merge_corners = sheet
@@ -1297,6 +1299,13 @@ fn worksheet_inner(
                 if let Some(header_bytes) = header.take() {
                     let mut hdr = std::str::from_utf8(&header_bytes)?.to_owned();
                     let root_qname = format!("{prefix}worksheet");
+                    if let Some(height) = default_height {
+                        hdr = crate::patch::layout_xml::set_default_height(
+                            &hdr,
+                            &root_qname,
+                            height,
+                        )?;
+                    }
                     if !layout_cols.is_empty() {
                         let Ok(updated) = crate::patch::layout_xml::apply_header_root(
                             &hdr,

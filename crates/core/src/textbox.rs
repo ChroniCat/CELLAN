@@ -1646,6 +1646,10 @@ fn parse_textbox_anchor(
     };
     // 文字：拼接所有 a:t（段落之间换行）
     tb.text = extract_paragraphs_text(chunk);
+    tb.lock_aspect = find_tag(chunk, "a:spLocks")
+        .or_else(|| find_tag(chunk, "spLocks"))
+        .and_then(|tag| attr(&tag, "noChangeAspect"))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
     // 字号/粗斜体/下划线：取第一个 run 的属性（回退 endParaRPr / defRPr）
     if let Some(rpr) = find_tag(chunk, "a:rPr")
         .or_else(|| find_tag(chunk, "a:endParaRPr"))
@@ -3048,14 +3052,22 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
                 crate::xml_text::text(p)
             ));
         }
+        if p.is_empty() {
+            body.push_str(&end_paragraph_style(&default_rpr_xml(tb)));
+        }
         body.push_str("</a:p>");
     }
+    let locks = if tb.lock_aspect {
+        r#"><a:spLocks noChangeAspect="1"/></xdr:cNvSpPr>"#
+    } else {
+        "/>"
+    };
     format!(
         "<xdr:twoCellAnchor editAs=\"{}\"{local_ns}>\
 <xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
 <xdr:to><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>\
 <xdr:sp macro=\"{}\" textlink=\"{}\">\
-<xdr:nvSpPr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvSpPr{tx_attr}/></xdr:nvSpPr>\
+<xdr:nvSpPr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvSpPr{tx_attr}{locks}</xdr:nvSpPr>\
 <xdr:spPr><a:xfrm{xfrm_attrs}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm>{sp_pr}</xdr:spPr>\
 <xdr:txBody><a:bodyPr wrap=\"{}\" rtlCol=\"0\" anchor=\"{v_anchor}\"/><a:lstStyle/>{body}</xdr:txBody>\
 </xdr:sp><xdr:clientData/></xdr:twoCellAnchor>",
@@ -3381,6 +3393,9 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
             // 几何类别、旋转/翻转、变形参数、阴影或文本垂直对齐/下划线变动时整块重写，确保全部属性无损写回
             return None;
         }
+        if parsed.lock_aspect != tb.lock_aspect {
+            work = patch_aspect_lock(&work, tb.lock_aspect)?;
+        }
         if parsed.name != tb.name {
             work = patch_cnvpr_attr(&work, "name", &crate::xml_text::attr(&tb.name));
         }
@@ -3426,9 +3441,27 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
     }
     if !text_changed {
         if ["a:r", "a:fld", "a:rPr"].iter().any(|tag| has_tag(&work, tag)) {
-            return Some(tune_runs_with_color(&work, tb, color_changed));
+            work = tune_runs_with_color(&work, tb, color_changed);
         }
-        return Some(work);
+        return Some(map_shape_paragraphs(&work, |inner| {
+            if has_tag(inner, "a:r") || has_tag(inner, "a:fld") {
+                return inner.to_owned();
+            }
+            let style = end_paragraph_style(&extract_rpr_template(inner, tb, color_changed));
+            if let Some(at) = find_tag_pos(inner, "a:endParaRPr")
+                && let Some(gt) = inner[at..].find('>').map(|n| at + n + 1)
+            {
+                let end = if inner[at..gt].ends_with("/>") {
+                    gt
+                } else if let Some(last) = inner[gt..].find("</a:endParaRPr>") {
+                    gt + last + "</a:endParaRPr>".len()
+                } else {
+                    return inner.to_owned();
+                };
+                return format!("{}{}{}", &inner[..at], style, &inner[end..]);
+            }
+            format!("{inner}{style}")
+        }));
     }
     // 文字发生变化（含多行 `\n` / 空行 / 原空形状插入文字 / 清空文字）：
     // 在 `<xdr:txBody>` 内重建 `<a:p>` 段落列表，保留 `spPr` / `style` / `bodyPr` / `lstStyle` / `textlink` / `macro`。
@@ -3609,6 +3642,9 @@ fn rebuild_tx_body_paragraphs(block: &str, tb: &TextBox, color_changed: bool) ->
             rebuilt.push_str(&crate::xml_text::text(line));
             rebuilt.push_str("</a:t></a:r>");
         }
+        if line.is_empty() {
+            rebuilt.push_str(&end_paragraph_style(&rpr_xml));
+        }
         rebuilt.push_str("</a:p>");
     }
     let mut out = String::with_capacity(block.len() + rebuilt.len());
@@ -3693,30 +3729,82 @@ fn tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[start..end])
 }
 
+fn patch_aspect_lock(xml: &str, locked: bool) -> Option<String> {
+    let mut out = xml.to_owned();
+    if let Some(i) = find_first_tag_pos_any(xml, &["a:spLocks", "spLocks"]) {
+        let end = i + xml[i..].find('>')? + 1;
+        let tag = set_attr(
+            &xml[i..end],
+            "noChangeAspect",
+            if locked { "1" } else { "0" },
+        );
+        out.replace_range(i..end, &tag);
+    } else if locked {
+        let name = if has_tag(xml, "xdr:cNvSpPr") {
+            "xdr:cNvSpPr"
+        } else {
+            "cNvSpPr"
+        };
+        let i = find_tag_pos(xml, name)?;
+        let end = i + xml[i..].find('>')? + 1;
+        let mark = r#"<a:spLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/>"#;
+        if xml[i..end].ends_with("/>") {
+            out.replace_range(end - 2..end, &format!(">{mark}</{name}>"));
+        } else {
+            out.insert_str(end, mark);
+        }
+    }
+    Some(out)
+}
+
+fn end_paragraph_style(style: &str) -> String {
+    style
+        .replacen("<a:rPr", "<a:endParaRPr", 1)
+        .replace("</a:rPr>", "</a:endParaRPr>")
+}
+
+fn map_shape_paragraphs(xml: &str, mut update: impl FnMut(&str) -> String) -> String {
+    let mut out = String::with_capacity(xml.len() + 64);
+    let mut rest = xml;
+    while let Some(i) = find_tag_pos(rest, "a:p") {
+        let Some(gt) = rest[i..].find('>').map(|v| i + v + 1) else {
+            break;
+        };
+        if rest[i..gt].ends_with("/>") {
+            out.push_str(&rest[..gt - 2]);
+            out.push('>');
+            out.push_str(&update(""));
+            out.push_str("</a:p>");
+            rest = &rest[gt..];
+        } else {
+            let Some(end) = rest[gt..].find("</a:p>").map(|v| gt + v) else {
+                break;
+            };
+            out.push_str(&rest[..gt]);
+            out.push_str(&update(&rest[gt..end]));
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn patch_ppr_align(xml: &str, align: u8) -> String {
     let algn = match align {
         1 => "ctr",
         2 => "r",
         _ => "l",
     };
-    if !xml.contains("<a:pPr") {
-        return xml.replacen("<a:p>", &format!("<a:p><a:pPr algn=\"{algn}\"/>"), 1);
-    }
-    let mut out = String::with_capacity(xml.len() + 16);
-    let mut rest = xml;
-    while let Some(i) = rest.find("<a:pPr") {
-        out.push_str(&rest[..i]);
-        let seg = &rest[i..];
-        let Some(gt) = seg.find('>') else {
-            out.push_str(seg);
-            return out;
-        };
-        let tag = set_attr(&seg[..=gt], "algn", algn);
-        out.push_str(&tag);
-        rest = &seg[gt + 1..];
-    }
-    out.push_str(rest);
-    out
+    map_shape_paragraphs(xml, |inner| {
+        if let Some(i) = find_tag_pos(inner, "a:pPr")
+            && let Some(end) = inner[i..].find('>').map(|gt| i + gt + 1)
+        {
+            let tag = set_attr(&inner[i..end], "algn", algn);
+            format!("{}{}{}", &inner[..i], tag, &inner[end..])
+        } else {
+            format!(r#"<a:pPr algn="{algn}"/>{inner}"#)
+        }
+    })
 }
 
 fn patch_body_wrap(xml: &str, wrap: bool) -> String {
@@ -3842,6 +3930,7 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
     parsed.from == tb.from
         && parsed.to == tb.to
         && parsed.edit_as == tb.edit_as
+        && parsed.lock_aspect == tb.lock_aspect
         && parsed.name == tb.name
         && parsed.text == tb.text
         && parsed.textlink == tb.textlink
@@ -5043,3 +5132,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_shape;

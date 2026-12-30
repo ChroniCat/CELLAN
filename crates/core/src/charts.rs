@@ -4058,7 +4058,12 @@ fn resolve_sp_pr_color(
 
 /// 补读系列颜色/平滑/标记/线型/趋势线/误差线、`<c:dPt>`/`<c:dLbl>`/`<c:extLst>`、
 /// 双轴完整属性（含 `<c:dateAx>`），以及 CELLAN `<c:extLst>` 扩展配置
-fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::ThemeBook>) {
+fn post_fill(
+    ch: &mut Chart,
+    xml: &str,
+    theme: Option<&crate::style_theme::ThemeBook>,
+    linked_y2: Option<usize>,
+) {
     let theme_palette: &[[u8; 3]] = theme.map(|t| t.palette.as_slice()).unwrap_or(&[]);
     let parsed_doc = roxmltree::Document::parse(xml).ok();
 
@@ -4649,13 +4654,16 @@ fn post_fill(ch: &mut Chart, xml: &str, theme: Option<&crate::style_theme::Theme
         ch.y_min = yax.min;
         ch.y_max = yax.max;
     }
-    let used_val_y2_idx = val_axes
+    // A deleted axis is merely hidden. Prefer the actual series-to-axis binding.
+    let used_val_y2_idx = linked_y2.filter(|&i| {
+        Some(i) != used_val_x_idx && Some(i) != used_val_y_idx && i < val_axes.len()
+    }).or_else(|| val_axes
         .iter()
         .enumerate()
         .find(|&(i, (pos, ax))| {
             Some(i) != used_val_x_idx && Some(i) != used_val_y_idx && !ax.hidden && pos == secondary_y_pos
         })
-        .map(|(i, _)| i);
+        .map(|(i, _)| i));
     if let Some(y2i) = used_val_y2_idx {
         ch.y2_axis = val_axes[y2i].1.clone();
     }
@@ -4973,6 +4981,7 @@ pub fn parse_chart_with_theme(
     let mut val_axis_id = None;
     let mut saw_val_ax_pos = false;
     let mut right_axes = Vec::new();
+    let mut val_axis_count = 0usize;
     let mut series_order = None;
     let mut orders = Vec::new();
     let mut plot: Option<(ChartKind, Vec<String>, usize)> = None;
@@ -5091,6 +5100,7 @@ pub fn parse_chart_with_theme(
                     "valAx" => {
                         val_axis_id = None;
                         in_valax = true;
+                        val_axis_count += 1;
                         in_axis = true;
                     }
                     "catAx" | "dateAx" | "serAx" => in_axis = true,
@@ -5211,7 +5221,7 @@ pub fn parse_chart_with_theme(
                             || (bar_dir == "bar" && pos.as_deref() == Some("t"))
                         {
                             if let Some(id) = val_axis_id.take() {
-                                right_axes.push(id);
+                                right_axes.push((id, val_axis_count - 1));
                             }
                         }
                     }
@@ -5414,12 +5424,18 @@ pub fn parse_chart_with_theme(
     if kind.is_none() && !saw_unknown_plot {
         return None;
     }
+    let mut linked_y2 = None;
     if let Some((_, _, primary, _)) = containers.first() {
         for (start, end, ids, _) in &containers {
             let secondary = if right_axes.is_empty() {
                 !saw_val_ax_pos && !primary.is_empty() && ids.last() != primary.last()
             } else {
-                ids.iter().any(|id| right_axes.contains(id))
+                if let Some((_, ordinal)) = right_axes.iter().find(|(id, _)| ids.contains(id)) {
+                    linked_y2.get_or_insert(*ordinal);
+                    true
+                } else {
+                    false
+                }
             };
             if secondary {
                 for se in series.iter_mut().take(*end).skip(*start) {
@@ -5469,7 +5485,7 @@ pub fn parse_chart_with_theme(
         },
         ..Chart::default()
     };
-    post_fill(&mut chart, xml, theme);
+    post_fill(&mut chart, xml, theme, linked_y2);
     if !orders.is_sorted() {
         let mut ordered: Vec<_> = orders.into_iter().zip(chart.series).collect();
         ordered.sort_by_key(|(order, _)| *order);

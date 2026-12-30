@@ -783,7 +783,9 @@ fn clean_sheet_key(name: Option<&str>) -> String {
 }
 
 fn push_dedup_rect(list: &mut Vec<(u32, u32, u32, u32)>, rect: (u32, u32, u32, u32)) {
-    for cur in list.iter_mut() {
+    // Keep the insertion scan bounded. A missed merge is safe, adding
+    // the intervening cells of disjoint ranges to the cache is not.
+    for cur in list.iter_mut().rev().take(256) {
         if rect.0 >= cur.0 && rect.1 >= cur.1 && rect.2 <= cur.2 && rect.3 <= cur.3 {
             return;
         }
@@ -795,16 +797,6 @@ fn push_dedup_rect(list: &mut Vec<(u32, u32, u32, u32)>, rect: (u32, u32, u32, u
         if cur.1 == rect.1 && cur.3 == rect.3 && rect.0 <= cur.2.saturating_add(1) && cur.0 <= rect.2.saturating_add(1) {
             cur.0 = cur.0.min(rect.0);
             cur.2 = cur.2.max(rect.2);
-            return;
-        }
-    }
-    if list.len() >= 256 {
-        // 散点过多时合并到最后一个包络矩形，保证包含判定 O(1)
-        if let Some(last) = list.last_mut() {
-            last.0 = last.0.min(rect.0);
-            last.1 = last.1.min(rect.1);
-            last.2 = last.2.max(rect.2);
-            last.3 = last.3.max(rect.3);
             return;
         }
     }
@@ -979,6 +971,10 @@ impl BookFilter {
                 }
             }
         }
+        for ranges in by_slot.values_mut().filter(|v| v.len() > 256) {
+            ranges.sort_unstable();
+            ranges.dedup();
+        }
         ResolvedFilter {
             by_slot,
             fallback_all: false,
@@ -986,7 +982,90 @@ impl BookFilter {
     }
 }
 
+/// Each large group is represented by aligned row blocks with disjoint
+/// column intervals. No per-cell expansion for whole-column or whole-sheet
+/// references. A point query only visits the occupied block sizes.
+#[derive(Default)]
+struct LinkRowIndex {
+    levels: BTreeMap<u32, HashMap<u32, Vec<(u32, u32)>>>,
+}
+
+impl LinkRowIndex {
+    fn build(rectangles: &[LinkRect]) -> Self {
+        let mut out = Self::default();
+        for &(r1, c1, r2, c2) in rectangles {
+            let mut lo = u64::from(r1);
+            let stop = u64::from(r2) + 1;
+            while lo < stop {
+                let level = lo.trailing_zeros().min((stop - lo).ilog2());
+                let block = (lo >> level) as u32;
+                out.levels
+                    .entry(level)
+                    .or_default()
+                    .entry(block)
+                    .or_default()
+                    .push((c1, c2));
+                lo += 1u64 << level;
+            }
+        }
+        for columns in out
+            .levels
+            .values_mut()
+            .flat_map(|groups| groups.values_mut())
+        {
+            columns.sort_unstable();
+            columns.dedup_by(|next, prev| {
+                if next.0 <= prev.1.saturating_add(1) {
+                    prev.1 = prev.1.max(next.1);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        out
+    }
+
+    fn contains(&self, row: u32, col: u32) -> bool {
+        self.levels.iter().any(|(&level, groups)| {
+            let block = (u64::from(row) >> level) as u32;
+            groups.get(&block).is_some_and(|intervals| {
+                let i = intervals.partition_point(|&(_, end)| end < col);
+                intervals.get(i).is_some_and(|&(start, _)| start <= col)
+            })
+        })
+    }
+}
+
+struct LinkCellProbe<'a> {
+    filter: &'a ResolvedFilter,
+    large: HashMap<usize, LinkRowIndex>,
+}
+
+impl LinkCellProbe<'_> {
+    fn includes_cell(&self, sid: usize, row: u32, col: u32) -> bool {
+        if let Some(index) = self.large.get(&sid) {
+            index.contains(row, col)
+        } else {
+            self.filter.includes_cell(sid, row, col)
+        }
+    }
+}
+
 impl ResolvedFilter {
+    fn probe(&self) -> LinkCellProbe<'_> {
+        let large = self
+            .by_slot
+            .iter()
+            .filter(|(_, rects)| !self.fallback_all && rects.len() > 256)
+            .map(|(&sid, rects)| (sid, LinkRowIndex::build(rects)))
+            .collect();
+        LinkCellProbe {
+            filter: self,
+            large,
+        }
+    }
+
     #[inline]
     pub fn includes_sheet(&self, sid: usize) -> bool {
         self.fallback_all || self.by_slot.contains_key(&sid)
@@ -1069,8 +1148,7 @@ pub fn picked_reference_filter(
     collect_book_references(&node, &mut filter, Some((label, require_fixed)));
     if filter.fallback_all || !filter.names.is_empty() || !filter.three_d.is_empty()
         || filter.by_sheet.is_empty() || sheets.is_empty()
-        // Past this limit push_dedup_rect can replace scattered picks with
-        // their envelope, including unrelated cells.
+        // The short-lived draft projection keeps its existing size bound.
         || filter.by_sheet.values().any(|r| r.len() >= 256)
     {
         return None;
@@ -2061,6 +2139,8 @@ pub fn snapshot_differs_on_filter(
     if old_resolved.by_slot != new_resolved.by_slot {
         return true;
     }
+    let new_resolved = new_resolved.probe();
+    let old_resolved = old_resolved.probe();
     for (&k, v) in new_vals.iter() {
         if new_resolved.includes_cell(k.0, k.1, k.2) && link.cache.get(&k) != Some(v) {
             return true;
@@ -2221,11 +2301,12 @@ fn sheet_data_xml_filtered(link: &ExternalBook, filter: Option<&ResolvedFilter>)
     out.push_str("<sheetDataSet>");
     let mut cur_sid: Option<usize> = None;
     let mut cur_row: Option<u32> = None;
+    let membership = filter.map(ResolvedFilter::probe);
     for (&(sid, r, c), v) in link.cache.iter() {
         if matches!(v, Value::Empty) {
             continue;
         }
-        if let Some(rf) = filter {
+        if let Some(rf) = &membership {
             if !rf.includes_cell(sid, r, c) {
                 continue;
             }
@@ -3116,6 +3197,11 @@ fn cell_view_eq_value(view: crate::store::CellView<'_>, cached: Option<&Value>) 
 }
 
 fn rects_have_overlap(rects: &[(u32, u32, u32, u32)]) -> bool {
+    if rects.len() > 256 {
+        // Exact disjoint-row fast path. For less regular shapes conservatively
+        // deduplicate visited cells instead of comparing every rectangle pair.
+        return !rects.windows(2).all(|pair| pair[0].2 < pair[1].0);
+    }
     for i in 0..rects.len() {
         let (r1, c1, r2, c2) = rects[i];
         for &(a1, b1, a2, b2) in &rects[i + 1..] {
@@ -3909,6 +3995,7 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
         return Ok((BTreeMap::new(), dnames));
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
+    let membership = resolved.as_ref().map(ResolvedFilter::probe);
     let targets = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
     let date_system = if crate::patch::date1904_xml(&wb_xml) { DateSystem::D1904 } else { DateSystem::D1900 };
     let mut shared_ss: Option<Vec<String>> = None;
@@ -3937,7 +4024,11 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
                     .and_then(|rects| rects.iter().map(|r| r.2).max())
             }
         });
-        let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
+        let include = |r, c| {
+            membership
+                .as_ref()
+                .is_none_or(|rf| rf.includes_cell(sid, r, c))
+        };
         let cells = crate::sparse::read_link_values_from_zip(
             zip,
             crate::sparse::LinkSheet { part, date_system },
@@ -3997,6 +4088,7 @@ fn load_sheet_values_filtered(
         }
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
+    let membership = resolved.as_ref().map(ResolvedFilter::probe);
     let mut out = BTreeMap::new();
     for (sid, want) in sheets.iter().enumerate() {
         if let Some(ref rf) = resolved {
@@ -4018,7 +4110,7 @@ fn load_sheet_values_filtered(
         for (row, col, data) in range.cells() {
             let rr = r0 + row as u32;
             let cc = c0 + col as u32;
-            if let Some(ref rf) = resolved {
+            if let Some(ref rf) = membership {
                 if !rf.includes_cell(sid, rr, cc) {
                     continue;
                 }
@@ -9511,3 +9603,6 @@ mod filter_rules {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_exact_links;

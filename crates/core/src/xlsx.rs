@@ -3018,6 +3018,69 @@ struct SavedChart {
     saved_content: Option<crate::charts::Chart>,
 }
 
+/// Return the original saved index for each current chart. Resolve all
+/// established owners before any legacy zero-UID positional match. In
+/// particular a newly inserted copy at index 0 cannot claim the saved
+/// part of the chart now at index 1. Both receipts use the same mapping.
+fn chart_save_owners(saved: &[SavedChart], live: &[crate::charts::Chart]) -> Vec<Option<usize>> {
+    use std::collections::HashMap;
+    let mut by_part = HashMap::new();
+    let mut by_uid = HashMap::new();
+    let mut created_parts = HashMap::new();
+    for (i, old) in saved.iter().enumerate() {
+        if !old.part.is_empty() {
+            by_part.insert(old.part.as_str(), i);
+        } else if let Some((_, part, _)) = &old.created {
+            if old.uid != 0 {
+                by_uid.insert(old.uid, i);
+            }
+            if !part.is_empty() {
+                created_parts.insert(part.as_str(), i);
+            }
+        }
+    }
+    let mut reserved = vec![false; saved.len()];
+    let mut owners = vec![None; live.len()];
+    for (i, chart) in live.iter().enumerate() {
+        // This runs both before and after adopt_document. The latter sees
+        // the persisted part already bound to the matching UID.
+        let stable = by_uid.get(&chart.uid.raw()).copied().filter(|&j| {
+            !reserved[j]
+                && (chart.part.is_empty()
+                    || saved[j]
+                        .created
+                        .as_ref()
+                        .is_some_and(|(_, part, _)| *part == chart.part))
+        });
+        let matched = stable.or_else(|| by_part.remove(chart.part.as_str()));
+        if let Some(j) = matched {
+            reserved[j] = true;
+            owners[i] = Some(j);
+        }
+    }
+    for (i, chart) in live.iter().enumerate() {
+        if owners[i].is_none()
+            && let Some(&j) = created_parts.get(chart.part.as_str())
+            && !reserved[j]
+            && (saved[j].uid == 0 || chart.uid.raw() == 0)
+        {
+            owners[i] = Some(j);
+            reserved[j] = true;
+        }
+    }
+    for (i, (old, chart)) in saved.iter().zip(live).enumerate() {
+        if owners[i].is_none()
+            && !reserved[i]
+            && old.part.is_empty()
+            && chart.part.is_empty()
+            && (old.uid == 0 || chart.uid.raw() == 0)
+        {
+            owners[i] = Some(i);
+        }
+    }
+    owners
+}
+
 fn chart_content_matches(live: &crate::charts::Chart, saved: &crate::charts::Chart) -> bool {
     live.same_saved_content(saved)
 }
@@ -3400,6 +3463,7 @@ impl SaveReceipt {
             }
             if let Some((saved, saved_deleted)) = self.committed_charts.get(&sheet.identity) {
                 let mut dirty = saved.len() != sheet.charts.len();
+                let owners = chart_save_owners(saved, &sheet.charts);
                 let mut matched_saved = vec![false; saved.len()];
                 for (index, chart) in sheet.charts.iter_mut().enumerate() {
                     // A second undo may have restored the old owner before the
@@ -3411,30 +3475,11 @@ impl SaveReceipt {
                         dirty = true;
                         continue;
                     }
-                    let found = if !chart.part.is_empty() {
-                        saved.iter().enumerate().find(|(i, old)| {
-                            !matched_saved[*i] && old.part == chart.part
-                        })
-                    } else {
-                        saved
-                            .iter()
-                            .enumerate()
-                            .find(|(i, old)| {
-                                !matched_saved[*i]
-                                    && old.created.is_some()
-                                    && old.uid != 0
-                                    && old.uid == chart.uid.raw()
-                            })
-                            .or_else(|| {
-                                saved.iter().enumerate().find(|(i, old)| {
-                                    !matched_saved[*i] && old.part.is_empty() && *i == index
-                                })
-                            })
-                    };
-                    let Some((saved_index, baseline)) = found else {
+                    let Some(saved_index) = owners[index] else {
                         dirty = true;
                         continue;
                     };
+                    let baseline = &saved[saved_index];
                     matched_saved[saved_index] = true;
                     if let Some((original, part, drawing)) = &baseline.created {
                         // 新图表已落盘生成真实 OOXML 部件：即使后台保存期间又发生内容编辑，
@@ -3591,36 +3636,15 @@ impl SaveReceipt {
             let Some((saved, saved_deleted)) = self.committed_charts.get(&sheet.identity) else {
                 continue;
             };
-            let mut matched_live = vec![false; sheet.charts.len()];
-            for (saved_idx, baseline) in saved.iter().enumerate() {
-                let Some((_, part, drawing)) = &baseline.created else {
+            for (idx, saved_idx) in chart_save_owners(saved, &sheet.charts)
+                .into_iter()
+                .enumerate()
+            {
+                let Some((_, part, drawing)) = saved_idx.and_then(|i| saved[i].created.as_ref())
+                else {
                     continue;
                 };
-                if part.is_empty() || drawing.is_empty() {
-                    continue;
-                }
-                let live_idx = sheet
-                    .charts
-                    .iter()
-                    .enumerate()
-                    .position(|(i, ch)| {
-                        !matched_live[i] && baseline.uid != 0 && ch.uid.raw() == baseline.uid
-                    })
-                    .or_else(|| {
-                        sheet
-                            .charts
-                            .iter()
-                            .enumerate()
-                            .position(|(i, ch)| !matched_live[i] && ch.part == *part)
-                    })
-                    .or_else(|| {
-                        (saved_idx < sheet.charts.len()
-                            && !matched_live[saved_idx]
-                            && sheet.charts[saved_idx].part.is_empty())
-                        .then_some(saved_idx)
-                    });
-                if let Some(idx) = live_idx {
-                    matched_live[idx] = true;
+                if !part.is_empty() && !drawing.is_empty() {
                     assigned_parts.push((sheet.name.clone(), idx, part.clone(), drawing.clone()));
                 }
             }
@@ -18403,3 +18427,12 @@ fn print_names_do_at_most_one_scan_per_disk_or_buffer_open() {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_chart_owner;
+
+#[cfg(test)]
+mod m5p2d_fresh;
+
+#[cfg(test)]
+mod m5p2d_height;

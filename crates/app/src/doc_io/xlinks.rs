@@ -787,6 +787,11 @@ pub(crate) fn sync_xlinks_from_open_tabs(
     host: &mut impl DocIoHost,
     ctx: Option<&egui::Context>,
 ) -> Vec<String> {
+    // A tab switch or a rename carries no explicit refresh authorization.
+    // Manual request_refresh performs its own validation and stays available.
+    if is_auto_xlinks_suppressed(host.io_ref().0.wb) {
+        return Vec::new();
+    }
     let was_shared = host.only_shared_cell_edits();
     let before = links_before_change(host);
     let changed_names = sync_xlinks_from_open_tabs_inline(host);
@@ -2458,3 +2463,6 @@ mod idle_watch_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2d_passive_links;

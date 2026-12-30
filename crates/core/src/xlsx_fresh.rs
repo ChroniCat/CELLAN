@@ -378,13 +378,16 @@ pub(super) fn update_dimension_in_header(
 fn sheet_format_pr_and_init_cols(sheet: &Sheet, include_outline_levels: bool) -> (String, String) {
     use std::fmt::Write as _;
     let mut fmt_pr = String::from("<sheetFormatPr");
-    if sheet.rows.default_size() <= 0.0 {
+    let default_height = crate::patch::layout_xml::projected_rows(&sheet.rows).0;
+    if default_height <= 0.0 {
         fmt_pr.push_str(" defaultRowHeight=\"15\" zeroHeight=\"1\"");
-    } else if (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.01 {
+    } else if (default_height - crate::layout::DEFAULT_ROW_H).abs() > 0.01
+        || (default_height - sheet.rows.default_size()).abs() > 0.01
+    {
         let _ = write!(
             fmt_pr,
             " defaultRowHeight=\"{:.2}\" customHeight=\"1\"",
-            sheet.rows.default_size() * 72.0 / 96.0
+            default_height * 72.0 / 96.0
         );
     } else {
         fmt_pr.push_str(" defaultRowHeight=\"15\"");
@@ -5523,7 +5526,19 @@ pub(super) fn sheet_styled_bounds(sheet: &Sheet) -> Option<(u32, u32, u32, u32)>
     let mut bounds = sheet.used_bounds();
     if let Some((max_r, max_c)) = sheet.styles.max_coords() {
         if let Some((first_pos, _)) = sheet.styles.iter().next() {
-            let min_r = first_pos.row;
+            // Styles are column-major within each page. Probe only the
+            // first occupied row of each column in the earliest page.
+            let mut min_r = first_pos.row;
+            if let Some((page_id, page)) = sheet.styles.iter_pages().next() {
+                for col in page.iter_nonempty_cols(0, u32::MAX) {
+                    if let Some((key, _)) = page
+                        .get_col(col)
+                        .and_then(|slab| slab.iter_entries_in(page_id, col, 0, u32::MAX).next())
+                    {
+                        min_r = min_r.min(key.row);
+                    }
+                }
+            }
             let mut min_c = first_pos.col;
             if let Some((_, l, _, _)) = bounds {
                 min_c = min_c.min(l);
@@ -5557,7 +5572,8 @@ fn sheet_row_span_bounds(
             });
         }
     };
-    if let (Some(f), Some(l)) = (sheet.rows.spans().first(), sheet.rows.spans().last()) {
+    let heights = crate::patch::layout_xml::projected_rows(&sheet.rows).1;
+    if let (Some(f), Some(l)) = (heights.first(), heights.last()) {
         if f.start < crate::sync::MAX_ROWS {
             merge(f.start, l.end);
         }
@@ -5595,9 +5611,8 @@ fn sheet_row_span_bounds(
 }
 
 fn sheet_estimated_work(sheet: &Sheet) -> usize {
-    let row_h_work: usize = sheet
-        .rows
-        .spans()
+    let row_h_work: usize = crate::patch::layout_xml::projected_rows(&sheet.rows)
+        .1
         .iter()
         .filter(|s| s.start < crate::sync::MAX_ROWS)
         .map(|s| (s.end.min(crate::sync::MAX_ROWS - 1) - s.start) as usize + 1)
@@ -5636,7 +5651,7 @@ impl<'a> RowMetaCursor<'a> {
         r1: u32,
         r2: u32,
     ) -> Self {
-        let ht_spans = sheet.rows.spans();
+        let ht_spans = crate::patch::layout_xml::projected_rows(&sheet.rows).1;
         let ht_idx = ht_spans.partition_point(|s| s.end < r1);
         let hid1 = sheet.hidden_rows.intervals();
         let hid1_idx = hid1.partition_point(|&(_, hi)| hi < r1);
@@ -5913,7 +5928,7 @@ fn write_band_rows_streaming(
         && orig_xf.is_none()
         && row_xfs.is_empty()
         && row_levels.is_empty()
-        && sheet.rows.spans().is_empty()
+        && crate::patch::layout_xml::projected_rows(&sheet.rows).1.is_empty()
         && sheet.hidden_rows.is_empty()
         && sheet.hidden_rows_user.is_empty();
     if plain_grid {
@@ -8285,7 +8300,11 @@ fn try_parallel_rebuild_from_clean_shell(
 
     let handled_layout = sheet.layout_dirty;
     let mut layout_cols = if handled_layout {
-        crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &src.layout).cols
+        let layout = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &src.layout);
+        if let Some(height) = layout.default_height {
+            header = crate::patch::layout_xml::set_default_height(&header, root_qname, height)?;
+        }
+        layout.cols
     } else {
         BTreeMap::new()
     };
@@ -8562,6 +8581,10 @@ fn write_rebuilt_sheet(
     } else {
         crate::patch::layout_xml::Changes::default()
     };
+    if let Some(height) = layout_changes.default_height {
+        header =
+            crate::patch::layout_xml::set_default_height(&header, &scanned.root_qname, height)?;
+    }
     crate::patch::layout_xml::merge_column_styles(&mut layout_changes.cols, &col_updates);
     if !layout_changes.cols.is_empty() {
         header = crate::patch::layout_xml::apply_header_root(

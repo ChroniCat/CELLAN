@@ -4044,7 +4044,14 @@ pub struct Calc<'a> {
     /// 当前活跃 LAMBDA 调用栈槽位计数（与 Excel 1024 槽上限对齐，防自调用爆栈）
     lambda_slots: usize,
     active_names: FxHashSet<(usize, deps::CellKey, usize)>,
-    named_calls: Vec<(usize, deps::CellKey, usize, Vec<FValue>)>,
+    named_calls: Vec<(
+        usize,
+        deps::CellKey,
+        usize,
+        Vec<FValue>,
+        Vec<bool>,
+        Vec<ReturnedRef>,
+    )>,
     scheduling: bool,
     requested: Option<deps::CellKey>,
     range_remainder: Option<RangeRemainder>,
@@ -5331,38 +5338,63 @@ impl<'a> Calc<'a> {
             .unwrap_or(FValue::Error(ErrKind::Name))
     }
 
-    fn call_named_lambda_omitted(
+    fn named_call_index(&self, name: &FuncName, si: usize) -> Option<usize> {
+        if name.id() != FuncId::Other || self.wb.names.is_empty()
+            || functions::listed_builtin(name.as_str())
+            || self.env_stack.iter().rev().any(|frame| frame.contains_key(name.as_str()))
+        {
+            return None;
+        }
+        self.defined_name_index(name.as_str(), si, false)
+    }
+
+    fn call_named_lambda_nodes(
         &mut self,
-        name: &str,
+        index: usize,
         si: usize,
-        scoped: bool,
-        args: &[Arg],
-        omitted: &[bool],
+        nodes: &[Node],
+        caller_si: usize,
+        reference: Option<&mut ReturnedRef>,
     ) -> FValue {
-        let Some(index) = self.defined_name_index(name, si, scoped) else {
-            return FValue::Error(ErrKind::Name);
-        };
-        let values: Vec<_> = args.iter().map(|arg| match arg {
-            Arg::Val(v) => v.clone(),
-            Arg::Range { rows: 1, cols: 1, .. } => arg.first(),
-            Arg::Range { rows, cols, values } => FValue::Array(std::sync::Arc::new(
-                value::Array::from_shared(*rows, *cols, values.clone()),
-            )),
-        }).collect();
+        // Bind eagerly in the caller's scope, before clearing its LET/LAMBDA environment.
+        let (values, omitted, refs) = self.lambda_arguments(nodes, caller_si);
+        if self.requested.is_some() {
+            return FValue::Error(ErrKind::Ref);
+        }
         let cell = (self.cur_sheet, self.cur.0, self.cur.1);
         let frame_slots = |arity: usize| arity + 2;
-        let slots = self.named_calls.iter().map(|(_, _, _, args)| frame_slots(args.len())).sum::<usize>();
-        if slots + frame_slots(values.len()) > 1024 || self.named_calls.iter().any(|(i, at, sheet, v)|
-            (*i, *at, *sheet) == (index, cell, si) && v == &values) {
+        let slots = self
+            .named_calls
+            .iter()
+            .map(|(_, _, _, args, ..)| frame_slots(args.len()))
+            .sum::<usize>();
+        if slots + frame_slots(values.len()) > 1024
+            || self
+                .named_calls
+                .iter()
+                .any(|(i, at, sheet, v, missing, origins)| {
+                    (*i, *at, *sheet) == (index, cell, si)
+                        && v == &values
+                        && missing == &omitted
+                        && origins == &refs
+                })
+        {
             return FValue::Error(ErrKind::Num);
         }
-        self.named_calls.push((index, cell, si, values.clone()));
+        self.named_calls.push((
+            index,
+            cell,
+            si,
+            values.clone(),
+            omitted.clone(),
+            refs.clone(),
+        ));
         let caller = std::mem::take(&mut self.env_stack);
         let caller_extra = std::mem::take(&mut self.env_extra);
         let result = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
             match self.eval_definition(index, si, None) {
                 FValue::Lambda(lambda) => {
-                    self.apply_lambda_val_extra(&lambda, values, omitted, &[], si, None)
+                    self.apply_lambda_val_extra(&lambda, values, &omitted, &refs, si, reference)
                 }
                 FValue::Error(e) => FValue::Error(e),
                 _ => FValue::Error(ErrKind::Value),
@@ -8266,10 +8298,10 @@ impl<'a> Calc<'a> {
             FuncId::InternalCall if !nodes.is_empty() => {
                 if let Node::ScopedName { book: None, sheet: Some(sheet), name: scoped_name } = &nodes[0] {
                     let Ok(target) = self.sheet_index(Some(sheet), si) else { return FValue::Error(ErrKind::Ref); };
-                    let omitted: Vec<bool> = nodes[1..].iter().map(|n| matches!(n, Node::Empty)).collect();
-                    let args = self.function_args(FuncId::Other, &nodes[1..], si);
-                    if self.requested.is_some() { return FValue::Error(ErrKind::Ref); }
-                    return self.call_named_lambda_omitted(scoped_name, target, true, &args, &omitted);
+                    let Some(index) = self.defined_name_index(scoped_name, target, true) else {
+                        return FValue::Error(ErrKind::Name);
+                    };
+                    return self.call_named_lambda_nodes(index, target, &nodes[1..], si, reference);
                 }
                 let target = self.eval_node(&nodes[0], si);
                 match target {
@@ -8365,7 +8397,23 @@ impl<'a> Calc<'a> {
                         FValue::Text(_) => FValue::Text(crate::model::CellText::from_interned("l")),
                         _ => FValue::Text(crate::model::CellText::from_interned("v")),
                     },
-                    "width" => FValue::number(8.0),
+                    "width" => {
+                        let sheet = &self.wb.sheets[idx];
+                        let width = if sheet.hidden_cols.contains(&c) {
+                            0.0
+                        } else {
+                            // The OOXML width corresponds to the stored pixel span excluding
+                            // CELLAN's 5 px padding. With the standard 8 px digit, Excel
+                            // distributes its own padding proportionally below one character.
+                            let pixels = (f64::from(sheet.cols.size(c)) - 5.0).round().max(0.0);
+                            if pixels < 13.0 {
+                                (pixels / 13.0).round()
+                            } else {
+                                ((pixels - 5.0) / 8.0).round()
+                            }
+                        };
+                        FValue::number(width)
+                    }
                     "prefix" => FValue::Text(crate::model::CellText::default()),
                     "format" => {
                         let fmt = &self.wb.styles.get(self.wb.sheets[idx].style_of(r, c)).format;
@@ -9739,6 +9787,13 @@ impl<'a> Calc<'a> {
                 }
                 self.call_generic_id(id, name.as_str(), nodes, si)
             }
+            FuncId::Other => {
+                if let Some(index) = self.named_call_index(name, si) {
+                    self.call_named_lambda_nodes(index, si, nodes, si, reference)
+                } else {
+                    self.eval_func_generic(name, nodes, si)
+                }
+            }
             _ => self.eval_func_generic(name, nodes, si),
         }
     }
@@ -10154,9 +10209,7 @@ impl<'a> Calc<'a> {
                 if bound.is_some() {
                     FValue::Error(ErrKind::Value)
                 } else {
-                    let omitted: Vec<bool> =
-                        nodes.iter().map(|n| matches!(n, Node::Empty)).collect();
-                    self.call_named_lambda_omitted(name.as_str(), si, false, &args, &omitted)
+                    FValue::Error(ErrKind::Name)
                 }
             })
         };
@@ -21409,10 +21462,11 @@ impl<'a> Calc<'a> {
         self.apply_lambda_val_extra(lam, vals, &[], &[], si, None)
     }
 
-    fn call_lambda_nodes(&mut self, lam: &value::LambdaVal, nodes: &[Node], si: usize, reference: Option<&mut ReturnedRef>) -> FValue {
-        if !(lam.required..=lam.params.len()).contains(&nodes.len()) {
-            return FValue::Error(ErrKind::Value);
-        }
+    fn lambda_arguments(
+        &mut self,
+        nodes: &[Node],
+        si: usize,
+    ) -> (Vec<FValue>, Vec<bool>, Vec<ReturnedRef>) {
         let mut vals = Vec::with_capacity(nodes.len());
         let mut omitted = Vec::with_capacity(nodes.len());
         let mut refs = Vec::with_capacity(nodes.len());
@@ -21424,6 +21478,20 @@ impl<'a> Calc<'a> {
             omitted.push(empty);
             refs.push(origin);
         }
+        (vals, omitted, refs)
+    }
+
+    fn call_lambda_nodes(
+        &mut self,
+        lam: &value::LambdaVal,
+        nodes: &[Node],
+        si: usize,
+        reference: Option<&mut ReturnedRef>,
+    ) -> FValue {
+        if !(lam.required..=lam.params.len()).contains(&nodes.len()) {
+            return FValue::Error(ErrKind::Value);
+        }
+        let (vals, omitted, refs) = self.lambda_arguments(nodes, si);
         self.apply_lambda_val_extra(lam, vals, &omitted, &refs, si, reference)
     }
 
@@ -21981,10 +22049,11 @@ impl<'a> Calc<'a> {
     ) -> Result<(usize, i64, i64, i64, i64), ErrKind> {
         match node {
             Node::Implicit(arg) => self.implicit_reference(arg, si),
-            // Resolve a local callback before dispatching any built-in of
+            // Resolve a lambda callback before dispatching any built-in of
             // the same name. Only the selected return expression can supply
             // the reference, never the first argument of a shadowed INDEX.
-            Node::Func(f, _) if self.local_lambda(f).is_some() => {
+            Node::Func(f, _) if self.local_lambda(f).is_some()
+                || f.id() == FuncId::InternalCall || self.named_call_index(f, si).is_some() => {
                 let mut origin = ReturnedRef::Value;
                 self.eval_return_node(node, si, Some(&mut origin));
                 origin.rect().ok_or(ErrKind::Ref)
@@ -32878,3 +32947,9 @@ mod projection_tests {
 
 #[cfg(test)]
 mod m5p2b_calc;
+
+#[cfg(test)]
+mod m5p2d_named;
+
+#[cfg(test)]
+mod m5p2d_width;
