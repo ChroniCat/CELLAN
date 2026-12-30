@@ -1145,8 +1145,6 @@ impl SheetApp {
         } else {
             raw_wire
         };
-        self.ai.last_quick_action_wire =
-            has_override.then(|| (display_prompt.clone(), wire_prompt.clone()));
         self.start_ai_runtime_prompt(
             display_prompt,
             wire_prompt,
@@ -1347,7 +1345,6 @@ impl SheetApp {
         }
         match job.purpose {
             Purpose::Send(include) => {
-                self.ai.last_quick_action_wire = None;
                 self.start_ai_runtime_prompt(display, ingested.wire_prompt, false, include);
             }
             Purpose::Steer => self.steer_prepared(display, ingested),
@@ -15014,3 +15011,7 @@ mod m5p2a_r;
 #[cfg(test)]
 #[path = "m5p2c_m_turn.rs"]
 mod m5p2c_m;
+
+#[cfg(test)]
+#[path = "m5p2c_m_retry_ui.rs"]
+mod m5p2c_m_retry_ui;
