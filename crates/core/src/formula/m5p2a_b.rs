@@ -115,3 +115,44 @@ fn m5p2a_143_tiny_quantiles_keep_relative_accuracy() {
     }
     close("=BETA.INV(0.5,1,1)", 0.5, 1e-13);
 }
+
+#[test]
+fn m5p2a_88_matrix_pivots_are_compared_on_their_own_scale() {
+    for (matrix, det, r, c) in [("{1E8,0;0,1E-8}", 1., 2, 2), ("{0,1E8;1E-8,0}", -1., 1, 2)] {
+        close(&format!("=MDETERM({matrix})"), det, 1e-14);
+        close(&format!("=INDEX(MINVERSE({matrix}),{r},{c})"), 1e8, 1e-6);
+    }
+    close("=MDETERM({1e-15,0;0,1e-15})", 1e-30, 1e-44);
+    close("=MDETERM({1,2;2,4})", 0., 0.);
+    assert_eq!(eval("=MINVERSE({1,2;2,4})"), FValue::Error(ErrKind::Num));
+}
+
+#[test]
+fn m5p2a_104_regression_on_serial_dates_is_translation_invariant() {
+    for origin in [45000, 0] {
+        let xs = format!("{{{origin};{};{}}}", origin + 1, origin + 2);
+        close(&format!("=TREND({{1;2;3}},{xs},{})", origin + 3), 4., 1e-8);
+        close(&format!("=INDEX(LINEST({{1;2;3}},{xs}),1,1)"), 1., 1e-10);
+        close(
+            &format!("=INDEX(LINEST({{1;2;3}},{xs}),1,2)"),
+            1. - origin as f64,
+            1e-7,
+        );
+        close(&format!("=INDEX(LOGEST({{2;4;8}},{xs}),1,1)"), 2., 1e-10);
+        close(
+            &format!("=GROWTH({{2;4;8}},{xs},{})", origin + 3),
+            16.,
+            1e-7,
+        );
+    }
+    close(
+        "=TREND({1;4;3;6},{45000,0;45001,1;45002,0;45003,1},{45004,1})",
+        7.,
+        1e-8,
+    );
+    close("=TREND({2;4;6},{1;2;3},4,FALSE)", 8., 1e-10);
+    assert!(matches!(
+        eval("=LINEST({1;2;3},{1;1;1})"),
+        FValue::Error(ErrKind::Num)
+    ));
+}
