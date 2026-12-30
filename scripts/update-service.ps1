@@ -139,7 +139,7 @@ function Assert-CellanUpdateUrl([string]$Url) {
     $uri = $null
     if (!$Url.StartsWith('http://', [StringComparison]::Ordinal) -or
         $Url -match '[\s\\?#]' -or ![Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
-        !$uri.Host -or $uri.Port -lt 1 -or $uri.UserInfo) {
+        $Url -match '^http://[^/]*:(?:/|$)' -or !$uri.Host -or $uri.Port -lt 1 -or $uri.UserInfo) {
         throw 'The CELLAN update client supports an HTTP base URL only. Supply http://host:port or an HTTP base path.'
     }
 }
