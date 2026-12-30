@@ -2945,3 +2945,6 @@ mod m5p2b_s_view;
 mod m5p2b_s_work;
 #[cfg(test)]
 mod m5p2b_jobs_core;
+
+#[cfg(test)]
+mod m5p2d_sync;

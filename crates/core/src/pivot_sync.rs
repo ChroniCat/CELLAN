@@ -30,7 +30,7 @@ use crate::model::{Cell, CellRef, Sheet, Workbook};
 use crate::notes::{Note, ThreadedComment};
 use crate::pivot::GroupBy;
 use crate::pivot_engine::{
-    AxisFieldExt, PivotGridMeta, PivotSlicerSpec, PivotTableModel, PivotTableOptions, TopNMode,
+    AxisFieldExt, PivotGridMeta, PivotSlicerSpec, PivotTableModel, PivotTableOptions,
     bump_pivot_id_past, compute_table_with_styles, write_table_styled,
 };
 use crate::pivot_multi::PivotSpec2;
@@ -188,11 +188,7 @@ fn valid_axis_ext(ext: &AxisFieldExt) -> bool {
             .item_captions
             .iter()
             .all(|(k, v)| k.len() <= MAX_PIVOT_TEXT_BYTES && v.len() <= MAX_PIVOT_TEXT_BYTES)
-        && ext.top_n.is_none_or(|t| {
-            t.threshold.is_finite()
-                && t.threshold >= 0.0
-                && (t.mode != TopNMode::Percent || t.threshold <= 100.0)
-        })
+        && ext.top_n.is_none_or(|t| t.mode.valid_threshold(t.threshold))
         && ext.label_filter.as_ref().is_none_or(pred_ok)
         && ext
             .date_filter
@@ -4026,3 +4022,6 @@ fn json_exceeds_limit<T: Serialize>(value: &T, limit: usize) -> bool {
         Err(_) => writer.exceeded,
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

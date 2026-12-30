@@ -1289,7 +1289,28 @@ impl PivotGridMeta {
             .or_else(|| self.col_value_idx.get(rel_c).copied().flatten())
     }
 
+    fn style_override_at<'a>(&self, opts: &'a PivotTableOptions, r: u32, c: u32) -> Option<&'a CellStyle> {
+        let key = self.style_key_at(r, c)?;
+        opts.cell_style_overrides.get(&key).or_else(|| {
+            let tagged = match &key {
+                PivotStyleKey::LabelCell { row_kind, .. } | PivotStyleKey::DataCell { row_kind, .. } => {
+                    row_kind & 0x80 != 0
+                }
+                _ => false,
+            };
+            if !tagged {
+                return None;
+            }
+            let legacy = self.style_key(r, c, false)?;
+            opts.cell_style_overrides.get(&legacy)
+        })
+    }
+
     pub fn style_key_at(&self, r: u32, c: u32) -> Option<PivotStyleKey> {
+        self.style_key(r, c, true)
+    }
+
+    fn style_key(&self, r: u32, c: u32, tag_aggregate: bool) -> Option<PivotStyleKey> {
         if !self.contains(r, c) {
             return None;
         }
@@ -1337,11 +1358,28 @@ impl PivotGridMeta {
             | PivotRowKind::GrandTotal
             | PivotRowKind::GroupHeader(_)
             | PivotRowKind::CalcItem => {
-                let rp = self
+                let mut rp = self
                     .row_paths_by_grid_row
                     .get(rel_r)
                     .and_then(|o| o.clone())
                     .unwrap_or_default();
+                // The high bit is outside existing kind codes (0..=60).
+                // Only the style key is tagged. Member paths used for calculations never change.
+                let mut kind_code = kind_code;
+                if tag_aggregate {
+                    let row = self.row_subtotal_agg.get(rel_r).copied().flatten();
+                    let col = self.col_subtotal_agg.get(rel_c).copied().flatten();
+                    if row.is_some() || col.is_some() {
+                        kind_code |= 0x80;
+                        let tag = |agg: Option<Agg>| match agg {
+                            None => "",
+                            Some(Agg::DistinctCount) => "distinctCount",
+                            Some(Agg::Median) => "median",
+                            Some(a) => a.ooxml_subtotal().unwrap_or("unknown"),
+                        };
+                        rp.push(format!("subtotal:{}:{}", tag(row), tag(col)));
+                    }
+                }
                 if rel_c < self.row_label_cols as usize {
                     Some(PivotStyleKey::LabelCell {
                         row_path: rp,
@@ -3503,15 +3541,24 @@ fn compile_calc_fields_plan(
     }
 }
 
+impl CompiledCalcPlan {
+    fn computable(&self, i: usize) -> bool {
+        let bad = |j: usize| matches!(self.fields[j].1, CompiledCalcField::Invalid(_));
+        i < self.fields.len() && !bad(i) && !self.topo_deps[i].iter().any(|&dep| bad(dep))
+    }
+}
+
+/// Check a proposed edit against the same dependency order used for evaluation.
+pub fn valid_calc_field_edit(fields: &[(String, String)], src_headers: &[String], target: usize) -> bool {
+    compile_calc_fields_plan(fields, src_headers, 0).computable(target)
+}
+
 /// Drop the calculated fields that evaluate to nothing but an error: a formula that cannot be
 /// read, a cycle, and everything that uses such a field. The order of definition does not matter.
 pub(crate) fn keep_computable_calc_fields(fields: &mut Vec<(String, String)>, src_headers: &[String]) {
     let plan = compile_calc_fields_plan(fields, src_headers, 0);
-    let bad = |i: usize| matches!(plan.fields[i].1, CompiledCalcField::Invalid(_));
     let mut index = 0..fields.len();
-    fields.retain(|_| {
-        index.next().is_some_and(|i| !bad(i) && !plan.topo_deps[i].iter().any(|&dep| bad(dep)))
-    });
+    fields.retain(|_| index.next().is_some_and(|i| plan.computable(i)));
 }
 
 fn eval_compiled_calc_field_val(
@@ -4498,7 +4545,9 @@ pub fn source_field_names(sheet: &Sheet, source: (u32, u32, u32, u32)) -> Vec<St
     }).collect()
 }
 
-/// 扫描源表表头与数据列（大表采前 4000 行即可获得精准画像），供侧栏悬停提示与智能推荐使用。
+pub const FIELD_PROFILE_ROWS: u32 = 4_000;
+
+/// 扫描源表表头与有限数据行，供侧栏悬停提示与智能推荐使用。
 pub fn profile_source_fields(
     sheet: &Sheet,
     styles: &StyleTable,
@@ -4511,7 +4560,7 @@ pub fn profile_source_fields(
     } else {
         0
     };
-    let sample_end = r2.min(first.saturating_add(3999));
+    let sample_end = r2.min(first.saturating_add(FIELD_PROFILE_ROWS - 1));
     let n_cols = (c2.saturating_sub(c1) + 1) as usize;
     let field_names = source_field_names(sheet, source);
 
@@ -11437,9 +11486,13 @@ fn try_compute_table_with_preagg(
         check_layout_bytes(cols, header_rows, page_count, rows, has_show_as,
             if need_true_row_totals { total_val_count } else { 0 }, reserved_bytes)
     };
+    let header_width = if opts.show_headers && !spec.cols.is_empty() && opts.report_layout != ReportLayout::Compact {
+        let extra = usize::from(!values_on_rows && total_val_count >= 2 && val_col_pos < spec.cols.len());
+        checked_total(row_label_cols, spec.cols.len() + extra, 1, available_cols).ok_or(SheetBoundary)?
+    } else { 0 };
     let check_shape = |slots: usize, body_rows: usize, reserved_bytes| {
         let slots = slots.checked_add(usize::from(show_col_grand)).ok_or(SheetBoundary)?;
-        let width = checked_total(row_label_cols, slots, slot_width, available_cols).ok_or(SheetBoundary)?.max(1);
+        let width = checked_total(row_label_cols, slots, slot_width, available_cols).ok_or(SheetBoundary)?.max(1).max(header_width);
         let rows = body_rows.checked_add(grand_rows).ok_or(SheetBoundary)?;
         check_grid(width, rows, reserved_bytes)?;
         Ok::<_, PivotCapacityError>((width, rows))
@@ -12022,7 +12075,7 @@ fn try_compute_table_with_preagg(
             }
         }
     }
-    debug_assert_eq!(total_cols, (row_label_cols + col_entries.len()).max(1));
+    debug_assert_eq!(total_cols, (row_label_cols + col_entries.len()).max(1).max(header_width));
 
     let value_captions = model.value_captions(source_sheet);
     let val_caption = |vi: usize| -> String {
@@ -14064,7 +14117,7 @@ fn try_compute_table_with_preagg(
     let mut meta = PivotGridMeta::from_inner(meta);
 
     if opts.merge_labels {
-        meta.label_merges = crate::pivot_row_layout::label_merges(&meta, opts.report_layout);
+        meta.label_merges = crate::pivot_row_layout::label_merges(&meta, opts.report_layout, &grid.rows);
         meta.label_merges.extend(column_merges);
     }
 
@@ -15114,8 +15167,7 @@ pub fn write_table_styled(
     let override_style = |r: u32, c: u32, default_st: u16, styles: &mut StyleTable| -> u16 {
         if opts.preserve_formatting
             && !opts.cell_style_overrides.is_empty()
-            && let Some(key) = computed.meta.style_key_at(r, c)
-            && let Some(override_cs) = opts.cell_style_overrides.get(&key)
+            && let Some(override_cs) = computed.meta.style_override_at(opts, r, c)
         {
             return styles.intern(override_cs.clone());
         }
@@ -15359,8 +15411,7 @@ pub fn write_table_styled(
                 fmt,
             );
             let st_id = if has_overrides
-                && let Some(key) = computed.meta.style_key_at(r, col)
-                && let Some(override_cs) = opts.cell_style_overrides.get(&key)
+                && let Some(override_cs) = computed.meta.style_override_at(opts, r, col)
             {
                 styles.intern(override_cs.clone())
             } else {
@@ -18909,3 +18960,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;
