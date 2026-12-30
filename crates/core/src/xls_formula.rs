@@ -1698,38 +1698,45 @@ pub(crate) fn decode_virtual_path(raw: &str) -> String {
     out
 }
 
-/// The `VirtualPath` (MS-XLS 2.5.277) of a relative, drive or UNC path, or `None` when it has no
-/// such form. [`decode_virtual_path`] returns the same path again.
-pub(crate) fn encode_virtual_path(path: &str) -> Option<String> {
-    let normalized = path.replace('\\', "/");
-    let mut rest = normalized.as_str();
-    if rest.is_empty() || rest.chars().any(char::is_control) {
+/// The `VirtualPath` (MS-XLS 2.5.277) of `file` for a workbook saved in `folder`, or `None` when it
+/// has no such form.
+///
+/// Excel and WPS write a path below the folder as it is, and any other path of the same drive from
+/// the root of that drive. Both read the parent marker `0x04` as the folder itself, so a path that
+/// has to go up must never use it.
+pub(crate) fn encode_virtual_path(file: &std::path::Path, folder: &std::path::Path) -> Option<String> {
+    let parts = |p: &std::path::Path| -> Vec<String> {
+        p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect()
+    };
+    let file = crate::xlinks::normalize_link_path(&folder.join(file));
+    let (at, base) = (parts(&file), parts(folder));
+    let below = at.len() > base.len()
+        && (!base.is_empty() || file.is_relative())
+        && at.iter().zip(&base).all(|(a, b)| crate::path_norm::eq_nfc_case_insensitive(a, b));
+    let mut out = String::from("\u{1}");
+    let text = file.to_string_lossy().replace('\\', "/");
+    let rest = if below {
+        at[base.len()..].join("/")
+    } else if let Some(share) = text.strip_prefix("//") {
+        out.push_str("\u{1}@");
+        share.to_owned()
+    } else if text.as_bytes().first()?.is_ascii_alphabetic() && text.get(1..3) == Some(":/") {
+        if base.first().is_some_and(|b| b.eq_ignore_ascii_case(&text[..2])) {
+            out.push('\u{2}');
+        } else {
+            out.push('\u{1}');
+            out.push_str(&text[..1]);
+        }
+        text[3..].to_owned()
+    } else {
+        out.push('\u{2}');
+        text.strip_prefix('/')?.to_owned()
+    };
+    let bad = |s: &str| s.is_empty() || s == ".." || s.contains(|c: char| c == ':' || c.is_control());
+    if rest.split('/').any(bad) {
         return None;
     }
-    let mut out = String::from("\u{1}");
-    if let Some(share) = rest.strip_prefix("//") {
-        out.push_str("\u{1}@");
-        rest = share;
-    } else if rest.as_bytes()[0].is_ascii_alphabetic() && rest.get(1..3) == Some(":/") {
-        out.push('\u{1}');
-        out.push_str(&rest[..1]);
-        rest = &rest[3..];
-    }
-    let mut segments = rest.split('/').peekable();
-    while let Some(segment) = segments.next() {
-        match segment {
-            "." => {}
-            "" => return None,
-            ".." => out.push('\u{4}'),
-            _ if segment.contains(':') => return None,
-            _ => {
-                out.push_str(segment);
-                if segments.peek().is_some() {
-                    out.push('\u{3}');
-                }
-            }
-        }
-    }
+    out.push_str(&rest.replace('/', "\u{3}"));
     Some(out)
 }
 

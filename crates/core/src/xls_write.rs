@@ -2949,11 +2949,17 @@ pub fn write(path: &Path, wb: &Workbook) -> Result<()> {
             crate::document_sign::SignatureStatus::Unsigned => {}
         }
     }
-    target.write_export(|staged| write_atomic_payload(staged, wb))
+    target.write_export(|staged| write_payload_for(staged, path, wb))
 }
 
 pub(crate) fn write_atomic_payload(path:&Path,wb:&Workbook)->Result<()> {
-    crate::ole_write::write(path, &workbook_stream(wb)?)
+    write_payload_for(path, path, wb)
+}
+
+/// Write to `path` the file that will later stand at `target`. Links depend on its folder.
+pub(crate) fn write_payload_for(path:&Path,target:&Path,wb:&Workbook)->Result<()> {
+    let folder = crate::xlinks::abs_parent_dir(target);
+    crate::ole_write::write(path, &workbook_stream_in(wb, folder.as_deref())?)
         .with_context(|| format!("写 {} 失败", path.display()))
 }
 
@@ -2965,13 +2971,13 @@ pub(crate) fn payload_bytes(wb:&Workbook)->Result<Vec<u8>> {
 
 // A source in another folder keeps that folder as a VirtualPath (MS-XLS 2.5.277).
 // Without it the reopened file looks for a workbook of that name beside itself.
-fn biff_link_names(wb: &Workbook) -> (Vec<crate::xls_formula::BookSheets>, HashMap<String,Option<usize>>) {
-    fn virtual_path(link: &crate::xlinks::ExternalBook) -> Option<String> {
-        let path = crate::xlinks::target_to_path(&link.target, Some(std::path::Path::new("")))?;
-        let path = path.to_str()?;
-        path.contains(['/', '\\']).then(|| crate::xls_formula::encode_virtual_path(path))?
+fn biff_link_names(wb: &Workbook, folder: Option<&Path>) -> (Vec<crate::xls_formula::BookSheets>, HashMap<String,Option<usize>>) {
+    let folder = folder.unwrap_or(Path::new(""));
+    let virtual_path = |link: &crate::xlinks::ExternalBook| -> Option<String> {
+        let path = crate::xlinks::target_to_path(&link.target, Some(Path::new("")))?;
+        path.to_str()?.contains(['/', '\\']).then(|| crate::xls_formula::encode_virtual_path(&path, folder))?
             .filter(|p| p.encode_utf16().count() <= 255)
-    }
+    };
     let mut owners = HashMap::new();
     let books = wb.links.iter().enumerate().map(|(i,link)| {
         let leaf = link.file_name();
@@ -2983,6 +2989,10 @@ fn biff_link_names(wb: &Workbook) -> (Vec<crate::xls_formula::BookSheets>, HashM
 }
 
 fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
+    workbook_stream_in(wb, None)
+}
+
+fn workbook_stream_in(wb:&Workbook,folder:Option<&Path>)->Result<Vec<u8>> {
     let trimmed=crate::xls_layout::within_xls_columns(wb)?;
     let wb=trimmed.as_ref().unwrap_or(wb);
     let cipher=crate::crypto::biff::WriteCipher::for_workbook(wb)?;
@@ -3131,7 +3141,7 @@ fn workbook_stream(wb:&Workbook)->Result<Vec<u8>> {
     let mut externs = crate::xls_formula::Externs::default();
 
     // 外部簿的表清单：跨簿引用要靠它写 SUPBOOK 和表号
-    let (books,book_owners) = biff_link_names(wb);
+    let (books,book_owners) = biff_link_names(wb,folder);
 
     // 定义名称：先把索引排好（1 起），再按各自作用域编译定义
     // （工作表级 Some(i) 绑定第 i 张表为 3D 引用；工作簿级 None 的未限定引用经同表 SUPBOOK 解析）

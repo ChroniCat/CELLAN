@@ -34,3 +34,4 @@ app-bin net::cell_shift::shift_journal_tests::gen15_atomic_link_payload_is_guard
 core-test:core_biff8 m3x164_moving_an_xls_keeps_its_links_on_the_same_workbook
 core-test:core_biff8 m3x164_a_link_path_that_cannot_be_written_stops_the_save_first
 core-test:core_biff8 m3x164_a_rebuilt_xls_keeps_the_folder_of_a_single_source
+core-lib xlinks::tests::m3x164_a_link_without_its_drive_keeps_the_drive_it_was_opened_from

@@ -5384,7 +5384,12 @@ fn strip_verbatim_path_buf(path: &Path) -> PathBuf {
     }
 }
 
-fn abs_parent_dir(wb_path: &Path) -> Option<PathBuf> {
+/// `path` without `.`, `..` and the `\\?\` prefix, without looking at the disk.
+pub(crate) fn normalize_link_path(path: &Path) -> PathBuf {
+    normalize_path_lexical_core(&strip_verbatim_path_buf(path))
+}
+
+pub(crate) fn abs_parent_dir(wb_path: &Path) -> Option<PathBuf> {
     let stripped = strip_verbatim_path_buf(wb_path);
     let abs = if stripped.is_absolute() {
         stripped
@@ -5429,6 +5434,19 @@ fn is_relative_link_target(raw: &str) -> bool {
         return false;
     }
     true
+}
+
+/// `\folder\Book.xls`: complete except for the drive, which is that of the workbook itself.
+/// This is how Excel and WPS record a source of the same drive in an `.xls`.
+pub(crate) fn is_drive_rooted_link_target(raw: &str) -> bool {
+    let t = raw.trim();
+    cfg!(windows) && t.starts_with(['/', '\\']) && !t[1..].starts_with(['/', '\\'])
+}
+
+/// Whether `target` names another file once its workbook moves from `old` to `new`.
+fn link_follows_folder(target: &str, old: &Path, new: &Path) -> bool {
+    let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    is_relative_link_target(target) || is_drive_rooted_link_target(target) && root(old) != root(new)
 }
 
 /// Convert a local or UNC filesystem path into an OOXML-compatible `file:///` (or `file://server/...`)
@@ -5542,7 +5560,7 @@ pub fn needs_rebase_for_paths(links: &[ExternalBook], old_wb_path: &Path, new_wb
     if paths_equal_platform(&old_parent, &new_parent) {
         return false;
     }
-    links.iter().any(|l| is_relative_link_target(&l.target))
+    links.iter().any(|l| link_follows_folder(&l.target, &old_parent, &new_parent))
 }
 
 /// Rebase relative `links[*].target` entries when a workbook is saved to a different directory
@@ -5563,7 +5581,7 @@ pub fn rebase_links_between_paths(
     }
     let mut changed = false;
     for link in links.iter_mut() {
-        if !is_relative_link_target(&link.target) {
+        if !link_follows_folder(&link.target, &old_parent, &new_parent) {
             continue;
         }
         let rel_from_old = target_to_path(&link.target, Some(&old_parent))
@@ -5618,7 +5636,8 @@ pub fn rebase_links_between_paths(
 /// 相对目标存在时以它为准，否则采用文件里记录的绝对地址。
 pub(crate) fn detach_links_from_path(links: &mut [ExternalBook], wb_path: &Path) {
     let Some(parent) = abs_parent_dir(wb_path) else { return };
-    for link in links.iter_mut().filter(|l| is_relative_link_target(&l.target)) {
+    let depends_on_path = |t: &str| is_relative_link_target(t) || is_drive_rooted_link_target(t);
+    for link in links.iter_mut().filter(|l| depends_on_path(&l.target)) {
         let local = target_to_path(&link.target, Some(&parent))
             .map(|p| normalize_path_lexical_core(&strip_verbatim_path_buf(&p)));
         let recorded = link.abs.as_deref().map(str::trim).filter(|a| !a.is_empty());
@@ -8388,6 +8407,31 @@ mod tests {
             assert_eq!(loaded.links[0].target, relative);
             assert_eq!(loaded.links[0].abs.as_deref(), Some(target.as_str()));
         }
+    }
+
+    /// `.xls` files of Excel and WPS leave out the drive of a source on the workbook's own drive.
+    #[cfg(windows)]
+    #[test]
+    fn m3x164_a_link_without_its_drive_keeps_the_drive_it_was_opened_from() {
+        let home = Path::new(r"Q:\books\Total.xls");
+        let link = ExternalBook { target: r"\rates\Rates.xls".into(), ..Default::default() };
+        let source = |link: &ExternalBook, at: &str| resolve_link_target_lexical(link, Some(Path::new(at)));
+        assert_eq!(source(&link, r"Q:\books\Total.xls").unwrap(), Path::new(r"Q:\rates\Rates.xls"));
+
+        let mut same_drive = [link.clone()];
+        assert!(!rebase_links_between_paths(&mut same_drive, home, Path::new(r"Q:\other\Total.xls")));
+        assert_eq!(same_drive[0].target, link.target);
+
+        for away in [r"R:\other\Total.xls", r"\\server\share\Total.xls"] {
+            let mut moved = [link.clone()];
+            assert!(needs_rebase_for_paths(&moved, home, Path::new(away)));
+            assert!(rebase_links_between_paths(&mut moved, home, Path::new(away)));
+            moved[0].abs = None;
+            assert_eq!(source(&moved[0], away).unwrap(), Path::new(r"Q:\rates\Rates.xls"), "{away}");
+        }
+        let mut detached = [link];
+        detach_links_from_path(&mut detached, home);
+        assert_eq!(target_to_path(&detached[0].target, None).unwrap(), Path::new(r"Q:\rates\Rates.xls"));
     }
 
     #[test]

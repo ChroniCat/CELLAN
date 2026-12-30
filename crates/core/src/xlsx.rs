@@ -6894,7 +6894,7 @@ fn save_atomic_model_inner(
                 {
                     crate::xlinks::rebase_links_between_paths(&mut rebuilt.to_mut().links, old, path);
                 }
-                crate::xls_write::write_atomic_payload(&staged, &rebuilt)?;
+                crate::xls_write::write_payload_for(&staged, path, &rebuilt)?;
                 office::simple_biff_receipt(&staged, path, &rebuilt)?
             }
             Err(err)
@@ -6935,7 +6935,7 @@ fn save_atomic_model_inner(
             ..Default::default()
         }
     } else if is_xls {
-        crate::xls_write::write_atomic_payload(&staged,wb)?;
+        crate::xls_write::write_payload_for(&staged,path,wb)?;
         office::simple_biff_receipt(&staged,path,wb)?
     } else {
         write_ooxml_with_cache(

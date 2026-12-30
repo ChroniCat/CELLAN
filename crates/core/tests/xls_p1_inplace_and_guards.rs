@@ -550,6 +550,33 @@ fn linked_package(path: &std::path::Path, target: &str) -> Workbook {
     wb
 }
 
+/// The external `VirtualPath` strings as they are stored in the file.
+fn stored_link_paths(path: &Path) -> Vec<String> {
+    let data = read_cfb_stream(path, "/Workbook");
+    let word = |at: usize| usize::from(u16::from_le_bytes([data[at], data[at + 1]]));
+    let (mut at, mut found) = (0, Vec::new());
+    while word(at) != 0x0A {
+        let body = at + 4;
+        if word(at) == 0x01AE && word(at + 2) > 4 {
+            let (units, text) = (word(body + 2), body + 5);
+            found.push(if data[body + 4] & 1 == 0 {
+                data[text..text + units].iter().map(|b| char::from(*b)).collect()
+            } else {
+                let units: Vec<_> = (0..units).map(|i| word(text + 2 * i) as u16).collect();
+                String::from_utf16(&units).unwrap()
+            });
+        }
+        at = body + word(at + 2);
+    }
+    found
+}
+
+/// What Excel and WPS store for a file of the same drive that is not below the workbook's folder.
+/// They take the parent marker `0x04` for the workbook's own folder.
+fn from_drive_root(file: &Path) -> String {
+    format!("\u{1}\u{2}{}", file.to_str().unwrap()[3..].replace('\\', "\u{3}"))
+}
+
 #[test]
 fn m3x164_moving_an_xls_keeps_its_links_on_the_same_workbook() {
     let dir = tempfile::tempdir().unwrap();
@@ -579,6 +606,7 @@ fn m3x164_moving_an_xls_keeps_its_links_on_the_same_workbook() {
     let moved = xlsx::load(&away).unwrap();
     for wb in [&wb, &moved] {
         assert_eq!(source(wb, &away), one.join("Rates.xls"), "a namesake beside the copy is another file");
+        assert_eq!(stored_link_paths(&away), [from_drive_root(&one.join("Rates.xls"))]);
         assert_eq!(wb.links[0].cache.get(&(0, 0, 0)), Some(&Value::Number(321.0)));
         assert_eq!(wb.sheets[0].get(0, 0).unwrap().formula, formula);
         assert_eq!(wb.sheets[0].value(1, 0), Value::Number(6.0));
@@ -601,6 +629,7 @@ fn m3x164_moving_an_xls_keeps_its_links_on_the_same_workbook() {
         let back_wb = xlsx::load(&back).unwrap();
         assert_eq!(back_wb.links[0].target, "Rates.xls");
         assert_eq!(wb.links[0].target, "Rates.xls");
+        assert_eq!(stored_link_paths(&back), ["\u{1}Rates.xls"]);
         assert_eq!(source(&back_wb, &back), one.join("Rates.xls"));
     }
 }
@@ -628,10 +657,13 @@ fn m3x164_a_link_path_that_cannot_be_written_stops_the_save_first() {
 fn m3x164_a_rebuilt_xls_keeps_the_folder_of_a_single_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Rebuilt.xls");
+    let beside = dir.path().parent().unwrap().join("rates").join("Rates.xls");
+    let rooted = beside.to_str().unwrap()[2..].to_owned();
     for (target, expected) in [
         ("rates/Rates.xls", r"rates\Rates.xls"),
-        ("../rates/Rates.xls", r"..\rates\Rates.xls"),
-        ("file:///D:/rates/Rates.xls", r"D:\rates\Rates.xls"),
+        ("../rates/Rates.xls", rooted.as_str()),
+        (rooted.as_str(), rooted.as_str()),
+        ("file:///Q:/rates/Rates.xls", r"Q:\rates\Rates.xls"),
         ("file://server/share/Rates.xls", r"\\server\share\Rates.xls"),
         ("Rates.xls", "Rates.xls"),
     ] {
@@ -652,6 +684,9 @@ fn m3x164_a_rebuilt_xls_keeps_the_folder_of_a_single_source() {
         let mut back = xlsx::load(&path).unwrap();
         assert_eq!(back.links.len(), 1, "{target}");
         assert_eq!(back.links[0].target, expected);
+        if expected == rooted {
+            assert_eq!(stored_link_paths(&path), [from_drive_root(&beside)]);
+        }
         sheetcore::formula::recalc_all_force(&mut back);
         for row in 0..2 {
             assert_eq!(back.sheets[0].value(row, 0), Value::Number(9.0), "{target}");

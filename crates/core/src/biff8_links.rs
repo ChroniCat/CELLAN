@@ -23,7 +23,12 @@ pub(in crate::xlsx) struct LinkMove {
 /// The paths needed in the folder of `new`, or nothing when every link stays valid as it is.
 /// Fails before anything is written when a path has no BIFF8 form.
 pub(in crate::xlsx) fn link_moves(wb: &Workbook, old: &Path, new: &Path) -> Result<Vec<LinkMove>> {
-    if !crate::xlinks::needs_rebase_for_paths(&wb.links, old, new) {
+    let (Some(home), Some(folder)) =
+        (crate::xlinks::abs_parent_dir(old), crate::xlinks::abs_parent_dir(new))
+    else {
+        return Ok(Vec::new());
+    };
+    if crate::path_norm::eq_nfc_case_insensitive(&home.to_string_lossy(), &folder.to_string_lossy()) {
         return Ok(Vec::new());
     }
     let moves = wb
@@ -36,17 +41,21 @@ pub(in crate::xlsx) fn link_moves(wb: &Workbook, old: &Path, new: &Path) -> Resu
                 ..Default::default()
             }];
             // A DDE or OLE source has no worksheets, and its "path" is not a file.
+            let stays = LinkMove { from: link.target.clone(), to: link.target.clone(), path: None };
+            // A source of the same drive keeps its path, unless it is now below the new folder.
+            let rooted = crate::xlinks::is_drive_rooted_link_target(&link.target);
             if link.sheets.is_empty()
-                || !crate::xlinks::needs_rebase_for_paths(&moved, old, new)
+                || !rooted && !crate::xlinks::needs_rebase_for_paths(&moved, old, new)
             {
-                return Ok(LinkMove { from: link.target.clone(), to: link.target.clone(), path: None });
+                return Ok(stays);
             }
             crate::xlinks::rebase_links_between_paths(&mut moved, old, new);
-            let path = crate::xlinks::target_to_path(&moved[0].target, Some(Path::new("")))
-                .and_then(|p| encode_virtual_path(&p.to_string_lossy()))
+            let path = crate::xlinks::target_to_path(&moved[0].target, Some(&folder))
+                .and_then(|p| encode_virtual_path(&p, &folder))
                 .filter(|p| p.encode_utf16().count() <= MAX_PATH_UNITS)
                 .context(CANNOT_MOVE)?;
-            Ok(LinkMove { from: link.target.clone(), to: decode_virtual_path(&path), path: Some(path) })
+            let to = decode_virtual_path(&path);
+            Ok(if to == stays.from { stays } else { LinkMove { to, path: Some(path), ..stays } })
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(if moves.iter().any(|m| m.path.is_some()) { moves } else { Vec::new() })
