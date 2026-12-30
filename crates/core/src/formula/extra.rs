@@ -463,8 +463,7 @@ fn binom_pmf_safe(k: f64, n: f64, p: f64) -> f64 {
     if p == 1.0 {
         return if k == n { 1.0 } else { 0.0 };
     }
-    let ln_c = dist::gamma_ln(n + 1.0) - dist::gamma_ln(k + 1.0) - dist::gamma_ln(n - k + 1.0);
-    (ln_c + k * p.ln() + (n - k) * (1.0 - p).ln()).exp()
+    dist::binomial_mass(k, n, p)
 }
 
 /// Evaluate the short binomial tails directly. Working in log-odds form keeps
@@ -2707,8 +2706,12 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             } else {
                 (v2 / v1, (b.len() - 1) as f64, (a.len() - 1) as f64)
             };
-            let p = super::dist::f_sf(f, d1, d2);
-            Ok(FValue::number((2.0 * p).min(1.0)))
+            let upper = dist::f_sf(f, d1, d2);
+            let lower = dist::f_cdf(f, d1, d2);
+            if !upper.is_finite() || !lower.is_finite() {
+                return Err(ErrKind::Num);
+            }
+            Ok(FValue::number(2.0 * upper.min(lower)))
         }),
         "CHISQ.TEST" | "CHITEST" => r(|| {
             let a0 = args.first().ok_or(ErrKind::Value)?;

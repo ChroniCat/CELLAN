@@ -1,0 +1,5 @@
+core-lib formula::m5p2a_b::m5p2a_82_binomial_endpoint_agrees_with_range_and_cdf
+core-lib formula::m5p2a_b::m5p2a_91_two_tailed_f_test_is_independent_of_sample_order
+core-lib formula::m5p2a_b::m5p2a_120_large_beta_and_f_tails_are_monotone_and_complementary
+core-lib formula::m5p2a_b::m5p2a_142_gamma_and_chi_square_converge_on_both_sides_of_the_mean
+core-lib formula::m5p2a_b::m5p2a_143_tiny_quantiles_keep_relative_accuracy

@@ -127,25 +127,38 @@ pub fn gamma_ln(x: f64) -> f64 {
     -tmp + (2.5066282746310005 * ser / x).ln()
 }
 
+// x^a exp(-x)/Γ(a). Near the mode, combining the large terms before
+// rounding is essential for both the series and continued fraction.
+fn gamma_weight(a: f64, x: f64) -> f64 {
+    if a >= 8.0 && x >= a * 0.5 {
+        (a / std::f64::consts::TAU).sqrt()
+            * (a * log1pmx((x - a) / a) - factorial_stirling_error(a)).exp()
+    } else {
+        (-x + a * x.ln() - gamma_ln(a)).exp()
+    }
+}
+
 /// 不完全伽马 P(a,x)（级数展开）
 fn gamma_p_series(a: f64, x: f64) -> f64 {
     let mut ap = a;
     let mut sum = 1.0 / a;
     let mut del = sum;
-    for _ in 0..500 {
+    for _ in 0..100_000 {
         ap += 1.0;
         del *= x / ap;
         sum += del;
-        if del.abs() < sum.abs() * 1e-15 {
-            break;
+        // The remaining ratios decrease. Bound the uncomputed tail by a
+        // geometric series, not by the last term alone.
+        if del <= sum * f64::EPSILON * (1.0 - x / (ap + 1.0)) {
+            return sum * gamma_weight(a, x);
         }
     }
-    sum * (-x + a * x.ln() - gamma_ln(a)).exp()
+    f64::NAN
 }
 
 /// 不完全伽马 Q(a,x)（连分式）
 fn gamma_q_cf(a: f64, x: f64) -> f64 {
-    (-x + a * x.ln() - gamma_ln(a)).exp() * gamma_q_fraction(a, x)
+    gamma_weight(a, x) * gamma_q_fraction(a, x)
 }
 
 fn gamma_q_fraction(a: f64, x: f64) -> f64 {
@@ -154,7 +167,7 @@ fn gamma_q_fraction(a: f64, x: f64) -> f64 {
     let mut c = 1.0 / TINY;
     let mut d = 1.0 / b;
     let mut h = d;
-    for i in 1..500 {
+    for i in 1..=100_000 {
         let an = -(i as f64) * (i as f64 - a);
         b += 2.0;
         d = an * d + b;
@@ -169,10 +182,10 @@ fn gamma_q_fraction(a: f64, x: f64) -> f64 {
         let del = d * c;
         h *= del;
         if (del - 1.0).abs() < 1e-15 {
-            break;
+            return h;
         }
     }
-    h
+    f64::NAN
 }
 
 pub fn gamma_p(a: f64, x: f64) -> f64 {
@@ -205,7 +218,7 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
 
 /// 不完全贝塔 I_x(a,b)
 fn betacf(a: f64, b: f64, x: f64) -> f64 {
-    const MAXIT: usize = 300;
+    const MAXIT: usize = 10_000;
     const EPS: f64 = 1e-15;
     const FPMIN: f64 = 1e-300;
     let qab = a + b;
@@ -245,10 +258,10 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
         let del = d * c;
         h *= del;
         if (del - 1.0).abs() < EPS {
-            break;
+            return h;
         }
     }
-    h
+    f64::NAN
 }
 
 pub fn ibeta(a: f64, b: f64, x: f64) -> f64 {
@@ -261,7 +274,14 @@ pub fn ibeta(a: f64, b: f64, x: f64) -> f64 {
     if x >= 1.0 {
         return 1.0;
     }
-    let bt = (gamma_ln(a + b) - gamma_ln(a) - gamma_ln(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if a == b && x == 0.5 {
+        return 0.5;
+    }
+    if a >= 8.0 && b >= 8.0 {
+        let delta = (-(a + b)).mul_add(x, a);
+        return scaled_ibeta(a, b, x, 1.0 - x, delta);
+    }
+    let bt = (gamma_ln(a + b) - gamma_ln(a) - gamma_ln(b) + a * x.ln() + b * (-x).ln_1p()).exp();
     if x < (a + 1.0) / (a + b + 2.0) {
         bt * betacf(a, b, x) / a
     } else {
@@ -315,9 +335,11 @@ fn binomial_beta_fraction(a: f64, b: f64, x: f64, y: f64, delta: f64) -> f64 {
         lower = 1.0 / (v + u * lower);
         let step = upper * lower;
         denom *= step;
-        if (step - 1.0).abs() <= 3.0 * f64::EPSILON { break; }
+        if (step - 1.0).abs() <= 3.0 * f64::EPSILON {
+            return 1.0 / denom;
+        }
     }
-    1.0 / denom
+    f64::NAN
 }
 
 /// Binomial CDF for interior k and p. Evaluate the incomplete beta prefactor
@@ -330,14 +352,37 @@ pub(super) fn binomial_beta_cdf(k: f64, n: f64, p: f64) -> f64 {
     let total = n + 1.0;
     let q = 1.0 - p;
     let delta = if p < 0.5 { total.mul_add(p, -b) } else { (-total).mul_add(q, a) };
+    scaled_ibeta(a, b, q, p, delta)
+}
+
+// x^a y^b / B(a,b), for integer shapes or both shapes ≥ 8.
+// Pass both probabilities to avoid losing the smaller one to subtraction.
+fn beta_weight(a: f64, b: f64, x: f64, y: f64, delta: f64) -> f64 {
+    let total = a + b;
     let dev = |shape: f64, probability: f64, u: f64| {
         shape * if u < -0.5 {
             ((total / shape) * probability).ln() - u
         } else { log1pmx(u) }
     };
-    let deviance = dev(a, q, -delta/a) + dev(b, p, delta/b);
+    let deviance = dev(a, x, -delta/a) + dev(b, y, delta/b);
     let correction = factorial_stirling_error(total) - factorial_stirling_error(a) - factorial_stirling_error(b);
-    let scale = (a * (b / total) / std::f64::consts::TAU).sqrt() * (deviance + correction).exp();
+    (a * (b / total) / std::f64::consts::TAU).sqrt() * (deviance + correction).exp()
+}
+
+pub(super) fn binomial_mass(k: f64, n: f64, p: f64) -> f64 {
+    if k == 0.0 {
+        return (n * (-p).ln_1p()).exp();
+    }
+    if k == n {
+        return (n * p.ln()).exp();
+    }
+    let other = n - k;
+    let delta = (-n).mul_add(p, k);
+    beta_weight(k, other, p, 1.0 - p, delta) * (1.0 / k + 1.0 / other)
+}
+
+fn scaled_ibeta(a: f64, b: f64, q: f64, p: f64, delta: f64) -> f64 {
+    let scale = beta_weight(a, b, q, p, delta);
     if scale == 0.0 {
         return if delta >= 0.0 { 0.0 } else { 1.0 };
     }
@@ -376,7 +421,7 @@ pub fn invert_monotone<F: Fn(f64) -> f64>(
     let need_lower = |fa_v: f64| if increasing { fa_v > 0.0 } else { fa_v < 0.0 };
     let need_upper = |fb_v: f64| if increasing { fb_v < 0.0 } else { fb_v > 0.0 };
 
-    if fa * fb > 0.0 {
+    if fa.is_sign_positive() == fb.is_sign_positive() {
         if need_lower(fa) {
             let mut step = (b - a).abs().max(1.0);
             for _ in 0..120 {
@@ -403,7 +448,7 @@ pub fn invert_monotone<F: Fn(f64) -> f64>(
                 fb = fa;
                 a = next_a;
                 fa = f_next;
-                if fa * fb <= 0.0 {
+                if fa.is_sign_positive() != fb.is_sign_positive() {
                     break;
                 }
                 step *= 2.0;
@@ -434,7 +479,7 @@ pub fn invert_monotone<F: Fn(f64) -> f64>(
                 fa = fb;
                 b = next_b;
                 fb = f_next;
-                if fa * fb <= 0.0 {
+                if fa.is_sign_positive() != fb.is_sign_positive() {
                     break;
                 }
                 step *= 2.0;
@@ -442,12 +487,19 @@ pub fn invert_monotone<F: Fn(f64) -> f64>(
         }
     }
 
-    if fa * fb > 0.0 {
+    if fa.is_sign_positive() == fb.is_sign_positive() {
         return f64::NAN;
     }
 
     for _ in 0..200 {
-        let m = 0.5 * (a + b);
+        // Bisect representable positive values first when the root may be
+        // hundreds of binary exponents below the initial upper bound.
+        let m = if a >= 0.0 && b > 2.0 * a {
+            let low = a.abs().to_bits();
+            f64::from_bits(low + (b.to_bits() - low) / 2)
+        } else {
+            0.5 * (a + b)
+        };
         if m == a || m == b {
             return m;
         }
@@ -455,17 +507,17 @@ pub fn invert_monotone<F: Fn(f64) -> f64>(
         if !fm.is_finite() {
             return f64::NAN;
         }
-        if fm == 0.0 || (b - a) <= 1e-14 * m.abs().max(1.0) {
+        if fm == 0.0 || (b - a) <= 1e-14 * m.abs() {
             return m;
         }
-        if fa * fm <= 0.0 {
+        if fa.is_sign_positive() != fm.is_sign_positive() {
             b = m;
         } else {
             a = m;
             fa = fm;
         }
     }
-    0.5 * (a + b)
+    f64::NAN
 }
 
 /// 单调函数求逆（自动推断单调方向，动态外扩上下界）

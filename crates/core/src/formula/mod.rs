@@ -54,6 +54,8 @@ mod performance_tests;
 mod calc_pipeline_tests;
 #[cfg(test)]
 pub(crate) mod m5p1;
+#[cfg(test)]
+mod m5p2a_b;
 pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
