@@ -19,6 +19,7 @@ mod config;
 pub use config::{AiConfig, AiExecutionMode};
 use config::{is_loopback_host,parse_endpoint,ParsedUrl};
 mod confirmation;
+mod approval_ui;
 mod comment_plan;
 use confirmation::ai_sort_key;
 mod markdown;
@@ -4867,12 +4868,13 @@ impl SheetApp {
                                 crate::i18n::pick("需确认", "Confirm"),
                             )
                         };
+                    let short_review = is_python_confirm && body_ui.available_height() < 180.0;
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 10,
                             right: 10,
-                            top: 8,
-                            bottom: 2,
+                            top: if short_review { 0 } else { 8 },
+                            bottom: if short_review { 0 } else { 2 },
                         })
                         .show(&mut body_ui, |ui| {
                             let banner = egui::Frame::NONE
@@ -4882,13 +4884,13 @@ impl SheetApp {
                                 .inner_margin(egui::Margin {
                                     left: 13,
                                     right: 10,
-                                    top: 10,
-                                    bottom: 10,
+                                    top: if short_review { 1 } else { 10 },
+                                    bottom: if short_review { 1 } else { 10 },
                                 })
                                 .corner_radius(f32::from(crate::tokens::surface::CARD_R))
                                 .show(ui, |ui| {
                                     ui.set_width((ui.available_width() - 2.0).max(80.0));
-                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.spacing_mut().item_spacing.y = if short_review { 2.0 } else { 6.0 };
 
                                     // 固定顶栏：语义图标 + 标题 + 风险级别胶囊
                                     let (tr, _) = ui.allocate_exact_size(
@@ -4963,7 +4965,36 @@ impl SheetApp {
 
                                     let preview_cap_h =
                                         (body_rect.height() * 0.34).clamp(88.0, 220.0);
-                                    if is_mcp_confirm {
+                                    let allow_quick_auto =
+                                        self.pending_confirmation_allows_auto() && !is_high_risk;
+                                    if is_python_confirm {
+                                        // Leave one divider, two layout gaps and a row of actions.
+                                        // On short screens there may be less than 100 pt below the header.
+                                        let footer = 1.0 + 2.0 * ui.spacing().item_spacing.y
+                                            + crate::tokens::dialog::ACTION_MIN[1];
+                                        let limit = (ui.available_height() - footer).clamp(16.0, 440.0);
+                                        let request = self.ai.pending_approval.as_ref().map(|r| (r.turn_id, r.approval_id));
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("ai_python_review", self.doc_uid, request))
+                                            .auto_shrink([false, true])
+                                            .min_scrolled_height(0.0)
+                                            .max_height(limit)
+                                            .show(ui, |ui| {
+                                                let out = self.effective_ai_output_dir();
+                                                self.ai.python_review(
+                                                    ui, &label, out, self.wb.path.is_some(), accent_fg, is_high_risk,
+                                                );
+                                                if let Some(req) = self.ai.pending_approval.as_ref() {
+                                                    approval_ui::deny_reason(ui, &mut self.ai.deny_reason_draft);
+                                                    if let Some(choice) = approval_ui::session_button(ui, req) {
+                                                        runtime_approval_decision = Some(choice);
+                                                    }
+                                                }
+                                                if allow_quick_auto && approval_ui::auto_button(ui) {
+                                                    next_exec_mode = Some((AiExecutionMode::Auto, false));
+                                                }
+                                            });
+                                    } else if is_mcp_confirm {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(&label)
@@ -5125,171 +5156,7 @@ impl SheetApp {
                                             });
                                     }
 
-                                    let workbook_only = false;
-                                    let eff_out = self.effective_ai_output_dir();
-                                    let wb_has_path = self.wb.path.is_some();
-                                    let is_os_python_confirm = self
-                                        .ai
-                                        .pending_approval
-                                        .as_ref()
-                                        .and_then(|r| r.detail.as_deref())
-                                        .is_some_and(|d| d.contains("本机隔离 Python"))
-                                        || (self.ai.pending_approval.is_none()
-                                            && self.ai.cfg.code_backend
-                                                == crate::ai_runtime::traits::SandboxBackendKind::OsPython);
-                                    if let Some(py) = self.ai.pending_python.as_mut() {
-                                        // 授权目录范围提示（仅展示友好名称，绝不展示宿主机绝对路径）
-                                        let ro_scope = if self.ai.sandbox_mounts.is_empty() {
-                                            "只读附带：无（仅访问当前工作簿）".to_string()
-                                        } else {
-                                            let items: Vec<String> = self
-                                                .ai
-                                                .sandbox_mounts
-                                                .iter()
-                                                .map(|p| folder_display_name(p))
-                                                .collect();
-                                            format!(
-                                                "只读附带：{}（只读，严禁修改原文件）",
-                                                items.join("、")
-                                            )
-                                        };
-                                        let (out_scope, out_highlight) = match &eff_out {
-                                            _ if workbook_only => ("本计划只操作工作簿，不开放导出目录".into(), false),
-                                            Some((dir, true)) => (
-                                                format!(
-                                                    "导出目录：{}（自定义，仅新建文件，严禁覆盖或删除）",
-                                                    folder_display_name(dir)
-                                                ),
-                                                true,
-                                            ),
-                                            Some((_, false)) => (
-                                                if wb_has_path {
-                                                    "导出目录：工作簿同级 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
-                                                        .to_string()
-                                                } else {
-                                                    "导出目录：默认文档 CELLAN_导出（首次导出自动创建，仅新建不覆盖）"
-                                                        .to_string()
-                                                },
-                                                false,
-                                            ),
-                                            None => (
-                                                "导出目录：未就绪（无法向磁盘新建文件）".to_string(),
-                                                false,
-                                            ),
-                                        };
-                                        egui::Frame::NONE
-                                            .fill(pal.card_bg)
-                                            .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                            .corner_radius(f32::from(crate::tokens::surface::PILL_R))
-                                            .inner_margin(egui::Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width((ui.available_width() - 2.0).max(60.0));
-                                                ui.spacing_mut().item_spacing.y = 2.0;
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("ai_python_read_only_scope")
-                                                    .min_scrolled_height(0.0)
-                                                    .max_height(((body_rect.height() - 390.0) * 0.25).clamp(24.0, 104.0))
-                                                    .auto_shrink([false, true])
-                                                    .show(ui, |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(ro_scope)
-                                                                    .size(11.0)
-                                                                    .color(pal.text),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                    });
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(out_scope)
-                                                            .size(11.0)
-                                                            .color(if out_highlight || is_high_risk {
-                                                                accent_fg
-                                                            } else {
-                                                                pal.text_weak
-                                                            }),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                                let isolation_boundary_txt = if is_os_python_confirm
-                                                {
-                                                    "隔离边界：Windows AppContainer 零网络能力沙箱 + Job Object + PEP 578 审计钩子 + 宿主 IPC 边界（仅可访问隔离临时目录，AppContainer 不可用时拒绝以非受限进程运行）；成功后原子写入工作簿并支持一键撤销。"
-                                                } else {
-                                                    "隔离边界：内置 Monty 子进程沙箱（无网络/宿主机直读与环境变量权限，仅通过宿主 IPC 访问工作簿与已授权目录）；成功后原子写入工作簿并支持一键撤销。"
-                                                };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(isolation_boundary_txt)
-                                                            .size(11.0)
-                                                            .color(pal.text_weak),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            });
-
-                                        // 可折叠等宽 Python 脚本源码预览
-                                        let line_count = py.code.lines().count().max(1);
-                                        let (chdr, cresp) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 20.0),
-                                            Sense::click(),
-                                        );
-                                        if cresp.hovered() {
-                                            ui.painter().rect_filled(chdr, 4.0, pal.hover);
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        if py.code_open {
-                                            ui_kit::caret(
-                                                ui,
-                                                egui::pos2(chdr.left() + 6.0, chdr.center().y),
-                                                pal.text_weak,
-                                            );
-                                        } else {
-                                            ui_kit::caret_right(
-                                                ui,
-                                                egui::pos2(chdr.left() + 6.0, chdr.center().y),
-                                                pal.text_weak,
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            egui::pos2(chdr.left() + 16.0, chdr.center().y),
-                                            Align2::LEFT_CENTER,
-                                            format!(
-                                                "Python 脚本源码（{line_count} 行）· {}",
-                                                if py.code_open { "收起" } else { "展开审阅" }
-                                            ),
-                                            FontId::proportional(12.0),
-                                            pal.text,
-                                        );
-                                        if cresp.clicked() {
-                                            py.code_open = !py.code_open;
-                                        }
-                                        if py.code_open {
-                                            egui::Frame::NONE
-                                                .fill(pal.grid_bg)
-                                                .stroke(Stroke::new(1.0_f32, pal.card_border))
-                                                .corner_radius(6.0)
-                                                .inner_margin(egui::Margin::symmetric(8, 6))
-                                                .show(ui, |ui| {
-                                                    ui.set_width((ui.available_width() - 2.0).max(60.0));
-                                                    egui::ScrollArea::both()
-                                                        .id_salt("ai_python_code_preview")
-                                                        .min_scrolled_height(0.0)
-                                                        .max_height((body_rect.height() - 416.0).clamp(32.0, 180.0))
-                                                        .auto_shrink([false, true])
-                                                        .show(ui, |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&py.code)
-                                                                        .font(FontId::monospace(12.0))
-                                                                        .color(pal.text),
-                                                                )
-                                                                .selectable(true),
-                                                            );
-                                                        });
-                                                });
-                                        }
-                                    } else if self.ai.pending_preview.is_some() {
+                                    if !is_python_confirm && self.ai.pending_preview.is_some() {
                                         self.ai.draw_approval_pages(ui);
                                         let diff = self.ai.pending_preview.as_ref().expect("active preview");
                                         ui.label(
@@ -5396,18 +5263,10 @@ impl SheetApp {
                                         Sense::hover(),
                                     );
                                     ui.painter().rect_filled(cdiv, 0.0, card_border);
-                                    let allow_quick_auto =
-                                        self.pending_confirmation_allows_auto() && !is_high_risk;
                                     if let Some(req) = self.ai.pending_approval.as_ref() {
-                                        ui_kit::compact_text_input(
-                                            ui,
-                                            Some(egui::Id::new("ai_deny_reason_input")),
-                                            &mut self.ai.deny_reason_draft,
-                                            crate::i18n::pick(
-                                                "可选：填写拒绝原因（AI 将据此调整方案继续）…",
-                                                "Optional deny reason (AI will adapt and continue)…",
-                                            ),
-                                        );
+                                        if !is_python_confirm {
+                                            approval_ui::deny_reason(ui, &mut self.ai.deny_reason_draft);
+                                        }
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                             if ui_kit::primary_button(
@@ -5420,25 +5279,10 @@ impl SheetApp {
                                                     crate::ai_runtime::protocol::ApprovalDecision::Approve,
                                                 );
                                             }
-                                            if let Some(rule) = req.suggested_session_rule.clone()
-                                                && ui_kit::secondary_button(
-                                                    ui,
-                                                    crate::i18n::pick(
-                                                        "本会话记住同类",
-                                                        "Remember for Session",
-                                                    ),
-                                                )
-                                                .on_hover_text(crate::i18n::pick(
-                                                    "批准本次并在本会话内自动允许同类安全操作",
-                                                    "Approve and auto-allow similar actions in this session",
-                                                ))
-                                                .clicked()
+                                            if !is_python_confirm
+                                                && let Some(choice) = approval_ui::session_button(ui, req)
                                             {
-                                                runtime_approval_decision = Some(
-                                                    crate::ai_runtime::protocol::ApprovalDecision::ApproveForSession {
-                                                        rule,
-                                                    },
-                                                );
+                                                runtime_approval_decision = Some(choice);
                                             }
                                             if !is_python_confirm
                                                 && self
@@ -5520,24 +5364,8 @@ impl SheetApp {
                                             }
                                         });
                                     }
-                                    if allow_quick_auto {
-                                        ui.horizontal(|ui| {
-                                            if ui_kit::secondary_button(
-                                                ui,
-                                                crate::i18n::pick(
-                                                    "本次会话切至自动继续",
-                                                    "Switch to Auto for Session",
-                                                ),
-                                            )
-                                            .on_hover_text(crate::i18n::pick(
-                                                "仅在本次会话切换为自动模式并立即执行常规表内操作（不改写已保存配置；高风险操作与批量覆盖 ≥50 格仍会确认，均支持一键撤销）",
-                                                "Switch to Auto mode for this session and run standard edits (saved config unchanged; high-risk edits and ≥50-cell overwrites still ask, all undoable)",
-                                            ))
-                                            .clicked()
-                                            {
-                                                next_exec_mode = Some((AiExecutionMode::Auto, false));
-                                            }
-                                        });
+                                    if !is_python_confirm && allow_quick_auto && approval_ui::auto_button(ui) {
+                                        next_exec_mode = Some((AiExecutionMode::Auto, false));
                                     }
                                 });
                             let r = banner.response.rect;
@@ -5550,6 +5378,11 @@ impl SheetApp {
                                 accent_fg,
                             );
                         });
+                    // A bottom panel with no room can overlap the review. The
+                    // draft is untouched and returns as soon as there is space.
+                    if is_python_confirm && body_ui.available_height() < 110.0 {
+                        return;
+                    }
                 }
 
                 // 3. 底部悬浮输入卡片（白底轻阴影悬浮于微灰画布之上，与对话卡片形成统一层叠语言）
@@ -13480,3 +13313,6 @@ mod m5p2c_n919;
 
 #[cfg(test)]
 mod m5p2c_n957;
+
+#[cfg(test)]
+mod m5p2c_n957_frame;

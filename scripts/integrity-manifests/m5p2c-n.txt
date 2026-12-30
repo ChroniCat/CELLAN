@@ -2,6 +2,7 @@ app-bin action_feedback::m5p2c_n1183::m5p2c_1183_formula_bar_and_grid_replace_se
 app-bin action_feedback::m5p2c_n1214::m5p2c_1214_status_and_ribbon_keep_viewport_on_current_cell
 app-bin ai_agent::m5p2c_n919::m5p2c_919_ask_selection_appends_to_unsent_draft_without_sending
 app-bin ai_agent::m5p2c_n957::m5p2c_957_approval_controls_survive_long_attachment_lists
+app-bin ai_agent::m5p2c_n957_frame::m5p2c_957_full_frame_can_inspect_and_answer_the_right_approval
 app-bin app_dialogs::data::m5p2c_n1173::m5p2c_1173_dedup_long_headers_keep_both_columns_and_actions_visible
 app-bin app_dialogs::formulas::m5p2c_n1219::m5p2c_1219_link_commands_visible_with_thirty_sheet_names
 app-bin ctx_menu_ops::m5p2c_n590::m5p2c_590_locked_filter_parent_follows_permitted_children
