@@ -618,7 +618,7 @@ impl Workbook {
                 if sheet != 0 {
                     return Err("无效的外部数据源同步请求");
                 }
-                if self.sources != *before {
+                if self.sources != crate::cell_shift_patch::merge_overlay_full_sources(&self.sources, before, false) {
                     return Err("外部数据源已被其他成员修改，已恢复最新状态");
                 }
                 let before_map: HashMap<&str, &ExternalSource> =
@@ -1374,14 +1374,19 @@ impl Workbook {
                 self.links_removed = *removed_after;
                 (true, !self.calc_manual)
             }
-            SheetMetaKind::ExternalSources { after, .. } => {
-                if sheet != 0 {
-                    return (false, false);
+            SheetMetaKind::ExternalSources { before, after } => {
+                if sheet != 0 { return (false, false); }
+                let mut merged = crate::cell_shift_patch::merge_overlay_full_sources(&self.sources, after, false);
+                let prior = before.iter().map(|s| (s.name.as_str(), s)).collect::<HashMap<_, _>>();
+                let local = self.sources.iter().map(|s| (s.name.as_str(), s)).collect::<HashMap<_, _>>();
+                for (out, remote) in merged.iter_mut().zip(after) {
+                    if let Some(base) = prior.get(remote.name.as_str())
+                        && local.get(remote.name.as_str()) == Some(base) && *base != remote {
+                        *out = remote.clone();
+                    }
                 }
-                if self.sources == *after {
-                    return (false, false);
-                }
-                self.sources.clone_from(after);
+                if self.sources == merged { return (false, false); }
+                self.sources = merged;
                 (true, false)
             }
             SheetMetaKind::LegacyArrays { after, .. } => {
@@ -2667,3 +2672,6 @@ mod tests {
         assert_eq!(wb.sheet(0).value(2, 1), Value::Number(60.0));
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

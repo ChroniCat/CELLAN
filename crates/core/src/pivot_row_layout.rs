@@ -245,6 +245,7 @@ fn visit_axis(
 pub(super) fn label_merges(
     meta: &crate::pivot_engine::PivotGridMeta,
     layout: ReportLayout,
+    rows: &[Vec<crate::Value>],
 ) -> Vec<(u32, u32, u32, u32)> {
     if layout == ReportLayout::Compact {
         return Vec::new();
@@ -265,6 +266,8 @@ pub(super) fn label_merges(
                         (p.len() + usize::from(has_row_val)) > depth + 1
                             && p.len() > depth
                             && meta.row_kinds[r] != PivotRowKind::Blank
+                            && !matches!(meta.row_kinds[r], PivotRowKind::Subtotal(d) if d <= depth)
+                            && meta.row_kinds[r] != PivotRowKind::GrandTotal
                     })
                     .map(|p| &p[..=depth]);
                 if prefix != active {
@@ -283,9 +286,21 @@ pub(super) fn label_merges(
             PivotRowKind::GrandTotal => 0,
             _ => continue,
         };
-        if depth + 1 < labels {
-            merges.push((r as u32, depth, r as u32, labels - 1));
+        // Some layouts put the measure in its own column, others combine it
+        // with the subtotal caption. Never merge across a populated label.
+        let first_body = meta.row_kinds.len().saturating_sub(rows.len());
+        let Some(line) = r.checked_sub(first_body).and_then(|i| rows.get(i)) else {
+            continue;
+        };
+        let end = (depth + 1..labels).find(|&c| {
+            !matches!(line.get(c as usize), None | Some(crate::Value::Empty))
+        }).unwrap_or(labels);
+        if depth + 1 < end {
+            merges.push((r as u32, depth, r as u32, end - 1));
         }
     }
     merges
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

@@ -441,6 +441,7 @@ impl SheetApp {
     /// as Host & Guest `peer` clocks).
     fn sync_host_recomputed_pivot_cells(
         &mut self,
+        seq: u64,
         touched_cells: &[(usize, u32, u32)],
         stamped_ops: Vec<sheetcore::sync::Op>,
     ) {
@@ -459,7 +460,7 @@ impl SheetApp {
         }
         // Never capture `CellShiftOverlay` synchronously on UI thread (avoids ZIP/Base64 stall);
         // `sync_host_pivot_recompute_cells` bumps `overlay_rev` and invalidates the overlay cache.
-        net.sync_host_pivot_recompute_cells(stamped_ops, styles, None);
+        net.sync_host_pivot_recompute_cells(seq, stamped_ops, styles, None);
     }
 
     /// Run one local undo/redo step through the unified `structural_ops::apply_undo` host
@@ -694,7 +695,10 @@ impl SheetApp {
                     &self.wb.sheets[si], &self.wb.styles, self.wb.date_system,
                 );
                 p.last_meta.source_formats = Some(formats);
-                self.pivot_ui.last_auto_check_rev.insert(p.id, (rev, formats));
+                let stamp = crate::pivot_ui::AutoRefreshStamp::capture(
+                    rev, formats, self.wb.sheets.get(p.target_sheet),
+                );
+                self.pivot_ui.last_auto_check_rev.insert(p.id, stamp);
             }
         }
     }
@@ -836,7 +840,7 @@ impl SheetApp {
                             &patch_arc,
                             &touched,
                         );
-                        self.sync_host_recomputed_pivot_cells(&touched, stamped_ops);
+                        self.sync_host_recomputed_pivot_cells(seq, &touched, stamped_ops);
                     }
                     if changes_sheets {
                         self.doc.collab.shift_intro.applied_seq =
@@ -1461,12 +1465,12 @@ impl SheetApp {
             let stamped_ops =
                 self.stamp_pivot_recompute_peer_ops(site, first_ts, &patch, &touched);
             if self.net.as_ref().is_some_and(|n| n.hosting) {
-                self.sync_host_recomputed_pivot_cells(&touched, stamped_ops);
+                self.sync_host_recomputed_pivot_cells(seq, &touched, stamped_ops);
             }
         } else if self.net.as_ref().is_some_and(|n| n.hosting)
             && let Some(net) = &self.net
         {
-            net.sync_host_pivot_recompute_cells(Vec::new(), Vec::new(), None);
+            net.sync_host_pivot_recompute_cells(seq, Vec::new(), Vec::new(), None);
         }
 
         // Prevent auto-refresh ping-pong across peers!

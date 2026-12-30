@@ -1503,3 +1503,6 @@ mod m3x_h_ledger {
         assert!(omitted[0].summary.contains("31"));
     }
 }
+
+#[cfg(test)]
+mod m5p2d_sync;

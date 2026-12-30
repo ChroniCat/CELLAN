@@ -3066,3 +3066,6 @@ mod m5p1_edit_pivot_rooms_tests;
 
 #[cfg(test)]
 mod m5p2d_qa_sheet;
+
+#[cfg(test)]
+mod m5p2d_sync;

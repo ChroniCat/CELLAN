@@ -6724,6 +6724,41 @@ fn same_vol_async_max_bytes() -> u64 {
     ASYNC_MAX_BYTES
 }
 
+type BlockedSpill = (usize, (crate::CellRef, u32, u32));
+
+fn blocked_spills_for_save(wb: &Workbook) -> Vec<BlockedSpill> {
+    wb.sheets
+        .iter()
+        .enumerate()
+        .flat_map(|(si, sheet)| {
+            sheet
+                .blocked_spills_for_save()
+                .into_iter()
+                .map(move |spill| (si, spill))
+        })
+        .collect()
+}
+
+fn finish_spills_for_save(snapshot: &mut Workbook, blocked: Vec<BlockedSpill>) {
+    if snapshot.calc_manual {
+        for (si, (anchor, bottom, right)) in blocked {
+            snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
+        }
+    } else {
+        crate::formula::recalc_all_force(snapshot);
+    }
+}
+
+/// Retire obsolete spill tails in the private manual-mode snapshot before computing audit deltas.
+pub fn prepare_manual_spills_for_save(snapshot: &mut Workbook) {
+    if snapshot.calc_manual {
+        let blocked = blocked_spills_for_save(snapshot);
+        if !blocked.is_empty() {
+            finish_spills_for_save(snapshot, blocked);
+        }
+    }
+}
+
 fn save_atomic_model(target: &SaveTarget, wb: &mut Cow<'_, Workbook>) -> Result<SaveReceipt> {
     save_atomic_model_inner(target, wb, true, true)
 }
@@ -6744,18 +6779,9 @@ fn save_atomic_model_inner(
     } else {
         target
     };
-    let blocked: Vec<_> = wb.sheets.iter().enumerate().flat_map(|(si, sheet)| {
-        sheet.blocked_spills_for_save().into_iter().map(move |spill| (si, spill))
-    }).collect();
+    let blocked = blocked_spills_for_save(wb);
     if !blocked.is_empty() {
-        let snapshot = wb.to_mut();
-        if snapshot.calc_manual {
-            for (si, (anchor, bottom, right)) in blocked {
-                snapshot.sheets[si].retire_spill_for_save(anchor, bottom, right);
-            }
-        } else {
-            crate::formula::recalc_all_force(snapshot);
-        }
+        finish_spills_for_save(wb.to_mut(), blocked);
     }
     let path = target.path();
     let profile = std::env::var_os("SC_SAVE_PROF").is_some().then(std::time::Instant::now);

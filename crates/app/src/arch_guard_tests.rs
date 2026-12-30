@@ -2175,13 +2175,13 @@ const APP_WB_SHEET_MUT_BASELINE: &[(&str, usize)] = &[
     ("crates/app/src/pivot_desktop.rs", 1),
     ("crates/app/src/pivot_ui.rs", 1),
     ("crates/app/src/recalc_sched.rs", 1),
-    ("crates/app/src/small_dialogs/cell_sheet.rs", 6),
+    ("crates/app/src/small_dialogs/cell_sheet.rs", 3),
     ("crates/app/src/small_dialogs/review_security.rs", 2),
     ("crates/app/src/small_dialogs/what_if_formula.rs", 2),
     ("crates/app/src/solver.rs", 2), // 含 1 处 verify(mut wb: Workbook) 独立克隆与 1 处 self.wb
     ("crates/app/src/structural_ops.rs", 3),
     ("crates/app/src/validation.rs", 1),
-    ("crates/app/src/wps_menus.rs", 21),
+    ("crates/app/src/wps_menus.rs", 20),
     ("crates/app/src/wps_tools.rs", 11),
 ];
 

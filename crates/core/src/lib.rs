@@ -2957,3 +2957,6 @@ mod m5p2d_qa_provider;
 
 #[cfg(test)]
 mod m5p2d_qa_contracts;
+
+#[cfg(test)]
+mod m5p2d_sync;

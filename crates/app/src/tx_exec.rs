@@ -5082,40 +5082,60 @@ impl SheetApp {
         )
     }
 
-    /// A hyperlink together with the text shown for it: one history step, so undoing it
-    /// never leaves the label without its link.
-    pub(crate) fn commit_labelled_link(
+    /// Metadata-only changes must retain the same full link and conditional history as labelled links.
+    pub(crate) fn commit_hyperlinks(
         &mut self,
         at: (usize, u32, u32),
-        text: String,
-        anchor: (u32, u32),
-        link: &sheetcore::hyperlinks::Hyperlink,
-    ) -> bool {
-        let label = crate::i18n::pick("插入超链接", "Insert hyperlink");
+        text: Option<String>,
+        links: Vec<((u32, u32), Option<sheetcore::hyperlinks::Hyperlink>)>,
+        label: &str,
+    ) -> Option<crate::tx_exec::ValuesBatchOutcome> {
         let (si, pos) = (at.0, (at.1, at.2));
-        let cell = sheetcore::Cell { value: sheetcore::Value::Text(text.into()), formula: None };
         let mut intent = sheetcore::tx::SheetPasteIntent::new(si);
-        intent.writes.push(sheetcore::tx::PasteCellWrite {
-            row: pos.0,
-            col: pos.1,
-            cell: Some(cell),
-            dynamic: None,
-            style: None,
-            rich: sheetcore::tx::PasteRichWrite::Clear,
-        });
-        intent.hyperlinks.push((anchor, Some(link.clone())));
         let mut req = AccessRequirements::for_sheet(si);
-        req.content_cells.push(pos);
-        match self.execute_sheet_paste_edit(intent, &req, label, at) {
-            Ok(ValuesBatchOutcome::QueuedInRoom) => {
-                self.mark_last_queued_paste_preserve_clipboard();
-                true
+        if let Some(text) = text {
+            let cell = sheetcore::Cell {
+                value: sheetcore::Value::Text(text.into()),
+                formula: None,
+            };
+            intent.writes.push(sheetcore::tx::PasteCellWrite {
+                row: pos.0,
+                col: pos.1,
+                cell: Some(cell),
+                dynamic: None,
+                style: None,
+                rich: sheetcore::tx::PasteRichWrite::Clear,
+            });
+            req.content_cells.push(pos);
+        }
+        // A span can cover locked cells far beyond its anchor. It is metadata, not a
+        // rectangular content write, so it must not trigger clearing of covered arrays.
+        self.preflight_keys_op(si, &[], label, Some(ProtOp::InsertHyperlinks))
+            .ok()?;
+        for (anchor, replacement) in &links {
+            let old = self.wb.sheet(si).hyperlinks.get(anchor).map(|h| h.rect(*anchor));
+            let new = replacement.as_ref().map(|h| h.rect(*anchor));
+            if let Some(rect) = old {
+                self.preflight_rect_op(si, rect, label, None).ok()?;
             }
-            Ok(_) => true,
-            Err(TxError::WriteBlocked | TxError::CollabRejected) => false,
+            if let Some(rect) = new
+                && new != old
+            {
+                self.preflight_rect_op(si, rect, label, None).ok()?;
+            }
+        }
+        intent.hyperlinks = links;
+        match self.execute_sheet_paste_edit(intent, &req, label, at) {
+            Ok(outcome) => {
+                if matches!(&outcome, ValuesBatchOutcome::QueuedInRoom) {
+                    self.mark_last_queued_paste_preserve_clipboard();
+                }
+                Some(outcome)
+            }
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => None,
             Err(err) => {
                 self.set_status_warn(err.message());
-                false
+                None
             }
         }
     }

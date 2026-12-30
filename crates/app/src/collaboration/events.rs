@@ -375,6 +375,7 @@ fn spawn_overlay_capture(
     first_reply: std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>,
     extra_replies: Vec<std::sync::mpsc::Sender<sheetcore::cell_shift_patch::CellShiftOverlay>>,
 ) {
+    let revision = catalog.as_ref().map(|c| c.snapshot_revision());
     let res = std::thread::Builder::new()
         .name("cellan-overlay-capture".into())
         .spawn(move || {
@@ -382,7 +383,7 @@ fn spawn_overlay_capture(
             let overlay = if legacy_inline {
                 sheetcore::cell_shift_patch::CellShiftOverlay::capture(&wb_snap)
             } else {
-                net::Net::capture_host_media_overlay_with_catalog(catalog.as_ref(), &wb_snap)
+                net::Net::capture_host_media_overlay_with_catalog(catalog.as_ref().zip(revision), &wb_snap)
             };
             for reply in extra_replies {
                 let _ = reply.send(overlay.clone());
@@ -4710,7 +4711,9 @@ impl SheetApp {
                     payload_b64,
                 } => {
                     if !doc_id.is_empty() && head_seq > 0 {
-                        self.on_receive_audit_sync(&payload_b64);
+                        self.on_receive_audit_sync(crate::audit_ui::AuditPayload::from_room(
+                            doc_id, head_seq, payload_b64,
+                        ));
                     }
                 }
                 net::NetEvent::PeerUpdateOffer {
