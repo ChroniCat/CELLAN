@@ -274,3 +274,9 @@ pub(crate) fn has_user_action(input: &eframe::egui::InputState) -> bool {
 #[cfg(test)]
 #[path = "action_feedback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod m5p2c_n1183;
+
+#[cfg(test)]
+mod m5p2c_n1214;

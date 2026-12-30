@@ -543,3 +543,6 @@ pub(crate) fn show_dv_pill_color_editor(
             }
         });
 }
+
+#[cfg(test)]
+mod m5p2c_n1055;

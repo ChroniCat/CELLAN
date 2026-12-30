@@ -1278,3 +1278,6 @@ mod tests {
         assert!(find_action(&rows, DocTabMenuAction::SpawnNewWindow).unwrap().enabled);
     }
 }
+
+#[cfg(test)]
+mod m5p2c_n1210;

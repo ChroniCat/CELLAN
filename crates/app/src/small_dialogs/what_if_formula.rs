@@ -4258,3 +4258,6 @@ mod tests {
         assert_eq!(rows2[0].2, "=A1*2");
     }
 }
+
+#[cfg(test)]
+mod m5p2c_n1083;

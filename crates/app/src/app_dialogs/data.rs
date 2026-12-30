@@ -4878,3 +4878,6 @@ fn consolidate_late_result_cannot_discard_an_edited_label_option() {
 
 #[cfg(test)]
 mod m5p2b_calc;
+
+#[cfg(test)]
+mod m5p2c_n1173;

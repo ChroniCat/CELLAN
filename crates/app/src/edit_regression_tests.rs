@@ -34143,3 +34143,21 @@ mod m3x_h_rows {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2c_n1011;
+
+#[cfg(test)]
+mod m5p2c_n1032;
+
+#[cfg(test)]
+mod m5p2c_n1078;
+
+#[cfg(test)]
+mod m5p2c_n1097;
+
+#[cfg(test)]
+mod m5p2c_n1189;
+
+#[cfg(test)]
+mod m5p2c_n1193;

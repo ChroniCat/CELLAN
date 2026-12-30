@@ -5866,3 +5866,6 @@ mod m3x_e_coalesce {
 
 #[cfg(test)]
 mod m5p2a_l;
+
+#[cfg(test)]
+mod m5p2c_n1166;
