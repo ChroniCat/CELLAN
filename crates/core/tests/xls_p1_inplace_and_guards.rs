@@ -502,7 +502,10 @@ fn p1_fixes_benign_filesharing_hidden_sheet0_and_cross_dir_relative_links() {
     assert!(receipt.biff8_source().is_some());
     let re_copy = xlsx::load(&copy_other_dir).unwrap();
     assert!(re_copy.has_vba);
-    assert_eq!(re_copy.links[0].target, r"..\src_dir\budget_2026.xls", "the source did not move");
+    let source = sub_a.join("budget_2026.xls");
+    let link = sheetcore::xlinks::resolve_link_target_lexical(&re_copy.links[0], Some(&copy_other_dir));
+    assert_eq!(link.as_deref(), Some(source.as_path()), "the source did not move");
+    assert_eq!(stored_link_paths(&copy_other_dir), [from_drive_root(&source)]);
     assert_eq!(re_copy.sheets[0].value(1, 0), Value::Number(88.0));
 
     // Backup Vault capture (stages into `%TEMP%`!) MUST capture native `.xls` preserving VBA!
