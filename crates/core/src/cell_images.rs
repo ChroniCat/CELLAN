@@ -875,7 +875,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
     }
 
     let mut pictures = format!(r#"<etc:cellImages xmlns:etc="{WPS}"></etc:cellImages>"#);
-    let mut rels = crate::package_rels::document(&[]);
+    let mut links = Vec::with_capacity(assets.len());
     let mut types = read_part_xml(path, None, "[Content_Types].xml")?.context("缺少内容类型")?;
     let wb_rels =
         read_part_xml(path, None, "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
@@ -883,6 +883,10 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
     let mut media_names: HashSet<String> = crate::patch::stage_entries(path).into_iter().collect();
     // 同一 SHA-256 媒体在 cellimages.xml.rels 中共享同一个 rId 与同一个 xl/media/ 部件
     let mut media_to_rid: HashMap<String, String> = HashMap::new();
+    let mut extensions: HashSet<String> = roxmltree::Document::parse(&types)?
+        .descendants()
+        .filter_map(|n| n.attribute("Extension").map(str::to_ascii_lowercase))
+        .collect();
     let mut number = 1usize;
     let mut drawing_id = 0u32;
 
@@ -906,7 +910,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
         } else {
             let next = format!("rIdCellan{number}");
             number += 1;
-            rels = package_rels::append(&rels, &[Rel::office(next.as_str(), "image", media.as_str())])?;
+            links.push(Rel::office(next.as_str(), "image", media.as_str()));
             media_to_rid.insert(media.clone(), next.clone());
             next
         };
@@ -922,10 +926,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
                 r#"<etc:cellImage xmlns:etc="{WPS}" xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{OFFICE_REL}"><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{drawing_id}" name="{id_esc}" descr="{alt_esc}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic></etc:cellImage>"#
             ),
         )?;
-        if !roxmltree::Document::parse(&types)?.descendants().any(|n| {
-            n.attribute("Extension")
-                .is_some_and(|v| v.eq_ignore_ascii_case(&ext))
-        }) {
+        if extensions.insert(ext.clone()) {
             let mime = match ext.as_str() {
                 "jpg" | "jpeg" => "image/jpeg",
                 "png" => "image/png",
@@ -949,6 +950,7 @@ fn rebuild_gallery(path: &Path, assets: &Assets) -> Result<()> {
         )?;
     }
     let wb_rels = link_assets(wb_rels)?;
+    let rels = package_rels::document(&links);
     entries.extend([
         (PART.into(), pictures.into_bytes()),
         (RELS.into(), rels.into_bytes()),
@@ -992,7 +994,14 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         return Ok(());
     }
     let mut pictures = index.clone();
-    let mut rels = read_part_xml(path, disk_zip.as_mut(), RELS)?.unwrap_or_else(|| crate::package_rels::document(&[]));
+    let rels = read_part_xml(path, disk_zip.as_mut(), RELS)?
+        .unwrap_or_else(|| crate::package_rels::document(&[]));
+    // Reader compatibility includes older unqualified links. Reserve their identifiers as well.
+    let known: HashSet<String> = package_rels::list(&rels)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    let mut links = Vec::with_capacity(new.len());
     let mut types = read_part_xml(path, disk_zip.as_mut(), "[Content_Types].xml")?.context("缺少内容类型")?;
     let wb_rels = read_part_xml(path, disk_zip.as_mut(), "xl/_rels/workbook.xml.rels")?.context("缺少工作簿关系")?;
     let mut entries = vec![];
@@ -1004,6 +1013,10 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
             .map(|z| z.file_names().flatten().map(|n| n.into_owned()).collect())
             .unwrap_or_default()
     };
+    let mut extensions: HashSet<String> = roxmltree::Document::parse(&types)?
+        .descendants()
+        .filter_map(|n| n.attribute("Extension").map(str::to_ascii_lowercase))
+        .collect();
     let mut number = 1usize;
     let mut drawing_id = doc
         .descendants()
@@ -1034,11 +1047,11 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         let rid = loop {
             let next = format!("rIdCellan{number}");
             number += 1;
-            if !rels.contains(&next) {
+            if !known.contains(&next) {
                 break next;
             }
         };
-        rels = package_rels::append(&rels, &[Rel::office(rid.as_str(), "image", media.as_str())])?;
+        links.push(Rel::office(rid.as_str(), "image", media.as_str()));
         let (id, alt) = (
             crate::model::xml_escape(id),
             crate::model::xml_escape(&img.alt),
@@ -1051,10 +1064,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
                 r#"<etc:cellImage xmlns:etc="{WPS}" xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{OFFICE_REL}"><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{drawing_id}" name="{id}" descr="{alt}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic></etc:cellImage>"#
             ),
         )?;
-        if !roxmltree::Document::parse(&types)?.descendants().any(|n| {
-            n.attribute("Extension")
-                .is_some_and(|v| v.eq_ignore_ascii_case(&ext))
-        }) {
+        if extensions.insert(ext.clone()) {
             let mime = match ext.as_str() {
                 "jpg" | "jpeg" => "image/jpeg",
                 "png" => "image/png",
@@ -1078,6 +1088,7 @@ fn write(path: &Path, assets: &Assets) -> Result<()> {
         )?;
     }
     let wb_rels = link_assets(wb_rels)?;
+    let rels = package_rels::append(&rels, &links)?;
     drop(disk_zip);
     entries.extend([
         (PART.into(), pictures.into_bytes()),

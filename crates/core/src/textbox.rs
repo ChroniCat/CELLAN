@@ -1932,17 +1932,11 @@ fn parse_foreign_anchor(block: &str) -> Option<ForeignAnchor> {
 /// 从 drawing XML 中提取所有外来绘图对象的锚点（按文档顺序）。
 pub fn parse_foreign_anchors(xml: &str) -> Vec<ForeignAnchor> {
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some((start, _)) = next_anchor(rest) {
-        let Some(len) = anchor_len(&rest[start..]) else {
-            break;
-        };
-        let block = &rest[start..start + len];
-        rest = &rest[start + len..];
-        if let Some(anchor) = parse_foreign_anchor(block) {
+    visit_anchor_ranges(xml, |range| {
+        if let Some(anchor) = parse_foreign_anchor(&xml[range]) {
             out.push(anchor);
         }
-    }
+    });
     out
 }
 
@@ -1952,16 +1946,12 @@ pub fn patch_foreign_anchors(xml: &str, anchors: &[ForeignAnchor]) -> String {
         return xml.to_string();
     }
     let mut out = String::with_capacity(xml.len() + 64);
-    let mut rest = xml;
+    let mut offset = 0usize;
     let mut idx = 0usize;
-    while let Some((start, _)) = next_anchor(rest) {
-        out.push_str(&rest[..start]);
-        let Some(len) = anchor_len(&rest[start..]) else {
-            out.push_str(&rest[start..]);
-            rest = "";
-            break;
-        };
-        let block = &rest[start..start + len];
+    visit_anchor_ranges(xml, |range| {
+        out.push_str(&xml[offset..range.start]);
+        offset = range.end;
+        let block = &xml[range];
         if is_foreign_shiftable_anchor(block) && point_after(block, "from").is_some() {
             if let Some(fa) = anchors.get(idx) {
                 let mut work = block.to_string();
@@ -1985,9 +1975,8 @@ pub fn patch_foreign_anchors(xml: &str, anchors: &[ForeignAnchor]) -> String {
         } else {
             out.push_str(block);
         }
-        rest = &rest[start + len..];
-    }
-    out.push_str(rest);
+    });
+    out.push_str(&xml[offset..]);
     out
 }
 
@@ -3319,70 +3308,32 @@ fn append_anchors_to_wsdr(mut xml: String, anchors: &str) -> String {
     xml
 }
 
-/// 找下一个锚点起始位置（两种前缀都认）
-fn next_anchor(xml: &str) -> Option<(usize, usize)> {
-    let mut best: Option<usize> = None;
-    for tag in ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"] {
-        for prefix in ["xdr:", ""] {
-            let open = format!("<{prefix}{tag}");
-            if let Some(i) = xml.find(&open) {
-                // 排除 <twoCellAnchorXxx> 这种更长名字
-                let after = xml[i + open.len()..].chars().next();
-                if !matches!(after, Some(' ') | Some('>') | Some('/')) {
-                    continue;
-                }
-                best = Some(best.map_or(i, |b: usize| b.min(i)));
-            }
+/// 用同一个游标读取完整锚点，跳过注释与嵌套内容，写回保留原 XML 字节。
+fn visit_anchor_ranges(xml: &str, mut visit: impl FnMut(std::ops::Range<usize>)) {
+    use quick_xml::events::Event;
+    let raw = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let base = xml.len() - raw.len();
+    let mut reader = quick_xml::Reader::from_str(raw);
+    loop {
+        let start = reader.buffer_position() as usize;
+        let Ok(event) = reader.read_event() else { break };
+        let tag = match event {
+            Event::Start(tag) => tag,
+            Event::Eof => break,
+            _ => continue,
+        };
+        let name = tag.name();
+        let local = name.as_ref().strip_prefix("xdr:").unwrap_or(name.as_ref());
+        if !matches!(local, "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor") {
+            continue;
         }
-    }
-    best.map(|i| (i, 0))
-}
-
-/// 从锚点起点算出整块长度（含闭合标签）
-fn anchor_len(xml: &str) -> Option<usize> {
-    let mut used_tag: Option<String> = None;
-    for tag in ["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"] {
-        for prefix in ["xdr:", ""] {
-            let open = format!("<{prefix}{tag}");
-            if xml.starts_with(&open) {
-                used_tag = Some(format!("{prefix}{tag}"));
-            }
+        if reader.read_to_end(name).is_err() {
+            break;
         }
+        visit(base + start..base + reader.buffer_position() as usize);
     }
-    let tag = used_tag?;
-    // 自闭合
-    let head_end = xml.find('>')?;
-    if xml[..head_end].ends_with('/') {
-        return Some(head_end + 1);
-    }
-    let mut depth = 1usize;
-    let mut from = head_end + 1;
-    let open_bytes = format!("<{tag}");
-    let close_bytes = format!("</{tag}>");
-    while depth > 0 {
-        let next_open = xml[from..].find(&open_bytes).map(|x| from + x);
-        let next_close = xml[from..].find(&close_bytes).map(|x| from + x);
-        // 忽略自闭合的 open
-        let next_open = next_open.filter(|&ix| {
-            let end = xml[ix..].find('>').map(|e| ix + e).unwrap_or(ix);
-            !xml[ix..end].ends_with('/')
-        });
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                depth += 1;
-                from = o + open_bytes.len();
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                from = c + close_bytes.len();
-                if depth == 0 {
-                    return Some(from);
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(from)
+    #[cfg(test)]
+    crate::capacity::expansion_cost::add("drawing.scan_bytes", reader.buffer_position() as usize);
 }
 
 /// 替换锚点中的 `<xdr:from>...</xdr:from>` 或 `<xdr:to>...</xdr:to>` 坐标，保留前缀与其它元素。

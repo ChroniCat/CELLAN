@@ -456,6 +456,8 @@ pub struct Page {
     /// Pre-compressed `/Contents` stream populated by `Page::finish` / `Doc::finish_page`
     /// so `ops` can be freed immediately after each page on multi-thousand-page PDF exports.
     compressed_ops: Option<Vec<u8>>,
+    // Page::finish can release the operators well before the resource dictionary is written.
+    used_images: std::collections::BTreeSet<String>,
     used: HashSet<u16>,
     used_bold: HashSet<u16>,
     used_fb: HashSet<u16>,
@@ -638,6 +640,7 @@ impl Page {
             height,
             ops: String::with_capacity(4096),
             compressed_ops: None,
+            used_images: Default::default(),
             used: HashSet::new(),
             used_bold: HashSet::new(),
             used_fb: HashSet::new(),
@@ -655,9 +658,20 @@ impl Page {
         }
         let (packed, ok) = compress_stream_level(self.ops.as_bytes(), 2);
         if ok && packed.len() < self.ops.len() {
+            self.used_images = self.image_operators().map(str::to_owned).collect();
             self.compressed_ops = Some(packed);
             self.ops = String::new();
         }
+    }
+
+    // The public ops buffer also accepts raw drawing operators. Collect names
+    // before releasing that buffer, even if the images will be registered later.
+    fn image_operators(&self) -> impl Iterator<Item = &str> {
+        self.ops.split('/').skip(1).filter_map(|suffix| {
+            let mut fields = suffix.split_ascii_whitespace();
+            let name = fields.next()?;
+            (fields.next() == Some("Do")).then_some(name)
+        })
     }
 
     pub fn is_compressed(&self) -> bool {
@@ -1754,17 +1768,12 @@ impl Doc {
         )?;
 
         // 资源字典片段
-        let xobjects = if self.images.is_empty() {
-            String::new()
-        } else {
-            let items: Vec<String> = self
-                .images
-                .iter()
-                .enumerate()
-                .map(|(i, im)| format!("/{} {} 0 R", im.name, image_base + i))
-                .collect();
-            format!(" /XObject << {} >>", items.join(" "))
-        };
+        let image_ids: HashMap<&str, _> = self
+            .images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| (image.name.as_str(), image_base + i))
+            .collect();
         let ext_gstates = if gs_keys.is_empty() {
             String::new()
         } else {
@@ -1850,6 +1859,23 @@ impl Doc {
             for (offset, (p, packed_opt)) in batch.iter().zip(compressed_batch).enumerate() {
                 let i = page_cursor + offset;
                 let content_id = page_ids[i] + 1;
+                let mut xobjects = String::new();
+                let mut names: std::collections::BTreeSet<_> =
+                    p.used_images.iter().map(String::as_str).collect();
+                if !image_ids.is_empty() {
+                    names.extend(p.image_operators());
+                }
+                for name in names {
+                    if let Some(id) = image_ids.get(name) {
+                        if xobjects.is_empty() {
+                            xobjects.push_str(" /XObject <<");
+                        }
+                        let _ = write!(xobjects, " /{name} {id} 0 R");
+                    }
+                }
+                if !xobjects.is_empty() {
+                    xobjects.push_str(" >>");
+                }
                 let body = format!(
                     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << {fonts_res}{xobjects}{ext_gstates} >> /Contents {content_id} 0 R >>",
                     p.width, p.height

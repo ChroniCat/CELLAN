@@ -304,6 +304,13 @@ pub(crate) fn document(rels: &[Rel]) -> String {
 pub(crate) fn append(xml: &str, rels: &[Rel]) -> Result<String> {
     let doc = Document::parse(xml)?;
     let mut known: HashMap<String, Rel> = elements(&doc)?.map(Rel::read).map(|rel| (rel.id.clone(), rel)).collect();
+    #[cfg(test)]
+    if rels
+        .first()
+        .is_some_and(|r| r.is_office("image") && r.target.starts_with("media/cellan_"))
+    {
+        crate::capacity::expansion_cost::add("gallery.old_links", known.len());
+    }
     let root = doc.root_element();
     // 兼容读取的旧关系仍占用 Id，不能以同 Id 的新关系遮盖。没有明确归属时也不改写旧节点。
     for node in root.children().filter(|n| n.has_tag_name("Relationship") && n.tag_name().namespace().is_none()) {
