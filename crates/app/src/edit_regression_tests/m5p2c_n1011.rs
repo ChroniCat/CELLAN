@@ -64,6 +64,9 @@ fn m5p2c_1011_side_by_side_close_keeps_owner_and_rejects_late_load() {
         let _ = frame(&mut a, &ctx, vec![]);
     }
     let out = frame(&mut a, &ctx, vec![]);
+    let half = a.interaction.last_grid_hit.as_ref().unwrap().rect.width();
+    assert!(a.caches.normal_page_breaks.compare_cf_inputs.is_some());
+    assert!(a.doc.compare.interaction.is_some());
     let bounds = out
         .platform_output
         .accesskit_update
@@ -89,6 +92,9 @@ fn m5p2c_1011_side_by_side_close_keeps_owner_and_rejects_late_load() {
     assert!(a.doc.compare.compare.is_none());
     assert!(a.doc.compare.interaction.is_none());
     assert!(a.doc.compare.loading.is_none());
+    assert!(a.caches.normal_page_breaks.compare_cf_inputs.is_none());
+    assert!(a.caches.normal_page_breaks.compare_cf_cache.is_none());
+    assert!(a.interaction.last_grid_hit.as_ref().unwrap().rect.width() > 1.8 * half);
     assert!(
         tx.send(Ok(Box::new(sheetcore::Workbook::new_blank())))
             .is_err()

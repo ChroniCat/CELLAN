@@ -2374,21 +2374,26 @@ pub(crate) fn collect_watch_window_rows(
     styles: &sheetcore::style::StyleTable,
     date_system: sheetcore::model::DateSystem,
 ) -> (Vec<(u32, u32, String, String)>, bool) {
-    let mut coords: Vec<(u32, u32)> = Vec::new();
+    // Store::iter_pages 按页号递增，但页内以列为先。只在进入下一页后才可安全停下。
+    let mut first = std::collections::BinaryHeap::with_capacity(WATCH_WINDOW_MAX_ROWS);
     let mut truncated = false;
-    // 稀疏遍历公式单元格（`formula_cells()` 直接跳过纯数值/文本页），并按行优先顺序取前 500 条。
     for (cref, _) in sh.formula_cells() {
-        coords.push((cref.row, cref.col));
-        if coords.len() > WATCH_WINDOW_MAX_ROWS * 4 {
+        let point = (cref.row, cref.col);
+        if first.len() < WATCH_WINDOW_MAX_ROWS {
+            first.push(point);
+        } else {
             truncated = true;
-            break;
+            if first.peek().is_some_and(|&(row, _)| {
+                point.0 / sheetcore::store::PAGE_ROWS > row / sheetcore::store::PAGE_ROWS
+            }) {
+                break;
+            }
+            if let Some(mut largest) = first.peek_mut() && point < *largest {
+                *largest = point;
+            }
         }
     }
-    coords.sort_unstable();
-    if coords.len() > WATCH_WINDOW_MAX_ROWS {
-        coords.truncate(WATCH_WINDOW_MAX_ROWS);
-        truncated = true;
-    }
+    let coords = first.into_sorted_vec();
     let mut out = Vec::with_capacity(coords.len());
     for (r, c) in coords {
         if let Some(cell) = sh.get_view(r, c)

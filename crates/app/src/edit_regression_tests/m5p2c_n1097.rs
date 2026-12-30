@@ -54,12 +54,30 @@ fn note(a: &mut SheetApp, r: u32, c: u32, s: &str) {
 #[test]
 fn m5p2c_1097_comment_budget_is_spent_only_on_visible_anchors() {
     let _env = crate::test_env::TestEnv::new("qccards-cap");
-    for (all, prior) in [(true, 63), (true, 64), (false, 31), (false, 32)] {
+    for (all, prior, variant) in [
+        (true, 63, "plain"),
+        (true, 64, "plain"),
+        (false, 31, "plain"),
+        (false, 32, "plain"),
+        (true, 64, "merged"),
+        (true, 64, "hidden"),
+        (false, 32, "hidden"),
+    ] {
         let ctx = egui::Context::default();
         let mut a = base(&ctx);
         a.app.show_all_comments = all;
         a.app.auto_show_selected_comment = false;
-        for r in (0..prior).chain([499]) {
+        let hidden = variant == "hidden";
+        let anchor = if variant == "merged" {
+            assert!(a.wb.fixture_sheet_mut(0).merges.merge_range(493, 0, 499, 0));
+            493
+        } else {
+            499
+        };
+        if hidden {
+            a.wb.fixture_sheet_mut(0).hidden_rows.insert(497);
+        }
+        for r in (0..prior).chain([anchor]).chain(hidden.then_some(497)) {
             note(&mut a, r, 0, "文本");
             if !all {
                 assert!(a.toggle_pin_comment(0, r, 0));
@@ -78,8 +96,11 @@ fn m5p2c_1097_comment_budget_is_spent_only_on_visible_anchors() {
         for _ in 0..5 {
             let _ = frame(&mut a, &ctx, 0, vec![E::PointerMoved(pos)]);
         }
-        assert_eq!(visible, 1, "all={all} prior={prior}");
+        assert_eq!(visible, 1, "all={all} prior={prior} {variant}");
         assert_eq!(a.interaction.last_comment_callout_rects.len(), 1);
-        assert_eq!(a.wb.sheet(0).notes.len(), prior as usize + 1);
+        assert_eq!(
+            a.wb.sheet(0).notes.len(),
+            prior as usize + 1 + usize::from(hidden)
+        );
     }
 }
