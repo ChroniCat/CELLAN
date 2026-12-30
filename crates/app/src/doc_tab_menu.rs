@@ -685,7 +685,14 @@ fn render_panel(
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
             scroll.show(&mut body, |ui| {
-                let pointer_moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+                // The first pointer event has zero delta. Remember its position per menu session.
+                let pos = ui.input(|i| i.pointer.hover_pos());
+                let pointer_moved = ui.ctx().data_mut(|d| {
+                    let key = id.with("last_pos");
+                    let prev = d.get_temp::<(u64, Option<Pos2>)>(key);
+                    d.insert_temp(key, (opened, pos));
+                    pos.is_some() && prev != Some((opened, pos))
+                });
                 for (idx, row) in rows.iter().enumerate() {
                     let h = if row.is_sep() { MENU_SEP_H } else { MENU_ROW_H };
                     let (row_id, r) = ui.allocate_space(Vec2::new(ui.available_width(), h));
@@ -710,7 +717,7 @@ fn render_panel(
                     };
                     let resp = ui.interact(r, row_id, sense);
                     let active = row.enabled && (selected == Some(idx) || open_child == Some(idx));
-                    if row.enabled && resp.hovered() && (pointer_moved || selected != Some(idx)) {
+                    if row.enabled && resp.hovered() && pointer_moved {
                         result.pointed = Some(idx);
                     }
                     if row.enabled && resp.clicked() {
@@ -719,7 +726,7 @@ fn render_panel(
                     let hov_t = ui_kit::anim_hover(
                         ctx,
                         row_id.with("hov"),
-                        row.enabled && (resp.hovered() || active),
+                        row.enabled && (active || (pointer_moved && resp.hovered())),
                     );
                     let bg_rect = r.shrink2(Vec2::new(4.0, 1.0));
                     let bg = if row.enabled && resp.is_pointer_button_down_on() {

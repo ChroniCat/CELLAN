@@ -1005,7 +1005,11 @@ pub(crate) fn build_cell_ctx_menu_rows(
             }
             let kids_ok = row.children.iter().any(|k| !k.is_sep() && k.enabled);
             let main_ok = row.act.is_some_and(apply_act);
-            row.enabled = row.enabled && !input.blocked && (main_ok || kids_ok);
+            // A locked cell can still expose independently permitted sort/filter commands.
+            let independent = row.act.is_none() && row.children.iter().any(|k| {
+                k.enabled && matches!(k.act, Some(CtxAct::FilterByCellValue | CtxAct::SortAsc))
+            });
+            row.enabled = row.enabled && ((!input.blocked && (main_ok || kids_ok)) || independent);
         } else if let Some(a) = row.act {
             row.enabled = row.enabled && apply_act(a);
         }

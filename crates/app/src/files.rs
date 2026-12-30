@@ -323,29 +323,42 @@ impl FileTree {
 
     // ---------------------------------------------------------------- 过滤
 
+    fn openable(path: &Path) -> bool {
+        matches!(ext_of(path).as_str(), "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "et" | "ett" | "ods" | "csv" | "tsv")
+    }
+
     fn hit(&self, e: &Entry, filter_lower: &str) -> bool {
+        if !e.is_dir && !Self::openable(&e.path) {
+            return false;
+        }
         if filter_lower.is_empty() {
             return true;
         }
         if e.name_lower.contains(filter_lower) {
             return true;
         }
-        e.is_dir && self.subtree_hit(&e.path, filter_lower, 0)
+        e.is_dir && self.subtree_hit(&e.path, filter_lower)
     }
 
-    fn subtree_hit(&self, path: &Path, f: &str, depth: usize) -> bool {
-        if depth > 6 {
+    fn subtree_hit(&self, path: &Path, f: &str) -> bool {
+        // Search only the cached tree. Never open a directory here.
+        if !self.children.contains_key(path) {
             return false;
         }
-        let Some(list) = self.children.get(path) else {
-            return false;
-        };
-        for e in list.iter() {
-            if e.name_lower.contains(f) {
-                return true;
+        let mut pending = vec![path];
+        let mut visited = HashSet::new();
+        while let Some(dir) = pending.pop() {
+            if !visited.insert(dir) {
+                continue;
             }
-            if e.is_dir && self.subtree_hit(&e.path, f, depth + 1) {
-                return true;
+            let Some(list) = self.children.get(dir) else { continue };
+            for e in list.iter() {
+                if e.name_lower.contains(f) && (e.is_dir || Self::openable(&e.path)) {
+                    return true;
+                }
+                if e.is_dir && self.children.contains_key(&e.path) {
+                    pending.push(&e.path);
+                }
             }
         }
         false
@@ -442,6 +455,8 @@ impl FileTree {
                                     self.error = Some(crate::i18n::pick("请输入路径", "Enter a path").into());
                                 } else {
                                     self.error = None;
+                                    // Explicit navigation must reveal the target even if an old search has no matches.
+                                    self.filter.clear();
                                     self.add_root(p);
                                 }
                             }
@@ -679,6 +694,12 @@ impl FileTree {
         act: &mut Option<Act>,
         flat: &mut Vec<(PathBuf, bool)>,
     ) {
+        if depth == 0 && is_dir && !filter_lower.is_empty()
+            && !self.loading.contains(path)
+            && !self.subtree_hit(path, filter_lower)
+        {
+            return;
+        }
         let label = if depth == 0 {
             path.display().to_string()
         } else {
@@ -725,15 +746,13 @@ impl FileTree {
                             let pal = crate::theme::palette();
                             let msg = if crate::i18n::is_en() {
                                 format!(
-                                    "{}… ({} items total; filter to narrow)",
-                                    "   ".repeat(depth + 1),
-                                    children.len()
+                                    "{}… (first {} matches shown, filter to narrow)",
+                                    "   ".repeat(depth + 1), MAX_ROWS
                                 )
                             } else {
                                 format!(
-                                    "{}……（共 {} 项，用过滤框收窄）",
-                                    "   ".repeat(depth + 1),
-                                    children.len()
+                                    "{}……（仅显示前 {} 个匹配项，请缩小范围）",
+                                    "   ".repeat(depth + 1), MAX_ROWS
                                 )
                             };
                             ui.label(
@@ -761,10 +780,6 @@ impl FileTree {
             }
         } else {
             let ext = ext_of(path);
-            let editable = matches!(ext.as_str(), "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlsb" | "et" | "ett" | "ods" | "csv" | "tsv");
-            if !editable {
-                return; // 文件树只列能打开的表
-            }
             let is_cur = self.current.as_deref() == Some(path);
             let is_sel = self.selected.as_deref() == Some(path);
             flat.push((path.to_path_buf(), false));
