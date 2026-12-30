@@ -4575,19 +4575,7 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if n < 0.0 || !n.is_finite() {
                 return Err(ErrKind::Num);
             }
-            let iv = super::functions::round_sig15(n).round() as u64;
-            let s = match kind {
-                1 => {
-                    if iv == 0 {
-                        "○".to_string()
-                    } else {
-                        format_cn_number(iv, false, false)
-                    }
-                }
-                2 => format_cn_number(iv, true, false),
-                3 => format_cn_digits(iv),
-                _ => return Err(ErrKind::Num),
-            };
+            let s = number_string(n, kind)?;
             Ok(FValue::Text(crate::model::CellText::from_interned_owned(s)))
         }),
 
@@ -6804,6 +6792,46 @@ fn delimiter_equal_ci(left: &[u16], right: &[u16]) -> bool {
         }
     }
     text.next().is_none()
+}
+
+fn number_string(n: f64, kind: i64) -> Result<String, ErrKind> {
+    if !(1..=3).contains(&kind) {
+        return Err(ErrKind::Num);
+    }
+    let rounded = super::functions::round_sig15(n).round();
+    if rounded < 1e16 {
+        let iv = rounded as u64;
+        return Ok(match kind {
+            1 if iv == 0 => "○".to_string(),
+            3 => format_cn_digits(iv),
+            _ => format_cn_number(iv, kind == 2, false),
+        });
+    }
+    // Excel uses at most 15 significant decimal digits. Above 9999 兆
+    // the prefix is read digit by digit, without further magnitude units.
+    let scientific = format!("{n:.14e}");
+    let (head, exponent) = scientific.split_once('e').ok_or(ErrKind::Num)?;
+    let len = exponent.parse::<usize>().map_err(|_| ErrKind::Num)? + 1;
+    let mut digits = head.replace('.', "");
+    digits.extend(std::iter::repeat_n('0', len.saturating_sub(digits.len())));
+    let alphabet: Vec<_> = match kind {
+        1 => "零一二三四五六七八九",
+        2 => "零壹贰叁肆伍陆柒捌玖",
+        _ => "〇一二三四五六七八九",
+    }.chars().collect();
+    let (prefix, rest) = digits.split_at(if kind == 3 { digits.len() } else { digits.len() - 12 });
+    let mut out: String = prefix.bytes().map(|b| alphabet[(b-b'0') as usize]).collect();
+    if !rest.is_empty() {
+        out.push('兆');
+        let tail: u64 = rest.parse().map_err(|_| ErrKind::Num)?;
+        if tail != 0 {
+            if rest.starts_with('0') {
+                out.push('零');
+            }
+            out.push_str(&format_cn_number(tail, kind == 2, false));
+        }
+    }
+    Ok(out)
 }
 
 fn format_cn_digits(n: u64) -> String {

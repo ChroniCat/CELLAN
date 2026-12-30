@@ -38,6 +38,32 @@ fn m5p2a_82_binomial_endpoint_agrees_with_range_and_cdf() {
 }
 
 #[test]
+fn m5p2a_90_annuities_preserve_the_last_payment_at_tiny_rates() {
+    for rate in ["1E-16", "5E-17", "-5E-17", "0", "1E-12", "-1E-12"] {
+        for (f, v) in [("PMT", -1e6), ("FV", 1e6), ("PV", 1e6)] {
+            let args = if f == "PMT" {
+                "0,1000000"
+            } else {
+                "-1000000,0"
+            };
+            let factor = 1.0 + rate.parse::<f64>().unwrap();
+            close(
+                &format!("={f}({rate},1,{args},0)"),
+                if f == "PV" { v / factor } else { v },
+                5e-10,
+            );
+        }
+        close(&format!("=PPMT({rate},1,1,753)"), -753., 1e-10);
+        close(
+            &format!("=FV({rate},12,PMT({rate},12,753,0,1),753,1)"),
+            0.,
+            1e-10,
+        );
+    }
+    close("=FV(0.1,2,-100,0)", 210., 1e-10);
+}
+
+#[test]
 fn m5p2a_91_two_tailed_f_test_is_independent_of_sample_order() {
     for name in ["F.TEST", "FTEST"] {
         for a in ["{-1;1}", "{-1.00001;1.00001}", "{-0.99999;0.99999}"] {
@@ -155,4 +181,44 @@ fn m5p2a_104_regression_on_serial_dates_is_translation_invariant() {
         eval("=LINEST({1;2;3},{1;1;1})"),
         FValue::Error(ErrKind::Num)
     ));
+}
+
+#[test]
+fn m5p2a_103_numberstring_never_saturates_at_the_integer_limit() {
+    for kind in [1, 2, 3] {
+        let render = |m: &str| eval(&format!("=NUMBERSTRING({m},{kind})"));
+        let (a, b) = (render("1e20"), render("1e21"));
+        assert!(
+            matches!((&a, &b), (FValue::Text(_), FValue::Text(_))) && a != b,
+            "{kind}: {a:?} and {b:?}"
+        );
+        assert_ne!(render("1.84467440737095E19"), render("1.84467440737096E19"));
+        assert_eq!(render("999.75"), render("1000"));
+    }
+    for (src, want) in [
+        ("1E15", "壹仟兆"),
+        ("1E16", "壹零零零零兆"),
+        ("1E20", "壹零零零零零零零零兆"),
+        (
+            "1.84467440737095E19",
+            "壹捌肆肆陆柒肆肆兆零柒佰叁拾柒亿零玖佰伍拾万",
+        ),
+        (
+            "1.84467440737096E19",
+            "壹捌肆肆陆柒肆肆兆零柒佰叁拾柒亿零玖佰陆拾万",
+        ),
+    ] {
+        assert_eq!(
+            eval(&format!("=NUMBERSTRING({src},2)")),
+            FValue::Text(want.into())
+        );
+    }
+    assert_eq!(
+        eval("=NUMBERSTRING(1E21,3)"),
+        FValue::Text(format!("一{}", "〇".repeat(21)).into())
+    );
+    assert_eq!(
+        eval("=NUMBERSTRING(123456789,2)"),
+        FValue::Text("壹亿贰仟叁佰肆拾伍万陆仟柒佰捌拾玖".into())
+    );
 }

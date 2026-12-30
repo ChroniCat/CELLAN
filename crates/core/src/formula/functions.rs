@@ -5301,11 +5301,11 @@ pub(super) fn call_by_id_in(
             // 使用代数消元闭式 `-(r*(pv+fv))*q^exp / (q^n - 1)`，避免 `p - interest` 在大利率下发生灾难性相消
             let q = 1.0 + rate;
             let exp = if t != 0.0 { per - 2.0 } else { per - 1.0 };
-            let p_n = q.powf(nper);
+            let (p_n, installments) = annuity_factors(rate, nper, 0.0);
             let principal = if p_n.is_infinite() {
                 -(rate * (pv_ + fv_)) * q.powf(exp - nper)
             } else {
-                -(rate * (pv_ + fv_)) * q.powf(exp) / (p_n - 1.0)
+                -(pv_ + fv_) * q.powf(exp) / installments
             };
             Ok(FValue::number(principal))
         }),
@@ -5448,12 +5448,27 @@ pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, t: f64) -> f64 {
+// Keep the growth factor and the accumulated installments separate:
+// 1 + rate can round to 1 even when the installments are substantial.
+fn annuity_factors(rate: f64, nper: f64, t: f64) -> (f64, f64) {
     if rate == 0.0 {
-        return -(pv + fv) / nper;
+        return (1.0, nper);
+    }
+    let due = 1.0 + rate * t;
+    if nper == 1.0 {
+        return (1.0 + rate, due);
+    }
+    if rate.abs() < 1e-4 {
+        let log = rate.ln_1p() * nper;
+        return (log.exp(), due * (log.exp_m1() / rate));
     }
     let p = (1.0 + rate).powf(nper);
-    -(rate * (pv * p + fv)) / ((1.0 + rate * t) * (p - 1.0))
+    (p, due * ((p - 1.0) / rate))
+}
+
+fn pmt(rate: f64, nper: f64, pv: f64, fv: f64, t: f64) -> f64 {
+    let (p, installments) = annuity_factors(rate, nper, t);
+    -(pv * p + fv) / installments
 }
 
 pub(super) fn year_fraction_in(sys: DateSystem, start: f64, end: f64, basis: i32) -> Result<f64, ErrKind> {
@@ -5505,22 +5520,16 @@ pub(super) fn year_fraction_in(sys: DateSystem, start: f64, end: f64, basis: i32
 }
 
 fn fv(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {
-    if rate == 0.0 {
-        return -(pv + pmt_v * nper);
-    }
-    let p = (1.0 + rate).powf(nper);
-    -(pv * p + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate)
+    let (p, installments) = annuity_factors(rate, nper, t);
+    -(pv * p + pmt_v * installments)
 }
 
 fn pv(rate: f64, nper: f64, pmt_v: f64, fv: f64, t: f64) -> Result<f64, ErrKind> {
-    if rate == 0.0 {
-        return Ok(-(fv + pmt_v * nper));
-    }
-    let p = (1.0 + rate).powf(nper);
+    let (p, installments) = annuity_factors(rate, nper, t);
     if p == 0.0 {
         return Err(ErrKind::Div0);
     }
-    Ok(-(fv + pmt_v * (1.0 + rate * t) * (p - 1.0) / rate) / p)
+    Ok(-(fv + pmt_v * installments) / p)
 }
 
 fn fv_after(rate: f64, nper: f64, pmt_v: f64, pv: f64, t: f64) -> f64 {
