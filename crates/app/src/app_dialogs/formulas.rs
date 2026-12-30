@@ -893,14 +893,20 @@ impl SheetApp {
                                                         l.target.clone()
                                                     }
                                                 });
-                                            ui.label(sheetcore::xlinks::label(l)).on_hover_text(hover_src);
-                                            ui.label(if l.sheets.is_empty() {
+                                            let bounded = |ui: &mut egui::Ui, value: &str, tip: &str| {
+                                                let text = egui::WidgetText::from(value.replace(['\r', '\n'], " "));
+                                                let galley = text.into_galley(ui, Some(egui::TextWrapMode::Truncate), 136.0, egui::TextStyle::Body);
+                                                ui.label(galley).on_hover_text(tip);
+                                            };
+                                            bounded(ui, &sheetcore::xlinks::label(l), &hover_src);
+                                            let sheets = if l.sheets.is_empty() {
                                                 "—".to_string()
                                             } else if en {
                                                 l.sheets.join(", ")
                                             } else {
                                                 l.sheets.join("、")
-                                            });
+                                            };
+                                            bounded(ui, &sheets, &sheets);
                                             let (status_txt, status_col, status_tip) = if offline_binary {
                                                 (
                                                     if !l.cache.is_empty() {
@@ -964,7 +970,8 @@ impl SheetApp {
                                                     ),
                                                 )
                                             };
-                                            ui.label(egui::RichText::new(status_txt).color(status_col))
+                                            let status = egui::WidgetText::from(egui::RichText::new(status_txt).color(status_col));
+                                            ui.label(status.into_galley(ui, Some(egui::TextWrapMode::Truncate), 156.0, egui::TextStyle::Body))
                                                 .on_hover_text(status_tip);
                                             ui.add_enabled_ui(!offline_binary, |ui| {
                                                 if ui_kit::compact_button(ui, tr("立即同步", "Update"))

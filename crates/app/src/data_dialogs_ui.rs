@@ -2695,6 +2695,7 @@ pub(crate) fn show_cf_manager(
         .map(|(gi, _)| gi)
         .collect();
 
+    let previous_selection = ui_st.selected;
     // 选中行始终保持有效：若空或已不在当前可见列表，默认选中首条可见规则；
     // 若指向组内任意成员则规范化到该组的 primary。
     if let Some(sel) = ui_st.selected {
@@ -2715,6 +2716,9 @@ pub(crate) fn show_cf_manager(
             .iter()
             .position(|&gi| all_groups[gi].primary == sel)
     });
+    // When filtering removes the selection, reveal its replacement once.
+    // Do not force a position when the user only scrolls the list.
+    let mut reveal_rule = sel_vis_pos.filter(|_| previous_selection != ui_st.selected);
     let sel_group = sel_vis_pos.map(|p| &all_groups[visible_groups[p]]);
     let can_move_up = sel_vis_pos.is_some_and(|p| p > 0);
     let can_move_down = sel_vis_pos.is_some_and(|p| p + 1 < visible_groups.len());
@@ -2763,10 +2767,12 @@ pub(crate) fn show_cf_manager(
                 && pos > 0
             {
                 ui_st.selected = Some(all_groups[visible_groups[pos - 1]].primary);
+                reveal_rule = Some(pos - 1);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
                 && pos + 1 < visible_groups.len()
             {
                 ui_st.selected = Some(all_groups[visible_groups[pos + 1]].primary);
+                reveal_rule = Some(pos + 1);
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
                 del = Some(cur_g.members.clone());
             }
@@ -3255,12 +3261,19 @@ pub(crate) fn show_cf_manager(
                     }
                     let total_list_h = prefix_y.last().copied().unwrap_or(0.0);
 
-                    egui::ScrollArea::vertical()
+                    let mut area = egui::ScrollArea::vertical()
                         .id_salt("cf_mgr_scroll")
                         .min_scrolled_height(0.0)
                         .max_height(scroll_max_h)
-                        .auto_shrink([false, true])
-                        .show_viewport(ui, |ui, viewport| {
+                        .auto_shrink([false, true]);
+                    if let Some(i) = reveal_rule.filter(|&i| i + 1 < prefix_y.len()) {
+                        let id = ui.make_persistent_id(egui::Id::new("cf_mgr_scroll"));
+                        let y = egui::scroll_area::State::load(ui.ctx(), id).unwrap_or_default().offset.y;
+                        let height = ui.available_height().min(scroll_max_h).max(default_row_h);
+                        let next = y.min(prefix_y[i]).max(prefix_y[i + 1] - height).max(0.0);
+                        area = area.vertical_scroll_offset(next);
+                    }
+                    area.show_viewport(ui, |ui, viewport| {
                             ui.visuals_mut().widgets = base_widgets;
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.set_min_width(table_w);

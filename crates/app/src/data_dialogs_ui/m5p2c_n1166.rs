@@ -86,12 +86,15 @@ fn m5p2c_1166_cf_keyboard_navigation_keeps_selected_rule_in_view() {
     for _ in 0..10 {
         let _ = render(&mut a, vec![]);
     }
-    for (arrow, target) in [
-        (egui::Key::ArrowDown, 19usize),
-        (egui::Key::ArrowUp, 0usize),
-        (egui::Key::ArrowDown, 19usize),
+    for (arrow, repeats, target) in [
+        (egui::Key::ArrowDown, 19, 19usize),
+        (egui::Key::ArrowUp, 19, 0usize),
+        (egui::Key::ArrowDown, 19, 19usize),
+        (egui::Key::ArrowDown, 20, 34usize),
+        (egui::Key::ArrowUp, 40, 0usize),
+        (egui::Key::ArrowDown, 19, 19usize),
     ] {
-        for _ in 0..19 {
+        for _ in 0..repeats {
             let _ = render(&mut a, vec![key(arrow, M::NONE)]);
             let _ = render(
                 &mut a,
@@ -116,5 +119,29 @@ fn m5p2c_1166_cf_keyboard_navigation_keeps_selected_rule_in_view() {
     let _ = render(&mut a, vec![key(egui::Key::Delete, M::NONE)]);
     assert_eq!(a.wb.sheet(0).cf.blocks.len(), 34);
     assert!(a.apply_undo(false));
+    assert_eq!(a.wb.sheet(0).cf.blocks.len(), 35);
+
+    let mut state = st();
+    state.search = "UNMATCHED SEARCH".into();
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    for _ in 0..3 {
+        let _ = render(&mut a, vec![]);
+    }
+    assert_eq!(st().selected, None);
+    let _ = render(&mut a, vec![key(egui::Key::ArrowDown, M::NONE)]);
+    assert_eq!(st().selected, None);
+    let mut state = st();
+    state.search.clear();
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    for _ in 0..3 {
+        let _ = render(&mut a, vec![]);
+    }
+    assert_eq!(st().selected, Some((0, 0)));
+    assert!(
+        ctx.read_response(field(0))
+            .unwrap()
+            .interact_rect
+            .is_positive()
+    );
     assert_eq!(a.wb.sheet(0).cf.blocks.len(), 35);
 }

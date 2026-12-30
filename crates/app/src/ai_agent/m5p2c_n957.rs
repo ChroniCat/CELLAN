@@ -5,7 +5,7 @@ use super::*;
 fn m5p2c_957_approval_controls_survive_long_attachment_lists() {
     use crate::ai_runtime::protocol::{ApprovalRequest, RiskLevel};
     let env = crate::test_env::TestEnv::new("ocr-panel07");
-    let old = crate::i18n::current_lang();
+    let _restore = env.chinese_controls();
     fn scan(s: &egui::epaint::Shape, rect: egui::Rect, hit: &mut [usize; 4]) {
         match s {
             egui::epaint::Shape::Text(t) => {
@@ -41,6 +41,9 @@ fn m5p2c_957_approval_controls_survive_long_attachment_lists() {
         (590., 0, true),
         (430., 0, false),
         (800., 35, false),
+        (800., 35, true),
+        (590., 54, true),
+        (430., 54, false),
         (900., 54, false),
         (1200., 54, false),
     ] {
@@ -83,7 +86,10 @@ fn m5p2c_957_approval_controls_survive_long_attachment_lists() {
             .collect::<Vec<_>>();
         let uid = a.doc_uid;
         a.ai.mount_dropped_sandbox_dirs(uid, files);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300., h));
+        let screen = egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(if n == 54 && h < 800. { 920. } else { 1300. }, h),
+        );
         let mut hit = [0; 4];
         for _ in 0..4 {
             let out = ctx.run(
@@ -104,5 +110,4 @@ fn m5p2c_957_approval_controls_survive_long_attachment_lists() {
         );
         assert_eq!(a.ai.pending_approval.as_ref().unwrap().approval_id, 11);
     }
-    crate::i18n::set_current_lang(old);
 }
