@@ -84,6 +84,10 @@ fn m5p2a_288_consistent_european_amounts_are_two_fields() {
             );
         }
     }
+    let invoice = as_xls(&p, b"00123;16,55;32,11\r\n00124;28,24;57,65\r\n");
+    assert_eq!(invoice.sheet(0).value(0, 0), Value::text("00123"));
+    assert_eq!(invoice.sheet(0).value(1, 1), Value::Number(28.24));
+    assert_eq!(invoice.sheet(0).value(1, 2), Value::Number(57.65));
     let w = as_xls(&p, b"16,55,32\r\n28,24,57\r\n41,17,91\r\n");
     assert_eq!(w.sheet(0).value(0, 2), Value::Number(32.0));
 }

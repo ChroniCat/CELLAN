@@ -4406,12 +4406,17 @@ fn sniff_tabular_candidates(
         // than field separators. Prefer the stable numeric interpretation only
         // when both candidates describe every sampled row equally well.
         let amounts = comma.0 && semicolon.0 && sample_lines.iter().all(|line| {
-            line.split(';').all(|field| {
-                field.len() <= 128 && matches!(
+            let mut saw_amount = false;
+            for field in line.split(';').filter(|f| f.contains(',')) {
+                if field.len() > 128 || !matches!(
                     classify_semicolon_cell_locale(field.trim()),
                     EuDecimalSignal::UnambiguousEu { .. }
-                )
-            })
+                ) {
+                    return false;
+                }
+                saw_amount = true;
+            }
+            saw_amount
         });
         if semicolon > comma || amounts {
             scored.swap(0, 1);
