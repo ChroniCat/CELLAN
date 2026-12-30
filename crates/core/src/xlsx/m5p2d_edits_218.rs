@@ -70,3 +70,30 @@ fn m5p2d_218_implicit_value_uses_custom_xf_zero() {
         }
     }
 }
+
+#[test]
+fn m5p2d_218_implicit_value_respects_hidden_unlocked_general_xf_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("protection.xlsx");
+    specimen(&p, false, 0);
+    crate::patch::rewrite_zip(&p, |name, body| {
+        if name != "xl/styles.xml" {
+            return body;
+        }
+        String::from_utf8(body)
+            .unwrap()
+            .replacen(
+                r#"xfId="0" applyNumberFormat="1"/>"#,
+                r#"xfId="0" applyNumberFormat="1" applyProtection="1"><protection locked="0" hidden="1"/></xf>"#,
+                1,
+            )
+            .into_bytes()
+    })
+    .unwrap();
+    let wb = crate::xlsx::load(&p).unwrap();
+    for c in 0..2 {
+        let st = wb.styles.get(wb.sheet(0).style_of(0, c));
+        assert!(st.hidden && !st.locked);
+    }
+    assert!(wb.sheet(0).explicit_style_of(3, 0).is_none());
+}

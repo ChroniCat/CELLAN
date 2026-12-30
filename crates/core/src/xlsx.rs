@@ -1961,15 +1961,12 @@ fn load_rust_inner_opts<'a>(
                 }
             })
         };
-        let xf_zero_format = header
+        let xf_zero = header
             .as_ref()
-            .map(|h| h.parsed_styles.resolve_xf(0).0.format)
-            .or_else(|| fallback_parsed.as_ref().map(|p| p.resolve_xf(0).0.format))
-            .or_else(|| ooxml_styles.first().map(|xf| convert_style(xf).format));
-        let custom_zero = is_ooxml
-            && xf_zero_format
-                .as_ref()
-                .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("General"));
+            .map(|h| h.parsed_styles.resolve_xf(0).0)
+            .or_else(|| fallback_parsed.as_ref().map(|p| p.resolve_xf(0).0))
+            .or_else(|| ooxml_styles.first().map(convert_style));
+        let custom_zero = is_ooxml && xf_zero.as_ref().is_some_and(custom_value_default);
         for sheet in wb_sheets.iter_mut() {
             if custom_zero {
                 sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
@@ -8706,9 +8703,7 @@ fn try_load_ooxml_from_memory(
                 header.parsed_styles.intern_xf(styles, idx)
             })
         };
-        let xf_zero_format = header.parsed_styles.resolve_xf(0).0.format;
-        let custom_zero =
-            !xf_zero_format.is_empty() && !xf_zero_format.eq_ignore_ascii_case("General");
+        let custom_zero = custom_value_default(&header.parsed_styles.resolve_xf(0).0);
         for sheet in wb_sheets.iter_mut() {
             if custom_zero {
                 sheet.apply_loaded_xf_zero(loaded_style_id(0, wb_styles), true);
@@ -18436,3 +18431,11 @@ fn print_names_do_at_most_one_scan_per_disk_or_buffer_open() {
 
 #[cfg(test)]
 mod m5p2d_edits_218;
+
+/// The display font is handled separately by implicit_display. The model
+/// needs a real style for number formats or non-default protection bits.
+fn custom_value_default(style: &crate::style::CellStyle) -> bool {
+    !style.locked
+        || style.hidden
+        || (!style.format.is_empty() && !style.format.eq_ignore_ascii_case("General"))
+}
