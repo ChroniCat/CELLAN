@@ -700,12 +700,7 @@ impl SessionWorker {
             }
         }
 
-        // Flush and close rollout cleanly on worker teardown.
-        if let Some(rollout) = &self.deps.rollout {
-            let mut guard = rollout.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.flush();
-            let _ = guard.close();
-        }
+        let _ = self.finish_rollout(None, true);
     }
 
     fn emit_and_record_item(&mut self, turn_id: TurnId, item: AgentItem) -> Arc<AgentItem> {
@@ -750,11 +745,19 @@ impl SessionWorker {
         }
     }
 
-    fn flush_rollout(&self) {
-        if let Some(rollout) = &self.deps.rollout {
-            let mut guard = rollout.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = guard.flush();
-        }
+    fn finish_rollout(&self, turn_id: Option<TurnId>, close: bool) -> Option<String> {
+        let rollout = self.deps.rollout.as_ref()?;
+        let result = {
+            let mut writer = rollout.lock().unwrap_or_else(|e| e.into_inner());
+            if close { writer.close() } else { writer.flush() }
+        };
+        let err = result.err()?;
+        let message = "本轮会话历史未完整保存，重新打开时可能缺少内容。";
+        self.emitter.emit(turn_id, EventMsg::Warning {
+            message: format!("{message} {err}"),
+            code: Some("rollout_write_error".into()),
+        });
+        Some(message.to_owned())
     }
 
     fn maybe_append_env_delta(
@@ -922,7 +925,7 @@ impl SessionWorker {
         );
 
         self.control.set_active_cancel(None);
-        self.flush_rollout();
+        let _ = self.finish_rollout(Some(turn_id), false);
 
         match res {
             Ok(Some(_)) => {}
@@ -1906,7 +1909,9 @@ impl SessionWorker {
                 usage: turn_usage,
             },
         );
-        self.flush_rollout();
+        if let Some(note) = self.finish_rollout(Some(turn_id), false) {
+            completion_notes.push(note);
+        }
 
         self.emitter.emit(
             Some(turn_id),

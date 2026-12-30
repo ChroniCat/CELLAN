@@ -763,6 +763,10 @@ impl SheetApp {
             orch.approval_store().clear();
         }
         self.ai.session_approval_count = 0;
+        if self.ai.runtime_can_retry {
+            self.ai.runtime_can_retry = false;
+            self.ai.status_hint = "工作簿或协作状态已切换，请核对目标后重新发送。".into();
+        }
         self.ai.runtime_turn_view = None;
         self.ai.runtime_turn_reads.clear();
         self.ai.runtime_read_fence = None;
@@ -1191,6 +1195,7 @@ impl SheetApp {
             && self.check_ai_workbook_ready().is_ok()
             && self.ai_session_matches_active_doc()
             && self.ai.runtime_can_retry
+            && self.ai.runtime_turn_view.is_some()
             && self.ai.runtime_session.is_some()
             && self.ai.runtime_last_prompt.is_some()
             && self.ai.runtime_session_cfg_sig.as_ref().is_none_or(|sig| {
@@ -1200,6 +1205,7 @@ impl SheetApp {
 
     pub(super) fn can_retry_ai_round_ui(&self) -> bool {
         self.can_retry_ai_round()
+            && self.ai.runtime_turn_view.is_some_and(|view| self.ai_sheet_by_identity(view.sheet).is_some())
     }
 
     pub(super) fn retry_failed_ai_round(&mut self) {
@@ -15004,3 +15010,7 @@ mod external_input_tests;
 #[cfg(test)]
 #[path = "ai_turn/m5p2a_r.rs"]
 mod m5p2a_r;
+
+#[cfg(test)]
+#[path = "m5p2c_m_turn.rs"]
+mod m5p2c_m;

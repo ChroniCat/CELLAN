@@ -1513,11 +1513,11 @@ impl RolloutRecorder {
         let mut flush_res = Ok(());
         if let Some(tx) = self.tx.take() {
             let (ack_tx, ack_rx) = mpsc::channel();
-            if tx.send(WriterCmd::Close(ack_tx)).is_ok() {
-                if let Ok(res) = ack_rx.recv() {
-                    flush_res = res;
-                }
-            }
+            flush_res = if tx.send(WriterCmd::Close(ack_tx)).is_ok() {
+                ack_rx.recv().unwrap_or_else(|_| Err("等待会话日志关闭回执失败".into()))
+            } else {
+                Err("会话日志写入线程已退出".into())
+            };
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
