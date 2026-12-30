@@ -84,11 +84,18 @@ fn sanitize_virtual_file_name(path: &Path) -> String {
 /// - Single files -> `/files/<filename>` (deduplicated as `2_<filename>`, ...)
 #[must_use]
 pub fn mount_specs_from_paths(paths: &[PathBuf]) -> Vec<MountSpec> {
+    mount_specs_with_types(paths, |p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+pub(crate) fn mount_specs_with_types(
+    paths: &[PathBuf],
+    is_file: impl Fn(&Path) -> bool,
+) -> Vec<MountSpec> {
     let mut specs = Vec::with_capacity(paths.len());
     let mut dir_idx = 0usize;
     let mut used_file_names: BTreeSet<String> = BTreeSet::new();
     for host_path in paths {
-        let is_file = fs::metadata(host_path).is_ok_and(|m| m.is_file());
+        let is_file = is_file(host_path);
         let virtual_path = if is_file {
             let base = sanitize_virtual_file_name(host_path);
             let mut candidate = base.clone();
@@ -248,6 +255,45 @@ struct MountPoint {
     kind: MountKind,
 }
 
+// Only virtual listing metadata is reusable, never authorization to open a
+// file. Each page resolves the requested mount again. Links are rechecked.
+#[derive(Clone, Copy)]
+enum ListedKind {
+    File(u64, i64),
+    Directory(i64),
+    Link,
+    Other,
+    Retry,
+}
+
+struct SortedDirectory {
+    modified: SystemTime,
+    entries: Vec<(String, ListedKind)>,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+struct ListingIndex {
+    // Resume at the lookahead entry for a sequential, non-recursive query.
+    cursor: Option<ListingCursor>,
+    directories: std::collections::HashMap<PathBuf, SortedDirectory>,
+    // Oversize folders are enumerated afresh, but a continuation must
+    // still reject an offset from a different version of the directory.
+    uncached_stamps: std::collections::HashMap<PathBuf, SystemTime>,
+    bytes: usize,
+}
+
+struct ListingCursor {
+    path: PathBuf,
+    extensions: Option<BTreeSet<String>>,
+    include_dirs: bool,
+    offset: usize,
+    position: usize,
+}
+
+// Budget per listing, shared across all visited directories, never per page.
+const LISTING_RETAIN_BYTES: usize = 16 * 1024 * 1024;
+
 /// Confined, strictly read-only mounted input directories and single files backed by `std::fs`.
 pub struct ReadOnlyMounts {
     /// Sorted by `virtual_path.len()` descending for longest-prefix routing.
@@ -259,6 +305,8 @@ pub struct ReadOnlyMounts {
     scrub_prefixes_lower: Vec<String>,
     min_scrub_prefix_len: usize,
     all_scrub_prefixes_have_sep: bool,
+    listing: ListingIndex,
+    listing_budget: usize,
 }
 
 impl ReadOnlyMounts {
@@ -281,6 +329,12 @@ impl ReadOnlyMounts {
                     format!("挂载目标不存在或无法访问: {vpath}"),
                 )
             })?;
+            if vpath.starts_with("/files/") && !meta.is_file() {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!("所选文件的类型已改变，请移除后重新选择：{vpath}"),
+                ));
+            }
             let kind = if meta.is_dir() {
                 MountKind::Directory
             } else if meta.is_file() {
@@ -353,6 +407,8 @@ impl ReadOnlyMounts {
             scrub_prefixes_lower,
             min_scrub_prefix_len,
             all_scrub_prefixes_have_sep,
+            listing: ListingIndex::default(),
+            listing_budget: LISTING_RETAIN_BYTES,
         })
     }
 
@@ -808,6 +864,10 @@ impl ReadOnlyMounts {
                 .collect()
         });
         let cap = max_entries.clamp(1, MAX_LIST_ENTRIES_HARD_CAP);
+        let mut index = std::mem::take(&mut self.listing);
+        if offset == 0 {
+            index = ListingIndex::default();
+        }
 
         let mut results = FilePage {
             skip: offset,
@@ -938,48 +998,147 @@ impl ReadOnlyMounts {
             }
             dirs_visited += 1;
 
-            let read_dir = match fs::read_dir(&dir_host) {
-                Ok(rd) => rd,
-                Err(err) => {
-                    if depth == 0 {
-                        return Err(self.map_mount_error(map_std_io(err, &dir_vpath)));
+            let mount_root = &self.mounts[mount_idx].canonical_root;
+            let modified = fs::metadata(&dir_host).and_then(|m| m.modified()).ok();
+            let uncached;
+            let mut retained = true;
+            if index.uncached_stamps.get(&dir_host).is_some_and(|stamp| Some(*stamp) != modified) {
+                return Err(GuardError::new(
+                    HostExcType::ValueError,
+                    format!("目录 {dir_vpath} 已变化，请从 offset=0 重新读取"),
+                ));
+            }
+            let rows = if let Some(cached) = index.directories.get(&dir_host) {
+                if modified != Some(cached.modified) {
+                    return Err(GuardError::new(
+                        HostExcType::ValueError,
+                        format!("目录 {dir_vpath} 已变化，请从 offset=0 重新读取"),
+                    ));
+                }
+                results.incomplete |= cached.incomplete;
+                &cached.entries
+            } else {
+                let read_dir = match fs::read_dir(&dir_host) {
+                    Ok(rd) => rd,
+                    Err(err) => {
+                        if depth == 0 {
+                            return Err(self.map_mount_error(map_std_io(err, &dir_vpath)));
+                        }
+                        results.incomplete = true;
+                        continue;
                     }
-                    results.incomplete = true;
-                    continue;
+                };
+
+                let mut raw_entries: Vec<(String, ListedKind)> = Vec::new();
+                let mut incomplete = false;
+                let mut names_bytes = 0usize;
+                let mut read_count = 0usize;
+                for item in read_dir {
+                    #[cfg(test)]
+                    m5p2b_jobs::record();
+                    read_count += 1;
+                    if read_count.is_multiple_of(64) {
+                        if is_cancelled(cancel) {
+                            return Err(cancelled_guard_error());
+                        }
+                        touch_progress(progress);
+                    }
+                    let Ok(entry) = item else {
+                        incomplete = true;
+                        continue;
+                    };
+                    let fname = entry.file_name();
+                    let Some(name_str) = fname.to_str() else {
+                        continue;
+                    };
+                    if name_str.is_empty()
+                        || name_str == "."
+                        || name_str == ".."
+                        || name_str.contains(['/', '\\', '\0', ':'])
+                    {
+                        continue;
+                    }
+                    let kind = match entry.file_type() {
+                        Ok(ft) if ft.is_symlink() => ListedKind::Link,
+                        Ok(ft) if ft.is_dir() => ListedKind::Directory(
+                            entry.metadata().ok().map_or(0, |m| meta_mtime_ms(&m)),
+                        ),
+                        Ok(ft) if ft.is_file() => match entry.metadata() {
+                            Ok(m) => ListedKind::File(m.len(), meta_mtime_ms(&m)),
+                            Err(_) => ListedKind::Retry,
+                        },
+                        Err(_) => ListedKind::Retry,
+                        Ok(_) => ListedKind::Other,
+                    };
+                    names_bytes = names_bytes.saturating_add(name_str.len());
+                    raw_entries.push((name_str.to_owned(), kind));
+                }
+                raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                results.incomplete |= incomplete;
+                let bytes = names_bytes
+                    .saturating_add(
+                        raw_entries.capacity() * std::mem::size_of::<(String, ListedKind)>(),
+                    )
+                    .saturating_add(dir_host.as_os_str().len() + 256);
+                let after = fs::metadata(&dir_host).and_then(|m| m.modified()).ok();
+                if modified != after {
+                    return Err(GuardError::new(
+                        HostExcType::ValueError,
+                        format!("目录 {dir_vpath} 已变化，请从 offset=0 重新读取"),
+                    ));
+                }
+                if let Some(modified) = modified
+                    && index.bytes.saturating_add(bytes) <= self.listing_budget
+                {
+                    index.bytes += bytes;
+                    &index
+                        .directories
+                        .entry(dir_host.clone())
+                        .or_insert(SortedDirectory {
+                            modified,
+                            entries: raw_entries,
+                            incomplete,
+                        })
+                        .entries
+                } else {
+                    retained = false;
+                    if !index.uncached_stamps.contains_key(&dir_host) {
+                        let overhead = dir_host.as_os_str().len().saturating_add(256);
+                        if let Some(stamp) = modified
+                            && index.bytes.saturating_add(overhead) <= self.listing_budget
+                        {
+                            index.bytes += overhead;
+                            index.uncached_stamps.insert(dir_host.clone(), stamp);
+                        } else {
+                            // No trustworthy identity or no space for even a stamp.
+                            results.incomplete = true;
+                        }
+                    }
+                    uncached = raw_entries;
+                    &uncached
                 }
             };
 
-            let mount_root = &self.mounts[mount_idx].canonical_root;
-            let mut raw_entries: Vec<(String, fs::DirEntry)> = Vec::new();
-            let mut read_count = 0usize;
-            for item in read_dir {
-                read_count += 1;
-                if read_count.is_multiple_of(64) {
-                    if is_cancelled(cancel) {
-                        return Err(cancelled_guard_error());
-                    }
-                    touch_progress(progress);
-                }
-                let Ok(entry) = item else {
-                    results.incomplete = true;
-                    continue;
-                };
-                let fname = entry.file_name();
-                let Some(name_str) = fname.to_str() else {
-                    continue;
-                };
-                if name_str.is_empty()
-                    || name_str == "."
-                    || name_str == ".."
-                    || name_str.contains(['/', '\\', '\0', ':'])
-                {
-                    continue;
-                }
-                raw_entries.push((name_str.to_owned(), entry));
-            }
-            raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (idx, (name, entry)) in raw_entries.into_iter().enumerate() {
+            // Skipping by raw index is valid only when no earlier entry
+            // needs to be re-evaluated (in particular, no links).
+            let mut can_resume = !recursive && depth == 0 && !results.incomplete && retained;
+            let first = index
+                .cursor
+                .take()
+                .filter(|c| {
+                    can_resume
+                        && c.path == dir_host
+                        && c.offset == offset
+                        && c.extensions == ext_filter
+                        && c.include_dirs == include_dirs
+                })
+                .map_or(0, |c| {
+                    results.skip = 0;
+                    c.position
+                });
+            let mut last = first;
+            for (idx, (name, entry)) in rows.iter().enumerate().skip(first) {
                 if idx.is_multiple_of(64) {
                     if is_cancelled(cancel) {
                         return Err(cancelled_guard_error());
@@ -989,14 +1148,18 @@ impl ReadOnlyMounts {
                 if results.has_more {
                     break;
                 }
-                let child_vpath = format_child_vpath(&dir_vpath, &name);
+                last = idx;
+                can_resume &= !matches!(entry, ListedKind::Link | ListedKind::Retry);
+                #[cfg(test)]
+                m5p2b_jobs::visited();
+                let child_vpath = format_child_vpath(&dir_vpath, name);
 
-                match entry.file_type() {
-                    Ok(ft) if ft.is_symlink() => {
+                match *entry {
+                    ListedKind::Link => {
                         // On Windows (Rust 1.75+), `FileType::is_symlink()` is true for both
                         // symlinks AND NTFS junctions (`mklink /J`), and false for OneDrive /
                         // Cloud / DLP non-surrogate reparse points. Confine links strictly.
-                        let child_host = entry.path();
+                        let child_host = dir_host.join(name);
                         let Ok(canon) = fs::canonicalize(&child_host) else {
                             continue;
                         };
@@ -1022,7 +1185,7 @@ impl ReadOnlyMounts {
                                 queue.push_back((mount_idx, child_vpath, canon, depth + 1));
                             }
                         } else if target_meta.is_file() {
-                            if ext_filter_matches(&name, ext_filter.as_ref()) {
+                            if ext_filter_matches(name, ext_filter.as_ref()) {
                                 results.push(build_virtual_entry(
                                     child_vpath,
                                     target_meta.len(),
@@ -1033,13 +1196,8 @@ impl ReadOnlyMounts {
                             }
                         }
                     }
-                    Ok(ft) if ft.is_dir() => {
+                    ListedKind::Directory(mtime_ms) => {
                         if include_dirs {
-                            let mtime_ms = entry
-                                .metadata()
-                                .ok()
-                                .map(|m| meta_mtime_ms(&m))
-                                .unwrap_or(0);
                             results.push(build_virtual_entry(
                                 child_vpath.clone(),
                                 0,
@@ -1051,29 +1209,29 @@ impl ReadOnlyMounts {
                         if recursive && depth >= MAX_VIRTUAL_DEPTH {
                             results.incomplete = true;
                         } else if recursive {
-                            queue.push_back((mount_idx, child_vpath, entry.path(), depth + 1));
+                            queue.push_back((
+                                mount_idx,
+                                child_vpath,
+                                dir_host.join(name),
+                                depth + 1,
+                            ));
                         }
                     }
-                    Ok(ft) if ft.is_file() => {
-                        if !ext_filter_matches(&name, ext_filter.as_ref()) {
-                            continue;
+                    ListedKind::File(len, mtime_ms) => {
+                        if ext_filter_matches(name, ext_filter.as_ref()) {
+                            results.push(build_virtual_entry(
+                                child_vpath,
+                                len,
+                                mtime_ms,
+                                true,
+                                false,
+                            ));
                         }
-                        let Ok(meta) = entry.metadata() else {
-                            results.incomplete = true;
-                            continue;
-                        };
-                        results.push(build_virtual_entry(
-                            child_vpath,
-                            meta.len(),
-                            meta_mtime_ms(&meta),
-                            true,
-                            false,
-                        ));
                     }
-                    Ok(_) => {}
-                    Err(_) => {
+                    ListedKind::Other => {}
+                    ListedKind::Retry => {
                         // Fallback if `DirEntry::file_type()` fails on an unusual filesystem.
-                        let child_host = entry.path();
+                        let child_host = dir_host.join(name);
                         let Ok(sym_meta) = fs::symlink_metadata(&child_host) else {
                             continue;
                         };
@@ -1108,7 +1266,7 @@ impl ReadOnlyMounts {
                                 queue.push_back((mount_idx, child_vpath, resolved_host, depth + 1));
                             }
                         } else if effective_meta.is_file()
-                            && ext_filter_matches(&name, ext_filter.as_ref())
+                            && ext_filter_matches(name, ext_filter.as_ref())
                         {
                             results.push(build_virtual_entry(
                                 child_vpath,
@@ -1121,8 +1279,26 @@ impl ReadOnlyMounts {
                     }
                 }
             }
+            if can_resume
+                && results.has_more
+                && !results.incomplete
+                && ext_filter
+                    .as_ref()
+                    .is_none_or(|set| set.len() <= 64 && set.iter().all(|x| x.len() <= 128))
+            {
+                index.cursor = Some(ListingCursor {
+                    path: dir_host,
+                    extensions: ext_filter.clone(),
+                    include_dirs,
+                    offset: offset.saturating_add(results.entries.len()),
+                    position: last,
+                });
+            }
         }
 
+        if results.has_more {
+            self.listing = index;
+        }
         touch_progress(progress);
         Ok(results)
     }
@@ -3110,3 +3286,6 @@ mod export_visibility {
         }
     }
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

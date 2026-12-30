@@ -2124,8 +2124,23 @@ fn cmap_target(bytes: &[u8], used: &mut usize) -> Option<String> {
     Some(decode_utf16be_bytes(bytes))
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct CmapCopyProbe;
+
+#[cfg(test)]
+impl Clone for CmapCopyProbe {
+    fn clone(&self) -> Self {
+        crate::capacity::expansion_cost::add("pdf.map_copies", 1);
+        Self
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ToUnicodeCMap {
+    #[cfg(test)]
+    _copies: CmapCopyProbe,
+    two_byte_only: bool,
     /// Codespace ranges: (byte_len, lo_code, hi_code)
     codespaces: Vec<(usize, u32, u32)>,
     /// Map `(byte_len, code)` -> Unicode string
@@ -2315,17 +2330,31 @@ impl ToUnicodeCMap {
             i += 1;
         }
 
-        Ok(Self { codespaces, map })
+        let has_2byte = codespaces.iter().any(|&(l, _, _)| l == 2)
+            || map.keys().any(|&(l, _)| {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("pdf.map_keys", 1);
+                l == 2
+            });
+        let has_1byte = codespaces.iter().any(|&(l, _, _)| l == 1)
+            || map.keys().any(|&(l, _)| {
+                #[cfg(test)]
+                crate::capacity::expansion_cost::add("pdf.map_keys", 1);
+                l == 1
+            });
+
+        Ok(Self {
+            two_byte_only: has_2byte && !has_1byte,
+            #[cfg(test)]
+            _copies: CmapCopyProbe,
+            codespaces,
+            map,
+        })
     }
 
     fn decode_with_codes(&self, raw: &[u8]) -> Vec<(u32, String)> {
         let mut out = Vec::new();
         let mut i = 0usize;
-        let has_2byte = self.codespaces.iter().any(|&(l, _, _)| l == 2)
-            || self.map.keys().any(|&(l, _)| l == 2);
-        let has_1byte = self.codespaces.iter().any(|&(l, _, _)| l == 1)
-            || self.map.keys().any(|&(l, _)| l == 1);
-
         while i < raw.len() {
             let mut matched = None;
             // UTF-16 的代理对以四字节作为一个源代码，不能提前按两个 CID 回退。
@@ -2347,7 +2376,7 @@ impl ToUnicodeCMap {
                     matched = Some((len, code, s.clone()));
                     break;
                 }
-                if !self.codespaces.is_empty() || (len == 2 && has_2byte && !has_1byte) {
+                if !self.codespaces.is_empty() || (len == 2 && self.two_byte_only) {
                     unmapped.get_or_insert((len, code));
                 }
             }
@@ -2355,7 +2384,7 @@ impl ToUnicodeCMap {
                 out.push((code, s));
                 i += len;
             } else if let Some((len, code)) = unmapped.filter(|(len, _)| *len > 1) {
-                let s = if len == 2 && has_2byte && !has_1byte {
+                let s = if len == 2 && self.two_byte_only {
                     char::from_u32(code).unwrap_or(' ').to_string()
                 } else {
                     String::new()
@@ -3930,9 +3959,8 @@ impl PageExtractor {
                 }
                 "TJ" if in_text && !operands.is_empty() => {
                     if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
-                        let font =
-                            lookup_font(doc, &font_dict, font_cache, &gs.font_name, ctl)?.clone();
-                        self.emit_tj_array(&gs, &mut tm, &font, arr);
+                        let font = lookup_font(doc, &font_dict, font_cache, &gs.font_name, ctl)?;
+                        self.emit_tj_array(&gs, &mut tm, font, arr);
                     }
                 }
                 // --- XObjects (Form recursion & Image detection) ---

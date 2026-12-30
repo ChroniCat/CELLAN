@@ -1093,6 +1093,8 @@ impl DraftFiles {
         if files.is_empty() {
             return Ok(Self { files });
         }
+        #[cfg(test)]
+        m5p2b_jobs::record();
         let entries = match std::fs::read_dir(recovery_dir()) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self { files }),
@@ -1341,11 +1343,36 @@ struct PendingOrphanScan {
 #[derive(Default)]
 pub(crate) struct OrphanScanState {
     pending: Option<PendingOrphanScan>,
+    clearing: Option<mpsc::Receiver<Vec<RecoveryEntry>>>,
+    refresh_after_clear: bool,
     wake_ctx: Option<eframe::egui::Context>,
     scan_gen: u64,
 }
 
 impl OrphanScanState {
+    fn clear_batch(&mut self, approved: Vec<RecoveryEntry>) -> std::io::Result<()> {
+        let wake = self.wake_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("cellan-recovery-clear".into())
+            .spawn(move || {
+                let _prio = crate::recalc_sched::ThreadPriorityGuard::automatic_backup();
+                let mut drafts = approved;
+                let mut files = DraftFiles::collect(drafts.iter().map(|e| e.token.as_str()));
+                drafts.retain(|entry| {
+                    !files
+                        .as_mut()
+                        .is_ok_and(|batch| batch.delete(&entry.token, Some(entry)).is_ok())
+                });
+                let _ = tx.send(drafts);
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            })?;
+        self.clearing = Some(rx);
+        Ok(())
+    }
+
     pub(crate) fn set_wake_ctx(&mut self, ctx: &eframe::egui::Context) {
         if self.wake_ctx.is_none() {
             self.wake_ctx = Some(ctx.clone());
@@ -1358,6 +1385,10 @@ impl OrphanScanState {
     }
 
     pub(crate) fn request_async_refresh(&mut self, ctx: Option<&eframe::egui::Context>) {
+        if self.clearing.is_some() {
+            self.refresh_after_clear = true;
+            return;
+        }
         if let Some(c) = ctx {
             self.wake_ctx = Some(c.clone());
         }
@@ -3782,3 +3813,6 @@ fn o14_renaming_a_restored_draft_preserves_source_and_new_checkpoint_name() {
     assert_eq!(observed.backup_draft_id, next.backup_draft_id);
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

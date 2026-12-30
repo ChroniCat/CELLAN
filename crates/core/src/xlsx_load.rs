@@ -2818,10 +2818,8 @@ struct ProgressCancelReader<'a, R> {
 impl<R: std::io::Read> std::io::Read for ProgressCancelReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.ctrl.is_cancelled() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                super::LOAD_CANCELLED_ERR,
-            ));
+            // read_to_end retries Interrupted. Cancellation must survive its prefix read.
+            return Err(std::io::Error::other(super::LOAD_CANCELLED_ERR));
         }
         let n = self.inner.read(buf)?;
         if n > 0 {
@@ -3702,3 +3700,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "m5p2b_jobs_reader.rs"]
+mod m5p2b_jobs_reader;

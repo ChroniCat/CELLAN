@@ -19,7 +19,7 @@ use sheetcore::image_batch::{
     BatchInsertMode, ConvertDirection, ConvertItemStatus, ConvertOptions, ConvertPlan,
     ExportFormat, ExportImageSource, ExportOptions, ExportPlan, ImageBatchIntent,
     MatchInsertOptions, MatchPlan, allocate_cell_image_id, fit_picture_to_cell_anchor,
-    plan_image_export, plan_match_insert, prepare_read_snapshot, scan_existing_filenames_lower,
+    plan_image_export_cancellable, plan_match_insert, prepare_owned_snapshot, scan_existing_filenames_cancellable,
     scan_image_folder,
 };
 use sheetcore::model::{Cell, Value, Workbook};
@@ -410,8 +410,13 @@ pub(crate) fn spawn_match_preview_job(
     sheet: usize,
     opts: MatchInsertOptions,
 ) -> BgJob<MatchPlan> {
-    let snapshot = prepare_read_snapshot(wb, finish_pending_calc);
+    let snapshot = wb.clone();
     BgJob::spawn("cellan-img-match-preview", move |ctl| {
+        ensure!(!ctl.is_cancelled(), "已取消图片预览");
+        #[cfg(test)]
+        m5p2b_jobs::record();
+        let snapshot = prepare_owned_snapshot(snapshot, finish_pending_calc);
+        ensure!(!ctl.is_cancelled(), "已取消图片预览");
         let scan = scan_image_folder(&opts.folder, opts.recursive, &|| ctl.is_cancelled())?;
         let plan = plan_match_insert(
             &snapshot,
@@ -929,17 +934,32 @@ pub(crate) fn spawn_export_preview_job(
     sel_rects: Vec<(u32, u32, u32, u32)>,
     opts: ExportOptions,
 ) -> BgJob<ExportPlan> {
-    let snapshot = prepare_read_snapshot(wb, finish_pending_calc);
+    let snapshot = wb.clone();
     BgJob::spawn("cellan-img-export-preview", move |ctl| {
-        ensure!(!ctl.is_cancelled(), "已取消导出预览");
-        let existing = if opts.avoid_existing_overwrite && !opts.output_dir.as_os_str().is_empty() {
-            scan_existing_filenames_lower(&opts.output_dir)
-        } else {
-            HashSet::new()
-        };
-        let plan = plan_image_export(&snapshot, active_sheet, &sel_rects, &existing, &opts);
+        ensure!(!ctl.is_cancelled(), "已取消图片预览");
+        #[cfg(test)]
+        m5p2b_jobs::record();
+        let snapshot = prepare_owned_snapshot(snapshot, finish_pending_calc);
+        ensure!(!ctl.is_cancelled(), "已取消图片预览");
+        let cancelled = || ctl.is_cancelled();
+        let plan = (|| {
+            let existing =
+                if opts.avoid_existing_overwrite && !opts.output_dir.as_os_str().is_empty() {
+                    scan_existing_filenames_cancellable(&opts.output_dir, &cancelled)?
+                } else {
+                    HashSet::new()
+                };
+            plan_image_export_cancellable(
+                &snapshot,
+                active_sheet,
+                &sel_rects,
+                &existing,
+                &opts,
+                &cancelled,
+            )
+        })();
         crate::recalc_sched::drop_large_workbook_and_collect(snapshot);
-        Ok(plan)
+        plan.context("已取消导出预览")
     })
 }
 
@@ -1232,3 +1252,6 @@ impl<T: Send + 'static> BgJob<T> {
         )
     }
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

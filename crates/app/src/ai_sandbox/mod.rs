@@ -113,8 +113,16 @@ impl ParentCheckpointVault {
         }
     }
 
+    #[cfg(test)]
     fn try_replace(&mut self, next: Vec<u8>) -> bool {
-        let len = next.len();
+        if !self.reserve(next.len()) {
+            return false;
+        }
+        self.bytes = Some(next);
+        true
+    }
+
+    fn reserve(&mut self, len: usize) -> bool {
         if len > self.max_session_bytes {
             return false;
         }
@@ -142,7 +150,6 @@ impl ParentCheckpointVault {
             }
         }
         self.accounted_bytes = len;
-        self.bytes = Some(next);
         true
     }
 }
@@ -160,9 +167,42 @@ fn global_parent_checkpoint_bytes() -> usize {
 
 struct IncomingCheckpoint {
     buf: Vec<u8>,
+    reservation: ParentCheckpointVault,
     expected_total: usize,
     expected_seq: u32,
     rejected: bool,
+}
+
+impl IncomingCheckpoint {
+    fn begin(total_bytes: usize, vault: &ParentCheckpointVault) -> Self {
+        let mut reservation =
+            ParentCheckpointVault::with_limits(vault.max_session_bytes, vault.max_global_bytes);
+        let mut buf = Vec::new();
+        // A partial upload and an accepted checkpoint share the same cap.
+        // Reserve first. Dropping this object unwinds both cancellation and
+        // any framing error without displacing another session's state.
+        let rejected =
+            !reservation.reserve(total_bytes) || buf.try_reserve_exact(total_bytes).is_err();
+        if rejected {
+            reservation.clear();
+        }
+        Self {
+            buf,
+            reservation,
+            expected_total: total_bytes,
+            expected_seq: 0,
+            rejected,
+        }
+    }
+
+    fn finish(mut self, vault: &mut ParentCheckpointVault) -> bool {
+        if self.rejected || self.buf.len() != self.expected_total {
+            return false;
+        }
+        self.reservation.bytes = Some(self.buf);
+        *vault = self.reservation;
+        true
+    }
 }
 
 fn stream_checkpoint_to_worker<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -1025,17 +1065,10 @@ impl SandboxSession {
                         } => {
                             progress.touch_activity();
                             let state = incoming_checkpoint.get_or_insert_with(|| {
-                                let oversized = total_bytes > checkpoint_vault.max_session_bytes;
-                                IncomingCheckpoint {
-                                    buf: if oversized {
-                                        Vec::new()
-                                    } else {
-                                        Vec::with_capacity(total_bytes)
-                                    },
-                                    expected_total: total_bytes,
-                                    expected_seq: 0,
-                                    rejected: oversized,
-                                }
+                                // The worker requests a rollback before sending a new
+                                // checkpoint. At this point the old blob is retired.
+                                checkpoint_vault.clear();
+                                IncomingCheckpoint::begin(total_bytes, checkpoint_vault)
                             });
                             if seq != state.expected_seq || total_bytes != state.expected_total {
                                 return Err(io::Error::new(
@@ -1045,21 +1078,23 @@ impl SandboxSession {
                             }
                             state.expected_seq = state.expected_seq.saturating_add(1);
                             if !state.rejected {
-                                let decoded = hex::decode(&data_hex).map_err(|e| {
-                                    io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!("invalid checkpoint hex chunk: {e}"),
-                                    )
-                                })?;
-                                if state.buf.len().saturating_add(decoded.len())
-                                    > state.expected_total
-                                {
+                                let start = state.buf.len();
+                                let end = start.saturating_add(data_hex.len() / 2);
+                                if end > state.expected_total {
                                     return Err(io::Error::new(
                                         io::ErrorKind::InvalidData,
                                         "checkpoint chunk stream exceeded declared total_bytes",
                                     ));
                                 }
-                                state.buf.extend_from_slice(&decoded);
+                                state.buf.resize(end, 0);
+                                hex::decode_to_slice(&data_hex, &mut state.buf[start..]).map_err(
+                                    |e| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!("invalid checkpoint hex chunk: {e}"),
+                                        )
+                                    },
+                                )?;
                             }
                             if is_last {
                                 let finished = incoming_checkpoint.take().expect("just inserted");
@@ -1071,7 +1106,7 @@ impl SandboxSession {
                                         "truncated checkpoint upload from worker",
                                     ));
                                 } else {
-                                    checkpoint_vault.try_replace(finished.buf)
+                                    finished.finish(checkpoint_vault)
                                 };
                                 progress.touch_activity();
                                 write_frame(
@@ -3637,3 +3672,6 @@ total
         );
     }
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

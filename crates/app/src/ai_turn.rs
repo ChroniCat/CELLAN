@@ -1031,7 +1031,7 @@ impl SheetApp {
         }
     }
 
-    fn ai_view_now(&self) -> AiView {
+    pub(super) fn ai_view_now(&self) -> AiView {
         AiView {
             sheet: self.wb.sheet(self.sheet_idx).identity,
             rect: self.sel_rect(),
@@ -1114,6 +1114,20 @@ impl SheetApp {
         let has_override = wire_override
             .as_deref()
             .is_some_and(|w| !w.trim().is_empty());
+        if self.ai.pending_mounts.is_some() {
+            self.ai.status_hint = "正在核对附件，请稍后发送".into();
+            if self.ai.draft.is_empty() {
+                self.ai.draft = display_prompt;
+            }
+            return;
+        }
+        if wire_override.is_none() && pasted_paths::needs_probe(&raw_wire) {
+            self.queue_mount_probe(
+                super::attachment_batch::Purpose::Send(include_pending_images),
+                display_prompt,
+            );
+            return;
+        }
         let wire_prompt = if wire_override.is_none() {
             let ingested = pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &raw_wire);
             if let Some(message) = ingested.error {
@@ -1247,7 +1261,96 @@ impl SheetApp {
         }
     }
 
+    pub(crate) fn queue_read_only_attachments(&mut self, paths: Vec<std::path::PathBuf>) {
+        if !paths.is_empty() && !self.ai.busy {
+            self.queue_mount_probe(super::attachment_batch::Purpose::Attach(paths), String::new());
+        }
+    }
+    pub(super) fn queue_mount_probe(&mut self, purpose: super::attachment_batch::Purpose, display: String) {
+        if self.ai.pending_mounts.is_some() {
+            if self.ai.draft.is_empty() {
+                self.ai.draft = display;
+            }
+            self.ai.status_hint = "正在核对上次选择的文件，请稍后重试".into();
+            return;
+        }
+        self.ai.sync_sandbox_mounts_for_doc(self.doc_uid);
+        let job = super::attachment_batch::Pending::start(
+            &self.ai,
+            self.ai_session_binding_key(),
+            self.doc_gen,
+            self.ai_view_now(),
+            purpose,
+            display,
+        );
+        self.ai.pending_mounts = Some(Box::new(job));
+        self.ai.status_hint = "正在后台核对文件路径…".into();
+    }
+
+    pub(super) fn cancel_pending_mounts(&mut self) {
+        if let Some(job) = self.ai.pending_mounts.take() {
+            if job.same_session(self.ai_session_binding_key()) && self.ai.draft.is_empty() {
+                self.ai.draft = job.display.clone();
+            }
+            self.ai.status_hint = "已取消核对文件路径".into();
+        }
+    }
+
+    pub(super) fn poll_mount_probe(&mut self, ctx: &egui::Context) {
+        use super::attachment_batch::Purpose;
+        let Some(job) = self.ai.pending_mounts.as_ref() else {
+            return;
+        };
+        if !job.matches(
+            &self.ai,
+            self.ai_session_binding_key(),
+            self.doc_gen,
+            self.ai_view_now(),
+            self.check_ai_workbook_ready().is_ok() && self.editing.is_none(),
+            self.ai_session_matches_active_doc(),
+        ) {
+            self.cancel_pending_mounts();
+            self.ai.status_hint = "文档、附件或消息已变更，已取消本次路径核对".into();
+            return;
+        }
+        let reply = job.rx.try_recv();
+        if matches!(reply, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            return;
+        }
+        let mut job = self.ai.pending_mounts.take().expect("observed path job");
+        let display = std::mem::take(&mut job.display);
+        let (batch, ingested) = match reply {
+            Ok((batch, ingested)) if ingested.error.is_none() => (batch, ingested),
+            failed => {
+                self.ai.status_hint = failed
+                    .ok()
+                    .and_then(|(_, r)| r.error)
+                    .unwrap_or("文件核对任务已中断，请重试")
+                    .into();
+                if self.ai.draft.is_empty() {
+                    self.ai.draft = display;
+                }
+                return;
+            }
+        };
+        let uid = self.doc_uid;
+        batch.apply(&mut self.ai, uid);
+        if let Some(dir) = &ingested.custom_output_dir {
+            self.ai.set_sandbox_output_dir(uid, Some(dir.clone()));
+        }
+        match job.purpose {
+            Purpose::Send(include) => {
+                self.ai.last_quick_action_wire = None;
+                self.start_ai_runtime_prompt(display, ingested.wire_prompt, false, include);
+            }
+            Purpose::Steer => self.steer_prepared(display, ingested),
+            Purpose::Attach(_) => self.ai.status_hint = "已附带只读文件或目录".into(),
+        }
+    }
+
     pub(crate) fn stop_ai_generation(&mut self) {
+        self.cancel_pending_mounts();
         self.stop_ai_runtime_turn();
     }
 
@@ -1317,6 +1420,9 @@ impl SheetApp {
             self.poll_ai_runtime_events(ctx);
             self.drain_ai_host_rpc_until(ctx, deadline, 0);
         }
+        // A completion already in this frame's event queue retires any
+        // in-flight steering message before it can change the attachment set.
+        self.poll_mount_probe(ctx);
     }
 
     pub(super) fn pending_confirmation_allows_auto(&self) -> bool {
@@ -2990,7 +3096,7 @@ fn ensure_trailing_assistant(messages: &mut Vec<AiMessage>) -> &mut AiMessage {
 }
 
 impl SheetApp {
-    fn runtime_session_cfg_sig(&self) -> RuntimeSessionCfgSig {
+    pub(super) fn runtime_session_cfg_sig(&self) -> RuntimeSessionCfgSig {
         (
             self.ai.cfg.provider_id.clone(),
             self.ai.cfg.base_url.trim().to_owned(),
@@ -3174,7 +3280,8 @@ impl SheetApp {
     }
 
     fn current_attachment_refs(&self) -> Vec<AttachmentRef> {
-        crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts)
+        self.ai
+            .cached_specs()
             .into_iter()
             .map(|spec| {
                 let is_dir = self
@@ -3301,6 +3408,10 @@ impl SheetApp {
         if self.ai.runtime_session.is_none() {
             return;
         }
+        if pasted_paths::needs_probe(&trimmed) || self.ai.pending_mounts.is_some() {
+            self.queue_mount_probe(super::attachment_batch::Purpose::Steer, trimmed);
+            return;
+        }
         let ingested =
             pasted_paths::ingest_pasted_paths_in_prompt(&mut self.ai, self.doc_uid, &trimmed);
         if let Some(message) = ingested.error {
@@ -3310,6 +3421,10 @@ impl SheetApp {
             }
             return;
         }
+        self.steer_prepared(trimmed, ingested);
+    }
+
+    fn steer_prepared(&mut self, trimmed: String, ingested: pasted_paths::PastedPathIngest) {
         let attachments = self.current_attachment_refs();
         let Some(handle) = self.ai.runtime_session.as_ref() else {
             return;
@@ -7522,7 +7637,7 @@ impl SheetApp {
             });
         }
         let orig_sheet_ids: Vec<u64> = self.wb.sheets.iter().map(|s| s.identity).collect();
-        let mount_specs = crate::ai_sandbox::mount_specs_from_paths(&self.ai.sandbox_mounts);
+        let mount_specs = self.ai.cached_specs();
         let existing_cell_images: std::collections::BTreeMap<String, Arc<Vec<u8>>> = self
             .wb
             .cell_images

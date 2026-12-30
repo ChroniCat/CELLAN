@@ -884,6 +884,41 @@ impl SheetApp {
 
     fn poll_orphan_scan(&mut self, ctx: &egui::Context) {
         self.app.recovery_scan.set_wake_ctx(ctx);
+        if let Some(rx) = &self.app.recovery_scan.clearing {
+            let result = rx.try_recv();
+            if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            self.app.recovery_scan.clearing = None;
+            let refresh = std::mem::take(&mut self.app.recovery_scan.refresh_after_clear);
+            self.status = match result {
+                Ok(retained) => {
+                    let failed = retained.len();
+                    self.app.recovery_orphans.extend(retained);
+                    if self.app.recovery_orphans.is_empty() {
+                        self.clear_notice_tag("recovery");
+                    }
+                    if failed == 0 {
+                        "已清空全部异常退出草稿".to_owned()
+                    } else {
+                        format!("有 {failed} 份恢复草稿未能完整删除，请关闭占用的文件，刷新后重试")
+                    }
+                }
+                Err(_) => {
+                    self.app.recovery_scan.request_async_refresh(Some(ctx));
+                    "清理线程已中断，正在重新核对恢复草稿".to_owned()
+                }
+            };
+            let error =
+                self.app.recovery_scan.is_pending() || !self.app.recovery_orphans.is_empty();
+            self.app
+                .backup_center
+                .set_feedback(self.status.clone(), error);
+            if refresh {
+                self.app.recovery_scan.request_async_refresh(Some(ctx));
+            }
+        }
         if let Some(done) = self.app.recovery_scan.poll() {
             let count = done.entries.len();
             self.app.recovery_orphans = done.entries;
@@ -983,7 +1018,30 @@ impl SheetApp {
     /// Backup Center and the legacy panel share the same per-draft outcome.
     /// A failed item remains selectable, including during Clear All.
     pub(crate) fn delete_orphan_drafts(&mut self, token: Option<&str>) -> bool {
+        if self.app.recovery_scan.clearing.is_some() || self.app.recovery_open.is_some() {
+            self.app
+                .backup_center
+                .set_feedback("恢复草稿正在处理中，请稍后重试", true);
+            return false;
+        }
         self.app.recovery_scan.invalidate_inflight();
+        // A single dismissal and short, synchronous batches keep immediate
+        // success/failure feedback. Larger batches hand off the exact list the
+        // user approved. It cannot be opened or deleted a second time.
+        if token.is_none() && self.app.recovery_orphans.len() >= 16 {
+            let approved = self.app.recovery_orphans.clone();
+            let (message, error) = match self.app.recovery_scan.clear_batch(approved) {
+                Ok(()) => {
+                    self.app.recovery_orphans.clear();
+                    self.app.recovery_pw = None;
+                    ("正在后台清理恢复草稿…".to_owned(), false)
+                }
+                Err(err) => (format!("无法启动恢复草稿清理：{err}"), true),
+            };
+            self.status = message.clone();
+            self.app.backup_center.set_feedback(message, error);
+            return false;
+        }
         let selected = |entry: &recovery::RecoveryEntry| token.is_none_or(|t| t == entry.token);
         let mut batch = recovery::DraftFiles::collect(
             self.app.recovery_orphans.iter().filter(|entry| selected(entry)).map(|e| e.token.as_str()),

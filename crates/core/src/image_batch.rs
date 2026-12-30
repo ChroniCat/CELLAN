@@ -47,7 +47,11 @@ const MAX_FLOATING_DISPLAY_H_PX: f32 = 240.0;
 /// Clone a read-only snapshot of `wb` for background image planning/export,
 /// optionally finishing pending recalculations strictly inside core (M6 clean).
 pub fn prepare_read_snapshot(wb: &Workbook, finish_recalc: bool) -> Workbook {
-    let mut snap = wb.clone();
+    prepare_owned_snapshot(wb.clone(), finish_recalc)
+}
+
+/// Finish a pending calculation on an isolated workbook in the preview worker.
+pub fn prepare_owned_snapshot(mut snap: Workbook, finish_recalc: bool) -> Workbook {
     if finish_recalc && snap.calc_pending && !snap.calc_manual {
         crate::formula::recalc_all(&mut snap);
     }
@@ -1393,33 +1397,66 @@ pub fn deduplicate_filename(
     ext: &str,
     taken_lower: &mut HashSet<String>,
 ) -> (String, bool) {
-    let base_stem = if stem.is_empty() { "image" } else { stem };
-    let first = format!("{base_stem}.{ext}");
-    if taken_lower.insert(first.to_lowercase()) {
-        return (first, false);
+    reserve_export_name(stem, ext, taken_lower, &mut HashMap::new(), &|| false)
+        .expect("uninterrupted filename allocation")
+}
+
+fn reserve_export_name(
+    stem: &str,
+    ext: &str,
+    taken_lower: &mut HashSet<String>,
+    next_suffix: &mut HashMap<String, usize>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(String, bool)> {
+    let stem = if stem.is_empty() { "image" } else { stem };
+    let first = format!("{stem}.{ext}");
+    let key = first.to_lowercase();
+    if !taken_lower.contains(&key) {
+        taken_lower.insert(key);
+        return Some((first, false));
     }
-    let mut idx = 1u32;
+    // The reservation set only grows for the life of this preview.
+    let next = next_suffix.entry(key).or_insert(1);
     loop {
-        let candidate = format!("{base_stem}_{idx}.{ext}");
-        if taken_lower.insert(candidate.to_lowercase()) {
-            return (candidate, true);
+        if cancelled() {
+            return None;
         }
-        idx = idx.saturating_add(1);
+        let idx = *next;
+        *next += 1;
+        #[cfg(test)]
+        crate::capacity::expansion_cost::add("export.suffixes", 1);
+        let candidate = format!("{stem}_{idx}.{ext}");
+        if taken_lower.insert(candidate.to_lowercase()) {
+            return Some((candidate, true));
+        }
     }
 }
 
-/// Collect lowercased existing filenames in `dir` (non-recursive) for collision avoidance.
+/// Collect lowercased existing filenames in a single folder.
 pub fn scan_existing_filenames_lower(dir: &Path) -> HashSet<String> {
+    scan_existing_filenames_cancellable(dir, &|| false).expect("uninterrupted directory scan")
+}
+
+pub fn scan_existing_filenames_cancellable(
+    dir: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<HashSet<String>> {
+    if cancelled() {
+        return None;
+    }
     let mut out = HashSet::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
+        return Some(out);
     };
     for entry in entries.flatten() {
+        if cancelled() {
+            return None;
+        }
         if let Some(name) = entry.file_name().to_str() {
             out.insert(name.to_lowercase());
         }
     }
-    out
+    Some(out)
 }
 
 /// Plan a batch image export across selection, current sheet, or all visible sheets in workbook.
@@ -1433,6 +1470,29 @@ pub fn plan_image_export(
     existing_files_lower: &HashSet<String>,
     opts: &ExportOptions,
 ) -> ExportPlan {
+    plan_image_export_cancellable(
+        wb,
+        active_sheet,
+        sel_rects,
+        existing_files_lower,
+        opts,
+        &|| false,
+    )
+    .expect("uninterrupted image export planning")
+}
+
+/// No partial plan is returned when the preview is cancelled.
+pub fn plan_image_export_cancellable(
+    wb: &Workbook,
+    active_sheet: usize,
+    sel_rects: &[(u32, u32, u32, u32)],
+    existing_files_lower: &HashSet<String>,
+    opts: &ExportOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<ExportPlan> {
+    if cancelled() {
+        return None;
+    }
     let mut plan = ExportPlan::default();
     let sheets: Vec<usize> = match opts.scope {
         ExportScope::Selection | ExportScope::CurrentSheet => {
@@ -1451,11 +1511,16 @@ pub fn plan_image_export(
             .collect(),
     };
 
-    let mut taken_lower: HashSet<String> = if opts.avoid_existing_overwrite {
-        existing_files_lower.clone()
-    } else {
-        HashSet::new()
-    };
+    let mut taken_lower = HashSet::new();
+    if opts.avoid_existing_overwrite {
+        for name in existing_files_lower {
+            if cancelled() {
+                return None;
+            }
+            taken_lower.insert(name.clone());
+        }
+    }
+    let mut next_suffix = HashMap::new();
     let sep = if opts.separator.is_empty() {
         "_"
     } else {
@@ -1472,9 +1537,16 @@ pub fn plan_image_export(
         ExportSourceFilter::FloatingOnly | ExportSourceFilter::Both
     );
 
-    let mut build_name = |si: usize, sheet_name: &str, coord: (u32, u32), ext: &str| -> (String, bool, bool) {
+    let mut build_name = |si: usize,
+                          sheet_name: &str,
+                          coord: (u32, u32),
+                          ext: &str|
+     -> Option<(String, bool, bool)> {
         let mut parts = Vec::new();
         for &col in &opts.naming_cols {
+            if cancelled() {
+                return None;
+            }
             if col < MAX_COLS {
                 let display = wb.display_cell(si, coord.0, col);
                 let trimmed = display.trim();
@@ -1498,11 +1570,20 @@ pub fn plan_image_export(
         } else {
             used_fallback
         };
-        let (file_name, deduplicated) = deduplicate_filename(&sanitized, ext, &mut taken_lower);
-        (file_name, fallback_final, deduplicated)
+        let (file_name, deduplicated) = reserve_export_name(
+            &sanitized,
+            ext,
+            &mut taken_lower,
+            &mut next_suffix,
+            cancelled,
+        )?;
+        Some((file_name, fallback_final, deduplicated))
     };
 
     for si in sheets {
+        if cancelled() {
+            return None;
+        }
         let sh = &wb.sheets[si];
         let sheet_name = sh.name.clone();
 
@@ -1512,6 +1593,9 @@ pub fn plan_image_export(
             if opts.scope == ExportScope::Selection && si == active_sheet {
                 let mut seen = HashSet::new();
                 for &rect in sel_rects {
+                    if cancelled() {
+                        return None;
+                    }
                     let norm = (
                         rect.0.min(rect.2).min(MAX_ROWS - 1),
                         rect.1.min(rect.3).min(MAX_COLS - 1),
@@ -1519,6 +1603,9 @@ pub fn plan_image_export(
                         rect.1.max(rect.3).min(MAX_COLS - 1),
                     );
                     for (pos, cell) in sh.iter_rect(norm) {
+                        if cancelled() {
+                            return None;
+                        }
                         if !seen.insert((pos.row, pos.col)) {
                             continue;
                         }
@@ -1530,6 +1617,9 @@ pub fn plan_image_export(
                 embedded_coords.sort_unstable_by_key(|&(r, c, _)| (r, c));
             } else {
                 for (loc, cell) in sh.formula_cells() {
+                    if cancelled() {
+                        return None;
+                    }
                     if let Some(fr) = cell.formula_ref() {
                         embedded_coords.push((loc.row, loc.col, fr.as_cow().into_owned()));
                     }
@@ -1538,6 +1628,9 @@ pub fn plan_image_export(
             }
 
             for (r, c, formula) in embedded_coords {
+                if cancelled() {
+                    return None;
+                }
                 let Ok(Some(id)) = resolve_local_dispimg_id(wb, si, r, c, &formula) else {
                     continue;
                 };
@@ -1545,7 +1638,7 @@ pub fn plan_image_export(
                 let orig_ext = asset.map_or_else(|| "png".to_owned(), |a| a.ext.clone());
                 let final_ext = normalize_export_ext(&orig_ext, opts.format);
                 let (file_name, used_fallback_name, deduplicated) =
-                    build_name(si, &sheet_name, (r, c), &final_ext);
+                    build_name(si, &sheet_name, (r, c), &final_ext)?;
                 let media_missing = asset.is_none();
                 plan.embedded_count += 1;
                 if media_missing {
@@ -1579,6 +1672,9 @@ pub fn plan_image_export(
         // 2. Floating pictures
         if include_floating {
             for (pi, pic) in sh.pictures.iter().enumerate() {
+                if cancelled() {
+                    return None;
+                }
                 let anchor = resolve_picture_anchor_cell(sh, pic, opts.floating_anchor);
                 if opts.scope == ExportScope::Selection
                     && si == active_sheet
@@ -1597,7 +1693,7 @@ pub fn plan_image_export(
                 };
                 let final_ext = normalize_export_ext(&orig_ext, opts.format);
                 let (file_name, used_fallback_name, deduplicated) =
-                    build_name(si, &sheet_name, anchor, &final_ext);
+                    build_name(si, &sheet_name, anchor, &final_ext)?;
                 let media_missing = pic.data.is_none() && !has_disk_archive;
                 plan.floating_count += 1;
                 if media_missing {
@@ -1630,7 +1726,7 @@ pub fn plan_image_export(
         }
     }
 
-    plan
+    (!cancelled()).then_some(plan)
 }
 
 // ============================================================================

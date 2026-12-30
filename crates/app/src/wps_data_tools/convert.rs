@@ -56,6 +56,7 @@ pub(super) enum ConvertEvent {
 
 struct QueueEntry {
     input: ConvertInput,
+    key: String,
     status: FileStatus,
 }
 
@@ -276,7 +277,7 @@ impl ConvertPanel {
             .into_iter()
             .map(|p| ConvertInput::from_path(p, PathBuf::new()))
             .collect();
-        self.install_inputs(incoming, 0, false, Vec::new());
+        self.install_inputs(incoming, Default::default(), 0, false, Vec::new());
     }
 
     /// 后台扫描整个文件夹并将可转换文件加入队列。
@@ -294,16 +295,30 @@ impl ConvertPanel {
     fn install_inputs(
         &mut self,
         incoming: Vec<ConvertInput>,
+        mut keys: std::collections::HashMap<PathBuf, String>,
         skipped_temp: usize,
         scan_truncated: bool,
         warnings: Vec<String>,
     ) {
+        // Folder scanning has already resolved the incoming identities.
+        // The file picker supplies fresh paths without precomputed keys.
+        for input in &incoming {
+            keys.entry(input.path.clone()).or_insert_with(|| {
+                #[cfg(test)]
+                m5p2b_jobs::observe();
+                batch_convert::path_dedup_key(&input.path)
+            });
+        }
+        for entry in &self.queue {
+            keys.insert(entry.input.path.clone(), entry.key.clone());
+        }
         let existing: Vec<ConvertInput> = self.queue.iter().map(|e| e.input.clone()).collect();
         let (added, skipped_dups, cap_truncated) =
-            batch_convert::deduplicate_inputs(&existing, incoming);
+            batch_convert::deduplicate_inputs_by(&existing, incoming, |path| keys[path].clone());
         let added_count = added.len();
         for input in added {
             self.queue.push(QueueEntry {
+                key: keys[&input.path].clone(),
                 input,
                 status: FileStatus::Pending,
             });
@@ -489,7 +504,13 @@ impl ConvertPanel {
         }
         match res {
             Ok(scan) => {
-                self.install_inputs(scan.items, scan.skipped_temp, scan.truncated, scan.warnings);
+                self.install_inputs(
+                    scan.items,
+                    scan.keys,
+                    scan.skipped_temp,
+                    scan.truncated,
+                    scan.warnings,
+                );
             }
             Err(e) => {
                 self.error = e;
@@ -1245,3 +1266,6 @@ impl ConvertPanel {
         self.result = Some(result);
     }
 }
+
+#[cfg(test)]
+mod m5p2b_jobs;

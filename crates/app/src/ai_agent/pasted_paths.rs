@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use crate::ai_sandbox::{ALLOWED_OUTPUT_EXTS, virtual_path_for_mount};
+use crate::ai_sandbox::ALLOWED_OUTPUT_EXTS;
 
 use super::AiState;
 
@@ -263,6 +263,8 @@ fn is_canonical_target_denied(path: &Path) -> bool {
 }
 
 fn classify_candidate(raw: &str, export_cue: bool) -> Option<ResolvedCandidate> {
+    #[cfg(test)]
+    super::m5p2b_jobs::classifying();
     let cleaned = strip_non_root_trailing_seps(raw);
     if !looks_like_host_path(cleaned) || contains_illegal_windows_path_chars(cleaned) {
         return None;
@@ -484,6 +486,35 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     doc_uid: u64,
     prompt: &str,
 ) -> PastedPathIngest {
+    ai.sync_sandbox_mounts_for_doc(doc_uid);
+    let mut batch = super::attachment_batch::MountBatch::new(ai);
+    let result = prepare(
+        &mut batch,
+        prompt,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    if result.error.is_none() {
+        if !result.attached_inputs.is_empty() {
+            batch.apply(ai, doc_uid);
+        }
+        if let Some(dir) = &result.custom_output_dir {
+            ai.set_sandbox_output_dir(doc_uid, Some(dir.clone()));
+        }
+    }
+    result
+}
+
+pub(super) fn needs_probe(prompt: &str) -> bool {
+    prompt
+        .char_indices()
+        .any(|(i, _)| looks_like_drive_prefix(&prompt[i..]))
+}
+
+pub(super) fn prepare(
+    batch: &mut super::attachment_batch::MountBatch,
+    prompt: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> PastedPathIngest {
     let mut out = String::with_capacity(prompt.len());
     let mut attached_inputs: Vec<(PathBuf, String)> = Vec::new();
     let mut custom_output_dir: Option<PathBuf> = None;
@@ -492,6 +523,12 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
 
     let mut pos = 0usize;
     while pos < prompt.len() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return PastedPathIngest {
+                error: Some("已取消核对路径"),
+                ..Default::default()
+            };
+        }
         let rest = &prompt[pos..];
         let mut matched: Option<(usize, ResolvedCandidate)> = None;
 
@@ -551,18 +588,36 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
     }
 
     // Activate paths only once the complete prompt has been validated.
+    let mut indices = std::collections::HashMap::new();
+    for (_, _, resolved) in &spans {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return PastedPathIngest {
+                error: Some("已取消核对路径"),
+                ..Default::default()
+            };
+        }
+        if let ResolvedCandidate::ReadOnlyInput(path) = resolved {
+            indices
+                .entry(path.clone())
+                .or_insert_with(|| batch.add(path.clone()));
+        }
+    }
+    if let Some(message) = batch.issue {
+        return PastedPathIngest { error: Some(message), ..Default::default() };
+    }
+    let specs = batch.specs();
+    let mut attached = std::collections::HashSet::new();
     let mut cursor = 0;
     for (start, end, resolved) in spans {
         out.push_str(&prompt[cursor..start]);
         cursor = end;
         match resolved {
             ResolvedCandidate::ReadOnlyInput(path) => {
-                let idx = ai.add_sandbox_mount_no_scan(doc_uid, path.clone());
-                let vpath = virtual_path_for_mount(&ai.sandbox_mounts, idx)
-                    .unwrap_or_else(|| "/input".to_owned());
-                out.push_str(&vpath);
-                if !attached_inputs.iter().any(|(_, vp)| vp == &vpath) {
-                    attached_inputs.push((path, vpath));
+                let idx = indices[&path];
+                let vpath = &specs[idx].virtual_path;
+                out.push_str(vpath);
+                if attached.insert(idx) {
+                    attached_inputs.push((path, vpath.clone()));
                 }
             }
             ResolvedCandidate::OutputDir(_) => out.push_str("/output"),
@@ -573,12 +628,6 @@ pub(crate) fn ingest_pasted_paths_in_prompt(
         }
     }
     out.push_str(&prompt[cursor..]);
-    if let Some(dir) = &custom_output_dir {
-        ai.set_sandbox_output_dir(doc_uid, Some(dir.clone()));
-    }
-    if !attached_inputs.is_empty() {
-        ai.refresh_mount_hint_stats();
-    }
     if saw_unc {
         out.push_str("\n\n");
         out.push_str(UNC_NOT_ATTACHED_NOTE);
