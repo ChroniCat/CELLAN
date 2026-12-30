@@ -17,11 +17,11 @@
 mod package;
 use crate::xml_scope::UnqualifiedAttrs;
 use crate::package_rels::part_for as part_rels;
-use crate::model::{Value, Workbook};
+use crate::model::{DateSystem, Value, Workbook};
 use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Lazy per-`(slot, col)` columnar index over `ExternalCache` built once in a single linear pass.
@@ -729,7 +729,7 @@ fn find_sheet_slot(sheets: &[String], raw: &str) -> Option<usize> {
 /// External names use the referenced sheet's local definition, then
 /// the workbook definition. The definitions can be in any storage order.
 pub(crate) fn scoped_external_name<'a>(
-    definitions: &'a [(String, Option<usize>, String)],
+    definitions: impl IntoIterator<Item = &'a (String, Option<usize>, String)>,
     slot: Option<usize>,
     name: &str,
 ) -> Option<&'a (String, Option<usize>, String)> {
@@ -905,14 +905,27 @@ impl BookFilter {
             };
         }
         let mut expanded = self.clone();
-        // 展开被引用的外部定义名称（最多递归 6 层）
+        // 展开被引用的外部定义名称。每个限定表与名称只展开一次，循环定义到此为止，
+        // 名称多少和层数都不限。
+        let key = |name: &str| crate::path_norm::normalize_nfc(name).to_lowercase();
+        let mut definitions: HashMap<String, Vec<&(String, Option<usize>, String)>> = HashMap::new();
+        if !expanded.names.is_empty() {
+            for entry in defined_names {
+                definitions.entry(key(&entry.0)).or_default().push(entry);
+            }
+        }
+        let mut seen: HashSet<(Option<String>, String)> = expanded.names.iter().cloned().collect();
         let mut idx = 0usize;
-        let mut guard = 0usize;
-        while idx < expanded.names.len() && guard < 64 {
+        while idx < expanded.names.len() {
             let (scope_sh, nm_lower) = expanded.names[idx].clone();
             idx += 1;
-            guard += 1;
-            let found = filtered_name(sheets, defined_names, scope_sh.as_deref(), &nm_lower);
+            let same_name = definitions.get(&key(&nm_lower)).into_iter().flatten().copied();
+            let slot = scope_sh.as_deref().map(|sh| named_slot(sheets, sh));
+            let found = match slot {
+                Some(None) => None,
+                Some(slot) => scoped_external_name(same_name, slot, &nm_lower),
+                None => scoped_external_name(same_name, None, &nm_lower),
+            };
             if let Some((_, def_slot, refers)) = found {
                 let body = refers.trim().trim_start_matches('=');
                 if !body.is_empty() {
@@ -923,10 +936,23 @@ impl BookFilter {
                             .or_else(|| def_slot.and_then(|s| sheets.get(s).map(String::as_str)))
                             .or_else(|| sheets.first().map(String::as_str));
                         crate::formula::qualify_ext_node(&mut node, "1", default_sh);
-                        collect_single_link_node(&node, &mut expanded);
+                        let mut read = BookFilter::default();
+                        collect_single_link_node(&node, &mut read);
+                        for name in std::mem::take(&mut read.names) {
+                            if seen.insert(name.clone()) {
+                                expanded.names.push(name);
+                            }
+                        }
+                        expanded.merge_from(&read);
                     }
                 }
             }
+        }
+        if expanded.fallback_all {
+            return ResolvedFilter {
+                by_slot: HashMap::new(),
+                fallback_all: true,
+            };
         }
 
         let mut by_slot: HashMap<usize, Vec<(u32, u32, u32, u32)>> = HashMap::new();
@@ -3884,6 +3910,7 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
     }
     let resolved = filter.map(|bf| bf.resolve(sheets, &dnames));
     let targets = crate::patch::sheet_targets_xml(Some(&wb_xml), rels_xml.as_deref());
+    let date_system = if crate::patch::date1904_xml(&wb_xml) { DateSystem::D1904 } else { DateSystem::D1900 };
     let mut shared_ss: Option<Vec<String>> = None;
     let mut out = BTreeMap::new();
     for (sid, want) in sheets.iter().enumerate() {
@@ -3913,6 +3940,7 @@ fn load_ooxml_sheet_values_filtered<R: std::io::Read + std::io::Seek>(
         let include = |r, c| resolved.as_ref().is_none_or(|rf| rf.includes_cell(sid, r, c));
         let cells = crate::sparse::read_link_values_from_zip(
             zip,
+            date_system,
             part,
             &include,
             max_wanted_row,
@@ -3996,36 +4024,14 @@ fn load_sheet_values_filtered(
                     continue;
                 }
             }
-            let v = data_to_value(data);
+            // Workbooks in these formats count dates from 1900, as they do when opened.
+            let v = crate::xlsx::data_to_value(data, DateSystem::D1900);
             if !v.is_empty() {
                 out.insert((sid, rr, cc), v);
             }
         }
     }
     Ok((out, (!dnames.is_empty()).then_some(dnames)))
-}
-
-fn data_to_value(d: &calamine::Data) -> Value {
-    use calamine::Data;
-    match d {
-        Data::Int(i) => Value::Number(*i as f64),
-        Data::Float(f) => Value::Number(*f),
-        Data::String(s) => Value::Text(s.as_str().into()),
-        Data::Bool(b) => Value::Bool(*b),
-        Data::DateTime(x) => Value::Number(x.as_f64()),
-        Data::DateTimeIso(s) | Data::DurationIso(s) => Value::Text(s.as_str().into()),
-        Data::Error(e) => match e {
-            calamine::CellErrorType::Div0 => Value::Error(crate::formula::ErrKind::Div0),
-            calamine::CellErrorType::Name => Value::Error(crate::formula::ErrKind::Name),
-            calamine::CellErrorType::NA => Value::Error(crate::formula::ErrKind::Na),
-            calamine::CellErrorType::Num => Value::Error(crate::formula::ErrKind::Num),
-            calamine::CellErrorType::Value => Value::Error(crate::formula::ErrKind::Value),
-            calamine::CellErrorType::Ref => Value::Error(crate::formula::ErrKind::Ref),
-            calamine::CellErrorType::Null => Value::Error(crate::formula::ErrKind::Null),
-            _ => Value::Error(crate::formula::ErrKind::Value),
-        },
-        Data::Empty => Value::Empty,
-    }
 }
 
 // ---------------------------------------------------------------- 公式里的书名

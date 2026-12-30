@@ -403,7 +403,11 @@ impl SheetApp {
         let si = self.sheet_idx;
         let mut refs = sheetcore::undo::MoveReferences::default();
         let mut scope = sheetcore::tx::RecalcScope::None;
-        if before.range != after.range && (filter || after.filter.is_some()) {
+        let mut deltas = deltas;
+        if before.range != after.range
+            && (filter || after.filter.is_some())
+            && self.wb.prepare_table_filter_values(si, &mut deltas)
+        {
             let sh = self.wb.sheet(si);
             let changed = if sh.has_active_in_place_advanced_filter() {
                 // Keep the previous mask, including rows hidden by both filters.

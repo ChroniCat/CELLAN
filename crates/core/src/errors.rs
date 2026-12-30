@@ -160,19 +160,17 @@ pub fn error_kind(s: &str) -> Option<IssueKind> {
     }
 }
 
-/// 「看起来是数字的文本」：纯数字（可带正负号、小数、科学计数、千分位、百分号），长号码除外
+/// 「看起来是数字的文本」：纯数字（可带正负号、小数、科学计数、千分位、百分号），长号码除外。
+/// 千分位不是三位一组的（`12,34`）仍算文本，不提示转换。
 pub fn looks_numeric(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
         return false;
     }
     // O(1) zero-alloc fast reject: a numeric-looking string (with optional currency prefix or
-    // leading comma) must start with a digit, sign, '.', ',', 'i'/'I'/'n'/'N' (inf/nan), or currency symbol.
+    // sign) must start with a digit, sign, '.', or currency symbol.
     let first = t.as_bytes()[0];
-    let plausible = matches!(
-        first,
-        b'0'..=b'9' | b'+' | b'-' | b'.' | b',' | b'$' | b'i' | b'I' | b'n' | b'N'
-    ) || (!first.is_ascii()
+    let plausible = matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'$') || (!first.is_ascii()
         && t.chars()
             .next()
             .is_some_and(|ch| crate::currency::unique_unicode_currency_char(ch).is_some()))
@@ -184,41 +182,15 @@ pub fn looks_numeric(s: &str) -> bool {
     if crate::input_parse::is_long_digit_code(t) {
         return false;
     }
-    if t.parse::<f64>().is_ok() {
-        return true;
-    }
-    #[inline]
-    fn check_stripped_no_commas(raw: &str, already_tried_raw: bool) -> bool {
-        let mut core = raw.strip_suffix('%').unwrap_or(raw).trim();
-        let changed_pct = core.len() != raw.len();
-        if (!already_tried_raw || changed_pct) && core.parse::<f64>().is_ok() {
-            return true;
-        }
-        if let Some((_, rest)) = crate::currency::strip_currency_input_prefix(core) {
-            core = rest.trim();
-            return core.parse::<f64>().is_ok();
-        }
-        false
-    }
-    if !t.as_bytes().contains(&b',') {
-        return check_stripped_no_commas(t, true);
-    }
-    if t.len() <= 64 {
-        let mut buf = [0u8; 64];
-        let mut len = 0usize;
-        for &b in t.as_bytes() {
-            if b != b',' {
-                buf[len] = b;
-                len += 1;
-            }
-        }
-        // Removing ASCII ',' (0x2C) always preserves valid UTF-8.
-        if let Ok(no_commas) = std::str::from_utf8(&buf[..len]) {
-            return check_stripped_no_commas(no_commas, false);
-        }
-    }
-    let core = t.replace(',', "");
-    check_stripped_no_commas(&core, false)
+    let is_number = |s: &str| {
+        crate::input_parse::strip_digit_groups(s)
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(f64::is_finite)
+    };
+    let core = t.strip_suffix('%').unwrap_or(t).trim();
+    is_number(core)
+        || crate::currency::strip_currency_input_prefix(core)
+            .is_some_and(|(_, rest)| is_number(rest.trim()))
 }
 
 /// 扫一张表：返回按行列排好序的问题清单

@@ -52,6 +52,8 @@ pub fn clear_compiled_caches() {
 mod performance_tests;
 #[cfg(test)]
 mod calc_pipeline_tests;
+#[cfg(test)]
+pub(crate) mod m5p1;
 pub(crate) use compiled::compile_at;
 pub(crate) use compiled::with_node as with_compiled_node;
 pub use compiled::RuleFormulas;
@@ -3386,7 +3388,7 @@ impl SharedCalcCaches {
                         && !touches_range(or)
                 });
                 g.expanding.retain(|key, _| !key.any_range(&touches_range));
-                g.sumproduct_groups.retain(|(eqs, ord, vals), _| {
+                g.sumproduct_groups.retain(|(eqs, ord, vals, _), _| {
                     !eqs.iter().chain(ord).any(|(rk, _)| touches_range(rk))
                         && !vals.iter().any(|(rk, _)| touches_range(rk))
                 });
@@ -3667,30 +3669,149 @@ pub(super) fn max_f64_4way(slice: &[f64]) -> f64 {
     out
 }
 
-#[inline]
-pub(super) fn dot_f64_8way(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len().min(b.len());
-    let a = &a[..n];
-    let b = &b[..n];
-    let mut acc = [0.0f64; 8];
-    let mut i = 0usize;
-    while i + 8 <= n {
-        acc[0] += a[i] * b[i];
-        acc[1] += a[i + 1] * b[i + 1];
-        acc[2] += a[i + 2] * b[i + 2];
-        acc[3] += a[i + 3] * b[i + 3];
-        acc[4] += a[i + 4] * b[i + 4];
-        acc[5] += a[i + 5] * b[i + 5];
-        acc[6] += a[i + 6] * b[i + 6];
-        acc[7] += a[i + 7] * b[i + 7];
-        i += 8;
+/// Sum of products that equals adding the terms one after the other, first to last. Rounding
+/// depends on that order, and with it whether an extra row of zeros changes the result.
+///
+/// While every term is a whole number and no partial sum can leave the exact range, the order
+/// is irrelevant and the terms are added in parallel lanes. The first block that does not
+/// qualify switches the rest of the sum to plain left-to-right addition.
+#[derive(Clone, Copy)]
+pub(super) struct OrderedDot {
+    total: f64,
+    /// Sum of the absolute terms so far, or infinity once the lanes no longer apply.
+    exact_abs: f64,
+}
+
+impl Default for OrderedDot {
+    #[inline]
+    fn default() -> Self {
+        Self { total: 0.0, exact_abs: 0.0 }
     }
-    let mut rem = 0.0f64;
-    while i < n {
-        rem += a[i] * b[i];
-        i += 1;
+}
+
+impl OrderedDot {
+    const LANES: usize = 8;
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    /// Adding and removing this constant rounds a term of at most `EXACT / 4` to a whole number.
+    const WHOLE: f64 = 6_755_399_441_055_744.0;
+
+    #[inline]
+    pub(super) fn total(self) -> f64 {
+        self.total
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + ((acc[6] + acc[7]) + rem))
+
+    /// Adds one term.
+    #[inline]
+    pub(super) fn push(&mut self, term: f64) {
+        let abs = self.exact_abs + term.abs();
+        let exact = abs <= Self::EXACT / 4.0 && (term + Self::WHOLE) - Self::WHOLE == term;
+        self.exact_abs = if exact { abs } else { f64::INFINITY };
+        self.total += term;
+    }
+
+    /// Adds the terms in the order given.
+    #[inline]
+    fn extend_in_order(&mut self, terms: impl Iterator<Item = f64>) {
+        self.exact_abs = f64::INFINITY;
+        self.total = terms.fold(self.total, |total, term| total + term);
+    }
+
+    /// Adds `a[i] * b[i]` for every `i` in order.
+    #[inline]
+    pub(super) fn extend(&mut self, a: &[f64], b: &[f64]) {
+        let n = a.len().min(b.len());
+        let (a, b) = (&a[..n], &b[..n]);
+        if n < 16 {
+            for (x, y) in a.iter().zip(b) {
+                self.push(x * y);
+            }
+            return;
+        }
+        for (a, b) in a.chunks(256).zip(b.chunks(256)) {
+            if !self.extend_exact(a, b) {
+                self.extend_in_order(a.iter().zip(b).map(|(x, y)| x * y));
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_exact(&mut self, a: &[f64], b: &[f64]) -> bool {
+        if self.exact_abs == f64::INFINITY {
+            return false;
+        }
+        let mut sum = [0.0f64; Self::LANES];
+        let mut abs = [0.0f64; Self::LANES];
+        let mut off = [0.0f64; Self::LANES];
+        let (mut ca, mut cb) = (a.chunks_exact(Self::LANES), b.chunks_exact(Self::LANES));
+        for (x, y) in (&mut ca).zip(&mut cb) {
+            for i in 0..Self::LANES {
+                let p = x[i] * y[i];
+                sum[i] += p;
+                abs[i] += p.abs();
+                off[i] += (p - ((p + Self::WHOLE) - Self::WHOLE)).abs();
+            }
+        }
+        for (i, (x, y)) in ca.remainder().iter().zip(cb.remainder()).enumerate() {
+            let p = x * y;
+            sum[i] += p;
+            abs[i] += p.abs();
+            off[i] += (p - ((p + Self::WHOLE) - Self::WHOLE)).abs();
+        }
+        let abs = self.exact_abs + abs.iter().sum::<f64>();
+        // An infinity, a NaN or a term too large for `WHOLE` fails the first check.
+        if !(abs <= Self::EXACT / 4.0) || off.iter().any(|d| *d != 0.0) {
+            self.exact_abs = f64::INFINITY;
+            return false;
+        }
+        self.exact_abs = abs;
+        self.total += sum.iter().sum::<f64>();
+        true
+    }
+}
+
+/// `total` after adding `term` to it `count` times, one addition after the other.
+pub(super) fn add_repeated(mut total: f64, term: f64, mut count: u64) -> f64 {
+    let whole = |x: f64| x.fract() == 0.0;
+    if term == 0.0 || count == 0 {
+        return total;
+    }
+    if !total.is_finite() || !term.is_finite() {
+        return total + term;
+    }
+    if whole(total) && whole(term) && total.abs() + term.abs() * count as f64 <= OrderedDot::EXACT {
+        return total + term * count as f64;
+    }
+    let exponent = |x: f64| x.to_bits() >> 52;
+    while count > 0 {
+        let next = total + term;
+        if next == total {
+            return total;
+        }
+        count -= 1;
+        let after = next + term;
+        // Between two powers of two the spacing of numbers is constant, so once two additions
+        // moved the total by the same amount, all others up to the next power do as well.
+        let step = next - total;
+        if count > 1
+            && after - next == step
+            && exponent(total) == exponent(next)
+            && exponent(next) == exponent(after)
+            && exponent(next) & 0x7ff != 0
+        {
+            let low = f64::from_bits(next.to_bits() & 0xfff0_0000_0000_0000);
+            let room = if (step > 0.0) == (next > 0.0) {
+                (low - next) + low
+            } else {
+                low - next
+            };
+            let steps = ((room / step).floor() - 1.0).clamp(0.0, (count - 1) as f64);
+            total = next + steps * step;
+            count -= steps as u64;
+        } else {
+            total = next;
+        }
+    }
+    total
 }
 
 /// Unqualified names in a formula definition belong to that definition,
@@ -4895,14 +5016,19 @@ impl<'a> Calc<'a> {
         let Some(li) = crate::xlinks::resolve_book(self.wb, book.unwrap_or("")) else {
             return FValue::Error(ErrKind::Ref);
         };
+        let Some(slot) = crate::xlinks::sheet_slot(&self.wb.links[li], sheet) else {
+            return FValue::Error(ErrKind::Ref);
+        };
+        self.link_slot_value(li, slot, row as u32, col as u32)
+    }
+
+    /// A cell of a linked sheet as last read; nothing has been read from an unresolved link.
+    fn link_slot_value(&self, li: usize, slot: usize, row: u32, col: u32) -> FValue {
         let link = &self.wb.links[li];
         if link.cache.is_empty() && !link.refreshed {
             return FValue::Error(ErrKind::Ref);
         }
-        let Some(slot) = crate::xlinks::sheet_slot(link, sheet) else {
-            return FValue::Error(ErrKind::Ref);
-        };
-        match link.cache.get(&(slot, row as u32, col as u32)) {
+        match link.cache.get(&(slot, row, col)) {
             Some(v) => to_fvalue(v),
             None => FValue::Empty,
         }
@@ -5775,14 +5901,21 @@ impl<'a> Calc<'a> {
     }
 
     fn implicit_operand(&mut self, n: &Node, si: usize) -> Result<ImplicitOperand, ErrKind> {
-        if let Node::Range(a, b) = n
-            && (a.book.is_some() || b.book.is_some())
-        {
-            let value = match self.range_values(a, b, si) {
-                Ok(Arg::Range { values, .. }) => values.first().cloned().unwrap_or(FValue::Empty),
-                Ok(Arg::Val(v)) => v.scalar(),
-                Err(e) => FValue::Error(e),
-            };
+        // An external area intersects with the formula's own row and column, like a local one.
+        let external = match self.resolve_range_node(n, si) {
+            Some(rr) if rr.is_ext() => {
+                let li = crate::xlinks::resolve_book(self.wb, rr.book.as_deref().unwrap_or(""))
+                    .ok_or(ErrKind::Ref)?;
+                let slot = crate::xlinks::sheet_slot(&self.wb.links[li], rr.sheet.as_deref())
+                    .ok_or(ErrKind::Ref)?;
+                Some((li, slot, rr.r1(), rr.c1(), rr.r2(), rr.c2()))
+            }
+            Some(_) => None,
+            None => self.resolve_ext_node_rect(n, si).transpose()?,
+        };
+        if let Some((li, slot, r1, c1, r2, c2)) = external {
+            let (row, col) = self.intersect_with_formula(r1, c1, r2, c2).ok_or(ErrKind::Value)?;
+            let value = self.link_slot_value(li, slot, row, col);
             return Ok(ImplicitOperand::Value(value, ReturnedRef::OtherReference));
         }
         let static_area = matches!(n, Node::Ref(_) | Node::Range(..) | Node::Spill(_) | Node::DynRange(..) | Node::Intersect(..))
@@ -5812,11 +5945,18 @@ impl<'a> Calc<'a> {
     }
 
     fn implicit_rect(&self, idx: usize, r1: i64, c1: i64, r2: i64, c2: i64) -> Result<ImplicitOperand, ErrKind> {
+        self.intersect_with_formula(r1, c1, r2, c2)
+            .map(|(r, c)| ImplicitOperand::Cell(idx, r, c))
+            .ok_or(ErrKind::Value)
+    }
+
+    /// The cell of an area that `@` selects for the formula being calculated.
+    fn intersect_with_formula(&self, r1: i64, c1: i64, r2: i64, c2: i64) -> Option<(u32, u32)> {
         if r1 < 0 || c1 < 0 || r1 > r2 || c1 > c2 || r2 > 1_048_575 || c2 > 16_383 {
-            return Err(ErrKind::Value);
+            return None;
         }
         let (fr, fc) = (self.cur.0 as i64, self.cur.1 as i64);
-        let target = if r1 == r2 && c1 == c2 {
+        if r1 == r2 && c1 == c2 {
             Some((r1 as u32, c1 as u32))
         } else if r1 == r2 {
             if fc >= c1 && fc <= c2 {
@@ -5834,8 +5974,7 @@ impl<'a> Calc<'a> {
             Some((fr as u32, fc as u32))
         } else {
             None
-        };
-        target.map(|(r, c)| ImplicitOperand::Cell(idx, r, c)).ok_or(ErrKind::Value)
+        }
     }
 
     fn materialize_single_col_pages(&mut self, key: RangeKey, length: usize) -> Option<Vec<FValue>> {
@@ -6024,7 +6163,11 @@ impl<'a> Calc<'a> {
         Ok(arc)
     }
 
-    fn collect_full_axis_bounds(&mut self, nodes: &[Node], si: usize) -> Option<(u32, u32)> {
+    fn collect_full_axis_bounds<'n>(
+        &mut self,
+        nodes: impl IntoIterator<Item = &'n Node>,
+        si: usize,
+    ) -> Option<(u32, u32)> {
         fn visit(
             this: &mut Calc<'_>,
             node: &Node,
@@ -6035,16 +6178,13 @@ impl<'a> Calc<'a> {
             max_c: &mut u32,
         ) {
             match node {
-                Node::Range(a, b)
-                    if a.book.is_none()
-                        && b.book.is_none()
-                        && a.sheet2.is_none()
-                        && b.sheet2.is_none() =>
-                {
-                    let (ar, ac) = (this.r_row(a), this.r_col(a));
-                    let (br, bc) = (this.r_row(b), this.r_col(b));
-                    let (r1, c1) = (ar.min(br).max(0), ac.min(bc).max(0));
-                    let (r2, c2) = (ar.max(br).max(0), ac.max(bc).max(0));
+                Node::Range(..) | Node::Name(_) | Node::ScopedName { .. } => {
+                    let Some(rr) = this.resolve_range_node(node, si) else { return };
+                    if rr.is_ext() || rr.is_3d() {
+                        return;
+                    }
+                    let (r1, c1) = (rr.r1().max(0), rr.c1().max(0));
+                    let (r2, c2) = (rr.r2().max(0), rr.c2().max(0));
                     let full_rows = r1 == 0 && r2 == 1_048_575;
                     let full_cols = c1 == 0 && c2 == 16_383;
                     let span_r = r2 - r1 + 1;
@@ -6054,7 +6194,7 @@ impl<'a> Calc<'a> {
                         || (span_c > 256 && area > 200_000)
                         || (span_r > 256 && area > 4_000_000);
                     if (full_rows || full_cols || huge)
-                        && let Ok(sidx) = this.sheet_index(a.sheet.as_deref().or(b.sheet.as_deref()), si)
+                        && let Ok(sidx) = this.sheet_index(rr.sheet.as_deref(), si)
                     {
                         if let Some(prev) = *first_sheet {
                             if prev != sidx {
@@ -7488,7 +7628,7 @@ impl<'a> Calc<'a> {
                         let input_nodes = &nodes[..nodes.len() - 1];
                         let blocks: Vec<Arg> = input_nodes
                             .iter()
-                            .map(|n| self.operand_block(n, si))
+                            .map(|n| self.with_all_cells(n, si, Self::operand_block))
                             .collect();
                         let dims: Vec<(usize, usize)> =
                             blocks.iter().map(functions::range_dims).collect();
@@ -7660,9 +7800,13 @@ impl<'a> Calc<'a> {
                     }
                     FuncId::Scan => {
                         let init = self.eval_node(&nodes[0], si);
-                        let input = self.operand_block(&nodes[1], si);
-                        let (rows, cols) = functions::range_dims(&input);
-                        let vals = input.slice();
+                        let input = self.with_all_cells(&nodes[1], si, Self::operand_block);
+                        let (mut rows, mut cols) = functions::range_dims(&input);
+                        let mut vals = input.slice();
+                        if vals.is_empty() {
+                            // A whole column without data still has cells to go through.
+                            (rows, cols, vals) = (1, 1, &[FValue::Empty]);
+                        }
                         let mut acc = init;
                         let mut out = Vec::with_capacity(vals.len());
                         let mut runner = CallbackRunner::new(&callback, 2);
@@ -7682,11 +7826,7 @@ impl<'a> Calc<'a> {
                                 Err(e) => return FValue::Error(e),
                             }
                         }
-                        FValue::Array(std::sync::Arc::new(value::Array::new(
-                            rows.max(1),
-                            cols.max(1),
-                            out,
-                        )))
+                        FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)))
                     }
                     FuncId::MakeArray => {
                         let rows_f = match self.eval_node(&nodes[0], si).to_number() {
@@ -7834,9 +7974,12 @@ impl<'a> Calc<'a> {
                         FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)))
                     }
                     FuncId::ByRow => {
-                        let (rows, cols, data) = self.grid_of(&nodes[0], si);
+                        let (rows, cols, data) = self.with_all_cells(&nodes[0], si, Self::grid_of);
                         if rows == 0 || cols == 0 {
                             return data.first().cloned().unwrap_or(FValue::Error(ErrKind::Value));
+                        }
+                        if data.len() < rows.saturating_mul(cols) {
+                            return FValue::Error(ErrKind::Calc);
                         }
                         if matches!(&nodes[0], Node::Spill(_)) && data.len() == 1 {
                             if let FValue::Error(e) = data[0] {
@@ -7990,9 +8133,12 @@ impl<'a> Calc<'a> {
                         FValue::Array(std::sync::Arc::new(value::Array::new(rows.max(1), 1, out)))
                     }
                     _ => {
-                        let (rows, cols, data) = self.grid_of(&nodes[0], si);
+                        let (rows, cols, data) = self.with_all_cells(&nodes[0], si, Self::grid_of);
                         if rows == 0 || cols == 0 {
                             return data.first().cloned().unwrap_or(FValue::Error(ErrKind::Value));
+                        }
+                        if data.len() < rows.saturating_mul(cols) {
+                            return FValue::Error(ErrKind::Calc);
                         }
                         if matches!(&nodes[0], Node::Spill(_)) && data.len() == 1 {
                             if let FValue::Error(e) = data[0] {
@@ -11607,11 +11753,11 @@ impl<'a> Calc<'a> {
         let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
             || (l_cols == 1
                 && matches!(src, XLookupSource::Block(_))
-                && self.node_has_full_axis(&nodes[1], true));
+                && self.node_has_full_axis(&nodes[1], si, true));
         let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
             || (l_rows == 1
                 && matches!(src, XLookupSource::Block(_))
-                && self.node_has_full_axis(&nodes[1], false));
+                && self.node_has_full_axis(&nodes[1], si, false));
 
         if key_arr.is_none()
             && reference.is_none()
@@ -11680,10 +11826,10 @@ impl<'a> Calc<'a> {
                 return FValue::Error(*e);
             }
             let (ret_rows, ret_cols) = functions::range_dims(blk);
-            let v = if lookup_full_col && self.node_has_full_axis(&nodes[2], true) {
+            let v = if lookup_full_col && self.node_has_full_axis(&nodes[2], si, true) {
                 ret_dyn_full_axis = true;
                 true
-            } else if lookup_full_row && self.node_has_full_axis(&nodes[2], false) {
+            } else if lookup_full_row && self.node_has_full_axis(&nodes[2], si, false) {
                 ret_dyn_full_axis = true;
                 false
             } else {
@@ -11712,6 +11858,7 @@ impl<'a> Calc<'a> {
                 None
             };
             let mut cached_miss: Option<FValue> = None;
+            let mut past_used: Option<FValue> = None;
             let mut out = Vec::with_capacity(total);
             for k in arr.data.iter().take(total) {
                 if let FValue::Error(e) = k {
@@ -11744,16 +11891,16 @@ impl<'a> Calc<'a> {
                         } else {
                             let ret = ret_dyn.as_ref().unwrap();
                             let (r_rows, r_cols) = functions::range_dims(ret);
-                            if vertical_ret {
-                                if ret_dyn_full_axis && i >= r_rows {
-                                    FValue::Empty
-                                } else {
-                                    functions::range_get(ret, i, 0)
-                                }
-                            } else if ret_dyn_full_axis && i >= r_cols {
-                                FValue::Empty
+                            let (used, row, col) =
+                                if vertical_ret { (r_rows, i, 0) } else { (r_cols, 0, i) };
+                            if ret_dyn_full_axis && i >= used {
+                                past_used
+                                    .get_or_insert_with(|| {
+                                        self.xlookup_past_used(&nodes[2], si, vertical_ret, used).scalar()
+                                    })
+                                    .clone()
                             } else {
-                                functions::range_get(ret, 0, i)
+                                functions::range_get(ret, row, col)
                             }
                         };
                         out.push(cell_v);
@@ -11904,57 +12051,45 @@ impl<'a> Calc<'a> {
 
         let ret = ret_dyn.unwrap();
         let (rows, cols) = functions::range_dims(&ret);
-        if vertical_ret {
-            if ret_dyn_full_axis && i >= rows {
-                if cols <= 1 {
-                    FValue::Empty
-                } else {
-                    FValue::Array(std::sync::Arc::new(value::Array::new(
-                        1,
-                        cols,
-                        vec![FValue::Empty; cols],
-                    )))
-                }
-            } else if cols <= 1 {
-                functions::range_get(&ret, i, 0)
-            } else {
-                let row_data = (0..cols).map(|c| functions::range_get(&ret, i, c)).collect();
-                FValue::Array(std::sync::Arc::new(value::Array::new(1, cols, row_data)))
-            }
-        } else if ret_dyn_full_axis && i >= cols {
-            if rows <= 1 {
-                FValue::Empty
-            } else {
-                FValue::Array(std::sync::Arc::new(value::Array::new(
-                    rows,
-                    1,
-                    vec![FValue::Empty; rows],
-                )))
-            }
-        } else if rows <= 1 {
-            functions::range_get(&ret, 0, i)
-        } else {
-            let col_data = (0..rows).map(|r| functions::range_get(&ret, r, i)).collect();
-            FValue::Array(std::sync::Arc::new(value::Array::new(rows, 1, col_data)))
+        let used = if vertical_ret { rows } else { cols };
+        if ret_dyn_full_axis && i >= used {
+            return self.xlookup_past_used(&nodes[2], si, vertical_ret, used);
         }
+        block_line(&ret, vertical_ret, i)
     }
 
-    fn node_has_full_axis(&self, node: &Node, check_col: bool) -> bool {
+    /// The return expression on a row or column past the used area. All of those read blank
+    /// cells only, so the first one stands for the rest.
+    fn xlookup_past_used(&mut self, node: &Node, si: usize, vertical: bool, used: usize) -> FValue {
+        let floor = self.crop_floor;
+        let (row, col) = floor.unwrap_or((0, 0));
+        self.crop_floor = Some(if vertical {
+            (row.max(used as u32), col)
+        } else {
+            (row, col.max(used as u32))
+        });
+        let ret = Arg::Val(self.eval_node(node, si));
+        self.crop_floor = floor;
+        let (rows, cols) = functions::range_dims(&ret);
+        block_line(&ret, vertical, if vertical { rows } else { cols }.saturating_sub(1))
+    }
+
+    fn node_has_full_axis(&self, node: &Node, si: usize, check_col: bool) -> bool {
         match node {
-            Node::Range(a, b) if a.sheet2.is_none() && b.sheet2.is_none() => {
-                let (ar, ac) = (self.r_row(a), self.r_col(a));
-                let (br, bc) = (self.r_row(b), self.r_col(b));
-                if check_col {
-                    ar.min(br) == 0 && ar.max(br) == 1_048_575
-                } else {
-                    ac.min(bc) == 0 && ac.max(bc) == 16_383
-                }
+            Node::Range(..) | Node::Name(_) | Node::ScopedName { .. } => {
+                self.resolve_range_node(node, si).is_some_and(|rr| {
+                    if check_col {
+                        rr.r1() == 0 && rr.r2() == 1_048_575
+                    } else {
+                        rr.c1() == 0 && rr.c2() == 16_383
+                    }
+                })
             }
             Node::Unary(_, inner) | Node::Percent(inner) | Node::Implicit(inner) => {
-                self.node_has_full_axis(inner, check_col)
+                self.node_has_full_axis(inner, si, check_col)
             }
             Node::Binary(_, l, r) => {
-                self.node_has_full_axis(l, check_col) || self.node_has_full_axis(r, check_col)
+                self.node_has_full_axis(l, si, check_col) || self.node_has_full_axis(r, si, check_col)
             }
             Node::Func(f, args)
                 if supports_scalar_array_lift(f.id())
@@ -11964,7 +12099,7 @@ impl<'a> Calc<'a> {
                         FuncId::If | FuncId::IfError | FuncId::IfNa | FuncId::Ifs | FuncId::Switch
                     ) =>
             {
-                args.iter().any(|a| self.node_has_full_axis(a, check_col))
+                args.iter().any(|a| self.node_has_full_axis(a, si, check_col))
             }
             _ => false,
         }
@@ -12005,11 +12140,11 @@ impl<'a> Calc<'a> {
         let lookup_full_col = (l_rows == 1_048_576 && l_cols == 1)
             || (l_cols == 1
                 && matches!(src, XLookupSource::Block(_))
-                && self.node_has_full_axis(&fargs[1], true));
+                && self.node_has_full_axis(&fargs[1], si, true));
         let lookup_full_row = (l_rows == 1 && l_cols == 16_384)
             || (l_rows == 1
                 && matches!(src, XLookupSource::Block(_))
-                && self.node_has_full_axis(&fargs[1], false));
+                && self.node_has_full_axis(&fargs[1], si, false));
         // 先校验 return_array 维度与引用合法性，再查找（修复未命中时漏报 #VALUE! `LR-29`）
         let (ridx, rr1, rc1, rr2, rc2) = self.resolve_node_rect(&fargs[2], si)?;
         let ret_rows = (rr2 - rr1 + 1).max(0) as usize;
@@ -12753,13 +12888,12 @@ impl<'a> Calc<'a> {
                 // Only accept scalar literal/expression arguments when at least one range arg exists;
                 // bail to generic on arrays/lambdas so semantics stay 100% identical.
                 if matches!(node, Node::Empty) {
-                    if matches!(id, FuncId::Sum | FuncId::Average) {
-                        sum.push(0.0);
-                        num_count += 1;
-                    }
-                    if id == FuncId::CountA {
-                        non_empty += 1;
-                    }
+                    // An omitted argument is the number 0. A reference to a blank cell is not.
+                    non_empty += 1;
+                    num_count += 1;
+                    sum.push(0.0);
+                    min_v = min_v.min(0.0);
+                    max_v = max_v.max(0.0);
                     continue;
                 }
                 let v = self.eval_node(node, si);
@@ -12920,7 +13054,7 @@ impl<'a> Calc<'a> {
         }
         let p_start = base_r1 / crate::store::PAGE_ROWS;
         let p_end = base_r2 / crate::store::PAGE_ROWS;
-        let mut total = 0.0f64;
+        let mut dot = OrderedDot::default();
         let mut page_slabs: Vec<Option<&crate::store::ColSlab>> = Vec::with_capacity(cols_spec.len());
         let mut num_slabs: Vec<&crate::store::NumberSlab> = Vec::with_capacity(cols_spec.len());
 
@@ -13106,7 +13240,7 @@ impl<'a> Calc<'a> {
                         _ => unreachable!(),
                     }
                 }
-                let fold_numeric_span = |lo: usize, hi: usize, total: &mut f64| {
+                let fold_numeric_span = |lo: usize, hi: usize, dot: &mut OrderedDot| {
                     if lo >= hi {
                         return;
                     }
@@ -13121,7 +13255,7 @@ impl<'a> Calc<'a> {
                     if all_dense {
                         match num_slabs.as_slice() {
                             [n0, n1] => {
-                                *total += dot_f64_8way(
+                                dot.extend(
                                     n0.contiguous_slice(lo, hi).unwrap(),
                                     n1.contiguous_slice(lo, hi).unwrap(),
                                 );
@@ -13132,22 +13266,14 @@ impl<'a> Calc<'a> {
                                     n1.contiguous_slice(lo, hi).unwrap(),
                                     n2.contiguous_slice(lo, hi).unwrap(),
                                 );
-                                let mut s = 0.0f64;
-                                for i in 0..sp {
-                                    s += a[i] * b[i] * c[i];
-                                }
-                                *total += s;
+                                dot.extend_in_order((0..sp).map(|i| a[i] * b[i] * c[i]));
                             }
                             many => {
                                 let slices: Vec<&[f64]> =
                                     many.iter().map(|ns| ns.contiguous_slice(lo, hi).unwrap()).collect();
-                                for i in 0..sp {
-                                    let mut prod = slices[0][i];
-                                    for sl in &slices[1..] {
-                                        prod *= sl[i];
-                                    }
-                                    *total += prod;
-                                }
+                                dot.extend_in_order((0..sp).map(|i| {
+                                    slices[1..].iter().fold(slices[0][i], |prod, sl| prod * sl[i])
+                                }));
                             }
                         }
                     } else {
@@ -13178,7 +13304,7 @@ impl<'a> Calc<'a> {
                                 for ns in &num_slabs {
                                     prod *= ns.get(ro as u32).unwrap_or(0.0);
                                 }
-                                *total += prod;
+                                dot.push(prod);
                             }
                         } else {
                             let start_w = lo >> 6;
@@ -13202,7 +13328,7 @@ impl<'a> Calc<'a> {
                                     for ns in &num_slabs[1..] {
                                         prod *= ns.get_present(ro);
                                     }
-                                    *total += prod;
+                                    dot.push(prod);
                                 }
                             }
                         }
@@ -13210,11 +13336,11 @@ impl<'a> Calc<'a> {
                 };
 
                 if exc_mask == [0; 4] {
-                    fold_numeric_span(s_off, e_off, &mut total);
+                    fold_numeric_span(s_off, e_off, &mut dot);
                     continue;
                 }
-                // Split `s_off..e_off` at the `<= 16` exception rows: run fast SIMD dot_f64_8way on
-                // pure-numeric spans and evaluate exception rows in exact row-major error order!
+                // Split `s_off..e_off` at the `<= 16` exception rows: add the pure-numeric spans
+                // as a whole and evaluate exception rows in exact row-major error order!
                 let mut cur = s_off;
                 for w in (s_off >> 6)..=((e_off - 1) >> 6) {
                     let mut bits = exc_mask[w];
@@ -13223,7 +13349,7 @@ impl<'a> Calc<'a> {
                         bits &= bits - 1;
                         let ro = (w << 6) + tz;
                         if ro > cur {
-                            fold_numeric_span(cur, ro, &mut total);
+                            fold_numeric_span(cur, ro, &mut dot);
                         }
                         cur = ro + 1;
                         let abs_r = page_base + ro as u32;
@@ -13274,11 +13400,11 @@ impl<'a> Calc<'a> {
                             };
                             prod *= v_num;
                         }
-                        total += prod;
+                        dot.push(prod);
                     }
                 }
                 if cur < e_off {
-                    fold_numeric_span(cur, e_off, &mut total);
+                    fold_numeric_span(cur, e_off, &mut dot);
                 }
                 continue;
             }
@@ -13347,11 +13473,11 @@ impl<'a> Calc<'a> {
                     };
                     prod *= v_num;
                 }
-                total += prod;
+                dot.push(prod);
             }
         }
         self.range_reads += len * cols_spec.len();
-        Some(FValue::number(total))
+        Some(FValue::number(dot.total()))
     }
 
     #[inline]
@@ -19531,6 +19657,50 @@ impl<'a> Calc<'a> {
             }
             return ix;
         }
+        enum LoadedTerm {
+            Lit(String),
+            Scalar(Result<String, ErrKind>),
+            Col(std::sync::Arc<Vec<FValue>>),
+            TransformedCol(ColTransformOp, std::sync::Arc<Vec<FValue>>),
+        }
+        // Single-term wrapped column (e.g. `TRIM(A:A)`, `VALUE(A:A)`, `LEFT(A:A,3)`):
+        // preserve native `FValue` type directly in `LookupMap` (so `VALUE(...)` matches numbers!).
+        let single = matches!(key.as_slice(), [ExprColTerm::Transformed(..)]);
+        // Reading the keys may calculate cells, and those may ask for this index or for another
+        // one behind the same lock. Take the lock only when all keys are known.
+        let cycle_hits_before = self.local_cycle_hits;
+        let mut loaded = Vec::with_capacity(key.len());
+        for t in &key {
+            match t {
+                ExprColTerm::Lit(s) => loaded.push(LoadedTerm::Lit(s.clone())),
+                ExprColTerm::Col((t_si, r1, c1, er2, _)) => {
+                    if *er2 == *r1 {
+                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
+                        loaded.push(LoadedTerm::Scalar(
+                            concat_operand_text(&v).map(|ct| ct.as_ref().to_owned()),
+                        ));
+                    } else {
+                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
+                        loaded.push(LoadedTerm::Col(data));
+                    }
+                }
+                ExprColTerm::Transformed(op, (t_si, r1, c1, er2, _)) => {
+                    if *er2 == *r1 && !single {
+                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
+                        let tv = op.apply(self.ctx, &v);
+                        loaded.push(LoadedTerm::Scalar(
+                            concat_operand_text(&tv).map(|ct| ct.as_ref().to_owned()),
+                        ));
+                    } else {
+                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
+                        loaded.push(LoadedTerm::TransformedCol(op.clone(), data));
+                    }
+                }
+            }
+        }
+        if self.requested.is_some() {
+            return lookup_cache::Index::default();
+        }
         let _sf = self.shared.map(|s| {
             s.lookup_build_mu[SharedCalcCaches::shard_idx(&key)]
                 .lock()
@@ -19545,16 +19715,7 @@ impl<'a> Calc<'a> {
             return ix;
         }
 
-        // Single-term wrapped column (e.g. `TRIM(A:A)`, `VALUE(A:A)`, `LEFT(A:A,3)`):
-        // preserve native `FValue` type directly in `LookupMap` (so `VALUE(...)` matches numbers!).
-        if key.len() == 1
-            && let ExprColTerm::Transformed(op, (t_si, r1, c1, er2, _)) = &key[0]
-        {
-            let cycle_hits_before = self.local_cycle_hits;
-            let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
-            if self.requested.is_some() {
-                return lookup_cache::Index::default();
-            }
+        if single && let [LoadedTerm::TransformedCol(op, data)] = loaded.as_slice() {
             let (num_cap, text_cap) = if matches!(op, ColTransformOp::Value) {
                 (eff_rows, 0)
             } else {
@@ -19585,45 +19746,6 @@ impl<'a> Calc<'a> {
             return index;
         }
 
-        enum LoadedTerm {
-            Lit(String),
-            Scalar(Result<String, ErrKind>),
-            Col(std::sync::Arc<Vec<FValue>>),
-            TransformedCol(ColTransformOp, std::sync::Arc<Vec<FValue>>),
-        }
-        let cycle_hits_before = self.local_cycle_hits;
-        let mut loaded = Vec::with_capacity(key.len());
-        for t in &key {
-            match t {
-                ExprColTerm::Lit(s) => loaded.push(LoadedTerm::Lit(s.clone())),
-                ExprColTerm::Col((t_si, r1, c1, er2, _)) => {
-                    if *er2 == *r1 {
-                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
-                        loaded.push(LoadedTerm::Scalar(
-                            concat_operand_text(&v).map(|ct| ct.as_ref().to_owned()),
-                        ));
-                    } else {
-                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
-                        loaded.push(LoadedTerm::Col(data));
-                    }
-                }
-                ExprColTerm::Transformed(op, (t_si, r1, c1, er2, _)) => {
-                    if *er2 == *r1 {
-                        let v = self.cell_value(*t_si, *r1 as u32, *c1 as u32).scalar();
-                        let tv = op.apply(self.ctx, &v);
-                        loaded.push(LoadedTerm::Scalar(
-                            concat_operand_text(&tv).map(|ct| ct.as_ref().to_owned()),
-                        ));
-                    } else {
-                        let (_, _, data) = self.cached_grid_coords(*t_si, *r1, *c1, *er2, *c1);
-                        loaded.push(LoadedTerm::TransformedCol(op.clone(), data));
-                    }
-                }
-            }
-        }
-        if self.requested.is_some() {
-            return lookup_cache::Index::default();
-        }
         let mut map = lookup_cache::LookupMap::with_typed_capacity(0, eff_rows);
         let mut buf = String::with_capacity(32);
         for i in 0..eff_rows {
@@ -21103,6 +21225,26 @@ impl<'a> Calc<'a> {
         self.call_generic_id(FuncId::from_upper(name), name, nodes, si)
     }
 
+    /// Reads an input whose every cell gets a result of its own. Blank rows and columns beyond
+    /// the used area count as well, as long as the results fit into one array.
+    fn with_all_cells<T>(
+        &mut self,
+        node: &Node,
+        si: usize,
+        read: impl FnOnce(&mut Self, &Node, usize) -> T,
+    ) -> T {
+        let floor = self.crop_floor;
+        if self
+            .node_uncropped_dims(node, si)
+            .is_some_and(|(rows, cols)| rows.saturating_mul(cols) <= 1_000_000)
+        {
+            self.crop_floor = Some((1_048_575, 16_383));
+        }
+        let value = read(self, node, si);
+        self.crop_floor = floor;
+        value
+    }
+
     fn grid_of(&mut self, n: &Node, si: usize) -> (usize, usize, std::sync::Arc<Vec<FValue>>) {
         match n {
             Node::Ref(re) => {
@@ -21366,20 +21508,26 @@ impl<'a> Calc<'a> {
             return FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, out)));
         }
         let prev_floor = self.crop_floor;
-        if matches!(
-            l,
-            Node::Range(..) | Node::Binary(..) | Node::Unary(..) | Node::Percent(..) | Node::Func(..)
-        ) && matches!(
-            r,
-            Node::Range(..) | Node::Binary(..) | Node::Unary(..) | Node::Percent(..) | Node::Func(..)
-        ) {
-            let pair = [l.clone(), r.clone()];
-            if let Some((fr, fc)) = self.collect_full_axis_bounds(&pair, si) {
-                self.crop_floor = Some(match prev_floor {
-                    Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
-                    None => (fr, fc),
-                });
-            }
+        let may_be_area = |n: &Node| {
+            matches!(
+                n,
+                Node::Range(..)
+                    | Node::Name(_)
+                    | Node::ScopedName { .. }
+                    | Node::Binary(..)
+                    | Node::Unary(..)
+                    | Node::Percent(..)
+                    | Node::Func(..)
+            )
+        };
+        if may_be_area(l)
+            && may_be_area(r)
+            && let Some((fr, fc)) = self.collect_full_axis_bounds([l, r], si)
+        {
+            self.crop_floor = Some(match prev_floor {
+                Some((pr, pc)) => (pr.max(fr), pc.max(fc)),
+                None => (fr, fc),
+            });
         }
         let left = self.operand_block(l, si);
         let right = self.operand_block(r, si);
@@ -22001,15 +22149,28 @@ impl<'a> Calc<'a> {
                         Err(ErrKind::Ref)
                     }
                 }
-                FuncId::IfError if fargs.len() == 2 => match self.resolve_node_rect(&fargs[0], si) {
-                    Ok(rect) => Ok(rect),
-                    Err(_) => self.resolve_node_rect(&fargs[1], si),
-                },
-                FuncId::IfNa if fargs.len() == 2 => match self.resolve_node_rect(&fargs[0], si) {
-                    Ok(rect) => Ok(rect),
-                    Err(ErrKind::Na) => self.resolve_node_rect(&fargs[1], si),
-                    Err(e) => Err(e),
-                },
+                // The first argument decides by its value. An array is no address, but it is not
+                // an error either; only an error selects the second argument.
+                id @ (FuncId::IfError | FuncId::IfNa) if fargs.len() == 2 => {
+                    let caught = |v: &FValue| match v {
+                        FValue::Error(e) => id == FuncId::IfError || *e == ErrKind::Na,
+                        _ => false,
+                    };
+                    let mut origin = ReturnedRef::Value;
+                    match self.eval_return_node(&fargs[0], si, Some(&mut origin)) {
+                        FValue::Array(a) if a.data.len() != 1 => {
+                            if a.data.iter().any(caught) {
+                                return Err(ErrKind::Ref);
+                            }
+                        }
+                        v => match v.scalar() {
+                            v if caught(&v) => return self.resolve_node_rect(&fargs[1], si),
+                            FValue::Error(e) => return Err(e),
+                            _ => {}
+                        },
+                    }
+                    origin.rect().ok_or(ErrKind::Ref)
+                }
                 FuncId::Ifs if fargs.len() >= 2 && fargs.len().is_multiple_of(2) => {
                     let mut i = 0;
                     while i + 1 < fargs.len() {
@@ -22946,6 +23107,19 @@ fn broadcast_dims(a: (usize, usize), b: (usize, usize)) -> Option<(usize, usize)
 }
 
 #[inline]
+/// One whole row or column of a block; a single value when the block is one cell wide.
+fn block_line(block: &Arg, row: bool, i: usize) -> FValue {
+    let (rows, cols) = functions::range_dims(block);
+    let len = if row { cols } else { rows };
+    let at = |k: usize| if row { functions::range_get(block, i, k) } else { functions::range_get(block, k, i) };
+    if len <= 1 {
+        return at(0);
+    }
+    let data = (0..len).map(at).collect();
+    let (rows, cols) = if row { (1, len) } else { (len, 1) };
+    FValue::Array(std::sync::Arc::new(value::Array::new(rows, cols, data)))
+}
+
 fn broadcast_get<'a>(slice: &'a [FValue], rows: usize, cols: usize, r: usize, c: usize) -> FValue {
     let rr = if rows == 1 {
         0
@@ -25841,7 +26015,19 @@ fn eval_formula_seeds_until(
     deadline: Option<std::time::Instant>,
     deps_watch: Option<&deps::Deps>,
 ) -> Result<bool, ()> {
-    if wb.calc_manual || seeds.is_empty() {
+    if wb.calc_manual {
+        return Ok(true);
+    }
+    eval_requested_formulas(wb, seeds, deadline, deps_watch)
+}
+
+fn eval_requested_formulas(
+    wb: &mut Workbook,
+    seeds: &[deps::CellKey],
+    deadline: Option<std::time::Instant>,
+    deps_watch: Option<&deps::Deps>,
+) -> Result<bool, ()> {
+    if seeds.is_empty() {
         return Ok(true);
     }
     // Both the edit broadcaster and the interactive planner use this path.
@@ -25897,6 +26083,14 @@ fn eval_formula_seeds_until(
 /// 若遇到需整表物化的动态数组溢出返回 `false`，普通标量公式写回后返回 `true`。
 pub fn eval_formula_seeds_immediate(wb: &mut Workbook, seeds: &[deps::CellKey]) -> bool {
     eval_formula_seeds_until(wb, seeds, None, None).unwrap_or(false)
+}
+
+/// Works out new formulas at once, also in a workbook that calculates on request, so that a filter
+/// sees their results and not blanks. Writes nothing and returns `false` when one of them spills
+/// or takes too long to wait for.
+pub(crate) fn eval_new_formulas(wb: &mut Workbook, seeds: &[deps::CellKey]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    eval_requested_formulas(wb, seeds, Some(deadline), None).unwrap_or(false)
 }
 
 /// A proposed fixed array for data validation. Constant rules only read

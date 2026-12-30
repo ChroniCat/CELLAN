@@ -847,7 +847,7 @@ impl AggAcc {
             AggFunc::Sum => {
                 if self.count_num > 0 {
                     Ok(Some((
-                        Cell { value: Value::Number(clean_float(self.sum)), formula: None },
+                        Cell { value: Value::Number(self.sum), formula: None },
                         dominant_num_style,
                     )))
                 } else {
@@ -878,7 +878,7 @@ impl AggAcc {
                 if self.count_num > 0 {
                     Ok(Some((
                         Cell {
-                            value: Value::Number(clean_float(self.sum / self.count_num as f64)),
+                            value: Value::Number(self.sum / self.count_num as f64),
                             formula: None,
                         },
                         dominant_num_style,
@@ -890,7 +890,7 @@ impl AggAcc {
             AggFunc::Max => {
                 if self.count_num > 0 {
                     Ok(Some((
-                        Cell { value: Value::Number(clean_float(self.max)), formula: None },
+                        Cell { value: Value::Number(self.max), formula: None },
                         dominant_num_style,
                     )))
                 } else {
@@ -900,7 +900,7 @@ impl AggAcc {
             AggFunc::Min => {
                 if self.count_num > 0 {
                     Ok(Some((
-                        Cell { value: Value::Number(clean_float(self.min)), formula: None },
+                        Cell { value: Value::Number(self.min), formula: None },
                         dominant_num_style,
                     )))
                 } else {
@@ -925,7 +925,7 @@ impl AggAcc {
 
     fn numeric_total(&self, agg: AggFunc) -> f64 {
         match agg {
-            AggFunc::Sum => clean_float(self.sum),
+            AggFunc::Sum => self.sum,
             AggFunc::Count => self.count_rows as f64,
             AggFunc::CountA => self.count_non_blank as f64,
             _ => 0.0,
@@ -2134,22 +2134,6 @@ fn is_column_total(view: &CellView<'_>, row: u32) -> bool {
             if top.book.is_none() && top.sheet.is_none() && top.col == end.col
                 && end.row > top.row && end.row < i64::from(row))
     })
-}
-
-fn clean_float(v: f64) -> f64 {
-    if !v.is_finite() {
-        return v;
-    }
-    if v == 0.0 {
-        return 0.0;
-    }
-    if v.abs() < 1e11 {
-        let rounded = (v * 1e9).round() / 1e9;
-        if (v - rounded).abs() <= v.abs().max(1.0) * 1e-12 {
-            return if rounded == 0.0 { 0.0 } else { rounded };
-        }
-    }
-    v
 }
 
 /// 自然排序：让 `"1月" < "2月" < "10月"`、`"Q1" < "Q2" < "Q10"` 更符合报表阅读习惯。

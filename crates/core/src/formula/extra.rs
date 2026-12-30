@@ -1834,15 +1834,29 @@ pub(crate) fn call_extra_in(sys: DateSystem, name: &str, args: &[Arg]) -> Option
             if scale == 0.0 || !scale.is_finite() {
                 return Err(ErrKind::Num);
             }
-            for (cash, _) in &mut flows {
+            // Payments of nothing do not change the rate. Count the years from the first real one.
+            flows.retain(|&(cash, _)| cash != 0.0);
+            let start = flows[0].1;
+            let mut span = 0.0f64;
+            for (cash, t) in &mut flows {
                 *cash /= scale;
+                *t -= start;
+                span = span.max(*t);
             }
-            let f = |rate: f64| -> f64 {
-                flows.iter().map(|&(cash, t)| cash / (1.0 + rate).powf(t)).sum()
+            // Net value and its slope as a share of all payments discounted to the same day. A
+            // long term shrinks the net value itself to nothing at any high rate, the share stays.
+            let share = |rate: f64, term: &dyn Fn(f64, f64) -> f64| -> f64 {
+                let day = if rate < 0.0 { span } else { 0.0 };
+                let (mut net, mut gross) = (0.0f64, 0.0f64);
+                for &(cash, t) in &flows {
+                    let factor = (1.0 + rate).powf(day - t);
+                    net += term(cash, t) * factor;
+                    gross += cash.abs() * factor;
+                }
+                net / gross
             };
-            let df = |rate: f64| -> f64 {
-                flows.iter().map(|&(cash, t)| -t * cash / (1.0 + rate).powf(t + 1.0)).sum()
-            };
+            let f = |rate: f64| share(rate, &|cash, _| cash);
+            let df = |rate: f64| share(rate, &|cash, t| -t * cash) / (1.0 + rate);
             solve_financial_root(f, df, guess).map(FValue::number)
         }),
         "RATE" => r(|| {

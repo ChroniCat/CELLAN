@@ -1,7 +1,7 @@
 //! WPS / Excel 智能填充序列识别（星期、月份、季度、天干地支、自定义序列、带编号文本如 `第1组`/`A-001`、
 //! 数值线性/增长趋势回归拟合、日期按天/工作日/月/年推进）。
 
-use sheetcore::model::DateSystem;
+use sheetcore::model::{Cell, DateSystem, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FillMode {
@@ -83,7 +83,7 @@ pub fn fit_growth_trend(samples: &[f64], step_k: i64) -> Option<f64> {
     let logs: Vec<f64> = samples.iter().map(|v| v.ln()).collect();
     let pred_ln = fit_linear_trend(&logs, step_k);
     let val = pred_ln.exp();
-    val.is_finite().then_some(val)
+    (val.is_finite() && val > 0.0).then_some(val)
 }
 
 fn days_in_month(y: i32, m: u32) -> u32 {
@@ -136,7 +136,7 @@ pub fn next_date_serial(
         }
         FillMode::Months | FillMode::Years => {
             let Some((y, m, d)) = sheetcore::formula::serial_to_date_in(sys, base_day) else {
-                return serial + signed_steps as f64;
+                return f64::NAN;
             };
             let delta_months = if mode == FillMode::Years {
                 signed_steps * 12
@@ -149,7 +149,7 @@ pub fn next_date_serial(
             let nd = d.min(days_in_month(ny, nm));
             sheetcore::formula::date_to_serial_in(sys, ny, nm, nd)
                 .map(|s| s + frac)
-                .unwrap_or(serial + signed_steps as f64)
+                .unwrap_or(f64::NAN)
         }
         _ => serial + signed_steps as f64,
     }
@@ -180,7 +180,9 @@ fn cyclic_match(samples: &[&str], list: &[&str], dir_sign: i64, step_index: i64)
 }
 
 /// 解析 `<prefix><digits><suffix>`（取最后一段连续数字，适配 `A-001`、`第1组`、`1月`、`2026Q1` 等）
-fn split_prefix_num_suffix(s: &str) -> Option<(&str, i64, usize, &str)> {
+///
+/// 编号最长 32 位，再推进 100 多万格也不会溢出。更长的数字按普通文本处理。
+fn split_prefix_num_suffix(s: &str) -> Option<(&str, i128, usize, &str)> {
     let bytes = s.as_bytes();
     let mut end = None;
     for i in (0..bytes.len()).rev() {
@@ -195,7 +197,7 @@ fn split_prefix_num_suffix(s: &str) -> Option<(&str, i64, usize, &str)> {
         start -= 1;
     }
     let digits = &s[start..end];
-    let num: i64 = digits.parse().ok()?;
+    let num: i128 = digits.parse().ok().filter(|_| digits.len() <= 32)?;
     let pad = if digits.len() > 1 && digits.starts_with('0') {
         digits.len()
     } else {
@@ -204,7 +206,7 @@ fn split_prefix_num_suffix(s: &str) -> Option<(&str, i64, usize, &str)> {
     Some((&s[..start], num, pad, &s[end..]))
 }
 
-fn format_with_pad(prefix: &str, val: i64, pad: usize, suffix: &str) -> String {
+fn format_with_pad(prefix: &str, val: i128, pad: usize, suffix: &str) -> String {
     let body = if pad > 0 && val >= 0 {
         format!("{val:0pad$}")
     } else {
@@ -333,12 +335,129 @@ pub fn next_text_sequence_with_custom(
     let parsed: Vec<_> = samples.iter().map(|s| split_prefix_num_suffix(s)).collect::<Option<_>>()?;
     let (p0, _, pad0, s0) = parsed[0];
     if parsed.iter().all(|(p, _, _, s)| *p == p0 && *s == s0) {
-        let step = if parsed.len() >= 2 { parsed[1].1 - parsed[0].1 } else { dir_sign };
+        let step = if parsed.len() >= 2 { parsed[1].1 - parsed[0].1 } else { dir_sign.into() };
         let anchor = parsed.last().unwrap().1;
         let max_pad = parsed.iter().map(|x| x.2).max().unwrap_or(pad0);
-        return Some(format_with_pad(p0, anchor + step * step_index, max_pad, s0));
+        return Some(format_with_pad(p0, anchor + step * i128::from(step_index), max_pad, s0));
     }
     None
+}
+
+fn is_date_style_format(fmt: &str) -> bool {
+    let lower = fmt.to_ascii_lowercase();
+    lower.contains("yy") || lower.contains("dd") || (lower.contains('m') && (lower.contains('/') || lower.contains('-') || fmt.contains('月')))
+}
+
+/// 拖动填充时的一行或一列示例，从离空格最远的一格排起。
+pub(crate) struct FillLine {
+    /// 示例所在的行号或列号、内容、样式。
+    cells: Vec<(u32, Option<Cell>, u16)>,
+    numbers: Option<Vec<f64>>,
+    texts: Option<Vec<String>>,
+    is_date: bool,
+    dir_sign: i64,
+    mode: FillMode,
+    sys: DateSystem,
+}
+
+impl FillLine {
+    /// 读出第 `lane` 列（横向填充时是行）里 `first..=last` 的示例，跳过隐藏行。没有可见示例时返回 `None`。
+    pub(crate) fn read(
+        wb: &sheetcore::Workbook,
+        si: usize,
+        (vertical, forward): (bool, bool),
+        lane: u32,
+        (first, last): (u32, u32),
+        mode: FillMode,
+    ) -> Option<Self> {
+        let sh = wb.sheet(si);
+        let mut cells: Vec<(u32, Option<Cell>, u16)> = (first..=last)
+            .map(|i| (i, if vertical { (i, lane) } else { (lane, i) }))
+            .filter(|(_, (r, _))| !sh.hidden_rows.contains(r))
+            .map(|(i, (r, c))| (i, sh.authored_input(r, c).map(|c| c.into_owned()), sh.style_of(r, c)))
+            .collect();
+        if !forward {
+            cells.reverse();
+        }
+        let is_date = is_date_style_format(&wb.styles.get(cells.last()?.2).format);
+        let typed = |cell: &Option<Cell>| cell.as_ref().filter(|c| c.formula.is_none()).map(|c| c.value.clone());
+        let numbers = cells.iter().map(|(_, cell, _)| match typed(cell) {
+            Some(Value::Number(n)) => Some(n),
+            _ => None,
+        });
+        let texts = cells.iter().map(|(_, cell, _)| match typed(cell) {
+            Some(Value::Text(t)) if !t.trim().is_empty() => Some(t.to_string()),
+            _ => None,
+        });
+        Some(Self {
+            numbers: numbers.collect(),
+            texts: texts.collect(),
+            is_date,
+            dir_sign: if forward { 1 } else { -1 },
+            mode,
+            sys: wb.date_system,
+            cells,
+        })
+    }
+
+    /// 第 `step`（从 1 起）个空格取格式和公式的示例：行号或列号、样式。
+    pub(crate) fn source(&self, step: usize) -> (u32, u16) {
+        let (at, _, sid) = &self.cells[(step - 1) % self.cells.len()];
+        (*at, *sid)
+    }
+
+    /// 第 `step` 个空格的内容。所选方式在这里算不出有效的值时返回原因。
+    pub(crate) fn cell(&self, step: usize) -> Result<Option<Cell>, &'static str> {
+        let copy = || self.cells[(step - 1) % self.cells.len()].1.clone();
+        let step_k = step as i64;
+        if matches!(self.mode, FillMode::CopyCells | FillMode::FormatsOnly) {
+            return Ok(copy());
+        }
+        if let Some(numbers) = &self.numbers {
+            let n = self.number(numbers, step_k)?;
+            return Ok(Some(Cell { value: Value::Number(n), formula: None }));
+        }
+        if self.mode == FillMode::GrowthTrend {
+            return Err(Self::INVALID_GROWTH);
+        }
+        let next = self.texts.as_ref().and_then(|texts| {
+            let samples: Vec<&str> = texts.iter().map(String::as_str).collect();
+            next_text_sequence(&samples, self.dir_sign, step_k)
+        });
+        Ok(next.map_or_else(copy, |t| Some(Cell { value: Value::Text(t.into()), formula: None })))
+    }
+
+    const INVALID_GROWTH: &'static str = "增长趋势需要至少两个大于 0 的示例，没有填充。请补充示例或改用其他填充方式";
+
+    fn number(&self, samples: &[f64], step_k: i64) -> Result<f64, &'static str> {
+        let straight = || {
+            if samples.len() >= 2 {
+                fit_linear_trend(samples, step_k)
+            } else {
+                samples[0] + (self.dir_sign * step_k) as f64
+            }
+        };
+        let value = match self.mode {
+            FillMode::Weekdays | FillMode::Months | FillMode::Years => {
+                let last = *samples.last().unwrap();
+                let on_calendar = |n: f64| sheetcore::formula::serial_to_date_in(self.sys, n).is_some();
+                let next = || next_date_serial(last, self.mode, self.dir_sign, step_k, self.sys);
+                return Some(last).filter(|&n| on_calendar(n)).map(|_| next()).filter(|&n| on_calendar(n))
+                    .ok_or("填到这里已超出日期范围，没有填充。请缩小填充范围");
+            }
+            FillMode::GrowthTrend => {
+                if samples.len() < 2 || samples.iter().any(|&n| n <= 0.0) {
+                    return Err(Self::INVALID_GROWTH);
+                }
+                return fit_growth_trend(samples, step_k)
+                    .ok_or("按增长趋势填到这里数值超出有效范围，没有填充。请缩小填充范围");
+            }
+            FillMode::LinearTrend | FillMode::FillSeries => straight(),
+            _ if samples.len() >= 2 || self.is_date => straight(),
+            _ => samples[0],
+        };
+        value.is_finite().then_some(value).ok_or("填到这里数值太大，没有填充。请缩小填充范围")
+    }
 }
 
 #[cfg(test)]

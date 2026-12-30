@@ -1619,7 +1619,7 @@ fn attr<'a>(e: &'a BytesStart<'a>, name: &str) -> Option<Cow<'a, str>> {
 }
 
 // _x005F_x0041_ is the literal text "_x0041_". Decode escapes exactly once.
-pub(super) fn office_cell_text(s: &str) -> crate::model::CellText {
+pub(crate) fn office_cell_text(s: &str) -> crate::model::CellText {
     if !s.contains("_x") { return s.into(); }
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s;

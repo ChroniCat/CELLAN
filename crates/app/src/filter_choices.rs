@@ -487,6 +487,7 @@ impl Choices {
         bulk_draft: Option<BulkDraft>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
+        let allows = allows.map(|set| column.current_keys(styles, sys, set));
         let (values, numeric) = column.choices_with_counts_styled_while(styles, sys, || {
             !cancel.load(Ordering::Relaxed)
         })?;
@@ -501,7 +502,7 @@ impl Choices {
             bulk_draft,
             ..Self::default()
         };
-        let allows_matcher = allows.map(sheetcore::sort_filter::AllowsMatcher::new);
+        let allows_matcher = allows.as_deref().map(sheetcore::sort_filter::AllowsMatcher::new);
         for (i, (raw, lbl, cnt)) in values.into_iter().enumerate() {
             if i % 256 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
@@ -1996,7 +1997,11 @@ impl FilterPopup {
                     wake,
                     ..Choices::default()
                 };
-                let allows_matcher = allows.map(sheetcore::sort_filter::AllowsMatcher::new);
+                let allows = allows.map(|set| {
+                    sheetcore::sort_filter::current_filter_keys(sheet, range, col, styles, sys, set)
+                });
+                let allows_matcher =
+                    allows.as_deref().map(sheetcore::sort_filter::AllowsMatcher::new);
                 for (i, (raw, lbl, cnt)) in pairs.into_iter().enumerate() {
                     if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
                         return None;

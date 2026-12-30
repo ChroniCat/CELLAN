@@ -2490,6 +2490,56 @@ pub(crate) fn recalc_after_filter_visibility_change(
 // 6. Formula Precedents / Dependents Tracing & Audit Jump
 // ============================================================================
 
+/// 公式里引用了 `rects` 的单元格，不含 `rects` 本身；`all_levels` 时接着找引用它们的单元格。
+/// 易失函数等只在重算时才牵连到的公式不算。近的在前，超过 4096 格时只给前面一部分并返回 `true`。
+fn dependents_by_reference(
+    wb: &Workbook,
+    deps: &Deps,
+    si: usize,
+    rects: &[(u32, u32, u32, u32)],
+    all_levels: bool,
+) -> (Vec<CellKey>, bool) {
+    const MOST: usize = 4096;
+    // 一次最多取这么多，其中可能有选区内的和已经找到的。
+    const BATCH: usize = 65_536;
+    let selected = |&(s, r, c): &CellKey| {
+        s == si && rects.iter().any(|&(r1, c1, r2, c2)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c))
+    };
+    // 数组公式的整块结果都随公式变化。
+    let result_of = |(s, r, c): CellKey| {
+        let sh = &wb.sheets[s];
+        let at = CellRef::new(r, c);
+        let spill = sh.spill_shapes.get(&at).map(|&(h, w)| (r, c, r + h.max(1) - 1, c + w.max(1) - 1));
+        let array = || sh.arrays.iter().find(|(anchor, _)| *anchor == at).map(|&(_, rect)| rect);
+        (s, spill.or_else(array).unwrap_or((r, c, r, c)))
+    };
+    let mut found: Vec<CellKey> = Vec::new();
+    let mut seen: HashSet<CellKey> = HashSet::new();
+    let mut more = false;
+    let mut level: Vec<(usize, (u32, u32, u32, u32))> = rects.iter().map(|&rect| (si, rect)).collect();
+    while !level.is_empty() {
+        let from = found.len();
+        for (s, (r1, c1, r2, c2)) in level.drain(..) {
+            let (local, cross) = deps.direct_dependents_of_rect(s, r1, c1, r2, c2, BATCH, BATCH);
+            more |= local.len() == BATCH || cross.len() == BATCH;
+            let cells = local.into_iter().map(|(r, c)| (s, r, c)).chain(cross);
+            found.extend(cells.filter(|key| !selected(key) && seen.insert(*key)));
+            if found.len() > MOST {
+                break;
+            }
+        }
+        found[from..].sort_unstable();
+        if found.len() > MOST {
+            found.truncate(MOST);
+            return (found, true);
+        }
+        if all_levels {
+            level.extend(found[from..].iter().map(|&key| result_of(key)));
+        }
+    }
+    (found, more)
+}
+
 /// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）及定位条件「引用/从属单元格」：
 /// 支持单格或多格选区，追踪直接或所有级别引用/从属（支持跨表并写入返回栈）。
 pub(crate) fn jump_precedents_or_dependents(
@@ -2518,18 +2568,22 @@ pub(crate) fn jump_precedents_or_dependents(
             let built: Arc<Deps> = Deps::build(host.ctx_mut().wb).into();
             set_deps(host, built);
             host.ctx_mut().calc.deps_built = true;
-        } else {
-            let _ = flush_pending_dep_updates(host);
+        } else if !flush_pending_dep_updates(host) {
+            *host.ctx_mut().status = "公式依赖正在更新，请稍后再试".into();
+            return;
         }
     }
     let jump_plan = {
         let ctx = host.ctx_mut();
         let si = ctx.sheet_idx;
         let (ar, ac) = *ctx.sel;
-        // 收集当前选区内所有种子单元格（单格时即 sel，多格时上限 4096 格防整列卡死）
+        // 引用单元格逐格读选区里的公式（单格时即 sel，多格时上限 4096 格防整列卡死）。
         let mut seeds: Vec<(u32, u32)> = Vec::new();
-        let sh_used = ctx.wb.sheet(si).used_bounds();
-        'seed_loop: for (mut r1, mut c1, mut r2, mut c2) in rects {
+        let sh_used = ctx.wb.sheet(si).used_bounds().filter(|_| precedents);
+        'seed_loop: for &(mut r1, mut c1, mut r2, mut c2) in &rects {
+            if !precedents {
+                break;
+            }
             if (r1 == 0 && r2 >= 1_048_000) || (c1 == 0 && c2 >= 16_000) {
                 if let Some((ur1, uc1, ur2, uc2)) = sh_used {
                     r1 = r1.max(ur1);
@@ -2556,6 +2610,7 @@ pub(crate) fn jump_precedents_or_dependents(
             seeds.push((ar, ac));
         }
         let mut targets: Vec<(usize, u32, u32, u32, u32)> = Vec::new();
+        let mut cut_off = false;
         if precedents {
             let mut formulas_found = 0usize;
             let push_refs = |wb: &Workbook,
@@ -2633,42 +2688,9 @@ pub(crate) fn jump_precedents_or_dependents(
                 }
             }
         } else {
-            let seed_keys: Vec<(usize, u32, u32)> = seeds.iter().map(|&(r, c)| (si, r, c)).collect();
-            let seed_set: HashSet<(usize, u32, u32)> = seed_keys.iter().copied().collect();
-            let dep_cells = ctx.calc.deps.edit_closure(&seed_keys);
-            for (tsi, tr, tc) in dep_cells {
-                if seed_set.contains(&(tsi, tr, tc)) {
-                    continue;
-                }
-                if !all_levels {
-                    let is_direct = ctx
-                        .wb
-                        .sheets
-                        .get(tsi)
-                        .and_then(|s| s.get(tr, tc))
-                        .and_then(|x| x.formula.clone())
-                        .is_some_and(|f| {
-                            sheetcore::formula::deps::refs_of(ctx.wb, tsi, &f)
-                                .iter()
-                                .any(|rr| {
-                                    rr.sheet == si
-                                        && seeds.iter().any(|&(sr, sc)| {
-                                            rr.r1 <= sr as i64
-                                                && rr.r2 >= sr as i64
-                                                && rr.c1 <= sc as i64
-                                                && rr.c2 >= sc as i64
-                                        })
-                                })
-                        });
-                    if !is_direct {
-                        continue;
-                    }
-                }
-                targets.push((tsi, tr, tc, tr, tc));
-                if targets.len() > 4096 {
-                    break;
-                }
-            }
+            let (cells, more) = dependents_by_reference(ctx.wb, &ctx.calc.deps, si, &rects, all_levels);
+            targets.extend(cells.into_iter().map(|(tsi, r, c)| (tsi, r, c, r, c)));
+            cut_off = more;
         }
         if targets.is_empty() {
             *ctx.status = if precedents {
@@ -2698,10 +2720,10 @@ pub(crate) fn jump_precedents_or_dependents(
                 (tsi, rects)
             })
             .collect();
-        (si, ar, ac, grouped)
+        (si, ar, ac, grouped, cut_off)
     };
 
-    let (si, ar, ac, grouped) = jump_plan;
+    let (si, ar, ac, grouped, cut_off) = jump_plan;
     let mut selected_target: Option<(usize, Vec<(u32, u32, u32, u32)>, bool)> = None;
     let mut only_hidden = true;
     for (tsi, rects) in grouped {
@@ -2728,7 +2750,7 @@ pub(crate) fn jump_precedents_or_dependents(
     }
     host.push_goto_history(si, ar, ac);
     let first = on_sheet[0];
-    let partial = partial || on_sheet.len() > 1025;
+    let partial = partial || cut_off || on_sheet.len() > 1025;
     {
         let ctx = host.ctx_mut();
         *ctx.sel = (first.0, first.1);

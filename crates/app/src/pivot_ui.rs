@@ -25,6 +25,8 @@ mod refresh_tests;
 mod background_tests;
 #[cfg(test)]
 mod accuracy_tests;
+#[cfg(test)]
+mod m5p1_format;
 pub(crate) use calc_dialogs::{PivotCalcFieldDialog, PivotCalcItemDialog, PivotSolveOrderDialog};
 pub(crate) use output::validate_output;
 pub(crate) use slicer_ui::{
@@ -1240,7 +1242,8 @@ const NUMBER_FORMAT_PRESETS: &[(&str, &str)] = &[
     ("韩元 (₩1,235)", "[$₩-412]#,##0"),
     ("百分比 (12.3%)", "0.0%"),
     ("两位百分比 (12.34%)", "0.00%"),
-    ("万元显示", "0.00\"万\""),
+    // 末尾逗号除以千，再把个位前的点当字面量，Excel 与 WPS 都按万元显示。
+    ("万元显示", "0\\.0,\"万\""),
 ];
 
 impl SheetApp {

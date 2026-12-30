@@ -146,7 +146,7 @@ pub(crate) use restored_sheet::{Generation, SheetOrigins};
 mod pivots;
 pub(crate) use pivots::is_session_pivot_cache_xml;
 
-fn data_to_value(d: &Data, sys: DateSystem) -> Value {
+pub(crate) fn data_to_value(d: &Data, sys: DateSystem) -> Value {
     match d {
         Data::Empty => Value::Empty,
         Data::String(s) => Value::Text(s.as_str().into()),
@@ -172,7 +172,7 @@ fn data_to_value(d: &Data, sys: DateSystem) -> Value {
 }
 
 /// Excel uses numeric serials for ISO-typed date and time cells too.
-fn iso_date_value(s: &str, sys: DateSystem) -> Value {
+pub(crate) fn iso_date_value(s: &str, sys: DateSystem) -> Value {
     let local = s.trim().strip_suffix('Z').unwrap_or(s.trim());
     let serial = if local.as_bytes().get(2) == Some(&b':') {
         crate::clipboard_xmlss::time_fraction(local)
@@ -2297,9 +2297,12 @@ fn restore_hidden_rows_in_workbook(
     manual: Option<&std::collections::HashMap<String, Vec<(u32, u32)>>>,
 ) {
     use crate::layout::HiddenIndices;
+    // Another program may have shown rows again and kept the marker it does not know. Only rows
+    // that are hidden in the sheet itself still count as hidden by hand.
+    let in_file = wb.sheets[sheet_idx].hidden_rows_user.intervals();
     let saved = manual
         .and_then(|m| m.get(&wb.sheets[sheet_idx].name))
-        .cloned()
+        .map(|marked| subtract_intervals(in_file, &subtract_intervals(in_file, marked)))
         .unwrap_or_default();
     // Rows still hidden by a stale table filter look the same as Advanced Filter rows,
     // so only the saved marker may claim them.

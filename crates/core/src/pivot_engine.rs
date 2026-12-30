@@ -2570,6 +2570,65 @@ enum DistinctKey {
     Text(String),
 }
 
+/// A product kept as a number of ordinary size and a separate power of two. The parts of a long
+/// list can leave the range of `f64` one by one while the product of the whole list is ordinary.
+#[derive(Clone, Copy, Debug)]
+struct ScaledProduct {
+    value: f64,
+    exponent: i64,
+    // Keep the prefix before the first zero, even across chunk boundaries.
+    // Multiplying an already overflowing prefix by zero must report #NUM!.
+    ends_in_zero: bool,
+}
+
+impl ScaledProduct {
+    const STEP: i64 = 400;
+    const ONE: Self = Self { value: 1.0, exponent: 0, ends_in_zero: false };
+
+    /// Scaling by a power of two is exact, so an ordinary product keeps every digit.
+    #[inline]
+    fn new(value: f64) -> Self {
+        if value == 0.0 {
+            return Self { ends_in_zero: true, ..Self::ONE };
+        }
+        let mut p = Self { value, ..Self::ONE };
+        while p.value.abs() > Self::power(Self::STEP) && p.value.is_finite() {
+            p.value *= Self::power(-Self::STEP);
+            p.exponent += Self::STEP;
+        }
+        while p.value.abs() < Self::power(-Self::STEP) && p.value != 0.0 {
+            p.value *= Self::power(Self::STEP);
+            p.exponent -= Self::STEP;
+        }
+        p
+    }
+
+    #[inline]
+    fn power(exponent: i64) -> f64 {
+        f64::from_bits(((1023 + exponent) as u64) << 52)
+    }
+
+    #[inline]
+    fn times(self, other: Self) -> Self {
+        if self.ends_in_zero {
+            return self;
+        }
+        let mut p = Self::new(self.value * other.value);
+        p.exponent += self.exponent + other.exponent;
+        p.ends_in_zero = other.ends_in_zero;
+        p
+    }
+
+    fn get(self) -> f64 {
+        let (mut value, mut exponent) = (self.value, self.exponent);
+        while exponent != 0 && value != 0.0 && value.is_finite() {
+            value *= Self::power(exponent.signum() * Self::STEP);
+            exponent -= exponent.signum() * Self::STEP;
+        }
+        if self.ends_in_zero && value.is_finite() { 0.0 } else { value }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RichAcc {
     error: Option<crate::formula::ErrKind>,
@@ -2580,8 +2639,7 @@ struct RichAcc {
     m2: f64,
     min: Option<f64>,
     max: Option<f64>,
-    product: f64,
-    has_product: bool,
+    product: Option<ScaledProduct>,
     need_variance: bool,
     need_minmax: bool,
     need_product: bool,
@@ -2616,14 +2674,18 @@ impl RichAcc {
             m2: 0.0,
             min: None,
             max: None,
-            product: 1.0,
-            has_product: false,
+            product: None,
             need_variance,
             need_minmax,
             need_product,
             distinct: need_distinct.then(Default::default),
             samples: need_median.then(Vec::new),
         }
+    }
+
+    #[inline]
+    fn multiply(&mut self, factor: ScaledProduct) {
+        self.product = Some(self.product.unwrap_or(ScaledProduct::ONE).times(factor));
     }
 
     #[inline]
@@ -2650,12 +2712,7 @@ impl RichAcc {
             self.max = Some(self.max.map_or(n, |m| m.max(n)));
         }
         if self.need_product {
-            if self.has_product {
-                self.product *= n;
-            } else {
-                self.product = n;
-                self.has_product = true;
-            }
+            self.multiply(ScaledProduct::new(n));
         }
         if let Some(d) = self.distinct.as_mut() {
             let bits = if n == 0.0 { 0u64 } else { n.to_bits() };
@@ -2732,13 +2789,10 @@ impl RichAcc {
                     (a, b) => a.or(b),
                 };
             }
-            if self.need_product && o.has_product {
-                if self.has_product {
-                    self.product *= o.product;
-                } else {
-                    self.product = o.product;
-                    self.has_product = true;
-                }
+            if self.need_product
+                && let Some(p) = o.product
+            {
+                self.multiply(p);
             }
         }
         if let (Some(dst), Some(src)) = (self.distinct.as_mut(), o.distinct.as_ref()) {
@@ -2787,7 +2841,7 @@ impl RichAcc {
             }
             Agg::Max => finite_or_num(self.max.unwrap_or(0.0)),
             Agg::Min => finite_or_num(self.min.unwrap_or(0.0)),
-            Agg::Product => finite_or_num(if self.has_product { self.product } else { 0.0 }),
+            Agg::Product => finite_or_num(self.product.map_or(0.0, ScaledProduct::get)),
             Agg::Var => {
                 if self.numeric < 2 {
                     Value::Error(crate::formula::ErrKind::Div0)
@@ -17735,6 +17789,9 @@ std::thread_local! {
 
 #[cfg(test)]
 mod capacity_tests;
+
+#[cfg(test)]
+mod m5p1_product;
 
 #[cfg(test)]
 mod tests {

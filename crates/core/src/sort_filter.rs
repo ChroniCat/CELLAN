@@ -5,6 +5,7 @@
 //! 筛选不删数据，只把不匹配的行隐藏起来（隐藏 = 行高 0，和 Excel 一致）。
 
 use crate::model::{Sheet, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -4008,9 +4009,19 @@ impl Filter {
     }
 
     /// Returns `true` when any active `allows` column in this filter contains a cell/row/column
-    /// with a non-General number format, requiring style-aware formatted-display evaluation.
+    /// with a non-General number format, or a label written in one the cells no longer have,
+    /// requiring style-aware formatted-display evaluation.
     pub fn allows_need_styles(&self, sheet: &Sheet, styles: &crate::style::StyleTable) -> bool {
-        if self.allows.is_empty() || styles.len() <= 1 {
+        if self.allows.is_empty() {
+            return false;
+        }
+        let formatted = |key: &String| {
+            number_of_label(key, crate::model::DateSystem::D1900).is_some_and(|n| n != *key)
+        };
+        if self.allows.values().flatten().any(formatted) {
+            return true;
+        }
+        if styles.len() <= 1 {
             return false;
         }
         let (r1, c1, r2_raw, c2) = self.range;
@@ -4189,14 +4200,22 @@ impl Filter {
             }
         }
 
+        let keys: Vec<Option<Cow<'_, HashSet<String>>>> = col_ids
+            .iter()
+            .map(|col| {
+                let set = self.allows.get(col)?;
+                Some(match styled_ctx {
+                    _ if skip_allows_cols.is_some_and(|s| s.contains(col)) => return None,
+                    Some((styles, sys)) => current_filter_keys(sheet, self.range, *col, styles, sys, set),
+                    None => Cow::Borrowed(set),
+                })
+            })
+            .collect();
         let mut rules: Vec<ColRule<'_>> = col_ids
             .iter()
-            .map(|&col| {
-                let allows = if skip_allows_cols.is_some_and(|s| s.contains(&col)) {
-                    None
-                } else {
-                    self.allows.get(&col).map(AllowsMatcher::new)
-                };
+            .zip(&keys)
+            .map(|(&col, keys)| {
+                let allows = keys.as_deref().map(AllowsMatcher::new);
                 let crit = self.criteria.get(&col).map(CompiledCriterion::new);
                 let empty_ok = allows.as_ref().is_none_or(|a| a.allows_empty())
                     && crit.as_ref().is_none_or(|c| c.matches_str(""));
@@ -4886,10 +4905,15 @@ impl Filter {
             CfColorEval::new(sheet, cf_needs_stats, cf_needs_formula, wb_ref, sys)
         });
 
-        let or_allows: HashMap<u32, AllowsMatcher<'_>> = or_cols
+        let or_keys: Vec<(u32, Cow<'_, HashSet<String>>)> = or_cols
             .iter()
-            .filter_map(|&col| self.allows.get(&col).map(|a| (col, AllowsMatcher::new(a))))
+            .filter_map(|&col| {
+                let set = self.allows.get(&col)?;
+                Some((col, current_filter_keys(sheet, self.range, col, styles, sys, set)))
+            })
             .collect();
+        let or_allows: HashMap<u32, AllowsMatcher<'_>> =
+            or_keys.iter().map(|(col, keys)| (*col, AllowsMatcher::new(keys))).collect();
         let date_matchers: Vec<_> = self
             .date_groups
             .iter()
@@ -5997,87 +6021,6 @@ impl<'a> StyledChoiceAcc<'a> {
         out.retain(|(_, _, count)| *count != 0);
         Some((out, any_nonempty && all_numeric))
     }
-
-    fn resolve_allowed_labels(
-        mut self,
-        styles: &crate::style::StyleTable,
-        sys: crate::model::DateSystem,
-        allowed: &HashSet<String>,
-    ) -> Vec<String> {
-        for ((_, eff_sid), (s_ref, cnt)) in self.ptr_styled {
-            self.text_styled
-                .entry((s_ref, eff_sid))
-                .and_modify(|c| *c = c.saturating_add(cnt))
-                .or_insert(cnt);
-        }
-
-        let mut exact_formatted: HashSet<String> = HashSet::new();
-        let mut raw_to_formatted: HashMap<String, String> = HashMap::new();
-
-        let mut record_pair = |raw: &str, disp: String| {
-            if disp.is_empty() {
-                return;
-            }
-            if allowed.contains(&disp) {
-                exact_formatted.insert(disp);
-            } else if raw != disp && allowed.contains(raw) {
-                raw_to_formatted
-                    .entry(raw.to_owned())
-                    .and_modify(|cur| {
-                        if disp < *cur {
-                            *cur = disp.clone();
-                        }
-                    })
-                    .or_insert(disp);
-            }
-        };
-
-        for ((_, eff_sid), (n, _)) in self.num_styled {
-            let raw = crate::model::format_number(n);
-            let disp = if eff_sid == 0 {
-                raw.clone()
-            } else {
-                crate::style::format_value_in(sys, &Value::Number(n), &styles.get(eff_sid).format)
-            };
-            record_pair(&raw, disp);
-        }
-        for ((s_ref, eff_sid), _) in self.text_styled {
-            let disp = if eff_sid == 0 {
-                s_ref.to_owned()
-            } else {
-                crate::style::format_value_in(
-                    sys,
-                    &Value::Text(s_ref.into()),
-                    &styles.get(eff_sid).format,
-                )
-            };
-            record_pair(s_ref, disp);
-        }
-        for (raw_str, val, eff_sid, _) in self.special_styled {
-            let disp = if eff_sid == 0 {
-                raw_str.to_owned()
-            } else {
-                crate::style::format_value_in(sys, &val, &styles.get(eff_sid).format)
-            };
-            record_pair(raw_str, disp);
-        }
-
-        let mut selected: Vec<String> = allowed
-            .iter()
-            .map(|key| {
-                if exact_formatted.contains(key) {
-                    key.clone()
-                } else {
-                    raw_to_formatted
-                        .get(key)
-                        .cloned()
-                        .unwrap_or_else(|| key.clone())
-                }
-            })
-            .collect();
-        selected.sort_unstable();
-        selected
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6304,11 +6247,8 @@ fn collect_styled_choices_for_intervals<'a>(
     acc
 }
 
-/// Resolve display labels for active `Filter::allows` entries on column `col` of `range`.
-///
-/// Preserves formatted display keys (e.g. `"12.5%"`, `"1.00"`) verbatim while formatting
-/// legacy/raw allow keys (e.g. `"0.125"` on a `0.0%` column or `"1"` on a date column) using
-/// the column's effective number/date styles and workbook date system.
+/// The labels that stand for the chosen values `allowed` of column `col` now, sorted.
+/// The rows, the drop-down list and this text all follow [`current_filter_keys`].
 pub fn resolve_filter_allow_display_labels(
     sheet: &Sheet,
     range: (u32, u32, u32, u32),
@@ -6317,53 +6257,46 @@ pub fn resolve_filter_allow_display_labels(
     sys: crate::model::DateSystem,
     allowed: &HashSet<String>,
 ) -> Vec<String> {
-    if allowed.is_empty() {
-        return Vec::new();
+    let mut selected: Vec<String> =
+        current_filter_keys(sheet, range, col, styles, sys, allowed).iter().cloned().collect();
+    selected.sort_unstable();
+    selected
+}
+
+/// Values are chosen by the label a cell shows. When its number format changes, the choice still
+/// stands for the value: a label that no cell shows any more is replaced by the labels the cells
+/// with that value show now. A label still in use keeps its meaning, whatever its value.
+pub fn current_filter_keys<'k>(
+    sheet: &Sheet,
+    range: (u32, u32, u32, u32),
+    col: u32,
+    styles: &crate::style::StyleTable,
+    sys: crate::model::DateSystem,
+    allowed: &'k HashSet<String>,
+) -> Cow<'k, HashSet<String>> {
+    if allowed.iter().all(String::is_empty) {
+        return Cow::Borrowed(allowed);
     }
-    let (r1, _, r2_raw, _) = range;
-    let r2 = effective_filter_last_row(sheet, r1, r2_raw);
-    if r1 >= r2 || styles.len() <= 1 {
-        let mut selected: Vec<String> = allowed.iter().cloned().collect();
-        selected.sort_unstable();
-        return selected;
+    FilterColumn::new(sheet, range, col).current_keys(styles, sys, allowed)
+}
+
+/// The number a label was made from, as a General cell shows it.
+fn number_of_label(label: &str, sys: crate::model::DateSystem) -> Option<String> {
+    if !label.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let first = r1 + 1;
-    let merges = ColMergeIndex::for_col(sheet, r1, r2, col);
-    let p_lo = first / crate::store::PAGE_ROWS;
-    let p_hi = r2 / crate::store::PAGE_ROWS;
-    let has_styled = col_has_non_general_style(sheet, col, p_lo, p_hi, styles)
-        || merges.spans().iter().any(|&(mr1, _, mc1)| {
-            !is_general_format(&styles.get(sheet.style_of(mr1, mc1)).format)
-        });
-    if !has_styled {
-        let mut selected: Vec<String> = allowed.iter().cloned().collect();
-        selected.sort_unstable();
-        return selected;
-    }
-    let col_slabs = if merges.is_empty() {
-        sheet.cells().col_page_slices(col, p_lo, p_hi)
-    } else {
-        Vec::new()
-    };
-    let est_text = match col_slabs.first().copied().flatten() {
-        Some(crate::store::ColSlab::Values(vs))
-            if !vs.is_dict_text() && vs.occupied_count() > 128 =>
-        {
-            (col_slabs.len() * 256).min(131_072)
-        }
-        _ => (col_slabs.len() * 64).min(4096),
-    };
-    let acc = collect_styled_choices_for_intervals(
-        sheet,
-        col,
-        p_lo,
-        &[(first, r2)],
-        &merges,
-        &col_slabs,
-        styles,
-        est_text,
-    );
-    acc.resolve_allowed_labels(styles, sys, allowed)
+    let plain = parse_fast_f64(label);
+    let n = plain.or_else(|| {
+        // Two leap years apart: a date written without its year is no single number.
+        let read = |year| {
+            match crate::input_parse::parse_cell_input_with_year(label, "General", sys, year).value {
+                Value::Number(n) => Some(n),
+                _ => None,
+            }
+        };
+        read(2000).filter(|n| read(2004) == Some(*n))
+    })?;
+    n.is_finite().then(|| crate::model::format_number(n))
 }
 
 /// 在已预计算 `other_hidden`（其他列筛选隐藏行）的前提下收集级联候选项及每项计数。
@@ -8357,6 +8290,122 @@ impl FilterColumn {
             }
         }
         false
+    }
+
+    /// Every non-empty cell of the column, a merged one once and with the row it starts in.
+    fn each_cell(&self, mut visit: impl FnMut(u32, &Value)) {
+        for &(base, ref cells) in &self.pages {
+            let lo = self.header.saturating_add(1).saturating_sub(base);
+            for off in lo..(cells.len() as u32).min((self.last + 1).saturating_sub(base)) {
+                if let Some(v) = cells.value_ref(off)
+                    && !self.is_slave_row(base + off)
+                {
+                    visit(base + off, &v);
+                }
+            }
+        }
+        for (row, _, col, v, _) in &self.merged_overrides {
+            if *col != self.col {
+                visit(*row, v);
+            }
+        }
+    }
+
+    fn style_at(&self, row: u32) -> u16 {
+        let idx = self.merged_overrides.partition_point(|&(mr1, ..)| mr1 <= row);
+        if let Some(&(_, mr2, _, _, sid)) = idx.checked_sub(1).and_then(|i| self.merged_overrides.get(i))
+            && row <= mr2
+        {
+            return sid;
+        }
+        let idx = self.style_pages.partition_point(|&(base, _)| base <= row);
+        idx.checked_sub(1)
+            .and_then(|i| self.style_pages[i].1.as_ref()?.get(row - self.style_pages[i].0).copied())
+            .or_else(|| self.row_styles.get(&row).copied())
+            .unwrap_or(self.col_style)
+    }
+
+    /// See [`current_filter_keys`].
+    pub fn current_keys<'k>(
+        &self,
+        styles: &crate::style::StyleTable,
+        sys: crate::model::DateSystem,
+        allowed: &'k HashSet<String>,
+    ) -> Cow<'k, HashSet<String>> {
+        let styled = self.has_non_general_style(styles);
+        let mut by_number: HashMap<String, Vec<&'k str>> = HashMap::new();
+        for key in allowed {
+            // Without number formats a plain number is matched as it is.
+            if let Some(n) = number_of_label(key, sys).filter(|n| styled || n != key) {
+                by_number.entry(n).or_default().push(key);
+            }
+        }
+        if by_number.is_empty() && !styled {
+            return Cow::Borrowed(allowed);
+        }
+        let numbers: HashSet<String> = by_number.keys().cloned().collect();
+        let matcher = AllowsMatcher::new(&numbers);
+        let label_of = |v: &Value, sid: u16| {
+            crate::style::format_value_in(sys, v, &styles.get(sid).format)
+        };
+        // Formats such as `"No. "@` change the text of a cell too.
+        let mut changes_text: FxHashMap<u16, bool> = FxHashMap::default();
+        let mut seen: FxHashSet<(u64, u16)> = FxHashSet::default();
+        let mut now: HashMap<&'k str, HashSet<String>> = HashMap::new();
+        self.each_cell(|row, v| match v {
+            Value::Number(n) if matcher.matches_f64(*n) => {
+                let sid = self.style_at(row);
+                if !seen.insert((n.to_bits(), sid)) {
+                    return;
+                }
+                let label = label_of(v, sid);
+                for key in by_number.get(&crate::model::format_number(*n)).into_iter().flatten() {
+                    now.entry(key).or_default().insert(label.clone());
+                }
+            }
+            Value::Text(t) if styled => {
+                let sid = self.style_at(row);
+                let changes = *changes_text.entry(sid).or_insert_with(|| {
+                    let probe = Value::Text("\u{1}".into());
+                    label_of(&probe, sid) != "\u{1}"
+                });
+                if changes && let Some(key) = allowed.get(t.as_ref()) {
+                    now.entry(key).or_default().insert(label_of(v, sid));
+                }
+            }
+            _ => {}
+        });
+        for labels in now.values_mut() {
+            labels.remove("");
+        }
+        now.retain(|key, labels| {
+            !labels.is_empty() && !labels.iter().any(|l| l.eq_ignore_ascii_case(key))
+        });
+        if now.is_empty() {
+            return Cow::Borrowed(allowed);
+        }
+        // Only now, with a format that did change, it takes every label to tell which are in use.
+        seen.clear();
+        self.each_cell(|row, v| {
+            let sid = self.style_at(row);
+            if let Value::Number(n) = v
+                && !seen.insert((n.to_bits(), sid))
+            {
+                return;
+            }
+            now.remove(label_of(v, sid).as_str());
+        });
+        if now.is_empty() {
+            return Cow::Borrowed(allowed);
+        }
+        Cow::Owned(
+            allowed
+                .iter()
+                .flat_map(|key| {
+                    now.remove(key.as_str()).unwrap_or_else(|| HashSet::from([key.clone()]))
+                })
+                .collect(),
+        )
     }
 
     /// Collect formatted display choices `(display_key, display_label, count)` for large

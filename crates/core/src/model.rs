@@ -4446,6 +4446,12 @@ impl Sheet {
     /// Install a validated reorder and merge just the worker's new edits into
     /// the live save journals, which may have been acknowledged in the meantime.
     pub fn take_row_changes(&mut self, result: &mut Self) {
+        // A snapshot starts with this sheet's revision and gets a new one with its first formula
+        // edit. Whatever was derived from the old formulas, like the cells read from linked
+        // workbooks, has to be worked out again.
+        if self.formula_revision != result.formula_revision {
+            self.bump_formula_revision();
+        }
         self.spill_tail_overwritten |= result.spill_tail_overwritten;
         std::mem::swap(&mut self.cells, &mut result.cells);
         self.overwritten_vm.clear();

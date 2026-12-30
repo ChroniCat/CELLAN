@@ -1578,6 +1578,11 @@ pub(super) fn dirty<'a>(
     ctx: EvalCtx,
     cancel: Option<&AtomicBool>,
 ) -> Option<Batch> {
+    // Workers pass a result on to the next formula as calculated. With displayed precision it has
+    // to be rounded first, which only the one-by-one evaluation does.
+    if wb.precision_as_displayed {
+        return None;
+    }
     let workers = pool::max_workers();
     evaluate_with_workers(wb, keys, None, Some(scope), Some(shared), ctx, cancel, None, workers)
 }

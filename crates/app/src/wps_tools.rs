@@ -8,7 +8,7 @@ use eframe::egui;
 use sheetcore::cell_name;
 use sheetcore::model::{Cell, Value};
 
-use crate::fill_seq::{self, FillMode};
+use crate::fill_seq::{FillLine, FillMode};
 use crate::{LastFillState, LastPasteState, SheetApp};
 
 pub(crate) mod drag_flash;
@@ -28,11 +28,6 @@ fn restore_option_cells(
         }
         sh.set_style(r, c, sid);
     }
-}
-
-fn is_date_style_format(fmt: &str) -> bool {
-    let lower = fmt.to_ascii_lowercase();
-    lower.contains("yy") || lower.contains("dd") || (lower.contains('m') && (lower.contains('/') || lower.contains('-') || fmt.contains('月')))
 }
 
 fn col_name_abs(c: u32) -> String {
@@ -2551,6 +2546,38 @@ impl SheetApp {
         let before_dv_undo = carry_dv.then(|| self.wb.sheet(si).dv.clone());
         let before_dv_snap = record_last.then(|| std::sync::Arc::new(self.wb.sheet(si).dv.clone()));
 
+        // 示例最多取靠近空格的 1024 格。
+        let forward = target > if vertical { r2 } else { c2 };
+        let (first, last, lanes) = if vertical { (r1, r2, c1..=c2) } else { (c1, c2, r1..=r2) };
+        let window = if forward {
+            (last.saturating_sub(1023).max(first), last)
+        } else {
+            (first, last.min(first.saturating_add(1023)))
+        };
+        // 先算出整批内容，确保计算出错不会被当成空格覆盖目标，也不会撤回上一次填充。
+        let mut generated = Vec::with_capacity(if flash { 0 } else { keys.len() });
+        if !flash {
+            for lane in lanes {
+                let Some(source) = FillLine::read(&self.wb, si, (vertical, forward), lane, window, mode) else {
+                    continue;
+                };
+                let steps = crate::fill_ops::smart_fill_steps(self.wb.sheet(si), fill_rect, vertical, forward, lane);
+                for (step, to) in (1..).zip(steps) {
+                    let (from, src_sid) = source.source(step);
+                    let new_cell = match source.cell(step) {
+                        Ok(cell) => cell,
+                        Err(reason) => {
+                            self.status = reason.into();
+                            return false;
+                        }
+                    };
+                    let ((sr, sc), (tr, tc)) =
+                        if vertical { ((from, lane), (to, lane)) } else { ((lane, from), (lane, to)) };
+                    generated.push((sr, sc, tr, tc, new_cell, src_sid));
+                }
+            }
+        }
+
         let mut formulas = sheetcore::refs::FillFormulas::default();
         let txn = self.txn_begin(&keys);
         let mut before_runs = crate::clipboard::PasteRunHistory::capture(&self.wb, txn.iter());
@@ -2613,207 +2640,9 @@ impl SheetApp {
             // The staged option already contains the complete destination, including
             // untouched prior inputs, original formats and the inferred replacements.
             touched_cells.extend(keys.iter().map(|&(r, c)| (si, r, c)));
-        } else if vertical {
-            let down = target > r2;
-            let dir_sign = if down { 1i64 } else { -1i64 };
-            let win_r1 = if down && r2 - r1 >= 1024 { r2 - 1023 } else { r1 };
-            let win_r2 = if !down && r2 - r1 >= 1024 { r1 + 1023 } else { r2 };
-            let src_len = win_r2 - win_r1 + 1;
-            for col in c1..=c2 {
-                // 收集源列可见行样本与样式（最多采样靠近边缘的 1024 格，自动跳过筛选隐藏行）
-                let mut src_cells: Vec<(u32, Option<Cell>, u16)> = Vec::with_capacity(src_len as usize);
-                for sr in win_r1..=win_r2 {
-                    let sh = self.wb.sheet(self.sheet_idx);
-                    if has_hidden && sh.hidden_rows.contains(&sr) {
-                        continue;
-                    }
-                    src_cells.push((sr, sh.authored_input(sr, col).map(|c| c.into_owned()), sh.style_of(sr, col)));
-                }
-                if src_cells.is_empty() {
-                    continue;
-                }
-                let src_ordered: Vec<(u32, Option<Cell>, u16)> = if down {
-                    src_cells.clone()
-                } else {
-                    src_cells.iter().rev().cloned().collect()
-                };
-                let step_rows: Vec<u32> = crate::fill_ops::smart_fill_steps(
-                    self.wb.sheet(si), fill_rect, true, down, col,
-                ).collect();
-                let nums: Option<Vec<f64>> = src_ordered
-                    .iter()
-                    .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
-                        Some(Cell { value: Value::Number(n), .. }) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                let texts: Option<Vec<String>> = src_ordered
-                    .iter()
-                    .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
-                        Some(Cell { value: Value::Text(t), .. }) if !t.trim().is_empty() => {
-                            Some(t.to_string())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let text_samples = texts.as_ref().map(|v| v.iter().map(String::as_str).collect::<Vec<_>>());
-                let first_fmt = src_ordered
-                    .last()
-                    .map(|(_, _, sid)| self.wb.styles.get(*sid).format.clone())
-                    .unwrap_or_default();
-                let is_date = is_date_style_format(&first_fmt);
-
-                for (idx, tr) in step_rows.into_iter().enumerate() {
-                    let step_k = (idx + 1) as i64;
-                    let src_idx = idx % src_ordered.len();
-                    let (sr, ref scell, src_sid) = src_ordered[src_idx];
-
-                    let gen_cell = if mode == FillMode::CopyCells {
-                        scell.clone()
-                    } else if let Some(ref nv) = nums {
-                        let val = match mode {
-                            FillMode::Weekdays | FillMode::Months | FillMode::Years => {
-                                fill_seq::next_date_serial(
-                                    *nv.last().unwrap(),
-                                    mode,
-                                    dir_sign,
-                                    step_k,
-                                    self.wb.date_system,
-                                )
-                            }
-                            FillMode::LinearTrend => {
-                                if nv.len() >= 2 {
-                                    fill_seq::fit_linear_trend(nv, step_k)
-                                } else {
-                                    nv[0] + (dir_sign as f64) * (step_k as f64)
-                                }
-                            }
-                            FillMode::GrowthTrend => {
-                                fill_seq::fit_growth_trend(nv, step_k)
-                                    .unwrap_or_else(|| fill_seq::fit_linear_trend(nv, step_k))
-                            }
-                            _ => {
-                                if nv.len() >= 2 {
-                                    fill_seq::fit_linear_trend(nv, step_k)
-                                } else if mode == FillMode::FillSeries || is_date {
-                                    nv[0] + (dir_sign as f64) * (step_k as f64)
-                                } else {
-                                    nv[0]
-                                }
-                            }
-                        };
-                        Some(Cell { value: Value::Number(val), formula: None })
-                    } else if let Some(refs) = &text_samples {
-                        if let Some(next_txt) = fill_seq::next_text_sequence(refs, dir_sign, step_k) {
-                            Some(Cell { value: Value::Text(next_txt.into()), formula: None })
-                        } else {
-                            scell.clone()
-                        }
-                    } else {
-                        scell.clone()
-                    };
-
-                    apply_cell(self, sr, col, tr, col, gen_cell, src_sid);
-                }
-            }
         } else {
-            let right = target > c2;
-            let dir_sign = if right { 1i64 } else { -1i64 };
-            let win_c1 = if right && c2 - c1 >= 1024 { c2 - 1023 } else { c1 };
-            let win_c2 = if !right && c2 - c1 >= 1024 { c1 + 1023 } else { c2 };
-            let src_len = win_c2 - win_c1 + 1;
-            for row in r1..=r2 {
-                if has_hidden && self.wb.sheet(self.sheet_idx).hidden_rows.contains(&row) {
-                    continue;
-                }
-                let mut src_cells: Vec<(u32, Option<Cell>, u16)> = Vec::with_capacity(src_len as usize);
-                for sc in win_c1..=win_c2 {
-                    let sh = self.wb.sheet(self.sheet_idx);
-                    src_cells.push((sc, sh.authored_input(row, sc).map(|c| c.into_owned()), sh.style_of(row, sc)));
-                }
-                let src_ordered: Vec<(u32, Option<Cell>, u16)> = if right {
-                    src_cells.clone()
-                } else {
-                    src_cells.iter().rev().cloned().collect()
-                };
-                let step_cols: Vec<u32> = crate::fill_ops::smart_fill_steps(
-                    self.wb.sheet(si), fill_rect, false, right, row,
-                ).collect();
-                let nums: Option<Vec<f64>> = src_ordered
-                    .iter()
-                    .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
-                        Some(Cell { value: Value::Number(n), .. }) => Some(*n),
-                        _ => None,
-                    })
-                    .collect();
-                let texts: Option<Vec<String>> = src_ordered
-                    .iter()
-                    .map(|(_, c, _)| match c.as_ref().filter(|x| x.formula.is_none()) {
-                        Some(Cell { value: Value::Text(t), .. }) if !t.trim().is_empty() => {
-                            Some(t.to_string())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let text_samples = texts.as_ref().map(|v| v.iter().map(String::as_str).collect::<Vec<_>>());
-                let first_fmt = src_ordered
-                    .last()
-                    .map(|(_, _, sid)| self.wb.styles.get(*sid).format.clone())
-                    .unwrap_or_default();
-                let is_date = is_date_style_format(&first_fmt);
-
-                for (idx, tc) in step_cols.into_iter().enumerate() {
-                    let step_k = (idx + 1) as i64;
-                    let src_idx = idx % src_ordered.len();
-                    let (sc, ref scell, src_sid) = src_ordered[src_idx];
-
-                    let gen_cell = if mode == FillMode::CopyCells {
-                        scell.clone()
-                    } else if let Some(ref nv) = nums {
-                        let val = match mode {
-                            FillMode::Weekdays | FillMode::Months | FillMode::Years => {
-                                fill_seq::next_date_serial(
-                                    *nv.last().unwrap(),
-                                    mode,
-                                    dir_sign,
-                                    step_k,
-                                    self.wb.date_system,
-                                )
-                            }
-                            FillMode::LinearTrend => {
-                                if nv.len() >= 2 {
-                                    fill_seq::fit_linear_trend(nv, step_k)
-                                } else {
-                                    nv[0] + (dir_sign as f64) * (step_k as f64)
-                                }
-                            }
-                            FillMode::GrowthTrend => {
-                                fill_seq::fit_growth_trend(nv, step_k)
-                                    .unwrap_or_else(|| fill_seq::fit_linear_trend(nv, step_k))
-                            }
-                            _ => {
-                                if nv.len() >= 2 {
-                                    fill_seq::fit_linear_trend(nv, step_k)
-                                } else if mode == FillMode::FillSeries || is_date {
-                                    nv[0] + (dir_sign as f64) * (step_k as f64)
-                                } else {
-                                    nv[0]
-                                }
-                            }
-                        };
-                        Some(Cell { value: Value::Number(val), formula: None })
-                    } else if let Some(refs) = &text_samples {
-                        if let Some(next_txt) = fill_seq::next_text_sequence(refs, dir_sign, step_k) {
-                            Some(Cell { value: Value::Text(next_txt.into()), formula: None })
-                        } else {
-                            scell.clone()
-                        }
-                    } else {
-                        scell.clone()
-                    };
-
-                    apply_cell(self, row, sc, row, tc, gen_cell, src_sid);
-                }
+            for (sr, sc, tr, tc, new_cell, src_sid) in generated {
+                apply_cell(self, sr, sc, tr, tc, new_cell, src_sid);
             }
         }
 

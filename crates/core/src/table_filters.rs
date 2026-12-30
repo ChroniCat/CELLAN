@@ -317,6 +317,28 @@ impl crate::Workbook {
         self.refresh_table_filter_rows_unchecked(sheet);
     }
 
+    /// Evaluate new formulas before filtering the appended row. Redo must see
+    /// the same values, even when the workbook is in manual calculation mode.
+    pub fn prepare_table_filter_values(
+        &mut self,
+        sheet: usize,
+        edits: &mut [crate::undo::CellDelta],
+    ) -> bool {
+        let seeds: Vec<_> = edits.iter()
+            .filter(|edit| edit.sheet == sheet && edit.after.formula.is_some())
+            .map(|edit| (sheet, edit.row, edit.col))
+            .collect();
+        if !crate::formula::eval_new_formulas(self, &seeds) {
+            return false;
+        }
+        for edit in edits {
+            if edit.sheet == sheet && edit.after.formula.is_some() {
+                edit.after.value = self.sheet(sheet).value(edit.row, edit.col);
+            }
+        }
+        true
+    }
+
     /// Table growth can only add filtered rows. Retain the pre-growth mask
     /// even for a row hidden simultaneously by a separate advanced list.
     pub fn merge_table_filter_rows(&mut self, sheet: usize, prior: &HiddenIndices) -> bool {

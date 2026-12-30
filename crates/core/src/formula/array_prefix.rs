@@ -2611,15 +2611,51 @@ impl Calc<'_> {
     }
 }
 
-/// A factor that may be applied once to the finished sum. Factors of an ordinary size, such as
-/// `*100` or `*0.0001`, cannot push a row out of range or down to zero.
-fn is_plain_sp_scale(x: f64) -> bool {
-    (1e-12..=1e12).contains(&x.abs())
-}
-
 /// Cross-cell grouped index key for conditional `SUMPRODUCT((col1=k1)*(col2=k2)*val)` /
 /// `SUMPRODUCT(--(col1=k1), val1, val2)` patterns cached in `SharedCalcCaches`.
-pub(super) type SumProductIndexKey = (Vec<SpColumnKey>, Option<SpColumnKey>, Vec<(RangeKey, bool)>);
+pub(super) type SumProductIndexKey =
+    (Vec<SpColumnKey>, Option<SpColumnKey>, Vec<(RangeKey, bool)>, SpValue);
+
+/// What a row adds once its conditions hold, multiplied in the order the formula is written.
+/// Moving a factor would change the rounding of every row and could hide an overflow.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SpValue {
+    /// A condition that holds.
+    One,
+    /// Position in the list of value columns.
+    Col(usize),
+    /// Bits of a constant factor.
+    Const(u64),
+    Neg(Box<SpValue>),
+    Mul(Box<SpValue>, Box<SpValue>),
+}
+
+impl SpValue {
+    fn times(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::One, x) | (x, Self::One) => x,
+            (a, b) => Self::Mul(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn negated(self) -> Self {
+        match self {
+            Self::Neg(x) => *x,
+            x => Self::Neg(Box::new(x)),
+        }
+    }
+
+    fn eval(&self, cols: &[f64]) -> f64 {
+        match self {
+            Self::One => 1.0,
+            Self::Col(i) => cols[*i],
+            Self::Const(bits) => f64::from_bits(*bits),
+            Self::Neg(x) => -x.eval(cols),
+            Self::Mul(a, b) => a.eval(cols) * b.eval(cols),
+        }
+    }
+}
+
 /// A compared column, optionally seen through one function call such as `TEXT(…,"yyyymm")`.
 pub(super) type SpColumnKey = (RangeKey, Option<String>);
 
@@ -2656,33 +2692,63 @@ pub(crate) static SUMPRODUCT_INDEX_BUILDS: std::sync::atomic::AtomicUsize =
 pub(crate) static SUMPRODUCT_INDEX_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[derive(Clone, Debug)]
-struct SpGroupOrdSlice {
-    start: u32,
-    len: u32,
-    non_num_sum: (f64, f64),
-    non_num_nz: u32,
-    total_abs: f64,
-    sum_valid: bool,
+/// The rows of one group, added up from top to bottom.
+#[derive(Clone, Copy, Debug)]
+struct SpSum {
+    sum: f64,
+    abs_sum: f64,
+    /// Every row is a whole number, so the rows may be added in any order while the absolute
+    /// sum stays within the exact range.
+    whole: bool,
+}
+
+impl SpSum {
+    const EMPTY: Self = Self { sum: 0.0, abs_sum: 0.0, whole: true };
+
+    #[inline]
+    fn push(&mut self, value: f64) {
+        self.sum += value;
+        self.abs_sum += value.abs();
+        self.whole &= value.fract() == 0.0;
+    }
+
+    #[inline]
+    fn any_order(&self) -> bool {
+        self.whole && self.abs_sum <= super::OrderedDot::EXACT
+    }
+
+    /// Joins the rows of another group, which lie between the ones already added.
+    fn merge(&mut self, other: Self) -> Option<()> {
+        if other.abs_sum == 0.0 {
+            return Some(());
+        }
+        if self.abs_sum == 0.0 {
+            *self = other;
+            return Some(());
+        }
+        self.sum += other.sum;
+        self.abs_sum += other.abs_sum;
+        self.whole &= other.whole;
+        self.any_order().then_some(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SpExactEntry {
-    sum: f64,
-    abs_sum: f64,
-    nz_cnt: u32,
-    valid: bool,
+struct SpGroupOrdSlice {
+    start: u32,
+    len: u32,
+    /// Absolute sum when the keys are sorted and the values are running sums; otherwise the
+    /// group keeps its rows in sheet order and a query reads all of them.
+    sorted_abs: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 enum SpGroupStore {
-    Exact(super::fxhash::FxHashMap<Box<[u8]>, SpExactEntry>),
+    Exact(super::fxhash::FxHashMap<Box<[u8]>, SpSum>),
     GroupedOrdered {
         groups: super::fxhash::FxHashMap<Box<[u8]>, SpGroupOrdSlice>,
         keys: Vec<f64>,
-        prefix_hi: Vec<f64>,
-        prefix_lo: Vec<f64>,
-        prefix_nz: Vec<u32>,
+        values: Vec<f64>,
     },
 }
 
@@ -2694,7 +2760,8 @@ pub(crate) struct SumProductGroupIndex {
     /// The numbers that occur in each equality column, as bits.
     eq_numbers: Vec<super::fxhash::FxHashSet<u64>>,
     ord_has_fractional: bool,
-    has_val_cols: bool,
+    /// What a row below the data adds when it meets the conditions.
+    blank_value: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2774,6 +2841,7 @@ impl SumProductGroupIndex {
         eq_cols: &[std::sync::Arc<super::lookup_cache::SharedCondColumn>],
         ord_col: Option<&super::lookup_cache::SharedCondColumn>,
         val_cols: &[(std::sync::Arc<super::lookup_cache::SharedCondColumn>, bool)],
+        value: &SpValue,
         active_len: usize,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         deadline: Option<std::time::Instant>,
@@ -2813,32 +2881,24 @@ impl SumProductGroupIndex {
         let mut text_cache: super::fxhash::FxHashMap<String, Box<[u8]>> = Default::default();
         let mut key_buf = Vec::with_capacity(eq_cols.len() * 16);
 
-        let compute_row_val = |row: usize| -> Option<f64> {
-            let mut prod = 1.0f64;
-            for (vc, coerced_by_mul) in val_cols {
-                if let Some(n) = vc.strict_number_opt_at(row) {
-                    prod *= n;
-                } else if *coerced_by_mul {
-                    if vc.is_non_empty_at(row) {
-                        // Non-empty text/bool inside `*` triggers coercion or #VALUE!: bail cleanly.
-                        return None;
-                    }
-                    prod *= 0.0;
-                } else {
-                    prod *= 0.0;
-                }
-                if !prod.is_finite() {
-                    // Row-level overflow or `Inf * 0.0 = NaN` depends on exact factor order and
-                    // match predicate: bail cleanly to exact evaluation.
-                    return None;
-                }
+        let mut factors = vec![0.0f64; val_cols.len()];
+        let mut compute_row_val = |row: usize| -> Option<f64> {
+            for (factor, (vc, coerced_by_mul)) in factors.iter_mut().zip(val_cols) {
+                *factor = match vc.strict_number_opt_at(row) {
+                    Some(n) => n,
+                    // Non-empty text/bool inside `*` triggers coercion or #VALUE!: bail cleanly.
+                    None if *coerced_by_mul && vc.is_non_empty_at(row) => return None,
+                    None => 0.0,
+                };
             }
-            Some(prod)
+            // An overflow stays infinite or turns into NaN whatever follows, also in a row that
+            // fails its conditions. Leave those to the evaluation of single rows.
+            Some(value.eval(&factors)).filter(|v| v.is_finite())
         };
 
         let store = match ord_col {
             None => {
-                let mut map: super::fxhash::FxHashMap<Box<[u8]>, SpExactEntry> = Default::default();
+                let mut map: super::fxhash::FxHashMap<Box<[u8]>, SpSum> = Default::default();
                 for row in 0..active_len {
                     if (row & 8191) == 0
                         && (cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
@@ -2860,28 +2920,15 @@ impl SumProductGroupIndex {
                         }
                     }
                     if let Some(slot) = map.get_mut(key_buf.as_slice()) {
-                        slot.sum += val;
-                        slot.abs_sum += val.abs();
-                        if val != 0.0 {
-                            slot.nz_cnt += 1;
-                        }
-                        if !slot.sum.is_finite() || !slot.abs_sum.is_finite() {
-                            slot.valid = false;
-                        }
+                        slot.push(val);
                     } else {
                         if map.len() >= MAX_GROUPS {
                             return None;
                         }
                         note_numbers(row);
-                        map.insert(
-                            key_buf.as_slice().into(),
-                            SpExactEntry {
-                                sum: val,
-                                abs_sum: val.abs(),
-                                nz_cnt: u32::from(val != 0.0),
-                                valid: val.is_finite(),
-                            },
-                        );
+                        let mut slot = SpSum::EMPTY;
+                        slot.push(val);
+                        map.insert(key_buf.as_slice().into(), slot);
                     }
                 }
                 SpGroupStore::Exact(map)
@@ -2893,7 +2940,7 @@ impl SumProductGroupIndex {
                     return None;
                 }
                 let mut group_ids: super::fxhash::FxHashMap<Box<[u8]>, u32> = Default::default();
-                let mut group_meta: Vec<(Box<[u8]>, u32, (f64, f64), f64, u32)> = Vec::new();
+                let mut group_meta: Vec<(Box<[u8]>, u32, SpSum)> = Vec::new();
                 let mut raw_entries: Vec<(u32, f64, f64)> = Vec::with_capacity(active_len.min(65_536));
                 for row in 0..active_len {
                     if (row & 8191) == 0
@@ -2925,24 +2972,22 @@ impl SumProductGroupIndex {
                         let id = group_meta.len() as u32;
                         let boxed: Box<[u8]> = key_buf.as_slice().into();
                         group_ids.insert(boxed.clone(), id);
-                        group_meta.push((boxed, 0, (0.0, 0.0), 0.0, 0));
+                        group_meta.push((boxed, 0, SpSum::EMPTY));
                         id
                     };
-                    if let Some(k) = oc.strict_number_opt_at(row) {
-                        let kn = if k == 0.0 { 0.0 } else { k };
-                        if kn.fract() != 0.0 {
-                            ord_has_fractional = true;
+                    let k = match oc.strict_number_opt_at(row) {
+                        Some(k) => {
+                            ord_has_fractional |= k.fract() != 0.0;
+                            if k == 0.0 { 0.0 } else { k }
                         }
-                        group_meta[gid as usize].1 += 1;
-                        raw_entries.push((gid, kn, val));
-                    } else if !oc.is_non_empty_at(row) {
                         // In Excel relational `=`, `<`, `<=`, `>`, `>=`, Empty compares as 0.0 against numbers!
-                        group_meta[gid as usize].1 += 1;
-                        raw_entries.push((gid, 0.0, val));
-                    } else {
+                        None if !oc.is_non_empty_at(row) => 0.0,
                         // Text > any number in Excel relational comparisons: bail cleanly if present!
-                        return None;
-                    }
+                        None => return None,
+                    };
+                    group_meta[gid as usize].1 += 1;
+                    group_meta[gid as usize].2.push(val);
+                    raw_entries.push((gid, k, val));
                 }
                 let total = raw_entries.len();
                 let mut starts = Vec::with_capacity(group_meta.len());
@@ -2958,69 +3003,23 @@ impl SumProductGroupIndex {
                     wpos[gid as usize] += 1;
                     scattered[pos] = (k, v);
                 }
-                let mut keys = Vec::with_capacity(total);
-                let mut prefix_hi = Vec::with_capacity(total);
-                let mut prefix_lo = Vec::with_capacity(total);
-                let mut prefix_nz = Vec::with_capacity(total);
                 let mut groups: super::fxhash::FxHashMap<Box<[u8]>, SpGroupOrdSlice> = Default::default();
-                for (gid, (gkey, glen, nn_sum, nn_abs, nn_nz)) in group_meta.into_iter().enumerate() {
+                for (gid, (gkey, glen, sum)) in group_meta.into_iter().enumerate() {
                     let s = starts[gid] as usize;
-                    let len = glen as usize;
-                    let slice = &mut scattered[s..s + len];
-                    slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    let mut acc = (0.0f64, 0.0f64);
-                    let mut abs_run = 0.0f64;
-                    let mut nz_run = 0u32;
-                    let mut sum_valid = true;
-                    for &(k, v) in slice.iter() {
-                        keys.push(k);
-                        if v != 0.0 {
-                            nz_run += 1;
+                    let sorted_abs = sum.any_order().then_some(sum.abs_sum);
+                    if sorted_abs.is_some() {
+                        let slice = &mut scattered[s..s + glen as usize];
+                        slice.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        let mut run = 0.0f64;
+                        for (_, v) in slice {
+                            run += *v;
+                            *v = run;
                         }
-                        abs_run += v.abs();
-                        if !v.is_finite()
-                            || !abs_run.is_finite()
-                            || abs_run > super::conditional_index::FLOAT_SORTED_ABS_LIMIT
-                        {
-                            sum_valid = false;
-                        }
-                        if sum_valid {
-                            acc = super::conditional_index::dd_add_f64(acc.0, acc.1, v);
-                            if !acc.0.is_finite() || !acc.1.is_finite() {
-                                sum_valid = false;
-                            }
-                        }
-                        prefix_hi.push(acc.0);
-                        prefix_lo.push(acc.1);
-                        prefix_nz.push(nz_run);
                     }
-                    let total_abs = abs_run + nn_abs;
-                    if !total_abs.is_finite()
-                        || total_abs > super::conditional_index::FLOAT_SORTED_ABS_LIMIT
-                        || !nn_sum.0.is_finite()
-                        || !nn_sum.1.is_finite()
-                    {
-                        sum_valid = false;
-                    }
-                    groups.insert(
-                        gkey,
-                        SpGroupOrdSlice {
-                            start: starts[gid],
-                            len: glen,
-                            non_num_sum: nn_sum,
-                            non_num_nz: nn_nz,
-                            total_abs,
-                            sum_valid,
-                        },
-                    );
+                    groups.insert(gkey, SpGroupOrdSlice { start: starts[gid], len: glen, sorted_abs });
                 }
-                SpGroupStore::GroupedOrdered {
-                    groups,
-                    keys,
-                    prefix_hi,
-                    prefix_lo,
-                    prefix_nz,
-                }
+                let (keys, values) = scattered.into_iter().unzip();
+                SpGroupStore::GroupedOrdered { groups, keys, values }
             }
         };
 
@@ -3032,7 +3031,7 @@ impl SumProductGroupIndex {
             eq_has_fractional,
             eq_numbers,
             ord_has_fractional,
-            has_val_cols: !val_cols.is_empty(),
+            blank_value: if val_cols.is_empty() { value.eval(&[]) } else { 0.0 },
         })
     }
 
@@ -3040,7 +3039,6 @@ impl SumProductGroupIndex {
         &self,
         eq_vals: &[FValue],
         ord_interval: Option<super::conditional_index::NumericInterval>,
-        scale: f64,
         empty_tail: usize,
     ) -> Option<f64> {
         // Under Excel `=`, Empty matches Empty, 0.0, "", and FALSE.
@@ -3141,10 +3139,7 @@ impl SumProductGroupIndex {
 
         let mut text_cache: super::fxhash::FxHashMap<String, Box<[u8]>> = Default::default();
         let mut key_buf = Vec::with_capacity(eq_vals.len() * 16);
-        let mut total_dd = (0.0f64, 0.0f64);
-        let mut combined_abs = 0.0f64;
-        let mut total_nz = 0u64;
-        let mut matched_buckets = 0usize;
+        let mut total = SpSum::EMPTY;
 
         for combo in 0..total_combos {
             key_buf.clear();
@@ -3169,148 +3164,81 @@ impl SumProductGroupIndex {
             match &self.store {
                 SpGroupStore::Exact(map) => {
                     if let Some(entry) = map.get(key_buf.as_slice()) {
-                        if !entry.valid {
-                            return None;
-                        }
-                        if entry.nz_cnt > 0 {
-                            total_dd = super::conditional_index::dd_add_f64(
-                                total_dd.0,
-                                total_dd.1,
-                                entry.sum,
-                            );
-                            combined_abs += entry.abs_sum;
-                            total_nz += u64::from(entry.nz_cnt);
-                            matched_buckets += 1;
-                        }
+                        total.merge(*entry)?;
                     }
                 }
-                SpGroupStore::GroupedOrdered {
-                    groups,
-                    keys,
-                    prefix_hi,
-                    prefix_lo,
-                    prefix_nz,
-                } => {
+                SpGroupStore::GroupedOrdered { groups, keys, values } => {
                     let interval = ord_interval?;
-                    if !interval.empty
-                        && let Some(sl) = groups.get(key_buf.as_slice())
-                    {
-                        if !sl.sum_valid {
-                            return None;
-                        }
-                        let start = sl.start as usize;
-                        let len = sl.len as usize;
-                        let ks = &keys[start..start + len];
-                        let pref = |pos: usize| -> ((f64, f64), u32) {
-                            if pos == 0 {
-                                ((0.0, 0.0), 0)
-                            } else {
-                                let idx = start + pos - 1;
-                                ((prefix_hi[idx], prefix_lo[idx]), prefix_nz[idx])
-                            }
-                        };
-                        let lt_cut = |v: f64| -> usize {
-                            if use_excel_ord_cmp {
-                                ks.partition_point(|x| cmp_f64_excel(*x, v).is_lt())
-                            } else {
-                                ks.partition_point(|x| *x < v)
-                            }
-                        };
-                        let le_cut = |v: f64| -> usize {
-                            if use_excel_ord_cmp {
-                                ks.partition_point(|x| !cmp_f64_excel(*x, v).is_gt())
-                            } else {
-                                ks.partition_point(|x| *x <= v)
-                            }
-                        };
-                        let (p_lo, p_hi, mut dd_sum, mut range_nz) =
-                            if interval.is_unbounded_neq_only() {
-                                let (s_all, nz_all) = pref(len);
-                                (
-                                    0usize,
-                                    len,
-                                    super::conditional_index::dd_add(s_all, sl.non_num_sum),
-                                    nz_all + sl.non_num_nz,
-                                )
-                            } else {
-                                let p_lo = match interval.lo {
-                                    None => 0,
-                                    Some((v, true)) => lt_cut(v),
-                                    Some((v, false)) => le_cut(v),
-                                };
-                                let p_hi = match interval.hi {
-                                    None => len,
-                                    Some((v, true)) => le_cut(v),
-                                    Some((v, false)) => lt_cut(v),
-                                };
-                                if p_hi > p_lo {
-                                    let (s_lo, nz_lo) = pref(p_lo);
-                                    let (s_hi, nz_hi) = pref(p_hi);
-                                    (
-                                        p_lo,
-                                        p_hi,
-                                        super::conditional_index::dd_sub(s_hi, s_lo),
-                                        nz_hi - nz_lo,
-                                    )
-                                } else {
-                                    (p_lo, p_lo, (0.0, 0.0), 0)
-                                }
+                    if interval.empty {
+                        continue;
+                    }
+                    let Some(sl) = groups.get(key_buf.as_slice()) else { continue };
+                    let rows = sl.start as usize..(sl.start + sl.len) as usize;
+                    let (ks, vs) = (&keys[rows.clone()], &values[rows]);
+                    let below = |x: f64, v: f64| {
+                        if use_excel_ord_cmp { cmp_f64_excel(x, v).is_lt() } else { x < v }
+                    };
+                    let up_to = |x: f64, v: f64| {
+                        if use_excel_ord_cmp { !cmp_f64_excel(x, v).is_gt() } else { x <= v }
+                    };
+                    let excluded = &interval.neq[..interval.neq_len as usize];
+                    let Some(abs_sum) = sl.sorted_abs else {
+                        let mut sum = SpSum::EMPTY;
+                        for (&k, &v) in ks.iter().zip(vs) {
+                            let low = match interval.lo {
+                                None => true,
+                                Some((lo, true)) => !below(k, lo),
+                                Some((lo, false)) => !up_to(k, lo),
                             };
-                        for &ex in &interval.neq[..interval.neq_len as usize] {
-                            let lo = lt_cut(ex).max(p_lo);
-                            let hi = le_cut(ex).min(p_hi);
-                            if hi > lo {
-                                let (s_lo, nz_lo) = pref(lo);
-                                let (s_hi, nz_hi) = pref(hi);
-                                dd_sum = super::conditional_index::dd_sub(
-                                    dd_sum,
-                                    super::conditional_index::dd_sub(s_hi, s_lo),
-                                );
-                                range_nz -= nz_hi - nz_lo;
+                            let high = match interval.hi {
+                                None => true,
+                                Some((hi, true)) => up_to(k, hi),
+                                Some((hi, false)) => below(k, hi),
+                            };
+                            if low && high && !excluded.iter().any(|&x| up_to(k, x) && !below(k, x)) {
+                                sum.push(v);
                             }
                         }
-                        if range_nz > 0 {
-                            let gsum = dd_sum.0 + dd_sum.1;
-                            if !gsum.is_finite() {
-                                return None;
-                            }
-                            if sl.total_abs > gsum.abs() * 1e9 {
-                                return None;
-                            }
-                            total_dd = super::conditional_index::dd_add(total_dd, dd_sum);
-                            combined_abs += sl.total_abs;
-                            total_nz += u64::from(range_nz);
-                            matched_buckets += 1;
+                        total.merge(sum)?;
+                        continue;
+                    };
+                    let run = |end: usize| if end == 0 { 0.0 } else { vs[end - 1] };
+                    let lt_cut = |v: f64| ks.partition_point(|x| below(*x, v));
+                    let le_cut = |v: f64| ks.partition_point(|x| up_to(*x, v));
+                    let from = match interval.lo {
+                        None => 0,
+                        Some((v, true)) => lt_cut(v),
+                        Some((v, false)) => le_cut(v),
+                    };
+                    let to = match interval.hi {
+                        None => ks.len(),
+                        Some((v, true)) => le_cut(v),
+                        Some((v, false)) => lt_cut(v),
+                    };
+                    if to <= from {
+                        continue;
+                    }
+                    let mut sum = run(to) - run(from);
+                    for &x in excluded {
+                        let (lo, hi) = (lt_cut(x).max(from), le_cut(x).min(to));
+                        if hi > lo {
+                            sum -= run(hi) - run(lo);
                         }
+                    }
+                    if sum != 0.0 {
+                        total.merge(SpSum { sum, abs_sum, whole: true })?;
                     }
                 }
             }
         }
+        if !total.sum.is_finite() || !total.abs_sum.is_finite() {
+            return None;
+        }
+        let mut total = total.sum;
 
-        let mut total = if total_nz == 0 {
-            0.0
-        } else {
-            let t = total_dd.0 + total_dd.1;
-            if !t.is_finite() {
-                return None;
-            }
-            if matched_buckets > 1
-                && (combined_abs > super::conditional_index::FLOAT_SORTED_ABS_LIMIT
-                    || combined_abs > t.abs() * 1e9)
-            {
-                return None;
-            }
-            // The scale is applied once at the end. If a single row could overflow with it, the
-            // rows have to be read one by one.
-            if !(combined_abs * scale).is_finite() {
-                return None;
-            }
-            t
-        };
-
-        // Empty tail rows beyond `active_len`: only non-zero when counting (`!has_val_cols`) and
+        // Empty tail rows beyond `active_len`: only non-zero without a value column and when
         // every condition matches Empty (`0.0` for numeric ordered comparisons).
-        if empty_tail > 0 && !self.has_val_cols {
+        if empty_tail > 0 && self.blank_value != 0.0 {
             let eq_match_empty = eq_vals.iter().all(|v| match v {
                 FValue::Empty => true,
                 FValue::Number(n) => *n == 0.0,
@@ -3320,13 +3248,13 @@ impl SumProductGroupIndex {
             });
             let ord_match_empty = ord_interval.is_none_or(|iv| iv.contains_num(0.0));
             if eq_match_empty && ord_match_empty {
-                total += empty_tail as f64;
+                total = super::add_repeated(total, self.blank_value, empty_tail as u64);
             }
         }
 
         #[cfg(test)]
         SUMPRODUCT_INDEX_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(total * scale)
+        Some(total)
     }
 }
 
@@ -3459,6 +3387,9 @@ impl Calc<'_> {
         None
     }
 
+    /// Splits one factor of a conditional `SUMPRODUCT` into conditions and the value it gives a
+    /// row. `varying` tells whether a constant was read from the sheet, so that other formulas
+    /// of the same shape may well have a different one.
     fn collect_sp_factors<'n>(
         &mut self,
         node: &'n Node,
@@ -3468,65 +3399,57 @@ impl Calc<'_> {
         coerced: bool,
         conds: &mut Vec<(SpColumn<'n>, SpCmpOp, FValue)>,
         val_cols: &mut Vec<(RangeKey, bool)>,
-        scale: &mut f64,
-    ) -> bool {
+        varying: &mut bool,
+    ) -> Option<SpValue> {
         match node {
             Node::Binary(BinOp::Mul, a, b) => {
-                self.collect_sp_factors(a, si, expected_rows, true, true, conds, val_cols, scale)
-                    && self.collect_sp_factors(b, si, expected_rows, true, true, conds, val_cols, scale)
+                let a = self.collect_sp_factors(a, si, expected_rows, true, true, conds, val_cols, varying)?;
+                let b = self.collect_sp_factors(b, si, expected_rows, true, true, conds, val_cols, varying)?;
+                Some(a.times(b))
             }
             Node::Binary(BinOp::Add, a, b) => {
                 // Support `(cond)+0` / `0+(cond)` coercion idiom.
-                if matches!(b.as_ref(), Node::Number(x) if *x == 0.0) {
-                    self.collect_sp_factors(a, si, expected_rows, in_mul, true, conds, val_cols, scale)
-                } else if matches!(a.as_ref(), Node::Number(x) if *x == 0.0) {
-                    self.collect_sp_factors(b, si, expected_rows, in_mul, true, conds, val_cols, scale)
+                let zero = |n: &Node| matches!(n, Node::Number(x) if *x == 0.0);
+                let term = if zero(b) {
+                    a
+                } else if zero(a) {
+                    b
                 } else {
-                    false
-                }
+                    return None;
+                };
+                self.collect_sp_factors(term, si, expected_rows, in_mul, true, conds, val_cols, varying)
             }
-            Node::Unary(true, inner) => {
-                *scale = -*scale;
-                self.collect_sp_factors(inner, si, expected_rows, in_mul, true, conds, val_cols, scale)
-            }
-            Node::Unary(false, inner) => {
-                self.collect_sp_factors(inner, si, expected_rows, in_mul, true, conds, val_cols, scale)
+            Node::Unary(negative, inner) => {
+                let v = self.collect_sp_factors(inner, si, expected_rows, in_mul, true, conds, val_cols, varying)?;
+                Some(if *negative { v.negated() } else { v })
             }
             Node::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, _, _) => {
                 if !coerced {
                     // Bare uncoerced comparison arg in SUMPRODUCT((A=x)) yields Bool array -> 0!
-                    return false;
+                    return None;
                 }
-                if let Some(f) = self.extract_sp_cmp_factor(node, si, expected_rows) {
-                    conds.push(f);
-                    true
-                } else {
-                    false
-                }
+                conds.push(self.extract_sp_cmp_factor(node, si, expected_rows)?);
+                Some(SpValue::One)
             }
-            Node::Number(x) if in_mul && is_plain_sp_scale(*x) => {
-                *scale *= *x;
-                true
-            }
+            Node::Number(x) if in_mul && x.is_finite() => Some(SpValue::Const(x.to_bits())),
             _ => {
                 if let Some(rk) = self.extract_sp_range_col(node, si, expected_rows) {
                     val_cols.push((rk, coerced));
-                    true
-                } else if in_mul && self.node_uncropped_dims(node, si) == Some((1, 1)) {
-                    let sv = self.eval_node(node, si).scalar();
-                    if self.requested.is_some() || self.aborted {
-                        return false;
+                    return Some(SpValue::Col(val_cols.len() - 1));
+                }
+                if !in_mul || self.node_uncropped_dims(node, si) != Some((1, 1)) {
+                    return None;
+                }
+                let sv = self.eval_node(node, si).scalar();
+                if self.requested.is_some() || self.aborted {
+                    return None;
+                }
+                match sv {
+                    FValue::Number(n) if n.is_finite() => {
+                        *varying = true;
+                        Some(SpValue::Const(n.to_bits()))
                     }
-                    if let FValue::Number(n) = sv
-                        && is_plain_sp_scale(n)
-                    {
-                        *scale *= n;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+                    _ => None,
                 }
             }
         }
@@ -3550,9 +3473,10 @@ impl Calc<'_> {
         }
         let mut conds: Vec<(SpColumn<'_>, SpCmpOp, FValue)> = Vec::new();
         let mut val_cols: Vec<(RangeKey, bool)> = Vec::new();
-        let mut scale = 1.0f64;
+        let mut value = SpValue::One;
+        let mut varying = false;
         for node in nodes {
-            if !self.collect_sp_factors(
+            let factor = self.collect_sp_factors(
                 node,
                 si,
                 rows,
@@ -3560,15 +3484,14 @@ impl Calc<'_> {
                 false,
                 &mut conds,
                 &mut val_cols,
-                &mut scale,
-            ) {
-                return None;
-            }
+                &mut varying,
+            )?;
+            value = value.times(factor);
         }
         if self.requested.is_some() || self.aborted {
             return None;
         }
-        if conds.is_empty() || !is_plain_sp_scale(scale) {
+        if conds.is_empty() {
             return None;
         }
 
@@ -3670,16 +3593,29 @@ impl Calc<'_> {
             .iter()
             .map(|&(rk, m)| (trim_rk(rk), m))
             .collect();
-        let cache_key: SumProductIndexKey =
-            (eq_rks.iter().map(trim_key).collect(), ord_rk.as_ref().map(trim_key), val_cols_trim.clone());
-        // Reading a column through a call pays off from the second formula on.
-        if wrapped && !self.shared.is_some_and(|s| s.sumproduct_seen_before(&cache_key)) {
+        let cache_key: SumProductIndexKey = (
+            eq_rks.iter().map(trim_key).collect(),
+            ord_rk.as_ref().map(trim_key),
+            val_cols_trim.clone(),
+            value.clone(),
+        );
+        // Reading a column through a call pays off from the second formula on, and so does an
+        // index for a factor that may be different in every formula.
+        if (wrapped || varying) && !self.shared.is_some_and(|s| s.sumproduct_seen_before(&cache_key)) {
             return None;
         }
 
         let index = if let Some(hit) = self.shared.and_then(|s| s.get_sumproduct_group(&cache_key)) {
             hit?
         } else {
+            // Calculate the cells before taking the lock. One of them may ask for the same index.
+            let cycles = self.local_cycle_hits;
+            for column in eq_rks.iter().chain(&ord_rk).filter(|c| c.call.is_some()) {
+                self.materialize_range(trim_rk(column.key.0), active_len).ok()?;
+            }
+            if self.requested.is_some() || self.aborted || self.local_cycle_hits != cycles {
+                return None;
+            }
             let _sf = self.shared.map(|s| {
                 s.grouped_build_mu[super::SharedCalcCaches::shard_idx(&cache_key)]
                     .lock()
@@ -3707,6 +3643,7 @@ impl Calc<'_> {
                     &eq_scs,
                     ord_sc.as_deref(),
                     &val_scs,
+                    &value,
                     active_len,
                     self.cancel,
                     self.deadline,
@@ -3720,7 +3657,7 @@ impl Calc<'_> {
         };
 
         index
-            .query(&eq_vals, ord_interval, scale, rows - active_len)
+            .query(&eq_vals, ord_interval, rows - active_len)
             .map(FValue::number)
     }
 
@@ -3784,6 +3721,8 @@ impl Calc<'_> {
         let mut chunk_idx = 0usize;
         let mut total = 0.0f64;
         let mut chunks: Vec<ChunkVal> = Vec::with_capacity(exprs.len());
+        // Products of a chunk with several columns, to be added row by row.
+        let mut grid: Vec<f64> = Vec::new();
 
         while off < active_len {
             if (chunk_idx & 31) == 31 && self.check_abort() {
@@ -3793,8 +3732,21 @@ impl Calc<'_> {
             let page_rem = CHUNK_MAX - ((lead_r1 as usize + off) & (CHUNK_MAX - 1));
             let n = page_rem.min(active_len - off);
             let mut chunk_err: Option<(usize, usize, ErrKind)> = None;
+            if cols > 1 {
+                grid.clear();
+                grid.resize(n * cols, 0.0);
+            }
 
             for col_off in 0..cols {
+                macro_rules! add {
+                    ($row:expr, $term:expr) => {
+                        if cols == 1 {
+                            total += $term;
+                        } else {
+                            grid[$row * cols + col_off] = $term;
+                        }
+                    };
+                }
                 chunks.clear();
                 for expr in &exprs {
                     let cv = self.eval_sparse_chunk(expr, col_off, off, n);
@@ -3829,7 +3781,7 @@ impl Calc<'_> {
                             break;
                         }
                         if chunk_err.is_none() {
-                            total += prod;
+                            add!(i, prod);
                         }
                     }
                 } else if chunk_err.is_none() {
@@ -3913,71 +3865,25 @@ impl Calc<'_> {
                                     prod *= v;
                                 }
                             }
-                            total += prod;
+                            add!(i, prod);
                         }
                     } else if !any_zero_chunk {
-                        match num_arrays.as_slice() {
-                            [] => {
-                                total += f64::from(mask_count(mask)) * scale;
-                            }
-                            [a] => {
-                                if scale == 1.0 {
-                                    for w in 0..4 {
-                                        let mut bits = mask[w];
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            total += a[w * 64 + tz];
-                                        }
-                                    }
-                                } else {
-                                    for w in 0..4 {
-                                        let mut bits = mask[w];
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            total += a[w * 64 + tz] * scale;
-                                        }
-                                    }
-                                }
-                            }
-                            [a, b] => {
-                                if scale == 1.0 {
-                                    for w in 0..4 {
-                                        let mut bits = mask[w];
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            let idx = w * 64 + tz;
-                                            total += a[idx] * b[idx];
-                                        }
-                                    }
-                                } else {
-                                    for w in 0..4 {
-                                        let mut bits = mask[w];
-                                        while bits != 0 {
-                                            let tz = bits.trailing_zeros() as usize;
-                                            bits &= bits - 1;
-                                            let idx = w * 64 + tz;
-                                            total += a[idx] * b[idx] * scale;
-                                        }
-                                    }
-                                }
-                            }
-                            many => {
-                                for w in 0..4 {
-                                    let mut bits = mask[w];
-                                    while bits != 0 {
-                                        let tz = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        let idx = w * 64 + tz;
-                                        let mut prod = scale;
-                                        for arr in many {
-                                            prod *= arr[idx];
-                                        }
-                                        total += prod;
-                                    }
-                                }
+                        if num_arrays.is_empty() && cols == 1 {
+                            total = super::add_repeated(total, scale, u64::from(mask_count(mask)));
+                            continue;
+                        }
+                        for w in 0..4 {
+                            let mut bits = mask[w];
+                            while bits != 0 {
+                                let idx = w * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let prod = match num_arrays.as_slice() {
+                                    [] => scale,
+                                    [a] => a[idx] * scale,
+                                    [a, b] => a[idx] * b[idx] * scale,
+                                    many => many.iter().fold(scale, |prod, arr| prod * arr[idx]),
+                                };
+                                add!(idx, prod);
                             }
                         }
                     }
@@ -3986,11 +3892,13 @@ impl Calc<'_> {
             if let Some((_, _, e)) = chunk_err {
                 return Some(FValue::Error(e));
             }
+            total = grid.iter().fold(total, |total, term| total + term);
             off += n;
         }
 
         let empty_tail = rows - active_len;
         if empty_tail > 0 {
+            let mut blank_row = Vec::new();
             for col_off in 0..cols {
                 let mut default_prod = 1.0f64;
                 for expr in &exprs {
@@ -4005,7 +3913,20 @@ impl Calc<'_> {
                     }
                 }
                 if default_prod != 0.0 {
-                    total += default_prod * (empty_tail as f64);
+                    blank_row.push(default_prod);
+                }
+            }
+            if let Some(&first) = blank_row.first() {
+                if blank_row.iter().all(|v| *v == first) {
+                    let count = empty_tail as u64 * blank_row.len() as u64;
+                    total = super::add_repeated(total, first, count);
+                } else {
+                    for row in 0..empty_tail {
+                        if row & 65_535 == 65_535 && self.check_abort() {
+                            return None;
+                        }
+                        total = blank_row.iter().fold(total, |total, v| total + v);
+                    }
                 }
             }
         }
@@ -4060,7 +3981,10 @@ impl Calc<'_> {
             }
         }
         let mut sum = 0.0f64;
+        let mut next = 0usize;
         for &off in &occ {
+            sum = super::add_repeated(sum, default_prod, (off - next) as u64);
+            next = off + 1;
             if let (Some(fe), Some(de)) = (first_empty, default_err)
                 && off > fe
             {
@@ -4083,11 +4007,7 @@ impl Calc<'_> {
         if let (Some(_), Some(de)) = (first_empty, default_err) {
             return Some(FValue::Error(de));
         }
-        let empty_count = len - occ.len();
-        if empty_count > 0 && default_prod != 0.0 {
-            sum += default_prod * (empty_count as f64);
-        }
-        Some(FValue::number(sum))
+        Some(FValue::number(super::add_repeated(sum, default_prod, (len - next) as u64)))
     }
 
     fn prefix_for_pointwise(

@@ -1090,17 +1090,58 @@ pub fn rename_table_column(
     true
 }
 
-/// 只转换引用目标表的结构化引用；其他表的裸 `[@X]` / `Other[Amount]`
-/// 原样保留。用于转换区域，不能调用全局 `expand_structured`。
+/// 公式是否可能引用这张表：带中括号的写法，或直接写出表名（`SUM(Table1)`）。
+fn may_name_table(formula: &str, names: &[&str]) -> bool {
+    let f = formula.as_bytes();
+    f.contains(&b'[')
+        || names
+            .iter()
+            .any(|n| !n.is_empty() && f.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n.as_bytes())))
+}
+
+/// 表 `si` 上的公式直接写表名（`SUM(Table1)`）时代表的数据区。同名的自定义名称优先于表名，
+/// 这时公式引用的不是这张表，返回 `None`。
+fn plain_table_range(wb: &crate::model::Workbook, si: usize, names: &[&str]) -> Option<String> {
+    let hidden = wb.names.iter().any(|(name, scope, _)| {
+        scope.is_none_or(|s| s == si) && names.iter().any(|n| n.eq_ignore_ascii_case(name))
+    });
+    if hidden {
+        return None;
+    }
+    expand_structured_at(wb, si, None, None, &format!("{}[#Data]", names[0]))
+}
+
+/// 只转换引用目标表的公式：结构化引用，以及代表整张表数据区 `whole` 的裸表名。
+/// 其他表的裸 `[@X]` / `Other[Amount]` 原样保留。用于转换区域，不能调用全局 `expand_structured`。
+#[allow(clippy::too_many_arguments)]
 fn convert_target_table_refs(
     wb: &crate::model::Workbook,
     si: usize,
     row: u32,
     col: u32,
     body: &str,
-    table_name: &str,
+    names: &[&str],
+    whole: Option<&str>,
     bare_inside: bool,
 ) -> Option<String> {
+    let plain = whole.and_then(|range| crate::refs::replace_plain_table_name(body, names, range));
+    let brackets =
+        convert_bracket_refs(wb, si, row, col, plain.as_deref().unwrap_or(body), names, bare_inside);
+    brackets.or(plain)
+}
+
+fn convert_bracket_refs(
+    wb: &crate::model::Workbook,
+    si: usize,
+    row: u32,
+    col: u32,
+    body: &str,
+    names: &[&str],
+    bare_inside: bool,
+) -> Option<String> {
+    if !body.contains('[') {
+        return None;
+    }
     fn name_len_at(s: &str, name: &str) -> Option<usize> {
         let mut it = s.char_indices();
         let mut end = 0usize;
@@ -1142,19 +1183,17 @@ fn convert_target_table_refs(
                 .next_back()
                 .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'));
         if prev_ok {
-            if let Some(tlen) = name_len_at(&body[i..], table_name) {
+            if let Some(tlen) = names.iter().find_map(|name| {
+                name_len_at(&body[i..], name).filter(|&len| bytes.get(i + len) == Some(&b'['))
+            }) {
                 let after = i + tlen;
-                if after < bytes.len() && bytes[after] == b'[' {
-                    if let Some((_, end)) = bracket_group(&body[after..]) {
-                        let token = &body[i..after + end];
-                        if let Some(exp) =
-                            expand_structured_at(wb, si, Some(row), Some(col), token)
-                        {
-                            out.push_str(&exp);
-                            changed = true;
-                            i = after + end;
-                            continue;
-                        }
+                if let Some((_, end)) = bracket_group(&body[after..]) {
+                    let token = &body[i..after + end];
+                    if let Some(exp) = expand_structured_at(wb, si, Some(row), Some(col), token) {
+                        out.push_str(&exp);
+                        changed = true;
+                        i = after + end;
+                        continue;
                     }
                 }
             }
@@ -1209,6 +1248,11 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
         })
         .map(|t| (t.name.clone(), t.display.clone()))
         .unwrap_or_default();
+    let names: &[&str] = if table_display.is_empty() || table_display.eq_ignore_ascii_case(&table_name) {
+        &[&table_name]
+    } else {
+        &[&table_name, &table_display]
+    };
     let mut edits: Vec<(usize, u32, u32, std::sync::Arc<str>)> = Vec::new();
     for (sidx, sh) in wb.sheets.iter().enumerate() {
         let table_ranges: Vec<(u32, u32, u32, u32)> = if sidx == si {
@@ -1228,6 +1272,7 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
         if cand_pages.is_empty() {
             continue;
         }
+        let whole = plain_table_range(wb, sidx, names);
         let scan_page = |pi: u32, page: &crate::store::Page, out: &mut Vec<(usize, u32, u32, std::sync::Arc<str>)>| {
             let base = pi * crate::store::PAGE_ROWS;
             for (col, slab) in page.cols.iter_entries() {
@@ -1241,7 +1286,7 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                     let Some(f) = cell.formula.as_deref() else {
                         return;
                     };
-                    if !f.contains('[') {
+                    if !may_name_table(f, names) {
                         return;
                     }
                     let row = base + ro;
@@ -1249,9 +1294,9 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                     let inside = table_ranges.iter().any(|&(r1, c1, r2, c2)| {
                         row >= r1 && row <= r2 && col >= c1 && col <= c2
                     });
-                    if let Some(e) =
-                        convert_target_table_refs(wb, sidx, row, col, body, &table_name, inside)
-                    {
+                    if let Some(e) = convert_target_table_refs(
+                        wb, sidx, row, col, body, names, whole.as_deref(), inside,
+                    ) {
                         let nf = format!("={}", e);
                         if nf != f {
                             out.push((sidx, row, col, nf.into()));
@@ -1293,7 +1338,9 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                         }
                         let mut buf = String::new();
                         for run in &sh.runs {
-                            if !run.template.has_bracket() {
+                            // Members differ only in their cell references, so one of them tells
+                            // whether the table is named.
+                            if !may_name_table(&run.template.render_cow(0, 0), names) {
                                 continue;
                             }
                             for w in 0..4 {
@@ -1318,7 +1365,8 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
                                         row,
                                         col,
                                         body,
-                                        &table_name,
+                                        names,
+                                        whole.as_deref(),
                                         inside,
                                     ) {
                                         let nf = format!("={}", e);
@@ -1360,13 +1408,19 @@ pub fn convert_table_to_range(wb: &mut crate::model::Workbook, table_name: &str)
             }
         }
     }
+    // 名称和图表的引用不在任何一张表上，总是写出表名。
+    let whole_from: Vec<Option<String>> = (0..wb.sheets.len())
+        .chain([usize::MAX])
+        .map(|sidx| plain_table_range(wb, sidx, names))
+        .collect();
     let convert_expr = |sidx: usize, r: u32, c: u32, raw: &str, inside: bool| -> Option<String> {
-        if !raw.contains('[') {
+        if !may_name_table(raw, names) {
             return None;
         }
         let has_eq = raw.starts_with('=');
         let body = raw.strip_prefix('=').unwrap_or(raw);
-        let expanded = convert_target_table_refs(wb, sidx, r, c, body, &table_name, inside)?;
+        let whole = whole_from[sidx.min(wb.sheets.len())].as_deref();
+        let expanded = convert_target_table_refs(wb, sidx, r, c, body, names, whole, inside)?;
         let next = if has_eq { format!("={expanded}") } else { expanded };
         (next != raw).then_some(next)
     };

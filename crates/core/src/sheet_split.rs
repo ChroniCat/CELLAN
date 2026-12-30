@@ -1376,7 +1376,12 @@ impl<'a> PartBuilder<'a> {
             Some(Scope { local: false, foreign: true, opaque: false }) => Rebind::Fixed,
             Some(Scope { foreign: false, opaque: false, .. }) => {
                 let text = map.map_or_else(|| formula.to_owned(), |m| m.rewrite_formula(formula, name, name));
-                if text.contains("#REF!") { Rebind::Lost } else { Rebind::Live(text) }
+                if text.contains("#REF!") {
+                    Rebind::Lost
+                } else {
+                    // 结果表另有表名，写明本表的引用要改成指自己。
+                    Rebind::Live(crate::refs::drop_sheet_qualifier(&text, name))
+                }
             }
             // 名称、间接引用、本表与外表混用：无法确定本组的值，宁可留空也不填错数。
             _ => Rebind::Lost,
@@ -1728,8 +1733,12 @@ fn ref_scope(src: &str, own: &str) -> Option<Scope> {
     fn mark(r: &RefExpr, own: &str, seen: &mut Scope) {
         match (&r.book, &r.sheet) {
             (None, None) => seen.local = true,
-            (None, Some(s)) if r.sheet2.is_none() && !s.eq_ignore_ascii_case(own) => {
-                seen.foreign = true
+            (None, Some(s)) if r.sheet2.is_none() => {
+                if s.eq_ignore_ascii_case(own) {
+                    seen.local = true;
+                } else {
+                    seen.foreign = true;
+                }
             }
             _ => seen.opaque = true,
         }

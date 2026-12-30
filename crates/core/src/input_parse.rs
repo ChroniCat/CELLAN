@@ -8,6 +8,8 @@
 //! - 粘贴、CSV、分列、网页表格、图片和 PDF 等外来文字共用 [`parse_external_text`]；
 //! - 进入编辑态 / 编辑栏时，将日期、百分比、前导撇号格格式化为人类可读的可编辑文本。
 
+use std::borrow::Cow;
+
 use crate::formula::functions::{date_to_serial_in, serial_to_date_in};
 use crate::model::{intern_short_str, with_formatted_number, DateSystem, Value};
 use crate::style::{active_numeric_section_kind, is_calendar_format, strip_literals, ActiveSectionKind};
@@ -603,6 +605,27 @@ fn parse_strict_plain_f64(t: &str) -> Option<f64> {
     n.is_finite().then_some(n)
 }
 
+/// 去掉数字里的千分位逗号。逗号没有按三位一组分隔时返回 `None`，`12,34` 不会被读成 `1234`。
+/// 只看逗号的位置，其余字符（正负号、小数、指数）原样保留，由调用者再判断是不是数字。
+pub fn strip_digit_groups(s: &str) -> Option<Cow<'_, str>> {
+    if !s.contains(',') {
+        return Some(Cow::Borrowed(s));
+    }
+    let start = usize::from(s.starts_with(['+', '-']));
+    let end = s.find(['.', 'e', 'E']).unwrap_or(s.len());
+    let int_part = s.get(start..end)?;
+    if s[end..].contains(',') {
+        return None;
+    }
+    let digits = |g: &str| g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = int_part.split(',');
+    let first = groups.next()?;
+    if !(1..=3).contains(&first.len()) || first.starts_with('0') || !digits(first) {
+        return None;
+    }
+    groups.all(|g| g.len() == 3 && digits(g)).then(|| Cow::Owned(s.replace(',', "")))
+}
+
 /// 校验并解析带合法千分位逗号或普通形式的十进制数，返回 `(数值, 是否有逗号, 小数位数)`。
 fn parse_decimal_with_optional_commas(s: &str) -> Option<(f64, bool, usize)> {
     let s = s.trim();
@@ -633,42 +656,13 @@ fn parse_decimal_with_optional_commas(s: &str) -> Option<(f64, bool, usize)> {
     };
 
     let has_comma = int_part.contains(',');
-    let clean_int: String;
-    if has_comma {
-        let mut groups = int_part.split(',');
-        let first = groups.next()?;
-        if first.is_empty()
-            || first.len() > 3
-            || first.starts_with('0')
-            || !first.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        clean_int = {
-            let mut buf = String::with_capacity(int_part.len());
-            buf.push_str(first);
-            let mut count = 0usize;
-            for g in groups {
-                if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                buf.push_str(g);
-                count += 1;
-            }
-            if count == 0 {
-                return None;
-            }
-            buf
-        };
-    } else {
-        if !int_part.is_empty() && !int_part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if int_part.is_empty() && frac_part.is_none() {
-            return None;
-        }
-        clean_int = int_part.to_string();
+    if !int_part.bytes().all(|b| b.is_ascii_digit() || b == b',') {
+        return None;
     }
+    if int_part.is_empty() && frac_part.is_none() {
+        return None;
+    }
+    let clean_int = strip_digit_groups(int_part)?;
 
     if clean_int.len() > 15 {
         return None; // 括号、货币符里的长号码同样不能丢位

@@ -993,7 +993,8 @@ fn extract_named_columns(
     out
 }
 
-/// 尝试将纯数字文本解析为有限 `f64`（排除带前导零的编码如 `"001"`，避免误将编号当金额）。
+/// 尝试将纯数字文本解析为有限 `f64`（排除带前导零的编码如 `"001"`，避免误将编号当金额；
+/// 千分位位置不对的 `"12,34"` 也不算数字）。
 fn parse_numeric_text(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 32 {
@@ -1003,13 +1004,17 @@ fn parse_numeric_text(raw: &str) -> Option<f64> {
     if unsigned.len() >= 2 && unsigned.starts_with('0') && !unsigned.starts_with("0.") {
         return None;
     }
-    let cleaned: Cow<'_, str> = if s.contains(',') {
-        Cow::Owned(s.replace(',', ""))
-    } else {
-        Cow::Borrowed(s)
-    };
-    let n = cleaned.parse::<f64>().ok()?;
+    let n = crate::input_parse::strip_digit_groups(s)?.parse::<f64>().ok()?;
     n.is_finite().then_some(n)
+}
+
+/// 除了逗号位置不对，其余都像数字的文本。这类内容猜不准原意，汇总时跳过并提示用户核对。
+fn has_misplaced_commas(raw: &str) -> bool {
+    let s = raw.trim();
+    let core = s.strip_suffix('%').unwrap_or(s);
+    s.len() <= 32
+        && crate::input_parse::strip_digit_groups(core).is_none()
+        && core.replace(',', "").parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 /// 计算单行数据指纹（128 位双种子哈希，排除来源列），用于高效去重预览和快速初筛。
@@ -2518,6 +2523,8 @@ fn execute_aggregate(
     let mut key_buf = String::new();
     let mut source_tables = 0usize;
     let mut warnings = Vec::new();
+    // 逗号位置不对而没有计入的数字：个数和第一处的位置、内容。
+    let mut misplaced: (usize, String) = Default::default();
 
     for (src, rows, sheet_cols) in prepared {
         let sh = &src.book.sheets[src.sheet_index];
@@ -2620,6 +2627,22 @@ fn execute_aggregate(
                     *n = dst;
                 }
                 entry.buckets[vi].push_value(&val);
+                if val_cols[vi].func != AggregateFunc::Count
+                    && let Value::Text(s) = &val
+                    && has_misplaced_commas(s)
+                {
+                    if misplaced.0 == 0 {
+                        misplaced.1 = format!(
+                            "「{} / {}」{}{} 的 {}",
+                            src.book_label,
+                            sh.name,
+                            col_label(vc),
+                            row + 1,
+                            s.trim()
+                        );
+                    }
+                    misplaced.0 += 1;
+                }
                 if val_formats[vi].is_none()
                     && val_cols[vi].func != AggregateFunc::Count
                     && matches!(val, Value::Number(_))
@@ -2640,6 +2663,12 @@ fn execute_aggregate(
         }
     }
     ensure!(!groups.is_empty(), "所选分组列全为空，没有可汇总的记录");
+    if misplaced.0 > 0 {
+        warnings.push(format!(
+            "有 {} 个数字的千位逗号位置不对，没有计入汇总，如{}。请在原表改正后重新合并",
+            misplaced.0, misplaced.1
+        ));
+    }
 
     let out_cols = key_cols.len() + val_cols.len();
     let total_out_rows = groups.len() + 1 + usize::from(opts.include_grand_total);

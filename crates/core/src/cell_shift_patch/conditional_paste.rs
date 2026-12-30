@@ -1648,7 +1648,12 @@ impl ConditionalPastePatch {
                 edit.apply(sh, forward);
                 if edit.before.filter != edit.after.filter || edit.filter {
                     sh.filter_dirty = true;
-                    if !had_adv {
+                    // The cells travel without results. The filter needs those of the new row.
+                    let new: Vec<_> = self.cells.iter()
+                        .filter(|c| forward && c.sheet == s.sheet && c.after.formula.is_some())
+                        .map(|c| (c.sheet, c.row, c.col))
+                        .collect();
+                    if !had_adv && crate::formula::eval_new_formulas(wb, &new) {
                         wb.refresh_table_filter_rows_unchecked(s.sheet);
                     }
                 }

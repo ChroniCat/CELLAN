@@ -12,7 +12,7 @@ use quick_xml::Reader;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::model::{Cell, Value};
+use crate::model::{Cell, DateSystem, Value};
 
 /// 声明区域超过这个格数就走稀疏通道
 pub const DENSE_LIMIT: u64 = 2_000_000;
@@ -420,12 +420,20 @@ pub(crate) fn shared_strings_from_zip<R: std::io::Read + std::io::Seek>(
     Ok(out)
 }
 
+/// Text holding `_xHHHH_` escapes as Office shows it, `None` for the usual text without any.
+fn escaped_text(s: &str) -> Option<Value> {
+    s.contains("_x").then(|| Value::Text(crate::xlsx::sheets::office_cell_text(s)))
+}
+
 /// Stream-scan a single worksheet part from an already-open `ZipArchive` for external link values:
 /// - Never opens the ZIP again or allocates a whole-sheet XML `String`.
 /// - Lazily loads `xl/sharedStrings.xml` ONLY if at least one wanted cell has `t="s"`.
 /// - Stops scanning immediately once `row > max_wanted_row` (skipping trailing rows & sheet tail XML).
+/// - Yields the values an open workbook has: ISO dates as serials in the source's `date_system`,
+///   and `_xHHHH_` escapes decoded once.
 pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
+    date_system: DateSystem,
     part: &str,
     include: &dyn Fn(u32, u32) -> bool,
     max_wanted_row: Option<u32>,
@@ -474,7 +482,17 @@ pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
                             }
                             b"str" | b"inlineStr" => {
                                 if !text.is_empty() {
-                                    out.push(((r, c), Value::text(pool.intern_owned(text))));
+                                    let v = match escaped_text(&text) {
+                                        Some(v) => v,
+                                        None => Value::text(pool.intern_owned(text)),
+                                    };
+                                    out.push(((r, c), v));
+                                }
+                            }
+                            b"d" => {
+                                if !text.trim().is_empty() {
+                                    let v = crate::xlsx::iso_date_value(&text, date_system);
+                                    out.push(((r, c), v));
                                 }
                             }
                             b"e" => {
@@ -670,7 +688,7 @@ pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
                 shared_ss.insert(loaded).as_slice()
             }
         };
-        let mut ss_arcs: Vec<Option<std::sync::Arc<str>>> = vec![None; ss.len()];
+        let mut ss_values: Vec<Option<Value>> = vec![None; ss.len()];
         let mut bad_shared = 0usize;
         for (r, c, idx) in pending_sst {
             let Some(s) = ss.get(idx) else {
@@ -680,15 +698,9 @@ pub(crate) fn read_link_values_from_zip<R: std::io::Read + std::io::Seek>(
             if s.is_empty() {
                 continue;
             }
-            let arc = match &ss_arcs[idx] {
-                Some(a) => a.clone(),
-                None => {
-                    let a = pool.intern(s);
-                    ss_arcs[idx] = Some(a.clone());
-                    a
-                }
-            };
-            out.push(((r, c), Value::text(arc)));
+            let v = ss_values[idx]
+                .get_or_insert_with(|| escaped_text(s).unwrap_or_else(|| Value::text(pool.intern(s))));
+            out.push(((r, c), v.clone()));
         }
         if bad_shared > 0 {
             anyhow::bail!("{bad_shared} 个单元格引用了不存在的共享字符串（sharedStrings 缺失或损坏）");
@@ -1135,6 +1147,7 @@ mod tests {
         let mut ss_cache: Option<Vec<String>> = None;
         let out = read_link_values_from_zip(
             &mut zip,
+            DateSystem::D1900,
             "xl/worksheets/sheet1.xml",
             &|_, _| true,
             Some(5),

@@ -6090,7 +6090,19 @@ fn render_endpoint(name: &str, was_quoted: bool) -> String {
     }
 }
 
+/// Turns `Data!B2` and `'Data'!B2` into `B2` for a formula that moves with its sheet `own`.
+pub(crate) fn drop_sheet_qualifier(formula: &str, own: &str) -> String {
+    if !formula.contains('!') {
+        return formula.to_owned();
+    }
+    rewrite_sheet_parts(formula, own, None, true)
+}
+
 pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
+    rewrite_sheet_parts(formula, old, new, false)
+}
+
+fn rewrite_sheet_parts(formula: &str, old: &str, new: Option<&str>, strip_local: bool) -> String {
     let b = formula.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -6140,7 +6152,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
                 let sz = if hit_z { new } else { z.as_str() };
                 out.extend_from_slice(whole_3d_quote(sa, sz).as_bytes());
                 i = after_bang;
-            } else if hit_a || hit_z {
+            } else if !strip_local && (hit_a || hit_z) {
                 out.extend_from_slice(b"#REF!");
                 i = consume_ref_after(b, formula, after_bang, &identity);
             } else {
@@ -6174,7 +6186,7 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
                     out.push(b'!');
                 }
                 i = after_bang;
-            } else if hit_a || hit_z {
+            } else if !strip_local && (hit_a || hit_z) {
                 // 删除三维区间端点：整个三维引用失去端点，按 Excel 的
                 // 失败方式写成 #REF!，并吞掉后面的单元格/区域。
                 out.extend_from_slice(b"#REF!");
@@ -6207,7 +6219,10 @@ pub fn rewrite_sheet(formula: &str, old: &str, new: Option<&str>) -> String {
         if b.get(i) == Some(&b'!') && name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(old))
             && (start == 0 || b[start - 1] != b'#')
         {
-            if let Some(new) = new {
+            if strip_local {
+                // Strip only this token. A literal may contain any candidate placeholder.
+                i += 1;
+            } else if let Some(new) = new {
                 out.extend_from_slice(format!("'{}'!", new.replace('\'', "''")).as_bytes());
                 i += 1;
             } else {
@@ -6679,6 +6694,63 @@ impl<'a> TableNameScopes<'a> {
             self.calls[depth].1 >= active && local.eq_ignore_ascii_case(name)
         })
     }
+}
+
+/// Puts `range` where a formula names a whole table, as in `SUM(Table1)`. `names` are the names
+/// the table goes by. References with brackets, sheets, functions and names of other workbooks
+/// are not touched, neither is a LET or LAMBDA name spelled like the table.
+pub(crate) fn replace_plain_table_name(formula: &str, names: &[&str], range: &str) -> Option<String> {
+    let b = formula.as_bytes();
+    let mut scopes = TableNameScopes::default();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < b.len() {
+        let start = i;
+        if b[i] == b'"' {
+            i = quoted_end(b, i, b'"');
+            continue;
+        }
+        if let Some(end) =
+            consume_quoted_ext_qualifier(b, formula, i).or_else(|| consume_ext_qualifier(b, i))
+        {
+            i = end;
+            continue;
+        }
+        if b[i] == b'[' {
+            i = skip_bracket_group(b, formula, i);
+            continue;
+        }
+        let after_name = start > 0 && matches!(b[start - 1], b'!' | b':' | b'#');
+        let span = scan_quoted_3d(b, formula, i).map(|s| s.0).or_else(|| {
+            (!after_name).then(|| scan_3d(b, formula, i)).flatten().map(|s| s.0)
+        });
+        if let Some(end) = span {
+            i = end;
+            continue;
+        }
+        scopes.delimiter(formula, start);
+        if b[i] == b'\'' {
+            i = quoted_end(b, i, b'\'');
+            continue;
+        }
+        if !is_ident_at(b, i) {
+            i += formula[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        i = skip_ident_chars(b, i);
+        if is_ident_start_at(b, start)
+            && (start == 0 || !matches!(b[start - 1], b'!' | b']' | b'#' | b'$'))
+            && b.get(i) != Some(&b'[')
+            && !formula[i..].trim_start().starts_with(['!', '('])
+            && names.iter().any(|n| n.eq_ignore_ascii_case(&formula[start..i]))
+            && !scopes.local(formula, start, i)
+        {
+            out.push_str(&formula[copied..start]);
+            out.push_str(range);
+            copied = i;
+        }
+    }
+    (copied > 0).then(|| out + &formula[copied..])
 }
 
 fn rewrite_transfer_tokens(

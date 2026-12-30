@@ -2607,6 +2607,9 @@ pub(crate) fn formula_needs_dynamic_meta(raw: &str) -> bool {
 }
 
 #[cfg(test)]
+mod m5p1_core;
+
+#[cfg(test)]
 mod xlfn_table_tests {
     #[test]
     fn a_table_shown_as_a_cell_name_keeps_its_alias_from_a_table_named_so_inside() {

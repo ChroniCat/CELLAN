@@ -944,8 +944,9 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 let row = &n1[i * c1..(i + 1) * c1];
                 for j in 0..c2 {
                     let col = &n2_t[j * c1..(j + 1) * c1];
-                    let s = super::dot_f64_8way(row, col);
-                    out.push(FValue::number(s));
+                    let mut dot = super::OrderedDot::default();
+                    dot.extend(row, col);
+                    out.push(FValue::number(dot.total()));
                 }
             }
             Ok(arr(Array::new(r1, c2, out)))

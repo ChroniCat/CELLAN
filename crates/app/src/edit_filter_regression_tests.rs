@@ -13,7 +13,7 @@ use sheetcore::sync::{CellShiftPhase, Cursor, Peer};
 use sheetcore::tx::RoomTxPatch;
 use sheetcore::{Cell, CellRef, SheetVisibility, Value, Workbook};
 
-fn collab_pair(env: &TestEnv, baseline: impl Fn(&mut Workbook)) -> (Box<SheetApp>, Box<SheetApp>) {
+pub(crate) fn collab_pair(env: &TestEnv, baseline: impl Fn(&mut Workbook)) -> (Box<SheetApp>, Box<SheetApp>) {
     let ctx = egui::Context::default();
     let mut host = SheetApp::new_with_context(&ctx, None);
     let mut guest = SheetApp::new_with_context(&ctx, None);
