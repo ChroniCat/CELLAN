@@ -1325,6 +1325,8 @@ fn issue_kind_detail(kind: sheetcore::errors::IssueKind) -> &'static str {
         IssueKind::Na => "Value Not Available Error: lookup found no match",
         IssueKind::Null => "Null Error: specified ranges do not intersect",
         IssueKind::Spill => "Spill Error: spill range is blocked",
+        IssueKind::Calc => "Calculation error: check for empty or nested arrays",
+        IssueKind::Field => "Field error: the referenced field is missing or unavailable",
         IssueKind::WhitespaceOnly => "This cell contains only whitespace",
         IssueKind::SurroundingWhitespace => "This text has leading or trailing whitespace",
         IssueKind::InconsistentFormula => {

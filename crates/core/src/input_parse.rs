@@ -537,30 +537,29 @@ fn starts_with_ref_or_sheet_ref(s: &str) -> bool {
 fn auto_close_parens(formula: &str) -> String {
     let bytes = formula.as_bytes();
     let mut i = 0usize;
-    let mut in_str = false;
+    let mut quote = None;
     let mut open = 0i32;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_str {
-            if b == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+        if let Some(delimiter) = quote {
+            if b == delimiter {
+                if bytes.get(i + 1) == Some(&delimiter) {
                     i += 2;
                     continue;
                 }
-                in_str = false;
+                quote = None;
             }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'(' => open += 1,
-            b')' => open -= 1,
-            _ => {}
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => open += 1,
+                b')' => open -= 1,
+                _ => {}
+            }
         }
         i += 1;
     }
-    if open > 0 && !in_str {
+    if open > 0 && quote.is_none() {
         let mut out = String::with_capacity(formula.len() + open as usize);
         out.push_str(formula);
         for _ in 0..open {
@@ -1483,3 +1482,6 @@ mod external_text_tests {
         assert_eq!(value_without_format(Value::Number(0.125), "0.0%", "12.5%"), Value::Number(0.125));
     }
 }
+
+#[cfg(test)]
+mod m5p2d_input;
