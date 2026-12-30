@@ -3076,6 +3076,7 @@ pub(crate) fn try_upsert_root_ext(
 struct MainCfIdLink {
     rule_type: String,
     bar_rgb: Option<String>,
+    bar_thresholds: Vec<String>,
     priority: Option<u32>,
     dxf_id: Option<u32>,
     ordinal: usize,
@@ -3102,6 +3103,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
     let mut id_buf = String::new();
     let mut cur_guid: Option<String> = None;
     let mut bar_rgb = None;
+    let mut bar_thresholds = Vec::new();
 
     loop {
         let at = offset + reader.buffer_position() as usize;
@@ -3111,10 +3113,18 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
         };
         let after = offset + reader.buffer_position() as usize;
         if let Event::Start(e) | Event::Empty(e) = &ev
-            && depth == 4 && cur_rule.is_some() && e.local_name().as_ref() == "color"
+            && depth == 4 && cur_rule.as_ref().is_some_and(|(ty, ..)| ty == "dataBar")
         {
-            bar_rgb = e.attributes().flatten().find(|a| a.key.as_ref() == "rgb")
-                .map(|a| a.value.to_ascii_uppercase());
+            if e.local_name().as_ref() == "color" {
+                bar_rgb = e.attributes().flatten().find(|a| a.key.as_ref() == "rgb")
+                    .map(|a| a.value.to_ascii_uppercase());
+            } else if e.local_name().as_ref() == "cfvo" {
+                let attr = |name: &str| e.attributes().flatten().find(|a| a.key.as_ref() == name)
+                    .map(|a| crate::model::xml_unescape(a.value.as_ref()));
+                bar_thresholds.push(cf_bars::threshold(
+                    attr("type").as_deref().unwrap_or("num"), attr("val").as_deref(),
+                ));
+            }
         }
         match ev {
             Event::Start(e) => {
@@ -3140,6 +3150,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
                         }
                     }
                     bar_rgb = None;
+                    bar_thresholds.clear();
                     cur_rule = Some((rtype, prio, dxf, ordinal));
                     ordinal += 1;
                     extlst_start = None;
@@ -3184,6 +3195,7 @@ fn extract_main_cf_id_links(xml: &str, pfx: &str) -> Vec<MainCfIdLink> {
                         out.push(MainCfIdLink {
                             rule_type: rtype.clone(),
                             bar_rgb: bar_rgb.take(),
+                            bar_thresholds: std::mem::take(&mut bar_thresholds),
                             priority: *prio,
                             dxf_id: *dxf,
                             ordinal: *ord,
@@ -3347,6 +3359,8 @@ fn reattach_cf_id_links(
             let slot = &slots[si];
             if let Some(bar) = bars.get_mut(&slot.ordinal) {
                 bar.id.clone_from(&link.guid);
+                bar.previous_thresholds.clone_from(&link.bar_thresholds);
+                bar.previous_positive.clone_from(&link.bar_rgb);
             }
             matched_sqrefs.insert(key, slot.sqref.clone());
             insertions.push((slot.insert_pos, slot.self_closing, link.extlst_xml.clone()));

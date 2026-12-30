@@ -83,7 +83,9 @@ pub(super) struct Bar {
     pub range: String,
     negative: String,
     show: bool,
-    thresholds: String,
+    thresholds: Vec<String>,
+    pub previous_thresholds: Vec<String>,
+    pub previous_positive: Option<String>,
 }
 
 impl Bar {
@@ -110,10 +112,24 @@ impl Bar {
         format!(
             r#"<x14:conditionalFormatting xmlns:x14="{X14_NS}" xmlns:xm="{XM}"><x14:cfRule type="dataBar" id="{}"><x14:dataBar minLength="0" maxLength="100" showValue="{show}" negativeBarColorSameAsPositive="{same}">{}{}<x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>{}</xm:sqref></x14:conditionalFormatting>"#,
             crate::xml_text::attr(&self.id),
-            self.thresholds,
+            self.thresholds.concat(),
             self.negative_color(),
             crate::xml_text::text(&self.range)
         )
+    }
+}
+
+/// Classic thresholds appear as attributes. x14 uses a formula child and
+/// allows extra types (autoMin and autoMax) which should survive unrelated edits.
+pub(super) fn threshold(ty: &str, value: Option<&str>) -> String {
+    let ty = crate::xml_text::attr(ty);
+    if let Some(value) = value {
+        format!(
+            r#"<x14:cfvo xmlns:x14="{X14_NS}" xmlns:xm="{XM}" type="{ty}"><xm:f>{}</xm:f></x14:cfvo>"#,
+            crate::xml_text::text(value)
+        )
+    } else {
+        format!(r#"<x14:cfvo xmlns:x14="{X14_NS}" type="{ty}"/>"#)
     }
 }
 
@@ -142,19 +158,14 @@ pub(super) fn collect(fragment: &str) -> Result<(std::borrow::Cow<'_, str>, BTre
         {
             continue;
         }
-        let mut thresholds = String::new();
+        let mut thresholds = Vec::new();
         let mut positive = String::new();
         for el in bar.children() {
             if el.has_tag_name("cfvo") {
-                let ty = crate::xml_text::attr(el.attribute("type").unwrap_or("num"));
-                if let Some(value) = el.attribute("val") {
-                    thresholds.push_str(&format!(
-                        r#"<x14:cfvo type="{ty}"><xm:f>{}</xm:f></x14:cfvo>"#,
-                        crate::xml_text::text(value)
-                    ));
-                } else {
-                    thresholds.push_str(&format!(r#"<x14:cfvo type="{ty}"/>"#));
-                }
+                thresholds.push(threshold(
+                    el.attribute("type").unwrap_or("num"),
+                    el.attribute("val"),
+                ));
             } else if el.has_tag_name("color") {
                 positive = el.attribute("rgb").unwrap_or("").to_ascii_uppercase();
             }
@@ -177,6 +188,8 @@ pub(super) fn collect(fragment: &str) -> Result<(std::borrow::Cow<'_, str>, BTre
                 negative: negative.into(),
                 positive,
                 thresholds,
+                previous_thresholds: Vec::new(),
+                previous_positive: None,
                 show: bar.attribute("showValue") != Some("0"),
             },
         );
@@ -227,6 +240,34 @@ pub(super) fn merge(xml: &str, bars: BTreeMap<usize, Bar>) -> Result<String> {
                 let Some(spec) = by_id.remove(&key) else {
                     continue;
                 };
+                for (idx, threshold) in bar
+                    .children()
+                    .filter(|n| n.has_tag_name((X14_NS, "cfvo")))
+                    .enumerate()
+                {
+                    if let Some(new) = spec.thresholds.get(idx)
+                        && spec
+                            .previous_thresholds
+                            .get(idx)
+                            .is_some_and(|old| old != new)
+                    {
+                        edits.push((original(threshold.range()), new.clone()));
+                    }
+                }
+                if let Some(fill) = bar
+                    .children()
+                    .find(|n| n.has_tag_name((X14_NS, "fillColor")))
+                    && spec
+                        .previous_positive
+                        .as_ref()
+                        .is_some_and(|old| old != &spec.positive)
+                {
+                    let color = crate::xml_text::attr(&spec.positive);
+                    edits.push((
+                        original(fill.range()),
+                        format!(r#"<x14:fillColor xmlns:x14="{X14_NS}" rgb="{color}"/>"#),
+                    ));
+                }
                 let mut attrs = String::new();
                 for (name, value) in [
                     ("negativeBarColorSameAsPositive", spec.negative == "same"),

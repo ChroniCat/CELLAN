@@ -308,6 +308,42 @@ fn m5p2a_l_281_custom_and_disabled_negative_bar_colors_roundtrip() {
             assert!(rendered.show_value);
         }
     }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edit-bars.xlsx");
+    let mut w = Workbook::new_blank();
+    put(&mut w, 0, 0, Value::Number(50.));
+    put(&mut w, 1, 0, Value::Number(-20.));
+    for (lo, hi) in [(0., 100.), (-50., 200.)] {
+        let rule = CfKind::Bar {
+            color: [10, 120, 30],
+            neg_color: Some([12, 88, 233]),
+            show_value: true,
+            min: Cfvo::new(CfvoKind::Num, lo),
+            max: Cfvo::new(CfvoKind::Num, hi),
+        };
+        w.sheet_mut(0).cf.blocks = vec![block(0, 1, rule)];
+        w.sheet_mut(0).cf_dirty = true;
+        xlsx::save_atomic(&path, &w).unwrap();
+        let part = xlsx::read_part(&path, "xl/worksheets/sheet1.xml").unwrap();
+        let doc = roxmltree::Document::parse(std::str::from_utf8(&part).unwrap()).unwrap();
+        let classic: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "cfvo")
+            .filter_map(|n| n.attribute("val"))
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        let extended: Vec<_> = doc
+            .descendants()
+            .filter(|n| {
+                n.has_tag_name(("http://schemas.microsoft.com/office/excel/2006/main", "f"))
+            })
+            .map(|n| n.text().unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(classic, [lo, hi]);
+        assert_eq!(extended, classic);
+        w = xlsx::load(&path).unwrap();
+    }
+    sample("281-edit-limits", &path);
 }
 #[test]
 fn m5p2a_l_295_removing_a_bar_preserves_the_surviving_guid_and_negative_color() {
