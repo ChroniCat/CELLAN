@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use sheetcore::{
     Cell, Value,
@@ -211,7 +213,6 @@ fn m5p2a_l_416_circle_the_same_rule_as_cell_entry_after_reopening() {
             s.dv.reverse();
         }
         s.dv_dirty = true;
-        a.wb.dirty = true;
         let p = env.path(&format!("test{idx}.xlsx"));
         sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
         a.wb = sheetcore::xlsx::load(&p).unwrap();
@@ -312,6 +313,14 @@ fn m5p2a_l_978_reject_duplicates_compares_the_literal_value() {
     a.sel_end = (4, 0);
     a.ribbon_action("RejectDuplicates", &ctx);
     let original = a.wb.sheet(0).dv[0].clone();
+    let path = _env.path("literal.xls");
+    sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+    let disk = sheetcore::xlsx::load(&path).unwrap();
+    let rule = &disk.sheet(0).dv[0];
+    assert!(
+        rule.f2.is_empty() && rule.f1.contains("SUBSTITUTE"),
+        "{rule:?}"
+    );
     a.open_dv_dialog();
     let draft = a.dialogs.data.dv_edit.as_ref().unwrap();
     assert!(draft.f1.contains("SUBSTITUTE") && draft.f2.is_empty());
@@ -783,5 +792,61 @@ fn m5p2a_l_524_selecting_one_date_excludes_non_date_values() {
         }
         app.do_undo(false);
         assert!(!app.wb.sheet(0).hidden_rows.contains(&2));
+    }
+}
+
+#[test]
+fn m5p2a_l_463_single_and_all_replacements_persist_and_undo_as_one_edit() {
+    let env = crate::test_env::TestEnv::new("case-insensitive-undo");
+    let ctx = egui::Context::default();
+    for (original, needle, replaced) in [("İ", "i", "X"), ("ΟΣ", "ος", "X"), ("1İ2İ", "i", "1X2X")]
+    {
+        for all in [false, true] {
+            let mut a = app(&ctx);
+            for row in 0..2 {
+                a.wb.sheet_mut(0).set(
+                    row,
+                    0,
+                    Cell {
+                        value: Value::text(original),
+                        formula: None,
+                    },
+                );
+            }
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.find = FindState {
+                open: true,
+                tab: 1,
+                find: needle.into(),
+                replace: "X".into(),
+                ..Default::default()
+            };
+            if all {
+                a.replace_all()
+            } else {
+                a.replace_current()
+            }
+            assert_eq!(a.undo.depth(), (1, 0), "{original} all={all}");
+            let path = env.path("case-insensitive.xlsx");
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let disk = sheetcore::xlsx::load(&path).unwrap();
+            for book in [&a.wb, &disk] {
+                assert_eq!(book.sheet(0).value(0, 0), Value::text(replaced));
+                assert_eq!(
+                    book.sheet(0).value(1, 0),
+                    Value::text(if all { replaced } else { original })
+                );
+            }
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::text(original));
+            assert_eq!(a.wb.sheet(0).value(1, 0), Value::text(original));
+            a.do_undo(true);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::text(replaced));
+            assert_eq!(
+                a.wb.sheet(0).value(1, 0),
+                Value::text(if all { replaced } else { original })
+            );
+        }
     }
 }
