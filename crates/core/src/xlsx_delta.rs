@@ -3975,7 +3975,7 @@ where
         }
         if sheet.layout_dirty || sheet.filter_dirty {
             let diff = crate::patch::layout_xml::Changes::diff_from_sheet(sheet, &source.layout);
-            if !diff.rows.is_empty() || !diff.cols.is_empty() {
+            if !diff.rows.is_empty() || !diff.cols.is_empty() || diff.default_height.is_some() {
                 changes.layout = Some(diff);
             }
             if sheet.layout_dirty {

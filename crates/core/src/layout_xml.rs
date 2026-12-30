@@ -97,8 +97,23 @@ impl Change {
     }
 }
 
+/// A uniform positive height is represented once in the OOXML header.
+/// Keep the model and undo spans intact, including their original default.
+pub(crate) fn projected_rows(axis: &Axis) -> (f32, &[crate::layout::Span]) {
+    if let [span] = axis.spans()
+        && span.start == 0
+        && span.end >= crate::sync::MAX_ROWS - 1
+        && span.size > 0.0
+        && axis.default_size() > 0.0
+    {
+        return (span.size, &[]);
+    }
+    (axis.default_size(), axis.spans())
+}
+
 #[derive(Default)]
 pub(crate) struct Changes {
+    pub(crate) default_height: Option<f32>,
     pub(crate) rows: BTreeMap<u32, Change>,
     pub(crate) cols: BTreeMap<u32, Change>,
 }
@@ -110,7 +125,11 @@ impl Changes {
         }
         let mut out = Self::default();
         const MAX_ROW: u32 = crate::sync::MAX_ROWS - 1;
-        for sp in s.rows.spans() {
+        let (height, spans) = projected_rows(&s.rows);
+        if height != s.rows.default_size() {
+            out.default_height = Some(height);
+        }
+        for sp in spans {
             if sp.start == 0 && sp.end >= MAX_ROW {
                 // Whole-axis uniform default: never materialize 1M <row> entries.
                 continue;
@@ -210,11 +229,16 @@ impl Changes {
         // the span sweep entirely. Otherwise diff the run-length spans directly
         // so a million-row uniform height span costs O(spans), and only rows
         // whose effective custom size actually changed are materialized.
+        let (old_default, prior) = projected_rows(&old.rows);
+        let (new_default, now) = projected_rows(&s.rows);
+        if new_default > 0.0 && old_default > 0.0 && (new_default - old_default).abs() > 1e-4 {
+            out.default_height = Some(new_default);
+        }
         if !axis_custom_eq(&old.rows, &s.rows) {
             let old_spans: Vec<(u32, u32, f32)> =
-                old.rows.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+                prior.iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
             let new_spans: Vec<(u32, u32, f32)> =
-                s.rows.spans().iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
+                now.iter().map(|sp| (sp.start, sp.end, sp.size)).collect();
             sweep_runs(&old_spans, &new_spans, |lo, hi, oh, nh| {
                 if lo == 0 && hi >= MAX_ROW {
                     // Whole-axis uniform default: never materialize 1M <row> entries.
@@ -310,6 +334,7 @@ impl Changes {
         let mut out = Self {
             rows: BTreeMap::new(),
             cols: Self::diff_from_sheet(s, old).cols,
+            default_height: None,
         };
         let mut old_it = old.rows.entries().peekable();
         let mut new_it = s.rows.entries().peekable();
@@ -942,6 +967,37 @@ fn patch_columns(
     render(header, edits)
 }
 
+/// Rewrite only the worksheet root's own format element. Keep proprietary
+/// extension content, namespaced attributes and column settings intact.
+pub(crate) fn set_default_height(header: &str, root_name: &str, px: f32) -> Result<String> {
+    ensure!(px.is_finite() && px > 0.0, "无效的默认行高");
+    let closed = format!("{header}</{root_name}>");
+    let doc = roxmltree::Document::parse(&closed)?;
+    let root = doc.root_element();
+    let children = || {
+        root.children()
+            .filter(|n| n.is_element() && n.tag_name().namespace() == root.tag_name().namespace())
+    };
+    let attrs = vec![
+        ("defaultRowHeight", Some(format!("{:.2}", px * 72.0 / 96.0))),
+        ("customHeight", Some("1".into())),
+    ];
+    let mut header = header.to_owned();
+    if let Some(format) = children().find(|n| n.tag_name().name() == "sheetFormatPr") {
+        let start = format.range().start;
+        let end = start_end(&header, start)?;
+        let updated = update_tag(&header[start..end], &attrs)?;
+        header.replace_range(start..end, &updated);
+    } else {
+        let pos = children()
+            .find(|n| n.tag_name().name() == "cols")
+            .map_or(header.len(), |n| n.range().start);
+        let name = qualified(root_name, "sheetFormatPr");
+        header.insert_str(pos, &update_tag(&format!("<{name}/>"), &attrs)?);
+    }
+    Ok(header)
+}
+
 pub(crate) fn apply_header(header: &str, changes: &BTreeMap<u32, Change>) -> Result<String> {
     columns(header, "worksheet", changes)
 }
@@ -993,7 +1049,7 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
                 .is_none_or(|(c, _)| *c < 16_384),
         "工作表尺寸超出范围"
     );
-    if changes.rows.is_empty() && changes.cols.is_empty() {
+    if changes.rows.is_empty() && changes.cols.is_empty() && changes.default_height.is_none() {
         return Ok(xml.into());
     }
     let mut reader = NsReader::from_str(xml);
@@ -1028,6 +1084,9 @@ fn patch_rows(xml: &str, changes: &Changes, unordered: bool) -> Result<String> {
                 if data.is_none() && sheet_ns && tag.local_name().as_ref() == "sheetData" {
                     let row_name = qualified(tag.name().as_ref(), "row");
                     out = columns(&xml[..start], root_name, &changes.cols)?;
+                    if let Some(height) = changes.default_height {
+                        out = set_default_height(&out, root_name, height)?;
+                    }
                     if empty {
                         let mut body = String::new();
                         for (&r, ch) in rows {
@@ -1201,14 +1260,17 @@ pub(super) fn apply_bytes(raw: &[u8], changes: &Changes) -> Result<Option<Vec<u8
     } else {
         (&raw[..0], raw)
     };
-    if changes.rows.is_empty() && changes.cols.is_empty() {
+    if changes.rows.is_empty() && changes.cols.is_empty() && changes.default_height.is_none() {
         return Ok(None);
     }
     // Fast header-only path when only columns changed: never allocate or re-scan a 200MB sheetData body!
     if changes.rows.is_empty() {
         if let Some((root_name, sd_rel)) = find_header_sheet_data(bytes) {
             if let Ok(header_str) = std::str::from_utf8(&bytes[..sd_rel]) {
-                if let Ok(new_header) = columns(header_str, root_name, &changes.cols) {
+                if let Ok(mut new_header) = columns(header_str, root_name, &changes.cols) {
+                    if let Some(height) = changes.default_height {
+                        new_header = set_default_height(&new_header, root_name, height)?;
+                    }
                     if new_header == header_str {
                         return Ok(None);
                     }

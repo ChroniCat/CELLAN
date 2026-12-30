@@ -6816,7 +6816,7 @@ pub(crate) fn apply_layout_except_cols_only_for(
         if cols_only.contains(&sheet.identity) {
             ch.rows.clear();
         }
-        if ch.rows.is_empty() && ch.cols.is_empty() {
+        if ch.rows.is_empty() && ch.cols.is_empty() && ch.default_height.is_none() {
             continue;
         }
         let part = targets.get(&sheet.name).with_context(|| format!("缺少工作表 {}", sheet.name))?;
