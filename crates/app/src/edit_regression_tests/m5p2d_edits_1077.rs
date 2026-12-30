@@ -15,6 +15,9 @@ fn m5p2d_1077_vertical_and_rotation_are_exclusive_on_disk_and_undo() {
         assert_eq!((st.vertical_text, st.rotation), (false, angle));
         let path = env.path(&format!("{action}.xlsx"));
         sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        if angle == -45 {
+            env.retain_xlsx("edits-1077-rotate", &path);
+        }
         let w = sheetcore::xlsx::load(&path).unwrap();
         let saved = w.styles.get(w.sheet(0).style_of(0, 0));
         assert_eq!((saved.vertical_text, saved.rotation), (false, angle));

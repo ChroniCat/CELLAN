@@ -3567,11 +3567,16 @@ impl SheetApp {
                 .map(|p| {
                     let row = view.y.index_at(p.y).min(1_048_575);
                     let col = view.x.index_at(p.x).min(16_383);
+                    let (top, left, bottom, right) = self
+                        .wb
+                        .sheet(self.sheet_idx)
+                        .merge_at(row, col)
+                        .unwrap_or((row, col, row, col));
                     let distances = [
-                        p.x - view.x.position(col),
-                        view.x.end_position(col) - p.x,
-                        p.y - view.y.position(row),
-                        view.y.end_position(row) - p.y,
+                        p.x - view.x.position(left),
+                        view.x.end_position(right) - p.x,
+                        p.y - view.y.position(top),
+                        view.y.end_position(bottom) - p.y,
                     ];
                     let side = distances
                         .iter()
@@ -3588,12 +3593,15 @@ impl SheetApp {
                 self.clipboard.border_brush_start = hit;
             }
             if let (Some(start), Some(end)) = (self.clipboard.border_brush_start, hit) {
+                let (top, left, bottom, right) = self.expand_merge_closure_rect((
+                    start.row.min(end.row),
+                    start.col.min(end.col),
+                    start.row.max(end.row),
+                    start.col.max(end.col),
+                ));
                 let rect = Rect::from_min_max(
-                    egui::pos2(view.x.position(start.col.min(end.col)), view.y.position(start.row.min(end.row))),
-                    egui::pos2(
-                        view.x.end_position(start.col.max(end.col)),
-                        view.y.end_position(start.row.max(end.row)),
-                    ),
+                    egui::pos2(view.x.position(left), view.y.position(top)),
+                    egui::pos2(view.x.end_position(right), view.y.end_position(bottom)),
                 );
                 let preview = Stroke::new(1.5_f32, grid_pal.canvas_ui_palette().accent);
                 match start.side.filter(|&s| {

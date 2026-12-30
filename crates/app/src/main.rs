@@ -325,11 +325,12 @@ pub(crate) enum RepeatAction {
     FillRight,
     FillUp,
     FillLeft,
+    InsertAxis(CtxAct),
     InsertRows,
     DeleteRows,
     InsertCols,
     DeleteCols,
-    MergeToggle,
+    MergeCells { on: bool, center: bool },
     MergeAcross,
     MergeContents,
     UnmergeFill,
@@ -6973,7 +6974,15 @@ impl SheetApp {
             });
         if dlg.sort_by_row {
             let row = self.sel.0.clamp(r1, r2);
-            let asc = dlg.keys.first().map(|(_, a, _)| *a).unwrap_or(true);
+            let Some(asc) = dlg.keys.iter().find(|(_, _, on)| *on).map(|(_, a, _)| *a) else {
+                self.status = if i18n::is_en() {
+                    "Select a sort key first"
+                } else {
+                    "请先选择排序关键字"
+                }
+                .into();
+                return;
+            };
             let row_keys = vec![sheetcore::data_tools::SortKey {
                 col: row,
                 asc,
@@ -8265,13 +8274,7 @@ impl SheetApp {
         &mut self,
         choice: small_dialogs::workspace_info::MergeConfirmChoice,
     ) -> bool {
-        let center = self.editor.merge_pending.as_ref().is_some_and(|p| p.center_after_merge);
-        let before = self.doc_gen;
-        let applied = cell_edit_ops::resolve_merge_pending(self, choice);
-        if applied && center && before != self.doc_gen && self.ctl_state("MergeCenter").checked {
-            self.apply_style(|s| s.halign = 2);
-        }
-        applied
+        cell_edit_ops::resolve_merge_pending(self, choice)
     }
 
     fn move_sheet(&mut self, idx: usize, delta: i32) {
@@ -8343,11 +8346,19 @@ impl SheetApp {
             RepeatAction::FillRight => self.fill_cmd(false),
             RepeatAction::FillUp => self.fill_up(),
             RepeatAction::FillLeft => self.fill_left(),
+            RepeatAction::InsertAxis(command) => self.ctx_menu_run(command, 0, ctx),
             RepeatAction::InsertRows => self.ctx_menu_run(CtxAct::InsertRows, 0, ctx),
             RepeatAction::DeleteRows => self.ctx_menu_run(CtxAct::DeleteRows, 0, ctx),
             RepeatAction::InsertCols => self.ctx_menu_run(CtxAct::InsertCols, 0, ctx),
             RepeatAction::DeleteCols => self.ctx_menu_run(CtxAct::DeleteCols, 0, ctx),
-            RepeatAction::MergeToggle => self.merge_toggle(),
+            RepeatAction::MergeCells { on, center } => {
+                let command = if center {
+                    cell_edit_ops::MergeRequest::Center
+                } else {
+                    on.into()
+                };
+                cell_edit_ops::toggle_merge(self, command);
+            }
             RepeatAction::MergeAcross => self.merge_across(),
             RepeatAction::MergeContents => self.merge_contents(),
             RepeatAction::UnmergeFill => self.unmerge_and_fill(),
@@ -9531,35 +9542,7 @@ impl SheetApp {
 
     /// 求当前活动单元格所在的连续非空块矩形（与 Excel「当前区域」一致）。
     pub(crate) fn current_region_rect(&self, r: u32, c: u32) -> (u32, u32, u32, u32) {
-        let sh = self.wb.sheet(self.sheet_idx);
-        let non_empty = |rr: u32, cc: u32| sh.get(rr, cc).is_some_and(|x| !x.is_blank());
-        let mut r1 = r;
-        let mut r2 = r;
-        let mut c1 = c;
-        let mut c2 = c;
-        for _ in 0..256 {
-            let mut grew = false;
-            if r1 > 0 && (c1..=c2).any(|cc| non_empty(r1 - 1, cc)) {
-                r1 -= 1;
-                grew = true;
-            }
-            if r2 < 1_048_575 && (c1..=c2).any(|cc| non_empty(r2 + 1, cc)) {
-                r2 += 1;
-                grew = true;
-            }
-            if c1 > 0 && (r1..=r2).any(|rr| non_empty(rr, c1 - 1)) {
-                c1 -= 1;
-                grew = true;
-            }
-            if c2 < 16_383 && (r1..=r2).any(|rr| non_empty(rr, c2 + 1)) {
-                c2 += 1;
-                grew = true;
-            }
-            if !grew {
-                break;
-            }
-        }
-        (r1, c1, r2, c2)
+        sheetcore::sort_filter::current_region(self.wb.sheet(self.sheet_idx), r, c)
     }
 
     /// Ctrl+[ / Ctrl+]（含 Ctrl+Shift+[ / ]）及定位条件「引用/从属单元格」：
@@ -14247,21 +14230,21 @@ impl SheetApp {
 
     /// 列字母或 1 起的列号
     fn parse_col(s: &str) -> Option<u32> {
-        let t = s.trim().trim_end_matches("列");
-        if t.is_empty() {
-            return None;
+        let raw=s.trim();
+        let t=raw.strip_suffix('列').unwrap_or(raw).trim_end();
+        if t.is_empty(){return None;}
+        let max=sheetcore::sync::MAX_COLS;
+        if t.bytes().all(|ch|ch.is_ascii_digit()){
+            let n=t.parse::<u32>().ok()?;
+            return (1..=max).contains(&n).then(|| n-1);
         }
-        if let Ok(n) = t.parse::<u32>() {
-            return Some(n.saturating_sub(1));
+        let mut v=0u32;
+        for ch in t.bytes(){
+            if !ch.is_ascii_alphabetic(){return None;}
+            v=v*26+u32::from(ch.to_ascii_uppercase()-b'A'+1);
+            if v>max{return None;}
         }
-        let mut v = 0u32;
-        for ch in t.chars() {
-            if !ch.is_ascii_alphabetic() {
-                return None;
-            }
-            v = v * 26 + (ch.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
-        }
-        Some(v.saturating_sub(1))
+        v.checked_sub(1)
     }
 
     // ---------------------------------------------------------------- 文本框
@@ -14451,7 +14434,12 @@ impl SheetApp {
                 }
                 backstage_ui::BackstageAction::CopyShareInvite(msg) => {
                     ctx.copy_text(msg);
-                    self.status = "已复制邀请消息，其他用户粘贴即可加入".into();
+                    self.status = if i18n::is_en() {
+                        "Invite copied. Paste it on Home to join."
+                    } else {
+                        "已复制邀请消息，其他用户粘贴即可加入"
+                    }
+                    .into();
                 }
                 backstage_ui::BackstageAction::LeaveSession => self.leave_session_when_saved(),
                 backstage_ui::BackstageAction::OpenFirewall => self.open_firewall_port(),
@@ -16436,7 +16424,27 @@ impl SheetApp {
 
     /// 执行右键菜单动作（委托至 `ctx_menu_ops::run_ctx_menu_action`）
     fn ctx_menu_run(&mut self, act: CtxAct, idx: usize, ctx: &egui::Context) {
+        let before = self.doc_gen;
         ctx_menu_ops::run_ctx_menu_action(self, act, idx, ctx);
+        // Structural inserts do not retain their originating side/spacing.
+        // Keep the actual menu command only for a successful transaction.
+        if self.doc_gen != before
+            && matches!(
+                act,
+                CtxAct::InsertRows
+                    | CtxAct::InsertRowsCount(_)
+                    | CtxAct::InsertRowsBelow
+                    | CtxAct::InsertRowsBelowCount(_)
+                    | CtxAct::InsertInterleavedRows
+                    | CtxAct::InsertCols
+                    | CtxAct::InsertColsCount(_)
+                    | CtxAct::InsertColsRight
+                    | CtxAct::InsertColsRightCount(_)
+                    | CtxAct::InsertInterleavedCols
+            )
+        {
+            self.set_repeat_action(RepeatAction::InsertAxis(act));
+        }
     }
     /// 窗口标题：文件名 + 未保存 + 谁在编辑
     fn update_window_title(&mut self, ctx: &egui::Context) { doc_io::tabs::update_window_title(self, ctx); }

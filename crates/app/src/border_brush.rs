@@ -36,18 +36,19 @@ impl SheetApp {
         if !self.finish_edit_for_selection_command() {
             return;
         }
-        let (r1, c1, r2, c2) = (
+        let (r1, c1, r2, c2) = self.expand_merge_closure_rect((
             start.row.min(end.row),
             start.col.min(end.col),
             start.row.max(end.row),
             start.col.max(end.col),
-        );
+        ));
         if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 200_000 {
             self.status = "选区太大（超过 20 万格），请缩小边框范围".into();
             return;
         }
         let side = start.side.filter(|&s| {
-            mode != BorderBrush::Grid && ((s < 2 && c1 == c2) || (s >= 2 && r1 == r2))
+            mode != BorderBrush::Grid
+                && ((s < 2 && start.col == end.col) || (s >= 2 && start.row == end.row))
         });
         let clear = mode == BorderBrush::Erase;
         let pen = if clear {
@@ -101,7 +102,9 @@ impl SheetApp {
             } else if r > r2 {
                 st.border[2] = pen;
             } else if let Some(s) = side {
-                st.border[s] = pen;
+                if [c == c1, c == c2, r == r1, r == r2][s] {
+                    st.border[s] = pen;
+                }
             } else {
                 if clear {
                     st.diagonal = None;
@@ -117,6 +120,28 @@ impl SheetApp {
             &self.wb, &self.interaction.selected_sheets, self.sheet_idx,
         ).next().is_some();
         if grouped {
+            // A shared paint closure cannot target different physical outlines.
+            // Refuse before applying it to any sheet if the same hit differs.
+            let boundaries = |sheet: usize| {
+                let mut merges = self.wb.sheet(sheet).merges.overlapping_rect(r1, c1, r2, c2);
+                merges.sort_unstable();
+                merges
+            };
+            let active = boundaries(self.sheet_idx);
+            if crate::cell_edit_ops::grouped_extra_sheets(
+                &self.wb,
+                &self.interaction.selected_sheets,
+                self.sheet_idx,
+            )
+            .any(|si| boundaries(si) != active)
+            {
+                self.status = crate::i18n::pick(
+                    "所选工作表的合并区域不同，请分别绘制边框",
+                    "Merged ranges differ across the selected sheets. Draw borders separately.",
+                )
+                .into();
+                return;
+            }
             crate::cell_edit_ops::apply_grouped_styles(self, &paint, None, Some(&project));
             return;
         }

@@ -9,6 +9,11 @@ fn m5p2d_591_pen_uses_visible_merged_outline_only_and_erases_neighbor() {
         let mut a = app();
         a.wb.sheet_mut(0).merge_range(1, 1, 2, 3);
         a.clipboard.border_brush_style = 2;
+        let (nr, nc) = [(1, 0), (1, 4), (0, 1), (3, 1)][side];
+        let mut old = a.wb.styles.get(0).clone();
+        old.border[side ^ 1].style = 1;
+        let sid = a.wb.styles.intern(old);
+        a.wb.sheet_mut(0).set_style(nr, nc, sid);
         let h = H {
             row: r,
             col: c,
@@ -36,7 +41,18 @@ fn m5p2d_591_pen_uses_visible_merged_outline_only_and_erases_neighbor() {
                 }
             }
         }
+        assert_eq!(state(&a.wb, nr, nc)[side ^ 1], 2);
+        a.paint_border_drag(h, h, B::Erase);
+        assert_eq!(state(&a.wb, nr, nc)[side ^ 1], 0);
+        for row in 1..=2 {
+            for col in 1..=3 {
+                assert_eq!(state(&a.wb, row, col), [0; 4]);
+            }
+        }
         a.do_undo(false);
+        assert_eq!(state(&a.wb, nr, nc)[side ^ 1], 2);
+        a.do_undo(false);
+        assert_eq!(state(&a.wb, nr, nc)[side ^ 1], 1);
         for row in 1..=2 {
             for col in 1..=3 {
                 assert_eq!(state(&a.wb, row, col), [0; 4]);

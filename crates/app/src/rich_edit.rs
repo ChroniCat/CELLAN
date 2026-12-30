@@ -1014,7 +1014,20 @@ impl crate::SheetApp {
         let want_underline = st.underline != orig.underline
             || touched.underline
             || st.double_underline != orig.double_underline
-            || touched.double_underline;
+            || touched.double_underline
+            || st.accounting_underline != orig.accounting_underline
+            || touched.accounting_underline;
+        if want_underline && (st.double_underline || st.accounting_underline) {
+            self.status = crate::i18n::pick(
+                "单元格内选中的文字仅支持普通下划线",
+                "Selected text supports single underline only",
+            )
+            .into();
+            self.restore_editor_focus_after_popup();
+            self.dialogs.format.rich_edit_mode = false;
+            self.dialogs.format.fmt_dlg = false;
+            return;
+        }
         let want_strike = st.strikethrough != orig.strikethrough || touched.strikethrough;
         let want_vert_align = st.vert_align != orig.vert_align || touched.vert_align;
         let want_size = (st.size - orig.size).abs() > f32::EPSILON || touched.size;
@@ -1032,7 +1045,7 @@ impl crate::SheetApp {
         {
             let cell_st = self.editing_cell_style();
             let target_font = want_font.then(|| normalized_font_for_run(&st.font, &cell_st));
-            let target_u = st.underline || st.double_underline;
+            let target_u = st.underline;
             let target_sz = st.size.clamp(6.0, 409.0);
             if want_color {
                 self.clipboard.last_font_color = st.color;
