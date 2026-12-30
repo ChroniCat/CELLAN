@@ -115,3 +115,22 @@ fn m5p1_661_only_structured_current_row_tokens_change_on_disk() {
         assert_eq!(crate::formula_from_ooxml(stored), short, "{stored}");
     }
 }
+
+#[test]
+fn m5p1_661_named_column_keeps_the_excel_formula_when_the_short_form_is_stale() {
+    let mut wb = table_book(cell(Value::Empty, Some("=LEN(A2)+2")));
+    let t = &mut wb.sheet_mut(0).tables[0];
+    t.name = "T1".into();
+    t.display = "T1".into();
+    t.calculated_columns.insert("Amt".into(), "LEN(T1[@Dept])+1".into());
+    let names = crate::formula_names_for_tables(std::iter::once(&*t));
+    let xml = crate::table::table_xml_with_tables(t, 1, &names);
+    let read = |s: &str| crate::table::parse_table_xml(s).unwrap().calculated_columns["Amt"].clone();
+    let stored = "LEN(T1_[[#This Row],[Dept]])+1";
+    assert!(xml.contains(&format!("<mc:Fallback><calculatedColumnFormula>{stored}</calculatedColumnFormula>")));
+    assert!(xml.contains("LEN(T1_[@Dept])+1"));
+    assert_eq!(read(&xml), "LEN(T1_[@Dept])+1");
+    let edited = xml.replace(stored, "LEN(T1_[[#This Row],[Dept]])+5");
+    assert_eq!(read(&edited), "LEN(T1_[@Dept])+5");
+    assert_eq!(read(&edited.replace("urn:cellan:structured-row", "urn:other")), "LEN(T1_[@Dept])+5");
+}

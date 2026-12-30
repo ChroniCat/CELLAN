@@ -3091,14 +3091,14 @@ impl CellShiftHost {
         // repeat the full check on the updated source, including names, locks and permissions.
         let copy = phase == CellShiftPhase::Forward && matches!(&*patch,
             RoomTxPatch::SheetTab(st) if st.unchanged_copy_prefix().is_some());
-        let mut result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, precomputed);
+        let mut result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, precomputed, None);
         for _ in 0..3 {
             if !copy || result.as_ref().err().map(String::as_str) != Some(ROOM_EDIT_RACED) {
                 break;
             }
-            result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, None);
+            result = self.try_commit_room_tx(site, id, phase, revision, patch.clone(), conn, None, None);
         }
-        result
+        result.map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3111,7 +3111,8 @@ impl CellShiftHost {
         patch: Arc<RoomTxPatch>,
         conn: Option<u64>,
         precomputed: Option<([u8; 32], Option<String>)>,
-    ) -> Result<(), String> {
+        checked_host_seq: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, String> {
         if id == 0 || (precomputed.is_none() && !patch.wire_valid()) {
             return Err("无效的协作事务操作".into());
         }
@@ -3146,7 +3147,11 @@ impl CellShiftHost {
         };
         let (tx, rx) = channel();
         let observed = {
-            let _order = lock_unpoison(&self.order);
+            let _order = if checked_host_seq.is_some() {
+                self.order.try_lock().map_err(|_| ROOM_EDIT_RACED.to_string())?
+            } else {
+                lock_unpoison(&self.order)
+            };
             if lock_unpoison(&self.transactions)
                 .latest
                 .get(&site)
@@ -3157,7 +3162,7 @@ impl CellShiftHost {
                         && matches!(receipt.payload, CommittedPayload::RoomTx(_))
                 })
             {
-                return Ok(());
+                return Ok(None);
             }
             self.check_room_tx(site, conn, revision, requires_full_overlay, &patch)?;
             self.check_room_tx_locks(site, phase, &patch)?;
@@ -3171,19 +3176,30 @@ impl CellShiftHost {
                 _ => return Err("该协作历史步骤已处理或与宿主记录不一致".into()),
             }
             let seq = lock_unpoison(&self.wm).seq;
-            self.events
-                .send(NetEvent::CheckRoomTx {
-                    site,
-                    phase,
-                    patch: patch.clone(),
-                    reply: tx,
-                })
-                .map_err(|_| "宿主已关闭".to_string())?;
+            if let Some(checked) = checked_host_seq {
+                // The caller just validated its own workbook. An intervening accepted
+                // write invalidates that validation even before the UI sees the write.
+                if checked != seq || self.events.has_pending_writes() {
+                    return Err(ROOM_EDIT_RACED.into());
+                }
+            } else {
+                self.events
+                    .send(NetEvent::CheckRoomTx {
+                        site,
+                        phase,
+                        patch: patch.clone(),
+                        reply: tx,
+                    })
+                    .map_err(|_| "宿主已关闭".to_string())?;
+            }
             seq
         };
-        let canonical = rx
-            .recv_timeout(Duration::from_secs(12))
-            .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??;
+        let canonical = if checked_host_seq.is_some() {
+            patch.clone()
+        } else {
+            rx.recv_timeout(Duration::from_secs(12))
+                .map_err(|_| "宿主未能及时核对工作簿，请重试".to_string())??
+        };
         let same_as_request = Arc::ptr_eq(&canonical, &patch)
             || match (&*canonical, &*patch) {
                 (RoomTxPatch::ConditionalPaste(a), RoomTxPatch::ConditionalPaste(b)) => {
@@ -3227,8 +3243,17 @@ impl CellShiftHost {
                 | RoomTxPatch::Subtotal(_)
                 | RoomTxPatch::DeleteBandRows(_)
         );
-        let _order = self.events.host_commit_order(&self.order)
-            .ok_or_else(|| "主持人正在结束共享".to_string())?;
+        let _order = if checked_host_seq.is_some() {
+            // A synchronous host command must never wait for its own close dialog.
+            let order = self.order.try_lock().map_err(|_| ROOM_EDIT_RACED.to_string())?;
+            if self.events.close_requested.load(Ordering::Acquire) || self.events.closing.load(Ordering::Acquire) {
+                return Err("主持人正在结束共享".into());
+            }
+            order
+        } else {
+            self.events.host_commit_order(&self.order)
+                .ok_or_else(|| "主持人正在结束共享".to_string())?
+        };
         self.check_room_tx(site, conn, revision, canonical_requires_full_overlay, &canonical)?;
         self.check_room_tx_locks(site, phase, &canonical)?;
         let mut wm = lock_unpoison(&self.wm);
@@ -3592,22 +3617,24 @@ impl CellShiftHost {
             })
         };
         queue_room_change(&self.cmd, &self.roster, None, room_change);
-        let _ = self.events.send(NetEvent::RoomTxCommitted {
-            acked_op_ts: 0,
-            site,
-            id,
-            phase,
-            seq,
-            first_ts,
-            patch: canonical,
-            snapshot: false,
-        });
+        if checked_host_seq.is_none() {
+            let _ = self.events.send(NetEvent::RoomTxCommitted {
+                acked_op_ts: 0,
+                site,
+                id,
+                phase,
+                seq,
+                first_ts,
+                patch: canonical,
+                snapshot: false,
+            });
+        }
         if let Some(ts) = accepted_ts {
             emit_room_watermark_ack(&self.cmd, &self.roster, seq, revision, site, ts);
         } else {
             emit_room_watermark(&self.cmd, &self.roster, seq, revision);
         }
-        Ok(())
+        Ok(checked_host_seq.map(|_| (seq, first_ts)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5520,12 +5547,7 @@ impl Net {
         }
     }
 
-    pub(crate) fn request_room_tx(
-        &self,
-        id: u64,
-        phase: CellShiftPhase,
-        patch: Arc<RoomTxPatch>,
-    ) -> Result<(), String> {
+    fn check_room_tx_submission(&self, id: u64, patch: &RoomTxPatch) -> Result<(), String> {
         if !self.is_live() || !self.room_tx_cap.load(Ordering::Acquire) {
             return Err("协作连接不可用或宿主版本不支持此协作事务".into());
         }
@@ -5601,6 +5623,46 @@ impl Net {
         if patch.needs_native_shift() && !self.supports_native_shift() {
             return Err(NATIVE_SHIFT_NEEDS_UPGRADE.into());
         }
+        Ok(())
+    }
+
+    /// A local undo can return its receipt directly when the host has validated the
+    /// current workbook. Larger payloads stay on the normal background encoder.
+    pub(crate) fn commit_host_rich_replay(
+        &self,
+        id: u64,
+        patch: Arc<RoomTxPatch>,
+        (observed, revision): (u64, usize),
+    ) -> Result<Option<(u64, u64)>, String> {
+        let Some(host) = self.shift_host.as_ref() else { return Ok(None) };
+        if !matches!(&*patch, RoomTxPatch::ConditionalPaste(p) if p.rich_edit) {
+            return Ok(None);
+        }
+        self.check_room_tx_submission(id, &patch)?;
+        let Ok((json, digest)) = serialize_and_hash_bounded_json(
+            &patch, sheetcore::sync::MAX_COMPACT_TEXT_BYTES, "超出同步编辑大小",
+        ) else { return Ok(None) };
+        if self.pending_structure.swap(true, Ordering::AcqRel) {
+            return Err("正在等待宿主确认上一项结构操作".into());
+        }
+        let result = host.try_commit_room_tx(
+            self.site, id, CellShiftPhase::Forward, revision, patch, None,
+            Some((digest, Some(json))), Some(observed),
+        );
+        if !matches!(result, Ok(Some(_))) {
+            self.pending_structure.store(false, Ordering::Release);
+            return result.and_then(|_| Err("该协作历史步骤已处理，请核对工作簿".into()));
+        }
+        result
+    }
+
+    pub(crate) fn request_room_tx(
+        &self,
+        id: u64,
+        phase: CellShiftPhase,
+        patch: Arc<RoomTxPatch>,
+    ) -> Result<(), String> {
+        self.check_room_tx_submission(id, &patch)?;
         if let Some(host) = self.shift_host.clone() {
             if self.pending_structure.swap(true, Ordering::AcqRel) {
                 return Err("正在等待宿主确认上一项结构操作".into());

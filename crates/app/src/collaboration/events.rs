@@ -4783,7 +4783,7 @@ impl SheetApp {
 
     /// A change from the room raised the document generation while edits of this member still
     /// wait in the queue. Nothing local was added, so sending the queue still shares everything.
-    pub(super) fn keep_queued_coverage(&mut self, seen_gen: &mut u64) {
+    pub(crate) fn keep_queued_coverage(&mut self, seen_gen: &mut u64) {
         if self.net.as_ref().is_some_and(|n| n.hosting) {
             self.doc.collab.outbox.clear_pending_delegated_coverage();
         }

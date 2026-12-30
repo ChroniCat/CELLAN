@@ -9,6 +9,7 @@ use std::collections::{HashMap, BTreeMap};
 use std::path::Path;
 
 mod carry;
+mod column_formula;
 mod structured;
 pub(crate) use structured::row_selectors;
 #[cfg(test)]
@@ -232,9 +233,7 @@ fn parse_table_with_filter(xml: &str) -> Option<(Table, Option<&str>)> {
             table.columns.push(col_name.as_ref().into());
             table.column_ids.push(column.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(0));
             table.totals_fns.push(column.attribute("totalsRowFunction").unwrap_or("none").into());
-            if let Some(formula) = column.children().find(|n| n.has_tag_name("calculatedColumnFormula"))
-                .and_then(|n| n.text())
-            {
+            if let Some(formula) = column_formula::read(column) {
                 table.calculated_columns.insert(col_name.into_owned(), crate::formula_from_ooxml(formula.trim_start_matches('=')));
             }
         }
@@ -425,10 +424,14 @@ impl Table {
 /// 生成 tableN.xml
 pub fn table_xml(t: &Table, id: u32) -> String {
     let formula_names = crate::formula_names_for_tables(std::iter::once(t));
-    table_xml_with_tables(t, id, &formula_names)
+    render_table_xml(t, id, &formula_names, true)
 }
 
 pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::FormulaNames) -> String {
+    render_table_xml(t, id, formula_names, false)
+}
+
+fn render_table_xml(t: &Table, id: u32, formula_names: &crate::FormulaNames, standalone: bool) -> String {
     let mut cols = String::new();
     let ids = t.stable_column_ids();
     for (i, name) in t.columns.iter().enumerate() {
@@ -456,10 +459,9 @@ pub(crate) fn table_xml_with_tables(t: &Table, id: u32, formula_names: &crate::F
         }
         if let Some(formula) = t.calculated_columns.get(name) {
             cols.truncate(cols.len() - 2); // Replace the empty-element terminator with the column body.
-            cols.push_str("><calculatedColumnFormula>");
-            let prefixed = crate::add_fn_prefixes_with_names(formula.trim_start_matches('='), formula_names);
-            cols.push_str(&crate::xml_text::text(&prefixed));
-            cols.push_str("</calculatedColumnFormula></tableColumn>");
+            cols.push('>');
+            column_formula::write(&mut cols, formula, formula_names, standalone);
+            cols.push_str("</tableColumn>");
         }
     }
     let count = t.columns.len();

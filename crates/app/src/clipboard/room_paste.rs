@@ -274,6 +274,17 @@ impl SheetApp {
         patch: Arc<RoomTxPatch>,
         badge: Option<LastPasteState>,
     ) -> bool {
+        self.queue_room_paste_inner(id, phase, patch, badge, None)
+    }
+
+    fn queue_room_paste_inner(
+        &mut self,
+        id: u64,
+        phase: CellShiftPhase,
+        patch: Arc<RoomTxPatch>,
+        badge: Option<LastPasteState>,
+        local_step: Option<LocalStep>,
+    ) -> bool {
         let Some(net) = self.net.as_ref() else {
             return false;
         };
@@ -312,6 +323,7 @@ impl SheetApp {
         }
         let coord = self.current_outbox_coord();
         let offline = self.doc.collab.room_lost || !net.is_live();
+        let mut receipt = None;
         let state = if offline || !self.doc.collab.shift_intro.conditional_queue.is_empty() {
             self.status = "编辑已排队，连接恢复后将由主持人核对并提交".into();
             State::Waiting
@@ -320,11 +332,35 @@ impl SheetApp {
                 return false;
             }
             let Some(net) = &self.net else { return false; };
-            if let Err(reason) = net.request_room_tx(id, phase, patch.clone()) {
-                self.status = reason;
-                return false;
+            // A local history step normally takes effect before the command returns. For
+            // small edits the host can validate its own workbook without a trip through
+            // the UI event queue. Never overtake another write or wait for a remote peer.
+            if local_step.is_some() && net.hosting && !self.doc.collab.in_snapshot
+                && matches!(&*patch, RoomTxPatch::ConditionalPaste(p)
+                    if p.cells.len() <= crate::collab_outbox::COLLAB_OUTBOX_FRAME_BUDGET
+                        && p.image_assets().next().is_none())
+                && let Some(cursor) = net.current_watermark_cursor()
+            {
+                let site = net.site;
+                let checked = match self.validate_room_tx_request(site, phase, patch.clone()) {
+                    Ok(checked) => checked,
+                    Err(reason) => { self.status = reason; return false; }
+                };
+                let Some(net) = &self.net else { return false; };
+                match net.commit_host_rich_replay(id, checked.clone(), cursor) {
+                    Ok(Some((seq, first_ts))) => receipt = Some((site, checked, seq, first_ts)),
+                    Ok(None) => {}
+                    Err(reason) => { self.status = reason; return false; }
+                }
             }
-            self.status = "正在等待主持人确认编辑".into();
+            if receipt.is_none() {
+                let Some(net) = &self.net else { return false; };
+                if let Err(reason) = net.request_room_tx(id, phase, patch.clone()) {
+                    self.status = reason;
+                    return false;
+                }
+                self.status = "正在等待主持人确认编辑".into();
+            }
             State::Submitted
         };
         self.doc.collab.shift_intro.conditional_queue.push_back(QueuedPaste {
@@ -341,10 +377,19 @@ impl SheetApp {
             race_retries: 0,
             badge,
             local_image_redo: None,
-            local_step: None,
+            local_step,
             ai_undo: None,
             abandoned: false,
         });
+        if let Some((site, checked, seq, first_ts)) = receipt {
+            let pre_clock = self.doc.collab.peer.as_ref().map_or(0, |p| p.clock);
+            let old_seq = self.doc.collab.shift_intro.applied_seq;
+            let mut seen_gen = self.doc_gen;
+            if !self.commit_room_tx(site, id, phase, checked, seq, old_seq, pre_clock, first_ts) {
+                return false;
+            }
+            self.keep_queued_coverage(&mut seen_gen);
+        }
         true
     }
     /// Identify the synchronous submission made by a single UI operation.
@@ -439,18 +484,14 @@ impl SheetApp {
             self.status = "无法创建协作编辑，请重试".into();
             return false;
         };
-        if !self.queue_room_paste(id, CellShiftPhase::Forward, patch, None) {
-            return false;
-        }
         let label = if redo { self.undo.redo_label() } else { self.undo.undo_label() }.unwrap_or_default();
         let mut status = format!("{}：{label}", if redo { "重做" } else { "撤销" });
         if skipped > 0 {
             status.push_str(&format!("（{skipped} 格已被其他用户修改，已跳过）"));
         }
-        if let Some(q) = self.doc.collab.shift_intro.conditional_queue.back_mut() {
-            q.local_step = Some(LocalStep { entry, redo, status });
-        }
-        true
+        self.queue_room_paste_inner(
+            id, CellShiftPhase::Forward, patch, None, Some(LocalStep { entry, redo, status }),
+        )
     }
 
     fn queued_step(&self, id: u64) -> Option<&LocalStep> {
