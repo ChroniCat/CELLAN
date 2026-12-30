@@ -69,6 +69,20 @@ struct PrecomputedSortCol {
 }
 
 impl PrecomputedSortCol {
+    fn fits(len: usize, keys: usize) -> bool {
+        if len < 16 {
+            return false;
+        }
+        // Bound the optional fixed-size acceleration tables. Variable text
+        // bytes have native-width offsets and are independent of this count.
+        let limit = crate::capacity::REPORT_LAYOUT_BYTES;
+        #[cfg(test)]
+        let limit = crate::capacity::expansion_cost::limit("sort.tables", limit);
+        crate::capacity::checked_total(size_of::<Self>(), len, size_of::<FastSortElem>(), limit)
+            .and_then(|bytes| crate::capacity::checked_total(0, keys, bytes, limit))
+            .is_some()
+    }
+
     fn build<'a>(len: usize, desc: bool, mut at: impl FnMut(usize) -> &'a FValue) -> Self {
         #[cfg(test)]
         crate::capacity::expansion_cost::add("sort.elements", len);
@@ -513,7 +527,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
             }
             if by_col {
                 let mut order: Vec<usize> = (0..cols).collect();
-                if cols >= 16 {
+                if PrecomputedSortCol::fits(cols, keys.len()) {
                     let pre: Vec<PrecomputedSortCol> = keys
                         .iter()
                         .map(|&(idx, desc)| {
@@ -549,7 +563,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 Ok(arr(Array::new(rows, cols, out)))
             } else {
                 let mut order: Vec<usize> = (0..rows).collect();
-                if rows >= 16 {
+                if PrecomputedSortCol::fits(rows, keys.len()) {
                     let pre: Vec<PrecomputedSortCol> = keys
                         .iter()
                         .map(|&(idx, desc)| {
@@ -643,7 +657,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 i += 2;
             }
             let mut order: Vec<usize> = (0..expected_len).collect();
-            if expected_len >= 16 {
+            if PrecomputedSortCol::fits(expected_len, keys.len()) {
                 let pre: Vec<PrecomputedSortCol> = keys
                     .iter()
                     .map(|&(by, desc)| {

@@ -42,6 +42,9 @@ fn m5p2b_48_alternating_visible_rows_do_not_rescan_all_style_pairs() {
             }
             let checks = work.get("style.neighbors");
             eprintln!("#48 n={n} width={width} step={step} checks={checks}");
+            if width == 65 && step == 2 {
+                assert_eq!(checks, 0);
+            }
             assert!(
                 checks <= 2 * (n * n) as usize,
                 "width={width}, step={step}, n={n}, candidates={checks}"
@@ -591,4 +594,65 @@ fn m5p2b_1348_visible_dedup_preserves_hidden_notes_styles_and_shifted_formulas()
     assert!(!s.notes.contains_key(&CellRef::new(3, 503)));
     assert_eq!(s.style_of(3, 501), 0);
     assert_eq!(s.value(2, 0), Value::Number(1.));
+}
+
+#[test]
+fn m5p2b_48_journal_out_of_order_splits_and_bridge_restore_exact_coverage() {
+    let mut journal = crate::model::CellJournal::default();
+    for row in [50, 0, 2, 1, 4, 3, 5] {
+        journal.insert_rect(row, 0, row, 64);
+    }
+    assert_eq!(journal.len(), 7 * 65);
+    assert_eq!(journal.rects().len(), 2);
+    let point = CellRef::new(1, 21);
+    let original = journal.clone();
+    assert!(journal.remove(&point));
+    assert!(!journal.contains(&point));
+    journal.insert_rect(0, 0, 5, 64);
+    assert_eq!(journal, original);
+    journal.insert_rect(0, 65, 5, 129);
+    journal.insert_rect(0, 0, 5, 129);
+    assert_eq!(journal.len(), 6 * 130 + 65);
+    assert!(journal.contains(&CellRef::new(5, 129)));
+    assert!(!journal.contains(&CellRef::new(6, 129)));
+}
+
+#[test]
+fn m5p2b_396_bulk_replay_rejects_a_partial_overlap_and_keeps_other_anchors() {
+    use crate::cell_shift_patch::ConditionalPastePatch;
+    let mut old = Workbook::new_blank();
+    for i in 0..512 {
+        let r = i * 2;
+        old.sheet_mut(0)
+            .arrays
+            .push((CellRef::new(r, 0), (r, 0, r + 1, 0)));
+    }
+    let (unchanged, work) = observe(None, || {
+        ConditionalPastePatch::between(&old, &old, 0, false, false)
+    });
+    assert!(unchanged.is_none_or(|p| p.is_empty()));
+    assert_eq!(work.get("array.difference"), 0);
+    let mut next = old.clone();
+    next.sheet_mut(0).arrays.clear();
+    let patch = ConditionalPastePatch::between(&old, &next, 0, false, false).unwrap();
+    assert!(patch.wire_valid());
+    let mut peer = old.clone();
+    let extra = (CellRef::new(10, 1), (10, 1, 14, 1));
+    peer.sheet_mut(0).arrays.push(extra);
+    assert!(patch.apply(&mut peer, true));
+    assert_eq!(peer.sheet(0).arrays.as_slice(), &[extra]);
+    let mut conflict = peer.clone();
+    conflict
+        .sheet_mut(0)
+        .arrays
+        .push((CellRef::new(255, 0), (255, 0, 256, 2)));
+    let before = conflict.sheet(0).arrays.clone();
+    assert!(!patch.matches(&conflict, false));
+    assert!(!patch.apply(&mut conflict, false));
+    assert_eq!(conflict.sheet(0).arrays, before);
+    assert!(patch.apply(&mut peer, false));
+    assert_eq!(peer.sheet(0).arrays.len(), 513);
+    assert!(peer.sheet(0).arrays.contains(&extra));
+    assert!(patch.apply(&mut peer, true));
+    assert_eq!(peer.sheet(0).arrays.as_slice(), &[extra]);
 }

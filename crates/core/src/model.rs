@@ -919,6 +919,8 @@ fn coalesce_journal_rects(rects: &mut Vec<(u32, u32, u32, u32)>) {
 pub struct CellJournal {
     pages: std::sync::Arc<HashMap<(u32, u32), [u64; 4]>>,
     rects: std::sync::Arc<Vec<(u32, u32, u32, u32)>>,
+    // Conservative upper bound. Removing or splitting rectangles can only lower it.
+    rect_bottom: u32,
     len: usize,
 }
 
@@ -1104,6 +1106,16 @@ impl CellJournal {
         let pages_needed =
             (u64::from(last_p) - u64::from(first_p) + 1) * (u64::from(c2) - u64::from(c1) + 1);
         if pages_needed > JOURNAL_COMPACT_RECT_PAGES {
+            // A visible-only fill appends row bands in ascending order. Beyond
+            // a gap neither subtraction nor neighbour lookup can find a match.
+            let separated = r1 > self.rect_bottom.saturating_add(1);
+            self.rect_bottom = self.rect_bottom.max(r2);
+            if separated && self.pages.is_empty() {
+                let piece = (r1, c1, r2, c2);
+                self.len += journal_rect_area(piece);
+                std::sync::Arc::make_mut(&mut self.rects).push(piece);
+                return;
+            }
             let pieces = if self.rects.is_empty() {
                 vec![(r1, c1, r2, c2)]
             } else {
@@ -1208,6 +1220,7 @@ impl CellJournal {
         } else if !self.rects.is_empty() {
             self.rects = Default::default();
         }
+        self.rect_bottom = 0;
         self.len = 0;
     }
 

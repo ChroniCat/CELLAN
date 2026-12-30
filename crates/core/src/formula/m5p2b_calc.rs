@@ -280,3 +280,34 @@ fn m5p2b_81_criteria_reuse_preserves_blanks_text_errors_and_scalar_order() {
         }
     }
 }
+
+#[test]
+fn m5p2b_117_repeated_columns_keep_first_direction_with_and_without_precomputed_keys() {
+    let mut w = Workbook::new_blank();
+    for r in 0..16 {
+        if r % 5 != 0 {
+            let v = match r % 4 {
+                0 => Value::text("乙"),
+                1 => Value::text("甲"),
+                2 => Value::Error(ErrKind::Na),
+                _ => Value::Bool(true),
+            };
+            put(&mut w, r, 0, v);
+        }
+        put(&mut w, r, 1, Value::Number(r as f64));
+    }
+    for rows in [15usize, 16] {
+        let expected = eval_formula(&w, 0, &format!("=SORT(A1:B{rows},{{1;2}},{{1;-1}})"));
+        let formula = format!("=SORT(A1:B{rows},{{1;1;2}},{{1;-1;-1}})");
+        let (normal, metrics) = observe(None, || eval_formula(&w, 0, &formula));
+        let (limited, work) = observe(Some(("sort.tables", 1)), || eval_formula(&w, 0, &formula));
+        assert!(matches!(expected, FValue::Array(_)));
+        assert_eq!(normal, expected);
+        assert_eq!(limited, expected);
+        assert_eq!(
+            metrics.get("sort.elements"),
+            if rows == 15 { 0 } else { 2 * rows }
+        );
+        assert_eq!(work.get("sort.elements"), 0);
+    }
+}
