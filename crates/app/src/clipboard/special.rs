@@ -12,7 +12,7 @@ impl SheetApp {
     /// Captured comments are sorted by compact row and column; the copied
     /// axes are monotonically increasing, including filtered and multi-area copies.
     fn special_comment_pair(
-        &self, source: usize, sr: u32, sc: u32,
+        &self, source: Option<usize>, sr: u32, sc: u32,
     ) -> (Option<&sheetcore::notes::Note>, Option<&sheetcore::notes::ThreadedComment>) {
         fn lookup<'a, T>(
             items: &'a [(u32, u32, T)], clip: &super::Clip, key: (u32, u32),
@@ -30,9 +30,35 @@ impl SheetApp {
                 lookup(&self.clipboard.clip_threads, clip, (sr, sc)),
             );
         }
-        let sh = self.wb.sheet(source);
+        let Some(sh) = source.and_then(|si| self.wb.sheets.get(si)) else {
+            return (None, None);
+        };
         let key = sheetcore::CellRef::new(sr, sc);
         (sh.notes.get(&key), sh.threads.get(&key))
+    }
+
+    // Cross-workbook eager cell pastes need external formats to avoid leaking
+    // raw style IDs. Comment-only transfers use the captured metadata alone.
+    fn eager_comment_snapshot(&self) -> bool {
+        TransferOpKind::from_paste_special_kind(self.dialogs.cell_sheet.ps_kind)
+            == Some(TransferOpKind::PasteComments)
+            && self.eager_paste_needs_external_data()
+            && self.clipboard.clip.as_ref().is_some_and(|c| !c.cut)
+            && self.clipboard.clip_metadata_captured
+            && self.clipboard.clip_stamp.is_some()
+    }
+
+    fn current_comment_snapshot(&self, text: Option<&str>) -> bool {
+        if !self.eager_comment_snapshot() {
+            return false;
+        }
+        let seq = super::current_os_clipboard_seq();
+        !self.clipboard_seq_changed_now(seq)
+            && match text {
+                Some(text) => self.clipboard.clip_stamp.as_ref()
+                    .is_some_and(|stamp| super::copied_text_matches(stamp, text)),
+                None => self.clipboard.clip_seq.is_some_and(|saved| Some(saved) == seq),
+            }
     }
 
     /// 选择性粘贴对话框
@@ -64,6 +90,7 @@ impl SheetApp {
         }
         let seq_now = super::current_os_clipboard_seq();
         let unchanged = self.deferred_clip_current() == Some(true)
+            || self.current_comment_snapshot(None)
             || (!self.eager_paste_needs_external_data()
                 && self.clipboard.clip.is_some()
                 && self.clipboard.clip_stamp.is_some()
@@ -86,7 +113,7 @@ impl SheetApp {
         // internal clip as current. Verify bounded OS clipboard text first before falling back.
         let needs_stamp_verify = self.clipboard.clip.is_some()
             && self.deferred_clip_current().is_none()
-            && !self.eager_paste_needs_external_data()
+            && (!self.eager_paste_needs_external_data() || self.eager_comment_snapshot())
             && !self.clipboard_seq_changed_now(seq_now);
         if !needs_stamp_verify {
             self.paste_special_apply_impl(ctx, None, None, true);
@@ -101,7 +128,12 @@ impl SheetApp {
                 None
             }
             Some(office_clipboard::RawTextRead::Utf16(words)) => {
-                if self.internal_clip_matches_utf16(&words) {
+                if self.eager_comment_snapshot()
+                    && self.clipboard.clip_stamp.as_ref()
+                        .is_some_and(|stamp| super::utf16_matches_copied_text(stamp, &words))
+                {
+                    self.clipboard.clip_stamp.clone()
+                } else if self.internal_clip_matches_utf16(&words) {
                     None
                 } else {
                     force_external = true;
@@ -249,7 +281,8 @@ impl SheetApp {
         let use_internal = !force_external
             && pre_parsed_tsv.is_none()
             && ext_rich.is_none()
-            && self.paste_matrix_for(ext_text.as_deref(), true).is_some();
+            && (self.paste_matrix_for(ext_text.as_deref(), true).is_some()
+                || self.current_comment_snapshot(ext_text.as_deref()));
         if use_internal && !self.refresh_cut_sheet() { return; }
         let internal = self.clipboard.clip.as_ref().filter(|_| use_internal);
         let Some(op) = op else {
@@ -848,7 +881,7 @@ impl SheetApp {
                 (Vec::new(), Vec::new())
             };
             let (comments_only_notes, comments_only_threads) = if comments_only
-                && let (Some(co), Some(si)) = (&coords, src_sheet_idx)
+                && let Some(co) = &coords
             {
                 let mut notes = Vec::with_capacity(co.len());
                 let mut threads = Vec::with_capacity(co.len());
@@ -856,7 +889,7 @@ impl SheetApp {
                     let mut row_notes = Vec::with_capacity(row.len());
                     let mut row_threads = Vec::with_capacity(row.len());
                     for &(sr, sc) in row {
-                        let (note, thread) = self.special_comment_pair(si, sr, sc);
+                        let (note, thread) = self.special_comment_pair(src_sheet_idx, sr, sc);
                         row_notes.push(note.cloned());
                         row_threads.push(thread.cloned());
                     }
@@ -1233,7 +1266,9 @@ impl SheetApp {
         let mut merged_comment_inputs = false;
         let mut carry_all_hits_redirected_thread = false;
         if comments_only {
-            if let (Some(co), Some(source)) = (&coords, src_sheet_idx) {
+            // A copied source may be in another tab or already closed. Its
+            // physical source coordinates still index the immutable snapshot.
+            if let Some(co) = &coords {
                 let mut projected = super::multi_paste::CommentTargets::default();
                 let sh = self.wb.sheet(si_cur);
                 for (i, row) in matrix.iter().enumerate() {
@@ -1245,7 +1280,7 @@ impl SheetApp {
                         let Some(&(sr, sc)) = co.get(i).and_then(|cols| cols.get(j)) else {
                             continue;
                         };
-                        let (note, thread) = self.special_comment_pair(source, sr, sc);
+                        let (note, thread) = self.special_comment_pair(src_sheet_idx, sr, sc);
                         if note.is_none() && thread.is_none() {
                             continue;
                         }

@@ -1275,7 +1275,15 @@ pub(crate) fn show_note_dialog(
     if copy_now {
         let copy_txt = ui_ctx
             .thread_snap
-            .map(|tc| tc.summary_text())
+            .map(|tc| {
+                let mut draft = tc.clone();
+                if let Some(root) = draft.entries.first_mut() {
+                    root.text.clone_from(ui_ctx.text);
+                    draft.summary_text()
+                } else {
+                    ui_ctx.text.clone()
+                }
+            })
             .unwrap_or_else(|| ui_ctx.text.clone());
         actions.push(NoteDialogAction::CopyToClipboard {
             text: copy_txt,

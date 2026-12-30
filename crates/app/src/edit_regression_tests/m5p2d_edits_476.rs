@@ -37,5 +37,22 @@ fn m5p2d_476_sort_allows_adjacent_formula_and_guards_real_spills() {
         assert!(sheetcore::sort_filter::validate_sort_region(sh, neighbor).is_ok());
         assert!(sheetcore::sort_filter::validate_sort_region(sh, (r, c, r, c)).is_err());
         assert!(sheetcore::sort_filter::validate_sort_region(sh, (1, 1, 1, 1)).is_err());
+
+        let sh = a.wb.sheet_mut(0);
+        if transposed {
+            sheetcore::sort_filter::sort_range_by_row(sh, 0, 1, 0, 3, 0, true).unwrap();
+        } else {
+            sheetcore::sort_filter::sort_range(sh, 1, 0, 3, 0, 0, true).unwrap();
+        }
+        sheetcore::formula::recalc_all(&mut a.wb);
+        for i in 1..=3 {
+            let (r, c) = if transposed { (0, i) } else { (i, 0) };
+            assert_eq!(a.wb.sheet(0).value(r, c), Value::Number(i as f64));
+            assert_eq!(
+                a.wb.sheet(0)
+                    .value(r + u32::from(transposed), c + u32::from(!transposed)),
+                Value::Number((i + 1) as f64)
+            );
+        }
     }
 }

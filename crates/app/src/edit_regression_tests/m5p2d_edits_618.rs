@@ -37,6 +37,20 @@ fn m5p2d_618_table_header_input_never_diverges_from_structured_references() {
         let before = a.undo.depth();
         a.sel = (0, 0);
         a.sel_end = a.sel;
+        // The direct-edit rename transaction also rewrites external formulas.
+        // Generic clear/replace operations must not bypass it.
+        a.sel_end = (1, 0);
+        a.clear_values();
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("Amount"));
+        assert_eq!(a.wb.sheet(0).value(1, 0), Value::Number(11.));
+        assert_eq!(a.undo.depth(), before);
+        a.sel_end = a.sel;
+        assert!(
+            a.execute_single_replace_tx(0, 0, 0, text("Net"), None)
+                .is_err()
+        );
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::text("Amount"));
+        assert_eq!(a.undo.depth(), before);
         a.begin_edit(Some(label.into()));
         let ok = a.commit_edit(None);
         assert_eq!(ok, expected.is_some(), "{label} {}", a.status);
@@ -55,6 +69,9 @@ fn m5p2d_618_table_header_input_never_diverges_from_structured_references() {
         }
         let p = env.path(&format!("head-{i}.xlsx"));
         sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+        if i == 1 {
+            env.retain_xlsx("edits-618-header", &p);
+        }
         check(&sheetcore::xlsx::load(&p).unwrap());
         a.do_undo(false);
         assert_eq!(a.wb.sheet(0).tables[0].columns[0], "Amount");

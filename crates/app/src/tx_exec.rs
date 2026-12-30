@@ -5370,6 +5370,12 @@ impl SheetApp {
         new_cell: sheetcore::Cell,
         new_style: Option<u16>,
     ) -> Result<bool, TxError> {
+        if self.wb.sheets.get(sheet).is_some_and(|sh|
+            crate::table_growth::includes_header(sh, (r, c, r, c)) && sh.authored_input(r, c).as_deref() != Some(&new_cell))
+        {
+            self.status = crate::table_growth::header_edit_notice();
+            return Err(TxError::WriteBlocked);
+        }
         if new_cell.formula.is_some()
             && self.wb.sheets.get(sheet).is_some_and(|sh| {
                 sh.arrays.iter().any(|&(_, rect)| rect == (r, c, r, c))
@@ -5539,6 +5545,16 @@ impl SheetApp {
                 drop_on_err(large, before, sheets, history);
                 return Err(TxError::InvalidSheet);
             };
+            if !live_sh.tables.is_empty()
+                && keys.iter().any(|&(r, c)| {
+                    crate::table_growth::includes_header(live_sh, (r, c, r, c))
+                        && live_sh.authored_input(r, c) != staged.authored_input(r, c)
+                })
+            {
+                self.status = crate::table_growth::header_edit_notice();
+                drop_on_err(large, before, sheets, history);
+                return Err(TxError::WriteBlocked);
+            }
             guards.push(CommitGuard::for_live_sheet(self.doc_uid, si, live_sh));
             if keys.is_empty() {
                 continue;

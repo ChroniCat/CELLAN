@@ -40,13 +40,27 @@ fn m5p2d_570_paste_special_comments_preserves_copy_snapshot_across_books() {
         a.sel = (0, 2);
         a.sel_end = a.sel;
         if multiple {
-            a.doc.view.extra_sel = vec![(0, 4, 0, 4)];
+            a.sel_end = (n - 1, 2);
+            a.doc.view.extra_sel = vec![(0, 4, n - 1, 4)];
             a.doc.view.bump_extra_sel_rev();
         }
         let depth = a.undo.depth().0;
         a.dialogs.cell_sheet.ps_kind = 8;
+        if cross && n == 1 {
+            a.paste_special_apply_text(&ctx, Some("different clipboard".into()));
+            assert_eq!(a.undo.depth().0, depth);
+            assert_eq!(
+                a.wb.sheet(0).notes[&sheetcore::CellRef::new(0, 2)].text,
+                "prior"
+            );
+        }
         a.paste_special_apply_text(&ctx, stamp);
-        assert_eq!(a.undo.depth().0, depth + 1, "{}", a.status);
+        assert_eq!(
+            a.undo.depth().0,
+            depth + 1,
+            "cross={cross}, multi={multiple}, n={n}, {}",
+            a.status
+        );
         let check = |wb: &Workbook| {
             for c in [2, 4] {
                 if c == 4 && !multiple {

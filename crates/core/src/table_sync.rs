@@ -178,6 +178,16 @@ fn workbook_has_table_name(wb: &Workbook, name: &str, ignore: Option<(usize, &st
     })
 }
 
+/// 自动扩表和显式调整大小使用相同的区域冲突检查。
+pub fn permits_automatic_growth(
+    wb: &Workbook,
+    sheet: usize,
+    table: &str,
+    rect: (u32, u32, u32, u32),
+) -> bool {
+    check_rect_conflicts(wb, sheet, rect, Some(table), false).is_ok()
+}
+
 fn check_rect_conflicts(
     wb: &Workbook,
     sheet: usize,

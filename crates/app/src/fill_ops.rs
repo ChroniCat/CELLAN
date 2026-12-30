@@ -3169,6 +3169,19 @@ pub(crate) fn clear_rects(host: &mut impl FillOpHost, part: ClearPart) {
         *host.ctx_mut().status = "选区内没有可见单元格（筛选隐藏行已保留）".into();
         return;
     }
+    if policy.writes_cells() {
+        let ctx = host.ctx_mut();
+        if targets.iter().any(|(si, rects)| {
+            let sh = ctx.wb.sheet(*si);
+            !sh.tables.is_empty()
+                && rects
+                    .iter()
+                    .any(|&rect| crate::table_growth::includes_header(sh, rect))
+        }) {
+            *ctx.status = crate::table_growth::header_edit_notice();
+            return;
+        }
+    }
     // 数据透视表保护：全选单张原生透视表按 Delete/清除内容或全部时整体删除（可撤销）；
     // 禁止局部清除透视表单元格破坏报表结构。
     let cur_rect_idx = ClearRectIndex::new(&rects);
