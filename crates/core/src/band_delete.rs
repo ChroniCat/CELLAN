@@ -336,6 +336,19 @@ fn preflight_band(wb: &Workbook, sheet_idx: usize, map: &BandMap) -> Result<(), 
     if splits_report || moves_external {
         return Err(CellShiftConflict::Pivot);
     }
+// Whole-column and auto-expanding sources deliberately keep their addresses.
+// A fixed source must retain at least one of the records it identified.
+if !restoring && wb.pivots.iter().any(|p| {
+    if !is_pivot_source(p, sheet) || p.options.auto_expand_source { return false; }
+    let source = norm_rect(p.spec.source);
+    let deleting_report = p.target_sheet == sheet_idx && map.covers_cols(norm_rect(p.rect))
+        && map.map_rect(norm_rect(p.rect)).is_none();
+    !deleting_report && map.covers_cols(source)
+        && (source.0, source.2) != (0, crate::sync::MAX_ROWS - 1)
+        && map.map_rect(source).is_none()
+}) {
+    return Err(CellShiftConflict::PivotSourceRemoved);
+}
 
     // 只删部分列时标题行必须留在原处，否则筛选按钮会与列标题错位。
     let breaks_filter = sheet.filters().any(|f| {
@@ -398,10 +411,7 @@ pub fn preflight(
     if wb.sheets.get(sheet_idx).is_none() || bands.is_empty() || !disjoint || !bands.iter().all(in_grid) {
         return Err(CellShiftConflict::InvalidTarget);
     }
-    for map in bands.iter().filter_map(|b| BandMap::new(b, true)) {
-        preflight_band(wb, sheet_idx, &map)?;
-    }
-    Ok(())
+    preflight_maps(wb, sheet_idx, bands, true)
 }
 
 /// 校验能否把删掉的行插回原位。删除之后新增的对象若会被切开，或末尾放不下，就不能撤销。
@@ -410,14 +420,46 @@ pub(crate) fn preflight_restore(
     sheet_idx: usize,
     bands: &[BandRowIntervals],
 ) -> Result<(), CellShiftConflict> {
-    let sheet = wb.sheets.get(sheet_idx).ok_or(CellShiftConflict::InvalidTarget)?;
-    for band in bands {
-        let Some(map) = BandMap::new(band, false) else { continue };
-        let removed: u32 = band.rows.iter().map(|&(lo, hi)| hi - lo + 1).sum();
-        if crate::cells::restore_band_overflows(sheet, map.ray(), removed, &band.rows) {
-            return Err(CellShiftConflict::Overflow);
+    wb.sheets.get(sheet_idx).ok_or(CellShiftConflict::InvalidTarget)?;
+    preflight_maps(wb, sheet_idx, bands, false)
+}
+
+fn preflight_maps(
+    wb: &Workbook,
+    sheet_idx: usize,
+    bands: &[BandRowIntervals],
+    forward: bool,
+) -> Result<(), CellShiftConflict> {
+    let sheet = &wb.sheets[sheet_idx];
+    let has_rules = !sheet.cf.blocks.is_empty() || !sheet.dv.is_empty();
+    // Successive disjoint bands may still read one another's shifted cells.
+    let mut staged = (has_rules && bands.len() > 1).then(|| {
+        let mut preview = Sheet::new(&sheet.name);
+        preview.cf.blocks.clone_from(&sheet.cf.blocks);
+        preview.dv.clone_from(&sheet.dv);
+        preview
+    });
+    for (i, band) in bands.iter().enumerate() {
+        let Some(map) = BandMap::new(band, forward) else { continue };
+        if !forward {
+            let removed: u32 = band.rows.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+            if crate::cells::restore_band_overflows(sheet, map.ray(), removed, &band.rows) {
+                return Err(CellShiftConflict::Overflow);
+            }
         }
         preflight_band(wb, sheet_idx, &map)?;
+        if !has_rules { continue; }
+        let rules = crate::band_rules::BandMove {
+            axis: Axis::Row,
+            band: map.cols,
+            cuts: map.cuts(),
+            map: &|row| map.map_row(row),
+            rewrite: &|text| map.rewrite_formula(text, &sheet.name, &sheet.name, false).unwrap_or_else(|| text.into()),
+        };
+        rules.preflight(staged.as_ref().unwrap_or(sheet))?;
+        if let Some(preview) = &mut staged && i + 1 < bands.len() {
+            rules.apply(preview);
+        }
     }
     Ok(())
 }
@@ -538,13 +580,11 @@ fn rewrite_references(wb: &mut Workbook, sheet_idx: usize, map: &BandMap) {
             }
         }
         for chart in sheet.charts.iter_mut() {
-            let old_cat = (!chart.hidden_categories.is_empty())
-                .then(|| chart.primary_category_ref())
-                .flatten();
+            let old_cat = chart.point_index_ref();
             sheet.charts_dirty |= chart.rewrite_refs_with(&rewrite);
             if old_cat.is_some() {
                 sheet.charts_dirty |=
-                    chart.remap_hidden_categories_with(old_cat.as_ref(), &target, &own, |r, c| {
+                    chart.remap_point_indices_with(old_cat.as_ref(), &target, &own, |r, c| {
                         map.map_coord(r, c)
                     });
             }
@@ -846,5 +886,88 @@ mod tests {
         assert_eq!(wb.sheets[1].hyperlinks[&(0, 0)].location, "#Data!A2:A4");
         assert_eq!(wb.sheets[1].hyperlinks[&(1, 0)].location, "#Data!B4");
         assert!(wb.sheets[1].hyperlinks_dirty);
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_splitrules {
+
+    use super::*;
+
+    #[test]
+    fn m3x406_shifted_rule_slices_follow_the_formula_per_row_across_the_threshold() {
+        use crate::cf::{CfBlock, CfKind, CfRule};
+        use crate::dv::{DataValidation, DvKind};
+        for (many, k) in [(false, 16u32), (false, 17), (false, 18), (true, 125), (true, 129)] {
+            let mut wb = Workbook::new_blank();
+            let sh = wb.sheet_mut(0);
+            let last = if many { 299 } else { 39 };
+            let target = if many { 3 } else { 1 };
+            let formula = if many { "=$A1>0" } else { "=SUM(A1:A20)>0" };
+            let region = (0, 1, last, 1);
+            sh.cf.dxfs.push(Default::default());
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![region],
+                rules: vec![CfRule {
+                    kind: CfKind::Expr { formula: formula.into(), dxf: 0 },
+                    stop: false,
+                    priority: 1,
+                }],
+                pivot: false,
+            });
+            sh.dv.push(DataValidation {
+                ranges: vec![region],
+                kind: DvKind::Custom,
+                f1: formula.into(),
+                ..Default::default()
+            });
+            let positive = if many { 7 } else { 4 + k };
+            for r in 0..=last {
+                sh.set(
+                    r,
+                    0,
+                    crate::Cell {
+                        value: crate::Value::Number(if r == positive { 1.0 } else { 0.0 }),
+                        formula: None,
+                    },
+                );
+                sh.set(
+                    r,
+                    2,
+                    crate::Cell {
+                        value: crate::Value::Empty,
+                        formula: Some(crate::refs::translate(formula, r as i64, 0, "").into()),
+                    },
+                );
+            }
+            let rows = if many { (0..k).map(|i| (2 * i, 2 * i)).collect() } else { vec![(4, 3 + k)] };
+            let bands = vec![BandRowIntervals { cols: (0, 0), rows }];
+            preflight(&wb, 0, &bands).unwrap();
+            apply(&mut wb, 0, &bands);
+            crate::formula::recalc_all(&mut wb);
+            let sh = wb.sheet(0);
+            let block = sh
+                .cf
+                .blocks
+                .iter()
+                .find(|b| b.ranges.iter().any(|a| a.0 <= target && target <= a.2 && a.1 <= 1 && 1 <= a.3))
+                .unwrap();
+            let CfKind::Expr { formula, .. } = &block.rules[0].kind else { panic!() };
+            let cf = crate::refs::translate(
+                formula,
+                target as i64 - block.ranges[0].0 as i64,
+                1 - block.ranges[0].1 as i64,
+                "",
+            );
+            let rule = crate::dv::find(&sh.dv, target, 1).unwrap();
+            let (ar, ac) = crate::dv::range_anchor(rule, target, 1);
+            let dv = crate::refs::translate(&rule.f1, target as i64 - ar as i64, 1 - ac as i64, "");
+
+            let expected = crate::Value::Bool(!many && k == 16);
+            assert_eq!(sh.value(target, 2), expected);
+            let expected = crate::formula::FValue::Bool(!many && k == 16);
+            assert_eq!(crate::formula::eval_formula(&wb, 0, &cf), expected, "CF many={many} k={k} {cf}");
+            assert_eq!(crate::formula::eval_formula(&wb, 0, &dv), expected, "DV many={many} k={k} {dv}");
+        }
     }
 }

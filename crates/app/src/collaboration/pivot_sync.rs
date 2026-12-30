@@ -1013,6 +1013,11 @@ impl SheetApp {
                 return Err("透视表工作表已被修改，已保留工作表及其中的数据".into());
             }
         }
+        if !patch.removed_sheets.is_empty()
+            && sheetcore::sheet_ops::has_outside_consumers(&self.wb, &patch.removed_sheets)
+        {
+            return Err("其他工作表已引用该透视表工作表，已保留工作表及其中的数据".into());
+        }
 
         // Pre-validate sheet removals & insertions on simulated sheet names.
         for &idx in &patch.removed_sheets {

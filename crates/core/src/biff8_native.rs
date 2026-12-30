@@ -2647,7 +2647,7 @@ fn replay_row_ops(
                 bail!("整列操作应先于整行操作写回")
             }
         };
-        crate::structural::apply_structural_wb(&mut expected, sheet_idx, &s_op);
+        crate::structural::replay_with_plain_totals(&mut expected, sheet_idx, &s_op);
 
         // Capture exact pre-batch BIFF8 template row origins for any explicit styles copied onto
         // newly inserted rows (e.g., Table calculated-column `E5` inheriting `E4`'s `XF 64`).

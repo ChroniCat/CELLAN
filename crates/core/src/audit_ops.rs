@@ -6,7 +6,7 @@
 //! - 在查询单格历史时沿提交链反推坐标（[`CellLineage`]），使历史跟着数据走；
 //! - 在单次提交的明细名额内按人公平分配（[`KeptCellSelector`]）。
 
-use crate::audit::{AuditAuthor, AuditCellChange, AuditColdArchive, AuditCommit, AuditSnap, MAX_COMMIT_CELLS};
+use crate::audit::{AuditAuthor, AuditBulkOp, AuditCellChange, AuditColdArchive, AuditCommit, AuditSnap, MAX_COMMIT_CELLS};
 use crate::model::{cell_name, col_label, Workbook};
 use crate::structural::Structural;
 use anyhow::{Context, Result};
@@ -14,6 +14,7 @@ use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::Read;
+use std::sync::Arc;
 
 /// 插删行列在提交中的事件类别（旧版本已写入文件，不可改名）。
 pub const KIND_STRUCTURAL: &str = "结构变更";
@@ -105,11 +106,179 @@ pub fn inverse_structural(op: &Structural) -> Structural {
     }
 }
 
-fn commit_structural_ops(c: &AuditCommit, si: u16) -> impl DoubleEndedIterator<Item = Structural> + '_ {
-    c.bulk_ops
-        .iter()
-        .filter(move |b| b.sheet_idx == si && b.kind == KIND_STRUCTURAL)
-        .filter_map(|b| parse_structural_summary(&b.summary))
+const ROW_BANDS_PREFIX: &str = "rows1;";
+
+/// Many separate rows deleted by one step, or put back by its undo. Written as one record:
+/// one record per band would make the signed log grow with every filtered deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowBands {
+    insert: bool,
+    /// Ascending closed bands, numbered as in the table that still contains the rows.
+    bands: Arc<[(u32, u32)]>,
+    /// Rows in all bands before each band, then the total.
+    before: Arc<[u32]>,
+}
+
+impl RowBands {
+    /// `None` unless the bands are ascending, separate and inside the sheet.
+    fn new(insert: bool, bands: Vec<(u32, u32)>) -> Option<Self> {
+        let mut before = Vec::with_capacity(bands.len() + 1);
+        let (mut total, mut next) = (0u32, 0u32);
+        for &(a, b) in &bands {
+            if a < next || b < a || b >= crate::sync::MAX_ROWS {
+                return None;
+            }
+            before.push(total);
+            total += b - a + 1;
+            next = b + 1;
+        }
+        before.push(total);
+        (!bands.is_empty()).then(|| Self { insert, bands: bands.into(), before: before.into() })
+    }
+
+    fn holds(&self, row: u32) -> bool {
+        let i = self.bands.partition_point(|b| b.1 < row);
+        self.bands.get(i).is_some_and(|b| b.0 <= row)
+    }
+
+    fn without(&self, row: u32) -> Option<u32> {
+        let i = self.bands.partition_point(|b| b.1 < row);
+        (!self.holds(row)).then(|| row - self.before[i])
+    }
+
+    fn with(&self, row: u32) -> u32 {
+        let (mut lo, mut hi) = (0, self.bands.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.bands[mid].0 - self.before[mid] <= row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        row.saturating_add(self.before[lo])
+    }
+
+    fn rows(&self) -> u32 {
+        self.before[self.bands.len()]
+    }
+
+    fn encode(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("{ROW_BANDS_PREFIX}{};", if self.insert { "ins" } else { "del" });
+        for (i, (a, b)) in self.bands.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "," };
+            let _ = if a == b { write!(out, "{sep}{a}") } else { write!(out, "{sep}{a}-{b}") };
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let (kind, list) = text.strip_prefix(ROW_BANDS_PREFIX)?.split_once(';')?;
+        let insert = match kind {
+            "ins" => true,
+            "del" => false,
+            _ => return None,
+        };
+        let bands = list
+            .split(',')
+            .map(|item| {
+                let (a, b) = item.split_once('-').unwrap_or((item, item));
+                Some((a.parse().ok()?, b.parse().ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Self::new(insert, bands)
+    }
+}
+
+/// One recorded insertion or deletion of rows or columns.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxisStep {
+    One(Structural),
+    Rows(RowBands),
+}
+
+impl From<Structural> for AxisStep {
+    fn from(op: Structural) -> Self {
+        Self::One(op)
+    }
+}
+
+impl AxisStep {
+    pub fn delete_rows(bands: Vec<(u32, u32)>) -> Option<Self> {
+        RowBands::new(false, bands).map(Self::Rows)
+    }
+
+    /// Where a cell is after this step; `None` if the step deletes it.
+    pub fn map(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+        match self {
+            Self::One(op) => crate::sync::shift_structural_coord(row, col, op),
+            Self::Rows(b) if b.insert => {
+                Some((b.with(row), col)).filter(|(r, _)| *r < crate::sync::MAX_ROWS)
+            }
+            Self::Rows(b) => b.without(row).map(|r| (r, col)),
+        }
+    }
+
+    /// Where a cell was before this step; `None` if the step inserted it.
+    pub fn unmap(&self, row: u32, col: u32) -> Option<(u32, u32)> {
+        match self {
+            Self::One(op) => invert_structural_coord(row, col, op),
+            Self::Rows(b) if b.insert => b.without(row).map(|r| (r, col)),
+            Self::Rows(b) => Some((b.with(row), col)),
+        }
+    }
+
+    pub fn inverse(&self) -> Self {
+        match self {
+            Self::One(op) => Self::One(inverse_structural(op)),
+            Self::Rows(b) => Self::Rows(RowBands { insert: !b.insert, ..b.clone() }),
+        }
+    }
+
+    /// Whether this step deletes the given cell.
+    pub fn deletes(&self, row: u32, col: u32) -> bool {
+        match self {
+            Self::One(Structural::DeleteRows { .. } | Structural::DeleteCols { .. }) => {
+                self.map(row, col).is_none()
+            }
+            Self::One(_) => false,
+            Self::Rows(b) => !b.insert && b.holds(row),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::One(op) => op.label(),
+            Self::Rows(b) => format!(
+                "{} {} 行（共 {} 段）",
+                if b.insert { "插入" } else { "删除" },
+                b.rows(),
+                b.bands.len()
+            ),
+        }
+    }
+
+    /// Text for the record's `range_digest`; a single step is fully described by its summary.
+    pub(crate) fn digest(&self) -> String {
+        match self {
+            Self::One(_) => String::new(),
+            Self::Rows(b) => b.encode(),
+        }
+    }
+
+    pub fn of_record(b: &AuditBulkOp) -> Option<Self> {
+        if b.kind != KIND_STRUCTURAL {
+            return None;
+        }
+        RowBands::decode(&b.range_digest)
+            .map(Self::Rows)
+            .or_else(|| parse_structural_summary(&b.summary).map(Self::One))
+    }
+}
+
+fn commit_structural_ops(c: &AuditCommit, si: u16) -> impl DoubleEndedIterator<Item = AxisStep> + '_ {
+    c.bulk_ops.iter().filter(move |b| b.sheet_idx == si).filter_map(AxisStep::of_record)
 }
 
 /// 沿提交链由新到旧追踪一个格子。每个提交内的单元格坐标以该提交完成插删行列后为准。
@@ -133,7 +302,7 @@ impl CellLineage {
             .find(|ch| ch.sheet_idx == self.si && ch.row == row && ch.col == col);
         self.pos = commit_structural_ops(c, self.si)
             .rev()
-            .try_fold((row, col), |(r, k), op| invert_structural_coord(r, k, &op));
+            .try_fold((row, col), |(r, k), op| op.unmap(r, k));
         hit
     }
 
@@ -152,7 +321,7 @@ pub fn map_coord_forward<'a>(
     let mut pos = (row, col);
     for c in later_commits {
         for op in commit_structural_ops(c, si) {
-            pos = crate::sync::shift_structural_coord(pos.0, pos.1, &op)?;
+            pos = op.map(pos.0, pos.1)?;
         }
     }
     Some(pos)
@@ -170,8 +339,47 @@ pub struct AlignedBaseline<'a> {
 
 enum AlignStep {
     One(Structural),
-    /// 互不相邻的多段删行，坐标为整批删除前的闭区间。
+    /// 互不相邻的多段删行，坐标为整批删除前的闭区间，由下到上存放。
     DeleteRowBands(Vec<(u32, u32)>),
+}
+
+type Rect = (u32, u32, u32, u32);
+
+/// What one recorded operation removes, in the coordinates its whole step starts from.
+struct Removed<'a> {
+    op: usize,
+    author: &'a AuditAuthor,
+    rects: Vec<Rect>,
+}
+
+impl<'a> Removed<'a> {
+    /// Operations of one person that join into one step share a note; another person gets their own.
+    fn add(parts: &mut Vec<Self>, op: usize, author: &'a AuditAuthor, rects: Vec<Rect>) {
+        match parts.last_mut() {
+            Some(last) if last.author == author => {
+                last.op = op;
+                last.rects.extend(rects);
+            }
+            _ => parts.push(Self { op, author, rects }),
+        }
+    }
+}
+
+/// The part of `op` that `prev`, already joined with it into one step, does not remove itself.
+fn joined_rects(prev: &Structural, op: &Structural) -> Vec<Rect> {
+    let split = |at: u32, n: u32, b: u32, m: u32| {
+        let above = at.saturating_sub(b).min(m);
+        [(b, above), (at.saturating_add(n), m - above)].into_iter().filter(|(_, n)| *n > 0)
+    };
+    match (prev, op) {
+        (Structural::DeleteRows { at, n }, Structural::DeleteRows { at: b, n: m }) => split(*at, *n, *b, *m)
+            .flat_map(|(at, n)| deleted_rects(&Structural::DeleteRows { at, n }))
+            .collect(),
+        (Structural::DeleteCols { at, n }, Structural::DeleteCols { at: b, n: m }) => split(*at, *n, *b, *m)
+            .flat_map(|(at, n)| deleted_rects(&Structural::DeleteCols { at, n }))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn merge_ops(a: &Structural, b: &Structural) -> Option<Structural> {
@@ -195,22 +403,17 @@ fn merge_ops(a: &Structural, b: &Structural) -> Option<Structural> {
     }
 }
 
-fn deleted_rects(step: &AlignStep) -> Vec<(u32, u32, u32, u32)> {
+fn deleted_rects(op: &Structural) -> Vec<Rect> {
     let (max_r, max_c) = (crate::sync::MAX_ROWS - 1, crate::sync::MAX_COLS - 1);
-    match step {
-        AlignStep::One(Structural::DeleteRows { at, n }) => {
-            vec![(*at, 0, at.saturating_add(n - 1).min(max_r), max_c)]
-        }
-        AlignStep::One(Structural::DeleteCols { at, n }) => {
-            vec![(0, *at, max_r, at.saturating_add(n - 1).min(max_c))]
-        }
-        AlignStep::One(_) => Vec::new(),
-        AlignStep::DeleteRowBands(bands) => bands.iter().map(|&(a, b)| (a, 0, b, max_c)).collect(),
+    match op {
+        Structural::DeleteRows { at, n } => vec![(*at, 0, at.saturating_add(n - 1).min(max_r), max_c)],
+        Structural::DeleteCols { at, n } => vec![(0, *at, max_r, at.saturating_add(n - 1).min(max_c))],
+        _ => Vec::new(),
     }
 }
 
 /// 整行整列删除不会留下逐格明细，这里把被删内容的数量与样本写进摘要，免得账面上看不出删了什么。
-fn deleted_note(sheet: &crate::model::Sheet, rects: &[(u32, u32, u32, u32)]) -> String {
+fn deleted_note(sheet: &crate::model::Sheet, rects: &[Rect]) -> String {
     let mut count = 0usize;
     let mut samples: Vec<String> = Vec::new();
     for &rect in rects {
@@ -242,15 +445,18 @@ fn deleted_note(sheet: &crate::model::Sheet, rects: &[(u32, u32, u32, u32)]) -> 
 pub fn align_baseline<'a>(
     baseline: &'a Workbook,
     current: &Workbook,
-    structural_ops: &[(String, AuditAuthor, Structural)],
+    structural_ops: &[(String, AuditAuthor, AxisStep)],
 ) -> AlignedBaseline<'a> {
+    /// Rows put back one band at a time each move the whole table. Past this many the
+    /// comparison falls back to positions, as it does without any record.
+    const MAX_INSERTED_BANDS: usize = 4096;
     let mut notes = vec![String::new(); structural_ops.len()];
     if structural_ops.is_empty() {
         return AlignedBaseline { workbook: Cow::Borrowed(baseline), notes };
     }
-    // (基线表下标, 步骤, 说明写回的操作下标)
-    let mut steps: Vec<(usize, AlignStep, usize)> = Vec::new();
-    for (i, (name, _, op)) in structural_ops.iter().enumerate() {
+    // (基线表下标, 步骤, 各操作删除的内容)
+    let mut steps: Vec<(usize, AlignStep, Vec<Removed>)> = Vec::new();
+    for (i, (name, author, op)) in structural_ops.iter().enumerate() {
         let identity = current.sheets.iter().find(|s| s.name == *name).map(|s| s.identity);
         // 基线里没有的表是本轮新建的，全部内容本就按新增记录，无需对齐。
         let Some(bi) = baseline.sheets.iter().position(|s| match identity {
@@ -259,46 +465,66 @@ pub fn align_baseline<'a>(
         }) else {
             continue;
         };
-        if let Some((last_bi, last, note_at)) = steps.last_mut()
+        let op = match op {
+            AxisStep::One(op) => op,
+            AxisStep::Rows(b) if b.insert => {
+                if b.bands.len() <= MAX_INSERTED_BANDS {
+                    steps.extend(b.bands.iter().map(|&(at, end)| {
+                        (bi, AlignStep::One(Structural::InsertRows { at, n: end - at + 1 }), Vec::new())
+                    }));
+                }
+                continue;
+            }
+            AxisStep::Rows(b) => {
+                let max_c = crate::sync::MAX_COLS - 1;
+                let rects = b.bands.iter().map(|&(lo, hi)| (lo, 0, hi, max_c)).collect();
+                let bands = b.bands.iter().rev().copied().collect();
+                steps.push((bi, AlignStep::DeleteRowBands(bands), vec![Removed { op: i, author, rects }]));
+                continue;
+            }
+        };
+        if let Some((last_bi, last, removed)) = steps.last_mut()
             && *last_bi == bi
         {
             match (&mut *last, op) {
                 (AlignStep::One(prev), _) if merge_ops(prev, op).is_some() => {
+                    Removed::add(removed, i, author, joined_rects(prev, op));
                     *prev = merge_ops(prev, op).unwrap_or_else(|| op.clone());
-                    *note_at = i;
                     continue;
                 }
                 (AlignStep::One(Structural::DeleteRows { at, n }), Structural::DeleteRows { at: b, n: m })
                     if b.saturating_add(*m) < *at =>
                 {
-                    *last = AlignStep::DeleteRowBands(vec![(*b, b + m - 1), (*at, at.saturating_add(*n - 1))]);
-                    *note_at = i;
+                    *last = AlignStep::DeleteRowBands(vec![(*at, at.saturating_add(*n - 1)), (*b, b + m - 1)]);
+                    Removed::add(removed, i, author, deleted_rects(op));
                     continue;
                 }
                 (AlignStep::DeleteRowBands(bands), Structural::DeleteRows { at: b, n: m })
-                    if bands.first().is_some_and(|f| b.saturating_add(*m) < f.0) =>
+                    if bands.last().is_some_and(|f| b.saturating_add(*m) < f.0) =>
                 {
-                    bands.insert(0, (*b, b + m - 1));
-                    *note_at = i;
+                    bands.push((*b, b + m - 1));
+                    Removed::add(removed, i, author, deleted_rects(op));
                     continue;
                 }
                 _ => {}
             }
         }
-        steps.push((bi, AlignStep::One(op.clone()), i));
+        let removed = vec![Removed { op: i, author, rects: deleted_rects(op) }];
+        steps.push((bi, AlignStep::One(op.clone()), removed));
     }
     if steps.is_empty() {
         return AlignedBaseline { workbook: Cow::Borrowed(baseline), notes };
     }
     let mut wb = baseline.clone();
-    for (bi, step, note_at) in &steps {
-        let rects = deleted_rects(step);
-        if !rects.is_empty() {
-            notes[*note_at] = deleted_note(&wb.sheets[*bi], &rects);
+    for (bi, step, removed) in &mut steps {
+        for part in removed.iter_mut().filter(|p| !p.rects.is_empty()) {
+            part.rects.sort_unstable();
+            notes[part.op] = deleted_note(&wb.sheets[*bi], &part.rects);
         }
         match step {
             AlignStep::One(op) => crate::structural::apply_structural_wb(&mut wb, *bi, op),
             AlignStep::DeleteRowBands(bands) => {
+                bands.reverse();
                 crate::structural::delete_row_intervals_wb(&mut wb, *bi, bands)
             }
         }
@@ -313,6 +539,8 @@ pub fn align_baseline<'a>(
 struct AuthorKept {
     author_idx: u16,
     total: u32,
+    /// Changed cells per sheet, in stream order.
+    sheets: Vec<(u16, u32)>,
     /// `(全局流序号, 明细)`，至多 `MAX_COMMIT_CELLS` 条
     cells: Vec<(usize, AuditCellChange)>,
 }
@@ -350,19 +578,29 @@ impl KeptCellSelector {
     }
 
     /// 登记一格，返回是否作为候选保留。保留时调用方随后调用 [`Self::keep`]，否则写入 [`Self::overflow_buf`]。
-    pub fn admit(&mut self, author_idx: u16) -> bool {
+    pub fn admit(&mut self, author_idx: u16, sheet_idx: u16) -> bool {
         self.total += 1;
         if self.authors.get(self.last_author).is_none_or(|a| a.author_idx != author_idx) {
             self.last_author = match self.authors.iter().position(|a| a.author_idx == author_idx) {
                 Some(i) => i,
                 None => {
-                    self.authors.push(AuthorKept { author_idx, total: 0, cells: Vec::new() });
+                    self.authors.push(AuthorKept {
+                        author_idx,
+                        total: 0,
+                        sheets: Vec::new(),
+                        cells: Vec::new(),
+                    });
                     self.authors.len() - 1
                 }
             };
         }
         let a = &mut self.authors[self.last_author];
         a.total += 1;
+        // Cells arrive sheet by sheet, so the current one is last.
+        match a.sheets.last_mut().filter(|(s, _)| *s == sheet_idx) {
+            Some((_, n)) => *n += 1,
+            None => a.sheets.push((sheet_idx, 1)),
+        }
         a.cells.len() < MAX_COMMIT_CELLS
     }
 
@@ -418,12 +656,12 @@ impl KeptCellSelector {
         let mut omitted = Vec::new();
         for (a, quota) in self.authors.iter_mut().zip(quotas) {
             if (quota as u32) < a.total {
-                omitted.push(OmittedCells {
-                    author_idx: a.author_idx,
-                    sheet_idx: a.cells.first().map_or(0, |(_, c)| c.sheet_idx),
-                    total: a.total,
-                    kept: quota as u32,
-                });
+                for &(sheet_idx, total) in &a.sheets {
+                    let kept = a.cells[..quota].iter().filter(|(_, c)| c.sheet_idx == sheet_idx).count() as u32;
+                    if kept < total {
+                        omitted.push(OmittedCells { author_idx: a.author_idx, sheet_idx, total, kept });
+                    }
+                }
             }
             evicted.extend(a.cells.drain(quota..));
             kept.append(&mut a.cells);
@@ -736,7 +974,7 @@ mod tests {
             self.ts += 1000;
             let ops: Vec<_> = ops
                 .iter()
-                .map(|o| (cur.sheets[0].name.clone(), self.me.clone(), o.clone()))
+                .map(|o| (cur.sheets[0].name.clone(), self.me.clone(), o.clone().into()))
                 .collect();
             let c = self
                 .log
@@ -857,6 +1095,36 @@ mod tests {
         assert_eq!(c.bulk_ops.len(), 3);
         assert!(c.bulk_ops[2].summary.contains("删除内容共 6 格：A4=3、A5=4、A11=10 等"), "{}", c.bulk_ops[2].summary);
         assert_eq!(parse_structural_summary(&c.bulk_ops[2].summary), Some(ops[2].clone()));
+    }
+
+    #[test]
+    fn m3x398_row_bands_move_cells_like_their_single_deletions() {
+        let bands = vec![(0, 0), (3, 4), (6, 6), (9, 12)];
+        let step = AxisStep::delete_rows(bands.clone()).unwrap();
+        let back = step.inverse();
+        for row in 0..40 {
+            let one_by_one = bands.iter().rev().try_fold((row, 2), |(r, c), &(a, b)| {
+                crate::sync::shift_structural_coord(r, c, &Structural::DeleteRows { at: a, n: b - a + 1 })
+            });
+            assert_eq!(step.map(row, 2), one_by_one, "row {row}");
+            assert_eq!(step.deletes(row, 2), one_by_one.is_none());
+            assert_eq!(back.unmap(row, 2), one_by_one);
+            assert_eq!(step.unmap(row, 2), back.map(row, 2));
+            assert_eq!(step.map(back.map(row, 2).unwrap().0, 2), Some((row, 2)));
+        }
+        for s in [step, back] {
+            let record = AuditBulkOp {
+                author_idx: 0,
+                sheet_idx: 0,
+                kind: KIND_STRUCTURAL.into(),
+                summary: s.label(),
+                range_digest: s.digest(),
+            };
+            assert_eq!(AxisStep::of_record(&record), Some(s));
+        }
+        for bad in [vec![], vec![(2, 1)], vec![(1, 3), (3, 4)], vec![(0, crate::sync::MAX_ROWS)]] {
+            assert_eq!(AxisStep::delete_rows(bad), None);
+        }
     }
 
     #[test]

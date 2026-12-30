@@ -1133,7 +1133,13 @@ impl PortableNewSheet {
         {
             return false;
         }
-        true
+        self.cells.iter().all(|c| {
+            let at = CellRef::new(c.row, c.col);
+            sh.notes.get(&at) == c.note.as_ref()
+                && sh.threads.get(&at) == c.thread.as_ref()
+                && sh.hyperlinks.get(&(c.row, c.col)) == c.hyperlink.as_ref()
+                && sh.rich.get(&(c.row, c.col)) == c.rich.as_ref()
+        })
     }
 }
 
@@ -1862,6 +1868,7 @@ impl SheetTabPatch {
                 .enumerate()
                 .map(|(i, s)| (Some(i), s.name.clone(), s.hidden, s.very_hidden))
                 .collect();
+            let mut removed = Vec::new();
             for op in self.ops.iter().rev() {
                 match op {
                     SheetTabOp::Insert { index, sheet } => {
@@ -1879,6 +1886,7 @@ impl SheetTabPatch {
                         {
                             return false;
                         }
+                        removed.extend(*live_idx);
                         sim.remove(*index);
                         if !sim.iter().any(|(_, _, h, vh)| !*h && !*vh) {
                             return false;
@@ -1937,7 +1945,21 @@ impl SheetTabPatch {
                     .iter()
                     .zip(&self.base_sheets)
                     .all(|((_, n, ..), exp)| n == exp)
+                && (removed.is_empty() || Self::removal_keeps_later_work(wb, &removed))
         }
+    }
+
+    /// The insertion carried neither reports nor names, so any on these sheets were added later
+    /// and would be lost, as would formulas elsewhere that have come to read the sheets.
+    fn removal_keeps_later_work(wb: &Workbook, removed: &[usize]) -> bool {
+        !wb.pivots.iter().any(|p| removed.contains(&p.target_sheet))
+            && !wb.external_pivots.iter().any(|p| {
+                removed.iter().any(|&i| wb.sheets[i].identity == p.sheet_id)
+            })
+            && !wb.names.iter().any(|(name, scope, _)| {
+                is_shared_defined_name(name) && scope.is_some_and(|i| removed.contains(&i))
+            })
+            && !crate::sheet_ops::has_outside_consumers(wb, removed)
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {
@@ -2494,7 +2516,11 @@ impl From<TxPatch> for RoomTxPatch {
             TxPatch::AxisPermute(p) => Self::AxisPermute(p),
             TxPatch::ConditionalPaste(p) => Self::ConditionalPaste(*p),
             TxPatch::SheetTab(p) => Self::SheetTab(p),
-            TxPatch::CanvasObjects(p) => Self::CanvasObjects(*p),
+            TxPatch::CanvasObjects(mut p) => {
+                // The room's journal must not hold on to what only the local history needs.
+                p.deleted_media = Default::default();
+                Self::CanvasObjects(*p)
+            }
             TxPatch::Table(p) => Self::Table(*p),
             TxPatch::DeleteRowIntervals(p) => Self::DeleteRowIntervals(p),
             TxPatch::AxisStructural(p) => Self::AxisStructural(*p),

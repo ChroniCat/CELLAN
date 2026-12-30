@@ -648,8 +648,11 @@ impl Target<'_> {
                 return Ok(()); // Fixed on the page, such as the box of a note.
             }
             let (c1, c2) = (u16le(a, 2)?, u16le(a, 10)?);
-            let (n1, mut n2) = (self.shift.map_point(c1), self.shift.map_point(c2));
-            if mode == 1 {
+            let n1 = self.shift.map_point(c1);
+            // The far edge is half-open: ending on the border of the new column does not stretch.
+            let inside = u16::from(u16le(a, 12)? == 0 && c2 > c1);
+            let mut n2 = self.shift.map_point(c2 - inside) + inside;
+            if mode != 0 {
                 n2 = (n1 + c2.saturating_sub(c1)).min(LAST as u16);
             }
             n2 = n2.max(n1);
@@ -1221,5 +1224,78 @@ mod h18_tests {
         assert_eq!(decoded.blocks[0].ranges.len(), 1030);
         assert_eq!(decoded.blocks[0].ranges[0], (0, 2, 0, 2));
         assert_eq!(decoded.blocks[0].ranges[1029], (1029, 2, 1029, 2));
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_escher {
+    use super::*;
+
+    fn moved(mode: u16, axis_row: bool, at: u32, last: u16, off: u16) -> (u16, u16, u16) {
+        let globals = GlobalsContext {
+            bound_sheets: vec![],
+            ws_to_bof: vec![],
+            ws_to_stream: vec![],
+            bof_sheet_names: vec![],
+            supbooks: vec![],
+            extern_sheets: vec![],
+            names: vec![],
+            self_supbook_idx: None,
+        };
+        // Escher OfficeArtClientAnchorSheet fragment. B3 to the top left corner of E7.
+        let mut bytes = vec![0u8; 26];
+        write_u16le(&mut bytes, 2, 0xf010);
+        bytes[4..8].copy_from_slice(&18u32.to_le_bytes());
+        let start = if axis_row { 6 } else { 2 };
+        let a = &mut bytes[8..];
+        for (pos, x) in [(0, mode), (2, 1), (6, 2), (10, 4), (14, 6), (start + 8, last), (start + 10, off)]
+        {
+            write_u16le(a, pos, x);
+        }
+        let mut items = [TopItem::Record { id: MSODRAWING, body: bytes }];
+        if axis_row {
+            patch_sheet_msodrawings_seq(
+                &mut items,
+                &[RowShift { at, count: 1, delete: false, pin_bottom_on_delete: false }],
+            )
+            .unwrap();
+        } else {
+            Target {
+                globals: &globals,
+                bof: 0,
+                name: "Data",
+                shift: ColShift { at, count: 1, delete: false, pin: false },
+            }
+            .drawings(&mut items)
+            .unwrap();
+        }
+        let TopItem::Record { body, .. } = &items[0] else { panic!() };
+        let a = &body[8..];
+        assert_eq!(u16le(a, 0).unwrap(), mode);
+        (u16le(a, start).unwrap(), u16le(a, start + 8).unwrap(), u16le(a, start + 10).unwrap())
+    }
+    #[test]
+    fn m3x303_escher_resize_bottom_and_right_are_open_at_zero_offset() {
+        for rows in [true, false] {
+            let (first, edge) = if rows { (2, 6u16) } else { (1, 4) };
+            for (last, off, after) in [(edge - 1, 62, edge - 1), (edge, 1, edge + 1), (edge, 0, edge)] {
+                assert_eq!(
+                    moved(0, rows, edge.into(), last, off),
+                    (first, after, off),
+                    "rows={rows}, off={off}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn m3x304_escher_move_only_keeps_span_on_inner_insertions_on_either_axis() {
+        for rows in [true, false] {
+            let (first, last) = if rows { (2, 6) } else { (1, 4) };
+            for (bits, after) in [(0u16, last + 1), (3, last), (1, last), (2, last)] {
+                assert_eq!(moved(bits, rows, 3, last, 0), (first, after, 0), "rows={rows}, flag={bits}");
+                let delta = if bits == 3 { 0 } else { 1 };
+                assert_eq!(moved(bits, rows, 0, last, 0), (first + delta, last + delta, 0));
+            }
+        }
     }
 }

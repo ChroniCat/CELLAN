@@ -184,6 +184,34 @@ fn rename_impl(wb: &mut Workbook, idx: usize, name: &str, journal: Option<&mut R
 
 /// Delete a sheet, preserving at least one sheet. Deleted-sheet references
 /// become explicit errors, so later reuse of its name cannot retarget them.
+/// Something outside the sheets in `removed` reads one of them: a formula, a name, a rule, a
+/// chart, a link, a report built on its cells, or a slicer shown on it.
+pub fn has_outside_consumers(wb: &Workbook, removed: &[usize]) -> bool {
+    let is_removed = |i: usize| removed.contains(&i);
+    let names: Vec<&str> =
+        removed.iter().filter_map(|&i| wb.sheets.get(i)).map(|s| s.name.as_str()).collect();
+    if wb.pivots.iter().any(|p| {
+        !is_removed(p.target_sheet) && names.iter().any(|n| p.source_sheet.eq_ignore_ascii_case(n))
+    }) {
+        return true;
+    }
+    let mut draft = wb.clone();
+    draft.names.retain(|(_, scope, _)| scope.is_none_or(|i| !is_removed(i)));
+    // The removed sheets may read each other.
+    for &i in removed {
+        let Some(sheet) = draft.sheets.get_mut(i) else { return false };
+        let (name, identity) = (std::mem::take(&mut sheet.name), sheet.identity);
+        *sheet = Sheet::new(name);
+        sheet.identity = identity;
+    }
+    let mut order = removed.to_vec();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    order.into_iter().any(|i| {
+        delete_with_history(&mut draft, i)
+            .is_none_or(|r| !r.references.0.is_empty() || !r.pivots.detached_slicers.is_empty())
+    })
+}
+
 pub fn delete_sheet(wb: &mut Workbook, idx: usize) -> bool {
     delete_with_history(wb, idx).is_some()
 }

@@ -6331,17 +6331,13 @@ impl SheetApp {
         if total > sheetcore::revision::MAX_CELLS {
             e.note = format!("共 {total} 格，只记前 {} 格", sheetcore::revision::MAX_CELLS);
         }
-        // Only the producing document knows the exact positions and the count.
-        // When a display snapshot would lose precision it must remain explanatory.
+        // Only the producing document knows the exact positions, contents and count.
         e.total = Some(total);
         if total == deltas.len() && total == e.cells.len()
-            && e.cells.iter().zip(deltas).all(|(change, d)| {
-                d.dynamic.is_none_or(|(before, after)| !before && !after)
-                    && change.before.to_cell() == d.before
-                    && change.after.to_cell() == d.after
-            })
+            && deltas.iter().all(|d| d.dynamic.is_none_or(|(before, after)| !before && !after))
         {
             e.bind_local(self.doc_uid, &self.wb, deltas.iter().map(|d| (d.sheet,d.row,d.col)), total);
+            e.keep_exact(deltas.iter().map(|d| (d.before.clone(), d.after.clone())));
         }
         let key = e.local_key(self.doc_uid);
         self.add_revision(&path, e);
@@ -15021,6 +15017,18 @@ impl SheetApp {
             }
             if rem != before {
                 any = true;
+                // Expr/CellIs fill forward from the first area. A CFVO threshold is a block constant.
+                if let (Some(&(r, c, ..)), Some(&(nr, nc, ..))) = (before.first(), rem.first())
+                    && (r, c) != (nr, nc)
+                {
+                    let (dr, dc) = (i64::from(nr) - i64::from(r), i64::from(nc) - i64::from(c));
+                    for rule in &mut blk.rules {
+                        use sheetcore::cf::CfKind;
+                        if matches!(rule.kind, CfKind::Expr { .. } | CfKind::CellIs { .. }) {
+                            rule.kind.rewrite_formulas(|f| sheetcore::refs::translate(f, dr, dc, ""));
+                        }
+                    }
+                }
             }
             blk.ranges = rem;
             if !blk.ranges.is_empty() {
@@ -19523,23 +19531,6 @@ fn zoom_bar(ui: &mut egui::Ui, zoom: &mut f32) -> bool {
 }
 
 /// 绝对路径，并且去掉 Windows 的 `\?\` 前缀（`canonicalize` 会加，加了就和盘符根对不上）
-/// 两套样式在屏幕上是否等价（空字体名表示“用默认字体”，读盘后可能是空）
-fn style_visual_eq(a: &sheetcore::style::CellStyle, b: &sheetcore::style::CellStyle) -> bool {
-    (a.font == b.font || a.font.is_empty() || b.font.is_empty())
-        && a.size == b.size
-        && a.bold == b.bold
-        && a.italic == b.italic
-        && a.vert_align == b.vert_align
-        && a.color == b.color
-        && a.fill == b.fill
-        && a.fill_pattern == b.fill_pattern
-        && a.halign == b.halign
-        && a.wrap == b.wrap
-        && a.format == b.format
-        && a.border == b.border
-        && a.diagonal == b.diagonal
-}
-
 fn plain_path(p: &std::path::Path) -> std::path::PathBuf {
     // 共享盘可能没有响应，只按文字补成绝对路径
     if !recent::is_on_local_disk(p) {
@@ -19596,21 +19587,14 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool {
         SheetApp::write_preflight(self, keys, label)
     }
-    fn write_hyperlink_label(&mut self, at: (usize, u32, u32), text: String) -> bool {
-        use sheetcore::tx::{CellBatchIntent, CellWrite, TxError};
-        let label = i18n::pick("插入超链接文本", "Insert hyperlink text");
-        let write = CellWrite::cell(at.1, at.2, sheetcore::Cell {
-            value: sheetcore::model::Value::Text(text.into()),
-            formula: None,
-        });
-        match self.execute_cell_batch_edit(CellBatchIntent::new(at.0, vec![write]), label, at) {
-            Ok(_) | Err(TxError::NoOp) => true,
-            Err(TxError::WriteBlocked | TxError::CollabRejected) => false,
-            Err(err) => {
-                self.set_status_warn(err.message());
-                false
-            }
-        }
+    fn commit_labelled_link(
+        &mut self,
+        at: (usize, u32, u32),
+        text: String,
+        anchor: (u32, u32),
+        link: &sheetcore::hyperlinks::Hyperlink,
+    ) -> bool {
+        SheetApp::commit_labelled_link(self, at, text, anchor, link)
     }
     fn commit_meta_tx(
         &mut self,
@@ -19740,8 +19724,13 @@ impl small_dialogs::cell_sheet::CellSheetHost for SheetApp {
         &mut self,
         rects: &[(u32, u32, u32, u32)],
         rule: Option<sheetcore::dv::DataValidation>,
+        source: Option<&sheetcore::dv::DataValidation>,
     ) -> bool {
-        SheetApp::replace_validation_rules(self, rects, rule)
+        if let Some(source) = source {
+            SheetApp::replace_dialog_validation_rules(self, rects, rule, source)
+        } else {
+            SheetApp::replace_validation_rules(self, rects, rule)
+        }
     }
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool {
         SheetApp::set_sheet_name(self, idx, name)

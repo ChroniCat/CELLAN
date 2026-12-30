@@ -180,6 +180,8 @@ fn shifted_cell(cell: &Op, names: &[String], shift: &CoordTransform) -> bool {
         })
 }
 
+pub(crate) type MovedFlag = ((u32, u32), Option<(u32, u32)>, bool);
+
 fn shifted_meta_point(kind: &SheetMetaKind, shift: &CoordTransform) -> bool {
     use SheetMetaKind::*;
     match kind {
@@ -1463,6 +1465,24 @@ impl CollabOutbox {
             })
     }
 
+    /// Error flags still queued here that `shift` moves or removes: old cell, new cell, value.
+    pub(crate) fn moved_error_flags(
+        &self, doc_uid: u64, session: &str, shift: &CoordTransform,
+    ) -> Vec<MovedFlag> {
+        self.chunks
+            .iter()
+            .filter(|c| c.doc_uid == doc_uid && c.session_id == session)
+            .filter_map(|c| match &c.payload {
+                OutboxPayload::SheetMeta { sheet, kind: SheetMetaKind::IgnoredErrors(items) }
+                    if *sheet == shift.target_sheet() => Some(items),
+                _ => None,
+            })
+            .flatten()
+            .map(|&(r, c, on)| ((r, c), shift.map_cell(r, c), on))
+            .filter(|&(old, new, _)| new != Some(old))
+            .collect()
+    }
+
     /// Partial shifts are authoritative sparse patches. Unlike a whole-axis
     /// move, their target may already contain a different winner. Isolate just
     /// the intersecting edits for conflict recovery and keep the rest in FIFO.
@@ -1518,6 +1538,12 @@ impl CollabOutbox {
                 OutboxPayload::Merge { sheet: si, rect, .. } if *si == sheet && shift.rect_changes(*rect) => {
                     conflicts.push((chunk.payload.clone(), Vec::new()));
                     false
+                }
+                // Each flag belongs to one cell and never competes with another winner.
+                OutboxPayload::SheetMeta { sheet: si, kind: kind @ SheetMetaKind::IgnoredErrors(_) }
+                    if *si == sheet =>
+                {
+                    shift_cell_meta(kind, |r, c| shift.map_cell(r, c)).unwrap_or(true)
                 }
                 OutboxPayload::SheetMeta { sheet: si, kind } if *si == sheet => {
                     let affected = shifted_meta_point(kind, shift);

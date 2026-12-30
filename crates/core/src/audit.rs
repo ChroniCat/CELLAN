@@ -875,7 +875,7 @@ pub struct PendingAuditDelta {
     /// 当前工作簿所有存活表的槽位继承/新建描述（用于重命名与新建同名表防串号）
     pub sheet_bindings: Vec<SheetAuditBinding>,
     /// 本次保存前最终留存（未被撤销）的插删行列结构操作：`(sheet_name, author, Structural)`
-    pub structural_ops: Vec<(String, AuditAuthor, crate::structural::Structural)>,
+    pub structural_ops: Vec<(String, AuditAuthor, crate::audit_ops::AxisStep)>,
     /// 与 `structural_ops` 一一对应的摘要补充（被删内容样本）；可短于前者
     pub structural_notes: Vec<String>,
 }
@@ -2350,7 +2350,7 @@ fn compute_net_diff_metadata(
     default_author: &AuditAuthor,
     merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
     extra_bulk_ops: &[(String, AuditAuthor, String, String)],
-    structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
+    structural_ops: &[(String, AuditAuthor, crate::audit_ops::AxisStep)],
 ) -> PendingAuditDelta {
     let mut delta = PendingAuditDelta::default();
     for (sheet_name, author, kind, summary) in extra_bulk_ops {
@@ -2814,7 +2814,7 @@ pub fn compute_net_diff_full(
     cell_attributions: &HashMap<(u64, u32, u32), AuditAuthor>,
     merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
     extra_bulk_ops: &[(String, AuditAuthor, String, String)],
-    structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
+    structural_ops: &[(String, AuditAuthor, crate::audit_ops::AxisStep)],
 ) -> PendingAuditDelta {
     let aligned = crate::audit_ops::align_baseline(baseline, current, structural_ops);
     let mut delta = compute_net_diff_metadata(
@@ -3188,11 +3188,11 @@ impl AuditLog {
     }
 
     /// 按持久槽位同步平移 Blame 坐标，确保插删行列后单元格溯源仍对准真实数据
-    pub fn apply_structural_shift_slot(&mut self, si: u16, op: &crate::structural::Structural) {
+    pub fn apply_structural_shift_slot(&mut self, si: u16, op: &crate::audit_ops::AxisStep) {
         let mut next = Vec::with_capacity(self.blame.len());
         for mut b in std::mem::take(&mut self.blame) {
             if b.sheet_idx == si {
-                if let Some((nr, nc)) = crate::sync::shift_structural_coord(b.row, b.col, op) {
+                if let Some((nr, nc)) = op.map(b.row, b.col) {
                     b.row = nr;
                     b.col = nc;
                     next.push(b);
@@ -3207,7 +3207,7 @@ impl AuditLog {
     }
 
     /// 按表名同步平移 Blame 坐标（兼容旧调用方）
-    pub fn apply_structural_shift(&mut self, sheet_name: &str, op: &crate::structural::Structural) {
+    pub fn apply_structural_shift(&mut self, sheet_name: &str, op: &crate::audit_ops::AxisStep) {
         let Some(si) = self.resolve_sheet_slot_by_name(sheet_name) else {
             return;
         };
@@ -3306,7 +3306,7 @@ impl AuditLog {
                 sheet_idx,
                 kind: KIND_STRUCTURAL.into(),
                 summary,
-                range_digest: String::new(),
+                range_digest: op.digest(),
             });
         }
         for (sheet_name, author, kind, summary, range_digest) in &delta.bulk_ops {
@@ -3459,7 +3459,7 @@ impl AuditLog {
                 after: after.clone(),
                 author_idx: au,
             };
-            if selector.admit(au) {
+            if selector.admit(au, si) {
                 selector.keep(change);
             } else {
                 push_change_canonical_buf(&change, selector.overflow_buf());
@@ -3582,7 +3582,7 @@ impl AuditLog {
         cell_attributions: &HashMap<(u64, u32, u32), AuditAuthor>,
         merge_attributions: &HashMap<(u64, (u32, u32, u32, u32)), AuditAuthor>,
         extra_bulk_ops: &[(String, AuditAuthor, String, String)],
-        structural_ops: &[(String, AuditAuthor, crate::structural::Structural)],
+        structural_ops: &[(String, AuditAuthor, crate::audit_ops::AxisStep)],
         co_signers_in: &[PeerAttestationInput],
         external_gap_hash: Option<String>,
         ts_ms: u64,
@@ -3693,7 +3693,7 @@ impl AuditLog {
                     self.intern_author_ref(author)
                 };
                 let idx = selector.total();
-                let admitted = selector.admit(au);
+                let admitted = selector.admit(au, si);
 
                 if au != committer_idx {
                     *per_author_counts.entry(au).or_insert(0) += 1;
@@ -8227,5 +8227,43 @@ mod xml12_properties {
             }
             assert!(matches!(upsert_custom_prop_xml(Some(&wrap(&own)), MARK, None).unwrap(), CustomPropUpdate::RemovePart));
         }
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_authors {
+
+    use super::*;
+
+    use crate::structural::{Structural, apply_structural_wb};
+    #[test]
+    fn m3x397_deleted_details_belong_to_the_correct_actor() {
+        let mut before = Workbook::new_blank();
+        for i in 0..12 {
+            before.sheets[0].set(i, 0, Cell { value: Value::Number(f64::from(i + 1)), formula: None });
+        }
+        let name = before.sheets[0].name.clone();
+        let one = AuditAuthor { display_name: "Alpha".into(), ..Default::default() };
+        let two = AuditAuthor { display_name: "Beta".into(), ..Default::default() };
+        let steps = [
+            (one, Structural::DeleteRows { at: 9, n: 1 }),
+            (two.clone(), Structural::DeleteRows { at: 2, n: 1 }),
+        ];
+        let mut after = before.clone();
+        for (_, op) in &steps {
+            apply_structural_wb(&mut after, 0, op);
+        }
+        let ops: Vec<_> =
+            steps.into_iter().map(|(author, op)| (name.clone(), author, op.into())).collect();
+        let delta =
+            compute_net_diff_full(&before, &after, &two, &HashMap::new(), &HashMap::new(), &[], &ops);
+        assert!(delta.cells.is_empty());
+        assert_eq!(delta.structural_notes.len(), 2);
+        assert!(
+            delta.structural_notes[0].contains("A10=10") && !delta.structural_notes[0].contains("A3=3")
+        );
+        assert!(
+            delta.structural_notes[1].contains("A3=3") && !delta.structural_notes[1].contains("A10=10")
+        );
     }
 }

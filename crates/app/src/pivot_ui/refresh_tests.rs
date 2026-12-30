@@ -6144,3 +6144,498 @@ fn error_badge_conversion_rechecks_current_report_output() {
         assert_eq!(a.wb.sheet(0).value(1, 0), Value::text("001"));
     }
 }
+
+#[cfg(test)]
+mod m3x_e_move {
+    use super::*;
+
+    use crate::test_env::FixtureSheets as _;
+    #[test]
+    fn m3x605_pivot_move_keeps_hidden_destination_notes_or_rejects_before_moving() {
+        let env = TestEnv::new("m3x605");
+        for mode in ["visible", "manual", "filtered"] {
+            let mut a = report_app(false);
+            let mut dest = Sheet::new("Destination");
+            if mode == "filtered" {
+                dest.hidden_rows.insert(5);
+            }
+            if mode == "manual" {
+                dest.hidden_rows_user.insert(5);
+            }
+            a.wb.sheets.push(dest);
+            let key = sheetcore::CellRef::new(1, 0);
+            let sh = a.wb.fixture_sheet_mut(1);
+            sh.notes.insert(
+                key,
+                sheetcore::notes::Note { r: 1, c: 0, text: "Memo".into(), author: "A".into() },
+            );
+            sh.notes_dirty = true;
+            let check = |w: &sheetcore::Workbook, moved: bool| {
+                let (si, row, col) = if moved { (2, 5, 3) } else { (1, 1, 0) };
+                assert_eq!(w.pivots[0].target_sheet, si);
+                let sh = w.sheet(si);
+                assert_eq!(sh.value(row, col), Value::Text("North".into()));
+                let note = &sh.notes[&sheetcore::CellRef::new(row, col)];
+                assert_eq!(note.text, "Memo");
+                assert_eq!(note.author, "A");
+                let (other, r, c) = if moved { (1, 1, 0) } else { (2, 5, 3) };
+                assert!(w.sheet(other).notes.get(&sheetcore::CellRef::new(r, c)).is_none());
+                assert_eq!(w.sheet(other).value(r, c), Value::Empty);
+            };
+            check(&a.wb, false);
+            let old = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.run_pivot_command("PivotMove");
+            let mut w = a.pivot_ui.create_wizard.take().unwrap();
+            w.dest_new_sheet = false;
+            w.dest_cell_text = "Destination!D5".into();
+            let moved = match a.try_create_pivot_from_plan(&w, None) {
+                Ok(_) => true,
+                Err(e) => {
+                    assert_eq!(mode, "filtered", "{e}");
+                    assert!(!e.is_empty());
+                    assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), old);
+                    false
+                }
+            };
+            check(&a.wb, moved);
+            let p = env.path(&format!("memo-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            check(&sheetcore::xlsx::load(&p).unwrap(), moved);
+            if moved {
+                a.do_undo(false);
+                check(&a.wb, false);
+                a.do_undo(true);
+                check(&a.wb, true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_slicer {
+
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+    use std::time::{Duration, Instant};
+    fn fresh() -> (egui::Context, Box<SheetApp>) {
+        let ctx = eframe::egui::Context::default();
+        let mk = || {
+            let mut p = crate::ui_prefs::UiPrefs::default();
+            p.user_name = "synthetic".into();
+            let mut app = crate::SheetApp::new_with_prefs(&ctx, None, Some(p));
+            app.workspace.detached_canvas = false;
+            app
+        };
+
+        crate::install_fonts(&ctx);
+        let mut a = mk();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        assert!(a.net.is_none() && !a.doc.audit.audit_state.tracking_active(&a.wb));
+        a.wb.sheets.truncate(1);
+        a.wb.fixture_sheet_mut(0).name = "Data".into();
+        a.wb.sheets.push(Sheet::new("Report"));
+        a.sheet_idx = 1;
+        a.app.autosave = false;
+        a.doc.collab.auto_share = false;
+        a.app.prefs.backup_enabled = false;
+        (ctx, a)
+    }
+    fn val(col: u32) -> ValueField {
+        ValueField { col, agg: Agg::Sum, label: None, show_as: ShowAs::Normal, base: None }
+    }
+    fn spec(last_row: u32, row_col: u32, val_col: u32) -> PivotSpec2 {
+        PivotSpec2 {
+            source: (0, 0, last_row, val_col),
+            rows: vec![AxisField::plain(row_col)],
+            cols: vec![],
+            values: vec![val(val_col)],
+            filters: vec![],
+            layout: PivotLayout::default(),
+        }
+    }
+    fn create(a: &mut SheetApp, n: &str, anchor: (u32, u32), spec: PivotSpec2) -> u64 {
+        let mut p =
+            PivotTableModel::new(n.into(), "Data".into(), Some(a.wb.sheet(0).identity), 1, anchor, spec);
+        p.options.auto_refresh = false;
+        p.options.auto_expand_source = false;
+        p.ensure_ext_synced();
+        let id = p.id;
+        a.wb.pivots.push(p);
+        id
+    }
+    fn refresh(a: &mut SheetApp, id: u64) {
+        assert!(a.recompute_pivot_by_id_checked(id, "seed", false), "{}", a.status);
+        settle(a);
+    }
+    fn settle(a: &mut SheetApp) {
+        let until = Instant::now() + Duration::from_secs(25);
+        while !a.pivot_ui.slicer_batches.is_empty()
+            || a.pivot_ui.bg_rx.is_some()
+            || a.pivot_ui.bg_filter_pages_rx.is_some()
+            || a.pivot_ui.bg_drill_rx.is_some()
+            || a.has_pending_save()
+        {
+            a.poll_pivot_model_bg();
+            a.poll_save();
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn source(a: &mut SheetApp, n: u32, different: bool) {
+        let s = a.wb.fixture_sheet_mut(0);
+        for (c, h) in ["Region", "Item", "Amount"].into_iter().enumerate() {
+            s.set(0, c as u32, text(h));
+        }
+        for r in 1..=n {
+            s.set(r, 0, text(if r % 2 == 1 { "East" } else { "West" }));
+            s.set(r, 1, text(if !different || r % 2 == 1 { "Pen" } else { "Book" }));
+            s.set(r, 2, number(if r % 2 == 1 { 100. } else { 200. }));
+        }
+    }
+    fn slicers(a: &mut SheetApp, n: usize, chosen: bool, different: bool) -> (Vec<u64>, u64) {
+        source(a, 2, different);
+        let ids = (0..n)
+            .map(|i| create(a, &format!("Report{}", i + 1), (0, 3 * i as u32), spec(2, 1, 2)))
+            .collect::<Vec<_>>();
+        let sid = next_pivot_id();
+        a.wb.pivots[0].options.slicers.push(PivotSlicerSpec {
+            id: sid,
+            col: 0,
+            title: "Region".into(),
+            pos: [160., 160.],
+            ..Default::default()
+        });
+        if chosen {
+            slicer_ui::set_slicer_keep_non_intrusive(&mut a.wb.pivots[0], 0, vec!["East".into()]);
+        }
+        for &id in &ids {
+            refresh(a, id);
+        }
+        a.sel = (1, 0);
+        a.sel_end = a.sel;
+        (ids, sid)
+    }
+    fn button(o: &egui::FullOutput, n: &str) -> Option<egui::Pos2> {
+        fn walk(s: &egui::Shape, n: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == n => Some(t.pos + t.galley.size() * 0.5),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, n)),
+                _ => None,
+            }
+        }
+        o.shapes.iter().find_map(|s| walk(&s.shape, n))
+    }
+
+    type Paint = fn(&mut SheetApp, &egui::Context);
+    fn frame(
+        a: &mut SheetApp,
+        ctx: &egui::Context,
+        paint: Paint,
+        ev: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800., 1300.))),
+                events: ev,
+                ..Default::default()
+            },
+            |ctx| paint(a, ctx),
+        )
+    }
+    fn quiet(a: &mut SheetApp, ctx: &egui::Context, paint: Paint) -> egui::FullOutput {
+        for _ in 0..5 {
+            let _ = frame(a, ctx, paint, vec![]);
+        }
+        frame(a, ctx, paint, vec![])
+    }
+    fn mouse(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    fn click(a: &mut SheetApp, ctx: &egui::Context, paint: Paint, pos: Pos2) {
+        let _ = frame(a, ctx, paint, vec![egui::Event::PointerMoved(pos)]);
+        let _ = frame(a, ctx, paint, vec![mouse(pos, true)]);
+        let _ = frame(a, ctx, paint, vec![mouse(pos, false)]);
+    }
+    fn label(a: &mut SheetApp, ctx: &egui::Context, paint: Paint, name: &str, en: &str) -> bool {
+        let o = quiet(a, ctx, paint);
+        if let Some(pos) = button(&o, name).or_else(|| button(&o, en)) {
+            click(a, ctx, paint, pos);
+            true
+        } else {
+            let labels = o
+                .shapes
+                .iter()
+                .filter_map(
+                    |e| if let egui::Shape::Text(t) = &e.shape { Some(t.galley.text()) } else { None },
+                )
+                .collect::<Vec<_>>();
+            println!("miss={name} labels={labels:?}");
+            false
+        }
+    }
+    fn cell(a: &mut SheetApp, s: (u32, u32), v: &str) {
+        a.sel = s;
+        a.sel_end = a.sel;
+        a.begin_edit(Some(v.into()));
+    }
+    fn move_title(a: &mut SheetApp, ctx: &egui::Context, from: f32, to: f32) {
+        let paint = SheetApp::draw_modern_pivot_slicers;
+        let _ = quiet(a, ctx, paint);
+        let s = egui::pos2(from, 174.);
+        let e = egui::pos2(to, 174.);
+        let _ = frame(a, ctx, paint, vec![egui::Event::PointerMoved(s)]);
+        let _ = frame(a, ctx, paint, vec![mouse(s, true)]);
+        let _ = frame(a, ctx, paint, vec![egui::Event::PointerMoved(e)]);
+        let _ = frame(a, ctx, paint, vec![mouse(e, false)]);
+        let _ = quiet(a, ctx, paint);
+    }
+
+    fn totals(w: &sheetcore::Workbook, expected: &[(usize, f64)]) {
+        assert_eq!(w.pivots.len(), expected.len());
+        for (idx, &(n, v)) in expected.iter().enumerate() {
+            let p = w
+                .pivots
+                .iter()
+                .find(|p| p.name == format!("Report{}", idx + 1))
+                .expect("all named reports");
+            assert_eq!(p.options.slicers.len(), n, "{}", p.name);
+            let cp = compute_table_with_styles(w.sheet(0), &w.styles, p);
+            cp.check_capacity().unwrap();
+            assert_eq!(
+                cp.grid.rows.last().and_then(|row| row.last()),
+                Some(&Value::Number(v)),
+                "{}: recomputation",
+                p.name
+            );
+            assert_eq!(
+                w.sheet(p.target_sheet).value(p.rect.2, p.rect.3),
+                Value::Number(v),
+                "{}: actual grid",
+                p.name
+            );
+        }
+    }
+    fn disk(env: &TestEnv, a: &SheetApp, stem: &str) -> sheetcore::Workbook {
+        let path = env.path(&format!("{stem}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        sheetcore::xlsx::load(&path).unwrap()
+    }
+    fn close_card(a: &mut SheetApp, ctx: &egui::Context) {
+        let paint = SheetApp::draw_modern_pivot_slicers;
+        let _ = quiet(a, ctx, paint);
+        click(a, ctx, paint, egui::pos2(371., 175.));
+        settle(a);
+    }
+
+    #[test]
+    fn m3x1442_every_delivered_connection_restores_its_own_report_on_undo() {
+        let env = TestEnv::new("m3x1442-connect");
+        let _ui = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for n in [2usize, 3] {
+            let (_ctx, mut a) = fresh();
+            let (ids, sid) = slicers(&mut a, n, true, false);
+            let snapshot = |a: &SheetApp, active: usize, phase: &str| {
+                let mut expected = vec![(0, 300.); n];
+                expected[..active].fill((1, 100.));
+                totals(&a.wb, &expected);
+                totals(&disk(&env, a, &format!("connection-{n}-{phase}-{active}")), &expected);
+            };
+            snapshot(&a, 1, "seed");
+            let before = a.undo.depth().0;
+            a.apply_pivot_report_connections(ids[0], sid, &ids);
+            settle(&mut a);
+            snapshot(&a, n, "connected");
+            assert_eq!(a.undo.depth().0, before + n - 1, "one committed refresh per follower");
+            for active in (1..n).rev() {
+                a.do_undo(false);
+                settle(&mut a);
+                snapshot(&a, active, "undo");
+            }
+            assert_eq!(a.undo.depth().0, before);
+            for active in 2..=n {
+                a.do_undo(true);
+                settle(&mut a);
+                snapshot(&a, active, "redo");
+            }
+        }
+    }
+    #[test]
+    fn m3x1442_removal_preserves_the_rejected_follower_and_undo_replays_only_accepted_reports() {
+        let env = TestEnv::new("m3x1442-delete");
+        let _ui = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for conflict in [false, true] {
+            let (ctx, mut a) = fresh();
+            let (ids, sid) = slicers(&mut a, 2, true, conflict);
+            a.apply_pivot_report_connections(ids[0], sid, &ids);
+            settle(&mut a);
+            if conflict {
+                a.wb.fixture_sheet_mut(1).set(3, 4, text("Reserved"));
+            }
+            let follower = a.wb.pivots[1].clone();
+            let snapshot = |a: &SheetApp, delivered: usize, phase: &str| {
+                let mut expected = [(1, 100.); 2];
+                expected[..delivered].fill((0, 300.));
+                let disk = disk(&env, a, &format!("remove-{conflict}-{phase}-{delivered}"));
+                for w in [&a.wb, &disk] {
+                    totals(w, &expected);
+                    if conflict {
+                        assert_eq!(w.sheet(1).value(3, 4), Value::Text("Reserved".into()));
+                    }
+                }
+                if conflict {
+                    let p = &a.wb.pivots[1];
+                    assert_eq!(p.spec, follower.spec);
+                    assert_eq!(p.rect, follower.rect);
+                    assert_eq!(p.options, follower.options);
+                }
+            };
+            snapshot(&a, 0, "seed");
+            let before = a.undo.depth().0;
+            a.status.clear();
+            close_card(&mut a, &ctx);
+            let delivered = if conflict { 1 } else { 2 };
+            if conflict {
+                assert!(a.status.contains("1/2"), "{}", a.status);
+            }
+            assert_eq!(a.undo.depth().0, before + delivered);
+            snapshot(&a, delivered, "remove");
+            for i in (0..delivered).rev() {
+                a.do_undo(false);
+                settle(&mut a);
+                snapshot(&a, i, "undo");
+            }
+            assert_eq!(a.undo.depth().0, before);
+            for i in 1..=delivered {
+                a.do_undo(true);
+                settle(&mut a);
+                snapshot(&a, i, "redo");
+            }
+        }
+    }
+    #[test]
+    fn m3x1491_removing_the_only_region_control_matches_the_close_button() {
+        let env = TestEnv::new("m3x1491-last");
+        let _ui = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for how in ["close", "remove", "unchanged"] {
+            let (ctx, mut a) = fresh();
+            let (ids, _) = slicers(&mut a, 1, true, false);
+            a.pivot_ui.active_pivot_id = Some(ids[0]);
+            totals(&a.wb, &[(1, 100.)]);
+            if how == "close" {
+                close_card(&mut a, &ctx);
+            } else {
+                a.run_pivot_command("PivotInsertSlicer");
+                let paint = SheetApp::draw_pivot_slicer_picker;
+                if how == "remove" {
+                    assert!(label(&mut a, &ctx, paint, "Region (2 项)", "Region (2 items)"));
+                }
+                assert!(label(&mut a, &ctx, paint, "确定", "OK"));
+                settle(&mut a);
+            }
+            let result = if how == "unchanged" { [(1, 100.)] } else { [(0, 300.)] };
+            totals(&a.wb, &result);
+            totals(&disk(&env, &a, how), &result);
+            if how != "unchanged" {
+                a.do_undo(false);
+                settle(&mut a);
+                totals(&a.wb, &[(1, 100.)]);
+            }
+        }
+    }
+    fn change_control(env: &TestEnv, shared: bool, timeline: bool) {
+        let (ctx, mut a) = fresh();
+        let n = if shared { 2 } else { 1 };
+        let (ids, sid) = slicers(&mut a, n, false, false);
+        if timeline {
+            let style = a
+                .wb
+                .styles
+                .intern(sheetcore::style::CellStyle { format: "yyyy-mm-dd".into(), ..Default::default() });
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(0, 0, text("Date"));
+            for (r, serial) in [(1, 45672.), (2, 45703.)] {
+                sh.set(r, 0, number(serial));
+                sh.set_style(r, 0, style);
+            }
+            let sl = &mut a.wb.pivots[0].options.slicers[0];
+            sl.timeline = true;
+            sl.title = "Date".into();
+            sl.width = 312.;
+            sl.height = 138.;
+            for &id in &ids {
+                refresh(&mut a, id);
+            }
+        }
+        if shared {
+            a.apply_pivot_report_connections(ids[0], sid, &ids);
+            settle(&mut a);
+        }
+        cell(&mut a, (15, 7), "777");
+        assert!(a.commit_edit(None));
+        settle(&mut a);
+        let check = |w: &sheetcore::Workbook, changed: bool| {
+            assert_eq!(w.sheet(1).value(15, 7), Value::Number(777.));
+            assert_eq!(w.pivots.len(), n);
+            for p in &w.pivots {
+                assert_eq!(p.options.slicers.len(), 1);
+                let sl = &p.options.slicers[0];
+                assert_eq!(sl.timeline, timeline);
+                if timeline {
+                    assert_eq!(sl.timeline_level, if changed { 3 } else { 2 }, "{}", p.name);
+                } else {
+                    let want = if changed { 326. } else { 160. };
+                    assert!((sl.pos[0] - want).abs() < 1.1, "{}: {:?}", p.name, sl.pos);
+                }
+            }
+        };
+        check(&a.wb, false);
+        let old = (a.undo.depth(), a.doc_gen);
+        if timeline {
+            let paint = SheetApp::draw_modern_pivot_slicers;
+            assert!(label(&mut a, &ctx, paint, "月", "Month"));
+            assert!(label(&mut a, &ctx, paint, "日", "Day"));
+        } else {
+            move_title(&mut a, &ctx, 184., 350.);
+        }
+        settle(&mut a);
+        check(&a.wb, true);
+        check(&disk(env, &a, &format!("card-{shared}-{timeline}")), true);
+        assert_eq!(a.undo.depth().0, old.0.0 + 1);
+        assert!(a.doc_gen > old.1);
+        a.do_undo(false);
+        settle(&mut a);
+        check(&a.wb, false);
+        a.do_undo(true);
+        settle(&mut a);
+        check(&a.wb, true);
+    }
+    #[test]
+    fn m3x1490_timeline_level_is_an_edit_and_keeps_the_previous_cell() {
+        let env = TestEnv::new("m3x1490-level");
+        let _ui = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for timeline in [false, true] {
+            change_control(&env, false, timeline);
+        }
+    }
+    #[test]
+    fn m3x1493_card_position_and_timeline_are_shared_before_save_and_after_reopen() {
+        let env = TestEnv::new("m3x1493-shared");
+        let _ui = env.chinese_controls();
+        env.sc("SC_AUTO_SHARE", "0");
+        for timeline in [false, true] {
+            change_control(&env, true, timeline);
+        }
+    }
+}

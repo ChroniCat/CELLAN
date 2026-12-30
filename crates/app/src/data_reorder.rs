@@ -1701,11 +1701,9 @@ impl SheetApp {
                         data_tools::CompactSort::plan(&snapshot,index,(r1,c1 + u32::from(header),r2,c2),*row,*asc,true)?
                     }
                     Operation::Multi { keys, header, horizontal, styles, cf_book } => {
-                        // The lightweight reorder snapshot omits conditional formatting.
-                        // Read the rules and their formula inputs from the same captured book.
-                        let sort_sheet = cf_book.as_ref().map_or(&snapshot, |book| book.sheet(index));
+                        // Image IDs and notes are owned by the reorder snapshot, not the CF input book.
                         match data_tools::plan_large_sort_multi_with_context(
-                            sort_sheet,
+                            &snapshot,
                             styles.as_deref(),
                             cf_book.as_deref(),
                             index,

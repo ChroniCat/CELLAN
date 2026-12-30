@@ -2918,3 +2918,139 @@ fn named_formulatext_updates_without_a_direct_reader() {
         }
     }
 }
+
+#[cfg(test)]
+mod m3x_e_cursor {
+    use super::*;
+
+    #[test]
+    fn m3x706_a_late_join_must_see_both_remapped_selection_endpoints_before_a_resend() {
+        use sheetcore::structural::Structural;
+        let env = crate::test_env::TestEnv::new("m3x706");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        for rev in [false, true] {
+            let path = env.path(&format!("selection-{rev}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+            let (mut h, mut g) = start_disk_room(&path);
+            let site = g.net.as_ref().unwrap().site;
+            let ((r, c), (er, ec)) = if rev { ((9, 7), (5, 3)) } else { ((5, 3), (9, 7)) };
+            let send = |a: &SheetApp| {
+                a.net.as_ref().unwrap().broadcast_cursor(sheetcore::sync::Cursor {
+                    sheet: 0,
+                    site,
+                    name: "Guest".into(),
+                    color: (site % 7) as u8,
+                    row: a.sel.0,
+                    col: a.sel.1,
+                    end_row: Some(a.sel_end.0),
+                    end_col: Some(a.sel_end.1),
+                })
+            };
+            let remote = |a: &SheetApp| a.doc.collab.remote.get(&site).map(|v| (v.0, v.3, v.4, v.5, v.6));
+            g.sheet_idx = 0;
+            g.sel = (r, c);
+            g.sel_end = (er, ec);
+            g.doc.collab.last_cursor = Some((0, r, c, er, ec));
+            send(&g);
+            poll_all(&mut [&mut h, &mut g], |apps| remote(apps[0]) == Some((0, r, c, er, ec)));
+            h.structural(Structural::InsertRows { at: 1, n: 2 });
+            let want = Some((0, r + 2, c, er + 2, ec));
+            poll_all(&mut [&mut h, &mut g], |apps| {
+                remote(apps[0]) == want && apps[1].sel == (r + 2, c) && apps[1].sel_end == (er + 2, ec)
+            });
+            let mut j = make_app_with_wb(sheetcore::xlsx::load(&path).unwrap());
+            j.app.my_name = "Late".into();
+            j.join_lock(&session_lock::read(&path).unwrap());
+            poll_all(&mut [&mut h, &mut g, &mut j], |apps| {
+                apps[2].doc.collab.joined_doc
+                    && !apps[2].doc.collab.in_snapshot
+                    && remote(apps[2]).is_some()
+            });
+            let initial = remote(&j);
+            send(&g);
+            poll_all(&mut [&mut h, &mut g, &mut j], |apps| {
+                remote(apps[0]) == want && remote(apps[2]) == want
+            });
+            j.leave_session();
+            g.leave_session();
+            h.leave_session();
+            assert_eq!(initial, want, "changed only by a later resend, reverse={rev}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_pivot {
+    use super::*;
+
+    fn settle_both(h: &mut SheetApp, g: &mut SheetApp) {
+        let mut calm = 0;
+        poll_all(&mut [h, g], |apps| {
+            for a in apps.iter_mut() {
+                a.drain_collab_outbox_frame();
+                a.poll_save();
+                a.poll_pivot_model_bg();
+            }
+            if apps.iter().all(|a| {
+                a.tasks.saving.is_none()
+                    && a.doc.collab.outbox.is_empty()
+                    && a.doc.collab.shift_intro.pending_pivot_sync.is_empty()
+                    && !a.doc.collab.in_snapshot
+                    && a.net.as_ref().is_some_and(|n| n.is_live() && !n.pending_structure())
+            }) {
+                calm += 1;
+            } else {
+                calm = 0;
+            }
+            calm > 12
+        });
+    }
+    #[test]
+    fn m3x644_sheet_with_a_late_print_setting_is_no_longer_a_pristine_new_pivot() {
+        let env = crate::test_env::TestEnv::new("m3x644");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        for (i, guest_created, change) in [(0, false, false), (1, false, true), (2, true, true)] {
+            let path = env.path(&format!("paper-{i}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &make_sales_workbook()).unwrap();
+            let (mut h, mut g) = start_disk_room(&path);
+            let (_, name) = create_preset_pivot(if guest_created { &mut g } else { &mut h }, true, "A3");
+            settle_pivots(&mut h, &mut g, &[&name]);
+            settle_both(&mut h, &mut g);
+            let was = h.wb.sheet(1).page.landscape;
+            if change {
+                let actor = if guest_created { &mut h } else { &mut g };
+                actor.sheet_idx = 1;
+                let mut page = actor.wb.capture_page_setup(1).unwrap();
+                page.landscape = !was;
+                actor.dialogs.page_setup.page_setup_draft = page;
+                actor.apply_page_setup_draft().unwrap();
+                settle_both(&mut h, &mut g);
+            }
+            let expected = was ^ change;
+            for a in [&h, &g] {
+                assert_eq!(a.wb.sheet(1).page.landscape, expected);
+            }
+            (if guest_created { &mut g } else { &mut h }).do_undo(false);
+            settle_both(&mut h, &mut g);
+            if change {
+                for a in [&h, &g] {
+                    assert_eq!(a.wb.sheets.len(), 2);
+                    assert_eq!(a.wb.sheet(1).page.landscape, expected);
+                }
+            } else {
+                for a in [&h, &g] {
+                    assert_eq!(a.wb.sheets.len(), 1);
+                }
+                h.do_undo(true);
+                settle_both(&mut h, &mut g);
+            }
+            h.save(false);
+            settle_both(&mut h, &mut g);
+            let re = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(re.sheets.len(), 2);
+            assert_eq!(re.sheet(1).page.landscape, expected);
+            g.leave_session();
+            h.leave_session();
+        }
+    }
+}

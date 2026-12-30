@@ -518,6 +518,32 @@ impl SheetApp {
         self.paste_deferred_sparse(op == TransferOpKind::PasteValues);
     }
 
+    /// Adds one entry to the version history for the paste that was just committed.
+    fn record_deferred_paste(&mut self, label: &str, si: usize, before: &sheetcore::Sheet) {
+        let Some((cells, total)) =
+            self.undo.top_cow_batch_changes(sheetcore::revision::MAX_CELLS)
+        else {
+            return;
+        };
+        let after = self.wb.sheet(si);
+        let cell = |sh: &sheetcore::Sheet, r, c| sh.get(r, c).map(|v| v.into_owned()).unwrap_or_default();
+        let sample: Vec<_> = cells
+            .into_iter()
+            .filter(|&(sheet, ..)| sheet == si)
+            .map(|(sheet, row, col)| sheetcore::undo::CellDelta {
+                dynamic: None,
+                sheet,
+                row,
+                col,
+                before: cell(before, row, col),
+                after: cell(after, row, col),
+                before_style: before.style_of(row, col),
+                after_style: after.style_of(row, col),
+            })
+            .collect();
+        self.record_cow_batch_revision_and_audit(label, si, before, &sample, total);
+    }
+
     pub(crate) fn paste_deferred_sparse(&mut self, values_only: bool) {
         if !self.refresh_cut_sheet() { return; }
         use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1017,7 +1043,7 @@ impl SheetApp {
                     w,
                     &notes,
                     &threads,
-                    None,
+                    None, false,
                 );
             }
             if carry_cf {
@@ -1060,6 +1086,9 @@ impl SheetApp {
                 recalc,
                 carry_cf || carry_dv || merge_edit.is_some() || array_edit.is_some(),
             );
+            if committed.is_some() {
+                self.record_deferred_paste(label, si, &before_sheet);
+            }
             if let Some(stage) = img_stage {
                 if let Some(entry_id) = committed {
                     self.finalize_staged_cell_images(entry_id, stage);
@@ -1232,7 +1261,7 @@ impl SheetApp {
             if policy.writes_comments() {
                 let (notes, threads) = self.resolve_clip_notes_for_paste(self.clipboard.clip.as_ref().unwrap());
                 self.apply_pasted_notes(si, (r,c), Some(super::notes::NoteRows::Sparse(&dest_rows)),
-                    h, w, h, w, &notes, &threads, None);
+                    h, w, h, w, &notes, &threads, None, false);
             }
             if carry_cf {
                 self.clipboard.clip_cf.bound(cross_book.as_mut()).paste_plan(self.wb.sheet_mut(si), &plan);
@@ -1266,6 +1295,9 @@ impl SheetApp {
                 recalc,
                 carry_cf || carry_dv || merge_edit.is_some() || array_edit.is_some(),
             );
+            if committed.is_some() {
+                self.record_deferred_paste(label, si, &before_sheet);
+            }
             if let Some(stage) = img_stage {
                 if let Some(entry_id) = committed {
                     self.finalize_staged_cell_images(entry_id, stage);
@@ -1643,7 +1675,7 @@ impl SheetApp {
                 w,
                 &cn,
                 &ct,
-                clip_cut.then_some((clip_sheet, clip_rect, cut_rows.as_deref())),
+                clip_cut.then_some((clip_sheet, clip_rect, cut_rows.as_deref())), false,
             )
         } else {
             sheetcore::undo::NoteUndoEdit::default()

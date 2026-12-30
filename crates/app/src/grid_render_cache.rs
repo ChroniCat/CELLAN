@@ -9564,3 +9564,65 @@ fn statistics_worker_lost_after_dequeue_retries_the_identical_generation() {
         }
     }
 }
+
+#[cfg(test)]
+mod m3x_e_color {
+    use super::*;
+
+    use crate::{
+        SheetApp,
+        test_env::{FixtureSheets as _, TestEnv},
+    };
+    use sheetcore::{
+        Cell, Value,
+        cf::{CfBlock, CfKind, CfRule, Dxf},
+    };
+    fn overlay(wb: &sheetcore::Workbook, r: u32, c: u32) -> sheetcore::cf::Overlay {
+        let sh = wb.sheet(0);
+        let mut stats = sheetcore::cf::CfStats::default();
+        sheetcore::cf::compute_stats(&sh.cf, sh, &mut stats);
+        let mut formulas = sheetcore::formula::RuleFormulas::default();
+        let mut calc = None;
+        sheetcore::cf::overlay_at_with_eval(&sh.cf, &stats, sh, r, c, |f, r, c| {
+            eval_cfvo_formula_with(wb, 0, &mut formulas, &mut calc, f, r, c)
+        })
+    }
+
+    #[test]
+    fn m3x1009_cf_clear_keeps_the_rule_result_at_unselected_cells() {
+        let env = TestEnv::new("m3x1009");
+        for (expr, cut) in [("=$A$2>0", 1u32), ("=$A2>0", 3), ("=$A2>0", 1)] {
+            let mut a = SheetApp::new_with_context(&egui::Context::default(), None);
+            let sh = a.wb.fixture_sheet_mut(0);
+            let num = |n| Cell { value: Value::Number(n), formula: None };
+            for i in 1..=3 {
+                sh.set(i, 0, num(if i == 2 { -1. } else { 1. }));
+                sh.set(i, 1, num(1.));
+            }
+            sh.cf.dxfs.push(Dxf { bold: true, ..Default::default() });
+            sh.cf.blocks.push(CfBlock {
+                ranges: vec![(1, 1, 3, 1)],
+                rules: vec![CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: CfKind::Expr { formula: expr.into(), dxf: 0 },
+                }],
+                pivot: false,
+            });
+            let show = |wb: &sheetcore::Workbook| [1u32, 2, 3].map(|r| overlay(wb, r, 1).bold);
+            let before = show(&a.wb);
+            assert_eq!(before, [true, expr.contains("$2"), true]);
+            a.sel = (cut, 1);
+            a.sel_end = a.sel;
+            assert!(a.clear_cf());
+            let mut expected = before;
+            expected[cut as usize - 1] = false;
+            assert_eq!(show(&a.wb), expected);
+            let out = env.path(&format!("cf-{}-{cut}.xlsx", expr.len()));
+            sheetcore::xlsx::save_atomic(&out, &a.wb).unwrap();
+            assert_eq!(show(&sheetcore::xlsx::load(&out).unwrap()), expected);
+            a.do_undo(false);
+            assert_eq!(show(&a.wb), before);
+        }
+    }
+}

@@ -951,3 +951,168 @@ fn m308_split_tracks_amount_and_its_image_even_if_the_destination_error_is_equal
         }
     }
 }
+
+#[cfg(test)]
+mod m3x_e_native {
+    use super::*;
+
+    use super::vm05::{self, Seed};
+    use crate::test_env::FixtureSheets as _;
+    fn settle(a: &mut SheetApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while a.tasks.reorder.is_some() {
+            a.poll_reorder();
+            assert!(std::time::Instant::now() < end, "{}", a.status);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    fn colors(w: &Workbook, p: &Path, first: u32, col: u32, idx: [usize; 3]) {
+        assert_eq!(w.sheet(0).rich_vm.len(), 3);
+        for (i, k) in idx.into_iter().enumerate() {
+            assert_eq!(vm05::rgb(p, w, 0, first + i as u32, col), vm05::rgb_for(k));
+        }
+    }
+    fn sorted(rows: u32, color: bool, cf: bool, note: bool) {
+        let env = TestEnv::new("m3x-sort");
+        let p = env.path("native.xlsx");
+        let (_ctx, mut a) = vm05::app(&p, Seed::Merge);
+        let red = [200, 20, 20];
+        let sid = a.wb.styles.intern(sheetcore::style::CellStyle { fill: Some(red), ..Default::default() });
+        let sh = a.wb.fixture_sheet_mut(0);
+        for r in 1..=rows {
+            sh.set(
+                r,
+                1,
+                number(match r {
+                    1 => 3,
+                    2 => 1,
+                    3 => 2,
+                    _ => r,
+                }),
+            );
+            if r > 3 {
+                sh.set(r, 0, number(r));
+            }
+        }
+        if color {
+            sh.set_style(rows, 1, sid);
+        }
+        if note {
+            let (r, c) = if color { (1, 0) } else { (0, 3) };
+            sh.notes.insert(
+                CellRef::new(r, c),
+                sheetcore::notes::Note { r, c, text: "tag".into(), author: "Demo".into() },
+            );
+            sh.notes_dirty = true;
+        }
+        if cf {
+            sh.cf.dxfs.push(sheetcore::cf::Dxf { fill: Some([20, 30, 40]), ..Default::default() });
+            sh.cf.blocks.push(sheetcore::cf::CfBlock {
+                ranges: vec![(0, 4, 10, 4)],
+                rules: vec![sheetcore::cf::CfRule {
+                    priority: 1,
+                    stop: false,
+                    kind: sheetcore::cf::CfKind::CellIs {
+                        op: sheetcore::cf::CfOp::Greater,
+                        a: "10".into(),
+                        b: String::new(),
+                        dxf: 0,
+                    },
+                }],
+                pivot: false,
+            });
+            sh.cf_dirty = true;
+        }
+        colors(&a.wb, &p, 1, 0, [0, 1, 2]);
+        a.sel = (0, 0);
+        a.sel_end = (rows, 1);
+        a.run_sort(&crate::DataDlg {
+            header: true,
+            keys: vec![(1, true, true)],
+            sort_mode: if color { 4 } else { 0 },
+            sort_color_rgb: Some(red),
+            ..Default::default()
+        });
+        if rows >= 11000 {
+            assert!(a.tasks.reorder.is_some(), "{}", a.status);
+        }
+        settle(&mut a);
+        let check = |w: &Workbook, path: &Path| {
+            let sh = w.sheet(0);
+            assert_eq!(
+                [1, 2, 3, 4].map(|r| sh.value(r, 1)),
+                (if color { [f64::from(rows), 3., 1., 2.] } else { [1., 2., 3., 4.] }).map(Value::Number)
+            );
+            if note {
+                let (r, c) = if color { (2, 0) } else { (0, 3) };
+                assert_eq!(sh.notes[&CellRef::new(r, c)].text, "tag");
+            }
+            if color {
+                colors(w, path, 2, 0, [0, 1, 2]);
+            } else {
+                colors(w, path, 1, 0, [1, 2, 0]);
+            }
+        };
+        check(&a.wb, &p);
+        let out = env.path("sorted.xlsx");
+        let re = save_current_images(&mut a, &out);
+        check(&re, &out);
+        a.do_undo(false);
+        colors(&a.wb, &out, 1, 0, [0, 1, 2]);
+        if color && note {
+            assert_eq!(a.wb.sheet(0).notes[&CellRef::new(1, 0)].text, "tag");
+        }
+        a.do_undo(true);
+        check(&a.wb, &out);
+    }
+    #[test]
+    fn m3x1309_color_sort_reads_rules_and_moves_the_full_record() {
+        for (rows, cf) in [(100, true), (11000, false), (11000, true), (50001, true)] {
+            sorted(rows, true, cf, rows == 11000);
+        }
+    }
+    #[test]
+    fn m3x1340_an_outside_note_must_not_apply_the_picture_permutation_twice() {
+        for (rows, note) in [(11000, true), (50001, false), (50001, true)] {
+            sorted(rows, false, false, note);
+        }
+    }
+    #[test]
+    fn m3x1351_dedup_installs_the_binding_after_the_text_becomes_an_image() {
+        let env = TestEnv::new("m3x1351");
+        for n in [100, 11000] {
+            let p = env.path(&format!("staff-{n}.xlsx"));
+            let (_ctx, mut a) = vm05::app(&p, Seed::Staff);
+            sheetcore::structural::apply_structural_wb(
+                &mut a.wb,
+                0,
+                &sheetcore::structural::Structural::InsertRows { at: 1, n: 2 },
+            );
+            let sh = a.wb.fixture_sheet_mut(0);
+            let txt = || Cell { value: Value::Text("ordinary".into()), formula: None };
+            for r in 1..=n {
+                sh.set(r, 0, number(if r == 2 { 1 } else { r }));
+                if r < 3 || r > 5 {
+                    sh.set(r, 1, txt());
+                }
+            }
+            colors(&a.wb, &p, 3, 1, [0, 1, 2]);
+            assert_eq!(a.wb.sheet(0).value(2, 1), txt().value);
+            a.apply_dedup((0, 0, n, 1), true, &[0]);
+            if n >= 11000 {
+                assert!(a.tasks.reorder.is_some(), "{}", a.status);
+            }
+            settle(&mut a);
+            assert_eq!(a.wb.sheet(0).value(2, 0), Value::Number(3.));
+            colors(&a.wb, &p, 2, 1, [0, 1, 2]);
+            let out = env.path(&format!("dedup-{n}.xlsx"));
+            let re = save_current_images(&mut a, &out);
+            colors(&re, &out, 2, 1, [0, 1, 2]);
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(2, 1), txt().value);
+            colors(&a.wb, &out, 3, 1, [0, 1, 2]);
+            a.do_undo(true);
+            colors(&a.wb, &out, 2, 1, [0, 1, 2]);
+        }
+    }
+}

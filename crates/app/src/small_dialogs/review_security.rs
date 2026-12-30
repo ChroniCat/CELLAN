@@ -8,7 +8,7 @@
 
 use crate::app_state::{FormulaDialogsState, RenderCacheState, ReviewDialogsState, SecurityDialogsState};
 use crate::error_opts::ErrorCheckOptions;
-use crate::{debug_flags, style_visual_eq, theme, ui_kit, ui_prefs};
+use crate::{debug_flags, theme, ui_kit, ui_prefs};
 use eframe::egui::{self, Align2, Key, Sense, Stroke, Vec2};
 use sheetcore::model::{cell_name, Cell, Value, Workbook};
 use std::time::Instant;
@@ -2867,9 +2867,21 @@ fn prepare_revision<H: ReviewSecurityHost>(
             let sh = &ctx.wb.sheets[sheet];
             let ch = &entry.cells[change];
             let now = sh.authored_input(row, col);
+            let written = entry.cells_of(change).1;
             let matches = match now {
-                Some(ref input) => ch.after.to_cell().same_input(input),
-                None => ch.after.to_cell().is_blank(),
+                Some(ref input) => written.same_input(input),
+                None => written.is_blank(),
+            };
+            // Reverting writes the whole style back, so any later change to it counts. Only
+            // the lock flags stay as they are on a protected sheet.
+            let protected = sh.protection.as_ref().is_some_and(|p| p.sheet);
+            let same_style = |style: &sheetcore::style::CellStyle| {
+                let now = ctx.wb.styles.get(sh.style_of(row, col));
+                let mut style = style.clone();
+                if protected {
+                    (style.locked, style.hidden) = (now.locked, now.hidden);
+                }
+                *now == style
             };
             if !matches
                 || sh.spilled.contains(&sheetcore::model::CellRef::new(row, col))
@@ -2878,7 +2890,7 @@ fn prepare_revision<H: ReviewSecurityHost>(
                 || ch
                     .after_style
                     .as_ref()
-                    .is_some_and(|style| !style_visual_eq(ctx.wb.styles.get(sh.style_of(row, col)), style))
+                    .is_some_and(|style| !same_style(style))
             {
                 return Err(
                     tr("目标已有后续改动，整条未撤回", "Later edits prevent reverting this entry").into()
@@ -2928,7 +2940,7 @@ fn prepare_revision<H: ReviewSecurityHost>(
         let mut writes = Vec::with_capacity(part.len());
         for t in part {
             let ch = &entry.cells[t.change];
-            let input = ch.before.to_cell();
+            let input = entry.cells_of(t.change).0;
             let write = if let Some(mut style) = ch.before_style.clone() {
                 if protected {
                     let current = ctx.wb.styles.get(ctx.wb.sheets[si].style_of(t.row, t.col));

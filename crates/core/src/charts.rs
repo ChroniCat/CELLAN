@@ -2670,19 +2670,24 @@ impl Chart {
         None
     }
 
-    /// Remap and prune `hidden_categories` using the pre-rewrite primary category reference,
+    /// The reference that gives point numbers their meaning. `None`: this chart keeps no
+    /// point numbers that would have to follow their records.
+    pub(crate) fn point_index_ref(&self) -> Option<(usize, bool, String)> {
+        (!self.hidden_categories.is_empty() || !self.analytics.waterfall_totals.is_empty())
+            .then(|| self.primary_category_ref())
+            .flatten()
+    }
+
+    /// Remap and prune `hidden_categories` and the waterfall totals using the pre-rewrite primary category reference,
     /// the post-rewrite reference now stored on `self`, and a coordinate mapping closure for
     /// cells on `target_sheet`.
-    pub(crate) fn remap_hidden_categories_with(
+    pub(crate) fn remap_point_indices_with(
         &mut self,
         old_cat: Option<&(usize, bool, String)>,
         target_sheet: &str,
         own_sheet: &str,
         mut map_cell: impl FnMut(u32, u32) -> Option<(u32, u32)>,
     ) -> bool {
-        if self.hidden_categories.is_empty() {
-            return false;
-        }
         let Some(&(si, is_cat, ref old_ref)) = old_cat else {
             return false;
         };
@@ -2714,32 +2719,35 @@ impl Chart {
             }
         };
 
-        let mut next = Vec::with_capacity(self.hidden_categories.len());
-        for &idx in &self.hidden_categories {
-            let Some((sh_name, old_r, old_c)) = area_index_to_cell(&old_areas, idx) else {
-                continue;
-            };
-            let mapped = if sh_name.eq_ignore_ascii_case(target_sheet) {
-                map_cell(old_r, old_c)
-            } else {
-                Some((old_r, old_c))
-            };
-            let Some((new_r, new_c)) = mapped else {
-                continue;
-            };
-            if let Some(new_idx) = cell_to_area_index(&new_areas, sh_name, new_r, new_c) {
-                next.push(new_idx);
+        let mut remap = |indices: &[usize]| {
+            let mut next = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let Some((sh_name, old_r, old_c)) = area_index_to_cell(&old_areas, idx) else {
+                    continue;
+                };
+                let mapped = if sh_name.eq_ignore_ascii_case(target_sheet) {
+                    map_cell(old_r, old_c)
+                } else {
+                    Some((old_r, old_c))
+                };
+                let Some((new_r, new_c)) = mapped else {
+                    continue;
+                };
+                next.extend(cell_to_area_index(&new_areas, sh_name, new_r, new_c));
             }
-        }
-        next.sort_unstable();
-        next.dedup();
-        if next != self.hidden_categories {
-            self.hidden_categories = next;
+            next.sort_unstable();
+            next.dedup();
+            next
+        };
+        let hidden = remap(&self.hidden_categories);
+        let totals = remap(&self.analytics.waterfall_totals);
+        let changed = hidden != self.hidden_categories || totals != self.analytics.waterfall_totals;
+        if changed {
+            self.hidden_categories = hidden;
+            self.analytics.waterfall_totals = totals;
             self.content_dirty = true;
-            true
-        } else {
-            false
         }
+        changed
     }
 
     /// 插删行列后改写系列引用与 source_range，并同步重映射/裁剪 `hidden_categories`
@@ -2751,12 +2759,12 @@ impl Chart {
     }
 
     pub(crate) fn rewrite_mapped_refs(&mut self, shift: &crate::refs::MappedShift) -> bool {
-        let old_cat = (!self.hidden_categories.is_empty()).then(|| self.primary_category_ref()).flatten();
+        let old_cat = self.point_index_ref();
         let mut changed = self.rewrite_refs_with(|r| crate::refs::rewrite_mapped(r, shift));
         if old_cat.is_some() {
             let target = shift.target_sheet.as_str();
             let own = shift.own_sheet.as_str();
-            changed |= self.remap_hidden_categories_with(old_cat.as_ref(), target, own, |r, c| {
+            changed |= self.remap_point_indices_with(old_cat.as_ref(), target, own, |r, c| {
                 map_cell_by_mapped_shift(shift, r, c)
             });
         }
@@ -2770,12 +2778,12 @@ impl Chart {
         target_sheet: &str,
         own_sheet: &str,
     ) -> bool {
-        let old_cat = (!self.hidden_categories.is_empty()).then(|| self.primary_category_ref()).flatten();
+        let old_cat = self.point_index_ref();
         let mut changed =
             self.rewrite_refs_with(|r| transform.rewrite_formula(r, target_sheet, own_sheet));
         if old_cat.is_some() {
             changed |=
-                self.remap_hidden_categories_with(old_cat.as_ref(), target_sheet, own_sheet, |r, c| {
+                self.remap_point_indices_with(old_cat.as_ref(), target_sheet, own_sheet, |r, c| {
                     map_cell_by_transform(transform, r, c)
                 });
         }

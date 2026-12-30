@@ -296,6 +296,9 @@ pub struct PortableTextBox {
     pub kind: ShapeKind,
     pub from: (u32, i64, u32, i64),
     pub to: (u32, i64, u32, i64),
+    /// Left out by clients before protocol generation 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_as: Option<crate::textbox::AnchorEditAs>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     pub size: f32,
@@ -355,6 +358,7 @@ impl PortableTextBox {
             kind: tb.kind,
             from: tb.from,
             to: tb.to,
+            edit_as: Some(tb.edit_as),
             text: tb.text.clone(),
             size: canon_f32(tb.size),
             bold: tb.bold,
@@ -394,6 +398,7 @@ impl PortableTextBox {
             kind: self.kind,
             from: self.from,
             to: self.to,
+            edit_as: self.edit_as.unwrap_or(crate::textbox::AnchorEditAs::OneCell),
             text: self.text.clone(),
             size: canon_f32(self.size),
             bold: self.bold,
@@ -460,9 +465,12 @@ impl PortableTextBox {
         }
     }
 
-    /// Clients of protocol generation 12 leave these fields out. When both sides of their edit
+    /// Older clients leave these fields out. When both sides of their edit
     /// lack one, it was not cleared: keep what the live shape has.
     fn keep_unsent(&mut self, before: &Self, live: &Self) {
+        if self.edit_as.is_none() {
+            self.edit_as = live.edit_as;
+        }
         if self.textlink.is_empty() && before.textlink.is_empty() {
             self.textlink.clone_from(&live.textlink);
         }
@@ -2292,9 +2300,71 @@ pub struct CanvasObjectsPatch {
     /// Cells emptied because their pictures become floating ones in `canvas_sheets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_release: Option<CanvasCellRelease>,
+    /// Never sent. Only the deletion kept in the local history carries it.
+    #[serde(skip)]
+    pub deleted_media: DeletedMedia,
+}
+
+/// Bytes of deleted pictures that are too large to travel with the patch.
+///
+/// The history owns them, so undo finds them after leaving the room or once caches have moved
+/// on, and dropping the history entry frees them. They say nothing about the edit itself, so
+/// they do not take part in comparing patches.
+#[derive(Clone, Default)]
+pub struct DeletedMedia(BTreeMap<[u8; 32], Arc<Vec<u8>>>);
+
+impl DeletedMedia {
+    pub(crate) fn get(&self, sha256: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        self.0.get(sha256).cloned()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.values().map(|data| data.len()).sum()
+    }
+}
+
+impl PartialEq for DeletedMedia {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for DeletedMedia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeletedMedia({} pictures, {} bytes)", self.0.len(), self.bytes())
+    }
 }
 
 impl CanvasObjectsPatch {
+    /// Collect the bytes that undoing this deletion will need. Call it before applying the
+    /// patch, while `wb` still has the pictures.
+    pub fn keep_deleted_media(&mut self, wb: &Workbook) {
+        for sp in &self.canvas_sheets {
+            let (Some(pd), Some(sh)) = (&sp.pictures, wb.sheets.get(sp.sheet)) else { continue };
+            for (i, meta) in pd.before.iter().enumerate() {
+                let Some(sha256) = meta.sha256 else { continue };
+                if self.picture_assets.contains_key(&meta.part)
+                    || self.deleted_media.0.contains_key(&sha256)
+                    || pd.after.iter().any(|m| m.part == meta.part)
+                {
+                    continue;
+                }
+                let live = sh
+                    .pictures
+                    .get(i)
+                    .filter(|p| p.part == meta.part)
+                    .or_else(|| sh.pictures.iter().find(|p| p.part == meta.part));
+                if let Some(pic) = live
+                    && let Some(data) =
+                        pic.data.clone().or_else(|| wb.read_picture_bytes(pic).map(Arc::new))
+                    && crate::pic::MediaDigest::of_arc(&data).sha256 == sha256
+                {
+                    self.deleted_media.0.insert(sha256, data);
+                }
+            }
+        }
+    }
+
     /// Prepare a collaborative patch for a worksheet's Shapes / TextBoxes (`sheet.textboxes`).
     pub fn prepare_textboxes(
         wb: &Workbook,
@@ -2320,6 +2390,7 @@ impl CanvasObjectsPatch {
             picture_assets: BTreeMap::new(),
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("形状数据超限或格式无效"));
@@ -2358,6 +2429,7 @@ impl CanvasObjectsPatch {
             picture_assets: BTreeMap::new(),
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图表数据超限或格式无效"));
@@ -2474,6 +2546,7 @@ impl CanvasObjectsPatch {
             picture_assets: BTreeMap::new(),
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("移动图表载荷超限或格式无效"));
@@ -2554,6 +2627,7 @@ impl CanvasObjectsPatch {
             picture_assets,
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图片数据超限或格式无效"));
@@ -2604,6 +2678,7 @@ impl CanvasObjectsPatch {
             picture_assets,
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("画布对象数据超限或格式无效"));
@@ -2663,6 +2738,7 @@ impl CanvasObjectsPatch {
             picture_assets,
             cell_embed: None,
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("画布对象数据超限或格式无效"));
@@ -2758,6 +2834,7 @@ impl CanvasObjectsPatch {
             picture_assets,
             cell_embed: Some(embed),
             cell_release: None,
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("图片嵌入单元格载荷无效"));
@@ -2805,6 +2882,7 @@ impl CanvasObjectsPatch {
             picture_assets,
             cell_embed: None,
             cell_release: Some(release),
+            deleted_media: DeletedMedia::default(),
         };
         if !patch.wire_valid() {
             return Err(CanvasPatchError::InvalidPayload("单元格图片转为浮动图片的数据超限或无效"));
@@ -3328,6 +3406,18 @@ impl CanvasObjectsPatch {
                 return false;
             };
             decoded_assets.insert(part.clone(), Arc::new(raw));
+        }
+        if !forward {
+            for meta in self
+                .canvas_sheets
+                .iter()
+                .filter_map(|sp| sp.pictures.as_ref())
+                .flat_map(|pd| &pd.before)
+            {
+                if let Some(data) = meta.sha256.and_then(|sha| self.deleted_media.get(&sha)) {
+                    decoded_assets.entry(meta.part.clone()).or_insert(data);
+                }
+            }
         }
 
         for sp in &self.canvas_sheets {

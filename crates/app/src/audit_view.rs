@@ -5,8 +5,7 @@
 
 use crate::audit_ui::{audit_commit_context, push_commit_rows, AuditCommitContext, PendingStep, UnifiedAuditRow};
 use sheetcore::audit::{AuditAuthor, AuditColdArchive, AuditCommit, AuditLog};
-use sheetcore::audit_ops::{self, StepMeta};
-use sheetcore::structural::Structural;
+use sheetcore::audit_ops::{self, AxisStep, StepMeta};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -169,21 +168,20 @@ pub(crate) fn resolve_user_labels(rows: &mut [UnifiedAuditRow]) {
 }
 
 /// 提交内按顺序记录的插删行列。
-fn commit_structurals(commit: &AuditCommit) -> Vec<(u16, Structural)> {
+fn commit_structurals(commit: &AuditCommit) -> Vec<(u16, AxisStep)> {
     commit
         .bulk_ops
         .iter()
-        .filter(|b| b.kind == audit_ops::KIND_STRUCTURAL)
-        .filter_map(|b| Some((b.sheet_idx, audit_ops::parse_structural_summary(&b.summary)?)))
+        .filter_map(|b| Some((b.sheet_idx, AxisStep::of_record(b)?)))
         .collect()
 }
 
 /// 步骤发生之后、同一提交之内又作用于该表的插删行列。
 fn later_structurals<'a>(
-    all: &'a [(u16, Structural)],
+    all: &'a [(u16, AxisStep)],
     meta: &StepMeta,
     sheet: u16,
-) -> impl DoubleEndedIterator<Item = &'a Structural> {
+) -> impl DoubleEndedIterator<Item = &'a AxisStep> {
     let from = (meta.structural_before as usize).min(all.len());
     all[from..].iter().filter(move |(s, _)| *s == sheet).map(|(_, op)| op)
 }
@@ -254,7 +252,7 @@ impl CommitView<'_> {
             };
             row.jump = meta.area.and_then(|(r, c, _, _)| {
                 later_structurals(&structurals, &meta, bo.sheet_idx)
-                    .try_fold((r, c), |(r, c), op| sheetcore::sync::shift_structural_coord(r, c, op))
+                    .try_fold((r, c), |(r, c), op| op.map(r, c))
                     .map(|(r, c)| (row.sheet.clone(), r, c))
             });
             let structural = audit_ops::parse_structural_summary(&bo.summary).is_some();
@@ -301,7 +299,7 @@ impl CommitView<'_> {
                 row.detail = format!("{b} → {a}");
                 row.change = Some((b, a));
             } else {
-                let over = self.overflow_of(author);
+                let over = self.overflow_of(author, sheet);
                 row.detail = over.map_or_else(|| crate::i18n::format_ui!("修改 {} 格", "{} changed cells", cells.len()), str::to_string);
                 row.op = Some(OpRef { seq: self.commit.seq, part: OpPart::Group { author, sheet } });
             }
@@ -309,11 +307,11 @@ impl CommitView<'_> {
         }
     }
 
-    fn overflow_of(&self, author: u16) -> Option<&str> {
+    fn overflow_of(&self, author: u16, sheet: u16) -> Option<&str> {
         self.commit
             .bulk_ops
             .iter()
-            .find(|b| b.kind == audit_ops::KIND_OVERFLOW && b.author_idx == author)
+            .find(|b| b.kind == audit_ops::KIND_OVERFLOW && b.author_idx == author && b.sheet_idx == sheet)
             .map(|b| b.summary.as_str())
     }
 
@@ -352,7 +350,7 @@ impl CommitView<'_> {
                 // 单元格记录的是提交后的坐标，先还原到操作当时。
                 later_structurals(&structurals, meta, sheet)
                     .rev()
-                    .try_fold((c.row, c.col), |(r, c), op| audit_ops::invert_structural_coord(r, c, op))
+                    .try_fold((c.row, c.col), |(r, c), op| op.unmap(r, c))
                     .is_some_and(|(r, c)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c))
             })
             .map(|c| {
@@ -368,12 +366,12 @@ impl CommitView<'_> {
             })
             .collect();
         if out.is_empty() {
-            out.push(self.note(if self.overflow_of(author).is_some() {
+            out.push(self.note(if self.overflow_of(author, sheet).is_some() {
                 crate::i18n::pick("这些单元格超出单次保存的明细上限，只留有汇总", "Only a summary is available because the per-save detail limit was exceeded.")
             } else {
                 crate::i18n::pick("保存时这些单元格的内容没有净变化（只改了格式，或之后又被改回、覆盖）", "No net change on save. The cells were reformatted, restored or overwritten.")
             }));
-        } else if let Some(over) = self.overflow_of(author) {
+        } else if let Some(over) = self.overflow_of(author, sheet) {
             out.push(self.note(over));
         }
         out

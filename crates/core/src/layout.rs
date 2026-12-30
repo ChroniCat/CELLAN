@@ -2569,6 +2569,48 @@ impl Axis {
         self.apply_patch_runs(&patch_runs);
     }
 
+    /// Sizes of consecutive ranges within `lo..=hi`. `None` is the default size.
+    pub(crate) fn runs_in(&self, lo: u32, hi: u32) -> Vec<(u32, u32, Option<f32>)> {
+        let (mut out, mut next) = (Vec::new(), u64::from(lo));
+        let first = self.spans.partition_point(|s| s.end < lo);
+        for span in self.spans[first..].iter().take_while(|s| s.start <= hi) {
+            let (start, end) = (span.start.max(lo), span.end.min(hi));
+            if next < u64::from(start) {
+                out.push((next as u32, start - 1, None));
+            }
+            out.push((start, end, Some(span.size)));
+            next = u64::from(end) + 1;
+        }
+        if next <= u64::from(hi) {
+            out.push((next as u32, hi, None));
+        }
+        out
+    }
+
+    /// Ranges up to `last` whose size differs.
+    pub(crate) fn changed_ranges(&self, other: &Self, last: u32) -> Vec<(u32, u32)> {
+        if self.revision == other.revision {
+            return Vec::new();
+        }
+        let (old, new) = (self.runs_in(0, last), other.runs_in(0, last));
+        let (mut i, mut j, mut start, mut out) = (0, 0, 0u32, Vec::new());
+        while let (Some(a), Some(b)) = (old.get(i), new.get(j)) {
+            let end = a.1.min(b.1);
+            if (a.2.unwrap_or(self.default) - b.2.unwrap_or(other.default)).abs() >= 0.01 {
+                out.push((start, end));
+            }
+            i += usize::from(a.1 == end);
+            j += usize::from(b.1 == end);
+            start = end.saturating_add(1);
+        }
+        out
+    }
+
+    /// Set sorted, separate ranges at once.
+    pub(crate) fn set_runs(&mut self, runs: &[(u32, u32, Option<f32>)]) {
+        self.apply_patch_runs(runs);
+    }
+
     fn apply_patch_runs(&mut self, patches: &[(u32, u32, Option<f32>)]) {
         if patches.is_empty() {
             return;

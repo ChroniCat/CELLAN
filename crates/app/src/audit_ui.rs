@@ -14,6 +14,7 @@ use sheetcore::audit::{
     AuditAuthor, AuditColdArchive, AuditIssueKind, AuditLog, AuditSeverity, AuditSnap,
     AuditVerification, ColdArchiveVerifyResult, PeerAttestationInput,
 };
+use sheetcore::audit_ops::AxisStep;
 use sheetcore::model::Workbook;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -456,10 +457,10 @@ impl DirtyCellAuthors {
     pub(crate) fn any_affected_by_structural(
         &self,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) -> bool {
         let top = self.cells.keys().any(|&(sid, r, c)| {
-            sid == sheet_id && sheetcore::sync::shift_structural_coord(r, c, op) != Some((r, c))
+            sid == sheet_id && op.map(r, c) != Some((r, c))
         });
         top || self
             .base
@@ -470,7 +471,7 @@ impl DirtyCellAuthors {
     pub(crate) fn shifted_structural(
         &self,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) -> Self {
         let shifted_base = self
             .base
@@ -481,7 +482,7 @@ impl DirtyCellAuthors {
         let mut author_counts = vec![0usize; self.authors.len()];
         for (&(sid, r, c), &idx) in &self.cells {
             if sid == sheet_id {
-                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                if let Some((nr, nc)) = op.map(r, c) {
                     cells.insert((sid, nr, nc), idx);
                     if let Some(cnt) = author_counts.get_mut(idx as usize) {
                         *cnt += 1;
@@ -518,7 +519,7 @@ impl DirtyCellAuthors {
     pub(crate) fn shift_structural_in_place(
         &mut self,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) {
         self.id = next_dirty_cell_authors_id();
         if let Some(base) = self.base.take() {
@@ -533,7 +534,7 @@ impl DirtyCellAuthors {
         self.author_counts.fill(0);
         for ((sid, r, c), idx) in old_cells {
             if sid == sheet_id {
-                if let Some((nr, nc)) = sheetcore::sync::shift_structural_coord(r, c, op) {
+                if let Some((nr, nc)) = op.map(r, c) {
                     cells.insert((sid, nr, nc), idx);
                     if let Some(cnt) = self.author_counts.get_mut(idx as usize) {
                         *cnt += 1;
@@ -557,7 +558,7 @@ impl DirtyCellAuthors {
     pub(crate) fn shifted_structural_arc(
         this: &Arc<Self>,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) -> Arc<Self> {
         if this.is_empty() || !this.any_affected_by_structural(sheet_id, op) {
             Arc::clone(this)
@@ -570,16 +571,9 @@ impl DirtyCellAuthors {
     pub(crate) fn any_in_deleted_band(
         &self,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) -> bool {
-        let (is_row, at, end) = match *op {
-            sheetcore::structural::Structural::DeleteRows { at, n } => (true, at, at.saturating_add(n)),
-            sheetcore::structural::Structural::DeleteCols { at, n } => (false, at, at.saturating_add(n)),
-            _ => return false,
-        };
-        let top = self.cells.keys().any(|&(sid, r, c)| {
-            sid == sheet_id && if is_row { r >= at && r < end } else { c >= at && c < end }
-        });
+        let top = self.cells.keys().any(|&(sid, r, c)| sid == sheet_id && op.deletes(r, c));
         top || self
             .base
             .as_deref()
@@ -592,13 +586,8 @@ impl DirtyCellAuthors {
         &mut self,
         prev: &Self,
         sheet_id: u64,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
     ) {
-        let (is_row, at, end) = match *op {
-            sheetcore::structural::Structural::DeleteRows { at, n } => (true, at, at.saturating_add(n)),
-            sheetcore::structural::Structural::DeleteCols { at, n } => (false, at, at.saturating_add(n)),
-            _ => return,
-        };
         if let Some(base) = prev.base.as_deref() {
             self.restore_deleted_band_from(base, sheet_id, op);
         }
@@ -610,8 +599,7 @@ impl DirtyCellAuthors {
             if sid != sheet_id {
                 continue;
             }
-            let in_band = if is_row { r >= at && r < end } else { c >= at && c < end };
-            if !in_band {
+            if !op.deletes(r, c) {
                 continue;
             }
             let Some(author) = prev.authors.get(old_idx as usize) else {
@@ -639,7 +627,7 @@ pub(crate) struct PendingStructuralOp {
     pub sheet_id: u64,
     pub sheet_name: String,
     pub author: AuditAuthor,
-    pub op: sheetcore::structural::Structural,
+    pub op: AxisStep,
     pub prev_dirty_cell_authors: Option<Arc<DirtyCellAuthors>>,
     /// 撤销一次已落盘的插删时登记的反操作
     pub reverses_saved: bool,
@@ -1567,7 +1555,7 @@ impl DocAuditState {
             PendingStructuralOp {
                 seq: o.undone_seq,
                 undone_seq: 0,
-                op: sheetcore::audit_ops::inverse_structural(&o.op),
+                op: o.op.inverse(),
                 reverses_saved: !o.reverses_saved,
                 ..o.without_authors()
             }
@@ -1802,7 +1790,7 @@ fn aligned_baseline<'a>(
 fn structural_op_tuples(
     wb: &Workbook,
     structural: &[PendingStructuralOp],
-) -> Vec<(String, AuditAuthor, sheetcore::structural::Structural)> {
+) -> Vec<(String, AuditAuthor, AxisStep)> {
     structural
         .iter()
         .map(|s| {
@@ -3049,7 +3037,7 @@ impl SheetApp {
                 "升级严格防篡改".into(),
                 format!("已应协作成员「{name}」请求升级为严格防篡改模式：外部软件修改或清除审计记录将触发高危红警"),
             ));
-            let structural_ops: Vec<(String, AuditAuthor, sheetcore::structural::Structural)> =
+            let structural_ops: Vec<(String, AuditAuthor, AxisStep)> =
                 structural_op_tuples(&self.wb, &self.doc.audit.audit_state.pending_structural_ops)
                     .into_iter()
                     .map(|(sname, au, op)| (sname, normalize_author(&au), op))
@@ -3779,7 +3767,7 @@ impl SheetApp {
         op: &sheetcore::structural::Structural,
         undo_id: Option<u64>,
     ) {
-        self.audit_track_structural(site, sheet_idx, op, undo_id);
+        self.audit_track_structural(site, sheet_idx, &op.clone().into(), undo_id);
         if site.is_some() || !self.doc.audit.audit_state.tracking_active(&self.wb) {
             return; // 他人的插删行列由协作回调登记步骤
         }
@@ -3805,7 +3793,7 @@ impl SheetApp {
         &mut self,
         site: Option<u32>,
         sheet_idx: usize,
-        op: &sheetcore::structural::Structural,
+        op: &AxisStep,
         undo_id: Option<u64>,
     ) {
         if !self.doc.audit.audit_state.tracking_active(&self.wb) {
@@ -4053,11 +4041,8 @@ impl SheetApp {
         bands: &[(u32, u32)],
         undo_id: Option<u64>,
     ) {
-        /// 段数过多时逐段登记的摘要会撑大审计链，退回到按净变更记录。
+        /// 段数过多时逐段登记的摘要会撑大审计链，改为整步登记一条。
         const MAX_BANDS: usize = 512;
-        if bands.len() > MAX_BANDS {
-            return;
-        }
         let mut bands = bands.to_vec();
         bands.sort_unstable_by(|a, b| b.cmp(a));
         if let Some(undo_id) = undo_id {
@@ -4069,9 +4054,16 @@ impl SheetApp {
                 detail: format!("删除 {rows} 行（{} 段）", bands.len()),
             });
         }
+        if bands.len() > MAX_BANDS {
+            bands.reverse();
+            if let Some(step) = AxisStep::delete_rows(bands) {
+                self.audit_track_structural(site, sheet_idx, &step, undo_id);
+            }
+            return;
+        }
         for (lo, hi) in bands {
             let op = sheetcore::structural::Structural::DeleteRows { at: lo, n: hi - lo + 1 };
-            self.audit_track_structural(site, sheet_idx, &op, undo_id);
+            self.audit_track_structural(site, sheet_idx, &op.into(), undo_id);
         }
     }
 
@@ -4091,7 +4083,7 @@ impl SheetApp {
             let Some(si) = self.wb.sheets.iter().position(|s| s.identity == o.sheet_id) else {
                 continue;
             };
-            let op = if redo { o.op } else { sheetcore::audit_ops::inverse_structural(&o.op) };
+            let op = if redo { o.op } else { o.op.inverse() };
             // 不带 undo_id 登记，避免清空重做栈；随后补上标识供下一次撤销或重做配对。
             self.audit_track_structural(None, si, &op, None);
             if let Some(last) = self.doc.audit.audit_state.pending_structural_ops.last_mut() {
@@ -4113,7 +4105,7 @@ impl SheetApp {
             // Shift current live authors inversely instead of blindly restoring `prev`,
             // so newer remote/local edits made after the structural op are preserved;
             // then restore ONLY deleted-band entries from `prev` (for DeleteRows/DeleteCols).
-            let inv = sheetcore::audit_ops::inverse_structural(&entry.op);
+            let inv = entry.op.inverse();
             self.shift_dirty_authors(entry.sheet_id, &inv);
             if let Some(prev) = entry.prev_dirty_cell_authors.as_ref()
                 && prev.any_in_deleted_band(entry.sheet_id, &entry.op)
@@ -4151,7 +4143,7 @@ impl SheetApp {
         let mut matched = false;
         while let Some(entry) = self.doc.audit.audit_state.pop_structural_op(redone_id, true) {
             matched = true;
-            self.shift_dirty_authors(entry.sheet_id, &sheetcore::audit_ops::inverse_structural(&entry.op));
+            self.shift_dirty_authors(entry.sheet_id, &entry.op.inverse());
         }
         while let Some(mut entry) = self
             .doc
@@ -4258,7 +4250,7 @@ impl SheetApp {
         }
     }
 
-    fn shift_dirty_authors(&mut self, sheet_id: u64, op: &sheetcore::structural::Structural) {
+    fn shift_dirty_authors(&mut self, sheet_id: u64, op: &AxisStep) {
         let authors = &mut self.doc.audit.audit_state.dirty_cell_authors;
         *authors = DirtyCellAuthors::shifted_structural_arc(authors, sheet_id, op);
     }
@@ -4360,7 +4352,7 @@ impl SheetApp {
                 )
             })
             .collect();
-        let structural_ops: Vec<(String, AuditAuthor, sheetcore::structural::Structural)> =
+        let structural_ops: Vec<(String, AuditAuthor, AxisStep)> =
             structural_op_tuples(wb, &audit_state.pending_structural_ops)
                 .into_iter()
                 .map(|(name, au, op)| (name, normalize_author(&au), op))
@@ -5205,7 +5197,7 @@ impl SheetApp {
                     let split = state.pending_structural_ops.partition_point(|op| op.seq <= s.seq);
                     for op in &state.pending_structural_ops[split..] {
                         if op.sheet_id == s.sheet_id {
-                            (r,c) = sheetcore::sync::shift_structural_coord(r,c,&op.op)?;
+                            (r,c) = op.op.map(r, c)?;
                         }
                     }
                     Some((sh.name.clone(), r, c))
@@ -5373,7 +5365,7 @@ impl SheetApp {
             .or_else(|| self.wb.sheets.iter().find(|s| s.name == name))?;
         for op in &self.doc.audit.audit_state.pending_structural_ops {
             if op.sheet_id == sheet.identity {
-                (r, c) = sheetcore::sync::shift_structural_coord(r, c, &op.op)?;
+                (r, c) = op.op.map(r, c)?;
             }
         }
         Some((sheet.name.clone(), r, c))
@@ -7011,7 +7003,7 @@ impl SheetApp {
                             for sop in self.doc.audit.audit_state.pending_structural_ops.iter().rev() {
                                 if sop.sheet_id == sh.identity {
                                     cur = cur.and_then(|(r, c)| {
-                                        sheetcore::audit_ops::invert_structural_coord(r, c, &sop.op)
+                                        sop.op.unmap(r, c)
                                     });
                                 }
                             }

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::Vec2;
+use sheetcore::row_ranges::RowLayoutBefore;
 use sheetcore::layout::{Axis, HiddenIndices};
 use sheetcore::model::{cell_name, col_label, Cell, Sheet, Value, Workbook};
 use sheetcore::protection::ProtOp;
@@ -963,9 +964,11 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
             let sh = host.ctx_mut().wb.sheet(si).clone();
             host.sheet_layout_is_synced(&sh)
         };
-        let (sel, net_synced) = {
+        let (sel, net_synced, row_ranges) = {
             let ctx = host.ctx_mut();
+            let before = diffs.is_empty().then(|| RowLayoutBefore::of(ctx.wb.sheet(si)));
             ctx.wb.apply_hidden_rows_user(si, candidate);
+            let row_ranges = before.and_then(|b| b.finish(ctx.wb.sheet(si)));
             let net_synced = ctx.net.and_then(|net| {
                 (!diffs.is_empty()).then(|| {
                     ctx.collab.send_ordered_sheet_meta(ctx.doc_uid, net,
@@ -976,19 +979,20 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
                     )
                 })
             });
-            (*ctx.sel, net_synced)
+            (*ctx.sel, net_synced, row_ranges)
         };
         if let Some(synced) = net_synced {
             host.mark_sheet_layout_synced(si, synced && layout_ok_before);
         }
         let recalc = host.visibility_scope_for_sheet(si);
-        if !diffs.is_empty() {
+        if !diffs.is_empty() || row_ranges.is_some() {
             host.commit_meta_tx(
                 "隐藏行",
                 (si, sel.0, sel.1),
                 MetaEdit {
                     sheet: si,
                     hidden_rows_user: diffs,
+                    row_ranges,
                     ..Default::default()
                 },
                 recalc,
@@ -1023,9 +1027,10 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
             let sh = host.ctx_mut().wb.sheet(si).clone();
             host.sheet_layout_is_synced(&sh)
         };
-        let (sel, removed_rows, restored_heights, total, net_synced) = {
+        let (sel, removed_rows, restored_heights, total, net_synced, row_ranges) = {
             let ctx = host.ctx_mut();
             let has_net = ctx.net.is_some();
+            let before = RowLayoutBefore::of(ctx.wb.sheet(si));
             let res = match ctx.wb.unhide_row_intervals(si, &coalesced, has_net) {
                 Ok(res) => res,
                 Err(msg) => {
@@ -1037,6 +1042,7 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
             let restored_heights = res.restored_sizes;
             let fallback_h = res.fallback_size;
             let total = res.total;
+            let row_ranges = (total > 200_000).then(|| before.finish(ctx.wb.sheet(si))).flatten();
             let net_synced = ctx.net.map(|net| {
                 let mut synced = layout_ok_before;
                 if !removed_rows.is_empty() {
@@ -1058,13 +1064,16 @@ pub(crate) fn set_rows_hidden_intervals_undoable(
                 }
                 synced
             });
-            (*ctx.sel, removed_rows, restored_heights, total, net_synced)
+            (*ctx.sel, removed_rows, restored_heights, total, net_synced, row_ranges)
         };
         if let Some(synced) = net_synced {
             host.mark_sheet_layout_synced(si, synced);
         }
         let recalc = host.visibility_scope_for_sheet(si);
-        if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
+        if row_ranges.is_some() {
+            let edit = MetaEdit { sheet: si, row_ranges, ..Default::default() };
+            host.commit_meta_tx("取消隐藏行", (si, sel.0, sel.1), edit, recalc, false, Vec::new());
+        } else if total <= 200_000 && (!removed_rows.is_empty() || !restored_heights.is_empty()) {
             host.commit_meta_tx(
                 "取消隐藏行",
                 (si, sel.0, sel.1),
@@ -2515,6 +2524,12 @@ pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
         after.col_levels.clear();
         (si, before, after, unhide_rows, unhide_cols)
     };
+    if (!unhide_rows.is_empty() && host.prot_denied(ProtOp::FormatRows, "清除分级显示"))
+        || (!unhide_cols.is_empty() && host.prot_denied(ProtOp::FormatColumns, "清除分级显示"))
+    {
+        return;
+    }
+    let prior = host.ctx_mut().undo.top_undo_id();
     if host
         .commit_peer_eq_meta(
             si,
@@ -2526,13 +2541,11 @@ pub(crate) fn clear_outline(host: &mut impl StructuralOpsHost) {
         )
         .is_ok()
     {
-        for (lo, hi) in contiguous_runs(unhide_rows) {
-            set_rows_hidden_undoable(host, lo, hi, false);
-        }
-        for (lo, hi) in contiguous_runs(unhide_cols) {
-            set_cols_hidden_undoable(host, lo, hi, false);
-        }
-        *host.ctx_mut().status = "已清除全部分级显示".into();
+        set_rows_hidden_intervals_undoable(host, &contiguous_runs(unhide_rows), false);
+        set_cols_hidden_intervals_undoable(host, &contiguous_runs(unhide_cols), false);
+        let ctx = host.ctx_mut();
+        ctx.undo.join_layout_steps_since(prior);
+        *ctx.status = "已清除全部分级显示".into();
     }
 }
 
@@ -3552,6 +3565,7 @@ pub(crate) fn transfer_sheet_to_workbook(
         }
         if computed_images && let Some(TabSlot::Parked(doc)) = ctx.tabs.get(target_doc)
             && (sheetcore::cell_images::conflicting_assets(&doc.core.wb.cell_images,&src_cell_images)
+                || doc.state.collab.media.awaits_other_cell_image(&src_cell_images)
                 // A listed picture whose content has not arrived yet cannot be compared.
                 || src_cell_images.keys().any(|id| doc.core.wb.cell_image_catalog.contains(id)
                     && !doc.core.wb.cell_images.contains_key(id)))
@@ -6284,6 +6298,10 @@ pub(crate) fn apply_undo(host: &mut impl StructuralOpsHost, redo: bool) -> bool 
                                     )
                             })
                         })
+                        && !sheetcore::sheet_ops::has_outside_consumers(
+                            ctx.wb,
+                            &edit.inserted_sheets.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+                        )
                 } else {
                     let mut sim: Vec<String> = ctx
                         .wb

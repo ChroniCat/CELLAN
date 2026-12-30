@@ -1749,9 +1749,12 @@ impl SheetApp {
                         // H-17: Before applying a forward CanvasObjects delete, retain deleted
                         // in-memory floating picture bytes in Host undo cache (or Guest cache)
                         // so a later Undo of >8 MiB / batch >24 MiB pictures restores full bytes.
+                        // The history keeps the bytes of the host's own deletions, so this
+                        // cache is left to what the members delete.
                         if !matches!(phase, sheetcore::sync::CellShiftPhase::Undo)
                             && let sheetcore::tx::RoomTxPatch::CanvasObjects(cp) = &*patch
                             && let Some(net) = &self.net
+                            && !(net.hosting && net.site == site)
                         {
                             for sp in &cp.canvas_sheets {
                                 let Some(pd) = &sp.pictures else { continue };
@@ -4992,7 +4995,9 @@ impl SheetApp {
                 if !needs_hydrate {
                     continue;
                 }
-                if let Some(bytes) = net.restore_host_undo_media(sha256) {
+                if let Some(bytes) =
+                    self.undo.deleted_media(sha256).or_else(|| net.restore_host_undo_media(sha256))
+                {
                     if self.wb.hydrate_picture_parts(std::slice::from_ref(part), bytes) > 0 {
                         hydrated_any = true;
                     }
@@ -5028,7 +5033,11 @@ impl SheetApp {
             if !missing_mem {
                 continue;
             }
-            if let Some(bytes) = guest_cache.get_verified(sha256, Some(*byte_len)) {
+            if let Some(bytes) = self
+                .undo
+                .deleted_media(sha256)
+                .or_else(|| guest_cache.get_verified(sha256, Some(*byte_len)))
+            {
                 self.doc.collab.fill_synced_pictures(
                     self.doc_uid,
                     std::slice::from_ref(part),
@@ -8842,5 +8851,140 @@ mod save_ocr_h16_m16_tests {
 
         guest.leave_session();
         host.leave_session();
+    }
+}
+
+#[cfg(test)]
+mod m3x_i_media {
+    use super::*;
+
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    use sheetcore::{
+        Workbook,
+        pic::{MediaDigest, Picture},
+        tx::CanvasObjectsPatch,
+        xlsx,
+    };
+    use std::time::{Duration, Instant};
+    fn images(mb: usize, count: u32) -> (Box<SheetApp>, Vec<MediaDigest>) {
+        let mut host = SheetApp::new_with_context(&egui::Context::default(), None);
+        host.workspace.show_start = false;
+        host.workspace.has_open_workbook = true;
+        host.app.autosave = false;
+        host.app.prefs.autorecover = false;
+        host.app.prefs.backup_enabled = false;
+        host.app.my_name = "Host".into();
+        host.wb = Workbook::new_blank();
+        let mut expected = Vec::new();
+        for i in 0..count {
+            let mut data = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(3, 2, image::Rgba([88, 26, i as u8, 255]))
+                .write_to(&mut data, image::ImageFormat::Png)
+                .unwrap();
+            let mut bytes = data.into_inner();
+            bytes.resize(mb * 1024 * 1024, 0x6d);
+            let d = Arc::new(bytes);
+            expected.push(MediaDigest::of_arc(&d));
+            host.wb.fixture_sheet_mut(0).pictures.push(Picture {
+                rect: (i * 5, 0, i * 5 + 4, 4),
+                part: format!("xl/media/big{i}.png"),
+                data: Some(d),
+                ext: "png".into(),
+                name: format!("Picture{i}"),
+                ..Default::default()
+            });
+        }
+        host.start_host();
+        host.poll_net();
+        assert!(host.net.as_ref().is_some_and(|n| n.hosting));
+        (host, expected)
+    }
+    fn wait(h: &mut SheetApp, count: usize) {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            h.poll_net();
+            if h.wb.sheet(0).pictures.len() == count
+                && h.net.as_ref().is_none_or(|n| !n.pending_structure())
+            {
+                return;
+            }
+            assert!(Instant::now() < end, "count={count}, {}", h.status);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    fn delete(h: &mut SheetApp, n: usize, large: bool) {
+        let patch = CanvasObjectsPatch::prepare_pictures(&h.wb, 0, &[], Vec::new(), "删除图片").unwrap();
+        assert_eq!(patch.deleted_unlined_picture_digests().len(), if large { n } else { 0 });
+        h.submit_canvas_objects_in_room(patch).unwrap();
+        wait(h, 0);
+        assert_eq!(h.undo.depth(), (1, 0));
+    }
+    fn restore(mb: usize, n: u32, exit: bool) {
+        let env = TestEnv::new("m3x-i13");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let (mut h, expected) = images(mb, n);
+        delete(&mut h, n as usize, mb > 8);
+        if exit {
+            h.leave_session();
+            assert!(h.net.is_none());
+        }
+        h.do_undo(false);
+        wait(&mut h, n as usize);
+        let check = |w: &Workbook| {
+            let parts = &w.sheet(0).pictures;
+            assert_eq!(parts.len(), n as usize);
+            for (i, (p, d)) in parts.iter().zip(&expected).enumerate() {
+                let restored = w.read_picture_bytes(p).unwrap_or_else(|| panic!("media missing at {i}"));
+                assert!(MediaDigest::of_bytes(&restored) == *d, "media mismatch at {i}");
+            }
+        };
+        check(&h.wb);
+        assert_eq!(h.undo.depth(), (0, 1));
+        let out = env.path("pictures.xlsx");
+        xlsx::save_atomic(&out, &h.wb).unwrap();
+        check(&xlsx::load(&out).unwrap());
+        if !exit {
+            h.leave_session();
+        }
+    }
+    #[test]
+    fn m3x654_detaching_host_keeps_the_single_unsaved_picture_undoable() {
+        restore(1, 1, true);
+        restore(9, 1, false);
+        restore(9, 1, true);
+    }
+    #[test]
+    fn m3x719_one_deletion_restores_every_large_picture_even_over_the_cache_budget() {
+        restore(9, 14, false);
+        restore(9, 22, false);
+    }
+    #[test]
+    fn m3x676_history_release_drops_unused_active_media_without_flushing_the_cache() {
+        let env = TestEnv::new("m3x676");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        let (mut h, _) = images(9, 1);
+        let cat = h.net.as_ref().unwrap().host_media_catalog().unwrap();
+        assert_eq!(cat.allowed_len(), 1);
+        delete(&mut h, 1, true);
+        h.do_undo(false);
+        wait(&mut h, 1);
+        assert_eq!(cat.allowed_len(), 1);
+        h.do_undo(true);
+        wait(&mut h, 0);
+        h.undo.clear();
+        for _ in 0..24 {
+            h.poll_net();
+            h.drain_collab_outbox_frame();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(h.wb.sheet(0).pictures.is_empty());
+        assert_eq!(h.undo.depth(), (0, 0));
+        assert_eq!(
+            cat.allowed_len(),
+            0,
+            "active media entries are not the bounded LRU {:?}",
+            cat.lru_stats()
+        );
+        h.leave_session();
     }
 }

@@ -148,6 +148,20 @@ pub fn has_spanned(map: &crate::model::CellMetadata<(u32, u32), Hyperlink>) -> b
     !map.is_empty() && map.values().any(|link| link.span != (0, 0))
 }
 
+/// The room message that sets or removes the link anchored at `pos`.
+pub fn sync_kind(pos: (u32, u32), link: Option<&Hyperlink>) -> crate::sync::SheetMetaKind {
+    crate::sync::SheetMetaKind::Hyperlink {
+        row: pos.0,
+        col: pos.1,
+        target: link.map(|l| {
+            if l.location.is_empty() { l.target.clone() }
+            else if l.location.starts_with('#') { l.location.clone() }
+            else { format!("#{}", l.location) }
+        }),
+        tooltip: link.map_or_else(String::new, |l| l.tooltip.clone()),
+    }
+}
+
 pub type LinkChange = (usize, (u32, u32), Option<Hyperlink>, Option<Hyperlink>);
 
 /// Reorder the cell coverage of each link. A rectangular link may become several

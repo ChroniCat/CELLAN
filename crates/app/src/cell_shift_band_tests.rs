@@ -264,3 +264,53 @@ fn measure_visible_delete_up_on_100k_rows() {
     println!("real undo   {:?}", start.elapsed());
     assert_eq!(app.wb.pivots[0].spec.source.2, rows);
 }
+
+#[cfg(test)]
+mod m3x_e_pivot_source {
+
+    use super::*;
+
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    #[test]
+    fn m3x405_full_deletion_cannot_silently_rebind_the_fixed_pivot_to_other_records() {
+        let _env = TestEnv::new("m3x405");
+        let ctx = egui::Context::default();
+        for k in ["some", "all", "many"] {
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            ledger(&mut a, 2);
+            a.wb.pivots[0].options.auto_expand_source = false;
+            let sh = a.wb.fixture_sheet_mut(0);
+            for (c, h) in ["部门", "金额", "税额", "备注"].iter().enumerate() {
+                sh.set(3, c as u32, text(h));
+            }
+            sh.set(4, 0, text("Other"));
+            sh.set(4, 1, number(411.));
+            sh.set(5, 0, text("Other"));
+            sh.set(5, 1, number(544.));
+            let refresh = |a: &mut SheetApp| {
+                a.refresh_pivots_modern(true);
+                a.finish_pivot_refreshes_before_park();
+            };
+            refresh(&mut a);
+            assert_eq!(a.wb.pivots[0].spec.source, (0, 0, 2, 3));
+            assert_eq!(a.wb.sheet(1).value(4, 1), Value::Number(3.));
+            select(&mut a, (if k == "some" { 2 } else { 0 }, 0, 2, 3));
+            if k == "many" {
+                a.doc.view.extra_sel.push((7, 0, 7, 3));
+                a.doc.view.bump_extra_sel_rev();
+            }
+            let prior = a.undo.depth();
+            a.status.clear();
+            a.ctx_menu_run(CtxAct::DeleteShiftUp, 0, &ctx);
+            if k != "some" {
+                // Recommended contract until the model can represent a missing pivot source.
+                assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(1.));
+                assert_eq!(a.undo.depth(), prior);
+                assert!(!a.status.is_empty());
+            }
+            refresh(&mut a);
+            assert_eq!(a.wb.pivots[0].spec.source, (0, 0, if k == "some" { 1 } else { 2 }, 3));
+            assert_eq!(a.wb.sheet(1).value(4, 1), Value::Number(if k == "some" { 1. } else { 3. }));
+        }
+    }
+}

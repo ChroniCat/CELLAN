@@ -229,7 +229,8 @@ pub(crate) fn coalesce_cf_ranges(ranges: &[(u32, u32, u32, u32)]) -> Vec<(u32, u
     }
     let mut scratch: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(out.len());
     let mut active: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for _pass in 0..16 {
+    // Every pass that changes something leaves fewer rectangles, so this ends.
+    loop {
         let mut changed = false;
 
         // 1. 纵向扫描线：同列跨度 (c1, c2) 按 r1 排序后线性合并相邻/重叠纵带
@@ -285,9 +286,7 @@ pub(crate) fn coalesce_cf_ranges(ranges: &[(u32, u32, u32, u32)]) -> Vec<(u32, u
                 changed = true;
             } else {
                 scratch.push(rect);
-                if active.len() < 512 {
-                    active.push(rect);
-                }
+                active.push(rect);
             }
         }
         std::mem::swap(&mut out, &mut scratch);
@@ -5815,4 +5814,32 @@ fn manager_enter_keeps_the_other_draft_for_the_next_apply() {
         std::mem::size_of::<crate::wps_menus::CfRuleDlgState>(),
     );
     exercise_cf_inline_ranges(false);
+}
+
+#[cfg(test)]
+mod m3x_e_coalesce {
+    use super::*;
+
+    #[test]
+    fn m3x1165_rule_range_union_reaches_the_same_result_without_a_second_click() {
+        let _env = crate::test_env::TestEnv::new("m3x1165");
+        for last in [16u32, 17, 20] {
+            let mut parts = vec![(0, 0, 0, 0)];
+            for i in 1..=last {
+                parts.extend([(i, 0, i, i - 1), (0, i, i, i)]);
+            }
+            let merged = coalesce_cf_ranges(&parts);
+            assert_eq!(merged, vec![(0, 0, last, last)]);
+            assert_eq!(coalesce_cf_ranges(&merged), merged);
+        }
+        for n in [511u32, 512] {
+            let mut parts = (0..n).map(|i| (0, i * 2, 10 + i, i * 2)).collect::<Vec<_>>();
+            parts.push((0, 1100, 20, 1104));
+            parts.push((1, 1101, 3, 1103));
+            let merged = coalesce_cf_ranges(&parts);
+            assert!(!merged.contains(&(1, 1101, 3, 1103)));
+            assert!(merged.contains(&(0, 1100, 20, 1104)));
+            assert_eq!(merged.len(), n as usize + 1);
+        }
+    }
 }

@@ -11169,10 +11169,21 @@ impl SheetApp {
         let removed_before = self.wb.pivots_removed_parts.clone();
         let model_mut = &mut self.wb.pivots[pidx];
         // 保留仍勾选的旧切片器位置，移除取消的，新增勾选的
-        model_mut
-            .options
-            .slicers
-            .retain(|s| s.timeline != is_timeline || checked.contains(&s.col));
+        let mut dropped_cols = Vec::new();
+        model_mut.options.slicers.retain(|s| {
+            let keep = s.timeline != is_timeline || checked.contains(&s.col);
+            if !keep {
+                dropped_cols.push(s.col);
+            }
+            keep
+        });
+        // A filter must not outlive the only control that shows it, as when the card is closed.
+        let mut filter_cleared = false;
+        for col in dropped_cols {
+            if !model_mut.options.slicers.iter().any(|s| s.col == col) {
+                filter_cleared |= model_mut.options.slicer_filters.remove(&col).is_some();
+            }
+        }
         let mut offset = model_mut.options.slicers.len() as f32;
         for col in checked {
             if !model_mut
@@ -11212,6 +11223,11 @@ impl SheetApp {
             } else {
                 crate::i18n::pick("更新透视表切片器", "Update PivotTable Slicers")
             };
+            if filter_cleared {
+                let id = self.wb.pivots[pidx].id;
+                self.refresh_slicer_changes(pivots_before, &[id], lbl);
+                return;
+            }
             self.commit_pivot_tx(
                 lbl.to_string(),
                 (self.sheet_idx, self.sel.0, self.sel.1),

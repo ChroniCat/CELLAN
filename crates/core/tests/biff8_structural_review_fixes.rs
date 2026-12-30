@@ -477,7 +477,8 @@ fn issue02_table_bottom_insert_with_totals_row_preserves_extended_dv_and_save2_s
     assert_eq!(re1.sheets[0].dv, wb.sheets[0].dv);
     assert_eq!(re1.sheets[0].value(5, 2), Value::Number(500.0));
     assert_eq!(re1.sheets[0].value(6, 2), Value::Number(600.0));
-    assert_eq!(re1.sheets[0].value(7, 2), Value::Number(1000.0));
+    // Both new records count: 1000 + 500 + 600.
+    assert_eq!(re1.sheets[0].value(7, 2), Value::Number(2100.0));
 
     // Save #2 (scalar edit)
     wb.sheets[0].set(1, 2, num(150.0));
@@ -489,7 +490,7 @@ fn issue02_table_bottom_insert_with_totals_row_preserves_extended_dv_and_save2_s
     let (mut re2, _) = xlsx::load_diag(&path).expect("reload after Save #2");
     recalc_all_force(&mut re2);
     assert_eq!(re2.sheets[0].dv[0].ranges, vec![(1, 2, 6, 2)]);
-    assert_eq!(re2.sheets[0].value(7, 2), Value::Number(1050.0));
+    assert_eq!(re2.sheets[0].value(7, 2), Value::Number(2150.0));
 }
 
 #[test]

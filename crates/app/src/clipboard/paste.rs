@@ -1389,7 +1389,7 @@ impl SheetApp {
                     sel_w,
                     &[],
                     &[],
-                    None,
+                    None, false,
                 );
             }
             if let Some(edit) = &array_edit {
@@ -1843,7 +1843,7 @@ impl SheetApp {
                     clip_base_w,
                     &pasted_clip_notes,
                     &pasted_clip_threads,
-                    None,
+                    None, false,
                 );
             }
             if carry_cf {
@@ -2268,7 +2268,7 @@ impl SheetApp {
                 &pasted_clip_threads,
                 cut_note_src
                     .as_ref()
-                    .map(|(src_si, rect, rows)| (*src_si, *rect, rows.as_deref())),
+                    .map(|(src_si, rect, rows)| (*src_si, *rect, rows.as_deref())), false,
             )
         } else {
             sheetcore::undo::NoteUndoEdit::default()

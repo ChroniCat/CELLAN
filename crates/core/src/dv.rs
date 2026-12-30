@@ -536,6 +536,37 @@ pub fn find<'a>(list: &'a [DataValidation], r: u32, c: u32) -> Option<&'a DataVa
     list.iter().find(|d| in_ranges(&d.ranges, r, c))
 }
 
+/// A retained validation rectangle is evaluated from its own top-left cell.
+/// Preserve cell-looking choices inside quoted list literals.
+pub fn reanchored_validations(
+    template: &DataValidation,
+    original: &DataValidation,
+    pieces: impl IntoIterator<Item = ((u32, u32), (u32, u32, u32, u32))>,
+) -> Vec<DataValidation> {
+    let mut out: Vec<DataValidation> = Vec::new();
+    let mut prototype = template.clone();
+    prototype.ranges.clear();
+    for ((r, c), part) in pieces {
+        let shift = |now: &str, old: &str| {
+            if (r, c) == (part.0, part.1) || now.is_empty() || now != old
+                || (template.kind == DvKind::List && inline_list_literal(now).is_some())
+            {
+                return now.to_owned();
+            }
+            crate::refs::translate(now, i64::from(part.0) - i64::from(r), i64::from(part.1) - i64::from(c), "")
+        };
+        let f1 = shift(&template.f1, &original.f1);
+        let f2 = shift(&template.f2, &original.f2);
+        if let Some(last) = out.last_mut().filter(|q| q.f1 == f1 && q.f2 == f2) {
+            last.ranges.push(part);
+        } else {
+            out.push(DataValidation { f1, f2, ranges: vec![part], ..prototype.clone() });
+        }
+    }
+    out
+}
+
+
 /// 数据验证公式的基准是规则范围左上角；相对/混合引用要按这个基准平移。
 pub fn range_anchor(dv: &DataValidation, r: u32, c: u32) -> (u32, u32) {
     dv.ranges

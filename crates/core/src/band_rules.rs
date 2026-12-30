@@ -13,11 +13,10 @@ use crate::refs::Axis;
 
 type Rect = (u32, u32, u32, u32);
 
-/// Beyond this many cells of the cut grid, one area keeps a single formula per column strip.
-const MAX_EXACT_PIECES: usize = 256;
-
-/// Relative ranges are followed row by row through at most this many deleted positions.
-const MAX_DROPPED: usize = 16;
+/// A budget for independent slices of one rule area, never permission to approximate.
+/// Reject before moving cells instead of making the retained region share a wrong formula.
+const RULE_AREA_SLICES: usize = 8_192;
+type Strip = ((u32,u32), Vec<(u32,u32)>);
 
 pub(crate) struct BandMove<'a> {
     pub axis: Axis,
@@ -141,73 +140,89 @@ impl BandMove<'_> {
         (next, broke && !names_deleted)
     }
 
-    /// Every deleted position, or none when there are too many to give each its own piece.
-    fn dropped_rows(&self) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (i, &lo) in self.cuts.iter().enumerate() {
-            if (self.map)(lo).is_some() {
-                continue;
+    /// Use only cuts reachable by this area. A range loses one more reference
+    /// at *each* deleted position that an endpoint sweeps over. Clip the sweep
+    /// before enumerating it (a whole-column deletion need not allocate 1M cuts).
+    fn grid(
+        &self, area: Rect, anchor: (u32, u32), ends: &[[Endpoint; 2]], limit: usize,
+    ) -> Option<Vec<Strip>> {
+        let (u, v) = self.split(area);
+        let mut across = vec![self.band.0, self.band.1 + 1];
+        let mut shared = std::collections::BTreeSet::new();
+        for [a, b] in ends {
+            for &(along, cross) in [a, b] {
+                if !cross.1 {
+                    across.extend(moved_cut(self.band.0, cross.0, anchor.1));
+                    across.extend(moved_cut(self.band.1 + 1, cross.0, anchor.1));
+                }
+                if along.1 { continue; }
+                let offset = i64::from(anchor.0) - i64::from(along.0);
+                for (i,&cut) in self.cuts.iter().enumerate() {
+                    let last = if a.0.0 != b.0.0 && (self.map)(cut).is_none() {
+                        self.cuts.get(i + 1).copied().unwrap_or(self.limits().0).saturating_sub(1)
+                    } else { cut };
+                    let lo = (i64::from(cut) + offset).max(i64::from(u.0) + 1);
+                    let hi = (i64::from(last) + offset).min(i64::from(u.1));
+                    for n in lo..=hi {
+                        shared.insert(n as u32);
+                        if shared.len() >= limit { return None; }
+                    }
+                }
             }
-            let hi = self.cuts.get(i + 1).copied().unwrap_or(self.limits().0);
-            if out.len() + hi.saturating_sub(lo) as usize > MAX_DROPPED {
-                return Vec::new();
-            }
-            out.extend(lo..hi);
         }
-        out
+        let mut remaining = limit;
+        let mut grid = Vec::new();
+        for strip in segments(v, across) {
+            let mut cuts: Vec<_> = shared.iter().copied().collect();
+            if self.in_band(strip.0) {
+                let start = self.cuts.partition_point(|&p| p <= u.0);
+                let end = self.cuts.partition_point(|&p| p <= u.1);
+                if end - start > remaining { return None; }
+                cuts.extend_from_slice(&self.cuts[start..end]);
+            }
+            let along = segments(u, cuts);
+            remaining = remaining.checked_sub(along.len())?;
+            grid.push((strip, along));
+        }
+        Some(grid)
     }
 
-    /// Cut one area of a rule whose formulas are written for `anchor`.
+    /// Run against the same per-band source as apply. No cell pages, fills or workbooks are copied.
+    pub(crate) fn preflight(&self, sheet: &Sheet) -> Result<(), crate::structural::CellShiftConflict> {
+        let check = |formulas: &[String], ranges: &[Rect], shared: bool| {
+            if !self.touches(ranges, formulas, &sheet.name) { return Ok(()); }
+            let ends = self.endpoints(formulas, &sheet.name);
+            for &area in ranges {
+                let first = if shared { &ranges[0] } else { &area };
+                self.grid(area, self.anchor(first), &ends, RULE_AREA_SLICES)
+                    .ok_or(crate::structural::CellShiftConflict::RuleSlices)?;
+            }
+            Ok(())
+        };
+        for block in &sheet.cf.blocks {
+            check(&rule_formulas(&block.rules), &block.ranges, true)?;
+        }
+        for rule in &sheet.dv {
+            check(&validation_formulas(rule), &rule.ranges, false)?;
+        }
+        Ok(())
+    }
+
+    /// Cut one area of a rule whose formulas are written for the supplied anchor.
     fn pieces(&self, formulas: &[String], sheet: &str, anchor: (u32, u32), area: Rect) -> Vec<Piece> {
-        let (u, v) = self.split(area);
+        let (u, _) = self.split(area);
         let limit = self.limits().0;
         let whole = u == (0, limit - 1);
         let ends = self.endpoints(formulas, sheet);
-
-        let mut v_cuts = vec![self.band.0, self.band.1 + 1];
-        let mut ref_cuts = Vec::new();
-        let exact_possible = self.cuts.len() <= MAX_EXACT_PIECES;
-        let dropped = self.dropped_rows();
-        for [(a, _), (b, _)] in &ends {
-            // A range shrinks by a different amount in each row that has an end deleted.
-            for end in [a, b].into_iter().filter(|end| !end.1 && a.0 != b.0) {
-                ref_cuts.extend(dropped.iter().filter_map(|&c| moved_cut(c, end.0, anchor.0)));
-            }
-        }
-        for &(at, across) in ends.iter().flatten() {
-            if !across.1 {
-                v_cuts.extend(moved_cut(self.band.0, across.0, anchor.1));
-                v_cuts.extend(moved_cut(self.band.1 + 1, across.0, anchor.1));
-            }
-            if !at.1 && exact_possible {
-                ref_cuts.extend(self.cuts.iter().filter_map(|&c| moved_cut(c, at.0, anchor.0)));
-            }
-        }
-        let strips = segments(v, v_cuts);
-        let own_cuts: Vec<u32> = if exact_possible { self.cuts.clone() } else { Vec::new() };
-        let grid: Vec<Vec<(u32, u32)>> = strips
-            .iter()
-            .map(|s| {
-                let mut cuts = ref_cuts.clone();
-                if self.in_band(s.0) {
-                    cuts.extend(&own_cuts);
-                }
-                segments(u, cuts)
-            })
-            .collect();
-        let exact = exact_possible && grid.iter().map(Vec::len).sum::<usize>() <= MAX_EXACT_PIECES;
-
+        // The participant limits user edits. Internal replay still uses exact pieces.
+        let grid = self.grid(area, anchor, &ends, usize::MAX).expect("grid dimensions fit usize");
         let mut out: Vec<Piece> = Vec::new();
-        for (strip, segs) in strips.into_iter().zip(grid) {
+        for (strip, segs) in grid {
             let moving = self.in_band(strip.0);
-            let spans: Vec<(u32, (u32, u32))> = match (exact, moving) {
-                (true, true) => segs
-                    .into_iter()
-                    .filter_map(|(lo, hi)| Some((lo, ((self.map)(lo)?, (self.map)(hi)?))))
-                    .collect(),
-                (true, false) => segs.into_iter().map(|s| (s.0, s)).collect(),
-                (false, true) => self.surviving_span(u).into_iter().collect(),
-                (false, false) => vec![(u.0, u)],
+            let spans: Vec<(u32, (u32,u32))> = if moving {
+                segs.into_iter().filter_map(|(lo,hi)| Some((lo, ((self.map)(lo)?, (self.map)(hi)?)))).collect()
+            } else {
+                segs.into_iter().map(|s| (s.0, s)).collect()
             };
             let mut raw: Vec<Piece> = spans
                 .into_iter()
@@ -423,13 +438,7 @@ impl BandMove<'_> {
     }
 
     fn move_dv(&self, rule: &DataValidation, sheet: &str) -> Option<Vec<DataValidation>> {
-        let inline_list = rule.kind == crate::dv::DvKind::List
-            && crate::dv::inline_list_literal(&rule.f1).is_some();
-        let formulas = if inline_list {
-            Vec::new()
-        } else {
-            vec![rule.f1.clone(), rule.f2.clone()]
-        };
+        let formulas = validation_formulas(rule);
         if !self.touches(&rule.ranges, &formulas, sheet) {
             return None;
         }
@@ -475,6 +484,13 @@ impl BandMove<'_> {
     }
 }
 
+fn validation_formulas(rule: &DataValidation) -> Vec<String> {
+    if rule.kind == crate::dv::DvKind::List && crate::dv::inline_list_literal(&rule.f1).is_some() {
+        Vec::new()
+    } else {
+        vec![rule.f1.clone(), rule.f2.clone()]
+    }
+}
 fn rule_formulas(rules: &[CfRule]) -> Vec<String> {
     let mut out = Vec::new();
     for rule in rules {
@@ -709,7 +725,7 @@ mod tests {
         // A5 was A6 and still reports on row 6.
         assert_eq!(cf_at(&wb, (4, 0)).unwrap(), "=$E6=\"late\"");
 
-        // Far more intervals than are cut exactly: the rule still moves with its own columns.
+        // Thousands of intervals still coalesce when the rule moves with its own cells.
         let mut wide = book((0, 0, 4_999, 5), "=$B1>0");
         let rows = (0..2_000).map(|k| (k * 2, k * 2)).collect();
         apply(&mut wide, 0, &[BandRowIntervals { cols: (0, 5), rows }]);

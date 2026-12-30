@@ -55,7 +55,14 @@ pub(crate) trait CellSheetHost {
     fn edit_blocked(&mut self) -> bool;
     fn prot_denied(&mut self, op: sheetcore::protection::ProtOp, label: &str) -> bool;
     fn write_preflight(&mut self, keys: &[(u32, u32)], label: &str) -> bool;
-    fn write_hyperlink_label(&mut self, at: (usize, u32, u32), text: String) -> bool;
+    /// Write the label and set the link anchored at `anchor` as one history step.
+    fn commit_labelled_link(
+        &mut self,
+        at: (usize, u32, u32),
+        text: String,
+        anchor: (u32, u32),
+        link: &sheetcore::hyperlinks::Hyperlink,
+    ) -> bool;
     fn commit_meta_tx(
         &mut self,
         label: &str,
@@ -104,6 +111,7 @@ pub(crate) trait CellSheetHost {
         &mut self,
         rects: &[(u32, u32, u32, u32)],
         rule: Option<sheetcore::dv::DataValidation>,
+        source: Option<&sheetcore::dv::DataValidation>,
     ) -> bool;
     fn set_sheet_name(&mut self, idx: usize, name: &str) -> bool;
     fn commit_peer_eq_meta(
@@ -1425,7 +1433,7 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
         });
     }
     if apply {
-        let (target_rects, clearing, rule) = {
+        let (target_rects, clearing, rule, source) = {
             let ctx = host.ctx_mut();
             let meta = std::mem::take(&mut ctx.data_dlg.dv_edit_meta);
             if draft.kind == sheetcore::dv::DvKind::List {
@@ -1440,9 +1448,10 @@ pub(crate) fn dv_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Context
             );
             let clearing = draft.kind == sheetcore::dv::DvKind::Any;
             let rule = (!clearing).then_some(draft);
-            (target_rects, clearing, rule)
+            let source = if meta.apply_to_same { None } else { meta.source_rule };
+            (target_rects, clearing, rule, source)
         };
-        if host.replace_validation_rules(&target_rects, rule) {
+        if host.replace_validation_rules(&target_rects, rule, source.as_ref()) {
             {
                 let ctx = host.ctx_mut();
                 if ctx.net.is_none() {
@@ -2723,6 +2732,8 @@ pub(crate) struct HyperlinkDraft {
     input: sheetcore::Cell,
     origin: sheetcore::InputOrigin,
     dynamic: bool,
+    /// Where the link shown is anchored; it may cover `at` from another cell.
+    anchor: (u32, u32),
     link: Option<sheetcore::hyperlinks::Hyperlink>,
 }
 
@@ -2734,7 +2745,8 @@ impl HyperlinkDraft {
             && self.coordinates == sh.coordinate_revision() && self.at == *ctx.sel
             && state.origin == self.origin && state.declared_dynamic == self.dynamic
             && state.same_authored_input(&self.input)
-            && self.link.as_ref() == sh.hyperlinks.get(&self.at)
+            && sheetcore::hyperlinks::lookup(&sh.hyperlinks, self.at.0, self.at.1)
+                == self.link.as_ref().map(|link| (self.anchor, link))
     }
 }
 
@@ -2753,7 +2765,8 @@ pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
     let si = *ctx.sheet_idx;
     let text = ctx.wb.display_cell(si, r, c);
     let sh = ctx.wb.sheet(si);
-    let (url, tooltip) = if let Some((_, link)) = sheetcore::hyperlinks::lookup(&sh.hyperlinks, r, c) {
+    let existing = sheetcore::hyperlinks::lookup(&sh.hyperlinks, r, c);
+    let (url, tooltip) = if let Some((_, link)) = existing {
         (hyperlink_display_address(link), link.tooltip.clone())
     } else if let Some(u) = standalone_web_url(&text) {
         (u, String::new())
@@ -2772,7 +2785,8 @@ pub(crate) fn open_hyperlink_dialog<H: CellSheetHost>(host: &mut H) {
         input: state.input.map(|cell| cell.into_owned()).unwrap_or_default(),
         origin: state.origin,
         dynamic: state.declared_dynamic,
-        link: sh.hyperlinks.get(&(r, c)).cloned(),
+        anchor: existing.map_or((r, c), |(anchor, _)| anchor),
+        link: existing.map(|(_, link)| link.clone()),
     });
 }
 
@@ -3092,7 +3106,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
     let (mut url, text, tooltip, open, apply, remove, close) = {
         let ctx = host.ctx_mut();
         let (mut url, mut text, mut tooltip) = std::mem::take(&mut draft.fields);
-        let has_existing = ctx.wb.sheet(*ctx.sheet_idx).hyperlinks.contains_key(ctx.sel);
+        let has_existing = draft.link.is_some();
         let mut open = true;
         let mut apply = false;
         let mut remove = false;
@@ -3184,10 +3198,7 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
         return;
     }
     if remove {
-        let (r, c, si) = {
-            let ctx = host.ctx_mut();
-            (ctx.sel.0, ctx.sel.1, *ctx.sheet_idx)
-        };
+        let ((r, c), si) = (draft.anchor, *host.ctx_mut().sheet_idx);
         let rm_lbl = tr("移除超链接", "Remove hyperlink");
         if !host.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, rm_lbl)
             && host.write_preflight(&[(r, c)], rm_lbl)
@@ -3251,31 +3262,27 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             };
             let normalized_url =
                 normalize_hyperlink_dialog_target(&url_trimmed, wb_path.as_deref());
+            let anchor = draft.anchor;
             // Formatted numbers, formula results and spill tails are never link labels to write back.
             let write_label = {
                 let ctx = host.ctx_mut();
                 let sh = ctx.wb.sheet(si);
                 editable_link_text(sh, r, c)
-                    && (sh.input_state(r, c).origin == sheetcore::model::InputOrigin::Empty
+                    && ((draft.link.is_none()
+                        && sh.input_state(r, c).origin == sheetcore::model::InputOrigin::Empty)
                         || text != draft.original_text)
             };
             let tip = tooltip.trim().to_string();
             let ins_lbl = tr("插入超链接", "Insert hyperlink");
             if host.prot_denied(sheetcore::protection::ProtOp::InsertHyperlinks, ins_lbl)
-                || !host.write_preflight(&[(r, c)], ins_lbl)
+                || !host.write_preflight(&[anchor], ins_lbl)
             {
                 let ctx = host.ctx_mut();
                 ctx.cell_sheet.hyper_dlg = None;
                 ctx.formula_dlg.link_err.clear();
                 return;
             }
-            let before_link = host
-                .ctx_mut()
-                .wb
-                .sheet(si)
-                .hyperlinks
-                .get(&(r, c))
-                .cloned();
+            let before_link = draft.link.clone();
             let new_link = sheetcore::hyperlinks::Hyperlink::retarget(
                 before_link.as_ref(), &normalized_url, tip.clone(),
             );
@@ -3285,36 +3292,37 @@ pub(crate) fn hyperlink_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::
             }
             if write_label {
                 let show = if text.trim().is_empty() { url_trimmed.clone() } else { text };
-                if !host.write_hyperlink_label((si, r, c), show) || before_link.as_ref() == Some(&new_link) {
+                if !host.commit_labelled_link((si, r, c), show, anchor, &new_link) {
                     return;
                 }
-            }
-            {
-                let ctx = host.ctx_mut();
-                let sh = ctx.wb.sheet_mut(si);
-                sh.hyperlinks.insert((r, c), new_link.clone());
-                sh.hyperlinks_dirty = true;
-            }
-            host.commit_meta_tx(
-                tr("插入超链接", "Insert hyperlink"),
-                (si, r, c),
-                sheetcore::undo::MetaEdit {
-                    sheet: si,
-                    hyperlinks: vec![((r, c), before_link, Some(new_link))],
-                    ..Default::default()
-                },
-                sheetcore::tx::RecalcScope::None,
-                false,
-                vec![(
-                    si,
-                    sheetcore::sync::SheetMetaKind::Hyperlink {
-                        row: r,
-                        col: c,
-                        target: Some(normalized_url.clone()),
-                        tooltip: tip,
+            } else {
+                {
+                    let ctx = host.ctx_mut();
+                    let sh = ctx.wb.sheet_mut(si);
+                    sh.hyperlinks.insert(anchor, new_link.clone());
+                    sh.hyperlinks_dirty = true;
+                }
+                host.commit_meta_tx(
+                    tr("插入超链接", "Insert hyperlink"),
+                    (si, r, c),
+                    sheetcore::undo::MetaEdit {
+                        sheet: si,
+                        hyperlinks: vec![(anchor, before_link, Some(new_link))],
+                        ..Default::default()
                     },
-                )],
-            );
+                    sheetcore::tx::RecalcScope::None,
+                    false,
+                    vec![(
+                        si,
+                        sheetcore::sync::SheetMetaKind::Hyperlink {
+                            row: anchor.0,
+                            col: anchor.1,
+                            target: Some(normalized_url.clone()),
+                            tooltip: tip,
+                        },
+                    )],
+                );
+            }
             let ctx = host.ctx_mut();
             *ctx.status = if en {
                 format!("Inserted hyperlink {}", normalized_url)
@@ -4608,6 +4616,8 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                             return;
                         }
                     }
+                    let before = (total_len > 200_000 && ctx.net.is_none())
+                        .then(|| sheetcore::row_ranges::RowLayoutBefore::of(ctx.wb.sheet(si)));
                     let sh = ctx.wb.sheet_mut(si);
                     sh.rows.set_many(
                         targets
@@ -4626,7 +4636,10 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                         targets.intervals(),
                         200_000,
                     );
-                    let meta_opt = if !diffs.is_empty()
+                    let row_ranges = before.map(|b| b.finish(ctx.wb.sheet(si)));
+                    let meta_opt = if let Some(row_ranges) = row_ranges {
+                        Some(sheetcore::undo::MetaEdit { sheet: si, row_ranges, ..Default::default() })
+                    } else if !diffs.is_empty()
                         || !unhide_rows.is_empty()
                         || !auto_diffs.is_empty()
                     {
@@ -4689,7 +4702,10 @@ pub(crate) fn size_dialog<H: CellSheetHost>(host: &mut H, egui_ctx: &egui::Conte
                 }
             }
             let before_id = host.top_undo_id();
-            let recalc = if !is_col && !edit.hidden_rows_user.is_empty() {
+            let recalc = if !is_col
+                && (!edit.hidden_rows_user.is_empty()
+                    || edit.row_ranges.as_ref().is_some_and(|r| r.changes_visibility()))
+            {
                 host.visibility_scope_for_sheet(si)
             } else {
                 sheetcore::tx::RecalcScope::None

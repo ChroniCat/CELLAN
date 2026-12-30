@@ -1939,7 +1939,64 @@ impl TablePatch {
                 return false;
             }
         }
-        true
+        !self.has_late_column_reference(wb, forward)
+    }
+
+    /// A renamed column takes only the recorded formulas with it. One written later that uses the
+    /// current name would lose its column.
+    fn has_late_column_reference(&self, wb: &Workbook, forward: bool) -> bool {
+        if self.table_op != TablePatchOp::RenameColumn {
+            return false;
+        }
+        let Some(state) = self.sheet_tables.iter().find(|s| s.sheet == self.table_sheet) else {
+            return false;
+        };
+        let (from, to) = if forward {
+            (&state.before_tables, &state.after_tables)
+        } else {
+            (&state.after_tables, &state.before_tables)
+        };
+        let renamed = from.iter().find(|t| t.name == self.table_name).and_then(|t| {
+            let target = to.iter().find(|n| n.name == t.name)?;
+            t.columns.iter().zip(&target.columns).find(|(a, b)| a != b)
+        });
+        let Some((old, new)) = renamed else {
+            return false; // only the header cell was restyled
+        };
+        let mut draft = wb.clone();
+        if !crate::table::rename_table_column(&mut draft, &self.table_name, old, new) {
+            return true;
+        }
+        let listed: HashSet<(usize, u32, u32)> =
+            self.cells.iter().map(|c| (c.sheet, c.row, c.col)).collect();
+        if wb.names.iter().zip(&draft.names).any(|(a, b)| {
+            a != b && !self.names.iter().any(|n| n.name == a.0 && n.scope == a.1)
+        }) {
+            return true;
+        }
+        wb.sheets.iter().zip(&draft.sheets).enumerate().any(|(si, (now, next))| {
+            now.cf.blocks.iter().zip(&next.cf.blocks).enumerate().any(|(i, (a, b))| {
+                a != b && !self.cf.iter().any(|c| (c.sheet, c.index) == (si, i))
+            }) || now.dv.iter().zip(&next.dv).enumerate().any(|(i, (a, b))| {
+                a != b && !self.dv.iter().any(|c| (c.sheet, c.index) == (si, i))
+            }) || now.charts.iter().zip(&next.charts).enumerate().any(|(i, (a, b))| {
+                !self.charts.iter().any(|c| (c.sheet, c.index) == (si, i))
+                    && crate::charts::ChartFormula::fields(a)
+                        .into_iter()
+                        .any(|field| field.get(a) != field.get(b))
+            }) || (now.tables.iter().zip(&next.tables).any(|(a, b)| !table_eq_ignoring_filter(a, b))
+                && !self.sheet_tables.iter().any(|s| s.sheet == si))
+                || now.formula_cells().any(|(at, view)| {
+                    view.formula_ref().is_some_and(|formula| {
+                        let text = formula.as_cow();
+                        text.contains('[')
+                            && !listed.contains(&(si, at.row, at.col))
+                            && next
+                                .formula_ref_of(at.row, at.col)
+                                .is_none_or(|f| f.as_cow() != text)
+                    })
+                })
+        })
     }
 
     pub fn matches_replica(&self, wb: &Workbook, forward: bool) -> bool {

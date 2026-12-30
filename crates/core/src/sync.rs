@@ -6,6 +6,7 @@
 //!
 //! 拓扑：星形。谁开文档谁当宿主，其余人连他；宿主收到操作后转发给其他连接。
 
+use crate::cell_writers::CellWriters;
 use crate::model::{Cell, Sheet, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -8068,6 +8069,8 @@ pub struct BaselineBook {
     pub styles: Arc<crate::style::StyleTable>,
     /// Source grid for rewriting formulas in the room snapshot, never sent as a capability.
     pub biff8: bool,
+    /// Last authors of cells whose edits a save folded into this baseline.
+    writers: Arc<CellWriters>,
     /// Deferred structural ops (inverse-mapped on reads; materialized in one fused pass on demand).
     pending_structural: Vec<PendingBaselineOp>,
 }
@@ -8090,6 +8093,7 @@ impl BaselineBook {
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
+            writers: Default::default(),
             pending_structural: Vec::new(),
         }
     }
@@ -8105,7 +8109,36 @@ impl BaselineBook {
             sheets: wb.sheets.iter().map(Sheet::search_snapshot).collect(),
             styles: Arc::new(wb.styles.clone()),
             biff8: wb.biff8_source.is_some(),
+            writers: Default::default(),
             pending_structural: Vec::new(),
+        }
+    }
+
+    /// Take over the authors known to `prev` and those of the edits this baseline replaces.
+    pub fn keep_writers<'a>(
+        &mut self,
+        prev: Option<&Self>,
+        folded: impl Iterator<Item = (&'a (usize, u32, u32), &'a Arc<Op>)>,
+    ) {
+        if let Some(prev) = prev {
+            self.writers = Arc::clone(&prev.writers);
+        }
+        Arc::make_mut(&mut self.writers).record(folded.map(|(&key, op)| (key, op.site)));
+    }
+
+    pub fn writers(&self) -> &CellWriters {
+        &self.writers
+    }
+
+    fn move_writers(&mut self, sheet: usize, map: impl Fn(u32, u32) -> Option<(u32, u32)>) {
+        if !self.writers.is_empty() {
+            Arc::make_mut(&mut self.writers).map(sheet, map);
+        }
+    }
+
+    fn move_writer_sheets(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        if !self.writers.is_empty() {
+            Arc::make_mut(&mut self.writers).map_sheets(map);
         }
     }
 
@@ -8667,6 +8700,7 @@ impl BaselineBook {
         if wrapped.is_noop() {
             return;
         }
+        self.move_writers(target_sheet, |r, c| shift_structural_coord(r, c, op));
         self.pending_structural.push(PendingBaselineOp {
             sheet: target_sheet,
             op: wrapped,
@@ -8683,6 +8717,9 @@ impl BaselineBook {
         if target_sheet >= self.sheets.len() || steps.is_empty() {
             return;
         }
+        for step in steps {
+            self.move_writers(target_sheet, |r, c| shift_structural_coord(r, c, step));
+        }
         for op in compact_structural_steps(steps) {
             self.pending_structural.push(PendingBaselineOp {
                 sheet: target_sheet,
@@ -8697,6 +8734,7 @@ impl BaselineBook {
         if target_sheet >= self.sheets.len() || batch.is_empty() {
             return;
         }
+        self.move_writers(target_sheet, |r, c| batch.map_coord(r, c));
         for op in &batch.ops {
             if let BatchSheetOp::Band(map) = op {
                 self.move_band(target_sheet, map);
@@ -8760,6 +8798,9 @@ impl BaselineBook {
                 } else {
                     sh.set(c.row, c.col, cell);
                 }
+            }
+            if c.keeps_style {
+                return;
             }
             let desired_sid = c
                 .style_idx
@@ -8830,6 +8871,9 @@ impl BaselineBook {
                         cell_builder.set(c.row, c.col, cell);
                         has_cells = true;
                     }
+                }
+                if c.keeps_style {
+                    continue;
                 }
                 let desired_sid = c
                     .style_idx
@@ -8925,6 +8969,7 @@ impl BaselineBook {
         let Some(target_name) = self.sheets.get(target_sheet).map(|s| s.name.clone()) else {
             return;
         };
+        self.move_writers(target_sheet, |r, c| permute_axis_coord(r, c, axis, from, n, at));
         let rows = axis == crate::refs::Axis::Row;
         let lo = from.min(at);
         let hi = from.saturating_add(n).max(at.saturating_add(n));
@@ -8961,6 +9006,9 @@ impl BaselineBook {
         let Some(del) = RowDeleteIntervals::from_intervals(intervals) else {
             return;
         };
+        if let Some(rows) = crate::structural::RowDeleteMap::from_intervals(intervals) {
+            self.move_writers(target_sheet, |r, c| rows.map(r).map(|r| (r, c)));
+        }
         self.pending_structural.push(PendingBaselineOp {
             sheet: target_sheet,
             op: BatchSheetOp::DeleteRowIntervals(del),
@@ -8975,6 +9023,7 @@ impl BaselineBook {
         self.materialize();
         self.sheets
             .splice(at..at, (0..count).map(|_| Sheet::new(String::new())));
+        self.move_writer_sheets(|s| Some(if s >= at { s + count } else { s }));
     }
 
     pub fn remove_sheets(&mut self, at: usize, count: usize) {
@@ -8984,6 +9033,11 @@ impl BaselineBook {
         self.materialize();
         let end = at.saturating_add(count).min(self.sheets.len());
         self.sheets.drain(at..end);
+        self.move_writer_sheets(|s| match s {
+            s if s < at => Some(s),
+            s if s < end => None,
+            s => Some(s - (end - at)),
+        });
     }
 
     pub fn reorder_sheet(&mut self, from: usize, to: usize) {
@@ -8993,6 +9047,7 @@ impl BaselineBook {
         self.materialize();
         let sh = self.sheets.remove(from);
         self.sheets.insert(to, sh);
+        self.move_writer_sheets(|s| Some(remap_sheet_index_reorder(s, from, to)));
     }
 
     pub fn duplicate_sheet(&mut self, from: usize, to: usize, name: &str) {
@@ -9006,6 +9061,11 @@ impl BaselineBook {
         copy.very_hidden = false;
         copy.renew_identity();
         self.sheets.insert(to, copy);
+        self.move_writer_sheets(|s| Some(if s >= to { s + 1 } else { s }));
+        if !self.writers.is_empty() {
+            let source = if from >= to { from + 1 } else { from };
+            Arc::make_mut(&mut self.writers).copy_sheet(source, to);
+        }
     }
 
     pub fn rename_sheet(&mut self, idx: usize, old_name: &str, new_name: &str) {
@@ -9033,6 +9093,11 @@ impl BaselineBook {
         }
         self.materialize();
         self.sheets.remove(at);
+        self.move_writer_sheets(|s| match s.cmp(&at) {
+            std::cmp::Ordering::Less => Some(s),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(s - 1),
+        });
         for sh in &mut self.sheets {
             sh.cells_mut().rewrite_formulas_parallel(None, |formula| {
                 if !formula.contains('!') {
@@ -9557,6 +9622,7 @@ impl CellOps {
         if floor > 0 {
             baseline.site = COMPACTED_BASELINE_SITE;
         }
+        baseline.keep_writers(self.baseline.as_ref(), self.overlay.iter());
         let before = self.overlay.len();
         self.overlay.retain(|&(si, r, c), op| {
             if op.ts > floor {
@@ -9625,6 +9691,41 @@ impl CellOps {
         }
         let base = self.baseline.as_ref()?;
         base.cell_op(key.0, key.1, key.2).map(OpView::Owned)
+    }
+
+    /// Whether someone other than `site` wrote this cell last. A saved baseline alone is not
+    /// another author, but a cell whose author was given up counts as changed.
+    pub fn changed_by_other(&self, key: &(usize, u32, u32), site: u32) -> bool {
+        let folded = || {
+            self.baseline
+                .as_ref()
+                .filter(|_| !self.removed_baseline.contains(key))
+                .and_then(|base| base.writers.get(*key))
+        };
+        match self.get(key) {
+            Some(op) if op.site != COMPACTED_BASELINE_SITE => op.site != site,
+            Some(_) => folded() != Some(site),
+            None => folded().is_some_and(|by| by != site),
+        }
+    }
+
+    /// Whether someone other than `site` wrote any cell of `sheet` that `inside` accepts.
+    pub fn any_changed_by_other(
+        &self,
+        sheet: usize,
+        site: u32,
+        inside: impl Fn(u32, u32) -> bool,
+    ) -> bool {
+        self.overlay
+            .range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+            .any(|(&(_, r, c), op)| op.site != site && inside(r, c))
+            || self.baseline.as_ref().is_some_and(|base| {
+                base.writers.any_other(sheet, site, |r, c| {
+                    inside(r, c)
+                        && !self.overlay.contains_key(&(sheet, r, c))
+                        && !self.removed_baseline.contains(&(sheet, r, c))
+                })
+            })
     }
 
     pub fn get_overlay(&self, key: &(usize, u32, u32)) -> Option<&Arc<Op>> {
@@ -12885,6 +12986,7 @@ mod tests {
                     value,
                     style_idx,
                     changes_input: true,
+                    keeps_style: false,
                 });
             }
         }

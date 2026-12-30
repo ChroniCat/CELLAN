@@ -4678,6 +4678,54 @@ pub(crate) fn uses_removed_sources(lookup: &Workbook, projected: &Workbook) -> b
         })
 }
 
+/// Breaking or restoring a link renumbers the links from `position` on. True when a formula that
+/// uses one of those numbers has the same text in `after`, so it would read another workbook.
+pub(crate) fn leaves_stale_link_number(
+    before: &Workbook,
+    after: &Workbook,
+    position: usize,
+    breaking: bool,
+) -> bool {
+    let affected = |f: &str| {
+        f.contains('!')
+            && book_tokens(f).iter().any(|tok| {
+                let book = tok.decoded(f);
+                (tok.bracketed || !wb_has_sheet(before, &book))
+                    && resolve_book(before, &book).is_some_and(|i| {
+                        (breaking && i == position) || (i >= position && book.parse::<usize>().is_ok())
+                    })
+            })
+    };
+    before.names.iter().any(|name| affected(&name.2) && after.names.contains(name))
+        || before.sheets.iter().zip(&after.sheets).any(|(old, new)| {
+            let mut hit = false;
+            if old.cf == new.cf {
+                for rule in old.cf.blocks.iter().flat_map(|b| &b.rules) {
+                    rule.kind.visit_formulas(|_, f| hit |= affected(f));
+                }
+            }
+            hit || (old.dv == new.dv && old.dv.iter().any(|d| affected(&d.f1) || affected(&d.f2)))
+                || old.tables.iter().any(|t| {
+                    let same = new.tables.iter().find(|n| n.name == t.name);
+                    t.calculated_columns.iter().any(|(col, f)| {
+                        affected(f)
+                            && same.is_some_and(|n| n.calculated_columns.get(col) == Some(f))
+                    })
+                })
+                || old.formula_cells().any(|(at, view)| {
+                    view.formula_ref().is_some_and(|formula| {
+                        formula.contains_bang() && {
+                            let text = formula.as_cow();
+                            affected(&text)
+                                && new
+                                    .formula_ref_of(at.row, at.col)
+                                    .is_some_and(|f| f.as_cow() == text)
+                        }
+                    })
+                })
+        })
+}
+
 /// True when breaking `link_idx` rewrites a defined name, conditional format, data validation or
 /// table column formula: one that reads the link itself, or a later link that is renumbered.
 pub fn break_link_changes_names_or_rules(wb: &Workbook, link_idx: usize) -> bool {

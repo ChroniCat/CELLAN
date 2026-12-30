@@ -537,8 +537,9 @@ pub(crate) enum HostMediaLookupError {
     RateLimited,
 }
 
-/// Maximum RAM retained by the host-side deleted-picture undo backup cache (128 MiB).
-pub(crate) const HOST_UNDO_RETAINED_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum RAM retained by the host-side backup of pictures that members deleted. As large as
+/// the history a member keeps, so undoing one large deletion finds every picture.
+pub(crate) const HOST_UNDO_RETAINED_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum entry count retained by the host-side deleted-picture undo backup cache.
 pub(crate) const HOST_UNDO_RETAINED_MAX_ENTRIES: usize = 64;
 
@@ -621,6 +622,14 @@ impl HostMediaCatalog {
             },
         );
         g.lru.insert(sha256, bytes);
+    }
+
+    /// Stop serving, and holding, in-memory assets the workbook no longer shows. Undoing a
+    /// deletion registers them again.
+    pub(crate) fn release_unused_in_memory(&self, live: &BTreeMap<[u8; 32], Arc<Vec<u8>>>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).allowed.retain(|sha, entry| {
+            !matches!(entry.source, HostMediaSource::InMemory(_)) || live.contains_key(sha)
+        });
     }
 
     /// Retain raw bytes of a deleted floating picture so a subsequent room Undo can restore
@@ -1771,6 +1780,22 @@ impl GuestMediaState {
             })
             .cloned()
             .collect()
+    }
+
+    /// Whether the room lists another picture under one of these ids that is still on its way.
+    pub(crate) fn awaits_other_cell_image(&self, incoming: &sheetcore::cell_images::Assets) -> bool {
+        let waiting = self
+            .pending
+            .values()
+            .flat_map(|p| &p.cell_images)
+            .chain(self.failed.values().flat_map(|f| &f.cell_images));
+        waiting.into_iter().any(|meta| {
+            incoming.get(&meta.id).is_some_and(|img| {
+                img.media_digest().sha256 != meta.sha256
+                    || (img.ext.as_str(), img.alt.as_str()) != (meta.ext.as_str(), meta.alt.as_str())
+                    || (img.width, img.height) != (meta.width, meta.height)
+            })
+        })
     }
 
     pub(crate) fn has_unhydrated_remote_dispimg(&self, wb: &sheetcore::Workbook) -> bool {

@@ -1419,17 +1419,23 @@ pub fn carve_dv_rects(dv_list: &mut Vec<DataValidation>, clear_rects: &[(u32, u3
     if clear_rects.is_empty() {
         return;
     }
-    for rule in dv_list.iter_mut() {
-        for &cut in clear_rects {
-            let cut = normalize_rect(cut);
-            let mut next = Vec::with_capacity(rule.ranges.len());
-            for &rect in &rule.ranges {
-                subtract_rect(normalize_rect(rect), cut, &mut next);
+    for mut rule in std::mem::take(dv_list) {
+        let mut kept = Vec::new();
+        for rect in std::mem::take(&mut rule.ranges) {
+            let rect = normalize_rect(rect);
+            let mut remaining = vec![rect];
+            for &cut in clear_rects {
+                let mut next = Vec::with_capacity(remaining.len());
+                for part in remaining {
+                    subtract_rect(part, normalize_rect(cut), &mut next);
+                }
+                remaining = next;
+                if remaining.is_empty() { break; }
             }
-            rule.ranges = next;
+            kept.extend(remaining.into_iter().map(|part| ((rect.0, rect.1), part)));
         }
+        dv_list.extend(crate::dv::reanchored_validations(&rule, &rule, kept));
     }
-    dv_list.retain(|r| !r.ranges.is_empty());
 }
 
 impl CascadeValidationIntent {

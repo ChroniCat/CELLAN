@@ -300,22 +300,24 @@ struct AxisMapper<'a> {
     kind: AxisMapperKind<'a>,
     ext_book: Option<&'a ExternalBookMatcher>,
     translate_target_only: bool,
+    /// Only `$` positions follow the edit. Relative ones keep their distance to the formula.
+    locked_only: bool,
 }
 
 impl<'a> AxisMapper<'a> {
     #[inline]
     fn mapped(ms: &'a MappedShift<'a>) -> Self {
-        Self { kind: AxisMapperKind::Mapped(ms), ext_book: None, translate_target_only: false }
+        Self { kind: AxisMapperKind::Mapped(ms), ext_book: None, translate_target_only: false, locked_only: false }
     }
 
     #[inline]
     fn mapped_ext(ms: &'a MappedShift<'a>, ext_book: Option<&'a ExternalBookMatcher>) -> Self {
-        Self { kind: AxisMapperKind::Mapped(ms), ext_book, translate_target_only: false }
+        Self { kind: AxisMapperKind::Mapped(ms), ext_book, translate_target_only: false, locked_only: false }
     }
 
     #[inline]
     fn biff8_row_insert(ms: &'a MappedShift<'a>) -> Self {
-        Self { kind: AxisMapperKind::Biff8RowInsert(ms), ext_book: None, translate_target_only: false }
+        Self { kind: AxisMapperKind::Biff8RowInsert(ms), ext_book: None, translate_target_only: false, locked_only: false }
     }
 
     #[inline]
@@ -326,12 +328,12 @@ impl<'a> AxisMapper<'a> {
         at: u32,
         ext_book: Option<&'a ExternalBookMatcher>,
     ) -> Self {
-        Self { kind: AxisMapperKind::Permute { shift, from, n, at }, ext_book, translate_target_only: false }
+        Self { kind: AxisMapperKind::Permute { shift, from, n, at }, ext_book, translate_target_only: false, locked_only: false }
     }
 
     #[inline]
     fn lift_biff8_bottom(shift: &'a Shift, extra: u32) -> Self {
-        Self { kind: AxisMapperKind::LiftBiff8Bottom { shift, extra }, ext_book: None, translate_target_only: false }
+        Self { kind: AxisMapperKind::LiftBiff8Bottom { shift, extra }, ext_book: None, translate_target_only: false, locked_only: false }
     }
 }
 
@@ -871,6 +873,10 @@ fn parse_row_ref(
         Some((dr, _)) => translated_axis(r1, dr, abs1, 1_048_576)
             .zip(translated_axis(r2, dr, abs2, 1_048_576))
             .map(|(a, b)| (a, b, false)),
+        None if sh.locked_only => {
+            let end = |r, locked| if locked { sh.map_reference(r) } else { Some(r) };
+            end(r1, abs1).zip(end(r2, abs2)).map(|(a, b)| (a, b, false))
+        }
         None => sh.map_reference_range(r1, r2),
     };
     match mapped {
@@ -1088,7 +1094,7 @@ fn parse_ref(
             if sh.translate.is_none() && (!allowed(sh, r1, c1) || !allowed(sh, r2, c2)) {
                 return Some(ParsedRef::unchanged(j));
             }
-            let (p1, p2, out_d1, out_d2, out_d3, out_d4) = if sh.translate.is_some() {
+            let (p1, p2, out_d1, out_d2, out_d3, out_d4) = if sh.translate.is_some() || sh.locked_only {
                 (
                     apply(sh, r1, c1, d2, d1),
                     apply(sh, r2, c2, d4, d3),
@@ -1217,6 +1223,8 @@ fn apply(sh: &AxisMapper, r: u32, c: u32, row_absolute: bool, col_absolute: bool
         );
     }
     match sh.axis {
+        Axis::Row if sh.locked_only && !row_absolute => (Some(r), Some(c)),
+        Axis::Col if sh.locked_only && !col_absolute => (Some(r), Some(c)),
         Axis::Row => (sh.map_reference(r), Some(c)),
         Axis::Col => (Some(r), sh.map_reference(c)),
     }
@@ -1282,6 +1290,7 @@ pub(crate) fn translate_for_target_sheet(
         kind: AxisMapperKind::Mapped(&ms),
         ext_book: None,
         translate_target_only: true,
+        locked_only: false,
     };
     let mut out = Vec::with_capacity(formula.len());
     if rewrite_with_into(formula, &mapper, &mut out) {
@@ -5401,6 +5410,20 @@ pub fn rewrite_external_permute(
         ..Default::default()
     };
     rewrite_with(formula, &AxisMapper::permute(&sh, from, n, at, Some(ext)))
+}
+
+/// A formula copied from beside a new row: its `$` rows moved with the insertion, while its
+/// relative rows are still counted from the formula itself.
+pub(crate) fn rewrite_locked_rows(formula: &str, sheet: &str, at: u32, n: u32) -> String {
+    let shift = Shift {
+        at,
+        n,
+        own_sheet: sheet.to_owned(),
+        target_sheet: sheet.to_owned(),
+        ..Default::default()
+    };
+    let mapped = MappedShift { shift: &shift, insertions: &[] };
+    rewrite_with(formula, &AxisMapper { locked_only: true, ..AxisMapper::mapped(&mapped) })
 }
 
 /// 改写一条公式（不带前导 `=` 也可以）

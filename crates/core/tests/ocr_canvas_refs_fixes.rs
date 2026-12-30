@@ -869,6 +869,7 @@ fn m3_collapsed_two_cell_anchors_clamp_offsets_and_respect_edit_as() {
             from: (1, 300_000, 2, 500_000),
             to: (4, 100_000, 5, 120_000),
             text: "hi".into(),
+            edit_as: AnchorEditAs::TwoCell,
             ..Default::default()
         });
         // ForeignAnchor TwoCell, OneCell, Absolute.

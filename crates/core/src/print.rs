@@ -881,7 +881,8 @@ pub fn expand_bounds_for_merges(
     if sheet.merges.is_empty() {
         return cur;
     }
-    for _ in 0..4 {
+    // Every pass that changes something takes in at least one more merge, so this ends.
+    loop {
         let mut expanded = cur;
         for &(mr1, mc1, mr2, mc2) in &sheet.merges {
             if rects_overlap(expanded, (mr1, mc1, mr2, mc2)) {

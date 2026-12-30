@@ -1521,6 +1521,16 @@ impl ConditionalPastePatch {
                     })
             })
             && self.keeps_late_dependencies(wb, forward)
+            && self.keeps_link_numbers(wb, forward)
+    }
+
+    /// The edit rewrites only the formulas it recorded. One written later must not be left with
+    /// the number of another workbook.
+    fn keeps_link_numbers(&self, wb: &Workbook, forward: bool) -> bool {
+        let Some(link) = self.broken_link.as_deref() else { return true };
+        let mut projected = wb.clone();
+        self.apply_committed(&mut projected, forward)
+            && !link.leaves_stale_number(wb, &projected, forward)
     }
 
     fn keeps_late_dependencies(&self, wb: &Workbook, forward: bool) -> bool {

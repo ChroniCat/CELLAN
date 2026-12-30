@@ -1002,3 +1002,38 @@ fn cell_ref_table_name_rewrites_all_formulas_and_roundtrips_cleanly() {
         "healed sheet1.xml must rewrite untouched T1[ formulas: {healed_sheet}"
     );
 }
+
+#[cfg(test)]
+mod m3x_e_sortstate {
+    use super::*;
+
+    #[test]
+    fn m3x379_sort_condition_follows_the_table_column_id_on_permutation() {
+        for moved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("table.xlsx");
+            excel_table_book(&p);
+            let mut w = load(&p);
+            if moved {
+                sheetcore::structural::move_cols_wb(&mut w, 0, 4, 1, 3);
+            } else {
+                w.sheets[0].tables[0].style_name = "TableStyleMedium9".into();
+            }
+            let t = &w.sheets[0].tables[0];
+            assert_eq!(t.column_ids, if moved { vec![2, 1, 3] } else { vec![1, 2, 3] });
+            w.sheets[0].tables_dirty = true;
+            w.dirty = true;
+            save(&p, &w);
+            let xml = table_xml(&p, "销售");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let n = doc
+                .descendants()
+                .find(|n| n.tag_name().name() == "sortCondition")
+                .expect("keep prior column sort");
+            assert_eq!(n.attribute("descending"), Some("1"));
+            assert_eq!(n.attribute("ref"), Some(if moved { "D2:D4" } else { "E2:E4" }));
+            assert!(xml.contains("替代文字"));
+            assert!(xml.contains("季度表"));
+        }
+    }
+}

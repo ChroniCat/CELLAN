@@ -1167,6 +1167,8 @@ pub struct TextBox {
     pub from: (u32, i64, u32, i64),
     /// 右下锚点（同上）
     pub to: (u32, i64, u32, i64),
+    /// 行列增删时随格缩放、只移动还是固定（OOXML `editAs`）。新建的形状写作“只移动”。
+    pub edit_as: AnchorEditAs,
     pub text: String,
     /// 字号（磅）
     pub size: f32,
@@ -1224,6 +1226,7 @@ impl PartialEq for TextBox {
             kind,
             from,
             to,
+            edit_as,
             text,
             size,
             bold,
@@ -1256,6 +1259,7 @@ impl PartialEq for TextBox {
             && *kind == other.kind
             && *from == other.from
             && *to == other.to
+            && *edit_as == other.edit_as
             && *text == other.text
             && f32_eq(*size, other.size)
             && *bold == other.bold
@@ -1293,6 +1297,7 @@ impl Default for TextBox {
             kind: ShapeKind::TextBox,
             from: (0, 0, 0, 0),
             to: (2, 0, 2, 0),
+            edit_as: AnchorEditAs::OneCell,
             text: String::new(),
             size: 11.0,
             bold: false,
@@ -1323,7 +1328,24 @@ impl Default for TextBox {
     }
 }
 
+/// Rows and columns a drawing covers, as `(r1, c1, r2, c2)`. The far edges are half-open: a
+/// drawing that ends exactly on a border does not cover the cell behind it.
+pub fn covered_cells(from: (u32, i64, u32, i64), to: (u32, i64, u32, i64)) -> (u32, u32, u32, u32) {
+    let axis = |a: (u32, i64), b: (u32, i64)| {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        (lo.0, if hi.1 == 0 && hi.0 > lo.0 { hi.0 - 1 } else { hi.0 })
+    };
+    let (c1, c2) = axis((from.0, from.1), (to.0, to.1));
+    let (r1, r2) = axis((from.2, from.3), (to.2, to.3));
+    (r1, c1, r2, c2)
+}
+
 impl TextBox {
+    /// Cells under this shape, see [`covered_cells`].
+    pub fn covered_cells(&self) -> (u32, u32, u32, u32) {
+        covered_cells(self.from, self.to)
+    }
+
     /// 屏幕像素矩形 (x, y, w, h)；线条类允许退化到水平/垂直零宽或零高
     pub fn rect_px(&self, cols: &Axis, rows: &Axis) -> (f32, f32, f32, f32) {
         let x1 = cols.pos(self.from.0) + emu_to_px(self.from.1);
@@ -1564,6 +1586,7 @@ fn parse_textbox_anchor(
             .unwrap_or_else(|| "文本框".into()),
         from: f,
         to: t,
+        edit_as: parse_edit_as_from_open(chunk),
         textlink: sp_tag
             .as_deref()
             .and_then(|t| attr(t, "textlink"))
@@ -1823,7 +1846,11 @@ fn parse_edit_as_from_open(block: &str) -> AnchorEditAs {
 
 /// `editAs` to write when a two-cell anchor is rebuilt from `block`.
 pub(crate) fn edit_as_of(block: &str) -> &'static str {
-    match parse_edit_as_from_open(block) {
+    edit_as_attr(parse_edit_as_from_open(block))
+}
+
+fn edit_as_attr(mode: AnchorEditAs) -> &'static str {
+    match mode {
         AnchorEditAs::TwoCell => "twoCell",
         AnchorEditAs::OneCell => "oneCell",
         AnchorEditAs::Absolute => "absolute",
@@ -2988,7 +3015,7 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
         body.push_str("</a:p>");
     }
     format!(
-        "<xdr:twoCellAnchor editAs=\"oneCell\"{local_ns}>\
+        "<xdr:twoCellAnchor editAs=\"{}\"{local_ns}>\
 <xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from>\
 <xdr:to><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to>\
 <xdr:sp macro=\"{}\" textlink=\"{}\">\
@@ -2996,6 +3023,7 @@ fn anchor_xml_with_id_in_scope(tb: &TextBox, id: u32, local_ns: &str) -> String 
 <xdr:spPr><a:xfrm{xfrm_attrs}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm>{sp_pr}</xdr:spPr>\
 <xdr:txBody><a:bodyPr wrap=\"{}\" rtlCol=\"0\" anchor=\"{v_anchor}\"/><a:lstStyle/>{body}</xdr:txBody>\
 </xdr:sp><xdr:clientData/></xdr:twoCellAnchor>",
+        edit_as_attr(tb.edit_as),
         tb.from.0,
         tb.from.1,
         tb.from.2,
@@ -3163,11 +3191,7 @@ pub fn rewrite_drawing_with_theme(xml: &str, list: &[TextBox], palette: &[[u8; 3
                 // 原地改文字/字号/锚点，保住 Excel 的 spPr、prstGeom、style、scene3d/sp3d
                 edited
             } else {
-                anchor_xml_in_scope(&list[k], &local_ns).replacen(
-                    "editAs=\"oneCell\"",
-                    &format!("editAs=\"{}\"", edit_as_of(block)),
-                    1,
-                )
+                anchor_xml_in_scope(&list[k], &local_ns)
             };
             let cur_id = anchor_cnvpr_id(&emitted).unwrap_or(0);
             if cur_id == 0 || occupied_ids.contains(&cur_id) {
@@ -3354,6 +3378,7 @@ fn edit_block_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> Opti
             || parsed.shadow != tb.shadow
             || parsed.v_align != tb.v_align
             || parsed.underline != tb.underline
+            || parsed.edit_as != tb.edit_as
         {
             // 几何类别、旋转/翻转、变形参数、阴影或文本垂直对齐/下划线变动时整块重写，确保全部属性无损写回
             return None;
@@ -3818,6 +3843,7 @@ fn block_matches_with_theme(block: &str, tb: &TextBox, palette: &[[u8; 3]]) -> b
     };
     parsed.from == tb.from
         && parsed.to == tb.to
+        && parsed.edit_as == tb.edit_as
         && parsed.name == tb.name
         && parsed.text == tb.text
         && parsed.textlink == tb.textlink
@@ -4546,6 +4572,7 @@ mod tests {
             let (head_arrow, tail_arrow) = kind.default_arrows();
             let (adj1, adj2) = kind.default_adjs();
             let tb = TextBox {
+                edit_as: Default::default(),
                 id: (idx + 10) as u32,
                 name: format!("{} {}", kind.label(), idx + 1),
                 kind,

@@ -408,7 +408,8 @@ struct Registration {
     opts: CsvOpts,
 }
 
-fn store_source(wb: &mut Workbook, registration: Registration) {
+/// Returns the binding that was replaced, if any, and the one now stored.
+fn store_source(wb: &mut Workbook, registration: Registration) -> (Option<Source>, Source) {
     let Registration {
         file,
         target_sheet,
@@ -459,11 +460,15 @@ fn store_source(wb: &mut Workbook, registration: Registration) {
         cols: size.1,
         csv_opts: Some(opts),
     };
-    if let Some(i) = existing {
-        sources[i] = src;
-    } else {
-        sources.push(src);
-    }
+    let stored = src.clone();
+    let before = match existing {
+        Some(i) => Some(std::mem::replace(&mut sources[i], src)),
+        None => {
+            sources.push(src);
+            None
+        }
+    };
+    (before, stored)
 }
 
 /// Sample up to `sheetcore::revision::MAX_CELLS` leading changed cells across `rects` directly
@@ -1312,6 +1317,7 @@ impl SheetApp {
         let before_sources = self.wb.capture_external_sources();
         let was_shared_only = self.only_shared_cell_edits();
         let mut registered_link = None;
+        let mut import_binding = None;
         if linking {
             let mut source = update.sources.pop().expect("successful link has one source");
             let mut n = self.wb.sources.len() + 1;
@@ -1321,7 +1327,7 @@ impl SheetApp {
             registered_link = Some(source.clone());
             self.wb.sources.push(source);
         } else if let Some(registration) = update.registration {
-            store_source(&mut self.wb, registration);
+            import_binding = Some(store_source(&mut self.wb, registration));
         } else {
             self.wb.sources = update.sources;
         }
@@ -1335,6 +1341,10 @@ impl SheetApp {
         }
         if let Some(source) = registered_link {
             self.undo.record_link_registration(prior, (idx, source.at.0, source.at.1), source);
+        }
+        if let Some((before, after)) = import_binding {
+            let focus = (idx, after.at.0, after.at.1);
+            self.undo.record_import_binding(prior, update.label, focus, before, after);
         }
         if let Some(before_sheet) = audit_before {
             self.record_cow_batch_revision_and_audit(

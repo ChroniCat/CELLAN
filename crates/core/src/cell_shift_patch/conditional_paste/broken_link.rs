@@ -67,6 +67,11 @@ impl BrokenLink {
             && wb.links.iter().zip(expected).all(|(link, id)| same_book(id, link))
     }
 
+    /// `after` is the workbook once the whole edit has been replayed on `before`.
+    pub(super) fn leaves_stale_number(&self, before: &Workbook, after: &Workbook, forward: bool) -> bool {
+        crate::xlinks::leaves_stale_link_number(before, after, self.position, forward)
+    }
+
     pub(super) fn apply(&self, wb: &mut Workbook, forward: bool) {
         if !self.matches(wb, forward) {
             return;
@@ -200,5 +205,64 @@ mod tests {
         let mut patch = ConditionalPastePatch::between_broken_link(&before, &after, 0, 0).unwrap();
         patch.broken_link = None;
         assert!(!patch.wire_valid());
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_links_break {
+    use super::*;
+
+    #[test]
+    fn m3x442_reinserting_a_book_cannot_rebind_an_unrecorded_formula() {
+        use crate::cell_shift_patch::ConditionalPastePatch;
+        use crate::model::{Cell, Value};
+
+        for late in ["=[1]Sheet1!A1", "=2+3"] {
+            let mut wb = Workbook::new_blank();
+            for (i, (target, value)) in [("A.xlsx", 3.), ("B.xlsx", 5.)].into_iter().enumerate() {
+                let mut link = ExternalBook {
+                    index: i + 1,
+                    target: target.into(),
+                    sheets: vec!["Sheet1".into()],
+                    ..Default::default()
+                };
+                link.cache.insert((0, 0, 0), Value::Number(value));
+                wb.links.push(link);
+            }
+            wb.names = vec![
+                ("RateA".into(), None, "=[1]Sheet1!$A$1".into()),
+                ("RateB".into(), None, "=[2]Sheet1!$A$1".into()),
+            ];
+            for (i, s) in ["=[1]Sheet1!A1*2", "=[2]Sheet1!A1*2"].into_iter().enumerate() {
+                wb.sheet_mut(0).set(i as u32, 0, Cell { value: Value::Empty, formula: Some(s.into()) });
+            }
+            crate::formula::recalc_all_force(&mut wb);
+            let mut after = wb.clone();
+            crate::xlinks::break_link(&mut after, 0);
+            let patch = ConditionalPastePatch::between_broken_link(&wb, &after, 0, 0).unwrap();
+            let patch: ConditionalPastePatch =
+                serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+            assert!(patch.apply(&mut wb, true));
+            wb.sheet_mut(0).set(0, 3, Cell { value: Value::Empty, formula: Some(late.into()) });
+            crate::formula::recalc_all_force(&mut wb);
+
+            let read = |w: &Workbook| w.sheet(0).value(0, 3);
+            assert_eq!(read(&wb), Value::Number(5.));
+            assert_eq!(wb.links.len(), 1);
+            let accepted = patch.matches(&wb, false);
+            assert_eq!(patch.apply(&mut wb, false), accepted);
+            crate::formula::recalc_all_force(&mut wb);
+            if accepted {
+                assert_eq!(wb.links.len(), 2);
+                if late.starts_with("=[") {
+                    assert_eq!(wb.sheet(0).formula_of(0, 3), Some("=[2]Sheet1!A1"));
+                }
+            } else {
+                assert!(late.starts_with("=["));
+                assert_eq!(wb.links.len(), 1);
+                assert_eq!(wb.links[0].target, "B.xlsx");
+            }
+            assert_eq!(read(&wb), Value::Number(5.));
+        }
     }
 }

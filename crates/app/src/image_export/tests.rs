@@ -1125,3 +1125,70 @@ fn batch_estimate_uses_largest_live_page_not_first_page_or_independent_maxima() 
     }
     assert!(mismatches.is_empty(), "{mismatches:?}");
 }
+
+#[cfg(test)]
+mod m3x_e_stair {
+    use super::*;
+    use crate::test_env::FixtureSheets as _;
+    #[test]
+    fn m3x1263_selection_png_encloses_the_entire_staircase_even_in_reverse_order() {
+        let env = TestEnv::new("m3x1263");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (rev, second) in [(false, 0u32), (true, 0), (false, 6), (true, 6)] {
+            let ctx = egui::Context::default();
+            let mut a = SheetApp::new_with_context(&ctx, None);
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            a.app.autosave = false;
+            a.app.prefs.autorecover = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            assert!(a.net.is_none());
+            let marker = a.wb.styles.intern(CellStyle { fill: Some([250, 13, 121]), ..Default::default() });
+            let sh = a.wb.fixture_sheet_mut(0);
+            let txt = |label: &str| Cell { value: Value::Text(label.into()), formula: None };
+            sh.set(0, 0, txt("A1"));
+            sh.set(7, second, txt("end"));
+            for c in 0..6 {
+                let row = if rev { 1 + c } else { 6 - c };
+                sh.set(row, c, txt(if c == 5 { "Sixth" } else { "Value" }));
+                if c == 5 {
+                    sh.set_style(row, c, marker);
+                }
+                sh.merges.merge_range(row, c, row, c + 1);
+            }
+            a.sel = (7, second);
+            a.sel_end = a.sel;
+            a.doc.view.extra_sel = vec![(0, 0, 0, 0)];
+            let view = a.image_export_view();
+            let rects = view.sel_rects;
+            let bound = compute_selection_bounds(a.wb.sheet(0), &rects).unwrap().bounds;
+            let mut cfg = ImageExportConfig::from_sheet(a.wb.sheet(0), ImageExportMode::SelectionImage);
+            cfg.clarity = ClarityTier::X1;
+            cfg.padding = PaddingPreset::Compact;
+            cfg.show_gridlines = false;
+            cfg.enable_watermark = false;
+            let path = env.path(&format!("qvstair-{rev}-{second}.png"));
+            let dest = SaveTarget::capture(&path).unwrap();
+            let out = spawn_image_export(ImageExportRequest {
+                doc_uid: view.doc_uid,
+                book: a.wb.clone(),
+                sheet_idx: 0,
+                sel_rects: rects.clone(),
+                needs_formula_refresh: false,
+                config: cfg,
+                dest: ExportDestination::SingleFile(dest),
+                test_on_step: None,
+            })
+            .wait()
+            .unwrap();
+            assert!(matches!(out, ImageExportOutcome::SingleFile { .. }));
+            let img = image::load_from_memory(&std::fs::read(path).unwrap()).unwrap().to_rgb8();
+            let mark =
+                img.pixels().filter(|px| px[0] > 230 && px[1] < 40 && px[2] > 110 && px[2] < 140).count();
+
+            assert_eq!(bound, (0, 0, 7, 6), "rev={rev} c={second}");
+            assert!(mark > 0, "missing the final pink merge rev={rev} c={second}");
+        }
+    }
+}

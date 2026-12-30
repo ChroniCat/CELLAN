@@ -138,6 +138,8 @@ pub struct LiveRevision {
     key: RevisionKey,
     formula_basis: Option<u64>,
     targets: Vec<LiveCell>,
+    /// The cells as they really were. `Snap` holds what is shown, which may drop digits.
+    exact: Vec<(Cell, Cell)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,8 +179,27 @@ impl Entry {
                 key: RevisionKey { owner, serial },
                 formula_basis,
                 targets,
+                exact: Vec::new(),
             }));
         }
+    }
+
+    /// Give a bound entry the original cells, one pair for each change.
+    pub fn keep_exact(&mut self, cells: impl Iterator<Item = (Cell, Cell)>) {
+        if let Some(live) = &mut self.live {
+            live.exact = cells.collect();
+            if live.exact.len() != self.cells.len() {
+                self.live = None;
+            }
+        }
+    }
+
+    /// What a change replaced and what it wrote.
+    pub fn cells_of(&self, change: usize) -> (Cell, Cell) {
+        self.live.as_ref().and_then(|live| live.exact.get(change)).cloned().unwrap_or_else(|| {
+            let ch = &self.cells[change];
+            (ch.before.to_cell(), ch.after.to_cell())
+        })
     }
 
     pub fn local_key(&self, owner: u64) -> Option<RevisionKey> {

@@ -185,7 +185,7 @@ pub(crate) struct AuditSaveContext {
     pub cell_attributions: std::sync::Arc<crate::audit_ui::DirtyCellAuthors>,
     pub merge_attributions: std::collections::HashMap<(u64, (u32, u32, u32, u32)), sheetcore::audit::AuditAuthor>,
     pub bulk_ops: Vec<(String, sheetcore::audit::AuditAuthor, String, String)>,
-    pub structural_ops: Vec<(String, sheetcore::audit::AuditAuthor, sheetcore::structural::Structural)>,
+    pub structural_ops: Vec<(String, sheetcore::audit::AuditAuthor, sheetcore::audit_ops::AxisStep)>,
     /// 本轮每步操作，随提交一并签入
     pub steps: Vec<sheetcore::audit_ops::OpStep>,
     /// 有未被撤销的操作：即使净内容没变（如改完又手动改回）也要留下记录

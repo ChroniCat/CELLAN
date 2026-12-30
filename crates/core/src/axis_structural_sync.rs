@@ -67,6 +67,10 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[inline]
 fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
@@ -237,6 +241,57 @@ pub struct PortableAxisCell {
     /// inverse-shifted grid and must emit a fresh LWW `Op` timestamp on commit.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub changes_input: bool,
+    /// The operation never touched this cell's style, so whatever the cell wears by the time
+    /// the input is written back stays. `style_idx` is then empty and does not mean "clear".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keeps_style: bool,
+}
+
+/// Rows or columns whose membership an inverse operation gets wrong.
+///
+/// Carrying the difference rather than the original set keeps whatever others hid or showed
+/// in the meantime.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexRestore {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove: Vec<(u32, u32)>,
+}
+
+impl IndexRestore {
+    fn between(rebuilt: &HiddenIndices, before: &HiddenIndices) -> Option<Self> {
+        let only_in = |a: &HiddenIndices, b: &HiddenIndices| -> Vec<(u32, u32)> {
+            a.intervals()
+                .iter()
+                .flat_map(|&(lo, hi)| b.complement_in(lo, hi))
+                .collect()
+        };
+        (rebuilt != before).then(|| Self {
+            add: only_in(before, rebuilt),
+            remove: only_in(rebuilt, before),
+        })
+    }
+
+    fn apply(&self, live: &mut HiddenIndices) {
+        for &(lo, hi) in &self.remove {
+            live.remove_range(lo, hi);
+        }
+        for &(lo, hi) in &self.add {
+            live.insert_range(lo, hi);
+        }
+    }
+
+    fn valid(&self, max_items: usize, limit: u32) -> bool {
+        self.add.len() <= max_items
+            && self.remove.len() <= max_items
+            && valid_axis_intervals(&self.add, limit)
+            && valid_axis_intervals(&self.remove, limit)
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        (self.add.capacity() + self.remove.capacity()) * std::mem::size_of::<(u32, u32)>()
+    }
 }
 
 /// CAS guard for surviving formulas whose rewritten text differs across forward/undo
@@ -661,6 +716,9 @@ pub struct PostOpMetaDigests {
     pub foreign_textboxes: Vec<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pictures: Option<u64>,
+    /// Text of the defined names the undo writes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<u64>,
 }
 
 struct MetaDigestWriter(u64);
@@ -793,6 +851,16 @@ fn digest_sheet_pictures(sh: &Sheet) -> u64 {
     digest_json(&pics)
 }
 
+fn name_slot(
+    names: &[(String, Option<usize>, String)],
+    name: &str,
+    scope: Option<usize>,
+) -> Option<usize> {
+    names
+        .iter()
+        .position(|(n, s, _)| *s == scope && n.to_lowercase() == name.to_lowercase())
+}
+
 impl PostOpMetaDigests {
     fn is_empty(&self) -> bool {
         self.merges.is_none()
@@ -809,6 +877,7 @@ impl PostOpMetaDigests {
             && self.textboxes.is_none()
             && self.foreign_textboxes.is_empty()
             && self.pictures.is_none()
+            && self.names.is_none()
     }
 
     pub(crate) fn capture(
@@ -874,6 +943,15 @@ impl PostOpMetaDigests {
             )?,
             pictures: (!undo.pictures.is_empty() || !undo.picture_placements.is_empty())
                 .then(|| digest_sheet_pictures(sh)),
+            names: undo.names.as_ref().map(|names| {
+                let live: Vec<Option<&str>> = names
+                    .iter()
+                    .map(|(name, scope, _)| {
+                        name_slot(&wb.names, name, *scope).map(|i| wb.names[i].2.as_str())
+                    })
+                    .collect();
+                digest_json(&live)
+            }),
         })
     }
 
@@ -936,11 +1014,11 @@ pub struct PortableStructuralUndoDelta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_rows: Option<Vec<(u32, u32)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_row_heights: Option<Vec<(u32, u32)>>,
+    pub auto_row_heights: Option<IndexRestore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden_rows_user: Option<Vec<(u32, u32)>>,
+    pub hidden_rows_user: Option<IndexRestore>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden_cols: Option<Vec<(u32, u32)>>,
+    pub hidden_cols: Option<IndexRestore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_levels: Vec<(u32, u32, Option<u8>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -985,6 +1063,7 @@ pub struct PortableStructuralUndoDelta {
     pub foreign_anchors: Vec<(usize, AnchorPoint, Option<AnchorPoint>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_shapes: Vec<(usize, AnchorPoint, AnchorPoint)>,
+    /// Only the names the inverse operation gets wrong, with their original text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub names: Option<Vec<(String, Option<usize>, String)>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1065,12 +1144,14 @@ impl PortableStructuralUndoDelta {
                 if !changes_input && same_style && !(in_deleted && b_sid.is_some()) {
                     continue;
                 }
-                let style_idx = match b_sid {
+                let after_pos = map_before_to_after(si, row, col);
+                let keeps_style = same_style && after_pos.is_some();
+                let style_idx = match b_sid.filter(|_| !keeps_style) {
                     Some(sid) => Some(palette.intern(before, sid).ok_or_else(|| too_large_err.to_string())?),
                     None => None,
                 };
                 if changes_input
-                    && let Some((ar, ac)) = map_before_to_after(si, row, col)
+                    && let Some((ar, ac)) = after_pos
                     && let Some(a_sh) = after.sheets.get(si)
                 {
                     let a_val = ShiftValue::read_authored(a_sh, ar, ac);
@@ -1091,6 +1172,7 @@ impl PortableStructuralUndoDelta {
                     value: b_val,
                     style_idx,
                     changes_input,
+                    keeps_style,
                 });
                 if out.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
                     return Err(too_large_err.into());
@@ -1284,15 +1366,11 @@ impl PortableStructuralUndoDelta {
         if b_sh.hidden_rows != r_sh.hidden_rows {
             out.hidden_rows = Some(b_sh.hidden_rows.intervals().to_vec());
         }
-        if b_sh.auto_row_heights != r_sh.auto_row_heights {
-            out.auto_row_heights = Some(b_sh.auto_row_heights.intervals().to_vec());
-        }
-        if b_sh.hidden_rows_user != r_sh.hidden_rows_user {
-            out.hidden_rows_user = Some(b_sh.hidden_rows_user.intervals().to_vec());
-        }
-        if b_sh.hidden_cols != r_sh.hidden_cols {
-            out.hidden_cols = Some(b_sh.hidden_cols.intervals().to_vec());
-        }
+        out.auto_row_heights =
+            IndexRestore::between(&r_sh.auto_row_heights, &b_sh.auto_row_heights);
+        out.hidden_rows_user =
+            IndexRestore::between(&r_sh.hidden_rows_user, &b_sh.hidden_rows_user);
+        out.hidden_cols = IndexRestore::between(&r_sh.hidden_cols, &b_sh.hidden_cols);
         out.row_levels = diff_level_runs(&r_sh.row_levels, &b_sh.row_levels);
         out.col_levels = diff_level_runs(&r_sh.col_levels, &b_sh.col_levels);
         if b_sh.outline_summary_below != r_sh.outline_summary_below {
@@ -1389,20 +1467,21 @@ impl PortableStructuralUndoDelta {
         }
 
         // 6. Workbook-level defined names, sources, pivots, biff8_row_ops.
-        let before_names: Vec<_> = before
+        let lost_names: Vec<_> = before
             .names
             .iter()
-            .filter(|(n, _, _)| crate::room_tx::is_shared_defined_name(n))
-            .cloned()
+            .enumerate()
+            .filter(|(i, name)| {
+                // Both lists normally line up; look the name up only when they do not.
+                crate::room_tx::is_shared_defined_name(&name.0)
+                    && reconstructed.names.get(*i) != Some(*name)
+                    && name_slot(&reconstructed.names, &name.0, name.1)
+                        .is_none_or(|r| reconstructed.names[r].2 != name.2)
+            })
+            .map(|(_, name)| name.clone())
             .collect();
-        let recon_names: Vec<_> = reconstructed
-            .names
-            .iter()
-            .filter(|(n, _, _)| crate::room_tx::is_shared_defined_name(n))
-            .cloned()
-            .collect();
-        if before_names != recon_names {
-            out.names = Some(before_names);
+        if !lost_names.is_empty() {
+            out.names = Some(lost_names);
         }
         for (bs, rs) in before.sources.iter().zip(&reconstructed.sources) {
             if bs != rs {
@@ -1453,7 +1532,8 @@ impl PortableStructuralUndoDelta {
             if !(c.sheet < sheet_count
                 && valid_point(c.row, c.col)
                 && valid_shift_value(&c.value)
-                && c.style_idx.is_none_or(|i| (i as usize) < palette_len))
+                && c.style_idx.is_none_or(|i| (i as usize) < palette_len)
+                && (!c.keeps_style || (c.style_idx.is_none() && c.changes_input)))
             {
                 return false;
             }
@@ -1540,18 +1620,14 @@ impl PortableStructuralUndoDelta {
             .hidden_rows
             .as_deref()
             .is_some_and(|v| v.len() > MAX_SUBTOTAL_INSERTIONS || !valid_row_intervals(v))
-            || self
-                .auto_row_heights
-                .as_deref()
-                .is_some_and(|v| v.len() > MAX_SUBTOTAL_INSERTIONS || !valid_row_intervals(v))
-            || self
-                .hidden_rows_user
-                .as_deref()
-                .is_some_and(|v| v.len() > MAX_SUBTOTAL_INSERTIONS || !valid_row_intervals(v))
+            || [&self.auto_row_heights, &self.hidden_rows_user]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.valid(MAX_SUBTOTAL_INSERTIONS, MAX_ROWS))
             || self
                 .hidden_cols
-                .as_deref()
-                .is_some_and(|v| v.len() > MAX_COLS as usize || !valid_axis_intervals(v, MAX_COLS))
+                .as_ref()
+                .is_some_and(|v| !v.valid(MAX_COLS as usize, MAX_COLS))
             || !valid_level_runs(&self.row_levels, MAX_ROWS)
             || !valid_level_runs(&self.col_levels, MAX_COLS)
         {
@@ -1717,6 +1793,9 @@ impl PortableStructuralUndoDelta {
                     sh.set(c.row, c.col, cell);
                 }
             }
+            if c.keeps_style {
+                return;
+            }
             let desired_sid = c
                 .style_idx
                 .and_then(|idx| palette_ids.get(idx as usize).copied());
@@ -1801,6 +1880,9 @@ impl PortableStructuralUndoDelta {
                             cell_builder.set(c.row, c.col, cell);
                             has_cells_in_builder = true;
                         }
+                    }
+                    if c.keeps_style {
+                        continue;
                     }
                     let desired_sid = c
                         .style_idx
@@ -1983,15 +2065,15 @@ impl PortableStructuralUndoDelta {
                 sh.layout_dirty = true;
             }
             if let Some(arh) = &self.auto_row_heights {
-                sh.auto_row_heights = HiddenIndices::from_intervals(arh.iter().copied());
+                arh.apply(&mut sh.auto_row_heights);
                 sh.layout_dirty = true;
             }
             if let Some(hru) = &self.hidden_rows_user {
-                sh.hidden_rows_user = HiddenIndices::from_intervals(hru.iter().copied());
+                hru.apply(&mut sh.hidden_rows_user);
                 sh.layout_dirty = true;
             }
             if let Some(hc) = &self.hidden_cols {
-                sh.hidden_cols = HiddenIndices::from_intervals(hc.iter().copied());
+                hc.apply(&mut sh.hidden_cols);
                 sh.layout_dirty = true;
             }
             if apply_level_runs(&mut sh.row_levels, &self.row_levels) {
@@ -2136,9 +2218,12 @@ impl PortableStructuralUndoDelta {
 
         // 4. Workbook-level defined names, sources, pivots, biff8_row_ops.
         if let Some(names) = &self.names {
-            wb.names
-                .retain(|(n, _, _)| !crate::room_tx::is_shared_defined_name(n));
-            wb.names.extend_from_slice(names);
+            for name in names {
+                match name_slot(&wb.names, &name.0, name.1) {
+                    Some(i) => wb.names[i].2.clone_from(&name.2),
+                    None => wb.names.push(name.clone()),
+                }
+            }
             wb.names_dirty = true;
         }
         for (name, geo) in &self.sources {
@@ -2188,6 +2273,7 @@ impl PortableStructuralUndoDelta {
     ) -> Vec<(usize, u32, u32, Option<CellStyle>)> {
         self.restored_cells
             .iter()
+            .filter(|c| !c.keeps_style)
             .map(|c| {
                 let st = c
                     .style_idx
@@ -3402,6 +3488,7 @@ impl AxisStructuralPatch {
                     },
                     style_idx: None,
                     changes_input: false,
+                    keeps_style: false,
                 });
             cell.style_idx = Some(palette.intern(&band, sid).ok_or_else(too_large)?);
         }
@@ -3519,6 +3606,7 @@ impl AxisStructuralPatch {
                     },
                     style_idx,
                     changes_input: true,
+                    keeps_style: false,
                 });
             }
         }
@@ -3550,18 +3638,21 @@ impl AxisStructuralPatch {
                     value: ValueWire::Empty,
                     formula: Some(old_f),
                 };
-                let style_idx = match b_sh.explicit_style_of(key.row, key.col) {
+                let after_pos = if si == sheet {
+                    crate::sync::shift_structural_coord(key.row, key.col, &op)
+                } else {
+                    Some((key.row, key.col))
+                };
+                // Moving a cell never restyles it: only a deleted one needs its style back.
+                let keeps_style = after_pos.is_some();
+                let old_sid = b_sh.explicit_style_of(key.row, key.col);
+                let style_idx = match old_sid.filter(|_| !keeps_style) {
                     Some(sid) => Some(
                         palette
                             .intern(wb, sid)
                             .ok_or_else(|| AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.to_string())?,
                     ),
                     None => None,
-                };
-                let after_pos = if si == sheet {
-                    crate::sync::shift_structural_coord(key.row, key.col, &op)
-                } else {
-                    Some((key.row, key.col))
                 };
                 if let Some((ar, ac)) = after_pos {
                     undo.formula_guards.push(FormulaGuard {
@@ -3584,6 +3675,7 @@ impl AxisStructuralPatch {
                     value: b_val,
                     style_idx,
                     changes_input: true,
+                    keeps_style,
                 });
                 if undo.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
                     return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
@@ -3683,6 +3775,7 @@ impl AxisStructuralPatch {
                         value: b_val,
                         style_idx,
                         changes_input,
+                        keeps_style: false,
                     });
                     if undo.restored_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
                         return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
@@ -3963,6 +4056,7 @@ impl AxisStructuralPatch {
                     value: val,
                     style_idx,
                     changes_input,
+                    keeps_style: false,
                 });
                 if forward_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
                     return Err(AXIS_STRUCTURAL_PAYLOAD_TOO_LARGE_ERR.into());
@@ -4545,6 +4639,19 @@ fn check_structural_pivot_and_array_conflicts(
     if pivot_partial {
         return Err("不能更改数据透视表的该部分（请整体移动或删除透视表）".into());
     }
+    // Its cache, connection and controls live only in the file each replica opened, so a shared
+    // undo would bring back the numbers without the report.
+    let loses_external = wb.external_pivots.iter().any(|p| {
+        p.sheet_id == sh.identity
+            && match *op {
+                Structural::DeleteRows { at, n } => at <= p.rect.0 && p.rect.2 < at + n,
+                Structural::DeleteCols { at, n } => at <= p.rect.1 && p.rect.3 < at + n,
+                _ => false,
+            }
+    });
+    if loses_external {
+        return Err("删除范围包含外部数据透视表，协作中撤销无法还原它，未执行删除".into());
+    }
     let shift = op.reference_shift();
     let partial = if shift.delete {
         crate::structural::RowDeleteMap::single_delete_slices_array(sh, shift.axis, shift.at, shift.n)
@@ -4933,6 +5040,7 @@ impl SubtotalPatch {
                 value: val,
                 style_idx,
                 changes_input,
+                keeps_style: false,
             });
             if written_cells.len() > MAX_STRUCTURAL_UNDO_CELLS {
                 return Err(SUBTOTAL_PAYLOAD_TOO_LARGE_ERR.into());
@@ -7222,6 +7330,7 @@ mod tests {
                     value,
                     style_idx,
                     changes_input,
+                    keeps_style: false,
                 });
             }
         }
@@ -7237,6 +7346,7 @@ mod tests {
                 },
                 style_idx: Some(1),
                 changes_input: true,
+                keeps_style: false,
             });
         }
 
@@ -7270,6 +7380,7 @@ mod tests {
             value: ShiftValue { value: ValueWire::Empty, formula: None },
             style_idx: Some(2),
             changes_input: true,
+            keeps_style: false,
         });
         dup_cells.push(PortableAxisCell {
             sheet: 0,
@@ -7278,6 +7389,7 @@ mod tests {
             value: ShiftValue { value: ValueWire::Number(777.0), formula: None },
             style_idx: None,
             changes_input: true,
+            keeps_style: false,
         });
         let dup_delta = PortableStructuralUndoDelta {
             restored_cells: dup_cells,

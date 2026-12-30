@@ -982,6 +982,41 @@ impl SheetApp {
         self.resync_room_cell_shift();
     }
 
+    /// The host's patch only lists flags the host already had. Flags still waiting to be sent
+    /// have to move here as well, or this workbook keeps them on the old cells.
+    fn move_queued_error_flags(
+        &mut self,
+        patch: &CellShiftPatch,
+        op: &sheetcore::structural::CellShift,
+        sheet: usize,
+    ) {
+        let Some(net) = self.net.as_ref() else { return };
+        let shift = sheetcore::transform::CoordTransform::from_cell_shift(sheet, op);
+        let moved =
+            self.doc.collab.outbox.moved_error_flags(self.doc_uid, &net.outbox_session_id(), &shift);
+        if moved.is_empty() {
+            return;
+        }
+        let sh = self.wb.sheet_mut(sheet);
+        for &(old, _, _) in &moved {
+            if !patch.sets_ignored_error(old.0, old.1) {
+                sh.ignored_errors.remove_if_present(&old);
+            }
+        }
+        for (_, new, on) in moved {
+            match new {
+                Some(at) if on => {
+                    sh.ignored_errors.insert(at);
+                }
+                Some(at) => {
+                    sh.ignored_errors.remove_if_present(&at);
+                }
+                None => {}
+            }
+        }
+        sh.ignored_errors_dirty = true;
+    }
+
     /// Keep live collaboration coordinates, locks, active editing state, remote cursors,
     /// and any queued rejoin outboxes consistent when a `CellShift` commits live.
     pub(super) fn on_live_cell_shift_committed(
@@ -1135,6 +1170,7 @@ impl SheetApp {
                 if patch.horizontal { sheetcore::cells::Shift::Horizontal } else { sheetcore::cells::Shift::Vertical },
                 effective_insert,
             );
+            self.move_queued_error_flags(patch, &op, target_sheet);
             self.isolate_shift_conflicts(&op, target_sheet, old_seq);
         }
 
@@ -1706,8 +1742,7 @@ impl SheetApp {
                 && self
                     .doc.collab.peer
                     .as_ref()
-                    .and_then(|peer| peer.cells.get(&(si, r, c)))
-                    .is_some_and(|op| op.site != site)
+                    .is_some_and(|peer| peer.cells.changed_by_other(&(si, r, c), site))
             {
                 return Err("关联单元格已由其他成员修改，已保留历史记录".into());
             }
@@ -3843,8 +3878,10 @@ impl SheetApp {
                         ));
                     }
                     if !matches!(phase, CellShiftPhase::Forward)
-                        && let Some(op) = collab.peer.as_ref().and_then(|p| p.cells.get(&(sheet, row, col)))
-                        && op.site != site
+                        && collab
+                            .peer
+                            .as_ref()
+                            .is_some_and(|p| p.cells.changed_by_other(&(sheet, row, col), site))
                     {
                         return Err("图片所在单元格已由其他成员修改，已保留历史记录".into());
                     }
@@ -3876,8 +3913,7 @@ impl SheetApp {
                             .collab
                             .peer
                             .as_ref()
-                            .and_then(|peer| peer.cells.get(&(c.sheet, c.row, c.col)))
-                            .is_some_and(|op| op.site != site)
+                            .is_some_and(|p| p.cells.changed_by_other(&(c.sheet, c.row, c.col), site))
                     {
                         return Err("表格关联单元格已由其他成员修改，已保留历史记录".into());
                     }
@@ -3965,17 +4001,17 @@ impl SheetApp {
                 if matches!(phase, CellShiftPhase::Undo)
                     && let Some(peer) = self.doc.collab.peer.as_ref()
                 {
+                    let sheet = ap.sheet();
                     if peer
                         .cells
-                        .iter()
-                        .any(|(&(si, r, c), op)| ap.in_inserted_slice(si, r, c) && op.site != site)
+                        .any_changed_by_other(sheet, site, |r, c| ap.in_inserted_slice(sheet, r, c))
                     {
                         return Err(
                             "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
                         );
                     }
                     for coord in ap.affected_band_cells_for_undo_lww() {
-                        if peer.cells.get(&coord).is_some_and(|op| op.site != site) {
+                        if peer.cells.changed_by_other(&coord, site) {
                             return Err(
                                 "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
                             );
@@ -4051,10 +4087,9 @@ impl SheetApp {
                 }
                 if matches!(phase, CellShiftPhase::Undo)
                     && let Some(peer) = self.doc.collab.peer.as_ref()
-                    && peer
-                        .cells
-                        .iter()
-                        .any(|(&(si, r, _), op)| sp.in_inserted_rows(si, r) && op.site != site)
+                    && peer.cells.any_changed_by_other(sp.sheet(), site, |r, _| {
+                        sp.in_inserted_rows(sp.sheet(), r)
+                    })
                 {
                     return Err("分类汇总行已有其他成员修改，无法撤销，已保留历史记录".into());
                 }
@@ -4105,7 +4140,7 @@ impl SheetApp {
                 let ray = (rect.0, rect.1, sheetcore::sync::MAX_ROWS - 1, rect.3);
                 sh.iter_rect_views(ray).any(|(k, _)| self.cell_locked_on(si, k.row, k.col))
                     || sh.styles.iter_rect(ray).any(|(k, _)| self.cell_locked_on(si, k.row, k.col))
-                    || patch.restored_cells(false).iter().any(|c| {
+                    || patch.restored_cells(false).iter().filter(|c| !c.keeps_style).any(|c| {
                         let style = c
                             .style_idx
                             .and_then(|i| patch.style_palette.get(usize::from(i)))
@@ -4593,6 +4628,10 @@ impl SheetApp {
                         .committed_shift_ts_ranges
                         .push((first_ts, first_ts + op_count as u64 - 1));
                 }
+                let mut kept = local.then(|| co.clone());
+                if let Some(kept) = kept.as_mut().filter(|_| matches!(phase, CellShiftPhase::Forward)) {
+                    kept.keep_deleted_media(&self.wb);
+                }
                 if !self.apply_room_canvas_objects_locally(co, forward, label) {
                     self.reconcile_canvas_ui_after_remote_mutation(ui_guard, None, forward, false);
                     self.resync_room_cell_shift();
@@ -4605,14 +4644,14 @@ impl SheetApp {
                 }
                 self.record_post_structural_coverage(pre_cov);
                 self.reconcile_canvas_ui_after_remote_mutation(ui_guard, Some(co), forward, local);
-                if local {
+                if let Some(kept) = kept {
                     if let Some(net) = &self.net {
                         net.finish_structure();
                     }
                     self.finish_room_tx_history(
                         id,
                         phase,
-                        Arc::new(TxPatch::from_canvas_objects(co.clone())),
+                        Arc::new(TxPatch::from_canvas_objects(kept)),
                     );
                     self.status = match phase {
                         CellShiftPhase::Forward => format!("已{label}"),

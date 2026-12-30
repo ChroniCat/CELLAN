@@ -107,6 +107,7 @@ pub(crate) fn chart_refs_match(
                 && a.y2_axis.title_ref == b.y2_axis.title_ref
                 && a.extra_refs == b.extra_refs
                 && a.hidden_categories == b.hidden_categories
+                && a.analytics.waterfall_totals == b.analytics.waterfall_totals
                 && a.series.len() == b.series.len()
                 && a.series.iter().zip(&b.series).all(|(s, t)| {
                     s.name_ref == t.name_ref
@@ -409,8 +410,8 @@ impl CoordParticipant {
                 Ok(())
             }
             Self::RichAndHyperlinks => preflight_hyperlinks_for_shift(sheet, op, ray),
+            Self::ConditionalAndValidation => tx.preflight_band_rules(sheet),
             Self::CellNotesAndThreads
-            | Self::ConditionalAndValidation
             | Self::DefinedNames
             | Self::ExternalSources
             | Self::IgnoredErrors
@@ -824,7 +825,9 @@ impl CoordParticipant {
                 if from_end > limit || at_end > limit {
                     return Err(CellShiftConflict::Overflow);
                 }
-                Ok(())
+                wb.sheets.get(sheet_idx).map_or(Ok(()), |sheet| {
+                    crate::structural::preflight_moved_merges(sheet, tx.axis(), *from, *n, *at)
+                })
             }
             CoordTransform::MultiInsert {
                 sheet_idx,

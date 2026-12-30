@@ -1446,6 +1446,7 @@ pub fn pivot_sheet_removal_digest(wb: &Workbook, index: usize, sh: &Sheet) -> Op
         || !sh.hidden_rows_user.is_empty() || !sh.hidden_cols.is_empty()
         || !sh.row_levels.is_empty() || !sh.col_levels.is_empty() || sh.protection.is_some()
         || !sh.protected_ranges.is_empty() || sh.very_hidden
+        || sh.page != crate::page::PageSetup::default()
     {
         return None;
     }

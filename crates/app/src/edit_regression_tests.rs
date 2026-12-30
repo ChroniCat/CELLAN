@@ -33068,3 +33068,1078 @@ fn m308_split_checks_foreign_observer_before_writing_and_retries_one_undo() {
     assert!(a.apply_undo(true));
     assert_eq!(a.wb.sheet(1).formula_of(0, 0), Some(moved.as_str()));
 }
+
+#[cfg(test)]
+mod m3x_e_axes {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    #[test]
+    fn m3x338_crossing_merges_fail_before_a_row_or_column_move() {
+        let env = TestEnv::new("m3x338");
+        for rows in [true, false] {
+            let before = if rows { [(1, 0, 3, 0), (5, 0, 5, 1)] } else { [(0, 1, 0, 3), (0, 5, 1, 5)] };
+            let mut a = app();
+            let sh = a.wb.fixture_sheet_mut(0);
+            for (r, c, r2, c2) in before {
+                sh.set(r, c, text(if r + c == 1 { "First" } else { "Second" }));
+                sh.merges.push((r, c, r2, c2));
+            }
+            let assert_old = |w: &Workbook| {
+                let sh = w.sheet(0);
+                assert_eq!(sh.merges.len(), 2);
+                for r in before {
+                    assert_eq!(sh.merge_at(r.0, r.1), Some(r));
+                    assert_eq!(
+                        sh.value(r.0, r.1),
+                        Value::Text(if r.0 + r.1 == 1 { "First" } else { "Second" }.into())
+                    );
+                }
+            };
+            assert_old(&a.wb);
+            let state = (a.undo.depth(), a.doc_gen, a.wb.dirty);
+            assert!(!a.move_axis_headers(rows, 5, 1, 2), "overlap allowed, rows={rows}");
+            assert_eq!((a.undo.depth(), a.doc_gen, a.wb.dirty), state);
+            assert_old(&a.wb);
+            let p = env.path(&format!("axis-{rows}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            assert_old(&sheetcore::xlsx::load(&p).unwrap());
+            // Moving into the first free slot after the existing group is legal.
+            assert!(a.move_axis_headers(rows, 5, 1, 4), "{}", a.status);
+            let new = if rows { (4, 0, 4, 1) } else { (0, 4, 1, 4) };
+            assert_eq!(a.wb.sheet(0).merge_at(new.0, new.1), Some(new));
+            a.do_undo(false);
+            assert_old(&a.wb);
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_dv {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn labels(out: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        fn take(shape: &egui::Shape, v: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    v.push((t.galley.text().into(), t.galley.rect.translate(t.pos.to_vec2()).center()))
+                }
+                egui::Shape::Vec(x) => {
+                    for j in x {
+                        take(j, v)
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut got = vec![];
+        for s in &out.shapes {
+            take(&s.shape, &mut got);
+        }
+        got
+    }
+    fn frame(
+        a: &mut SheetApp,
+        ctx: &egui::Context,
+        cf: bool,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 940.))),
+                ..Default::default()
+            },
+            |ctx| if cf { a.draw_cf_rule_dlg(ctx) } else { a.dv_dialog(ctx) },
+        )
+    }
+    fn choose(a: &mut SheetApp, ctx: &egui::Context, cf: bool, label: &str) {
+        for _ in 0..3 {
+            let _ = frame(a, ctx, cf, vec![]);
+        }
+        let items = labels(&frame(a, ctx, cf, vec![]));
+        let pos =
+            items.iter().find(|t| t.0 == label).unwrap_or_else(|| panic!("missing {label} {items:?}")).1;
+        let _ = frame(a, ctx, cf, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(
+                a,
+                ctx,
+                cf,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pressed,
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    use sheetcore::dv::{DataValidation, DvKind};
+    #[test]
+    fn m3x1019_prompt_only_edit_cannot_make_a_forbidden_number_valid() {
+        let env = TestEnv::new("m3x1019");
+        for formula in ["=$A$15>0", "=A12>0", "=$A12>0"] {
+            let ctx = egui::Context::default();
+            let mut a = app();
+            a.workspace.has_open_workbook = true;
+            a.workspace.show_start = false;
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(11, 0, number(1.));
+            sh.set(14, 0, number(-1.));
+            sh.dv.push(DataValidation {
+                ranges: vec![(11, 14, 17, 14)],
+                kind: DvKind::Custom,
+                f1: formula.into(),
+                ..Default::default()
+            });
+            sh.dv_dirty = true;
+            let attempt = |a: &mut SheetApp| {
+                a.sel = (14, 14);
+                a.sel_end = a.sel;
+                a.begin_edit(Some("7".into()));
+                let ok = a.commit_edit(None);
+                if !ok {
+                    a.cancel_edit();
+                }
+                ok
+            };
+            assert!(!attempt(&mut a));
+            a.open_dv_dialog();
+            assert!(!a.dialogs.data.dv_edit_meta.apply_to_same);
+            a.dialogs.data.dv_edit.as_mut().unwrap().prompt_title = "Test".into();
+            choose(&mut a, &ctx, false, crate::i18n::pick("确定", "OK"));
+            assert!(a.dialogs.data.dv_edit.is_none());
+            assert!(!attempt(&mut a), "{formula}");
+            let path = env.path(&format!("dv-{}.xlsx", formula.len()));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            a.wb = sheetcore::xlsx::load(&path).unwrap();
+            let q = sheetcore::dv::find(&a.wb.sheet(0).dv, 14, 14).unwrap();
+            assert_eq!(q.prompt_title, "Test");
+            assert!(!attempt(&mut a));
+        }
+    }
+    #[test]
+    fn m3x408_replacing_a_rule_head_or_middle_does_not_retarget_the_unselected_tail() {
+        use sheetcore::cascade_dv::*;
+        let env = TestEnv::new("m3x408");
+        for start in [0u32, 4] {
+            let mut a = app();
+            let sh = a.wb.fixture_sheet_mut(0);
+            for r in 0..20 {
+                sh.set(r, 0, text(&format!("row{}", r + 1)));
+            }
+            for (r, p, v) in [(0, "North", "Town"), (1, "South", "Lake")] {
+                sh.set(r, 8, text(p));
+                sh.set(r, 9, text(v));
+            }
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 19, 1)],
+                kind: DvKind::List,
+                f1: "=A1:A2".into(),
+                ..Default::default()
+            });
+            let tree = build_tree_from_detail(
+                &a.wb,
+                &DetailSourceSpec {
+                    sheet: 0,
+                    rect: (0, 8, 1, 9),
+                    has_header: false,
+                    col_l1: 8,
+                    col_l2: 9,
+                    col_l3: None,
+                },
+            )
+            .unwrap();
+            let opt = CascadeApplyOptions {
+                target_sheet: 0,
+                range_l1: (start, 1, 7, 1),
+                range_l2: (start, 2, 7, 2),
+                range_l3: None,
+                helper: CascadeHelperPlacement::NewHiddenSheet { name: "Lists".into() },
+                cascade_clear: true,
+                pill_style: false,
+                allow_blank: true,
+                show_dropdown: true,
+            };
+            let (intent, _) = plan_cascade_validation(&a.wb, &tree, &opt).unwrap();
+            assert_eq!(a.dv_items(8, 1), ["row9", "row10"]);
+            a.execute_cascade_validation_tx(intent).unwrap();
+            assert!(a.dv_items(4, 1).contains(&"North".to_string()));
+            assert_eq!(a.dv_items(8, 1), ["row9", "row10"]);
+            let p = env.path(&format!("list{start}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            let mut b = app();
+            b.wb = sheetcore::xlsx::load(&p).unwrap();
+            assert_eq!(b.dv_items(8, 1), ["row9", "row10"]);
+            a.do_undo(false);
+            assert_eq!(a.dv_items(4, 1), ["row5", "row6"]);
+            assert_eq!(a.dv_items(8, 1), ["row9", "row10"]);
+        }
+    }
+    #[test]
+    fn m3x406_live_custom_validation_and_persisted_formula_agree_after_delete_up() {
+        let env = TestEnv::new("m3x406");
+        for k in [16u32, 17, 18, 20] {
+            let mut a = app();
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.dv.push(DataValidation {
+                ranges: vec![(0, 1, 39, 1)],
+                kind: DvKind::Custom,
+                f1: "=SUM(A1:A20)>0".into(),
+                ..Default::default()
+            });
+            for r in 0..40 {
+                sh.set(r, 0, number(if r == 4 + k { 1. } else { 0. }));
+                sh.set(r, 2, formula(&format!("=SUM(A{}:A{})>0", r + 1, r + 20)));
+            }
+            a.recalc_all_and_deps_adaptive();
+            a.sel = (4, 0);
+            a.sel_end = (3 + k, 0);
+            a.shift_cells(false, false);
+            let p = env.path(&format!("delete{k}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            let mut re = sheetcore::xlsx::load(&p).unwrap();
+            sheetcore::formula::recalc_all_force(&mut re);
+            assert_eq!(re.sheet(0).value(1, 2), Value::Bool(k == 16));
+            assert!(sheetcore::dv::find(&re.sheet(0).dv, 1, 1).is_some());
+            a.sel = (1, 1);
+            a.sel_end = a.sel;
+            a.begin_edit(Some("987".into()));
+            assert_eq!(a.commit_edit(None), k == 16, "{k}");
+            assert_eq!(a.wb.sheet(0).value(1, 1), if k == 16 { Value::Number(987.) } else { Value::Empty });
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_select {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn base(ctx: &egui::Context) -> Box<SheetApp> {
+        let mut a = SheetApp::new_with_context(ctx, None);
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a
+    }
+    fn pic(rect: (u32, u32, u32, u32)) -> sheetcore::pic::Picture {
+        let mut cur = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(6, 5, image::Rgba([30u8, 140, 100, 255]))
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .unwrap();
+        let data = cur.into_inner();
+        sheetcore::pic::Picture {
+            rect,
+            part: sheetcore::pic_write::memory_part(&data, "png"),
+            data: Some(std::sync::Arc::new(data)),
+            ext: "png".into(),
+            name: "图".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn m3x977_selection_and_removal_agree_on_adjacent_and_intersecting_edges() {
+        let env = TestEnv::new("m3x977");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (px, col, hit) in [(0, 3, false), (0, 1, true), (8, 2, true), (0, 2, false)] {
+            let ctx = egui::Context::default();
+            let mut a = base(&ctx);
+            let mut p = pic((0, 0, 2, 2));
+            let edge = sheetcore::pic::px_to_emu(px as f32);
+            p.off[2] = edge;
+            let s = a.wb.fixture_sheet_mut(0);
+            let right = p.bounds_px(&s.cols, &s.rows).2;
+            let left = s.cols.pos(col);
+            assert_eq!(right > left, hit);
+            s.pictures.push(p);
+            s.pictures_dirty = true;
+            s.textboxes.push(sheetcore::textbox::TextBox {
+                id: 2,
+                from: (0, 0, 0, 0),
+                to: (2, edge, 2, 0),
+                text: "A".into(),
+                ..Default::default()
+            });
+            s.textboxes_dirty = true;
+            a.sel = (0, col);
+            a.sel_end = (1, col);
+            let enabled = a.selection_has_pictures_or_textboxes();
+            let before = (a.undo.depth(), a.doc_gen);
+            let count = |w: &Workbook| (w.sheet(0).pictures.len(), w.sheet(0).textboxes.len());
+            assert_eq!(count(&a.wb), (1, 1));
+            a.ctx_menu_run(CtxAct::DeletePicturesAndTextBoxes, 0, &ctx);
+            let expect = if hit { (0, 0) } else { (1, 1) };
+            assert_eq!(count(&a.wb), expect, "px={px}, col={col}, menu={enabled}");
+            assert_eq!(enabled, hit);
+            let path = env.path(&format!("removed-{px}-{col}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            assert_eq!(count(&sheetcore::xlsx::load(&path).unwrap()), expect);
+            if hit {
+                assert_eq!(a.undo.depth().0, before.0.0 + 1);
+                a.do_undo(false);
+                assert_eq!(count(&a.wb), (1, 1));
+            } else {
+                assert_eq!((a.undo.depth(), a.doc_gen), before);
+            }
+        }
+    }
+    #[test]
+    fn m3x1228_absolute_two_cell_placement_pins_physical_bounds_not_only_coordinates() {
+        use sheetcore::{
+            pic::{PicturePlacement, px_to_emu},
+            structural::{Structural, apply_structural_wb},
+            textbox::AnchorEditAs,
+        };
+        let env = TestEnv::new("m3x1228");
+        for reload in [false, true] {
+            let mut w = Workbook::new_blank();
+            let s = w.fixture_sheet_mut(0);
+            // A new sheet shows 18 px rows and is saved with 20 px ones. Start with the saved
+            // height, so that only the insertion can move a picture.
+            s.rows.set_default(20.);
+            s.rows.set(3, 60.);
+            s.cols.set(2, 120.);
+            s.layout_dirty = true;
+            s.pictures_dirty = true;
+            let mut fixed = pic((2, 1, 5, 3));
+            fixed.name = "TwoFixed".into();
+            fixed.placement = PicturePlacement::TwoCell { edit_as: AnchorEditAs::Absolute };
+            let mut native = pic((2, 1, 5, 3));
+            native.name = "Native".into();
+            native.placement = PicturePlacement::Absolute {
+                x_emu: px_to_emu(72.),
+                y_emu: px_to_emu(36.),
+                width_emu: px_to_emu(192.),
+                height_emu: px_to_emu(96.),
+            };
+            native.reconcile_rect(&s.cols, &s.rows);
+            s.pictures.extend([native, fixed]);
+            let measure = |w: &Workbook| {
+                let s = w.sheet(0);
+                assert_eq!(s.pictures.len(), 2);
+                ["Native", "TwoFixed"].map(|name| {
+                    let p = s.pictures.iter().find(|p| p.name == name).unwrap();
+                    let (l, t, r, b) = p.bounds_px(&s.cols, &s.rows);
+                    [l, t, r - l, b - t]
+                })
+            };
+            let disk = |w: &Workbook, stem: &str| {
+                let path = env.path(&format!("{stem}-{reload}.xlsx"));
+                sheetcore::xlsx::save_atomic(&path, w).unwrap();
+                sheetcore::xlsx::load(&path).unwrap()
+            };
+            if reload {
+                w = disk(&w, "before");
+            }
+            let old = measure(&w);
+            assert!(old[1][3] >= 90.);
+            apply_structural_wb(&mut w, 0, &Structural::InsertRows { at: 0, n: 2 });
+            for bounds in [measure(&w), measure(&disk(&w, "after"))] {
+                for i in 0..2 {
+                    for k in 0..4 {
+                        assert!(
+                            (old[i][k] - bounds[i][k]).abs() <= 1.1,
+                            "reload={reload}: {old:?} -> {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_tables {
+
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    use sheetcore::structural::Structural;
+    fn amount_table(totals: bool) -> Box<SheetApp> {
+        amount_table_rows(totals, 4)
+    }
+    fn amount_table_rows(totals: bool, count: u32) -> Box<SheetApp> {
+        let mut a = app();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        let sh = a.wb.fixture_sheet_mut(0);
+        sh.set(0, 0, text("Account"));
+        sh.set(0, 1, text("Qty"));
+        sh.set(0, 2, text("Amount"));
+        for r in 1..=count {
+            sh.set(r, 0, text(&format!("A{r}")));
+            sh.set(r, 1, number(1.));
+            sh.set(r, 2, number(f64::from(r * 100)));
+        }
+        a.sel = (0, 0);
+        a.sel_end = (count, 2);
+        a.make_table();
+        if totals {
+            let nm = a.wb.sheet(0).tables[0].name.clone();
+            a.toggle_totals_row(&nm);
+        }
+        a
+    }
+    fn checked_sum(w: &mut Workbook, row: u32, expected: f64) {
+        sheetcore::formula::recalc_all_force(w);
+        let sh = w.sheet(0);
+        assert_eq!(sh.tables[0].range, (0, 0, row, 2));
+        assert!(sh.tables[0].totals_row);
+        assert_eq!(sh.tables[0].filter_range(), Some((0, 0, row - 1, 2)));
+        assert_eq!(sh.value(row, 2), Value::Number(expected), "{:?}", sh.formula_of(row, 2));
+        for (col, label) in [(1, "B"), (2, "C")] {
+            let formula = sh.formula_of(row, col).expect("generated subtotal");
+            assert!(formula.replace('$', "").contains(&format!("{label}2:{label}{row}")), "{formula}");
+        }
+    }
+    #[test]
+    fn m3x195_generated_footers_cover_first_inside_and_last_insertions() {
+        let env = TestEnv::new("m3x195");
+        for at in [3u32, 1, 5] {
+            let mut a = amount_table(true);
+            checked_sum(&mut a.wb, 5, 1000.);
+            a.sel = (at, 0);
+            a.sel_end = (at + 1, 16383);
+            a.structural(Structural::InsertRows { at, n: 2 });
+            assert_eq!(a.wb.sheet(0).tables[0].range, (0, 0, 7, 2));
+            a.do_undo(false);
+            checked_sum(&mut a.wb, 5, 1000.);
+            a.do_undo(true);
+            assert_eq!(a.wb.sheet(0).tables[0].range, (0, 0, 7, 2));
+            for (r, v) in [(at, "500"), (at + 1, "600")] {
+                a.sel = (r, 2);
+                a.sel_end = a.sel;
+                a.begin_edit(Some(v.into()));
+                assert!(a.commit_edit(None), "{}", a.status);
+            }
+            let path = env.path(&format!("table-{at}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let mut re = sheetcore::xlsx::load(&path).unwrap();
+            checked_sum(&mut a.wb, 7, 2100.);
+            checked_sum(&mut re, 7, 2100.);
+        }
+    }
+    #[test]
+    fn m3x354_deleted_footer_does_not_consume_the_surviving_record() {
+        let env = TestEnv::new("m3x354");
+        let mut a = amount_table_rows(true, 3);
+        let name = a.wb.sheet(0).tables[0].name.clone();
+        checked_sum(&mut a.wb, 4, 600.);
+        a.wb.fixture_sheet_mut(0).set(0, 8, formula(&format!("=SUM({name}[Amount])")));
+        a.recalc_all_and_deps_adaptive();
+        assert_eq!(a.wb.sheet(0).value(0, 8), Value::Number(600.));
+        a.sel = (4, 0);
+        a.sel_end = (4, 16383);
+        a.structural(Structural::DeleteRows { at: 4, n: 1 });
+        let check = |w: &Workbook| {
+            let sh = w.sheet(0);
+            assert_eq!(sh.tables[0].range, (0, 0, 3, 2));
+            assert_eq!(sh.tables[0].filter_range(), Some((0, 0, 3, 2)));
+            assert_eq!(sh.value(0, 8), Value::Number(600.));
+            assert!(!sh.tables[0].totals_row);
+            assert_eq!(sh.value(3, 0), Value::Text("A3".into()));
+            assert_eq!(sh.value(3, 2), Value::Number(300.));
+        };
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        a.do_undo(false);
+        checked_sum(&mut a.wb, 4, 600.);
+        a.do_undo(true);
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        a.toggle_totals_row(&name);
+        checked_sum(&mut a.wb, 4, 600.);
+        a.toggle_totals_row(&name);
+        sheetcore::formula::recalc_all_force(&mut a.wb);
+        check(&a.wb);
+        let path = env.path("toggle.xlsx");
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        let mut re = sheetcore::xlsx::load(&path).unwrap();
+        sheetcore::formula::recalc_all_force(&mut re);
+        check(&re);
+    }
+    #[test]
+    fn m3x363_multi_insert_extends_validation_exactly_as_separate_inserts() {
+        use sheetcore::dv::{self, DataValidation, DvKind};
+        let env = TestEnv::new("m3x363");
+        for mode in ["single", "twice", "batch", "reverse"] {
+            let mut a = app();
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.tables.push(sheetcore::table::Table {
+                name: "Orders".into(),
+                display: "Orders".into(),
+                range: (0, 0, 3, 1),
+                columns: vec!["Item".into(), "Qty".into()],
+                column_ids: vec![1, 2],
+                header_row: true,
+                ..Default::default()
+            });
+            sh.set(0, 0, text("Item"));
+            sh.set(0, 1, text("Qty"));
+            for r in 1..4 {
+                sh.set(r, 0, text("Test"));
+                sh.set(r, 1, number(f64::from(r)));
+            }
+            sh.dv.push(DataValidation {
+                ranges: vec![(1, 1, 3, 1)],
+                kind: DvKind::Whole,
+                f1: "1".into(),
+                f2: "10".into(),
+                ..Default::default()
+            });
+            let insert = |a: &mut SheetApp, r: u32, extra: Option<u32>| {
+                a.sel = (r, 0);
+                a.sel_end = (r, 16383);
+                a.doc.view.extra_sel = extra.map(|e| vec![(e, 0, e, 16383)]).unwrap_or_default();
+                a.doc.view.bump_extra_sel_rev();
+                crate::structural_ops::insert_axis_multi(a, false, false, None);
+            };
+            match mode {
+                "twice" => {
+                    insert(&mut a, 6, None);
+                    insert(&mut a, 4, None)
+                }
+                "batch" => insert(&mut a, 4, Some(6)),
+                "reverse" => insert(&mut a, 6, Some(4)),
+                _ => insert(&mut a, 4, None),
+            }
+            let check = |w: &Workbook| {
+                let s = w.sheet(0);
+                assert_eq!(s.tables[0].range, (0, 0, 4, 1));
+                assert!(dv::find(&s.dv, 4, 1).is_some(), "{mode}");
+                assert!(dv::find(&s.dv, 5, 1).is_none());
+            };
+            let p = env.path(&format!("{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            check(&sheetcore::xlsx::load(&p).unwrap());
+            check(&a.wb);
+            let depth = a.undo.depth();
+            a.sel = (4, 1);
+            a.sel_end = a.sel;
+            a.doc.view.extra_sel.clear();
+            a.doc.view.bump_extra_sel_rev();
+            a.begin_edit(Some("999".into()));
+            assert!(!a.commit_edit(None));
+            assert_eq!(a.undo.depth(), depth);
+            assert_eq!(a.wb.sheet(0).value(4, 1), Value::Empty);
+        }
+    }
+
+    #[test]
+    fn m3x386_new_calculated_row_uses_the_moved_absolute_tax_input() {
+        let env = TestEnv::new("m3x386");
+        for (declared, reference) in [(true, "$H$10"), (true, "H$10"), (false, "$H$10")] {
+            let mut a = amount_table(false);
+            let sh = a.wb.fixture_sheet_mut(0);
+            sh.set(8, 7, number(0.05));
+            sh.set(9, 7, number(0.13));
+            let expr = format!("=C2*{reference}");
+            sh.set(1, 1, formula(&expr));
+            for r in 2..=4 {
+                sh.remove(r, 1);
+            }
+            if declared {
+                sh.tables[0].calculated_columns.insert("Qty".into(), expr.clone());
+                sh.tables_dirty = true;
+            }
+            a.sel = (1, 1);
+            a.sel_end = a.sel;
+            a.fill_table_calculated_column();
+            let prior = format!("=C3*{reference}");
+            assert_eq!(a.wb.sheet(0).formula_of(2, 1), Some(prior.as_str()));
+            a.sel = (2, 0);
+            a.sel_end = (2, 16383);
+            a.structural(Structural::InsertRows { at: 2, n: 1 });
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).formula_of(2, 1), Some(prior.as_str()));
+            a.do_undo(true);
+            a.sel = (2, 2);
+            a.sel_end = a.sel;
+            a.begin_edit(Some("100".into()));
+            assert!(a.commit_edit(None));
+            let check = |w: &mut Workbook| {
+                sheetcore::formula::recalc_all_force(w);
+                let sh = w.sheet(0);
+                assert_eq!(sh.value(9, 7), Value::Number(0.05));
+                assert_eq!(sh.value(10, 7), Value::Number(0.13));
+                for r in [1, 2] {
+                    let want = format!("=C{}*{}", r + 1, reference.replace("10", "11"));
+                    assert_eq!(sh.formula_of(r, 1), Some(want.as_str()));
+                    assert_eq!(sh.value(r, 1), Value::Number(13.));
+                }
+                if declared {
+                    assert!(sh.tables[0].calculated_columns["Qty"].ends_with("H$11"));
+                }
+            };
+            let path = env.path(&format!("tax-{declared}-{}.xlsx", reference.len()));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            check(&mut a.wb);
+            check(&mut sheetcore::xlsx::load(&path).unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_csv {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn load_csv(a: &mut SheetApp, p: &std::path::Path) {
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.import_csv_choice(p, ',', false, None, '"', &[]);
+        a.finish_csv_probe();
+        assert!(a.app.csv_job.is_none(), "{}", a.status);
+    }
+    #[test]
+    fn m3x319_csv_import_undo_owns_a_binding_even_without_a_value_change() {
+        let env = TestEnv::new("m3x319");
+        let path = env.path("source.csv");
+        for (count, prior) in [(1usize, 50.), (1, 19.), (16384, 50.), (16385, 50.)] {
+            let mut a = app();
+            a.wb.fixture_sheet_mut(0).set(0, 0, number(prior));
+            std::fs::write(&path, "19\n".repeat(count)).unwrap();
+            let old = a.undo.depth().0;
+            load_csv(&mut a, &path);
+            assert_eq!(a.wb.sources.len(), 1);
+            assert_eq!(a.wb.sources[0].rows, count as u32);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(19.));
+            assert_eq!(a.undo.depth().0, old + 1);
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(prior));
+            assert!(a.wb.sources.is_empty());
+            let p = env.path(&format!("undone-{count}-{prior}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &a.wb).unwrap();
+            let r = sheetcore::xlsx::load(&p).unwrap();
+            assert!(r.sources.is_empty());
+            assert_eq!(r.sheet(0).value(0, 0), Value::Number(prior));
+            a.do_undo(true);
+            assert_eq!(a.wb.sources.len(), 1);
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(19.));
+            a.do_undo(false);
+            std::fs::write(&path, "77\n").unwrap();
+            a.refresh_import();
+            a.finish_csv_probe();
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(prior));
+            assert!(a.wb.sources.is_empty());
+        }
+    }
+    #[test]
+    fn m3x319_reimport_with_reused_path_restores_the_original_footprint() {
+        let env = TestEnv::new("m3x319-rebind");
+        let p = env.path("source.csv");
+        let mut a = app();
+        std::fs::write(&p, "1,2\n3,4\n").unwrap();
+        load_csv(&mut a, &p);
+        let size = |a: &SheetApp| {
+            assert_eq!(a.wb.sources.len(), 1);
+            let s = &a.wb.sources[0];
+            (s.rows, s.cols)
+        };
+        assert_eq!(size(&a), (2, 2));
+        std::fs::write(&p, "19\n").unwrap();
+        load_csv(&mut a, &p);
+        assert_eq!(size(&a), (1, 1));
+        a.do_undo(false);
+        assert_eq!(size(&a), (2, 2));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
+        assert_eq!(a.wb.sheet(0).value(1, 1), Value::Number(4.));
+        a.do_undo(true);
+        assert_eq!(size(&a), (1, 1));
+        assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(19.));
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_revisioncount {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn style_paste(full: bool, n: u32, change: bool) {
+        let env = TestEnv::new("m3x-style-paste");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        let mut a = app();
+        a.wb.path = Some(env.path("format.xlsx"));
+        let id = a.wb.styles.intern(sheetcore::style::CellStyle { bold: true, ..Default::default() });
+        let sh = a.wb.fixture_sheet_mut(0);
+        for r in 0..n {
+            sh.set(r, 0, number(1.));
+            sh.set_style(r, 0, id);
+            sh.set(r, 1, number(if change { 2. } else { 1. }));
+        }
+        let depth = a.undo.depth().0;
+        let before = a.doc.audit.rev.len();
+        a.sel = (0, 0);
+        a.sel_end = (if full { n - 1 } else { 0 }, 0);
+        a.clip_copy(false, &ctx);
+        a.sel = (0, 1);
+        a.sel_end = (n - 1, 1);
+        a.clip_paste(false, None);
+        assert_eq!(
+            (0..n).filter(|&r| a.wb.sheet(0).style_of(r, 1) == id).count(),
+            n as usize,
+            "{}",
+            a.status
+        );
+        assert_eq!(a.undo.depth().0, depth + 1);
+        assert_eq!(a.doc.audit.rev.len(), before + 1);
+        let e = a.doc.audit.rev.last().unwrap();
+        assert_eq!(e.cells.len(), sheetcore::revision::MAX_CELLS);
+        assert!(e.note.contains(&n.to_string()), "sample must disclose the full count, got {:?}", e.note);
+        assert!(!a.build_operation_rows().iter().any(|r| r.revert_rev_idx == Some(before)));
+        a.do_undo(false);
+        assert_ne!(a.wb.sheet(0).style_of(n - 1, 1), id);
+    }
+    #[test]
+    fn m3x456_style_only_fill_reports_more_than_the_first_two_hundred_cells() {
+        style_paste(false, 201, false);
+        style_paste(false, 17000, true);
+        style_paste(false, 17000, false);
+    }
+    #[test]
+    fn m3x613_deferred_full_rectangle_creates_one_summarized_revision() {
+        style_paste(true, 17000, false);
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_revisions {
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn saved(env: &TestEnv, file: &str, seed: Option<Cell>) -> Box<SheetApp> {
+        let mut a = app();
+        a.workspace.show_start = false;
+        a.workspace.has_open_workbook = true;
+        a.app.autosave = false;
+        if let Some(c) = seed {
+            a.wb.fixture_sheet_mut(0).set(0, 0, c);
+        }
+        let path = env.path(&format!("{file}.xlsx"));
+        sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+        a.wb = sheetcore::xlsx::load(&path).unwrap();
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a
+    }
+    fn enter(a: &mut SheetApp, s: &str) {
+        a.sel = (0, 0);
+        a.sel_end = a.sel;
+        a.begin_edit(Some(s.into()));
+        assert!(a.commit_edit(None), "{}", a.status);
+    }
+    fn enabled(a: &SheetApp, i: usize) -> bool {
+        a.build_operation_rows().iter().any(|row| row.revert_rev_idx == Some(i))
+    }
+    fn bits(a: &SheetApp) -> u64 {
+        let Value::Number(n) = a.wb.sheet(0).value(0, 0) else { panic!("expected number") };
+        n.to_bits()
+    }
+    #[test]
+    fn m3x743_live_revision_restores_the_original_number_not_display_text() {
+        let env = TestEnv::new("m3x743-live");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (file, v) in [("control", "111.01"), ("amount", "12345678901234.01")] {
+            let mut a = saved(&env, file, None);
+            enter(&mut a, v);
+            let expected = bits(&a);
+            assert_eq!(expected, v.parse::<f64>().unwrap().to_bits());
+            enter(&mut a, "8");
+            let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+            assert!(enabled(&a, i), "complete live event {file} unavailable");
+            a.revert_revision(i);
+            assert_eq!(bits(&a), expected);
+        }
+    }
+    #[test]
+    fn m3x743_later_cent_change_blocks_reverting_even_if_shown_text_matches() {
+        let env = TestEnv::new("m3x743-later");
+        env.sc("SC_AUTO_SHARE", "0");
+        for (file, v) in [("visible", "12345678901234.50"), ("cent", "12345678901234.02")] {
+            let mut a = saved(&env, file, None);
+            enter(&mut a, "7");
+            enter(&mut a, "12345678901234.01");
+            let original = bits(&a);
+            let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+            assert!(enabled(&a, i));
+            enter(&mut a, v);
+            let current = bits(&a);
+            assert_ne!(current, original);
+            let old = (a.doc_gen, a.undo.depth(), a.doc.audit.rev.len());
+            a.revert_revision(i);
+            assert_eq!(bits(&a), current);
+            assert_eq!((a.doc_gen, a.undo.depth(), a.doc.audit.rev.len()), old);
+        }
+    }
+    #[test]
+    fn m3x744_physical_absence_and_blank_styling_revert_only_at_the_expected_state() {
+        let env = TestEnv::new("m3x744");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["clear", "style", "rewrite"] {
+            let mut a = saved(&env, mode, (mode != "style").then(|| text("X")));
+            let bold = |a: &SheetApp| a.wb.styles.get(a.wb.sheet(0).style_of(0, 0)).bold;
+            if mode == "style" {
+                a.apply_style(|s| s.bold = true);
+                assert!(bold(&a));
+            } else {
+                a.clear_values();
+            }
+            assert_eq!(a.wb.sheet(0).value(0, 0), Value::Empty);
+            let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+            assert!(enabled(&a, i));
+            if mode == "rewrite" {
+                enter(&mut a, "17");
+            }
+            let old = a.undo.depth().0;
+            a.revert_revision(i);
+            assert_eq!(a.undo.depth().0, old + usize::from(mode != "rewrite"));
+            let expected = match mode {
+                "clear" => Value::Text("X".into()),
+                "rewrite" => Value::Number(17.),
+                _ => Value::Empty,
+            };
+            assert_eq!(a.wb.sheet(0).value(0, 0), expected);
+            assert!(!bold(&a));
+        }
+    }
+    #[test]
+    fn m3x1066_complete_style_is_the_conflict_boundary_not_a_partial_visual_comparison() {
+        let env = TestEnv::new("m3x1066");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["clean", "color", "underline", "rotation", "indent"] {
+            let mut a = saved(&env, mode, Some(number(1.)));
+            a.apply_style(|s| s.bold = true);
+            let i = a.doc.audit.rev.len().checked_sub(1).unwrap();
+            assert!(enabled(&a, i));
+            let project = |w: &Workbook| {
+                let f = w.styles.get(w.sheet(0).style_of(0, 0));
+                (f.bold, f.underline, f.rotation, f.indent, f.color)
+            };
+            let first = project(&a.wb);
+            assert!(first.0);
+            if mode != "clean" {
+                a.apply_style(move |s| match mode {
+                    "underline" => s.underline = true,
+                    "rotation" => s.rotation = 45,
+                    "indent" => s.indent = 2,
+                    _ => s.color = [255, 0, 0],
+                });
+                assert_ne!(project(&a.wb), first);
+            }
+            let old = (a.doc_gen, a.undo.depth(), a.doc.audit.rev.len(), project(&a.wb));
+            a.revert_revision(i);
+            if mode == "clean" {
+                assert!(!project(&a.wb).0);
+            } else {
+                assert_eq!(
+                    (a.doc_gen, a.undo.depth(), a.doc.audit.rev.len(), project(&a.wb)),
+                    old,
+                    "{mode}"
+                );
+            }
+            let path = env.path(&format!("out-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&path, &a.wb).unwrap();
+            let re = sheetcore::xlsx::load(&path).unwrap();
+            assert_eq!(project(&re), project(&a.wb));
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_rows {
+
+    use super::*;
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+
+    fn settle(a: &mut SheetApp) {
+        let t = std::time::Instant::now();
+        while a.tasks.recalc_pending() && t.elapsed().as_secs() < 18 {
+            a.start_silent_recalc(&egui::Context::default());
+            a.poll_silent_recalc();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(!a.tasks.recalc_pending());
+    }
+    fn hit(a: &mut SheetApp, ctx: &egui::Context) -> bool {
+        let frame = |a: &mut SheetApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1300., 760.))),
+                    ..Default::default()
+                },
+                |ctx| a.size_dialog(ctx),
+            )
+        };
+        for _ in 0..4 {
+            let _ = frame(a, vec![]);
+        }
+        let out = frame(a, vec![]);
+        let Some(p) = out.shapes.iter().find_map(|v| match &v.shape {
+            egui::Shape::Text(t) if t.galley.text() == crate::i18n::pick("确定", "OK") => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let _ = frame(a, vec![egui::Event::PointerMoved(p)]);
+        for pressed in [true, false] {
+            let _ = frame(
+                a,
+                vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        a.dialogs.cell_sheet.size_dlg.is_none()
+    }
+
+    #[test]
+    fn m3x65_setting_height_visibly_unhides_recalculates_and_restores_one_history() {
+        use crate::audit_history_tests::{open, type_in};
+        let env = TestEnv::new("m3x65");
+        env.sc("SC_AUTO_SHARE", "0");
+        let ctx = egui::Context::default();
+        for (n, auto) in [(200000u32, false), (200001, false), (200001, true)] {
+            let path = env.path(&format!("height-{n}-{auto}.xlsx"));
+            let mut w = Workbook::new_blank();
+            let sh = w.fixture_sheet_mut(0);
+            sh.set(0, 0, number(100.));
+            sh.set(1, 0, number(20.));
+            sh.set(0, 1, formula("=SUBTOTAL(109,A1:A2)"));
+            sh.rows.set(1, 32.);
+            sh.layout_dirty = true;
+            sh.hidden_rows_user.insert(1);
+            if auto {
+                sh.auto_row_heights.insert(1);
+            }
+            sheetcore::formula::recalc_all_force(&mut w);
+            sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+            let mut a = open(&path, "Editor");
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            settle(&mut a);
+            type_in(&mut a, 0, 2, "88");
+            settle(&mut a);
+            let initial = a.wb.sheet(0).rows.size(1);
+            let outside = a.wb.sheet(0).rows.size(n);
+            let check = |a: &SheetApp, grown: bool| {
+                let sh = a.wb.sheet(0);
+                assert_eq!(sh.value(0, 2), Value::Number(88.));
+                assert_eq!(sh.value(0, 1), Value::Number(if grown { 120. } else { 100. }));
+                assert_eq!(sh.hidden_rows_user.contains(&1), !grown);
+                assert_eq!(sh.auto_row_heights.contains(&1), auto && !grown);
+                assert!((sh.rows.size(1) - if grown { 40. } else { initial }).abs() < 0.5);
+                assert!((sh.rows.size(n) - outside).abs() < 0.01);
+                if grown {
+                    assert!((sh.rows.size(n - 1) - 40.).abs() < 0.5);
+                }
+            };
+            check(&a, false);
+            let prior = a.undo.depth().0;
+            a.sel = (0, 0);
+            a.sel_end = (n - 1, 16383);
+            a.ribbon_action("RowHeight", &ctx);
+            assert!(a.dialogs.cell_sheet.size_dlg.is_some());
+            a.dialogs.cell_sheet.size_dlg = Some((false, 40.));
+            assert!(hit(&mut a, &ctx));
+            settle(&mut a);
+            check(&a, true);
+            assert_eq!(a.undo.depth().0, prior + 1);
+            a.do_undo(false);
+            settle(&mut a);
+            check(&a, false);
+            a.do_undo(true);
+            settle(&mut a);
+            check(&a, true);
+        }
+    }
+    #[test]
+    fn m3x519_hiding_and_unhiding_large_intervals_leave_the_previous_edit_alone() {
+        let _env = TestEnv::new("m3x519");
+        let ctx = egui::Context::default();
+        for n in [200000u32, 200001] {
+            for was_hidden in [false, true] {
+                let mut a = app();
+                if was_hidden {
+                    a.wb.fixture_sheet_mut(0).hidden_rows_user.insert_range(5, n + 4);
+                }
+                crate::audit_history_tests::type_in(&mut a, 1, 1, "52");
+                let history = a.undo.depth().0;
+                let check = |a: &SheetApp, hidden: bool| {
+                    let sh = a.wb.sheet(0);
+                    assert_eq!(sh.value(1, 1), Value::Number(52.));
+                    for r in [5, n / 2, n + 4] {
+                        assert_eq!(sh.hidden_rows_user.contains(&r), hidden);
+                    }
+                    for r in [4, n + 5] {
+                        assert!(!sh.hidden_rows_user.contains(&r));
+                    }
+                };
+                check(&a, was_hidden);
+                a.sel = (5, 0);
+                a.sel_end = (n + 4, 0);
+                a.ribbon_action(if was_hidden { "UnhideRows" } else { "HideRows" }, &ctx);
+                check(&a, !was_hidden);
+                assert_eq!(a.undo.depth().0, history + 1);
+                a.do_undo(false);
+                check(&a, was_hidden);
+                a.do_undo(true);
+                check(&a, !was_hidden);
+            }
+        }
+    }
+    #[test]
+    fn m3x492_clearing_a_collapsed_outline_restores_levels_and_visibility_together() {
+        let _env = TestEnv::new("m3x492");
+        let ctx = egui::Context::default();
+        for (collapsed, rows) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut a = app();
+            (a.sel, a.sel_end) =
+                if rows { ((1, 0), (4, 16383)) } else { ((0, 1), (sheetcore::sync::MAX_ROWS - 1, 4)) };
+            a.ribbon_action("GroupSelection", &ctx);
+            if collapsed {
+                a.ribbon_action("HideDetail", &ctx);
+            }
+            let snap = |a: &SheetApp| {
+                let outline = a.wb.capture_outline_state(0).unwrap();
+                if rows {
+                    (outline.row_levels, a.wb.sheet(0).hidden_rows_user.contains(&2))
+                } else {
+                    (outline.col_levels, a.wb.sheet(0).hidden_cols.contains(&2))
+                }
+            };
+            let old = snap(&a);
+            assert!(!old.0.is_empty());
+            assert_eq!(old.1, collapsed);
+            let prior = a.undo.depth().0;
+            a.ribbon_action("OutlineClear", &ctx);
+            let new = snap(&a);
+            assert!(new.0.is_empty());
+            assert!(!new.1);
+            assert_eq!(a.undo.depth().0, prior + 1);
+            a.do_undo(false);
+            assert_eq!(snap(&a), old);
+            a.do_undo(true);
+            assert_eq!(snap(&a), new);
+        }
+    }
+}

@@ -1254,3 +1254,101 @@ fn m309_open_completion_prepending_old_rows_does_not_shift_the_pending_action() 
     crate::small_dialogs::review_security::revert_bound_revision(&mut *a, i + 1, Some(key));
     assert_eq!(a.wb.sheet(0).value(0, 0), Value::Number(1.));
 }
+
+#[cfg(test)]
+mod m3x_h_ledger {
+
+    use super::*;
+
+    #[test]
+    fn m3x398_513_visible_deletion_bands_do_not_turn_moved_values_into_edits() {
+        let env = crate::test_env::TestEnv::new("m3x398");
+        env.sc("SC_AUTO_SHARE", "0");
+        for n in [512u32, 513] {
+            let mut a = audited(&env, &format!("bands-{n}.xlsx"), 1026);
+            let before = head(&a).seq;
+            let bands = (0..n).map(|i| (2 * i, 2 * i)).collect();
+            a.execute_delete_row_intervals(0, bands, "删除可见行".into()).unwrap();
+            save(&mut a);
+            let disk = sheetcore::xlsx::load(a.wb.path.as_deref().unwrap()).unwrap();
+            let entry = disk.audit.log.as_ref().unwrap().commits.last().unwrap();
+            assert_eq!(entry.seq, head(&a).seq);
+            assert_eq!(disk.sheet(0).value(1025 - n, 0), sheetcore::Value::Number(1026.));
+            assert!(entry.seq > before);
+            assert_eq!(a.wb.sheet(0).value(1025 - n, 0), sheetcore::Value::Number(1026.));
+            assert_eq!(entry.total_cell_changes, 0, "{n} intervals");
+            assert!(!entry.bulk_ops.is_empty(), "must retain a structural record");
+            a.do_undo(false);
+            assert_eq!(a.wb.sheet(0).value(1025, 0), sheetcore::Value::Number(1026.));
+        }
+    }
+    #[test]
+    fn m3x529_unchanged_format_never_relabels_a_prior_operation_after_saving() {
+        let env = crate::test_env::TestEnv::new("m3x529");
+        env.sc("SC_AUTO_SHARE", "0");
+        for n in [1024u32, 1025, 16400] {
+            let p = env.path(&format!("general-{n}.xlsx"));
+            sheetcore::xlsx::save_atomic(&p, &sheetcore::Workbook::new_blank()).unwrap();
+            let mut a = open(&p, "Editor");
+            a.app.autosave = false;
+            a.app.prefs.backup_enabled = false;
+            a.doc.collab.auto_share = false;
+            a.enable_audit_for_current_workbook();
+            save(&mut a);
+            type_in(&mut a, 0, 3, "5");
+            a.audit_sync_undo_steps();
+            let previous = a.undo.depth();
+            a.sel = (0, 0);
+            a.sel_end = (n - 1, 0);
+            a.ribbon_action("NumberFormat:General", &egui::Context::default());
+            a.audit_sync_undo_steps();
+            assert_eq!(a.undo.depth(), previous);
+            save(&mut a);
+            let re = sheetcore::xlsx::load(&p).unwrap();
+            let last = re.audit.log.as_ref().unwrap().commits.last().unwrap();
+            assert_eq!(re.sheet(0).value(0, 3), sheetcore::Value::Number(5.));
+            assert_eq!(last.total_cell_changes, 1);
+            assert_eq!(last.bulk_ops.len(), 1, "n={n} {:?}", last.bulk_ops);
+            let step =
+                sheetcore::audit_ops::parse_step(&last.bulk_ops[0].range_digest).expect("previous D1 step");
+            assert_eq!(step.area, Some((0, 3, 0, 3)));
+            assert_eq!(step.cells, 1);
+        }
+    }
+
+    #[test]
+    fn m3x399_omitted_cells_do_not_inherit_the_first_detail_sheet() {
+        let env = crate::test_env::TestEnv::new("m3x399");
+        env.sc("SC_AUTO_SHARE", "0");
+        let path = env.path("two-tables.xlsx");
+        let mut base = Workbook::new_blank();
+        base.sheets.push(sheetcore::Sheet::new("Ledger"));
+        sheetcore::xlsx::save_atomic(&path, &base).unwrap();
+        let mut app = open(&path, "Editor");
+        app.app.autosave = false;
+        app.app.prefs.backup_enabled = false;
+        app.doc.collab.auto_share = false;
+        app.enable_audit_for_current_workbook();
+        save(&mut app);
+        type_in(&mut app, 0, 0, "19");
+        assert!(app.switch_sheet_view(1));
+        for r in 0..150 {
+            type_in(&mut app, r, 0, &(r + 1).to_string());
+        }
+        save(&mut app);
+        let re = sheetcore::xlsx::load(&path).unwrap();
+        let log = re.audit.log.as_ref().unwrap();
+        let last = log.commits.last().unwrap();
+        assert_eq!(last.total_cell_changes, 151);
+        assert_eq!(last.cells.len(), 120);
+        assert_eq!(last.cells.iter().filter(|c| log.sheet_of(c.sheet_idx) == "Ledger").count(), 119);
+        let omitted = last
+            .bulk_ops
+            .iter()
+            .filter(|op| op.kind == sheetcore::audit_ops::KIND_OVERFLOW)
+            .collect::<Vec<_>>();
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(log.sheet_of(omitted[0].sheet_idx), "Ledger");
+        assert!(omitted[0].summary.contains("31"));
+    }
+}

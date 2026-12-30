@@ -618,10 +618,28 @@ struct RowHeightSidecar {
     hidden_rows_user: Vec<(u32, bool, bool)>,
 }
 
+/// The external binding an import created or replaced together with its cells.
+#[derive(Clone)]
+struct SourceChange {
+    before: Option<crate::external::Source>,
+    after: crate::external::Source,
+    /// The cells mean nothing without the binding (formulas reading another sheet), so
+    /// the step is refused once the binding differs. Imported text is restored anyway
+    /// and leaves a binding someone changed since as it is.
+    required: bool,
+}
+
+impl SourceChange {
+    fn matches(&self, wb: &Workbook, redo: bool) -> bool {
+        let expected = if redo { self.before.as_ref() } else { Some(&self.after) };
+        wb.sources.iter().find(|s| s.name == self.after.name) == expected
+    }
+}
+
 #[derive(Clone)]
 struct EntryStamp {
     added_images: Option<Box<crate::cell_images::Assets>>,
-    link_source: Option<Box<crate::external::Source>>,
+    link_source: Option<Box<SourceChange>>,
     move_refs: Option<Box<MoveReferences>>,
     row_heights: Option<Box<RowHeightSidecar>>,
     sort_created: Option<u64>,
@@ -638,9 +656,7 @@ fn next_entry(payload_bytes: usize) -> EntryStamp {
 
 impl EntryStamp {
     fn link_matches(&self, wb: &Workbook, redo: bool) -> bool {
-        self.link_source.as_deref().is_none_or(|src| {
-            wb.sources.iter().find(|s| s.name == src.name) == if redo { None } else { Some(src) }
-        })
+        self.link_source.as_deref().is_none_or(|src| !src.required || src.matches(wb, redo))
     }
 
     fn replay_image(&self, wb: &mut Workbook, redo: bool) {
@@ -658,12 +674,13 @@ impl EntryStamp {
     }
 
     fn replay_link(&self, wb: &mut Workbook, redo: bool) {
-        if let Some(src) = self.link_source.as_deref() {
-            if redo {
-                wb.sources.push(src.clone());
-            } else {
-                wb.sources.retain(|s| s.name != src.name);
-            }
+        let Some(src) = self.link_source.as_deref().filter(|src| src.matches(wb, redo)) else { return };
+        let target = if redo { Some(&src.after) } else { src.before.as_ref() };
+        match (wb.sources.iter().position(|s| s.name == src.after.name), target) {
+            (Some(i), Some(target)) => wb.sources[i] = target.clone(),
+            (Some(i), None) => { wb.sources.remove(i); }
+            (None, Some(target)) => wb.sources.push(target.clone()),
+            (None, None) => {}
         }
     }
 
@@ -693,14 +710,23 @@ impl EntryStamp {
         if !sidecar.changes.is_empty() {
             let def = sh.rows.default_size();
             let mut items = Vec::with_capacity(sidecar.changes.len());
-            for ch in &sidecar.changes {
+            // A height someone has set since is theirs. An automatic one may have been fitted again.
+            let still_ours = |sh: &Sheet, ch: &RowHeightChange| {
+                let (size, auto) = if redo { (ch.before, ch.before_auto) } else { (ch.after, ch.after_auto) };
+                if auto && size.is_some() {
+                    return sh.auto_row_heights.contains(&ch.row);
+                }
+                (sh.rows.size(ch.row) - size.unwrap_or(def)).abs() < 0.05
+            };
+            let changes: Vec<_> = sidecar.changes.iter().filter(|ch| still_ours(sh, ch)).collect();
+            for ch in &changes {
                 let target = if redo { ch.after } else { ch.before };
                 let h = target.unwrap_or(def);
                 items.push((ch.row, h));
             }
             sh.rows.set_many(items.iter().copied());
-            let mut wire_items = Vec::with_capacity(sidecar.changes.len());
-            for (ch, &(row, h)) in sidecar.changes.iter().zip(items.iter()) {
+            let mut wire_items = Vec::with_capacity(changes.len());
+            for (ch, &(row, h)) in changes.iter().zip(items.iter()) {
                 let target_auto = if redo { ch.after_auto } else { ch.before_auto };
                 let is_auto = target_auto && sh.rows.custom_size_at(row).is_some();
                 if is_auto {
@@ -710,11 +736,13 @@ impl EntryStamp {
                 }
                 wire_items.push((row, h, is_auto));
             }
-            dirty = true;
-            syncs.push((
-                sidecar.sheet,
-                crate::sync::SheetMetaKind::RowHeightsAuto(wire_items),
-            ));
+            if !wire_items.is_empty() {
+                dirty = true;
+                syncs.push((
+                    sidecar.sheet,
+                    crate::sync::SheetMetaKind::RowHeightsAuto(wire_items),
+                ));
+            }
         }
         if !sidecar.hidden_rows_user.is_empty() {
             let mut items = Vec::with_capacity(sidecar.hidden_rows_user.len());
@@ -1722,6 +1750,7 @@ impl NoteUndoEdit {
 
     fn apply_other_history(&mut self, sheets: &mut [Sheet], redo: bool, skipped: &mut usize) -> Vec<(usize, crate::sync::SheetMetaKind)> {
         use crate::sync::SheetMetaKind;
+        let mut link_syncs = Vec::new();
         // Room reorders with links use a single conditional workbook transaction.
         // Local history retains the complete OOXML link, including its rectangular span.
         self.links.retain(|(si, pos, before, after)| {
@@ -1730,9 +1759,10 @@ impl NoteUndoEdit {
             if sheet.hyperlinks.get(pos) != expected.as_ref() { *skipped += 1; return false; }
             Self::set_link(sheet, *pos, target);
             sheet.bump_display_style_revision();
+            link_syncs.push((*si, crate::hyperlinks::sync_kind(*pos, target.as_ref())));
             true
         });
-        let syncs = self.apply(sheets, redo);
+        let mut syncs = self.apply(sheets, redo);
         let applied: std::collections::HashSet<_> = syncs.iter().filter_map(|(sheet, kind)| match kind {
             SheetMetaKind::Note { row, col, .. } | SheetMetaKind::ThreadChange { row, col, .. } => Some((*sheet, (*row, *col))),
             _ => None,
@@ -1746,7 +1776,20 @@ impl NoteUndoEdit {
         self.threads.retain(|(sheet, pos, _, _)| keep(*sheet, *pos));
         self.notes.retain(|(sheet, pos, _, _)| keep(*sheet, *pos));
         *skipped += conflicts.len();
+        syncs.extend(link_syncs);
         syncs
+    }
+}
+
+/// A room passes on the address and the tip of a link, so those tell whose link it is.
+fn same_link(
+    a: Option<&crate::hyperlinks::Hyperlink>,
+    b: Option<&crate::hyperlinks::Hyperlink>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (&a.target, &a.location, &a.tooltip) == (&b.target, &b.location, &b.tooltip),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1790,6 +1833,8 @@ pub struct MetaEdit {
     /// Optional per-row `auto_row_heights` ownership before/after for reversible manual <-> auto transitions.
     pub row_height_auto: Vec<(u32, bool, bool)>,
     pub hidden_rows_user: Vec<(u32, bool, bool)>,
+    /// Heights and hiding of more rows than are worth listing one by one.
+    pub row_ranges: Option<Box<crate::row_ranges::RowRangesEdit>>,
     pub hidden_cols: Vec<(u32, bool, bool)>,
     pub notes: Vec<((u32, u32), Option<crate::notes::Note>, Option<crate::notes::Note>)>,
     pub threads: Vec<(
@@ -1849,6 +1894,30 @@ pub struct MetaEdit {
 }
 
 impl MetaEdit {
+    /// Nothing but row and column sizes, visibility and outline levels.
+    fn is_layout_or_outline(&self) -> bool {
+        let rest = MetaEdit {
+            sheet: self.sheet,
+            page_breaks: self.page_breaks.clone(),
+            notes: self.notes.clone(),
+            threads: self.threads.clone(),
+            ignored_errors: self.ignored_errors.clone(),
+            cf: self.cf.clone(),
+            filter: self.filter.clone(),
+            tables: self.tables.clone(),
+            outline: self.outline.clone(),
+            rich: self.rich.clone(),
+            dv: self.dv.clone(),
+            hyperlinks: self.hyperlinks.clone(),
+            sparklines: self.sparklines.clone(),
+            names: self.names.clone(),
+            batch_tab_colors: self.batch_tab_colors.clone(),
+            ..Default::default()
+        };
+        rest.is_empty()
+            && self.kinds.iter().all(|k| matches!(k, crate::sync::SheetMetaKind::Outline { .. }))
+    }
+
     fn is_sheet_filter_edit(&self) -> bool {
         self.filter.is_some() && self.filter_table.is_none() && self.tables.is_none()
     }
@@ -1940,6 +2009,7 @@ impl MetaEdit {
             && self.row_heights.is_empty()
             && self.row_height_auto.is_empty()
             && self.hidden_rows_user.is_empty()
+            && self.row_ranges.is_none()
             && self.hidden_cols.is_empty()
             && self.notes.is_empty()
             && self.threads.is_empty()
@@ -2061,6 +2131,9 @@ impl MetaEdit {
             sh.bump_display_style_revision();
             syncs.push((self.sheet, SheetMetaKind::HiddenRows(items)));
         }
+        if let Some(ranges) = &self.row_ranges {
+            syncs.extend(ranges.replay(sh, redo).into_iter().map(|kind| (self.sheet, kind)));
+        }
         if !self.hidden_cols.is_empty() {
             let mut items = Vec::with_capacity(self.hidden_cols.len());
             for &(c, before, after) in &self.hidden_cols {
@@ -2077,6 +2150,7 @@ impl MetaEdit {
             syncs.push((self.sheet, SheetMetaKind::HiddenCols(items)));
         }
         let thread_cells: std::collections::HashSet<_> = self.threads.iter().map(|(pos, _, _)| *pos).collect();
+        let mut links_kept = 0;
         let mut conflicted = std::collections::HashSet::new();
         if !self.notes.is_empty() {
             let mut applied_plain = false;
@@ -2294,8 +2368,13 @@ impl MetaEdit {
             sh.bump_display_style_revision();
         }
         if !self.hyperlinks.is_empty() {
+            let mut changed_since = std::collections::HashSet::new();
             for (pos, before, after) in &self.hyperlinks {
-                let target = if redo { after } else { before };
+                let (source, target) = if redo { (before, after) } else { (after, before) };
+                if !same_link(sh.hyperlinks.get(pos), source.as_ref()) {
+                    changed_since.insert(*pos);
+                    continue;
+                }
                 match target {
                     Some(link) => {
                         sh.hyperlinks.insert(*pos, link.clone());
@@ -2332,6 +2411,8 @@ impl MetaEdit {
             }
             sh.hyperlinks_dirty = true;
             sh.bump_display_style_revision();
+            self.hyperlinks.retain(|(pos, _, _)| !changed_since.contains(pos));
+            links_kept = changed_since.len();
         }
         if let Some((before, after)) = &self.sparklines {
             let before_canon = crate::peer_meta::canonical_sparklines(&sh.sparklines);
@@ -2429,7 +2510,7 @@ impl MetaEdit {
                 _ => {}
             }
         }
-        (syncs, rich_touched, rich_skipped, conflicted.len())
+        (syncs, rich_touched, rich_skipped, conflicted.len() + links_kept)
     }
 }
 
@@ -4496,12 +4577,11 @@ fn estimate_structural_undo_delta_bytes(u: &crate::tx::PortableStructuralUndoDel
         + u.hidden_rows
             .as_ref()
             .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
-        + u.hidden_rows_user
-            .as_ref()
-            .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
-        + u.hidden_cols
-            .as_ref()
-            .map_or(0, |v| v.capacity() * size_of::<(u32, u32)>())
+        + [&u.auto_row_heights, &u.hidden_rows_user, &u.hidden_cols]
+            .into_iter()
+            .flatten()
+            .map(crate::axis_structural_sync::IndexRestore::estimated_bytes)
+            .sum::<usize>()
         + (u.row_levels.capacity() + u.col_levels.capacity()) * size_of::<(u32, u32, Option<u8>)>()
         + u.merges
             .as_ref()
@@ -4716,6 +4796,7 @@ fn estimate_canvas_objects_patch_bytes(p: &crate::tx::CanvasObjectsPatch) -> usi
         + p.sheet_names.iter().map(|(_, n)| n.len()).sum::<usize>()
         + sheets_bytes
         + assets_bytes
+        + p.deleted_media.bytes()
         + embed_bytes
         + p.cell_release.as_ref().map_or(0, crate::canvas_sync::CanvasCellRelease::estimated_bytes)
 }
@@ -5510,7 +5591,8 @@ impl TxAction {
                 keep
             });
         }
-        let needs_recalc = edit.filter.is_some() || !edit.hidden_rows_user.is_empty();
+        let needs_recalc = edit.filter.is_some() || !edit.hidden_rows_user.is_empty()
+            || edit.row_ranges.as_ref().is_some_and(|r| r.changes_visibility());
         let total_touched = touched.len();
         let applied = Applied {
             touched,
@@ -11091,6 +11173,11 @@ pub fn snapshot_structure(wb: &Workbook, sheet: usize, op: &crate::structural::S
     snapshot_with_mapping(wb, sheet, op.reference_shift(), None)
 }
 
+/// Capture one sheet and the workbook's reports for an edit that moves no coordinates.
+pub fn snapshot_sheet_in_place(wb: &Workbook, sheet: usize) -> StructureSnapshot {
+    snapshot_with_mapping(wb, sheet, crate::refs::Shift::default(), None)
+}
+
 /// Capture the formulas and metadata affected by this partial row or column shift.
 pub fn snapshot_cell_shift(wb: &Workbook, sheet: usize, op: &crate::structural::CellShift) -> StructureSnapshot {
     snapshot_with_mapping(wb, sheet, op.reference_shift(), None)
@@ -11471,6 +11558,13 @@ fn restored_charts(
         }
         if chart.hidden_categories != desired.hidden_categories {
             chart.hidden_categories.clone_from(&desired.hidden_categories);
+            chart.content_dirty = true;
+        }
+        if chart.analytics.waterfall_totals != desired.analytics.waterfall_totals {
+            chart
+                .analytics
+                .waterfall_totals
+                .clone_from(&desired.analytics.waterfall_totals);
             chart.content_dirty = true;
         }
         for (from, to) in [
@@ -12854,6 +12948,7 @@ impl UndoStack {
                     + edit.col_widths.len() * 16
                     + edit.row_heights.len() * 16
                     + edit.hidden_rows_user.len() * 8
+                    + edit.row_ranges.as_ref().map_or(0, |r| r.payload_bytes())
                     + edit.hidden_cols.len() * 8
                     + edit.notes.len() * 96
                     + edit.threads.len() * 128
@@ -13353,17 +13448,78 @@ impl UndoStack {
     /// Register the binding in the same history entry as its imported cells.
     /// Identical formulas can still create a new binding with no cell deltas.
     pub fn record_link_registration(&mut self, prior: Option<u64>, focus: (usize, u32, u32), source: crate::external::Source) {
+        self.record_source_change(prior, "从另一张表取数", focus, None, source, true);
+    }
+
+    /// The binding of an imported text file, created or replaced by the import.
+    pub fn record_import_binding(
+        &mut self, prior: Option<u64>, label: &str, focus: (usize, u32, u32),
+        before: Option<crate::external::Source>, after: crate::external::Source,
+    ) {
+        if before.as_ref() != Some(&after) {
+            self.record_source_change(prior, label, focus, before, after, false);
+        }
+    }
+
+    fn record_source_change(
+        &mut self, prior: Option<u64>, label: &str, focus: (usize, u32, u32),
+        before: Option<crate::external::Source>, after: crate::external::Source, required: bool,
+    ) {
         if self.top_undo_id() == prior {
             let action = Action {
-                label: "从另一张表取数".into(), deltas: Vec::new(), focus, by_site: self.site,
+                label: label.into(), deltas: Vec::new(), focus, by_site: self.site,
                 snap_before: None, snap_after: None, shapes: None, pictures: None, merges: None, refresh_sizes: None,
             };
             self.push_done(Entry::cells(next_entry(0), action, None, None, None));
         }
         let stamp = self.done.last_mut().unwrap().stamp_mut();
-        stamp.payload_bytes += size_of::<crate::external::Source>() + source.to_name_text().len();
-        stamp.link_source = Some(Box::new(source));
+        stamp.payload_bytes += size_of::<SourceChange>() + after.to_name_text().len()
+            + before.as_ref().map_or(0, |s| s.to_name_text().len());
+        stamp.link_source = Some(Box::new(SourceChange { before, after, required }));
         self.trim_history(HISTORY_PAYLOAD_BUDGET);
+    }
+
+    /// Fold the layout and outline steps recorded after `prior` into the first of them,
+    /// for a command made of several existing ones. Leaves them apart when another kind
+    /// of step is among them.
+    pub fn join_layout_steps_since(&mut self, prior: Option<u64>) -> bool {
+        let from = match prior {
+            None => 0,
+            Some(id) => match self.done.iter().rposition(|e| e.id() == id) {
+                Some(i) => i + 1,
+                None => return false,
+            },
+        };
+        let Some(Entry::Tx(_, first)) = self.done.get(from) else { return false };
+        let crate::tx::TxDelta::Meta(first) = &first.delta else { return false };
+        let sheet = first.sheet;
+        let mut ranges = 0;
+        let joinable = self.done[from..].iter().all(|entry| {
+            let Entry::Tx(stamp, tx) = entry else { return false };
+            let crate::tx::TxDelta::Meta(edit) = &tx.delta else { return false };
+            ranges += usize::from(edit.row_ranges.is_some());
+            edit.sheet == sheet && stamp.row_heights.is_none() && stamp.move_refs.is_none()
+                && stamp.link_source.is_none() && stamp.added_images.is_none()
+                && edit.is_layout_or_outline()
+        });
+        if !joinable || ranges > 1 { return false; }
+        let later = self.done.as_mut_vec().split_off(from + 1);
+        let Some(Entry::Tx(stamp, tx)) = self.done.last_mut() else { unreachable!() };
+        let crate::tx::TxDelta::Meta(first) = &mut tx.delta else { unreachable!() };
+        for entry in later {
+            let Entry::Tx(extra, tx) = entry else { unreachable!() };
+            let crate::tx::TxDelta::Meta(edit) = tx.delta else { unreachable!() };
+            stamp.payload_bytes += extra.payload_bytes;
+            let edit = *edit;
+            first.kinds.extend(edit.kinds);
+            first.row_heights.extend(edit.row_heights);
+            first.row_height_auto.extend(edit.row_height_auto);
+            first.col_widths.extend(edit.col_widths);
+            first.hidden_rows_user.extend(edit.hidden_rows_user);
+            first.hidden_cols.extend(edit.hidden_cols);
+            first.row_ranges = first.row_ranges.take().or(edit.row_ranges);
+        }
+        true
     }
 
     pub fn push_prepared(&mut self, mut prepared: PreparedAction) {
@@ -13933,6 +14089,21 @@ impl UndoStack {
         Some(keys)
     }
 
+    /// Up to `max` cells that the top CoW batch changed in value or style, and how many
+    /// there are in all.
+    pub fn top_cow_batch_changes(&self, max: usize) -> Option<(Vec<(usize, u32, u32)>, usize)> {
+        let Entry::CowBatch(_, action) = self.done.last()? else {
+            return None;
+        };
+        let total = action.iter_sheets().map(|part| part.all_mask.len()).sum();
+        let mut cells = Vec::with_capacity(max.min(total));
+        for part in action.iter_sheets() {
+            let room = max - cells.len();
+            cells.extend(part.all_mask.iter().take(room).map(|k| (part.sheet, k.row, k.col)));
+        }
+        Some((cells, total))
+    }
+
     /// 当前重做栈顶条目的全局唯一 ID
     pub fn top_redo_id(&self) -> Option<u64> {
         self.undone.last().map(Entry::id)
@@ -14208,6 +14379,15 @@ impl UndoStack {
             }
     }
 
+    /// Bytes of a picture that a deletion still in the history removed.
+    pub fn deleted_media(&self, sha256: &[u8; 32]) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.done.iter().chain(&self.undone).rev().find_map(|entry| {
+            let Entry::Tx(_, tx) = entry else { return None };
+            let crate::tx::TxDelta::RoomPatch { patch, .. } = &tx.delta else { return None };
+            patch.as_canvas_objects()?.deleted_media.get(sha256)
+        })
+    }
+
     /// The replica's authorship map is discarded on leaving a room. Keep the
     /// conflict decision with its local history, including same-value writes.
     pub fn preserve_room_shift_ownership(&mut self, peer: &crate::sync::Peer) {
@@ -14219,46 +14399,38 @@ impl UndoStack {
                     ..
                 } = &mut action.delta
             {
+                let site = action.by_site;
+                let late = |s, r, c| peer.cells.changed_by_other(&(s, r, c), site);
                 if let Some(cs) = patch.as_cell_shift() {
-                    let site = action.by_site;
-                    *ownership_conflict = cs.cells.iter().any(|c| {
-                        peer.cells
-                            .get(&(c.sheet, c.row, c.col))
-                            .is_some_and(|op| op.site != site)
-                    });
+                    *ownership_conflict = cs.cells.iter().any(|c| late(c.sheet, c.row, c.col));
+                } else if let crate::tx::TxPatch::ConditionalPaste(p) = &**patch {
+                    *ownership_conflict = p.cells.iter().any(|c| late(c.sheet, c.row, c.col));
                 } else if let Some(co) = patch.as_canvas_objects()
                     && let coords = co.cell_coords()
                     && !coords.is_empty()
                 {
-                    let site = action.by_site;
-                    *ownership_conflict = coords
-                        .iter()
-                        .any(|coord| peer.cells.get(coord).is_some_and(|op| op.site != site));
+                    *ownership_conflict = coords.iter().any(|&(s, r, c)| late(s, r, c));
                 } else if let Some(tb) = patch.as_table() {
-                    let site = action.by_site;
-                    *ownership_conflict = tb.cells().iter().any(|c| {
-                        peer.cells
-                            .get(&(c.sheet, c.row, c.col))
-                            .is_some_and(|op| op.site != site)
-                    });
+                    *ownership_conflict = tb.cells().iter().any(|c| late(c.sheet, c.row, c.col));
                 } else if let Some(ax) = patch.as_axis_structural() {
-                    let site = action.by_site;
-                    *ownership_conflict = ax.affected_band_cells_for_undo_lww().iter().any(|coord| {
-                        peer.cells
-                            .get(coord)
-                            .is_some_and(|op| op.site != site)
-                    }) || peer.cells.iter().any(|(&(s, r, c), op)| {
-                        ax.in_inserted_slice(s, r, c) && op.site != site
-                    });
+                    let sheet = ax.sheet();
+                    *ownership_conflict = ax
+                        .affected_band_cells_for_undo_lww()
+                        .into_iter()
+                        .any(|(s, r, c)| late(s, r, c))
+                        || peer.cells.any_changed_by_other(sheet, site, |r, c| {
+                            ax.in_inserted_slice(sheet, r, c)
+                        });
                 } else if let Some(sub) = patch.as_subtotal() {
-                    let site = action.by_site;
-                    *ownership_conflict = sub.written_cells.iter().filter(|c| c.changes_input).any(|c| {
-                        peer.cells
-                            .get(&(c.sheet, c.row, c.col))
-                            .is_some_and(|op| op.site != site)
-                    }) || peer.cells.iter().any(|(&(s, r, _), op)| {
-                        sub.in_inserted_rows(s, r) && op.site != site
-                    });
+                    let sheet = sub.sheet();
+                    *ownership_conflict = sub
+                        .written_cells
+                        .iter()
+                        .filter(|c| c.changes_input)
+                        .any(|c| late(c.sheet, c.row, c.col))
+                        || peer
+                            .cells
+                            .any_changed_by_other(sheet, site, |r, _| sub.in_inserted_rows(sheet, r));
                 }
             }
         }
@@ -15349,6 +15521,7 @@ impl UndoStack {
                         if !edit.row_heights.is_empty()
                             || !edit.row_height_auto.is_empty()
                             || !edit.hidden_rows_user.is_empty()
+                            || edit.row_ranges.is_some()
                         {
                             check_sheet_op(wb, si, ProtOp::FormatRows, "设置行格式")?;
                         }

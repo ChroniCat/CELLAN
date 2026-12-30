@@ -1154,6 +1154,22 @@ impl CoordTransform {
         sheet.edited |= changed;
     }
 
+    fn band_cuts(&self) -> Vec<u32> {
+        let Self::AxisShift { at, n, delete, .. } = *self else { return Vec::new() };
+        let second = if delete { at.saturating_add(n) } else { self.axis_limit() - n };
+        vec![at.min(second), at.max(second)]
+    }
+
+    pub(crate) fn preflight_band_rules(&self, sheet: &Sheet) -> Result<(), CellShiftConflict> {
+        let Some(band) = self.band() else { return Ok(()) };
+        if sheet.cf.blocks.is_empty() && sheet.dv.is_empty() { return Ok(()); }
+        crate::band_rules::BandMove {
+            axis: self.axis(), band,
+            cuts: self.band_cuts(),
+            map: &|pos| self.map_index(pos),
+            rewrite: &|f| self.rewrite_formula(f, &sheet.name, &sheet.name),
+        }.preflight(sheet)
+    }
     /// Rewrite CF rules (including `Scale`/`Bar`/`IconSet` CFVO `Formula`
     /// thresholds) and DV formulas on `sheet` referencing `target_sheet`.
     pub(crate) fn rewrite_sheet_cf_dv(&self, sheet: &mut Sheet, target_sheet: &str) {
@@ -1164,14 +1180,12 @@ impl CoordTransform {
         self.rewrite_calculated_columns(sheet, target_sheet, &own_name);
         let on_target = own_name.eq_ignore_ascii_case(target_sheet);
         if on_target
-            && let Self::AxisShift { axis, at, n, delete, band: Some(band), .. } = *self
+            && let Self::AxisShift { axis, band: Some(band), .. } = *self
         {
-            // Inserting also pushes the last `n` cells of the band off the grid.
-            let second = if delete { at.saturating_add(n) } else { self.axis_limit() - n };
             crate::band_rules::BandMove {
                 axis,
                 band,
-                cuts: vec![at.min(second), at.max(second)],
+                cuts: self.band_cuts(),
                 map: &|pos| self.map_index(pos),
                 rewrite: &|f| self.rewrite_formula(f, target_sheet, &own_name),
             }
@@ -1399,51 +1413,55 @@ impl CoordTransform {
         if self.is_noop() || sheet.sparklines.is_empty() {
             return;
         }
+        if matches!(self, Self::AxisShift { delete: true, band: None, .. }) {
+            Self::retain_qualified_sources(sheet, target_sheet, |rect| self.map_rect_preserving_full_axis(rect, false));
+            return;
+        }
         for sp in sheet.sparklines.iter_mut() {
-            if !sp
-                .source_sheet
-                .as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(target_sheet))
-            {
+            if !sp.source_sheet.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target_sheet)) {
                 continue;
             }
             let norm = crate::participant::norm_rect(sp.rect);
-            let mapped = self.map_rect_preserving_full_axis(norm, false);
-            match mapped {
-                Some(next) => {
-                    if next != norm {
-                        sp.rect = next;
-                        sheet.sparklines_dirty = true;
-                    }
+            match self.map_rect_preserving_full_axis(norm, false) {
+                Some(next) if next != norm => {
+                    sp.rect = next;
+                    sheet.sparklines_dirty = true;
                 }
-                None => match *self {
-                    Self::AxisShift {
-                        axis,
-                        at,
-                        delete: true,
-                        ..
-                    } => {
-                        let (r1, c1, r2, c2) = norm;
-                        let clamped = match axis {
-                            Axis::Row => (at, c1, at, c2),
-                            Axis::Col => (r1, at, r2, at),
-                        };
-                        if sp.rect != clamped {
-                            sp.rect = clamped;
-                            sheet.sparklines_dirty = true;
-                        }
-                    }
-                    Self::AxisPermute { .. } => {
-                        sp.source_sheet = Some(String::new());
-                        sp.rect = (0, 0, 0, 0);
-                        sheet.sparklines_dirty = true;
-                    }
-                    _ => {}
-                },
+                None if matches!(self, Self::AxisPermute { .. }) => {
+                    sp.source_sheet = Some(String::new());
+                    sp.rect = (0, 0, 0, 0);
+                    sheet.sparklines_dirty = true;
+                }
+                _ => {}
             }
         }
     }
 
+    /// Whole-axis deletions remove both local and qualified sparklines whose
+    /// source no longer exists. Never bind an observer to the next occupant.
+    pub(crate) fn retain_qualified_sources(
+        sheet: &mut Sheet,
+        target: &str,
+        map: impl Fn((u32, u32, u32, u32)) -> Option<(u32, u32, u32, u32)>,
+    ) {
+        let mut changed = false;
+        sheet.sparklines.retain_mut(|sp| {
+            if !sp.source_sheet.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target)) {
+                return true;
+            }
+            let rect = crate::participant::norm_rect(sp.rect);
+            let Some(next) = map(rect) else {
+                changed = true;
+                return false;
+            };
+            if next != rect {
+                sp.rect = next;
+                changed = true;
+            }
+            true
+        });
+        sheet.sparklines_dirty |= changed;
+    }
     /// Unified workbook-level reference & subsystem dispatcher.
     ///
     /// Invoked after target-sheet cell/layout mutation by ALL four workbook entry

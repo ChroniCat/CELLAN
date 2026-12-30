@@ -1258,7 +1258,7 @@ impl SheetApp {
         rect: (u32, u32, u32, u32),
         rule: Option<dv::DataValidation>,
     ) -> Result<bool, String> {
-        self.try_replace_validation_rules(&[rect], rule, "设置数据验证").map_err(|()| {
+        self.try_replace_validation_rules(&[rect], rule, "设置数据验证", None).map_err(|()| {
             if self.status.is_empty() {
                 "无法更改数据验证".into()
             } else {
@@ -1290,15 +1290,26 @@ impl SheetApp {
         // An accepted unchanged rule still permits an explicitly requested
         // multiselect export. The checked caller needs the actual change bit.
         let setting = rule.is_some();
-        self.try_replace_validation_rules(rects, rule, set_label)
+        self.try_replace_validation_rules(rects, rule, set_label, None)
             .is_ok_and(|changed| changed || setting)
     }
 
+    pub(super) fn replace_dialog_validation_rules(
+        &mut self,
+        rects: &[(u32, u32, u32, u32)],
+        rule: Option<dv::DataValidation>,
+        source: &dv::DataValidation,
+    ) -> bool {
+        let setting = rule.is_some();
+        self.try_replace_validation_rules(rects, rule, "设置数据验证", Some(source))
+            .is_ok_and(|changed| changed || setting)
+    }
     fn try_replace_validation_rules(
         &mut self,
         rects: &[(u32, u32, u32, u32)],
         rule: Option<dv::DataValidation>,
         set_label: &str,
+        source: Option<&dv::DataValidation>,
     ) -> Result<bool, ()> {
         let clean_rects = disjoint_rects(rects);
         if clean_rects.is_empty() || !self.can_paste_validations(true) {
@@ -1309,8 +1320,22 @@ impl SheetApp {
         let mut after_dv =
             crate::clipboard::CopiedValidations::outside_selection(self.wb.sheet(si), &clean_rects);
         let label = if let Some(mut rule) = rule {
-            rule.ranges = clean_rects.clone();
-            after_dv.push(rule);
+            if let Some(original) = source.filter(|s| s.kind == rule.kind) {
+                // Rebase only unchanged bounds. Text newly entered in the dialog already
+                // belongs to the selection. Explicit "apply to same" keeps its original ranges.
+                rule.ranges.clear();
+                let parts = clean_rects.iter().map(|&rect| {
+                    let cell = (rect.0, rect.1);
+                    let from = original.ranges.iter()
+                        .find(|&&(r, c, end_r, end_c)| r <= rect.0 && rect.0 <= end_r && c <= rect.1 && rect.1 <= end_c)
+                        .map_or(cell, |&(r, c, ..)| (r, c));
+                    (from, rect)
+                });
+                after_dv.extend(dv::reanchored_validations(&rule, original, parts));
+            } else {
+                rule.ranges = clean_rects.clone();
+                after_dv.push(rule);
+            }
             set_label
         } else {
             "清除数据验证"

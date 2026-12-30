@@ -2649,7 +2649,8 @@ fn shift_client_anchor(body: &mut [u8], shift: RowShift) -> Result<()> {
                 write_u16le(body, 14, nr2);
             } else {
                 let nr1 = shift.map_row(rw1)?.unwrap();
-                let nr2 = shift.map_row(rw2)?.unwrap();
+                // The far edge is half-open: ending on the border of the new row does not stretch.
+                let nr2 = shift.map_row(eff_rw2)?.unwrap() + (rw2 - eff_rw2);
                 write_u16le(body, 6, nr1);
                 write_u16le(body, 14, nr2);
             }

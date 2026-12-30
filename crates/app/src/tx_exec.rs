@@ -2074,6 +2074,7 @@ impl SheetApp {
             row_heights,
             row_height_auto,
             hidden_rows_user,
+            row_ranges,
             hidden_cols,
             notes,
             threads,
@@ -2094,6 +2095,7 @@ impl SheetApp {
             batch_tab_colors,
         } = edit;
         if page_breaks.is_some()
+            || row_ranges.is_some()
             || !ignored_errors.is_empty()
             || cf.is_some()
             || filter.is_some()
@@ -4909,6 +4911,72 @@ impl SheetApp {
             broadcast_cells,
             broadcast_notes,
         )
+    }
+
+    /// A hyperlink together with the text shown for it: one history step, so undoing it
+    /// never leaves the label without its link.
+    pub(crate) fn commit_labelled_link(
+        &mut self,
+        at: (usize, u32, u32),
+        text: String,
+        anchor: (u32, u32),
+        link: &sheetcore::hyperlinks::Hyperlink,
+    ) -> bool {
+        let label = crate::i18n::pick("插入超链接", "Insert hyperlink");
+        let (si, pos) = (at.0, (at.1, at.2));
+        let cell = sheetcore::Cell { value: sheetcore::Value::Text(text.into()), formula: None };
+        let intent = CellBatchIntent::new(si, vec![CellWrite::cell(pos.0, pos.1, cell.clone())]);
+        match self.prepare_cell_batch_edit(intent, label) {
+            Ok(_) => {}
+            Err(TxError::WriteBlocked | TxError::CollabRejected) => return false,
+            Err(err) => {
+                self.set_status_warn(err.message());
+                return false;
+            }
+        }
+        let txn = self.txn_begin(&[pos]);
+        let sh = self.wb.sheet_mut(si);
+        let mut notes = sheetcore::undo::NoteUndoEdit::default();
+        if let Some(runs) = sh.rich.remove(&pos) {
+            sh.rich_dirty = true;
+            sh.bump_display_style_revision();
+            notes.rich.push((si, pos, Some(runs), None));
+        }
+        sh.set(pos.0, pos.1, cell);
+        let before = sh.hyperlinks.insert(anchor, link.clone());
+        let relinked = before.as_ref() != Some(link);
+        if relinked {
+            sh.hyperlinks_dirty = true;
+            notes.links.push((si, anchor, before, Some(link.clone())));
+        }
+        let deltas = sheetcore::undo::finish(txn, sh);
+        let _delegated_scope = crate::collab_session::scoped_delegated_post_commit_sync();
+        self.commit_fill_notes_tx(
+            sheetcore::undo::Action {
+                label: label.into(),
+                merges: None,
+                deltas,
+                focus: at,
+                snap_before: None,
+                snap_after: None,
+                by_site: 0,
+                pictures: None,
+                shapes: None,
+                refresh_sizes: None,
+            },
+            Some(notes),
+            true,
+            RecalcScope::None,
+            false,
+            &[],
+            true,
+        );
+        if relinked {
+            let kind = sheetcore::hyperlinks::sync_kind(anchor, Some(link));
+            let _ = self.enqueue_collab_sheet_meta(si, kind);
+        }
+        self.recalc_and_broadcast(&[at]);
+        true
     }
 
     // --- M5.4 / M5.3c Replace & Outbox commit exits ---

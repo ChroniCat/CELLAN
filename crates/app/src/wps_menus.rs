@@ -7585,14 +7585,9 @@ impl SheetApp {
         let idx = self.selection_index();
         let found = sh.pictures
             .iter()
-            .any(|p| idx.overlaps_rect(p.rect.0, p.rect.1, p.rect.2, p.rect.3))
-            || sh.textboxes.iter().any(|tb| {
-                let r1 = tb.from.2.min(tb.to.2);
-                let c1 = tb.from.0.min(tb.to.0);
-                let r2 = tb.from.2.max(tb.to.2);
-                let c2 = tb.from.0.max(tb.to.0);
-                idx.overlaps_rect(r1, c1, r2, c2)
-            });
+            .map(|p| p.covered_cells())
+            .chain(sh.textboxes.iter().map(|tb| tb.covered_cells()))
+            .any(|(r1, c1, r2, c2)| idx.overlaps_rect(r1, c1, r2, c2));
         self.caches.cf_inputs.extra_selection_preds.borrow_mut().has_objects = Some((key, found));
         found
     }
@@ -8143,7 +8138,7 @@ impl SheetApp {
         let si = self.sheet_idx;
         let rects = self.sel_rects();
         let all_sheet = rects.len() == 1 && rects[0].0 == rects[0].2 && rects[0].1 == rects[0].3;
-        let overlaps = |or1: u32, oc1: u32, or2: u32, oc2: u32| -> bool {
+        let overlaps = |(or1, oc1, or2, oc2): (u32, u32, u32, u32)| -> bool {
             all_sheet
                 || rects
                     .iter()
@@ -8154,18 +8149,12 @@ impl SheetApp {
         let removed_pic_indices: Vec<usize> = before_pics
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| overlaps(p.rect.0, p.rect.1, p.rect.2, p.rect.3).then_some(i))
+            .filter_map(|(i, p)| overlaps(p.covered_cells()).then_some(i))
             .collect();
         let removed_tb_indices: Vec<usize> = before_tbs
             .iter()
             .enumerate()
-            .filter_map(|(i, tb)| {
-                let r1 = tb.from.2.min(tb.to.2);
-                let c1 = tb.from.0.min(tb.to.0);
-                let r2 = tb.from.2.max(tb.to.2);
-                let c2 = tb.from.0.max(tb.to.0);
-                overlaps(r1, c1, r2, c2).then_some(i)
-            })
+            .filter_map(|(i, tb)| overlaps(tb.covered_cells()).then_some(i))
             .collect();
         if removed_pic_indices.is_empty() && removed_tb_indices.is_empty() {
             self.status = "所选区域没有图片或文本框".into();

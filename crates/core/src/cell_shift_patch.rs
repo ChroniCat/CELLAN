@@ -1070,6 +1070,9 @@ pub struct ChartRefsSnapshot {
     pub series: Vec<ChartSeriesRefs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_categories: Vec<usize>,
+    /// Marked totals of a waterfall chart. Clients before protocol generation 15 leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waterfall_totals: Option<Vec<usize>>,
 }
 
 impl ChartRefsSnapshot {
@@ -1098,6 +1101,8 @@ impl ChartRefsSnapshot {
                 })
                 .collect(),
             hidden_categories,
+            waterfall_totals: (ch.kind == crate::charts::ChartKind::Waterfall)
+                .then(|| ch.analytics.waterfall_totals.clone()),
         }
     }
 
@@ -1123,6 +1128,10 @@ impl ChartRefsSnapshot {
                 .hidden_categories
                 .last()
                 .is_none_or(|&last| last < crate::sync::MAX_ROWS as usize)
+            && self.waterfall_totals.as_ref().is_none_or(|totals| {
+                totals.len() <= crate::canvas_sync::MAX_CHART_POINTS_PER_SERIES
+                    && totals.iter().all(|&i| i < crate::sync::MAX_ROWS as usize)
+            })
     }
 
     pub(crate) fn matches_chart(&self, ch: &crate::charts::Chart) -> bool {
@@ -1134,6 +1143,7 @@ impl ChartRefsSnapshot {
             && self.y2_axis_title_ref == ch.y2_axis.title_ref
             && self.extra_refs == ch.extra_refs
             && self.hidden_categories == ch.hidden_categories
+            && self.waterfall_totals.as_ref().is_none_or(|t| *t == ch.analytics.waterfall_totals)
             && self.series.len() == ch.series.len()
             && self.series.iter().zip(&ch.series).all(|(a, b)| {
                 a.name_ref == b.name_ref
@@ -1179,6 +1189,13 @@ impl ChartRefsSnapshot {
         }
         if ch.hidden_categories != self.hidden_categories {
             ch.hidden_categories.clone_from(&self.hidden_categories);
+            ch.content_dirty = true;
+            changed = true;
+        }
+        if let Some(totals) = &self.waterfall_totals
+            && ch.analytics.waterfall_totals != *totals
+        {
+            ch.analytics.waterfall_totals.clone_from(totals);
             ch.content_dirty = true;
             changed = true;
         }
@@ -1244,6 +1261,7 @@ impl ChartRefsSnapshot {
             + self.y2_axis_title_ref.len()
             + self.extra_refs.iter().map(String::len).sum::<usize>()
             + self.hidden_categories.capacity() * std::mem::size_of::<usize>()
+            + self.waterfall_totals.as_ref().map_or(0, Vec::capacity) * std::mem::size_of::<usize>()
             + self.series.capacity() * std::mem::size_of::<ChartSeriesRefs>()
             + self
                 .series
@@ -1273,6 +1291,9 @@ impl ChartRefChange {
     fn is_known_part_of(&self, host: &Self) -> bool {
         let without_unsent = |mine: &ChartRefsSnapshot, full: &ChartRefsSnapshot| {
             let mut full = full.clone();
+            if mine.waterfall_totals.is_none() {
+                full.waterfall_totals = None;
+            }
             for (series, sent) in full.series.iter_mut().zip(&mine.series) {
                 if sent.raw_custom_err_bars.is_empty() {
                     series.raw_custom_err_bars.clear();
@@ -2502,6 +2523,29 @@ impl CellShiftPatch {
         })
     }
 
+    /// The recorded shift lists every formula it rewrote. An unlisted formula that the same shift
+    /// would rewrite now was written later, and replaying the list would leave it reading
+    /// another cell.
+    fn has_late_formula_reference(&self, wb: &Workbook) -> bool {
+        let recorded = crate::transform::CoordTransform::from_cell_shift(
+            self.sheet,
+            &self.effective_operation(true),
+        );
+        let listed: std::collections::HashSet<(usize, u32, u32)> =
+            self.cells.iter().map(|c| (c.sheet, c.row, c.col)).collect();
+        let target = wb.sheets[self.sheet].name.as_str();
+        wb.sheets.iter().enumerate().any(|(si, sh)| {
+            sh.formula_cells().any(|(at, view)| {
+                view.formula_ref().is_some_and(|formula| {
+                    let text = formula.as_cow();
+                    recorded.formula_may_be_affected(&text)
+                        && !listed.contains(&(si, at.row, at.col))
+                        && recorded.rewrite_formula(&text, target, &sh.name) != *text
+                })
+            })
+        })
+    }
+
     /// Exhaustive per-participant CAS check invoked by [`Self::matches_document`].
     #[allow(clippy::too_many_arguments)]
     fn verify_participant(
@@ -2561,7 +2605,7 @@ impl CellShiftPatch {
                 !sheet.declared_dynamic_formulas.iter().any(|k| {
                     !listed_dyn.contains(&(k.row, k.col))
                         && eff_transform.map_cell(k.row, k.col) != Some((k.row, k.col))
-                })
+                }) && !self.has_late_formula_reference(wb)
             }
             P::CellNotesAndThreads => {
                 if !map_matches(&sheet.notes, &self.notes, forward)
@@ -3056,6 +3100,11 @@ impl CellShiftPatch {
             }
         }
         allow_missing || existing.is_empty()
+    }
+
+    /// Whether replaying this patch decides the error flag of a cell on the target sheet.
+    pub fn sets_ignored_error(&self, row: u32, col: u32) -> bool {
+        self.ignored_errors.iter().any(|p| (p.row, p.col) == (row, col))
     }
 
     /// Apply a winning write. References on other sheets and outside the moving

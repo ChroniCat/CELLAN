@@ -1287,6 +1287,32 @@ pub(super) fn workbook_overlay_fingerprint(
     })
 }
 
+/// Who wrote each cell last: the edit log first, then the authors its baseline kept.
+struct LastWriters {
+    cells: Arc<Grid<Op>>,
+    base: Option<Arc<sheetcore::sync::BaselineBook>>,
+}
+
+impl LastWriters {
+    fn get(&self, key: &(usize, u32, u32)) -> Option<u32> {
+        match self.cells.get(key) {
+            Some(op) => Some(op.site),
+            None => self.base.as_ref()?.writers().get(*key),
+        }
+    }
+
+    fn any_other(&self, sheet: usize, site: u32, inside: impl Fn(u32, u32) -> bool) -> bool {
+        self.cells
+            .range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+            .any(|(&(_, r, c), op)| op.site != site && inside(r, c))
+            || self.base.as_ref().is_some_and(|base| {
+                base.writers().any_other(sheet, site, |r, c| {
+                    inside(r, c) && self.cells.get(&(sheet, r, c)).is_none()
+                })
+            })
+    }
+}
+
 pub(super) struct CellShiftHost {
     pub(super) order: Arc<Mutex<()>>,
     pub(super) roster: Arc<Mutex<RoomRoster>>,
@@ -2310,6 +2336,12 @@ impl CellShiftHost {
         Ok(())
     }
 
+    /// Last author of a cell, also when a save has folded its edit into the baseline.
+    fn writers(&self) -> LastWriters {
+        let base = lock_unpoison(&self.baseline).clone();
+        LastWriters { cells: lock_unpoison(&self.state).clone(), base }
+    }
+
     fn check_room_tx_locks(
         &self,
         site: u32,
@@ -2320,7 +2352,7 @@ impl CellShiftHost {
             RoomTxPatch::ConditionalPaste(p) => {
                 let locks = lock_unpoison(&self.locks);
                 let now = self.t0.elapsed().as_millis() as u64;
-                let state = lock_unpoison(&self.state);
+                let writers = self.writers();
                 for c in &p.cells {
                     if locks
                         .holder_other(c.sheet, c.row, c.col, site, now)
@@ -2331,9 +2363,7 @@ impl CellShiftHost {
                     // Without an entry nobody has written the cell since the room started, as
                     // after a step from before sharing. Its content is compared separately.
                     if phase != CellShiftPhase::Forward
-                        && state
-                            .get(&(c.sheet, c.row, c.col))
-                            .is_some_and(|op| op.site != site)
+                        && writers.get(&(c.sheet, c.row, c.col)).is_some_and(|by| by != site)
                     {
                         return Err("粘贴区域已由其他成员更改，已保留历史记录".into());
                     }
@@ -2395,6 +2425,7 @@ impl CellShiftHost {
             RoomTxPatch::CanvasObjects(co) => {
                 let locks = lock_unpoison(&self.locks);
                 let now = self.t0.elapsed().as_millis() as u64;
+                let writers = self.writers();
                 for (sheet, row, col) in co.cell_coords() {
                     if let Some(holder) = locks.holder_other(sheet, row, col, site, now) {
                         return Err(format!(
@@ -2405,9 +2436,7 @@ impl CellShiftHost {
                         ));
                     }
                     if phase != CellShiftPhase::Forward
-                        && lock_unpoison(&self.state)
-                            .get(&(sheet, row, col))
-                            .is_none_or(|op| op.site != site)
+                        && writers.get(&(sheet, row, col)) != Some(site)
                     {
                         return Err("图片所在单元格已由其他成员更改，已保留历史记录".into());
                     }
@@ -2418,7 +2447,7 @@ impl CellShiftHost {
                 let forward = phase != CellShiftPhase::Undo;
                 let locks = lock_unpoison(&self.locks);
                 let now = self.t0.elapsed().as_millis() as u64;
-                let state = lock_unpoison(&self.state);
+                let writers = self.writers();
                 for c in tp.cells() {
                     if locks
                         .holder_other(c.sheet, c.row, c.col, site, now)
@@ -2427,9 +2456,7 @@ impl CellShiftHost {
                         return Err("关联单元格正由其他成员编辑".into());
                     }
                     if phase != CellShiftPhase::Forward
-                        && state
-                            .get(&(c.sheet, c.row, c.col))
-                            .is_none_or(|op| op.site != site)
+                        && writers.get(&(c.sheet, c.row, c.col)) != Some(site)
                     {
                         return Err("表格关联单元格已由其他成员更改，已保留历史记录".into());
                     }
@@ -2487,19 +2514,13 @@ impl CellShiftHost {
                 }
                 drop(locks);
                 if phase == CellShiftPhase::Undo {
-                    let state = lock_unpoison(&self.state);
+                    let writers = self.writers();
                     let sheet = ap.sheet();
-                    for (&(si, r, c), op) in
-                        state.range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
-                    {
-                        if ap.in_inserted_slice(si, r, c) && op.site != site {
-                            return Err(
-                                "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
-                            );
-                        }
+                    if writers.any_other(sheet, site, |r, c| ap.in_inserted_slice(sheet, r, c)) {
+                        return Err("插入的行列已有其他成员修改，无法撤销，已保留历史记录".into());
                     }
                     for coord in ap.affected_band_cells_for_undo_lww() {
-                        if state.get(&coord).is_some_and(|op| op.site != site) {
+                        if writers.get(&coord).is_some_and(|by| by != site) {
                             return Err(
                                 "插入的行列已有其他成员修改，无法撤销，已保留历史记录".into(),
                             );
@@ -2560,16 +2581,9 @@ impl CellShiftHost {
                 }
                 drop(locks);
                 if phase == CellShiftPhase::Undo {
-                    let state = lock_unpoison(&self.state);
                     let sheet = sp.sheet();
-                    for (&(si, r, _), op) in
-                        state.range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
-                    {
-                        if sp.in_inserted_rows(si, r) && op.site != site {
-                            return Err(
-                                "分类汇总行已有其他成员修改，无法撤销，已保留历史记录".into(),
-                            );
-                        }
+                    if self.writers().any_other(sheet, site, |r, _| sp.in_inserted_rows(sheet, r)) {
+                        return Err("分类汇总行已有其他成员修改，无法撤销，已保留历史记录".into());
                     }
                 }
                 Ok(())
@@ -2612,7 +2626,7 @@ impl CellShiftHost {
         }
         let locks = lock_unpoison(&self.locks);
         let now = self.t0.elapsed().as_millis() as u64;
-        let cells = lock_unpoison(&self.state);
+        let writers = self.writers();
         for c in &patch.cells {
             if locks
                 .holder_other(c.sheet, c.row, c.col, site, now)
@@ -2621,9 +2635,7 @@ impl CellShiftHost {
                 return Err("关联单元格正由其他成员编辑".into());
             }
             if phase != CellShiftPhase::Forward
-                && cells
-                    .get(&(c.sheet, c.row, c.col))
-                    .is_none_or(|op| op.site != site)
+                && writers.get(&(c.sheet, c.row, c.col)) != Some(site)
             {
                 return Err("关联单元格已由其他成员更改，已保留历史记录".into());
             }
@@ -3607,20 +3619,15 @@ impl CellShiftHost {
             );
             if applied_styles > 0 {
                 let pal_len = style_palette.len();
-                if skip_none_styles {
-                    wm.record_style_keys_for_barrier(
-                        applied_styles,
-                        phase_cells
-                            .iter()
-                            .filter(|c| c.style_idx.is_some_and(|i| (i as usize) < pal_len))
-                            .map(|c| (c.sheet, c.row, c.col)),
-                    );
-                } else {
-                    wm.record_style_keys_for_barrier(
-                        applied_styles,
-                        phase_cells.iter().map(|c| (c.sheet, c.row, c.col)),
-                    );
-                }
+                let restyled = |c: &&sheetcore::axis_structural_sync::PortableAxisCell| {
+                    !c.keeps_style
+                        && (!skip_none_styles
+                            || c.style_idx.is_some_and(|i| (i as usize) < pal_len))
+                };
+                wm.record_style_keys_for_barrier(
+                    applied_styles,
+                    phase_cells.iter().filter(restyled).map(|c| (c.sheet, c.row, c.col)),
+                );
             }
         }
 

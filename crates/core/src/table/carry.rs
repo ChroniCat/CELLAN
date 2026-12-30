@@ -94,20 +94,45 @@ fn moved_ref(raw: &str, old: &Table, new: &Table) -> Option<String> {
     Some(a1((first, shift(c1, old.range.1, new.range.1)?, last, shift(c2, old.range.1, new.range.1)?)))
 }
 
-/// `None` when the columns changed: a sort condition could then point at another column.
+/// The same columns in another order: a condition follows its column by id.
+fn reordered_ref(text: &str, old: &Table, new: &Table) -> Option<String> {
+    let (r1, c1, r2, c2) = parse_a1(text)?;
+    let moved = moved_ref(text, old, new)?;
+    if (c1, c2) == (old.range.1, old.range.3) {
+        return Some(moved);
+    }
+    (c1 == c2).then_some(())?;
+    let id = *old.stable_column_ids().get(c1.checked_sub(old.range.1)? as usize)?;
+    let at = new.stable_column_ids().iter().position(|v| *v == id)? as u32;
+    let (r1, _, r2, _) = parse_a1(&moved).filter(|_| r1 <= r2)?;
+    Some(a1((r1, new.range.1 + at, r2, new.range.1 + at)))
+}
+
+/// `None` when columns were added or removed: a sort condition could then point at another column.
 fn sort_state(old_xml: &str, node: Node<'_, '_>, old: &Table, new: &Table) -> Option<String> {
     let mut out = old_xml[node.range()].to_string();
-    if old.range == new.range && old.totals_row == new.totals_row && old.columns.len() == new.columns.len() {
+    let (before, after) = (old.stable_column_ids(), new.stable_column_ids());
+    let same = before == after;
+    if same && old.range == new.range && old.totals_row == new.totals_row {
         return Some(out);
     }
-    if old.stable_column_ids() != new.stable_column_ids() {
-        return None;
+    if !same {
+        let sorted = |ids: &[u32]| {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            ids
+        };
+        (sorted(&before) == sorted(&after)).then_some(())?;
     }
     let base = node.range().start;
     let mut refs: Vec<(Range<usize>, String)> = Vec::new();
     for n in node.descendants().filter(|n| n.is_element()) {
         if let Some(attr) = n.attribute_node("ref") {
-            refs.push((attr.range_value(), moved_ref(attr.value(), old, new)?));
+            refs.push((attr.range_value(), if same {
+                moved_ref(attr.value(), old, new)?
+            } else {
+                reordered_ref(attr.value(), old, new)?
+            }));
         }
     }
     refs.sort_unstable_by_key(|(range, _)| range.start);

@@ -506,9 +506,21 @@ pub fn plan_reorder_notes(
     order: &[u32],
     horizontal: bool,
 ) -> crate::undo::NoteUndoEdit {
+    plan_reorder_metadata(sheet, sheet_idx, rect, order, horizontal, true)
+}
+
+fn plan_reorder_metadata(
+    sheet: &Sheet,
+    sheet_idx: usize,
+    rect: (u32, u32, u32, u32),
+    order: &[u32],
+    horizontal: bool,
+    include_vm: bool,
+) -> crate::undo::NoteUndoEdit {
     let mut out = crate::undo::NoteUndoEdit::default();
-    if sheet.notes.is_empty() && sheet.threads.is_empty() && sheet.hyperlinks.is_empty() && sheet.rich.is_empty()
-        && sheet.rich_vm.is_empty()
+    let has_vm = include_vm && !sheet.rich_vm.is_empty();
+    if sheet.notes.is_empty() && sheet.threads.is_empty() && sheet.hyperlinks.is_empty()
+        && sheet.rich.is_empty() && !has_vm
     {
         return out;
     }
@@ -522,8 +534,7 @@ pub fn plan_reorder_notes(
     };
     let has_note_in_rect = sheet.notes.keys().any(in_rect);
     let has_thread_in_rect = sheet.threads.keys().any(in_rect);
-    if !has_note_in_rect && !has_thread_in_rect && sheet.hyperlinks.is_empty() && sheet.rich.is_empty()
-        && sheet.rich_vm.is_empty()
+    if !has_note_in_rect && !has_thread_in_rect && sheet.hyperlinks.is_empty() && sheet.rich.is_empty() && !has_vm
     {
         return out;
     }
@@ -549,7 +560,7 @@ pub fn plan_reorder_notes(
         coords.dedup();
         coords
     };
-    if !sheet.rich_vm.is_empty() {
+    if has_vm {
         let coords = sheet.rich_vm.keys().copied().filter(in_rect).collect();
         for (r, c) in collect_coords(coords) {
             let line = if horizontal { c } else { r };
@@ -1358,19 +1369,16 @@ fn apply_mixed_gather_inner(
     {
         return 0;
     }
+    // Gather applies VM once from the immutable source even when notes are absent.
+    // Plan all other metadata against the same pre-move coordinates.
+    let metadata = apply_notes
+        .then(|| plan_reorder_metadata(sheet, sheet_idx, region, order, horizontal, false))
+        .filter(|edit| !edit.is_empty());
     if horizontal {
         let changed = apply_horizontal_gather(source, sheet, region, order);
         sheet.gather_rich_vm(&source.rich_vm, region, order, true);
-        if apply_notes
-            && (!sheet.notes.is_empty()
-                || !sheet.threads.is_empty()
-                || !sheet.hyperlinks.is_empty()
-                || !sheet.rich.is_empty())
-        {
-            let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, true);
-            if !note_edit.is_empty() {
-                note_edit.apply_on_sheet(sheet, true);
-            }
+        if let Some(edit) = metadata {
+            edit.apply_on_sheet(sheet, true);
         }
         return changed + gather_dynamic_declarations(source, sheet, region, order, true);
     }
@@ -1513,16 +1521,8 @@ fn apply_mixed_gather_inner(
         }
     }
     sheet.gather_rich_vm(&source.rich_vm, region, order, false);
-    if apply_notes
-        && (!sheet.notes.is_empty()
-            || !sheet.threads.is_empty()
-            || !sheet.hyperlinks.is_empty()
-            || !sheet.rich.is_empty())
-    {
-        let note_edit = plan_reorder_notes(sheet, sheet_idx, region, order, false);
-        if !note_edit.is_empty() {
-            note_edit.apply_on_sheet(sheet, true);
-        }
+    if let Some(edit) = metadata {
+        edit.apply_on_sheet(sheet, true);
     }
     let total = cell_changed + style_only_changed
         + gather_dynamic_declarations(source, sheet, region, order, false);
@@ -2408,8 +2408,11 @@ pub fn plan_large_sort_multi_with_context(
     header: bool,
     horizontal: bool,
 ) -> Result<MultiSortPlan, String> {
+    // A worker's rule snapshot has CF and its calculation inputs but omits record attachments.
+    // Read sort keys there, then plan all record movement against the original sheet.
+    let key_sheet = workbook.and_then(|book| book.sheets.get(index)).unwrap_or(sheet);
     let Some((rect, horiz, order)) =
-        multi_sort_order_with_context(sheet, styles, workbook, index, region, keys, header, horizontal)?
+        multi_sort_order_with_context(key_sheet, styles, workbook, index, region, keys, header, horizontal)?
     else {
         return Ok(MultiSortPlan::Cells(RowChanges::default()));
     };
@@ -4069,9 +4072,6 @@ pub fn remove_duplicates_with_sample(
     let p_hi = r2 / PAGE_ROWS;
     let metadata = plan_reorder_notes(sheet, sheet_idx, rect, &keep, false);
     let notes_changed = !metadata.is_empty();
-    if notes_changed {
-        metadata.apply_on_sheet(sheet, true);
-    }
     let source = sheet.search_snapshot();
     let (cells, cleared) = sheet.cells_and_cleared_mut();
     let cell_changed = cells.gather_rows(source.cells(), rect, &keep, &source.name, cleared);
@@ -4194,6 +4194,10 @@ pub fn remove_duplicates_with_sample(
             }
         }
     }
+    // Binding a picture validates the destination value. Install it only after gather.
+    if notes_changed {
+        metadata.apply_on_sheet(sheet, true);
+    }
     let dyn_extra = gather_dynamic_declarations_dedup(&source, sheet, rect, &keep);
     let hidden_changed = !hidden_diff.is_empty();
     if hidden_changed {
@@ -4208,7 +4212,7 @@ pub fn remove_duplicates_with_sample(
         sheet.bump_display_style_revision();
     }
     let changed_cells = cell_changed + style_only_changed + dyn_extra;
-    if (changed_cells > 0 || any_style_changed || hidden_changed) && !sheet.loading {
+    if (changed_cells > 0 || any_style_changed || hidden_changed || notes_changed) && !sheet.loading {
         sheet.edited = true;
     }
     DedupApplyReport {

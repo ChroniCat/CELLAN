@@ -3239,3 +3239,68 @@ mod tests {
         assert!(share_sum > 0.99 && share_sum <= 1.0001, "share_sum={share_sum}");
     }
 }
+
+#[cfg(test)]
+mod m3x_e_waterfall {
+    use super::*;
+
+    use crate::{
+        Cell, Value, Workbook,
+        charts::{ChartKind, refresh_chart_from_sheets},
+        structural::{Structural, apply_structural_wb},
+    };
+    #[test]
+    fn m3x1336_marked_total_follows_its_category_not_the_previous_index() {
+        let mut w = Workbook::new_blank();
+        let sys = w.date_system;
+        let sh = &mut w.sheets[0];
+        let text = |x: &str| Cell { value: Value::Text(x.into()), formula: None };
+        let num = |n: f64| Cell { value: Value::Number(n), formula: None };
+        sh.set(0, 0, text("X"));
+        sh.set(0, 1, text("Y"));
+        for (i, (label, n)) in [("A", 10.), ("B", 20.), ("C", 30.), ("D", 5.)].into_iter().enumerate() {
+            sh.set(i as u32 + 1, 0, text(label));
+            sh.set(i as u32 + 1, 1, num(n));
+        }
+        let mut c =
+            build_smart_chart(sh, &sh.name, (0, 0, 4, 1), "Demo", ChartKind::Waterfall, false, None, sys);
+        c.analytics.waterfall_totals = vec![2];
+        sh.charts.push(c);
+        sh.charts_dirty = true;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("chart.xlsx");
+        crate::xlsx::save(&path, &w).unwrap();
+        for (del, idx) in [(true, 1usize), (false, 3)] {
+            let mut w = crate::xlsx::load(&path).unwrap();
+            assert_eq!(w.sheets[0].charts[0].analytics.waterfall_totals, vec![2]);
+            apply_structural_wb(
+                &mut w,
+                0,
+                &if del {
+                    Structural::DeleteRows { at: 2, n: 1 }
+                } else {
+                    Structural::InsertRows { at: 2, n: 1 }
+                },
+            );
+            if !del {
+                w.sheets[0].set(2, 0, text("Z"));
+                w.sheets[0].set(2, 1, num(15.));
+            }
+            let mut c = w.sheets[0].charts[0].clone();
+            refresh_chart_from_sheets(&mut c, &w.sheets, 0, Some(&w.styles), w.date_system);
+            w.sheets[0].charts[0] = c;
+            w.dirty = true;
+            let out = tmp.path().join(format!("out-{del}.xlsx"));
+            crate::xlsx::save(&out, &w).unwrap();
+            for view in [&w, &crate::xlsx::load(&out).unwrap()] {
+                let c = &view.sheets[0].charts[0];
+                assert_eq!(c.analytics.waterfall_totals, vec![idx]);
+                let eff = c.effective_for_display();
+                let bars = compute_waterfall(&eff.series[0], &eff.analytics.waterfall_totals);
+                assert_eq!(bars[idx].label, "C");
+                assert_eq!((bars[idx].y_start, bars[idx].y_end), (0., 30.));
+                assert_eq!(bars.last().unwrap().y_end, 35.);
+            }
+        }
+    }
+}

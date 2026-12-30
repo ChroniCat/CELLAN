@@ -64,7 +64,8 @@ pub fn write_matrix_mapped(
         for (j, (cell, st)) in row.iter().enumerate() {
             let cc = c + j as u32;
             let sampled = out.sample.len() < crate::revision::MAX_CELLS;
-            let before_style = if target.settles || sampled || keeps_protection {
+            // The count covers style changes past the sample too.
+            let before_style = if target.settles || target.writes_styles || sampled {
                 sh.style_of(rr, cc)
             } else {
                 0
@@ -92,7 +93,7 @@ pub fn write_matrix_mapped(
                 })
             });
             let after_style = style.unwrap_or(before_style);
-            if changed || (sampled && before_style != after_style) {
+            if changed || (style.is_some() && before_style != after_style) {
                 out.count += 1;
                 if let Some(before) = before {
                     out.sample.push(CellDelta {

@@ -174,6 +174,10 @@ pub(super) struct PayslipPanel {
     pub fit_to_width: bool,
     /// 被用户取消勾选的源表列（默认空，即全部非空列输出）。
     pub excluded_cols: HashSet<u32>,
+    /// `excluded_cols` as it stood for the columns in `info`.
+    placed_excluded: HashSet<u32>,
+    /// Columns moved in a way that no longer tells which ones were excluded.
+    columns_unclear: bool,
     show_columns: bool,
     pub target: PayslipTarget,
     pub sheet_name: String,
@@ -210,6 +214,8 @@ impl PayslipPanel {
             records_per_page: 0,
             fit_to_width: true,
             excluded_cols: HashSet::new(),
+            placed_excluded: HashSet::new(),
+            columns_unclear: false,
             show_columns: false,
             target: PayslipTarget::ThisWorkbook,
             sheet_name: payslip::DEFAULT_SHEET_NAME.into(),
@@ -263,6 +269,8 @@ impl PayslipPanel {
             self.manual_header,
         );
         if self.info.as_ref().is_some_and(|(old, _)| *old == stamp) {
+            // Whatever is ticked now was ticked for the columns in `info`.
+            self.placed_excluded.clone_from(&self.excluded_cols);
             return;
         }
         let fresh_sheet = self
@@ -299,11 +307,13 @@ impl PayslipPanel {
                 // 源表启用筛选或存在筛选隐藏行时，默认勾选「仅处理可见行」。
                 self.visible_only = src.has_filter || !sh.hidden_rows.is_empty();
                 self.excluded_cols.clear();
+                self.columns_unclear = false;
                 self.name_col = payslip::suggest_name_column(&src.columns);
                 if !self.banner_edited {
                     self.banner_text = src.layout.suggested_banner.clone().unwrap_or_default();
                 }
             } else {
+                self.follow_columns(&src.columns);
                 let valid: HashSet<u32> = src.columns.iter().map(|c| c.col).collect();
                 self.excluded_cols.retain(|c| valid.contains(c));
                 if self.name_col.is_none_or(|c| !valid.contains(&c)) {
@@ -317,6 +327,70 @@ impl PayslipPanel {
             }
         }
         self.info = Some((stamp, detected));
+        self.placed_excluded.clone_from(&self.excluded_cols);
+    }
+
+    /// Choices belong to a column, not to its position. When columns were inserted, removed or
+    /// moved, find each chosen column again by its header. If an excluded column cannot be told
+    /// apart any more, nothing is generated until the user has chosen again.
+    fn follow_columns(&mut self, fresh: &[payslip::PayslipColumn]) {
+        let Some(old) = self.info.as_ref().and_then(|(_, old)| old.as_ref()).map(|old| &old.columns)
+        else {
+            return;
+        };
+        if old.iter().map(|c| c.col).eq(fresh.iter().map(|c| c.col)) && old.len() == fresh.len() {
+            let titles = |list: &[payslip::PayslipColumn]| {
+                let mut t: Vec<_> = list.iter().map(|c| c.title.clone()).collect();
+                t.sort_unstable();
+                t
+            };
+            // Same places: the headers were edited, unless the same headers changed places.
+            if titles(old) != titles(fresh)
+                || old.iter().map(|c| &c.title).eq(fresh.iter().map(|c| &c.title))
+            {
+                return;
+            }
+        }
+        let nth = |list: &[payslip::PayslipColumn], title: &str| -> Vec<u32> {
+            list.iter().filter(|c| c.title == title).map(|c| c.col).collect()
+        };
+        let next = |col: u32| -> Option<u32> {
+            let title = &old.iter().find(|c| c.col == col)?.title;
+            let (from, to) = (nth(old, title), nth(fresh, title));
+            let k = from.iter().position(|&c| c == col)?;
+            // Columns with one shared header stay apart only while all of them are treated alike.
+            let alike = from
+                .iter()
+                .all(|c| self.placed_excluded.contains(c) == self.placed_excluded.contains(&col));
+            (from.len() == to.len() && (from.len() == 1 || alike)).then(|| to[k])
+        };
+        let gone = |col: u32| {
+            old.iter().find(|c| c.col == col).is_none_or(|c| nth(fresh, &c.title).is_empty())
+        };
+        // A choice made since then already refers to the new places.
+        if self.excluded_cols == self.placed_excluded {
+            let mut moved = HashSet::new();
+            let mut unclear = false;
+            for &col in &self.placed_excluded {
+                match next(col) {
+                    Some(to) => {
+                        moved.insert(to);
+                    }
+                    None if gone(col) && fresh.len() < old.len() => {}
+                    None => unclear = true,
+                }
+            }
+            let name = self.name_col.and_then(next);
+            self.excluded_cols = moved;
+            self.name_col = name;
+            self.columns_unclear |= unclear;
+        }
+    }
+
+    /// The user chose the output columns for the headers shown now.
+    fn columns_chosen(&mut self) {
+        self.placed_excluded.clone_from(&self.excluded_cols);
+        self.columns_unclear = false;
     }
 
     fn build_request(&self, source: &SourceInfo) -> PayslipRequest {
@@ -439,6 +513,13 @@ impl PayslipPanel {
         };
         if self.included_cols(source).is_empty() {
             return Err(pick("请至少保留一列", "Select at least one column").into());
+        }
+        if self.columns_unclear {
+            return Err(pick(
+                "表格的列已变动，请重新选择输出列",
+                "The columns have changed. Choose the output columns again",
+            )
+            .into());
         }
         let Some(preview) = &self.preview else {
             return Err(waiting());
@@ -969,6 +1050,7 @@ impl PayslipPanel {
                 && ui_kit::small_action(ui, pick("全选", "Select All")).clicked()
             {
                 self.excluded_cols.clear();
+                self.columns_chosen();
             }
             if !self.excluded_cols.is_empty() {
                 let hidden_n = self.excluded_cols.len();
@@ -1002,6 +1084,7 @@ impl PayslipPanel {
                                 } else {
                                     self.excluded_cols.remove(&col.col);
                                 }
+                                self.columns_chosen();
                             }
                         }
                     });
@@ -1314,6 +1397,66 @@ impl PayslipWork {
                     records,
                 })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod m3x_e_payroll {
+    use super::*;
+
+    use crate::test_env::{FixtureSheets as _, TestEnv};
+    use crate::wps_data_tools::split_tests::fill;
+    #[test]
+    fn m3x1466_payroll_cannot_include_the_excluded_amount_after_a_column_insert() {
+        let env = TestEnv::new("m3x1466");
+        env.sc("SC_AUTO_SHARE", "0");
+        for mode in ["unchanged", "reselect", "insert"] {
+            let ctx = egui::Context::default();
+            let mut a = crate::SheetApp::new_with_context(&ctx, None);
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            fill(
+                a.wb.fixture_sheet_mut(0),
+                0,
+                &[
+                    &["编号", "姓名", "金额", "类别", "补助", "绩效", "实发", "其他"],
+                    &["1", "甲", "10", "常规", "2", "300", "312", "是"],
+                    &["2", "乙", "20", "常规", "3", "400", "423", "否"],
+                ],
+            );
+            let mut p = PayslipPanel::new(a.wb.sheet(0).identity, (0, 0), None);
+            p.settle(&a.split_view());
+            p.name_col = Some(1);
+            p.excluded_cols.insert(5);
+            p.settle(&a.split_view());
+            assert!(!p.preview_plan().unwrap().request.included_cols.contains(&5));
+            if mode != "unchanged" {
+                a.apply_local_structural(0, sheetcore::structural::Structural::InsertCols { at: 2, n: 1 });
+            }
+            if mode == "reselect" {
+                p.excluded_cols.clear();
+                p.excluded_cols.insert(6);
+            }
+            p.settle(&a.split_view());
+            if let Err(e) = p.start(&a.split_view()) {
+                assert_eq!(mode, "insert");
+                assert!(!e.is_empty());
+                assert!(p.job.is_none());
+                continue;
+            }
+            let PayslipOutput::Sheets { sheets, .. } = p.job.take().unwrap().wait().unwrap() else {
+                panic!("expected detached sheets")
+            };
+            let w = sheetcore::sheet_split::detached_workbook(&a.wb, sheets);
+            let out = env.path(&format!("pay-{mode}.xlsx"));
+            sheetcore::xlsx::save_atomic(&out, &w).unwrap();
+            let re = sheetcore::xlsx::load(&out).unwrap();
+            let header =
+                |t: &str| (0..10).find(|&c| re.sheet(0).value(0, c) == sheetcore::Value::Text(t.into()));
+            assert!(header("绩效").is_none());
+            let subsidy = header("补助").expect("unaffected amount column");
+            assert_eq!(re.sheet(0).value(1, subsidy), sheetcore::Value::Number(2.));
         }
     }
 }

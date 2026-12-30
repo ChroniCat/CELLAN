@@ -229,6 +229,13 @@ pub fn reconcile_sheet_pictures(sheet: &mut crate::model::Sheet) {
 }
 
 impl Picture {
+    /// Cells under the anchor of this picture, see [`crate::textbox::covered_cells`].
+    pub fn covered_cells(&self) -> (u32, u32, u32, u32) {
+        let (r1, c1, r2, c2) = self.rect;
+        let [x1, y1, x2, y2] = self.off;
+        crate::textbox::covered_cells((c1, x1, r1, y1), (c2, x2, r2, y2))
+    }
+
     /// Cached SHA-256 digest of in-memory `data` (`None` for lazy disk-backed pictures).
     #[inline]
     pub fn media_digest(&self) -> Option<MediaDigest> {

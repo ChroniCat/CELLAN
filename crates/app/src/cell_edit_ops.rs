@@ -1902,9 +1902,9 @@ fn apply_style_cached_dyn(
             };
             (before_sheet, focus, recalc)
         };
-        host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
-        let undo_id = host.ctx_mut().undo.top_undo_id();
-        host.audit_note_style_rects("设置格式", si, &disjoint_rects, undo_id);
+        if let Some(id) = host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false) {
+            host.audit_note_style_rects("设置格式", si, &disjoint_rects, Some(id));
+        }
         return true;
     }
     let per_cell: &dyn Fn(&mut sheetcore::style::CellStyle, u32, u32) = &|st, _r, _c| f(st);
@@ -2132,9 +2132,9 @@ fn apply_style_rect_edges_dyn(
                     };
                     (before_sheet, focus, recalc)
                 };
-                host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
-                let undo_id = host.ctx_mut().undo.top_undo_id();
-                host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+                if let Some(id) = host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false) {
+                    host.audit_note_style_rects("设置格式", si, &rects, Some(id));
+                }
                 crate::recalc_sched::dispose_large_value(before_sheet);
                 return true;
             }
@@ -2662,9 +2662,9 @@ pub(crate) fn apply_style_xy<F: Fn(&mut sheetcore::style::CellStyle, u32, u32)>(
             };
             (before_sheet, focus, recalc)
         };
-        host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false);
-        let undo_id = host.ctx_mut().undo.top_undo_id();
-        host.audit_note_style_rects("设置格式", si, &rects, undo_id);
+        if let Some(id) = host.commit_cow_batch_tx("设置格式", si, &before_sheet, focus, recalc, false) {
+            host.audit_note_style_rects("设置格式", si, &rects, Some(id));
+        }
         crate::recalc_sched::dispose_large_value(before_sheet);
         return true;
     }

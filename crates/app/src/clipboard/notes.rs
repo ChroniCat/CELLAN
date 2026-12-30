@@ -53,7 +53,7 @@ impl SheetApp {
         let threads: Vec<_> = sheet.threads.iter().filter_map(|(&p, t)| offset(p).map(|(r,c)| (r,c,t.clone()))).collect();
         let (height, width) = (rect.2 - rect.0 + 1, rect.3 - rect.1 + 1);
         self.apply_pasted_notes(destination, anchor, None, height, width, height, width, &notes, &threads,
-            Some((source, rect, None)))
+            Some((source, rect, None)), true)
     }
 
     pub(super) fn capture_clip_metadata(
@@ -326,6 +326,8 @@ impl SheetApp {
         src_notes: &[(u32, u32, sheetcore::notes::Note)],
         src_threads: &[(u32, u32, sheetcore::notes::ThreadedComment)],
         cut_src: Option<(usize, (u32, u32, u32, u32), Option<&[u32]>)>,
+        // A moved report writes its rows whether or not a filter hides them, notes included.
+        into_hidden: bool,
     ) -> sheetcore::undo::NoteUndoEdit {
         use std::collections::{BTreeMap, HashSet};
         let mut out = sheetcore::undo::NoteUndoEdit::default();
@@ -435,7 +437,7 @@ impl SheetApp {
                         let raw_c = c0 + out_c_idx;
                         let merge = sh.merge_at(raw_r, raw_c);
                         let (ar, ac) = merge.map_or((raw_r, raw_c), |m| (m.0, m.1));
-                        if sh.hidden_rows.contains(&ar) {
+                        if !into_hidden && sh.hidden_rows.contains(&ar) {
                             continue;
                         }
                         before_notes.entry((target_sheet, ar, ac)).or_insert_with(|| {
@@ -462,7 +464,7 @@ impl SheetApp {
                         let raw_c = c0 + out_c_idx;
                         let merge = sh.merge_at(raw_r, raw_c);
                         let (ar, ac) = merge.map_or((raw_r, raw_c), |m| (m.0, m.1));
-                        if sh.hidden_rows.contains(&ar) {
+                        if !into_hidden && sh.hidden_rows.contains(&ar) {
                             continue;
                         }
                         before_threads.entry((target_sheet, ar, ac)).or_insert_with(|| {

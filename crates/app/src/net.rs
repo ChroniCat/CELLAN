@@ -7281,7 +7281,8 @@ fn update_host_palette_cells_styles(
 
     if cells.len() <= 64 {
         let mut applied = 0usize;
-        let has_clears = !skip_none_styles && cells.iter().any(|c| resolve_idx(c.style_idx).is_none());
+        let has_clears = !skip_none_styles
+            && cells.iter().any(|c| !c.keeps_style && resolve_idx(c.style_idx).is_none());
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut delta = delta.lock().unwrap_or_else(|e| e.into_inner());
         let shared_tree = Arc::ptr_eq(&state, &delta);
@@ -7298,7 +7299,7 @@ fn update_host_palette_cells_styles(
             has_clears.then(|| Arc::new(sheetcore::style::CellStyle::default_dark()));
         for c in cells {
             let resolved = resolve_idx(c.style_idx);
-            if skip_none_styles && resolved.is_none() {
+            if c.keeps_style || (skip_none_styles && resolved.is_none()) {
                 continue;
             }
             applied += 1;
@@ -7337,7 +7338,7 @@ fn update_host_palette_cells_styles(
     let mut any_styled = false;
     for c in cells {
         let resolved = resolve_idx(c.style_idx);
-        if skip_none_styles && resolved.is_none() {
+        if c.keeps_style || (skip_none_styles && resolved.is_none()) {
             continue;
         }
         if resolved.is_some() {
@@ -7650,6 +7651,18 @@ fn materialize_shared_baseline(baseline: &SharedBaseline) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Both ends of a peer's selection follow the cells they were put on.
+fn shift_cursor(cur: &mut Cursor, map: impl Fn(u32, u32) -> Option<(u32, u32)>) {
+    if let Some((row, col)) = map(cur.row, cur.col) {
+        (cur.row, cur.col) = (row, col);
+    }
+    if let (Some(row), Some(col)) = (cur.end_row, cur.end_col)
+        && let Some((row, col)) = map(row, col)
+    {
+        (cur.end_row, cur.end_col) = (Some(row), Some(col));
+    }
+}
+
 fn shift_state_batch(
     baseline: &SharedBaseline,
     formula_keys: &Mutex<BTreeSet<(usize, u32, u32)>>,
@@ -7750,11 +7763,8 @@ fn shift_state_batch(
     {
         let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
         for cur in cm.values_mut() {
-            if cur.sheet == sheet
-                && let Some((nr, nc)) = batch.map_coord(cur.row, cur.col)
-            {
-                cur.row = nr;
-                cur.col = nc;
+            if cur.sheet == sheet {
+                shift_cursor(cur, |r, c| batch.map_coord(r, c));
             }
         }
     }
@@ -7876,10 +7886,7 @@ fn shift_state(
         let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
         for cur in cm.values_mut() {
             if cur.sheet == sheet {
-                if let Some((nr, nc)) = map(cur.row, cur.col) {
-                    cur.row = nr;
-                    cur.col = nc;
-                }
+                shift_cursor(cur, map);
             }
         }
     }
@@ -8286,16 +8293,7 @@ fn permute_state(
         let mut cm = cursors.lock().unwrap_or_else(|e| e.into_inner());
         for cur in cm.values_mut() {
             if cur.sheet == sheet {
-                if let Some((nr, nc)) = map(cur.row, cur.col) {
-                    cur.row = nr;
-                    cur.col = nc;
-                }
-                if let (Some(er), Some(ec)) = (cur.end_row, cur.end_col) {
-                    if let Some((ner, nec)) = map(er, ec) {
-                        cur.end_row = Some(ner);
-                        cur.end_col = Some(nec);
-                    }
-                }
+                shift_cursor(cur, map);
             }
         }
     }
@@ -10499,6 +10497,7 @@ impl Net {
             return;
         };
         let refs = collect_workbook_media_refs_cached(workbook);
+        catalog.release_unused_in_memory(&refs.in_memory);
         for (sha, bytes) in refs.in_memory {
             catalog.upsert_in_memory(sha, bytes);
         }
@@ -12311,7 +12310,13 @@ impl Net {
             .as_ref()
             .map_or(0, |b| b.compacted_floor_ts);
         let floor_ts = saved_clock.max(1).max(prev_floor);
-        let next_base = Arc::new(BaselineBook::compacted_from_workbook(saved_wb, floor_ts));
+        let mut next_base = BaselineBook::compacted_from_workbook(saved_wb, floor_ts);
+        {
+            let prev = lock_unpoison(baseline).clone();
+            let log = lock_unpoison(state).clone();
+            next_base.keep_writers(prev.as_deref(), (&*log).into_iter());
+        }
+        let next_base = Arc::new(next_base);
         let old_base = lock_unpoison(baseline).replace(next_base);
         let old_state = std::mem::replace(&mut *lock_unpoison(state), Arc::new(Grid::default()));
         let old_styles = std::mem::replace(&mut *lock_unpoison(styles), Arc::new(Grid::default()));
@@ -27114,6 +27119,7 @@ mod integrity_tests {
                     value: ShiftValue { value: ValueWire::Empty, formula: None },
                     style_idx,
                     changes_input: false,
+                    keeps_style: false,
                 });
             }
         }
@@ -31743,5 +31749,94 @@ mod ocr_net_transport_tests {
             64 * 1024 * 1024,
             "L4: 64 KiB Deflate bomb must reserve full 64 MiB decode budget"
         );
+    }
+}
+
+#[cfg(test)]
+mod m3x_h_floor {
+    use super::*;
+
+    use crate::{
+        SheetApp,
+        document_tests::{app, book},
+        test_env::{FixtureSheets as _, TestEnv},
+    };
+    use std::time::{Duration, Instant};
+    fn settle(a: &mut SheetApp) {
+        let mut calm = 0;
+        let end = Instant::now() + Duration::from_secs(35);
+        loop {
+            a.poll_net();
+            a.drain_collab_outbox_frame();
+            a.sync_history();
+            a.poll_save();
+            if !a.has_pending_save()
+                && a.doc.collab.outbox.is_empty()
+                && a.net.as_ref().is_some_and(|n| !n.pending_structure())
+                && !a.doc.collab.in_snapshot
+            {
+                calm += 1;
+            } else {
+                calm = 0;
+            }
+            if calm > 30 {
+                return;
+            }
+            assert!(Instant::now() < end, "{}", a.status);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    fn floor(a: &SheetApp) -> (usize, u64) {
+        let n = a.net.as_ref().unwrap();
+        let count = lock_unpoison(n.state.as_ref().unwrap()).len();
+        let timestamp =
+            lock_unpoison(n.host_baseline.as_ref().unwrap()).as_ref().map_or(0, |b| b.compacted_floor_ts);
+        (count, timestamp)
+    }
+    #[test]
+    fn m3x668_saved_compaction_is_not_a_different_editor() {
+        let env = TestEnv::new("m3x668");
+        env.sc("SC_HOST_ADDR", "127.0.0.1");
+        for (n, do_save) in [(5u32, true), (16405, false), (16405, true)] {
+            let path = env.path(&format!("floor{n}-{do_save}.xlsx"));
+            let mut w = book(10.);
+            let sh = w.fixture_sheet_mut(0);
+            for r in 0..n {
+                sh.set(r, 1, sheetcore::Cell { value: sheetcore::Value::Number(2.), formula: None });
+            }
+            sheetcore::xlsx::save_atomic(&path, &w).unwrap();
+            let mut a = app();
+            a.workspace.show_start = false;
+            a.workspace.has_open_workbook = true;
+            a.app.autosave = false;
+            a.app.my_name = "H".into();
+            a.wb = sheetcore::xlsx::load(&path).unwrap();
+            a.start_host_auto(&path);
+            a.sel = (0, 1);
+            a.sel_end = (n - 1, 1);
+            a.clear_values();
+            settle(&mut a);
+            a.sel = (0, 0);
+            a.sel_end = a.sel;
+            a.shift_cells(true, false);
+            settle(&mut a);
+            assert_eq!(a.wb.sheet(0).value(1, 0), sheetcore::Value::Number(10.));
+            let pre = floor(&a);
+            if do_save {
+                a.save(false);
+                settle(&mut a);
+                assert!(!a.wb.dirty);
+                if n > 16384 {
+                    let post = floor(&a);
+                    assert!(pre.0 >= 16384 && post.0 < pre.0 && post.1 > pre.1, "{pre:?} -> {post:?}");
+                }
+            }
+            a.do_undo(false);
+            settle(&mut a);
+            assert_eq!(a.wb.sheet(0).value(0, 0), sheetcore::Value::Number(10.), "{}", a.status);
+            assert_eq!(a.wb.sheet(0).value(1, 0), sheetcore::Value::Empty);
+            assert_eq!(a.wb.sheet(0).value(0, 1), sheetcore::Value::Empty);
+            a.leave_session();
+        }
     }
 }

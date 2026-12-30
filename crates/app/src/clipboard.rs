@@ -1004,9 +1004,10 @@ impl SheetApp {
 
 
     fn computed_image_conflict(&self) -> Option<&'static str> {
-        if !self.is_cross_doc_clip() || self.wb.cell_image_catalog.is_empty() && self.wb.cell_images.is_empty() { return None; }
+        if !self.is_cross_doc_clip() { return None; }
         let range = self.clipboard.clip.as_ref()?.deferred.as_ref()?;
         ((sheetcore::cell_images::conflicting_assets(&self.wb.cell_images,range.cell_images())
+            || self.doc.collab.media.awaits_other_cell_image(range.cell_images())
             || range.cell_images().keys().any(|id| self.wb.cell_image_catalog.contains(id)
                 && !self.wb.cell_images.contains_key(id))) &&
             sheetcore::cell_images::has_dynamic_dispimg_formulas(range.book()))

@@ -121,6 +121,10 @@ impl SheetApp {
             let (r1, c1, r2, c2) = ext.rect;
             let si = self.sheet_idx;
             let was_shared_only = self.only_shared_cell_edits();
+            // A guest's deletion can still be refused by the host, which takes it back without
+            // looking at the history.
+            let guest = self.net.as_ref().map_or(self.doc.collab.room_lost, |n| !n.hosting);
+            let history = (!guest).then(|| sheetcore::undo::snapshot_sheet_in_place(&self.wb, si));
             let base_sheets: Vec<String> =
                 self.wb.sheets.iter().map(|s| s.name.clone()).collect();
             let removed_before = self.wb.pivots_removed_parts.clone();
@@ -203,6 +207,20 @@ impl SheetApp {
                 for rect in unmerged_rects {
                     self.queue_or_broadcast_merge(si, rect, false);
                 }
+            }
+            if let Some(before) = history {
+                let after = before.capture_after(&self.wb);
+                self.commit_structure_tx(
+                    "删除外部数据透视表",
+                    (si, self.sel.0, self.sel.1),
+                    before,
+                    after,
+                    sheetcore::tx::TxEffects {
+                        invalidate_render_caches: true,
+                        touched_sheets: vec![si],
+                        ..Default::default()
+                    },
+                );
             }
             self.status = format!("已删除外部数据透视表「{}」", ext.name);
             return true;

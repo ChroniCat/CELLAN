@@ -492,16 +492,49 @@ impl SheetApp {
         if drag.preview == drag.initial {
             return;
         }
-        let target_sheet = model.target_sheet;
-        let pivots_before = self.wb.pivots.clone();
-        let model = &mut self.wb.pivots[pidx];
-        let sl = &mut model.options.slicers[si];
-        sl.pos = drag.preview.pos;
-        sl.width = drag.preview.size.x;
-        sl.height = drag.preview.size.y;
-        model.modified = true;
-        self.commit_pivot_tx(
+        self.commit_slicer_control(
             "调整透视表切片器位置或大小",
+            drag.pid,
+            drag.sid,
+            |sl| {
+                sl.pos = drag.preview.pos;
+                sl.width = drag.preview.size.x;
+                sl.height = drag.preview.size.y;
+            },
+        );
+    }
+
+    /// One undoable change to a slicer or timeline card. Every report connected to the card
+    /// holds its own copy of it, so all copies take the change; the reports' filters stay out
+    /// of it.
+    fn commit_slicer_control(
+        &mut self,
+        label: &str,
+        pid: u64,
+        sid: u64,
+        edit: impl Fn(&mut PivotSlicerSpec),
+    ) {
+        let Some((target_sheet, card)) = self.wb.pivots.iter().find(|p| p.id == pid).and_then(|p| {
+            let card = p.options.slicers.iter().find(|s| s.id == sid)?;
+            Some((p.target_sheet, card.clone()))
+        }) else {
+            return;
+        };
+        let pivots_before = self.wb.pivots.clone();
+        for p in &mut self.wb.pivots {
+            for s in &mut p.options.slicers {
+                let same = (p.id == pid && s.id == sid)
+                    || (!card.cache_name.is_empty()
+                        && s.cache_name == card.cache_name
+                        && s.native_name == card.native_name);
+                if same {
+                    edit(s);
+                    p.modified = true;
+                }
+            }
+        }
+        self.commit_pivot_tx(
+            label,
             (self.sheet_idx, self.sel.0, self.sel.1),
             PivotUndoEdit {
                 relocation: None,
@@ -1238,6 +1271,7 @@ impl SheetApp {
             Vec::new();
         let mut drawn: HashSet<(String, String)> = HashSet::new();
         let mut remove_slicer: Option<(u64, u64, String)> = None;
+        let mut new_level: Option<(u64, u64, u8)> = None;
         let mut open_settings: Option<PivotSlicerSettingsDialog> = None;
 
         // 网格坐标锚点（无网格信息时如无头测试回退到 1:1 屏幕坐标）
@@ -1644,7 +1678,7 @@ impl SheetApp {
                                                                     68.0
                                                                 },
                                                             ) {
-                                                                sl.timeline_level = lvl;
+                                                                new_level = Some((pid, sl.id, lvl));
                                                                 ui.ctx().request_repaint();
                                                             }
                                                         });
@@ -2121,6 +2155,14 @@ impl SheetApp {
 
         if let Some(cfg) = open_settings {
             self.pivot_ui.slicer_settings_dialog = Some(cfg);
+        }
+
+        if let Some((pid, sid, level)) = new_level
+            && !self.edit_blocked()
+        {
+            self.commit_slicer_control("更改日程表的时间级别", pid, sid, |sl| {
+                sl.timeline_level = level;
+            });
         }
 
         if let Some((pid, sid, cache_name)) = remove_slicer
