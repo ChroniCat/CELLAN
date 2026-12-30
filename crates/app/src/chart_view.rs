@@ -8626,6 +8626,10 @@ fn paint_hover_tooltip(
 }
 
 #[cfg(test)]
+#[path = "m5p2c_m_chart.rs"]
+mod m5p2c_m;
+
+#[cfg(test)]
 mod m4_18;
 
 #[cfg(test)]

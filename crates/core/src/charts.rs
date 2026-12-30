@@ -2571,7 +2571,7 @@ impl Chart {
 
     /// Fast visual & data content hash covering all style/axis/label/analytics/series metadata,
     /// every hidden category index (`hidden_categories`), and every numeric data point
-    /// (`vals`, `xv`, `sizes`), plus categories (exact up to 4096 labels, head/tail/strided beyond).
+    /// (`vals`, `xv`, `sizes`), plus every category used by the statistical layers.
     /// Independent of `uid` and `anchor`.
     pub fn content_hash(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -2709,26 +2709,8 @@ impl Chart {
             hash_f64_slice_128(&s.xv).hash(&mut h);
             s.sizes.len().hash(&mut h);
             hash_f64_slice_128(&s.sizes).hash(&mut h);
-            let clen = s.cats.len();
-            clen.hash(&mut h);
-            if clen <= 4096 {
-                for c in &s.cats {
-                    c.hash(&mut h);
-                }
-            } else {
-                for c in &s.cats[..128] {
-                    c.hash(&mut h);
-                }
-                for c in &s.cats[clen - 128..] {
-                    c.hash(&mut h);
-                }
-                let step = (clen / 512).max(1);
-                let mut i = 128usize;
-                while i + 128 < clen {
-                    s.cats[i].hash(&mut h);
-                    i += step;
-                }
-            }
+            // A single category can add or remove a whole box in a dense chart.
+            s.cats.hash(&mut h);
         }
         h.finish()
     }

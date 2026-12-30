@@ -170,6 +170,12 @@ const PRINTER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(PartialEq)]
 pub(crate) struct PrintTarget {
     doc_uid: u64,
+    epoch: u64,
+    generation: u64,
+    preview: bool,
+    scope: u8,
+    regions: Vec<sheetcore::print::PrintRect>,
+    pages: (u8, usize, u32, u32, String),
     sheet: u64,
     media: (u16, bool),
     options: native_print::NativePrintOptions,
@@ -177,6 +183,7 @@ pub(crate) struct PrintTarget {
 
 pub(crate) struct DialogPrep {
     target: PrintTarget,
+    sources: Vec<(u64, sheetcore::store::CellVersion, u64, PageSetup)>,
     started: std::time::Instant,
     rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>,
 }
@@ -1320,18 +1327,41 @@ impl SheetApp {
         let target = self.system_print_target();
         let (options, media) = (target.options.clone(), target.media);
         let (tx, rx) = std::sync::mpsc::channel();
+        let sources = self.system_print_sources()
+            .map(|s| (s.identity, s.cell_version().clone(), s.display_style_revision(), s.page.clone()))
+            .collect();
         self.print_studio.dialog_prep =
-            Some(Box::new(DialogPrep { target, started: std::time::Instant::now(), rx }));
+            Some(Box::new(DialogPrep { target, sources, started: std::time::Instant::now(), rx }));
         self.status = crate::i18n::pick("正在读取打印机设置…", "Reading the printer settings…").into();
         crate::bg_gate::spawn_named("cellan-print-settings", move || {
             let _ = tx.send(prepare(&options, media));
         });
     }
 
+    fn system_print_sources(&self) -> impl Iterator<Item = &sheetcore::Sheet> {
+        let all = self.print_studio.scope == 1;
+        let sheets = if all {
+            self.wb.sheets.as_slice()
+        } else {
+            std::slice::from_ref(self.wb.sheet(self.sheet_idx))
+        };
+        sheets.iter().filter(move |sheet| !all || !sheet.hidden)
+    }
+
     fn system_print_target(&self) -> PrintTarget {
         let sheet = self.wb.sheet(self.sheet_idx);
         PrintTarget {
             doc_uid: self.doc_uid,
+            epoch: self.workspace.wb_epoch,
+            generation: self.doc_gen,
+            preview: self.dialogs.page_setup.print_preview,
+            scope: self.print_studio.scope,
+            regions: self.print_regions(),
+            pages: (
+                self.dialogs.page_setup.print_range, self.dialogs.page_setup.preview_page,
+                self.dialogs.page_setup.print_from, self.dialogs.page_setup.print_to,
+                self.print_studio.page_range_text.clone(),
+            ),
             sheet: sheet.identity,
             media: (sheet.page.paper, sheet.page.landscape),
             options: self.printer_options(self.print_studio.scope),
@@ -1358,7 +1388,12 @@ impl SheetApp {
     ) -> Option<(native_print::NativePrintOptions, Option<Vec<u8>>)> {
         use std::sync::mpsc::TryRecvError;
         let prep = self.print_studio.dialog_prep.as_ref()?;
-        if prep.target != self.system_print_target() {
+        // Compare by reference while waiting for the driver. Whole-book polling
+        // must not clone every sheet's headers, page breaks and print settings.
+        let matches_sources = self.system_print_sources()
+            .map(|s| (s.identity, s.cell_version(), s.display_style_revision(), &s.page))
+            .eq(prep.sources.iter().map(|(id, v, rev, page)| (*id, v, *rev, page)));
+        if !matches_sources || prep.target != self.system_print_target() {
             self.print_studio.dialog_prep = None;
             self.status = crate::i18n::pick(
                 "打印内容或设置已改变，请重新打开系统打印对话框",
@@ -4251,6 +4286,9 @@ impl SheetApp {
 
     fn finish_print_studio_frame(&mut self, ctx: &egui::Context, open: bool) {
         if !open {
+            if self.print_studio.dialog_prep.take().is_some() {
+                self.status = crate::i18n::pick("已取消打印准备", "Print setup cancelled").into();
+            }
             self.print_studio.drag_margins = None;
             self.print_studio.preview_textures.clear();
         }
@@ -6235,3 +6273,7 @@ fn print_1478_selection_replaces_286_union_in_preview_native_plan_and_pdf() {
 
 #[cfg(test)]
 mod m5p2b_s_view;
+
+#[cfg(test)]
+#[path = "m5p2c_m_printer.rs"]
+mod m5p2c_m;
