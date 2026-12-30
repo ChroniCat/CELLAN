@@ -117,14 +117,12 @@ struct ProbeReport {
     reload_pivots: usize,
 }
 
-fn looks_like_raw_date_serial(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() || t.contains('/') || t.contains('-') || t.contains('年') {
-        return false;
-    }
-    t.parse::<f64>()
-        .ok()
-        .is_some_and(|n| (1.0..=100_000.0).contains(&n))
+// A numeric label (yyyy, mm, dd, etc.) is only a serial leak when it
+// reproduces the input. A legitimate formatted day can equal a small serial.
+fn raw_date_leaked(raw: f64, shown: &str, expected: Option<&str>) -> bool {
+    let label = shown.trim();
+    label.parse::<f64>().ok() == Some(raw)
+        && !expected.is_some_and(|formatted| formatted == shown)
 }
 
 fn audit_checkpoints(wb: &Workbook) -> CheckpointSummary {
@@ -315,7 +313,11 @@ fn check_pivots(wb: &mut Workbook, refresh_in_place: bool) -> Vec<PivotCheck> {
             });
             let mut leaks = 0usize;
             for it in &items {
-                if looks_like_raw_date_serial(&it.key) && looks_like_raw_date_serial(&it.label) {
+                // Pivot labels use typed member keys. Only inspect date members,
+                // even if a text member looks like a serial.
+                if let Some(raw) = sheetcore::pivot::member_date(&it.key)
+                    && raw_date_leaked(raw, &it.label, None)
+                {
                     leaks += 1;
                 }
             }
@@ -400,14 +402,20 @@ fn check_autofilter_dates(wb: &Workbook) -> Vec<FilterDateCheck> {
                 if let Value::Number(n) = v
                     && (1.0..=100_000.0).contains(&n)
                 {
-                    found = Some((r, v.display()));
+                    found = Some((r, n, v.display()));
                     break;
                 }
             }
-            if let Some((sample_row, raw_value)) = found {
+            if let Some((sample_row, serial, raw_value)) = found {
                 let header = wb.display_cell(si, r1, col);
                 let formatted_display = wb.display_cell(si, sample_row, col);
-                let ok = !looks_like_raw_date_serial(&formatted_display);
+                let style = wb.styles.get(sh.style_of(sample_row, col));
+                let expected = sheetcore::style::is_calendar_format(&style.format).then(|| {
+                    sheetcore::style::format_value_in(
+                        wb.date_system, &Value::Number(serial), &style.format,
+                    )
+                });
+                let ok = !raw_date_leaked(serial, &formatted_display, expected.as_deref());
                 out.push(FilterDateCheck {
                     sheet: sh.name.clone(),
                     col,
@@ -579,3 +587,7 @@ fn probe_workbook(
         reload_pivots: reloaded.pivots.len(),
     })
 }
+
+#[cfg(test)]
+#[path = "acceptance_probe/m5p2d_qa_dates.rs"]
+mod m5p2d_qa_dates;

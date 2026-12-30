@@ -99,6 +99,24 @@ function Normalize-Notes([string]$Raw) {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
+. (Join-Path $PSScriptRoot 'performance-report.ps1')
+. (Join-Path $PSScriptRoot 'update-service.ps1')
+
+# Validate routing before preparing keys, changing versions or replacing files.
+if (-not ($PrepareOnly -or $NoServe)) {
+    $lastVersionFile = Join-Path (Get-CellanPerformanceRoot $repoRoot) "dist\CELLAN\$([char]0x7248)$([char]0x672C).txt"
+    $previousVersion = if ([IO.File]::Exists($lastVersionFile)) { [IO.File]::ReadAllText($lastVersionFile) } else { '' }
+    Assert-CellanPublishPort $previousVersion $Port
+    $previousServer = Join-Path $env:LOCALAPPDATA 'CELLAN\publish-host\cellan-update-server.exe'
+    [void](Get-CellanUpdateProcesses $previousServer $Port)
+    if ([string]::IsNullOrWhiteSpace($UpdateUrl)) {
+        $lanIp = Get-CellanLanAddress $lastVersionFile
+        $UpdateUrl = "http://$($lanIp):$Port"
+    }
+}
+$UpdateUrl = $UpdateUrl.Trim().TrimEnd('/')
+Assert-CellanUpdateUrl $UpdateUrl
+
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
 if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
     $env:PATH = "$cargoBin;$env:PATH"
@@ -181,17 +199,6 @@ $pubHex = ([BitConverter]::ToString($pubBlob, 8, 64).Replace("-", "")).ToLowerIn
 if ($pinnedPubHex -and $pinnedPubHex -ne $pubHex) {
     throw "The local signing key does not match the official public key recorded in this checkout."
 }
-
-. (Join-Path $PSScriptRoot 'performance-report.ps1')
-. (Join-Path $PSScriptRoot 'update-service.ps1')
-
-# 2. Resolve intranet HTTP update URL automatically from current machine IP
-if (-not ($PrepareOnly -or $NoServe) -and [string]::IsNullOrWhiteSpace($UpdateUrl)) {
-    $lastVersionFile = Join-Path (Get-CellanPerformanceRoot $repoRoot) "dist\CELLAN\$([char]0x7248)$([char]0x672C).txt"
-    $lanIp = Get-CellanLanAddress $lastVersionFile
-    $UpdateUrl = "http://${lanIp}:${Port}"
-}
-$UpdateUrl = $UpdateUrl.Trim().TrimEnd('/')
 
 Write-Host "[publish] Version: v$shortVer (Cargo $cargoVer)" -ForegroundColor Cyan
 Write-Host "[publish] Default Update URL: $UpdateUrl" -ForegroundColor Cyan
@@ -455,7 +462,27 @@ function Invoke-ReleaseCargoBuild([switch]$AllowOnlineFallback) {
     return ($code -eq 0)
 }
 
-$env:CELLAN_RELEASE_COMMIT = $releaseCommit
+function Invoke-ReleaseBuildEnvironment([string]$Commit, [string]$Url, [string]$PublicKey, [scriptblock]$Build) {
+    $previous = @{}
+    foreach ($name in 'CELLAN_RELEASE_COMMIT','CELLAN_DEFAULT_UPDATE_URL','CELLAN_UPDATE_PUBKEY') {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    try {
+        $env:CELLAN_RELEASE_COMMIT = $Commit
+        $env:CELLAN_DEFAULT_UPDATE_URL = $Url
+        $env:CELLAN_UPDATE_PUBKEY = $PublicKey
+        & $Build
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
 $baseRustFlags = "-C target-feature=+crt-static -C target-cpu=x86-64-v3"
 $rustFlags = $baseRustFlags
 $autoDetectedPgo = $false
@@ -473,38 +500,38 @@ if (-not $NoPgo) {
 }
 
 $builtExe = Join-Path $distTargetDir "release\app.exe"
-$env:CELLAN_DEFAULT_UPDATE_URL = $UpdateUrl
-$env:CELLAN_UPDATE_PUBKEY = $pubHex
+Invoke-ReleaseBuildEnvironment $releaseCommit $UpdateUrl $pubHex {
+    Write-Host "[build] Building static release CELLAN.exe (wgpu + glow, x86-64-v3, fat LTO)..." -ForegroundColor Yellow
+    $allowOnline = (-not $NoServe)
+    $savedDistCargoEnv = Save-AndClearCargoBuildEnv
+    try {
+        $env:CARGO_TARGET_DIR = $distTargetDir
+        # Guarantee the official release binary always uses [profile.release] fat LTO (lto="fat", codegen-units=1)
+        # without inheriting caller RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / CARGO_PROFILE_* overrides.
+        Remove-Item -LiteralPath $builtExe -Force -ErrorAction SilentlyContinue
+        $env:RUSTFLAGS = $rustFlags
 
-Write-Host "[build] Building static release CELLAN.exe (wgpu + glow, x86-64-v3, fat LTO)..." -ForegroundColor Yellow
-$allowOnline = (-not $NoServe)
-$savedDistCargoEnv = Save-AndClearCargoBuildEnv
-try {
-    $env:CARGO_TARGET_DIR = $distTargetDir
-    # Guarantee the official release binary always uses [profile.release] fat LTO (lto="fat", codegen-units=1)
-    # without inheriting caller RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS / CARGO_PROFILE_* overrides.
-    Remove-Item -LiteralPath $builtExe -Force -ErrorAction SilentlyContinue
-    $env:RUSTFLAGS = $rustFlags
-
-    if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
-        if ($autoDetectedPgo) {
-            Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
-            $profileData = $null
-            $env:RUSTFLAGS = $baseRustFlags
-            if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+        if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+            if ($autoDetectedPgo) {
+                Write-Warning "[pgo] Build with auto-detected .profdata failed (possibly stale toolchain version); falling back to standard x86-64-v3 build..."
+                # Subsequent pre-sign checks must use the actual build inputs.
+                $script:profileData = $null
+                $env:RUSTFLAGS = $baseRustFlags
+                if (-not (Invoke-ReleaseCargoBuild -AllowOnlineFallback:$allowOnline)) {
+                    throw "Release cargo build failed"
+                }
+            } else {
                 throw "Release cargo build failed"
             }
-        } else {
-            throw "Release cargo build failed"
         }
+    } finally {
+        if ($null -eq $prevCargoTargetDir) {
+            Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
+        } else {
+            $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+        }
+        Restore-CargoBuildEnv $savedDistCargoEnv
     }
-} finally {
-    if ($null -eq $prevCargoTargetDir) {
-        Remove-Item -LiteralPath "Env:CARGO_TARGET_DIR" -ErrorAction SilentlyContinue
-    } else {
-        $env:CARGO_TARGET_DIR = $prevCargoTargetDir
-    }
-    Restore-CargoBuildEnv $savedDistCargoEnv
 }
 
 Assert-ReleaseBuildInputs 'before signing'
@@ -623,7 +650,7 @@ if (-not $NoServe) {
     # Register HKCU Run so reboots keep the silent update server alive automatically
     try {
         $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-        $runCmd = "`"$serverBin`" `"--serve-updates=$serveDir`" --port=$Port"
+        $runCmd = ('"{0}" {1}' -f $serverBin, (Get-CellanUpdateArguments $serveDir $Port))
         Set-ItemProperty -Path $runKey -Name "CELLANUpdateServer" -Value $runCmd -ErrorAction SilentlyContinue
     } catch {}
 

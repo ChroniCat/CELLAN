@@ -619,7 +619,7 @@ function Invoke-EngineRun {
             # Copy fixture to a temp path in OutDir so original fixture is never locked/modified
             $tempFixture = Join-Path $OutDirectory ("_tmp_fixture_${EngineName}_$([Guid]::NewGuid().ToString('N').Substring(0,8)).xlsx")
             Copy-Item -LiteralPath $FixturePath -Destination $tempFixture -Force
-            $wb = $workbooks.Open($tempFixture, 0, $false)
+            $wb = $workbooks.Open($tempFixture, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
         } else {
             $wb = $workbooks.Add()
             $s1 = $wb.Worksheets.Item(1)
@@ -985,6 +985,27 @@ function Invoke-EngineRun {
         # -------------------------------------------------------------------
         $origDate1904 = [bool]$meta.date1904
         foreach ($c in $isolatedQueue) {
+            # The scratch batches and every prior isolated case may have
+            # overwritten original cells, names, array formulas or formats.
+            # Discard the entire working copy without saving. Reopen from
+            # the unchanged private fixture before applying this case.
+            FinalRelease-ComObj $wsScalar
+            FinalRelease-ComObj $wsArray
+            $wsScalar = $null
+            $wsArray = $null
+            $wb.Close($false)
+            FinalRelease-ComObj $wb
+            $wb = $null
+            if ($tempFixture) {
+                $wb = $workbooks.Open($tempFixture, 0, $true, [Type]::Missing, 'placeholder', 'placeholder', $true)
+            } else {
+                $wb = $workbooks.Add()
+                $s1 = $wb.Worksheets.Item(1)
+                try { $s1.Name = 'Eval' } finally { Release-ComObj $s1 }
+            }
+            try { $app.Calculation = -4135 } catch { }
+            try { $wb.ForceFullCalculation = $false } catch { }
+            $wsScalar = Get-OrCreateWorksheet -Workbook $wb -Name '_OracleScalar'
             $caseSw = [System.Diagnostics.Stopwatch]::StartNew()
             $targetSheetName = if ($c.sheet) { [string]$c.sheet } else { 'Eval' }
             $targetCellAddr  = if ($c.cell)  { [string]$c.cell }  else { 'A1' }
@@ -994,17 +1015,12 @@ function Invoke-EngineRun {
 
             $wsTarget = Get-OrCreateWorksheet -Workbook $wb -Name $targetSheetName
             $touchedSheets = New-Object System.Collections.ArrayList
-            $addedNames = New-Object System.Collections.ArrayList
-            $hiddenBackup = New-Object System.Collections.ArrayList
-            $dateChanged = $false
 
             try {
                 if ($c.date_system -eq '1904' -and (-not $origDate1904)) {
                     $wb.Date1904 = $true
-                    $dateChanged = $true
                 } elseif ($c.date_system -eq '1900' -and $origDate1904) {
                     $wb.Date1904 = $false
-                    $dateChanged = $true
                 }
 
                 # Apply setup / inputs (supports both Schema v1 `setup` and alias `inputs`)
@@ -1013,6 +1029,7 @@ function Invoke-EngineRun {
                     foreach ($item in $setupItems) {
                         $sName = if ($item.sheet) { [string]$item.sheet } else { $targetSheetName }
                         $sWs = Get-OrCreateWorksheet -Workbook $wb -Name $sName
+                        [void]$touchedSheets.Add($sWs)
                         $sCell = $sWs.Range([string]$item.cell)
                         try {
                             if ($item.formula) {
@@ -1025,7 +1042,6 @@ function Invoke-EngineRun {
                                 $sCell.Value2 = $item.value
                             }
                             if ($item.format) { $sCell.NumberFormat = [string]$item.format }
-                            [void]$touchedSheets.Add(@($sWs, [string]$item.cell))
                         } finally {
                             Release-ComObj $sCell
                         }
@@ -1037,12 +1053,11 @@ function Invoke-EngineRun {
                     foreach ($hr in $c.hidden_rows) {
                         $hName = if ($hr.sheet) { [string]$hr.sheet } else { $targetSheetName }
                         $hWs = Get-OrCreateWorksheet -Workbook $wb -Name $hName
+                        [void]$touchedSheets.Add($hWs)
                         foreach ($rNum in $hr.rows) {
                             $rObj = $hWs.Rows.Item([int]$rNum)
                             try {
-                                $prev = [bool]$rObj.Hidden
                                 $rObj.Hidden = $true
-                                [void]$hiddenBackup.Add(@($hWs, [int]$rNum, $prev))
                             } finally {
                                 Release-ComObj $rObj
                             }
@@ -1055,7 +1070,6 @@ function Invoke-EngineRun {
                     foreach ($nm in $c.names) {
                         $nf = Ensure-LeadingEq ([string]$nm.formula)
                         [void]$wb.Names.Add([string]$nm.name, $nf)
-                        [void]$addedNames.Add([string]$nm.name)
                     }
                 }
 
@@ -1201,37 +1215,7 @@ function Invoke-EngineRun {
                     }
                 }
             } finally {
-                # Clean up isolated case side-effects
-                try {
-                    if ($c.cse_range) {
-                        $cl = $wsTarget.Range([string]$c.cse_range); $cl.ClearContents(); Release-ComObj $cl
-                    } else {
-                        $cl = $wsTarget.Range($targetCellAddr); $cl.ClearContents(); Release-ComObj $cl
-                    }
-                } catch { }
-                foreach ($pair in $touchedSheets) {
-                    try {
-                        $cl = $pair[0].Range($pair[1])
-                        $cl.ClearContents()
-                        $cl.NumberFormat = 'General'
-                        Release-ComObj $cl
-                    } catch { }
-                    Release-ComObj $pair[0]
-                }
-                foreach ($hb in $hiddenBackup) {
-                    try {
-                        $rObj = $hb[0].Rows.Item($hb[1])
-                        $rObj.Hidden = $hb[2]
-                        Release-ComObj $rObj
-                    } catch { }
-                    Release-ComObj $hb[0]
-                }
-                foreach ($nm in $addedNames) {
-                    try { $wb.Names.Item($nm).Delete() } catch { }
-                }
-                if ($dateChanged) {
-                    try { $wb.Date1904 = $origDate1904 } catch { }
-                }
+                foreach ($sheetRef in $touchedSheets) { Release-ComObj $sheetRef }
                 Release-ComObj $wsTarget
             }
         }

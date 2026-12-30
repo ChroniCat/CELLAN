@@ -61,7 +61,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\biff8_m4_gate.
 
 完整模式在通过离线门禁后，依次在两个独立进程中运行：
 1. `biff8_m4_release_matrix::m4_live_wps_and_excel_release_matrix`（纯 CELLAN，禁用 Office COM）；
-2. `biff8_m4_release_matrix::m4_live_office_com_assisted_boundary`（独立进程启用 Office COM 辅助边界对照）。
+2. `biff8_m4_release_matrix::m4_live_office_com_assisted_boundary`（独立进程启用 Office COM 辅助边界对照）。同一阶段还运行 native_office_formats 的真实写回和来源冲突测试。
+   默认开启 Office 兼容时，metadata.xls 仍由原生 BIFF8 读取。仅在脚本的独立 COM 对照子进程同时启用 --features office-provider-comparison 并显式设置 CELLAN_BIFF8_PROVIDER=office，允许可重定位、无宏且通过 Office 预检的 BIFF8 文件优先走转换，结束后恢复环境。
 
 两者均通过环境变量 `CELLAN_M4_LEDGER_OUT` 输出结构化 JSON 台账（`schema_version: 1`, `rows: [...]`），由 `scripts/biff8_m4_gate.ps1` 按 `id` 合并汇总、校验 15 项预期场景 ID 完整性（`Test-ExpectedLedgerIds`）与逐场景强契约（`Test-LiveLedgerContracts`：逐行强校验 `pure_cellan` / `office_com` / `wps12` / `excel16` / `external_resave_cycle` 允许状态集，拒绝未知 ID、空状态、非预期 `SKIP` 及重复冲突行；缺失任一 ID 或出现任一契约违例即判定门禁失败）、记录 `git_dirty` 工作区干净状态（正式签发时传入 `-RequireCleanTree` 强制拒绝脏树），并写出 `-LedgerJsonOut`（含 `contract_violations`）与 `-ReportMdOut`。
 
