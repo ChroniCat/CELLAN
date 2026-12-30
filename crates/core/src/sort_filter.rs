@@ -2112,21 +2112,22 @@ fn match_ascii_wildcard_ci(hay: &[u8], toks: &[AsciiWildTok]) -> bool {
 }
 
 #[inline]
-fn match_char_wildcard(t: &[char], toks: &[WildTok]) -> bool {
+fn match_char_wildcard(t: &[char], toks: &[WildTok], source_width: &[u8]) -> bool {
+    let width = |pos: usize| usize::from(source_width.get(pos).copied().unwrap_or(1));
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
         if pi < toks.len() {
             match toks[pi] {
-                WildTok::Star => {
+                WildTok::Star if width(ti) != 0 => {
                     star_pi = Some(pi);
                     star_ti = ti;
                     pi += 1;
                     continue;
                 }
-                WildTok::Any => {
-                    ti += 1;
+                WildTok::Any if width(ti) != 0 => {
+                    ti += width(ti);
                     pi += 1;
                     continue;
                 }
@@ -2139,7 +2140,7 @@ fn match_char_wildcard(t: &[char], toks: &[WildTok]) -> bool {
             }
         }
         if let Some(sp) = star_pi {
-            star_ti += 1;
+            star_ti += width(star_ti).max(1);
             ti = star_ti;
             pi = sp + 1;
         } else {
@@ -2179,7 +2180,19 @@ fn match_unicode_wildcard_ci(text: &str, toks: &[WildTok]) -> bool {
         heap_buf = text.to_lowercase().chars().collect();
         &heap_buf
     };
-    match_char_wildcard(t, toks)
+    // U+0130 expands to two lowercase code points. Literals use the complete
+    // folded text, but wildcard steps must stay on source character boundaries.
+    if text.contains('İ') {
+        let mut widths = Vec::with_capacity(t.len());
+        for ch in text.chars() {
+            let len = ch.to_lowercase().count();
+            widths.push(len as u8);
+            widths.resize(widths.len() + len - 1, 0);
+        }
+        match_char_wildcard(t, toks, &widths)
+    } else {
+        match_char_wildcard(t, toks, &[])
+    }
 }
 
 /// Excel 风格通配符匹配（大小写不敏感；`*` 任意串、`?` 单字符、`~` 转义；零分配快路径）。
@@ -2349,7 +2362,7 @@ pub(crate) fn filter_number_text(op: CmpOp, n: f64) -> String {
 #[inline]
 pub(crate) fn filter_operand_number(op: CmpOp, text: &str) -> Option<f64> {
     let text = text.trim();
-    let n = text.parse::<f64>().ok()?;
+    let n = text.parse::<f64>().ok().filter(|n| n.is_finite())?;
     if matches!(op, CmpOp::Eq | CmpOp::Ne) && n.abs() >= LARGE_INTEGER {
         let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
@@ -2506,7 +2519,7 @@ impl Criterion {
                         CmpOp::Le => a <= b,
                         CmpOp::Between => {
                             let hi = val2
-                                .and_then(|v| v.trim().parse::<f64>().ok())
+                                .and_then(|v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
                                 .unwrap_or(b);
                             a >= b.min(hi) && a <= b.max(hi)
                         }
@@ -2641,6 +2654,15 @@ impl DynamicFilter {
         today_serial: i64,
         sys: crate::model::DateSystem,
     ) -> Option<(i64, i64)> {
+        self.date_range_with_week_epoch(today_serial, sys, sys)
+    }
+
+    fn date_range_with_week_epoch(
+        self,
+        today_serial: i64,
+        sys: crate::model::DateSystem,
+        week_epoch: crate::model::DateSystem,
+    ) -> Option<(i64, i64)> {
         let (ty, tm, _) =
             crate::formula::functions::serial_to_date_in(sys, today_serial as f64)?;
         let max_serial =
@@ -2673,7 +2695,7 @@ impl DynamicFilter {
             Self::Yesterday => (today_serial - 1, today_serial - 1),
             Self::Tomorrow => (today_serial + 1, today_serial + 1),
             Self::ThisWeek | Self::LastWeek | Self::NextWeek => {
-                let dow = (today_serial - 1).rem_euclid(7);
+                let dow = crate::formula::functions::sunday_weekday(week_epoch, today_serial);
                 let ws = today_serial - dow;
                 match self {
                     Self::ThisWeek => (ws, ws + 6),
@@ -2701,11 +2723,15 @@ impl DynamicFilter {
         (lo <= hi).then_some((lo, hi))
     }
 
+    /// Compatibility predicate: week rules interpret serials on the original
+    /// 1900 weekday grid. Workbook filters use date_serial_range with the workbook epoch.
     pub fn matches_date(self, serial: f64, today_serial: i64, sys: crate::model::DateSystem) -> bool {
         if !serial.is_finite() || serial < 0.0 {
             return false;
         }
-        let Some((lo, hi)) = self.date_serial_range(today_serial, sys) else {
+        let Some((lo, hi)) = self.date_range_with_week_epoch(
+            today_serial, sys, crate::model::DateSystem::D1900,
+        ) else {
             return false;
         };
         let d = serial.floor() as i64;
@@ -3038,7 +3064,7 @@ impl CompiledCriterion {
         let num2 = if c.op == CmpOp::Between {
             c.val2
                 .as_deref()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+                .and_then(|v| v.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
                 .or(num1)
         } else {
             None
@@ -3937,6 +3963,36 @@ fn effective_filter_last_row(sheet: &Sheet, r1: u32, r2: u32) -> u32 {
     }
 }
 
+/// A blank cell may carry a filterable color well below the last value.
+/// For entire columns, consult only populated style pages and formatting spans.
+fn color_filter_last_row(
+    sheet: &Sheet, first: u32, end: u32, col: u32, mut last: u32,
+) -> u32 {
+    if last >= end {
+        return end;
+    }
+    for (pi, _) in sheet.styles.iter_pages_in(last / 256, end / 256) {
+        if sheet.styles.page_col(pi, col).is_some() {
+            last = end.min(pi * 256 + 255);
+        }
+    }
+    if last < end {
+        if let Some(span) = sheet.row_styles.spans_in_range(last + 1, end).last() {
+            last = last.max(span.end.min(end));
+        }
+        for block in &sheet.cf.blocks {
+            if cf_block_can_color(&sheet.cf, block) {
+                for &(r1, c1, r2, c2) in &block.ranges {
+                    if c1 <= col && col <= c2 && r1 <= end && r2 > first {
+                        last = last.max(r2.min(end));
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
 #[inline]
 fn page_span_mask(lo: usize, hi: usize) -> [u64; 4] {
     let mut mask = [0u64; 4];
@@ -4651,7 +4707,12 @@ impl Filter {
         if r1 >= r2_raw {
             return crate::layout::HiddenIndices::default();
         }
-        let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+        let mut r2 = effective_filter_last_row(sheet, r1, r2_raw);
+        for &col in self.color_filters.keys().chain(self.multi_color_filters.keys()) {
+            if (c1..=c2).contains(&col) {
+                r2 = color_filter_last_row(sheet, r1, r2_raw, col, r2);
+            }
+        }
         if r1 >= r2 {
             return crate::layout::HiddenIndices::default();
         }
@@ -7678,7 +7739,7 @@ fn collect_column_dates_and_colors_with_hidden_in(
     workbook: Option<(&crate::Workbook, usize)>,
 ) -> ColumnFilterMeta {
     let (r1, _, r2_raw, _) = range;
-    let r2 = effective_filter_last_row(sheet, r1, r2_raw);
+    let r2 = color_filter_last_row(sheet, r1, r2_raw, col, effective_filter_last_row(sheet, r1, r2_raw));
     let mut meta = ColumnFilterMeta::default();
     if r1 >= r2 {
         return meta;
@@ -8141,7 +8202,7 @@ fn parse_fast_f64(s: &str) -> Option<f64> {
         let v = acc as f64;
         return Some(if neg { -v } else { v });
     }
-    s.parse::<f64>().ok()
+    s.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 /// 某列在筛选区域里的去重值（按显示文本，排序后返回）

@@ -341,13 +341,7 @@ impl TimePeriod {
             TimePeriod::Tomorrow => d == today_serial + 1,
             TimePeriod::Last7Days => d >= today_serial - 6 && d <= today_serial,
             TimePeriod::ThisWeek | TimePeriod::LastWeek | TimePeriod::NextWeek => {
-                // D1900: 2023-01-01 (Sunday) = 44927 => (44927 - 1) % 7 = 0 -> Sun=0..Sat=6.
-                // D1904: 1904-01-01 (Friday) = 0, 2023-01-01 (Sunday) = 43465 => (43465 + 5) % 7 = 0.
-                let dow = if sys.is_1904() {
-                    (today_serial + 5).rem_euclid(7)
-                } else {
-                    (today_serial - 1).rem_euclid(7)
-                };
+                let dow = crate::formula::functions::sunday_weekday(sys, today_serial);
                 let week_start = today_serial - dow;
                 let (lo, hi) = match self {
                     TimePeriod::ThisWeek => (week_start, week_start + 6),

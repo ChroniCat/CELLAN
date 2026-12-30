@@ -22,3 +22,5 @@ fn sample(name: &str, path: &std::path::Path) {
         .unwrap();
     }
 }
+
+mod semantics;

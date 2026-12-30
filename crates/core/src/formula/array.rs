@@ -331,6 +331,7 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                 Empty,
                 Num(u64),
                 Text(Cow<'a, str>),
+                Unpaired(Vec<u16>),
                 Bool(bool),
                 Err(ErrKind),
                 Func,
@@ -345,6 +346,10 @@ pub fn call_array(name: &str, args: &[Arg]) -> Option<FValue> {
                         UniqueAtom::Num(c.to_bits())
                     }
                     FValue::Text(s) => {
+                        if s.unpaired_units().is_some() {
+                            let folded = super::casing::lower(s);
+                            return UniqueAtom::Unpaired(folded.utf16().into_owned());
+                        }
                         let raw = s.as_ref();
                         if raw.bytes().all(|b| !b.is_ascii_uppercase() && b < 0x80) {
                             UniqueAtom::Text(Cow::Borrowed(raw))

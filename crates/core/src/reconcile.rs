@@ -259,14 +259,17 @@ fn compare(left: &Value, right: &Value, tolerance: f64, dated: impl FnOnce() -> 
         };
         return if same { Verdict::Same } else { Verdict::Differ(None) };
     };
+    if a == b {
+        return Verdict::Same;
+    }
+    if dated() {
+        return Verdict::Differ(None);
+    }
     let gap = a - b;
     // 公式算出来的 0.1+0.2 与 0.3 差在第十七位，不算不一致。
     let noise = (a.abs().max(b.abs()) * 1e-12).min(1e-6);
     if gap.abs() <= noise {
         return Verdict::Same;
-    }
-    if dated() {
-        return Verdict::Differ(None);
     }
     if tolerance > 0.0 && gap.abs() <= tolerance + noise {
         return Verdict::Tolerated;

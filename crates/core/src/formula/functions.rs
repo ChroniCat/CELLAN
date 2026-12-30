@@ -372,6 +372,15 @@ fn clock_now() -> (i64, i32) {
     (secs, local_offset_seconds() as i32)
 }
 
+/// Use the same local offset as NOW and TODAY when opening a script session.
+pub fn local_clock_offset_seconds() -> i32 {
+    clock_now().1
+}
+
+pub(crate) fn sunday_weekday(sys: DateSystem, serial: i64) -> i64 {
+    // 1904-01-01 is Friday. In the 1900 system Sunday has remainder one.
+    (serial + if sys.is_1904() { 5 } else { -1 }).rem_euclid(7)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct EvalCtx {

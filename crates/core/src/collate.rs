@@ -604,26 +604,15 @@ pub fn stroke_rank(ch: char) -> Option<u16> {
         .map(|i| stroke_index()[i].1)
 }
 
-/// 中文按笔画序比较（与 Excel 的 xlStroke 同表）。
-/// 表外字符无法定位名次，整串退回拼音序，保证全序且可复现。
+/// Compare each string on one fixed key. Pinyin fallback based on the other
+/// operand can make three mixed strings compare in a cycle.
+pub(crate) fn stroke_key(ch: char) -> u32 {
+    stroke_rank(ch).map_or(ch as u32, |rank| 0x110000 + u32::from(rank))
+}
+
+/// 中文按笔画序比较，表外字符先按码点排序。
 pub fn cmp_stroke(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    for (x, y) in a.chars().zip(b.chars()) {
-        match (stroke_rank(x), stroke_rank(y)) {
-            (Some(rx), Some(ry)) => {
-                if rx != ry {
-                    return rx.cmp(&ry);
-                }
-            }
-            _ => return cmp_pinyin(a, b),
-        }
-    }
-    let la = a.chars().count();
-    let lb = b.chars().count();
-    if la != lb {
-        return la.cmp(&lb);
-    }
-    Ordering::Equal
+    a.chars().map(stroke_key).cmp(b.chars().map(stroke_key))
 }
 
 #[cfg(test)]

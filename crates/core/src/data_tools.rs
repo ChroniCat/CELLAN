@@ -87,7 +87,7 @@ impl CompactKey {
                 .unwrap_or(Ordering::Equal),
             (Self::KIND_NUM, _) => Ordering::Less,
             (_, Self::KIND_NUM) => Ordering::Greater,
-            (Self::KIND_BOOL, Self::KIND_BOOL) => (self.payload >> 32).cmp(&(other.payload >> 32)),
+            // Logical values share the same display ranks and custom order as text.
             _ => self
                 .custom
                 .cmp(&other.custom)
@@ -385,41 +385,17 @@ fn build_compact_keys_for_rows(
                 }
             }
             SortMode::Stroke => {
-                let (key_arena, key_spans) =
-                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
-                let strokes: Vec<Box<[Option<u16>]>> = norm_spans
+                let strokes: Vec<Box<[u32]>> = norm_spans
                     .iter()
                     .map(|&(off, blen)| {
                         let s = std::str::from_utf8(
                             &norm_arena[off as usize..(off + blen) as usize],
                         )
                         .unwrap_or("");
-                        s.chars().map(crate::collate::stroke_rank).collect()
+                        s.chars().map(crate::collate::stroke_key).collect()
                     })
                     .collect();
-                let ka = key_arena.as_slice();
-                let ks = key_spans.as_slice();
-                let sref = strokes.as_slice();
-                let cmp_stroke_uid = |a: usize, b: usize| -> Ordering {
-                    for (x, y) in sref[a].iter().zip(sref[b].iter()) {
-                        match (x, y) {
-                            (Some(rx), Some(ry)) if rx != ry => return rx.cmp(ry),
-                            (Some(_), Some(_)) => {}
-                            _ => {
-                                let (oa, la) = ks[a];
-                                let (ob, lb) = ks[b];
-                                return ka[oa as usize..(oa + la) as usize]
-                                    .cmp(&ka[ob as usize..(ob + lb) as usize]);
-                            }
-                        }
-                    }
-                    sref[a].len().cmp(&sref[b].len()).then_with(|| {
-                        let (oa, la) = ks[a];
-                        let (ob, lb) = ks[b];
-                        ka[oa as usize..(oa + la) as usize]
-                            .cmp(&ka[ob as usize..(ob + lb) as usize])
-                    })
-                };
+                let cmp_stroke_uid = |a: usize, b: usize| strokes[a].cmp(&strokes[b]);
                 let mut uids: Vec<u32> = (0..n_uniques as u32).collect();
                 parallel_stable_sort(&mut uids, &|&a, &b| cmp_stroke_uid(a as usize, b as usize));
                 let mut rank = 0u32;
@@ -2959,41 +2935,17 @@ fn build_compact_keys_for_cols(
                 }
             }
             SortMode::Stroke => {
-                let (key_arena, key_spans) =
-                    crate::collate::build_sort_key_arena_from_spans(&norm_arena, &norm_spans);
-                let strokes: Vec<Box<[Option<u16>]>> = norm_spans
+                let strokes: Vec<Box<[u32]>> = norm_spans
                     .iter()
                     .map(|&(off, blen)| {
                         let s = std::str::from_utf8(
                             &norm_arena[off as usize..(off + blen) as usize],
                         )
                         .unwrap_or("");
-                        s.chars().map(crate::collate::stroke_rank).collect()
+                        s.chars().map(crate::collate::stroke_key).collect()
                     })
                     .collect();
-                let ka = key_arena.as_slice();
-                let ks = key_spans.as_slice();
-                let sref = strokes.as_slice();
-                let cmp_stroke_uid = |a: usize, b: usize| -> Ordering {
-                    for (x, y) in sref[a].iter().zip(sref[b].iter()) {
-                        match (x, y) {
-                            (Some(rx), Some(ry)) if rx != ry => return rx.cmp(ry),
-                            (Some(_), Some(_)) => {}
-                            _ => {
-                                let (oa, la) = ks[a];
-                                let (ob, lb) = ks[b];
-                                return ka[oa as usize..(oa + la) as usize]
-                                    .cmp(&ka[ob as usize..(ob + lb) as usize]);
-                            }
-                        }
-                    }
-                    sref[a].len().cmp(&sref[b].len()).then_with(|| {
-                        let (oa, la) = ks[a];
-                        let (ob, lb) = ks[b];
-                        ka[oa as usize..(oa + la) as usize]
-                            .cmp(&ka[ob as usize..(ob + lb) as usize])
-                    })
-                };
+                let cmp_stroke_uid = |a: usize, b: usize| strokes[a].cmp(&strokes[b]);
                 let mut uids: Vec<u32> = (0..n_uniques as u32).collect();
                 parallel_stable_sort(&mut uids, &|&a, &b| cmp_stroke_uid(a as usize, b as usize));
                 let mut rank = 0u32;

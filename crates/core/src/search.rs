@@ -2129,19 +2129,16 @@ pub fn position(hits: &[Hit], hit: Hit, order: SearchOrder) -> Option<usize> {
 /// 小写文本 + 每个小写字节位置对应的原串字节位置。
 /// Unicode 小写化会改变字节长度（`İ` → `i` + 组合点），直接拿小写索引切原串会 panic。
 fn lower_with_map(s: &str) -> (String, Vec<usize>) {
-    let mut lower = String::with_capacity(s.len());
-    let mut map: Vec<usize> = Vec::with_capacity(s.len() + 1);
-    for (idx, ch) in s.char_indices() {
-        map.resize(lower.len(), idx);
-        let prev_len = lower.len();
-        for lc in ch.to_lowercase() {
-            lower.push(lc);
-        }
-        let added = lower.len() - prev_len;
-        map.resize(map.len() + added, idx);
-    }
-    map.resize(lower.len() + 1, s.len());
+    let mut lower = String::new();
+    let mut map = Vec::new();
+    lower_with_map_into(s, &mut lower, &mut map);
     (lower, map)
+}
+
+// The last matched byte can be in the middle of one expanded source character.
+fn source_span(text: &str, map: &[usize], start: usize, end: usize) -> (usize, usize) {
+    let last = map[end - 1];
+    (map[start], last + text[last..].chars().next().unwrap().len_utf8())
 }
 
 #[inline]
@@ -2203,9 +2200,7 @@ pub fn replace_in_text(text: &str, needle: &str, with: &str, match_case: bool) -
     while let Some(found) = hay[pos..].find(&pat) {
         let at = pos + found;
         let end = at + pat.len();
-        let (Some(&start_orig), Some(&end_orig)) = (map.get(at), map.get(end)) else {
-            break;
-        };
+        let (start_orig, end_orig) = source_span(text, &map, at, end);
         if start_orig < copied || end_orig < start_orig || end_orig > text.len() {
             break;
         }
@@ -2318,14 +2313,17 @@ fn lower_with_map_into(s: &str, lower: &mut String, map: &mut Vec<usize>) {
     map.clear();
     lower.reserve(s.len());
     map.reserve(s.len() + 1);
+    // Whole-string lowercasing includes contextual final sigma, like search.
+    if s.contains('Σ') {
+        lower.push_str(&s.to_lowercase());
+    } else {
+        lower.extend(s.chars().flat_map(char::to_lowercase));
+    }
+    let mut folded = lower.chars();
     for (idx, ch) in s.char_indices() {
-        map.resize(lower.len(), idx);
-        let prev_len = lower.len();
-        for lc in ch.to_lowercase() {
-            lower.push(lc);
+        for lc in folded.by_ref().take(ch.to_lowercase().count()) {
+            map.resize(map.len() + lc.len_utf8(), idx);
         }
-        let added = lower.len() - prev_len;
-        map.resize(map.len() + added, idx);
     }
     map.resize(lower.len() + 1, s.len());
 }
@@ -2647,9 +2645,7 @@ impl CompiledReplace {
                 while let Some(found) = next_rel {
                     let at = pos + found;
                     let end = at + needle_lower.len();
-                    let (Some(&start_orig), Some(&end_orig)) = (map.get(at), map.get(end)) else {
-                        break;
-                    };
+                    let (start_orig, end_orig) = source_span(text, &map, at, end);
                     if start_orig < copied || end_orig < start_orig || end_orig > text.len() {
                         break;
                     }

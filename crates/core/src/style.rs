@@ -1573,8 +1573,8 @@ struct SectionCond {
 impl SectionCond {
     fn matches(self, n: f64) -> bool {
         match self.op {
-            CondOp::Eq => (n - self.val).abs() <= f64::EPSILON,
-            CondOp::Ne => (n - self.val).abs() > f64::EPSILON,
+            CondOp::Eq => n == self.val,
+            CondOp::Ne => n != self.val,
             CondOp::Lt => n < self.val,
             CondOp::Le => n <= self.val,
             CondOp::Gt => n > self.val,
