@@ -128,6 +128,8 @@ struct CfMgrUiState {
     scope: CfMgrScope,
     search: String,
     selected: Option<(usize, usize)>,
+    /// The host can move the selection between frames. Reveal its filtered row once.
+    reveal_pending: bool,
     checked: Option<(u64, u64, u64)>,
     /// Keyed by group `primary = (block_idx, rule_idx)` -> `(original members, draft_sqref)`
     range_drafts: BTreeMap<(usize, usize), (std::sync::Arc<CfDraftSource>, String)>,
@@ -143,6 +145,7 @@ impl Default for CfMgrUiState {
             scope: CfMgrScope::CurrentSheet,
             search: String::new(),
             selected: None,
+            reveal_pending: false,
             range_drafts: BTreeMap::new(),
             checked: None,
             editing_range_for: None,
@@ -165,6 +168,7 @@ pub(crate) fn set_cf_manager_selected(
     ctx.data_mut(|d| {
         let st = d.get_temp_mut_or_default::<CfMgrUiState>(id);
         st.selected = selected;
+        st.reveal_pending = selected.is_some();
         st.range_drafts.clear();
         st.editing_range_for = None;
         st.focus_range_edit = None;
@@ -179,6 +183,7 @@ pub(crate) fn cf_ranges_applied(
     ctx.data_mut(|d| {
         let st = d.get_temp_mut_or_default::<CfMgrUiState>(cf_mgr_ui_state_id(sheet));
         st.selected = selected;
+        st.reveal_pending = selected.is_some();
         for primary in edits.iter().filter_map(|e| e.members.first()) {
             st.range_drafts.remove(primary);
         }
@@ -2716,9 +2721,10 @@ pub(crate) fn show_cf_manager(
             .iter()
             .position(|&gi| all_groups[gi].primary == sel)
     });
-    // When filtering removes the selection, reveal its replacement once.
-    // Do not force a position when the user only scrolls the list.
-    let mut reveal_rule = sel_vis_pos.filter(|_| previous_selection != ui_st.selected);
+    // Host commands and filters may both move the selected rule. Keep manual
+    // scrolling independent once the requested row has actually been drawn.
+    let mut reveal_rule =
+        sel_vis_pos.filter(|_| ui_st.reveal_pending || previous_selection != ui_st.selected);
     let sel_group = sel_vis_pos.map(|p| &all_groups[visible_groups[p]]);
     let can_move_up = sel_vis_pos.is_some_and(|p| p > 0);
     let can_move_down = sel_vis_pos.is_some_and(|p| p + 1 < visible_groups.len());
@@ -3272,6 +3278,7 @@ pub(crate) fn show_cf_manager(
                         let height = ui.available_height().min(scroll_max_h).max(default_row_h);
                         let next = y.min(prefix_y[i]).max(prefix_y[i + 1] - height).max(0.0);
                         area = area.vertical_scroll_offset(next);
+                        ui_st.reveal_pending = false;
                     }
                     area.show_viewport(ui, |ui, viewport| {
                             ui.visuals_mut().widgets = base_widgets;
@@ -5882,3 +5889,6 @@ mod m5p2a_l;
 
 #[cfg(test)]
 mod m5p2c_n1166;
+
+#[cfg(test)]
+mod m5p2c_n1166_move;
