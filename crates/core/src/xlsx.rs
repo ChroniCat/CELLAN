@@ -41,6 +41,9 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
         .map(|sizes| (sizes.name.as_str(), sizes)).collect();
     for sheet in &mut wb.sheets {
         let Some(sz) = by_name.get(sheet.name.as_str()) else { continue };
+        if let Some(width) = sz.default_col_width {
+            sheet.cols.set_default(width);
+        }
         for (a, b, w) in sz.cols.iter() {
             if b.saturating_sub(*a) < 1024 {
                 sheet.cols.set_many((*a..=*b).map(|c| (c, *w)));
@@ -60,7 +63,9 @@ fn apply_xls_meta_stream(stream: &[u8], wb: &mut Workbook) {
             );
         }
         sheet.hidden_cols = crate::layout::HiddenIndices::from_intervals(sz.hidden_cols.iter().copied());
-        sheet.hidden_rows_user = crate::layout::HiddenIndices::from_intervals(sz.hidden_rows.iter().map(|&r| (r, r)));
+        sheet.hidden_rows_user = crate::xls_layout::hidden_rows(
+            sz.rows_hidden_by_default, &sz.visible_rows, &sz.hidden_rows,
+        );
         sheet.row_levels.extend(sz.row_levels.iter().copied());
         for &(first, last, level) in &sz.col_levels {
             sheet.col_levels.extend((first..=last).map(|col| (col, level)));
@@ -1033,6 +1038,9 @@ fn load_document_contents_inner(
                 "打开期间来源已变化，请重新打开"
             );
             wb.biff8_unmodeled_objects = collect_biff8_unmodeled_objects(&wb, &diag);
+            if pf.has_saved_views {
+                wb.biff8_unmodeled_objects.push("自定义视图".to_owned());
+            }
             let needs_biff8_source = opaque
                 || wb.has_vba
                 || diag.has_fatal()
@@ -9152,24 +9160,22 @@ pub fn has_biff8_only_vba(wb: &Workbook) -> bool {
         .office_source
         .as_ref()
         .and_then(|s| s.normalized_path())
-        .is_some_and(|p| crate::vba::read_vba(p).is_some())
+        .is_some_and(|p| crate::vba::ooxml_vba(p).is_some())
     {
         return false;
     }
     if wb.biff8_source.is_some() {
         return true;
     }
-    let candidate = wb
-        .decrypted
-        .clone()
-        .filter(|p| p.is_file())
-        .or_else(|| wb.path.clone().filter(|p| p.is_file()))
-        .or_else(|| wb.base_package.as_ref().and_then(|b| b.ready_path()).filter(|p| p.is_file()));
-    match candidate.as_deref() {
-        Some(p) => crate::vba::read_vba(p).is_none()
-            && crate::crypto::has_magic(p, &[0xD0, 0xCF, 0x11, 0xE0]),
-        None => false,
+    if wb.decrypted.as_deref().is_some_and(|p| p.is_file()) {
+        return wb.decrypted.as_deref().is_some_and(crate::vba::binary_project);
     }
+    if let Some(base) = wb.base_package.as_ref().and_then(|b| b.ready_path())
+        && base.is_file() && crate::vba::ooxml_vba(&base).is_some()
+    {
+        return false;
+    }
+    wb.path.as_deref().is_some_and(crate::vba::binary_project)
 }
 
 /// True when saving `wb` to `target` will run lossless BIFF8 CFB container patching,
@@ -9778,7 +9784,7 @@ fn save_plain_at(
     // 基准文件必须用「打开时的原文件」，不能用另存的目标路径：
     // 否则另存出来的文件会丢掉合并单元格、样式、数据验证、图片等未重建的部件。
     let original_base = base_override.unwrap_or(path).to_path_buf();
-    if has_biff8_only_vba(wb) || (wb.has_vba && crate::crypto::has_magic(&original_base, &[0xD0, 0xCF, 0x11, 0xE0])) {
+    if has_biff8_only_vba(wb) || (wb.has_vba && crate::vba::binary_project(&original_base)) {
         anyhow::bail!("无法将旧版 .xls 的二进制 VBA 宏工程直接转换为 .xlsm/.xlsx；请直接保存或另存为 .xls 副本以完整保留宏（如需转为 .xlsm 请在 Excel 中另存）");
     }
     let recovered = wb.package_revision.sheet_origins.recover(&original_base, wb)?;
@@ -9866,7 +9872,7 @@ fn save_plain_at(
         (false, false, false, false)
     };
     let vba = if wb.has_vba || base_has_vba {
-        crate::vba::read_vba(&base)
+        crate::vba::ooxml_vba(&base)
     } else {
         None
     };
@@ -10490,7 +10496,10 @@ fn save_plain_at(
             if !(fresh_base || sh.source_part.is_none() || sh.tables_dirty || sh.filter_dirty) {
                 continue;
             }
-            let default_arrows = sh.source_part.is_none()
+            // BIFF8 没有 OOXML 部件路径，已读到的表格级开关不能按新表默认开启。
+            let imported_binary = sh.biff8_origin.is_some()
+                || wb.path.as_deref().and_then(Path::extension).is_some_and(|e| e.eq_ignore_ascii_case("xls"));
+            let default_arrows = sh.source_part.is_none() && !imported_binary
                 && !flags.get(si).map_or(sh.filter_dirty, |original| original.filter_dirty);
             for table in &sh.tables {
                 let mut xml = String::new();

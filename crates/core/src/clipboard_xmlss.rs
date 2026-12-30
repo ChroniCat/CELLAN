@@ -42,6 +42,7 @@ pub struct Style {
     pub border: Option<[u8; 3]>,
     /// 四边独立边框颜色：[Top, Bottom, Left, Right]
     pub borders: [Option<[u8; 3]>; 4],
+    pub border_styles: [u8; 4],
     pub num_format: String,
     /// 0 常规 1 左 2 中 3 右
     pub halign: u8,
@@ -49,6 +50,26 @@ pub struct Style {
     pub valign: u8,
     pub wrap: bool,
 }
+
+/// 与写出端共用线型表。单一粗细的线型（例如双线）不依赖 Weight。
+pub(crate) fn xmlss_border_code(name: Option<&str>, weight: Option<u8>) -> u8 {
+    let line = name.filter(|s| !s.is_empty()).unwrap_or("Continuous");
+    let weight = weight.unwrap_or(1).min(3);
+    let mut matched = None;
+    for code in 0..=13 {
+        let (label, w) = xmlss_border_style(code);
+        if line.eq_ignore_ascii_case(label) {
+            if w == weight {
+                return code;
+            }
+            if matched.is_none() || w <= weight {
+                matched = Some(code);
+            }
+        }
+    }
+    matched.unwrap_or(1)
+}
+
 
 /// SpreadsheetML 2003 spells out both the weight and the accounting variant.
 pub fn underline_attribute(style: &crate::style::CellStyle) -> &'static str {
@@ -1020,6 +1041,7 @@ struct StylePatch {
     fill: Option<Option<[u8; 3]>>,
     border_fallback: Option<Option<[u8; 3]>>,
     borders: [Option<Option<[u8; 3]>>; 4],
+    border_styles: [u8; 4],
     num_format: Option<String>,
     halign: Option<u8>,
     valign: Option<u8>,
@@ -1061,6 +1083,7 @@ impl StylePatch {
         for i in 0..4 {
             if let Some(side) = self.borders[i] {
                 st.borders[i] = side;
+                st.border_styles[i] = if side.is_some() { self.border_styles[i] } else { 0 };
             }
         }
         if let Some(fb) = self.border_fallback {
@@ -1243,13 +1266,16 @@ fn apply_style_patch_tag(
             let has_line = line_style.as_deref().is_some_and(|ls| !ls.is_empty())
                 || attr_cow(e, b"Weight").is_some();
             if let Some(rgb) = color.or_else(|| has_line.then_some([0, 0, 0])) {
+                let weight = attr_cow(e, b"Weight").and_then(|w| w.trim().parse::<u8>().ok());
+                let code = xmlss_border_code(line_style.as_deref(), weight);
                 match pos.as_deref() {
-                    Some("Top") => patch.borders[0] = Some(Some(rgb)),
-                    Some("Bottom") => patch.borders[1] = Some(Some(rgb)),
-                    Some("Left") => patch.borders[2] = Some(Some(rgb)),
-                    Some("Right") => patch.borders[3] = Some(Some(rgb)),
+                    Some(name) => {
+                        if let Some(i) = ["Top", "Bottom", "Left", "Right"].iter().position(|p| *p == name) {
+                            patch.borders[i] = Some(Some(rgb));
+                            patch.border_styles[i] = code;
+                        }
+                    }
                     None => patch.border_fallback = Some(Some(rgb)),
-                    Some(_) => {}
                 }
             }
         }
@@ -2890,7 +2916,7 @@ pub fn apply_borrowed_sparse_to_sheet<'a>(
             // st.borders = [Top, Bottom, Left, Right] -> cs.border = [Left, Right, Top, Bottom]
             for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
                 if let Some(bc) = st.borders[src_i] {
-                    cs.border[dst_i].style = 1;
+                    cs.border[dst_i].style = st.border_styles[src_i].max(1);
                     cs.border[dst_i].color = bc;
                 }
             }
@@ -3510,6 +3536,12 @@ fn push_row_a1(out: &mut String, row1: u32, abs: bool) {
 }
 
 pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
+    convert_r1c1(f, row0, col0, true)
+}
+
+// ERP HTML and SpreadsheetML can mix R1C1 and A1. Interpret a bare C1 or
+// R1 as an A1 cell there, but an explicit bracketed offset identifies an axis.
+pub(crate) fn convert_r1c1(f: &str, row0: u32, col0: u32, bare_axes: bool) -> String {
     let bytes = f.as_bytes();
     let [r_is_param, c_is_param] = rc_parameter_names(f);
     let mut out = String::with_capacity(f.len() + 8);
@@ -3590,6 +3622,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             {
                 let (rend2, rpart2) = parse_offset_bytes(bytes, rend1 + 2);
                 if !matches!(bytes.get(rend2), Some(b'C' | b'c'))
+                    && (bare_axes || bytes[i..rend2].contains(&b'['))
                     && ref_end_boundary_ok(f, bytes, rend2)
                 {
                     match (
@@ -3610,6 +3643,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             }
             // Standalone whole-row reference `R1`, `R[-1]`, `R`.
             if !matches!(bytes.get(rend1), Some(b'C' | b'c' | b':'))
+                && (bare_axes || bytes.get(i + 1) == Some(&b'['))
                 && !(r_is_param && rend1 == i + 1)
                 && ref_end_boundary_ok(f, bytes, rend1)
             {
@@ -3633,7 +3667,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
                 && matches!(bytes.get(cend1 + 1), Some(b'C' | b'c'))
             {
                 let (cend2, cpart2) = parse_offset_bytes(bytes, cend1 + 2);
-                if ref_end_boundary_ok(f, bytes, cend2) {
+                if (bare_axes || bytes[i..cend2].contains(&b'[')) && ref_end_boundary_ok(f, bytes, cend2) {
                     match (
                         resolve_r1c1_col(&cpart1, col0),
                         resolve_r1c1_col(&cpart2, col0),
@@ -3652,6 +3686,7 @@ pub fn r1c1_to_a1(f: &str, row0: u32, col0: u32) -> String {
             }
             // Standalone whole-column reference `C1`, `C[-1]`, `C`.
             if bytes.get(cend1) != Some(&b':')
+                && (bare_axes || bytes.get(i + 1) == Some(&b'['))
                 && !(c_is_param && cend1 == i + 1)
                 && ref_end_boundary_ok(f, bytes, cend1)
             {

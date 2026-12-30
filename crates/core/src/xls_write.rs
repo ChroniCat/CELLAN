@@ -145,6 +145,7 @@ fn tpl_counts() -> (u16, u16) {
     (fonts, xfs)
 }
 
+#[derive(Clone)]
 struct Palette {
     colors: [[u8; 3]; 64],
     used: [bool; 64],
@@ -1849,10 +1850,16 @@ fn sheet_stream_with_xf(
     }
     rmax = rmax.min(u16::MAX as u32);
     cmax = cmax.min(u8::MAX as u32);
-    if (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
+    if (sheet.cols.default_size() - crate::layout::DEFAULT_COL_W).abs() > 0.5 {
+        let chars = ((sheet.cols.default_size() - 5.0) / 8.0).max(0.0);
+        let width = (chars * 256.0).round().clamp(1., 65535.) as u16;
+        rec(&mut out, crate::xls_layout::STANDARDWIDTH, &width.to_le_bytes());
+    }
+    let default_hidden = sheet.hidden_rows_user.len() > 32_768;
+    if default_hidden || (sheet.rows.default_size() - crate::layout::DEFAULT_ROW_H).abs() > 0.5 {
         let def_twips = (sheet.rows.default_size() * 15.0).round().clamp(20.0, 8190.0) as u16;
         let mut drh = [0u8; 4];
-        drh[0..2].copy_from_slice(&1u16.to_le_bytes()); // fUnsynced = 1 (explicit default height)
+        drh[0] = 1 | (u8::from(default_hidden) << 1); // fUnsynced, fDyZero
         drh[2..4].copy_from_slice(&def_twips.to_le_bytes());
         rec(&mut out, crate::xls_layout::DEFAULTROWHEIGHT, &drh);
     }
@@ -1893,7 +1900,19 @@ fn sheet_stream_with_xf(
 
     // 行高
     let mut heights: BTreeMap<_, _> = sheet.rows.custom_pairs().into_iter().collect();
-    for &row in sheet.hidden_rows_user.iter().chain(sheet.hidden_rows.iter())
+    // 默认隐藏时仅列举可见例外，避免生成整表 65536 条 ROW。
+    let visible;
+    let exceptions = if default_hidden {
+        let mut rows = crate::layout::HiddenIndices::from_intervals([(0, u16::MAX as u32)]);
+        for &(lo, hi) in sheet.hidden_rows_user.intervals() {
+            rows.remove_range(lo, hi);
+        }
+        visible = rows;
+        &visible
+    } else {
+        &sheet.hidden_rows_user
+    };
+    for &row in exceptions.iter().chain(sheet.hidden_rows.iter())
         .chain(sheet.row_styles.keys()).chain(sheet.row_levels.keys())
     {
         heights.entry(row).or_insert_with(|| sheet.rows.size(row));
@@ -2679,7 +2698,10 @@ fn feed_style_palette(pal: &mut Palette, styles: &crate::style::StyleTable, sid:
 fn check_style_and_palette_limits(wb: &Workbook) -> (bool, bool) {
     let (_, base_xfs) = tpl_counts();
     let maybe_over_xfs = usize::from(base_xfs) + wb.styles.len() > MAX_BIFF8_XFS;
-    let mut quick_pal = Palette::new();
+    // 条件格式在单元格样式之前占用同一调色板，按写出规则跳过不可编码的块。
+    let mut cf_palette = Palette::new();
+    crate::xls_cf::visit_palette(wb, &mut |rgb| cf_palette.index(rgb));
+    let mut quick_pal = cf_palette.clone();
     for sid in 0..wb.styles.len() {
         feed_style_palette(&mut quick_pal, &wb.styles, sid as u16);
     }
@@ -2710,6 +2732,7 @@ fn check_style_and_palette_limits(wb: &Workbook) -> (bool, bool) {
         });
     }
     let mut tables = Tables::new();
+    tables.palette = cf_palette;
     for sid in used_sids {
         tables.xf_for_id(&wb.styles, sid);
     }

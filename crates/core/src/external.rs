@@ -1030,22 +1030,49 @@ fn fast_parse_csv_integer(t: &str) -> Option<f64> {
 }
 
 /// 一个字段里认出的数字格式。日期另存原文：格式写不进去时日期只能保留原文。
+#[derive(Clone, Debug, PartialEq)]
+pub enum CsvStyle {
+    Number(String),
+    QuotePrefix,
+}
+
+impl CsvStyle {
+    /// 后台导入和提交时按同一份样式来源重建并核对编号。
+    pub fn derive(&self, styles: &mut StyleTable, base: u16) -> Result<u16, String> {
+        match self {
+            Self::Number(format) => styles.derive_format(base, format),
+            Self::QuotePrefix => {
+                let id = styles.intern_with_ext(
+                    styles.get(base).clone(), styles.theme_of(base), styles.pattern_of(base).cloned(), true,
+                );
+                if !styles.quote_of(id) || styles.get(base) != styles.get(id)
+                    || styles.theme_of(base) != styles.theme_of(id)
+                    || styles.pattern_of(base) != styles.pattern_of(id)
+                {
+                    return Err("单元格格式数量已达上限，未写入数据".into());
+                }
+                Ok(id)
+            }
+        }
+    }
+}
+
 struct FieldFormat {
-    format: String,
+    format: CsvStyle,
     date_text: String,
 }
 
 /// 导入时从文字里认出的数字格式（日期、百分比、金额）。相同格式只存一份。
 #[derive(Clone, Debug, Default)]
 pub struct CellFormats {
-    names: Vec<String>,
+    names: Vec<CsvStyle>,
     /// (行, 列, `names` 下标, 日期原文在 `dates` 里的结尾)
     cells: Vec<(u32, u32, u32, usize)>,
     dates: String,
 }
 
 impl CellFormats {
-    fn push(&mut self, r: u32, c: u32, format: &str, date_text: &str) {
+    fn push(&mut self, r: u32, c: u32, format: &CsvStyle, date_text: &str) {
         let id = self.names.iter().position(|n| n == format).unwrap_or_else(|| {
             self.names.push(format.to_owned());
             self.names.len() - 1
@@ -1084,7 +1111,7 @@ impl CellFormats {
         sheet: &mut Sheet,
         styles: &mut StyleTable,
         can_format: bool,
-    ) -> Result<Vec<(u16, String, u16)>, String> {
+    ) -> Result<Vec<(u16, CsvStyle, u16)>, String> {
         if !can_format {
             self.keep_date_texts(sheet, styles);
             return Ok(Vec::new());
@@ -1100,8 +1127,12 @@ impl CellFormats {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     let format = &self.names[name as usize];
                     let current = &palette.get(base).format;
-                    let id = if crate::input_parse::applies_external_format(current, format) {
-                        let id = palette.derive_format(base, format)?;
+                    let apply = match format {
+                        CsvStyle::Number(fmt) => crate::input_parse::applies_external_format(current, fmt),
+                        CsvStyle::QuotePrefix => !palette.quote_of(base),
+                    };
+                    let id = if apply {
+                        let id = format.derive(&mut palette, base)?;
                         derived.push((base, format.clone(), id));
                         Some(id)
                     } else {
@@ -1315,11 +1346,10 @@ fn parse_csv_slice_chunk<'a>(
                 formula: None,
             }
         } else {
-            let t = raw.trim();
-            if t.is_empty() {
+            if raw.is_empty() {
                 Cell::default()
             } else {
-                let (value, format) = parse_csv_field(t, date_system, &mut text_value);
+                let (value, format) = parse_csv_field(raw, date_system, &mut text_value);
                 if let Some(format) = format {
                     row_formats.push((ci as u32, format));
                 }
@@ -1459,28 +1489,8 @@ fn parse_csv_slice_chunk<'a>(
             field_end = i;
             continue;
         }
-        if b == b'\r' {
-            if !quoted_field && bytes.get(i + 1) != Some(&b'\n') {
-                if !had_escaped_quote {
-                    unescaped.clear();
-                    unescaped.push_str(&slice[field_start..i]);
-                    had_escaped_quote = true;
-                } else {
-                    unescaped.push_str(&slice[field_end..i]);
-                }
-                i += 1;
-                field_end = i;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\n' {
-            let end_unquoted = if i > field_start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
+        if matches!(b, b'\r' | b'\n') {
+            let end_unquoted = i;
             let raw = if quoted_field {
                 if had_escaped_quote {
                     unescaped.as_str()
@@ -1506,7 +1516,7 @@ fn parse_csv_slice_chunk<'a>(
             first_was_quoted = false;
             first_raw_ws_only = true;
             line += 1;
-            i += 1;
+            i += 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
             field_start = i;
             field_end = i;
             continue;
@@ -1517,11 +1527,7 @@ fn parse_csv_slice_chunk<'a>(
         return Err(format!("第 {line} 行：引号没有闭合"));
     }
     if field_start < bytes.len() || quoted_field || !row_cells.is_empty() {
-        let end_unquoted = if bytes.ends_with(b"\r") {
-            bytes.len() - 1
-        } else {
-            bytes.len()
-        };
+        let end_unquoted = bytes.len();
         let raw = if quoted_field {
             if had_escaped_quote {
                 unescaped.as_str()
@@ -1855,10 +1861,10 @@ fn visit_csv_records<E>(
                 || (text_cols.contains(&(ci as u32)) && !field.is_empty());
             let (value, format) = if as_text {
                 (Value::Text(field.into()), None)
-            } else if field.trim().is_empty() {
+            } else if field.is_empty() {
                 (Value::Empty, None)
             } else {
-                parse_csv_field(field.trim(), date_system, &mut |t| Value::Text(t.into()))
+                parse_csv_field(&field, date_system, &mut |t| Value::Text(t.into()))
             };
             write(r_abs, at.1 + ci as u32, Cell { value, formula: None }, format)?;
         }
@@ -1866,12 +1872,19 @@ fn visit_csv_records<E>(
     Ok((rows, cols, footprint))
 }
 
-/// 一个已去掉首尾空格的非空字段，按外来文字的公共规则转换。返回值和建议的数字格式。
+/// 一个保留原始空白的非空字段，按外来文字的公共规则转换。返回值和建议的数字格式。
 fn parse_csv_field(
-    t: &str,
+    raw: &str,
     date_system: Option<DateSystem>,
     text_value: &mut impl FnMut(&str) -> Value,
 ) -> (Value, Option<FieldFormat>) {
+    let t = raw.trim();
+    if t.starts_with('\'') && let Some(sys) = date_system {
+        let parsed = crate::input_parse::parse_external_text(raw, "", sys);
+        if parsed.quote_prefix {
+            return (parsed.value, Some(FieldFormat { format: CsvStyle::QuotePrefix, date_text: String::new() }));
+        }
+    }
     if let Some(n) = fast_parse_csv_integer(t) {
         return (Value::Number(n), None);
     }
@@ -1879,11 +1892,11 @@ fn parse_csv_field(
         Some(parsed) if parsed.auto_format.is_none() || date_system.is_some() => {
             let format = parsed.auto_format.map(|format| {
                 let is_date = crate::style::is_date_format(&format);
-                FieldFormat { date_text: if is_date { t.to_owned() } else { String::new() }, format }
+                FieldFormat { date_text: if is_date { raw.to_owned() } else { String::new() }, format: CsvStyle::Number(format) }
             });
             (parsed.value, format)
         }
-        _ => (text_value(t), None),
+        _ => (text_value(raw), None),
     }
 }
 

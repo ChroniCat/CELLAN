@@ -790,53 +790,13 @@ fn try_parse_markdown_table(text: &str) -> Option<VisionTable> {
     (!table.is_empty()).then_some(table)
 }
 
-fn parse_delimited_line(line: &str, delim: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    let _ = chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' && cur.trim().is_empty() {
-            cur.clear();
-            in_quotes = true;
-        } else if ch == delim {
-            out.push(cur.trim().to_owned());
-            cur.clear();
-        } else {
-            cur.push(ch);
-        }
-    }
-    out.push(cur.trim().to_owned());
-    out
-}
-
 fn try_parse_delimited_grid(text: &str) -> Option<VisionTable> {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-
     for delim in ['\t', ','] {
-        let parsed: Vec<Vec<String>> = lines
-            .iter()
-            .take(MAX_VISION_ROWS)
-            .map(|l| parse_delimited_line(l, delim))
-            .collect();
+        let Ok(mut parsed) = crate::csv::bounded_records(
+            text, delim, MAX_VISION_ROWS, MAX_VISION_COLS,
+            MAX_VISION_ROWS * MAX_VISION_COLS, || true,
+        ) else { continue };
+        parsed.retain(|row| row.len() > 1 || row.iter().any(|s| !s.trim().is_empty()));
         let multi_col_lines = parsed.iter().filter(|r| r.len() >= 2).count();
         // Require at least 2 multi-column lines (or 1 multi-column TSV line) so plain prose isn't misparsed.
         let acceptable = if delim == '\t' {

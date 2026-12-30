@@ -265,6 +265,15 @@ struct ParsedFeature11 {
     totals_fns: Vec<String>,
 }
 
+/// 仅提取候选开关，工作表读取完成后再绑定到验证通过的表格范围。
+pub(crate) fn arrow_range(body: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    if u32le(body, 35 + 28)? & TABLE_GRBIT_AUTOFILTER_HDR != TABLE_GRBIT_AUTOFILTER_HDR {
+        return None;
+    }
+    Some((u16le(body, 27)? as u32, u16le(body, 31)? as u32,
+        u16le(body, 29)? as u32, u16le(body, 33)? as u32))
+}
+
 fn parse_feature(expected_rt: u16, body: &[u8]) -> Option<ParsedFeature11> {
     if body.len() < 35 + TABLE_FIXED_DATA_LEN as usize {
         return None;
@@ -397,12 +406,17 @@ fn parse_feature(expected_rt: u16, body: &[u8]) -> Option<ParsedFeature11> {
             return None;
         }
 
-        // Trailing 6 bytes per column: cbFmtData (u32 == 0) + trailing u16 (`0x0000` in WPS, `0xFFFF` in Excel).
-        let cb_fmt_data = u32le(body, pos)?;
-        let dxf_tail = u16le(body, pos + 4)?;
-        pos += 6;
-        if cb_fmt_data != 0 || (dxf_tail != 0x0000 && dxf_tail != 0xFFFF) {
-            return None;
+        // Feat11FieldDataItem 的 AutoFilter 数据只在该列标志置位时存在。
+        // 旧文件在无标题行时也可能带空负载，不能把它读成下一列的 id。
+        if col_grbit & COL_GRBIT_AUTOFILTER != 0
+            || (crw_header == 0 && u32le(body, pos) == Some(0))
+        {
+            let size = u32le(body, pos)?;
+            let tail = u16le(body, pos + 4)?;
+            pos += 6;
+            if size != 0 || !matches!(tail, 0 | 0xFFFF) {
+                return None;
+            }
         }
 
         column_ids.push(id_field);
@@ -965,7 +979,12 @@ fn encode_feathdr11(id_list_next: u32) -> [u8; 29] {
     body
 }
 
+/// 标准带表头下拉的 Feature11 记录。
 fn encode_feature11_body(table: &Table, id_list: u32) -> Result<Vec<u8>> {
+    encode_table_feature(table, id_list, table.header_row)
+}
+
+fn encode_table_feature(table: &Table, id_list: u32, arrows: bool) -> Result<Vec<u8>> {
     let (r1, c1, r2, c2) = table.range;
     let r1 = r1 as u16;
     let r2 = r2 as u16;
@@ -975,7 +994,7 @@ fn encode_feature11_body(table: &Table, id_list: u32) -> Result<Vec<u8>> {
     let col_ids = table.stable_column_ids();
     let id_field_next = col_ids.iter().copied().max().unwrap_or(0).saturating_add(1);
     let mut grbit = TABLE_GRBIT_BASE_WRITE;
-    if table.header_row {
+    if arrows {
         grbit |= TABLE_GRBIT_AUTOFILTER_HDR;
     }
     if table.totals_row {
@@ -1019,7 +1038,7 @@ fn encode_feature11_body(table: &Table, id_list: u32) -> Result<Vec<u8>> {
     push_xl_unicode_string(&mut body, &id_list.to_string())?;
 
     // Column items (`Feat11FieldDataItem`)
-    let col_grbit = if table.header_row {
+    let col_grbit = if arrows {
         COL_GRBIT_AUTOFILTER
     } else {
         0
@@ -1045,8 +1064,10 @@ fn encode_feature11_body(table: &Table, id_list: u32) -> Result<Vec<u8>> {
         body.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // istnInsertRow
         push_xl_unicode_string(&mut body, "0")?; // strFieldName (matches Excel 16.0)
         push_xl_unicode_string(&mut body, caption)?; // strCaption
-        body.extend_from_slice(&0u32.to_le_bytes()); // cbFmtData
-        body.extend_from_slice(&0xFFFFu16.to_le_bytes()); // Excel 16.0 trailing sentinel
+        if col_grbit & COL_GRBIT_AUTOFILTER != 0 {
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        }
     }
 
     Ok(body)
@@ -1112,7 +1133,11 @@ fn encode_validated_tables(tables: &[&Table], next_table_id: &mut u32) -> Result
     push_record(&mut out, FEATHDR11, &hdr);
 
     for (table, id_list) in tables.iter().zip(assigned_ids) {
-        let feat_body = encode_feature11_body(table, id_list)?;
+        let feat_body = if table.filter.is_some() {
+            encode_feature11_body(table, id_list)?
+        } else {
+            encode_table_feature(table, id_list, false)?
+        };
         push_frt_record_continued(&mut out, FEATURE11, CONTINUEFRT11, &feat_body);
 
         let block_body = encode_list12_block_level(id_list);

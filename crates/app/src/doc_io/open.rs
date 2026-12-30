@@ -335,9 +335,14 @@ fn delimited_extension(path: &Path) -> bool {
 pub(super) fn has_workbook_signature(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut pair = [0; 2];
-    file.read_exact(&mut pair).is_ok() && (pair == *b"PK"
-        || (pair == [0xD0, 0xCF] && file.read_exact(&mut pair).is_ok() && pair == [0x11, 0xE0]))
+    let mut head = [0; 8];
+    if file.read_exact(&mut head[..4]).is_err() {
+        return false;
+    }
+    matches!(&head[..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
+        || (head[..4] == [0xD0, 0xCF, 0x11, 0xE0]
+            && file.read_exact(&mut head[4..]).is_ok()
+            && head[4..] == [0xA1, 0xB1, 0x1A, 0xE1])
 }
 
 /// Documents and running writes that a text file could be another name for.

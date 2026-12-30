@@ -5068,12 +5068,13 @@ fn stage_with_columns(
             edits.push((r, vec![0; 4]));
         }
         let results = crate::biff8_results::plan(&data, &layout, wb)?;
-        if results.changes_length() && ensure_can_relocate().is_ok() {
+        if results.changes_length() {
+            ensure_can_relocate().context("更新公式文本缓存需要移动原包记录，当前工作簿无法安全写入")?;
             let mut expected = data;
             for (range, bytes) in edits {
                 expected[range].copy_from_slice(&bytes);
             }
-            let expected = crate::biff8_results::apply(expected, &layout, results);
+            let expected = crate::biff8_results::apply(expected, &layout, results)?;
             let committed = commit_cfb_workbook_stream(
                 staged,
                 part,

@@ -286,6 +286,10 @@ fn verify_staged_patches(
         meta.sheets.len() == wb.sheets.len(),
         "重读 XLSB 工作表数量校验失败"
     );
+    ensure!(
+        meta.precision_as_displayed == wb.precision_as_displayed,
+        "重读 XLSB 显示精度配置校验失败"
+    );
     if changed_input {
         let mut calc_reset_ok = false;
         format::records(staged_zip.by_name("xl/workbook.bin")?, |id, b| {
@@ -463,6 +467,7 @@ pub(crate) fn stage_with_meta(
                 r.len() == 26 && word(&book, r.start + 4) == 1,
                 "手动或未知计算模式"
             );
+            ensure!(calc.is_none(), "重复的工作簿计算配置");
             calc = Some(r);
         }
     }
@@ -580,7 +585,7 @@ pub(crate) fn stage_with_meta(
         }
     }
 
-    let mut changed_input = false;
+    let mut changed_input = baseline.precision_as_displayed != wb.precision_as_displayed;
     let mut patched_for_verify: Vec<(usize, String, HashMap<(u32, u32), crate::Cell>)> =
         Vec::with_capacity(per_sheet_changes.len());
     for (sheet_idx, part, mut changes) in per_sheet_changes {
@@ -644,6 +649,12 @@ pub(crate) fn stage_with_meta(
         let calc = calc.context("缺少工作簿计算配置")?;
         // Zero is the oldest recalc engine ID. Excel rebuilds dependent caches on open.
         book[calc.start..calc.start + 4].fill(0);
+        // BrtCalcProp.fFullPrec 与“以显示精度为准”相反。
+        if wb.precision_as_displayed {
+            book[calc.start + 24] &= !0x08;
+        } else {
+            book[calc.start + 24] |= 0x08;
+        }
         replaced.insert("xl/workbook.bin".into(), book);
     }
     let sst_replaced = !shared.edits.is_empty() || !shared.added.is_empty();

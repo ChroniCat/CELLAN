@@ -35,6 +35,8 @@ pub mod table;
 pub mod data_tools;
 pub mod external;
 pub mod csv;
+#[cfg(test)]
+mod m5p2a_text;
 pub mod fixups;
 pub mod dv;
 mod excel_multiselect;
@@ -2924,3 +2926,8 @@ mod xlfn_table_tests {
         assert_eq!(decoded_patch, table_patch);
     }
 }
+
+#[cfg(test)]
+mod m5p2a_binary;
+#[cfg(test)]
+mod m5p2a_legacy;

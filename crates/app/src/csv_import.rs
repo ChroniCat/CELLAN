@@ -176,9 +176,9 @@ fn read_csv_summary(
         return Err("所选编码无法完整解码这个文件".into());
     }
     let delim = match delim {
-        None => csv::sniff(&text),
+        None => csv::sniff_with_quote(&text, quote),
         Some(',') if sniff_comma && !text.lines().next().unwrap_or("").contains(',') => {
-            csv::sniff(&text)
+            csv::sniff_with_quote(&text, quote)
         }
         Some(ch) => ch,
     };
@@ -212,6 +212,7 @@ fn read_csv_summary(
 pub(super) struct CsvDlg {
     pub path: PathBuf,
     pub delim: char,
+    pub selected_delim: Option<char>,
     pub header: bool,
     pub enc: Option<Encoding>,
     pub used_encoding: Encoding,
@@ -232,6 +233,7 @@ impl CsvDlg {
         let mut dlg = Self {
             path: path.to_owned(),
             delim: ',',
+            selected_delim: None,
             header: false,
             enc: None,
             used_encoding: Encoding::Utf8,
@@ -261,7 +263,7 @@ impl CsvDlg {
         if crate::recent::is_on_local_disk(&self.path)
             && self.path.metadata().is_ok_and(|m| m.len() > 64 * 1024) {
             if let Some((rows, cols, delim, enc)) =
-                csv::read_preview_head(&self.path, self.enc, self.quote, 8)
+                csv::read_preview_head_with_delim(&self.path, self.enc, self.quote, 8, self.selected_delim)
             {
                 self.fast_preview = rows;
                 self.cols = cols;
@@ -272,9 +274,10 @@ impl CsvDlg {
         let path = self.path.clone();
         let encoding = self.enc;
         let quote = self.quote;
+        let delim = self.selected_delim;
         let limits = self.limits;
         self.pending = Some(Worker::start(move |cancel| {
-            read_csv_summary(&path, None, encoding, quote, true, limits, cancel)
+            read_csv_summary(&path, delim, encoding, quote, false, limits, cancel)
         }));
     }
 
@@ -395,7 +398,7 @@ struct PreparedImport {
     status: String,
     internal: Vec<Sheet>,
     /// 后台新登记的 `(原样式, 格式, 新样式)`；提交前要在现场样式表里得到相同编号
-    formats: Vec<(u16, String, u16)>,
+    formats: Vec<(u16, sheetcore::external::CsvStyle, u16)>,
 }
 
 struct Registration {
@@ -655,7 +658,7 @@ fn prepare(
                         return Err("所选编码无法完整解码这个文件".into());
                     }
                     let d = if delim == ',' && !t.lines().next().unwrap_or("").contains(',') {
-                        csv::sniff(&t)
+                        csv::sniff_with_quote(&t, opts.quote)
                     } else {
                         delim
                     };
@@ -1255,7 +1258,7 @@ impl SheetApp {
         let formats_ok = update.formats.is_empty()
             || (live.same_style_sources(&update.before)
                 && update.formats.iter().all(|(base, format, id)| {
-                    styles.derive_format(*base, format).as_ref() == Ok(id)
+                    format.derive(&mut styles, *base).as_ref() == Ok(id)
                 }));
         let retires_arrays = update.before.arrays != update.result.arrays;
         if source_changed || !inputs_ok || !formats_ok
@@ -2173,3 +2176,6 @@ mod tests {
         assert_eq!(name, "cellan-csv-import");
     }
 }
+
+#[cfg(test)]
+mod m5p2a_k;

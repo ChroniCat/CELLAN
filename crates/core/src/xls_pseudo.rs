@@ -401,6 +401,9 @@ fn decode_text_bytes_as(
         return Some(text);
     }
 
+    if bom && let Ok(text) = std::str::from_utf8(bytes) {
+        return Some(DecodedText::new(Cow::Borrowed(text), false, "UTF-8 (BOM)"));
+    }
     let declared = outer.or_else(|| sniff_declared_charset(&bytes[..bytes.len().min(4096)]));
     // Real UTF-8 is recognised whatever the header says: exporters often leave a stale
     // `<meta charset="gb2312">`. A few damaged bytes must not turn the rest into garbage.
@@ -1186,31 +1189,8 @@ fn apply_xmlss_style_elem(
                 _ => return,
             };
             let line_style = xml_attr_cow(e, b"LineStyle");
-            let weight = xml_attr_cow(e, b"Weight")
-                .and_then(|w| w.trim().parse::<u8>().ok())
-                .unwrap_or(1);
-            let style_code = match line_style.as_deref().unwrap_or("") {
-                "None" => 0,
-                "Double" => Border::from_ooxml_name("double"),
-                "Dash" => {
-                    if weight >= 2 {
-                        Border::from_ooxml_name("mediumDashed")
-                    } else {
-                        Border::from_ooxml_name("dashed")
-                    }
-                }
-                "Dot" => Border::from_ooxml_name("dotted"),
-                "DashDot" => Border::from_ooxml_name("dashDot"),
-                "DashDotDot" => Border::from_ooxml_name("dashDotDot"),
-                "SlantDashDot" => Border::from_ooxml_name("slantDashDot"),
-                "Continuous" | "" => match weight {
-                    0 => Border::from_ooxml_name("hair"),
-                    1 => Border::from_ooxml_name("thin"),
-                    2 => Border::from_ooxml_name("medium"),
-                    _ => Border::from_ooxml_name("thick"),
-                },
-                _ => 1,
-            };
+            let weight = xml_attr_cow(e, b"Weight").and_then(|w| w.trim().parse::<u8>().ok());
+            let style_code = crate::clipboard_xmlss::xmlss_border_code(line_style.as_deref(), weight);
             let color = xml_attr_cow(e, b"Color")
                 .and_then(|c| parse_css_color(&c))
                 .unwrap_or([0, 0, 0]);
@@ -1275,157 +1255,7 @@ fn xmlss_r1c1_to_a1(formula: &str, row0: u32, col0: u32) -> String {
     } else {
         Cow::Owned(format!("={trimmed}"))
     };
-    let bytes = with_eq.as_bytes();
-    let mut out = String::with_capacity(with_eq.len() + 8);
-    let mut i = 0usize;
-    let mut prev_ident = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Double-quoted string literal
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&with_eq[start..i]);
-            prev_ident = false;
-            continue;
-        }
-        // Single-quoted sheet name `'Sheet 1'!`
-        if b == b'\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&with_eq[start..i]);
-            prev_ident = false;
-            continue;
-        }
-        // Candidate R...C... reference (only at token start!)
-        if !prev_ident && (b == b'R' || b == b'r') {
-            if let Some((end, rpart, cpart)) = parse_rc_ref(bytes, i) {
-                let next_ok = match bytes.get(end) {
-                    None => true,
-                    Some(&nb) if nb < 0x80 => {
-                        !(nb.is_ascii_alphanumeric() || matches!(nb, b'_' | b'(' | b'.'))
-                    }
-                    Some(_) => !with_eq[end..].chars().next().is_some_and(char::is_alphanumeric),
-                };
-                if next_ok {
-                    push_a1_cell(&mut out, rpart, cpart, row0, col0);
-                    prev_ident = true;
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        if b < 0x80 {
-            let ch = b as char;
-            out.push(ch);
-            prev_ident = ch.is_ascii_alphanumeric() || ch == '_' || ch == '.';
-            i += 1;
-        } else {
-            let ch = with_eq[i..].chars().next().unwrap();
-            out.push(ch);
-            prev_ident = ch.is_alphanumeric() || ch == '_' || ch == '.';
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-#[derive(Clone, Copy)]
-struct RcPart {
-    abs: bool,
-    n: i64,
-}
-
-fn parse_rc_offset(bytes: &[u8], i: usize) -> Option<(usize, RcPart)> {
-    if bytes.get(i) == Some(&b'[') {
-        let mut k = i + 1;
-        let mut sign = 1i64;
-        if let Some(&s) = bytes.get(k) {
-            if s == b'-' {
-                sign = -1;
-                k += 1;
-            } else if s == b'+' {
-                k += 1;
-            }
-        }
-        let start = k;
-        let mut acc = 0i64;
-        while k < bytes.len() && bytes[k].is_ascii_digit() {
-            acc = acc.saturating_mul(10).saturating_add(i64::from(bytes[k] - b'0'));
-            k += 1;
-        }
-        if k > start && bytes.get(k) == Some(&b']') {
-            return Some((k + 1, RcPart { abs: false, n: sign * acc }));
-        }
-        return None;
-    }
-    let mut j = i;
-    let mut acc = 0i64;
-    while j < bytes.len() && bytes[j].is_ascii_digit() {
-        acc = acc.saturating_mul(10).saturating_add(i64::from(bytes[j] - b'0'));
-        j += 1;
-    }
-    if j > i {
-        Some((j, RcPart { abs: true, n: acc.max(1) }))
-    } else {
-        Some((i, RcPart { abs: false, n: 0 }))
-    }
-}
-
-fn parse_rc_ref(bytes: &[u8], start: usize) -> Option<(usize, RcPart, RcPart)> {
-    let (rend, rpart) = parse_rc_offset(bytes, start + 1)?;
-    if !matches!(bytes.get(rend), Some(b'C' | b'c')) {
-        return None;
-    }
-    let (cend, cpart) = parse_rc_offset(bytes, rend + 1)?;
-    Some((cend, rpart, cpart))
-}
-
-fn push_a1_cell(out: &mut String, r: RcPart, c: RcPart, row0: u32, col0: u32) {
-    use std::fmt::Write as _;
-    let row = (if r.abs { r.n } else { row0 as i64 + r.n + 1 }).clamp(1, crate::sync::MAX_ROWS as i64);
-    let col = (if c.abs { c.n } else { col0 as i64 + c.n + 1 }).clamp(1, crate::sync::MAX_COLS as i64);
-    if c.abs {
-        out.push('$');
-    }
-    let mut cv = col as u32;
-    let mut col_buf = [0u8; 4];
-    let mut clen = 0usize;
-    while cv > 0 {
-        col_buf[clen] = b'A' + ((cv - 1) % 26) as u8;
-        clen += 1;
-        cv = (cv - 1) / 26;
-    }
-    for idx in (0..clen).rev() {
-        out.push(col_buf[idx] as char);
-    }
-    if r.abs {
-        out.push('$');
-    }
-    let _ = write!(out, "{row}");
+    crate::clipboard_xmlss::convert_r1c1(&with_eq, row0, col0, false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2017,6 +1847,9 @@ fn begin_xmlss_row(
     } else {
         row_cursor.saturating_add(1)
     };
+    if one_based <= row_cursor {
+        bail!("SpreadsheetML 第 {one_based} 行与已导入的前 {row_cursor} 行重叠，请检查行号或跨行设置");
+    }
     let ri = one_based - 1;
     if ri >= crate::sync::MAX_ROWS as usize {
         bail!(
@@ -3261,6 +3094,21 @@ struct HtmlFormulas {
     typed: Vec<(usize, u32, u32, Arc<str>)>,
 }
 
+// Unresolved prose can parse as a name or as the intersection of names.
+// A reference may legitimately propagate #NAME? from an earlier cell.
+fn html_formula_has_reference(node: &crate::formula::Node) -> bool {
+    use crate::formula::Node;
+    match node {
+        Node::Ref(_) | Node::Spill(_) | Node::Range(..) => true,
+        Node::Func(_, args) | Node::Union(args) => args.iter().any(html_formula_has_reference),
+        Node::Implicit(a) | Node::Percent(a) | Node::Unary(_, a) => html_formula_has_reference(a),
+        Node::DynRange(a, b) | Node::Intersect(a, b) | Node::Binary(_, a, b) => {
+            html_formula_has_reference(a) || html_formula_has_reference(b)
+        }
+        _ => false,
+    }
+}
+
 impl HtmlFormulas {
     fn finish(self, wb: &mut Workbook, ctrl: Option<&LoadControl>) -> Result<()> {
         if self.missing_cache {
@@ -3271,6 +3119,7 @@ impl HtmlFormulas {
         for (sheet, r, c, text) in self.typed {
             if let Some(sheet) = wb.sheets.get_mut(sheet)
                 && sheet.value(r, c) == Value::Error(crate::formula::ErrKind::Name)
+                && !crate::formula::parse(&text[1..]).is_ok_and(|expr| html_formula_has_reference(&expr))
             {
                 sheet.set(r, c, Cell { value: Value::Text(text.into()), formula: None });
             }
@@ -4511,7 +4360,7 @@ fn sniff_tabular_candidates(
     ctrl: Option<&LoadControl>,
 ) -> Result<Vec<(char, PseudoXlsKind)>> {
     let mut sample_lines = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.split(['\r', '\n']).enumerate() {
         if i & 1023 == 0 {
             check_load_cancelled(ctrl)?;
         }
@@ -4552,8 +4401,26 @@ fn sniff_tabular_candidates(
             scored.push((delim, score));
         }
     }
-    if scored.len() == 2 && scored[1].1 > scored[0].1 {
-        scored.swap(0, 1);
+    if let [(_, comma), (_, semicolon)] = scored.as_slice() {
+        // A headerless table of decimal-comma amounts can have *more* commas
+        // than field separators. Prefer the stable numeric interpretation only
+        // when both candidates describe every sampled row equally well.
+        let amounts = comma.0 && semicolon.0 && sample_lines.iter().all(|line| {
+            let mut saw_amount = false;
+            for field in line.split(';').filter(|f| f.contains(',')) {
+                if field.len() > 128 || !matches!(
+                    classify_semicolon_cell_locale(field.trim()),
+                    EuDecimalSignal::UnambiguousEu { .. }
+                ) {
+                    return false;
+                }
+                saw_amount = true;
+            }
+            saw_amount
+        });
+        if semicolon > comma || amounts {
+            scored.swap(0, 1);
+        }
     }
     Ok(scored
         .into_iter()

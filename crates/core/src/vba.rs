@@ -12,11 +12,53 @@ const MACRO_WORKBOOK: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+x
 const PLAIN_WORKBOOK: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
 const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
 
-/// 读出文件里的 vbaProject.bin（没有就返回 None）
-pub fn read_vba(path: &Path) -> Option<Vec<u8>> {
+/// 只读取原包部件，供 OOXML 保存时逐字节保留，不能把二进制工程转作此用途。
+pub(crate) fn ooxml_vba(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
     crate::fixups::read_zip_part_limited(&mut zip, VBA_PART, crate::fixups::MAX_SHEET_PART_BYTES)
+}
+
+/// 查看和导出使用同一只读工程格式。BIFF8 工程只复制指定子存储的内容。
+pub fn read_vba(path: &Path) -> Option<Vec<u8>> {
+    ooxml_vba(path).or_else(|| read_binary_project(path).ok())
+}
+
+fn read_binary_project(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Cursor;
+    let mut src = cfb::open(path)?;
+    let root = src.walk().find(|e| e.is_storage()
+        && e.name().eq_ignore_ascii_case("_VBA_PROJECT_CUR")
+        && e.path().parent() == Some(Path::new("/")))
+        .map(|e| e.path().to_path_buf()).ok_or_else(|| anyhow::anyhow!("工作簿不含 VBA 工程"))?;
+    let mut out = cfb::CompoundFile::create(Cursor::new(Vec::new()))?;
+    let mut size = 0u64;
+    let mut streams = Vec::new();
+    for entry in src.walk_storage(&root)? {
+        let rel = entry.path().strip_prefix(&root)?;
+        if rel.as_os_str().is_empty() { continue; }
+        let dest = Path::new("/").join(rel);
+        if entry.is_storage() {
+            out.create_storage_all(&dest)?;
+        } else if entry.is_stream() {
+            size = size.saturating_add(entry.len());
+            anyhow::ensure!(size <= crate::fixups::MAX_SHEET_PART_BYTES, "VBA 工程数据过大");
+            streams.push((entry.path().to_path_buf(), dest, entry.len()));
+        }
+    }
+    anyhow::ensure!(!streams.is_empty(), "VBA 工程没有可读取的数据");
+    for (source, dest, size) in streams {
+        let mut input = src.open_stream(source)?;
+        let mut output = out.create_stream(dest)?;
+        anyhow::ensure!(std::io::copy(&mut input, &mut output)? == size, "VBA 工程流不完整");
+    }
+    out.flush()?;
+    Ok(out.into_inner().into_inner())
+}
+
+pub(crate) fn binary_project(path: &Path) -> bool {
+    crate::crypto::has_magic(path, &[0xD0, 0xCF, 0x11, 0xE0])
+        && crate::xls_read::has_vba_project(path).unwrap_or(false)
 }
 
 /// 保存后把宏塞回文件
@@ -61,6 +103,7 @@ pub fn restore_vba(path: &Path, vba: &[u8]) -> Result<()> {
 pub fn has_macros(path: &Path) -> bool {
     std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok())
         .is_some_and(|zip| zip.index_for_name(VBA_PART).is_some())
+        || binary_project(path)
 }
 
 #[cfg(test)]

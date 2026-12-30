@@ -107,6 +107,7 @@ pub(super) struct OfficeStyleKey<'a> {
     wrap: bool,
     border: Option<[u8; 3]>,
     borders: [Option<[u8; 3]>; 4],
+    pub border_styles: [u8; 4],
     font: &'a str,
     size_bits: u32,
     num_format: &'a str,
@@ -127,6 +128,7 @@ impl<'a> OfficeStyleKey<'a> {
             wrap: cell.wrap,
             border: cell.border,
             borders: cell.borders,
+            border_styles: cell.border_styles,
             font: cell.font.as_str(),
             size_bits: if cell.size > 0.0 { cell.size.to_bits() } else { 0 },
             num_format: cell.num_format.as_str(),
@@ -147,6 +149,7 @@ impl<'a> OfficeStyleKey<'a> {
             wrap: cell.wrap,
             border: cell.border,
             borders: cell.borders,
+            border_styles: cell.border_styles,
             font: cell.font.as_str(),
             size_bits: if cell.size > 0.0 { cell.size.to_bits() } else { 0 },
             num_format: cell.num_format.as_str(),
@@ -202,7 +205,7 @@ impl<'a> OfficeStyleKey<'a> {
             // self.borders = [Top, Bottom, Left, Right] -> st.border = [Left, Right, Top, Bottom]
             for (src_i, dst_i) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
                 if let Some(bc) = self.borders[src_i] {
-                    st.border[dst_i].style = 1;
+                    st.border[dst_i].style = self.border_styles[src_i].max(1);
                     st.border[dst_i].color = bc;
                 }
             }
@@ -788,7 +791,7 @@ impl SheetApp {
                     if s.borders.iter().any(|b| b.is_some()) {
                         for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
                             if let Some(bc) = s.borders[si_b] {
-                                st.border[di_b].style = 1;
+                                st.border[di_b].style = s.border_styles[si_b].max(1);
                                 st.border[di_b].color = bc;
                             }
                         }
@@ -871,7 +874,7 @@ impl SheetApp {
                             if cell.borders.iter().any(|b| b.is_some()) {
                                 for (si_b, di_b) in [(0, 2), (1, 3), (2, 0), (3, 1)] {
                                     if let Some(bc) = cell.borders[si_b] {
-                                        st.border[di_b].style = 1;
+                                        st.border[di_b].style = cell.border_styles[si_b].max(1);
                                         st.border[di_b].color = bc;
                                     }
                                 }

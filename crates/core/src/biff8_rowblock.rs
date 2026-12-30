@@ -2134,6 +2134,12 @@ fn rewrite_worksheet_patch_inner(
             .context("工作表 BIFF8 记录截断")?;
         pos = rec_end;
 
+        if id == crate::xls_layout::USERSVIEWBEGIN {
+            pos = crate::xls_layout::after_saved_view(sheet_bytes, rec_end)
+                .context("BIFF8 自定义视图不完整")?;
+            top_items.push(TopItem::NestedSubstream { span: rec_start..pos });
+            continue;
+        }
         if id == BOF {
             let mut depth = 1usize;
             while depth > 0 {
@@ -2197,6 +2203,7 @@ fn rewrite_worksheet_patch_inner(
     let mut first_colinfo_item_idx: Option<usize> = None;
     let mut last_colinfo_item_idx: Option<usize> = None;
     let mut default_row_height: u16 = FALLBACK_ROW_HEIGHT_TWIPS;
+    let mut default_hidden = false;
     let mut col_states: [Option<ColState>; 256] = [None; 256];
     let mut col256_marker: Option<ColState> = None;
     let mut col_default_xfs = [None::<u16>; 256];
@@ -2240,6 +2247,7 @@ fn rewrite_worksheet_patch_inner(
             DEFAULTROWHEIGHT => {
                 if body.len() >= 4 {
                     default_row_height = u16le(body, 2)?;
+                    default_hidden = body[0] & 2 != 0;
                 }
                 prev_allows_ct_continue = false;
             }
@@ -2432,6 +2440,13 @@ fn rewrite_worksheet_patch_inner(
     let mut updated_bounds: Option<(u32, u32, u16, u16)> = None;
 
     if cell_table_dirty {
+        let new_row = |rw| {
+            let mut body = default_row_body(rw, default_row_height);
+            if default_hidden {
+                body[12] |= 0x20;
+            }
+            body
+        };
         let mut rows: BTreeMap<u16, RowData<'_>> = BTreeMap::new();
         let mut i = ct_start;
         while i < ct_end {
@@ -2486,7 +2501,7 @@ fn rewrite_worksheet_patch_inner(
                     ensure!(col <= MAX_BIFF8_COL as u16, "单元格列号超出 BIFF8 范围");
                     rows.entry(rw)
                         .or_insert_with(|| RowData {
-                            body: default_row_body(rw, default_row_height),
+                            body: new_row(rw),
                             had_explicit_row_rec: false,
                             items: Vec::new(),
                         })
@@ -2521,7 +2536,7 @@ fn rewrite_worksheet_patch_inner(
                     }
                     rows.entry(rw)
                         .or_insert_with(|| RowData {
-                            body: default_row_body(rw, default_row_height),
+                            body: new_row(rw),
                             had_explicit_row_rec: false,
                             items: Vec::new(),
                         })
@@ -2550,7 +2565,7 @@ fn rewrite_worksheet_patch_inner(
                     );
                     rows.entry(rw)
                         .or_insert_with(|| RowData {
-                            body: default_row_body(rw, default_row_height),
+                            body: new_row(rw),
                             had_explicit_row_rec: false,
                             items: Vec::new(),
                         })
@@ -2579,7 +2594,7 @@ fn rewrite_worksheet_patch_inner(
                     );
                     rows.entry(rw)
                         .or_insert_with(|| RowData {
-                            body: default_row_body(rw, default_row_height),
+                            body: new_row(rw),
                             had_explicit_row_rec: false,
                             items: Vec::new(),
                         })
@@ -2616,7 +2631,7 @@ fn rewrite_worksheet_patch_inner(
                     }
                     rows.entry(rw)
                         .or_insert_with(|| RowData {
-                            body: default_row_body(rw, default_row_height),
+                            body: new_row(rw),
                             had_explicit_row_rec: false,
                             items: Vec::new(),
                         })
@@ -2763,7 +2778,7 @@ fn rewrite_worksheet_patch_inner(
             rows.insert(
                 rw,
                 RowData {
-                    body: default_row_body(rw, default_row_height),
+                    body: new_row(rw),
                     had_explicit_row_rec: emit_blocks,
                     items: Vec::new(),
                 },
@@ -2771,7 +2786,7 @@ fn rewrite_worksheet_patch_inner(
         }
         for (&rw, &rp) in &row_layout_by_row {
             let entry = rows.entry(rw).or_insert_with(|| RowData {
-                body: default_row_body(rw, default_row_height),
+                body: new_row(rw),
                 had_explicit_row_rec: true,
                 items: Vec::new(),
             });

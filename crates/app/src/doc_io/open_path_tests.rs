@@ -1,4 +1,6 @@
 use super::open::{open_any, poll_open};
+#[cfg(test)]
+mod m5p2a_k;
 use super::tabs;
 use crate::{SheetApp, document_tasks, single_instance};
 use crate::doc_session::TabSlot;
