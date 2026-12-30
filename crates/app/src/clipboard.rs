@@ -25,6 +25,8 @@ pub(crate) mod text;
 #[cfg(test)]
 mod m5p1;
 #[cfg(test)]
+mod m5p2a_k;
+#[cfg(test)]
 mod regression_tests;
 #[cfg(test)]
 mod text_tests;

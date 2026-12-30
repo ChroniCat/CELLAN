@@ -1189,31 +1189,8 @@ fn apply_xmlss_style_elem(
                 _ => return,
             };
             let line_style = xml_attr_cow(e, b"LineStyle");
-            let weight = xml_attr_cow(e, b"Weight")
-                .and_then(|w| w.trim().parse::<u8>().ok())
-                .unwrap_or(1);
-            let style_code = match line_style.as_deref().unwrap_or("") {
-                "None" => 0,
-                "Double" => Border::from_ooxml_name("double"),
-                "Dash" => {
-                    if weight >= 2 {
-                        Border::from_ooxml_name("mediumDashed")
-                    } else {
-                        Border::from_ooxml_name("dashed")
-                    }
-                }
-                "Dot" => Border::from_ooxml_name("dotted"),
-                "DashDot" => Border::from_ooxml_name("dashDot"),
-                "DashDotDot" => Border::from_ooxml_name("dashDotDot"),
-                "SlantDashDot" => Border::from_ooxml_name("slantDashDot"),
-                "Continuous" | "" => match weight {
-                    0 => Border::from_ooxml_name("hair"),
-                    1 => Border::from_ooxml_name("thin"),
-                    2 => Border::from_ooxml_name("medium"),
-                    _ => Border::from_ooxml_name("thick"),
-                },
-                _ => 1,
-            };
+            let weight = xml_attr_cow(e, b"Weight").and_then(|w| w.trim().parse::<u8>().ok());
+            let style_code = crate::clipboard_xmlss::xmlss_border_code(line_style.as_deref(), weight);
             let color = xml_attr_cow(e, b"Color")
                 .and_then(|c| parse_css_color(&c))
                 .unwrap_or([0, 0, 0]);

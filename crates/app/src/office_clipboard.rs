@@ -438,6 +438,7 @@ pub struct OfficeCell {
     pub border: Option<[u8; 3]>,
     /// 四边独立边框颜色：[Top, Bottom, Left, Right]
     pub borders: [Option<[u8; 3]>; 4],
+    pub border_styles: [u8; 4],
     /// 公式（A1 形式、带 `=`）；来自 XML Spreadsheet 那条路径
     pub formula: Option<String>,
     /// 来源写明的类型：0 数字 1 文本 2 布尔 3 日期 4 错误；5 没有写明（网页表格）
@@ -1178,9 +1179,31 @@ fn parse_style_classes(html: &str) -> HashMap<String, String> {
 
 /// CSS 声明里的原始值：`mso-number-format:"yyyy\\-mm\\-dd"` → `yyyy-mm-dd`
 fn style_value(style: &str, prop: &str) -> Option<String> {
-    let at = style.find(prop)?;
-    let rest = style[at + prop.len()..].trim_start_matches([':', ' ']);
-    let value: String = rest.chars().take_while(|c| *c != ';' && *c != '}').collect();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escape = false;
+    let mut value = None;
+    for (i, c) in style.char_indices().chain(std::iter::once((style.len(), ';'))) {
+        if escape {
+            escape = false;
+        } else if c == '\\' {
+            escape = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '"' | '\'') {
+                quote = Some(c);
+            } else if matches!(c, ';' | '}') {
+                if let Some((name, text)) = style[start..i].split_once(':')
+                    && name.trim().eq_ignore_ascii_case(prop) && !text.trim().is_empty()
+                {
+                    value = Some(text);
+                }
+                start = i + 1;
+            }
+        }
+    }
+    let value = value?;
     let value = value.trim().trim_matches(['"', '\'']).replace('\\', "");
     if value.is_empty() {
         None
@@ -1323,10 +1346,9 @@ fn parse_html_checked_with_head_styles(
             }
             i += 3;
         } else if starts_with_ascii_ci(rest, b"<td") || starts_with_ascii_ci(rest, b"<th") {
-            let Some(rel_end) = bytes[i..].iter().position(|&b| b == b'>') else {
+            let Some(tag_end) = find_html_tag_close(bytes, i) else {
                 break;
             };
-            let tag_end = i + rel_end;
             let Some(attrs) = html.get(i..tag_end) else {
                 break;
             };
@@ -1449,7 +1471,8 @@ fn parse_cell(attrs: &str, inner: &str, classes: &HashMap<String, String>) -> Of
     if let Some(v) = attr_value(attrs, b"rowspan").and_then(|s| s.parse::<u32>().ok()) {
         cell.rowspan = v.max(1);
     }
-    let mut style = attr_value(attrs, b"style").unwrap_or_default();
+    let inline = attr_value(attrs, b"style").unwrap_or_default();
+    let mut style = String::new();
     if let Some(class) = attr_value(attrs, b"class") {
         for name in class.split_whitespace() {
             if let Some(css) = classes.get(&name.to_ascii_lowercase()) {
@@ -1458,6 +1481,8 @@ fn parse_cell(attrs: &str, inner: &str, classes: &HashMap<String, String>) -> Of
             }
         }
     }
+    style.push(';');
+    style.push_str(&inline);
     let style = style.to_ascii_lowercase();
     cell.bold = style.contains("font-weight:700")
         || style.contains("font-weight:bold")
@@ -1551,10 +1576,7 @@ fn attr_value(attrs: &str, name_lower: &[u8]) -> Option<String> {
 
 /// style 串里取颜色：支持 #rrggbb / rgb(r,g,b) / 命名色少数几种
 fn style_color(style: &str, prop: &str) -> Option<[u8; 3]> {
-    let at = style.find(prop)?;
-    let rest = &style[at + prop.len()..];
-    let rest = rest.trim_start_matches([':', ' ']);
-    let value: String = rest.chars().take_while(|c| *c != ';').collect();
+    let value = style_value(style, prop)?;
     let v = value.trim();
     if let Some(hex) = v.strip_prefix('#') {
         if let Some(rgb) = parse_hex_color_safe(hex, false) {
@@ -1740,6 +1762,7 @@ pub(crate) fn convert_block(b: sheetcore::clipboard_xmlss::Block) -> OfficeBlock
                 rowspan: c.rowspan.max(1),
                 border: c.style.border,
                 borders: c.style.borders,
+                border_styles: c.style.border_styles,
                 formula: c.formula,
                 kind,
                 font: c.style.font,

@@ -3703,6 +3703,18 @@ impl SheetApp {
                 rows.push(std::mem::replace(&mut row, Vec::with_capacity(est_cols)));
             }};
         }
+        let closed_field = |mut pos: usize| {
+            while pos < bytes.len() {
+                if bytes[pos] != b'"' {
+                    pos += 1;
+                } else if bytes.get(pos + 1) == Some(&b'"') {
+                    pos += 2;
+                } else {
+                    return matches!(bytes.get(pos + 1), None | Some(b'\r' | b'\n' | b'\t'));
+                }
+            }
+            false
+        };
         while i < bytes.len() {
             let b = bytes[i];
             if in_quotes {
@@ -3724,40 +3736,12 @@ impl SheetApp {
                 continue;
             }
             match b {
-                b'"' => {
-                    if !using_buf {
-                        field.clear();
-                        field.push_str(&text[field_start..i]);
-                        using_buf = true;
-                    }
+                b'"' if i == field_start && !using_buf && closed_field(i + 1) => {
+                    field.clear();
+                    using_buf = true;
                     in_quotes = true;
                     quoted = true;
                     i += 1;
-                }
-                b'\r' => {
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        let slice = if using_buf {
-                            field.as_str()
-                        } else {
-                            &text[field_start..i]
-                        };
-                        push_cell!(slice, quoted);
-                        if using_buf {
-                            field.clear();
-                            using_buf = false;
-                        }
-                        quoted = false;
-                        push_row!();
-                        i += 2;
-                        field_start = i;
-                    } else {
-                        if !using_buf {
-                            field.clear();
-                            field.push_str(&text[field_start..i]);
-                            using_buf = true;
-                        }
-                        i += 1;
-                    }
                 }
                 b'\t' => {
                     let slice = if using_buf {
@@ -3774,7 +3758,7 @@ impl SheetApp {
                     i += 1;
                     field_start = i;
                 }
-                b'\n' => {
+                b'\r' | b'\n' => {
                     let slice = if using_buf {
                         field.as_str()
                     } else {
@@ -3787,14 +3771,14 @@ impl SheetApp {
                     }
                     quoted = false;
                     push_row!();
-                    i += 1;
+                    i += 1 + usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'));
                     field_start = i;
                 }
                 _ => {
                     if using_buf {
                         let start = i;
                         while i < bytes.len()
-                            && !matches!(bytes[i], b'"' | b'\r' | b'\t' | b'\n')
+                            && !matches!(bytes[i], b'\r' | b'\t' | b'\n')
                         {
                             i += 1;
                         }
