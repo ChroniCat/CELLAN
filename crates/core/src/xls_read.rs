@@ -2499,6 +2499,11 @@ fn parse_biff_worksheet_slot(
                 )));
             }
         }
+        // 和结构编辑后的归属一致。只有一张表格且无独立工作表筛选时，
+        // 筛选放在工作表主槽，避免插删行后复读时发生无意义的归属变化。
+        if sh.filter.is_none() && let [table] = sh.tables.as_mut_slice() {
+            sh.filter = table.filter.take().map(|f| *f);
+        }
     }
     if !tables_all_modeled {
         missing.insert("表格对象");

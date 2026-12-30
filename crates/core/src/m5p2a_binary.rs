@@ -619,3 +619,80 @@ fn m5p2a_279_invalid_supbook_never_rebinds_to_local_sheet() {
         }
     }
 }
+
+#[test]
+fn m5p2a_235_single_table_filter_stays_bound_across_row_edits_and_excludes_totals() {
+    use crate::sort_filter::Filter;
+    use crate::structural::{Structural, apply_structural_wb};
+    let dir = tempfile::tempdir().unwrap();
+    for separate in [false, true] {
+        let file = dir.path().join(format!("table-{separate}.xls"));
+        let mut w = Book::new_blank();
+        let sh = w.sheet_mut(0);
+        for (c, header) in [(1, "Item"), (2, "Amount"), (5, "Region"), (6, "Rate")] {
+            sh.set(
+                1,
+                c,
+                Cell {
+                    value: Value::text(header),
+                    formula: None,
+                },
+            );
+            for r in 2..=5 {
+                sh.set(r, c, num((100 * r + c) as f64));
+            }
+        }
+        sh.tables.push(crate::table::Table {
+            name: "SalesData".into(),
+            display: "SalesData".into(),
+            range: (1, 1, 5, 2),
+            totals_row: true,
+            columns: vec!["Item".into(), "Amount".into()],
+            column_ids: vec![1, 2],
+            filter: Some(Box::new(Filter::new(1, 1, 4, 2))),
+            ..Default::default()
+        });
+        if separate {
+            sh.filter = Some(Filter::new(1, 5, 5, 6));
+        }
+        xlsx::save_atomic(&file, &w).unwrap();
+        let mut live = xlsx::load(&file).unwrap();
+        let check = |w: &Book, bottom: u32| {
+            let sh = w.sheet(0);
+            let table = &sh.tables[0];
+            let range = (1, 1, bottom - 1, 2);
+            assert_eq!(table.range, (1, 1, bottom, 2));
+            assert_eq!(table.filter_range(), Some(range));
+            assert_eq!(sh.filters().count(), 1 + usize::from(separate));
+            assert_eq!(
+                sh.filter.as_ref().map(|f| f.range),
+                Some(if separate { (1, 5, bottom, 6) } else { range })
+            );
+            assert_eq!(
+                table.filter.as_ref().map(|f| f.range),
+                separate.then_some(range)
+            );
+            assert!(sh.filter_at(bottom, 1).is_none());
+            assert_eq!(sh.filter_at(bottom - 1, 1).unwrap().range, range);
+        };
+        check(&live, 5);
+        for (op, bottom) in [
+            (Structural::InsertRows { at: 3, n: 1 }, 6),
+            (Structural::DeleteRows { at: 3, n: 1 }, 5),
+        ] {
+            apply_structural_wb(&mut live, 0, &op);
+            check(&live, bottom);
+            xlsx::save_atomic(&file, &live).unwrap();
+            live = xlsx::load(&file).unwrap();
+            check(&live, bottom);
+        }
+        assert!(
+            live.sheet_mut(0)
+                .set_table_filter("SalesData", (1, 1, 4, 2), None)
+        );
+        xlsx::save_atomic(&file, &live).unwrap();
+        let closed = xlsx::load(&file).unwrap();
+        assert!(closed.sheet(0).filter_for_range((1, 1, 4, 2)).is_none());
+        assert_eq!(closed.sheet(0).ordinary_filter().is_some(), separate);
+    }
+}
